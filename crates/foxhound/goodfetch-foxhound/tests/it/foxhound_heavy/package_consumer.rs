@@ -975,25 +975,39 @@ fn join_rel_path(base: &Path, rel: &str) -> PathBuf {
 /// back cleanly to absolute checkout paths.
 #[cfg(unix)]
 fn try_create_dir_link(target: &Path, link: &Path) -> bool {
-    std::os::unix::fs::symlink(target, link).is_ok() && link.is_dir()
+    if std::os::unix::fs::symlink(target, link).is_err() {
+        return false;
+    }
+    if link.is_dir() {
+        return true;
+    }
+    remove_dir_link(link);
+    false
 }
 
 #[cfg(windows)]
 fn try_create_dir_link(target: &Path, link: &Path) -> bool {
     let target = strip_verbatim_prefix(target.to_path_buf());
     let link = strip_verbatim_prefix(link.to_path_buf());
+    if std::fs::symlink_metadata(&link).is_ok() {
+        return false;
+    }
     if std::os::windows::fs::symlink_dir(&target, &link).is_ok() && link.is_dir() {
         return true;
     }
-    // Remove any broken reparse point before falling back to `mklink /J`.
-    let _ = std::fs::remove_dir(&link);
+    // Remove any broken or partial reparse point before falling back to `mklink /J`.
+    remove_dir_link(&link);
     let ok = std::process::Command::new("cmd")
         .args(["/D", "/C", "mklink", "/J"])
         .arg(&link)
         .arg(&target)
         .output()
         .is_ok_and(|output| output.status.success());
-    ok && link.is_dir()
+    if ok && link.is_dir() {
+        return true;
+    }
+    remove_dir_link(&link);
+    false
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -1071,7 +1085,7 @@ fn rollback_unified_links(unified_root: &Path, links: &[PathBuf]) {
         remove_dir_link(link);
         let mut cursor = link.parent();
         while let Some(parent) = cursor {
-            if parent == unified_root {
+            if parent == unified_root || !parent.starts_with(unified_root) {
                 break;
             }
             if std::fs::remove_dir(parent).is_err() {
@@ -1086,7 +1100,7 @@ fn link_unified_workspace_trees(
     unified_root: &Path,
     workspace_root: &Path,
     root_doc: &toml::Table,
-) -> UnifiedWorkspaceLayout {
+) -> (UnifiedWorkspaceLayout, Vec<PathBuf>) {
     let crate_rel_paths = collect_linkable_workspace_crate_paths(root_doc);
     let mut created_links: Vec<PathBuf> = Vec::new();
     let mut linked_crate_members = Vec::new();
@@ -1096,18 +1110,18 @@ fn link_unified_workspace_trees(
         let target = join_rel_path(workspace_root, rel);
         if !target.is_dir() {
             rollback_unified_links(unified_root, &created_links);
-            return UnifiedWorkspaceLayout::AbsoluteFallback;
+            return (UnifiedWorkspaceLayout::AbsoluteFallback, Vec::new());
         }
         let link = join_rel_path(unified_root, rel);
         if let Some(parent) = link.parent()
             && std::fs::create_dir_all(parent).is_err()
         {
             rollback_unified_links(unified_root, &created_links);
-            return UnifiedWorkspaceLayout::AbsoluteFallback;
+            return (UnifiedWorkspaceLayout::AbsoluteFallback, Vec::new());
         }
         if !try_create_dir_link(&target, &link) {
             rollback_unified_links(unified_root, &created_links);
-            return UnifiedWorkspaceLayout::AbsoluteFallback;
+            return (UnifiedWorkspaceLayout::AbsoluteFallback, Vec::new());
         }
         created_links.push(link);
         linked_crate_members.push(rel.clone());
@@ -1118,7 +1132,7 @@ fn link_unified_workspace_trees(
         let vendor_link = unified_root.join("vendor");
         if !try_create_dir_link(&vendor_target, &vendor_link) {
             rollback_unified_links(unified_root, &created_links);
-            return UnifiedWorkspaceLayout::AbsoluteFallback;
+            return (UnifiedWorkspaceLayout::AbsoluteFallback, Vec::new());
         }
         created_links.push(vendor_link);
         excluded_dirs.push("vendor".to_owned());
@@ -1132,18 +1146,21 @@ fn link_unified_workspace_trees(
         let link = unified_root.join(dir);
         if !try_create_dir_link(&target, &link) {
             rollback_unified_links(unified_root, &created_links);
-            return UnifiedWorkspaceLayout::AbsoluteFallback;
+            return (UnifiedWorkspaceLayout::AbsoluteFallback, Vec::new());
         }
         created_links.push(link);
-        if dir == "proving-ground" {
+        if matches!(dir, "conformance" | "proving-ground") {
             excluded_dirs.push(dir.to_owned());
         }
     }
 
-    UnifiedWorkspaceLayout::Linked {
-        linked_crate_members,
-        excluded_dirs,
-    }
+    (
+        UnifiedWorkspaceLayout::Linked {
+            linked_crate_members,
+            excluded_dirs,
+        },
+        created_links,
+    )
 }
 
 /// Generates a staged `goodfetch-collie` manifest inside the unified workspace
@@ -1243,6 +1260,15 @@ struct UnifiedWorkspaceInputs<'a> {
 struct UnifiedWorkspace {
     manifest_path: PathBuf,
     staged_collie: PathBuf,
+    unified_root: PathBuf,
+    created_links: Vec<PathBuf>,
+}
+
+impl Drop for UnifiedWorkspace {
+    fn drop(&mut self) {
+        rollback_unified_links(&self.unified_root, &self.created_links);
+        self.created_links.clear();
+    }
 }
 
 fn render_unified_workspace_manifest(
@@ -1389,17 +1415,28 @@ fn write_unified_workspace(inputs: &UnifiedWorkspaceInputs<'_>) -> UnifiedWorksp
     )
     .unwrap();
 
-    let layout =
+    let (layout, created_links) =
         link_unified_workspace_trees(inputs.unified_root, inputs.workspace_root, inputs.root_doc);
 
     let staged_collie = join_rel_path(inputs.unified_root, layout.staged_collie_rel_dir());
-    std::fs::create_dir_all(&staged_collie).unwrap();
+    let manifest_path = inputs.unified_root.join("Cargo.toml");
+    // Construct the RAII guard immediately so every checkout symlink/junction
+    // is unlinked even if staging or `cargo metadata` panics below (before
+    // `TestEnv::drop` keeps the test folder on failure).
+    let unified = UnifiedWorkspace {
+        manifest_path,
+        staged_collie,
+        unified_root: inputs.unified_root.to_path_buf(),
+        created_links,
+    };
+
+    std::fs::create_dir_all(&unified.staged_collie).unwrap();
     let collie_src_dir = join_rel_path(inputs.workspace_root, "crates/goodfetch-collie");
     let collie_build_rs = collie_src_dir.join("build.rs");
-    std::fs::copy(&collie_build_rs, staged_collie.join("build.rs")).unwrap();
+    std::fs::copy(&collie_build_rs, unified.staged_collie.join("build.rs")).unwrap();
     std::fs::copy(
         &collie_build_rs,
-        staged_collie.join(STAGED_COLLIE_BUILD_SCRIPT),
+        unified.staged_collie.join(STAGED_COLLIE_BUILD_SCRIPT),
     )
     .unwrap();
     let collie_manifest_raw = std::fs::read_to_string(collie_src_dir.join("Cargo.toml")).unwrap();
@@ -1408,7 +1445,11 @@ fn write_unified_workspace(inputs: &UnifiedWorkspaceInputs<'_>) -> UnifiedWorksp
         &collie_src_dir,
         layout.collie_unifier_rel_path(),
     );
-    std::fs::write(staged_collie.join("Cargo.toml"), staged_collie_manifest).unwrap();
+    std::fs::write(
+        unified.staged_collie.join("Cargo.toml"),
+        staged_collie_manifest,
+    )
+    .unwrap();
 
     let manifest_text = render_unified_workspace_manifest(
         inputs.root_doc,
@@ -1420,8 +1461,7 @@ fn write_unified_workspace(inputs: &UnifiedWorkspaceInputs<'_>) -> UnifiedWorksp
         &layout,
     );
 
-    let manifest_path = inputs.unified_root.join("Cargo.toml");
-    std::fs::write(&manifest_path, manifest_text).unwrap();
+    std::fs::write(&unified.manifest_path, manifest_text).unwrap();
     std::fs::copy(
         inputs.workspace_root.join("Cargo.lock"),
         inputs.unified_root.join("Cargo.lock"),
@@ -1440,7 +1480,7 @@ fn write_unified_workspace(inputs: &UnifiedWorkspaceInputs<'_>) -> UnifiedWorksp
             "1",
             "--manifest-path",
         ])
-        .arg(&manifest_path)
+        .arg(&unified.manifest_path)
         .output()
         .expect("cargo metadata reconciles unified Cargo.lock");
     assert!(
@@ -1450,10 +1490,7 @@ fn write_unified_workspace(inputs: &UnifiedWorkspaceInputs<'_>) -> UnifiedWorksp
         String::from_utf8_lossy(&metadata.stderr),
     );
 
-    UnifiedWorkspace {
-        manifest_path,
-        staged_collie,
-    }
+    unified
 }
 
 fn append_patch_entries(text: &mut String, patches: &BTreeMap<String, String>) {
@@ -1843,6 +1880,59 @@ fn prebuilt_artifacts_guard_restores_foxhound_binary_and_removes_stray_consumer_
 }
 
 #[test]
+fn prebuilt_artifacts_guard_restores_binaries_and_removes_stray_consumer_on_panic() {
+    let env = TestEnv::new();
+    let ci_test_dir = env.folder().join("ci-test");
+    std::fs::create_dir_all(&ci_test_dir).unwrap();
+    let collie_bin = ci_test_dir.join(format!("goodfetch-collie{}", std::env::consts::EXE_SUFFIX));
+    let foxhound_bin = ci_test_dir.join(format!(
+        "goodfetch-foxhound{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    let consumer_bin = ci_test_dir.join(format!(
+        "goodfetch-foxhound-consumer{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    let consumer_dsym = ci_test_dir.join("goodfetch-foxhound-consumer.dSYM");
+    std::fs::write(&collie_bin, b"real-git-commit-sha-collie").unwrap();
+    std::fs::write(&foxhound_bin, b"real-git-commit-sha-binary").unwrap();
+    let backup_dir = env.folder().join("backup");
+
+    let outcome = std::panic::catch_unwind(|| {
+        let _guard = PrebuiltArtifactsGuard::for_dir(ci_test_dir.clone(), backup_dir.clone());
+        std::fs::write(&collie_bin, b"clobbered-staged-collie").unwrap();
+        std::fs::write(&foxhound_bin, b"clobbered-unpacked-binary").unwrap();
+        std::fs::write(&consumer_bin, b"stray-consumer").unwrap();
+        std::fs::create_dir_all(&consumer_dsym).unwrap();
+        panic!("simulated cargo install failure");
+    });
+
+    let payload = outcome.expect_err("closure must unwind via panic");
+    assert_eq!(
+        payload.downcast_ref::<&str>().copied(),
+        Some("simulated cargo install failure")
+    );
+    assert_eq!(
+        std::fs::read(&collie_bin).unwrap(),
+        b"real-git-commit-sha-collie",
+        "PrebuiltArtifactsGuard must restore the original prebuilt collie executable on panic"
+    );
+    assert_eq!(
+        std::fs::read(&foxhound_bin).unwrap(),
+        b"real-git-commit-sha-binary",
+        "PrebuiltArtifactsGuard must restore the original prebuilt foxhound executable on panic"
+    );
+    assert!(
+        !consumer_bin.exists(),
+        "PrebuiltArtifactsGuard must remove stray goodfetch-foxhound-consumer binary on panic"
+    );
+    assert!(
+        !consumer_dsym.exists(),
+        "PrebuiltArtifactsGuard must remove stray goodfetch-foxhound-consumer.dSYM on panic"
+    );
+}
+
+#[test]
 fn serialize_profiles_sets_opt_level_zero_only_for_patched_workspace_crates_and_tracks_debug_env() {
     let root_text = std::fs::read_to_string(Path::new(WORKSPACE_ROOT).join("Cargo.toml")).unwrap();
     let root_doc: toml::Table = toml::from_str(&root_text).unwrap();
@@ -2052,6 +2142,182 @@ fn dir_link_resolves_target_and_teardown_preserves_target_contents() {
         std::fs::read_to_string(&sentinel).unwrap(),
         "do-not-delete",
         "teardown of unified container must never follow links into workspace"
+    );
+}
+
+#[test]
+fn try_create_dir_link_removes_broken_link_when_target_is_not_a_directory() {
+    let env = TestEnv::new();
+    let missing_target = env.folder().join("missing-target");
+    let link = env.folder().join("broken-link");
+
+    let created = try_create_dir_link(&missing_target, &link);
+
+    assert!(
+        !created,
+        "link to nonexistent target must not report success"
+    );
+    assert!(
+        std::fs::symlink_metadata(&link).is_err(),
+        "broken link must be removed before try_create_dir_link returns false"
+    );
+}
+
+#[test]
+fn unified_workspace_drop_unlinks_created_links_on_panic_while_preserving_targets_and_diagnostics()
+{
+    let env = TestEnv::new();
+    let checkout = env.folder().join("checkout");
+    let engine_src = join_rel_path(&checkout, "crates/goodfetch-engine");
+    let crawl_src = join_rel_path(&checkout, "crates/foxhound/goodfetch-crawl");
+    let vendor_src = checkout.join("vendor");
+    let conformance_src = join_rel_path(&checkout, "conformance/mcp/fixture-server");
+    let proving_ground_src = checkout.join("proving-ground");
+    let compat_src = checkout.join("compat");
+    std::fs::create_dir_all(&engine_src).unwrap();
+    std::fs::create_dir_all(&crawl_src).unwrap();
+    std::fs::create_dir_all(&vendor_src).unwrap();
+    std::fs::create_dir_all(&conformance_src).unwrap();
+    std::fs::create_dir_all(&proving_ground_src).unwrap();
+    std::fs::create_dir_all(&compat_src).unwrap();
+    std::fs::write(engine_src.join("sentinel.txt"), "engine-sentinel").unwrap();
+    std::fs::write(crawl_src.join("sentinel.txt"), "crawl-sentinel").unwrap();
+    std::fs::write(vendor_src.join("sentinel.txt"), "vendor-sentinel").unwrap();
+    std::fs::write(
+        conformance_src.join("Cargo.toml"),
+        "[package]\nname = \"f\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proving_ground_src.join("Cargo.toml"),
+        "[package]\nname = \"p\"\n",
+    )
+    .unwrap();
+    std::fs::write(compat_src.join("sentinel.txt"), "compat-sentinel").unwrap();
+
+    let root_doc: toml::Table = toml::from_str(
+        r#"
+[workspace.dependencies]
+goodfetch-engine = { path = "crates/goodfetch-engine" }
+goodfetch-crawl = { path = "crates/foxhound/goodfetch-crawl" }
+goodfetch-collie = { path = "crates/goodfetch-collie" }
+goodfetch-foxhound = { path = "crates/foxhound/goodfetch-foxhound" }
+"#,
+    )
+    .unwrap();
+
+    let unified_root = env.folder().join("unified");
+    let staged_collie = join_rel_path(&unified_root, "crates/goodfetch-collie");
+    std::fs::create_dir_all(&staged_collie).unwrap();
+    let manifest_path = unified_root.join("Cargo.toml");
+    std::fs::write(&manifest_path, "[workspace]\n").unwrap();
+    std::fs::write(staged_collie.join("Cargo.toml"), "[package]\n").unwrap();
+
+    let (layout, created_links) = link_unified_workspace_trees(&unified_root, &checkout, &root_doc);
+    assert_eq!(
+        layout,
+        UnifiedWorkspaceLayout::Linked {
+            linked_crate_members: vec![
+                "crates/foxhound/goodfetch-crawl".to_owned(),
+                "crates/goodfetch-engine".to_owned(),
+            ],
+            excluded_dirs: vec![
+                "vendor".to_owned(),
+                "conformance".to_owned(),
+                "proving-ground".to_owned(),
+            ],
+        }
+    );
+    assert_eq!(created_links.len(), 6);
+    assert!(join_rel_path(&unified_root, "crates/goodfetch-engine").is_dir());
+    assert!(join_rel_path(&unified_root, "crates/foxhound/goodfetch-crawl").is_dir());
+    assert!(unified_root.join("vendor").is_dir());
+    assert!(unified_root.join("conformance").is_dir());
+    assert!(unified_root.join("proving-ground").is_dir());
+    assert!(unified_root.join("compat").is_dir());
+
+    let unified = UnifiedWorkspace {
+        manifest_path: manifest_path.clone(),
+        staged_collie: staged_collie.clone(),
+        unified_root: unified_root.clone(),
+        created_links,
+    };
+    let outcome = std::panic::catch_unwind(move || {
+        let _guard = unified;
+        panic!("simulated unified workspace build failure");
+    });
+
+    let payload = outcome.expect_err("closure must unwind via panic");
+    assert_eq!(
+        payload.downcast_ref::<&str>().copied(),
+        Some("simulated unified workspace build failure")
+    );
+    assert!(
+        std::fs::symlink_metadata(join_rel_path(&unified_root, "crates/goodfetch-engine")).is_err(),
+        "UnifiedWorkspace::drop must unlink crates/goodfetch-engine"
+    );
+    assert!(
+        std::fs::symlink_metadata(join_rel_path(
+            &unified_root,
+            "crates/foxhound/goodfetch-crawl"
+        ))
+        .is_err(),
+        "UnifiedWorkspace::drop must unlink crates/foxhound/goodfetch-crawl"
+    );
+    assert!(
+        !join_rel_path(&unified_root, "crates/foxhound").exists(),
+        "UnifiedWorkspace::drop must prune empty link parent directories"
+    );
+    assert!(
+        std::fs::symlink_metadata(unified_root.join("vendor")).is_err(),
+        "UnifiedWorkspace::drop must unlink vendor"
+    );
+    assert!(
+        std::fs::symlink_metadata(unified_root.join("conformance")).is_err(),
+        "UnifiedWorkspace::drop must unlink conformance"
+    );
+    assert!(
+        std::fs::symlink_metadata(unified_root.join("proving-ground")).is_err(),
+        "UnifiedWorkspace::drop must unlink proving-ground"
+    );
+    assert!(
+        std::fs::symlink_metadata(unified_root.join("compat")).is_err(),
+        "UnifiedWorkspace::drop must unlink compat"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&manifest_path).unwrap(),
+        "[workspace]\n",
+        "UnifiedWorkspace::drop must preserve diagnostic workspace manifest"
+    );
+    assert_eq!(
+        std::fs::read_to_string(staged_collie.join("Cargo.toml")).unwrap(),
+        "[package]\n",
+        "UnifiedWorkspace::drop must preserve staged collie diagnostic files"
+    );
+    assert_eq!(
+        std::fs::read_to_string(engine_src.join("sentinel.txt")).unwrap(),
+        "engine-sentinel",
+        "UnifiedWorkspace::drop must never modify or delete linked target contents"
+    );
+    assert_eq!(
+        std::fs::read_to_string(crawl_src.join("sentinel.txt")).unwrap(),
+        "crawl-sentinel"
+    );
+    assert_eq!(
+        std::fs::read_to_string(vendor_src.join("sentinel.txt")).unwrap(),
+        "vendor-sentinel"
+    );
+    assert_eq!(
+        std::fs::read_to_string(conformance_src.join("Cargo.toml")).unwrap(),
+        "[package]\nname = \"f\"\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(proving_ground_src.join("Cargo.toml")).unwrap(),
+        "[package]\nname = \"p\"\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(compat_src.join("sentinel.txt")).unwrap(),
+        "compat-sentinel"
     );
 }
 

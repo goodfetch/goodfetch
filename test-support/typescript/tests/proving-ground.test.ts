@@ -81,6 +81,6 @@ describe("provingGround", { tags: ["hermetic"] }, () => {
   test("names the file of its certificate authority", ({ provingGround }) => {
     const authority = readFileSync(provingGround.ca, "utf8");
 
-    expect(authority).toMatch(/^-----BEGIN CERTIFICATE-----\n/);
+    expect(authority).toMatch(/^-----BEGIN CERTIFICATE-----\r?\n/);
   });
 });

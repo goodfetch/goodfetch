@@ -10,6 +10,7 @@ import {
   DOCS_ORIGIN_PLACEHOLDER,
   materializeSample,
   readDocsManifest,
+  resolveNodeToolLaunch,
   runTypeScriptSample,
   selectDocsSamples,
   writeRunnerCount,
@@ -297,6 +298,43 @@ describe("docs-samples TypeScript runner", () => {
     writeFileSync(onlineBlock, `export const url = "${DOCS_ONLINE_ORIGIN}/catalog";\n`);
     await expect(checkTypeScriptSampleStatic(onlineBlock, { repoRoot })).rejects.toThrow(
       /online origin/,
+    );
+  });
+
+  test("resolveNodeToolLaunch resolves vitest and oxlint package JS bins for direct Node execution", () => {
+    const vitestLaunch = resolveNodeToolLaunch({ repoRoot, packageName: "vitest" });
+    expect(vitestLaunch).toEqual({
+      command: process.execPath,
+      args: [resolve(repoRoot, "node_modules/vitest/vitest.mjs")],
+    });
+
+    const oxlintLaunch = resolveNodeToolLaunch({ repoRoot, packageName: "oxlint" });
+    expect(oxlintLaunch).toEqual({
+      command: process.execPath,
+      args: [resolve(repoRoot, "node_modules/oxlint/bin/oxlint")],
+    });
+
+    // Supports packages whose `bin` field is a plain string as well as an object map.
+    const dir = makeTempDir();
+    const pkgDir = join(dir, "node_modules", "sample-cli");
+    mkdirSync(pkgDir, { recursive: true });
+    writeFileSync(
+      join(pkgDir, "package.json"),
+      JSON.stringify({ name: "sample-cli", bin: "./cli.mjs" }),
+    );
+    expect(
+      resolveNodeToolLaunch({
+        repoRoot: dir,
+        packageName: "sample-cli",
+        execPath: "/custom/node",
+      }),
+    ).toEqual({
+      command: "/custom/node",
+      args: [resolve(pkgDir, "cli.mjs")],
+    });
+
+    expect(() => resolveNodeToolLaunch({ repoRoot: dir, packageName: "missing-pkg" })).toThrow(
+      /Missing package manifest/,
     );
   });
 });

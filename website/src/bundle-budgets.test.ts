@@ -1,7 +1,16 @@
 // Unit tests for website bundle-budget staging (route JS + per-section x
 // version search indexes) and size-limit ceiling + +5 kB delta evaluation.
+import { spawnSync } from "node:child_process";
 import { brotliCompressSync, constants as zlibConstants } from "node:zlib";
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, test } from "vitest";
@@ -9,13 +18,71 @@ import {
   BUNDLE_DELTA_LIMIT_BYTES,
   evaluateSizeLimitReport,
   prepareWebsiteBudgets,
+  resolveSizeLimitLaunch,
   SEARCH_INDEX_DELTA_RATIO,
+  toPosixPath,
 } from "./bundle-budgets.ts";
 
 const ROUTE_JS_LIMIT_BYTES = 83_900;
 const REPO_ROOT = resolve(import.meta.dirname, "../..");
 
 describe("prepareWebsiteBudgets", () => {
+  test("toPosixPath normalizes Windows backslash separators to POSIX slashes", () => {
+    expect(toPosixPath({ filePath: "v1\\search-index-collie.json", pathSep: "\\" })).toBe(
+      "v1/search-index-collie.json",
+    );
+    expect(toPosixPath({ filePath: "a\\b\\c\\search-index.json", pathSep: "\\" })).toBe(
+      "a/b/c/search-index.json",
+    );
+    expect(toPosixPath({ filePath: "v1/search-index-collie.json", pathSep: "/" })).toBe(
+      "v1/search-index-collie.json",
+    );
+  });
+
+  test("resolveSizeLimitLaunch resolves size-limit bin.js for direct Node execution and fails fast when missing", () => {
+    const launch = resolveSizeLimitLaunch({ repoRoot: REPO_ROOT });
+    expect(launch.command).toBe(process.execPath);
+    expect(launch.args).toEqual([resolve(REPO_ROOT, "node_modules/size-limit/bin.js")]);
+    expect(existsSync(launch.args[0] ?? "")).toBe(true);
+
+    const probe = spawnSync(launch.command, [...launch.args, "--version"], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+      shell: false,
+    });
+    expect(probe.error).toBeUndefined();
+    expect(probe.status).toBe(0);
+    expect(probe.stdout.trim()).toMatch(/^size-limit\s+\d+\.\d+\.\d+/);
+
+    const dir = mkdtempSync(join(tmpdir(), "gf-size-limit-launch-"));
+    try {
+      expect(() => resolveSizeLimitLaunch({ repoRoot: dir })).toThrow(/Missing package manifest/);
+
+      const pkgDir = join(dir, "node_modules", "size-limit");
+      mkdirSync(pkgDir, { recursive: true });
+      writeFileSync(
+        join(pkgDir, "package.json"),
+        JSON.stringify({ name: "size-limit", bin: { "size-limit": "./dist/bin.mjs" } }),
+      );
+      expect(
+        resolveSizeLimitLaunch({ repoRoot: dir, execPath: "C:\\Program Files\\nodejs\\node.exe" }),
+      ).toEqual({
+        command: "C:\\Program Files\\nodejs\\node.exe",
+        args: [resolve(pkgDir, "dist/bin.mjs")],
+      });
+
+      writeFileSync(
+        join(pkgDir, "package.json"),
+        JSON.stringify({ name: "size-limit", bin: { other: "./other.js" } }),
+      );
+      expect(() => resolveSizeLimitLaunch({ repoRoot: dir })).toThrow(
+        /has no "size-limit" bin entry/,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("selects the heaviest route JS chunk set and heaviest per-section x version search index", () => {
     const dir = mkdtempSync(join(tmpdir(), "gf-website-budgets-"));
     try {

@@ -13,6 +13,7 @@ import ast
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -107,6 +108,24 @@ def test_mcp_framework_example_runs_model_free_against_real_collie_mcp(
         "ANTHROPIC_API_KEY": "",
         "GOOGLE_API_KEY": "",
     }
+    if sys.platform == "win32":
+        # Frameworks such as CrewAI require LOCALAPPDATA/APPDATA/TEMP on Windows,
+        # and mcp.client.stdio's default environment forwards APPDATA/LOCALAPPDATA/
+        # TEMP/USERPROFILE while stripping GOODFETCH_HOME. Stage isolated profile
+        # directories under test_env's USERPROFILE so nothing touches the host.
+        user_profile = Path(
+            test_env.env.get("USERPROFILE", str(test_env.folder / "user"))
+        )
+        appdata = user_profile / "AppData" / "Roaming"
+        local_appdata = user_profile / "AppData" / "Local"
+        temp_dir = local_appdata / "Temp"
+        for directory in (appdata, local_appdata, temp_dir):
+            directory.mkdir(parents=True, exist_ok=True)
+        env["USERPROFILE"] = str(user_profile)
+        env["APPDATA"] = str(appdata)
+        env["LOCALAPPDATA"] = str(local_appdata)
+        env["TEMP"] = str(temp_dir)
+        env["TMP"] = str(temp_dir)
     env.pop("OPENAI_API_KEY", None)
     env.pop("ANTHROPIC_API_KEY", None)
     env.pop("GOOGLE_API_KEY", None)

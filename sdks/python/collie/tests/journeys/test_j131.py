@@ -153,7 +153,7 @@ async def test_j131(run: JourneyRun) -> None:
                 exported_age_bundle = exported.bundle.startswith(
                     "-----BEGIN AGE ENCRYPTED FILE-----"
                 )
-                bundle_path.write_text(exported.bundle, encoding="utf-8")
+                bundle_path.write_text(exported.bundle, encoding="utf-8", newline="\n")
 
                 deleted = await collie.identities.delete(IDENTITY_NAME)
                 after_delete = await collie.identities.list()

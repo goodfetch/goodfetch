@@ -204,7 +204,7 @@ def sample_folder(test_env: TestEnv, *samples: str) -> Path:
     An empty `pytest.ini` makes it pytest's root, so no configuration of
     the workspace's applies.
     """
-    folder = test_env.folder / "program"
+    folder = test_env.folder.resolve() / "program"
     folder.mkdir()
     (folder / "pytest.ini").write_text("[pytest]\n", "utf-8")
     for sample in samples:
@@ -263,7 +263,8 @@ def test_the_kits_sample_test_passes_under_pytest_with_anyio_alone(
         env,
     )
 
-    summary = ran.stdout.splitlines()[-1]
+    lines = ran.stdout.splitlines()
+    summary = lines[-1] if lines else ""
     outcomes = re.findall(r"\d+ (?:passed|failed|errors?|skipped|x\w+)", summary)
     assert (ran.returncode, outcomes) == (0, ["3 passed"]), ran.stdout + ran.stderr
 

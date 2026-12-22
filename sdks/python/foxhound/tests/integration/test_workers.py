@@ -9,8 +9,10 @@ the Run.
 
 from __future__ import annotations
 
+import ctypes
 import os
 import signal
+import sys
 import tempfile
 import time
 from datetime import timedelta
@@ -98,7 +100,10 @@ async def _handle_async_item(ctx: AsyncCrawlContext[WorkerPayload]) -> None:
         except FileExistsError:
             should_die = False
         if should_die:
-            os.kill(os.getpid(), signal.SIGKILL)
+            if sys.platform == "win32":
+                os._exit(137)
+            else:
+                os.kill(os.getpid(), signal.SIGKILL)
     await ctx.push(async_pages, HandledPage(url=ctx.request.url, pid=os.getpid()))
 
 
@@ -137,6 +142,34 @@ def _fast_settings(proving_ground: ProvingGround) -> FoxhoundSettings:
 
 
 def _pid_alive(pid: int) -> bool:
+    if sys.platform == "win32":
+        process_query_limited_information = 0x1000
+        still_active = 259
+        error_access_denied = 5
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        open_process = kernel32.OpenProcess
+        open_process.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        open_process.restype = ctypes.c_void_p
+        get_exit_code = kernel32.GetExitCodeProcess
+        get_exit_code.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_ulong),
+        ]
+        get_exit_code.restype = ctypes.c_int
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = [ctypes.c_void_p]
+        close_handle.restype = ctypes.c_int
+
+        handle: int | None = open_process(process_query_limited_information, 0, pid)
+        if not handle:
+            return ctypes.get_last_error() == error_access_denied
+        try:
+            exit_code = ctypes.c_ulong()
+            if not get_exit_code(handle, ctypes.byref(exit_code)):
+                return True
+            return exit_code.value == still_active
+        finally:
+            close_handle(handle)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

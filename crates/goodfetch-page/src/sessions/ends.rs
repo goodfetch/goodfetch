@@ -294,6 +294,9 @@ impl Sessions {
             Arc::clone(&page.run),
             page.session.clone(),
         );
+        // Subscribe synchronously before spawning so an immediate renderer
+        // crash or target detach cannot arrive before the watcher task polls.
+        let page_events = driver.events();
         let (stopping, ended) = (run.identity.owner().child_token(), open.owner.child_token());
         let (open_owner, span) = (TaskStarter::clone(&open.owner), run.identity.span().clone());
         let task = async move {
@@ -303,7 +306,7 @@ impl Sessions {
                 }
             };
             let lost = tokio::select! {
-                lost = driver.lost() => lost,
+                lost = driver.lost_on(page_events) => lost,
                 () = life.terminal() => return,
                 () = stopping.cancelled() => return closed_by_the_engine(),
                 // Its Session's end stops it, once that end ended the page,

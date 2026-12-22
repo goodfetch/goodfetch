@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use goodfetch_cdp::SubscriptionEnd;
+use goodfetch_cdp::{Subscription, SubscriptionEnd};
 use goodfetch_protocol::page::BrowserExit;
 
 use super::{Browser, PageDriver, navigation};
@@ -62,9 +62,20 @@ impl PageDriver {
     ///
     /// Dropping the future loses nothing: it only reads.
     pub(crate) async fn lost(&self) -> Lost {
+        self.lost_on(self.events()).await
+    }
+
+    /// Waits until the page's target ends other than by the engine closing
+    /// its browser, or its reader falls behind, reading from `page`, an event
+    /// subscription opened before the watcher task started so no immediate
+    /// crash or detach is missed before the task first polls.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future loses nothing: it only reads.
+    pub(crate) async fn lost_on(&self, mut page: Subscription) -> Lost {
         // Its page's reader ends it when the browser detached the page's
         // target, which the browser tells on its own session.
-        let mut page = self.events();
         while let Some(event) = page.next().await {
             if event.method == navigation::CRASHED {
                 return Lost::RendererCrashed;

@@ -5,7 +5,7 @@
 // ceilings and the +5 kB Brotli delta limit.
 import { brotliCompressSync, constants as zlibConstants } from "node:zlib";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
-import { basename, join, relative } from "node:path";
+import { basename, join, relative, sep } from "node:path";
 
 /** ADR 0071: a size-limit JS/CSS entry trips at +5 kB (5,000 bytes) Brotli over base. */
 export const BUNDLE_DELTA_LIMIT_BYTES: number = 5_000;
@@ -132,6 +132,11 @@ function collectChunkIds(value: unknown, out: Set<string>): void {
   }
 }
 
+/** Normalizes a platform-separated relative path to POSIX `/` separators. */
+export function toPosixPath(filePath: string, pathSep: string = sep): string {
+  return filePath.split(pathSep).join("/");
+}
+
 function walkFiles(dir: string): string[] {
   const result: string[] = [];
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -238,7 +243,7 @@ export function prepareWebsiteBudgets(options: {
     if (section === undefined) {
       continue;
     }
-    const relPath = relative(buildDir, absPath);
+    const relPath = toPosixPath(relative(buildDir, absPath));
     const brotliBytes = brotliCompressSync(readFileSync(absPath)).length;
     searchCandidates.push({ section, relativePath: relPath, brotliBytes });
   }

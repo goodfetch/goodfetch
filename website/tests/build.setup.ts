@@ -7,6 +7,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { test as setup } from "@playwright/test";
+import { resolvePnpmCommand } from "../src/pnpm-command.ts";
 
 setup("build the docs site", () => {
   setup.setTimeout(300_000);
@@ -17,9 +18,11 @@ setup("build the docs site", () => {
       stdio: "inherit",
     });
   }
-  execFileSync("pnpm", ["--filter", "@goodfetch/website", "run", "build"], {
+  const pnpmBuild = resolvePnpmCommand(["--filter", "@goodfetch/website", "run", "build"]);
+  execFileSync(pnpmBuild.command, [...pnpmBuild.args], {
     cwd: root,
     stdio: "inherit",
+    shell: pnpmBuild.shell,
   });
   // Inside a split non-Rust gate DAG (`S4`, spec #4312 / #4333), Vitest and
   // pytest may run concurrently with Playwright while reading/writing

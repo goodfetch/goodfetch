@@ -10,12 +10,19 @@ import {
   evaluateSizeLimitReport,
   prepareWebsiteBudgets,
   SEARCH_INDEX_DELTA_RATIO,
+  toPosixPath,
 } from "./bundle-budgets.ts";
 
 const ROUTE_JS_LIMIT_BYTES = 83_900;
 const REPO_ROOT = resolve(import.meta.dirname, "../..");
 
 describe("prepareWebsiteBudgets", () => {
+  test("toPosixPath normalizes Windows backslash separators to POSIX slashes", () => {
+    expect(toPosixPath("v1\\search-index-collie.json", "\\")).toBe("v1/search-index-collie.json");
+    expect(toPosixPath("a\\b\\c\\search-index.json", "\\")).toBe("a/b/c/search-index.json");
+    expect(toPosixPath("v1/search-index-collie.json", "/")).toBe("v1/search-index-collie.json");
+  });
+
   test("selects the heaviest route JS chunk set and heaviest per-section x version search index", () => {
     const dir = mkdtempSync(join(tmpdir(), "gf-website-budgets-"));
     try {

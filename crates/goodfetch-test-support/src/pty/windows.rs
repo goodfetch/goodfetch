@@ -45,7 +45,8 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use super::{
-    PtyError, conpty_timeout_message, hresult_error, is_conpty_eof, push_windows_arg_wide,
+    PtyError, conpty_timeout_message, encode_conpty_line, hresult_error, is_conpty_eof,
+    push_windows_arg_wide,
 };
 
 /// Default pseudo-console dimensions matching `COLUMNS=100` in [`super::pty`].
@@ -330,10 +331,12 @@ impl ConPtySession {
             .as_mut()
             .ok_or_else(|| PtyError::Io("the terminal's input pipe is closed".to_owned()))?;
         // Windows ConPTY reads VT terminal input where Enter is CR (`\r`), not
-        // CRLF (`\r\n` sends Enter followed by Ctrl+J).
+        // CRLF (`\r\n` sends Enter followed by Ctrl+J). Write the whole line
+        // and its terminating CR in one atomic `WriteFile` call so ConPTY's
+        // input thread does not observe them across split pipe reads.
+        let payload = encode_conpty_line(line);
         input
-            .write_all(line.as_bytes())
-            .and_then(|()| input.write_all(b"\r"))
+            .write_all(&payload)
             .and_then(|()| input.flush())
             .map_err(|error| PtyError::Io(error.to_string()))
     }

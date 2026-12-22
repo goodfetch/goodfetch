@@ -16,11 +16,20 @@
 #   tools       before the deny, for a job that runs no Rust test (the
 #               nightly tier's free-threaded CPython, ADR 0069): the test
 #               tool manifest and the quarantine's exclusions alone;
-#   size       writes the target's size report of both Products, keyed by
+#   size        writes the target's size report of both Products, keyed by
 #               the tree the cell tested (`xtask size`, ADR 0061), and on a
 #               musl cell fails on an executable of theirs that is no
 #               static-PIE with packed relocations (`xtask static-pie`, ADR
 #               0024);
+#   pack-handoff
+#               packs the cell's built test archive, tool manifests,
+#               quarantine exclusions, executables, and trybuild cache into
+#               `target/release-suite/${CELL}-handoff.tar` for a split test
+#               stage;
+#   unpack-handoff
+#               unpacks `target/${CELL}-handoff/${CELL}-handoff.tar`, rewrites
+#               manifest tool paths to the current workspace, and verifies
+#               every manifest executable and `xtask` are executable;
 #   rust        one shard of the archive (`--partition hash:<k>/<n>`, never
 #               by timings), then the doctests (unless `GOODFETCH_SKIP_DOCTESTS=1`),
 #               of every crate but those GOODFETCH_RELEASE_REUSED names;
@@ -156,7 +165,7 @@ export_musl_trybuild_env() {
   export "AR_${target_snake}=$musl_wrappers/zig-ar"
 }
 
-part=${1:?usage: ci/release/cell.sh build|build-tests|build-bins|tools|size|rust|doctests|lazyfs|typescript|docs-site|python|adapters-fetch|adapters|rss}
+part=${1:?usage: ci/release/cell.sh build|build-tests|build-bins|tools|size|pack-handoff|unpack-handoff|rust|doctests|lazyfs|typescript|docs-site|python|adapters-fetch|adapters|rss}
 cell=${CELL:?the job sets CELL}
 target=${TARGET:?the job sets TARGET}
 shard=${SHARD:-1/1}
@@ -754,7 +763,7 @@ case "$part" in
     playwright_order=()
     while IFS= read -r argument; do playwright_order+=("$argument"); done < <(ci/order-arguments.sh playwright)
     GOODFETCH_DOCS_SITE_PREBUILT=1 \
-      PLAYWRIGHT_JUNIT_OUTPUT_FILE="target/junit/playwright-docs-site-${shard%%/*}.xml" \
+      PLAYWRIGHT_JUNIT_OUTPUT_FILE="target/junit/playwright.xml" \
       pnpm exec playwright test \
       --project=docs-site --project=docs-site-firefox --project=docs-site-webkit \
       --shard="$shard" --pass-with-no-tests "${playwright_order[@]}" \
@@ -826,6 +835,79 @@ case "$part" in
       --junitxml="target/junit/pytest-adapters-peer-ranges.xml" || status=$?
     exit "$status"
     ;;
+  pack-handoff)
+    pwd_logical=$(pwd)
+    pwd_physical=$(pwd -P)
+    entries=(
+      target/release-suite/tests.tar.zst
+      target/release-suite/test-tools.json
+      target/release-suite/rss-tools.json
+      target/release-suite/quarantine.json
+    )
+    handoff_bins=()
+    while IFS= read -r abs_path; do
+      [[ -n "$abs_path" ]] || continue
+      rel_path="${abs_path#"$pwd_logical/"}"
+      if [[ "$rel_path" == "$abs_path" ]]; then
+        rel_path="${abs_path#"$pwd_physical/"}"
+      fi
+      if [[ "$rel_path" == "$abs_path" ]]; then
+        echo "error: manifest path $abs_path is outside workspace $pwd_physical" >&2
+        exit 1
+      fi
+      if [[ ! -f "$rel_path" ]]; then
+        echo "error: manifest executable missing: $rel_path" >&2
+        exit 1
+      fi
+      handoff_bins+=("$rel_path")
+    done < <(
+      jq -r '.[]' target/release-suite/test-tools.json target/release-suite/rss-tools.json |
+        sort -u
+    )
+    for bin_path in "target/$target/ci-test/"*; do
+      [[ -f "$bin_path" && ! -L "$bin_path" && -x "$bin_path" ]] || continue
+      handoff_bins+=("$bin_path")
+    done
+    packed_bins=0
+    while IFS= read -r rel_path; do
+      [[ -n "$rel_path" ]] || continue
+      entries+=("$rel_path")
+      packed_bins=$((packed_bins + 1))
+    done < <(printf '%s\n' ${handoff_bins[@]+"${handoff_bins[@]}"} | LC_ALL=C sort -u)
+    echo "Packing $packed_bins unique binary artifact(s) into $cell handoff"
+    if [[ -d target/tests/trybuild ]]; then
+      rm -rf target/tests/trybuild/target/debug/incremental
+      entries+=(target/tests/trybuild)
+    fi
+    tar -cf "target/release-suite/${cell}-handoff.tar" "${entries[@]}"
+    ls -lh "target/release-suite/${cell}-handoff.tar"
+    ;;
+  unpack-handoff)
+    rm -f target/release-suite/*.inputs.json
+    tar -xf "target/${cell}-handoff/${cell}-handoff.tar"
+    rm -rf "target/${cell}-handoff"
+    rm -f target/release-suite/*.inputs.json
+    if [[ ! -x "target/$target/ci-test/xtask" ]]; then
+      echo "error: missing or non-executable target/$target/ci-test/xtask after unpack" >&2
+      exit 1
+    fi
+    physical_root=$(pwd -P)
+    for manifest in target/release-suite/test-tools.json target/release-suite/rss-tools.json; do
+      if [[ ! -f "$manifest" ]]; then
+        echo "error: missing $manifest after unpack" >&2
+        exit 1
+      fi
+      tmp="$manifest.tmp"
+      jq --arg root "$physical_root" 'with_entries(.value |= sub("^.*/target/"; $root + "/target/"))' "$manifest" >"$tmp"
+      mv "$tmp" "$manifest"
+      while IFS= read -r exe; do
+        if [[ ! -x "$exe" ]]; then
+          echo "error: missing or non-executable tool from $manifest: $exe" >&2
+          exit 1
+        fi
+      done < <(jq -r '.[]' "$manifest")
+    done
+    ;;
   rss)
     rm -f "$rss_peaks"
     cargo run --quiet --locked --bin xtask -- rss measure --tools "$rss_tools" --out "$rss_peaks"
@@ -834,7 +916,7 @@ case "$part" in
     cargo run --quiet --locked --bin xtask -- rss check --peaks "$rss_peaks" ${summary[@]+"${summary[@]}"}
     ;;
   *)
-    echo "error: the part is build, build-tests, build-bins, tools, size, rust, doctests, lazyfs, typescript, docs-site, python, adapters-fetch, adapters or rss, not $part" >&2
+    echo "error: the part is build, build-tests, build-bins, tools, size, pack-handoff, unpack-handoff, rust, doctests, lazyfs, typescript, docs-site, python, adapters-fetch, adapters or rss, not $part" >&2
     exit 2
     ;;
 esac

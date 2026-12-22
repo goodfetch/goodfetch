@@ -4,13 +4,16 @@
 //! latest attempt that ran it passed; a failed test step in any attempt
 //! leaves it red for good, since a test is never retried.
 
+use std::collections::BTreeMap;
+
 use anyhow::Result;
 
 use super::cells::Cell;
-use super::history::{Ended, History};
+use super::history::{Ended, History, Job};
 use crate::check::Finding;
 
 /// Where one cell stands on the commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
     Green,
     Red,
@@ -19,6 +22,56 @@ enum State {
     Failed,
     Pending,
     NotRun,
+}
+
+/// Evaluates `cell` against a single run's jobs, returning `None` when none of
+/// the cell's jobs ran in that dispatch (e.g. a partial dispatch for other
+/// cells where every job owned by `cell` was skipped).
+///
+/// Once any job owned by `cell` ran in the dispatch, every owned job's latest
+/// attempt is kept — including `Ended::NotRun` jobs — and the cell is
+/// [`State::Green`] only if its primary test job ran and succeeded AND every
+/// owned job succeeded. A skipped/cancelled test, `ASan`, docs-site, perf, or
+/// build job never turns a partial run green.
+fn run_state(cell: Cell, jobs: &[Job]) -> Option<State> {
+    let owned: Vec<&Job> = jobs.iter().filter(|job| cell.owns_job(&job.name)).collect();
+    if owned.iter().any(|job| job.failed_test_step) {
+        return Some(State::Red);
+    }
+    if !owned.iter().any(|job| job.ended != Ended::NotRun) {
+        return None;
+    }
+    let mut latest_attempt: BTreeMap<&str, (bool, u32)> = BTreeMap::new();
+    for job in &owned {
+        let ran = job.ended != Ended::NotRun;
+        latest_attempt
+            .entry(job.name.as_str())
+            .and_modify(|current| {
+                let candidate = (ran, job.attempt);
+                if candidate > *current {
+                    *current = candidate;
+                }
+            })
+            .or_insert((ran, job.attempt));
+    }
+    let latest: Vec<&Job> = owned
+        .iter()
+        .copied()
+        .filter(|job| {
+            let ran = job.ended != Ended::NotRun;
+            (ran, job.attempt) == latest_attempt[job.name.as_str()]
+        })
+        .collect();
+    let has_primary = latest
+        .iter()
+        .any(|job| cell.is_primary_test_job(&job.name) && job.ended == Ended::Success);
+    Some(if latest.iter().any(|job| job.ended == Ended::Pending) {
+        State::Pending
+    } else if has_primary && latest.iter().all(|job| job.ended == Ended::Success) {
+        State::Green
+    } else {
+        State::Failed
+    })
 }
 
 pub(crate) fn verdict(history: &mut History<'_>, commit: &str) -> Result<Vec<Finding>> {
@@ -30,34 +83,18 @@ pub(crate) fn verdict(history: &mut History<'_>, commit: &str) -> Result<Vec<Fin
         // Runs are listed newest first: the first run that ran the cell
         // holds its latest attempt.
         for run in &runs {
-            let jobs: Vec<_> = history
-                .jobs(run.id)?
-                .iter()
-                .filter(|job| cell.owns_job(&job.name))
-                .collect();
-            if jobs.iter().any(|job| job.failed_test_step) {
-                state = State::Red;
-                break;
+            let jobs = history.jobs(run.id)?;
+            match run_state(cell, jobs) {
+                Some(State::Red) => {
+                    state = State::Red;
+                    break;
+                }
+                Some(other) if !decided => {
+                    state = other;
+                    decided = true;
+                }
+                Some(_) | None => {}
             }
-            if decided {
-                continue;
-            }
-            let ran: Vec<_> = jobs
-                .iter()
-                .filter(|job| job.ended != Ended::NotRun)
-                .collect();
-            let Some(attempt) = ran.iter().map(|job| job.attempt).max() else {
-                continue;
-            };
-            let latest: Vec<_> = ran.iter().filter(|job| job.attempt == attempt).collect();
-            state = if latest.iter().any(|job| job.ended == Ended::Pending) {
-                State::Pending
-            } else if latest.iter().all(|job| job.ended == Ended::Success) {
-                State::Green
-            } else {
-                State::Failed
-            };
-            decided = true;
         }
         let (kind, message) = match state {
             State::Green => continue,
@@ -78,4 +115,113 @@ pub(crate) fn verdict(history: &mut History<'_>, commit: &str) -> Result<Vec<Fin
         findings.push(Finding::new(kind, cell.key(), message));
     }
     Ok(findings)
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    fn job(name: &str, attempt: u32, ended: Ended) -> Job {
+        Job {
+            name: name.to_owned(),
+            runner: None,
+            attempt,
+            minutes: matches!(ended, Ended::Success | Ended::Failure).then_some(10),
+            ended,
+            failed_test_step: false,
+        }
+    }
+
+    #[test]
+    fn unselected_cell_with_only_not_run_jobs_is_ignored_in_that_dispatch() {
+        let jobs = vec![
+            job("linux-x64-gnu build", 1, Ended::NotRun),
+            job("linux-x64-gnu", 1, Ended::NotRun),
+            job("linux-x64-gnu asan", 1, Ended::NotRun),
+            job("windows-x64", 1, Ended::Success),
+        ];
+
+        assert_eq!(run_state(Cell::LinuxX64Gnu, &jobs), None);
+    }
+
+    #[rstest]
+    #[case::skipped_primary_and_asan_after_green_build(
+        Cell::LinuxX64Gnu,
+        vec![
+            job("linux-x64-gnu build", 1, Ended::Success),
+            job("linux-x64-gnu", 1, Ended::NotRun),
+            job("linux-x64-gnu asan", 1, Ended::NotRun),
+            job("linux-x64-gnu docs-site 1/4", 1, Ended::Success),
+        ],
+    )]
+    #[case::missing_primary_when_sibling_build_failed_matrix(
+        Cell::LinuxX64Musl,
+        vec![
+            job("linux-x64-musl build", 1, Ended::Success),
+            job("linux-x64", 1, Ended::NotRun),
+        ],
+    )]
+    #[case::skipped_asan_job_with_green_primary(
+        Cell::LinuxX64Gnu,
+        vec![
+            job("linux-x64-gnu build", 1, Ended::Success),
+            job("linux-x64-gnu", 1, Ended::Success),
+            job("linux-x64-gnu asan", 1, Ended::NotRun),
+            job("linux-x64-gnu docs-site 1/4", 1, Ended::Success),
+        ],
+    )]
+    #[case::cancelled_before_start_docs_site_shard(
+        Cell::LinuxX64Gnu,
+        vec![
+            job("linux-x64-gnu build", 1, Ended::Success),
+            job("linux-x64-gnu", 1, Ended::Success),
+            job("linux-x64-gnu asan", 1, Ended::Success),
+            job("linux-x64-gnu docs-site 1/4", 1, Ended::Success),
+            job("linux-x64-gnu docs-site 2/4", 1, Ended::NotRun),
+        ],
+    )]
+    fn skipped_or_cancelled_owned_job_never_produces_green(
+        #[case] cell: Cell,
+        #[case] jobs: Vec<Job>,
+    ) {
+        assert_eq!(run_state(cell, &jobs), Some(State::Failed));
+    }
+
+    #[test]
+    fn pending_downstream_job_after_green_build_stays_pending() {
+        let jobs = vec![
+            job("linux-x64-gnu build", 1, Ended::Success),
+            job("linux-x64-gnu", 1, Ended::Pending),
+            job("linux-x64-gnu asan", 1, Ended::Pending),
+        ];
+
+        assert_eq!(run_state(Cell::LinuxX64Gnu, &jobs), Some(State::Pending));
+    }
+
+    #[test]
+    fn partial_rerun_succeeds_only_when_every_owned_job_latest_attempt_succeeded() {
+        let recovered = vec![
+            job("linux-x64-gnu build", 1, Ended::Success),
+            job("linux-x64-gnu", 1, Ended::Failure),
+            job("linux-x64-gnu asan", 1, Ended::Success),
+            job("linux-x64-gnu build", 2, Ended::NotRun),
+            job("linux-x64-gnu asan", 2, Ended::NotRun),
+            job("linux-x64-gnu", 2, Ended::Success),
+        ];
+        let still_missing_asan = vec![
+            job("linux-x64-gnu build", 1, Ended::Failure),
+            job("linux-x64-gnu", 1, Ended::NotRun),
+            job("linux-x64-gnu asan", 1, Ended::NotRun),
+            job("linux-x64-gnu build", 2, Ended::Success),
+            job("linux-x64-gnu", 2, Ended::Success),
+        ];
+
+        assert_eq!(run_state(Cell::LinuxX64Gnu, &recovered), Some(State::Green));
+        assert_eq!(
+            run_state(Cell::LinuxX64Gnu, &still_missing_asan),
+            Some(State::Failed)
+        );
+    }
 }

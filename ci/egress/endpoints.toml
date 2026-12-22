@@ -66,11 +66,18 @@ reason = "It builds both Products' ci executables on Linux x64 to estimate sizes
 # ci/hosted/visual.sh). The macOS cells run outside the deny (ADR 0043's
 # amendment of 2026-11-22).
 [[outside]]
-job = "release-suite.yml#linux-x64-build"
-reason = "Builds and sizes the linux-x64 test archive and executables on ubuntu-24.04 without running product tests, splitting cold builds from the 300m linux-x64 test job (#412)."
+job = "release-suite.yml#linux-x64-gnu-build"
+reason = "Builds and sizes the linux-x64-gnu test archive and executables on ubuntu-24.04 without running product tests, splitting cold builds from the 300m linux-x64-gnu test job (#412)."
 
 [[deny]]
-job = "release-suite.yml#linux-x64"
+job = "release-suite.yml#linux-x64-gnu"
+
+[[outside]]
+job = "release-suite.yml#linux-x64-musl-build"
+reason = "Builds and sizes the linux-x64-musl test archive and executables on ubuntu-24.04 without running product tests, splitting cold builds from the 300m linux-x64-musl test job (#412)."
+
+[[deny]]
+job = "release-suite.yml#linux-x64-musl"
 
 [[deny]]
 job = "release-suite.yml#linux-x64-asan"
@@ -88,11 +95,18 @@ job = "release-suite.yml#skew"
 job = "release-suite.yml#deploy-smoke"
 
 [[outside]]
-job = "release-suite.yml#linux-arm64-build"
-reason = "Builds and sizes the linux-arm64 test archive and executables on ubuntu-24.04-arm without running product tests, splitting cold builds from the 300m linux-arm64 test job (#412)."
+job = "release-suite.yml#linux-arm64-gnu-build"
+reason = "Builds and sizes the linux-arm64-gnu test archive and executables on ubuntu-24.04-arm without running product tests, splitting cold builds from the 300m linux-arm64-gnu test job (#412)."
 
 [[deny]]
-job = "release-suite.yml#linux-arm64"
+job = "release-suite.yml#linux-arm64-gnu"
+
+[[outside]]
+job = "release-suite.yml#linux-arm64-musl-build"
+reason = "Builds and sizes the linux-arm64-musl test archive and executables on ubuntu-24.04-arm without running product tests, splitting cold builds from the 300m linux-arm64-musl test job (#412)."
+
+[[deny]]
+job = "release-suite.yml#linux-arm64-musl"
 
 [[deny]]
 job = "release-suite.yml#linux-arm64-perf"

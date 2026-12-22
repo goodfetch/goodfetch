@@ -42,7 +42,7 @@ fi
 # Shard 2 (1 target: `goodfetch-collie/startup`) owns size-limit (`brotli`)
 # and protocol (`wire-bytes`) preparation and reporting when `PERF_SHARDS >= 2`
 # (shard 1 when `PERF_SHARDS == 1`), keeping heavy multi-crate shards (`1`,
-# `3`–`5`) focused on gungraun builds. Non-aux shards set
+# `3`–`6`) focused on gungraun builds. Non-aux shards set
 # `GOODFETCH_PERF_SKIP_AUX=1`.
 if ((perf_shards >= 2)); then
   aux_shard=2
@@ -123,7 +123,12 @@ select_shard_targets() {
 
 case "$part" in
   cache-key)
-    echo "fp=$(xtask perf cache-key)"
+    fp=$(xtask perf cache-key)
+    if [[ -z "$fp" ]]; then
+      echo "error: empty perf cache key" >&2
+      exit 1
+    fi
+    echo "fp=$fp"
     ;;
   build)
     # Cap parallel rustc jobs during thin-LTO `[profile.bench]` compilation to 2

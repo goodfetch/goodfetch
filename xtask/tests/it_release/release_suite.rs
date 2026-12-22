@@ -801,3 +801,107 @@ fn cell_not_run_or_failed_without_a_failed_test_step_is_not_green_yet() {
     );
     assert_eq!(outcome.code, 1);
 }
+
+/// Regression for B1: a dispatched cell must never turn green when its primary
+/// test job is missing or skipped/cancelled (`Ended::NotRun`) after a green
+/// build or auxiliary job, or when any split job (`asan`, `docs-site`) is
+/// skipped or cancelled before start.
+#[rstest]
+#[case::skipped_primary_after_green_build_and_docs_site(
+    "linux-x64-gnu",
+    vec![
+        ran("linux-x64-gnu build", "ubuntu-24.04", "2026-10-18", 20, "success"),
+        ran("linux-x64-gnu", "ubuntu-24.04", "2026-10-18", 0, "skipped"),
+        ran("linux-x64-gnu asan", "ubuntu-24.04", "2026-10-18", 0, "skipped"),
+        ran("linux-x64-gnu docs-site 1/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
+    ],
+)]
+#[case::missing_primary_when_matrix_skipped_after_sibling_build_failure(
+    "linux-x64-musl",
+    vec![
+        ran("linux-x64-musl build", "ubuntu-24.04", "2026-10-18", 20, "success"),
+        ran("linux-x64", "ubuntu-24.04", "2026-10-18", 0, "skipped"),
+    ],
+)]
+#[case::skipped_asan_job_after_green_primary(
+    "linux-x64-gnu",
+    vec![
+        ran("linux-x64-gnu build", "ubuntu-24.04", "2026-10-18", 20, "success"),
+        ran("linux-x64-gnu", "ubuntu-24.04", "2026-10-18", 30, "success"),
+        ran("linux-x64-gnu asan", "ubuntu-24.04", "2026-10-18", 0, "skipped"),
+        ran("linux-x64-gnu docs-site 1/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
+    ],
+)]
+#[case::cancelled_before_start_docs_site_shard(
+    "linux-x64-gnu",
+    vec![
+        ran("linux-x64-gnu build", "ubuntu-24.04", "2026-10-18", 20, "success"),
+        ran("linux-x64-gnu", "ubuntu-24.04", "2026-10-18", 30, "success"),
+        ran("linux-x64-gnu asan", "ubuntu-24.04", "2026-10-18", 25, "success"),
+        ran("linux-x64-gnu docs-site 1/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
+        ran("linux-x64-gnu docs-site 2/4", "ubuntu-24.04", "2026-10-18", 0, "cancelled"),
+    ],
+)]
+fn skipped_or_cancelled_split_job_fails_verdict(
+    #[case] expected_failed_cell: &str,
+    #[case] replacement_jobs: Vec<Job>,
+) {
+    let workspace = Workspace::from_fixture("empty");
+    let mut jobs: Vec<Job> = hosted_cells("2026-10-18", "success")
+        .into_iter()
+        .filter(|job| job.name != expected_failed_cell && job.name != "macos-arm64")
+        .collect();
+    jobs.extend(replacement_jobs);
+    jobs.extend(macos_cells("2026-10-18"));
+    let github = serve_commit(&[run(8, "2026-10-18T00:00:00Z", "main", jobs)]);
+
+    let outcome = verdict(&workspace, &github);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding("cell-failed", expected_failed_cell)]
+    );
+    assert_eq!(outcome.code, 1);
+}
+
+#[rstest]
+#[case::rerun_recovers_all_failed_jobs(
+    vec![
+        ran("linux-x64-gnu build", "ubuntu-24.04", "2026-10-18", 20, "success"),
+        ran("linux-x64-gnu", "ubuntu-24.04", "2026-10-18", 5, "failure"),
+        ran("linux-x64-gnu asan", "ubuntu-24.04", "2026-10-18", 25, "success"),
+        ran("linux-x64-gnu", "ubuntu-24.04", "2026-10-18", 30, "success").in_attempt(2),
+    ],
+    0,
+    vec![],
+)]
+#[case::rerun_leaving_asan_skipped_still_fails(
+    vec![
+        ran("linux-x64-gnu build", "ubuntu-24.04", "2026-10-18", 5, "failure"),
+        ran("linux-x64-gnu", "ubuntu-24.04", "2026-10-18", 0, "skipped"),
+        ran("linux-x64-gnu asan", "ubuntu-24.04", "2026-10-18", 0, "skipped"),
+        ran("linux-x64-gnu build", "ubuntu-24.04", "2026-10-18", 20, "success").in_attempt(2),
+        ran("linux-x64-gnu", "ubuntu-24.04", "2026-10-18", 30, "success").in_attempt(2),
+    ],
+    1,
+    vec![finding("cell-failed", "linux-x64-gnu")],
+)]
+fn partial_rerun_merges_latest_attempt_per_job(
+    #[case] gnu_jobs: Vec<Job>,
+    #[case] expected_code: i32,
+    #[case] expected_findings: Vec<crate::common::workspace::Finding>,
+) {
+    let workspace = Workspace::from_fixture("empty");
+    let mut jobs: Vec<Job> = hosted_cells("2026-10-18", "success")
+        .into_iter()
+        .filter(|job| job.name != "linux-x64-gnu" && job.name != "macos-arm64")
+        .collect();
+    jobs.extend(gnu_jobs);
+    jobs.extend(macos_cells("2026-10-18"));
+    let github = serve_commit(&[run(8, "2026-10-18T00:00:00Z", "main", jobs)]);
+
+    let outcome = verdict(&workspace, &github);
+
+    assert_eq!(outcome.findings(), expected_findings);
+    assert_eq!(outcome.code, expected_code);
+}

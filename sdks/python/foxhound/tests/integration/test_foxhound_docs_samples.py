@@ -107,7 +107,7 @@ def test_foxhound_python_docs_sample(
     run_python_sample(
         source_path,
         origin=origin,
-        work_dir=Path(test_env.folder) / f"sample-{sample.line}",
+        work_dir=Path(test_env.folder).resolve() / f"sample-{sample.line}",
         cwd=REPO_ROOT,
         env=dict(env),
     )

@@ -111,7 +111,7 @@ async def test_is_found_upward_from_the_working_directory_and_none_reads_none(
         test_env.folder / "project",
         'version = "0.1"\n\n[settings.timeout]\nnavigation = 45000\n',
     ).resolve()
-    deeper = test_env.folder / "project" / "src" / "deeper"
+    deeper = project.parent / "src" / "deeper"
     deeper.mkdir(parents=True)
     scripts = {
         "found": project_script(

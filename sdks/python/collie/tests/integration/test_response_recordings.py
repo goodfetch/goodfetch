@@ -9,8 +9,15 @@
   `$/chunk` bytes atomically on Run and RunView.
 """
 
+from __future__ import annotations
+
 import json
+import os
+import subprocess
+import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import anyio.to_thread
 import pytest
@@ -34,6 +41,9 @@ from goodfetch_test_support import (
 )
 from goodfetch_test_support import Product as ToolProduct
 
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
 COVERS_LIVE = pytest.mark.covers(
     "story:11-158",
     "story:11-159",
@@ -53,6 +63,49 @@ COVERS_DAEMON = pytest.mark.covers(
 CORPUS = (
     Path(__file__).resolve().parents[5] / "test-support" / "fixtures" / "engine-scripts"
 )
+
+
+def _icacls_path() -> str:
+    """Path to Windows `icacls.exe`, avoiding reliance on a stripped `PATH`."""
+    system_root = os.environ.get("SystemRoot", r"C:\Windows")
+    candidate = Path(system_root) / "System32" / "icacls.exe"
+    return str(candidate) if candidate.exists() else "icacls"
+
+
+def _deny_directory_write(folder: Path) -> None:
+    """Denies creating files inside `folder` while keeping existing files readable."""
+    if sys.platform == "win32":
+        subprocess.run(
+            [_icacls_path(), str(folder), "/deny", "*S-1-1-0:(W)"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    else:
+        folder.chmod(0o555)
+
+
+def _restore_directory_write(folder: Path) -> None:
+    """Restores write access to `folder` so test teardown can remove it."""
+    if sys.platform == "win32":
+        subprocess.run(
+            [_icacls_path(), str(folder), "/remove:d", "*S-1-1-0"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    else:
+        folder.chmod(0o755)
+
+
+@asynccontextmanager
+async def _unwritable_directory(folder: Path) -> AsyncGenerator[None, None]:
+    """Makes `folder` unwritable across Unix and Windows, restoring it on exit."""
+    await anyio.to_thread.run_sync(_deny_directory_write, folder)
+    try:
+        yield
+    finally:
+        await anyio.to_thread.run_sync(_restore_directory_write, folder)
 
 
 def _script_with_recording_paths(test_env: TestEnv, script: str, out_dir: Path) -> str:
@@ -346,8 +399,7 @@ class TestResponseRecordingsOnProvingGround:
             ro_dir.mkdir()
             existing_warc = ro_dir / "existing.warc"
             existing_warc.write_text("sentinel-existing-warc", "utf-8")
-            ro_dir.chmod(0o555)
-            try:
+            async with _unwritable_directory(ro_dir):
                 ro_run = await collie.start(
                     recording=Recording(
                         mode=RecordingMode.record, path=str(existing_warc)
@@ -360,8 +412,6 @@ class TestResponseRecordingsOnProvingGround:
                 ):
                     assert isinstance(ro_err, PathNotWritableError)
                     assert existing_warc.read_text("utf-8") == "sentinel-existing-warc"
-            finally:
-                ro_dir.chmod(0o755)
 
             recovered = tmp_path / "recovered.warc"
             saved = await fail_run.save_recording(recovered)

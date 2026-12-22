@@ -6,12 +6,14 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::Path;
 
+#[cfg(unix)]
+use super::run_cancellable_stdout;
 use super::{
     Arguments, B1, B2, B3, B4, BENCH_FEATURE_UNIFIER_PACKAGE, BuildProfile,
     CALLGRIND_NAMES_VARIABLE, FAMILIES, NOT_RUN_YET, PLANT_VARIABLE, ROWS, RunMode, UnderValgrind,
     build_bench_batch_command, build_command, is_counter_infra_path, median_u64,
-    parallel_cargo_build_jobs, run_cancellable_stdout, run_parallel_builds, select_rows,
-    valgrind_bench_command, valgrind_bench_prebuild_command,
+    parallel_cargo_build_jobs, run_parallel_builds, select_rows, valgrind_bench_command,
+    valgrind_bench_prebuild_command,
 };
 
 /// The rows whose figure a benchmark reads outside Counted work: Callgrind's

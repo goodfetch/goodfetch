@@ -574,19 +574,42 @@ fn probe_allocation(bytes: u64) -> Outcome {
     probe_linux_tree(bytes, None)
 }
 
-/// Non-Linux Unix (macOS): compiles and runs a native child that fills `bytes`
-/// with incompressible `SplitMix64` bytes (preventing macOS's VM compressor from
-/// shrinking `ri_phys_footprint` on zero/uniform pages) and holds it live past
-/// multiple 5 ms sampler ticks before exiting.
-#[cfg(all(unix, not(target_os = "linux")))]
+/// Non-Linux (macOS and Windows): compiles and runs a native child that fills
+/// `bytes` with incompressible `SplitMix64` bytes (preventing macOS's VM
+/// compressor from shrinking `ri_phys_footprint` on zero/uniform pages and
+/// avoiding Windows PowerShell's ~280 MiB .NET CLR baseline) and holds it live
+/// past multiple 5 ms sampler ticks before exiting.
+#[cfg(not(target_os = "linux"))]
 fn probe_allocation(bytes: u64) -> Outcome {
     let workspace = Workspace::from_fixture("empty");
     workspace.write(
         "incompressible_allocation.rs",
         include_bytes!("rss/incompressible_allocation.rs"),
     );
-    let built = workspace
-        .command("rustc")
+    let mut rustc = workspace.command("rustc");
+    #[cfg(windows)]
+    for var in [
+        "LIB",
+        "LIBPATH",
+        "INCLUDE",
+        "TEMP",
+        "TMP",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+        "VCToolsInstallDir",
+        "VCINSTALLDIR",
+        "VSINSTALLDIR",
+        "WindowsSdkDir",
+        "WindowsSDKVersion",
+        "UniversalCRTSdkDir",
+        "UCRTVersion",
+    ] {
+        if let Some(value) = std::env::var_os(var) {
+            rustc.env(var, value);
+        }
+    }
+    let built = rustc
         .args([
             "--edition=2024",
             "-O",
@@ -600,32 +623,12 @@ fn probe_allocation(bytes: u64) -> Outcome {
         "{}",
         String::from_utf8_lossy(&built.stderr)
     );
-    let executable = workspace.path().join("incompressible_allocation");
+    let executable = workspace.path().join(format!(
+        "incompressible_allocation{}",
+        std::env::consts::EXE_SUFFIX
+    ));
     let size = bytes.to_string();
     workspace.xtask(&["rss", "probe", "--", executable.to_str().unwrap(), &size])
-}
-
-/// A child that holds `bytes` of memory, touched, before it exits: a
-/// PowerShell byte array written once per page.
-#[cfg(windows)]
-fn allocating(bytes: u64) -> Vec<String> {
-    vec![
-        "powershell".to_owned(),
-        "-NoProfile".to_owned(),
-        "-Command".to_owned(),
-        format!(
-            "$b = New-Object byte[] {bytes}; for ($i = 0; $i -lt $b.Length; $i += 4096) {{ $b[$i] = 1 }}"
-        ),
-    ]
-}
-
-#[cfg(windows)]
-fn probe_allocation(bytes: u64) -> Outcome {
-    let workspace = Workspace::from_fixture("empty");
-    let command = allocating(bytes);
-    let mut arguments = vec!["rss", "probe", "--"];
-    arguments.extend(command.iter().map(String::as_str));
-    workspace.xtask(&arguments)
 }
 
 /// Seam B: the peak reader, through the probe that runs one child.

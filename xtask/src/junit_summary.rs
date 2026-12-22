@@ -27,6 +27,20 @@ const FIRST_LINES: usize = 15;
 /// unlucky, and GitHub refuses a step summary over 1 MiB.
 const LISTED_AT_MOST: usize = 100;
 
+/// Maximum UTF-8 byte length of any single rendered line in the summary, so a
+/// single massive assertion line cannot blow past GitHub's 1 MiB cap.
+const MAX_LINE_BYTES: usize = 2048;
+
+/// Maximum UTF-8 byte length of the entire rendered summary (half of GitHub's
+/// 1 MiB `$GITHUB_STEP_SUMMARY` limit, leaving headroom for other steps).
+const MAX_SUMMARY_BYTES: usize = 512 * 1024;
+
+/// Maximum UTF-8 byte length reserved for the malformed-JUnit section.
+const MAX_MALFORMED_BYTES: usize = 64 * 1024;
+
+/// Maximum number of malformed JUnit findings listed before summarizing the rest.
+const MALFORMED_AT_MOST: usize = 100;
+
 /// The line test support prints when it creates a test's seed.
 pub(crate) const SEED_PREFIX: &str = "goodfetch-test-seed=";
 
@@ -137,6 +151,53 @@ fn read(path: &Path, file: &str) -> Result<Vec<TestCase>> {
     junit::test_cases(junit::runner(name), &text)
 }
 
+fn omitted_failed_footer(remaining: usize, truncated_for_size: bool) -> String {
+    if truncated_for_size {
+        format!(
+            "\n{} omitted from this summary (512 KiB limit); see the uploaded JUnit files.\n",
+            count(remaining, "more failed test")
+        )
+    } else {
+        format!(
+            "\n{} are in the JUnit files the job uploads.\n",
+            count(remaining, "more failed test")
+        )
+    }
+}
+
+fn omitted_malformed_footer(remaining: usize) -> String {
+    format!(
+        "\n{} omitted from this summary.\n",
+        count(remaining, "more malformed JUnit file")
+    )
+}
+
+fn malformed_section(malformed: &[Finding]) -> String {
+    if malformed.is_empty() {
+        return String::new();
+    }
+    let mut text = String::from("\n### Malformed JUnit files\n\n");
+    let max_footer_bytes = omitted_malformed_footer(malformed.len()).len();
+    let cap = malformed.len().min(MALFORMED_AT_MOST);
+    let mut listed = 0;
+    for finding in &malformed[..cap] {
+        let subject = truncate_utf8(&finding.subject, MAX_LINE_BYTES);
+        let message = truncate_utf8(&finding.message, MAX_LINE_BYTES);
+        let line = format!("- `{subject}`: {message}\n");
+        let is_last = listed + 1 == malformed.len();
+        let reserved = if is_last { 0 } else { max_footer_bytes };
+        if text.len() + line.len() + reserved > MAX_MALFORMED_BYTES {
+            break;
+        }
+        text.push_str(&line);
+        listed += 1;
+    }
+    if listed < malformed.len() {
+        text.push_str(&omitted_malformed_footer(malformed.len() - listed));
+    }
+    text
+}
+
 fn summary(files: usize, failed: &[Failed], malformed: &[Finding]) -> String {
     let mut text = String::from("### Failed tests\n\n");
     if files == 0 {
@@ -151,24 +212,54 @@ fn summary(files: usize, failed: &[Failed], malformed: &[Finding]) -> String {
             count(files, "JUnit file")
         );
     }
-    for failed in failed.iter().take(LISTED_AT_MOST) {
-        text.push('\n');
-        text.push_str(&section(failed));
-    }
-    if failed.len() > LISTED_AT_MOST {
-        let _ = writeln!(
-            text,
-            "\n{} are in the JUnit files the job uploads.",
-            count(failed.len() - LISTED_AT_MOST, "more failed test")
-        );
-    }
-    if !malformed.is_empty() {
-        text.push_str("\n### Malformed JUnit files\n\n");
-        for finding in malformed {
-            let _ = writeln!(text, "- `{}`: {}", finding.subject, finding.message);
+    let malformed_text = malformed_section(malformed);
+    let max_failed_footer_bytes = omitted_failed_footer(failed.len(), true).len();
+    let cap = failed.len().min(LISTED_AT_MOST);
+    let mut listed = 0;
+    let mut truncated_for_size = false;
+    for item in &failed[..cap] {
+        let entry = format!("\n{}", section(item));
+        let is_last = listed + 1 == failed.len();
+        let reserved = if is_last { 0 } else { max_failed_footer_bytes };
+        if text.len() + entry.len() + reserved + malformed_text.len() > MAX_SUMMARY_BYTES {
+            truncated_for_size = true;
+            break;
         }
+        text.push_str(&entry);
+        listed += 1;
     }
+    if listed < failed.len() {
+        text.push_str(&omitted_failed_footer(
+            failed.len() - listed,
+            truncated_for_size,
+        ));
+    }
+    text.push_str(&malformed_text);
     text
+}
+
+/// Truncates `text` to at most `max_bytes` UTF-8 bytes on a char boundary,
+/// appending `…` when truncated.
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    const ELLIPSIS: &str = "…";
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    if max_bytes < ELLIPSIS.len() {
+        let mut end = max_bytes.min(text.len());
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        return text[..end].to_owned();
+    }
+    let mut end = max_bytes - ELLIPSIS.len();
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut truncated = String::with_capacity(end + ELLIPSIS.len());
+    truncated.push_str(&text[..end]);
+    truncated.push_str(ELLIPSIS);
+    truncated
 }
 
 /// `n` and `noun`, plural unless `n` is 1.
@@ -183,13 +274,18 @@ fn count(n: usize, noun: &str) -> String {
 /// One failed test's heading, file, seeds and first lines.
 fn section(failed: &Failed) -> String {
     let case = &failed.case;
-    let mut text = format!("#### `{}`\n\n", case.test);
+    let mut text = format!("#### `{}`\n\n", truncate_utf8(&case.test, MAX_LINE_BYTES));
     let seeds = seeds(case);
     if seeds.is_empty() {
-        let _ = writeln!(text, "In `{}`.", failed.file);
+        let _ = writeln!(
+            text,
+            "In `{}`.",
+            truncate_utf8(&failed.file, MAX_LINE_BYTES)
+        );
     } else {
         let seeds: Vec<String> = seeds.iter().map(|seed| format!("`{seed}`")).collect();
-        let _ = writeln!(text, "In `{}`, with {}.", failed.file, seeds.join(", "));
+        let line = format!("In `{}`, with {}.", failed.file, seeds.join(", "));
+        let _ = writeln!(text, "{}", truncate_utf8(&line, MAX_LINE_BYTES));
     }
     let lines = first_lines(case);
     if !lines.is_empty() {
@@ -304,19 +400,35 @@ fn first_lines(case: &TestCase) -> Vec<String> {
         .map(|line| line.len() - line.trim_start().len())
         .min()
         .unwrap_or(0);
-    let mut lines = Vec::new();
+    let mut raw_lines: Vec<&str> = Vec::with_capacity(FIRST_LINES + 1);
     if let Some(message) = failure.message.as_deref().map(str::trim)
         && !message.is_empty()
         && !body.first().is_some_and(|first| first.contains(message))
     {
-        lines.push(message.to_owned());
+        for line in message.lines().map(str::trim_end) {
+            raw_lines.push(line);
+            if raw_lines.len() > FIRST_LINES {
+                break;
+            }
+        }
     }
-    lines.extend(
-        body.iter()
-            .map(|line| line.get(indent..).unwrap_or("").to_owned()),
-    );
-    if lines.len() > FIRST_LINES {
-        lines.truncate(FIRST_LINES);
+    if raw_lines.len() <= FIRST_LINES {
+        for line in body {
+            raw_lines.push(line.get(indent..).unwrap_or(""));
+            if raw_lines.len() > FIRST_LINES {
+                break;
+            }
+        }
+    }
+    let truncated_count = raw_lines.len() > FIRST_LINES;
+    if truncated_count {
+        raw_lines.truncate(FIRST_LINES);
+    }
+    let mut lines: Vec<String> = raw_lines
+        .into_iter()
+        .map(|line| truncate_utf8(line, MAX_LINE_BYTES))
+        .collect();
+    if truncated_count {
         lines.push("…".to_owned());
     }
     lines

@@ -19,6 +19,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import anyio
 import anyio.to_thread
 import pytest
 from collie_calls import exit_code, failure, open_collie
@@ -76,10 +77,9 @@ def _deny_directory_write(folder: Path) -> None:
     """Denies creating files inside `folder` while keeping existing files readable."""
     if sys.platform == "win32":
         subprocess.run(
-            [_icacls_path(), str(folder), "/deny", "*S-1-1-0:(W)"],
+            [_icacls_path(), str(folder), "/deny", "*S-1-1-0:(WD,AD)"],
             check=True,
             capture_output=True,
-            text=True,
         )
     else:
         folder.chmod(0o555)
@@ -92,7 +92,6 @@ def _restore_directory_write(folder: Path) -> None:
             [_icacls_path(), str(folder), "/remove:d", "*S-1-1-0"],
             check=True,
             capture_output=True,
-            text=True,
         )
     else:
         folder.chmod(0o755)
@@ -105,7 +104,8 @@ async def _unwritable_directory(folder: Path) -> AsyncGenerator[None, None]:
     try:
         yield
     finally:
-        await anyio.to_thread.run_sync(_restore_directory_write, folder)
+        with anyio.CancelScope(shield=True):
+            await anyio.to_thread.run_sync(_restore_directory_write, folder)
 
 
 def _script_with_recording_paths(test_env: TestEnv, script: str, out_dir: Path) -> str:

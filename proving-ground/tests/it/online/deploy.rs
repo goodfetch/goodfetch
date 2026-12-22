@@ -741,6 +741,23 @@ const missingEnv = await post("siteverify", {}, { CAP_SITE_KEY: "proving-ground-
 assert.equal(missingEnv.status, 500);
 "#;
 
+/// Returns whether `root` or any descendant contains an entry named `target`.
+fn contains_file_named(root: &Path, target: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name() == target {
+            return true;
+        }
+        let path = entry.path();
+        if path.is_dir() && contains_file_named(&path, target) {
+            return true;
+        }
+    }
+    false
+}
+
 #[test]
 fn cap_workers_bundle_installs_real_cap_server_and_verifies_end_to_end() {
     let package_json: Value = serde_json::from_str(&read(&deploy_file("cap/package.json")))
@@ -767,8 +784,8 @@ fn cap_workers_bundle_installs_real_cap_server_and_verifies_end_to_end() {
 
     let deploy_sh = read(&deploy_file("deploy.sh"));
     assert!(
-        deploy_sh.contains("npm ci --omit=dev --offline"),
-        "deploy.sh must run offline npm ci in deploy/cap/ before wrangler deploy"
+        deploy_sh.contains("npm ci --omit=dev --offline --no-audit --no-fund --no-update-notifier"),
+        "deploy.sh must run offline npm ci without update-notifier in deploy/cap/ before wrangler deploy"
     );
     assert!(
         deploy_sh.contains("PROVING_GROUND_CAPD_BIN"),
@@ -798,9 +815,18 @@ fn cap_workers_bundle_installs_real_cap_server_and_verifies_end_to_end() {
     let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
     let npm_out = env
         .process_command(npm)
-        .args(["ci", "--omit=dev", "--offline", "--no-audit", "--no-fund"])
+        .args([
+            "ci",
+            "--omit=dev",
+            "--offline",
+            "--no-audit",
+            "--no-fund",
+            "--no-update-notifier",
+        ])
         .current_dir(&stage)
         .env("PATH", std::env::var_os("PATH").expect("PATH is set"))
+        .env("npm_config_update_notifier", "false")
+        .env("NO_UPDATE_NOTIFIER", "1")
         .output()
         .expect("npm ci installs real @cap.js/server@4.0.5 offline");
     assert!(
@@ -808,6 +834,10 @@ fn cap_workers_bundle_installs_real_cap_server_and_verifies_end_to_end() {
         "offline npm ci failed:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&npm_out.stdout),
         String::from_utf8_lossy(&npm_out.stderr)
+    );
+    assert!(
+        !contains_file_named(env.folder(), "_update-notifier-last-checked"),
+        "offline npm ci must not invoke update-notifier or write _update-notifier-last-checked"
     );
 
     let output = env

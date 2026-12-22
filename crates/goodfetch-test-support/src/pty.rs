@@ -332,24 +332,45 @@ pub(crate) fn hresult_error(call: &str, hr: i32) -> io::Error {
     }
 }
 
-/// Formats a Windows `ConPTY` timeout reason with a bounded tail of the
-/// stripped terminal output buffered so far.
+/// Encodes a prompt reply line for a Windows `ConPTY` input pipe as one
+/// contiguous CR-terminated byte buffer (`line` + `\r`), so `send_line`
+/// submits text and Enter in a single `WriteFile` call rather than splitting
+/// them across two pipe writes.
+#[cfg(any(windows, test))]
+pub(crate) fn encode_conpty_line(line: &str) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(line.len() + 1);
+    payload.extend_from_slice(line.as_bytes());
+    payload.push(b'\r');
+    payload
+}
+
+/// Returns a valid UTF-8 suffix of `text` of at most `max_bytes` bytes.
+#[cfg(any(windows, test))]
+fn bounded_tail(text: &str, max_bytes: usize) -> &str {
+    let start = if text.len() > max_bytes {
+        text.ceil_char_boundary(text.len() - max_bytes)
+    } else {
+        0
+    };
+    text.get(start..).unwrap_or("")
+}
+
+/// Formats a Windows `ConPTY` timeout reason with bounded tails of both the
+/// stripped terminal output and the raw escape-debug stream buffered so far.
 #[cfg(any(windows, test))]
 pub(crate) fn conpty_timeout_message(timeout: Duration, buffered: &[u8]) -> String {
     const MAX_TAIL_BYTES: usize = 2048;
 
-    let stripped = ESCAPE_SEQUENCE.replace_all(buffered, &b""[..]);
-    let text = String::from_utf8_lossy(&stripped).replace("\r\n", "\n");
-    if text.is_empty() {
+    if buffered.is_empty() {
         return format!("timed out after {timeout:?} (no buffered output)");
     }
-    let start = if text.len() > MAX_TAIL_BYTES {
-        text.ceil_char_boundary(text.len() - MAX_TAIL_BYTES)
-    } else {
-        0
-    };
-    let tail = text.get(start..).unwrap_or("");
-    format!("timed out after {timeout:?}; buffered output: {tail:?}")
+    let stripped = ESCAPE_SEQUENCE.replace_all(buffered, &b""[..]);
+    let text = String::from_utf8_lossy(&stripped).replace("\r\n", "\n");
+    let text_tail = bounded_tail(&text, MAX_TAIL_BYTES);
+    let raw = String::from_utf8_lossy(buffered);
+    let raw_escaped: String = bounded_tail(&raw, MAX_TAIL_BYTES).escape_debug().collect();
+    let raw_tail = bounded_tail(&raw_escaped, MAX_TAIL_BYTES);
+    format!("timed out after {timeout:?}; buffered output: {text_tail:?}; raw tail: \"{raw_tail}\"")
 }
 
 /// What a run on a pseudo-terminal showed: one transcript, since stdout
@@ -478,6 +499,13 @@ mod tests {
     }
 
     #[test]
+    fn encode_conpty_line_builds_single_cr_terminated_payload() {
+        assert_eq!(encode_conpty_line("y"), b"y\r");
+        assert_eq!(encode_conpty_line("yes"), b"yes\r");
+        assert_eq!(encode_conpty_line(""), b"\r");
+    }
+
+    #[test]
     fn conpty_timeout_message_strips_escapes_and_bounds_multibyte_output() {
         let timeout = Duration::from_secs(60);
         assert_eq!(
@@ -486,11 +514,21 @@ mod tests {
         );
         assert_eq!(
             conpty_timeout_message(timeout, b"\x1b[1mThe pin was kept.\x1b[0m\r\n"),
-            "timed out after 60s; buffered output: \"The pin was kept.\\n\""
+            "timed out after 60s; buffered output: \"The pin was kept.\\n\"; raw tail: \"\\u{1b}[1mThe pin was kept.\\u{1b}[0m\\r\\n\""
         );
         let huge = "é".repeat(1500);
         let message = conpty_timeout_message(timeout, huge.as_bytes());
         assert!(message.starts_with("timed out after 60s; buffered output: "));
-        assert!(message.len() < 3000, "{message}");
+        assert!(message.contains("; raw tail: \""));
+        assert!(message.len() < 5000, "{message}");
+    }
+
+    #[test]
+    fn conpty_timeout_message_includes_raw_escape_debug_tail_when_stripped_is_empty() {
+        let timeout = Duration::from_secs(60);
+        assert_eq!(
+            conpty_timeout_message(timeout, b"\x1b[?9001h\x1b[2;1H"),
+            "timed out after 60s; buffered output: \"\"; raw tail: \"\\u{1b}[?9001h\\u{1b}[2;1H\""
+        );
     }
 }

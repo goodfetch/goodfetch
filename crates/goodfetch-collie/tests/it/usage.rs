@@ -162,7 +162,7 @@ fn usage_raise_asks_the_person_at_the_terminal(
         .unwrap();
 
     raise
-        .expect("Raise the install Limit on requests to 1000?")
+        .expect("Raise the install Limit on requests to 1000? [y/N]")
         .unwrap();
     raise.send_line(answer).unwrap();
     let raised = raise.finish().unwrap();
@@ -200,7 +200,7 @@ fn usage_raise_runs_on_the_engine_its_flags_choose(#[case] on: On) {
         .unwrap();
 
     raise
-        .expect("Raise the install Limit on requests to 1000?")
+        .expect("Raise the install Limit on requests to 1000? [y/N]")
         .unwrap();
     raise.send_line("y").unwrap();
     let raised = raise.finish().unwrap();

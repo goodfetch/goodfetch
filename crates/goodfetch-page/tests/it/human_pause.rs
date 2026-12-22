@@ -715,8 +715,8 @@ fn human_pause_stops_enclosing_clocks_holds_gestures_allows_reads_and_queues_sec
         ended.expect("the engine got its Connection");
     });
 
-    // Part B: prove `timeout.run` (400ms) stops during a pause by sleeping
-    // 650ms (> 400ms) while paused on a fast `CertifiedFakeCdp` session.
+    // Part B: prove `timeout.run` (3000ms) stops during a pause by sleeping
+    // 3500ms (> 3000ms) while paused on a fast `CertifiedFakeCdp` session.
     let env_run = TestEnv::new();
     let cache_run = browser_cache(&env_run).expect("Chrome for Testing is installed");
     let fake_cdp =
@@ -728,7 +728,7 @@ fn human_pause_stops_enclosing_clocks_holds_gestures_allows_reads_and_queues_sec
         let (network, dialer) = transport::in_memory();
         let driver = async {
             let mut client =
-                RpcClient::connect(&dialer, "cli", json!({ "timeout": { "run": 400 } })).await;
+                RpcClient::connect(&dialer, "cli", json!({ "timeout": { "run": 3_000 } })).await;
             client
                 .call("run.start", &json!({ "run_id": RUN, "settings": {} }))
                 .await;
@@ -763,8 +763,8 @@ fn human_pause_stops_enclosing_clocks_holds_gestures_allows_reads_and_queues_sec
                 )
                 .await;
 
-            // Sleep 650ms (> timeout.run 400ms) while paused.
-            tokio::time::sleep(Duration::from_millis(650)).await;
+            // Sleep 3500ms (> timeout.run 3000ms) while paused.
+            tokio::time::sleep(Duration::from_millis(3_500)).await;
 
             let _ = client
                 .call(
@@ -1116,14 +1116,14 @@ fn human_pause_suspends_wait_enforces_action_respects_schedule_cap_and_handles_b
         fake_cdp.shutdown();
     }
 
-    // 2. `timeout.wait` (300ms) on `page.wait_for_url` suspends during a 500ms Human pause on real Chromium.
+    // 2. `timeout.wait` (1500ms) on `page.wait_for_url` suspends during an 1800ms Human pause on real Chromium.
     {
         let env = TestEnv::new();
         let proving_ground = ProvingGround::start(&env, 7322).expect("the Proving ground starts");
         let cache = browser_cache(&env).expect("Chrome for Testing is installed");
         let engine = real_collie_engine(RecordingGate::new());
         let mut base = Map::new();
-        base.insert("timeout".to_owned(), json!({ "wait": 300 }));
+        base.insert("timeout".to_owned(), json!({ "wait": 1_500 }));
         let settings = proving_ground_settings(&proving_ground, base);
         let start_url = proving_ground.url(HOST, "/");
 
@@ -1167,7 +1167,7 @@ fn human_pause_suspends_wait_enforces_action_respects_schedule_cap_and_handles_b
                     )
                     .await;
 
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                tokio::time::sleep(Duration::from_millis(1_800)).await;
 
                 let _ = client
                     .call(

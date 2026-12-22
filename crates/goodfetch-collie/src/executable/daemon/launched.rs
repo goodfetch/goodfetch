@@ -230,8 +230,8 @@ mod windows_spawn {
     };
     use windows_sys::Win32::System::Pipes::CreatePipe;
     use windows_sys::Win32::System::Threading::{
-        CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-        DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+        CREATE_NEW_PROCESS_GROUP, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS,
+        DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
         InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
         PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
         STARTUPINFOEXW, STARTUPINFOW, UpdateProcThreadAttribute,
@@ -506,9 +506,11 @@ mod windows_spawn {
         let env_block = build_env_block(environment)?;
 
         let mut proc_info = PROCESS_INFORMATION::default();
+        // `DETACHED_PROCESS` detaches the Daemon from any caller console
+        // (including a ConPTY); `CREATE_NO_WINDOW` is ignored beside it per
+        // Win32 `CreateProcessW` rules.
         let flags = DETACHED_PROCESS
             | CREATE_NEW_PROCESS_GROUP
-            | CREATE_NO_WINDOW
             | CREATE_UNICODE_ENVIRONMENT
             | EXTENDED_STARTUPINFO_PRESENT;
 

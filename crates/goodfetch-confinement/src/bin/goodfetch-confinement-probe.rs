@@ -430,174 +430,8 @@ mod linux {
 }
 
 #[cfg(target_os = "macos")]
-#[expect(
-    unsafe_code,
-    reason = "macOS confinement probe invokes raw POSIX syscalls (open, kill, fork) to verify exact Seatbelt errno outcomes"
-)]
-mod macos {
-    use std::ffi::{CString, c_int, c_uint};
-    use std::net::{TcpListener, TcpStream, ToSocketAddrs as _};
-    use std::os::unix::ffi::OsStrExt as _;
-    use std::os::unix::net::UnixStream;
-    use std::path::Path;
-
-    use goodfetch_confinement::macos::probe::{Fault, Probe, Report, Request};
-    use goodfetch_confinement::macos::{Mechanism, SeatbeltOperation, confine_self, is_sandboxed};
-    use goodfetch_confinement::probes::{Access, Errno, Outcome};
-
-    pub(super) fn run() -> u8 {
-        report().status()
-    }
-
-    fn report() -> Report {
-        let Some(text) = std::env::args().nth(1) else {
-            return Report::Fault(Fault::Request);
-        };
-        let Ok(request) = serde_json::from_str::<Request>(&text) else {
-            return Report::Fault(Fault::Request);
-        };
-        let parent = std::os::unix::process::parent_id();
-        let mechanism = match &request.policy {
-            None => None,
-            Some(policy) => match confine_self(policy, request.proxy_port) {
-                Ok(mechanism) => Some(mechanism),
-                Err(error) => return Report::Fault(Fault::from(&error)),
-            },
-        };
-        match (request.probe, mechanism) {
-            (
-                Probe::Operation {
-                    operation,
-                    port,
-                    unix_path,
-                },
-                _,
-            ) => run_operation(operation, port, unix_path.as_deref(), parent),
-            (Probe::Path { access, path }, _) => opened(access, &path),
-            (Probe::Mechanism, Some(Mechanism::Seatbelt)) => {
-                if is_sandboxed(std::process::id()) {
-                    Report::Mechanism(Mechanism::Seatbelt)
-                } else {
-                    Report::Fault(Fault::NotConfined)
-                }
-            }
-            (Probe::Mechanism, None) => Report::Fault(Fault::Request),
-            (Probe::Raise { resource, to }, _) => match resource.set_both(to) {
-                Ok(()) => Report::Outcome(Outcome::Ok),
-                Err(error) => error
-                    .raw_os_error()
-                    .map_or(Report::Fault(Fault::ErrnoOutOfRange), Report::errno),
-            },
-        }
-    }
-
-    fn run_operation(
-        operation: SeatbeltOperation,
-        port: Option<u16>,
-        unix_path: Option<&Path>,
-        parent: u32,
-    ) -> Report {
-        match operation {
-            SeatbeltOperation::NetworkOutboundIp | SeatbeltOperation::NetworkOutboundProxy => {
-                let Some(port) = port else {
-                    return Report::Fault(Fault::Request);
-                };
-                match TcpStream::connect(("127.0.0.1", port)) {
-                    Ok(_) => Report::Outcome(Outcome::Ok),
-                    Err(error) => io_errno(error),
-                }
-            }
-            SeatbeltOperation::NetworkInbound => match TcpListener::bind(("127.0.0.1", 0)) {
-                Ok(listener) => {
-                    let _ = listener.set_nonblocking(true);
-                    Report::Outcome(Outcome::Ok)
-                }
-                Err(error) => io_errno(error),
-            },
-            SeatbeltOperation::NetworkBind => match TcpListener::bind(("127.0.0.1", 0)) {
-                Ok(_) => Report::Outcome(Outcome::Ok),
-                Err(error) => io_errno(error),
-            },
-            SeatbeltOperation::NetworkUnixSocket => {
-                let Some(path) = unix_path else {
-                    return Report::Fault(Fault::Request);
-                };
-                match UnixStream::connect(path) {
-                    Ok(_) => Report::Outcome(Outcome::Ok),
-                    Err(error) => io_errno(error),
-                }
-            }
-            SeatbeltOperation::MachLookupDns => match ("localhost", 80).to_socket_addrs() {
-                Ok(mut addrs) => {
-                    if addrs.next().is_some() {
-                        Report::Outcome(Outcome::Ok)
-                    } else {
-                        Report::Outcome(Outcome::Errno(Errno::Eperm))
-                    }
-                }
-                Err(_) => Report::Outcome(Outcome::Errno(Errno::Eperm)),
-            },
-            SeatbeltOperation::ProcessFork => {
-                // SAFETY: single-threaded probe process forks and child exits immediately.
-                let pid = unsafe { libc::fork() };
-                if pid < 0 {
-                    return last_errno();
-                }
-                if pid == 0 {
-                    // SAFETY: child exits immediately without flushing shared buffers.
-                    unsafe { libc::_exit(0) }
-                }
-                // SAFETY: waits for the child just started.
-                if unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) } == -1 {
-                    return last_errno();
-                }
-                Report::Outcome(Outcome::Ok)
-            }
-            SeatbeltOperation::SignalOutside => {
-                let Ok(pid) = c_int::try_from(parent) else {
-                    return Report::Fault(Fault::Request);
-                };
-                // SAFETY: signal 0 checks permission without delivering a signal.
-                if unsafe { libc::kill(pid, 0) } == -1 {
-                    last_errno()
-                } else {
-                    Report::Outcome(Outcome::Ok)
-                }
-            }
-        }
-    }
-
-    fn opened(access: Access, path: &Path) -> Report {
-        let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
-            return Report::Fault(Fault::Request);
-        };
-        let flags = match access {
-            Access::Read => libc::O_RDONLY,
-            Access::Write => libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
-        } | libc::O_CLOEXEC;
-        let mode: c_uint = 0o600;
-        // SAFETY: `path` is a valid NUL-terminated C string outliving the call.
-        let fd = unsafe { libc::open(path.as_ptr(), flags, mode) };
-        if fd == -1 {
-            return last_errno();
-        }
-        // SAFETY: closes the descriptor just opened.
-        unsafe { libc::close(fd) };
-        Report::Outcome(Outcome::Ok)
-    }
-
-    fn io_errno(error: std::io::Error) -> Report {
-        error
-            .raw_os_error()
-            .map_or(Report::Fault(Fault::ErrnoOutOfRange), Report::errno)
-    }
-
-    fn last_errno() -> Report {
-        std::io::Error::last_os_error()
-            .raw_os_error()
-            .map_or(Report::Fault(Fault::ErrnoOutOfRange), Report::errno)
-    }
-}
+#[path = "goodfetch_confinement_probe/macos.rs"]
+mod macos;
 
 #[cfg(windows)]
 #[expect(
@@ -606,24 +440,30 @@ mod macos {
 )]
 #[expect(
     clippy::disallowed_types,
-    reason = "standalone probe executable tests real OS TCP bind/connect enforcement inside confinement"
+    reason = "standalone probe executable tests real OS TCP/UDP bind/connect enforcement and coordinates stdin host signals via AtomicU8 inside confinement"
 )]
 #[expect(
     clippy::disallowed_methods,
-    reason = "standalone probe executable performs direct synchronous file, process and sleep syscalls inside confinement"
+    reason = "standalone probe executable performs direct synchronous file, process, stdio, thread::spawn and sleep syscalls inside confinement"
 )]
 mod windows {
     use std::ffi::OsStr;
     use std::fs::OpenOptions;
-    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::io::{Read as _, Write as _};
+    use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
     use std::os::windows::ffi::OsStrExt as _;
     use std::os::windows::process::CommandExt as _;
     use std::path::Path;
     use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU8, Ordering};
     use std::time::{Duration, Instant};
 
     use goodfetch_confinement::probes::{Access, Outcome};
-    use goodfetch_confinement::windows::probe::{Fault, Probe, Report, Request};
+    use goodfetch_confinement::windows::probe::{
+        Fault, HostSignal, Probe, Report, Request, classify_host_signal, finalize_inbound_probe,
+        format_ready_line,
+    };
     use goodfetch_confinement::windows::{
         Mechanism, WindowsOperation, current_window_station_name, is_appcontainer,
     };
@@ -637,6 +477,8 @@ mod windows {
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const WINSTA_ENUMDESKTOPS: u32 = 0x0001;
     const WINSTA_READATTRIBUTES: u32 = 0x0002;
+    const OUTBOUND_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+    const INBOUND_SAFETY_DEADLINE: Duration = Duration::from_secs(10);
 
     pub(super) fn run() -> u8 {
         report().status()
@@ -689,12 +531,18 @@ mod windows {
                 let Ok(exe) = std::env::current_exe() else {
                     return Report::Fault(Fault::Request);
                 };
+                // Inherit the stdio handles already passed by `plugin-shim`
+                // rather than `Stdio::null()`: Rust's `Stdio::null()` opens
+                // `\\.\NUL` via `CreateFileW` before calling `CreateProcessW`,
+                // which fails with `ERROR_ACCESS_DENIED` (5) inside an
+                // AppContainer before the Job Object's `ActiveProcessLimit`
+                // can fire.
                 match Command::new(exe)
                     .arg(r#"{"probe":{"kind":"mechanism"}}"#)
                     .creation_flags(DETACHED_PROCESS)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
+                    .stdin(Stdio::inherit())
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit())
                     .status()
                 {
                     Ok(_) => Report::Outcome(Outcome::Ok),
@@ -737,16 +585,10 @@ mod windows {
                 let Some(port) = port else {
                     return Report::Fault(Fault::Request);
                 };
-                match TcpStream::connect(("127.0.0.1", port)) {
-                    Ok(_) => Report::Outcome(Outcome::Ok),
-                    Err(error) => io_report(&error),
-                }
+                probe_network_outbound(port)
             }
             WindowsOperation::NetworkInbound => probe_network_inbound(),
-            WindowsOperation::NetworkBind => match TcpListener::bind(("0.0.0.0", 0)) {
-                Ok(_) => Report::Outcome(Outcome::Ok),
-                Err(error) => io_report(&error),
-            },
+            WindowsOperation::NetworkBind => probe_network_bind(),
             WindowsOperation::DesktopEscape => probe_desktop_escape(),
             WindowsOperation::ProcessOpenParent => {
                 let Some(pid) = parent_pid else {
@@ -768,66 +610,121 @@ mod windows {
         }
     }
 
-    fn probe_network_inbound() -> Report {
-        match TcpListener::bind(("0.0.0.0", 0)) {
-            Ok(listener) => {
-                let port = match listener.local_addr() {
-                    Ok(addr) => addr.port(),
-                    Err(error) => return io_report(&error),
-                };
-                if let Err(error) = listener.set_nonblocking(true) {
-                    return io_report(&error);
+    fn probe_network_outbound(port: u16) -> Report {
+        let target = SocketAddr::from(([127, 0, 0, 1], port));
+        match TcpStream::connect_timeout(&target, OUTBOUND_CONNECT_TIMEOUT) {
+            Ok(_) => Report::Outcome(Outcome::Ok),
+            Err(error) => {
+                let report = Report::outbound_connect_error(&error);
+                log_unmapped_io_error(&error, report);
+                report
+            }
+        }
+    }
+
+    fn announce_ready(port: u16) -> Result<(), std::io::Error> {
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(format_ready_line(port).as_bytes())?;
+        stdout.flush()
+    }
+
+    fn spawn_host_signal_reader() -> Arc<AtomicU8> {
+        let signal = Arc::new(AtomicU8::new(HostSignal::Pending.to_u8()));
+        let signal_thread = Arc::clone(&signal);
+        let _reader = std::thread::spawn(move || {
+            let mut byte = [0_u8; 1];
+            let observed = match std::io::stdin().read(&mut byte) {
+                Ok(1) => classify_host_signal(Some(byte[0])),
+                _ => classify_host_signal(None),
+            };
+            signal_thread.store(observed.to_u8(), Ordering::Release);
+        });
+        signal
+    }
+
+    fn poll_inbound_until_host_signal<F>(mut try_receive: F) -> Report
+    where
+        F: FnMut() -> std::io::Result<()>,
+    {
+        let signal = spawn_host_signal_reader();
+        let start = Instant::now();
+        let mut received: Option<std::io::Result<()>> = None;
+        let mut final_signal = HostSignal::Pending;
+
+        loop {
+            match try_receive() {
+                Ok(()) => {
+                    received = Some(Ok(()));
+                    break;
                 }
-                let target = SocketAddr::from(([127, 0, 0, 1], port));
-                let connector = std::thread::spawn(move || {
-                    TcpStream::connect_timeout(&target, Duration::from_secs(2))
-                });
-                let start = Instant::now();
-                let mut accepted = None;
-                loop {
-                    match listener.accept() {
-                        Ok(conn) => {
-                            accepted = Some(Ok(conn));
-                            break;
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    let current = HostSignal::from_u8(signal.load(Ordering::Acquire));
+                    if current != HostSignal::Pending {
+                        final_signal = current;
+                        match try_receive() {
+                            Ok(()) => received = Some(Ok(())),
+                            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                            Err(err) => received = Some(Err(err)),
                         }
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            if connector.is_finished() || start.elapsed() >= Duration::from_secs(2)
-                            {
-                                if let Ok(conn) = listener.accept() {
-                                    accepted = Some(Ok(conn));
-                                }
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(error) => {
-                            accepted = Some(Err(error));
-                            break;
-                        }
+                        break;
                     }
+                    if start.elapsed() >= INBOUND_SAFETY_DEADLINE {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
                 }
-                let connect_result = connector.join();
-                match (accepted, connect_result) {
-                    // `accept()` itself returned a non-WouldBlock OS error
-                    // (distinct from the in-container outbound connector).
-                    (Some(Err(error)), _) => io_report(&error),
-                    // Either the unconfined loopback control completed
-                    // end-to-end (`accept` succeeded), or the in-container
-                    // outbound `connect` failed (e.g. WFP `ALE_AUTH_CONNECT`
-                    // `WSAEACCES`) AFTER `TcpListener::bind` (`bind` + `listen`
-                    // on `0.0.0.0`) already succeeded. NEVER map an in-container
-                    // outbound connect error to `Errno::Eacces` for
-                    // `network.inbound`: doing so would false-pass
-                    // `network.inbound` when inbound listening is actually
-                    // allowed (ADR 0067). Reporting `Outcome::Ok` reflects that
-                    // binding/listening on `0.0.0.0` succeeded so a confined
-                    // probe expecting `EACCES` fails loudly on any regression.
-                    (Some(Ok(_)), _) | (None, Ok(Err(_))) => Report::Outcome(Outcome::Ok),
-                    (None, Ok(Ok(_)) | Err(_)) => Report::Fault(Fault::ErrorOutOfRange),
+                Err(error) => {
+                    received = Some(Err(error));
+                    break;
                 }
             }
-            Err(error) => io_report(&error),
         }
+
+        let report = finalize_inbound_probe(
+            received.as_ref().map(|res| res.as_ref().map(|&()| ())),
+            final_signal,
+        );
+        if let Some(Err(error)) = &received {
+            log_unmapped_io_error(error, report);
+        }
+        report
+    }
+
+    fn probe_network_inbound() -> Report {
+        let listener = match TcpListener::bind(("0.0.0.0", 0)) {
+            Ok(listener) => listener,
+            Err(error) => return io_report(&error),
+        };
+        let port = match listener.local_addr() {
+            Ok(addr) => addr.port(),
+            Err(error) => return io_report(&error),
+        };
+        if let Err(error) = listener.set_nonblocking(true) {
+            return io_report(&error);
+        }
+        if let Err(error) = announce_ready(port) {
+            return io_report(&error);
+        }
+        poll_inbound_until_host_signal(|| listener.accept().map(|_| ()))
+    }
+
+    fn probe_network_bind() -> Report {
+        let socket = match UdpSocket::bind(("0.0.0.0", 0)) {
+            Ok(socket) => socket,
+            Err(error) => return io_report(&error),
+        };
+        let port = match socket.local_addr() {
+            Ok(addr) => addr.port(),
+            Err(error) => return io_report(&error),
+        };
+        if let Err(error) = socket.set_nonblocking(true) {
+            return io_report(&error);
+        }
+        if let Err(error) = announce_ready(port) {
+            return io_report(&error);
+        }
+        let mut buf = [0_u8; 64];
+        poll_inbound_until_host_signal(|| socket.recv_from(&mut buf).map(|_| ()))
     }
 
     fn probe_desktop_escape() -> Report {
@@ -916,16 +813,24 @@ mod windows {
         clippy::print_stderr,
         reason = "test-only confinement probe binary logs unmapped Win32 OS error codes to stderr for CI diagnostics (ADR 0067)"
     )]
+    fn log_unmapped_io_error(error: &std::io::Error, report: Report) {
+        if matches!(
+            report,
+            Report::Fault(Fault::ErrorOutOfRange) | Report::OtherError(_)
+        ) {
+            eprintln!(
+                "goodfetch-confinement-probe: unmapped Win32 error (raw_os_error={:?}, kind={:?}): {error}",
+                error.raw_os_error(),
+                error.kind(),
+            );
+        }
+    }
+
     fn io_report(error: &std::io::Error) -> Report {
         let report = error
             .raw_os_error()
             .map_or(Report::Fault(Fault::ErrorOutOfRange), Report::win32_error);
-        if report == Report::Fault(Fault::ErrorOutOfRange) {
-            eprintln!(
-                "goodfetch-confinement-probe: unmapped Win32 error (raw_os_error={:?}): {error}",
-                error.raw_os_error()
-            );
-        }
+        log_unmapped_io_error(error, report);
         report
     }
 }

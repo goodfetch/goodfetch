@@ -312,3 +312,122 @@ fn presenting_reverification_rejects_certificate_revoked_after_snapshot() {
         );
     });
 }
+
+/// Regression for #412 R9: when a revoked Group member finishes its TLS 1.3
+/// flight and immediately writes application data (such as `group.leave`)
+/// before reading, the server must half-close (`FIN`) and drain unread bytes
+/// instead of dropping the socket with unread data (which emits TCP `RST` and
+/// turns `AlertReceived(CertificateRevoked)` into `ConnectionReset`).
+#[test]
+fn revoked_peer_writing_immediately_still_receives_certificate_revoked_alert() {
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    use super::{connect_peer_tls, loopback, store};
+
+    let runtime = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let now = loopback::now();
+        let clock = loopback::clock_at(now);
+        let lead = loopback::lead(clock, now + Duration::from_hours(24)).await;
+        let worker = lead
+            .admitted("worker", now + Duration::from_hours(24))
+            .await;
+        let revocation = store::revoke(&lead.store, "worker".to_owned(), now)
+            .await
+            .unwrap();
+        assert!(matches!(revocation, store::Revocation::Revoked(_)));
+        lead.peering.on_member_removed("worker");
+
+        let burst = vec![b'x'; 4096];
+        for attempt in 0..10 {
+            let mut stream =
+                connect_peer_tls(&worker, "lead", &lead.kept.peer_address, clock)
+                    .await
+                    .unwrap_or_else(|err| panic!("attempt {attempt}: connect_peer_tls: {err}"));
+            // Alternate immediate writes and slightly delayed writes so both
+            // in-flight and post-rejection application-data flights hit the
+            // server's half-closed drain rather than a closed socket RST.
+            if attempt % 2 == 1 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            stream
+                .write_all(&burst)
+                .await
+                .unwrap_or_else(|err| panic!("attempt {attempt}: write_all failed: {err}"));
+            stream
+                .flush()
+                .await
+                .unwrap_or_else(|err| panic!("attempt {attempt}: flush failed: {err}"));
+            let mut reply = [0u8; 64];
+            let err = stream
+                .read(&mut reply)
+                .await
+                .expect_err("revoked member must receive a TLS alert, not data or clean EOF");
+            let alert = err
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<rustls::Error>());
+            assert!(
+                matches!(
+                    alert,
+                    Some(rustls::Error::AlertReceived(
+                        rustls::AlertDescription::CertificateRevoked
+                    ))
+                ),
+                "attempt {attempt}: expected AlertReceived(CertificateRevoked), got io error {err:?} (kind={:?})",
+                err.kind()
+            );
+        }
+    });
+}
+
+#[test]
+fn close_after_handshake_failure_half_closes_and_bounds_drain() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    use super::{
+        REFUSAL_DRAIN_LIMIT, REFUSAL_DRAIN_TIMEOUT, close_after_handshake_failure, loopback,
+    };
+
+    let runtime = goodfetch_runtime::current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let clock = crate::clock::Clock::paused(loopback::now());
+
+        // Cooperative peer: receives FIN (EOF) and closes its write half after
+        // sending unread request bytes; server drains and returns immediately.
+        let (server, mut client) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(close_after_handshake_failure(server, clock));
+        client.write_all(&[b'a'; 128]).await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut eof_buf = [0u8; 16];
+        assert_eq!(client.read(&mut eof_buf).await.unwrap(), 0);
+        server_task.await.unwrap();
+
+        // Flooding peer: server stops once REFUSAL_DRAIN_LIMIT is drained.
+        let (server, mut client) = tokio::io::duplex(REFUSAL_DRAIN_LIMIT + 4096);
+        client
+            .write_all(&vec![b'b'; REFUSAL_DRAIN_LIMIT + 1024])
+            .await
+            .unwrap();
+        close_after_handshake_failure(server, clock).await;
+        let mut eof_buf = [0u8; 16];
+        assert_eq!(client.read(&mut eof_buf).await.unwrap(), 0);
+
+        // Stalled peer: server emits FIN immediately and exits at the drain timeout.
+        let (server, mut client) = tokio::io::duplex(1024);
+        let before = clock.now();
+        let server_task = tokio::spawn(close_after_handshake_failure(server, clock));
+        let mut eof_buf = [0u8; 16];
+        assert_eq!(client.read(&mut eof_buf).await.unwrap(), 0);
+        server_task.await.unwrap();
+        assert!(clock.now().duration_since(before) >= REFUSAL_DRAIN_TIMEOUT);
+    });
+}

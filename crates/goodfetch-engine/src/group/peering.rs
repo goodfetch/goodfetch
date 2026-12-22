@@ -20,6 +20,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use data_encoding::BASE64;
 use goodfetch_protocol::audit::{Listener, RefusalReason};
@@ -43,7 +44,7 @@ use goodfetch_protocol::tls::{CertificateFailure, KnownCertificateFailure};
 use rustls::pki_types::{CertificateDer, CertificateRevocationListDer};
 use rustls::server::ParsedCertificate;
 use serde::de::DeserializeOwned;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
@@ -85,6 +86,14 @@ use self::wire::{Lines, too_large, write};
 
 /// The most peer links open at once; the listener closes one past them.
 const OPEN_AT_MOST: usize = 64;
+
+/// Maximum time a peer listener holds a refused TLS link open in half-closed
+/// state while draining unread client bytes so the peer receives the fatal TLS
+/// alert instead of a TCP RST (`WSAECONNRESET` on Windows).
+const REFUSAL_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Maximum unread bytes drained from a refused TLS link before closing it.
+const REFUSAL_DRAIN_LIMIT: usize = 32 * 1024;
 
 /// Engine services shared with the peer listener (production always provides
 /// all services; isolated loopback unit tests may leave unused ones empty).
@@ -276,15 +285,19 @@ impl Presenting {
 
     /// Completes the server-side mutual TLS 1.3 handshake on `stream`,
     /// returning the revocation list enforced during that handshake alongside
-    /// the authenticated stream.
+    /// the authenticated stream, or the handshake error together with the raw
+    /// stream so the caller can half-close (`FIN`) and drain it cleanly.
     async fn accept(
         &self,
         stream: PeerStream,
-    ) -> std::io::Result<(
-        CertificateRevocationListDer<'static>,
-        tokio_rustls::server::TlsStream<PeerStream>,
-    )> {
-        let stream = self.acceptor.accept(stream).await?;
+    ) -> Result<
+        (
+            CertificateRevocationListDer<'static>,
+            tokio_rustls::server::TlsStream<PeerStream>,
+        ),
+        (std::io::Error, PeerStream),
+    > {
+        let stream = self.acceptor.accept(stream).into_fallible().await?;
         Ok((self.revocations.clone(), stream))
     }
 
@@ -1268,7 +1281,7 @@ impl Peering {
                     return Ok(None);
                 };
                 let accepted = presenting.accept(stream).await?;
-                Ok::<_, std::io::Error>(Some(accepted))
+                Ok::<_, (std::io::Error, PeerStream)>(Some(accepted))
             } => accepted,
             () = self.clock.sleep(opening_timeout) => {
                 tracing::debug!("a peer link did not complete its handshake in time");
@@ -1278,11 +1291,12 @@ impl Peering {
         let (revocations, mut stream) = match accepted {
             Ok(Some(accepted)) => accepted,
             Ok(None) => return,
-            Err(error) => {
+            Err((error, stream)) => {
                 tracing::debug!(%error, "a peer link's handshake failed");
                 if let Some(reason) = handshake_refusal(&error) {
                     self.record_refusal(reason).await;
                 }
+                close_after_handshake_failure(stream, self.clock).await;
                 return;
             }
         };
@@ -1885,6 +1899,41 @@ fn peer_tls_refusal(inner: &rustls::Error) -> Option<RefusalReason> {
         };
     }
     matches!(inner, rustls::Error::InvalidMessage(_)).then_some(RefusalReason::TlsRequired)
+}
+
+/// Half-closes (`FIN`) and briefly drains `stream` after a server-side TLS
+/// handshake refusal.
+///
+/// In TLS 1.3 mutual authentication, the client finishes its handshake flight
+/// before the server validates the client certificate and may immediately write
+/// application data (such as `group.leave`). Dropping the raw `TcpStream` while
+/// those unread bytes remain in the server's receive buffer causes TCP (notably
+/// Winsock on Windows) to emit `RST`, discarding the server's unread fatal
+/// `certificate_revoked` alert in the client's receive buffer and turning
+/// `AlertReceived(CertificateRevoked)` into `ConnectionReset`. Calling
+/// `shutdown()` (`FIN`) and draining until EOF within bounded time and bytes
+/// preserves the alert for the client.
+async fn close_after_handshake_failure(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    clock: Clock,
+) {
+    let _ = stream.flush().await;
+    let _ = stream.shutdown().await;
+    let mut drained = 0usize;
+    let mut buf = [0u8; 1024];
+    let drain = async {
+        while drained < REFUSAL_DRAIN_LIMIT {
+            let max_read = (REFUSAL_DRAIN_LIMIT - drained).min(buf.len());
+            match stream.read(&mut buf[..max_read]).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => drained += n,
+            }
+        }
+    };
+    tokio::select! {
+        () = drain => {}
+        () = clock.sleep(REFUSAL_DRAIN_TIMEOUT) => {}
+    }
 }
 
 /// Whether `line`, the first message on an authenticated peer link that was

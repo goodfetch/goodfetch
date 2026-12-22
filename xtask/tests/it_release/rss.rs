@@ -542,7 +542,7 @@ fn probe_linux_tree(bytes: u64, child_bytes: Option<u64>) -> Outcome {
     let workspace = Workspace::from_fixture("empty");
     workspace.write("allocation.rs", include_bytes!("rss/allocation.rs"));
     let built = workspace
-        .command("rustc")
+        .rustc()
         .args(["--edition=2024", "-Dwarnings", "allocation.rs"])
         .output()
         .unwrap();
@@ -586,30 +586,8 @@ fn probe_allocation(bytes: u64) -> Outcome {
         "incompressible_allocation.rs",
         include_bytes!("rss/incompressible_allocation.rs"),
     );
-    let mut rustc = workspace.command("rustc");
-    #[cfg(windows)]
-    for var in [
-        "LIB",
-        "LIBPATH",
-        "INCLUDE",
-        "TEMP",
-        "TMP",
-        "ProgramFiles",
-        "ProgramFiles(x86)",
-        "ProgramData",
-        "VCToolsInstallDir",
-        "VCINSTALLDIR",
-        "VSINSTALLDIR",
-        "WindowsSdkDir",
-        "WindowsSDKVersion",
-        "UniversalCRTSdkDir",
-        "UCRTVersion",
-    ] {
-        if let Some(value) = std::env::var_os(var) {
-            rustc.env(var, value);
-        }
-    }
-    let built = rustc
+    let built = workspace
+        .rustc()
         .args([
             "--edition=2024",
             "-O",

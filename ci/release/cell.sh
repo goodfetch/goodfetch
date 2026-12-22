@@ -884,7 +884,7 @@ case "$part" in
       fetch_adapter_wheels "$wheelhouse" "$wheelhouse_native" ""
     fi
     if [[ -n "${GITHUB_ENV:-}" ]]; then
-      echo "GOODFETCH_ADAPTER_WHEELHOUSE=$wheelhouse_native" >>"$GITHUB_ENV"
+      printf 'GOODFETCH_ADAPTER_WHEELHOUSE=%s\n' "$wheelhouse_native" >>"$GITHUB_ENV"
     fi
     ;;
   adapters)

@@ -213,6 +213,51 @@ const WINDOWS_VARIABLES: [&str; 6] = [
     "USERPROFILE",
 ];
 
+/// Windows MSVC, COM/`vswhere`, and Windows SDK variables a direct `rustc`
+/// invocation needs in a cleared environment to discover and run `link.exe`.
+///
+/// `VCINSTALLDIR` is intentionally omitted (see `docs/testing/cross-os-traps.md`
+/// and `.github/actions/host-tools/action.yml`): `rustc`'s `find-msvc-tools`
+/// inspects `VCINSTALLDIR` before COM/`vswhere` and would fall back to scanning
+/// `PATH` into Git Bash's `/usr/bin/link.exe`.
+const WINDOWS_MSVC_VARIABLES: [&str; 23] = [
+    "LOCALAPPDATA",
+    "ALLUSERSPROFILE",
+    "CommonProgramFiles",
+    "CommonProgramFiles(x86)",
+    "PROCESSOR_ARCHITECTURE",
+    "VCToolsVersion",
+    "VSCMD_ARG_TGT_ARCH",
+    "VSCMD_ARG_HOST_ARCH",
+    "WindowsSDKLibVersion",
+    "LIB",
+    "LIBPATH",
+    "INCLUDE",
+    "TEMP",
+    "TMP",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramData",
+    "VCToolsInstallDir",
+    "VSINSTALLDIR",
+    "WindowsSdkDir",
+    "WindowsSDKVersion",
+    "UniversalCRTSdkDir",
+    "UCRTVersion",
+];
+
+/// Cargo's target-specific MSVC linker override for the running Windows host
+/// architecture, forwarded to direct `rustc` calls as `-C linker=<path>`.
+const fn windows_msvc_linker_variable() -> Option<&'static str> {
+    if cfg!(all(windows, target_env = "msvc", target_arch = "aarch64")) {
+        Some("CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER")
+    } else if cfg!(all(windows, target_env = "msvc", target_arch = "x86_64")) {
+        Some("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER")
+    } else {
+        None
+    }
+}
+
 /// Resolves the `pnpm` executable name: on Windows, an extensionless `#!/bin/sh`
 /// `pnpm` shim may sit on `PATH` ahead of `pnpm.cmd` and fail `CreateProcessW`
 /// with `os error 193`.
@@ -585,6 +630,28 @@ impl Workspace {
             && let Some(channel) = pinned_toolchain_channel()
         {
             command.env("RUSTUP_TOOLCHAIN", channel);
+        }
+        command
+    }
+
+    /// `rustc`, run in the workspace with the cleared toolchain environment
+    /// plus the Windows MSVC/COM/SDK variables and `-C linker=<path>` override
+    /// when invoking `rustc` directly outside Cargo on Windows.
+    pub(crate) fn rustc(&self) -> Command {
+        let mut command = self.command("rustc");
+        if cfg!(windows) {
+            let msvc = WINDOWS_MSVC_VARIABLES
+                .iter()
+                .filter_map(|name| std::env::var_os(name).map(|value| (*name, value)));
+            command.envs(msvc);
+            if let Some(linker) = windows_msvc_linker_variable()
+                .and_then(std::env::var_os)
+                .filter(|value| !value.is_empty())
+            {
+                let mut option = std::ffi::OsString::from("linker=");
+                option.push(linker);
+                command.arg("-C").arg(option);
+            }
         }
         command
     }

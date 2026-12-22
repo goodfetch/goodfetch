@@ -185,10 +185,11 @@ fn giant_single_line_failure_is_utf8_safely_truncated() {
         "expected line <= 2048 bytes, got {} bytes",
         truncated_line.len()
     );
+    let tail_start = truncated_line.floor_char_boundary(truncated_line.len().saturating_sub(16));
     assert!(
         truncated_line.ends_with('…'),
         "expected truncated line to end with ellipsis, got tail {:?}",
-        &truncated_line[truncated_line.len().saturating_sub(16)..]
+        &truncated_line[tail_start..]
     );
 }
 

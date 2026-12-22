@@ -1,18 +1,20 @@
 // Unit tests for cross-platform `pnpm` invocation resolution (POSIX + Windows).
+import { spawnSync } from "node:child_process";
 import { describe, expect, test } from "vitest";
-import { quoteWindowsShellArg, resolvePnpmInvocation } from "./pnpm.ts";
+import { resolvePnpmInvocation } from "./pnpm.ts";
 
 describe("resolvePnpmInvocation", { tags: ["hermetic"] }, () => {
-  test("runs .cjs/.js/.mjs npm_execpath via process.execPath without a shell on win32", () => {
-    const resolved = resolvePnpmInvocation(["--dir", "D:\\repo\\pkg", "run", "lint"], {
-      platform: "win32",
-      execPath: "C:\\Program Files\\nodejs\\node.exe",
-      env: {
-        npm_execpath:
-          "C:\\Users\\runneradmin\\AppData\\Roaming\\npm\\node_modules\\pnpm\\bin\\pnpm.cjs",
-      },
-    });
-    expect(resolved).toEqual({
+  test("runs .cjs/.js/.mjs npm_execpath via process.execPath without a shell on win32 and POSIX", () => {
+    expect(
+      resolvePnpmInvocation(["--dir", "D:\\repo\\pkg", "run", "lint"], {
+        platform: "win32",
+        execPath: "C:\\Program Files\\nodejs\\node.exe",
+        env: {
+          npm_execpath:
+            "C:\\Users\\runneradmin\\AppData\\Roaming\\npm\\node_modules\\pnpm\\bin\\pnpm.cjs",
+        },
+      }),
+    ).toEqual({
       command: "C:\\Program Files\\nodejs\\node.exe",
       args: [
         "C:\\Users\\runneradmin\\AppData\\Roaming\\npm\\node_modules\\pnpm\\bin\\pnpm.cjs",
@@ -22,142 +24,7 @@ describe("resolvePnpmInvocation", { tags: ["hermetic"] }, () => {
         "lint",
       ],
       shell: false,
-    });
-  });
-
-  test("runs standalone pnpm.exe/.com directly without a shell on win32 (case-insensitive)", () => {
-    const resolvedExe = resolvePnpmInvocation(["pack", "--pack-destination", "C:\\tmp\\out"], {
-      platform: "win32",
-      execPath: "C:\\nodejs\\node.exe",
-      env: { npm_execpath: "C:\\Users\\runneradmin\\setup-pnpm\\PNPM.EXE" },
-    });
-    expect(resolvedExe).toEqual({
-      command: "C:\\Users\\runneradmin\\setup-pnpm\\PNPM.EXE",
-      args: ["pack", "--pack-destination", "C:\\tmp\\out"],
-      shell: false,
-    });
-
-    const resolvedCom = resolvePnpmInvocation(["run", "lint"], {
-      platform: "win32",
-      execPath: "C:\\nodejs\\node.exe",
-      env: { npm_execpath: "C:\\Users\\runneradmin\\setup-pnpm\\pnpm.com" },
-    });
-    expect(resolvedCom).toEqual({
-      command: "C:\\Users\\runneradmin\\setup-pnpm\\pnpm.com",
-      args: ["run", "lint"],
-      shell: false,
-    });
-  });
-
-  test("looks up npm_execpath case-insensitively on plain win32 env objects", () => {
-    const resolved = resolvePnpmInvocation(["--dir", "D:\\repo\\pkg", "run", "lint"], {
-      platform: "win32",
-      execPath: "C:\\nodejs\\node.exe",
-      env: {
-        NPM_EXECPATH:
-          "C:\\Users\\runneradmin\\AppData\\Roaming\\npm\\node_modules\\pnpm\\bin\\pnpm.cjs",
-      },
-    });
-    expect(resolved).toEqual({
-      command: "C:\\nodejs\\node.exe",
-      args: [
-        "C:\\Users\\runneradmin\\AppData\\Roaming\\npm\\node_modules\\pnpm\\bin\\pnpm.cjs",
-        "--dir",
-        "D:\\repo\\pkg",
-        "run",
-        "lint",
-      ],
-      shell: false,
-    });
-  });
-
-  test("enables shell for .cmd/.bat npm_execpath and falls back to shell pnpm for extensionless/.ps1 shims on win32", () => {
-    expect(
-      resolvePnpmInvocation(["exec", "tsc", "--noEmit"], {
-        platform: "win32",
-        execPath: "C:\\nodejs\\node.exe",
-        env: { npm_execpath: "C:\\Users\\runneradmin\\AppData\\Roaming\\npm\\pnpm.cmd" },
-      }),
-    ).toEqual({
-      command: "C:\\Users\\runneradmin\\AppData\\Roaming\\npm\\pnpm.cmd",
-      args: ["exec", "tsc", "--noEmit"],
-      shell: true,
-    });
-
-    expect(
-      resolvePnpmInvocation(["exec", "tsc", "--noEmit"], {
-        platform: "win32",
-        execPath: "C:\\nodejs\\node.exe",
-        env: { npm_execpath: "C:\\Users\\runneradmin\\AppData\\Roaming\\npm\\pnpm.bat" },
-      }),
-    ).toEqual({
-      command: "C:\\Users\\runneradmin\\AppData\\Roaming\\npm\\pnpm.bat",
-      args: ["exec", "tsc", "--noEmit"],
-      shell: true,
-    });
-
-    expect(
-      resolvePnpmInvocation(["run", "lint"], {
-        platform: "win32",
-        execPath: "C:\\nodejs\\node.exe",
-        env: { npm_execpath: "C:\\Users\\runneradmin\\AppData\\Roaming\\npm\\pnpm" },
-      }),
-    ).toEqual({
-      command: "pnpm",
-      args: ["run", "lint"],
-      shell: true,
-    });
-
-    expect(
-      resolvePnpmInvocation(["run", "lint"], {
-        platform: "win32",
-        execPath: "C:\\nodejs\\node.exe",
-        env: { npm_execpath: "C:\\Users\\runneradmin\\AppData\\Roaming\\npm\\pnpm.ps1" },
-      }),
-    ).toEqual({
-      command: "pnpm",
-      args: ["run", "lint"],
-      shell: true,
-    });
-  });
-
-  test("falls back to shell pnpm on win32 when npm_execpath is unset or points to npm", () => {
-    expect(
-      resolvePnpmInvocation(["run", "lint"], {
-        platform: "win32",
-        execPath: "C:\\nodejs\\node.exe",
-        env: {},
-      }),
-    ).toEqual({
-      command: "pnpm",
-      args: ["run", "lint"],
-      shell: true,
-    });
-
-    expect(
-      resolvePnpmInvocation(["run", "lint"], {
-        platform: "win32",
-        execPath: "C:\\nodejs\\node.exe",
-        env: { npm_execpath: "C:\\nodejs\\node_modules\\npm\\bin\\npm-cli.js" },
-      }),
-    ).toEqual({
-      command: "pnpm",
-      args: ["run", "lint"],
-      shell: true,
-    });
-  });
-
-  test("runs pnpm binary or script directly without a shell on POSIX", () => {
-    expect(
-      resolvePnpmInvocation(["exec", "publint"], {
-        platform: "linux",
-        execPath: "/usr/local/bin/node",
-        env: { npm_execpath: "/usr/local/lib/node_modules/pnpm/pnpm" },
-      }),
-    ).toEqual({
-      command: "/usr/local/lib/node_modules/pnpm/pnpm",
-      args: ["exec", "publint"],
-      shell: false,
+      windowsVerbatimArguments: false,
     });
 
     expect(
@@ -170,56 +37,378 @@ describe("resolvePnpmInvocation", { tags: ["hermetic"] }, () => {
       command: "/opt/node/bin/node",
       args: ["/opt/pnpm/pnpm.mjs", "exec", "publint"],
       shell: false,
+      windowsVerbatimArguments: false,
+    });
+  });
+
+  test("runs standalone pnpm.exe/.com directly without a shell on win32 (case-insensitive)", () => {
+    expect(
+      resolvePnpmInvocation(["pack", "--pack-destination", "C:\\tmp\\out"], {
+        platform: "win32",
+        execPath: "C:\\nodejs\\node.exe",
+        env: { npm_execpath: "C:\\Users\\runneradmin\\setup-pnpm\\PNPM.EXE" },
+      }),
+    ).toEqual({
+      command: "C:\\Users\\runneradmin\\setup-pnpm\\PNPM.EXE",
+      args: ["pack", "--pack-destination", "C:\\tmp\\out"],
+      shell: false,
+      windowsVerbatimArguments: false,
+    });
+
+    expect(
+      resolvePnpmInvocation(["run", "lint"], {
+        platform: "win32",
+        execPath: "C:\\nodejs\\node.exe",
+        env: { npm_execpath: "C:\\Users\\runneradmin\\setup-pnpm\\pnpm.com" },
+      }),
+    ).toEqual({
+      command: "C:\\Users\\runneradmin\\setup-pnpm\\pnpm.com",
+      args: ["run", "lint"],
+      shell: false,
+      windowsVerbatimArguments: false,
+    });
+  });
+
+  test("looks up npm_execpath case-insensitively on win32 without empty-key shadowing while staying case-sensitive on POSIX", () => {
+    expect(
+      resolvePnpmInvocation(["--dir", "D:\\repo\\pkg", "run", "lint"], {
+        platform: "win32",
+        execPath: "C:\\nodejs\\node.exe",
+        env: {
+          NPM_EXECPATH:
+            "C:\\Users\\runneradmin\\AppData\\Roaming\\npm\\node_modules\\pnpm\\bin\\pnpm.cjs",
+        },
+      }),
+    ).toEqual({
+      command: "C:\\nodejs\\node.exe",
+      args: [
+        "C:\\Users\\runneradmin\\AppData\\Roaming\\npm\\node_modules\\pnpm\\bin\\pnpm.cjs",
+        "--dir",
+        "D:\\repo\\pkg",
+        "run",
+        "lint",
+      ],
+      shell: false,
+      windowsVerbatimArguments: false,
+    });
+
+    expect(
+      resolvePnpmInvocation(["run", "lint"], {
+        platform: "win32",
+        execPath: "C:\\nodejs\\node.exe",
+        env: {
+          npm_execpath: "",
+          NPM_EXECPATH: "C:\\Users\\runneradmin\\pnpm\\bin\\pnpm.mjs",
+        },
+      }),
+    ).toEqual({
+      command: "C:\\nodejs\\node.exe",
+      args: ["C:\\Users\\runneradmin\\pnpm\\bin\\pnpm.mjs", "run", "lint"],
+      shell: false,
+      windowsVerbatimArguments: false,
+    });
+
+    expect(
+      resolvePnpmInvocation(["run", "lint"], {
+        platform: "win32",
+        execPath: "C:\\nodejs\\node.exe",
+        env: {
+          NPM_EXECPATH: "C:\\fallback\\pnpm.cjs",
+          npm_execpath: "C:\\exact\\pnpm.cjs",
+        },
+      }),
+    ).toEqual({
+      command: "C:\\nodejs\\node.exe",
+      args: ["C:\\exact\\pnpm.cjs", "run", "lint"],
+      shell: false,
+      windowsVerbatimArguments: false,
     });
 
     expect(
       resolvePnpmInvocation(["exec", "publint"], {
         platform: "linux",
         execPath: "/usr/local/bin/node",
-        env: {},
+        env: { NPM_EXECPATH: "/opt/pnpm/pnpm.cjs" },
       }),
     ).toEqual({
       command: "pnpm",
       args: ["exec", "publint"],
       shell: false,
+      windowsVerbatimArguments: false,
     });
   });
 
-  test("quotes and escapes Windows shell arguments for cmd.exe and CommandLineToArgvW", () => {
-    expect(quoteWindowsShellArg("run")).toBe("run");
-    expect(quoteWindowsShellArg("D:\\repo\\pkg")).toBe("D:\\repo\\pkg");
-    expect(quoteWindowsShellArg("C:\\Program Files\\pnpm\\pnpm.cmd")).toBe(
-      '"C:\\Program Files\\pnpm\\pnpm.cmd"',
-    );
-    expect(quoteWindowsShellArg("")).toBe('""');
-    expect(quoteWindowsShellArg("a&b")).toBe('"a&b"');
+  test("invokes .cmd/.bat shims via direct cmd.exe with windowsVerbatimArguments, slash normalization, and ComSpec lookup", () => {
+    expect(
+      resolvePnpmInvocation(["exec", "tsc", "--noEmit"], {
+        platform: "win32",
+        execPath: "C:\\nodejs\\node.exe",
+        env: { npm_execpath: "C:\\Users\\runneradmin\\AppData\\Roaming\\npm\\pnpm.cmd" },
+      }),
+    ).toEqual({
+      command: "cmd.exe",
+      args: [
+        "/d",
+        "/e:on",
+        "/v:off",
+        "/s",
+        "/c",
+        '""C:\\Users\\runneradmin\\AppData\\Roaming\\npm\\pnpm.cmd" exec tsc --noEmit"',
+      ],
+      shell: false,
+      windowsVerbatimArguments: true,
+    });
 
-    // Trailing backslashes inside quoted arguments must be doubled before the closing quote.
-    expect(quoteWindowsShellArg("C:\\Program Files\\out\\")).toBe('"C:\\Program Files\\out\\\\"');
-    expect(quoteWindowsShellArg("C:\\Program Files\\out\\\\")).toBe(
+    expect(
+      resolvePnpmInvocation(["exec", "tsc", "--noEmit"], {
+        platform: "win32",
+        execPath: "C:\\nodejs\\node.exe",
+        env: { npm_execpath: "C:/Program Files/pnpm/pnpm.cmd" },
+      }),
+    ).toEqual({
+      command: "cmd.exe",
+      args: [
+        "/d",
+        "/e:on",
+        "/v:off",
+        "/s",
+        "/c",
+        '""C:\\Program Files\\pnpm\\pnpm.cmd" exec tsc --noEmit"',
+      ],
+      shell: false,
+      windowsVerbatimArguments: true,
+    });
+
+    expect(
+      resolvePnpmInvocation(["exec", "tsc", "--noEmit"], {
+        platform: "win32",
+        execPath: "C:\\nodejs\\node.exe",
+        env: {
+          ComSpec: "",
+          COMSPEC: "D:/Custom Shell/cmd.exe",
+          npm_execpath: "C:/Users/runneradmin/AppData/Roaming/npm/pnpm.bat",
+        },
+      }),
+    ).toEqual({
+      command: "D:\\Custom Shell\\cmd.exe",
+      args: [
+        "/d",
+        "/e:on",
+        "/v:off",
+        "/s",
+        "/c",
+        '""C:\\Users\\runneradmin\\AppData\\Roaming\\npm\\pnpm.bat" exec tsc --noEmit"',
+      ],
+      shell: false,
+      windowsVerbatimArguments: true,
+    });
+
+    expect(
+      resolvePnpmInvocation(["run", "lint"], {
+        platform: "win32",
+        execPath: "C:\\nodejs\\node.exe",
+        env: {
+          COMSPEC: "D:\\fallback\\cmd.exe",
+          ComSpec: "C:\\Windows\\System32\\cmd.exe",
+          npm_execpath: "C:\\tools\\pnpm.cmd",
+        },
+      }),
+    ).toEqual({
+      command: "C:\\Windows\\System32\\cmd.exe",
+      args: ["/d", "/e:on", "/v:off", "/s", "/c", '""C:\\tools\\pnpm.cmd" run lint"'],
+      shell: false,
+      windowsVerbatimArguments: true,
+    });
+  });
+
+  test("falls back to direct cmd.exe with bare pnpm on win32 for extensionless, .ps1, directory, unset, or non-pnpm npm_execpath", () => {
+    for (const env of [
+      {},
+      { npm_execpath: "C:\\nodejs\\node_modules\\npm\\bin\\npm-cli.js" },
+      { npm_execpath: "C:\\Users\\runneradmin\\AppData\\Roaming\\npm\\pnpm" },
+      { npm_execpath: "/c/Users/runneradmin/AppData/Roaming/npm/pnpm" },
+      { npm_execpath: "pnpm" },
+      { npm_execpath: "C:\\Users\\runneradmin\\AppData\\Roaming\\npm\\pnpm.ps1" },
+      { npm_execpath: "C:\\tools\\pnpm.cmd\\" },
+      { npm_execpath: "C:/tools/pnpm.cmd/" },
+      { npm_execpath: "C:\\tools\\pnpm.exe\\" },
+      { npm_execpath: "C:/tools/pnpm.cjs/" },
+    ]) {
+      expect(
+        resolvePnpmInvocation(["run", "lint"], {
+          platform: "win32",
+          execPath: "C:\\nodejs\\node.exe",
+          env,
+        }),
+      ).toEqual({
+        command: "cmd.exe",
+        args: ["/d", "/e:on", "/v:off", "/s", "/c", '"pnpm run lint"'],
+        shell: false,
+        windowsVerbatimArguments: true,
+      });
+    }
+
+    expect(
+      resolvePnpmInvocation(["run", "lint"], {
+        platform: "win32",
+        execPath: "C:\\nodejs\\node.exe",
+        env: { COMSPEC: "D:/Custom/cmd.exe" },
+      }),
+    ).toEqual({
+      command: "D:\\Custom\\cmd.exe",
+      args: ["/d", "/e:on", "/v:off", "/s", "/c", '"pnpm run lint"'],
+      shell: false,
+      windowsVerbatimArguments: true,
+    });
+  });
+
+  test("runs pnpm binary directly without a shell on POSIX and rejects directory npm_execpath", () => {
+    expect(
+      resolvePnpmInvocation(["exec", "publint"], {
+        platform: "linux",
+        execPath: "/usr/local/bin/node",
+        env: { npm_execpath: "/usr/local/lib/node_modules/pnpm/pnpm" },
+      }),
+    ).toEqual({
+      command: "/usr/local/lib/node_modules/pnpm/pnpm",
+      args: ["exec", "publint"],
+      shell: false,
+      windowsVerbatimArguments: false,
+    });
+
+    for (const env of [{}, { npm_execpath: "/usr/local/bin/pnpm/" }]) {
+      expect(
+        resolvePnpmInvocation(["exec", "publint"], {
+          platform: "linux",
+          execPath: "/usr/local/bin/node",
+          env,
+        }),
+      ).toEqual({
+        command: "pnpm",
+        args: ["exec", "publint"],
+        shell: false,
+        windowsVerbatimArguments: false,
+      });
+    }
+  });
+
+  test("quotes direct cmd.exe executables and arguments safely against BatBadBut, delayed expansion, and metacharacters", () => {
+    const resolved = resolvePnpmInvocation(
+      [
+        "run",
+        "D:\\repo\\pkg",
+        "script with spaces",
+        'a"&calc&"b',
+        'a"b',
+        'a\\"b',
+        '"',
+        "C:\\Program Files\\out\\",
+        "C:\\Program Files\\out\\\\",
+        "%TEMP%",
+        "foo\\%PATH%\\",
+        "!TEMP!",
+        "--filter=@goodfetch/collie=1",
+        "a,b",
+        "a;b",
+        "a&b|c^d<e>f(g)",
+        "",
+      ],
+      {
+        platform: "win32",
+        env: { npm_execpath: "C:/Program Files (x86)/pnpm 100%!bang!/pnpm.cmd" },
+      },
+    );
+
+    const expectedCmdLine = [
+      '"C:\\Program Files (x86)\\pnpm 100%%cd:~,%!bang!\\pnpm.cmd"',
+      "run",
+      '"D:\\repo\\pkg"',
+      '"script with spaces"',
+      '"a""&calc&""b"',
+      '"a""b"',
+      '"a\\\\""b"',
+      '""""',
+      '"C:\\Program Files\\out\\\\"',
       '"C:\\Program Files\\out\\\\\\\\"',
-    );
-
-    // Embedded quotes and preceding backslashes must preserve cmd.exe quote balance and argv decoding.
-    expect(quoteWindowsShellArg('a"b')).toBe('"a"\\^""b"');
-    expect(quoteWindowsShellArg('a\\"b')).toBe('"a"\\\\\\^""b"');
-    expect(quoteWindowsShellArg('a"&calc&"b')).toBe('"a"\\^""&calc&"\\^""b"');
-
-    // Batch argument delimiters (=, ,, ;) must be quoted so cmd.exe cannot split arguments.
-    expect(quoteWindowsShellArg("--filter=@goodfetch/collie=1")).toBe(
+      '"%%cd:~,%TEMP%%cd:~,%"',
+      '"foo\\%%cd:~,%PATH%%cd:~,%\\\\"',
+      '"!TEMP!"',
       '"--filter=@goodfetch/collie=1"',
+      '"a,b"',
+      '"a;b"',
+      '"a&b|c^d<e>f(g)"',
+      '""',
+    ].join(" ");
+
+    expect(resolved).toEqual({
+      command: "cmd.exe",
+      args: ["/d", "/e:on", "/v:off", "/s", "/c", `"${expectedCmdLine}"`],
+      shell: false,
+      windowsVerbatimArguments: true,
+    });
+
+    for (const badChar of ["\r", "\n", "\0"]) {
+      expect(() =>
+        resolvePnpmInvocation(["run", `bad${badChar}arg`], {
+          platform: "win32",
+          env: { npm_execpath: "C:\\tools\\pnpm.cmd" },
+        }),
+      ).toThrow(RangeError);
+
+      expect(() =>
+        resolvePnpmInvocation(["run", "lint"], {
+          platform: "win32",
+          env: { npm_execpath: `C:\\bad${badChar}dir\\pnpm.cmd` },
+        }),
+      ).toThrow(RangeError);
+
+      expect(() =>
+        resolvePnpmInvocation(["run", "lint"], {
+          platform: "win32",
+          env: { ComSpec: `C:\\bad${badChar}dir\\cmd.exe` },
+        }),
+      ).toThrow(RangeError);
+    }
+
+    expect(() =>
+      resolvePnpmInvocation(["run", "lint"], {
+        platform: "win32",
+        env: { npm_execpath: 'C:\\bad"dir\\pnpm.cmd' },
+      }),
+    ).toThrow(RangeError);
+  });
+
+  test("spawning a direct cmd.exe invocation shape emits zero Node 24+ DEP0190 warnings", () => {
+    const resolved = resolvePnpmInvocation(["run", "lint"], {
+      platform: "win32",
+      env: { npm_execpath: "C:\\Program Files\\nodejs\\pnpm.cmd" },
+    });
+    expect(resolved.shell).toBe(false);
+    expect(resolved.windowsVerbatimArguments).toBe(true);
+    expect(resolved.args.slice(0, 5)).toEqual(["/d", "/e:on", "/v:off", "/s", "/c"]);
+
+    const probe = spawnSync(
+      process.execPath,
+      [
+        "--throw-deprecation",
+        "-e",
+        [
+          'const cp = require("node:child_process");',
+          `const shell = ${JSON.stringify(resolved.shell)};`,
+          `const windowsVerbatimArguments = ${JSON.stringify(resolved.windowsVerbatimArguments)};`,
+          `const winCommand = ${JSON.stringify(resolved.command)};`,
+          `const winFlags = ${JSON.stringify(resolved.args.slice(0, 5))};`,
+          'const r = process.platform === "win32"',
+          '  ? cp.spawnSync(winCommand, [...winFlags, \'"exit /b 0"\'], { shell, windowsVerbatimArguments, stdio: "ignore" })',
+          '  : cp.spawnSync(process.execPath, ["-e", "process.exit(0)"], { shell, windowsVerbatimArguments, stdio: "ignore" });',
+          "if (r.error) throw r.error;",
+          "if (r.status !== 0) process.exit(r.status ?? 1);",
+        ].join(" "),
+      ],
+      { encoding: "utf8", shell: false },
     );
-    expect(quoteWindowsShellArg("a,b")).toBe('"a,b"');
-    expect(quoteWindowsShellArg("a;b")).toBe('"a;b"');
-
-    // Expansion characters (% and !) must be escaped outside quotes to prevent variable expansion.
-    expect(quoteWindowsShellArg("%TEMP%")).toBe('^%"TEMP"^%');
-    expect(quoteWindowsShellArg("foo\\%PATH%\\")).toBe('"foo\\\\"^%"PATH"^%"\\\\"');
-    expect(quoteWindowsShellArg("!TEMP!")).toBe('^!"TEMP"^!');
-
-    // CR, LF, and NUL cannot be safely represented on a cmd.exe command line.
-    expect(() => quoteWindowsShellArg("a\nb")).toThrow(/CR, LF, or NUL/);
-    expect(() => quoteWindowsShellArg("a\rb")).toThrow(/CR, LF, or NUL/);
-    expect(() => quoteWindowsShellArg("a\0b")).toThrow(/CR, LF, or NUL/);
+    expect(probe.error).toBeUndefined();
+    expect(probe.stderr).not.toContain("DEP0190");
+    expect(probe.status).toBe(0);
   });
 });

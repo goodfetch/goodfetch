@@ -1,21 +1,26 @@
 // Cross-platform `pnpm` invocation for workspace tests and CI scripts.
-// On Windows, `execFileSync("pnpm", ...)` fails with `ENOENT` because `pnpm` is
-// often a `.cjs` script or `.cmd` shim rather than a `.exe`. Mirrors
-// `test-support/typescript/src/install.ts` (`managerProgram("pnpm")`) with a
-// safe shell fallback when `npm_execpath` is unset (e.g. direct `node` runs).
+// On Windows, `spawnSync("pnpm", ...)` fails with `ENOENT` because `pnpm` is
+// often a `.cjs` script or `.cmd` shim rather than a `.exe`, and `shell: true`
+// triggers Node 24/26 `[DEP0190]` warnings and `cmd.exe` quoting hazards.
+// Mirrors `test-support/typescript/src/install.ts` (`managerProgram("pnpm")`)
+// and launches Windows `.cmd`/`.bat` shims or fallback `pnpm` directly via
+// `cmd.exe /d /e:on /v:off /s /c` with `shell: false` and
+// `windowsVerbatimArguments: true`.
 import {
-  execFileSync,
+  spawnSync,
   type ExecFileSyncOptions,
   type ExecFileSyncOptionsWithBufferEncoding,
   type ExecFileSyncOptionsWithStringEncoding,
+  type SpawnSyncOptions,
 } from "node:child_process";
 import { posix, win32 } from "node:path";
 
-/** Resolved command, arguments, and shell flag for running `pnpm`. */
+/** Resolved command, arguments, and spawn flags for running `pnpm`. */
 export interface PnpmInvocation {
   readonly command: string;
   readonly args: readonly string[];
-  readonly shell: boolean;
+  readonly shell: false;
+  readonly windowsVerbatimArguments: boolean;
 }
 
 /** Optional overrides for {@link resolvePnpmInvocation}, used by unit tests. */
@@ -28,35 +33,129 @@ export interface ResolvePnpmOptions {
 const NODE_SCRIPT_EXTENSIONS: ReadonlySet<string> = new Set([".js", ".cjs", ".mjs"]);
 const WIN32_DIRECT_EXTENSIONS: ReadonlySet<string> = new Set([".exe", ".com"]);
 const WIN32_SHELL_EXTENSIONS: ReadonlySet<string> = new Set([".cmd", ".bat"]);
-const WIN32_NEEDS_QUOTING_RE = /[\s"&|<>^()=,;%!]/;
-const WIN32_SPECIAL_TOKEN_RE = /(\\*)"|([%!])/g;
+const CMD_LINE_BREAK_OR_NUL = /[\0\r\n]/;
+const SAFE_BARE_CMD_NAME = /^[A-Za-z0-9_.-]+$/;
+const SAFE_CMD_ARG = /^[A-Za-z0-9_./:@+-]+$/;
 
-function lookupEnvCaseInsensitive(
+function lookupEnv(
   env: Readonly<Record<string, string | undefined>>,
   name: string,
+  platform: NodeJS.Platform,
 ): string | undefined {
-  const direct = env[name];
-  if (direct !== undefined) {
-    return direct;
+  const exact = env[name];
+  if (exact !== undefined && exact.length > 0) {
+    return exact;
+  }
+  if (platform !== "win32") {
+    return undefined;
   }
   const target = name.toLowerCase();
   for (const [key, value] of Object.entries(env)) {
-    if (value !== undefined && key.toLowerCase() === target) {
+    if (key.toLowerCase() === target && value !== undefined && value.length > 0) {
       return value;
     }
   }
   return undefined;
 }
 
+function assertCmdSafeText(value: string, label: string): void {
+  if (CMD_LINE_BREAK_OR_NUL.test(value)) {
+    throw new RangeError(
+      `${label} cannot contain CR, LF, or NUL characters when executed via cmd.exe`,
+    );
+  }
+}
+
+/** Neutralizes `%VAR%` expansion in `cmd.exe /c` while expanding back to a literal `%`. */
+function escapeCmdPercent(value: string): string {
+  return value.replaceAll("%", "%%cd:~,%");
+}
+
+function quoteCmdExecutable(command: string): string {
+  assertCmdSafeText(command, "pnpm command");
+  if (command.includes('"')) {
+    throw new RangeError('pnpm command path cannot contain `"` when executed via cmd.exe');
+  }
+  if (command.endsWith("\\")) {
+    throw new RangeError("pnpm command path cannot end with `\\` when executed via cmd.exe");
+  }
+  if (SAFE_BARE_CMD_NAME.test(command)) {
+    return command;
+  }
+  return `"${escapeCmdPercent(command)}"`;
+}
+
+/**
+ * Quotes an argument for a `.cmd`/`.bat` shim or `PATHEXT` command invoked via
+ * `cmd.exe /d /e:on /v:off /s /c`: wraps unsafe tokens in double quotes
+ * (keeping spaces, `!`, and `&|^<>(),;=` literal across both `cmd.exe`
+ * parses), doubles embedded `"` and preceding backslashes (UCRT + BatBadBut /
+ * CVE-2024-24576), and neutralizes `%VAR%`.
+ */
+function quoteCmdArg(arg: string): string {
+  assertCmdSafeText(arg, "pnpm argument");
+  if (SAFE_CMD_ARG.test(arg)) {
+    return arg;
+  }
+  let quoted = '"';
+  let backslashes = 0;
+  for (const ch of arg) {
+    if (ch === "\\") {
+      backslashes += 1;
+      continue;
+    }
+    if (ch === '"') {
+      quoted += `${"\\".repeat(backslashes * 2)}""`;
+    } else {
+      quoted += `${"\\".repeat(backslashes)}${ch}`;
+    }
+    backslashes = 0;
+  }
+  quoted += `${"\\".repeat(backslashes * 2)}"`;
+  return escapeCmdPercent(quoted);
+}
+
+function resolveWindowsComSpec(env: Readonly<Record<string, string | undefined>>): string {
+  const comSpec = lookupEnv(env, "ComSpec", "win32");
+  if (comSpec === undefined) {
+    return "cmd.exe";
+  }
+  assertCmdSafeText(comSpec, "ComSpec");
+  return comSpec.replaceAll("/", "\\");
+}
+
+/**
+ * Builds a direct `cmd.exe` spawn (`shell: false`, `windowsVerbatimArguments: true`)
+ * matching `cross-spawn@7.1.2` and Rust `std/src/sys/args/windows.rs`: `/e:on`
+ * ensures `%cd:~,%` works even if registry disables command extensions, `/v:off`
+ * prevents `!VAR!` expansion even if registry enables delayed expansion, and
+ * `shell: false` eliminates Node 24/26 `[DEP0190]`.
+ */
+function buildWindowsCmdInvocation(
+  batchCommand: string,
+  args: readonly string[],
+  env: Readonly<Record<string, string | undefined>>,
+): PnpmInvocation {
+  const cmdLine = [quoteCmdExecutable(batchCommand), ...args.map(quoteCmdArg)].join(" ");
+  return {
+    command: resolveWindowsComSpec(env),
+    args: ["/d", "/e:on", "/v:off", "/s", "/c", `"${cmdLine}"`],
+    shell: false,
+    windowsVerbatimArguments: true,
+  };
+}
+
 /**
  * Resolves how to execute `pnpm` with `args` across POSIX and Windows:
- * - Prefers `npm_execpath` when it names a `pnpm` binary or Node script (set by
- *   `pnpm exec` / `pnpm run`), running `.js`/`.cjs`/`.mjs` directly through
- *   `process.execPath` with no shell.
- * - On `win32`, restricts `shell: false` direct execution to `.exe`/`.com`,
- *   uses `shell: true` for `.cmd`/`.bat`, and falls back to `pnpm` with
- *   `shell: true` for extensionless or `.ps1` shims (or when `npm_execpath` is
- *   unset) so `PATHEXT` resolves `pnpm.exe` or `pnpm.cmd`.
+ * - Prefers non-empty `npm_execpath` (case-insensitive on `win32`) when it
+ *   names a `pnpm` binary or Node script (set by `pnpm exec` / `pnpm run`),
+ *   running `.js`/`.cjs`/`.mjs` directly through `process.execPath` with no
+ *   shell.
+ * - On `win32`, runs `.exe`/`.com` directly, invokes `.cmd`/`.bat` shims
+ *   (normalized `/` -> `\`) directly via `ComSpec` (`/d /e:on /v:off /s /c`,
+ *   `shell: false`, `windowsVerbatimArguments: true`), and falls back to bare
+ *   `pnpm` via `ComSpec` for extensionless, `.ps1`, directory-like, or unset
+ *   `npm_execpath` so `PATHEXT` resolves both `pnpm.exe` and `pnpm.cmd`.
  */
 export function resolvePnpmInvocation(
   args: readonly string[],
@@ -66,77 +165,56 @@ export function resolvePnpmInvocation(
   const env = options.env ?? process.env;
   const execPath = options.execPath ?? process.execPath;
   const pathImpl = platform === "win32" ? win32 : posix;
-  const npmExecPath =
-    platform === "win32" ? lookupEnvCaseInsensitive(env, "npm_execpath") : env["npm_execpath"];
+  const npmExecPath = lookupEnv(env, "npm_execpath", platform);
 
   if (
     npmExecPath !== undefined &&
-    npmExecPath.length > 0 &&
-    pathImpl.basename(npmExecPath).toLowerCase().startsWith("pnpm")
+    !npmExecPath.endsWith("/") &&
+    (platform !== "win32" || !npmExecPath.endsWith("\\"))
   ) {
-    const ext = pathImpl.extname(npmExecPath).toLowerCase();
-    if (NODE_SCRIPT_EXTENSIONS.has(ext)) {
-      return { command: execPath, args: [npmExecPath, ...args], shell: false };
+    const base = pathImpl.basename(npmExecPath).toLowerCase();
+    if (base.startsWith("pnpm")) {
+      const ext = pathImpl.extname(base);
+      if (NODE_SCRIPT_EXTENSIONS.has(ext)) {
+        return {
+          command: execPath,
+          args: [npmExecPath, ...args],
+          shell: false,
+          windowsVerbatimArguments: false,
+        };
+      }
+      if (platform !== "win32") {
+        return {
+          command: npmExecPath,
+          args: [...args],
+          shell: false,
+          windowsVerbatimArguments: false,
+        };
+      }
+      if (WIN32_DIRECT_EXTENSIONS.has(ext)) {
+        return {
+          command: npmExecPath,
+          args: [...args],
+          shell: false,
+          windowsVerbatimArguments: false,
+        };
+      }
+      if (WIN32_SHELL_EXTENSIONS.has(ext)) {
+        return buildWindowsCmdInvocation(npmExecPath.replaceAll("/", "\\"), args, env);
+      }
     }
-    if (platform !== "win32") {
-      return { command: npmExecPath, args: [...args], shell: false };
-    }
-    if (WIN32_DIRECT_EXTENSIONS.has(ext)) {
-      return { command: npmExecPath, args: [...args], shell: false };
-    }
-    if (WIN32_SHELL_EXTENSIONS.has(ext)) {
-      return { command: npmExecPath, args: [...args], shell: true };
-    }
+  }
+
+  if (platform === "win32") {
+    return buildWindowsCmdInvocation("pnpm", args, env);
   }
 
   return {
     command: "pnpm",
     args: [...args],
-    shell: platform === "win32",
+    shell: false,
+    windowsVerbatimArguments: false,
   };
-}
-
-function quoteWindowsSegment(segment: string): string {
-  const escapedTrailing = segment.replace(/\\+$/, (slashes) => `${slashes}${slashes}`);
-  return `"${escapedTrailing}"`;
-}
-
-/**
- * Quotes and escapes an argument for Windows `cmd.exe` + `CommandLineToArgvW`
- * when `shell: true` is required. Rejects CR, LF, and NUL characters.
- */
-export function quoteWindowsShellArg(arg: string): string {
-  if (/[\r\n\0]/.test(arg)) {
-    throw new RangeError("Windows shell argument cannot contain CR, LF, or NUL characters");
-  }
-  if (arg.length === 0) {
-    return '""';
-  }
-  if (!WIN32_NEEDS_QUOTING_RE.test(arg)) {
-    return arg;
-  }
-
-  let out = "";
-  let cursor = 0;
-  for (const match of arg.matchAll(WIN32_SPECIAL_TOKEN_RE)) {
-    const index = match.index;
-    if (index > cursor) {
-      out += quoteWindowsSegment(arg.slice(cursor, index));
-    }
-    const slashesBeforeQuote = match[1];
-    const expansionChar = match[2];
-    if (expansionChar !== undefined) {
-      out += `^${expansionChar}`;
-    } else {
-      const slashes = slashesBeforeQuote ?? "";
-      out += `${slashes}${slashes}\\^"`;
-    }
-    cursor = index + match[0].length;
-  }
-  if (cursor < arg.length) {
-    out += quoteWindowsSegment(arg.slice(cursor));
-  }
-  return out;
 }
 
 /** Runs `pnpm` synchronously with `args`, returning UTF-8 output when `encoding` is a string encoding. */
@@ -159,13 +237,44 @@ export function execPnpmSync(
   options?: ExecFileSyncOptions,
 ): string | Uint8Array {
   const invocation = resolvePnpmInvocation(args, { env: options?.env });
-  if (invocation.shell) {
-    // Pass a single quoted command line with an empty argv array so Node 24/26
-    // neither emits DEP0190 nor splits Windows paths containing spaces.
-    const commandLine = [invocation.command, ...invocation.args]
-      .map(quoteWindowsShellArg)
-      .join(" ");
-    return execFileSync(commandLine, [], { ...options, shell: true });
+  const spawnOptions: SpawnSyncOptions = {
+    ...options,
+    shell: false,
+    windowsVerbatimArguments: invocation.windowsVerbatimArguments,
+  };
+  const result = spawnSync(invocation.command, invocation.args, spawnOptions);
+  if (options?.stdio === undefined && result.stderr && result.stderr.length > 0) {
+    process.stderr.write(result.stderr);
   }
-  return execFileSync(invocation.command, invocation.args, options);
+  if (result.error !== undefined) {
+    throw Object.assign(result.error, {
+      status: result.status,
+      signal: result.signal,
+      output: result.output,
+      pid: result.pid,
+      stdout: result.stdout,
+      stderr: result.stderr,
+    });
+  }
+  if (result.status !== 0 || result.signal !== null) {
+    const commandLabel = [invocation.command, ...invocation.args].join(" ");
+    const reason =
+      result.signal !== null
+        ? `terminated by signal ${result.signal}`
+        : `exited with status ${String(result.status)}`;
+    throw Object.assign(new Error(`Command failed: ${commandLabel} (${reason})`), {
+      status: result.status,
+      signal: result.signal,
+      output: result.output,
+      pid: result.pid,
+      stdout: result.stdout,
+      stderr: result.stderr,
+    });
+  }
+  if (typeof result.stdout === "string" || result.stdout instanceof Uint8Array) {
+    return result.stdout;
+  }
+  return typeof options?.encoding === "string" && options.encoding !== "buffer"
+    ? ""
+    : new Uint8Array();
 }

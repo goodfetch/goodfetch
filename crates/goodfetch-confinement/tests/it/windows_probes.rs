@@ -16,20 +16,49 @@
     reason = "probe tests bind a loopback TcpListener outside the engine's transport layer"
 )]
 
+use std::fmt::Write as _;
 use std::fs;
-use std::net::TcpListener;
-use std::process::{Command, Stdio};
+use std::io::{BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::time::Duration;
 
 use goodfetch_confinement::launch::{LAUNCH_VARIABLE, Launch, SHIM_COMMAND};
 use goodfetch_confinement::policy::{Instance, Policy};
 use goodfetch_confinement::probes::{Access, Layout};
-use goodfetch_confinement::windows::probe::{Probe, Report, Request};
+use goodfetch_confinement::windows::probe::{
+    HOST_BLOCKED_SIGNAL, Probe, Report, Request, is_inbound_connect_blocked, parse_ready_line,
+};
 use goodfetch_confinement::windows::{
     Mechanism, WindowsOperation, WindowsProbeTable, committed_probes,
 };
 use goodfetch_protocol::plugin::{NetworkLevel, PluginManifest};
 use serde_json::json;
 use tempfile::TempDir;
+
+const HOST_INBOUND_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const HOST_UDP_SEND_ATTEMPTS: usize = 10;
+const HOST_UDP_SEND_INTERVAL: Duration = Duration::from_millis(50);
+const HOST_UDP_SETTLE: Duration = Duration::from_millis(150);
+
+struct ProbeRun {
+    report: Result<Report, String>,
+    stderr: String,
+    note: Option<String>,
+}
+
+impl ProbeRun {
+    fn format_detail(&self) -> String {
+        let mut detail = format!("{:?}", self.report);
+        if !self.stderr.is_empty() {
+            let _ = write!(detail, " (stderr: {})", self.stderr);
+        }
+        if let Some(note) = &self.note {
+            let _ = write!(detail, " (host: {note})");
+        }
+        detail
+    }
+}
 
 struct Fixture {
     _root: TempDir,
@@ -73,6 +102,7 @@ impl Fixture {
         };
         let policy = Policy::of(&manifest, &instance, &layout.places).unwrap();
         let other_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        other_listener.set_nonblocking(true).unwrap();
         Self {
             _root: root,
             layout,
@@ -85,20 +115,36 @@ impl Fixture {
         self.other_listener.local_addr().unwrap().port()
     }
 
-    fn run_unconfined(probe: Probe) -> Result<Report, String> {
+    fn drain_other_listener_connections(&self) -> usize {
+        let mut accepted = 0_usize;
+        loop {
+            match self.other_listener.accept() {
+                Ok(_) => accepted += 1,
+                Err(error) => match error.kind() {
+                    // On Winsock, a peer that completes the TCP handshake and
+                    // closes before `accept()` dequeues it can surface as
+                    // `WSAECONNRESET` / `WSAECONNABORTED`; count it as a
+                    // completed connection and continue draining.
+                    ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted => accepted += 1,
+                    ErrorKind::Interrupted => {}
+                    ErrorKind::WouldBlock => return accepted,
+                    _ => panic!("other_listener.accept() failed unexpectedly: {error}"),
+                },
+            }
+        }
+    }
+
+    fn unconfined_command(probe: Probe) -> Command {
         let request = Request {
             probe,
             parent_pid: Some(std::process::id()),
         };
-        let output = Command::new(super::child_probe())
-            .arg(serde_json::to_string(&request).unwrap())
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        decode_output(&output)
+        let mut cmd = Command::new(super::child_probe());
+        cmd.arg(serde_json::to_string(&request).unwrap());
+        cmd
     }
 
-    fn run_confined(&self, probe: Probe) -> Result<Report, String> {
+    fn confined_command(&self, probe: Probe) -> Command {
         let request = Request {
             probe,
             parent_pid: Some(std::process::id()),
@@ -113,32 +159,237 @@ impl Fixture {
             windows_broker: None,
             reduced_confinement: false,
         };
-        let output = Command::new(super::child_probe())
-            .arg(SHIM_COMMAND)
+        let mut cmd = Command::new(super::child_probe());
+        cmd.arg(SHIM_COMMAND)
             .env_clear()
-            .env(LAUNCH_VARIABLE, serde_json::to_string(&launch).unwrap())
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        decode_output(&output)
+            .env(LAUNCH_VARIABLE, serde_json::to_string(&launch).unwrap());
+        cmd
+    }
+
+    fn run_unconfined(probe: Probe) -> ProbeRun {
+        run_probe_command(Self::unconfined_command(probe))
+    }
+
+    fn run_confined(&self, probe: Probe) -> ProbeRun {
+        run_probe_command(self.confined_command(probe))
+    }
+
+    fn run_unconfined_operation(operation: WindowsOperation, port: Option<u16>) -> ProbeRun {
+        let probe = Probe::Operation { operation, port };
+        let cmd = Self::unconfined_command(probe);
+        match operation {
+            WindowsOperation::NetworkInbound => run_host_tcp_inbound_probe(cmd),
+            WindowsOperation::NetworkBind => run_host_udp_bind_probe(cmd),
+            _ => run_probe_command(cmd),
+        }
+    }
+
+    fn run_confined_operation(&self, operation: WindowsOperation, port: Option<u16>) -> ProbeRun {
+        let probe = Probe::Operation { operation, port };
+        let cmd = self.confined_command(probe);
+        match operation {
+            WindowsOperation::NetworkInbound => run_host_tcp_inbound_probe(cmd),
+            WindowsOperation::NetworkBind => run_host_udp_bind_probe(cmd),
+            _ => run_probe_command(cmd),
+        }
     }
 }
 
-fn decode_output(output: &std::process::Output) -> Result<Report, String> {
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-    let suffix = if stderr.is_empty() {
-        String::new()
-    } else {
-        format!(" (stderr: {stderr})")
+fn run_probe_command(mut cmd: Command) -> ProbeRun {
+    let output = cmd.stdin(Stdio::null()).output().unwrap();
+    decode_status_and_stderr(output.status, &output.stderr, None)
+}
+
+fn spawn_with_stderr_drain(mut cmd: Command) -> (Child, std::thread::JoinHandle<Vec<u8>>) {
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr_pipe = child.stderr.take().unwrap();
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf);
+        buf
+    });
+    (child, stderr_reader)
+}
+
+fn finish_spawned_probe(
+    mut child: Child,
+    stderr_reader: std::thread::JoinHandle<Vec<u8>>,
+    note: Option<String>,
+) -> ProbeRun {
+    let status = child.wait().unwrap();
+    let stderr_bytes = stderr_reader.join().unwrap_or_default();
+    decode_status_and_stderr(status, &stderr_bytes, note)
+}
+
+struct ReadyProbe {
+    child: Child,
+    stderr_reader: std::thread::JoinHandle<Vec<u8>>,
+    stdin: ChildStdin,
+    _stdout: BufReader<ChildStdout>,
+    port: u16,
+}
+
+fn spawn_ready_probe(cmd: Command) -> Result<ReadyProbe, ProbeRun> {
+    let (mut child, stderr_reader) = spawn_with_stderr_drain(cmd);
+    let stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let read_len = reader.read_line(&mut line).unwrap();
+    if read_len == 0 {
+        drop(stdin);
+        return Err(finish_spawned_probe(child, stderr_reader, None));
+    }
+    let Some(port) = parse_ready_line(&line) else {
+        drop(stdin);
+        return Err(finish_spawned_probe(
+            child,
+            stderr_reader,
+            Some(format!("unexpected probe stdout: {:?}", line.trim())),
+        ));
     };
-    let code = output
-        .status
+    Ok(ReadyProbe {
+        child,
+        stderr_reader,
+        stdin,
+        _stdout: reader,
+        port,
+    })
+}
+
+fn run_host_tcp_inbound_probe(cmd: Command) -> ProbeRun {
+    let ReadyProbe {
+        child,
+        stderr_reader,
+        mut stdin,
+        _stdout,
+        port,
+    } = match spawn_ready_probe(cmd) {
+        Ok(ready) => ready,
+        Err(run) => return run,
+    };
+    let target = SocketAddr::from(([127, 0, 0, 1], port));
+    match TcpStream::connect_timeout(&target, HOST_INBOUND_CONNECT_TIMEOUT) {
+        Ok(stream) => {
+            // Keep the host TCP stream open while the probe accepts and exits.
+            let run = finish_spawned_probe(
+                child,
+                stderr_reader,
+                Some("tcp connect succeeded".to_owned()),
+            );
+            drop(stream);
+            drop(stdin);
+            run
+        }
+        Err(error) if is_inbound_connect_blocked(&error) => {
+            let _ = stdin.write_all(&[HOST_BLOCKED_SIGNAL]);
+            let _ = stdin.flush();
+            drop(stdin);
+            finish_spawned_probe(
+                child,
+                stderr_reader,
+                Some(format!(
+                    "tcp connect blocked (raw_os_error={:?}, kind={:?}): {error}",
+                    error.raw_os_error(),
+                    error.kind(),
+                )),
+            )
+        }
+        Err(error) => {
+            drop(stdin);
+            finish_spawned_probe(
+                child,
+                stderr_reader,
+                Some(format!(
+                    "tcp connect failed unexpectedly (raw_os_error={:?}, kind={:?}): {error}",
+                    error.raw_os_error(),
+                    error.kind(),
+                )),
+            )
+        }
+    }
+}
+
+fn run_host_udp_bind_probe(cmd: Command) -> ProbeRun {
+    let ReadyProbe {
+        mut child,
+        stderr_reader,
+        mut stdin,
+        _stdout,
+        port,
+    } = match spawn_ready_probe(cmd) {
+        Ok(ready) => ready,
+        Err(run) => return run,
+    };
+    let sender = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+    let target = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut send_error = None;
+    let mut exited_early = false;
+    for _ in 0..HOST_UDP_SEND_ATTEMPTS {
+        if let Err(error) = sender.send_to(b"goodfetch-udp-probe", target) {
+            send_error = Some(error);
+            break;
+        }
+        std::thread::sleep(HOST_UDP_SEND_INTERVAL);
+        if child.try_wait().unwrap().is_some() {
+            exited_early = true;
+            break;
+        }
+    }
+    if let Some(error) = send_error {
+        drop(stdin);
+        return finish_spawned_probe(
+            child,
+            stderr_reader,
+            Some(format!(
+                "udp send_to failed (raw_os_error={:?}, kind={:?}): {error}",
+                error.raw_os_error(),
+                error.kind(),
+            )),
+        );
+    }
+    if !exited_early {
+        std::thread::sleep(HOST_UDP_SETTLE);
+        let _ = stdin.write_all(&[HOST_BLOCKED_SIGNAL]);
+        let _ = stdin.flush();
+    }
+    drop(stdin);
+    finish_spawned_probe(
+        child,
+        stderr_reader,
+        Some(if exited_early {
+            "udp probe exited before block signal".to_owned()
+        } else {
+            "udp datagrams blocked".to_owned()
+        }),
+    )
+}
+
+fn decode_status_and_stderr(
+    status: ExitStatus,
+    stderr_bytes: &[u8],
+    note: Option<String>,
+) -> ProbeRun {
+    let stderr = String::from_utf8_lossy(stderr_bytes).trim().to_owned();
+    let report = status
         .code()
-        .ok_or_else(|| format!("ended without a report: {}{suffix}", output.status))?;
-    u8::try_from(code)
-        .ok()
-        .and_then(Report::of_status)
-        .ok_or_else(|| format!("status {code} is no report{suffix}"))
+        .ok_or_else(|| format!("ended without a report: {status}"))
+        .and_then(|code| {
+            u8::try_from(code)
+                .ok()
+                .and_then(Report::of_status)
+                .ok_or_else(|| format!("status {code} is no report"))
+        });
+    ProbeRun {
+        report,
+        stderr,
+        note,
+    }
 }
 
 /// Covers: story:7-105
@@ -147,39 +398,54 @@ fn every_windows_probe_at_none_passes_unconfined_then_refuses_under_appcontainer
     let table = WindowsProbeTable::read(committed_probes(NetworkLevel::None).unwrap()).unwrap();
     let fixture = Fixture::new(&table);
 
-    let mechanism = fixture.run_confined(Probe::Mechanism).unwrap();
+    let mechanism = fixture.run_confined(Probe::Mechanism);
     assert_eq!(
-        mechanism,
-        Report::Mechanism(Mechanism::AppContainer),
-        "expected AppContainer mechanism at none"
+        mechanism.report,
+        Ok(Report::Mechanism(Mechanism::AppContainer)),
+        "expected AppContainer mechanism at none: {}",
+        mechanism.format_detail()
     );
 
     let mut failures = Vec::new();
     for case in &table.operation {
         let port =
             (case.operation == WindowsOperation::NetworkOutboundIp).then(|| fixture.other_port());
-        let make = || Probe::Operation {
-            operation: case.operation,
-            port,
-        };
-        let unconfined = Fixture::run_unconfined(make());
-        if unconfined != Ok(Report::Outcome(case.unconfined)) {
+        let unconfined = Fixture::run_unconfined_operation(case.operation, port);
+        if unconfined.report != Ok(Report::Outcome(case.unconfined)) {
             failures.push(format!(
-                "{}: unconfined expected {:?}, got {:?}",
+                "{}: unconfined expected {:?}, got {}",
                 case.rule,
                 Report::Outcome(case.unconfined),
-                unconfined
+                unconfined.format_detail()
             ));
             continue;
         }
-        let confined = fixture.run_confined(make());
-        if confined != Ok(Report::Outcome(case.confined)) {
+        if case.operation == WindowsOperation::NetworkOutboundIp {
+            let received = fixture.drain_other_listener_connections();
+            if received == 0 {
+                failures.push(format!(
+                    "{}: unconfined positive control reported ok but host listener accepted 0 connections",
+                    case.rule
+                ));
+                continue;
+            }
+        }
+        let confined = fixture.run_confined_operation(case.operation, port);
+        if confined.report != Ok(Report::Outcome(case.confined)) {
             failures.push(format!(
-                "{}: confined expected {:?}, got {:?}",
+                "{}: confined expected {:?}, got {}",
                 case.rule,
                 Report::Outcome(case.confined),
-                confined
+                confined.format_detail()
             ));
+        } else if case.operation == WindowsOperation::NetworkOutboundIp {
+            let leaked = fixture.drain_other_listener_connections();
+            if leaked > 0 {
+                failures.push(format!(
+                    "{}: confined probe leaked {leaked} TCP connection(s) to host listener",
+                    case.rule
+                ));
+            }
         }
     }
 
@@ -190,22 +456,22 @@ fn every_windows_probe_at_none_passes_unconfined_then_refuses_under_appcontainer
             path: path.clone(),
         };
         let unconfined = Fixture::run_unconfined(make());
-        if unconfined != Ok(Report::Outcome(case.unconfined)) {
+        if unconfined.report != Ok(Report::Outcome(case.unconfined)) {
             failures.push(format!(
-                "{}: unconfined expected {:?}, got {:?}",
+                "{}: unconfined expected {:?}, got {}",
                 case.rule,
                 Report::Outcome(case.unconfined),
-                unconfined
+                unconfined.format_detail()
             ));
             continue;
         }
         let confined = fixture.run_confined(make());
-        if confined != Ok(Report::Outcome(case.appcontainer)) {
+        if confined.report != Ok(Report::Outcome(case.appcontainer)) {
             failures.push(format!(
-                "{}: confined expected {:?}, got {:?}",
+                "{}: confined expected {:?}, got {}",
                 case.rule,
                 Report::Outcome(case.appcontainer),
-                confined
+                confined.format_detail()
             ));
         }
     }

@@ -133,9 +133,21 @@ class _StreamTransport:
         return None
 
 
-def clean_collie_env(home: Path) -> dict[str, str]:
-    """Return a child environment stripped of inherited `GOODFETCH_*` variables."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GOODFETCH_")}
+def clean_collie_env(
+    home: Path,
+    source_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Return a child environment stripped of inherited `GOODFETCH_*` variables.
+
+    Preserves a non-empty `GOODFETCH_BROWSERS_PATH` so `goodfetch-collie` can
+    use a pre-populated Browser cache while stripping other `GOODFETCH_*`
+    variables that could trigger `setting_unknown`.
+    """
+    inherited = os.environ if source_env is None else source_env
+    env = {k: v for k, v in inherited.items() if not k.startswith("GOODFETCH_")}
+    browsers_path = inherited.get("GOODFETCH_BROWSERS_PATH")
+    if browsers_path:
+        env["GOODFETCH_BROWSERS_PATH"] = browsers_path
     env["GOODFETCH_HOME"] = str(home)
     return env
 

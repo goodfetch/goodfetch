@@ -141,6 +141,17 @@ impl Cell {
                 .is_some_and(|rest| rest.starts_with(' '))
     }
 
+    /// Whether `name` is the cell's primary test job (the unsharded cell job
+    /// named `self.key()`, or one of its `<cell> shard <k>/<n>` test shards),
+    /// as opposed to a build handoff or auxiliary job (`build`, `asan`,
+    /// `docs-site`, `perf`, `skew`, `ubuntu-22.04`, `deploy smoke`, `visual`).
+    pub(crate) fn is_primary_test_job(self, name: &str) -> bool {
+        name == self.key()
+            || name
+                .strip_prefix(self.key())
+                .is_some_and(|rest| rest.starts_with(" shard "))
+    }
+
     /// The name of the JUnit artifact the cell's job uploads (TESTING.md,
     /// Sharding, caching and reports), which the results store reads as the
     /// cell's configuration.
@@ -183,28 +194,27 @@ mod tests {
     use super::*;
 
     /// The workflow uploads each cell's JUnit files under the artifact name
-    /// the results store reads the cell's configuration from: a Linux
-    /// cell's job names it from its matrix entry's `cell`, the cell's key.
+    /// the results store reads the cell's configuration from.
     #[rstest::rstest]
     #[case::linux_x64_gnu(
         Cell::LinuxX64Gnu,
         "junit-release-dispatch-linux-x64-gnu-1",
-        "name: junit-release-dispatch-${{ matrix.cell }}-1"
+        "name: junit-release-dispatch-linux-x64-gnu-1"
     )]
     #[case::linux_x64_musl(
         Cell::LinuxX64Musl,
         "junit-release-dispatch-linux-x64-musl-1",
-        "name: junit-release-dispatch-${{ matrix.cell }}-1"
+        "name: junit-release-dispatch-linux-x64-musl-1"
     )]
     #[case::linux_arm64_gnu(
         Cell::LinuxArm64Gnu,
         "junit-release-dispatch-linux-arm64-gnu-1",
-        "name: junit-release-dispatch-${{ matrix.cell }}-1"
+        "name: junit-release-dispatch-linux-arm64-gnu-1"
     )]
     #[case::linux_arm64_musl(
         Cell::LinuxArm64Musl,
         "junit-release-dispatch-linux-arm64-musl-1",
-        "name: junit-release-dispatch-${{ matrix.cell }}-1"
+        "name: junit-release-dispatch-linux-arm64-musl-1"
     )]
     #[case::windows_x64(
         Cell::WindowsX64,

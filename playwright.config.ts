@@ -47,6 +47,9 @@ const docsSiteBuild = new RegExp(`^${root}/website/tests/build\\.setup\\.ts$`);
 const docsSiteLinks = new RegExp(`^${root}/website/tests/links\\.spec\\.ts$`);
 const docsSiteAxe = new RegExp(`^${root}/website/tests/pages-axe\\.spec\\.ts$`);
 const docsSitePrebuilt = process.env["GOODFETCH_DOCS_SITE_PREBUILT"] === "1";
+const excludeDocsSite =
+  process.env["GOODFETCH_EXCLUDE_DOCS_SITE"] === "1" &&
+  process.env["GOODFETCH_TEST_SUITE"] === "release";
 const docsAxeSeparate =
   process.env["GOODFETCH_DOCS_AXE_SEPARATE"] === "1" &&
   process.env["GOODFETCH_TEST_SUITE"] !== "release";
@@ -97,7 +100,7 @@ const releaseProjects: ServedProject[] =
           testIgnore: [...ignored, PLAYWRIGHT_VISUAL_TESTS, docsSiteTests],
           use: { locale: "tr-TR", timezoneId: "Asia/Kathmandu" },
         },
-        ...docsSiteProjects(["firefox", "webkit"]),
+        ...(excludeDocsSite ? [] : docsSiteProjects(["firefox", "webkit"])),
       ]
     : [];
 
@@ -145,10 +148,10 @@ const config: PlaywrightTestConfig<ServedOptions> = defineConfig<ServedOptions>(
   updateSnapshots: visual.updateSnapshots,
   projects: [
     { name: "default", testIgnore: [...ignored, PLAYWRIGHT_VISUAL_TESTS, docsSiteTests] },
-    ...(docsSitePrebuilt
+    ...(docsSitePrebuilt || excludeDocsSite
       ? []
       : [{ name: "docs-site-build", testDir: "website/tests", testMatch: docsSiteBuild }]),
-    ...docsSiteProjects(["chromium"]),
+    ...(excludeDocsSite ? [] : docsSiteProjects(["chromium"])),
     ...releaseProjects,
     ...liveProjects,
     ...visual.projects,

@@ -165,7 +165,7 @@ export function makeTraceHome(
   return {
     home,
     cleanup: () => {
-      fs.rmSync(home, { recursive: true, force: true });
+      fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     },
   };
 }
@@ -266,17 +266,19 @@ export async function startCollieHttp(
   const token = startup["token"];
 
   const close = async (): Promise<void> => {
-    child.kill("SIGTERM");
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(() => {
-        child.kill("SIGKILL");
-        resolve();
-      }, 3_000);
-      child.once("exit", () => {
-        clearTimeout(timer);
-        resolve();
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGTERM");
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          child.kill("SIGKILL");
+          resolve();
+        }, 3_000);
+        child.once("exit", () => {
+          clearTimeout(timer);
+          resolve();
+        });
       });
-    });
+    }
     cleanup();
   };
 

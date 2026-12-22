@@ -89,10 +89,48 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** Resolves the pinned `mcp-inspector` CLI binary inside `conformance/mcp/node_modules`. */
-export function inspectorBinPath(): string {
+export interface InspectorLaunch {
+  readonly command: string;
+  readonly args: readonly string[];
+}
+
+/**
+ * Resolves the pinned `mcp-inspector` CLI launcher entrypoint inside
+ * `conformance/mcp/node_modules`. Resolving the package's JS `bin` entrypoint
+ * lets {@link inspectorLaunch} run it directly with `process.execPath`,
+ * avoiding Windows Node 24/26 `spawn EINVAL` on `.cmd` shims (CVE-2024-27980)
+ * and `cmd.exe` quoting hazards on JSON `--tool-arg` flags.
+ */
+export function inspectorBinPath(conformanceDir: string = MCP_CONFORMANCE_DIR): string {
+  const pkgDir = path.join(conformanceDir, "node_modules", "@modelcontextprotocol", "inspector");
+  const pkgJsonPath = path.join(pkgDir, "package.json");
+  if (fs.existsSync(pkgJsonPath)) {
+    const pkg = parseJsonOutput(fs.readFileSync(pkgJsonPath, "utf8"));
+    const bin = pkg?.["bin"];
+    const rel =
+      typeof bin === "string"
+        ? bin
+        : isRecord(bin) && typeof bin["mcp-inspector"] === "string"
+          ? bin["mcp-inspector"]
+          : undefined;
+    if (rel !== undefined && rel.length > 0) {
+      return path.resolve(pkgDir, rel);
+    }
+  }
   const ext = process.platform === "win32" ? ".cmd" : "";
-  return path.join(MCP_CONFORMANCE_DIR, "node_modules", ".bin", `mcp-inspector${ext}`);
+  return path.join(conformanceDir, "node_modules", ".bin", `mcp-inspector${ext}`);
+}
+
+/** Builds the `spawn` command + prefix args for `mcp-inspector`. */
+export function inspectorLaunch(
+  conformanceDir: string = MCP_CONFORMANCE_DIR,
+  execPath: string = process.execPath,
+): InspectorLaunch {
+  const entry = inspectorBinPath(conformanceDir);
+  if (/\.[cm]?js$/i.test(entry)) {
+    return { command: execPath, args: [entry] };
+  }
+  return { command: entry, args: [] };
 }
 
 /** Resolves the commit's built binary for a Product (`GOODFETCH_TEST_TOOLS` first). */
@@ -315,11 +353,11 @@ async function execInspector(
   inspectorArgs: readonly string[],
   env: Record<string, string>,
 ): Promise<ExecResult> {
-  const bin = inspectorBinPath();
+  const launch = inspectorLaunch();
   return new Promise<ExecResult>((resolve, reject) => {
     const child = spawn(
-      bin,
-      ["--cli", "--format", "json", "--stored-auth-only", ...inspectorArgs],
+      launch.command,
+      [...launch.args, "--cli", "--format", "json", "--stored-auth-only", ...inspectorArgs],
       {
         cwd: REPO_ROOT,
         env,

@@ -15,7 +15,7 @@ interface Page {
 describe("paged and followed streams", () => {
   test("starts the first read synchronously during Sequence construction before any microtask", async () => {
     const events: string[] = [];
-    let resolvePage!: (page: Page) => void;
+    const firstPage = Promise.withResolvers<Page>();
     let take: (() => number | undefined) | undefined;
 
     const sequence = new Sequence<number>({
@@ -24,9 +24,7 @@ describe("paged and followed streams", () => {
           {
             read: (after) => {
               events.push(`read:${String(after)}`);
-              return new Promise<Page>((resolve) => {
-                resolvePage = resolve;
-              });
+              return firstPage.promise;
             },
             position: (page) => page.next,
             last: (page) => page.ended,
@@ -47,7 +45,7 @@ describe("paged and followed streams", () => {
     events.push("after-construct");
     expect(events).toEqual(["read:undefined", "after-construct"]);
 
-    resolvePage({ items: [10, 20], next: 2, ended: true });
+    firstPage.resolve({ items: [10, 20], next: 2, ended: true });
     const collected: number[] = [];
     for await (const item of sequence) {
       collected.push(item);
@@ -106,17 +104,14 @@ describe("paged and followed streams", () => {
 
   test("rejects with signal.reason when aborted while waiting for credits or after an in-flight read resolves", async () => {
     const stopWaiting = new AbortController();
-    let resolveFirst!: (page: Page) => void;
+    const firstPage = Promise.withResolvers<Page>();
     let takeWaiting: (() => number | undefined) | undefined;
 
     const waitingSeq = new Sequence<number>({
       open: (opened) => {
         const reading = paged<Page, number>(
           {
-            read: () =>
-              new Promise<Page>((resolve) => {
-                resolveFirst = resolve;
-              }),
+            read: () => firstPage.promise,
             position: (page) => page.next,
             last: (page) => page.ended,
             items: (page) => page.items,
@@ -133,7 +128,7 @@ describe("paged and followed streams", () => {
     });
 
     // Exhaust credits with a non-final page, then abort while idle with 0 credits.
-    resolveFirst({ items: [1], next: 1, ended: false });
+    firstPage.resolve({ items: [1], next: 1, ended: false });
     await Promise.resolve();
     const reason = new Error("stopped waiting");
     stopWaiting.abort(reason);
@@ -141,14 +136,14 @@ describe("paged and followed streams", () => {
 
     // Abort while an in-flight read ignores the signal and resolves with a non-final page exhausting credits.
     const stopInFlight = new AbortController();
-    let resolveInFlight!: (page: Page) => void;
+    const inFlight = Promise.withResolvers<{
+      readonly v: number;
+      readonly pos: number;
+      readonly last: boolean;
+    }>();
     const raw = followed<{ readonly v: number; readonly pos: number; readonly last: boolean }>(
       {
-        read: () =>
-          new Promise((resolve) => {
-            resolveInFlight = (page) =>
-              resolve({ v: page.items[0] ?? 0, pos: page.next, last: page.ended });
-          }),
+        read: () => inFlight.promise,
         position: (value) => value.pos,
         last: (value) => value.last,
       },
@@ -157,7 +152,7 @@ describe("paged and followed streams", () => {
     raw.stream.grant(1);
     const inFlightReason = new Error("aborted in flight");
     stopInFlight.abort(inFlightReason);
-    resolveInFlight({ items: [42], next: 1, ended: false });
+    inFlight.resolve({ v: 42, pos: 1, last: false });
     await expect(raw.stream.result).rejects.toBe(inFlightReason);
   });
 

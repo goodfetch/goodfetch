@@ -259,31 +259,37 @@ function parseTscDiagnostics(output: string): {
   return { diagnostics, unexpectedLines };
 }
 
-/** Optional platform/realpath overrides for {@link isOwnedDiagnosticFile} unit tests. */
-export interface OwnedDiagnosticPathOptions {
-  readonly platform?: NodeJS.Platform | undefined;
+/** Inputs for {@link isOwnedDiagnosticFile}. */
+export interface OwnedDiagnosticFileOptions {
+  readonly rawPath: string;
+  readonly projectDir: string;
+  readonly realProjectDir: string;
+  readonly platform?: NodeJS.Platform;
   readonly resolveRealPath?: ((filePath: string) => string) | undefined;
 }
 
 function normalizePathForCompare(filePath: string, platform: NodeJS.Platform): string {
   const slashes = filePath.replaceAll("\\", "/");
-  return platform === "win32" ? slashes.toLowerCase() : slashes;
+  if (platform === "win32") {
+    return slashes
+      .replace(/^\/\/\?\/UNC\//i, "//")
+      .replace(/^\/\/\?\//, "")
+      .toLowerCase();
+  }
+  return slashes;
 }
 
 /**
  * Reports whether a `tsc` diagnostic file path belongs to the isolated
  * consumer (`consumer.ts`) or any staged `@goodfetch/*` declaration under
  * `projectDir` / `realProjectDir`, handling Windows 8.3 short paths
- * (`RUNNER~1` vs `runneradmin`), drive-letter casing, and `/` vs `\` slashes.
+ * (`RUNNER~1` vs `runneradmin`), verbatim prefixes (`\\?\` / `\\?\UNC\`),
+ * drive-letter casing, and `/` vs `\` slashes.
  */
-export function isOwnedDiagnosticFile(
-  rawPath: string,
-  projectDir: string,
-  realProjectDir: string,
-  options: OwnedDiagnosticPathOptions = {},
-): boolean {
+export function isOwnedDiagnosticFile(options: OwnedDiagnosticFileOptions): boolean {
+  const { rawPath, projectDir, realProjectDir } = options;
   const platform = options.platform ?? process.platform;
-  const resolveRealPath = options.resolveRealPath ?? realpathSync;
+  const resolveRealPath = options.resolveRealPath ?? realpathSync.native;
   const pathImpl = platform === "win32" ? win32 : posix;
 
   const normalizedRel = normalizePathForCompare(rawPath, platform).replace(/^\.\//, "");
@@ -291,8 +297,14 @@ export function isOwnedDiagnosticFile(
     return true;
   }
 
-  const candidateBases =
-    realProjectDir === projectDir ? [projectDir] : [projectDir, realProjectDir];
+  const candidateBases = new Set<string>([projectDir, realProjectDir]);
+  for (const base of [projectDir, realProjectDir]) {
+    try {
+      candidateBases.add(resolveRealPath(base));
+    } catch {
+      // Base may be synthetic in unit tests or unavailable on disk.
+    }
+  }
   const candidates = new Set<string>();
   for (const base of candidateBases) {
     const absPath = pathImpl.resolve(base, rawPath);
@@ -355,10 +367,11 @@ function verifyOwnedDeclarations(projectDir: string, tsconfigPath: string): void
     .filter((part) => part.length > 0)
     .join("\n");
   const { diagnostics, unexpectedLines } = parseTscDiagnostics(combined);
-  const realProjectDir = realpathSync(projectDir);
+  const realProjectDir = realpathSync.native(projectDir);
   const owned = diagnostics.filter(
     (diag) =>
-      diag.file === undefined || isOwnedDiagnosticFile(diag.file, projectDir, realProjectDir),
+      diag.file === undefined ||
+      isOwnedDiagnosticFile({ rawPath: diag.file, projectDir, realProjectDir }),
   );
 
   if (owned.length > 0) {
@@ -386,7 +399,7 @@ export function compileIsolatedConsumer(
   projectDir: string,
   options?: CompileIsolatedConsumerOptions,
 ): void {
-  const canonicalProjectDir = realpathSync(projectDir);
+  const canonicalProjectDir = realpathSync.native(projectDir);
   const tsconfigPath = join(canonicalProjectDir, "tsconfig.json");
   writeFileSync(
     tsconfigPath,
@@ -428,7 +441,7 @@ export function compileIsolatedConsumer(
 export function runIsolatedLowestPeerConsumer(
   spec: IsolatedLowestPeerSpec,
 ): IsolatedConsumerResult {
-  const tempDir = realpathSync(
+  const tempDir = realpathSync.native(
     mkdtempSync(join(tmpdir(), `goodfetch-lowest-${spec.product}-${spec.adapter}-`)),
   );
   try {

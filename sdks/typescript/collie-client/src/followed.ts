@@ -67,12 +67,11 @@ export function paged<Page, Item>(
   let settled = false;
   const signal = options.signal;
 
-  let resolveResult!: (value: unknown) => void;
-  let rejectResult!: (error: unknown) => void;
-  const result = new Promise<unknown>((resolve, reject) => {
-    resolveResult = resolve;
-    rejectResult = reject;
-  });
+  const {
+    promise: result,
+    resolve: resolveResult,
+    reject: rejectResult,
+  } = Promise.withResolvers<unknown>();
 
   const finish = (
     outcome:

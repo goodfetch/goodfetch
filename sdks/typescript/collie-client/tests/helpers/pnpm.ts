@@ -22,19 +22,41 @@ export interface PnpmInvocation {
 export interface ResolvePnpmOptions {
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly execPath?: string | undefined;
-  readonly platform?: string | undefined;
+  readonly platform?: NodeJS.Platform;
 }
 
 const NODE_SCRIPT_EXTENSIONS: ReadonlySet<string> = new Set([".js", ".cjs", ".mjs"]);
+const WIN32_DIRECT_EXTENSIONS: ReadonlySet<string> = new Set([".exe", ".com"]);
 const WIN32_SHELL_EXTENSIONS: ReadonlySet<string> = new Set([".cmd", ".bat"]);
+const WIN32_NEEDS_QUOTING_RE = /[\s"&|<>^()=,;%!]/;
+const WIN32_SPECIAL_TOKEN_RE = /(\\*)"|([%!])/g;
+
+function lookupEnvCaseInsensitive(
+  env: Readonly<Record<string, string | undefined>>,
+  name: string,
+): string | undefined {
+  const direct = env[name];
+  if (direct !== undefined) {
+    return direct;
+  }
+  const target = name.toLowerCase();
+  for (const [key, value] of Object.entries(env)) {
+    if (value !== undefined && key.toLowerCase() === target) {
+      return value;
+    }
+  }
+  return undefined;
+}
 
 /**
  * Resolves how to execute `pnpm` with `args` across POSIX and Windows:
  * - Prefers `npm_execpath` when it names a `pnpm` binary or Node script (set by
  *   `pnpm exec` / `pnpm run`), running `.js`/`.cjs`/`.mjs` directly through
  *   `process.execPath` with no shell.
- * - Falls back to `pnpm` (`shell: true` on `win32` so `PATHEXT` resolves both
- *   `pnpm.exe` and `pnpm.cmd`) when invoked outside `pnpm`.
+ * - On `win32`, restricts `shell: false` direct execution to `.exe`/`.com`,
+ *   uses `shell: true` for `.cmd`/`.bat`, and falls back to `pnpm` with
+ *   `shell: true` for extensionless or `.ps1` shims (or when `npm_execpath` is
+ *   unset) so `PATHEXT` resolves `pnpm.exe` or `pnpm.cmd`.
  */
 export function resolvePnpmInvocation(
   args: readonly string[],
@@ -44,7 +66,8 @@ export function resolvePnpmInvocation(
   const env = options.env ?? process.env;
   const execPath = options.execPath ?? process.execPath;
   const pathImpl = platform === "win32" ? win32 : posix;
-  const npmExecPath = env["npm_execpath"];
+  const npmExecPath =
+    platform === "win32" ? lookupEnvCaseInsensitive(env, "npm_execpath") : env["npm_execpath"];
 
   if (
     npmExecPath !== undefined &&
@@ -55,10 +78,15 @@ export function resolvePnpmInvocation(
     if (NODE_SCRIPT_EXTENSIONS.has(ext)) {
       return { command: execPath, args: [npmExecPath, ...args], shell: false };
     }
-    if (platform === "win32" && WIN32_SHELL_EXTENSIONS.has(ext)) {
+    if (platform !== "win32") {
+      return { command: npmExecPath, args: [...args], shell: false };
+    }
+    if (WIN32_DIRECT_EXTENSIONS.has(ext)) {
+      return { command: npmExecPath, args: [...args], shell: false };
+    }
+    if (WIN32_SHELL_EXTENSIONS.has(ext)) {
       return { command: npmExecPath, args: [...args], shell: true };
     }
-    return { command: npmExecPath, args: [...args], shell: false };
   }
 
   return {
@@ -68,12 +96,47 @@ export function resolvePnpmInvocation(
   };
 }
 
-/** Quotes an argument for Windows `cmd.exe` when `shell: true` is required. */
+function quoteWindowsSegment(segment: string): string {
+  const escapedTrailing = segment.replace(/\\+$/, (slashes) => `${slashes}${slashes}`);
+  return `"${escapedTrailing}"`;
+}
+
+/**
+ * Quotes and escapes an argument for Windows `cmd.exe` + `CommandLineToArgvW`
+ * when `shell: true` is required. Rejects CR, LF, and NUL characters.
+ */
 export function quoteWindowsShellArg(arg: string): string {
-  if (arg.length > 0 && !/[\s"&|<>^()]/.test(arg)) {
+  if (/[\r\n\0]/.test(arg)) {
+    throw new RangeError("Windows shell argument cannot contain CR, LF, or NUL characters");
+  }
+  if (arg.length === 0) {
+    return '""';
+  }
+  if (!WIN32_NEEDS_QUOTING_RE.test(arg)) {
     return arg;
   }
-  return `"${arg.replaceAll('"', '\\"')}"`;
+
+  let out = "";
+  let cursor = 0;
+  for (const match of arg.matchAll(WIN32_SPECIAL_TOKEN_RE)) {
+    const index = match.index;
+    if (index > cursor) {
+      out += quoteWindowsSegment(arg.slice(cursor, index));
+    }
+    const slashesBeforeQuote = match[1];
+    const expansionChar = match[2];
+    if (expansionChar !== undefined) {
+      out += `^${expansionChar}`;
+    } else {
+      const slashes = slashesBeforeQuote ?? "";
+      out += `${slashes}${slashes}\\^"`;
+    }
+    cursor = index + match[0].length;
+  }
+  if (cursor < arg.length) {
+    out += quoteWindowsSegment(arg.slice(cursor));
+  }
+  return out;
 }
 
 /** Runs `pnpm` synchronously with `args`, returning UTF-8 output when `encoding` is a string encoding. */

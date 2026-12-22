@@ -7,7 +7,7 @@ use std::process::ExitCode;
 // Foxhound's executable entry intentionally mirrors Collie's `main.rs` bootstrap
 // with Foxhound's own composition and command tables (ADRs 0087 and 0090).
 // jscpd:ignore-start
-use goodfetch_collie::executable::{BuildInfo, Start, main as start};
+use goodfetch_collie::executable::{BuildInfo, Start, main_with_inherited_environment as start};
 use goodfetch_engine::heap::Counting;
 use goodfetch_protocol::catalog::Product;
 

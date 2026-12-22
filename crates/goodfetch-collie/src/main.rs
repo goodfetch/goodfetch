@@ -4,7 +4,8 @@
 use std::process::ExitCode;
 
 use goodfetch_collie::executable::{
-    BuildInfo, DeployTemplates, OwnCommands, PluginSuites, Skills, Start, Starters, main as start,
+    BuildInfo, DeployTemplates, OwnCommands, PluginSuites, Skills, Start, Starters,
+    main_with_inherited_environment as start,
 };
 use goodfetch_engine::heap::Counting;
 use goodfetch_protocol::catalog::Product;

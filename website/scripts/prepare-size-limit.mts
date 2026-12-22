@@ -22,17 +22,12 @@ const hasBuiltSite =
 
 if (!hasBuiltSite) {
   const pnpmBuild = resolvePnpmCommand(["--filter", "@goodfetch/website", "run", "build:site"]);
-  const build = pnpmBuild.shell
-    ? spawnSync(pnpmBuild.command, {
-        cwd: repoRoot,
-        stdio: "inherit",
-        shell: true,
-      })
-    : spawnSync(pnpmBuild.command, [...pnpmBuild.args], {
-        cwd: repoRoot,
-        stdio: "inherit",
-        shell: false,
-      });
+  const build = spawnSync(pnpmBuild.command, pnpmBuild.args, {
+    cwd: repoRoot,
+    stdio: "inherit",
+    shell: false,
+    windowsVerbatimArguments: pnpmBuild.windowsVerbatimArguments,
+  });
   if (build.error !== undefined) {
     throw build.error;
   }

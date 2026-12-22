@@ -3,7 +3,7 @@
 // `docs/`, then every kept version, into `target/docs-site/build/`. A build
 // that fails, on a broken link or a page without its `.md` twin, fails this
 // setup, and the site's tests do not run.
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { test as setup } from "@playwright/test";
@@ -19,18 +19,19 @@ setup("build the docs site", () => {
     });
   }
   const pnpmBuild = resolvePnpmCommand(["--filter", "@goodfetch/website", "run", "build"]);
-  if (pnpmBuild.shell) {
-    execFileSync(pnpmBuild.command, {
-      cwd: root,
-      stdio: "inherit",
-      shell: true,
-    });
-  } else {
-    execFileSync(pnpmBuild.command, [...pnpmBuild.args], {
-      cwd: root,
-      stdio: "inherit",
-      shell: false,
-    });
+  const build = spawnSync(pnpmBuild.command, pnpmBuild.args, {
+    cwd: root,
+    stdio: "inherit",
+    shell: false,
+    windowsVerbatimArguments: pnpmBuild.windowsVerbatimArguments,
+  });
+  if (build.error !== undefined) {
+    throw build.error;
+  }
+  if (build.status !== 0) {
+    const detail =
+      build.signal !== null ? `signal ${build.signal}` : `exit status ${String(build.status)}`;
+    throw new Error(`pnpm website build failed (${detail})`);
   }
   // Inside a split non-Rust gate DAG (`S4`, spec #4312 / #4333), Vitest and
   // pytest may run concurrently with Playwright while reading/writing

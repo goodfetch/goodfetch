@@ -1,19 +1,14 @@
 // Cross-platform `pnpm` launcher resolution for website build setup and
 // scripts, avoiding Windows `spawnSync pnpm ENOENT`, `.cmd` `EINVAL`,
-// `cmd.exe` quoting hazards, and Node 24/26 `[DEP0190]` warnings.
+// `cmd.exe` quoting/registry hazards, and Node 24/26 `[DEP0190]` warnings.
 import { basename, extname } from "node:path";
 
-export type PnpmCommand =
-  | {
-      readonly shell: false;
-      readonly command: string;
-      readonly args: readonly string[];
-    }
-  | {
-      readonly shell: true;
-      readonly command: string;
-      readonly args: readonly [];
-    };
+export interface PnpmCommand {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly shell: false;
+  readonly windowsVerbatimArguments: boolean;
+}
 
 export interface ResolvePnpmCommandOptions {
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
@@ -27,6 +22,27 @@ const WINDOWS_SHELL_EXTENSIONS = new Set([".cmd", ".bat"]);
 const CMD_LINE_BREAK_OR_NUL = /[\0\r\n]/;
 const SAFE_BARE_CMD_NAME = /^[A-Za-z0-9_.-]+$/;
 const SAFE_CMD_ARG = /^[A-Za-z0-9_./:@+-]+$/;
+
+function lookupEnv(
+  env: Readonly<Record<string, string | undefined>>,
+  name: string,
+  platform: NodeJS.Platform,
+): string | undefined {
+  const exact = env[name];
+  if (exact !== undefined && exact.length > 0) {
+    return exact;
+  }
+  if (platform !== "win32") {
+    return undefined;
+  }
+  const target = name.toLowerCase();
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toLowerCase() === target && value !== undefined && value.length > 0) {
+      return value;
+    }
+  }
+  return undefined;
+}
 
 function assertCmdSafeText(value: string, label: string): void {
   if (CMD_LINE_BREAK_OR_NUL.test(value)) {
@@ -44,6 +60,9 @@ function quoteCmdExecutable(command: string): string {
   if (command.includes('"')) {
     throw new RangeError('pnpm command path cannot contain `"` when executed via cmd.exe');
   }
+  if (command.endsWith("\\")) {
+    throw new RangeError("pnpm command path cannot end with `\\` when executed via cmd.exe");
+  }
   if (SAFE_BARE_CMD_NAME.test(command)) {
     return command;
   }
@@ -51,10 +70,11 @@ function quoteCmdExecutable(command: string): string {
 }
 
 /**
- * Quotes an argument for a `.cmd`/`.bat` shim invoked via `cmd.exe /d /s /c`:
- * wraps unsafe tokens in double quotes (keeping spaces and `&|^<>(),;=`
- * literal across both `cmd.exe` parses), doubles embedded `"` and preceding
- * backslashes (UCRT + BatBadBut / CVE-2024-24576), and neutralizes `%VAR%`.
+ * Quotes an argument for a `.cmd`/`.bat` shim invoked via
+ * `cmd.exe /d /e:on /v:off /s /c`: wraps unsafe tokens in double quotes
+ * (keeping spaces, `!`, and `&|^<>(),;=` literal across both `cmd.exe`
+ * parses), doubles embedded `"` and preceding backslashes (UCRT + BatBadBut /
+ * CVE-2024-24576), and neutralizes `%VAR%`.
  */
 function quoteCmdArg(arg: string): string {
   assertCmdSafeText(arg, "pnpm argument");
@@ -83,12 +103,43 @@ function formatWindowsCmdLine(command: string, args: readonly string[]): string 
   return [quoteCmdExecutable(command), ...args.map(quoteCmdArg)].join(" ");
 }
 
+function resolveWindowsComSpec(env: Readonly<Record<string, string | undefined>>): string {
+  const comSpec = lookupEnv(env, "ComSpec", "win32");
+  if (comSpec === undefined) {
+    return "cmd.exe";
+  }
+  assertCmdSafeText(comSpec, "ComSpec");
+  return comSpec.replaceAll("/", "\\");
+}
+
 /**
- * Resolves `pnpm` for `execFileSync` / `spawnSync`, preferring the outer
+ * Builds a direct `cmd.exe` spawn (`shell: false`, `windowsVerbatimArguments: true`)
+ * matching `cross-spawn@7.1.2` and Rust `std/src/sys/args/windows.rs`: `/e:on`
+ * ensures `%cd:~,%` works even if registry disables command extensions, `/v:off`
+ * prevents `!VAR!` expansion even if registry enables delayed expansion, and
+ * `shell: false` eliminates Node 24/26 `[DEP0190]`.
+ */
+function buildWindowsCmdCommand(
+  batchCommand: string,
+  pnpmArgs: readonly string[],
+  env: Readonly<Record<string, string | undefined>>,
+): PnpmCommand {
+  const cmdLine = formatWindowsCmdLine(batchCommand, pnpmArgs);
+  return {
+    command: resolveWindowsComSpec(env),
+    args: ["/d", "/e:on", "/v:off", "/s", "/c", `"${cmdLine}"`],
+    shell: false,
+    windowsVerbatimArguments: true,
+  };
+}
+
+/**
+ * Resolves `pnpm` for `spawnSync` / `spawn`, preferring the outer
  * `npm_execpath` when running under `pnpm` (launching `.js`/`.cjs`/`.mjs`
  * entrypoints directly via Node, as `test-support/typescript/src/install.ts`
- * does) and falling back to a `cmd.exe`-quoted `pnpm.cmd` command line with
- * `shell: true` and `args: []` on `win32` (zero Node 24/26 `[DEP0190]`).
+ * does) and invoking `.cmd`/`.bat` shims or fallback `pnpm.cmd` directly via
+ * `cmd.exe /d /e:on /v:off /s /c` with `shell: false` and
+ * `windowsVerbatimArguments: true` on `win32`.
  */
 export function resolvePnpmCommand(
   pnpmArgs: readonly string[],
@@ -97,41 +148,53 @@ export function resolvePnpmCommand(
   const env = options.env ?? process.env;
   const execPath = options.execPath ?? process.execPath;
   const platform = options.platform ?? process.platform;
-  const npmExecPath = env["npm_execpath"];
+  const npmExecPath = lookupEnv(env, "npm_execpath", platform);
 
-  if (npmExecPath !== undefined && npmExecPath.length > 0) {
+  if (npmExecPath !== undefined && !npmExecPath.endsWith("/") && !npmExecPath.endsWith("\\")) {
     const base = basename(npmExecPath.replaceAll("\\", "/")).toLowerCase();
     if (base.startsWith("pnpm")) {
       const ext = extname(base);
       if (NODE_SCRIPT_EXTENSIONS.has(ext)) {
-        return { command: execPath, args: [npmExecPath, ...pnpmArgs], shell: false };
+        return {
+          command: execPath,
+          args: [npmExecPath, ...pnpmArgs],
+          shell: false,
+          windowsVerbatimArguments: false,
+        };
       }
       if (platform === "win32") {
         if (WINDOWS_EXE_EXTENSIONS.has(ext)) {
-          return { command: npmExecPath, args: [...pnpmArgs], shell: false };
+          return {
+            command: npmExecPath,
+            args: [...pnpmArgs],
+            shell: false,
+            windowsVerbatimArguments: false,
+          };
         }
         if (WINDOWS_SHELL_EXTENSIONS.has(ext)) {
-          return {
-            command: formatWindowsCmdLine(npmExecPath, pnpmArgs),
-            args: [],
-            shell: true,
-          };
+          return buildWindowsCmdCommand(npmExecPath.replaceAll("/", "\\"), pnpmArgs, env);
         }
         // Extensionless / POSIX shims (e.g. MSYS2/Git Bash `pnpm`) cannot be
         // executed directly by CreateProcessW or cmd.exe; fall through to
         // `pnpm.cmd` on PATH.
       } else {
-        return { command: npmExecPath, args: [...pnpmArgs], shell: false };
+        return {
+          command: npmExecPath,
+          args: [...pnpmArgs],
+          shell: false,
+          windowsVerbatimArguments: false,
+        };
       }
     }
   }
 
   if (platform === "win32") {
-    return {
-      command: formatWindowsCmdLine("pnpm.cmd", pnpmArgs),
-      args: [],
-      shell: true,
-    };
+    return buildWindowsCmdCommand("pnpm.cmd", pnpmArgs, env);
   }
-  return { command: "pnpm", args: [...pnpmArgs], shell: false };
+  return {
+    command: "pnpm",
+    args: [...pnpmArgs],
+    shell: false,
+    windowsVerbatimArguments: false,
+  };
 }

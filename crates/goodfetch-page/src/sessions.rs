@@ -70,6 +70,7 @@ use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::egress::CdpUrlOrigin;
 use goodfetch_engine::governor::{PageHold, Permit};
 use goodfetch_engine::lease::LeaseCheck;
+use goodfetch_engine::ledger::ChargeError;
 use goodfetch_engine::local_addresses::Unavailable;
 use goodfetch_engine::request_signing::{KeyError, RequestSigner};
 use goodfetch_engine::response_cache::Caching;
@@ -162,7 +163,7 @@ use crate::document_request::{DocumentRequest, Unread};
 use crate::egress_relay::{self, EgressRelay};
 use crate::emulation::{self, SessionEmulation};
 pub(crate) use crate::errors::page_closed;
-use crate::errors::{cancelled, invalid_transition};
+use crate::errors::{cancelled, invalid_transition, run_stopped};
 use crate::fingerprint_method::FingerprintPlan;
 use crate::hiding::SessionHiding;
 use crate::human_input;
@@ -1266,7 +1267,7 @@ impl StartingLend {
         if let Some(reservation) = self.reservation.take() {
             reservation
                 .await
-                .map_err(|error| unavailable(&self.session.run, &error, context))?;
+                .map_err(|error| unavailable_state(&self.session.run, &error, context))?;
         }
         let _ = self.session.was_lent.set(());
         Ok(())
@@ -1631,6 +1632,25 @@ pub(crate) fn unavailable(
         },
         context,
     )
+}
+
+/// The failure of a read or write of `run`'s state when the cause is a
+/// [`RunStateError`]: a clean Run stop that closed the writer after
+/// `write_last` raises [`run_stopped`] instead of `run_state_unavailable`
+/// (ADR 0113), while writer panics and storage/fencing errors still surface as
+/// `run_state_unavailable`.
+pub(crate) fn unavailable_state(
+    run: &BrowserRun,
+    error: &RunStateError,
+    context: &CallContext,
+) -> CallError {
+    if matches!(error, RunStateError::Closed)
+        && run.identity.owner().is_cancelled()
+        && run.state.is_stopped_cleanly()
+    {
+        return run_stopped(&run.identity);
+    }
+    unavailable(run, error, context)
 }
 
 /// Refuses to open a page whose value's lease ended, before any command
@@ -2358,15 +2378,34 @@ impl Sessions {
             // A `close()` while it opened abandoned the open (S3).
             _ => return Err(cancelled(CancelledBy::Program, ClosedValue::Session)),
         }
-        self.record(
-            run,
-            row,
-            (settings, open.own_source.as_ref()),
-            resolved,
-            open.machine_binding.as_deref(),
-            context,
-        )
-        .await?;
+        if let Err(error) = self
+            .record(
+                run,
+                row,
+                (settings, open.own_source.as_ref()),
+                resolved,
+                open.machine_binding.as_deref(),
+                context,
+            )
+            .await
+        {
+            let closing = matches!(
+                life.apply(SessionEvent::Close, None),
+                Ok(SessionEffect::AbandonOpen
+                    | SessionEffect::CloseChildren
+                    | SessionEffect::EndAttachAndClose)
+            );
+            self.release_borrowed_browser_key(open).await;
+            self.index.ended(session, open);
+            open.interception.close();
+            open.seat.close().await;
+            open.seat.release_provider_permit().await;
+            if closing {
+                let _ = life.apply(SessionEvent::ChildrenClosed, None);
+            }
+            open.owner.stop().await;
+            return Err(error);
+        }
         mark_opened_session(run, open, session).await;
         warn_gpc(run, session, gpc).await;
         warn_import(run, session, &resolved.opened, &self.pins).await;
@@ -4361,7 +4400,7 @@ impl Sessions {
     ) -> Result<(), CallError> {
         self.end_session_with(open, session, effect, &Ending::Closed(ClosedValue::Session))
             .await?
-            .map_err(|error| unavailable(&open.run, &error, context))
+            .map_err(|error| unavailable_state(&open.run, &error, context))
     }
 
     /// Ends the Session `open`, whose table answered `effect` to its
@@ -5675,7 +5714,7 @@ impl Sessions {
                     .map(drop)
             })
             .await
-            .map_err(|error| unavailable(run, &error, context))
+            .map_err(|error| unavailable_state(run, &error, context))
     }
 }
 
@@ -6211,7 +6250,10 @@ async fn open_proxy(
     } else {
         runs::usage(&run.charging, &run.state)
             .await
-            .map_err(|error| unavailable(run, &error, context))?
+            .map_err(|error| match error {
+                ChargeError::State(error) => unavailable_state(run, &error, context),
+                ChargeError::Refused(error) => unavailable(run, &error, context),
+            })?
             .limits
             .into_iter()
             .filter(|limit| limit.usage_kind == PROXY_BYTES)
@@ -6238,6 +6280,7 @@ async fn open_proxy(
 fn no_source(run: &Arc<BrowserRun>, error: RunKeyError, context: &CallContext) -> CallError {
     match error {
         RunKeyError::Secret(error) => secret_error(&error),
+        RunKeyError::State(error) => unavailable_state(run, &error, context),
         error => unavailable(run, &error, context),
     }
 }
@@ -6606,7 +6649,7 @@ async fn recorded_sessions(
             rows.collect::<rusqlite::Result<Vec<_>>>()
         })
         .await
-        .map_err(|error| unavailable(run, &error, context))
+        .map_err(|error| unavailable_state(run, &error, context))
 }
 
 /// The own settings `recorded`, as the run state of `run` holds them, of a

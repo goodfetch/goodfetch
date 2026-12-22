@@ -194,6 +194,48 @@ def test_python_runner_strips_ambient_goodfetch_env_and_omits_docs_origin(
     assert seen == {"GOODFETCH_HOME": str(tmp_path / "home")}
 
 
+def test_python_runner_preserves_host_path_when_override_is_empty(
+    tmp_path: Path,
+) -> None:
+    """An empty `PATH` in `env` keeps the host's `PATH`; a non-empty one overrides."""
+    host_path = os.environ.get("PATH", "")
+    assert host_path
+
+    sample_path = tmp_path / "check_path.py"
+    sample_path.write_text(
+        "\n".join(
+            [
+                "import json",
+                "import os",
+                "",
+                'if __name__ == "__main__":',
+                '    print(json.dumps(os.environ.get("PATH", "")))',
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    preserved = run_python_sample(
+        sample_path,
+        origin="http://127.0.0.1:43210",
+        work_dir=tmp_path / "work-empty-path",
+        cwd=REPO_ROOT,
+        env={"PATH": ""},
+    )
+    assert json.loads(preserved.stdout) == host_path
+
+    custom_path = str(tmp_path / "custom-bin")
+    overridden = run_python_sample(
+        sample_path,
+        origin="http://127.0.0.1:43210",
+        work_dir=tmp_path / "work-custom-path",
+        cwd=REPO_ROOT,
+        env={"PATH": custom_path},
+    )
+    assert json.loads(overridden.stdout) == custom_path
+
+
 def test_python_pytest_snippet_runs_without_clobbering_reports(
     tmp_path: Path,
 ) -> None:
@@ -237,6 +279,40 @@ def test_python_pytest_snippet_runs_without_clobbering_reports(
             work_dir=tmp_path / "work-fail",
             cwd=sentinel_dir,
         )
+
+
+def test_python_pytest_snippet_with_line_filename_runs_via_symlinked_work_dir(
+    tmp_path: Path,
+) -> None:
+    """Non-`test_*` snippets (`line_36.py`) collect via non-canonical work_dir."""
+    sentinel_dir = tmp_path / "repo"
+    sentinel_dir.mkdir()
+    sample_path = tmp_path / "line_36.py"
+    sample_path.write_text(
+        "\n".join(
+            [
+                "def test_extracted_snippet() -> None:",
+                f'    assert "{DOCS_ORIGIN_PLACEHOLDER}".startswith("http://127.0.0.1:")',
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    real_work = tmp_path / "real-work"
+    real_work.mkdir()
+    work_dir = tmp_path / "alias-work"
+    try:
+        work_dir.symlink_to(real_work, target_is_directory=True)
+    except OSError:
+        work_dir = real_work
+
+    result = run_python_sample(
+        sample_path,
+        origin="http://127.0.0.1:43210",
+        work_dir=work_dir,
+        cwd=sentinel_dir,
+    )
+    assert "1 passed" in result.stdout
 
 
 def test_materialize_sample_refuses_online_origin(tmp_path: Path) -> None:

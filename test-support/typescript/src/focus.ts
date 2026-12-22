@@ -12,8 +12,10 @@
 // which the page sees as `document.hasFocus()` turning false (or `window`
 // firing `blur` on headless Firefox, where `document.hasFocus()` stays true).
 // Focus on the body while the page still has it means focus fell there.
-// WebKit's Tab skips links and buttons, as macOS does by default, so on
-// WebKit a walk presses Alt+Tab, which reaches them.
+// On macOS and Linux WPE/GTK, WebKit's Tab skips links (`tabsToLinks` defaults
+// to false and XORs with Alt), so a walk presses Alt+Tab there; on Windows,
+// WebKit defaults `tabsToLinks` to true, so plain Tab reaches links and
+// Alt+Tab would skip them.
 import { toleratingToolIssues } from "./known-issues.ts";
 import { expect, type ElementHandle, type Page } from "@playwright/test";
 import { TestSupportError, type TestSupportErrorCode } from "./errors.ts";
@@ -95,8 +97,12 @@ async function expectFocusVisible(page: Page, stop: ElementHandle<Element>): Pro
   let unfocused: Buffer;
   let unfocusedAgain: Buffer;
   try {
+    await page.evaluate(finishAnimations);
+    await page.evaluate(settlePaint);
     focused = await shot();
     await stop.evaluate(blur);
+    await page.evaluate(finishAnimations);
+    await page.evaluate(settlePaint);
     unfocused = await shot();
     unfocusedAgain = await shot();
     await stop.evaluate(focus);
@@ -120,7 +126,7 @@ async function expectFocusVisible(page: Page, stop: ElementHandle<Element>): Pro
 /** How far outside its box a stop's focus ring may be drawn, in CSS pixels. */
 const FOCUS_RING_MARGIN = 8;
 
-type Direction = "forward" | "backward";
+export type Direction = "forward" | "backward";
 
 /** What a walk does at a stop while it is focused, before the walk moves on. */
 type AtStop = (stop: ElementHandle<Element>) => Promise<void>;
@@ -214,9 +220,27 @@ async function walk(
   }
 }
 
+/** Options for {@link resolveTabKey}. */
+export interface TabKeyOptions {
+  readonly browser: string | undefined;
+  readonly direction: Direction;
+  readonly platform?: NodeJS.Platform | undefined;
+}
+
+/**
+ * Returns the key chord that tabs to every interactive element, including
+ * links. WebKit's `EventHandler::tabsToLinks` XORs `altKey` against the
+ * platform default (`false` on macOS and Linux WPE/GTK, `true` on Windows),
+ * so WebKit uses `Alt+Tab` off Windows and plain `Tab` on Windows.
+ */
+export function resolveTabKey(options: TabKeyOptions): string {
+  const platform = options.platform ?? process.platform;
+  const tab = options.browser === "webkit" && platform !== "win32" ? "Alt+Tab" : "Tab";
+  return options.direction === "forward" ? tab : `Shift+${tab}`;
+}
+
 function tabKey(page: Page, direction: Direction): string {
-  const tab = browserName(page) === "webkit" ? "Alt+Tab" : "Tab";
-  return direction === "forward" ? tab : `Shift+${tab}`;
+  return resolveTabKey({ browser: browserName(page), direction });
 }
 
 /** `chromium`, `firefox` or `webkit`. */
@@ -488,6 +512,19 @@ function finishAnimations(): void {
       animation.finish();
     }
   }
+}
+
+/**
+ * Waits two animation frames so style, focus-ring and paint invalidations
+ * (such as a `blur()` repaint on Gecko/WebRender) commit to the compositor
+ * before a screenshot is taken. Runs in the page.
+ */
+async function settlePaint(): Promise<void> {
+  await new Promise<void>((resolve) => {
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => resolve());
+    });
+  });
 }
 
 /** Makes the element's text caret transparent and gives its previous `caret-color`. Runs in the page. */

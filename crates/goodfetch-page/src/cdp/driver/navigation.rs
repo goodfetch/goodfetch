@@ -288,6 +288,9 @@ impl Navigation {
         let mut expected = None;
         let mut reading = true;
         let outcome = loop {
+            if self.crashed {
+                break Err(Ended::Crashed);
+            }
             if let Some(expected) = &expected
                 && let Some(outcome) = self.outcome(expected, wait_until, superseded())
             {

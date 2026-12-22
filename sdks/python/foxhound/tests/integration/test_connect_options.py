@@ -36,8 +36,8 @@ if TYPE_CHECKING:
 
 FIX = re.compile(
     r"set `storage\.low_free` in user configuration, "
-    r"`<home>/[^/`]+/configuration\.toml`, "
-    r"or an Operator policy, `<home>/[^/`]+/operator-policy\.toml`"
+    r"`<home>[/\\][^/\\`]+[/\\]configuration\.toml`, "
+    r"or an Operator policy, `<home>[/\\][^/\\`]+[/\\]operator-policy\.toml`"
 )
 """A configuration-only key's fix: its files, in the home's folder of its major."""
 

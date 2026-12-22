@@ -117,14 +117,23 @@ export function collieBinaryPath(): string {
 /**
  * Returns a clean child environment with all inherited `GOODFETCH_*` variables
  * stripped (so `GOODFETCH_LAZYFS` etc. from the shell never trigger
- * `setting_unknown` in `goodfetch-collie`), plus the isolated `GOODFETCH_HOME`.
+ * `setting_unknown` in `goodfetch-collie`), preserving a non-empty
+ * `GOODFETCH_BROWSERS_PATH` so `goodfetch-collie` finds a pre-populated
+ * Browser cache, plus the isolated `GOODFETCH_HOME`.
  */
-export function cleanCollieEnv(home: string): Record<string, string> {
+export function cleanCollieEnv(
+  home: string,
+  sourceEnv: Readonly<Record<string, string | undefined>> = process.env,
+): Record<string, string> {
   const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries(process.env)) {
+  for (const [key, value] of Object.entries(sourceEnv)) {
     if (value !== undefined && !key.startsWith("GOODFETCH_")) {
       env[key] = value;
     }
+  }
+  const browsersPath = sourceEnv["GOODFETCH_BROWSERS_PATH"];
+  if (browsersPath !== undefined && browsersPath.length > 0) {
+    env["GOODFETCH_BROWSERS_PATH"] = browsersPath;
   }
   env["GOODFETCH_HOME"] = home;
   return env;
@@ -156,7 +165,7 @@ export function makeTraceHome(
   return {
     home,
     cleanup: () => {
-      fs.rmSync(home, { recursive: true, force: true });
+      fs.rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     },
   };
 }
@@ -257,17 +266,19 @@ export async function startCollieHttp(
   const token = startup["token"];
 
   const close = async (): Promise<void> => {
-    child.kill("SIGTERM");
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(() => {
-        child.kill("SIGKILL");
-        resolve();
-      }, 3_000);
-      child.once("exit", () => {
-        clearTimeout(timer);
-        resolve();
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGTERM");
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          child.kill("SIGKILL");
+          resolve();
+        }, 3_000);
+        child.once("exit", () => {
+          clearTimeout(timer);
+          resolve();
+        });
       });
-    });
+    }
     cleanup();
   };
 

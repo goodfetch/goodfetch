@@ -16,11 +16,20 @@
 #   tools       before the deny, for a job that runs no Rust test (the
 #               nightly tier's free-threaded CPython, ADR 0069): the test
 #               tool manifest and the quarantine's exclusions alone;
-#   size       writes the target's size report of both Products, keyed by
+#   size        writes the target's size report of both Products, keyed by
 #               the tree the cell tested (`xtask size`, ADR 0061), and on a
 #               musl cell fails on an executable of theirs that is no
 #               static-PIE with packed relocations (`xtask static-pie`, ADR
 #               0024);
+#   pack-handoff
+#               packs the cell's built test archive, tool manifests,
+#               quarantine exclusions, executables, and trybuild cache into
+#               `target/release-suite/${CELL}-handoff.tar` for a split test
+#               stage;
+#   unpack-handoff
+#               unpacks `target/${CELL}-handoff/${CELL}-handoff.tar`, rewrites
+#               manifest tool paths to the current workspace, and verifies
+#               every manifest executable and `xtask` are executable;
 #   rust        one shard of the archive (`--partition hash:<k>/<n>`, never
 #               by timings), then the doctests (unless `GOODFETCH_SKIP_DOCTESTS=1`),
 #               of every crate but those GOODFETCH_RELEASE_REUSED names;
@@ -29,11 +38,15 @@
 #               doctests while compiled workspace `.rlib`s are still on disk
 #               (paired with `GOODFETCH_SKIP_DOCTESTS=1` in the test stage);
 #   typescript  Vitest and Playwright, `--shard <k>/<n>`, on each Node line
-#               host-tools recorded; the Bun and Deno 2 of the cell's set of
-#               ci/runtimes.toml are on PATH for the SDK smoke scripts Vitest
-#               spawns on the primary Node line only
+#               host-tools recorded (excluding docs-site projects, which run in
+#               the dedicated `docs-site` part); the Bun and Deno 2 of the
+#               cell's set of ci/runtimes.toml are on PATH for the SDK smoke
+#               scripts Vitest spawns on the primary Node line only
 #               (`GOODFETCH_SMOKE_PRIMARY_NODE=1` on the first line, `0` on
 #               secondary lines so Bun and Deno run once per cell, ADR 0069);
+#   docs-site   Playwright's docs-site projects (`docs-site`,
+#               `docs-site-firefox`, `docs-site-webkit`), `--shard <k>/<n>`,
+#               against a prebuilt docs site (`GOODFETCH_DOCS_SITE_PREBUILT=1`);
 #   python      pytest on each CPython host-tools recorded, split across
 #               processes by pytest-xdist, with `PYTHON_GIL=0` on free-threaded
 #               (`*t`) builds (ADR 0069);
@@ -152,7 +165,7 @@ export_musl_trybuild_env() {
   export "AR_${target_snake}=$musl_wrappers/zig-ar"
 }
 
-part=${1:?usage: ci/release/cell.sh build|build-tests|build-bins|tools|size|rust|doctests|lazyfs|typescript|python|adapters-fetch|adapters|rss}
+part=${1:?usage: ci/release/cell.sh build|build-tests|build-bins|tools|size|pack-handoff|unpack-handoff|rust|doctests|lazyfs|typescript|docs-site|python|adapters-fetch|adapters|rss}
 cell=${CELL:?the job sets CELL}
 target=${TARGET:?the job sets TARGET}
 shard=${SHARD:-1/1}
@@ -198,6 +211,163 @@ skip() {
     exit 2
   }
   jq -r --arg runner "$1" '.[$runner][]' "$exclusions" | tr -d '\r'
+}
+
+# Pre-populates a Browser cache from Playwright's installed Chrome for Testing
+# build when `GOODFETCH_BROWSERS_PATH` is unset and the host has a Chrome for
+# Testing build (Linux x86_64 glibc, macOS arm64/x64, Windows x64). Never sets
+# `GOODFETCH_BROWSERS_PATH` on Linux arm64 or musl hosts so Collie's
+# `installed_browser_candidates` keeps falling back to `/usr/bin/chromium`.
+prepare_browser_cache() {
+  if [[ -n "${GOODFETCH_BROWSERS_PATH:-}" ]]; then
+    return 0
+  fi
+  local host_os host_arch platform_key platform_folder pw_browsers pw_rev build digest
+  host_os=$(uname -s)
+  host_arch=$(uname -m)
+  platform_key=""
+  platform_folder=""
+  case "$host_os:$host_arch" in
+    Linux:x86_64)
+      if [[ -r /usr/bin/ldd ]] && grep -aq 'GNU C Library' /usr/bin/ldd && ! grep -aq 'musl' /usr/bin/ldd; then
+        platform_key="linux64"
+        platform_folder="chrome-linux64"
+      fi
+      ;;
+    Darwin:arm64)
+      platform_key="mac-arm64"
+      platform_folder="chrome-mac-arm64"
+      ;;
+    Darwin:x86_64)
+      platform_key="mac-x64"
+      platform_folder="chrome-mac-x64"
+      ;;
+    MINGW*:x86_64 | MSYS*:x86_64)
+      platform_key="win64"
+      platform_folder="chrome-win64"
+      ;;
+  esac
+  if [[ -z "$platform_key" ]]; then
+    return 0
+  fi
+
+  if [[ -n "${PLAYWRIGHT_BROWSERS_PATH:-}" ]]; then
+    pw_browsers="$PLAYWRIGHT_BROWSERS_PATH"
+    if command -v cygpath >/dev/null 2>&1; then
+      pw_browsers=$(cygpath -u "$pw_browsers")
+    fi
+  else
+    case "$host_os" in
+      Darwin) pw_browsers="${HOME:?HOME must be set}/Library/Caches/ms-playwright" ;;
+      MINGW* | MSYS*)
+        [[ -n "${LOCALAPPDATA:-}" ]] || return 0
+        pw_browsers="$(cygpath -u "$LOCALAPPDATA")/ms-playwright"
+        ;;
+      *) pw_browsers="${HOME:?HOME must be set}/.cache/ms-playwright" ;;
+    esac
+  fi
+
+  pw_rev=$(sed -n 's/^const PLAYWRIGHT_REVISION: &str = "\([^"]*\)";$/\1/p' \
+    "$root/crates/goodfetch-test-support/src/browsers.rs" | head -n 1 | tr -d '\r')
+  build=$(jq -r '.chrome_for_testing.build' \
+    "$root/crates/goodfetch-collie/src/pins.json" | tr -d '\r')
+  digest=$(jq -r --arg p "$platform_key" '.chrome_for_testing.platforms[$p].digest' \
+    "$root/crates/goodfetch-collie/src/pins.json" | tr -d '\r')
+  if [[ -z "$pw_rev" || -z "$build" || "$build" == "null" || -z "$digest" || "$digest" == "null" ]]; then
+    echo "error: could not resolve Chrome for Testing pin metadata for $platform_key" >&2
+    return 1
+  fi
+
+  local src="$pw_browsers/chromium-$pw_rev/$platform_folder"
+  if [[ ! -d "$src" ]]; then
+    return 0
+  fi
+
+  local temp_root="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+  if command -v cygpath >/dev/null 2>&1; then
+    temp_root=$(cygpath -u "$temp_root")
+  fi
+  local cache_root="${temp_root%/}/goodfetch-browsers-cache"
+  local entry="$cache_root/browser/chrome-for-testing/$build"
+  if [[ ! -f "$entry/entry.json" || ! -d "$entry/files/$platform_folder" ]]; then
+    rm -rf "$entry"
+    mkdir -p "$entry/files"
+    if [[ "$host_os" == "Darwin" ]]; then
+      if ! cp -cR "$src" "$entry/files/$platform_folder" 2>/dev/null; then
+        rm -rf "$entry/files/$platform_folder"
+        cp -a "$src" "$entry/files/$platform_folder"
+      fi
+    else
+      if ! cp -al "$src" "$entry/files/$platform_folder" 2>/dev/null; then
+        rm -rf "$entry/files/$platform_folder"
+        cp -a "$src" "$entry/files/$platform_folder"
+      fi
+    fi
+    touch "$entry/lock"
+    local now
+    now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    jq -n \
+      --arg build "$build" \
+      --arg digest "$digest" \
+      --arg now "$now" \
+      '{
+        format_version: "0.1",
+        artifact: {
+          kind: "browser",
+          name: "chrome-for-testing",
+          build: $build
+        },
+        digest: $digest,
+        installed_at: $now,
+        used_at: $now
+      }' >"$entry/entry.json"
+  fi
+
+  local export_path="$cache_root"
+  if [[ "$host_os" == MINGW* || "$host_os" == MSYS* ]] && command -v cygpath >/dev/null 2>&1; then
+    export_path=$(cygpath -w "$cache_root")
+  fi
+  export GOODFETCH_BROWSERS_PATH="$export_path"
+}
+
+to_native_path() {
+  local path=$1
+  case "$(uname -s)" in
+    MINGW* | MSYS* | CYGWIN*)
+      if command -v cygpath >/dev/null 2>&1; then
+        cygpath -w "$path"
+        return
+      fi
+      ;;
+  esac
+  printf '%s\n' "$path"
+}
+
+adapter_wheelhouse_native() {
+  to_native_path "$root/target/release-suite/adapter-wheelhouse"
+}
+
+fetch_adapter_wheels() {
+  local wheelhouse=$1 wheelhouse_native=$2 python=${3:-}
+  local locked="$wheelhouse/locked.txt"
+  local external="$wheelhouse/external.txt"
+  local locked_native external_native
+  locked_native=$(to_native_path "$locked")
+  external_native=$(to_native_path "$external")
+  local py_args=()
+  if [[ -n "$python" ]]; then
+    py_args=(--python "$python")
+  fi
+  # Resolve full transitive closure pinning the lowest direct langchain-core.
+  uv pip compile --resolution lowest-direct --quiet --no-header --no-annotate \
+    ${py_args[@]+"${py_args[@]}"} -o "$locked_native" \
+    adapters/collie/langchain/pyproject.toml
+  tr -d '\r' <"$locked" \
+    | grep -v -E '^(goodfetch[-_]collie|goodfetch[-_]collie[-_]client|goodfetch[-_]collie[-_]langchain|-e |file:|#|[[:space:]]*$)' \
+    >"$external"
+  uv run --frozen ${py_args[@]+"${py_args[@]}"} python -m pip download --quiet --only-binary=:all: \
+    --dest "$wheelhouse_native" -r "$external_native"
+  rm -f "$locked" "$external"
 }
 
 cell_cargo=(cargo)
@@ -596,6 +766,7 @@ case "$part" in
     exit "$status"
     ;;
   typescript)
+    prepare_browser_cache
     status=0
     skip_vitest=() skip_playwright=()
     while IFS= read -r argument; do skip_vitest+=("$argument"); done < <(skip vitest)
@@ -617,14 +788,34 @@ case "$part" in
         pnpm exec vitest run --shard="$shard" "${vitest_order[@]}" \
         --outputFile.junit="target/junit/vitest-node$line.xml" \
         ${skip_vitest[@]+"${skip_vitest[@]}"} || status=$?
-      PATH="$folder:$PATH" PLAYWRIGHT_JUNIT_OUTPUT_FILE="target/junit/playwright-node$line.xml" \
+      PATH="$folder:$PATH" GOODFETCH_EXCLUDE_DOCS_SITE=1 \
+        PLAYWRIGHT_JUNIT_OUTPUT_FILE="target/junit/playwright-node$line.xml" \
         pnpm exec playwright test --shard="$shard" --pass-with-no-tests "${playwright_order[@]}" \
         ${skip_playwright[@]+"${skip_playwright[@]}"} || status=$?
       primary_node=0
     done
     exit "$status"
     ;;
+  docs-site)
+    status=0
+    skip_playwright=()
+    while IFS= read -r argument; do skip_playwright+=("$argument"); done < <(skip playwright)
+    playwright_order=()
+    while IFS= read -r argument; do playwright_order+=("$argument"); done < <(ci/order-arguments.sh playwright)
+    GOODFETCH_DOCS_SITE_PREBUILT=1 \
+      PLAYWRIGHT_JUNIT_OUTPUT_FILE="target/junit/playwright.xml" \
+      pnpm exec playwright test \
+      --project=docs-site --project=docs-site-firefox --project=docs-site-webkit \
+      --shard="$shard" --pass-with-no-tests "${playwright_order[@]}" \
+      ${skip_playwright[@]+"${skip_playwright[@]}"} || status=$?
+    exit "$status"
+    ;;
   python)
+    prepare_browser_cache
+    if [[ -z "${GOODFETCH_ADAPTER_WHEELHOUSE:-}" && -d "$root/target/release-suite/adapter-wheelhouse" ]]; then
+      GOODFETCH_ADAPTER_WHEELHOUSE=$(adapter_wheelhouse_native)
+      export GOODFETCH_ADAPTER_WHEELHOUSE
+    fi
     status=0
     if [[ "$target" == *-apple-darwin ]]; then
       export OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
@@ -634,6 +825,7 @@ case "$part" in
     pytest_order=()
     while IFS= read -r argument; do pytest_order+=("$argument"); done < <(ci/order-arguments.sh pytest)
     for python in ${GOODFETCH_PYTHONS:?host-tools sets GOODFETCH_PYTHONS}; do
+      python=${python%$'\r'}
       echo "CPython $python"
       # pytest exits 5 when it collects no test, as before any Python test exists.
       code=0
@@ -652,28 +844,53 @@ case "$part" in
   adapters-fetch)
     # Prepare the offline wheelhouse for `goodfetch-collie-langchain`'s
     # lowest-direct peer-range check before ADR 0043's deny (ADR 0070;
-    # issue 1382).
+    # issue 1382). Download wheels for every non-free-threaded CPython line in
+    # GOODFETCH_PYTHONS so ABI-specific wheels (cp311, cp314, etc.) are present
+    # for every line tested in `python` and `adapters`.
     wheelhouse="$root/target/release-suite/adapter-wheelhouse"
+    wheelhouse_native=$(adapter_wheelhouse_native)
     rm -rf "$wheelhouse"
     mkdir -p "$wheelhouse"
     for pkg in sdks/python/collie-client sdks/python/collie adapters/collie/langchain; do
-      uv build --wheel --no-build-isolation --out-dir "$wheelhouse" "$pkg"
+      uv build --wheel --no-build-isolation --out-dir "$wheelhouse_native" "$pkg"
     done
-    req_file="$wheelhouse/lowest-direct.txt"
-    uv pip compile --resolution lowest-direct --no-deps --quiet -o "$req_file" \
-      adapters/collie/langchain/pyproject.toml
-    # Resolve full transitive closure pinning the lowest direct langchain-core.
-    uv pip compile --resolution lowest-direct --quiet -o "$wheelhouse/locked.txt" \
-      adapters/collie/langchain/pyproject.toml
-    grep -v -E '^(goodfetch-collie|goodfetch-collie-client|goodfetch-collie-langchain|-e |file:)' \
-      "$wheelhouse/locked.txt" >"$wheelhouse/external.txt"
-    uv run --frozen python -m pip download --quiet --only-binary=:all: \
-      --dest "$wheelhouse" -r "$wheelhouse/external.txt"
-    rm -f "$req_file" "$wheelhouse/locked.txt" "$wheelhouse/external.txt"
+    adapter_pythons=()
+    uv_python_clean=${UV_PYTHON:-}
+    uv_python_clean=${uv_python_clean%$'\r'}
+    uv_python_deferred=""
+    for python in ${GOODFETCH_PYTHONS:-}; do
+      python=${python%$'\r'}
+      case "$python" in
+        "" | *t) continue ;;
+      esac
+      # Run UV_PYTHON last so the workspace `.venv` stays synced to UV_PYTHON.
+      if [[ -n "$uv_python_clean" && "$python" == "$uv_python_clean" ]]; then
+        uv_python_deferred=$python
+      else
+        adapter_pythons+=("$python")
+      fi
+    done
+    if [[ -n "$uv_python_deferred" ]]; then
+      adapter_pythons+=("$uv_python_deferred")
+    fi
+    if [[ ${#adapter_pythons[@]} -eq 0 && -n "$uv_python_clean" && "$uv_python_clean" != *t ]]; then
+      adapter_pythons+=("$uv_python_clean")
+    fi
+    if [[ ${#adapter_pythons[@]} -gt 0 ]]; then
+      for python in "${adapter_pythons[@]}"; do
+        fetch_adapter_wheels "$wheelhouse" "$wheelhouse_native" "$python"
+      done
+    else
+      fetch_adapter_wheels "$wheelhouse" "$wheelhouse_native" ""
+    fi
+    if [[ -n "${GITHUB_ENV:-}" ]]; then
+      printf 'GOODFETCH_ADAPTER_WHEELHOUSE=%s\n' "$wheelhouse_native" >>"$GITHUB_ENV"
+    fi
     ;;
   adapters)
     # Adapter peer-range matrix (ADR 0070; issue 1382): highest peer versions,
     # pinned lowest-version TS packages, and Python uv `--resolution lowest-direct`.
+    prepare_browser_cache
     status=0
     pnpm exec vitest run \
       adapters/collie/peer-ranges.test.ts \
@@ -681,11 +898,84 @@ case "$part" in
       adapters/collie/langchain/tests/lowest-version/peer-range.test.ts \
       adapters/collie/mastra/tests/lowest-version/peer-range.test.ts \
       --outputFile.junit="target/junit/vitest-adapters-peer-ranges.xml" || status=$?
-    GOODFETCH_ADAPTER_WHEELHOUSE="$root/target/release-suite/adapter-wheelhouse" \
+    GOODFETCH_ADAPTER_WHEELHOUSE="${GOODFETCH_ADAPTER_WHEELHOUSE:-$(adapter_wheelhouse_native)}" \
       uv run --frozen pytest \
       adapters/collie/langchain/tests/integration/test_peer_range_integration.py \
       --junitxml="target/junit/pytest-adapters-peer-ranges.xml" || status=$?
     exit "$status"
+    ;;
+  pack-handoff)
+    pwd_logical=$(pwd)
+    pwd_physical=$(pwd -P)
+    entries=(
+      target/release-suite/tests.tar.zst
+      target/release-suite/test-tools.json
+      target/release-suite/rss-tools.json
+      target/release-suite/quarantine.json
+    )
+    handoff_bins=()
+    while IFS= read -r abs_path; do
+      [[ -n "$abs_path" ]] || continue
+      rel_path="${abs_path#"$pwd_logical/"}"
+      if [[ "$rel_path" == "$abs_path" ]]; then
+        rel_path="${abs_path#"$pwd_physical/"}"
+      fi
+      if [[ "$rel_path" == "$abs_path" ]]; then
+        echo "error: manifest path $abs_path is outside workspace $pwd_physical" >&2
+        exit 1
+      fi
+      if [[ ! -f "$rel_path" ]]; then
+        echo "error: manifest executable missing: $rel_path" >&2
+        exit 1
+      fi
+      handoff_bins+=("$rel_path")
+    done < <(
+      jq -r '.[]' target/release-suite/test-tools.json target/release-suite/rss-tools.json |
+        sort -u
+    )
+    for bin_path in "target/$target/ci-test/"*; do
+      [[ -f "$bin_path" && ! -L "$bin_path" && -x "$bin_path" ]] || continue
+      handoff_bins+=("$bin_path")
+    done
+    packed_bins=0
+    while IFS= read -r rel_path; do
+      [[ -n "$rel_path" ]] || continue
+      entries+=("$rel_path")
+      packed_bins=$((packed_bins + 1))
+    done < <(printf '%s\n' ${handoff_bins[@]+"${handoff_bins[@]}"} | LC_ALL=C sort -u)
+    echo "Packing $packed_bins unique binary artifact(s) into $cell handoff"
+    if [[ -d target/tests/trybuild ]]; then
+      rm -rf target/tests/trybuild/target/debug/incremental
+      entries+=(target/tests/trybuild)
+    fi
+    tar -cf "target/release-suite/${cell}-handoff.tar" "${entries[@]}"
+    ls -lh "target/release-suite/${cell}-handoff.tar"
+    ;;
+  unpack-handoff)
+    rm -f target/release-suite/*.inputs.json
+    tar -xf "target/${cell}-handoff/${cell}-handoff.tar"
+    rm -rf "target/${cell}-handoff"
+    rm -f target/release-suite/*.inputs.json
+    if [[ ! -x "target/$target/ci-test/xtask" ]]; then
+      echo "error: missing or non-executable target/$target/ci-test/xtask after unpack" >&2
+      exit 1
+    fi
+    physical_root=$(pwd -P)
+    for manifest in target/release-suite/test-tools.json target/release-suite/rss-tools.json; do
+      if [[ ! -f "$manifest" ]]; then
+        echo "error: missing $manifest after unpack" >&2
+        exit 1
+      fi
+      tmp="$manifest.tmp"
+      jq --arg root "$physical_root" 'with_entries(.value |= sub("^.*/target/"; $root + "/target/"))' "$manifest" >"$tmp"
+      mv "$tmp" "$manifest"
+      while IFS= read -r exe; do
+        if [[ ! -x "$exe" ]]; then
+          echo "error: missing or non-executable tool from $manifest: $exe" >&2
+          exit 1
+        fi
+      done < <(jq -r '.[]' "$manifest")
+    done
     ;;
   rss)
     rm -f "$rss_peaks"
@@ -695,7 +985,7 @@ case "$part" in
     cargo run --quiet --locked --bin xtask -- rss check --peaks "$rss_peaks" ${summary[@]+"${summary[@]}"}
     ;;
   *)
-    echo "error: the part is build, build-tests, build-bins, tools, size, rust, doctests, lazyfs, typescript, python, adapters-fetch, adapters or rss, not $part" >&2
+    echo "error: the part is build, build-tests, build-bins, tools, size, pack-handoff, unpack-handoff, rust, doctests, lazyfs, typescript, docs-site, python, adapters-fetch, adapters or rss, not $part" >&2
     exit 2
     ;;
 esac

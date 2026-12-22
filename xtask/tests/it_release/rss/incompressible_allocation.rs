@@ -1,9 +1,9 @@
-//! Native child of the non-Linux Unix (macOS) RSS probe.
+//! Native child of the non-Linux (macOS and Windows) RSS probe.
 //!
 //! Fills the requested allocation with incompressible `SplitMix64` bytes so
 //! macOS's VM compressor cannot shrink `ri_phys_footprint` below the allocated
-//! size, and holds the buffer live across several 5 ms sampler ticks before
-//! exiting.
+//! size and Windows avoids PowerShell's ~280 MiB .NET CLR baseline, and holds
+//! the buffer live across several 5 ms sampler ticks before exiting.
 
 use std::hint::black_box;
 use std::thread;

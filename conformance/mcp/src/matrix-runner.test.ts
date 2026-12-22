@@ -1,6 +1,46 @@
-// Unit tests for `validateJsonRpcLine` in `matrix-runner.ts`.
+// Unit tests for `cleanCollieEnv` and `validateJsonRpcLine` in `matrix-runner.ts`.
 import { describe, expect, test } from "vitest";
-import { StrictStdoutError, validateJsonRpcLine } from "./matrix-runner.ts";
+import { cleanCollieEnv, StrictStdoutError, validateJsonRpcLine } from "./matrix-runner.ts";
+
+describe("cleanCollieEnv", () => {
+  test("preserves non-empty GOODFETCH_BROWSERS_PATH while stripping other GOODFETCH_* vars", () => {
+    const env = cleanCollieEnv("/tmp/isolated-home", {
+      PATH: "/usr/bin",
+      GOODFETCH_BROWSERS_PATH: "/tmp/goodfetch-browsers-cache",
+      GOODFETCH_LAZYFS: "/tmp/lazyfs",
+      GOODFETCH_HOME: "/tmp/inherited-home",
+      GOODFETCH_TEST_SUITE: "release",
+      UNSET_VAR: undefined,
+    });
+
+    expect(env).toEqual({
+      PATH: "/usr/bin",
+      GOODFETCH_BROWSERS_PATH: "/tmp/goodfetch-browsers-cache",
+      GOODFETCH_HOME: "/tmp/isolated-home",
+    });
+  });
+
+  test("strips empty or undefined GOODFETCH_BROWSERS_PATH", () => {
+    const emptyEnv = cleanCollieEnv("/tmp/isolated-home", {
+      PATH: "/usr/bin",
+      GOODFETCH_BROWSERS_PATH: "",
+      GOODFETCH_LAZYFS: "/tmp/lazyfs",
+    });
+    expect(emptyEnv).toEqual({
+      PATH: "/usr/bin",
+      GOODFETCH_HOME: "/tmp/isolated-home",
+    });
+
+    const undefinedEnv = cleanCollieEnv("/tmp/isolated-home", {
+      PATH: "/usr/bin",
+      GOODFETCH_BROWSERS_PATH: undefined,
+    });
+    expect(undefinedEnv).toEqual({
+      PATH: "/usr/bin",
+      GOODFETCH_HOME: "/tmp/isolated-home",
+    });
+  });
+});
 
 describe("validateJsonRpcLine", () => {
   test("parses valid JSON-RPC 2.0 request, notification, result, and error messages", () => {

@@ -2101,21 +2101,46 @@ fn http_two_sessions_isolation_stateless_oauth_revocation_and_shared_link_progre
         );
 
         // Bob's call still completes cleanly on the shared link!
+        // Because Bob's call already emitted progress at cursor 0, a read at
+        // cursor 0 can return immediately while `status` is still `"running"`;
+        // advance `cursor` to `next_cursor` until `"completed"` so scheduling
+        // order between `release_oauth` and the HTTP read never races.
         release_oauth.cancel();
-        let (bob_done_st, bob_done) = post_stateless_tool_call(
-            &http,
-            &oauth_url,
-            &token_bob,
-            CONTINUATION_READ_TOOL_NAME,
-            json!({ "continuation_id": bob_id, "cursor": 0, "wait_ms": 1_000 }),
-        )
-        .await;
-        assert_eq!(bob_done_st, 200);
-        assert_eq!(bob_done["result"]["structuredContent"]["status"], "completed");
+        let mut bob_cursor = 0u64;
+        let mut bob_messages: Vec<String> = Vec::new();
+        let bob_done = loop {
+            let (bob_st, bob_body) = post_stateless_tool_call(
+                &http,
+                &oauth_url,
+                &token_bob,
+                CONTINUATION_READ_TOOL_NAME,
+                json!({ "continuation_id": bob_id, "cursor": bob_cursor, "wait_ms": 5_000 }),
+            )
+            .await;
+            assert_eq!(bob_st, 200);
+            let page = bob_body["result"]["structuredContent"].clone();
+            if let Some(items) = page["items"].as_array() {
+                for item in items {
+                    if let Some(msg) = item["message"].as_str() {
+                        bob_messages.push(msg.to_owned());
+                    }
+                }
+            }
+            if page["status"] == "completed" {
+                break page;
+            }
+            assert_eq!(page["status"], "running", "unexpected bob status: {page}");
+            let next = page["next_cursor"].as_u64().expect("bob next_cursor");
+            assert!(next > bob_cursor, "bob cursor did not advance: {page}");
+            bob_cursor = next;
+        };
+        assert_eq!(bob_done["status"], "completed");
+        assert_eq!(bob_done["has_more"], false);
         assert_eq!(
-            bob_done["result"]["structuredContent"]["result"]["url"],
-            "https://bob.test"
+            bob_messages,
+            vec!["progress-for-https://bob.test".to_owned()]
         );
+        assert_eq!(bob_done["result"]["url"], "https://bob.test");
 
         cancellation.cancel();
         tasks.close();

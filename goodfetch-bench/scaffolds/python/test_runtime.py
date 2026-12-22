@@ -57,12 +57,20 @@ def test_parse_disallow_rules_and_wildcard_matching() -> None:
 def test_resolve_canonical_chrome_enforces_existence_and_version_parity() -> None:
     """Verify full/numeric CHROME_BIN matching, fallback, and fail-closed errors."""
     with tempfile.TemporaryDirectory(prefix="gf-rt-chrome-") as tmp:
-        fake_bin = Path(tmp) / "chrome"
-        fake_bin.write_text(
-            "#!/bin/sh\necho 'Google Chrome for Testing 159.0.8154.6'\n",
-            encoding="utf-8",
-        )
-        fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+        if sys.platform == "win32":
+            fake_bin = Path(tmp) / "chrome.cmd"
+            fake_bin.write_text(
+                "@echo Google Chrome for Testing 159.0.8154.6\n",
+                encoding="utf-8",
+                newline="\r\n",
+            )
+        else:
+            fake_bin = Path(tmp) / "chrome"
+            fake_bin.write_text(
+                "#!/bin/sh\necho 'Google Chrome for Testing 159.0.8154.6'\n",
+                encoding="utf-8",
+            )
+            fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
 
         info_full = rt.resolve_canonical_chrome(
             {},

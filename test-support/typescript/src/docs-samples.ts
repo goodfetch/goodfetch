@@ -11,7 +11,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, extname, join } from "node:path";
+import { basename, dirname, extname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, describe, expect } from "vitest";
 import { test } from "./fixtures.ts";
@@ -107,6 +107,47 @@ export interface DocsSamplesSuiteOptions {
 export interface CheckTypeScriptSampleStaticOptions {
   readonly repoRoot: string;
   readonly timeoutMs?: number | undefined;
+}
+
+export interface NodeToolLaunch {
+  readonly command: string;
+  readonly args: readonly string[];
+}
+
+export interface ResolveNodeToolLaunchOptions {
+  readonly repoRoot: string;
+  readonly packageName: string;
+  readonly binName?: string | undefined;
+  readonly execPath?: string | undefined;
+}
+
+/**
+ * Resolves a workspace `node_modules` package's Node CLI entrypoint from its
+ * `package.json` `bin` field and returns a direct `execPath` launch, avoiding
+ * Windows `PATH` `pnpm` lookup (`ENOENT`) and Node 24/26 `.cmd` shim `EINVAL`.
+ */
+export function resolveNodeToolLaunch(options: ResolveNodeToolLaunchOptions): NodeToolLaunch {
+  const binName = options.binName ?? options.packageName;
+  const execPath = options.execPath ?? process.execPath;
+  const pkgDir = join(options.repoRoot, "node_modules", options.packageName);
+  const pkgJsonPath = join(pkgDir, "package.json");
+  if (!existsSync(pkgJsonPath)) {
+    throw new Error(`Missing package manifest for ${options.packageName}: ${pkgJsonPath}`);
+  }
+  const parsed: unknown = JSON.parse(readFileSync(pkgJsonPath, "utf8"));
+  const bin = isRecord(parsed) ? parsed["bin"] : undefined;
+  const rel =
+    typeof bin === "string"
+      ? bin
+      : isRecord(bin) && typeof bin[binName] === "string"
+        ? bin[binName]
+        : undefined;
+  if (rel === undefined || rel.length === 0) {
+    throw new Error(
+      `Package ${options.packageName} (${pkgJsonPath}) has no "${binName}" bin entry`,
+    );
+  }
+  return { command: execPath, args: [resolve(pkgDir, rel)] };
 }
 
 const workspaceGoodfetchPackagesCache = new Map<string, readonly (readonly [string, string])[]>();
@@ -323,15 +364,17 @@ function prepareRunDirectory(repoRoot: string): string {
   writeFileSync(join(runDir, "package.json"), '{\n  "type": "module"\n}\n');
   const scopeDir = join(runDir, "node_modules/@goodfetch");
   mkdirSync(scopeDir, { recursive: true });
+  // Windows junctions work without Administrator/Developer Mode and require absolute targets.
+  const linkType = process.platform === "win32" ? "junction" : "dir";
   for (const [pkgName, relDir] of discoverWorkspaceGoodfetchPackages(repoRoot)) {
-    const absTarget = join(repoRoot, relDir);
+    const absTarget = resolve(repoRoot, relDir);
     if (existsSync(absTarget)) {
-      symlinkSync(absTarget, join(scopeDir, pkgName), "dir");
+      symlinkSync(absTarget, join(scopeDir, pkgName), linkType);
     }
   }
-  const rootVitest = join(repoRoot, "node_modules/vitest");
+  const rootVitest = resolve(repoRoot, "node_modules/vitest");
   if (existsSync(rootVitest)) {
-    symlinkSync(rootVitest, join(runDir, "node_modules/vitest"), "dir");
+    symlinkSync(rootVitest, join(runDir, "node_modules/vitest"), linkType);
   }
   return runDir;
 }
@@ -383,9 +426,13 @@ export async function runTypeScriptSample(
           "",
         ].join("\n"),
       );
+      const vitestLaunch = resolveNodeToolLaunch({
+        repoRoot: options.repoRoot,
+        packageName: "vitest",
+      });
       const { stdout, stderr } = await execFileAsync(
-        "pnpm",
-        ["exec", "vitest", "run", "--config", configPath],
+        vitestLaunch.command,
+        [...vitestLaunch.args, "run", "--config", configPath],
         { cwd: options.repoRoot, env, timeout },
       );
       return { stdout, stderr };
@@ -402,7 +449,7 @@ export async function runTypeScriptSample(
       cause: error,
     });
   } finally {
-    rmSync(runDir, { recursive: true, force: true });
+    rmSync(runDir, { recursive: true, force: true, maxRetries: 10 });
   }
 }
 
@@ -420,12 +467,10 @@ export async function checkTypeScriptSampleStatic(
   if (raw.includes(DOCS_ONLINE_ORIGIN)) {
     throw new Error(`${sourcePath}: still contains online origin ${DOCS_ONLINE_ORIGIN}`);
   }
-  const oxlintBin = join(
-    options.repoRoot,
-    "node_modules",
-    ".bin",
-    process.platform === "win32" ? "oxlint.cmd" : "oxlint",
-  );
+  const oxlintLaunch = resolveNodeToolLaunch({
+    repoRoot: options.repoRoot,
+    packageName: "oxlint",
+  });
   const runRoot = join(options.repoRoot, "target/docs-samples-run");
   mkdirSync(runRoot, { recursive: true });
   const configPath = join(runRoot, "oxlint-static.json");
@@ -445,8 +490,9 @@ export async function checkTypeScriptSampleStatic(
   const timeout = options.timeoutMs ?? 60_000;
   try {
     await execFileAsync(
-      oxlintBin,
+      oxlintLaunch.command,
       [
+        ...oxlintLaunch.args,
         "--config",
         configPath,
         "--disable-nested-config",

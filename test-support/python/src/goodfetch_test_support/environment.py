@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from enum import StrEnum
@@ -97,10 +98,17 @@ class TestEnv:
         """The test's own folder, removed when the test ends."""
         self.home = Path(cast("str", description["home"]))
         """`<folder>/home`, the `GOODFETCH_HOME` of everything the test starts."""
-        self.env: Mapping[str, str] = {
+        env: dict[str, str] = {
             **cast("dict[str, str]", description["env"]),
             **(child_variables or {}),
         }
+        # Rust's `WINDOWS_VARIABLES` omits `PATH` to keep tests isolated from
+        # host tools, but importing `trio` calls `ctypes.util.find_library`,
+        # which indexes `os.environ["PATH"]` on Windows. An empty `PATH`
+        # preserves isolation while allowing `trio` to import in child processes.
+        if sys.platform == "win32" and not any(key.upper() == "PATH" for key in env):
+            env["PATH"] = ""
+        self.env: Mapping[str, str] = env
         """The cleared environment of every child the test starts."""
         self.seed = cast("int", description["seed"])
         """The test's seed, fixed by its name unless `GOODFETCH_TEST_SEED` is set."""

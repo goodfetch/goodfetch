@@ -4,9 +4,11 @@
 //! setting it names is in Collie's generated settings reference, and each
 //! settings file it shows reads as one.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 
+use goodfetch_collie::{Collie, ConnectOptions, EngineChoice};
 use goodfetch_engine::home::Home;
 use goodfetch_engine::settings::{SettingsFiles, operator_policy, user_configuration};
 use goodfetch_protocol::catalog::Product;
@@ -14,6 +16,7 @@ use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::log::{LOG_FILE_MAX_FILES, LOG_FILE_MAX_SIZE, LOG_OUTPUT};
 use goodfetch_protocol::settings::SettingsLayer;
 use goodfetch_protocol::versions::VERSION_AGE_NOTICE;
+use goodfetch_test_support::real_time_runtime;
 use rstest::rstest;
 
 const GUIDE: &str = include_str!("../../../../docs/operations.md");
@@ -80,10 +83,10 @@ fn the_operations_guide_names_the_log_folder_of_each_os_and_of_a_set_goodfetch_h
     assert_eq!(documented, expected);
 }
 
-/// Each OS's documented log folder sits in that OS's data folder, as `dirs`
-/// documents it (`$XDG_DATA_HOME` or `~/.local/share`,
-/// `~/Library/Application Support`, `{FOLDERID_RoamingAppData}`), on every
-/// host; a set `GOODFETCH_HOME` is the home itself.
+/// Each OS's documented log folder sits in that OS's data folder
+/// (`$XDG_DATA_HOME` or `~/.local/share` on Linux,
+/// `~/Library/Application Support` on macOS, `%APPDATA%` on Windows);
+/// a set `GOODFETCH_HOME` is the home itself.
 ///
 /// Covers: story:13-47
 #[rstest]
@@ -115,7 +118,7 @@ fn expand(folder: &str, variables: &dyn Fn(&str) -> Option<String>) -> Option<Pa
     let mut path = PathBuf::new();
     for part in folder.split(['/', '\\']) {
         let value = match part {
-            "~" => dirs::home_dir()?.display().to_string(),
+            "~" => variables("HOME")?,
             variable if variable.starts_with('$') => variables(&variable[1..])?,
             variable
                 if variable.len() > 1 && variable.starts_with('%') && variable.ends_with('%') =>
@@ -139,16 +142,13 @@ fn matches_os(os: &str, folder: &str) -> bool {
     }
 }
 
-/// On this host, the guide documents the very folder the Goodfetch home in
-/// the OS's data folder logs to: a folder naming a variable that is set is
-/// the one the OS uses then.
+/// On this host, every log folder the guide documents for this OS matches
+/// the Goodfetch home Collie actually resolves for that environment (including
+/// `%APPDATA%\goodfetch\logs` on Windows when `APPDATA` points outside the
+/// host's default `FOLDERID_RoamingAppData`).
 ///
 /// Covers: story:13-47
 #[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the guide's folder for this OS depends on the variables the OS's data folder reads"
-)]
 fn the_operations_guide_names_this_hosts_log_folder_as_its_data_folder_resolves() {
     let folders: Vec<&str> = documented_log_folders(GUIDE)
         .into_iter()
@@ -159,23 +159,76 @@ fn the_operations_guide_names_this_hosts_log_folder_as_its_data_folder_resolves(
         "the guide names a log folder for {}",
         std::env::consts::OS
     );
-    let environment = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
 
-    let named = folders
-        .iter()
-        .filter(|folder| folder.contains(['$', '%']))
-        .find_map(|folder| expand(folder, &environment));
-    let plain = folders
-        .iter()
-        .filter(|folder| !folder.contains(['$', '%']))
-        .find_map(|folder| expand(folder, &environment));
+    let root = tempfile::tempdir().unwrap();
+    let cases: Vec<(&str, BTreeMap<OsString, OsString>)> = match std::env::consts::OS {
+        "linux" => vec![
+            (
+                "~/.local/share/goodfetch/logs",
+                BTreeMap::from([(OsString::from("HOME"), root.path().join("home").into())]),
+            ),
+            (
+                "$XDG_DATA_HOME/goodfetch/logs",
+                BTreeMap::from([
+                    (OsString::from("HOME"), root.path().join("home").into()),
+                    (
+                        OsString::from("XDG_DATA_HOME"),
+                        root.path().join("xdg").into(),
+                    ),
+                ]),
+            ),
+        ],
+        "macos" => vec![(
+            "~/Library/Application Support/goodfetch/logs",
+            BTreeMap::from([(OsString::from("HOME"), root.path().join("home").into())]),
+        )],
+        "windows" => vec![(
+            r"%APPDATA%\goodfetch\logs",
+            BTreeMap::from([(
+                OsString::from("APPDATA"),
+                root.path().join("roaming").into(),
+            )]),
+        )],
+        other => panic!("the guide names no log folder for {other}"),
+    };
 
-    let home = Home::new(
-        dirs::data_dir()
-            .expect("the OS has a data folder")
-            .join("goodfetch"),
+    assert_eq!(
+        folders.len(),
+        cases.len(),
+        "every documented log folder for {} is verified against Collie: {folders:?}",
+        std::env::consts::OS
     );
-    assert_eq!(named.or(plain), Some(home.logs()));
+
+    real_time_runtime().block_on(async {
+        for (folder, env) in cases {
+            assert!(
+                folders.contains(&folder),
+                "the guide no longer documents {folder:?} (found {folders:?})"
+            );
+            let lookup = |name: &str| {
+                env.get(OsStr::new(name))
+                    .map(|value| value.to_string_lossy().into_owned())
+            };
+            let documented = expand(folder, &lookup)
+                .unwrap_or_else(|| panic!("documented folder {folder} expands in {env:?}"));
+
+            let options = ConnectOptions::default()
+                .environment(env)
+                .engine(EngineChoice::Linked)
+                .no_project();
+            let collie = Collie::connect(options).await.unwrap();
+            let home = Home::new(
+                collie
+                    .engine()
+                    .home
+                    .clone()
+                    .expect("linked engine reports its Goodfetch home"),
+            );
+            collie.close().await.unwrap();
+
+            assert_eq!(documented, home.logs(), "for documented folder {folder}");
+        }
+    });
 }
 
 /// Every `log.*` and `version.*` setting the guide names is one of Collie's

@@ -2,7 +2,6 @@
 // spec #608, issue 1378): tool snapshots, generated-surface kept-off check,
 // form `tool` + no-retry check, and clean-process import check.
 import { execFileSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import {
   ProgramError,
   type Connection,
@@ -213,7 +212,7 @@ describe("@goodfetch/collie-ai-sdk", () => {
     "loads no AI provider or Playwright on import",
     { tags: ["adapter:ai-sdk", "story:11-245"] },
     () => {
-      const entry = fileURLToPath(new URL("./index.ts", import.meta.url));
+      const entry = new URL("./index.ts", import.meta.url).href;
       const stdout = execFileSync(
         process.execPath,
         [

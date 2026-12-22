@@ -5,6 +5,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { once } from "node:events";
+import { pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 import { Collie, type RunProgress } from "@goodfetch/collie";
 import {
@@ -665,6 +666,42 @@ describe(
   },
 );
 
+const WINDOWS_PROCESS_ENV_KEYS = [
+  "SystemRoot",
+  "SYSTEMROOT",
+  "WINDIR",
+  "ComSpec",
+  "PATHEXT",
+] as const;
+
+/**
+ * Builds an environment that launches Node itself as the Attached engine while
+ * preloading a TypeScript stand-in fixture via `NODE_OPTIONS="--import=..."`.
+ * Works uniformly on POSIX and Windows (where spawning `.ts` shebang scripts
+ * fails with `EFTYPE`) and percent-encodes spaces via `pathToFileURL`.
+ */
+function fixtureEngineEnv(
+  fixtureName: string,
+  extra: Readonly<Record<string, string>> = {},
+): Record<string, string> {
+  const fixtureUrl = pathToFileURL(join(import.meta.dirname, "fixtures", fixtureName)).href;
+  const env: Record<string, string> = {
+    GOODFETCH_COLLIE_ENGINE_PATH: process.execPath,
+    NODE_OPTIONS: `--import=${fixtureUrl}`,
+    PATH: dirname(process.execPath),
+    ...extra,
+  };
+  if (process.platform === "win32") {
+    for (const key of WINDOWS_PROCESS_ENV_KEYS) {
+      const value = process.env[key];
+      if (value !== undefined) {
+        env[key] = value;
+      }
+    }
+  }
+  return env;
+}
+
 describe(
   "an Attached engine that exits before its hello is answered",
   { tags: ["hermetic"] },
@@ -674,10 +711,7 @@ describe(
       { tags: ["error:engine_exited"] },
       async () => {
         const { logger, warned } = recordingLogger();
-        const env = {
-          GOODFETCH_COLLIE_ENGINE_PATH: join(import.meta.dirname, "fixtures", "noisy-engine.ts"),
-          PATH: dirname(process.execPath),
-        };
+        const env = fixtureEngineEnv("noisy-engine.ts");
 
         const error = await failure(Collie.connect({ env, logger }));
 
@@ -697,11 +731,7 @@ describe(
   () => {
     test("fails with the signal's reason and leaves no engine process", async ({ testEnv }) => {
       const pidFile = join(testEnv.folder, "silent-engine.pid");
-      const env = {
-        GOODFETCH_COLLIE_ENGINE_PATH: join(import.meta.dirname, "fixtures", "silent-engine.ts"),
-        PATH: dirname(process.execPath),
-        SILENT_ENGINE_PID_FILE: pidFile,
-      };
+      const env = fixtureEngineEnv("silent-engine.ts", { SILENT_ENGINE_PID_FILE: pidFile });
       const aborting = new AbortController();
       const reason = new Error("the program gave up");
 

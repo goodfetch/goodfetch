@@ -170,14 +170,19 @@ describe(
           const lastBeforeRetry = lastOutcome.position;
           const readmitted = await run.retryFailed({ settings: crawlSettings });
           expect(readmitted).toBe(1);
-          await retryAttemptEntered;
+          // Start `after: "now"` immediately after retry admission (before the retried
+          // handler finishes its HTTP fetch and commits) so `after: "now"` captures
+          // `lastBeforeRetry` without racing the retry commit on loaded hosts.
           const later: CrawlRequestOutcome[] = [];
+          const laterStream = run.outcomes({ after: "now" });
           const laterTask = (async () => {
-            for await (const outcome of run.outcomes({ after: "now" })) {
+            for await (const outcome of laterStream) {
               later.push(outcome);
             }
           })();
-          // Flush `run.outcomes({ after: "now" })` onto the wire before releasing the retry commit.
+          await retryAttemptEntered;
+          // Round-trip once more before releasing the retry commit so the engine has
+          // dispatched `run.outcomes({ after: "now" })` before the handler settles.
           await run.failedRequests();
           releaseRetry();
           const afterRetryReport = await run.finish();

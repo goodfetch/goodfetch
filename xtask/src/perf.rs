@@ -107,6 +107,13 @@ pub(crate) enum Command {
         /// `xtask affected` prints them in `bench-targets`.
         #[arg(long, default_value = "")]
         bench_targets: String,
+        /// All `<crate>/<bench target>`s selected across every shard on `HEAD`
+        /// (space- or comma-separated). When given, crates split across shards
+        /// build only this shard's base targets plus any removed/renamed base
+        /// targets owned by the shard holding the crate's lexicographically
+        /// first target in `--all-head-targets` (ADR 0134).
+        #[arg(long)]
+        all_head_targets: Option<String>,
         /// Optional gate records directory for `perf.base` walkback to the
         /// last green full/T3 commit (amended ADR 0071).
         #[arg(long)]
@@ -229,6 +236,14 @@ pub(crate) enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Prints the 16-hex `HostFingerprint::cache_key_hash` for the current host,
+    /// used to key CI `perf-ref-*` caches after Valgrind and `gungraun-runner`
+    /// are installed.
+    CacheKey {
+        /// Optional host fingerprint JSON override (for deterministic tests).
+        #[arg(long, hide = true)]
+        host_fingerprint: Option<String>,
+    },
 }
 
 /// What `compare` reads, each path relative to the workspace.
@@ -306,12 +321,14 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
         Command::Build {
             base,
             bench_targets,
+            all_head_targets,
             records,
             reference_cache,
             host_fingerprint,
             mem_available_gib,
         } => {
             let targets = parse_bench_targets(&bench_targets);
+            let all_head_targets = all_head_targets.as_deref().map(parse_bench_targets);
             let fingerprint = host_fingerprint
                 .as_deref()
                 .map(serde_json::from_str)
@@ -321,6 +338,7 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             let options = measure::BuildOptions {
                 base: &base,
                 targets: &targets,
+                all_head_targets,
                 records: records.as_deref(),
                 reference_cache: reference_cache.as_deref(),
                 fingerprint,
@@ -408,6 +426,14 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             },
             json,
         ),
+        Command::CacheKey { host_fingerprint } => {
+            let fingerprint = match host_fingerprint.as_deref() {
+                Some(raw) => serde_json::from_str::<reference_cache::HostFingerprint>(raw)?,
+                None => reference_cache::HostFingerprint::detect(root),
+            };
+            output::line(&fingerprint.cache_key_hash());
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 

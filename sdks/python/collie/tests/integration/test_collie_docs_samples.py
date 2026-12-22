@@ -86,7 +86,7 @@ def test_collie_python_docs_sample_fixture_against_proving_ground(
 ) -> None:
     """Fixture sample passes against real Proving ground and fails when mutated."""
     origin = proving_ground_docs_origin(proving_ground.address)
-    fixture_dir = Path(test_env.folder) / "fixture"
+    fixture_dir = Path(test_env.folder).resolve() / "fixture"
     fixture_dir.mkdir(parents=True, exist_ok=True)
     sample_path = fixture_dir / "collie_fixture.py"
     sample_path.write_text(
@@ -165,7 +165,7 @@ def test_collie_python_docs_sample(
     run_python_sample(
         source_path,
         origin=origin,
-        work_dir=Path(test_env.folder) / f"sample-{sample.line}",
+        work_dir=Path(test_env.folder).resolve() / f"sample-{sample.line}",
         cwd=REPO_ROOT,
         env=dict(env),
     )

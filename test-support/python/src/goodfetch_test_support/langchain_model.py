@@ -7,9 +7,10 @@ user's agent does, never through the tool's own call alone. It is not
 imported with the plugin: a test of a LangChain tool imports it.
 """
 
+import sys
 from collections.abc import Callable, Sequence
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
-from typing import Any, Literal, Protocol, TypeVar, override
+from typing import Any, Literal, Protocol, TypeVar
 
 import anyio
 from anyio.abc import ByteStream
@@ -24,6 +25,11 @@ from langchain_core.utils.function_calling import convert_to_openai_tool
 from pydantic import PrivateAttr
 
 from .play_script import Finished, play_script
+
+if sys.version_info >= (3, 12):
+    from typing import override
+else:
+    from typing_extensions import override
 
 Dispatch = Literal["invoke", "ainvoke", "offload"]
 _Client = TypeVar("_Client")

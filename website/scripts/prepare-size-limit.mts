@@ -7,6 +7,7 @@ import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { prepareWebsiteBudgets } from "../src/bundle-budgets.ts";
+import { resolvePnpmCommand } from "../src/pnpm-command.ts";
 
 const websiteDir = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const repoRoot = resolve(websiteDir, "..");
@@ -20,9 +21,12 @@ const hasBuiltSite =
   existsSync(join(docusaurusDir, "routesChunkNames.json"));
 
 if (!hasBuiltSite) {
-  const build = spawnSync("pnpm", ["--filter", "@goodfetch/website", "run", "build:site"], {
+  const pnpmBuild = resolvePnpmCommand(["--filter", "@goodfetch/website", "run", "build:site"]);
+  const build = spawnSync(pnpmBuild.command, pnpmBuild.args, {
     cwd: repoRoot,
     stdio: "inherit",
+    shell: false,
+    windowsVerbatimArguments: pnpmBuild.windowsVerbatimArguments,
   });
   if (build.error !== undefined) {
     throw build.error;

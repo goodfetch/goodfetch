@@ -338,8 +338,18 @@ fn size_manifest_covers_crates_and_five_oci_tags_and_release_suite_saves_reports
     assert!(
         release_suite.contains("GOODFETCH_SIZE_MODE")
             && release_suite.contains("github.event_name == 'merge_group'")
-            && release_suite
-                .contains("size-report-${{ steps.size.outputs.tree }}-${{ matrix.target }}"),
+            && [
+                "x86_64-unknown-linux-gnu",
+                "x86_64-unknown-linux-musl",
+                "aarch64-unknown-linux-gnu",
+                "aarch64-unknown-linux-musl",
+            ]
+            .into_iter()
+            .all(|target| {
+                release_suite.contains(&format!(
+                    "size-report-${{{{ steps.size.outputs.tree }}}}-{target}"
+                ))
+            }),
         "release-suite.yml must run increase mode on merge_group and save tree-keyed size reports"
     );
 }

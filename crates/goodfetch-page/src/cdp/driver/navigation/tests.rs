@@ -354,6 +354,13 @@ async fn followed_once(
     Followed::Ended { outcome: Err(Ended::Failed(NetError::Aborted)), expected: None },
     false
 )]
+#[case::a_crash_before_an_answer_with_no_loader(
+    vec![replay::event("Inspector.targetCrashed", json!({}))],
+    json!({ "frameId": FRAME }),
+    vec![],
+    Followed::Ended { outcome: Err(Ended::Crashed), expected: None },
+    false
+)]
 fn a_goto_reads_the_events_sent_before_its_answer_before_it_decides(
     #[case] before: Vec<Value>,
     #[case] navigated: Value,
@@ -777,4 +784,68 @@ fn uncompressed_response_meeting_declared_length_with_zero_encoded_length_arrive
             expected: Some(42),
         })),
     );
+}
+
+/// If `Inspector.targetCrashed` arrives before `Page.navigate` answers —
+/// whether `Page.navigate` stalls forever on the dead renderer or later
+/// answers without a loader — `Navigation::follow` must end at once with
+/// `Ended::Crashed` rather than waiting until the navigation deadline (#412).
+#[test]
+fn a_renderer_crash_before_navigate_answers_ends_follow_with_crashed() {
+    runtime().block_on(async {
+        let ((connection, driver), mut browser) = replay::connected();
+        let session = SessionId(SESSION.to_owned());
+        let reader = PageReader::new(&connection, &session);
+        let mut events = reader.events_on(&session);
+        let mut navigation = Navigation::of(FRAME.to_owned());
+
+        let (_, (), followed, ()) = tokio::join!(
+            driver.run(),
+            reader.reading(None),
+            async {
+                let command = reader.after_events(async {
+                    let answered = connection
+                        .send(
+                            Some(&session),
+                            &page::NavigateParams {
+                                url: "chrome://crash".to_owned(),
+                                referrer: None,
+                                transition_type: None,
+                                frame_id: None,
+                                referrer_policy: None,
+                            },
+                            Duration::from_secs(30),
+                        )
+                        .await
+                        .expect("invariant: cancelled by crash before timing out");
+                    Ok(super::navigated("chrome://crash", answered, false))
+                });
+                let followed = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    navigation.follow(command, &mut events, WaitUntil::Load, || false),
+                )
+                .await
+                .expect(
+                    "follow must not wait for stalled Page.navigate after Inspector.targetCrashed",
+                )
+                .expect("follow must succeed with Ended::Crashed");
+                drop((events, connection));
+                followed
+            },
+            async {
+                let _command = browser.command().await;
+                let crashed = replay::event("Inspector.targetCrashed", json!({}));
+                assert!(browser.send(&[crashed]).await, "the client left");
+                browser.hold().await;
+            }
+        );
+
+        assert_eq!(
+            followed,
+            Followed::Ended {
+                outcome: Err(Ended::Crashed),
+                expected: None,
+            }
+        );
+    });
 }

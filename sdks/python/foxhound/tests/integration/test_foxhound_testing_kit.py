@@ -277,6 +277,9 @@ async def test_run_handler_unit_tests_tracer_crawl_and_keeps_staged_outputs(
 def test_unittest_runner_runs_tracer_crawl_handler(env: Mapping[str, str]) -> None:
     """Stdlib `unittest` runs Foxhound's `TestEngine.run_handler` with no plugin."""
     child_env = {**os.environ, **env}
+    host_path = os.environ.get("PATH")
+    if host_path and not child_env.get("PATH"):
+        child_env["PATH"] = host_path
     child_env.pop("PYTHONSAFEPATH", None)
     existing = child_env.get("PYTHONPATH", "")
     extra = f"{PROGRAMS}{os.pathsep}{COLLIE_PROGRAMS}"

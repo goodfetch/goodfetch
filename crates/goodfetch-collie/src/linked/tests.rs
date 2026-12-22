@@ -21,7 +21,7 @@ use goodfetch_test_support::{TestEnv, real_time_runtime};
 use rstest::rstest;
 
 use super::{
-    Composed, ConnectOptions, EnvironmentSource, HomePlatform, ProductConnection, home, home_for,
+    Composed, ConnectOptions, EnvironmentSource, HomePlatform, ProductConnection, home_for,
     home_in, version,
 };
 use crate::EngineChoice;
@@ -33,10 +33,15 @@ fn env_map(pairs: &[(&str, &str)]) -> BTreeMap<OsString, OsString> {
         .collect()
 }
 
-/// Without `GOODFETCH_HOME`, `home()` resolves the OS data folder from the
-/// passed environment map rather than leaking the host process's environment.
-#[test]
-fn home_reads_the_passed_environment_when_goodfetch_home_is_unset() {
+/// Without `GOODFETCH_HOME`, `home_in()` resolves the OS data folder from the
+/// passed environment map for both `Explicit` and `Inherited` sources rather
+/// than leaking the host process's environment.
+#[rstest]
+#[case::explicit(EnvironmentSource::Explicit)]
+#[case::inherited(EnvironmentSource::Inherited)]
+fn home_in_reads_the_passed_environment_when_goodfetch_home_is_unset(
+    #[case] source: EnvironmentSource,
+) {
     let env = if cfg!(windows) {
         env_map(&[("APPDATA", r"C:\isolated\roaming")])
     } else if cfg!(target_os = "macos") {
@@ -56,7 +61,7 @@ fn home_reads_the_passed_environment_when_goodfetch_home_is_unset() {
         PathBuf::from("/isolated/xdg").join("goodfetch")
     };
 
-    let resolved = home(&env).expect("environment names a data folder");
+    let resolved = home_in(&env, source).expect("environment names a data folder");
     assert_eq!(resolved.root(), expected.as_path());
 }
 
@@ -222,35 +227,48 @@ fn unix_and_macos_home_resolve_from_environment_before_os_fallback(
     assert_eq!(resolved.root(), expected.as_path());
 }
 
-/// On Unix and macOS, missing or unusable environment variables return `None`
-/// without consulting any fallback (never leaking host `std::env`).
+/// On Unix and macOS, missing or unusable environment variables consult the
+/// fallback (for inherited environments, reaching `getpwuid_r` via
+/// `dirs::data_dir`) and return `None` when no fallback is supplied (for
+/// explicit environments).
 #[rstest]
 #[case::unix_empty(HomePlatform::Unix, &[])]
 #[case::unix_relative_xdg_without_home(HomePlatform::Unix, &[("XDG_DATA_HOME", "relative/share")])]
+#[case::unix_empty_xdg_and_home(HomePlatform::Unix, &[("XDG_DATA_HOME", ""), ("HOME", "")])]
 #[case::macos_empty(HomePlatform::MacOs, &[])]
 #[case::macos_empty_home(HomePlatform::MacOs, &[("HOME", "")])]
-fn unix_and_macos_home_return_none_without_fallback_when_environment_names_no_data_folder(
+fn unix_and_macos_home_consult_fallback_only_when_environment_names_no_data_folder(
     #[case] platform: HomePlatform,
     #[case] pairs: &[(&str, &str)],
 ) {
     let env = env_map(pairs);
-    let resolved = home_for(&env, platform, || {
-        panic!("OS fallback must never be consulted on Unix or macOS");
-    });
-    assert_eq!(resolved, None);
+
+    let with_fallback = home_for(&env, platform, || Some(PathBuf::from("/os/fallback/data")))
+        .expect("fallback data folder resolves a Goodfetch home");
+    assert_eq!(
+        with_fallback.root(),
+        PathBuf::from("/os/fallback/data")
+            .join("goodfetch")
+            .as_path()
+    );
+
+    let without_fallback = home_for(&env, platform, || None);
+    assert_eq!(without_fallback, None);
 }
 
-/// Passing an empty environment map to `home()` (or `home_in()` on Unix/macOS)
-/// never leaks the host process's `$HOME`, `$XDG_DATA_HOME`, or Windows Known
-/// Folder.
+/// An explicit empty environment never leaks the host process's `$HOME`,
+/// `$XDG_DATA_HOME`, or OS user database / Known Folder, whereas an inherited
+/// environment falls back to `dirs::data_dir()` on every OS.
 #[test]
-fn home_with_empty_environment_never_leaks_host_environment() {
+fn home_in_isolates_explicit_empty_environment_and_falls_back_for_inherited() {
     let empty = BTreeMap::new();
-    assert_eq!(home(&empty), None);
     assert_eq!(home_in(&empty, EnvironmentSource::Explicit), None);
-    if !cfg!(windows) {
-        assert_eq!(home_in(&empty, EnvironmentSource::Inherited), None);
-    }
+
+    let expected_inherited = dirs::data_dir().map(|dir| dir.join("goodfetch"));
+    assert_eq!(
+        home_in(&empty, EnvironmentSource::Inherited).map(|home| home.root().to_path_buf()),
+        expected_inherited
+    );
 }
 
 /// Connecting with an explicit empty environment fails with `engine_exited`

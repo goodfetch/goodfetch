@@ -24,8 +24,8 @@ use super::daemon_command::DaemonCommand;
 use super::log_file::{LogFile, Rotation};
 use super::logs::Masked;
 use super::{
-    COLOR, Command, CommandLine, OwnCommands, Skills, attached_engine, command, command_line,
-    is_build_info_request,
+    BuildInfo, COLOR, Command, CommandLine, DeployTemplates, OwnCommands, PluginSuites, Skills,
+    Start, Starters, attached_engine, command, command_line, is_build_info_request, main,
 };
 
 /// Foxhound's catalog's generated commands, none written by hand: Foxhound's
@@ -665,4 +665,33 @@ fn the_executables_logs_never_hold_a_websocket_frames_payload_at_trace() {
         (Vec::new(), [true, true]),
         "{text}"
     );
+}
+
+/// Calling `executable::main` with an explicit empty `Start.environment` fails
+/// cleanly without consulting host `std::env` or OS user-database / Known
+/// Folder fallbacks. Installs the global tracing subscriber, so it runs in its
+/// own process under `cargo nextest` as `just test` runs every test.
+#[test]
+fn main_with_explicit_empty_environment_fails_without_leaking_host_home() {
+    let exit = main(&Start {
+        product: Product::Collie,
+        version: env!("CARGO_PKG_VERSION"),
+        release_date: None,
+        build_info: BuildInfo::from_json("{}"),
+        composition: crate::composition,
+        commands: OwnCommands::COLLIE,
+        skills: Skills::COLLIE,
+        starters: Starters::COLLIE,
+        deploy_templates: DeployTemplates::COLLIE,
+        plugin_suites: PluginSuites::COLLIE,
+        arguments: vec![
+            "goodfetch-collie".into(),
+            "engine".into(),
+            "info".into(),
+            "--attached".into(),
+        ],
+        environment: std::collections::BTreeMap::new(),
+    });
+
+    assert_eq!(exit, std::process::ExitCode::FAILURE);
 }

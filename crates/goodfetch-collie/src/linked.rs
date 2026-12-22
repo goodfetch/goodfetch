@@ -367,7 +367,7 @@ fn environment_refused(error: SettingsError) -> Error {
 /// Whether an environment map was read from the running process or passed
 /// explicitly by the caller (ADRs 0059 and 0083).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EnvironmentSource {
+pub(crate) enum EnvironmentSource {
     /// Inherited from the current process (`std::env::vars_os`).
     Inherited,
     /// Supplied explicitly by the caller; never consults host OS fallbacks.
@@ -842,57 +842,44 @@ impl HomePlatform {
     };
 }
 
-/// The Goodfetch home named by `environment`: `GOODFETCH_HOME` when set,
-/// else the `goodfetch` folder of the OS's usual data folder from
-/// `environment` (`APPDATA` case-insensitively on Windows, `HOME` on macOS,
-/// absolute `XDG_DATA_HOME` else `HOME/.local/share` on other Unix).
-///
-/// Never reads the host process's `std::env` or OS user database (ADRs 0059
-/// and 0083).
-pub(crate) fn home(environment: &BTreeMap<OsString, OsString>) -> Option<Home> {
-    home_for(environment, HomePlatform::CURRENT, || None)
-}
-
 /// Resolves the Goodfetch home from `environment` according to `source`.
 ///
+/// Always checks `environment` first (`GOODFETCH_HOME`, then the platform's
+/// usual data-folder variable: case-insensitive `APPDATA` on Windows, `HOME`
+/// on macOS, absolute `XDG_DATA_HOME` else `HOME/.local/share` on other Unix).
+///
 /// For [`EnvironmentSource::Explicit`], resolves strictly from `environment`
-/// (see [`home`]). For [`EnvironmentSource::Inherited`], falls back on Windows
-/// alone to `SHGetKnownFolderPath(FOLDERID_RoamingAppData)` (`dirs::data_dir`)
-/// when `GOODFETCH_HOME` and `APPDATA` are both absent; on Unix and macOS it
-/// never calls `dirs::data_dir`, which reads the host process's `std::env`.
-fn home_in(environment: &BTreeMap<OsString, OsString>, source: EnvironmentSource) -> Option<Home> {
+/// and returns `None` when absent — never consulting host `std::env` or OS
+/// user-database / Known Folder fallbacks (ADRs 0059 and 0083).
+///
+/// For [`EnvironmentSource::Inherited`], falls back to [`dirs::data_dir`] on
+/// all OSes when `environment` names no data folder (reaching
+/// `SHGetKnownFolderPath(FOLDERID_RoamingAppData)` on Windows and `getpwuid_r`
+/// on Unix/macOS, since the environment variables `dirs::data_dir` reads were
+/// already checked in the inherited map).
+pub(crate) fn home_in(
+    environment: &BTreeMap<OsString, OsString>,
+    source: EnvironmentSource,
+) -> Option<Home> {
     match source {
-        EnvironmentSource::Explicit => home(environment),
-        EnvironmentSource::Inherited => home_for(
-            environment,
-            HomePlatform::CURRENT,
-            windows_known_folder_data_dir,
-        ),
-    }
-}
-
-/// Windows Known Folder fallback (`SHGetKnownFolderPath(FOLDERID_RoamingAppData)`),
-/// used only for inherited process environments on Windows. Never calls
-/// `dirs::data_dir` on Unix or macOS so host `std::env` is never read.
-fn windows_known_folder_data_dir() -> Option<PathBuf> {
-    if cfg!(windows) {
-        dirs::data_dir()
-    } else {
-        None
+        EnvironmentSource::Explicit => home_for(environment, HomePlatform::CURRENT, || None),
+        EnvironmentSource::Inherited => {
+            home_for(environment, HomePlatform::CURRENT, dirs::data_dir)
+        }
     }
 }
 
 /// Resolves the Goodfetch home from `environment` under `platform`'s data
-/// folder rules; `windows_fallback` is consulted only on Windows when neither
-/// `GOODFETCH_HOME` nor a non-empty `APPDATA` is present.
+/// folder rules; `fallback` is consulted only when neither `GOODFETCH_HOME`
+/// nor `platform`'s environment variables resolve a data folder.
 fn home_for(
     environment: &BTreeMap<OsString, OsString>,
     platform: HomePlatform,
-    windows_fallback: impl FnOnce() -> Option<PathBuf>,
+    fallback: impl FnOnce() -> Option<PathBuf>,
 ) -> Option<Home> {
     let root = match deployment_variable(environment, HOME_VARIABLE) {
         Some(home) => PathBuf::from(home),
-        None => data_dir_for(environment, platform, windows_fallback)?
+        None => data_dir_for(environment, platform, fallback)?
             .join(goodfetch_protocol::home::HOME_FOLDER),
     };
     Some(Home::new(root).with_browsers_path(
@@ -900,18 +887,17 @@ fn home_for(
     ))
 }
 
-/// The OS's usual data folder for `platform`, reading `environment` alone on
-/// Unix and macOS, and on Windows reading `APPDATA` before consulting
-/// `windows_fallback`.
+/// The OS's usual data folder for `platform`, reading `environment` first
+/// (`APPDATA` on Windows, `HOME` on macOS, absolute `XDG_DATA_HOME` else
+/// `HOME/.local/share` on other Unix) and consulting `fallback` only when
+/// absent.
 fn data_dir_for(
     environment: &BTreeMap<OsString, OsString>,
     platform: HomePlatform,
-    windows_fallback: impl FnOnce() -> Option<PathBuf>,
+    fallback: impl FnOnce() -> Option<PathBuf>,
 ) -> Option<PathBuf> {
-    match platform {
-        HomePlatform::Windows => windows_variable(environment, "APPDATA")
-            .map(PathBuf::from)
-            .or_else(windows_fallback),
+    let from_env = match platform {
+        HomePlatform::Windows => windows_variable(environment, "APPDATA").map(PathBuf::from),
         HomePlatform::MacOs => deployment_variable(environment, "HOME").map(|home| {
             PathBuf::from(home)
                 .join("Library")
@@ -924,7 +910,8 @@ fn data_dir_for(
                 deployment_variable(environment, "HOME")
                     .map(|home| PathBuf::from(home).join(".local").join("share"))
             }),
-    }
+    };
+    from_env.or_else(fallback)
 }
 
 /// Non-empty value of `name` in `environment`, matching ASCII case

@@ -98,7 +98,7 @@ pub use command_line::printed_command_line;
 pub use init::{StarterFile, Starters};
 pub use skills::{SkillFile, Skills};
 
-use crate::linked::home;
+use crate::linked::{EnvironmentSource, home_in};
 use crate::runtime;
 
 mod allocator;
@@ -540,7 +540,13 @@ pub struct Start {
     pub environment: BTreeMap<OsString, OsString>,
 }
 
-/// Runs the executable `start` describes, and returns its exit code.
+/// Runs the executable `start` describes, resolving its Goodfetch home
+/// strictly from `start.environment` without consulting host `std::env` or OS
+/// user-database / Known Folder fallbacks, and returns its exit code.
+///
+/// Real binary entry points whose `start.environment` was inherited from the
+/// process (`std::env::vars_os`) should call
+/// [`main_with_inherited_environment`].
 ///
 /// # Examples
 ///
@@ -572,6 +578,23 @@ pub struct Start {
 ///
 /// If Tokio cannot build its runtime.
 pub fn main(start: &Start) -> ExitCode {
+    main_in(start, EnvironmentSource::Explicit)
+}
+
+/// Runs the executable `start` describes for a real process invocation whose
+/// `start.environment` was inherited from the OS (`std::env::vars_os`), so
+/// Goodfetch home resolution checks `start.environment` first and falls back
+/// to the OS data folder (`SHGetKnownFolderPath` on Windows, `getpwuid_r` on
+/// Unix/macOS) when `GOODFETCH_HOME` and platform variables are absent.
+///
+/// # Panics
+///
+/// If Tokio cannot build its runtime.
+pub fn main_with_inherited_environment(start: &Start) -> ExitCode {
+    main_in(start, EnvironmentSource::Inherited)
+}
+
+fn main_in(start: &Start, source: EnvironmentSource) -> ExitCode {
     if let Some(exit) = early_exit(start) {
         return exit;
     }
@@ -585,7 +608,7 @@ pub fn main(start: &Start) -> ExitCode {
     }
     let environment = with_passed_variables(&start.environment, &parsed);
     let human = Human::new(colour, &environment);
-    let home = home(&environment);
+    let home = home_in(&environment, source);
     // Read once, before any command builds its runtime (#2200).
     let settings = machine_settings(start, home.as_ref());
     // Before anything starts a thread: mimalloc's options are not set

@@ -5,11 +5,14 @@
 # tested commit's first parent: `main` before the commit, as the group's
 # base is in the merge queue.
 #   build         before the deny: the base's and the commit's bench targets
-#                 that `xtask affected` selects, partitioned across shards at
-#                 crate level (LPT) so `resolve_base_targets` never splits a
-#                 crate across shards;
+#                 that `xtask affected` selects, partitioned across shards via
+#                 LPT scheduling (splitting `goodfetch-foxhound/startup` onto
+#                 its own group and passing `--all-head-targets` so
+#                 `resolve_base_targets` preserves ADR 0134 removal checks);
 #   pull-request  before the deny: the "Performance change" section of the
 #                 pull request that merged the commit, if one did;
+#   cache-key     prints `fp=<16-hex>` from `xtask perf cache-key` (all 11
+#                 `HostFingerprint` fields) for `$GITHUB_OUTPUT` cache keying;
 #   run           under the deny (ci/egress/under-deny.sh): measures and
 #                 compares, writing the table to the job's summary page and
 #                 the figures beside the JUnit files, which the results store
@@ -23,7 +26,7 @@
 #                 preparation and measurement.
 set -euo pipefail
 
-part=${1:?usage: ci/release/perf.sh build|pull-request|run}
+part=${1:?usage: ci/release/perf.sh build|pull-request|run|cache-key}
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
 # shellcheck source=ci/output-value.sh
@@ -56,23 +59,30 @@ xtask() {
   cargo run --quiet --locked --bin xtask -- "$@"
 }
 
-# Partition `<crate>/<bench>` targets at crate level using Longest Processing
-# Time (LPT) scheduling. Keeping every target of a crate on the same shard is
-# required because `xtask/src/perf/measure.rs`'s `resolve_base_targets` selects
-# all bench targets of every crate present in `head_targets`, and splitting one
-# crate across shards would trigger fatal `performance-removed` findings.
+# Partition `<crate>/<bench>` targets using Longest Processing Time (LPT)
+# scheduling across 6 shards: `goodfetch-foxhound` (`heap`+`instructions`, 400)
+# lands on shard 1, `goodfetch-collie` (`startup`, 350) lands on shard 2
+# (`aux_shard`), `goodfetch-foxhound/startup` (300) lands on shard 3, and
+# `goodfetch-frontier` (101) + remaining crates balance across shards 4–6.
+# Passing `--all-head-targets` to `xtask perf build` ensures split crates keep
+# ADR 0134 `performance-removed` detection without duplicate base builds.
 select_shard_targets() {
   local raw_targets=$1
   jq -nr \
     --arg targets "$raw_targets" \
     --argjson shard "$perf_shard" \
     --argjson shards "$perf_shards" '
+      def group_key:
+        if . == "goodfetch-foxhound/startup" then "goodfetch-foxhound#startup"
+        else split("/")[0]
+        end;
       def target_weight:
-        if endswith("/heap") then 20 else 10 end;
-      def crate_weight($crate; $ts):
-        if $crate == "goodfetch-foxhound" then 400
-        elif $crate == "goodfetch-collie" then 300
-        elif $crate == "goodfetch-frontier" then 101
+        if endswith("/heap") or endswith("_heap") then 20 else 10 end;
+      def group_weight($group; $ts):
+        if $group == "goodfetch-foxhound" then 400
+        elif $group == "goodfetch-collie" then 350
+        elif $group == "goodfetch-foxhound#startup" then 300
+        elif $group == "goodfetch-frontier" then 101
         else ($ts | map(target_weight) | add // 0)
         end;
       ($targets | split(" ") | map(select(length > 0))) as $list
@@ -83,27 +93,27 @@ select_shard_targets() {
         else
           (
             $list
-            | group_by(split("/")[0])
+            | group_by(group_key)
             | map(
-                (.[0] | split("/")[0]) as $crate
+                (.[0] | group_key) as $group
                 | (sort) as $ts
                 | {
-                    crate: $crate,
+                    group: $group,
                     targets: $ts,
-                    weight: crate_weight($crate; $ts)
+                    weight: group_weight($group; $ts)
                   }
               )
-            | sort_by([-(.weight), .crate])
-          ) as $crates
-          | reduce $crates[] as $c (
+            | sort_by([-(.weight), .group])
+          ) as $groups
+          | reduce $groups[] as $g (
               [range(0; $shards) | {load: 0, targets: []}];
               (
                 to_entries
                 | min_by([.value.load, .key])
                 | .key
               ) as $idx
-              | .[$idx].load += $c.weight
-              | .[$idx].targets += $c.targets
+              | .[$idx].load += $g.weight
+              | .[$idx].targets += $g.targets
             )
           | .[$shard - 1].targets
           | join(" ")
@@ -112,6 +122,9 @@ select_shard_targets() {
 }
 
 case "$part" in
+  cache-key)
+    echo "fp=$(xtask perf cache-key)"
+    ;;
   build)
     # Cap parallel rustc jobs during thin-LTO `[profile.bench]` compilation to 2
     # to avoid OOM on 4-vCPU / 16 GiB hosted runners.
@@ -127,7 +140,7 @@ case "$part" in
       exit 0
     fi
     echo "perf shard ${perf_shard}/${perf_shards}: targets=$shard_targets"
-    xtask perf build --base HEAD^1 --bench-targets "$shard_targets"
+    xtask perf build --base HEAD^1 --bench-targets "$shard_targets" --all-head-targets "$all_targets"
     ;;
   pull-request)
     if [[ -f "$empty_shard_marker" ]]; then
@@ -164,7 +177,7 @@ case "$part" in
     exit "$status"
     ;;
   *)
-    echo "error: the part is build, pull-request or run, not $part" >&2
+    echo "error: the part is build, pull-request, run or cache-key, not $part" >&2
     exit 2
     ;;
 esac

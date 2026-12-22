@@ -151,6 +151,47 @@ impl HostFingerprint {
         }
         feed.finish()
     }
+
+    /// Short deterministic cache-key hash (16 lowercase hex chars of SHA-256)
+    /// over all 11 `HostFingerprint` fields (including `tmpdir`), used to key
+    /// CI `perf-ref-*` caches so hosts with matching fingerprints restore each
+    /// other's measurements.
+    pub(crate) fn cache_key_hash(&self) -> String {
+        let Self {
+            cpu_model,
+            kernel,
+            rustc_version,
+            ci_image_digest,
+            valgrind_version,
+            gungraun_runner_version,
+            glibc_version,
+            tmpdir,
+            rustflags,
+            cargo_profile_bench,
+            callgrind_names,
+        } = self;
+        let mut feed = HardHashFeed::new(b"goodfetch-perf.host-fingerprint-cache-key.v1\0");
+        feed.str("cpu_model", cpu_model);
+        feed.str("kernel", kernel);
+        feed.str("rustc_version", rustc_version);
+        feed.str("ci_image_digest", ci_image_digest);
+        feed.str("valgrind_version", valgrind_version);
+        feed.str("gungraun_runner_version", gungraun_runner_version);
+        feed.str("glibc_version", glibc_version);
+        feed.str("tmpdir", tmpdir);
+        feed.str("rustflags", rustflags);
+        feed.str("callgrind_names", callgrind_names);
+        for (k, v) in cargo_profile_bench {
+            feed.str(k, v);
+        }
+        let digest = feed.finish();
+        digest
+            .strip_prefix("sha256:")
+            .unwrap_or(&digest)
+            .chars()
+            .take(16)
+            .collect()
+    }
 }
 
 /// Domain separator shared byte-for-byte with `goodfetch-bench` and `xtask pgo matrix`.
@@ -2396,5 +2437,68 @@ mod tests {
         let invalid_json = dir.path().join("broken.json");
         std::fs::write(&invalid_json, "{broken").unwrap();
         assert!(matches!(load_store(&invalid_json), StoreLoad::Corrupt));
+    }
+
+    #[test]
+    fn cache_key_hash_is_16_hex_and_sensitive_to_all_eleven_fields() {
+        let base = HostFingerprint {
+            cpu_model: "AMD EPYC 7763".to_owned(),
+            kernel: "6.8.0-1021-azure".to_owned(),
+            rustc_version: "rustc 1.90.0".to_owned(),
+            ci_image_digest: "ubuntu-24.04-20261201".to_owned(),
+            valgrind_version: "valgrind-3.24.0".to_owned(),
+            gungraun_runner_version: "gungraun-runner 0.16.0".to_owned(),
+            glibc_version: "ldd (Ubuntu GLIBC 2.39) 2.39".to_owned(),
+            tmpdir: "/tmp".to_owned(),
+            rustflags: "-C target-cpu=x86-64-v3".to_owned(),
+            cargo_profile_bench: BTreeMap::from([("LTO".to_owned(), "thin".to_owned())]),
+            callgrind_names: String::new(),
+        };
+
+        let hash = base.cache_key_hash();
+        assert_eq!(
+            hash.len(),
+            16,
+            "cache_key_hash must be 16 hex chars: {hash}"
+        );
+        assert!(
+            hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "cache_key_hash must be lowercase hex: {hash}"
+        );
+        assert_eq!(hash, base.cache_key_hash(), "hash must be deterministic");
+
+        let check_mutation = |field: &str, mutate: fn(&mut HostFingerprint)| {
+            let mut mutated = base.clone();
+            mutate(&mut mutated);
+            assert_ne!(
+                mutated.cache_key_hash(),
+                hash,
+                "changing {field} must change cache_key_hash"
+            );
+        };
+        check_mutation("cpu_model", |f| f.cpu_model = "Intel Xeon".to_owned());
+        check_mutation("kernel", |f| f.kernel = "6.11.0".to_owned());
+        check_mutation("rustc_version", |f| {
+            f.rustc_version = "rustc 1.91.0".to_owned();
+        });
+        check_mutation("ci_image_digest", |f| {
+            f.ci_image_digest = "ubuntu-24.04-20261202".to_owned();
+        });
+        check_mutation("valgrind_version", |f| {
+            f.valgrind_version = "valgrind-3.25.0".to_owned();
+        });
+        check_mutation("gungraun_runner_version", |f| {
+            f.gungraun_runner_version = "gungraun-runner 0.16.1".to_owned();
+        });
+        check_mutation("glibc_version", |f| {
+            f.glibc_version = "ldd (Ubuntu GLIBC 2.40) 2.40".to_owned();
+        });
+        check_mutation("tmpdir", |f| f.tmpdir = "/runner/_temp".to_owned());
+        check_mutation("rustflags", |f| f.rustflags.clear());
+        check_mutation("cargo_profile_bench", |f| {
+            f.cargo_profile_bench
+                .insert("LTO".to_owned(), "fat".to_owned());
+        });
+        check_mutation("callgrind_names", |f| f.callgrind_names = "1".to_owned());
     }
 }

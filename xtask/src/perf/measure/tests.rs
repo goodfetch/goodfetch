@@ -17,8 +17,9 @@ use super::{
     max_parallel_perf_trees, measure_at_once_with_workers, measure_head_base_aux_reports,
     move_tree, needs_size_limit_prepare, parse_bool_env_value, persist_cache_entries,
     plan_head_jobs, prepare_size_limit_trees_with, reference_cache_missing_aux, reference_tree,
-    remove_reference_tree, resolve_mem_available_gib_with, run_pool, serial_tree_cargo_build_jobs,
-    size_limit_prep_targets, target_priority, target_tokens, verify_shadow_diff,
+    remove_reference_tree, resolve_mem_available_gib_with, run_pool, select_base_targets,
+    serial_tree_cargo_build_jobs, size_limit_prep_targets, target_priority, target_tokens,
+    verify_shadow_diff,
 };
 
 fn relative_from_cwd(target: &Path) -> PathBuf {
@@ -1725,5 +1726,95 @@ fn reference_cache_missing_aux_detects_skip_aux_poisoned_entries() {
     assert!(
         !reference_cache_missing_aux(root, &populated_size_entry, false),
         "populated size_json satisfies aux check when protocol snapshots are absent"
+    );
+}
+
+#[test]
+fn select_base_targets_splits_crates_without_losing_removed_target_detection() {
+    let base_catalog: BTreeSet<String> = [
+        "goodfetch-collie/startup",
+        "goodfetch-foxhound/heap",
+        "goodfetch-foxhound/instructions",
+        "goodfetch-foxhound/removed_bench",
+        "goodfetch-foxhound/startup",
+        "goodfetch-frontier/heap",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+
+    let all_head: Vec<String> = [
+        "goodfetch-collie/startup",
+        "goodfetch-foxhound/heap",
+        "goodfetch-foxhound/instructions",
+        "goodfetch-foxhound/startup",
+        "goodfetch-frontier/heap",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+
+    // Without `--all-head-targets`, every base target of any selected crate is included.
+    let legacy = select_base_targets(
+        base_catalog.clone(),
+        &["goodfetch-foxhound/startup".to_owned()],
+        None,
+    )
+    .expect("legacy selection must succeed");
+    assert_eq!(
+        legacy,
+        vec![
+            "goodfetch-foxhound/heap",
+            "goodfetch-foxhound/instructions",
+            "goodfetch-foxhound/removed_bench",
+            "goodfetch-foxhound/startup",
+        ]
+    );
+
+    // Shard 1 owns `goodfetch-foxhound/heap` (lexicographically first in `all_head`)
+    // and `instructions`, so it also picks up `removed_bench` while excluding `startup`.
+    let shard1 = select_base_targets(
+        base_catalog.clone(),
+        &[
+            "goodfetch-foxhound/heap".to_owned(),
+            "goodfetch-foxhound/instructions".to_owned(),
+        ],
+        Some(&all_head),
+    )
+    .expect("shard 1 selection must succeed");
+    assert_eq!(
+        shard1,
+        vec![
+            "goodfetch-foxhound/heap",
+            "goodfetch-foxhound/instructions",
+            "goodfetch-foxhound/removed_bench",
+        ]
+    );
+
+    // Shard 3 owns only `goodfetch-foxhound/startup`, so it builds only `startup` on base
+    // (no duplicate `heap`/`instructions` and no duplicate `removed_bench`).
+    let shard3 = select_base_targets(
+        base_catalog.clone(),
+        &["goodfetch-foxhound/startup".to_owned()],
+        Some(&all_head),
+    )
+    .expect("shard 3 selection must succeed");
+    assert_eq!(shard3, vec!["goodfetch-foxhound/startup"]);
+
+    // Empty shard targets always produce empty base targets.
+    let empty =
+        select_base_targets(base_catalog.clone(), &[], Some(&all_head)).expect("empty shard");
+    assert_eq!(empty, Vec::<String>::new());
+
+    // Fail closed if a shard target is missing from `--all-head-targets`.
+    let err = select_base_targets(
+        base_catalog,
+        &["goodfetch-foxhound/unlisted".to_owned()],
+        Some(&all_head),
+    )
+    .expect_err("target absent from --all-head-targets must fail closed");
+    assert!(
+        format!("{err:#}").contains("goodfetch-foxhound/unlisted"),
+        "unexpected error: {err:#}"
     );
 }

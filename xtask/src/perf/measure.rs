@@ -121,6 +121,7 @@ pub(crate) const TAIL_ACTIVE_MARKER: &str = "goodfetch-perf-tail-active <=2";
 pub(crate) struct BuildOptions<'a> {
     pub(crate) base: &'a str,
     pub(crate) targets: &'a [String],
+    pub(crate) all_head_targets: Option<Vec<String>>,
     pub(crate) records: Option<&'a Path>,
     pub(crate) reference_cache: Option<&'a Path>,
     pub(crate) fingerprint: Option<HostFingerprint>,
@@ -341,7 +342,8 @@ pub(crate) fn build(cargo: &OsStr, root: &Path, options: &BuildOptions<'_>) -> R
         .fingerprint
         .clone()
         .unwrap_or_else(|| HostFingerprint::detect(root));
-    let base_targets = resolve_base_targets(cargo, &tree, targets)?;
+    let base_targets =
+        resolve_base_targets(cargo, &tree, targets, options.all_head_targets.as_deref())?;
     let (base_cached_targets, base_build_targets) =
         partition_cached_base_targets(&cache_path, &commit, &base_targets, &fingerprint, shadow);
 
@@ -415,21 +417,85 @@ pub(crate) fn build(cargo: &OsStr, root: &Path, options: &BuildOptions<'_>) -> R
 }
 
 /// Every bench target the base has in a selected crate, so a target the change
-/// renamed or removed is still measured on the base (ADR 0134).
-fn resolve_base_targets(cargo: &OsStr, tree: &Path, targets: &[String]) -> Result<Vec<String>> {
+/// renamed or removed is still measured on the base (ADR 0134). When
+/// `all_head_targets` is provided (sharded runs that may split one crate across
+/// shards), each shard includes its own targets plus any base target missing
+/// from `all_head_targets` iff this shard owns the crate's lexicographically
+/// first target in `all_head_targets`.
+fn resolve_base_targets(
+    cargo: &OsStr,
+    tree: &Path,
+    targets: &[String],
+    all_head_targets: Option<&[String]>,
+) -> Result<Vec<String>> {
     if targets.is_empty() {
         return Ok(Vec::new());
     }
-    let crates: BTreeSet<&str> = targets
+    let base_catalog = bench_targets(cargo, tree)?;
+    select_base_targets(base_catalog, targets, all_head_targets)
+}
+
+fn select_base_targets(
+    base_catalog: BTreeSet<String>,
+    targets: &[String],
+    all_head_targets: Option<&[String]>,
+) -> Result<Vec<String>> {
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let shard_crates: BTreeSet<&str> = targets
         .iter()
         .filter_map(|target| target.split_once('/').map(|(package, _)| package))
         .collect();
-    Ok(bench_targets(cargo, tree)?
+    let Some(all_head) = all_head_targets else {
+        return Ok(base_catalog
+            .into_iter()
+            .filter(|target| {
+                target
+                    .split_once('/')
+                    .is_some_and(|(package, _)| shard_crates.contains(package))
+            })
+            .collect());
+    };
+    let shard_targets: BTreeSet<&str> = targets.iter().map(String::as_str).collect();
+    let all_head_set: BTreeSet<&str> = all_head.iter().map(String::as_str).collect();
+    for target in targets {
+        anyhow::ensure!(
+            all_head_set.contains(target.as_str()),
+            "selected bench target `{target}` is missing from --all-head-targets"
+        );
+    }
+    let mut crate_first_head: BTreeMap<&str, &str> = BTreeMap::new();
+    for target in all_head {
+        if let Some((package, _)) = target.split_once('/')
+            && shard_crates.contains(package)
+        {
+            crate_first_head
+                .entry(package)
+                .and_modify(|first| {
+                    if target.as_str() < *first {
+                        *first = target.as_str();
+                    }
+                })
+                .or_insert(target.as_str());
+        }
+    }
+    let removed_owner_crates: BTreeSet<&str> = crate_first_head
+        .into_iter()
+        .filter_map(|(package, first)| shard_targets.contains(first).then_some(package))
+        .collect();
+    Ok(base_catalog
         .into_iter()
         .filter(|target| {
-            target
-                .split_once('/')
-                .is_some_and(|(package, _)| crates.contains(package))
+            let Some((package, _)) = target.split_once('/') else {
+                return false;
+            };
+            if !shard_crates.contains(package) {
+                return false;
+            }
+            shard_targets.contains(target.as_str())
+                || (!all_head_set.contains(target.as_str())
+                    && removed_owner_crates.contains(package))
         })
         .collect())
 }

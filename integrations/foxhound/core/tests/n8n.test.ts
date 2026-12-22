@@ -4,7 +4,6 @@
 // refused token and protocol version errors, S2 fail-closed webhook trigger
 // verification + idempotent re-subscribe + single-fire dedup, and Foxhound's
 // `startCrawl`, `getRecords` and `exportDataset`.
-import { execFileSync } from "node:child_process";
 import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -29,6 +28,7 @@ import {
   type IWebhookFunctions,
 } from "n8n-workflow";
 import { describe, expect, test } from "vitest";
+import { execPnpmSync } from "../../../../sdks/typescript/collie-client/tests/helpers/pnpm.ts";
 import {
   rpcErrorCases,
   webhookCases,
@@ -93,7 +93,7 @@ describe("@goodfetch/n8n-nodes-foxhound", () => {
       // `eslint-plugin-n8n-nodes-base` mocks filenames when `NODE_ENV=test` (Vitest).
       const lintEnv: NodeJS.ProcessEnv = { ...process.env };
       delete lintEnv["NODE_ENV"];
-      const lintOutput = execFileSync("pnpm", ["--dir", N8N_PACKAGE_ROOT, "run", "lint"], {
+      const lintOutput = execPnpmSync(["--dir", N8N_PACKAGE_ROOT, "run", "lint"], {
         stdio: "pipe",
         encoding: "utf8",
         timeout: 60_000,

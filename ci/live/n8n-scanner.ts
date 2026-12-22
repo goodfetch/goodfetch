@@ -11,9 +11,9 @@
 //   inconclusive per ADR 0064).
 // - When published, checks verified-node metadata (`keywords`, `n8n.strict`,
 //   zero runtime `dependencies`) and exits 1 on any violation.
-import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { execPnpmSync } from "../../sdks/typescript/collie-client/tests/helpers/pnpm.ts";
 
 export const INCONCLUSIVE_EXIT = 75;
 export const N8N_PACKAGE_NAME = "@goodfetch/n8n-nodes-collie";
@@ -64,7 +64,7 @@ export async function runN8nScanner(
     // checks run identically from tests and from the shell.
     const lintEnv: NodeJS.ProcessEnv = { ...process.env };
     delete lintEnv["NODE_ENV"];
-    execFileSync("pnpm", ["--dir", packageDir, "run", "lint"], {
+    execPnpmSync(["--dir", packageDir, "run", "lint"], {
       stdio: "pipe",
       encoding: "utf8",
       timeout: 60_000,
@@ -174,6 +174,9 @@ async function main(): Promise<void> {
   process.exitCode = outcome.exitCode;
 }
 
-if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (
+  process.argv[1] !== undefined &&
+  import.meta.url === pathToFileURL(resolve(process.argv[1])).href
+) {
   await main();
 }

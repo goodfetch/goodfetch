@@ -14,7 +14,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, join, posix, resolve, win32 } from "node:path";
 import { createRequire } from "node:module";
 
 const REPO_ROOT = resolve(import.meta.dirname, "../../../../..");
@@ -259,24 +259,61 @@ function parseTscDiagnostics(output: string): {
   return { diagnostics, unexpectedLines };
 }
 
-function isOwnedDiagnosticFile(
+/** Optional platform/realpath overrides for {@link isOwnedDiagnosticFile} unit tests. */
+export interface OwnedDiagnosticPathOptions {
+  readonly platform?: NodeJS.Platform | undefined;
+  readonly resolveRealPath?: ((filePath: string) => string) | undefined;
+}
+
+function normalizePathForCompare(filePath: string, platform: NodeJS.Platform): string {
+  const slashes = filePath.replaceAll("\\", "/");
+  return platform === "win32" ? slashes.toLowerCase() : slashes;
+}
+
+/**
+ * Reports whether a `tsc` diagnostic file path belongs to the isolated
+ * consumer (`consumer.ts`) or any staged `@goodfetch/*` declaration under
+ * `projectDir` / `realProjectDir`, handling Windows 8.3 short paths
+ * (`RUNNER~1` vs `runneradmin`), drive-letter casing, and `/` vs `\` slashes.
+ */
+export function isOwnedDiagnosticFile(
   rawPath: string,
   projectDir: string,
   realProjectDir: string,
+  options: OwnedDiagnosticPathOptions = {},
 ): boolean {
-  const normalized = rawPath.replaceAll("\\", "/").replace(/^\.\//, "");
-  if (normalized === "consumer.ts" || normalized.startsWith("node_modules/@goodfetch/")) {
+  const platform = options.platform ?? process.platform;
+  const resolveRealPath = options.resolveRealPath ?? realpathSync;
+  const pathImpl = platform === "win32" ? win32 : posix;
+
+  const normalizedRel = normalizePathForCompare(rawPath, platform).replace(/^\.\//, "");
+  if (normalizedRel === "consumer.ts" || normalizedRel.startsWith("node_modules/@goodfetch/")) {
     return true;
   }
-  const absFromProject = resolve(projectDir, rawPath);
-  const consumerAbs = resolve(projectDir, "consumer.ts");
-  const ownedPrefix = `${resolve(projectDir, "node_modules", "@goodfetch")}${sep}`;
-  if (absFromProject === consumerAbs || absFromProject.startsWith(ownedPrefix)) {
-    return true;
+
+  const candidateBases =
+    realProjectDir === projectDir ? [projectDir] : [projectDir, realProjectDir];
+  const candidates = new Set<string>();
+  for (const base of candidateBases) {
+    const absPath = pathImpl.resolve(base, rawPath);
+    candidates.add(normalizePathForCompare(absPath, platform));
+    try {
+      candidates.add(normalizePathForCompare(resolveRealPath(absPath), platform));
+    } catch {
+      // Path may not exist on disk (e.g. synthetic unit-test paths or virtual TS paths).
+    }
   }
-  const realConsumerAbs = resolve(realProjectDir, "consumer.ts");
-  const realOwnedPrefix = `${resolve(realProjectDir, "node_modules", "@goodfetch")}${sep}`;
-  return absFromProject === realConsumerAbs || absFromProject.startsWith(realOwnedPrefix);
+
+  for (const base of candidateBases) {
+    const consumerAbs = normalizePathForCompare(pathImpl.resolve(base, "consumer.ts"), platform);
+    const ownedPrefix = `${normalizePathForCompare(pathImpl.resolve(base, "node_modules", "@goodfetch"), platform)}/`;
+    for (const candidate of candidates) {
+      if (candidate === consumerAbs || candidate.startsWith(ownedPrefix)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 /**
@@ -349,7 +386,8 @@ export function compileIsolatedConsumer(
   projectDir: string,
   options?: CompileIsolatedConsumerOptions,
 ): void {
-  const tsconfigPath = join(projectDir, "tsconfig.json");
+  const canonicalProjectDir = realpathSync(projectDir);
+  const tsconfigPath = join(canonicalProjectDir, "tsconfig.json");
   writeFileSync(
     tsconfigPath,
     JSON.stringify(
@@ -377,8 +415,8 @@ export function compileIsolatedConsumer(
     "utf8",
   );
 
-  runTsc(["-p", tsconfigPath], projectDir);
-  verifyOwnedDeclarations(projectDir, tsconfigPath);
+  runTsc(["-p", tsconfigPath], canonicalProjectDir);
+  verifyOwnedDeclarations(canonicalProjectDir, tsconfigPath);
 }
 
 /**
@@ -390,7 +428,9 @@ export function compileIsolatedConsumer(
 export function runIsolatedLowestPeerConsumer(
   spec: IsolatedLowestPeerSpec,
 ): IsolatedConsumerResult {
-  const tempDir = mkdtempSync(join(tmpdir(), `goodfetch-lowest-${spec.product}-${spec.adapter}-`));
+  const tempDir = realpathSync(
+    mkdtempSync(join(tmpdir(), `goodfetch-lowest-${spec.product}-${spec.adapter}-`)),
+  );
   try {
     const nodeModulesDir = join(tempDir, "node_modules");
     mkdirSync(nodeModulesDir, { recursive: true });

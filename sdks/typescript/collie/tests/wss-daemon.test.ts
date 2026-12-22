@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:https";
 import { createInterface } from "node:readline";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { Collie, SettingInvalidError } from "@goodfetch/collie";
 import { goodfetchFailure, test, toolPath } from "@goodfetch/test-support";
 import { describe, expect } from "vitest";
@@ -103,7 +103,9 @@ describe("wss:// to a TLS Exposed Daemon (ADR 0049)", { tags: ["hermetic"] }, ()
 
       url = `wss://${address}`;
       const probeScript = join(testEnv.folder, "wss-probe.ts");
-      const collieEntry = join(REPO_ROOT, "sdks", "typescript", "collie", "src", "index.ts");
+      const collieEntry = pathToFileURL(
+        join(REPO_ROOT, "sdks", "typescript", "collie", "src", "index.ts"),
+      ).href;
       writeFileSync(
         probeScript,
         [
@@ -179,7 +181,9 @@ describe("wss:// to a TLS Exposed Daemon (ADR 0049)", { tags: ["hermetic"] }, ()
 
     const url = `wss://127.0.0.1:${String(addr.port)}`;
     const probeScript = join(testEnv.folder, "wss-major-mismatch.ts");
-    const collieEntry = join(REPO_ROOT, "sdks", "typescript", "collie", "src", "index.ts");
+    const collieEntry = pathToFileURL(
+      join(REPO_ROOT, "sdks", "typescript", "collie", "src", "index.ts"),
+    ).href;
     writeFileSync(
       probeScript,
       [

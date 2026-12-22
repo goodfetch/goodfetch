@@ -5,7 +5,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, expect, test } from "vitest";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL("../../../..", import.meta.url)));
@@ -46,7 +46,7 @@ function countLoadedEsmModules(entryPath: string): number {
         return res;
       },
     });
-    await import(${JSON.stringify(entryPath)});
+    await import(${JSON.stringify(pathToFileURL(entryPath).href)});
     process.stdout.write(String(loaded.size));
   `;
   const stdout = execFileSync(process.execPath, ["--input-type=module", "-e", script], {
@@ -78,17 +78,16 @@ describe("TypeScript T1 ESM module-count and tsc --extendedDiagnostics budgets",
   });
 
   test("enforces tsc --extendedDiagnostics structural bounds on @goodfetch/collie-client", () => {
-    const tscBin = join(
-      REPO_ROOT,
-      "node_modules",
-      ".bin",
-      process.platform === "win32" ? "tsc.cmd" : "tsc",
-    );
+    const tscScript = join(REPO_ROOT, "node_modules", "typescript", "bin", "tsc");
     const tsconfig = join(REPO_ROOT, "sdks", "typescript", "collie-client", "tsconfig.json");
-    const output = execFileSync(tscBin, ["-p", tsconfig, "--noEmit", "--extendedDiagnostics"], {
-      cwd: REPO_ROOT,
-      encoding: "utf8",
-    });
+    const output = execFileSync(
+      process.execPath,
+      [tscScript, "-p", tsconfig, "--noEmit", "--extendedDiagnostics"],
+      {
+        cwd: REPO_ROOT,
+        encoding: "utf8",
+      },
+    );
     const diagnostics = parseExtendedDiagnostics(output);
 
     expect(diagnostics.files, "tsc Files ceiling").toBeLessThanOrEqual(400);

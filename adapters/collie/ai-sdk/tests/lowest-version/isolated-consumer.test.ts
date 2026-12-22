@@ -8,10 +8,14 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { describe, expect, test } from "vitest";
-import { compileIsolatedConsumer } from "./isolated-consumer.ts";
+import { compileIsolatedConsumer, isOwnedDiagnosticFile } from "./isolated-consumer.ts";
 
 const REPO_ROOT = resolve(import.meta.dirname, "../../../../..");
 const DIR_SYMLINK_TYPE: "dir" | "junction" = process.platform === "win32" ? "junction" : "dir";
+
+function expandWindowsRunnerShortPath(filePath: string): string {
+  return filePath.replace(/RUNNER~1/i, "runneradmin");
+}
 
 const CONSUMER_USING_STAGED_ADAPTER = `
 import { collieTools } from "@goodfetch/collie-ai-sdk";
@@ -115,5 +119,62 @@ export declare function collieTools(): Record<string, Tool<Record<string, unknow
     withIsolatedProject(validDts, (projectDir) => {
       expect(() => compileIsolatedConsumer(projectDir)).not.toThrow();
     });
+  });
+
+  test("recognizes owned diagnostic paths across Windows 8.3 short paths, drive-letter casing, and slashes", () => {
+    const shortProjectDir = "C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\gf-isolated-1";
+    const realProjectDir = "C:\\Users\\runneradmin\\AppData\\Local\\Temp\\gf-isolated-1";
+    const winOpts = { platform: "win32" as const, resolveRealPath: expandWindowsRunnerShortPath };
+
+    expect(
+      isOwnedDiagnosticFile(
+        "c:/Users/runneradmin/AppData/Local/Temp/gf-isolated-1/node_modules/@goodfetch/collie-ai-sdk/dist/index.d.ts",
+        shortProjectDir,
+        realProjectDir,
+        winOpts,
+      ),
+    ).toBe(true);
+    expect(
+      isOwnedDiagnosticFile(
+        "C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\gf-isolated-1\\node_modules\\@goodfetch\\collie-ai-sdk\\dist\\index.d.ts",
+        realProjectDir,
+        realProjectDir,
+        winOpts,
+      ),
+    ).toBe(true);
+    expect(
+      isOwnedDiagnosticFile(
+        "c:/Users/RUNNER~1/AppData/Local/Temp/gf-isolated-1/consumer.ts",
+        realProjectDir,
+        realProjectDir,
+        winOpts,
+      ),
+    ).toBe(true);
+    expect(
+      isOwnedDiagnosticFile(
+        "node_modules\\@GOODFETCH\\collie-ai-sdk\\dist\\index.d.ts",
+        shortProjectDir,
+        realProjectDir,
+        winOpts,
+      ),
+    ).toBe(true);
+
+    // Third-party peer declarations and lookalike scopes must NOT be treated as owned.
+    expect(
+      isOwnedDiagnosticFile(
+        "c:/Users/runneradmin/AppData/Local/Temp/gf-isolated-1/node_modules/ai/dist/index.d.ts",
+        shortProjectDir,
+        realProjectDir,
+        winOpts,
+      ),
+    ).toBe(false);
+    expect(
+      isOwnedDiagnosticFile(
+        "C:\\Users\\runneradmin\\AppData\\Local\\Temp\\gf-isolated-1\\node_modules\\@goodfetch-other\\pkg\\index.d.ts",
+        shortProjectDir,
+        realProjectDir,
+        winOpts,
+      ),
+    ).toBe(false);
   });
 });

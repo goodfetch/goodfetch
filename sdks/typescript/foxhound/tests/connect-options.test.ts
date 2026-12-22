@@ -75,7 +75,7 @@ describe("Foxhound.connect()'s options on an Attached engine", { tags: ["hermeti
           ? refused.fix?.split(env["GOODFETCH_HOME"] ?? "<no home>").join("<home>")
           : refused,
       ).toMatch(
-        /^set `storage\.low_free` in user configuration, `<home>\/[^/`]+\/configuration\.toml`, or an Operator policy, `<home>\/[^/`]+\/operator-policy\.toml`$/u,
+        /^set `storage\.low_free` in user configuration, `<home>[\\/][^/`\\]+[\\/]configuration\.toml`, or an Operator policy, `<home>[\\/][^/`\\]+[\\/]operator-policy\.toml`$/u,
       );
       expect(explained.settings?.map(({ key, layer }) => [key, layer])).toEqual([
         ["storage.low_free", "default"],

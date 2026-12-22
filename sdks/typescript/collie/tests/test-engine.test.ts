@@ -364,7 +364,10 @@ describe("a test engine", () => {
           const targetUrl = await taskStartUrl(provingGround, "statuses/1");
           await using engine = await TestEngine.start({
             env,
-            settings: { network: { resolve } },
+            settings: {
+              network: { resolve },
+              timeout: { close: 30_000 },
+            },
           });
 
           const runId = "ts-reconcile-run";

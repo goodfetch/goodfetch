@@ -62,38 +62,116 @@ export function paged<Page, Item>(
 ): Followed<Item> {
   const items: Item[] = [];
   let credits = 0;
-  let granted: (() => void) | undefined;
+  let after: number | undefined;
+  let inFlight = false;
+  let settled = false;
   const signal = options.signal;
-  signal?.addEventListener("abort", () => granted?.(), { once: true });
-  const result = (async (): Promise<unknown> => {
-    let after: number | undefined;
-    for (;;) {
-      if (credits <= 0) {
-        signal?.throwIfAborted();
-        // Woken by a grant, which leaves credits, or by the abort.
-        await new Promise<void>((resolve) => {
-          granted = resolve;
-        });
-        granted = undefined;
-      }
-      signal?.throwIfAborted();
-      const page = await reads.read(after, signal);
+
+  let resolveResult!: (value: unknown) => void;
+  let rejectResult!: (error: unknown) => void;
+  const result = new Promise<unknown>((resolve, reject) => {
+    resolveResult = resolve;
+    rejectResult = reject;
+  });
+
+  const finish = (
+    outcome:
+      | { readonly ok: true; readonly value: unknown }
+      | { readonly ok: false; readonly error: unknown },
+  ): void => {
+    if (settled) return;
+    settled = true;
+    signal?.removeEventListener("abort", onAbort);
+    if (outcome.ok) {
+      resolveResult(outcome.value);
+    } else {
+      rejectResult(outcome.error);
+    }
+  };
+
+  const consume = async (reading: Promise<Page>): Promise<void> => {
+    let page: Page;
+    try {
+      page = await reading;
+    } catch (error) {
+      inFlight = false;
+      finish({ ok: false, error });
+      return;
+    }
+    if (settled) {
+      inFlight = false;
+      return;
+    }
+    let isLast: boolean;
+    let nextAfter: number | undefined;
+    try {
       const read = reads.items(page);
       credits -= read.length;
       for (const item of read) {
         items.push(item);
         options.notified?.(FOLLOWED_VALUE, undefined);
       }
-      if (reads.last(page)) return {};
-      after = reads.position(page);
+      isLast = reads.last(page);
+      if (!isLast) {
+        nextAfter = reads.position(page);
+      }
+    } catch (error) {
+      inFlight = false;
+      finish({ ok: false, error });
+      return;
     }
-  })();
+    if (isLast) {
+      inFlight = false;
+      finish({ ok: true, value: {} });
+      return;
+    }
+    after = nextAfter;
+    inFlight = false;
+    pump();
+  };
+
+  // Dispatches the next read synchronously when credits are available so
+  // `Sequence`'s initial `grant()` starts the first read before returning
+  // (preventing a following RPC call from racing ahead of `after: "now"`).
+  const pump = (): void => {
+    if (settled || inFlight) return;
+    if (signal?.aborted === true) {
+      finish({ ok: false, error: signal.reason });
+      return;
+    }
+    if (credits <= 0) return;
+    inFlight = true;
+    let reading: Promise<Page>;
+    try {
+      reading = reads.read(after, signal);
+    } catch (error) {
+      inFlight = false;
+      finish({ ok: false, error });
+      return;
+    }
+    void consume(reading);
+  };
+
+  const onAbort = (): void => {
+    if (!inFlight) {
+      finish({ ok: false, error: signal?.reason });
+    }
+  };
+
+  if (signal !== undefined) {
+    if (signal.aborted) {
+      finish({ ok: false, error: signal.reason });
+    } else {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  }
+
   return {
     stream: {
       result,
       grant: (more) => {
         credits += more;
-        if (credits > 0) granted?.();
+        pump();
       },
     },
     take: () => items.shift(),

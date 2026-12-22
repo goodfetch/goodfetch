@@ -1012,6 +1012,7 @@ pub struct RunState {
     can_prove_durable_batch: bool,
     durable_proof_wait: std::time::Duration,
     open_batch: std::sync::Arc<OpenBatchTelemetry>,
+    stopped_cleanly: std::sync::Arc<crate::sync::AtomicBool>,
     memory_budget: u64,
     watching: Watching,
     ending: batch_end::Ending,
@@ -1120,6 +1121,7 @@ impl RunState {
             options.switch_timeout,
         ));
         let open_batch = std::sync::Arc::new(OpenBatchTelemetry::default());
+        let stopped_cleanly = std::sync::Arc::new(crate::sync::AtomicBool::new(false));
         let proof_policy = BatchProofPolicy::from_durability(options.durability);
         let mut writer = Writer {
             connection: WriterConnection {
@@ -1159,6 +1161,7 @@ impl RunState {
             // The idle writer's timer at `periodic`, which ends with the
             // writer.
             _idle_timer: idle_timer(owner, options, &mailbox),
+            stopped_cleanly: std::sync::Arc::clone(&stopped_cleanly),
         };
         owner
             .actor_until("run-state-writer", jobs, move |group: Vec<Queued>| {
@@ -1182,6 +1185,7 @@ impl RunState {
             can_prove_durable_batch: proof_policy.can_prove_durable_batch,
             durable_proof_wait: proof_policy.durable_proof_wait,
             open_batch,
+            stopped_cleanly,
             memory_budget: options.memory_budget,
             watching,
             ending,
@@ -1193,6 +1197,13 @@ impl RunState {
     /// this Run's run state (ADR 0148).
     pub fn state_owner(&self) -> crate::sync::StateOwner {
         self.owner.clone()
+    }
+
+    /// Whether the writer stopped cleanly after handling its last write
+    /// ([`RunState::write_last`]), rather than exiting from a panic or
+    /// unexpected channel drop.
+    pub fn is_stopped_cleanly(&self) -> bool {
+        self.stopped_cleanly.load(crate::sync::Ordering::Acquire)
     }
 
     /// Whether each attempt's claim and outcome is a batch of its own
@@ -1721,6 +1732,9 @@ struct Writer {
     batching: Option<open_batch::Batching>,
     /// Held until the writer ends, which ends the idle timer.
     _idle_timer: oneshot::Sender<()>,
+    /// Set with `Release` once `Job::Last` finishes running, before refusing
+    /// tail writes or returning `ControlFlow::Break(())`.
+    stopped_cleanly: std::sync::Arc<crate::sync::AtomicBool>,
 }
 
 impl Writer {
@@ -1748,6 +1762,10 @@ impl Writer {
                 self.fail_group(group, last, &error);
                 for seal in seals {
                     seal(None).0(Err(error.clone()));
+                }
+                if last {
+                    self.stopped_cleanly
+                        .store(true, crate::sync::Ordering::Release);
                 }
                 for queued in refused {
                     (queued.write)(None).0(Err(RunStateError::Closed));
@@ -1777,6 +1795,10 @@ impl Writer {
         }
         if sent.already_full() && !last {
             self.switch_back();
+        }
+        if last {
+            self.stopped_cleanly
+                .store(true, crate::sync::Ordering::Release);
         }
         for queued in refused {
             (queued.write)(None).0(Err(RunStateError::Closed));

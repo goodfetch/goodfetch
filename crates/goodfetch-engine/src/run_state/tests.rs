@@ -2102,3 +2102,61 @@ fn synced_commits_tracks_batch_sync_without_forcing_flush() {
     assert!(!can_off);
     assert_eq!(synced_off, 0);
 }
+
+/// `is_stopped_cleanly` stays `false` while the writer runs and after a writer
+/// panic (including a panic inside `write_last`), and turns `true` before
+/// `write_last` refuses tail writes with `RunStateError::Closed` (ADR 0113).
+#[test]
+fn is_stopped_cleanly_distinguishes_write_last_from_writer_panic() {
+    // 1. Clean stop via `write_last`: `false` while open, `true` before
+    //    queued tail writes and later writes observe `RunStateError::Closed`.
+    let env_clean = TestEnv::new();
+    let (before_stop, last_res, tail_res, after_tail, later_res, after_later) =
+        with_writer(&env_clean, 1, async |state| {
+            let before_stop = state.is_stopped_cleanly();
+            let (last_res, tail_res) =
+                tokio::join!(state.write_last(insert(1)), state.write(insert(2)));
+            let after_tail = state.is_stopped_cleanly();
+            let later_res = state.write(insert(3)).await;
+            let after_later = state.is_stopped_cleanly();
+            (
+                before_stop,
+                last_res,
+                tail_res,
+                after_tail,
+                later_res,
+                after_later,
+            )
+        });
+    assert!(!before_stop);
+    assert_eq!(last_res, Ok(()));
+    assert_eq!(tail_res, Err(RunStateError::Closed));
+    assert!(after_tail);
+    assert_eq!(later_res, Err(RunStateError::Closed));
+    assert!(after_later);
+
+    // 2. Writer panic during an ordinary write: pending and later writes fail
+    //    with `Closed`, while `is_stopped_cleanly` remains `false`.
+    let env_panic = TestEnv::new();
+    let (panic_res, after_panic_res, stopped_cleanly) = with_writer(&env_panic, 1, async |state| {
+        let panic_res = state
+            .write(|_| -> rusqlite::Result<()> { panic!("simulated run-state writer panic") })
+            .await;
+        let after_panic_res = state.write(insert(1)).await;
+        (panic_res, after_panic_res, state.is_stopped_cleanly())
+    });
+    assert_eq!(panic_res, Err(RunStateError::Closed));
+    assert_eq!(after_panic_res, Err(RunStateError::Closed));
+    assert!(!stopped_cleanly);
+
+    // 3. Writer panic inside `write_last`: `is_stopped_cleanly` remains `false`.
+    let env_last_panic = TestEnv::new();
+    let (last_panic_res, last_stopped_cleanly) = with_writer(&env_last_panic, 1, async |state| {
+        let res = state
+            .write_last(|_| -> rusqlite::Result<()> { panic!("simulated write_last panic") })
+            .await;
+        (res, state.is_stopped_cleanly())
+    });
+    assert_eq!(last_panic_res, Err(RunStateError::Closed));
+    assert!(!last_stopped_cleanly);
+}

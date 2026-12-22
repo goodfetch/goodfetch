@@ -239,6 +239,40 @@ def test_python_pytest_snippet_runs_without_clobbering_reports(
         )
 
 
+def test_python_pytest_snippet_with_line_filename_runs_via_symlinked_work_dir(
+    tmp_path: Path,
+) -> None:
+    """Non-`test_*` snippets (`line_36.py`) collect via non-canonical work_dir."""
+    sentinel_dir = tmp_path / "repo"
+    sentinel_dir.mkdir()
+    sample_path = tmp_path / "line_36.py"
+    sample_path.write_text(
+        "\n".join(
+            [
+                "def test_extracted_snippet() -> None:",
+                f'    assert "{DOCS_ORIGIN_PLACEHOLDER}".startswith("http://127.0.0.1:")',
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    real_work = tmp_path / "real-work"
+    real_work.mkdir()
+    work_dir = tmp_path / "alias-work"
+    try:
+        work_dir.symlink_to(real_work, target_is_directory=True)
+    except OSError:
+        work_dir = real_work
+
+    result = run_python_sample(
+        sample_path,
+        origin="http://127.0.0.1:43210",
+        work_dir=work_dir,
+        cwd=sentinel_dir,
+    )
+    assert "1 passed" in result.stdout
+
+
 def test_materialize_sample_refuses_online_origin(tmp_path: Path) -> None:
     """Materializing a sample that still references the online origin raises."""
     bad = tmp_path / "online.py"

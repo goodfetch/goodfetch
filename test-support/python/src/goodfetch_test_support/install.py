@@ -444,8 +444,8 @@ def _run(
         raise
     return CommandOutput(
         done.returncode,
-        done.stdout.decode(errors="replace"),
-        done.stderr.decode(errors="replace"),
+        done.stdout.decode(errors="replace").replace("\r\n", "\n"),
+        done.stderr.decode(errors="replace").replace("\r\n", "\n"),
     )
 
 

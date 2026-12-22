@@ -88,18 +88,27 @@ def test_teardown_fails_when_goodfetch_test_env_stays_alive(test_env: TestEnv) -
         "start_time": "2026-01-05T09:00:00Z",
         "tools": {},
     }
-    program = test_env.folder / "stays-alive"
-    program.write_text(
-        f"#!{sys.executable}\n"
-        + STAYS_ALIVE.format(description=json.dumps(description)),
-        "utf-8",
-    )
-    program.chmod(0o755)
+    if sys.platform == "win32":
+        program = test_env.folder / "stays-alive.cmd"
+        line = json.dumps(description)
+        program.write_text(
+            f"@echo {line}\n:wait\n@goto wait\n",
+            "utf-8",
+            newline="\r\n",
+        )
+    else:
+        program = test_env.folder / "stays-alive"
+        program.write_text(
+            f"#!{sys.executable}\n"
+            + STAYS_ALIVE.format(description=json.dumps(description)),
+            "utf-8",
+        )
+        program.chmod(0o755)
     manifest = test_env.folder / "test-tools.json"
     manifest.write_text(json.dumps({"test_env": str(program)}), "utf-8")
     setup = TestEnv.open(
         "stays alive",
-        {"GOODFETCH_TEST_TOOLS": str(manifest)},
+        {**test_env.env, "GOODFETCH_TEST_TOOLS": str(manifest)},
         teardown_deadline=0.2,
     )
     began = time.monotonic()

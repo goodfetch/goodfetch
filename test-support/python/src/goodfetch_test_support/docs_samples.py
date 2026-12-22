@@ -187,6 +187,7 @@ def run_python_sample(
     """
     target_path = work_dir / source_path.name
     content = materialize_sample(source_path, target_path, origin)
+    target_path = target_path.resolve()
     # Strip ambient GOODFETCH_* variables from the host/harness environment so
     # SDKs and executables only see the allowlisted deployment variables passed
     # in `env` (ADR 0034, ADR 0059); `__GOODFETCH_DOCS_ORIGIN__` is already
@@ -210,6 +211,8 @@ def run_python_sample(
             "-q",
             "-o",
             "addopts=",
+            "-o",
+            f"python_files={target_path.name}",
             "-p",
             "no:langsmith_plugin",
             str(target_path),

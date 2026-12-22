@@ -14,7 +14,8 @@ Covers:
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Any, cast, override
+import sys
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from goodfetch_collie import Collie
@@ -40,6 +41,11 @@ if TYPE_CHECKING:
 
     from goodfetch_test_support import ProvingGround
     from langchain_core.callbacks import CallbackManagerForLLMRun
+
+if sys.version_info >= (3, 12):
+    from typing import override
+else:
+    from typing_extensions import override
 
 
 @pytest.fixture

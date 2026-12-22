@@ -2127,6 +2127,7 @@ async fn reserve_request(
             ChargeError::Refused(LedgerRefusal::NotUnderstood(limit)) => {
                 limit_not_understood(*limit)
             }
+            ChargeError::State(error) => sessions::unavailable_state(run, &error, context),
             error => sessions::unavailable(run, &error, context),
         })
 }

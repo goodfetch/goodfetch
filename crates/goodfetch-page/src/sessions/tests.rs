@@ -31,7 +31,7 @@ use goodfetch_engine::clock::Clock;
 use goodfetch_engine::egress::CdpUrlOrigin;
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::{Home, RunStateLocation};
-use goodfetch_engine::run_state::RunStateOptions;
+use goodfetch_engine::run_state::{RunStateError, RunStateOptions};
 use goodfetch_engine::runs::{self, EndedBy, RunParts, Start, Started};
 use goodfetch_engine::settings::{Opening, RunSettings};
 use goodfetch_engine::tasks::BlockingPolicy;
@@ -46,7 +46,9 @@ use goodfetch_protocol::catalog::{
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::governor::BROWSER_PAGE_MEMORY_CAP;
 use goodfetch_protocol::page::PageId;
-use goodfetch_protocol::run::{RunId, RunKind, Tags};
+use goodfetch_protocol::page::session::NewSessionParams;
+use goodfetch_protocol::run::{RunId, RunKind, StopReason, Tags};
+use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{SettingLimit, SettingsLayer};
 use goodfetch_test_support::{
     CertifiedFakeCdp, CertifiedFakeCdpWs, OUTCOME_TARGET, TestEnv, capturing,
@@ -238,6 +240,18 @@ const REIMPORT_SOURCE_ADDITIVE_MERGE: Operation = Operation {
 const STRICT_HTTP_REOPEN_PERSISTED_SESSION: Operation = Operation {
     name: "test.strict_http_reopen_persisted_session",
     description: "Verifies a persisted Session reopened under fetch.strict_http refuses browser operations without launching a browser while session.close still succeeds.",
+    ..STOPPED_OPEN
+};
+
+const SEAT_AND_RECORD_CLEAN_RUN_STOP: Operation = Operation {
+    name: "test.seat_and_record_clean_run_stop",
+    description: "Verifies clean Run stop racing seat_and_record, record, and end_session maps RunStateError::Closed to call_cancelled and cleans up open.",
+    ..STOPPED_OPEN
+};
+
+const WRITER_PANIC_STILL_UNAVAILABLE_AND_CLEANS_UP: Operation = Operation {
+    name: "test.writer_panic_still_unavailable_and_cleans_up",
+    description: "Verifies run-state writer panic keeps run_state_unavailable (even after Run owner cancellation) and seat_and_record still cleans up open.",
     ..STOPPED_OPEN
 };
 
@@ -790,6 +804,14 @@ fn engine() -> Engine {
                 .with_handler(Handler::new(
                     &CHARSET_REFETCHER_CANCEL_AND_REFUSALS,
                     charset_refetcher_cancel_and_refusals,
+                ))
+                .with_handler(Handler::new(
+                    &SEAT_AND_RECORD_CLEAN_RUN_STOP,
+                    seat_and_record_clean_run_stop,
+                ))
+                .with_handler(Handler::new(
+                    &WRITER_PANIC_STILL_UNAVAILABLE_AND_CLEANS_UP,
+                    writer_panic_still_unavailable_and_cleans_up,
                 )),
         );
     Engine::new(identity, &composition).unwrap()
@@ -6605,4 +6627,341 @@ fn strict_http_reopened_persisted_session_fails_closed_without_browser_launch() 
         assert_eq!(r[field]["tier"], json!("http"), "{field}: {reply}");
         assert_eq!(r[field]["call"], json!(expected_call), "{field}: {reply}");
     }
+}
+
+struct SeatRaceFixture {
+    run1_id: RunId,
+    run2_id: RunId,
+    run1: RunParts,
+    run2: RunParts,
+    browser1: Arc<BrowserRun>,
+    fake: CertifiedFakeCdpWs,
+    sessions: Sessions,
+    end_sid: super::SessionId,
+    end_open: Arc<super::Session>,
+    end_effect: super::SessionEffect,
+    cdp_source: SessionSource,
+}
+
+async fn setup_seat_race(
+    params: &Value,
+    context: &CallContext,
+) -> Result<SeatRaceFixture, CallError> {
+    let run1_id = RunId::parse(params["run1"].as_str().unwrap()).unwrap();
+    let run2_id = RunId::parse(params["run2"].as_str().unwrap()).unwrap();
+    let run1 = started(&run1_id, context).await?;
+    let run2 = started(&run2_id, context).await?;
+    let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let sessions = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    let browser1 = browser_run(&run1, context);
+    let browser2 = browser_run(&run2, context);
+    sessions.reach(&browser1, context).await?;
+    sessions.reach(&browser2, context).await?;
+
+    // Hold a Session already transitioned to Closing (as session.close does
+    // before awaiting end_session) so leave_with leaves it for end_session.
+    let end_pos = sessions
+        .open_held(
+            &browser1,
+            &fresh_source(),
+            (&STANDARD, &super::SessionEmulation::default()),
+            Opener::Default,
+            context,
+        )
+        .await?;
+    let end_sid = super::session_id(&run1_id, end_pos);
+    let end_open = sessions.index.session(&end_sid).unwrap();
+    let end_effect = end_open.life.apply(super::SessionEvent::Close, None)?;
+    let cdp_source = SessionSource::CdpUrl {
+        url: fake.url().to_owned(),
+        headers: None,
+        domains: None,
+        exclusive: Some(true),
+    };
+    Ok(SeatRaceFixture {
+        run1_id,
+        run2_id,
+        run1,
+        run2,
+        browser1,
+        fake,
+        sessions,
+        end_sid,
+        end_open,
+        end_effect,
+        cdp_source,
+    })
+}
+
+async fn poll_until_recording<F>(
+    open_fut: &mut std::pin::Pin<&mut F>,
+    sessions: &Sessions,
+    run_id: &RunId,
+    end_sid: &super::SessionId,
+) -> (super::SessionId, Arc<super::Session>)
+where
+    F: std::future::Future<
+            Output = Result<goodfetch_protocol::page::session::SessionOpened, CallError>,
+        >,
+{
+    loop {
+        let polled = std::future::poll_fn(|cx| Poll::Ready(open_fut.as_mut().poll(cx))).await;
+        assert!(
+            polled.is_pending(),
+            "new_session finished before entering record(): {polled:?}"
+        );
+        if let Some(found) = sessions
+            .index
+            .sessions_of(run_id)
+            .into_iter()
+            .find(|(sid, open)| sid != end_sid && open.life.state() == super::SessionState::Open)
+        {
+            return found;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+async fn seat_and_record_clean_run_stop(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    let fixture = setup_seat_race(&params, &context).await?;
+    let (seat_err, seat_sid, seat_open) = {
+        let mut open_fut = std::pin::pin!(fixture.sessions.new_session(
+            NewSessionParams {
+                run_id: fixture.run1_id.clone(),
+                source: Some(Some(fixture.cdp_source.clone())),
+                settings: Map::new(),
+            },
+            &context,
+        ));
+        let (seat_sid, seat_open) = poll_until_recording(
+            &mut open_fut,
+            &fixture.sessions,
+            &fixture.run1_id,
+            &fixture.end_sid,
+        )
+        .await;
+        fixture
+            .run1
+            .end
+            .end(runs::Ending::Stopped(StopReason::Timeout))
+            .await;
+        for _ in 0..5_000 {
+            if fixture.run1.state.is_stopped_cleanly()
+                && fixture.run1.identity.owner().is_cancelled()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(
+            fixture.run1.state.is_stopped_cleanly(),
+            "run1 must complete write_last before resuming seat_and_record"
+        );
+        let err = open_fut
+            .await
+            .expect_err("seat_and_record must fail once Run stopped cleanly");
+        (err, seat_sid, seat_open)
+    };
+
+    let index_none = fixture.sessions.index.session(&seat_sid).is_none();
+    let life_closed = seat_open.life.state() == super::SessionState::Closed;
+    let run2_opened = fixture
+        .sessions
+        .new_session(
+            NewSessionParams {
+                run_id: fixture.run2_id.clone(),
+                source: Some(Some(fixture.cdp_source)),
+                settings: Map::new(),
+            },
+            &context,
+        )
+        .await;
+    let record_err = fixture
+        .sessions
+        .record(
+            &fixture.browser1,
+            super::SessionRow::opened(99, super::IdentitySeed(1)),
+            (&super::Values::default(), None),
+            &fresh_source(),
+            None,
+            &context,
+        )
+        .await
+        .expect_err("record after clean Run stop must fail");
+    let end_err = fixture
+        .sessions
+        .end_session(
+            &fixture.end_open,
+            &fixture.end_sid,
+            fixture.end_effect,
+            &context,
+        )
+        .await
+        .expect_err("end_session after clean Run stop must fail");
+
+    let_go(&fixture.run2).await;
+    fixture.fake.shutdown();
+    Ok(json!({
+        "seat_code": seat_err.code(),
+        "seat_details": seat_err.details(),
+        "index_none": index_none,
+        "life_closed": life_closed,
+        "run2_ok": run2_opened.is_ok(),
+        "record_code": record_err.code(),
+        "record_details": record_err.details(),
+        "end_code": end_err.code(),
+        "end_details": end_err.details(),
+    }))
+}
+
+/// Clean Run stop racing `seat_and_record`, `record`, or `end_session` maps
+/// `RunStateError::Closed` to `call_cancelled` (`by: "program"`, `closed: "run"`)
+/// and cleans up the Session handle, lifecycle state, and borrowed-browser key.
+#[test]
+fn clean_run_stop_during_seat_and_record_returns_call_cancelled_and_cleans_up() {
+    let env = TestEnv::new();
+    let reply = call_live(
+        &env,
+        "test.seat_and_record_clean_run_stop",
+        json!({ "run1": "clean-stop-seat-1", "run2": "clean-stop-seat-2" }),
+    );
+    let r = &reply["result"];
+    let expected_details = json!({ "by": "program", "closed": "run" });
+    assert_eq!(r["seat_code"], json!("call_cancelled"), "{reply}");
+    assert_eq!(r["seat_details"], expected_details, "{reply}");
+    assert_eq!(r["index_none"], json!(true), "{reply}");
+    assert_eq!(r["life_closed"], json!(true), "{reply}");
+    assert_eq!(r["run2_ok"], json!(true), "{reply}");
+    assert_eq!(r["record_code"], json!("call_cancelled"), "{reply}");
+    assert_eq!(r["record_details"], expected_details, "{reply}");
+    assert_eq!(r["end_code"], json!("call_cancelled"), "{reply}");
+    assert_eq!(r["end_details"], expected_details, "{reply}");
+}
+
+async fn writer_panic_still_unavailable_and_cleans_up(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    let fixture = setup_seat_race(&params, &context).await?;
+    let (seat_err, seat_sid, seat_open) = {
+        let mut open_fut = std::pin::pin!(fixture.sessions.new_session(
+            NewSessionParams {
+                run_id: fixture.run1_id.clone(),
+                source: Some(Some(fixture.cdp_source.clone())),
+                settings: Map::new(),
+            },
+            &context,
+        ));
+        let (seat_sid, seat_open) = poll_until_recording(
+            &mut open_fut,
+            &fixture.sessions,
+            &fixture.run1_id,
+            &fixture.end_sid,
+        )
+        .await;
+        let panic_res = fixture
+            .run1
+            .state
+            .write(|_| -> rusqlite::Result<()> { panic!("simulated run-state writer panic") })
+            .await;
+        assert_eq!(panic_res, Err(RunStateError::Closed));
+        assert!(!fixture.run1.state.is_stopped_cleanly());
+        let err = open_fut
+            .await
+            .expect_err("seat_and_record must fail after writer panic");
+        (err, seat_sid, seat_open)
+    };
+
+    let index_none = fixture.sessions.index.session(&seat_sid).is_none();
+    let life_closed = seat_open.life.state() == super::SessionState::Closed;
+    let run2_opened = fixture
+        .sessions
+        .new_session(
+            NewSessionParams {
+                run_id: fixture.run2_id.clone(),
+                source: Some(Some(fixture.cdp_source)),
+                settings: Map::new(),
+            },
+            &context,
+        )
+        .await;
+
+    // Even after the Run's owner is cancelled by the panic watcher, a panicked
+    // writer never reports clean stop and still surfaces `run_state_unavailable`.
+    for _ in 0..5_000 {
+        if fixture.run1.identity.owner().is_cancelled() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let owner_cancelled = fixture.run1.identity.owner().is_cancelled();
+    let stopped_cleanly = fixture.run1.state.is_stopped_cleanly();
+
+    let record_err = fixture
+        .sessions
+        .record(
+            &fixture.browser1,
+            super::SessionRow::opened(99, super::IdentitySeed(1)),
+            (&super::Values::default(), None),
+            &fresh_source(),
+            None,
+            &context,
+        )
+        .await
+        .expect_err("record after writer panic must fail");
+    let end_err = fixture
+        .sessions
+        .end_session(
+            &fixture.end_open,
+            &fixture.end_sid,
+            fixture.end_effect,
+            &context,
+        )
+        .await
+        .expect_err("end_session after writer panic must fail");
+
+    let_go(&fixture.run2).await;
+    fixture.fake.shutdown();
+    Ok(json!({
+        "seat_code": seat_err.code(),
+        "index_none": index_none,
+        "life_closed": life_closed,
+        "run2_ok": run2_opened.is_ok(),
+        "owner_cancelled": owner_cancelled,
+        "stopped_cleanly": stopped_cleanly,
+        "record_code": record_err.code(),
+        "end_code": end_err.code(),
+    }))
+}
+
+/// A run-state writer panic still returns `run_state_unavailable` (even after
+/// the Run's owner is cancelled) and `seat_and_record` still cleans up the
+/// Session index entry, lifecycle state, and borrowed-browser claim.
+#[test]
+fn run_state_writer_panic_still_returns_run_state_unavailable_and_cleans_up() {
+    let env = TestEnv::new();
+    let reply = call_live(
+        &env,
+        "test.writer_panic_still_unavailable_and_cleans_up",
+        json!({ "run1": "writer-panic-seat-1", "run2": "writer-panic-seat-2" }),
+    );
+    let r = &reply["result"];
+    assert_eq!(r["seat_code"], json!("run_state_unavailable"), "{reply}");
+    assert_eq!(r["index_none"], json!(true), "{reply}");
+    assert_eq!(r["life_closed"], json!(true), "{reply}");
+    assert_eq!(r["run2_ok"], json!(true), "{reply}");
+    assert_eq!(r["owner_cancelled"], json!(true), "{reply}");
+    assert_eq!(r["stopped_cleanly"], json!(false), "{reply}");
+    assert_eq!(r["record_code"], json!("run_state_unavailable"), "{reply}");
+    assert_eq!(r["end_code"], json!("run_state_unavailable"), "{reply}");
 }

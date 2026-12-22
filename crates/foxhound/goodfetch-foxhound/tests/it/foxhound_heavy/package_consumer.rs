@@ -21,21 +21,6 @@ use goodfetch_test_support::{TestEnv, cargo_command, command};
 const WORKSPACE_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
 const FOXHOUND_MANIFEST: &str = include_str!("../../../Cargo.toml");
 
-/// Workspace packages whose binaries `xtask test-tools build` compiles in one
-/// unified invocation (`xtask/src/test_tools.rs`). Unifying `staged_collie`,
-/// `consumer`, and unpacked `goodfetch-foxhound` against this exact target
-/// feature graph keeps prebuilt `target/$TARGET/ci-test` third-party crates
-/// 100% Fresh and lets local runs share one target directory.
-const TEST_TOOLS_PACKAGES: [&str; 7] = [
-    "goodfetch-collie",
-    "goodfetch-foxhound",
-    "goodfetch-proving-ground",
-    "goodfetch-test-support",
-    "goodfetch-conformance",
-    "goodfetch-stub-gateway",
-    "goodfetch-confinement",
-];
-
 /// Environment variables Cargo sets for build scripts / tests that would
 /// invalidate `rerun-if-env-changed` fingerprints when inherited by a child
 /// Cargo invocation (mirrors `xtask/src/child_cargo.rs`).
@@ -838,9 +823,13 @@ fn compute_unified_feature_plan(
 
     for id in relevant_ids {
         if workspace_crates.contains(&id.name) {
+            // `goodfetch-workspace-hack` is a real dependency of the patched
+            // `goodfetch-*` crates and compiles as a root-workspace member
+            // (`opt-level = 0`), so it must receive the same patched-crate
+            // profile override; only unified-workspace members (`foxhound`,
+            // `collie`) and `goodfetch-dev-workspace-hack` are excluded.
             if id.name != "goodfetch-foxhound"
                 && id.name != "goodfetch-collie"
-                && id.name != "goodfetch-workspace-hack"
                 && id.name != "goodfetch-dev-workspace-hack"
             {
                 patched_workspace_crates.insert(id.name.clone());
@@ -853,12 +842,12 @@ fn compute_unified_feature_plan(
         if target_features.is_empty() {
             continue;
         }
-        let collie_differs = collie_graph
-            .get(id)
-            .is_some_and(|feats| feats != target_features);
-        let foxhound_differs = foxhound_graph
-            .get(id)
-            .is_some_and(|feats| feats != target_features);
+        // Include any crate whose feature set in `collie` OR `foxhound`
+        // differs from `tools_graph` (including foxhound-only crates absent
+        // from `collie_graph`, because unifying `collie`'s features can
+        // transitively pull them into `staged_collie`'s build).
+        let collie_differs = collie_graph.get(id) != Some(target_features);
+        let foxhound_differs = foxhound_graph.get(id) != Some(target_features);
         if collie_differs || foxhound_differs {
             unifier_deps.push(UnifierDep {
                 name: id.name.clone(),
@@ -908,14 +897,18 @@ fn query_cargo_tree_normal_features(
     parse_cargo_tree_normal_features(&String::from_utf8_lossy(&output.stdout))
 }
 
+/// Computes the target feature-unification plan and patched workspace crate
+/// set by comparing `xtask test-tools build`'s default-workspace feature graph
+/// (`cargo build --bin ... --features executable`, with no `-p` so Cargo
+/// unifies across all default workspace members) against standalone
+/// `goodfetch-foxhound` and `goodfetch-collie`.
 fn resolve_unified_feature_plan(
     env: &TestEnv,
     workspace_root: &Path,
     target: Option<&str>,
     workspace_crates: &BTreeSet<String>,
 ) -> UnifiedFeaturePlan {
-    let tools_graph =
-        query_cargo_tree_normal_features(env, workspace_root, target, &TEST_TOOLS_PACKAGES);
+    let tools_graph = query_cargo_tree_normal_features(env, workspace_root, target, &[]);
     let foxhound_graph =
         query_cargo_tree_normal_features(env, workspace_root, target, &["goodfetch-foxhound"]);
     let collie_graph =
@@ -1619,6 +1612,8 @@ goodfetch-foxhound v0.0.0 (/ws/crates/foxhound/goodfetch-foxhound) | executable\
 goodfetch-collie v0.0.0 (/ws/crates/goodfetch-collie) | executable\n\
 goodfetch-engine v0.0.0 (/ws/crates/goodfetch-engine) | \n\
 goodfetch-workspace-hack v0.0.0 (/ws/crates/goodfetch-workspace-hack) | \n\
+goodfetch-dev-workspace-hack v0.0.0 (/ws/crates/goodfetch-dev-workspace-hack) | \n\
+aes-gcm v0.11.1 | aes,zeroize\n\
 libc v0.2.191 | default,extra_traits,std (*)\n\
 zstd-sys v2.1.2+zstd.1.5.7 | legacy,std,zdict_builder\n\
 bytes v1.12.1 | default,serde,std\n\
@@ -1628,6 +1623,7 @@ goodfetch-foxhound v0.0.0 (/ws/crates/foxhound/goodfetch-foxhound) | executable\
 goodfetch-collie v0.0.0 (/ws/crates/goodfetch-collie) | executable\n\
 goodfetch-engine v0.0.0 (/ws/crates/goodfetch-engine) | \n\
 goodfetch-workspace-hack v0.0.0 (/ws/crates/goodfetch-workspace-hack) | \n\
+aes-gcm v0.11.1 | aes,zeroize\n\
 libc v0.2.191 | default,extra_traits,std\n\
 zstd-sys v2.1.2+zstd.1.5.7 | legacy,std,zdict_builder\n\
 bytes v1.12.1 | default,std\n";
@@ -1646,17 +1642,26 @@ bytes v1.12.1 | default,std\n";
         "goodfetch-collie".to_owned(),
         "goodfetch-engine".to_owned(),
         "goodfetch-workspace-hack".to_owned(),
+        "goodfetch-dev-workspace-hack".to_owned(),
     ]);
 
     let plan = compute_unified_feature_plan(&tools, &foxhound, &collie, &workspace_crates);
     assert_eq!(
         plan.patched_workspace_crates,
-        BTreeSet::from(["goodfetch-engine".to_owned()]),
-        "patched_workspace_crates must exclude workspace members and workspace-hack"
+        BTreeSet::from([
+            "goodfetch-engine".to_owned(),
+            "goodfetch-workspace-hack".to_owned(),
+        ]),
+        "patched_workspace_crates must include goodfetch-workspace-hack and exclude unified members and dev-workspace-hack"
     );
     assert_eq!(
         plan.unifier_deps,
         vec![
+            UnifierDep {
+                name: "aes-gcm".to_owned(),
+                version_req: "=0.11.1".to_owned(),
+                features: vec!["aes".to_owned(), "zeroize".to_owned()],
+            },
             UnifierDep {
                 name: "bytes".to_owned(),
                 version_req: "=1.12.1".to_owned(),

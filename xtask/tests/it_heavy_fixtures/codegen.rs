@@ -1548,6 +1548,7 @@ fn python_type_check(workspace: &Workspace, checker: &str, args: &[&str]) {
     let ran = workspace
         .command(repository.join(venv_bin(checker)))
         .current_dir(workspace.path().join(PYTHON_CLIENT))
+        .env("PYRIGHT_PYTHON_IGNORE_WARNINGS", "1")
         .args(args)
         .output()
         .unwrap();

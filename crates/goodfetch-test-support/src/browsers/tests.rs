@@ -3,6 +3,8 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 
+use rstest::rstest;
+
 use crate::env::TestEnv;
 use crate::facts::CHROME_FOR_TESTING_BUILD;
 use crate::variables::Variables;
@@ -10,11 +12,14 @@ use crate::variables::Variables;
 use super::{
     BACKGROUND_TRAFFIC_DISABLED_FEATURES, BACKGROUND_TRAFFIC_FLAGS, BROWSERS_PATH_VARIABLE,
     BrowserCacheError, DISABLE_FIELD_TRIAL_CONFIG, INSTALLED_BROWSER_LINK,
-    INVALID_HOST_RESOLVER_RULE, ServedBrowserSetup, build_copy, chrome_for_testing,
-    chrome_for_testing_at_with, chrome_headless, debugged_platform_switches, debugged_switches,
-    distribution_chromium_executable_in, dumping_dom_platform_switches, dumping_dom_switches,
+    INVALID_HOST_RESOLVER_RULE, ServedBrowserSetup, WINDOWS_DEBUGGED_DISABLED_FEATURES,
+    WINDOWS_DUMPING_DOM_DISABLED_FEATURES, build_copy, chrome_for_testing,
+    chrome_for_testing_at_with, chrome_headless, debugged_platform_disabled_features,
+    debugged_platform_switches, debugged_switches, distribution_chromium_executable_in,
+    dumping_dom_platform_disabled_features, dumping_dom_platform_switches, dumping_dom_switches,
     empty_browser_cache, lightpanda_asset_for, linux_host_is_glibc_from_ldd,
     linux_x64_platform_folder, prepare_served_browser_download_with, resolve_headless_executable,
+    seed_quiet_profile_preferences,
 };
 
 const PLATFORM: &str = "chrome-linux64";
@@ -213,17 +218,43 @@ fn linux_host_ldd_detection_matches_engine_platform_rules() {
 }
 
 #[test]
-fn platform_switches_disable_gpu_only_for_macos_dom_dumps_and_pass_test_type_on_macos() {
+fn platform_switches_disable_gpu_for_macos_and_windows_dom_dumps_and_pass_test_type_on_macos() {
     assert_eq!(
         dumping_dom_platform_switches("macos"),
         &["--test-type", "--disable-gpu"]
     );
     assert_eq!(dumping_dom_platform_switches("linux"), [] as [&str; 0]);
-    assert_eq!(dumping_dom_platform_switches("windows"), [] as [&str; 0]);
+    assert_eq!(dumping_dom_platform_switches("windows"), &["--disable-gpu"]);
 
     assert_eq!(debugged_platform_switches("macos"), &["--test-type"]);
     assert_eq!(debugged_platform_switches("linux"), [] as [&str; 0]);
     assert_eq!(debugged_platform_switches("windows"), [] as [&str; 0]);
+
+    assert_eq!(
+        dumping_dom_platform_disabled_features("windows"),
+        WINDOWS_DUMPING_DOM_DISABLED_FEATURES
+    );
+    assert_eq!(
+        dumping_dom_platform_disabled_features("linux"),
+        [] as [&str; 0]
+    );
+    assert_eq!(
+        dumping_dom_platform_disabled_features("macos"),
+        [] as [&str; 0]
+    );
+
+    assert_eq!(
+        debugged_platform_disabled_features("windows"),
+        WINDOWS_DEBUGGED_DISABLED_FEATURES
+    );
+    assert_eq!(
+        debugged_platform_disabled_features("linux"),
+        [] as [&str; 0]
+    );
+    assert_eq!(
+        debugged_platform_disabled_features("macos"),
+        [] as [&str; 0]
+    );
 }
 
 #[test]
@@ -407,5 +438,176 @@ fn debugged_switches_disable_field_trials_and_merge_caller_resolver_and_feature_
     assert_eq!(
         host_rules[0],
         format!("MAP *.test 127.0.0.1, {INVALID_HOST_RESOLVER_RULE}")
+    );
+}
+
+#[test]
+fn windows_dumping_dom_switches_disable_gpu_and_network_service_sandbox_while_keeping_field_trials()
+{
+    let switches: Vec<String> = dumping_dom_switches(
+        "windows",
+        ("rungs.localhost", IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        &["--disable-features=NetworkServiceSandbox,CustomFeature"],
+    )
+    .into_iter()
+    .map(|arg| arg.into_string().unwrap())
+    .collect();
+
+    assert!(
+        switches.iter().any(|arg| arg == "--disable-gpu"),
+        "{switches:?}"
+    );
+    assert!(
+        !switches.iter().any(|arg| arg == "--test-type"),
+        "{switches:?}"
+    );
+    assert!(
+        !switches.iter().any(|arg| arg == DISABLE_FIELD_TRIAL_CONFIG),
+        "Windows dumping_dom must keep stock field-trial TLS extension 0x12e0: {switches:?}"
+    );
+
+    let disable_features: Vec<&str> = switches
+        .iter()
+        .filter_map(|arg| arg.strip_prefix("--disable-features="))
+        .collect();
+    assert_eq!(disable_features.len(), 1, "{switches:?}");
+    let features: Vec<&str> = disable_features[0].split(',').collect();
+    for expected in [
+        "NetworkServiceSandbox",
+        "BrokerFileOperationsOnDiskCacheInNetworkService",
+        "AutoDeElevate",
+        "TcpPortRandomizationWin",
+        "CustomFeature",
+    ] {
+        assert_eq!(
+            features.iter().filter(|f| **f == expected).count(),
+            1,
+            "expected unique disabled feature {expected}: {features:?}"
+        );
+    }
+    for expected in BACKGROUND_TRAFFIC_DISABLED_FEATURES {
+        assert_eq!(
+            features.iter().filter(|f| **f == *expected).count(),
+            1,
+            "expected unique background-traffic disabled feature {expected}: {features:?}"
+        );
+    }
+}
+
+#[test]
+fn windows_debugged_switches_disable_network_service_sandbox_without_disabling_gpu() {
+    let switches: Vec<String> = debugged_switches(
+        "windows",
+        ["--disable-features=AutoDeElevate,CustomFeature"],
+    )
+    .into_iter()
+    .map(|arg| arg.into_string().unwrap())
+    .collect();
+
+    assert!(
+        !switches.iter().any(|arg| arg == "--disable-gpu"),
+        "{switches:?}"
+    );
+    assert!(
+        !switches.iter().any(|arg| arg == "--test-type"),
+        "{switches:?}"
+    );
+    assert!(
+        switches.iter().any(|arg| arg == DISABLE_FIELD_TRIAL_CONFIG),
+        "{switches:?}"
+    );
+
+    let disable_features: Vec<&str> = switches
+        .iter()
+        .filter_map(|arg| arg.strip_prefix("--disable-features="))
+        .collect();
+    assert_eq!(disable_features.len(), 1, "{switches:?}");
+    let features: Vec<&str> = disable_features[0].split(',').collect();
+    for expected in [
+        "NetworkServiceSandbox",
+        "AutoDeElevate",
+        "TcpPortRandomizationWin",
+        "CustomFeature",
+    ] {
+        assert_eq!(
+            features.iter().filter(|f| **f == expected).count(),
+            1,
+            "expected unique disabled feature {expected}: {features:?}"
+        );
+    }
+    assert!(
+        !features.contains(&"BrokerFileOperationsOnDiskCacheInNetworkService"),
+        "debugged_switches should only disable disk-cache broker in dumping_dom: {features:?}"
+    );
+}
+
+#[test]
+fn seed_quiet_profile_preferences_creates_default_preferences_for_a_fresh_profile() {
+    let env = TestEnv::create("browsers::tests::quiet_prefs_fresh", &Variables::default()).unwrap();
+    let fresh = env.folder().join("fresh-profile");
+
+    seed_quiet_profile_preferences(&fresh).unwrap();
+
+    let parsed: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(fresh.join("Default/Preferences")).unwrap())
+            .unwrap();
+    assert_eq!(
+        parsed,
+        serde_json::json!({ "alternate_error_pages": { "enabled": false } })
+    );
+}
+
+#[test]
+fn seed_quiet_profile_preferences_preserves_existing_and_sibling_keys() {
+    let env = TestEnv::create(
+        "browsers::tests::quiet_prefs_existing",
+        &Variables::default(),
+    )
+    .unwrap();
+    let existing = env.folder().join("existing-profile");
+    fs::create_dir_all(existing.join("Default")).unwrap();
+    fs::write(
+        existing.join("Default/Preferences"),
+        serde_json::json!({
+            "profile": { "name": "test" },
+            "alternate_error_pages": { "enabled": true, "extra": 7 }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    seed_quiet_profile_preferences(&existing).unwrap();
+
+    let merged: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(existing.join("Default/Preferences")).unwrap())
+            .unwrap();
+    assert_eq!(
+        merged,
+        serde_json::json!({
+            "profile": { "name": "test" },
+            "alternate_error_pages": { "enabled": false, "extra": 7 }
+        })
+    );
+}
+
+#[rstest]
+#[case::corrupt_profile("{")]
+#[case::non_object_section(r#"{"alternate_error_pages":3}"#)]
+fn seed_quiet_profile_preferences_resets_unreadable_or_non_object_preferences(
+    #[case] content: &str,
+) {
+    let env = TestEnv::create("browsers::tests::quiet_prefs_reset", &Variables::default()).unwrap();
+    let dir = env.folder().join("profile");
+    fs::create_dir_all(dir.join("Default")).unwrap();
+    fs::write(dir.join("Default/Preferences"), content).unwrap();
+
+    seed_quiet_profile_preferences(&dir).unwrap();
+
+    let reset: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("Default/Preferences")).unwrap())
+            .unwrap();
+    assert_eq!(
+        reset,
+        serde_json::json!({ "alternate_error_pages": { "enabled": false } })
     );
 }

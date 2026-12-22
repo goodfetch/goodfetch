@@ -365,18 +365,15 @@ pub fn chrome_for_testing_dumping_dom(
             BrowserCacheError::NoBuild.to_string(),
         )
     })?;
+    let profile = env.folder().join(env.unique_name("chrome-profile"));
+    seed_quiet_profile_preferences(&profile)?;
     let mut command = env.process_command(executable);
     command.args(dumping_dom_switches(
         std::env::consts::OS,
         (host, address),
         switches,
     ));
-    command.arg(format!(
-        "--user-data-dir={}",
-        env.folder()
-            .join(env.unique_name("chrome-profile"))
-            .display()
-    ));
+    command.arg(format!("--user-data-dir={}", profile.display()));
     command.args(["--dump-dom", url]);
     env.spawn(&mut command)
 }
@@ -416,6 +413,7 @@ pub fn chrome_for_testing_debugged(
             BrowserCacheError::NoBuild.to_string(),
         )
     })?;
+    seed_quiet_profile_preferences(profile)?;
     let mut command = env.process_command(executable);
     command
         .args(debugged_switches(std::env::consts::OS, switches))
@@ -468,6 +466,28 @@ const BACKGROUND_TRAFFIC_DISABLED_FEATURES: &[&str] = &[
     "AutofillServerCommunication",
 ];
 
+/// Windows-only Chromium features disabled for [`chrome_for_testing_dumping_dom`].
+///
+/// `dumping_dom` omits `--disable-field-trial-config` so stock TLS field trials
+/// (extension `0x12e0`) stay intact; on Chrome 159 Windows, field-trial config
+/// enables `NetworkServiceSandbox` (disabled by default in
+/// `sandbox/policy/features.cc`), which crashes `network_service_instance_impl.cc`
+/// under elevated `runneradmin` + non-ASCII temp profiles and leaves `--dump-dom`
+/// with `net::ERR_ABORTED` and empty DOM.
+const WINDOWS_DUMPING_DOM_DISABLED_FEATURES: &[&str] = &[
+    "NetworkServiceSandbox",
+    "BrokerFileOperationsOnDiskCacheInNetworkService",
+    "AutoDeElevate",
+    "TcpPortRandomizationWin",
+];
+
+/// Windows-only Chromium features disabled for [`chrome_for_testing_debugged`].
+const WINDOWS_DEBUGGED_DISABLED_FEATURES: &[&str] = &[
+    "NetworkServiceSandbox",
+    "AutoDeElevate",
+    "TcpPortRandomizationWin",
+];
+
 /// Field-trial switch applied to non-fingerprint test browsers
 /// ([`chrome_for_testing_debugged`] and [`chromium_background_traffic_switches`]).
 const DISABLE_FIELD_TRIAL_CONFIG: &str = "--disable-field-trial-config";
@@ -514,12 +534,45 @@ fn host_resolver_mapping(host: &str, address: IpAddr) -> String {
     }
 }
 
+/// Merges `{"alternate_error_pages":{"enabled":false}}` into `profile`'s
+/// `Default/Preferences` file so Chromium's `CaptivePortalService` does not
+/// probe `http://connectivitycheck.gstatic.com/generate_204` on TLS errors
+/// (ADR 0043). Preserves any existing preferences when the file is a valid
+/// JSON object, and resets invalid JSON as Chromium itself would.
+fn seed_quiet_profile_preferences(profile: &Path) -> io::Result<()> {
+    let default_dir = profile.join("Default");
+    fs::create_dir_all(&default_dir)?;
+    let path = default_dir.join("Preferences");
+    let existing = match fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    let mut preferences = existing
+        .as_deref()
+        .and_then(|text| {
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(text).ok()
+        })
+        .unwrap_or_default();
+    let entry = preferences
+        .entry("alternate_error_pages")
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    if !entry.is_object() {
+        *entry = serde_json::Value::Object(serde_json::Map::new());
+    }
+    if let Some(section) = entry.as_object_mut() {
+        section.insert("enabled".to_owned(), serde_json::Value::Bool(false));
+    }
+    fs::write(path, serde_json::Value::Object(preferences).to_string())
+}
+
 /// Builds a Chromium switch vector with background traffic off, merging every
 /// `--disable-features=` and `--host-resolver-rules=` occurrence into a single
 /// argument each (Chromium honors only the last occurrence of each switch).
 fn build_chromium_switches(
     base_flags: &[&str],
     platform_flags: &[&str],
+    platform_disabled_features: &[&str],
     disable_field_trials: bool,
     initial_host_rules: &[String],
     caller_switches: impl IntoIterator<Item: AsRef<OsStr>>,
@@ -529,6 +582,9 @@ fn build_chromium_switches(
         .iter()
         .map(|feature| (*feature).to_owned())
         .collect();
+    for feature in platform_disabled_features {
+        push_unique_string(&mut disabled_features, feature);
+    }
     let mut host_resolver_rules: Vec<String> = initial_host_rules.to_vec();
 
     for flag in base_flags
@@ -588,6 +644,7 @@ fn dumping_dom_switches(
             "--ignore-certificate-errors",
         ],
         dumping_dom_platform_switches(target_os),
+        dumping_dom_platform_disabled_features(target_os),
         false,
         &[host_resolver_mapping(host, address)],
         caller_switches,
@@ -607,6 +664,7 @@ fn debugged_switches(
             "--remote-debugging-port=0",
         ],
         debugged_platform_switches(target_os),
+        debugged_platform_disabled_features(target_os),
         true,
         &[],
         caller_switches,
@@ -615,14 +673,25 @@ fn debugged_switches(
 
 /// Platform-specific Chromium switches added to [`chrome_for_testing_dumping_dom`].
 ///
-/// On macOS:
-/// - `--test-type` skips the Chrome 159 `shutdown_watchdog_mac.cc` teardown
-///   crash (`crbug.com/510716234`);
-/// - `--disable-gpu` avoids Dawn/Metal `[Device] is lost` GPU-process crashes
-///   (exit status `8704`) during headless DOM dumps that only test TLS/DOM/fonts.
+/// - On macOS: `--test-type` skips the Chrome 159 `shutdown_watchdog_mac.cc`
+///   teardown crash (`crbug.com/510716234`), and `--disable-gpu` avoids
+///   Dawn/Metal `[Device] is lost` GPU-process crashes (exit status `8704`).
+/// - On Windows: `--disable-gpu` avoids `GPUPersistentCache\DawnGraphiteCache`
+///   sharing-violation (`0x20`) failures during headless DOM dumps that only
+///   test TLS/DOM/fonts.
 fn dumping_dom_platform_switches(target_os: &str) -> &'static [&'static str] {
-    if target_os == "macos" {
-        &["--test-type", "--disable-gpu"]
+    match target_os {
+        "macos" => &["--test-type", "--disable-gpu"],
+        "windows" => &["--disable-gpu"],
+        _ => &[],
+    }
+}
+
+/// Platform-specific Chromium disabled features added to
+/// [`chrome_for_testing_dumping_dom`].
+fn dumping_dom_platform_disabled_features(target_os: &str) -> &'static [&'static str] {
+    if target_os == "windows" {
+        WINDOWS_DUMPING_DOM_DISABLED_FEATURES
     } else {
         &[]
     }
@@ -636,6 +705,16 @@ fn dumping_dom_platform_switches(target_os: &str) -> &'static [&'static str] {
 fn debugged_platform_switches(target_os: &str) -> &'static [&'static str] {
     if target_os == "macos" {
         &["--test-type"]
+    } else {
+        &[]
+    }
+}
+
+/// Platform-specific Chromium disabled features added to
+/// [`chrome_for_testing_debugged`].
+fn debugged_platform_disabled_features(target_os: &str) -> &'static [&'static str] {
+    if target_os == "windows" {
+        WINDOWS_DEBUGGED_DISABLED_FEATURES
     } else {
         &[]
     }

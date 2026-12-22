@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from typing import TYPE_CHECKING
 
@@ -44,7 +45,7 @@ def test_installed_environment_run_normalizes_crlf_output(tmp_path: Path) -> Non
         tmp_path,
         CommandOutput(0, "", ""),
         venv,
-        {},
+        dict(os.environ),
         None,
     )
 

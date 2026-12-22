@@ -107,7 +107,7 @@ def test_teardown_fails_when_goodfetch_test_env_stays_alive(test_env: TestEnv) -
     manifest = test_env.folder / "test-tools.json"
     manifest.write_text(json.dumps({"test_env": str(program)}), "utf-8")
     setup = TestEnv.open(
-        "stays alive",
+        "stays-alive",
         {**test_env.env, "GOODFETCH_TEST_TOOLS": str(manifest)},
         teardown_deadline=0.2,
     )

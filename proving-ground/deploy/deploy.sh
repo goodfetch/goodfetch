@@ -516,7 +516,7 @@ if has_section cap && [[ $cap_mode != loopback ]]; then
   cap_secret=$(secret "$(section_secret cap)")
   (
     cd "$here/cap"
-    npm ci --omit=dev --offline --no-audit --no-fund
+    npm ci --omit=dev --offline --no-audit --no-fund --no-update-notifier
     npx --yes "wrangler@$WRANGLER_VERSION" deploy
     printf '%s' "$cap_secret" | npx --yes "wrangler@$WRANGLER_VERSION" secret put PROVING_GROUND_CAP_SECRET
   )

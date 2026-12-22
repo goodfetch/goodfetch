@@ -542,7 +542,13 @@ pub(crate) fn checks_for_profile_scoped(
             ReadOnly,
             "pnpm -r --if-present run typecheck",
         ),
-        shell("pyright", &[Types, All], &[], ReadOnly, "uv run pyright"),
+        shell(
+            "pyright",
+            &[Types, All],
+            &[],
+            ReadOnly,
+            "PYRIGHT_PYTHON_IGNORE_WARNINGS=1 uv run pyright",
+        ),
         shell("mypy", &[Types, All], &[], ReadOnly, "uv run mypy ."),
         // --- External linters & security/policy scripts (`lint`) ---
         shell("oxlint", &[All], &[], ReadOnly, "pnpm exec oxlint"),

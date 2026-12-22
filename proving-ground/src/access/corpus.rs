@@ -36,7 +36,7 @@ const PAGES: &[Page] = &[
         cause: "captcha",
         status: StatusCode::OK,
         headers: &[],
-        body: "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Verify you are a human</title></head>\n<body>\n<main>\n<h1>Please verify you are a human to continue</h1>\n<form method=\"post\" action=\"/corpus/captcha\">\n<div class=\"g-recaptcha\" data-sitekey=\"6Lc0000000000000000000000000000000000000\"></div>\n<button type=\"submit\">Continue</button>\n</form>\n</main>\n<script src=\"https://www.google.com/recaptcha/api.js\" async defer></script>\n</body>\n</html>\n",
+        body: "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Verify you are a human</title></head>\n<body>\n<main>\n<h1>Please verify you are a human to continue</h1>\n<form method=\"post\" action=\"/corpus/captcha\">\n<div class=\"g-recaptcha\" data-sitekey=\"6Lc0000000000000000000000000000000000000\"></div>\n<button type=\"submit\">Continue</button>\n</form>\n</main>\n<script src=\"/recaptcha/api.js\" async defer></script>\n</body>\n</html>\n",
     },
     Page {
         path: "/corpus/rate-limit",

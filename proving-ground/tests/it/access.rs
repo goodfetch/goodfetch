@@ -648,6 +648,31 @@ fn each_corpus_page_answers_as_its_block_would(#[case] path: &str, #[case] statu
     assert_eq!(page.status, status, "{}", page.body);
 }
 
+#[test]
+fn corpus_captcha_page_uses_same_origin_script_without_external_google_egress() {
+    let proving_ground = ProvingGround::start(SEED);
+    let url = start_url(&proving_ground, "access/5");
+
+    let page = proving_ground.get(&format!("{}/corpus/captcha", origin(&url)));
+
+    assert_eq!(page.status, 200, "{}", page.body);
+    assert!(
+        page.body.contains(r#"<script src="/recaptcha/api.js""#),
+        "expected same-origin /recaptcha/api.js script in /corpus/captcha: {}",
+        page.body
+    );
+    assert!(
+        !page.body.contains("www.google.com") && !page.body.contains("https://"),
+        "/corpus/captcha must not reference external hosts that trigger browser egress: {}",
+        page.body
+    );
+    assert!(
+        page.body.contains("g-recaptcha") && page.body.contains("verify you are a human"),
+        "/corpus/captcha must retain captcha_widget detection signals: {}",
+        page.body
+    );
+}
+
 /// The Block cause of each corpus page, as the rules must tell it.
 fn causes() -> Vec<Value> {
     [

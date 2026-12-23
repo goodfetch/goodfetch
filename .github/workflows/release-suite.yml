@@ -703,7 +703,7 @@ jobs:
           path: target/junit/
           if-no-files-found: ignore
 
-  # Dedicated 4-shard docs-site Playwright job for linux-x64-gnu (Chromium,
+  # Dedicated 8-shard docs-site Playwright job for linux-x64-gnu (Chromium,
   # Firefox, and WebKit against a prebuilt docs site), offloading docs-site
   # tests from every cell's per-Node `typescript` step (#412). Named under
   # `linux-x64-gnu ` so `xtask release-suite verdict` counts every shard in
@@ -719,12 +719,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
-        shards: [4]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shards: [8]
     env:
       CELL: linux-x64-gnu
       TARGET: x86_64-unknown-linux-gnu
       SHARD: ${{ matrix.shard }}/${{ matrix.shards }}
+      GOODFETCH_GATE_RUNTIME_GRANT_PLAYWRIGHT_WORKERS: "2"
       GOODFETCH_FETCH_CLAUDE_CODE: "no"
       GOODFETCH_FETCH_LOCAL_MODELS: "no"
     steps:

@@ -4,9 +4,14 @@
 
 use std::path::Path;
 
+#[cfg(unix)]
 use goodfetch_protocol::catalog::Product;
+#[cfg(unix)]
 use goodfetch_protocol::plugin::PluginKindName;
-use goodfetch_protocol::plugin::index::{IndexEntry, PluginIndex};
+#[cfg(unix)]
+use goodfetch_protocol::plugin::index::IndexEntry;
+use goodfetch_protocol::plugin::index::PluginIndex;
+#[cfg(unix)]
 use goodfetch_protocol::result_document::{
     CapabilityFacts, CaseCheck, CaseEntry, CaseFacts, ConformanceDocument, ConformanceHeader,
     Evidence, Outcome, Platform, ProvingGroundCopy, ResultDocument, Suite, Target, TargetIdentity,

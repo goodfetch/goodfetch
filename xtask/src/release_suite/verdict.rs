@@ -153,7 +153,7 @@ mod tests {
             job("linux-x64-gnu build", 1, Ended::Success),
             job("linux-x64-gnu", 1, Ended::NotRun),
             job("linux-x64-gnu asan", 1, Ended::NotRun),
-            job("linux-x64-gnu docs-site 1/4", 1, Ended::Success),
+            job("linux-x64-gnu docs-site 1/8", 1, Ended::Success),
         ],
     )]
     #[case::missing_primary_when_sibling_build_failed_matrix(
@@ -169,7 +169,7 @@ mod tests {
             job("linux-x64-gnu build", 1, Ended::Success),
             job("linux-x64-gnu", 1, Ended::Success),
             job("linux-x64-gnu asan", 1, Ended::NotRun),
-            job("linux-x64-gnu docs-site 1/4", 1, Ended::Success),
+            job("linux-x64-gnu docs-site 1/8", 1, Ended::Success),
         ],
     )]
     #[case::cancelled_before_start_docs_site_shard(
@@ -178,8 +178,8 @@ mod tests {
             job("linux-x64-gnu build", 1, Ended::Success),
             job("linux-x64-gnu", 1, Ended::Success),
             job("linux-x64-gnu asan", 1, Ended::Success),
-            job("linux-x64-gnu docs-site 1/4", 1, Ended::Success),
-            job("linux-x64-gnu docs-site 2/4", 1, Ended::NotRun),
+            job("linux-x64-gnu docs-site 1/8", 1, Ended::Success),
+            job("linux-x64-gnu docs-site 2/8", 1, Ended::NotRun),
         ],
     )]
     fn skipped_or_cancelled_owned_job_never_produces_green(

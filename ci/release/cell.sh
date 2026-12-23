@@ -348,26 +348,79 @@ adapter_wheelhouse_native() {
 }
 
 fetch_adapter_wheels() {
-  local wheelhouse=$1 wheelhouse_native=$2 python=${3:-}
+  local wheelhouse=$1 wheelhouse_native=$2 local_wheels_native=$3 python=${4:-}
   local locked="$wheelhouse/locked.txt"
   local external="$wheelhouse/external.txt"
-  local locked_native external_native
+  local locked_native external_native pyproject_native
   locked_native=$(to_native_path "$locked")
   external_native=$(to_native_path "$external")
+  pyproject_native=$(to_native_path "$root/adapters/collie/langchain/pyproject.toml")
   local py_args=()
   if [[ -n "$python" ]]; then
     py_args=(--python "$python")
   fi
   # Resolve full transitive closure pinning the lowest direct langchain-core.
+  # Pass `--no-sources` with the local workspace wheels via `--find-links` so
+  # `uv pip compile` never relies on `[tool.uv.sources]` workspace discovery
+  # (which breaks on Windows path canonicalization).
   uv pip compile --resolution lowest-direct --quiet --no-header --no-annotate \
+    --no-sources --find-links "$local_wheels_native" \
     ${py_args[@]+"${py_args[@]}"} -o "$locked_native" \
-    adapters/collie/langchain/pyproject.toml
+    "$pyproject_native"
   tr -d '\r' <"$locked" \
     | grep -v -E '^(goodfetch[-_]collie|goodfetch[-_]collie[-_]client|goodfetch[-_]collie[-_]langchain|-e |file:|#|[[:space:]]*$)' \
     >"$external"
   uv run --frozen ${py_args[@]+"${py_args[@]}"} python -m pip download --quiet --only-binary=:all: \
     --dest "$wheelhouse_native" -r "$external_native"
   rm -f "$locked" "$external"
+}
+
+read_psi_avg10() {
+  local file=$1
+  if [[ ! -r "$file" ]]; then
+    printf '0.00\n'
+    return 0
+  fi
+  awk '
+    $1 == "some" {
+      for (i = 2; i <= NF; i++) {
+        if (index($i, "avg10=") == 1) {
+          print substr($i, 7)
+          found = 1
+          exit
+        }
+      }
+    }
+    END {
+      if (!found) {
+        print "0.00"
+      }
+    }
+  ' "$file"
+}
+
+settle_linux_host_for_rss() {
+  [[ "$(uname -s)" == "Linux" ]] || return 0
+  sync
+  local elapsed=0
+  local max_wait=60
+  local cpu_psi io_psi mem_psi
+  while true; do
+    cpu_psi=$(read_psi_avg10 /proc/pressure/cpu)
+    io_psi=$(read_psi_avg10 /proc/pressure/io)
+    mem_psi=$(read_psi_avg10 /proc/pressure/memory)
+    if awk -v cpu="$cpu_psi" -v io="$io_psi" -v mem="$mem_psi" \
+      'BEGIN { exit !((cpu + 0 < 1.50) && (io + 0 < 1.50) && (mem + 0 < 0.75)) }'; then
+      echo "RSS host settle: calm after ${elapsed}s (PSI avg10 cpu=${cpu_psi}% io=${io_psi}% mem=${mem_psi}%)"
+      return 0
+    fi
+    if ((elapsed >= max_wait)); then
+      echo "RSS host settle: reached ${max_wait}s bound (PSI avg10 cpu=${cpu_psi}% io=${io_psi}% mem=${mem_psi}%); proceeding to xtask rss measure" >&2
+      return 0
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
 }
 
 cell_cargo=(cargo)
@@ -832,10 +885,18 @@ case "$part" in
       # A free-threaded line runs with PYTHON_GIL=0 (ADR 0069) and leaves out
       # LangChain, as ci/host/fetch.sh installed it (issue 3738).
       run_cmd=(uv run --frozen --python "$python")
+      pytest_extra=()
       case "$python" in
-        *t) run_cmd=(env PYTHON_GIL=0 "${run_cmd[@]}" --no-group langchain) ;;
+        *t)
+          run_cmd=(env PYTHON_GIL=0 "${run_cmd[@]}" --no-group langchain)
+          pytest_extra=(
+            --ignore=adapters/collie/langchain
+            --ignore=adapters/foxhound/langchain
+          )
+          ;;
       esac
       "${run_cmd[@]}" pytest -n auto "${pytest_order[@]}" \
+        ${pytest_extra[@]+"${pytest_extra[@]}"} \
         --junitxml="target/junit/pytest-$python.xml" ${skip_pytest[@]+"${skip_pytest[@]}"} || code=$?
       [[ $code -eq 0 || $code -eq 5 ]] || status=$code
     done
@@ -851,9 +912,13 @@ case "$part" in
     wheelhouse_native=$(adapter_wheelhouse_native)
     rm -rf "$wheelhouse"
     mkdir -p "$wheelhouse"
+    local_wheels=$(mktemp -d)
+    trap '[[ -n "${local_wheels:-}" ]] && rm -rf "$local_wheels"' EXIT
+    local_wheels_native=$(to_native_path "$local_wheels")
     for pkg in sdks/python/collie-client sdks/python/collie adapters/collie/langchain; do
-      uv build --wheel --no-build-isolation --out-dir "$wheelhouse_native" "$pkg"
+      uv build --wheel --no-build-isolation --out-dir "$local_wheels_native" "$pkg"
     done
+    cp "$local_wheels/"*.whl "$wheelhouse/"
     adapter_pythons=()
     uv_python_clean=${UV_PYTHON:-}
     uv_python_clean=${uv_python_clean%$'\r'}
@@ -878,11 +943,13 @@ case "$part" in
     fi
     if [[ ${#adapter_pythons[@]} -gt 0 ]]; then
       for python in "${adapter_pythons[@]}"; do
-        fetch_adapter_wheels "$wheelhouse" "$wheelhouse_native" "$python"
+        fetch_adapter_wheels "$wheelhouse" "$wheelhouse_native" "$local_wheels_native" "$python"
       done
     else
-      fetch_adapter_wheels "$wheelhouse" "$wheelhouse_native" ""
+      fetch_adapter_wheels "$wheelhouse" "$wheelhouse_native" "$local_wheels_native" ""
     fi
+    rm -rf "$local_wheels"
+    local_wheels=""
     if [[ -n "${GITHUB_ENV:-}" ]]; then
       printf 'GOODFETCH_ADAPTER_WHEELHOUSE=%s\n' "$wheelhouse_native" >>"$GITHUB_ENV"
     fi
@@ -979,10 +1046,25 @@ case "$part" in
     ;;
   rss)
     rm -f "$rss_peaks"
-    cargo run --quiet --locked --bin xtask -- rss measure --tools "$rss_tools" --out "$rss_peaks"
+    # Prebuild `xtask` before settling so `cargo` itself does not spike Linux
+    # PSI right before `xtask rss measure` probes host calm (`quiet_host.rs`).
+    cargo build --quiet --locked --bin xtask
+    xtask_target_dir=${CARGO_TARGET_DIR:-"$root/target"}
+    if command -v cygpath >/dev/null 2>&1; then
+      xtask_target_dir=$(cygpath -u "$xtask_target_dir")
+    fi
+    xtask_suffix=""
+    [[ "$target" == *-windows-* ]] && xtask_suffix=.exe
+    xtask_bin="${xtask_target_dir%/}/debug/xtask${xtask_suffix}"
+    if [[ ! -x "$xtask_bin" ]]; then
+      echo "error: built xtask binary missing or not executable: $xtask_bin" >&2
+      exit 2
+    fi
+    settle_linux_host_for_rss
+    "$xtask_bin" rss measure --tools "$rss_tools" --out "$rss_peaks"
     summary=()
     [[ -n "${GITHUB_STEP_SUMMARY:-}" ]] && summary=(--summary "$GITHUB_STEP_SUMMARY")
-    cargo run --quiet --locked --bin xtask -- rss check --peaks "$rss_peaks" ${summary[@]+"${summary[@]}"}
+    exec "$xtask_bin" rss check --peaks "$rss_peaks" ${summary[@]+"${summary[@]}"}
     ;;
   *)
     echo "error: the part is build, build-tests, build-bins, tools, size, pack-handoff, unpack-handoff, rust, doctests, lazyfs, typescript, docs-site, python, adapters-fetch, adapters or rss, not $part" >&2

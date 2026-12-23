@@ -1055,6 +1055,28 @@ case "$part" in
     if [[ "$target" == *-apple-darwin ]]; then
       export OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
     fi
+    # Disable third-party test-framework telemetry/tracing/analytics beacons
+    # (e.g. CrewAI's import-time Scarf pixel to `api.scarf.sh` and OTLP
+    # exporter, ChromaDB/PostHog, OpenAI Agents tracing, HuggingFace Hub,
+    # LlamaIndex, LangChain/LangSmith) so Release cells do not trigger
+    # spurious ADR 0043 egress denies; Goodfetch's own products never emit
+    # telemetry.
+    export \
+      ANONYMIZED_TELEMETRY=false \
+      CHROMA_ANONYMIZED_TELEMETRY=false \
+      CREWAI_DISABLE_TELEMETRY=true \
+      CREWAI_DISABLE_TRACKING=true \
+      CREWAI_TRACING_ENABLED=false \
+      DO_NOT_TRACK=1 \
+      HF_HUB_DISABLE_TELEMETRY=1 \
+      HF_HUB_OFFLINE=1 \
+      LANGCHAIN_TRACING_V2=false \
+      LANGSMITH_TRACING=false \
+      LLAMA_INDEX_DO_NOT_TRACK=1 \
+      OPENAI_AGENTS_DISABLE_TRACING=1 \
+      OTEL_SDK_DISABLED=true \
+      POSTHOG_DISABLED=1 \
+      SCARF_NO_ANALYTICS=true
     skip_pytest=()
     while IFS= read -r argument; do skip_pytest+=("$argument"); done < <(skip pytest)
     pytest_order=()

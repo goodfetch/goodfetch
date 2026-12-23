@@ -969,6 +969,7 @@ fn re_lend_immediately_after_websocket_close_succeeds() {
 /// Covers: `story:8-101`, `setting:stealth.allow_runtime`, `setting:stealth.fingerprint_method`, `operation:page.lend`, `operation:cdp_endpoint.close`
 #[test]
 fn stealth_basic_lent_page_reapplies_identity_after_detach_before_next_action() {
+    let _env = TestEnv::new();
     let home = tempfile::tempdir().unwrap();
     let fake = start_lending_fake(CertifiedFakeCdp::new());
     let eng = engine(Metrics::none(), Launcher::cdp_endpoint(fake.url(), None));

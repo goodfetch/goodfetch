@@ -248,7 +248,7 @@ fn resuming_crawl() -> (
     (crawl, first_label, items, first_calls, second_attempt)
 }
 
-/// Covers: `story:11-127`, `story:3-176`, `story:3-177`, `operation:crawl.start`, `operation:run.started_as`, `operation:run.stop`
+/// Covers: `story:11-127`, `story:3-176`, `story:3-177`, `operation:crawl.start`, `operation:run.stop`
 #[test]
 fn clean_stop_resumes_without_handler_lost_and_ended_logs_warning() {
     let env = TestEnv::new();
@@ -358,7 +358,7 @@ fn clean_stop_resumes_without_handler_lost_and_ended_logs_warning() {
     );
 }
 
-/// Covers: `story:3-176`, `story:11-127`, `operation:crawl.start`, `error:handler_lost`
+/// Covers: `story:3-176`, `story:11-127`, `operation:crawl.start`
 #[test]
 fn crash_in_flight_attempt_counts_handler_lost_against_retry_max() {
     let env = TestEnv::new();

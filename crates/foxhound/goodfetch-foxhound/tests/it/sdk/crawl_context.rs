@@ -59,16 +59,17 @@ use goodfetch_protocol::run::Lifecycle;
 #[cfg(unix)]
 use goodfetch_protocol::settings::HOME_VARIABLE;
 use goodfetch_test_client::HomeLayout;
-use goodfetch_test_support::{ProvingGround, TestEnv, browser_cache_in_home, real_time_runtime};
+use goodfetch_test_support::{
+    Mode, ProvingGround, TestEnv, browser_cache_in_home, cli, real_time_runtime,
+};
 #[cfg(unix)]
-use goodfetch_test_support::{SnapshotValues, cli, redact};
+use goodfetch_test_support::{SnapshotValues, redact};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 #[cfg(unix)]
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio_util::task::TaskTracker;
 
-#[cfg(unix)]
 const FOXHOUND: &str = env!("CARGO_BIN_EXE_goodfetch-foxhound");
 const SEED: u64 = 1473;
 
@@ -228,7 +229,7 @@ fn run_book_crawl_on(
 /// `ctx.response().text()` on `http` and `browser` with identical Records,
 /// reporting each tier as an open string and keeping all calls in one Run.
 ///
-/// Covers: `story:11-1026`, `story:11-1027`, `operation:page.content`, `command:page.content`, `operation:response.body`
+/// Covers: `story:11-1026`, `story:11-1027`, `operation:page.content`, `operation:response.body`
 #[test]
 fn same_handler_reads_book_title_on_http_and_browser_with_identical_records_and_one_run() {
     let (http_records, http_tiers, http_runs) = run_book_crawl_on(fetch::Tier::Http, "ctx-http");
@@ -254,6 +255,30 @@ fn same_handler_reads_book_title_on_http_and_browser_with_identical_records_and_
 
     assert_eq!(http_runs, vec!["ctx-http".to_owned()]);
     assert_eq!(browser_runs, vec!["ctx-browser".to_owned()]);
+}
+
+/// `page content` through the command generated from the catalog: no engine
+/// holds a page the command names, so the call fails with `closed`.
+///
+/// Covers: `command:page.content`
+#[test]
+fn page_content_cli_of_an_unknown_page_fails_with_closed() {
+    let env = TestEnv::new();
+
+    let checked = cli(&env, FOXHOUND)
+        .args(["page", "content", "missing-page", "--json"])
+        .mode(Mode::Attached)
+        .json("CommandFailed")
+        .unwrap();
+
+    assert_eq!(
+        (
+            checked.output.exit,
+            &checked.documents[0]["error"]["code"],
+            &checked.documents[0]["error"]["operation"],
+        ),
+        (Some(3), &json!("closed"), &json!("page.content"))
+    );
 }
 
 #[derive(Clone, Debug)]

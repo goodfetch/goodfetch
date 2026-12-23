@@ -845,8 +845,8 @@ mod linux {
     use std::thread;
 
     use goodfetch_test_support::{
-        BROWSERS_PATH_VARIABLE, ProvingGround, TOOLS_VARIABLE, TestEnv, Variables, allowed_unshare,
-        browser_cache_with_lightpanda,
+        BROWSERS_PATH_VARIABLE, ProvingGround, RECORDS_VARIABLE, TOOLS_VARIABLE, TestEnv,
+        Variables, allowed_unshare, browser_cache_with_lightpanda,
     };
     use serde_json::{Value, json};
 
@@ -946,9 +946,17 @@ mod linux {
             ])
             .arg(&exe)
             .args(["--exact", "--ignored", "--nocapture", CHILD]);
-        if let Some(tools) = Variables::from_process().get(TOOLS_VARIABLE) {
-            command.env(TOOLS_VARIABLE, tools);
-        }
+        let vars = Variables::from_process();
+        command.envs(
+            [
+                TOOLS_VARIABLE,
+                RECORDS_VARIABLE,
+                "NEXTEST_BINARY_ID",
+                "NEXTEST_TEST_NAME",
+            ]
+            .into_iter()
+            .filter_map(|name| vars.get(name).map(|value| (name, value))),
+        );
         let output = command.output().unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);

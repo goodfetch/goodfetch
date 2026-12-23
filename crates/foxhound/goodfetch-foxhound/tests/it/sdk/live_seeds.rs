@@ -42,7 +42,7 @@ fn fast_options(env: &TestEnv, site: &ProvingGround) -> ConnectOptions {
         .settings(settings)
 }
 
-/// Covers: `story:6-208`, `story:6-209`, `story:6-210`, `story:11-1017`, `story:11-1018`, `operation:run.seeds`, `operation:run.add_seed`, `operation:run.add_seeds`, `setting:crawl.keep_alive`
+/// Covers: `story:6-208`, `story:6-209`, `story:6-210`, `story:11-1017`, `story:11-1018`, `operation:run.add_seed`, `setting:crawl.keep_alive`
 #[test]
 fn seeds_answers_without_round_trip_including_resume_and_all_refused_behavior() {
     let env = TestEnv::new();
@@ -223,7 +223,7 @@ async fn verify_all_refused_and_keep_alive(foxhound: &Foxhound, site: &ProvingGr
     assert_eq!(*seen.lock().unwrap(), vec![second_url]);
 }
 
-/// Covers: `story:6-210`, `operation:run.add_seed`, `setting:crawl.keep_alive`
+/// Covers: `story:6-210`, `setting:crawl.keep_alive`
 #[test]
 fn keep_alive_idle_time_counts_toward_timeout_run() {
     let env = TestEnv::new();

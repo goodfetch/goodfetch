@@ -344,7 +344,7 @@ fn one_label() -> (Crawl<'static>, Label<()>) {
 /// `invalid_params`, and a rule of another crawl's Label, held or named,
 /// with `label_unknown`, before anything is sent.
 ///
-/// Covers: `story:11-1019`, `story:11-1069`, `error:label_unknown`
+/// Covers: `story:11-1019`, `story:11-1069`
 #[test]
 fn a_sitemap_seed_given_a_request_option_or_another_crawls_label_is_refused() {
     let env = TestEnv::new();

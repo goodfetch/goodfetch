@@ -26,10 +26,12 @@ from typing import TYPE_CHECKING
 
 import anyio.to_thread
 import pytest
+from browser_platform import DISTRIBUTION_CHROMIUM_FIX, has_chrome_for_testing_build
 from collie_calls import failure, open_collie, response_on
 from goodfetch_collie import (
     ArtifactUnavailableOfflineError,
     AsyncCollie,
+    BrowserNotInstalledError,
     Collie,
     Effect,
     EffectDone,
@@ -340,11 +342,15 @@ async def test_with_no_browser_installed_the_first_page_fails_offline(
     await run.finish()
     await engine.close()
 
-    assert isinstance(refused, ArtifactUnavailableOfflineError)
-    assert refused.fix == (
-        "Run `goodfetch-collie browser install` beforehand where the Browser"
-        " cache is writable, or lift `egress.offline` where it was set"
-    )
+    if has_chrome_for_testing_build():
+        assert isinstance(refused, ArtifactUnavailableOfflineError)
+        assert refused.fix == (
+            "Run `goodfetch-collie browser install` beforehand where the Browser"
+            " cache is writable, or lift `egress.offline` where it was set"
+        )
+    else:
+        assert isinstance(refused, BrowserNotInstalledError)
+        assert refused.fix == DISTRIBUTION_CHROMIUM_FIX
     assert tree(cache) == {}
 
 

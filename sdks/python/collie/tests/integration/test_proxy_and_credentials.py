@@ -242,7 +242,7 @@ class TestProxyAndCredentialsOnProvingGround:
         return True
 
     @COVERS_ALL
-    @pytest.mark.asyncio
+    @pytest.mark.anyio
     async def test_proxy_bypass_and_basic_auth_on_proving_ground(
         self,
         env: Mapping[str, str],

@@ -302,7 +302,7 @@ async def test_cancelled_caller_task_stops_run_at_checkpoint_with_zero_leaks(
 
     @gated_crawl.handle(gated_listing)
     async def handle_gated(context: AsyncCrawlContext[None]) -> None:
-        if context.request.url.endswith("/catalog/2"):
+        if context.request.url.endswith(("/catalog/2", "/catalog/3")):
             page_two_entered.set()
             try:
                 await context.page.wait_for_function("() => false")
@@ -313,15 +313,25 @@ async def test_cancelled_caller_task_stops_run_at_checkpoint_with_zero_leaks(
         for record in _extract_listing_products(read):
             await context.push(gated_products, record)
         next_page = read.values.get("next")
-        if isinstance(next_page, str):
-            await context.enqueue(next_page, gated_listing)
+        assert isinstance(next_page, str) and next_page.endswith("/catalog/2"), (
+            next_page
+        )
+        await context.enqueue(next_page, gated_listing)
+        # Keep a second pending page in the frontier behind the domain delay so
+        # cancelling the in-flight attempt (which sends `ClosedError` before
+        # `run.abort` per closed-mid-attempt wire order) cannot drain the crawl
+        # to `finished` before `run.abort` lands.
+        await context.enqueue(
+            f"{next_page.removesuffix('/catalog/2')}/catalog/3",
+            gated_listing,
+        )
 
     del handle_gated
 
     run_id = "py-service-disconnect"
     disconnect_settings: CrawlSettings = {
         "fetch": {"tier": "browser"},
-        "politeness": {"domain": {"delay": timedelta(0)}},
+        "politeness": {"domain": {"concurrency": 1, "delay": timedelta(seconds=2)}},
         "crawl": {"handler": {"concurrency": 1}},
     }
     async with await AsyncFoxhound.connect(env=env) as foxhound:

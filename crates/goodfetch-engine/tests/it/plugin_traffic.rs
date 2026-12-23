@@ -17,6 +17,7 @@ use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::plugin_gate::PluginFetch;
 use goodfetch_engine::plugin_gate::proxy::{
     PluginProxy, RefusalObserver, StreamAccountant, StreamRecord, StreamTransport,
+    format_destination,
 };
 use goodfetch_engine::plugin_host::instance::{CallOptions, InMemoryPlugin, PluginInstance, Scope};
 use goodfetch_engine::settings::{Layers, Resolved, Values, resolve};
@@ -369,6 +370,40 @@ fn plugin_traffic_controls() -> SsrfTable {
     .unwrap()
 }
 
+/// Reads an HTTP response head up to `\r\n\r\n` (or EOF) so partial loopback
+/// reads never split the `CONNECT` status line from the tunnel body.
+async fn read_http_head(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+    let mut head = Vec::new();
+    let mut chunk = [0_u8; 128];
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while !head.windows(4).any(|window| window == b"\r\n\r\n") && head.len() < 4096 {
+            match stream.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => head.extend_from_slice(&chunk[..n]),
+            }
+        }
+    })
+    .await;
+    head
+}
+
+/// Sends a minimal HTTP request over an established connection to the Proving
+/// ground's watched target and reads its `reached` reply to EOF. Because the
+/// Proving ground records the accepted connection before spawning the task
+/// that answers it, completing this exchange guarantees `GET /observations`
+/// sees the connection even under heavy CPU load.
+async fn exchange_with_watched_target(stream: &mut tokio::net::TcpStream, authority: &str) {
+    let probe = format!("GET / HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        if stream.write_all(probe.as_bytes()).await.is_ok() {
+            let _ = stream.shutdown().await;
+            let mut reply = Vec::new();
+            let _ = stream.read_to_end(&mut reply).await;
+        }
+    })
+    .await;
+}
+
 /// The SSRF table's Plugin traffic family through `net.connect`: every
 /// disallowed destination fails with its exact `egress_refused` rule before
 /// opening a TCP connection, while the positive control (the Plugin's own
@@ -393,11 +428,16 @@ fn every_plugin_traffic_case_of_the_ssrf_table_is_refused_by_net_connect_before_
         let settings = case_settings(&proving_ground, case, control);
         let before = target_connections(&proving_ground);
         let outcome = match host_and_port(case, watched) {
-            Some((host, port)) => goodfetch_test_support::real_time_runtime()
-                .block_on(plugin_fetch(&settings).connect(&host, port, None))
-                .err()
-                .as_ref()
-                .and_then(refusal),
+            Some((host, port)) => goodfetch_test_support::real_time_runtime().block_on(async {
+                match plugin_fetch(&settings).connect(&host, port, None).await {
+                    Ok(mut stream) => {
+                        let authority = format_destination(&host, port);
+                        exchange_with_watched_target(&mut stream, &authority).await;
+                        None
+                    }
+                    Err(error) => refusal(&error),
+                }
+            }),
             None => Some(Refusal::EgressRefused {
                 rule: EgressRule::Scheme,
             }),
@@ -469,8 +509,10 @@ fn every_plugin_traffic_case_of_the_ssrf_table_is_refused_by_proxy_tcp_before_it
                     "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
                 );
                 client.write_all(req.as_bytes()).await.unwrap();
-                let mut resp = [0_u8; 128];
-                let _ = client.read(&mut resp).await;
+                let head = read_http_head(&mut client).await;
+                if head.starts_with(b"HTTP/1.1 200") {
+                    exchange_with_watched_target(&mut client, &authority).await;
+                }
             }
             proxy.stop();
             owner.stop().await;

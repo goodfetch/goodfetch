@@ -383,7 +383,9 @@ fn a_daemon_under_a_deep_home_and_temporary_folder_serves_on_a_socket_the_os_tak
 #[test]
 fn the_daemon_stops_once_no_client_was_connected_for_its_idle_timeout() {
     let env = TestEnv::new();
-    short_idle(&env, 300);
+    // Leave enough headroom for `daemon start`'s own status probe to connect
+    // before the idle timer fires under AddressSanitizer or heavy host load.
+    short_idle(&env, 2_000);
     let _stops = StopsTheDaemon::of(&env, COLLIE);
 
     json_of(COLLIE.as_ref(), &env, &["daemon", "start", "--json"]);
@@ -399,7 +401,10 @@ fn the_daemon_stops_once_no_client_was_connected_for_its_idle_timeout() {
 /// Covers: `story:3-19`
 #[test]
 fn the_daemon_stays_up_while_a_client_is_connected_and_stops_after_it_disconnects() {
-    const IDLE_TIMEOUT_MS: u64 = 1_000;
+    // Ample headroom for loaded and AddressSanitizer runs so `daemon start`
+    // can exit and this test can read `daemon.json` and connect before the
+    // Daemon's idle timer fires.
+    const IDLE_TIMEOUT_MS: u64 = 5_000;
     let env = TestEnv::new();
     short_idle(&env, IDLE_TIMEOUT_MS);
     let _stops = StopsTheDaemon::of(&env, COLLIE);
@@ -412,7 +417,7 @@ fn the_daemon_stays_up_while_a_client_is_connected_and_stops_after_it_disconnect
     assert_eq!(started["pid"], json!(found.pid), "{started}");
 
     // Hold the Connection open past `daemon.idle_timeout`.
-    std::thread::sleep(std::time::Duration::from_millis(IDLE_TIMEOUT_MS + 300));
+    std::thread::sleep(std::time::Duration::from_millis(IDLE_TIMEOUT_MS + 500));
     let during = json_of(COLLIE.as_ref(), &env, &["daemon", "status", "--json"]);
     assert_eq!(during["pid"], started["pid"], "{during}");
 

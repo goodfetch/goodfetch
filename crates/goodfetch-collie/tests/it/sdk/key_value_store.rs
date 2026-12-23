@@ -215,7 +215,7 @@ struct Draft {
 /// A value comes back in the program's type, and one that is not JSON, that
 /// its type does not read back as given, or that the type it is read with
 /// does not read, is refused, the stored value unchanged.
-/// Covers: `story:11-66`, `story:11-68`, `story:11-69`, `error:value_invalid`
+/// Covers: `story:11-66`, `story:11-68`, `story:11-69`
 #[test]
 fn a_type_reads_its_value_back_and_what_it_does_not_read_is_refused() {
     let mut case = ClientCaseRun::start(
@@ -295,7 +295,7 @@ fn a_type_reads_its_value_back_and_what_it_does_not_read_is_refused() {
 
 /// Non-JSON values are refused before sending, naming their JSON Pointer path,
 /// while `__proto__` and `constructor` keys cross untouched (ADR 0082).
-/// Covers: `story:11-68`, `error:value_invalid`
+/// Covers: `story:11-68`
 #[test]
 fn non_json_values_are_refused_before_sending_and_proto_keys_cross() {
     let mut case = ClientCaseRun::start(

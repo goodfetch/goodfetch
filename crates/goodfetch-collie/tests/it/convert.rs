@@ -25,7 +25,7 @@ use goodfetch_protocol::convert::{
 };
 use goodfetch_protocol::error_code::ErrorCode;
 use goodfetch_protocol::page::HtmlKind;
-use goodfetch_test_support::{RuntimeFile, StrictStdout, TestEnv};
+use goodfetch_test_support::{RuntimeFile, StrictStdout, TestEnv, cli, record_command};
 use serde_json::{Value, json};
 
 use crate::COLLIE;
@@ -61,10 +61,12 @@ fn run_collie_convert(
             .write_all(bytes)
             .expect("write stdin");
     }
-    child.wait_with_output().expect("wait for convert")
+    let output = child.wait_with_output().expect("wait for convert");
+    record_command(env, args, output.status.code()).expect("record collie convert command");
+    output
 }
 
-/// Covers: `command:convert`, `operation:document.convert`, `error:convert_encoding_unresolved`, `error:convert_input_invalid`
+/// Covers: `command:convert`, `operation:document.convert`, `error:convert_encoding_unresolved`
 #[test]
 fn cli_convert_file_and_stdin_offline_no_persistence_and_remote_notice() {
     let env = TestEnv::new();
@@ -614,6 +616,35 @@ fn pdf_convert_end_to_end_across_cli_sdk_http_rpc_and_mcp() {
             .iter()
             .any(|o| o["page"] == 4 && o["reason"] == "unreadable_page"),
         "{cli_json}"
+    );
+
+    // 1b. Generated `document convert` command exercises `command:document.convert`.
+    let doc_convert_out = cli(&env, COLLIE)
+        .args([
+            "document",
+            "convert",
+            "--bytes",
+            &BASE64.encode(&pdf_bytes),
+            "--content-type",
+            "application/pdf",
+            "--formats",
+            r#"{"text":true}"#,
+            "--attached",
+            "--json",
+        ])
+        .run()
+        .expect("run document convert");
+    assert_eq!(doc_convert_out.exit, Some(0), "{doc_convert_out}");
+    let doc_convert_json: Value =
+        serde_json::from_str(&doc_convert_out.stdout).expect("valid JSON stdout");
+    assert_eq!(doc_convert_json["content_type"], "application/pdf");
+    assert_eq!(doc_convert_json["text_status"], "present");
+    assert!(
+        doc_convert_json["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Quarterly PDF Summary"),
+        "{doc_convert_json}"
     );
 
     // 2. CLI negative checks: incompatible markdown+html, ocr, corrupt PDF, declared octet-stream.

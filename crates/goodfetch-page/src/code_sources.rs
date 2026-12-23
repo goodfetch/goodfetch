@@ -183,7 +183,13 @@ impl CodeSources {
                 && let CodeSourceKind::Webhook { path, listen } = source.kind
             {
                 if let Some(addr) = listen {
-                    let _ = self.ensure_webhook_listener(engine, &addr).await;
+                    if let Err(error) = self.ensure_webhook_listener(engine, &addr).await {
+                        tracing::warn!(
+                            %error,
+                            %addr,
+                            "a webhook code source listener could not be bound"
+                        );
+                    }
                 } else if engine.http_listener_active() {
                     let _ = self.ensure_daemon_webhook(engine, &path);
                 }

@@ -43,7 +43,7 @@ use goodfetch_protocol::plugin::{
 };
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::settings::{SettingsLayer, TIMEOUT_PLUGIN};
-use goodfetch_test_support::{Tool, capturing, tools};
+use goodfetch_test_support::{TestEnv, Tool, capturing, tools};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines};
@@ -396,6 +396,7 @@ async fn a_tasks_instance_shares_no_process_with_a_run_and_ends_with_its_task() 
 /// Covers: `story:7-31`, `error:plugin_manifest_mismatch`
 #[tokio::test]
 async fn an_instance_whose_hello_differs_from_its_manifest_is_stopped() {
+    let _env = TestEnv::new();
     let root = TaskOwner::root(BlockingPolicy::Threads);
     let plugin = Plugin::scripted(
         &json!({ "hello": hello(&json!([{ "kind": "sink", "capabilities": [] }])) }),
@@ -494,6 +495,7 @@ async fn answering_once(owner: &TaskOwner) -> String {
 /// Covers: `story:7-53`, `error:plugin_call_back_refused`
 #[tokio::test]
 async fn a_call_back_outside_the_call_it_names_is_refused() {
+    let _env = TestEnv::new();
     let root = TaskOwner::root(BlockingPolicy::Threads);
     let mut script = json!({
         "hello": hello(&json!([{ "kind": "proxy", "capabilities": [] }])),
@@ -540,6 +542,7 @@ async fn a_call_back_outside_the_call_it_names_is_refused() {
 /// Covers: `story:7-53`, `story:7-57`, `story:7-58`, `error:egress_refused`
 #[tokio::test]
 async fn a_call_back_during_its_call_reaches_an_endpoint_and_no_other_loopback_address() {
+    let _env = TestEnv::new();
     let root = TaskOwner::root(BlockingPolicy::Threads);
     let endpoint = answering_once(&root).await;
     let elsewhere = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1110,6 +1113,7 @@ async fn confined_crashing_plugin_retries_under_lease_and_quarantines_with_audit
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn confined_linux_plugin_resource_limits_kill_with_plugin_limit_exceeded() {
+    let _env = TestEnv::new();
     let root = TaskOwner::root(BlockingPolicy::Threads);
     // Under AddressSanitizer, `goodfetch-collie` in `plugin-shim` mode has
     // ~170 MiB baseline RSS (~340 MiB summed across parent + child in
@@ -1260,6 +1264,7 @@ async fn governor_footprint_sampling_enforces_memory_limit_and_leaves_under_limi
     use goodfetch_protocol::connection::ProductVersion;
 
     const MIB: u64 = 1 << 20;
+    let _env = TestEnv::new();
     let memory_limit = 100 * MIB;
     let scratch = tempfile::tempdir().unwrap();
     let proc_dir = write_stand_in_proc(scratch.path());
@@ -1369,6 +1374,7 @@ async fn smart_app_control_block_from_launcher_fails_with_named_file_and_is_not_
 
     use goodfetch_confinement::launch::BLOCKED_BY_SMART_APP_CONTROL_STATUS;
 
+    let _env = TestEnv::new();
     let scratch = tempfile::tempdir().unwrap();
     let stub_launcher = scratch.path().join("sac-launcher.sh");
     fs::write(
@@ -1414,6 +1420,7 @@ async fn job_object_limit_exit_statuses_end_in_plugin_limit_exceeded() {
     use goodfetch_confinement::launch::LaunchError;
     use goodfetch_protocol::plugin::PluginResourceLimit;
 
+    let _env = TestEnv::new();
     let scratch = tempfile::tempdir().unwrap();
     let root = TaskOwner::root(BlockingPolicy::Threads);
     for (limit, expected_name) in [

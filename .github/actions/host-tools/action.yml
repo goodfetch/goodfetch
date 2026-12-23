@@ -93,10 +93,13 @@ runs:
           Write-Error 'Failed to resolve current Windows user SID for temp directory ACL lockdown.'
           exit 1
         }
-        & icacls.exe $tempDir /inheritance:r /grant:r "*$($userSid):(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+        & icacls.exe $tempDir /reset
         if ($LASTEXITCODE -ne 0) {
-          Write-Error "icacls.exe failed to restrict ACLs on $tempDir with exit code $LASTEXITCODE"
-          exit $LASTEXITCODE
+          throw "icacls /reset failed on $tempDir (exit $LASTEXITCODE)"
+        }
+        & icacls.exe $tempDir /inheritance:r /grant:r "*$($userSid):(OI)(CI)F" /grant:r "*S-1-5-18:(OI)(CI)F" /grant:r "*S-1-5-32-544:(OI)(CI)F"
+        if ($LASTEXITCODE -ne 0) {
+          throw "icacls /inheritance:r failed on $tempDir (exit $LASTEXITCODE)"
         }
         # Use forward slashes for custom GOODFETCH_*_DOWNLOADS env vars:
         # MSYS2/Git Bash does not path-convert them, so backslashes trigger GNU

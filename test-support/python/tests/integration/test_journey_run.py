@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 import anyio.to_thread
 import pytest
+from browser_platform import has_chrome_for_testing_build
 from goodfetch_test_support import (
     BrowserDownload,
     JourneyRun,
@@ -285,7 +286,8 @@ def test_a_variant_downloading_its_browser_starts_on_an_empty_browser_cache(
     run.finish()
 
     cache = Path(run.env["GOODFETCH_BROWSERS_PATH"])
-    assert list(cache.iterdir()) == []
+    expected = [] if has_chrome_for_testing_build() else ["chromium"]
+    assert [entry.name for entry in cache.iterdir()] == expected
     assert run.proving_ground is not None
     assert run.proving_ground.seed == 961
 

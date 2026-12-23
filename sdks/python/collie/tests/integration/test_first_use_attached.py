@@ -23,6 +23,10 @@ from typing import cast
 
 import anyio
 import pytest
+from browser_platform import (
+    CHROME_FOR_TESTING_UNAVAILABLE,
+    has_chrome_for_testing_build,
+)
 from collie_calls import failure, open_collie
 from goodfetch_collie import (
     ArtifactDownloadFailedError,
@@ -79,6 +83,19 @@ DOWNLOAD_FIX = (
 
 CASE = pytest.mark.client_case(id="product-and-provisioning-errors", mode="attached")
 """The case each test plays, and its mode."""
+
+
+@pytest.fixture(autouse=True, scope="module")
+def require_chrome_for_testing() -> None:
+    """Skip at run time on platforms without a Chrome for Testing build.
+
+    Running the skip inside a fixture keeps every test in `--collect-only
+    --marker-listing` on every platform (matching TypeScript's
+    `requireChromeForTesting` override) while avoiding `goodfetch-test-env`
+    setup before skipping.
+    """
+    if not has_chrome_for_testing_build():
+        pytest.skip(CHROME_FOR_TESTING_UNAVAILABLE)
 
 
 @pytest.fixture

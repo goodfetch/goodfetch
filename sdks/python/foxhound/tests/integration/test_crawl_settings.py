@@ -111,6 +111,7 @@ async def test_url_caps_none_clears_and_explain_settings_matches_report_async(
         seeds=[seed(seed_url, root)],
         settings={
             "crawl": {
+                "keep_alive": True,
                 "max_url_length": len(seed_url) + 10,
                 "max_path_segments": 3,
                 "max_segment_repeats": 1,
@@ -184,7 +185,7 @@ def test_url_caps_and_explain_settings_sync(
     run = foxhound.start_crawl(
         crawl,
         seeds=[seed(seed_url, page)],
-        settings={"crawl": {"max_url_length": 4_096}},
+        settings={"crawl": {"keep_alive": True, "max_url_length": 4_096}},
     )
     explained = run.explain_settings()
     by_key = {entry.key: entry for entry in explained.settings or []}

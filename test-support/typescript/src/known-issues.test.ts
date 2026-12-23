@@ -59,41 +59,48 @@ describe("WEBKIT_WIN32_TABS_SKIP_LINKS", () => {
     expect(WEBKIT_WIN32_TABS_SKIP_LINKS.playwright).toBe(installedPlaywright);
   });
 
-  test("matches only webkit on win32 at the pinned Playwright version", () => {
-    expect(
-      matchesBrowserPlatformToolIssue(WEBKIT_WIN32_TABS_SKIP_LINKS, {
-        browser: "webkit",
-        platform: "win32",
-        playwright: WEBKIT_WIN32_TABS_SKIP_LINKS.playwright,
-      }),
-    ).toBe(true);
-    expect(
-      matchesBrowserPlatformToolIssue(WEBKIT_WIN32_TABS_SKIP_LINKS, {
-        browser: "webkit",
-        platform: "linux",
-        playwright: WEBKIT_WIN32_TABS_SKIP_LINKS.playwright,
-      }),
-    ).toBe(false);
-    expect(
-      matchesBrowserPlatformToolIssue(WEBKIT_WIN32_TABS_SKIP_LINKS, {
-        browser: "webkit",
-        platform: "darwin",
-        playwright: WEBKIT_WIN32_TABS_SKIP_LINKS.playwright,
-      }),
-    ).toBe(false);
-    expect(
-      matchesBrowserPlatformToolIssue(WEBKIT_WIN32_TABS_SKIP_LINKS, {
-        browser: "chromium",
-        platform: "win32",
-        playwright: WEBKIT_WIN32_TABS_SKIP_LINKS.playwright,
-      }),
-    ).toBe(false);
-    expect(
-      matchesBrowserPlatformToolIssue(WEBKIT_WIN32_TABS_SKIP_LINKS, {
-        browser: "webkit",
-        platform: "win32",
-        playwright: "1.65.3",
-      }),
-    ).toBe(false);
+  test("matches webkit on win32 at the pinned Playwright version", () => {
+    const matched = matchesBrowserPlatformToolIssue(WEBKIT_WIN32_TABS_SKIP_LINKS, {
+      browser: "webkit",
+      platform: "win32",
+      playwright: WEBKIT_WIN32_TABS_SKIP_LINKS.playwright,
+    });
+
+    expect(matched).toBe(true);
+  });
+
+  test.for([
+    {
+      label: "webkit on linux",
+      browser: "webkit",
+      platform: "linux",
+      playwright: WEBKIT_WIN32_TABS_SKIP_LINKS.playwright,
+    },
+    {
+      label: "webkit on darwin",
+      browser: "webkit",
+      platform: "darwin",
+      playwright: WEBKIT_WIN32_TABS_SKIP_LINKS.playwright,
+    },
+    {
+      label: "chromium on win32",
+      browser: "chromium",
+      platform: "win32",
+      playwright: WEBKIT_WIN32_TABS_SKIP_LINKS.playwright,
+    },
+    {
+      label: "webkit on win32 at Playwright 1.65.3",
+      browser: "webkit",
+      platform: "win32",
+      playwright: "1.65.3",
+    },
+  ] as const)("does not match $label", ({ browser, platform, playwright }) => {
+    const matched = matchesBrowserPlatformToolIssue(WEBKIT_WIN32_TABS_SKIP_LINKS, {
+      browser,
+      platform,
+      playwright,
+    });
+
+    expect(matched).toBe(false);
   });
 });

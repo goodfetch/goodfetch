@@ -51,41 +51,51 @@ describe("skipsNativeLinksOnKeyboardWalk", () => {
     ).toBe(true);
   });
 
-  test("is disabled for webkit on linux and darwin", () => {
-    for (const platform of ["linux", "darwin"] as const) {
-      expect(
-        skipsNativeLinksOnKeyboardWalk({
-          browser: "webkit",
-          platform,
-          playwright: "1.65.2",
-        }),
-      ).toBe(false);
-    }
+  test.for([
+    { label: "linux", platform: "linux" },
+    { label: "darwin", platform: "darwin" },
+  ] as const)("is disabled for webkit on $label", ({ platform }) => {
+    expect(
+      skipsNativeLinksOnKeyboardWalk({
+        browser: "webkit",
+        platform,
+        playwright: "1.65.2",
+      }),
+    ).toBe(false);
   });
 
-  test("is disabled for chromium, firefox, and unknown browsers on every platform", () => {
-    for (const browser of ["chromium", "firefox", undefined] as const) {
-      for (const platform of ["win32", "linux", "darwin"] as const) {
-        expect(
-          skipsNativeLinksOnKeyboardWalk({
-            browser,
-            platform,
-            playwright: "1.65.2",
-          }),
-        ).toBe(false);
-      }
-    }
+  test.for([
+    { label: "chromium on win32", browser: "chromium", platform: "win32" },
+    { label: "chromium on linux", browser: "chromium", platform: "linux" },
+    { label: "chromium on darwin", browser: "chromium", platform: "darwin" },
+    { label: "firefox on win32", browser: "firefox", platform: "win32" },
+    { label: "firefox on linux", browser: "firefox", platform: "linux" },
+    { label: "firefox on darwin", browser: "firefox", platform: "darwin" },
+    { label: "unknown browser on win32", browser: undefined, platform: "win32" },
+    { label: "unknown browser on linux", browser: undefined, platform: "linux" },
+    { label: "unknown browser on darwin", browser: undefined, platform: "darwin" },
+  ] as const)("is disabled for $label", ({ browser, platform }) => {
+    expect(
+      skipsNativeLinksOnKeyboardWalk({
+        browser,
+        platform,
+        playwright: "1.65.2",
+      }),
+    ).toBe(false);
   });
 
-  test("disables itself automatically when Playwright moves off the pinned version", () => {
-    for (const playwright of ["1.65.1", "1.65.3", "1.66.0", ""]) {
-      expect(
-        skipsNativeLinksOnKeyboardWalk({
-          browser: "webkit",
-          platform: "win32",
-          playwright,
-        }),
-      ).toBe(false);
-    }
+  test.for([
+    { label: "1.65.1", playwright: "1.65.1" },
+    { label: "1.65.3", playwright: "1.65.3" },
+    { label: "1.66.0", playwright: "1.66.0" },
+    { label: "empty version", playwright: "" },
+  ] as const)("disables itself automatically when Playwright is $label", ({ playwright }) => {
+    expect(
+      skipsNativeLinksOnKeyboardWalk({
+        browser: "webkit",
+        platform: "win32",
+        playwright,
+      }),
+    ).toBe(false);
   });
 });

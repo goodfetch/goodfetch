@@ -94,7 +94,7 @@ export interface Registry {
  * `npm publish` sends the packed tarball base64-encoded inside a JSON PUT body,
  * which exceeds Verdaccio's 10 MB default for large platform binary packages.
  */
-export const REGISTRY_MAX_BODY_SIZE = "512mb";
+const REGISTRY_MAX_BODY_SIZE = "512mb";
 
 /** Verdaccio's configuration, as `runServer` takes it inline. */
 export interface VerdaccioConfig {

@@ -10,7 +10,7 @@
 // it matches, and beside each such violation one `console` message and one
 // `csp_report` it matches, which the browser sends for the same refusal.
 // Tolerated errors never fail a test; they stay listed in `tolerated`.
-import type { BrowserContext, Request } from "@playwright/test";
+import type { BrowserContext, Frame, Request, Response } from "@playwright/test";
 import { TestSupportError } from "./errors.ts";
 
 /** Which way a page went wrong. */
@@ -153,14 +153,48 @@ export async function watchPageErrors(context: BrowserContext): Promise<PageErro
       record("csp_report", request.postData() ?? "", request.url());
     }
   });
+  // On Firefox, parent-process network events (`response`, `requestfailed`)
+  // for a new document's subresources can arrive before the content process's
+  // `Page.navigationCommitted` IPC updates `request.frame().url()`, leaving it
+  // at `about:blank` or the previous origin. Remember each frame's latest
+  // document-committing navigation origin — which always precedes its
+  // subresources on the same network stream — until that navigation commits or
+  // fails.
+  const pendingOrigins = new WeakMap<Frame, string>();
+  context.on("framenavigated", (frame) => {
+    const committed = originOf(frame.url());
+    if (committed === undefined || pendingOrigins.get(frame) === committed) {
+      pendingOrigins.delete(frame);
+    }
+  });
   context.on("requestfailed", (request) => {
+    if (request.isNavigationRequest() && request.serviceWorker() === null) {
+      const failedOrigin = originOf(request.url());
+      if (failedOrigin !== undefined && pendingOrigins.get(request.frame()) === failedOrigin) {
+        pendingOrigins.delete(request.frame());
+      }
+    }
     const failure = request.failure()?.errorText ?? "failed";
-    if (!CANCELLED.has(failure) && isSameOrigin(request)) {
+    if (!CANCELLED.has(failure) && isSameOrigin(request, pendingOrigins)) {
       record("request_failed", failure, request.url());
     }
   });
   context.on("response", (response) => {
-    if (response.status() >= 400 && isSameOrigin(response.request())) {
+    const request = response.request();
+    if (
+      request.isNavigationRequest() &&
+      request.serviceWorker() === null &&
+      commitsDocument(response)
+    ) {
+      const frame = request.frame();
+      const nextOrigin = originOf(response.url());
+      if (nextOrigin !== undefined && nextOrigin !== originOf(frame.url())) {
+        pendingOrigins.set(frame, nextOrigin);
+      } else {
+        pendingOrigins.delete(frame);
+      }
+    }
+    if (response.status() >= 400 && isSameOrigin(request, pendingOrigins)) {
       record("request_failed", `HTTP ${response.status()}`, response.url());
     }
   });
@@ -249,12 +283,39 @@ function returnUnpaired(
 }
 
 /** Whether `request` went to the origin of the page or worker that made it. */
-function isSameOrigin(request: Request): boolean {
+function isSameOrigin(request: Request, pendingOrigins: WeakMap<Frame, string>): boolean {
   // A navigation's own URL is the origin its page takes.
   if (request.isNavigationRequest()) {
     return true;
   }
+  const targetOrigin = originOf(request.url());
+  if (targetOrigin === undefined) {
+    return false;
+  }
   const worker = request.serviceWorker();
-  const from = worker === null ? request.frame().url() : worker.url();
-  return URL.parse(request.url())?.origin === URL.parse(from)?.origin;
+  if (worker !== null) {
+    return targetOrigin === originOf(worker.url());
+  }
+  const frame = request.frame();
+  const fromOrigin = pendingOrigins.get(frame) ?? originOf(frame.url());
+  return targetOrigin === fromOrigin;
+}
+
+/** Whether a navigation response commits a new document in its frame rather than redirecting, leaving the page in place, or downloading. */
+function commitsDocument(response: Response): boolean {
+  const status = response.status();
+  if (status < 200 || status === 204 || status === 205) {
+    return false;
+  }
+  if (status >= 300 && status < 400 && status !== 304) {
+    return false;
+  }
+  const disposition = response.headers()["content-disposition"] ?? "";
+  return !/^\s*attachment(?:$|[\s;])/iu.test(disposition);
+}
+
+/** The non-opaque origin of `url`, or `undefined` when `url` is unparsable or opaque (such as `about:blank`). */
+function originOf(url: string): string | undefined {
+  const origin = URL.parse(url)?.origin;
+  return origin === undefined || origin === "null" ? undefined : origin;
 }

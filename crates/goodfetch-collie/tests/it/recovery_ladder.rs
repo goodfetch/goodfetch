@@ -441,7 +441,7 @@ fn scripted_login_recovers_and_failed_login_chains_or_records_when_recovered_by_
 /// automatically re-import fresh cookies, reload, and recover the navigation
 /// (ADR 0006; ticket #747).
 ///
-/// Covers: `story:5-80`, `story:5-81`, `error:logged_out`
+/// Covers: `story:5-80`, `story:5-81`
 #[test]
 fn reimport_step_recovers_expired_login_from_refreshed_state_file() {
     let env = TestEnv::new();
@@ -792,9 +792,22 @@ fn wait_for_url_triggers_recovery_ladder_on_unsent_navigation_to_login() {
     );
     assert!(clicked["error"].is_null(), "click failed: {clicked}");
 
-    // Next call (`page.evaluate`) triggers `opened` -> `judge_unjudged` -> recovery ladder -> recovers `/account`!
-    let title = engine.ask(
+    // `page.wait_for_url` matches the redirected `/login` URL and runs `judge_waited` -> recovery ladder -> reloads `/account`!
+    let waited = engine.ask(
         6,
+        "page.wait_for_url",
+        &json!({
+            "page_id": page.page_id,
+            "url": { "kind": "glob", "pattern": "**/login*" },
+        }),
+    );
+    assert!(
+        waited["error"].is_null(),
+        "wait_for_url recovery failed: {waited}"
+    );
+
+    let title = engine.ask(
+        7,
         "page.evaluate",
         &json!({
             "page_id": page.page_id,
@@ -810,6 +823,6 @@ fn wait_for_url_triggers_recovery_ladder_on_unsent_navigation_to_login() {
         "unsent navigation must recover to Account Dashboard: {title}"
     );
 
-    let _ = engine.ask(7, "run.finish", &json!({ "run_id": "unsent-nav-recovery" }));
+    let _ = engine.ask(8, "run.finish", &json!({ "run_id": "unsent-nav-recovery" }));
     let _ = engine.finish();
 }

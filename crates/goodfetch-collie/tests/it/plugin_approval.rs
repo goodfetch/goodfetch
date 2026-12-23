@@ -669,7 +669,7 @@ fn plugin_add_for_direct_prints_what_is_not_checked_and_approves_direct() {
 /// with `person_required` and exit `4`, its `fix` naming `plugin setup`,
 /// before any engine call (ADRs 0033, 0039 and 0099; issue 884).
 ///
-/// Covers: `story:7-23`, `operation:plugin.setup`, `command:plugin.setup`
+/// Covers: `story:7-23`, `command:plugin.setup`
 #[test]
 fn plugin_setup_refuses_json_and_piped_stdin_with_person_required() {
     let env = TestEnv::new();

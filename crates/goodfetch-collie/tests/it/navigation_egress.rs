@@ -31,7 +31,7 @@ use goodfetch_protocol::connection::Surface;
 use goodfetch_protocol::page::browser_host::BrowserHostReady;
 use goodfetch_test_support::{
     Answer, BROWSERS_PATH_VARIABLE, Outcome, ProvingGround, Refusal, Route, Runner, RuntimeFile,
-    SsrfCase, SsrfTable, TestEnv, browser_cache, cli,
+    SsrfCase, SsrfTable, TestEnv, browser_cache, cli, record_command_in,
 };
 use rstest::rstest;
 use serde_json::{Map, Value, json};
@@ -1329,6 +1329,7 @@ const BROWSER_HOST_EGRESS_TOKEN: &str = "browser-host-egress-test-token-not-a-se
 struct HostedBrowserHost {
     address: String,
     token_path: std::path::PathBuf,
+    folder: std::path::PathBuf,
     child: std::process::Child,
     stderr: std::thread::JoinHandle<String>,
 }
@@ -1375,6 +1376,7 @@ impl HostedBrowserHost {
         Self {
             address: ready.address.clone(),
             token_path,
+            folder: host_env.folder().to_path_buf(),
             child,
             stderr,
         }
@@ -1382,6 +1384,7 @@ impl HostedBrowserHost {
 
     fn wait_ok(mut self, client_stderr: &str) {
         let status = self.child.wait().unwrap();
+        record_command_in(&self.folder, &[BROWSER_HOST], status.code()).unwrap();
         let host_stderr = self.stderr.join().unwrap_or_default();
         assert!(
             status.success(),
@@ -2246,7 +2249,19 @@ mod linux {
     fn every_rebinding_case_of_the_ssrf_table_is_refused_as_a_navigation_on_chromium() {
         let env = TestEnv::new();
         let cache = browser_cache(&env).unwrap();
-        let env = env.with_variable(BROWSERS_PATH_VARIABLE, cache.to_str().unwrap());
+        let env = [
+            goodfetch_test_support::RECORDS_VARIABLE,
+            "NEXTEST_BINARY_ID",
+            "NEXTEST_TEST_NAME",
+        ]
+        .into_iter()
+        .fold(
+            env.with_variable(BROWSERS_PATH_VARIABLE, cache.to_str().unwrap()),
+            |env, variable| match std::env::var(variable) {
+                Ok(value) => env.with_variable(variable, &value),
+                Err(_) => env,
+            },
+        );
         let proving_ground = ProvingGround::start(&env, SEED).unwrap();
         let fixture = proving_ground.description().fixtures.dns.parse().unwrap();
         let namespace = DnsNamespace::enter(&env, fixture).unwrap();

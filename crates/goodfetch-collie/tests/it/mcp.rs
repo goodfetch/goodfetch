@@ -12,7 +12,7 @@ use std::io::{BufRead as _, BufReader, Write as _};
 use std::process::Stdio;
 use std::time::Duration;
 
-use goodfetch_test_support::{StrictStdout, TestEnv, Tool};
+use goodfetch_test_support::{StrictStdout, TestEnv, Tool, record_command};
 use rmcp::ServiceExt as _;
 use rmcp::model::CallToolRequestParams;
 use rmcp::transport::TokioChildProcess;
@@ -178,6 +178,7 @@ fn mcp_stdio_strict_stdout_serves_tools_and_error_result_under_trace_logging() {
         "trace logs went to stderr, never stdout"
     );
     let status = process.child().wait().unwrap();
+    record_command(&env, &["mcp"], status.code()).unwrap();
     assert!(status.success(), "mcp server exited cleanly: {status}");
 }
 
@@ -232,6 +233,7 @@ fn mcp_stdio_rmcp_client_connects_and_calls_tools_on_binary() {
 
         let _ = client.cancel().await;
     });
+    record_command(&env, &["mcp"], None).unwrap();
 }
 
 /// Covers: `story:11-223`, `story:11-224`, `setting:mcp.profile`
@@ -546,7 +548,8 @@ fn mcp_http_startup_record_pure_stdout_and_endpoint_table() {
     // Stop server and assert stdout carried NOTHING beyond the single startup record,
     // while trace logs went to stderr.
     let _ = process.child().kill();
-    let _ = process.child().wait();
+    let status = process.child().wait().ok();
+    record_command(&env, &["mcp"], status.and_then(|s| s.code())).unwrap();
     let mut trailing = String::new();
     stdout_reader.read_to_string(&mut trailing).unwrap();
     let stderr = stderr_thread.join().unwrap();
@@ -1421,7 +1424,8 @@ fn mcp_http_in_process_announces_readiness_only_after_group_resume_completes() {
     );
 
     let _ = process.child().kill();
-    let _ = process.child().wait();
+    let status = process.child().wait().ok();
+    record_command(&env, &["mcp"], status.and_then(|s| s.code())).unwrap();
     let _ = stdout_thread.join();
     let _ = stderr_thread.join();
 }
@@ -2354,7 +2358,7 @@ impl DelayedHttpReceiver {
 /// completion with receiver hit count == 1, and clean `StrictStdout` under
 /// `trace` logging.
 ///
-/// Covers: `setting:mcp.continuation.enabled`, `error:continuation_unsupported`
+/// Covers: `setting:mcp.continuation.enabled`
 #[test]
 fn mcp_stdio_continuation_delayed_page_goto_and_strict_stdout_under_trace() {
     use goodfetch_test_support::browser_cache_in_home;
@@ -2688,7 +2692,7 @@ fn mcp_stdio_continuation_delayed_page_goto_and_strict_stdout_under_trace() {
 /// while Session B attempting `continuation_read` and `continuation_cancel` on
 /// Session A's handle receives `continuation_not_found`.
 ///
-/// Covers: `setting:mcp.continuation.enabled`, `error:continuation_not_found`
+/// Covers: `setting:mcp.continuation.enabled`
 #[test]
 fn mcp_http_continuation_two_session_isolation_and_single_invocation() {
     use std::io::{BufRead as _, BufReader, Read as _};

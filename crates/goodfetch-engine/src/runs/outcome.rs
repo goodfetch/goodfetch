@@ -12,6 +12,17 @@ use crate::run_identity::RunIdentity;
 /// The `tracing` target of the outcome records.
 pub const OUTCOME_TARGET: &str = "goodfetch::run::outcome";
 
+const _: () = {
+    let a = OUTCOME_TARGET.as_bytes();
+    let b = crate::call_error::OUTCOME_TARGET.as_bytes();
+    assert!(a.len() == b.len());
+    let mut i = 0;
+    while i < a.len() {
+        assert!(a[i] == b[i]);
+        i += 1;
+    }
+};
+
 /// Records, under [`OUTCOME_TARGET`], that the driver of the Run `run`
 /// names recorded `error_code` in its run state, which no reply carries.
 pub fn record_outcome(run: &RunIdentity, error_code: &str) {

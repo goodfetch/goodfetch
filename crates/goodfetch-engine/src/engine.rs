@@ -121,6 +121,7 @@ pub struct Engine {
     websub: Arc<crate::websub::WebSubRegistry>,
     plugin_index_trust_root: TrustRoot,
     plugin_attestation_trust_root: AttestationTrustRoot,
+    plugin_setup_target: Option<crate::plugin_setup::SetupTarget>,
     plugin_shim: PluginShim,
     exposed_setup: Option<crate::daemon::setup::SetupConfig>,
 }
@@ -201,6 +202,7 @@ impl Engine {
             websub: Arc::new(crate::websub::WebSubRegistry::new()),
             plugin_index_trust_root: TrustRoot::bundled(),
             plugin_attestation_trust_root: AttestationTrustRoot::bundled(),
+            plugin_setup_target: None,
             plugin_shim: PluginShim::CurrentExecutable,
             exposed_setup: None,
         })
@@ -242,6 +244,14 @@ impl Engine {
     #[must_use]
     pub fn with_plugin_attestation_trust_root(mut self, trust: AttestationTrustRoot) -> Self {
         self.plugin_attestation_trust_root = trust;
+        self
+    }
+
+    /// The same, installing `plugin.setup` artifacts into `target` instead of
+    /// the production system paths (ADR 0059).
+    #[must_use]
+    pub fn with_plugin_setup_target(mut self, target: crate::plugin_setup::SetupTarget) -> Self {
+        self.plugin_setup_target = Some(target);
         self
     }
 
@@ -1141,6 +1151,7 @@ impl Engine {
                 websub: Arc::clone(&self.websub),
                 plugin_index_trust_root: self.plugin_index_trust_root.clone(),
                 plugin_attestation_trust_root: self.plugin_attestation_trust_root.clone(),
+                plugin_setup_target: self.plugin_setup_target.clone(),
                 plugin_shim: self
                     .plugin_shim
                     .clone()

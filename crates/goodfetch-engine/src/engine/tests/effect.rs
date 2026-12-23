@@ -1274,7 +1274,7 @@ fn run_stop_waits_for_an_effect_body_that_outlives_the_safe_point() {
 /// short after `timeout.close` and `run.stop` answers the Run report (with the
 /// Effect marked uncertain) rather than falsely answering `deadline_exceeded`
 /// (#3537).
-/// Covers: `story:3-52`, `operation:run.stop`, `setting:timeout.close`, `error:effect_uncertain`
+/// Covers: `story:3-52`, `operation:run.stop`, `setting:timeout.close`
 #[test]
 fn run_stop_cuts_short_an_unclosed_effect_without_deadline_exceeded() {
     let env = TestEnv::new();

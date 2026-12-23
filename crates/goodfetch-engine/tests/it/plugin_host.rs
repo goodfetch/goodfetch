@@ -1041,6 +1041,7 @@ async fn each_resource_limit_kills_with_plugin_limit_exceeded_under_crash_rules(
     #[case] sample: ResourceSample,
     #[case] expected_limit: u64,
 ) {
+    let _env = TestEnv::new();
     let clock = Clock::paused(SystemTime::UNIX_EPOCH);
     let root = TaskOwner::root(BlockingPolicy::Threads);
     let limits = json!({

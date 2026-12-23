@@ -5,15 +5,34 @@
     reason = "integration tests create temporary files and inspect permissions outside any async worker"
 )]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 use data_encoding::HEXLOWER;
+use goodfetch_engine::clock::Clock;
+use goodfetch_engine::entropy::Entropy;
+use goodfetch_engine::home::{Home, RunStateLocation};
 use goodfetch_engine::plugin_provenance::{AttestationSigner, AttestationTrustRoot};
-use goodfetch_engine::plugin_setup::{SetupTarget, install_verified, release_signer};
+use goodfetch_engine::plugin_setup::{SetupTarget, release_signer};
+use goodfetch_engine::politeness::PolitenessOptions;
+use goodfetch_engine::run_state::RunStateOptions;
+use goodfetch_engine::secrets::Keychain;
+use goodfetch_engine::tasks::BlockingPolicy;
+use goodfetch_engine::transport::{self, Network};
+use goodfetch_engine::{Channel, Composition, Dependencies, Engine, Identity, wire};
+use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::connection::{HelloParams, ProductVersion, Surface};
+use goodfetch_protocol::jsonrpc::RequestId;
 use goodfetch_protocol::plugin::index::{ProvenanceStatement, SignerIdentity};
-use goodfetch_protocol::plugin::setup::{PluginSetupComponent, PluginSetupParams};
+use goodfetch_protocol::plugin::setup::{
+    PLUGIN_SETUP, PluginSetupComponent, PluginSetupParams, PluginSetupResult,
+};
+use goodfetch_test_support::{TestEnv, real_time_runtime};
+use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
 const TEST_KEY_ID: &str = "sigstore-sandbox-test-key-1";
 
@@ -31,6 +50,85 @@ fn sign_bytes(signer: &AttestationSigner, identity: SignerIdentity, bytes: &[u8]
     fs::write(dest, serde_json::to_string_pretty(&att).unwrap()).unwrap();
 }
 
+/// Calls `plugin.setup` over the engine's real JSON-RPC transport with an
+/// isolated [`SetupTarget`] and optional test [`AttestationTrustRoot`]
+/// (ADR 0059), returning the raw JSON-RPC reply.
+fn call_plugin_setup(
+    env: &TestEnv,
+    trust: Option<&AttestationTrustRoot>,
+    target: &SetupTarget,
+    params: &PluginSetupParams,
+) -> Value {
+    let trust = trust.cloned();
+    let target = target.clone();
+    let params_json = json!(params);
+    real_time_runtime().block_on(async move {
+        let version = ProductVersion::parse("0.0.0").unwrap();
+        let identity = Identity {
+            product: Product::Collie,
+            product_version: version.clone(),
+            channel: Channel::CratesIo,
+        };
+        let composition = Composition::default().with(goodfetch_engine::contribution());
+        let mut engine = Engine::new(identity, &composition)
+            .unwrap()
+            .with_plugin_setup_target(target);
+        if let Some(trust) = trust {
+            engine = engine.with_plugin_attestation_trust_root(trust);
+        }
+        let dependencies = Dependencies {
+            home: Home::new(env.home().to_owned()),
+            environment: BTreeMap::new(),
+            keychain: Keychain::absent(),
+            clock: Clock::system(),
+            entropy: Entropy::seeded(env.seed()),
+            blocking: BlockingPolicy::Inline,
+            run_state_location: RunStateLocation::PerMajor,
+            run_state: RunStateOptions::default(),
+            politeness: PolitenessOptions::default(),
+        };
+        let (network, dialer) = transport::in_memory();
+        let serve = engine.run_attached(Network::InMemory(network), dependencies);
+        let client = async move {
+            let (reader, mut writer) = dialer.connect().await.unwrap().split();
+            let mut replies = BufReader::new(reader).lines();
+            let hello = HelloParams {
+                needs: Some(Product::Collie),
+                ..HelloParams::new(Surface::Cli, version)
+            };
+            let hello_req = wire::request_line(&RequestId::Number(0), "hello", &hello).unwrap();
+            writer.write_all(&hello_req).await.unwrap();
+            loop {
+                let line = replies.next_line().await.unwrap().unwrap();
+                let message: Value = serde_json::from_str(&line).unwrap();
+                if message["id"] == 0 {
+                    assert!(message.get("result").is_some(), "hello: {message}");
+                    break;
+                }
+            }
+            let setup_req =
+                wire::request_line(&RequestId::Number(1), PLUGIN_SETUP.name, &params_json).unwrap();
+            writer.write_all(&setup_req).await.unwrap();
+            let reply = loop {
+                let line = replies.next_line().await.unwrap().unwrap();
+                let message: Value = serde_json::from_str(&line).unwrap();
+                if message["id"] == 1 {
+                    break message;
+                }
+            };
+            writer.shutdown().await.unwrap();
+            reply
+        };
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (served, reply) = tokio::join!(serve, client);
+            served.unwrap();
+            reply
+        })
+        .await
+        .expect("the attached engine and Client finish")
+    })
+}
+
 /// `plugin setup` verifies the helper's attestation under a test trust root
 /// and installs a non-setuid copy of the helper plus its AppArmor profile
 /// granting `userns` exclusively to the installed helper path.
@@ -38,9 +136,9 @@ fn sign_bytes(signer: &AttestationSigner, identity: SignerIdentity, bytes: &[u8]
 /// Covers: `story:7-23`, `operation:plugin.setup`
 #[test]
 fn plugin_setup_installs_helper_and_profile_after_attestation_verifies() {
-    let root = tempfile::tempdir().unwrap();
-    let src_dir = root.path().join("release");
-    let dst_dir = root.path().join("installed");
+    let env = TestEnv::new();
+    let src_dir = env.folder().join("release");
+    let dst_dir = env.folder().join("installed");
     fs::create_dir_all(&src_dir).unwrap();
 
     let helper_bytes = b"#!/bin/sh\n# verified goodfetch-sandbox test binary\n";
@@ -67,7 +165,9 @@ fn plugin_setup_installs_helper_and_profile_after_attestation_verifies() {
         profile_attestation: None,
     };
 
-    let installed = install_verified(&params, &trust, &target).unwrap();
+    let reply = call_plugin_setup(&env, Some(&trust), &target, &params);
+    assert!(reply.get("result").is_some(), "plugin.setup: {reply}");
+    let installed: PluginSetupResult = serde_json::from_value(reply["result"].clone()).unwrap();
 
     assert_eq!(installed.helper_digest, sha256_of(helper_bytes));
     assert_eq!(installed.signer, expected_signer);
@@ -100,14 +200,16 @@ fn plugin_setup_installs_helper_and_profile_after_attestation_verifies() {
 }
 
 fn assert_refused(
+    env: &TestEnv,
     params: &PluginSetupParams,
-    trust: &AttestationTrustRoot,
+    trust: Option<&AttestationTrustRoot>,
     target: &SetupTarget,
     expected_reason: &str,
 ) {
-    let err = install_verified(params, trust, target).unwrap_err();
-    assert_eq!(err.code(), "plugin_attestation_invalid");
-    assert_eq!(err.details().unwrap()["reason"], expected_reason);
+    let reply = call_plugin_setup(env, trust, target, params);
+    let data = &reply["error"]["data"];
+    assert_eq!(data["code"], "plugin_attestation_invalid", "{reply}");
+    assert_eq!(data["reason"], expected_reason, "{reply}");
     assert!(!target.helper_dest.exists());
     assert!(!target.profile_dest.exists());
 }
@@ -120,9 +222,9 @@ fn assert_refused(
 /// Covers: `story:7-23`, `operation:plugin.setup`
 #[test]
 fn plugin_setup_refuses_unverified_helper_or_profile_and_writes_nothing() {
-    let root = tempfile::tempdir().unwrap();
-    let src_dir = root.path().join("release");
-    let dst_dir = root.path().join("installed");
+    let env = TestEnv::new();
+    let src_dir = env.folder().join("release");
+    let dst_dir = env.folder().join("installed");
     fs::create_dir_all(&src_dir).unwrap();
 
     let helper_bytes = b"genuine-goodfetch-sandbox-bytes";
@@ -156,8 +258,9 @@ fn plugin_setup_refuses_unverified_helper_or_profile_and_writes_nothing() {
         &mismatch_att,
     );
     assert_refused(
+        &env,
         &params_for(&mismatch_att, None),
-        &trust,
+        Some(&trust),
         &target,
         "digest_mismatch",
     );
@@ -171,8 +274,9 @@ fn plugin_setup_refuses_unverified_helper_or_profile_and_writes_nothing() {
         &bad_sig_att,
     );
     assert_refused(
+        &env,
         &params_for(&bad_sig_att, None),
-        &trust,
+        Some(&trust),
         &target,
         "bad_signature",
     );
@@ -190,8 +294,9 @@ fn plugin_setup_refuses_unverified_helper_or_profile_and_writes_nothing() {
         &wrong_signer_att,
     );
     assert_refused(
+        &env,
         &params_for(&wrong_signer_att, None),
-        &trust,
+        Some(&trust),
         &target,
         "signer_mismatch",
     );
@@ -200,8 +305,9 @@ fn plugin_setup_refuses_unverified_helper_or_profile_and_writes_nothing() {
     let valid_att = src_dir.join("valid.att.json");
     sign_bytes(&good_signer, expected_signer, helper_bytes, &valid_att);
     assert_refused(
+        &env,
         &params_for(&valid_att, None),
-        &AttestationTrustRoot::bundled(),
+        None,
         &target,
         "bad_signature",
     );
@@ -210,8 +316,9 @@ fn plugin_setup_refuses_unverified_helper_or_profile_and_writes_nothing() {
     let custom_profile = src_dir.join("custom.profile");
     fs::write(&custom_profile, "abi <abi/4.0>,\n").unwrap();
     assert_refused(
+        &env,
         &params_for(&valid_att, Some(&custom_profile)),
-        &trust,
+        Some(&trust),
         &target,
         "missing",
     );
@@ -226,9 +333,9 @@ fn plugin_setup_refuses_unverified_helper_or_profile_and_writes_nothing() {
 /// Covers: `story:7-24`, `operation:plugin.setup`
 #[test]
 fn plugin_setup_installs_windows_filter_broker_only_after_attestation_verifies() {
-    let root = tempfile::tempdir().unwrap();
-    let src_dir = root.path().join("release");
-    let dst_dir = root.path().join("installed");
+    let env = TestEnv::new();
+    let src_dir = env.folder().join("release");
+    let dst_dir = env.folder().join("installed");
     fs::create_dir_all(&src_dir).unwrap();
 
     let broker_bytes = b"MZ-verified-goodfetch-filter-broker-test-binary";
@@ -270,10 +377,7 @@ fn plugin_setup_installs_windows_filter_broker_only_after_attestation_verifies()
             profile: None,
             profile_attestation: None,
         };
-        let err = install_verified(&params, &trust, &target).unwrap_err();
-        assert_eq!(err.code(), "plugin_attestation_invalid");
-        assert_eq!(err.details().unwrap()["reason"], expected_reason);
-        assert!(!target.helper_dest.exists());
+        assert_refused(&env, &params, Some(&trust), &target, expected_reason);
     }
 
     // Valid attestation installs the verified broker binary.
@@ -284,7 +388,9 @@ fn plugin_setup_installs_windows_filter_broker_only_after_attestation_verifies()
         profile: None,
         profile_attestation: None,
     };
-    let installed = install_verified(&valid_params, &trust, &target).unwrap();
+    let reply = call_plugin_setup(&env, Some(&trust), &target, &valid_params);
+    assert!(reply.get("result").is_some(), "plugin.setup: {reply}");
+    let installed: PluginSetupResult = serde_json::from_value(reply["result"].clone()).unwrap();
     assert_eq!(installed.component, PluginSetupComponent::FilterBroker);
     assert_eq!(installed.helper_digest, sha256_of(broker_bytes));
     assert_eq!(

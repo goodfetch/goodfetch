@@ -364,16 +364,20 @@ fn a_starts_zero_timeout_is_setting_invalid_from_the_argument_and_starts_no_run(
 /// Minimal valid WARC 1.1 file with one `warcinfo` record.
 const MINIMAL_WARC: &[u8] = b"WARC/1.1\r\nWARC-Type: warcinfo\r\nWARC-Record-ID: <urn:uuid:00000000-0000-0000-0000-000000000001>\r\nWARC-Date: 2026-01-05T09:00:00Z\r\nContent-Type: application/warc-fields\r\nContent-Length: 23\r\n\r\nsoftware: goodfetch/0.1\r\n\r\n";
 
-/// Covers: `operation:run.start`, `error:run_conflict`
+/// Covers: `operation:run.start`
 #[rstest]
 #[case::same(json!({}), json!(null), json!("resumed"))]
+/// Covers: `error:run_conflict`
 #[case::other_plan(json!({ "plan": "other.plan.json" }), json!(["plan"]), json!(null))]
+/// Covers: `error:run_conflict`
 #[case::no_plan(json!({ "plan": null }), json!(["plan"]), json!(null))]
+/// Covers: `error:run_conflict`
 #[case::other_mode(
     json!({ "recording": { "mode": "record", "path": "SITE_WARC" } }),
     json!(["recording"]),
     json!(null)
 )]
+/// Covers: `error:run_conflict`
 #[case::other_path(
     json!({ "recording": { "mode": "replay", "path": "OTHER_WARC" } }),
     json!(["recording"]),

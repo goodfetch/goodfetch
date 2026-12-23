@@ -162,12 +162,11 @@ fn spend_contribution(
     manifest: PluginManifest,
     overrides: BTreeMap<String, SpendOverride>,
     script: Vec<ScriptedCall>,
-    calls_to_make: usize,
     calls_received: Arc<Mutex<usize>>,
 ) -> Contribution {
-    let op: &'static Operation = Box::leak(Box::new(Operation {
-        name: "test.plugin_spend",
-        description: "Runs scripted Plugin calls under Run spend accounting.",
+    let call_op: &'static Operation = Box::leak(Box::new(Operation {
+        name: "test.plugin_spend_call",
+        description: "Runs one scripted Plugin call under Run spend accounting.",
         class: OperationClass::Read,
         kind: OperationKind::RoundTrip,
         reach: Reach::AllSurfaces,
@@ -181,58 +180,89 @@ fn spend_contribution(
         deprecated: None,
         arrived_in: ProtocolVersion { major: 0, minor: 1 },
     }));
-    Contribution::new("test-plugin-spend").with_handler(Handler::new(
-        op,
-        move |params: Value, context| {
-            let manifest = manifest.clone();
-            let overrides = overrides.clone();
-            let script = script.clone();
+    let stop_op: &'static Operation = Box::leak(Box::new(Operation {
+        name: "test.plugin_spend_stop",
+        description: "Stops the in-memory spend test Plugin instance.",
+        class: OperationClass::Read,
+        kind: OperationKind::RoundTrip,
+        reach: Reach::AllSurfaces,
+        params: schema_of::<Value>,
+        result: schema_of::<Value>,
+        events: &[],
+        cancellable: false,
+        input: None,
+        bound: None,
+        stability: Stability::Experimental,
+        deprecated: None,
+        arrived_in: ProtocolVersion { major: 0, minor: 1 },
+    }));
+    let setup = Arc::new(Mutex::new(Some((manifest, overrides, script))));
+    let active: Arc<Mutex<Option<PluginInstance>>> = Arc::new(Mutex::new(None));
+    let active_for_stop = Arc::clone(&active);
+    Contribution::new("test-plugin-spend")
+        .with_handler(Handler::new(call_op, move |params: Value, context| {
+            let setup = Arc::clone(&setup);
+            let active = Arc::clone(&active);
             let calls_received = Arc::clone(&calls_received);
             async move {
-                let id: RunId = serde_json::from_value(params["run_id"].clone()).unwrap();
-                let parts = context.runs().live(id.clone()).await.unwrap();
-                let clock = context.engine().clock();
-                let owner = context.engine().owner();
-                let resolved =
-                    resolve(&Layers::default(), Product::Collie, Product::Collie).unwrap();
-                let fetch = Arc::new(
-                    PluginFetch::of(&resolved, &manifest.name, clock, owner.blocking_threads())
-                        .unwrap(),
-                );
-                let accountant = RunSpendAccountant::new(
-                    crate::tasks::TaskStarter::clone(owner),
-                    parts.charging.clone(),
-                    parts.warnings.clone(),
-                );
-                let (instance, peer) = PluginInstance::start_in_memory(
-                    owner,
-                    InMemoryPlugin {
-                        manifest: manifest.clone(),
-                        product: Product::Collie,
-                        fetch,
-                        clock,
-                        spend: Some(PluginSpend::new(accountant).with_overrides(overrides)),
-                    },
-                    Scope::Run(id),
-                );
-                spawn_scripted_peer(owner, peer, manifest, script, calls_received);
-
-                let mut outcomes = Vec::new();
-                for _ in 0..calls_to_make {
-                    match instance.call("extract.content", &json!({})).await {
-                        Ok(_) => outcomes.push(json!({ "ok": true })),
-                        Err(CallFailure::Refused(error)) => outcomes.push(json!({
-                            "error": error.code(),
-                            "details": error.to_error_object().data.details,
-                        })),
-                        Err(other) => outcomes.push(json!({ "other": other.to_string() })),
-                    }
+                let existing = active.lock().clone();
+                let instance = if let Some(inst) = existing {
+                    inst
+                } else {
+                    let (manifest, overrides, script) = setup
+                        .lock()
+                        .take()
+                        .expect("plugin spend setup consumed once");
+                    let id: RunId = serde_json::from_value(params["run_id"].clone()).unwrap();
+                    let parts = context.runs().live(id.clone()).await.unwrap();
+                    let clock = context.engine().clock();
+                    let owner = context.engine().owner();
+                    let resolved =
+                        resolve(&Layers::default(), Product::Collie, Product::Collie).unwrap();
+                    let fetch = Arc::new(
+                        PluginFetch::of(&resolved, &manifest.name, clock, owner.blocking_threads())
+                            .unwrap(),
+                    );
+                    let accountant = RunSpendAccountant::new(
+                        crate::tasks::TaskStarter::clone(owner),
+                        parts.charging.clone(),
+                        parts.warnings.clone(),
+                    );
+                    let (inst, peer) = PluginInstance::start_in_memory(
+                        owner,
+                        InMemoryPlugin {
+                            manifest: manifest.clone(),
+                            product: Product::Collie,
+                            fetch,
+                            clock,
+                            spend: Some(PluginSpend::new(accountant).with_overrides(overrides)),
+                        },
+                        Scope::Run(id),
+                    );
+                    spawn_scripted_peer(owner, peer, manifest, script, calls_received);
+                    *active.lock() = Some(inst.clone());
+                    inst
+                };
+                match instance.call("extract.content", &json!({})).await {
+                    Ok(_) => Ok::<_, crate::CallError>(json!({ "ok": true })),
+                    Err(CallFailure::Refused(error)) => Err(error),
+                    Err(other) => Err(crate::CallError::protocol(
+                        goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                        other.to_string(),
+                    )),
                 }
-                instance.stop().await;
-                Ok::<_, crate::CallError>(json!({ "outcomes": outcomes }))
             }
-        },
-    ))
+        }))
+        .with_handler(Handler::new(stop_op, move |_params: Value, _context| {
+            let active = Arc::clone(&active_for_stop);
+            async move {
+                let instance = active.lock().take();
+                if let Some(instance) = instance {
+                    instance.stop().await;
+                }
+                Ok::<_, crate::CallError>(json!({ "ok": true }))
+            }
+        }))
 }
 
 /// Runs `calls_to_make` calls against an in-memory Plugin with `manifest` and
@@ -257,15 +287,9 @@ fn run_plugin_spend_with_overrides(
 ) -> (Vec<Result<(), String>>, Value, usize) {
     let env = TestEnv::new();
     let calls_received = Arc::new(Mutex::new(0));
-    let contribution = spend_contribution(
-        manifest,
-        overrides,
-        script,
-        calls_to_make,
-        Arc::clone(&calls_received),
-    );
+    let contribution = spend_contribution(manifest, overrides, script, Arc::clone(&calls_received));
     let engine = engine_with(Product::Collie, Some(contribution));
-    let (outcomes_json, report) = attached_on(&engine, &env, |mut client| async move {
+    let (outcomes, report) = attached_on(&engine, &env, |mut client| async move {
         client
             .send(&[json!({
                 "jsonrpc": "2.0",
@@ -292,16 +316,28 @@ fn run_plugin_spend_with_overrides(
             "run.start failed: {started}"
         );
         id += 1;
-        let ran = call(
-            &mut client,
-            id,
-            "test.plugin_spend",
-            json!({ "run_id": "spend" }),
-        )
-        .await;
+        let mut outcomes = Vec::with_capacity(calls_to_make);
+        for _ in 0..calls_to_make {
+            let ran = call(
+                &mut client,
+                id,
+                "test.plugin_spend_call",
+                json!({ "run_id": "spend" }),
+            )
+            .await;
+            id += 1;
+            if ran.get("result").is_some() {
+                outcomes.push(Ok(()));
+            } else {
+                outcomes.push(Err(ran["error"]["data"]["code"]
+                    .as_str()
+                    .map_or_else(|| ran.to_string(), str::to_owned)));
+            }
+        }
+        let stopped = call(&mut client, id, "test.plugin_spend_stop", json!({})).await;
         assert!(
-            ran.get("result").is_some(),
-            "test.plugin_spend failed: {ran}"
+            stopped.get("result").is_some(),
+            "test.plugin_spend_stop failed: {stopped}"
         );
         id += 1;
         let finished = call(&mut client, id, "run.finish", json!({ "run_id": "spend" })).await;
@@ -309,26 +345,9 @@ fn run_plugin_spend_with_overrides(
             finished.get("result").is_some(),
             "run.finish failed: {finished}"
         );
-        (
-            ran["result"]["outcomes"].clone(),
-            finished["result"].clone(),
-        )
+        (outcomes, finished["result"].clone())
     });
 
-    let outcomes = outcomes_json
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|entry| {
-            if entry.get("ok").is_some() {
-                Ok(())
-            } else {
-                Err(entry["error"]
-                    .as_str()
-                    .map_or_else(|| entry.to_string(), str::to_owned))
-            }
-        })
-        .collect();
     let received = *calls_received.lock();
     (outcomes, report, received)
 }

@@ -736,6 +736,9 @@ pub(crate) struct Host {
     /// The trust root verifying Plugin artifact provenance attestations
     /// (bundled in production, injected as a value in tests, ADR 0059).
     pub(crate) plugin_attestation_trust_root: AttestationTrustRoot,
+    /// Optional isolated installation target for `plugin.setup` (production
+    /// uses `SetupTarget::system_for`, tests inject temporary paths, ADR 0059).
+    pub(crate) plugin_setup_target: Option<crate::plugin_setup::SetupTarget>,
     /// How this engine locates its `plugin-shim` launcher (current executable
     /// for Attached/Daemon engines; env var or pinned download for linked
     /// Rust engines, ADR 0051, issue 1077).
@@ -903,6 +906,7 @@ struct Held {
     websub: Arc<WebSubRegistry>,
     plugin_index_trust_root: TrustRoot,
     plugin_attestation_trust_root: AttestationTrustRoot,
+    plugin_setup_target: Option<crate::plugin_setup::SetupTarget>,
     plugin_shim: PluginShim,
     masks: Masks,
     http_listener_active: AtomicBool,
@@ -962,6 +966,7 @@ impl EngineContext {
             websub,
             plugin_index_trust_root,
             plugin_attestation_trust_root,
+            plugin_setup_target,
             plugin_shim,
             masks,
         } = host;
@@ -1010,6 +1015,7 @@ impl EngineContext {
                 websub,
                 plugin_index_trust_root,
                 plugin_attestation_trust_root,
+                plugin_setup_target,
                 plugin_shim,
                 masks,
                 http_listener_active: AtomicBool::new(false),
@@ -1057,6 +1063,13 @@ impl EngineContext {
     #[must_use]
     pub fn plugin_attestation_trust_root(&self) -> &AttestationTrustRoot {
         &self.held.plugin_attestation_trust_root
+    }
+
+    /// The isolated installation target for `plugin.setup`, when injected by a
+    /// test instead of using production system paths (ADR 0059).
+    #[must_use]
+    pub(crate) fn plugin_setup_target(&self) -> Option<&crate::plugin_setup::SetupTarget> {
+        self.held.plugin_setup_target.as_ref()
     }
 
     /// The Goodfetch home the engine runs in.

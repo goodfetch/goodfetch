@@ -234,16 +234,20 @@ fn refusal(
     admission: &Admission,
 ) -> LiveViewEngineMessage {
     let error = match not_watched {
-        NotWatched::ViewerLimit => CallError::new(
-            &LIVE_VIEW_VIEWER_LIMIT,
-            format!(
-                "{} viewers watch Session `{}` already, as many as `live_view.max_viewers` allows",
-                admission.max_viewers, session.0
-            ),
-            &LiveViewViewerLimitDetails {
-                limit: admission.limit.clone(),
-            },
-        ),
+        NotWatched::ViewerLimit => {
+            let error = CallError::new(
+                &LIVE_VIEW_VIEWER_LIMIT,
+                format!(
+                    "{} viewers watch Session `{}` already, as many as `live_view.max_viewers` allows",
+                    admission.max_viewers, session.0
+                ),
+                &LiveViewViewerLimitDetails {
+                    limit: admission.limit.clone(),
+                },
+            );
+            error.record_outcome();
+            error
+        }
         NotWatched::UnknownSession => CallError::protocol(
             ProtocolFailure::InvalidParams,
             format!("no open Session of this Daemon is `{}`", session.0),

@@ -102,11 +102,14 @@ describe("commitsDocument", () => {
   });
 
   test.for([
-    "attachment",
-    'attachment; filename="report.pdf"',
-    "  ATTACHMENT ; filename=archive.zip",
-    "attachment\t; filename*=UTF-8''file.bin",
-  ])("returns false for Content-Disposition %s", (disposition) => {
+    { label: "bare attachment", disposition: "attachment" },
+    { label: "quoted filename", disposition: 'attachment; filename="report.pdf"' },
+    { label: "padded uppercase", disposition: "  ATTACHMENT ; filename=archive.zip" },
+    {
+      label: "tab-delimited RFC 5987 filename",
+      disposition: "attachment\t; filename*=UTF-8''file.bin",
+    },
+  ])("returns false for Content-Disposition ($label)", ({ disposition }) => {
     expect(
       commitsDocument({
         status: () => 200,

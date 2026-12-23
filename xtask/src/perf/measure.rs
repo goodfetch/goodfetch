@@ -108,6 +108,10 @@ const PARALLEL_BUILD_MEM_HEADROOM_GIB: u64 = 40;
 const FRONTIER_HEAP_TARGET: &str = "goodfetch-frontier/heap";
 /// Maximum inner parallelism reserved by [`FRONTIER_HEAP_TARGET`].
 const FRONTIER_HEAP_MAX_PARALLEL: usize = 8;
+/// Maximum available host RAM (in GiB) at which `xtask perf run` (when
+/// `GOODFETCH_PERF_JOBS` is unset) serializes heavy `goodfetch-foxhound/*` and
+/// `*/heap` DHAT jobs to 1 at a time to avoid OOM on 16 GiB hosted runners.
+const LOW_MEM_POOL_THRESHOLD_GIB: u64 = 24;
 /// Shadow-mode mismatch tolerance in basis points (`50` = `0.50%`).
 const SHADOW_TOLERANCE_BASIS_POINTS: u64 = 50;
 /// Active-token threshold at which the measurement pool announces its tail.
@@ -259,12 +263,6 @@ fn perf_jobs_budget() -> Result<PerfJobsBudget> {
             bail!("{PERF_JOBS_ENV} is not valid UTF-8")
         }
     }
-}
-
-/// Core/token budget for `xtask perf`: `GOODFETCH_PERF_JOBS` when set, else
-/// `available_parallelism()`.
-fn perf_jobs() -> Result<usize> {
-    Ok(perf_jobs_budget()?.cores)
 }
 
 fn parse_bool_env_value(name: &str, value: Option<&str>) -> Result<bool> {
@@ -1449,13 +1447,26 @@ fn verify_plan_head_commit(root: &Path, plan: &Plan) -> Result<()> {
     Ok(())
 }
 
+fn resolve_run_pool_policy() -> Result<PoolPolicy> {
+    let jobs_budget = perf_jobs_budget()?;
+    let mem_available_gib = read_mem_available_gib();
+    let serialize_heavy = should_serialize_heavy_perf_jobs(jobs_budget.explicit, mem_available_gib);
+    if serialize_heavy {
+        let avail = mem_available_gib.unwrap_or(0);
+        output::error(&format!(
+            "perf pool: available RAM {avail} GiB <= {LOW_MEM_POOL_THRESHOLD_GIB} GiB; serializing heavy goodfetch-foxhound/* and */heap jobs to 1 at a time"
+        ));
+    }
+    Ok(PoolPolicy::new(jobs_budget.cores, serialize_heavy))
+}
+
 /// Measures all uncached base, head, and pinned reference targets in ONE
 /// bounded wait-any token pool (longest-first, `GUNGRAUN_PARALLEL` inside the
 /// global token budget, isolated per-target `GUNGRAUN_HOME`, zero `--baseline`
 /// coupling), verifies shadow-mode hits when enabled, updates host-local cache
 /// entries (clean Git trees only for commit entries), and runs admission.
 pub(crate) fn run(cargo: &OsStr, root: &Path, options: &RunOptions<'_>) -> Result<Reports> {
-    let budget = perf_jobs()?;
+    let policy = resolve_run_pool_policy()?;
     let shadow = cache_shadow_enabled()?;
     let skip_aux = skip_aux_enabled()?;
     let out = out(root);
@@ -1476,7 +1487,7 @@ pub(crate) fn run(cargo: &OsStr, root: &Path, options: &RunOptions<'_>) -> Resul
         &plan,
         &cache_path,
         &fingerprint,
-        budget,
+        policy,
         shadow,
         skip_aux,
         &gungraun_root,
@@ -1490,12 +1501,13 @@ pub(crate) fn run(cargo: &OsStr, root: &Path, options: &RunOptions<'_>) -> Resul
     let main_had_jobs = !prepared.jobs.is_empty();
     let measured_parts = run_pool(
         std::mem::take(&mut prepared.jobs),
-        budget,
+        policy.budget,
         !has_new_targets,
         None,
     )?;
     let (newly_measured_base, newly_measured_head, newly_measured_ref) =
         merge_measured_parts(measured_parts, &mut prepared);
+    remove_dir_if_exists(&gungraun_root)?;
     std::fs::remove_dir_all(&parts_dir)
         .with_context(|| format!("removing {}", parts_dir.display()))?;
 
@@ -1517,7 +1529,7 @@ pub(crate) fn run(cargo: &OsStr, root: &Path, options: &RunOptions<'_>) -> Resul
         &plan,
         &base_report,
         &head_report,
-        budget,
+        policy,
         has_new_targets,
     )?;
     if has_new_targets && admission.is_none() && main_had_jobs {
@@ -1675,7 +1687,7 @@ fn prepare_pool_run(
     plan: &Plan,
     cache_path: &Path,
     fingerprint: &HostFingerprint,
-    budget: usize,
+    policy: PoolPolicy,
     shadow: bool,
     skip_aux: bool,
     gungraun_root: &Path,
@@ -1698,7 +1710,7 @@ fn prepare_pool_run(
         plan,
         cache_path,
         fingerprint,
-        budget,
+        policy,
         shadow,
         gungraun_root,
         parts_dir,
@@ -1710,7 +1722,7 @@ fn prepare_pool_run(
         plan,
         cache_path,
         fingerprint,
-        budget,
+        policy,
         shadow,
         gungraun_root,
         parts_dir,
@@ -1722,7 +1734,7 @@ fn prepare_pool_run(
         plan,
         cache_path,
         fingerprint,
-        budget,
+        policy,
         shadow,
         skip_aux,
         gungraun_root,
@@ -1742,7 +1754,7 @@ fn plan_base_jobs(
     plan: &Plan,
     cache_path: &Path,
     fingerprint: &HostFingerprint,
-    budget: usize,
+    policy: PoolPolicy,
     shadow: bool,
     gungraun_root: &Path,
     parts_dir: &Path,
@@ -1773,7 +1785,7 @@ fn plan_base_jobs(
                     PoolSide::Base,
                     index,
                     target,
-                    budget,
+                    policy,
                     gungraun_root,
                     parts_dir,
                     cargo,
@@ -1791,7 +1803,7 @@ fn plan_base_jobs(
                     PoolSide::Base,
                     index,
                     target,
-                    budget,
+                    policy,
                     gungraun_root,
                     parts_dir,
                     cargo,
@@ -1814,7 +1826,7 @@ fn plan_head_jobs(
     plan: &Plan,
     cache_path: &Path,
     fingerprint: &HostFingerprint,
-    budget: usize,
+    policy: PoolPolicy,
     shadow: bool,
     gungraun_root: &Path,
     parts_dir: &Path,
@@ -1880,7 +1892,7 @@ fn plan_head_jobs(
                     PoolSide::Head,
                     index,
                     target,
-                    budget,
+                    policy,
                     gungraun_root,
                     parts_dir,
                     cargo,
@@ -1893,7 +1905,7 @@ fn plan_head_jobs(
                     PoolSide::Head,
                     index,
                     target,
-                    budget,
+                    policy,
                     gungraun_root,
                     parts_dir,
                     cargo,
@@ -1915,7 +1927,7 @@ fn plan_reference_jobs(
     plan: &Plan,
     cache_path: &Path,
     fingerprint: &HostFingerprint,
-    budget: usize,
+    policy: PoolPolicy,
     shadow: bool,
     skip_aux: bool,
     gungraun_root: &Path,
@@ -1984,7 +1996,7 @@ fn plan_reference_jobs(
                     PoolSide::Reference,
                     index,
                     target,
-                    budget,
+                    policy,
                     gungraun_root,
                     parts_dir,
                     cargo,
@@ -1997,7 +2009,7 @@ fn plan_reference_jobs(
                     PoolSide::Reference,
                     index,
                     target,
-                    budget,
+                    policy,
                     gungraun_root,
                     parts_dir,
                     cargo,
@@ -2526,12 +2538,71 @@ impl PoolSide {
     }
 }
 
+/// Pool concurrency policy derived from `GOODFETCH_PERF_JOBS` and available RAM.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct PoolPolicy {
+    budget: usize,
+    serialize_heavy: bool,
+}
+
+impl PoolPolicy {
+    fn new(budget: usize, serialize_heavy: bool) -> Self {
+        Self {
+            budget: budget.max(1),
+            serialize_heavy,
+        }
+    }
+
+    fn target_parallelism(self, target: &str) -> TargetParallelism {
+        target_parallelism(target, self.budget, self.serialize_heavy)
+    }
+
+    fn admission_tokens(self, target: &str) -> usize {
+        if self.serialize_heavy && is_heavy_memory_target(target) {
+            self.budget
+        } else {
+            1
+        }
+    }
+}
+
+/// Pool token reservation and inner `GUNGRAUN_PARALLEL` concurrency for one
+/// benchmark job.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct TargetParallelism {
+    /// Tokens reserved in the global [`TokenPool`] (`budget` forces exclusive
+    /// 1-at-a-time execution alongside zero sibling jobs).
+    pool_tokens: usize,
+    /// Value passed to `GUNGRAUN_PARALLEL` inside the job process.
+    gungraun_parallel: usize,
+}
+
+/// Returns `true` when `GOODFETCH_PERF_JOBS` is unset and available host RAM
+/// is at or below [`LOW_MEM_POOL_THRESHOLD_GIB`] (`<= 24 GiB`), requiring
+/// exclusive serialization of heavy memory targets.
+fn should_serialize_heavy_perf_jobs(
+    explicit_perf_jobs: bool,
+    mem_available_gib: Option<u64>,
+) -> bool {
+    !explicit_perf_jobs && mem_available_gib.is_some_and(|gib| gib <= LOW_MEM_POOL_THRESHOLD_GIB)
+}
+
+/// Returns `true` for high-RSS Valgrind DHAT/Callgrind targets
+/// (`goodfetch-foxhound/*` and `*/heap` / `*_heap`) that can OOM a `<= 24 GiB`
+/// runner when executed concurrently.
+fn is_heavy_memory_target(target: &str) -> bool {
+    target.starts_with("goodfetch-foxhound/")
+        || target.ends_with("/heap")
+        || target.ends_with("_heap")
+}
+
 struct PoolJob {
     side: PoolSide,
     target: String,
     priority: u8,
     tokens: usize,
     part: PathBuf,
+    gungraun_home: Option<PathBuf>,
     what: String,
     command: Command,
 }
@@ -2541,8 +2612,16 @@ struct RunningJob {
     target: String,
     tokens: usize,
     part: PathBuf,
+    gungraun_home: Option<PathBuf>,
     what: String,
     child: Child,
+}
+
+struct FinishedJob {
+    side: PoolSide,
+    target: String,
+    part: PathBuf,
+    gungraun_home: Option<PathBuf>,
 }
 
 /// Priority tier for longest-first measurement scheduling:
@@ -2567,6 +2646,33 @@ fn target_tokens(target: &str, budget: usize) -> usize {
     }
 }
 
+/// Computes both [`TokenPool`] token reservation and `GUNGRAUN_PARALLEL` for
+/// `target`. On low-memory hosts (`serialize_heavy == true`), heavy targets
+/// reserve the full pool `budget` so only one runs at a time while pinning
+/// `GUNGRAUN_PARALLEL=1` so Valgrind never fans out inside the job.
+fn target_parallelism(target: &str, budget: usize, serialize_heavy: bool) -> TargetParallelism {
+    let budget = budget.max(1);
+    if serialize_heavy && is_heavy_memory_target(target) {
+        return TargetParallelism {
+            pool_tokens: budget,
+            gungraun_parallel: 1,
+        };
+    }
+    let tokens = target_tokens(target, budget);
+    TargetParallelism {
+        pool_tokens: tokens,
+        gungraun_parallel: tokens,
+    }
+}
+
+fn remove_dir_if_exists(path: &Path) -> Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("removing {}", path.display())),
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "constructs one isolated pool job for a side/target with explicit directories"
@@ -2575,28 +2681,32 @@ fn make_bench_job(
     side: PoolSide,
     plan_index: usize,
     target: &str,
-    budget: usize,
+    policy: PoolPolicy,
     gungraun_root: &Path,
     parts_dir: &Path,
     cargo: &OsStr,
     folder: &Path,
     target_directory: &Path,
 ) -> PoolJob {
-    let tokens = target_tokens(target, budget);
+    let parallelism = policy.target_parallelism(target);
     let gungraun_home = gungraun_root.join(format!("{}-{plan_index}", side.label()));
     let part = parts_dir.join(format!("{}-{plan_index}.jsonl", side.label()));
     let mut command = cargo_bench(cargo, folder, target_directory, target);
     apply_startup_binary_env(&mut command, target, target_directory);
     command
         .env("GUNGRAUN_HOME", &gungraun_home)
-        .env("GUNGRAUN_PARALLEL", tokens.to_string())
+        .env(
+            "GUNGRAUN_PARALLEL",
+            parallelism.gungraun_parallel.to_string(),
+        )
         .arg("--");
     PoolJob {
         side,
         target: target.to_owned(),
         priority: target_priority(target),
-        tokens,
+        tokens: parallelism.pool_tokens,
         part,
+        gungraun_home: Some(gungraun_home),
         what: format!("measuring the {}'s {target}", side.label()),
         command,
     }
@@ -2637,13 +2747,14 @@ impl TokenPool {
             target: job.target,
             tokens: job.tokens,
             part: job.part,
+            gungraun_home: job.gungraun_home,
             what: job.what,
             child,
         });
         Ok(())
     }
 
-    fn wait_any(&mut self) -> Result<Option<(PoolSide, String, PathBuf)>> {
+    fn wait_any(&mut self) -> Result<Option<FinishedJob>> {
         if self.running.is_empty() {
             return Ok(None);
         }
@@ -2660,7 +2771,12 @@ impl TokenPool {
                     if !status.success() {
                         bail!("{} failed with {status}", finished.what);
                     }
-                    return Ok(Some((finished.side, finished.target, finished.part)));
+                    return Ok(Some(FinishedJob {
+                        side: finished.side,
+                        target: finished.target,
+                        part: finished.part,
+                        gungraun_home: finished.gungraun_home,
+                    }));
                 }
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -2678,6 +2794,8 @@ impl Drop for TokenPool {
 }
 
 /// Runs `jobs` in a single bounded wait-any token pool ordered longest-first.
+/// Deletes each job's isolated `gungraun_home` immediately after reading its
+/// JSONL `part` to keep peak disk usage bounded.
 /// When `emit_tail` is `true`, emits [`TAIL_ACTIVE_MARKER`] (and calls
 /// `on_tail`) once when `pending.is_empty() && used_tokens <= 2`, or once at
 /// loop drain (`active=0`) if the final running job held more than 2 tokens.
@@ -2715,10 +2833,13 @@ fn run_pool(
                 callback(active);
             }
         }
-        if let Some((side, target, part)) = pool.wait_any()? {
-            let chunk = std::fs::read_to_string(&part)
-                .with_context(|| format!("reading {}", part.display()))?;
-            completed.push((side, target, chunk));
+        if let Some(finished) = pool.wait_any()? {
+            let chunk = std::fs::read_to_string(&finished.part)
+                .with_context(|| format!("reading {}", finished.part.display()))?;
+            if let Some(home) = finished.gungraun_home.as_deref() {
+                remove_dir_if_exists(home)?;
+            }
+            completed.push((finished.side, finished.target, chunk));
         }
     }
     if emit_tail && had_jobs && !tail_emitted {
@@ -2761,6 +2882,7 @@ fn measure_at_once_with_workers(
                 priority: target_priority(target),
                 tokens,
                 part: folder.join(format!("{index}.jsonl")),
+                gungraun_home: None,
                 what: format!("measuring the {side}'s {target}"),
                 command: cmd,
             }
@@ -2818,7 +2940,7 @@ fn admit(
     plan: &Plan,
     base_report: &Path,
     head_report: &Path,
-    budget: usize,
+    policy: PoolPolicy,
     emit_tail: bool,
 ) -> Result<Option<PathBuf>> {
     let new_benchmarks: BTreeSet<(String, String)> =
@@ -2840,26 +2962,29 @@ fn admit(
         for (index, (target, filter)) in new_benchmarks.iter().enumerate() {
             let name = format!("run-{run:02}-{index}");
             let report = folder.join(format!("{name}.jsonl"));
+            let gungraun_home = gungraun_homes.join(&name);
             let command = admission_command(
                 cargo,
                 root,
                 &plan.target_directory,
                 target,
                 filter,
-                &gungraun_homes.join(&name),
+                &gungraun_home,
             );
             jobs.push(PoolJob {
                 side: PoolSide::Admission,
                 target: target.clone(),
                 priority: 0,
-                tokens: 1,
+                tokens: policy.admission_tokens(target),
                 part: report,
+                gungraun_home: Some(gungraun_home),
                 what: format!("admission run {run} of {target} ({filter})"),
                 command,
             });
         }
     }
-    let _ = run_pool(jobs, budget, emit_tail, None)?;
+    let _ = run_pool(jobs, policy.budget, emit_tail, None)?;
+    remove_dir_if_exists(&gungraun_homes)?;
     Ok(Some(folder))
 }
 

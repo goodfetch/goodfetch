@@ -14,6 +14,7 @@ use goodfetch_protocol::audit::PRIVATE_ADDRESSES_ALLOWED;
 use goodfetch_protocol::catalog::PROTOCOL_VERSION;
 use goodfetch_protocol::egress::EGRESS_PRIVATE_RANGES;
 use goodfetch_protocol::engine::{ENGINE_INFO, EngineInfo, EngineInfoParams};
+use goodfetch_protocol::plugin::setup::{PLUGIN_SETUP, PluginSetupParams, PluginSetupResult};
 use goodfetch_protocol::politeness::{POLITENESS_SHARING, POLITENESS_WEAKENED};
 use goodfetch_protocol::security::SECURITY_CONTROLS;
 
@@ -74,11 +75,11 @@ pub(crate) fn contribution_sharing(effects: &Effects) -> Contribution {
         .chain(plugin_add::handlers())
         .chain(plugin_index_operations::handlers())
         .chain(plugin_manage::handlers())
-        .chain(plugin_setup::handlers())
         .chain(plugin_update::handlers())
         .fold(
             Contribution::new("goodfetch-engine")
                 .with_handler(Handler::new(&ENGINE_INFO, engine_info))
+                .with_handler(Handler::new(&PLUGIN_SETUP, plugin_setup_operation))
                 .with_run_state_tables(key_value_store::TABLES)
                 .with_run_state_tables(run_files::TABLES)
                 .with_run_state_tables(robots_txt::TABLES)
@@ -118,4 +119,25 @@ async fn engine_info(_: EngineInfoParams, context: CallContext) -> Result<Engine
         protocol_version: PROTOCOL_VERSION,
         product_major: identity.product_version.major(),
     })
+}
+
+async fn plugin_setup_operation(
+    params: PluginSetupParams,
+    context: CallContext,
+) -> Result<PluginSetupResult, CallError> {
+    let trust = context.engine().plugin_attestation_trust_root().clone();
+    let component = params
+        .component
+        .unwrap_or_else(plugin_setup::default_component);
+    let target = context
+        .engine()
+        .plugin_setup_target()
+        .cloned()
+        .unwrap_or_else(|| plugin_setup::SetupTarget::system_for(component));
+    context
+        .engine()
+        .owner()
+        .blocking_threads()
+        .run(move || plugin_setup::install_verified(&params, &trust, &target))
+        .await
 }

@@ -983,7 +983,7 @@ async fn a_sink_recovers_only_when_the_last_part_has_been_uploaded() {
 /// and across parts) via the shared encoder without uploading the refused part,
 /// without acknowledging its Records, and without leaking cell values.
 ///
-/// Covers: `error:csv_header_collision`, `setting:export.csv.nested`, `story:6-287`
+/// Covers: `setting:export.csv.nested`, `story:6-287`
 #[tokio::test(start_paused = true)]
 async fn files_mode_refuses_flattened_csv_collision_without_acknowledging_part() {
     use goodfetch_dataset::ExportOptions;

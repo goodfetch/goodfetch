@@ -1192,8 +1192,10 @@ fn a_checkpoint_resumes_on_another_machine_with_a_caller_key_encryption_key() {
     let kek = canaries.plant(SecretKind::RunDataKey).value().to_owned();
     let cookie = canaries.plant(SecretKind::SessionCookie).value().to_owned();
 
-    let (subscriber, captured_logs) =
-        goodfetch_test_support::capturing(&[("goodfetch_engine", tracing::Level::DEBUG)]);
+    let (subscriber, captured_logs) = goodfetch_test_support::capturing_with_exercise(&[(
+        "goodfetch_engine",
+        tracing::Level::DEBUG,
+    )]);
     let _guard = tracing::subscriber::set_default(subscriber);
 
     let (data_key, checkpoint) = seal_and_migrate_with_caller_kek(&first, &kek, &cookie);

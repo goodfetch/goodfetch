@@ -1567,6 +1567,7 @@ fn assert_header_invalid(
 /// Covers: story:4-113, error:header_value_invalid
 #[tokio::test]
 async fn hostile_header_values_in_sink_and_webhook_headers_are_refused() {
+    let _env = TestEnv::new();
     let clock = Clock::system();
     let receiver = Receiver::start(Vec::new()).await;
     let tables = HostileTables::committed().unwrap();

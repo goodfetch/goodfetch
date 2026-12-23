@@ -4,6 +4,7 @@
 //! follows it takes none of them.
 
 use std::cell::{Cell, RefCell};
+use std::time::{Duration, Instant};
 
 use goodfetch_test_client::Attached;
 use goodfetch_test_support::TestEnv;
@@ -39,6 +40,10 @@ fn start(
 /// `run.retry_failed` on `engine`, asked until it re-admits the request
 /// the crawl's first attempt failed for good, and its last answer: every
 /// later request stays unanswered, so a kill finds it in flight.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous integration test polls the engine with a bounded wall-clock deadline"
+)]
 fn retry_the_failed_request(engine: &mut Attached) -> Value {
     let failed = Cell::new(false);
     let mut fail_once = |_: &Value| {
@@ -47,19 +52,19 @@ fn retry_the_failed_request(engine: &mut Attached) -> Value {
                 "data": { "code": "handler_failed", "retryable": false } } })
         })
     };
-    let mut retried = json!(null);
-    for _ in 0..600 {
-        retried = engine.call(
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let retried = engine.call(
             "retry",
             "run.retry_failed",
             &json!({ "run_id": RUN_ID }),
             &mut fail_once,
         );
-        if retried["result"]["readmitted"] == 1 {
-            break;
+        if retried["result"]["readmitted"] == 1 || Instant::now() >= deadline {
+            return retried;
         }
+        std::thread::sleep(Duration::from_millis(10));
     }
-    retried
 }
 
 /// At `batch`, a `SIGKILL` right after the answers of `run.retry_failed`,

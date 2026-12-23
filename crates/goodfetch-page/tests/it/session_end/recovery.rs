@@ -2348,7 +2348,8 @@ fn departed_origin_local_storage_captured_on_direct_save_identity_and_add_cookie
                         json!({ "page_id": pid, "function": nav_script }),
                     )
                     .await;
-                tokio::time::timeout(Duration::from_secs(20), async {
+                let mut last_host = Value::Null;
+                let settled = tokio::time::timeout(Duration::from_secs(20), async {
                     loop {
                         let host = rpc
                             .call(
@@ -2359,11 +2360,15 @@ fn departed_origin_local_storage_captured_on_direct_save_identity_and_add_cookie
                         if host.pointer("/result/value") == Some(&json!("2.navigation.test")) {
                             break;
                         }
-                        tokio::task::yield_now().await;
+                        last_host = host;
+                        tokio::time::sleep(Duration::from_millis(25)).await;
                     }
                 })
-                .await
-                .expect("in-page navigation A -> B did not settle on 2.navigation.test");
+                .await;
+                assert!(
+                    settled.is_ok(),
+                    "in-page navigation A -> B did not settle on 2.navigation.test (last response: {last_host})"
+                );
 
                 // Call `session.save_identity` directly while `last_origin` is still A.
                 let saved = rpc
@@ -2389,7 +2394,8 @@ fn departed_origin_local_storage_captured_on_direct_save_identity_and_add_cookie
                         json!({ "page_id": pid, "function": nav_script2 }),
                     )
                     .await;
-                tokio::time::timeout(Duration::from_secs(20), async {
+                let mut last_host = Value::Null;
+                let settled = tokio::time::timeout(Duration::from_secs(20), async {
                     loop {
                         let host = rpc
                             .call(
@@ -2400,11 +2406,15 @@ fn departed_origin_local_storage_captured_on_direct_save_identity_and_add_cookie
                         if host.pointer("/result/value") == Some(&json!("2.navigation.test")) {
                             break;
                         }
-                        tokio::task::yield_now().await;
+                        last_host = host;
+                        tokio::time::sleep(Duration::from_millis(25)).await;
                     }
                 })
-                .await
-                .expect("second in-page navigation A -> B did not settle on 2.navigation.test");
+                .await;
+                assert!(
+                    settled.is_ok(),
+                    "second in-page navigation A -> B did not settle on 2.navigation.test (last response: {last_host})"
+                );
 
                 let added = rpc
                     .call(

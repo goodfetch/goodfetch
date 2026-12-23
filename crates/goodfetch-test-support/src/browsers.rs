@@ -1241,16 +1241,63 @@ fn build_copy(source: &Path, tests_folder: &Path, platform: &str) -> io::Result<
     for entry in fs::read_dir(tests_folder)? {
         let entry = entry?;
         if entry.file_name().to_string_lossy().starts_with(&part) {
-            fs::remove_dir_all(entry.path())?;
+            match fs::remove_dir_all(entry.path()) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
         }
     }
-    let laying_out = tempfile::Builder::new()
-        .prefix(&part)
-        .tempdir_in(tests_folder)?;
+    let laying_out = create_tempdir_in(tests_folder, &part)?;
     let whole = laying_out.path().join(platform);
     link_tree(source, &whole)?;
     fs::rename(&whole, &copy)?;
     Ok(copy)
+}
+
+/// Transient Windows access/sharing errors (`ERROR_ACCESS_DENIED` = 5,
+/// `ERROR_SHARING_VIOLATION` = 32) raised under parallel test pressure or
+/// antivirus scanning in a shared temp directory.
+#[cfg(windows)]
+fn is_windows_transient_dir_error(error: &io::Error) -> bool {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    error.kind() == io::ErrorKind::PermissionDenied
+        || matches!(
+            error.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+        )
+}
+
+/// Creates a temporary directory in `parent` with `prefix`, retrying transient
+/// Windows `PermissionDenied` / sharing errors with bounded backoff.
+#[cfg(windows)]
+fn create_tempdir_in(parent: &Path, prefix: &str) -> io::Result<tempfile::TempDir> {
+    const MAX_ATTEMPTS: usize = 20;
+
+    let mut attempt = 0_usize;
+    loop {
+        match tempfile::Builder::new()
+            .prefix(prefix)
+            .rand_bytes(10)
+            .tempdir_in(parent)
+        {
+            Ok(dir) => return Ok(dir),
+            Err(error) if is_windows_transient_dir_error(&error) && attempt + 1 < MAX_ATTEMPTS => {
+                attempt += 1;
+                let delay_ms = 5_u64
+                    .saturating_add(u64::try_from(attempt).unwrap_or(0) * 5)
+                    .min(25);
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn create_tempdir_in(parent: &Path, prefix: &str) -> io::Result<tempfile::TempDir> {
+    tempfile::Builder::new().prefix(prefix).tempdir_in(parent)
 }
 
 /// Whether a file of the tree at `source` can be hard-linked into
@@ -1260,9 +1307,13 @@ fn links_allowed(source: &Path, tests_folder: &Path) -> io::Result<bool> {
     let Some(first) = first_file(source)? else {
         return Ok(true);
     };
-    let probe = tempfile::Builder::new()
-        .prefix(".goodfetch-link-probe-")
-        .tempdir_in(tests_folder)?;
+    let prefix = format!(".goodfetch-link-probe-{}-", std::process::id());
+    let probe = match create_tempdir_in(tests_folder, &prefix) {
+        Ok(probe) => probe,
+        #[cfg(windows)]
+        Err(error) if is_windows_transient_dir_error(&error) => return Ok(false),
+        Err(error) => return Err(error),
+    };
     Ok(fs::hard_link(&first, probe.path().join("file")).is_ok())
 }
 

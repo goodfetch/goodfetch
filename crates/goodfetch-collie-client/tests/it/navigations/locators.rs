@@ -105,7 +105,7 @@ async fn exercise_locators(endpoint: DaemonEndpoint) -> ScriptedLocatorsOutcome 
 /// `nth`), `fill(secret(...))`, instant `is_visible`/`count`/`all`, and
 /// decodes typed `target_not_unique`, `target_unsupported` and
 /// `selector_invalid` errors.
-/// Covers: `story:11-78`, `story:11-79`, `story:11-80`, `operation:locator.fill`, `operation:locator.click`, `operation:locator.count`, `operation:locator.is_visible`, `error:target_not_unique`, `error:target_unsupported`, `error:selector_invalid`
+/// Covers: `story:11-78`, `story:11-79`, `story:11-80`, `error:target_not_unique`, `error:target_unsupported`, `error:selector_invalid`
 #[test]
 fn locators_constructors_combinators_and_errors() {
     let mut case = ClientCaseRun::start(

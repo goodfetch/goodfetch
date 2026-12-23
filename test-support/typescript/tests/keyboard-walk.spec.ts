@@ -4,6 +4,7 @@
 // fails each page that breaks one of its rules.
 import type { TestSupportErrorCode } from "@goodfetch/test-support";
 import { expect, keyboardWalk, test as served } from "@goodfetch/test-support/playwright";
+import { skipsNativeLinksOnKeyboardWalk } from "../src/focus.ts";
 import { cspPagesFixture, type CspPages } from "./csp-pages.ts";
 
 const test = served.extend<object, { cspPages: CspPages }>({ cspPages: cspPagesFixture });
@@ -19,19 +20,31 @@ const BROKEN_PAGES: readonly { page: string; code: TestSupportErrorCode }[] = [
 test.describe("keyboardWalk", () => {
   test("gives the role and accessible name of each stop of a clean page in Tab order", async ({
     page,
+    browserName,
     cspPages,
   }) => {
     await page.goto(cspPages.url("keyboard-clean"));
 
     const stops = await keyboardWalk(page);
 
-    expect(stops).toEqual([
-      { role: "link", name: "Docs" },
-      { role: "button", name: "Actions" },
-      { role: "button", name: "Settings" },
-      { role: "textbox", name: "Email" },
-      { role: "button", name: "Save" },
-    ]);
+    // Windows WebKit on the pinned Playwright release skips native `<a href>`
+    // links without explicit `tabindex` (`WEBKIT_WIN32_TABS_SKIP_LINKS`,
+    // microsoft/playwright#44323); every other browser/OS must reach all 5 stops.
+    const expected = skipsNativeLinksOnKeyboardWalk({ browser: browserName })
+      ? [
+          { role: "button", name: "Actions" },
+          { role: "button", name: "Settings" },
+          { role: "textbox", name: "Email" },
+          { role: "button", name: "Save" },
+        ]
+      : [
+          { role: "link", name: "Docs" },
+          { role: "button", name: "Actions" },
+          { role: "button", name: "Settings" },
+          { role: "textbox", name: "Email" },
+          { role: "button", name: "Save" },
+        ];
+    expect(stops).toEqual(expected);
   });
 
   for (const { page: name, code } of BROKEN_PAGES) {

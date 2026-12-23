@@ -134,3 +134,18 @@ describe("installPacked with npm's --omit=optional", { tags: ["registry"] }, () 
     });
   });
 });
+
+describe("startRegistry payload limit", { tags: ["registry"] }, () => {
+  test("accepts JSON PUT bodies larger than Verdaccio's 10 MB default without HTTP 413", async ({
+    registry,
+  }) => {
+    const oversizedBody = JSON.stringify({ pad: "a".repeat(12 * 1024 * 1024) });
+    const response = await fetch(new URL("@goodfetch%2foversized-check", registry.url), {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: oversizedBody,
+    });
+
+    expect(response.status).not.toBe(413);
+  });
+});

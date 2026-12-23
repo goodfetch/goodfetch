@@ -12,11 +12,20 @@
 // which the page sees as `document.hasFocus()` turning false (or `window`
 // firing `blur` on headless Firefox, where `document.hasFocus()` stays true).
 // Focus on the body while the page still has it means focus fell there.
-// On macOS and Linux WPE/GTK, WebKit's Tab skips links (`tabsToLinks` defaults
-// to false and XORs with Alt), so a walk presses Alt+Tab there; on Windows,
-// WebKit defaults `tabsToLinks` to true, so plain Tab reaches links and
-// Alt+Tab would skip them.
-import { toleratingToolIssues } from "./known-issues.ts";
+// On macOS and Linux WPE/GTK, WebKit's Tab skips links and Alt+Tab reaches
+// them, so a walk presses Alt+Tab there. On Windows, WebKit's
+// `eventInvertsTabsToLinksClientCallResult` is `#if PLATFORM(COCOA)`-only and
+// Playwright 1.65.2 (`webkit-2388`, microsoft/playwright#44323) leaves
+// `KeyboardAccessTabsToLinks` disabled with no protocol override, so plain Tab
+// is sent on Windows and unreached native `<a href>` / `<area href>` links
+// without explicit `tabindex` are tolerated strictly under the pinned ADR-0068
+// known issue (`WEBKIT_WIN32_TABS_SKIP_LINKS` in `known-issues.ts`).
+import {
+  matchesBrowserPlatformToolIssue,
+  toleratingToolIssues,
+  WEBKIT_WIN32_TABS_SKIP_LINKS,
+  type BrowserPlatformContext,
+} from "./known-issues.ts";
 import { expect, type ElementHandle, type Page } from "@playwright/test";
 import { TestSupportError, type TestSupportErrorCode } from "./errors.ts";
 
@@ -228,15 +237,26 @@ export interface TabKeyOptions {
 }
 
 /**
- * Returns the key chord that tabs to every interactive element, including
- * links. WebKit's `EventHandler::tabsToLinks` XORs `altKey` against the
- * platform default (`false` on macOS and Linux WPE/GTK, `true` on Windows),
- * so WebKit uses `Alt+Tab` off Windows and plain `Tab` on Windows.
+ * Returns the key chord used to walk interactive elements. On macOS and Linux
+ * WPE/GTK WebKit, `Alt+Tab` reaches links; on Windows WebKit (where
+ * `eventInvertsTabsToLinksClientCallResult` is Cocoa-only) and on Chromium and
+ * Firefox, plain `Tab` is used.
  */
 export function resolveTabKey(options: TabKeyOptions): string {
   const platform = options.platform ?? process.platform;
   const tab = options.browser === "webkit" && platform !== "win32" ? "Alt+Tab" : "Tab";
   return options.direction === "forward" ? tab : `Shift+${tab}`;
+}
+
+/**
+ * Whether `keyboardWalk` must tolerate unreached native `<a href>` /
+ * `<area href>` links without an explicit `tabindex` due to the pinned Windows
+ * WebKit known issue ({@link WEBKIT_WIN32_TABS_SKIP_LINKS}). Automatically
+ * returns `false` on Chromium, Firefox, macOS/Linux WebKit, and any Playwright
+ * version other than the pinned release.
+ */
+export function skipsNativeLinksOnKeyboardWalk(options: BrowserPlatformContext): boolean {
+  return matchesBrowserPlatformToolIssue(WEBKIT_WIN32_TABS_SKIP_LINKS, options);
 }
 
 function tabKey(page: Page, direction: Direction): string {
@@ -341,7 +361,13 @@ async function expectEveryInteractiveElementReached(
   stops: readonly ElementHandle<Element>[],
   direction: Direction,
 ): Promise<void> {
-  const unreached = await page.evaluate(unreachedElements, stops);
+  const skipNativeLinksWithoutTabindex = skipsNativeLinksOnKeyboardWalk({
+    browser: browserName(page),
+  });
+  const unreached = await page.evaluate(unreachedElements, {
+    stops,
+    skipNativeLinksWithoutTabindex,
+  });
   if (unreached.length > 0) {
     throw new TestSupportError(
       "focus_unreachable",
@@ -350,9 +376,17 @@ async function expectEveryInteractiveElementReached(
   }
 }
 
+interface UnreachedElementsInput {
+  readonly stops: readonly Element[];
+  readonly skipNativeLinksWithoutTabindex: boolean;
+}
+
 /** Each visible, enabled element with an interactive role that no stop reaches, described. Runs in the page. */
 /* oxlint-disable unicorn/consistent-function-scoping -- Playwright sends only this function's source to the page, so its helpers must be inside it. */
-function unreachedElements(stops: readonly Element[]): string[] {
+function unreachedElements({
+  stops,
+  skipNativeLinksWithoutTabindex,
+}: UnreachedElementsInput): string[] {
   const interactive = new Set([
     "button",
     "checkbox",
@@ -437,10 +471,22 @@ function unreachedElements(stops: readonly Element[]): string[] {
     }
     return false;
   };
+  const isToleratedWin32WebKitLink = (element: Element, role: string): boolean =>
+    skipNativeLinksWithoutTabindex &&
+    role === "link" &&
+    (element.localName === "a" || element.localName === "area") &&
+    element.hasAttribute("href") &&
+    !element.hasAttribute("tabindex");
   return [...document.querySelectorAll("*")]
     .filter((element) => {
       const role = roleOf(element);
-      return role !== null && interactive.has(role) && !isLeftOut(element) && !isReached(element);
+      return (
+        role !== null &&
+        interactive.has(role) &&
+        !isLeftOut(element) &&
+        !isToleratedWin32WebKitLink(element, role) &&
+        !isReached(element)
+      );
     })
     .map((element) => {
       const text = (element.getAttribute("aria-label") ?? element.textContent ?? "")

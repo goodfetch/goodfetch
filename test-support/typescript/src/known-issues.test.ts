@@ -1,6 +1,10 @@
 import { createRequire } from "node:module";
 import { describe, expect, test } from "vitest";
-import { WEBKIT_SCREENSHOT_INLINE_STYLE } from "./known-issues.ts";
+import {
+  matchesBrowserPlatformToolIssue,
+  WEBKIT_SCREENSHOT_INLINE_STYLE,
+  WEBKIT_WIN32_TABS_SKIP_LINKS,
+} from "./known-issues.ts";
 
 const installedPlaywright: unknown = createRequire(import.meta.url)(
   "@playwright/test/package.json",
@@ -47,5 +51,49 @@ describe("WEBKIT_SCREENSHOT_INLINE_STYLE", () => {
     });
 
     expect(matched).toBe(false);
+  });
+});
+
+describe("WEBKIT_WIN32_TABS_SKIP_LINKS", () => {
+  test("was seen on the installed Playwright, so a bump checks it again", () => {
+    expect(WEBKIT_WIN32_TABS_SKIP_LINKS.playwright).toBe(installedPlaywright);
+  });
+
+  test("matches only webkit on win32 at the pinned Playwright version", () => {
+    expect(
+      matchesBrowserPlatformToolIssue(WEBKIT_WIN32_TABS_SKIP_LINKS, {
+        browser: "webkit",
+        platform: "win32",
+        playwright: WEBKIT_WIN32_TABS_SKIP_LINKS.playwright,
+      }),
+    ).toBe(true);
+    expect(
+      matchesBrowserPlatformToolIssue(WEBKIT_WIN32_TABS_SKIP_LINKS, {
+        browser: "webkit",
+        platform: "linux",
+        playwright: WEBKIT_WIN32_TABS_SKIP_LINKS.playwright,
+      }),
+    ).toBe(false);
+    expect(
+      matchesBrowserPlatformToolIssue(WEBKIT_WIN32_TABS_SKIP_LINKS, {
+        browser: "webkit",
+        platform: "darwin",
+        playwright: WEBKIT_WIN32_TABS_SKIP_LINKS.playwright,
+      }),
+    ).toBe(false);
+    expect(
+      matchesBrowserPlatformToolIssue(WEBKIT_WIN32_TABS_SKIP_LINKS, {
+        browser: "chromium",
+        platform: "win32",
+        playwright: WEBKIT_WIN32_TABS_SKIP_LINKS.playwright,
+      }),
+    ).toBe(false);
+    expect(
+      matchesBrowserPlatformToolIssue(WEBKIT_WIN32_TABS_SKIP_LINKS, {
+        browser: "webkit",
+        platform: "win32",
+        playwright: "1.65.3",
+      }),
+    ).toBe(false);
   });
 });

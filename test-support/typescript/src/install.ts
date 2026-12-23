@@ -90,18 +90,35 @@ export interface Registry {
 }
 
 /**
- * Starts a Verdaccio with no uplink on port 0, keeping its storage under
- * `folder`; `publish_failed` when it does not start.
+ * Maximum JSON request body size accepted by the local Verdaccio registry:
+ * `npm publish` sends the packed tarball base64-encoded inside a JSON PUT body,
+ * which exceeds Verdaccio's 10 MB default for large platform binary packages.
  */
-export async function startRegistry(folder: string): Promise<Registry> {
-  requireCostTag("registry", "startRegistry");
-  const storage = join(folder, "storage");
-  mkdirSync(storage, { recursive: true });
-  // No uplink and no middleware: the audit middleware would forward to
-  // npmjs.org, which the outbound deny refuses.
-  const config: VerdaccioConfig = {
+export const REGISTRY_MAX_BODY_SIZE = "512mb";
+
+/** Verdaccio's configuration, as `runServer` takes it inline. */
+export interface VerdaccioConfig {
+  readonly self_path: string;
+  readonly storage: string;
+  readonly max_body_size: string;
+  readonly uplinks: Readonly<Record<string, unknown>>;
+  readonly packages: Readonly<Record<string, unknown>>;
+  readonly auth: Readonly<Record<string, unknown>>;
+  readonly middlewares: Readonly<Record<string, unknown>>;
+  readonly web: { readonly enable: boolean };
+  readonly log: { readonly type: string; readonly format: string; readonly level: string };
+}
+
+/**
+ * Builds the inline Verdaccio configuration for a local, uplink-free registry
+ * under `folder`. No uplink and no middleware are enabled so the audit
+ * middleware never forwards to npmjs.org under the outbound deny.
+ */
+export function registryConfig(folder: string): VerdaccioConfig {
+  return {
     self_path: join(folder, "config.yaml"),
-    storage,
+    storage: join(folder, "storage"),
+    max_body_size: REGISTRY_MAX_BODY_SIZE,
     uplinks: {},
     packages: { "**": { access: "$all", publish: "$authenticated", unpublish: "$authenticated" } },
     auth: { htpasswd: { file: join(folder, "htpasswd") } },
@@ -109,6 +126,17 @@ export async function startRegistry(folder: string): Promise<Registry> {
     web: { enable: false },
     log: { type: "stdout", format: "json", level: "fatal" },
   };
+}
+
+/**
+ * Starts a Verdaccio with no uplink on port 0, keeping its storage under
+ * `folder`; `publish_failed` when it does not start.
+ */
+export async function startRegistry(folder: string): Promise<Registry> {
+  requireCostTag("registry", "startRegistry");
+  const config = registryConfig(folder);
+  const { storage } = config;
+  mkdirSync(storage, { recursive: true });
   const server = await verdaccio(config);
   const port = await listen(server);
   const url = `http://127.0.0.1:${port}/`;
@@ -122,18 +150,6 @@ export async function startRegistry(folder: string): Promise<Registry> {
         server.closeAllConnections();
       }),
   };
-}
-
-/** Verdaccio's configuration, as `runServer` takes it inline. */
-interface VerdaccioConfig {
-  readonly self_path: string;
-  readonly storage: string;
-  readonly uplinks: Readonly<Record<string, unknown>>;
-  readonly packages: Readonly<Record<string, unknown>>;
-  readonly auth: Readonly<Record<string, unknown>>;
-  readonly middlewares: Readonly<Record<string, unknown>>;
-  readonly web: { readonly enable: boolean };
-  readonly log: { readonly type: string; readonly format: string; readonly level: string };
 }
 
 async function verdaccio(config: VerdaccioConfig): Promise<Server> {

@@ -3069,6 +3069,9 @@ fn cargo_command(cargo: &OsStr, folder: &Path, target_directory: &Path) -> Comma
     command
         .current_dir(folder)
         .env("CARGO_TARGET_DIR", target_directory)
+        // Older `base`/`reference` worktrees run unpatched `build.rs` `git status`;
+        // `GIT_OPTIONAL_LOCKS=0` keeps them from rewriting `.git/worktrees/*/index`.
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .env_remove(CALLGRIND_NAMES_ENV);
     for spec in STARTUP_BINARIES {
         command.env_remove(spec.env_var);

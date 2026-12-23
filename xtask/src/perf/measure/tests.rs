@@ -1223,6 +1223,21 @@ fn cargo_command_clears_stale_startup_binary_env_vars() {
     );
 }
 
+#[test]
+fn cargo_command_sets_git_optional_locks_zero() {
+    let temp = tempfile::tempdir().expect("invariant: tempdir");
+    let cmd = cargo_command(
+        OsStr::new("cargo"),
+        temp.path(),
+        &temp.path().join("target"),
+    );
+    assert_eq!(
+        command_env_entry(&cmd, "GIT_OPTIONAL_LOCKS"),
+        EnvEntry::Set("0".to_owned()),
+        "cargo_command must set GIT_OPTIONAL_LOCKS=0 so unpatched base/reference build.rs cannot mutate .git/worktrees/*/index"
+    );
+}
+
 fn assert_copy_to_isolated_preserves_bytes(spec: StartupBinarySpec, temp_side: &Path) {
     let shared_bin = spec.shared_binary_path(temp_side);
     std::fs::create_dir_all(shared_bin.parent().expect("invariant: release parent"))

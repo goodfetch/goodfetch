@@ -53,6 +53,11 @@ if ((perf_shard != aux_shard)); then
   export GOODFETCH_PERF_SKIP_AUX="${GOODFETCH_PERF_SKIP_AUX:-1}"
 fi
 
+# Prevent read-only git queries (including unpatched `build.rs` in older
+# `base`/`reference` worktrees) from refreshing `.git/index` during `build`
+# or `run` and invalidating Cargo's build-script fingerprints.
+export GIT_OPTIONAL_LOCKS=0
+
 empty_shard_marker="target/perf/empty-shard"
 
 xtask() {

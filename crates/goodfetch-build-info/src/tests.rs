@@ -419,4 +419,21 @@ fn emit_build_info_does_not_mutate_git_index_mtime_when_stat_cache_is_stale() {
             .unwrap();
     assert_eq!(parsed["commit_sha"], head_sha);
     assert_eq!(parsed["tree_dirty"], false);
+
+    // Modifying a tracked file must be reported as dirty while still leaving
+    // `.git/index` untouched.
+    std::fs::write(&tracked, "modified\n").unwrap();
+    directives.clear();
+    emit_build_info_with(&config, &env, |line| directives.push(line.to_owned()));
+
+    let mtime_after_dirty = std::fs::metadata(&index_path).unwrap().modified().unwrap();
+    assert_eq!(
+        mtime_after_dirty, pinned_index_mtime,
+        "emit_build_info_with must not rewrite .git/index when the working tree is dirty"
+    );
+    let parsed_dirty: Value =
+        serde_json::from_str(&std::fs::read_to_string(out_dir.join("build_info.json")).unwrap())
+            .unwrap();
+    assert_eq!(parsed_dirty["commit_sha"], head_sha);
+    assert_eq!(parsed_dirty["tree_dirty"], true);
 }

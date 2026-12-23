@@ -40,7 +40,8 @@ use goodfetch_protocol::home::{self, RUN_TRACE_PROVENANCE, RUNS};
 use goodfetch_protocol::page::browser_host::BrowserHostReady;
 use goodfetch_protocol::result_document::{CapabilityResult, CaseOutcome, Outcome};
 use goodfetch_test_support::{
-    BROWSERS_PATH_VARIABLE, ProvingGround as LocalCopy, TestEnv, Tool, browser_cache, tools,
+    BROWSERS_PATH_VARIABLE, ProvingGround as LocalCopy, TestEnv, Tool, browser_cache,
+    record_command, record_command_in, tools,
 };
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -96,7 +97,9 @@ fn drain_bounded_stderr(mut reader: impl std::io::Read, sink: &Mutex<String>) {
 struct SpawnedBrowserHost {
     child: Child,
     ready: BrowserHostReady,
+    folder: PathBuf,
     home: PathBuf,
+    recorded: bool,
     stderr: Arc<Mutex<String>>,
     stderr_thread: Option<JoinHandle<()>>,
 }
@@ -152,9 +155,23 @@ impl SpawnedBrowserHost {
         Self {
             child,
             ready,
+            folder: env.folder().to_path_buf(),
             home: env.home().to_path_buf(),
+            recorded: false,
             stderr,
             stderr_thread: Some(stderr_thread),
+        }
+    }
+
+    fn record_exit(&mut self, exit: Option<i32>) {
+        if self.recorded || !self.folder.is_dir() {
+            return;
+        }
+        self.recorded = true;
+        if let Err(error) = record_command_in(&self.folder, &[BROWSER_HOST], exit)
+            && !std::thread::panicking()
+        {
+            panic!("the test's command record cannot be written: {error}");
         }
     }
 
@@ -163,6 +180,7 @@ impl SpawnedBrowserHost {
         if let Some(handle) = self.stderr_thread.take() {
             let _ = handle.join();
         }
+        self.record_exit(status.code());
         status
     }
 
@@ -171,6 +189,7 @@ impl SpawnedBrowserHost {
         if let Some(handle) = self.stderr_thread.take() {
             let _ = handle.join();
         }
+        self.record_exit(status.code());
         let stderr = self.stderr.lock().map(|g| g.clone()).unwrap_or_default();
         (status, stderr)
     }
@@ -178,10 +197,15 @@ impl SpawnedBrowserHost {
 
 impl Drop for SpawnedBrowserHost {
     fn drop(&mut self) {
-        if matches!(self.child.try_wait(), Ok(None)) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
+        let exit = match self.child.try_wait() {
+            Ok(Some(status)) => status.code(),
+            Ok(None) => {
+                let _ = self.child.kill();
+                self.child.wait().ok().and_then(|status| status.code())
+            }
+            Err(_) => None,
+        };
+        self.record_exit(exit);
         if let Some(handle) = self.stderr_thread.take() {
             let _ = handle.join();
         }
@@ -203,6 +227,7 @@ impl PerSessionBrowserHost {
     fn start(
         executable: PathBuf,
         host_env: std::collections::BTreeMap<String, String>,
+        record_folder: PathBuf,
         browsers: PathBuf,
         token_path: PathBuf,
     ) -> Self {
@@ -220,11 +245,14 @@ impl PerSessionBrowserHost {
                     Ok((client, _)) => {
                         let exe = executable.clone();
                         let env = host_env.clone();
+                        let folder = record_folder.clone();
                         let browsers = browsers.clone();
                         let token = token_path.clone();
                         let sink = Arc::clone(&stderr_sink);
                         workers.push(thread::spawn(move || {
-                            proxy_one_session(client, &exe, &env, &browsers, &token, &sink);
+                            proxy_one_session(
+                                client, &exe, &env, &folder, &browsers, &token, &sink,
+                            );
                         }));
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -265,10 +293,27 @@ impl Drop for PerSessionBrowserHost {
     }
 }
 
+fn finish_proxied_child(
+    mut child: Child,
+    stderr_thread: JoinHandle<()>,
+    record_folder: &Path,
+    kill: bool,
+) {
+    if kill {
+        let _ = child.kill();
+    }
+    let exit = child.wait().ok().and_then(|status| status.code());
+    if record_folder.is_dir() {
+        let _ = record_command_in(record_folder, &[BROWSER_HOST], exit);
+    }
+    let _ = stderr_thread.join();
+}
+
 fn proxy_one_session(
     mut client: TcpStream,
     executable: &Path,
     host_env: &std::collections::BTreeMap<String, String>,
+    record_folder: &Path,
     browsers: &Path,
     token_path: &Path,
     stderr_sink: &Arc<Mutex<String>>,
@@ -293,21 +338,15 @@ fn proxy_one_session(
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
     if reader.read_line(&mut line).unwrap_or(0) == 0 {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = stderr_thread.join();
+        finish_proxied_child(child, stderr_thread, record_folder, true);
         return;
     }
     let Ok(ready) = serde_json::from_str::<BrowserHostReady>(line.trim()) else {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = stderr_thread.join();
+        finish_proxied_child(child, stderr_thread, record_folder, true);
         return;
     };
     let Ok(mut backend) = TcpStream::connect(&ready.address) else {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = stderr_thread.join();
+        finish_proxied_child(child, stderr_thread, record_folder, true);
         return;
     };
     let _ = client.set_nonblocking(false);
@@ -320,8 +359,7 @@ fn proxy_one_session(
     let _ = std::io::copy(&mut backend, &mut client);
     let _ = client.shutdown(Shutdown::Write);
     let _ = c2b.join();
-    let _ = child.wait();
-    let _ = stderr_thread.join();
+    finish_proxied_child(child, stderr_thread, record_folder, false);
 }
 
 /// Drives a short JSON-RPC session against an Attached engine executable and
@@ -670,6 +708,7 @@ fn a_session_driven_through_browser_host_passes_page_api_conformance_cases(
     let forwarder = PerSessionBrowserHost::start(
         collie.clone(),
         host_env.env().clone(),
+        host_env.folder().to_path_buf(),
         browsers.clone(),
         token_path.clone(),
     );
@@ -905,6 +944,7 @@ fn browser_host_refuses_non_loopback_address_without_tls() {
             .arg(&token_path)
             .output()
             .unwrap();
+        record_command(&env, &[BROWSER_HOST], output.status.code()).unwrap();
         assert!(
             !output.status.success(),
             "expected refusal for {args:?}, got success"
@@ -1015,6 +1055,7 @@ fn both_executables_carry_browser_host_command() {
             .args([BROWSER_HOST, "--help"])
             .output()
             .unwrap();
+        record_command(&env, &[BROWSER_HOST], output.status.code()).unwrap();
         assert!(
             output.status.success(),
             "{tool:?} browser-host --help failed: {}",
@@ -1134,7 +1175,7 @@ fn browser_host_enforces_egress_raw_cdp_opt_in_and_minimal_surface() {
 
     // 1. Default Browser host (WITHOUT --allow-raw-cdp): private address
     //    blocked by egress policy, `page.lend` refused with capability_unavailable.
-    let mut host_default = SpawnedBrowserHost::start(&collie, &host_env, &browsers, &token_path);
+    let host_default = SpawnedBrowserHost::start(&collie, &host_env, &browsers, &token_path);
 
     // AC4: verify via /proc/<pid> that the Browser host owns ONLY its single
     // `--listen` TCP listening socket (no MCP, HTTP, or Daemon listeners) and
@@ -1246,10 +1287,10 @@ fn browser_host_enforces_egress_raw_cdp_opt_in_and_minimal_surface() {
     }));
     drop(stdin);
     let _ = child.wait();
-    assert!(host_default.child.wait().unwrap().success());
+    assert!(host_default.wait_exit().success());
 
     // 2. With --allow-raw-cdp, page.lend succeeds on the hosted page.
-    let mut host_raw = SpawnedBrowserHost::start_with_args(
+    let host_raw = SpawnedBrowserHost::start_with_args(
         &collie,
         &host_env,
         &browsers,
@@ -1375,7 +1416,7 @@ fn browser_host_enforces_egress_raw_cdp_opt_in_and_minimal_surface() {
     }));
     drop(stdin2);
     let _ = child2.wait();
-    assert!(host_raw.child.wait().unwrap().success());
+    assert!(host_raw.wait_exit().success());
 }
 
 /// On Linux, inspects `/proc/<pid>/fd` and `/proc/<pid>/net/tcp{,6}` to prove
@@ -1484,7 +1525,7 @@ fn browser_host_syncs_cert_pins_and_reports_first_pin_back_to_engine() {
     let url1 = format!("https://{host_name}:{}/", copy1.address().port());
     let resolve1 = json!({ (host_name): [copy1.address().ip().to_string()] });
 
-    let mut host1 = SpawnedBrowserHost::start(&collie, &host1_env, &browsers, &token_path);
+    let host1 = SpawnedBrowserHost::start(&collie, &host1_env, &browsers, &token_path);
     engine_env.user_configuration(&format!(
         "egress.private_ranges = [\"127.0.0.0/8\"]\nbrowser.host = {{ address = \"{}\", token_file = {} }}\n",
         host1.ready.address,
@@ -1569,7 +1610,7 @@ fn browser_host_syncs_cert_pins_and_reports_first_pin_back_to_engine() {
         nav1.get("result").is_some(),
         "first pin navigation failed: {nav1}"
     );
-    assert!(host1.child.wait().unwrap().success());
+    assert!(host1.wait_exit().success());
     let pins = certs1["result"]["pins"].as_array().unwrap();
     assert!(
         pins.iter().any(|p| p["host"] == json!(host_name)),
@@ -1604,7 +1645,7 @@ fn browser_host_syncs_cert_pins_and_reports_first_pin_back_to_engine() {
     let copy2 = LocalCopy::start(&engine_env, 202).unwrap();
     let url2 = format!("https://{host_name}:{}/", copy2.address().port());
     let resolve2 = json!({ (host_name): [copy2.address().ip().to_string()] });
-    let mut host2 = SpawnedBrowserHost::start(&collie, &host2_env, &browsers, &token_path);
+    let host2 = SpawnedBrowserHost::start(&collie, &host2_env, &browsers, &token_path);
     engine_env.user_configuration(&format!(
         "egress.private_ranges = [\"127.0.0.0/8\"]\nbrowser.host = {{ address = \"{}\", token_file = {} }}\n",
         host2.ready.address,
@@ -1616,7 +1657,7 @@ fn browser_host_syncs_cert_pins_and_reports_first_pin_back_to_engine() {
         json!("certificate_changed"),
         "second fresh Browser host must receive synced pin and stop with certificate_changed: {nav2}"
     );
-    assert!(host2.child.wait().unwrap().success());
+    assert!(host2.wait_exit().success());
 }
 
 /// Issue 756 AC1–AC2 / D24: a person's own Browser host (`browser-host --connect`)
@@ -1774,7 +1815,8 @@ fn personal_browser_host_connects_out_pauses_offline_reconnects_and_wipes_nothin
 
     // Simulate machine sleep / disconnect: kill host1 and observe "your browser is offline" pause.
     let _ = host1.kill();
-    let _ = host1.wait();
+    let status1 = host1.wait().unwrap();
+    record_command(&person_env, &[BROWSER_HOST], status1.code()).unwrap();
 
     let mut saw_offline_pause = false;
     for attempt in 0..40 {
@@ -1838,7 +1880,8 @@ fn personal_browser_host_connects_out_pauses_offline_reconnects_and_wipes_nothin
     drop(stdin);
     let _ = engine.wait();
     let _ = host2.kill();
-    let _ = host2.wait();
+    let status2 = host2.wait().unwrap();
+    record_command(&person_env, &[BROWSER_HOST], status2.code()).unwrap();
 
     // Non-wiping check: sentinel file intact and no ephemeral `browser-host-*` dir left behind.
     assert_eq!(
@@ -1853,7 +1896,7 @@ fn personal_browser_host_connects_out_pauses_offline_reconnects_and_wipes_nothin
 /// `0.1`), the engine refuses the handshake and sends NO `run.start` over the
 /// wire.
 ///
-/// Covers: `story:5-110`, `error:browser_host_outdated`
+/// Covers: `story:5-110`
 #[test]
 fn lower_minor_browser_host_refuses_newer_calls_before_crossing_wire() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

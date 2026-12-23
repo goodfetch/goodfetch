@@ -88,7 +88,7 @@ fn scripted_daemon_with_paths(
 
 /// The `response-recordings-daemon` client conformance case, played by the
 /// Scripted engine as the Daemon.
-/// Covers: `story:11-161`, `story:11-162`, `operation:recording.save_as`
+/// Covers: `story:11-161`, `story:11-162`
 #[expect(
     clippy::disallowed_methods,
     reason = "test fixture setup and file assertions in an integration test"

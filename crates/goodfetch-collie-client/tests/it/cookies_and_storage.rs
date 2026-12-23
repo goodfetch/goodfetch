@@ -172,7 +172,7 @@ async fn play(endpoint: DaemonEndpoint) -> Outcomes {
 /// `session_storage` round-trip every action, and a cookie outside a bound
 /// source's `domains` fails with `domain_not_allowed`.
 ///
-/// Covers: `story:11-100`, `operation:session.cookies`, `operation:session.add_cookies`, `operation:session.clear_cookies`, `operation:page.local_storage`, `operation:page.session_storage`, `error:domain_not_allowed`
+/// Covers: `story:11-100`, `error:domain_not_allowed`
 #[test]
 fn cookies_and_page_storage_sdk_only() {
     let _case = ClientCaseRun::start(

@@ -6,9 +6,10 @@
 # base is in the merge queue.
 #   build         before the deny: the base's and the commit's bench targets
 #                 that `xtask affected` selects, partitioned across shards via
-#                 LPT scheduling (splitting `goodfetch-foxhound/startup` onto
-#                 its own group and passing `--all-head-targets` so
-#                 `resolve_base_targets` preserves ADR 0134 removal checks);
+#                 LPT scheduling (splitting `goodfetch-foxhound/startup` and
+#                 `goodfetch-foxhound/instructions` onto their own groups and
+#                 passing `--all-head-targets` so `resolve_base_targets`
+#                 preserves ADR 0134 removal checks);
 #   pull-request  before the deny: the "Performance change" section of the
 #                 pull request that merged the commit, if one did;
 #   cache-key     prints `fp=<16-hex>` from `xtask perf cache-key` (all 11
@@ -41,9 +42,8 @@ fi
 
 # Shard 2 (1 target: `goodfetch-collie/startup`) owns size-limit (`brotli`)
 # and protocol (`wire-bytes`) preparation and reporting when `PERF_SHARDS >= 2`
-# (shard 1 when `PERF_SHARDS == 1`), keeping heavy multi-crate shards (`1`,
-# `3`–`6`) focused on gungraun builds. Non-aux shards set
-# `GOODFETCH_PERF_SKIP_AUX=1`.
+# (shard 1 when `PERF_SHARDS == 1`), keeping heavy shards (`1`, `3`–`7`)
+# focused on gungraun builds. Non-aux shards set `GOODFETCH_PERF_SKIP_AUX=1`.
 if ((perf_shards >= 2)); then
   aux_shard=2
 else
@@ -60,10 +60,11 @@ xtask() {
 }
 
 # Partition `<crate>/<bench>` targets using Longest Processing Time (LPT)
-# scheduling across 6 shards: `goodfetch-foxhound` (`heap`+`instructions`, 400)
-# lands on shard 1, `goodfetch-collie` (`startup`, 350) lands on shard 2
-# (`aux_shard`), `goodfetch-foxhound/startup` (300) lands on shard 3, and
-# `goodfetch-frontier` (101) + remaining crates balance across shards 4–6.
+# scheduling across 7 shards: `goodfetch-foxhound` (`heap`, 400) lands on
+# shard 1, `goodfetch-collie` (`startup`, 350) lands on shard 2 (`aux_shard`),
+# `goodfetch-foxhound/startup` (300) lands on shard 3,
+# `goodfetch-foxhound/instructions` (290) lands on shard 4, and
+# `goodfetch-frontier` (101) + remaining crates balance across shards 5–7.
 # Passing `--all-head-targets` to `xtask perf build` ensures split crates keep
 # ADR 0134 `performance-removed` detection without duplicate base builds.
 select_shard_targets() {
@@ -74,6 +75,7 @@ select_shard_targets() {
     --argjson shards "$perf_shards" '
       def group_key:
         if . == "goodfetch-foxhound/startup" then "goodfetch-foxhound#startup"
+        elif . == "goodfetch-foxhound/instructions" then "goodfetch-foxhound#instructions"
         else split("/")[0]
         end;
       def target_weight:
@@ -82,6 +84,7 @@ select_shard_targets() {
         if $group == "goodfetch-foxhound" then 400
         elif $group == "goodfetch-collie" then 350
         elif $group == "goodfetch-foxhound#startup" then 300
+        elif $group == "goodfetch-foxhound#instructions" then 290
         elif $group == "goodfetch-frontier" then 101
         else ($ts | map(target_weight) | add // 0)
         end;
@@ -157,6 +160,9 @@ case "$part" in
       --save target/perf-pull-request.json
     ;;
   run)
+    # Match `build`'s parallel rustc job cap during `run` so any fallback
+    # compilation on 4-vCPU / 16 GiB hosted runners cannot OOM.
+    export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
     if [[ -f "$empty_shard_marker" ]]; then
       mkdir -p target/junit
       printf '{"figures":[]}\n' >target/junit/perf-figures.json

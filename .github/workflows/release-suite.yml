@@ -793,11 +793,13 @@ jobs:
           if-no-files-found: ignore
 
   # The counted performance gates for linux-x64-gnu (ADR 0071), sharded across
-  # 6 parallel jobs so `goodfetch-foxhound/startup` runs on its own shard
-  # (shard 3) and each shard stays well inside hosted runner memory and
-  # wall-clock caps (`--all-head-targets` preserves ADR 0134 removal checks).
-  # Named under `linux-x64-gnu ` so `xtask release-suite verdict` counts every
-  # shard in that cell.
+  # 7 parallel jobs so `goodfetch-foxhound/heap` (shard 1),
+  # `goodfetch-collie/startup` (shard 2 aux), `goodfetch-foxhound/startup`
+  # (shard 3), and `goodfetch-foxhound/instructions` (shard 4) each run on
+  # dedicated shards while remaining crates balance across shards 5–7, staying
+  # well inside hosted runner memory and wall-clock caps (`--all-head-targets`
+  # preserves ADR 0134 removal checks). Named under `linux-x64-gnu ` so
+  # `xtask release-suite verdict` counts every shard in that cell.
   linux-x64-perf:
     name: ${{ matrix.cell }} perf ${{ matrix.shard }}/${{ matrix.shards }}
     needs: plan
@@ -813,8 +815,8 @@ jobs:
       fail-fast: false
       matrix:
         cell: [linux-x64-gnu]
-        shard: [1, 2, 3, 4, 5, 6]
-        shards: [6]
+        shard: [1, 2, 3, 4, 5, 6, 7]
+        shards: [7]
     env:
       CELL: ${{ matrix.cell }}
       TARGET: x86_64-unknown-linux-gnu
@@ -1364,7 +1366,7 @@ jobs:
           if-no-files-found: ignore
 
   # The counted performance gates for linux-arm64-gnu (ADR 0071), sharded
-  # across 6 parallel jobs beside the linux-arm64 cell.
+  # across 7 parallel jobs beside the linux-arm64 cell.
   linux-arm64-perf:
     name: ${{ matrix.cell }} perf ${{ matrix.shard }}/${{ matrix.shards }}
     needs: plan
@@ -1380,8 +1382,8 @@ jobs:
       fail-fast: false
       matrix:
         cell: [linux-arm64-gnu]
-        shard: [1, 2, 3, 4, 5, 6]
-        shards: [6]
+        shard: [1, 2, 3, 4, 5, 6, 7]
+        shards: [7]
     env:
       CELL: ${{ matrix.cell }}
       TARGET: aarch64-unknown-linux-gnu

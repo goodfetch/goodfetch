@@ -1177,7 +1177,10 @@ fn check_out(root: &Path, tree: &Path, commit: &str) -> Result<()> {
 }
 
 /// Returns `true` only when `tree` is a clean Git working tree checked out at
-/// `expected_commit` (zero modified, staged, or untracked files).
+/// `expected_commit` (zero modified, staged, or untracked files). Uses
+/// `--no-optional-locks` so read-only cleanliness checks never refresh
+/// `.git/index` and dirty watched build scripts between `perf build` and
+/// `perf run`.
 fn is_clean_tree_at(tree: &Path, expected_commit: &str) -> bool {
     if !tree.exists() {
         return false;
@@ -1188,12 +1191,15 @@ fn is_clean_tree_at(tree: &Path, expected_commit: &str) -> bool {
     if head != expected_commit {
         return false;
     }
-    git::text(tree, &["status", "--porcelain"]).is_ok_and(|status| status.trim().is_empty())
+    git::text(tree, &["--no-optional-locks", "status", "--porcelain"])
+        .is_ok_and(|status| status.trim().is_empty())
 }
 
 /// Returns `Some(head_sha)` only when `root` is a clean Git working tree.
+/// Uses `--no-optional-locks` so calling this before `run_pool` never
+/// refreshes `.git/index` and invalidates build-script fingerprints.
 fn clean_head_commit(root: &Path) -> Option<String> {
-    let status = git::text(root, &["status", "--porcelain"]).ok()?;
+    let status = git::text(root, &["--no-optional-locks", "status", "--porcelain"]).ok()?;
     if !status.trim().is_empty() {
         return None;
     }
@@ -3063,6 +3069,9 @@ fn cargo_command(cargo: &OsStr, folder: &Path, target_directory: &Path) -> Comma
     command
         .current_dir(folder)
         .env("CARGO_TARGET_DIR", target_directory)
+        // Older `base`/`reference` worktrees run unpatched `build.rs` `git status`;
+        // `GIT_OPTIONAL_LOCKS=0` keeps them from rewriting `.git/worktrees/*/index`.
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .env_remove(CALLGRIND_NAMES_ENV);
     for spec in STARTUP_BINARIES {
         command.env_remove(spec.env_var);

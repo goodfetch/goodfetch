@@ -14,7 +14,7 @@ pub(crate) const MISSING_DOCS_SAMPLES_STUB: &str =
 
 /// Git repository-routing environment variables scrubbed before build-time `git`
 /// queries so Cargo runs inside git hooks inspect this checkout (`xtask/src/git.rs`).
-const SCRUBBED_GIT_VARS: [&str; 13] = [
+pub(crate) const SCRUBBED_GIT_VARS: [&str; 13] = [
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_COMMON_DIR",
     "GIT_CONFIG",
@@ -284,7 +284,12 @@ pub(crate) fn resolve_input_path(
 )]
 fn scrubbed_git(workspace_root: &Path) -> Command {
     let mut cmd = Command::new("git");
-    cmd.current_dir(workspace_root);
+    // Keep build-script `git status` strictly read-only so it never refreshes
+    // `.git/index` on a fresh checkout or worktree (which bumps the watched
+    // index mtime during `build.rs` and dirties the next Cargo invocation).
+    cmd.current_dir(workspace_root)
+        .arg("--no-optional-locks")
+        .env("GIT_OPTIONAL_LOCKS", "0");
     for var in SCRUBBED_GIT_VARS {
         cmd.env_remove(var);
     }

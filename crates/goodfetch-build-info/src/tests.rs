@@ -321,3 +321,119 @@ fn emit_build_info_hashes_pgo_file_and_falls_back_outside_workspace() {
             .any(|d| d == &format!("cargo::rerun-if-changed={}", order_file.display()))
     );
 }
+
+#[test]
+fn emit_build_info_does_not_mutate_git_index_mtime_when_stat_cache_is_stale() {
+    use std::process::Command;
+    use std::time::Duration;
+
+    let dir = TempDir::new();
+    let repo = dir.path().join("repo");
+    let manifest_dir = repo.join("crates/foxhound/goodfetch-foxhound");
+    let out_dir = dir.path().join("out");
+    std::fs::create_dir_all(&manifest_dir).unwrap();
+    std::fs::create_dir_all(repo.join("xtask")).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::write(
+        repo.join("xtask/Cargo.toml"),
+        "[package]\nname = \"xtask\"\n",
+    )
+    .unwrap();
+    let tracked = repo.join("tracked.txt");
+    std::fs::write(&tracked, "hello\n").unwrap();
+
+    let git_in = |args: &[&str]| {
+        let mut cmd = Command::new("git");
+        cmd.current_dir(&repo)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args);
+        for var in crate::emit::SCRUBBED_GIT_VARS {
+            cmd.env_remove(var);
+        }
+        let output = cmd.output().expect("git command should execute");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+
+    git_in(&["init", "--quiet"]);
+    git_in(&["add", "xtask/Cargo.toml", "tracked.txt"]);
+    git_in(&["commit", "--quiet", "-m", "initial"]);
+    let head_sha = git_in(&["rev-parse", "HEAD"]);
+    let index_path = repo.join(git_in(&["rev-parse", "--git-path", "index"]));
+
+    // Pin `.git/index` to an old timestamp and skew the tracked file's mtime
+    // (same contents) so a plain `git status --porcelain` would refresh the
+    // stat cache and rewrite `.git/index`.
+    let pinned_index_mtime = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let skewed_file_mtime = UNIX_EPOCH + Duration::from_secs(1_700_000_120);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&tracked)
+        .unwrap()
+        .set_modified(skewed_file_mtime)
+        .unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&index_path)
+        .unwrap()
+        .set_modified(pinned_index_mtime)
+        .unwrap();
+
+    let config = ProductBuildConfig {
+        allocator: "mimalloc",
+        docs_samples_subpath: "rust/foxhound/include.rs",
+        workspace_rel: "../../..",
+    };
+    let env = BuildEnv {
+        manifest_dir,
+        out_dir: out_dir.clone(),
+        profile: "release".to_owned(),
+        target_triple: "x86_64-unknown-linux-gnu".to_owned(),
+        docs_samples_dir: None,
+        encoded_rustflags: None,
+        rustflags: None,
+        musl_order_file: None,
+    };
+
+    let mut directives = Vec::new();
+    emit_build_info_with(&config, &env, |line| directives.push(line.to_owned()));
+
+    let mtime_after = std::fs::metadata(&index_path).unwrap().modified().unwrap();
+    assert_eq!(
+        mtime_after, pinned_index_mtime,
+        "emit_build_info_with must not refresh or rewrite .git/index during build.rs"
+    );
+    let parsed: Value =
+        serde_json::from_str(&std::fs::read_to_string(out_dir.join("build_info.json")).unwrap())
+            .unwrap();
+    assert_eq!(parsed["commit_sha"], head_sha);
+    assert_eq!(parsed["tree_dirty"], false);
+
+    // Modifying a tracked file must be reported as dirty while still leaving
+    // `.git/index` untouched.
+    std::fs::write(&tracked, "modified\n").unwrap();
+    directives.clear();
+    emit_build_info_with(&config, &env, |line| directives.push(line.to_owned()));
+
+    let mtime_after_dirty = std::fs::metadata(&index_path).unwrap().modified().unwrap();
+    assert_eq!(
+        mtime_after_dirty, pinned_index_mtime,
+        "emit_build_info_with must not rewrite .git/index when the working tree is dirty"
+    );
+    let parsed_dirty: Value =
+        serde_json::from_str(&std::fs::read_to_string(out_dir.join("build_info.json")).unwrap())
+            .unwrap();
+    assert_eq!(parsed_dirty["commit_sha"], head_sha);
+    assert_eq!(parsed_dirty["tree_dirty"], true);
+}

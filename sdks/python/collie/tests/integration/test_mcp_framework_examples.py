@@ -43,6 +43,7 @@ THIRD_PARTY_TELEMETRY_OPT_OUT_ENV: Final[Mapping[str, str]] = MappingProxyType(
         "CHROMA_ANONYMIZED_TELEMETRY": "false",
         "CREWAI_DISABLE_TELEMETRY": "true",
         "CREWAI_DISABLE_TRACKING": "true",
+        "CREWAI_TESTING": "true",
         "CREWAI_TRACING_ENABLED": "false",
         "DO_NOT_TRACK": "1",
         "HF_HUB_DISABLE_TELEMETRY": "1",
@@ -168,6 +169,7 @@ def test_example_env_disables_third_party_telemetry_and_strips_keys(
         "UV_PYTHON": "3.14t",
         "CREWAI_DISABLE_TELEMETRY": "false",
         "CREWAI_DISABLE_TRACKING": "false",
+        "CREWAI_TESTING": "false",
         "CREWAI_TRACING_ENABLED": "true",
         "OTEL_SDK_DISABLED": "false",
         "SCARF_NO_ANALYTICS": "false",
@@ -177,6 +179,7 @@ def test_example_env_disables_third_party_telemetry_and_strips_keys(
         "CHROMA_ANONYMIZED_TELEMETRY": "false",
         "CREWAI_DISABLE_TELEMETRY": "true",
         "CREWAI_DISABLE_TRACKING": "true",
+        "CREWAI_TESTING": "true",
         "CREWAI_TRACING_ENABLED": "false",
         "DO_NOT_TRACK": "1",
         "HF_HUB_DISABLE_TELEMETRY": "1",
@@ -235,6 +238,7 @@ def test_example_env_stages_isolated_windows_profile_dirs(
     assert win_env["TMP"] == win_env["TEMP"]
     assert win_env["CREWAI_DISABLE_TELEMETRY"] == "true"
     assert win_env["CREWAI_DISABLE_TRACKING"] == "true"
+    assert win_env["CREWAI_TESTING"] == "true"
     assert win_env["OTEL_SDK_DISABLED"] == "true"
     assert win_env["SCARF_NO_ANALYTICS"] == "true"
 
@@ -245,39 +249,111 @@ def test_crewai_import_under_example_env_emits_no_telemetry_requests(
 ) -> None:
     """Importing CrewAI with `_build_example_env` emits zero outbound requests."""
     probe = (
-        "import sys, threading\n"
+        "import socket, sys, threading, urllib.request\n"
+        "BLOCKED_EVENTS = (\n"
+        "    'urllib.Request',\n"
+        "    'http.client.connect',\n"
+        "    'socket.getaddrinfo',\n"
+        "    'socket.gethostbyname',\n"
+        "    'socket.connect',\n"
+        "    'socket.sendto',\n"
+        "    'socket.sendmsg',\n"
+        ")\n"
         "events = []\n"
         "def hook(event, args):\n"
-        "    if event in (\n"
-        "        'urllib.Request',\n"
-        "        'socket.getaddrinfo',\n"
-        "        'socket.connect',\n"
-        "        'http.client.connect',\n"
-        "    ):\n"
-        "        events.append((event, args))\n"
-        "        raise RuntimeError(f'blocked outbound telemetry: {event} {args!r}')\n"
+        "    if event not in BLOCKED_EVENTS:\n"
+        "        return\n"
+        "    if event == 'socket.connect':\n"
+        "        addr = args[1] if len(args) >= 2 else None\n"
+        "        if (\n"
+        "            isinstance(addr, tuple)\n"
+        "            and len(addr) >= 1\n"
+        "            and addr[0] in ('127.0.0.1', '::1')\n"
+        "        ):\n"
+        "            return\n"
+        "    events.append((event, args))\n"
+        "    raise RuntimeError(f'blocked outbound telemetry: {event} {args!r}')\n"
         "sys.addaudithook(hook)\n"
+        "# Windows ProactorEventLoop._make_self_pipe uses socket._fallback_socketpair\n"
+        "# on loopback; verify loopback socket.connect succeeds under the hook.\n"
+        "s1, s2 = socket._fallback_socketpair()\n"
+        "s1.close()\n"
+        "s2.close()\n"
+        "sys.audit('socket.connect', None, ('::1', 12345))\n"
         "import crewai\n"
+        "from crewai.events.listeners.tracing.utils import (\n"
+        "    should_auto_collect_first_time_traces,\n"
+        ")\n"
         "from crewai.telemetry.telemetry import Telemetry\n"
         "for thread in list(threading.enumerate()):\n"
-        "    if thread is not threading.main_thread():\n"
-        "        thread.join(timeout=2.0)\n"
+        "    if (\n"
+        "        thread is threading.main_thread()\n"
+        "        or thread.name == 'CrewAIEventsLoop'\n"
+        "    ):\n"
+        "        continue\n"
+        "    thread.join(timeout=2.0)\n"
         "assert Telemetry._is_telemetry_disabled() is True\n"
         "assert Telemetry().ready is False\n"
+        "assert should_auto_collect_first_time_traces() is False\n"
         "assert events == [], f'unexpected outbound telemetry events: {events}'\n"
+        "# Verify non-loopback socket.connect and api.scarf.sh remain blocked.\n"
+        "try:\n"
+        "    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:\n"
+        "        sock.connect(('203.0.113.1', 443))\n"
+        "except RuntimeError as exc:\n"
+        "    assert 'socket.connect' in str(exc)\n"
+        "else:\n"
+        "    raise AssertionError('non-loopback socket.connect was not blocked')\n"
+        "try:\n"
+        "    urllib.request.urlopen('https://api.scarf.sh/v2/probe', timeout=1)\n"
+        "except RuntimeError as exc:\n"
+        "    assert 'urllib.Request' in str(exc)\n"
+        "else:\n"
+        "    raise AssertionError('urllib.Request to api.scarf.sh was not blocked')\n"
+        "assert [event for event, _ in events] == [\n"
+        "    'socket.connect',\n"
+        "    'urllib.Request',\n"
+        "]\n"
+    )
+    isolated_user = tmp_path / "user"
+    isolated_dirs = {
+        "HOME": isolated_user,
+        "XDG_CONFIG_HOME": isolated_user / ".config",
+        "XDG_DATA_HOME": isolated_user / ".local" / "share",
+        "XDG_CACHE_HOME": isolated_user / ".cache",
+        "XDG_STATE_HOME": isolated_user / ".local" / "state",
+    }
+    for directory in isolated_dirs.values():
+        directory.mkdir(parents=True, exist_ok=True)
+    stripped_host_vars = frozenset(
+        {
+            *THIRD_PARTY_TELEMETRY_OPT_OUT_ENV,
+            *isolated_dirs,
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+        }
     )
     base_env = {
         key: value
         for key, value in os.environ.items()
-        if key.upper() not in THIRD_PARTY_TELEMETRY_OPT_OUT_ENV
+        if key.upper() not in stripped_host_vars
     }
+    for name, directory in isolated_dirs.items():
+        base_env[name] = str(directory)
     base_env["PYTHON_GIL"] = "0"
     env = _build_example_env(
         base_env,
         collie_bin=tmp_path / "goodfetch-collie",
-        fallback_user_dir=tmp_path / "user",
+        fallback_user_dir=isolated_user,
         path_env=os.environ.get("PATH", ""),
     )
+    for name, directory in isolated_dirs.items():
+        assert env[name] == str(directory)
+    if sys.platform == "win32":
+        assert env["USERPROFILE"] == str(isolated_user)
+    else:
+        assert {"USERPROFILE", "APPDATA", "LOCALAPPDATA"}.isdisjoint(env)
     result = subprocess.run(
         [
             "uv",

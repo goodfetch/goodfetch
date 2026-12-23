@@ -10,7 +10,7 @@
 // it matches, and beside each such violation one `console` message and one
 // `csp_report` it matches, which the browser sends for the same refusal.
 // Tolerated errors never fail a test; they stay listed in `tolerated`.
-import type { BrowserContext, Frame, Request, Response } from "@playwright/test";
+import type { BrowserContext, Page } from "@playwright/test";
 import { TestSupportError } from "./errors.ts";
 
 /** Which way a page went wrong. */
@@ -156,45 +156,40 @@ export async function watchPageErrors(context: BrowserContext): Promise<PageErro
   // On Firefox, parent-process network events (`response`, `requestfailed`)
   // for a new document's subresources can arrive before the content process's
   // `Page.navigationCommitted` IPC updates `request.frame().url()`, leaving it
-  // at `about:blank` or the previous origin. Remember each frame's latest
-  // document-committing navigation origin — which always precedes its
-  // subresources on the same network stream — until that navigation commits or
-  // fails.
-  const pendingOrigins = new WeakMap<Frame, string>();
+  // at `about:blank` or the previous origin. Track each frame's latest
+  // document-committing navigation origin until that navigation commits,
+  // fails, or turns into a download.
+  const navigationOrigins = createNavigationOriginTracker();
+  const watchDownloads = (page: Page): void => {
+    page.on("download", (download) => {
+      const downloadUrl = download.url();
+      if (!navigationOrigins.onDownload(page.frames(), downloadUrl)) {
+        for (const other of context.pages()) {
+          if (other !== page) {
+            navigationOrigins.onDownload(other.frames(), downloadUrl);
+          }
+        }
+      }
+    });
+  };
+  for (const page of context.pages()) {
+    watchDownloads(page);
+  }
+  context.on("page", watchDownloads);
   context.on("framenavigated", (frame) => {
-    const committed = originOf(frame.url());
-    if (committed === undefined || pendingOrigins.get(frame) === committed) {
-      pendingOrigins.delete(frame);
-    }
+    navigationOrigins.onFrameNavigated(frame);
   });
   context.on("requestfailed", (request) => {
-    if (request.isNavigationRequest() && request.serviceWorker() === null) {
-      const failedOrigin = originOf(request.url());
-      if (failedOrigin !== undefined && pendingOrigins.get(request.frame()) === failedOrigin) {
-        pendingOrigins.delete(request.frame());
-      }
-    }
+    navigationOrigins.onRequestFailed(request);
     const failure = request.failure()?.errorText ?? "failed";
-    if (!CANCELLED.has(failure) && isSameOrigin(request, pendingOrigins)) {
+    if (!CANCELLED.has(failure) && navigationOrigins.isSameOrigin(request)) {
       record("request_failed", failure, request.url());
     }
   });
   context.on("response", (response) => {
     const request = response.request();
-    if (
-      request.isNavigationRequest() &&
-      request.serviceWorker() === null &&
-      commitsDocument(response)
-    ) {
-      const frame = request.frame();
-      const nextOrigin = originOf(response.url());
-      if (nextOrigin !== undefined && nextOrigin !== originOf(frame.url())) {
-        pendingOrigins.set(frame, nextOrigin);
-      } else {
-        pendingOrigins.delete(frame);
-      }
-    }
-    if (response.status() >= 400 && isSameOrigin(request, pendingOrigins)) {
+    navigationOrigins.onResponse(response);
+    if (response.status() >= 400 && navigationOrigins.isSameOrigin(request)) {
       record("request_failed", `HTTP ${response.status()}`, response.url());
     }
   });
@@ -282,27 +277,155 @@ function returnUnpaired(
   return Math.min(count, violations);
 }
 
-/** Whether `request` went to the origin of the page or worker that made it. */
-function isSameOrigin(request: Request, pendingOrigins: WeakMap<Frame, string>): boolean {
-  // A navigation's own URL is the origin its page takes.
-  if (request.isNavigationRequest()) {
-    return true;
+/** The narrow frame surface {@link createNavigationOriginTracker} reads. */
+export interface TrackedFrame {
+  url(): string;
+}
+
+/** The narrow service-worker surface {@link createNavigationOriginTracker} reads. */
+export interface TrackedWorker {
+  url(): string;
+}
+
+/** The narrow request surface {@link createNavigationOriginTracker} reads. */
+export interface TrackedRequest {
+  url(): string;
+  isNavigationRequest(): boolean;
+  serviceWorker(): TrackedWorker | null;
+  frame(): TrackedFrame;
+  redirectedFrom(): TrackedRequest | null;
+}
+
+/** The narrow response surface {@link createNavigationOriginTracker} reads. */
+export interface TrackedResponse {
+  url(): string;
+  status(): number;
+  headers(): Readonly<Record<string, string>>;
+  request(): TrackedRequest;
+}
+
+/** Tracks each frame's pending document-committing navigation origin for same-origin checks. */
+export interface NavigationOriginTracker {
+  /** Clears any pending navigation origin for `frame` once it navigates. */
+  onFrameNavigated(frame: TrackedFrame): void;
+  /** Clears the pending navigation origin when `request` is the tracked navigation that failed. */
+  onRequestFailed(request: TrackedRequest): void;
+  /** Records or clears a frame's pending navigation origin from a navigation response. */
+  onResponse(response: TrackedResponse): void;
+  /**
+   * Clears any pending navigation origin on `frames` whose request triggered a
+   * download at `downloadUrl`, and answers whether any entry was cleared.
+   */
+  onDownload(frames: readonly TrackedFrame[], downloadUrl: string): boolean;
+  /** Whether `request` went to the origin of the page, pending navigation, or worker that made it. */
+  isSameOrigin(request: TrackedRequest): boolean;
+}
+
+interface PendingNavigation {
+  readonly request: TrackedRequest;
+  readonly origin: string;
+  readonly normalizedUrl: string;
+}
+
+/**
+ * Creates a per-context tracker of pending document-committing navigations so
+ * early subresources on Firefox still resolve as same-origin before
+ * `framenavigated` updates `frame.url()`, without blinding the current
+ * document's origin or letting downloads poison the frame.
+ */
+export function createNavigationOriginTracker(): NavigationOriginTracker {
+  const pendingOrigins = new WeakMap<TrackedFrame, PendingNavigation>();
+  return {
+    onFrameNavigated(frame) {
+      pendingOrigins.delete(frame);
+    },
+    onRequestFailed(request) {
+      if (!request.isNavigationRequest() || request.serviceWorker() !== null) {
+        return;
+      }
+      const frame = frameOf(request);
+      if (frame !== undefined && pendingOrigins.get(frame)?.request === request) {
+        pendingOrigins.delete(frame);
+      }
+    },
+    onResponse(response) {
+      const request = response.request();
+      if (
+        !request.isNavigationRequest() ||
+        request.serviceWorker() !== null ||
+        !commitsDocument(response)
+      ) {
+        return;
+      }
+      const frame = frameOf(request);
+      if (frame === undefined) {
+        return;
+      }
+      const nextOrigin = originOf(response.url());
+      if (nextOrigin !== undefined && nextOrigin !== originOf(frame.url())) {
+        pendingOrigins.set(frame, {
+          request,
+          origin: nextOrigin,
+          normalizedUrl: normalizeUrl(response.url()),
+        });
+      } else {
+        pendingOrigins.delete(frame);
+      }
+    },
+    onDownload(frames, downloadUrl) {
+      const normalizedDownloadUrl = normalizeUrl(downloadUrl);
+      let cleared = false;
+      for (const frame of frames) {
+        const pending = pendingOrigins.get(frame);
+        if (
+          pending !== undefined &&
+          (pending.normalizedUrl === normalizedDownloadUrl ||
+            matchesDownloadRequest(pending.request, normalizedDownloadUrl))
+        ) {
+          pendingOrigins.delete(frame);
+          cleared = true;
+        }
+      }
+      return cleared;
+    },
+    isSameOrigin(request) {
+      // A navigation's own URL is the origin its page takes.
+      if (request.isNavigationRequest()) {
+        return true;
+      }
+      const targetOrigin = originOf(request.url());
+      if (targetOrigin === undefined) {
+        return false;
+      }
+      const worker = request.serviceWorker();
+      if (worker !== null) {
+        return targetOrigin === originOf(worker.url());
+      }
+      const frame = frameOf(request);
+      if (frame === undefined) {
+        return false;
+      }
+      const currentOrigin = originOf(frame.url());
+      const pendingOrigin = pendingOrigins.get(frame)?.origin;
+      return targetOrigin === currentOrigin || targetOrigin === pendingOrigin;
+    },
+  };
+}
+
+/**
+ * The frame of `request`, or `undefined` when Playwright rejects access (such
+ * as a popup or `target="_blank"` navigation issued before its page attaches).
+ */
+export function frameOf(request: Pick<TrackedRequest, "frame">): TrackedFrame | undefined {
+  try {
+    return request.frame();
+  } catch {
+    return undefined;
   }
-  const targetOrigin = originOf(request.url());
-  if (targetOrigin === undefined) {
-    return false;
-  }
-  const worker = request.serviceWorker();
-  if (worker !== null) {
-    return targetOrigin === originOf(worker.url());
-  }
-  const frame = request.frame();
-  const fromOrigin = pendingOrigins.get(frame) ?? originOf(frame.url());
-  return targetOrigin === fromOrigin;
 }
 
 /** Whether a navigation response commits a new document in its frame rather than redirecting, leaving the page in place, or downloading. */
-function commitsDocument(response: Response): boolean {
+export function commitsDocument(response: Pick<TrackedResponse, "status" | "headers">): boolean {
   const status = response.status();
   if (status < 200 || status === 204 || status === 205) {
     return false;
@@ -315,7 +438,29 @@ function commitsDocument(response: Response): boolean {
 }
 
 /** The non-opaque origin of `url`, or `undefined` when `url` is unparsable or opaque (such as `about:blank`). */
-function originOf(url: string): string | undefined {
+export function originOf(url: string): string | undefined {
   const origin = URL.parse(url)?.origin;
   return origin === undefined || origin === "null" ? undefined : origin;
+}
+
+/** Canonicalizes `url` and strips any `#fragment` so `download.url()` matches `request.url()`. */
+function normalizeUrl(url: string): string {
+  const parsed = URL.parse(url);
+  if (parsed === null) {
+    return url;
+  }
+  parsed.hash = "";
+  return parsed.href;
+}
+
+/** Whether `request` or an earlier redirect hop matches `normalizedDownloadUrl`. */
+function matchesDownloadRequest(request: TrackedRequest, normalizedDownloadUrl: string): boolean {
+  let current: TrackedRequest | null = request;
+  while (current !== null) {
+    if (normalizeUrl(current.url()) === normalizedDownloadUrl) {
+      return true;
+    }
+    current = current.redirectedFrom();
+  }
+  return false;
 }

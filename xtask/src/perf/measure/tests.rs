@@ -1223,6 +1223,21 @@ fn cargo_command_clears_stale_startup_binary_env_vars() {
     );
 }
 
+#[test]
+fn cargo_command_sets_git_optional_locks_zero() {
+    let temp = tempfile::tempdir().expect("invariant: tempdir");
+    let cmd = cargo_command(
+        OsStr::new("cargo"),
+        temp.path(),
+        &temp.path().join("target"),
+    );
+    assert_eq!(
+        command_env_entry(&cmd, "GIT_OPTIONAL_LOCKS"),
+        EnvEntry::Set("0".to_owned()),
+        "cargo_command must set GIT_OPTIONAL_LOCKS=0 so unpatched base/reference build.rs cannot mutate .git/worktrees/*/index"
+    );
+}
+
 fn assert_copy_to_isolated_preserves_bytes(spec: StartupBinarySpec, temp_side: &Path) {
     let shared_bin = spec.shared_binary_path(temp_side);
     std::fs::create_dir_all(shared_bin.parent().expect("invariant: release parent"))
@@ -1775,14 +1790,11 @@ fn select_base_targets_splits_crates_without_losing_removed_target_detection() {
         ]
     );
 
-    // Shard 1 owns `goodfetch-foxhound/heap` (lexicographically first in `all_head`)
-    // and `instructions`, so it also picks up `removed_bench` while excluding `startup`.
+    // Shard 1 owns `goodfetch-foxhound/heap` (lexicographically first in `all_head`),
+    // so it also picks up `removed_bench` while excluding `instructions` and `startup`.
     let shard1 = select_base_targets(
         base_catalog.clone(),
-        &[
-            "goodfetch-foxhound/heap".to_owned(),
-            "goodfetch-foxhound/instructions".to_owned(),
-        ],
+        &["goodfetch-foxhound/heap".to_owned()],
         Some(&all_head),
     )
     .expect("shard 1 selection must succeed");
@@ -1790,7 +1802,6 @@ fn select_base_targets_splits_crates_without_losing_removed_target_detection() {
         shard1,
         vec![
             "goodfetch-foxhound/heap",
-            "goodfetch-foxhound/instructions",
             "goodfetch-foxhound/removed_bench",
         ]
     );
@@ -1804,6 +1815,16 @@ fn select_base_targets_splits_crates_without_losing_removed_target_detection() {
     )
     .expect("shard 3 selection must succeed");
     assert_eq!(shard3, vec!["goodfetch-foxhound/startup"]);
+
+    // Shard 4 owns only `goodfetch-foxhound/instructions`, so it builds only `instructions`
+    // on base (no duplicate `heap`/`startup` and no duplicate `removed_bench`).
+    let shard4 = select_base_targets(
+        base_catalog.clone(),
+        &["goodfetch-foxhound/instructions".to_owned()],
+        Some(&all_head),
+    )
+    .expect("shard 4 selection must succeed");
+    assert_eq!(shard4, vec!["goodfetch-foxhound/instructions"]);
 
     // Empty shard targets always produce empty base targets.
     let empty =
@@ -2016,4 +2037,63 @@ printf '{"target":"goodfetch-foxhound/instructions","id":2}\n'"#,
         !job0_home.exists() && !job1_home.exists() && !job2_home.exists(),
         "every job's gungraun_home must be deleted immediately after reading its part"
     );
+}
+
+#[test]
+fn cleanliness_checks_do_not_mutate_git_index_mtime() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let temp = tempfile::tempdir().expect("invariant: tempdir");
+    let repo = temp.path();
+    git::text(repo, &["init", "--quiet"]).expect("git init");
+    git::text(repo, &["config", "user.name", "Test"]).expect("set user.name");
+    git::text(repo, &["config", "user.email", "test@example.com"]).expect("set user.email");
+    git::text(repo, &["config", "commit.gpgsign", "false"]).expect("disable gpgsign");
+
+    let tracked = repo.join("tracked.txt");
+    std::fs::write(&tracked, "initial\n").expect("write tracked file");
+    git::text(repo, &["add", "tracked.txt"]).expect("git add");
+    git::text(repo, &["commit", "--quiet", "-m", "initial"]).expect("git commit");
+    let head = git::commit(repo, "HEAD").expect("resolve HEAD");
+    let index_path = repo.join(
+        git::text(repo, &["rev-parse", "--git-path", "index"])
+            .expect("resolve index path")
+            .trim(),
+    );
+
+    // Skew the tracked file mtime with unchanged contents and pin `.git/index`
+    // mtime so a plain `git status --porcelain` would refresh `.git/index`.
+    let pinned_index_mtime = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let skewed_file_mtime = UNIX_EPOCH + Duration::from_secs(1_700_000_120);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&tracked)
+        .expect("open tracked file")
+        .set_modified(skewed_file_mtime)
+        .expect("set tracked mtime");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&index_path)
+        .expect("open git index")
+        .set_modified(pinned_index_mtime)
+        .expect("set git index mtime");
+
+    assert_eq!(
+        super::clean_head_commit(repo).as_deref(),
+        Some(head.as_str())
+    );
+    assert!(is_clean_tree_at(repo, &head));
+    let mtime_after = std::fs::metadata(&index_path)
+        .expect("stat git index")
+        .modified()
+        .expect("read git index mtime");
+    assert_eq!(
+        mtime_after, pinned_index_mtime,
+        "clean_head_commit and is_clean_tree_at must not rewrite .git/index"
+    );
+
+    // Dirtying the tracked file must still be detected accurately.
+    std::fs::write(&tracked, "modified\n").expect("modify tracked file");
+    assert_eq!(super::clean_head_commit(repo), None);
+    assert!(!is_clean_tree_at(repo, &head));
 }

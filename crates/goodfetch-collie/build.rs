@@ -316,7 +316,13 @@ fn resolve_existing_path(raw: &str, manifest_dir: &Path, workspace_root: Option<
 
 fn git_command(workspace_root: &Path) -> Command {
     let mut command = Command::new("git");
-    command.current_dir(workspace_root);
+    // Keep build-script `git status` strictly read-only so it never refreshes
+    // `.git/index` on a fresh checkout or worktree (which bumps the watched
+    // index mtime during `build.rs` and dirties the next Cargo invocation).
+    command
+        .current_dir(workspace_root)
+        .arg("--no-optional-locks")
+        .env("GIT_OPTIONAL_LOCKS", "0");
     for variable in GIT_REPOSITORY_VARIABLES {
         command.env_remove(variable);
     }

@@ -182,11 +182,43 @@ mod tests {
             job("linux-x64-gnu docs-site 2/8", 1, Ended::NotRun),
         ],
     )]
+    #[case::cancelled_before_start_perf_shard_of_seven(
+        Cell::LinuxX64Gnu,
+        vec![
+            job("linux-x64-gnu build", 1, Ended::Success),
+            job("linux-x64-gnu", 1, Ended::Success),
+            job("linux-x64-gnu asan", 1, Ended::Success),
+            job("linux-x64-gnu perf 1/7", 1, Ended::Success),
+            job("linux-x64-gnu perf 2/7", 1, Ended::Success),
+            job("linux-x64-gnu perf 3/7", 1, Ended::Success),
+            job("linux-x64-gnu perf 4/7", 1, Ended::NotRun),
+            job("linux-x64-gnu perf 5/7", 1, Ended::Success),
+            job("linux-x64-gnu perf 6/7", 1, Ended::Success),
+            job("linux-x64-gnu perf 7/7", 1, Ended::Success),
+        ],
+    )]
     fn skipped_or_cancelled_owned_job_never_produces_green(
         #[case] cell: Cell,
         #[case] jobs: Vec<Job>,
     ) {
         assert_eq!(run_state(cell, &jobs), Some(State::Failed));
+    }
+
+    #[test]
+    fn all_seven_perf_shards_passing_produces_green() {
+        let mut jobs = vec![
+            job("linux-arm64-gnu build", 1, Ended::Success),
+            job("linux-arm64-gnu", 1, Ended::Success),
+        ];
+        for shard in 1..=7 {
+            jobs.push(job(
+                &format!("linux-arm64-gnu perf {shard}/7"),
+                1,
+                Ended::Success,
+            ));
+        }
+
+        assert_eq!(run_state(Cell::LinuxArm64Gnu, &jobs), Some(State::Green));
     }
 
     #[test]

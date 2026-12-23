@@ -48,6 +48,7 @@ use goodfetch_protocol::browser_cache::{
 };
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::ProductVersion;
+use goodfetch_protocol::page::{Asked, ExtractorName, FormatsRequest};
 use goodfetch_protocol::plugin::PluginManifest;
 use goodfetch_protocol::run::{PluginConfinement, PluginForm};
 use goodfetch_protocol::settings::COLLIE_ENGINE_PATH_VARIABLE;
@@ -149,6 +150,54 @@ fn install_proxy_tcp_extractor(home: &Path, endpoint_url: &str) {
     fs::write(bundle.join("goodfetch-plugin.json"), manifest.to_string()).unwrap();
 }
 
+/// Installs a `network_level = "none"` Extractor Plugin in `home`'s Plugin
+/// store and allows it in Operator policy. Tests that exercise `plugin-shim`
+/// resolution without testing `proxy_tcp` network isolation use this so they
+/// run without needing unprivileged user namespaces on hosts where AppArmor
+/// restricts them.
+fn install_none_extractor(home: &Path) {
+    let policy = HomeLayout::of(home).operator_policy();
+    fs::create_dir_all(policy.parent().unwrap()).unwrap();
+    fs::write(
+        &policy,
+        "version = \"0.1\"\n\n[settings.plugins.scripted]\nallow = true\n",
+    )
+    .unwrap();
+    let bundle = home.join("plugins").join("scripted").join("1.0.0");
+    fs::create_dir_all(&bundle).unwrap();
+    let scripted = tools()
+        .unwrap()
+        .path(Tool::ScriptedPlugin)
+        .unwrap()
+        .to_owned();
+    fs::copy(scripted, bundle.join("plugin")).unwrap();
+    let hello_result = hello(&json!([{ "kind": "extract", "capabilities": [] }]));
+    let script = json!({
+        "hello": hello_result,
+        "answers": {
+            "extract.content": {
+                "result": {
+                    "title": "Offline",
+                    "text": "offline",
+                    "markdown": "offline",
+                    "metadata": {},
+                }
+            }
+        }
+    });
+    fs::write(bundle.join("script.json"), script.to_string()).unwrap();
+    let manifest = json!({
+        "manifest_version": "0.1",
+        "name": "scripted",
+        "version": "1.0.0",
+        "kinds": ["extract"],
+        "protocol": { "min": "0.1", "max": "0.1" },
+        "entrypoint": "plugin",
+        "network_level": "none",
+    });
+    fs::write(bundle.join("goodfetch-plugin.json"), manifest.to_string()).unwrap();
+}
+
 /// A linked Rust engine finds `plugin-shim` through
 /// `GOODFETCH_COLLIE_ENGINE_PATH` and confines a `proxy_tcp` Plugin the same
 /// as an Attached engine: both deliver a per-instance `HTTP_PROXY` loopback
@@ -223,24 +272,22 @@ fn linked_engine_finds_shim_via_env_var_and_confines_proxy_tcp_like_attached() {
         .unwrap();
         let run = collie.start().await.unwrap();
         let page = run
-            .call("run.new_page")
-            .params(json!({
-                "run_id": run.id(),
-                "settings": { "content": { "extractor": "scripted" } }
-            }))
+            .new_page()
+            .settings(goodfetch_collie::settings::Settings::new().set(
+                goodfetch_collie::settings::content::EXTRACTOR,
+                ExtractorName::new("scripted").unwrap(),
+            ))
             .await
             .unwrap();
-        let page_id = page["page_id"].as_str().unwrap().to_owned();
-        run.call("page.goto")
-            .params(json!({ "page_id": page_id, "url": linked_url }))
+        page.goto(&linked_url).await.unwrap();
+        let formats = page
+            .formats(FormatsRequest {
+                text: Some(Asked),
+                ..FormatsRequest::default()
+            })
             .await
             .unwrap();
-        let formats = run
-            .call("page.formats")
-            .params(json!({ "page_id": page_id, "formats": { "text": true } }))
-            .await
-            .unwrap();
-        let text = formats["text"].as_str().unwrap().to_owned();
+        let text = formats.into_inner().text.unwrap_or_default();
         let report = run.finish().await.unwrap();
         collie.close().await.unwrap();
         (text, report)
@@ -277,14 +324,8 @@ fn linked_engine_finds_shim_via_env_var_and_confines_proxy_tcp_like_attached() {
 /// Covers: `story:7-107`, `error:artifact_unavailable_offline`
 #[test]
 fn linked_engine_offline_without_env_var_fails_with_artifact_unavailable_offline() {
-    if !require_user_namespaces(
-        "linked_engine_offline_without_env_var_fails_with_artifact_unavailable_offline",
-    ) {
-        return;
-    }
-
     let env = TestEnv::new();
-    install_proxy_tcp_extractor(env.home(), "http://127.0.0.1:18080/");
+    install_none_extractor(env.home());
     let pg = ProvingGround::start(&env, SEED).unwrap();
     let cache = browser_cache(&env).unwrap();
     env.user_configuration(&pg.description().reaching());
@@ -310,21 +351,19 @@ fn linked_engine_offline_without_env_var_fails_with_artifact_unavailable_offline
             .await
             .unwrap();
         let page = run
-            .call("run.new_page")
-            .params(json!({
-                "run_id": run.id(),
-                "settings": { "content": { "extractor": "scripted" } }
-            }))
+            .new_page()
+            .settings(goodfetch_collie::settings::Settings::new().set(
+                goodfetch_collie::settings::content::EXTRACTOR,
+                ExtractorName::new("scripted").unwrap(),
+            ))
             .await
             .unwrap();
-        let page_id = page["page_id"].as_str().unwrap().to_owned();
-        run.call("page.goto")
-            .params(json!({ "page_id": page_id, "url": url }))
-            .await
-            .unwrap();
-        let failed = run
-            .call("page.formats")
-            .params(json!({ "page_id": page_id, "formats": { "text": true } }))
+        page.goto(&url).await.unwrap();
+        let failed = page
+            .formats(FormatsRequest {
+                text: Some(Asked),
+                ..FormatsRequest::default()
+            })
             .await
             .expect_err("offline linked engine without shim must refuse");
         run.finish().await.unwrap();

@@ -842,6 +842,21 @@ fn cell_not_run_or_failed_without_a_failed_test_step_is_not_green_yet() {
         ran("linux-x64-gnu docs-site 2/8", "ubuntu-24.04", "2026-10-18", 0, "cancelled"),
     ],
 )]
+#[case::cancelled_before_start_perf_shard(
+    "linux-x64-gnu",
+    vec![
+        ran("linux-x64-gnu build", "ubuntu-24.04", "2026-10-18", 20, "success"),
+        ran("linux-x64-gnu", "ubuntu-24.04", "2026-10-18", 30, "success"),
+        ran("linux-x64-gnu asan", "ubuntu-24.04", "2026-10-18", 25, "success"),
+        ran("linux-x64-gnu perf 1/7", "ubuntu-24.04", "2026-10-18", 15, "success"),
+        ran("linux-x64-gnu perf 2/7", "ubuntu-24.04", "2026-10-18", 15, "success"),
+        ran("linux-x64-gnu perf 3/7", "ubuntu-24.04", "2026-10-18", 15, "success"),
+        ran("linux-x64-gnu perf 4/7", "ubuntu-24.04", "2026-10-18", 0, "cancelled"),
+        ran("linux-x64-gnu perf 5/7", "ubuntu-24.04", "2026-10-18", 15, "success"),
+        ran("linux-x64-gnu perf 6/7", "ubuntu-24.04", "2026-10-18", 15, "success"),
+        ran("linux-x64-gnu perf 7/7", "ubuntu-24.04", "2026-10-18", 15, "success"),
+    ],
+)]
 fn skipped_or_cancelled_split_job_fails_verdict(
     #[case] expected_failed_cell: &str,
     #[case] replacement_jobs: Vec<Job>,

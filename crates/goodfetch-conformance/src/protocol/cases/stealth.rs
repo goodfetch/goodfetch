@@ -15,7 +15,7 @@
 use std::net::TcpStream;
 use std::time::Duration;
 
-use goodfetch_protocol::page::lend::PAGE_LEND;
+use goodfetch_protocol::page::lend::{CDP_ENDPOINT_CLOSE, PAGE_LEND};
 use goodfetch_protocol::page::{PAGE_GOTO, PageId};
 use serde_json::{Value, json};
 use tungstenite::client::IntoClientRequest as _;
@@ -258,13 +258,10 @@ const LENT_MAIN_SURFACES: [&str; 6] = [
 ];
 
 /// A Lent page keeps its identity after a library attaches, mutates overrides,
-/// and detaches — in `standard`, and in `stealth` (`basic`) when
-/// `stealth.allow_runtime` opts in, while `stealth` without
-/// `stealth.allow_runtime` refuses `page.lend` (ADRs 0021, 0089; #921).
-#[expect(
-    clippy::too_many_lines,
-    reason = "verifies standard lend, stealth refusal without allow_runtime, and stealth basic lend/detach probe consistency"
-)]
+/// and detaches via `Browser.close` or `cdp_endpoint.close` — in `standard`,
+/// and in `stealth` (`basic`) when `stealth.allow_runtime` opts in, while
+/// `stealth` without `stealth.allow_runtime` refuses `page.lend` (ADRs 0021,
+/// 0089; #921).
 fn lent_page_keeps_identity(
     connection: &mut Connection,
     site: &Site,
@@ -292,142 +289,225 @@ fn lent_page_keeps_identity(
         ("`standard`", "conformance-stealth-lent-standard", None),
         ("`basic`", "conformance-stealth-lent-basic", Some("basic")),
     ] {
-        let mut settings = json!({
-            "tls": { "accept_invalid_certs": { HOST: null, FRAME_HOST: null } },
-        });
-        if let Some(method) = stealth {
-            settings["browser"] = json!({ "access_mode": "stealth", "headless": true });
-            settings["stealth"] = json!({
-                "fingerprint_method": method,
-                "human_input": false,
-                "allow_runtime": true,
-            });
-        }
-        start_run(connection, site, run_id, &settings, checks)?;
-        let Some(page) = new_page(connection, run_id, checks)? else {
-            finish_run(connection, run_id)?;
-            continue;
-        };
+        probe_lent_session(connection, site, &url, (label, run_id, stealth), checks)?;
+    }
+    Ok(())
+}
 
-        let Some(before) = probe_existing_page(
-            connection,
-            site,
-            &page.page_id,
-            &url,
-            label,
-            "before",
-            true,
-            checks,
-        )?
-        else {
-            finish_run(connection, run_id)?;
-            continue;
-        };
+/// How an external CDP attach on a Lent page ends.
+#[derive(Clone, Copy)]
+enum DetachVia {
+    BrowserClose,
+    EndpointClose,
+}
 
-        // Lend the page, connect as an external CDP client, mutate overrides, and detach.
-        let lent = connection.call(PAGE_LEND.name, &json!({ "page_id": page.page_id }))?;
-        let lent_url = lent["result"]["url"].as_str().map(ToOwned::to_owned);
-        let lent_auth = lent["result"]["headers"]["Authorization"]
-            .as_str()
-            .map(ToOwned::to_owned);
-        checks.check(
-            format!("a {label} Session's page can be lent"),
-            lent_url.is_some() && lent_auth.is_some(),
-        );
-        let attached_and_detached = match (lent_url, lent_auth) {
-            (Some(ws_url), Some(auth)) => attach_mutate_and_detach(&ws_url, &auth).is_ok(),
-            _ => false,
-        };
-        checks.check(
-            format!("an external CDP client attaches to the {label} Lent page, mutates overrides, and detaches"),
-            attached_and_detached,
-        );
-
-        let after = probe_existing_page(
-            connection,
-            site,
-            &page.page_id,
-            &url,
-            label,
-            "after",
-            false,
-            checks,
-        )?;
-        finish_run(connection, run_id)?;
-
-        let Some(after) = after else {
-            continue;
-        };
-
-        checks.check(
-            format!("every context of a {label} Lent page reports before detach"),
-            before.complete(),
-        );
-        checks.check(
-            format!("every per-navigation context of a {label} Lent page reports after detach"),
-            after.page_complete(),
-        );
-        for (phase, probed, contexts) in [
-            ("before", &before, CONTEXTS.as_slice()),
-            ("after", &after, PAGE_CONTEXTS.as_slice()),
-        ] {
+/// Lends `page_id`, connects an external CDP client to mutate overrides, and
+/// ends the attach via `detach`.
+fn lend_mutate_and_detach(
+    connection: &mut Connection,
+    page_id: &PageId,
+    label: &str,
+    detach: DetachVia,
+    checks: &mut Checks,
+) -> Result<(), Gone> {
+    let lent = connection.call(PAGE_LEND.name, &json!({ "page_id": page_id }))?;
+    let endpoint_id = lent["result"]["cdp_endpoint_id"]
+        .as_str()
+        .map(ToOwned::to_owned);
+    let lent_url = lent["result"]["url"].as_str().map(ToOwned::to_owned);
+    let lent_auth = lent["result"]["headers"]["Authorization"]
+        .as_str()
+        .map(ToOwned::to_owned);
+    match detach {
+        DetachVia::BrowserClose => {
             checks.check(
-                format!("no context of a {label} Lent page reads `navigator.webdriver` true {phase} detach"),
-                contexts
-                    .iter()
-                    .all(|context| probed.read(context, "webdriver") != Some("true")),
+                format!("a {label} Session's page can be lent"),
+                lent_url.is_some() && lent_auth.is_some(),
             );
-            let agents = probed.page_user_agents();
+            let detached = match (lent_url, lent_auth) {
+                (Some(ws_url), Some(auth)) => attach_mutate_and_detach(&ws_url, &auth).is_ok(),
+                _ => false,
+            };
             checks.check(
-                format!("no request or script of a {label} Lent page names `HeadlessChrome` {phase} detach"),
-                agents.iter().all(Option::is_some)
-                    && agents
-                        .iter()
-                        .flatten()
-                        .chain(&probed.user_agents)
-                        .all(|agent| !agent.contains("HeadlessChrome")),
-            );
-            let main = agents.first().cloned().flatten();
-            checks.check(
-                format!("a {label} Lent page's contexts and requests agree on one user agent {phase} detach"),
-                main.is_some()
-                    && !probed.user_agents.is_empty()
-                    && agents.iter().all(|agent| *agent == main)
-                    && probed
-                        .user_agents
-                        .iter()
-                        .all(|agent| Some(agent) == main.as_ref()),
+                format!("an external CDP client attaches to the {label} Lent page, mutates overrides, and detaches"),
+                detached,
             );
         }
-
-        checks.check(
-            format!("a {label} Lent page keeps its user agent after detach and never shows the library's override"),
-            before.read("/", "user_agent") == after.read("/", "user_agent")
-                && after
-                    .read("/", "user_agent")
-                    .is_some_and(|ua| !ua.contains("LibraryMutated")),
-        );
-
-        if stealth.is_some() {
+        DetachVia::EndpointClose => {
             checks.check(
-                format!("a {label} Lent page keeps every Identity profile surface after a library detaches"),
-                LENT_MAIN_SURFACES
-                    .iter()
-                    .all(|surface| {
-                        before.read("/", surface).is_some()
-                            && before.read("/", surface) == after.read("/", surface)
-                    }),
+                format!("a {label} Session's page can be lent again for `cdp_endpoint.close`"),
+                endpoint_id.is_some() && lent_url.is_some() && lent_auth.is_some(),
             );
+            let ws = match (lent_url, lent_auth) {
+                (Some(ws_url), Some(auth)) => attach_and_mutate(&ws_url, &auth).ok(),
+                _ => None,
+            };
             checks.check(
-                format!("every per-navigation context of a {label} Lent page still agrees on time zone and core count after detach"),
-                after.page_agree_on("time_zone")
-                    && after.page_agree_on("hardware_concurrency")
-                    && after.read("/", "time_zone") == before.read("/", "time_zone")
-                    && after.read("/", "hardware_concurrency") == before.read("/", "hardware_concurrency"),
+                format!("an external CDP client attaches to the {label} Lent page and mutates overrides before `cdp_endpoint.close`"),
+                ws.is_some(),
             );
+            if let Some(cdp_endpoint_id) = endpoint_id {
+                let closed = connection.call(
+                    CDP_ENDPOINT_CLOSE.name,
+                    &json!({ "cdp_endpoint_id": cdp_endpoint_id }),
+                )?;
+                checks.check(
+                    format!("`cdp_endpoint.close` ends the {label} Lent page's attach"),
+                    closed.get("result").is_some(),
+                );
+            }
+            drop(ws);
         }
     }
     Ok(())
+}
+
+/// Runs one Lent page session (`standard` or `basic`), mutating overrides from
+/// an external CDP client and verifying identity restoration after both
+/// `Browser.close` and `cdp_endpoint.close`.
+fn probe_lent_session(
+    connection: &mut Connection,
+    site: &Site,
+    url: &str,
+    (label, run_id, stealth): (&str, &str, Option<&str>),
+    checks: &mut Checks,
+) -> Result<(), Gone> {
+    let mut settings = json!({
+        "tls": { "accept_invalid_certs": { HOST: null, FRAME_HOST: null } },
+    });
+    if let Some(method) = stealth {
+        settings["browser"] = json!({ "access_mode": "stealth", "headless": true });
+        settings["stealth"] = json!({
+            "fingerprint_method": method,
+            "human_input": false,
+            "allow_runtime": true,
+        });
+    }
+    start_run(connection, site, run_id, &settings, checks)?;
+    let Some(page) = new_page(connection, run_id, checks)? else {
+        return finish_run(connection, run_id);
+    };
+    let Some(before) = probe_existing_page(
+        connection,
+        site,
+        &page.page_id,
+        url,
+        label,
+        "before",
+        true,
+        checks,
+    )?
+    else {
+        return finish_run(connection, run_id);
+    };
+    checks.check(
+        format!("every context of a {label} Lent page reports before detach"),
+        before.complete(),
+    );
+    check_probed_identity(label, "before", &before, CONTEXTS.as_slice(), checks);
+
+    for (detach, phase) in [
+        (DetachVia::BrowserClose, "after"),
+        (DetachVia::EndpointClose, "after cdp_endpoint.close"),
+    ] {
+        lend_mutate_and_detach(connection, &page.page_id, label, detach, checks)?;
+        if let Some(after) = probe_existing_page(
+            connection,
+            site,
+            &page.page_id,
+            url,
+            label,
+            phase,
+            false,
+            checks,
+        )? {
+            check_restored_after_detach(label, phase, stealth.is_some(), &before, &after, checks);
+        }
+    }
+    finish_run(connection, run_id)
+}
+
+/// Checks webdriver, `HeadlessChrome` absence, and UA agreement for one probe phase.
+fn check_probed_identity(
+    label: &str,
+    phase: &str,
+    probed: &Probed,
+    contexts: &[&str],
+    checks: &mut Checks,
+) {
+    checks.check(
+        format!(
+            "no context of a {label} Lent page reads `navigator.webdriver` true {phase} detach"
+        ),
+        contexts
+            .iter()
+            .all(|context| probed.read(context, "webdriver") != Some("true")),
+    );
+    let agents = probed.page_user_agents();
+    checks.check(
+        format!(
+            "no request or script of a {label} Lent page names `HeadlessChrome` {phase} detach"
+        ),
+        agents.iter().all(Option::is_some)
+            && agents
+                .iter()
+                .flatten()
+                .chain(&probed.user_agents)
+                .all(|agent| !agent.contains("HeadlessChrome")),
+    );
+    let main = agents.first().cloned().flatten();
+    checks.check(
+        format!(
+            "a {label} Lent page's contexts and requests agree on one user agent {phase} detach"
+        ),
+        main.is_some()
+            && !probed.user_agents.is_empty()
+            && agents.iter().all(|agent| *agent == main)
+            && probed
+                .user_agents
+                .iter()
+                .all(|agent| Some(agent) == main.as_ref()),
+    );
+}
+
+/// Checks that a Lent page restored its original identity after detach.
+fn check_restored_after_detach(
+    label: &str,
+    phase: &str,
+    is_stealth: bool,
+    before: &Probed,
+    after: &Probed,
+    checks: &mut Checks,
+) {
+    checks.check(
+        format!("every per-navigation context of a {label} Lent page reports {phase} detach"),
+        after.page_complete(),
+    );
+    check_probed_identity(label, phase, after, PAGE_CONTEXTS.as_slice(), checks);
+    checks.check(
+        format!("a {label} Lent page keeps its user agent {phase} detach and never shows the library's override"),
+        before.read("/", "user_agent") == after.read("/", "user_agent")
+            && after
+                .read("/", "user_agent")
+                .is_some_and(|ua| !ua.contains("LibraryMutated")),
+    );
+    if is_stealth {
+        checks.check(
+            format!("a {label} Lent page keeps every Identity profile surface {phase} detach"),
+            LENT_MAIN_SURFACES.iter().all(|surface| {
+                before.read("/", surface).is_some()
+                    && before.read("/", surface) == after.read("/", surface)
+            }),
+        );
+        checks.check(
+            format!("every per-navigation context of a {label} Lent page still agrees on time zone and core count {phase} detach"),
+            after.page_agree_on("time_zone")
+                && after.page_agree_on("hardware_concurrency")
+                && after.read("/", "time_zone") == before.read("/", "time_zone")
+                && after.read("/", "hardware_concurrency")
+                    == before.read("/", "hardware_concurrency"),
+        );
+    }
 }
 
 /// Navigates `page_id` to `url` and collects the consistency probe observations
@@ -480,13 +560,13 @@ fn probe_existing_page(
 }
 
 /// Connects to the Lent page's WebSocket endpoint, attaches to its target,
-/// enables `Runtime` and overrides UA + screen metrics, then ends the attach
-/// via `Browser.close`.
+/// enables `Runtime`, and mutates UA + screen metrics, returning the open
+/// WebSocket so the caller can detach via `Browser.close` or `cdp_endpoint.close`.
 #[expect(
     clippy::disallowed_types,
     reason = "conformance case connects as an external CDP library to the Lent page's loopback WebSocket (ADR 0089)"
 )]
-fn attach_mutate_and_detach(ws_url: &str, auth_header: &str) -> Result<(), String> {
+fn attach_and_mutate(ws_url: &str, auth_header: &str) -> Result<WebSocket<TcpStream>, String> {
     let mut request = ws_url.into_client_request().map_err(|e| e.to_string())?;
     request.headers_mut().insert(
         "Authorization",
@@ -542,6 +622,13 @@ fn attach_mutate_and_detach(ws_url: &str, auth_header: &str) -> Result<(), Strin
             "screenHeight": 317,
         }),
     )?;
+    Ok(ws)
+}
+
+/// Connects to the Lent page's WebSocket endpoint, mutates overrides, and ends
+/// the attach via `Browser.close`.
+fn attach_mutate_and_detach(ws_url: &str, auth_header: &str) -> Result<(), String> {
+    let mut ws = attach_and_mutate(ws_url, auth_header)?;
     let close = ws_cdp_call(&mut ws, 6, None, "Browser.close", &json!({}))?;
     if !close["error"].is_null() {
         return Err(format!("Browser.close failed: {close}"));

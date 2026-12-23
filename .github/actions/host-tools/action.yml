@@ -56,6 +56,60 @@ runs:
         New-Item -ItemType Junction -Path target -Target $folder.FullName | Out-Null
         Write-Output "target is a junction to $($folder.FullName) on the Dev Drive."
 
+    # On hosted Windows runners (`windows-2025`), `C:` has only ~41 GB free even
+    # after pruning preinstalled SDKs while `D:` (NTFS) has ~219 GB free. Keep
+    # `target/` on the ReFS Dev Drive (`D:\dev_drive.vhdx`, mounted as
+    # `$env:DEV_DRIVE`), and redirect temporary folders (including `nextest`'s
+    # multi-GB archive extraction and `TestEnv` scratch/browser profiles) and
+    # non-Cargo tool caches onto `D:` NTFS when `D:` has more free space than
+    # `C:`. Using `D:` NTFS (rather than the ReFS Dev Drive) keeps standard
+    # NTFS ACL semantics for `AppContainer` tests and avoids competing with
+    # `target/` for the VHDX cap, while leaving `CARGO_HOME`/`RUSTUP_HOME` on
+    # `C:` where preinstalled `rustup` shims and `Swatinem/rust-cache` expect
+    # them.
+    - name: Redirect Windows temp and caches to D drive
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: | # zizmor: ignore[github-env] only fixed D:\ temp and cache paths are written
+        $ErrorActionPreference = 'Stop'
+        $cDrive = Get-PSDrive -Name C -PSProvider FileSystem -ErrorAction SilentlyContinue
+        $dDrive = Get-PSDrive -Name D -PSProvider FileSystem -ErrorAction SilentlyContinue
+        if (-not $dDrive -or $null -eq $dDrive.Free -or ($cDrive -and $null -ne $cDrive.Free -and $dDrive.Free -le $cDrive.Free)) {
+          Write-Output 'Keeping default Windows temp and cache paths (D: absent or not larger than C:).'
+          exit 0
+        }
+
+        $tempDir = 'D:\gf-temp'
+        $cacheRoot = 'D:\gf-cache'
+        $dirs = [ordered]@{
+          TEMP                                   = $tempDir
+          TMP                                    = $tempDir
+          TMPDIR                                 = $tempDir
+          PLAYWRIGHT_BROWSERS_PATH               = (Join-Path $cacheRoot 'ms-playwright')
+          UV_CACHE_DIR                           = (Join-Path $cacheRoot 'uv')
+          UV_PYTHON_INSTALL_DIR                  = (Join-Path $cacheRoot 'uv-python')
+          pnpm_config_store_dir                  = (Join-Path $cacheRoot 'pnpm-store')
+          pnpm_config_cache_dir                  = (Join-Path $cacheRoot 'pnpm-cache')
+          npm_config_cache                       = (Join-Path $cacheRoot 'npm-cache')
+          GOODFETCH_CHROME_FOR_TESTING_DOWNLOADS = (Join-Path $cacheRoot 'goodfetch\chrome-for-testing')
+          GOODFETCH_CLAUDE_CODE_DOWNLOADS        = (Join-Path $cacheRoot 'goodfetch\claude-code')
+          GOODFETCH_TOXIPROXY_DOWNLOADS          = (Join-Path $cacheRoot 'goodfetch\toxiproxy')
+          GOODFETCH_LYCHEE_DOWNLOADS             = (Join-Path $cacheRoot 'goodfetch\lychee')
+        }
+        $alwaysOverride = @('TEMP', 'TMP', 'TMPDIR')
+        foreach ($entry in $dirs.GetEnumerator()) {
+          $name = $entry.Key
+          $path = $entry.Value
+          if (($alwaysOverride -notcontains $name) -and (-not [string]::IsNullOrWhiteSpace([System.Environment]::GetEnvironmentVariable($name)))) {
+            continue
+          }
+          New-Item -ItemType Directory -Force -Path $path | Out-Null
+          Add-Content -Path $env:GITHUB_ENV -Value "$name=$path"
+        }
+        $dFreeGb = [math]::Round($dDrive.Free / 1GB, 1)
+        $cFreeGb = if ($cDrive -and $null -ne $cDrive.Free) { [math]::Round($cDrive.Free / 1GB, 1) } else { 0 }
+        Write-Output "Redirected Windows temp ($tempDir) and caches ($cacheRoot) onto D: (${dFreeGb} GB free vs C: ${cFreeGb} GB free)."
+
     # BoringSSL's assembly (`btls-sys`) needs NASM on Windows (matching
     # `ci/windows/Containerfile`).
     - name: Install NASM for BoringSSL

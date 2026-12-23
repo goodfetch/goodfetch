@@ -288,18 +288,29 @@ pub(crate) fn evaluate_calm_probe(
     breaches
 }
 
+/// Sampling window for `/proc/stat` and `/proc/diskstats` deltas in
+/// [`sample_host_calm`].
+///
+/// Linux `/proc/diskstats` `io_ticks` advances at kernel jiffy granularity
+/// (`HZ=100` -> 10 ms, `HZ=250` -> 4 ms), so a 50 ms window quantizes 1–2
+/// ticks of background journal or page-cache activity into 12%–20% disk busy
+/// (> `10.0%`) on a calm host. A 500 ms window keeps single-tick quantization
+/// at or below 2% without changing any [`CalmThresholds`] limit.
+#[cfg(any(target_os = "linux", test))]
+const HOST_CALM_SAMPLE_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+
 #[cfg(target_os = "linux")]
 #[expect(
     clippy::unnecessary_wraps,
     reason = "same signature as non-Linux targets, which return None without /proc telemetry"
 )]
 fn sample_host_calm() -> Option<HostCalmProbe> {
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     let before_stat = std::fs::read_to_string("/proc/stat").ok();
     let before_disk = read_disk_io_ms();
     let started = Instant::now();
-    std::thread::sleep(Duration::from_millis(50));
+    std::thread::sleep(HOST_CALM_SAMPLE_WINDOW);
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     let after_stat = std::fs::read_to_string("/proc/stat").ok();
     let after_disk = read_disk_io_ms();
@@ -625,5 +636,53 @@ mod tests {
         assert!(
             (compute_disk_busy_percent(&d_before, &d_after, 50.0).unwrap() - 50.0).abs() < 1e-9
         );
+    }
+
+    #[test]
+    fn calm_sample_window_prevents_single_jiffy_disk_busy_false_positive() {
+        let window_ms = HOST_CALM_SAMPLE_WINDOW.as_secs_f64() * 1000.0;
+        let thresholds = CalmThresholds::default();
+
+        // Linux `/proc/diskstats` `io_ticks` advances in kernel jiffy steps
+        // (`HZ=100` -> 10 ms, `HZ=250` -> 4 ms). One jiffy of background
+        // journal/page-cache I/O during the sample window must not quantize
+        // above `max_disk_busy_percent` (10.0%) on an otherwise calm host.
+        let mut before = std::collections::BTreeMap::new();
+        before.insert("sda".to_owned(), 1_000);
+        let mut after_single_jiffy = std::collections::BTreeMap::new();
+        after_single_jiffy.insert("sda".to_owned(), 1_010);
+
+        let single_jiffy_busy =
+            compute_disk_busy_percent(&before, &after_single_jiffy, window_ms).unwrap();
+        let calm_probe = HostCalmProbe {
+            cpu_idle_percent: Some(99.0),
+            cpu_psi_some_avg10: Some(0.1),
+            memory_psi_some_avg10: Some(0.0),
+            memory_available_percent: Some(90.0),
+            io_psi_some_avg10: Some(0.1),
+            disk_busy_percent: Some(single_jiffy_busy),
+            thermal_throttled: false,
+        };
+        assert_eq!(
+            evaluate_calm_probe(&calm_probe, &thresholds),
+            Vec::<String>::new(),
+            "10 ms single-jiffy disk tick over {HOST_CALM_SAMPLE_WINDOW:?} quantized to {single_jiffy_busy:.1}%"
+        );
+
+        // Sustained disk load exceeding 10% over the same window still fails closed
+        // without loosening `CalmThresholds::default().max_disk_busy_percent`.
+        let window_whole_ms = u64::try_from(HOST_CALM_SAMPLE_WINDOW.as_millis()).unwrap();
+        let sustained_io_ms = (window_whole_ms * 12).div_ceil(100);
+        let mut after_sustained = std::collections::BTreeMap::new();
+        after_sustained.insert("sda".to_owned(), 1_000 + sustained_io_ms);
+        let sustained_busy =
+            compute_disk_busy_percent(&before, &after_sustained, window_ms).unwrap();
+        let busy_probe = HostCalmProbe {
+            disk_busy_percent: Some(sustained_busy),
+            ..calm_probe
+        };
+        let breaches = evaluate_calm_probe(&busy_probe, &thresholds);
+        assert_eq!(breaches.len(), 1, "{breaches:?}");
+        assert!(breaches[0].contains("disk busy"), "{breaches:?}");
     }
 }

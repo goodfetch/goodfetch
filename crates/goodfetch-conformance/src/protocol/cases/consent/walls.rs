@@ -465,8 +465,8 @@ pub(super) fn offered(
 }
 
 /// A run that widens `consent.domains` is refused with `setting_locked`;
-/// `consent.on_wall: ask` opens no page, `capability_unavailable`, until
-/// the Human pause takes a person's answer.
+/// `consent.on_wall: ask` opens a page and raises a Human pause naming the
+/// domain on a consent wall (ADR 0048, ticket #2380).
 pub(super) fn settings(
     connection: &mut Connection,
     site: &Site,

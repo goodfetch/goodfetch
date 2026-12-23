@@ -7,15 +7,17 @@
 )]
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
-use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 
 use goodfetch_protocol::catalog::{PROTOCOL_VERSION, Product};
 use goodfetch_protocol::cli::{ATTACHED_ENGINE, BROWSER_HOST};
 use goodfetch_protocol::page::browser_host::BrowserHostReady;
 use goodfetch_protocol::result_document::ResultDocument;
-use goodfetch_test_support::{BROWSERS_PATH_VARIABLE, JourneyRun, TestEnv, browser_cache};
+use goodfetch_test_support::{
+    BROWSERS_PATH_VARIABLE, JourneyRun, TestEnv, browser_cache, record_command_in,
+};
 use serde_json::{Value, json};
 
 const FOXHOUND: &str = env!("CARGO_BIN_EXE_goodfetch-foxhound");
@@ -24,6 +26,9 @@ const TEST_TOKEN: &str = "j057-browser-host-test-token-not-a-secret";
 struct HostGuard {
     child: Child,
     ready: BrowserHostReady,
+    record_folder: PathBuf,
+    arguments: Vec<String>,
+    recorded: bool,
 }
 
 impl HostGuard {
@@ -34,13 +39,19 @@ impl HostGuard {
         token_path: &Path,
         extra: &[&str],
     ) -> Self {
+        let mut arguments = vec![
+            BROWSER_HOST.to_owned(),
+            "--listen".to_owned(),
+            "127.0.0.1:0".to_owned(),
+            "--token-file".to_owned(),
+            token_path.display().to_string(),
+        ];
+        arguments.extend(extra.iter().map(|arg| (*arg).to_owned()));
         let mut child = Command::new(executable)
             .env_clear()
             .envs(env.env())
             .env(BROWSERS_PATH_VARIABLE, browsers)
-            .args([BROWSER_HOST, "--listen", "127.0.0.1:0", "--token-file"])
-            .arg(token_path)
-            .args(extra)
+            .args(&arguments)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -58,15 +69,40 @@ impl HostGuard {
             let mut sink = String::new();
             let _ = reader.read_to_string(&mut sink);
         });
-        Self { child, ready }
+        Self {
+            child,
+            ready,
+            record_folder: env.folder().to_path_buf(),
+            arguments,
+            recorded: false,
+        }
+    }
+
+    fn finish(mut self) -> ExitStatus {
+        let status = self.child.wait().unwrap();
+        record_command_in(&self.record_folder, &self.arguments, status.code()).unwrap();
+        self.recorded = true;
+        status
     }
 }
 
 impl Drop for HostGuard {
     fn drop(&mut self) {
-        if matches!(self.child.try_wait(), Ok(None)) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        let status = match self.child.try_wait() {
+            Ok(Some(status)) => Some(status),
+            Ok(None) => {
+                let _ = self.child.kill();
+                self.child.wait().ok()
+            }
+            Err(_) => None,
+        };
+        if !self.recorded {
+            let _ = record_command_in(
+                &self.record_folder,
+                &self.arguments,
+                status.and_then(|s| s.code()),
+            );
+            self.recorded = true;
         }
     }
 }
@@ -230,8 +266,8 @@ fn foxhound_cli() {
             let _ = client.call("session.close", &json!({ "session_id": sid }));
             let _ = client.call("run.finish", &json!({ "run_id": "j057-rendered" }));
             client.finish();
-            if let Some(mut host) = host_default.take() {
-                assert!(host.child.wait().unwrap().success());
+            if let Some(host) = host_default.take() {
+                assert!(host.finish().success());
             }
         },
     );
@@ -239,7 +275,7 @@ fn foxhound_cli() {
     run.step(
         "Verify `page.lend()` is refused when `--allow-raw-cdp` is omitted and succeeds when `--allow-raw-cdp` is passed, and that `egress.local_addresses` is refused with `local_address_unavailable`",
         |run| {
-            let mut host_raw = HostGuard::start(
+            let host_raw = HostGuard::start(
                 run.engine(),
                 &host_env,
                 &browsers,
@@ -285,7 +321,7 @@ fn foxhound_cli() {
                 .to_owned();
             let _ = client.call("run.finish", &json!({ "run_id": "j057-local-addr" }));
             client.finish();
-            assert!(host_raw.child.wait().unwrap().success());
+            assert!(host_raw.finish().success());
         },
     );
 

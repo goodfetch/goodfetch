@@ -132,7 +132,7 @@ fn default_politeness_obeys_robots_txt_keeps_one_in_flight_and_spaces_starts_by_
     });
 }
 
-/// Covers: `story:4-117`, `setting:politeness.domain.concurrency`, `setting:politeness.domain.delay`, `setting:politeness.backoff.enabled`, `setting:politeness.backoff.initial`, `setting:politeness.backoff.max`, `setting:site_preferences.respect_robots_txt`, `setting:site_preferences.robots_txt_user_agent`, `error:setting_unknown`
+/// Covers: `story:4-117`, `setting:politeness.domain.concurrency`, `setting:politeness.domain.delay`, `setting:politeness.backoff.enabled`, `setting:politeness.backoff.initial`, `setting:politeness.backoff.max`, `setting:site_preferences.respect_robots_txt`, `setting:site_preferences.robots_txt_user_agent`
 #[test]
 fn pressed_harder_values_appear_in_weakened_and_explain_settings_and_env_is_refused() {
     let env = TestEnv::new();

@@ -83,11 +83,19 @@ impl Older {
     /// fails here.
     fn of(name: &str, built: &Path) -> Self {
         let executable = older_engine(built);
-        let printed = cli(&TestEnv::new(), &executable)
+        let env = TestEnv::new();
+        let output = env
+            .process_command(&executable)
             .arg("--version")
-            .run()
-            .unwrap()
-            .stdout;
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}: {}",
+            executable.display(),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let printed = String::from_utf8(output.stdout).unwrap();
         let (product, version) = printed.trim().split_once(' ').unwrap();
         assert_eq!(product, name, "{}", executable.display());
         Self {

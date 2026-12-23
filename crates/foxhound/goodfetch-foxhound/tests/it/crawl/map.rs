@@ -576,23 +576,34 @@ fn map_paginates_with_priority_bare_origin_and_supports_cli() {
     );
     assert!(engine.finished());
 
-    // CLI `foxhound map <url> --sources sitemaps_only --json`.
+    // CLI `foxhound map <url> --sources sitemaps_only --json` and
+    // `foxhound crawl map <url> --sources sitemaps_only --json`.
     let settings_file = env.home().join("map-settings.json");
     std::fs::write(&settings_file, allow_local_settings().to_string()).unwrap();
-    let output = cli(&env, FOXHOUND)
-        .args([
-            "map",
-            &origin.url("/"),
-            "--sources",
-            "sitemaps_only",
-            "--settings",
-            settings_file.to_str().unwrap(),
-            "--json",
-        ])
-        .run()
-        .expect("run foxhound map");
-    assert_eq!(output.exit, Some(0), "map CLI failed: {output:?}");
-    let parsed: Value = serde_json::from_str(output.stdout.trim()).expect("valid json output");
-    assert_eq!(parsed["status"], json!("complete"));
-    assert_eq!(parsed["candidates"].as_array().unwrap().len(), 3);
+    let settings_arg = settings_file.to_str().unwrap();
+    let target_url = origin.url("/");
+    let assert_map_cli = |command_prefix: &[&str]| {
+        let output = cli(&env, FOXHOUND)
+            .args(command_prefix)
+            .args([
+                &target_url,
+                "--sources",
+                "sitemaps_only",
+                "--settings",
+                settings_arg,
+                "--json",
+            ])
+            .run()
+            .expect("run foxhound map");
+        assert_eq!(
+            output.exit,
+            Some(0),
+            "map CLI ({command_prefix:?}) failed: {output:?}"
+        );
+        let parsed: Value = serde_json::from_str(output.stdout.trim()).expect("valid json output");
+        assert_eq!(parsed["status"], json!("complete"));
+        assert_eq!(parsed["candidates"].as_array().unwrap().len(), 3);
+    };
+    assert_map_cli(&["map"]);
+    assert_map_cli(&["crawl", "map"]);
 }

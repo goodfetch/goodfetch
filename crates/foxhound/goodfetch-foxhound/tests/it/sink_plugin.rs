@@ -525,7 +525,7 @@ fn direct_sink_plugin_first_party_runs_by_default_and_third_party_requires_appro
 /// A hung `sink.deliver` fails with `deadline_exceeded` under
 /// `timeout.sink_write`, recorded in the Run's Plugin call trace.
 ///
-/// Covers: `story:7-235`, `error:deadline_exceeded`, `setting:timeout.sink_write`
+/// Covers: `story:7-235`, `setting:timeout.sink_write`
 #[test]
 fn hung_sink_deliver_times_out_under_timeout_sink_write() {
     let env = TestEnv::new();

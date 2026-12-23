@@ -5,7 +5,6 @@
 //! namespaces file is the one its catalog gives. `xtask codegen --check` reads
 //! both files without building the executable; this is where they are checked
 //! against it.
-//! Covers: command:command-line
 #![expect(
     clippy::disallowed_methods,
     reason = "integration test reads git HEAD to verify the embedded commit SHA"
@@ -27,6 +26,7 @@ const COMMAND_LINES: &str =
 /// The namespaces of the generated commands, which `xtask codegen` commits.
 const NAMESPACES: &str = include_str!("../../../../goodfetch-collie/generated/namespaces.rs");
 
+/// Covers: `command:command-line`
 #[test]
 fn the_committed_command_line_is_the_one_the_executable_prints() {
     let env = TestEnv::new();
@@ -65,27 +65,29 @@ fn foxhound_build_info_json_prints_all_required_fields_and_exits_early() {
     // `--build-info-json` exits before `identity` validates deployment
     // variables, builds clap, or touches `GOODFETCH_HOME`.
     let untouched_home = env.folder().join("untouched-home");
-    let output = cli(&env, FOXHOUND)
+    let output = env
+        .process_command(FOXHOUND)
         .env("GOODFETCH_HOME", &untouched_home)
         .env("GOODFETCH_UNKNOWN_EARLY_EXIT_CHECK", "1")
         .arg("--build-info-json")
-        .run()
+        .output()
         .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
 
-    assert_eq!(output.exit, Some(0), "{output}");
-    assert!(
-        output.stderr.is_empty(),
-        "expected empty stderr, got: {}",
-        output.stderr
-    );
     assert_eq!(
-        output.stdout.lines().count(),
+        output.status.code(),
+        Some(0),
+        "stdout={stdout}\nstderr={stderr}"
+    );
+    assert!(stderr.is_empty(), "expected empty stderr, got: {stderr}");
+    assert_eq!(
+        stdout.lines().count(),
         1,
-        "expected single-line JSON, got: {}",
-        output.stdout
+        "expected single-line JSON, got: {stdout}"
     );
 
-    let parsed: Value = serde_json::from_str(&output.stdout).unwrap();
+    let parsed: Value = serde_json::from_str(&stdout).unwrap();
     let object = parsed.as_object().expect("BuildInfo must be a JSON object");
     let keys: BTreeSet<&str> = object.keys().map(String::as_str).collect();
     assert_eq!(
@@ -152,10 +154,17 @@ fn foxhound_build_info_json_prints_all_required_fields_and_exits_early() {
 fn foxhound_build_info_json_with_extra_arguments_falls_through_to_cli_parser() {
     let env = TestEnv::new();
 
-    let output = cli(&env, FOXHOUND)
+    let output = env
+        .process_command(FOXHOUND)
         .args(["--build-info-json", "--extra"])
-        .run()
+        .output()
         .unwrap();
 
-    assert_eq!(output.exit, Some(2), "{output}");
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
 }

@@ -27,7 +27,7 @@ use goodfetch_protocol::page::browser_host::BrowserHostReady;
 use goodfetch_test_client::HomeLayout;
 use goodfetch_test_support::{
     BROWSERS_PATH_VARIABLE, ProvingGround, TestEnv, apparmor_restricts_user_namespaces,
-    browser_cache, cli, under_apparmor_restriction, under_default_seccomp,
+    browser_cache, cli, record_command, under_apparmor_restriction, under_default_seccomp,
 };
 use rstest::rstest;
 use serde_json::{Map, Value, json};
@@ -373,6 +373,7 @@ fn open_a_page_through_browser_host(
     let report = engine.ask(3, "run.finish", &json!({ "run_id": run_id }));
     let (_, client_stderr) = engine.finish_with_stderr();
     let status = host.wait().unwrap();
+    record_command(host_env, &[BROWSER_HOST], status.code()).unwrap();
     let host_stderr = stderr_thread.join().unwrap_or_default();
     assert!(
         status.success(),
@@ -545,6 +546,7 @@ fn browser_host_listen_refuses_to_start_when_operator_policy_is_invalid() {
         .arg(&token_path)
         .output()
         .unwrap();
+    record_command(&host_env, &[BROWSER_HOST], output.status.code()).unwrap();
 
     assert!(
         !output.status.success(),
@@ -659,6 +661,7 @@ fn browser_host_connect_refuses_launches_when_operator_policy_locks_sandbox_on_a
     );
     let (_, client_stderr) = engine.finish_with_stderr();
     let host_output = host.wait_with_output().unwrap();
+    record_command(&host_env, &[BROWSER_HOST], host_output.status.code()).unwrap();
     let host_stderr = String::from_utf8_lossy(&host_output.stderr);
 
     let error = &opened["error"]["data"];

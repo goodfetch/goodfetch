@@ -21,7 +21,8 @@ use goodfetch_engine::run_state::{RunState, RunStateOptions};
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_engine::transport::{self, ConnectionWriter, Network};
 use goodfetch_engine::{
-    CallContext, Channel, Composition, Contribution, Dependencies, Engine, Handler, Identity,
+    CallContext, CallError, Channel, Composition, Contribution, Dependencies, Engine, Handler,
+    Identity,
 };
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::{HELLO, ProductVersion};
@@ -137,7 +138,7 @@ async fn run_export_client(
     run_id: &str,
     format: ExportFormat,
     wall: Option<bool>,
-) {
+) -> Value {
     let (reader, mut writer) = dialer.connect().await.unwrap().split();
     let mut lines = BufReader::new(reader).lines();
     let hello = json!({
@@ -169,7 +170,6 @@ async fn run_export_client(
     )
     .await;
     let reply: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
-    assert!(reply.get("result").is_some(), "{reply}");
     send_json(
         &mut writer,
         json!({ "jsonrpc": "2.0", "id": "s", "method": "daemon.stop", "params": {} }),
@@ -179,19 +179,22 @@ async fn run_export_client(
     assert!(stopped.get("error").is_none(), "{stopped}");
     drop(lines);
     drop(writer);
+    reply
 }
 
 /// Runs `body` inside a real `CallContext` for `run.export` against a real
-/// on-disk run file created by `create_run_file`.
+/// on-disk run file created by `create_run_file`, returning the raw JSON-RPC
+/// reply to `run.export` so `CallError` refusals propagate through `rpc`.
 fn with_export_context<F, Fut>(
     run_id: &str,
     format: ExportFormat,
     wall: Option<bool>,
     rows: Vec<(i64, String, Option<String>)>,
     body: F,
-) where
+) -> Value
+where
     F: FnOnce(RunExportParams, CallContext, PathBuf) -> Fut + Send + 'static,
-    Fut: Future<Output = ()> + Send + 'static,
+    Fut: Future<Output = Result<(), CallError>> + Send + 'static,
 {
     let env = TestEnv::new();
     let rt = real_time_runtime();
@@ -214,7 +217,7 @@ fn with_export_context<F, Fut>(
                             async move {
                                 let run_id = params.run_id.clone();
                                 let fmt = params.format;
-                                body(params, context, run_file).await;
+                                body(params, context, run_file).await?;
                                 Ok(Export {
                                     export_id: ExportId::of(&run_id, 1, &"0".repeat(64)),
                                     format: fmt,
@@ -271,12 +274,13 @@ fn with_export_context<F, Fut>(
             http_listener: None,
         };
 
-        let (served, ()) = tokio::join!(
+        let (served, reply) = tokio::join!(
             engine.run_daemon(listener, dependencies, daemon_options),
             run_export_client(&dialer, &run_id_owned, format, wall)
         );
         assert!(matches!(served, DaemonEnd::Stopped), "{served:?}");
-    });
+        reply
+    })
 }
 
 fn numbered_rows(count: i64) -> Vec<(i64, String, Option<String>)> {
@@ -285,19 +289,23 @@ fn numbered_rows(count: i64) -> Vec<(i64, String, Option<String>)> {
         .collect()
 }
 
-fn assert_selection_changed(
-    outcome: Result<(u64, u64), EncodeFailure>,
-    expected_reason: ExportSelectionChangeReason,
-    expected_through: u64,
-) {
+fn extract_call_error(outcome: Result<(u64, u64), EncodeFailure>) -> CallError {
     let Err(EncodeFailure::Call(err)) = outcome else {
         panic!("expected export_selection_changed, got {outcome:?}");
     };
-    assert_eq!(err.code(), "export_selection_changed");
-    let details = Value::Object(err.details().unwrap().clone());
-    assert_eq!(details["reason"], json!(expected_reason), "{details}");
-    assert_eq!(details["through"], json!(expected_through), "{details}");
-    assert_eq!(details["dataset"], json!("books"), "{details}");
+    err
+}
+
+fn assert_selection_changed(
+    reply: &Value,
+    expected_reason: ExportSelectionChangeReason,
+    expected_through: u64,
+) {
+    let data = &reply["error"]["data"];
+    assert_eq!(data["code"], json!("export_selection_changed"), "{reply}");
+    assert_eq!(data["reason"], json!(expected_reason), "{reply}");
+    assert_eq!(data["through"], json!(expected_through), "{reply}");
+    assert_eq!(data["dataset"], json!("books"), "{reply}");
 }
 
 #[derive(Clone, Copy)]
@@ -318,7 +326,7 @@ enum HistoryMutation {
 #[case::already_read_page1(10)]
 #[case::unread_page4(990)]
 fn single_pass_export_fails_when_selected_row_removed_mid_export(#[case] delete_number: i64) {
-    with_export_context(
+    let reply = with_export_context(
         &format!("single-pass-del-{delete_number}"),
         ExportFormat::Jsonl,
         None,
@@ -379,9 +387,10 @@ fn single_pass_export_fails_when_selected_row_removed_mid_export(#[case] delete_
             };
 
             let (outcome, ()) = tokio::join!(encode_fut, driver);
-            assert_selection_changed(outcome, ExportSelectionChangeReason::RecordsRemoved, 1000);
+            Err(extract_call_error(outcome))
         },
     );
+    assert_selection_changed(&reply, ExportSelectionChangeReason::RecordsRemoved, 1000);
 }
 
 /// Removing a selected Record between Pass 1 (column discovery) and Pass 2
@@ -391,7 +400,7 @@ fn single_pass_export_fails_when_selected_row_removed_mid_export(#[case] delete_
 /// Covers: `operation:run.export`, `error:export_selection_changed`
 #[test]
 fn two_pass_export_fails_when_selected_row_removed_between_discovery_and_encoding() {
-    with_export_context(
+    let reply = with_export_context(
         "two-pass-del",
         ExportFormat::Csv,
         None,
@@ -436,12 +445,14 @@ fn two_pass_export_fails_when_selected_row_removed_between_discovery_and_encodin
             )
             .await;
 
-            assert_selection_changed(outcome, ExportSelectionChangeReason::RecordsRemoved, 5);
+            let err = extract_call_error(outcome);
             while let Some(part) = receiver.recv().await {
                 assert!(!matches!(part, Part::End));
             }
+            Err(err)
         },
     );
+    assert_selection_changed(&reply, ExportSelectionChangeReason::RecordsRemoved, 5);
 }
 
 /// Replacing the Run's source history (advancing epoch, swapping `instance_id`,
@@ -459,7 +470,7 @@ fn export_fails_with_history_replaced_when_source_history_changes(
     #[case] name: &str,
     #[case] mutation: HistoryMutation,
 ) {
-    with_export_context(
+    let reply = with_export_context(
         &format!("history-{name}"),
         ExportFormat::Csv,
         None,
@@ -519,12 +530,14 @@ fn export_fails_with_history_replaced_when_source_history_changes(
             )
             .await;
 
-            assert_selection_changed(outcome, ExportSelectionChangeReason::HistoryReplaced, 5);
+            let err = extract_call_error(outcome);
             while let Some(part) = receiver.recv().await {
                 assert!(!matches!(part, Part::End));
             }
+            Err(err)
         },
     );
+    assert_selection_changed(&reply, ExportSelectionChangeReason::HistoryReplaced, 5);
 }
 
 /// Mutating an integer field to a float between Pass 1 (column discovery) and
@@ -543,7 +556,7 @@ fn typed_export_pass2_content_type_drift_returns_history_replaced_without_panick
     #[case] row_count: i64,
 ) {
     let expected_through = u64::try_from(row_count).unwrap();
-    with_export_context(
+    let reply = with_export_context(
         &format!("typed-drift-{tag}"),
         format,
         None,
@@ -596,12 +609,13 @@ fn typed_export_pass2_content_type_drift_returns_history_replaced_without_panick
 
             let (outcome, saw_end) = tokio::join!(encode_fut, drain);
             assert!(!saw_end, "must never publish Part::End on pass-2 drift");
-            assert_selection_changed(
-                outcome,
-                ExportSelectionChangeReason::HistoryReplaced,
-                expected_through,
-            );
+            Err(extract_call_error(outcome))
         },
+    );
+    assert_selection_changed(
+        &reply,
+        ExportSelectionChangeReason::HistoryReplaced,
+        expected_through,
     );
 }
 
@@ -612,7 +626,7 @@ fn typed_export_pass2_content_type_drift_returns_history_replaced_without_panick
 /// Covers: `operation:run.export`
 #[test]
 fn harmless_append_above_bound_succeeds_and_excludes_later_record() {
-    with_export_context(
+    let reply = with_export_context(
         "append-above-bound",
         ExportFormat::Csv,
         None,
@@ -687,8 +701,10 @@ fn harmless_append_above_bound_succeeds_and_excludes_later_record() {
             assert!(!text.contains("beyond_bound"));
             assert!(!text.contains("Beyond"));
             assert_eq!(text.lines().count(), 1001); // 1 header + 1000 rows
+            Ok(())
         },
     );
+    assert!(reply.get("result").is_some(), "{reply}");
 }
 
 /// Selecting only Record 3 of 5 by Wall reports count 1 and `last_number` 3.
@@ -699,7 +715,7 @@ fn wall_selection_of_record_3_of_5_reports_count_1_and_last_number_3() {
     let mut five = numbered_rows(5);
     five[2].2 = Some(r#"{"kind":"paywall","vendor":"v"}"#.to_owned());
 
-    with_export_context(
+    let reply = with_export_context(
         "wall-3-of-5",
         ExportFormat::Jsonl,
         Some(true),
@@ -749,8 +765,10 @@ fn wall_selection_of_record_3_of_5_reports_count_1_and_last_number_3() {
             let row: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(row["page"], json!(3));
             assert_eq!(row["#wall"]["kind"], json!("paywall"));
+            Ok(())
         },
     );
+    assert!(reply.get("result").is_some(), "{reply}");
 }
 
 /// Selecting zero matching Records reports count 0 and `last_number` 0.
@@ -758,7 +776,7 @@ fn wall_selection_of_record_3_of_5_reports_count_1_and_last_number_3() {
 /// Covers: `operation:run.export`
 #[test]
 fn empty_wall_selection_reports_count_0_and_last_number_0() {
-    with_export_context(
+    let reply = with_export_context(
         "wall-empty",
         ExportFormat::Jsonl,
         Some(true),
@@ -810,6 +828,8 @@ fn empty_wall_selection_reports_count_0_and_last_number_0() {
                 }
             }
             assert!(bytes.is_empty() && saw_end);
+            Ok(())
         },
     );
+    assert!(reply.get("result").is_some(), "{reply}");
 }

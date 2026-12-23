@@ -787,55 +787,102 @@ fn all_six_code_source_kinds_read_once_from_local_stand_ins() {
 
         // 6. Webhook (test POSTs directly to the engine's webhook listener)
         {
-            let env = TestEnv::new();
-            // Reserve a free loopback port, then drop the probe listener.
-            let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let webhook_addr = probe.local_addr().unwrap().to_string();
-            drop(probe);
+            // Probe after Harness::start so ProvingGround cannot claim the
+            // same ephemeral port, and retry a few times in case another
+            // process on the host claims it between drop(probe) and
+            // ensure_webhooks.
+            const MAX_WEBHOOK_SETUP_ATTEMPTS: usize = 5;
+            let mut ready = None;
+            let mut last_error = String::new();
+            for attempt in 1..=MAX_WEBHOOK_SETUP_ATTEMPTS {
+                let env = TestEnv::new();
+                let mut h = Harness::start(&env, BTreeMap::new()).await;
 
-            let mut h = Harness::start(&env, BTreeMap::new()).await;
-            let started = h
-                .start_run(json!({
-                    "code_sources": {
-                        "hook": {
-                            "kind": {
-                                "type": "webhook",
-                                "path": "/codes/2fa",
-                                "listen": webhook_addr
-                            },
-                            "from": "sms@login.test",
-                            "window": 1500
+                // Reserve a free loopback port after ProvingGround is up, then
+                // drop the probe listener so the engine can bind it.
+                let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let webhook_addr = probe.local_addr().unwrap().to_string();
+                drop(probe);
+
+                let started = h
+                    .start_run(json!({
+                        "code_sources": {
+                            "hook": {
+                                "kind": {
+                                    "type": "webhook",
+                                    "path": "/codes/2fa",
+                                    "listen": webhook_addr
+                                },
+                                "from": "sms@login.test",
+                                "window": 1500
+                            }
+                        },
+                        "secrets": {
+                            "placeholders": {
+                                "otp": { "code_source": "hook", "domains": [OTP_DOMAIN] }
+                            }
+                        },
+                        "session": { "recovery": { "human_pause": false } }
+                    }))
+                    .await;
+                assert!(started.get("result").is_some(), "run.start failed: {started}");
+
+                let page_id = h.open_otp_page().await;
+
+                // POST a code payload to the webhook listener.
+                let payload = json!({
+                    "id": "wh-1",
+                    "from": "sms@login.test",
+                    "body": "Webhook code 654321",
+                    "received_at": now_ts().to_string()
+                })
+                .to_string();
+                let req = format!(
+                    "POST /codes/2fa HTTP/1.1\r\nHost: {webhook_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let post_outcome = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    async {
+                        let mut client = TcpStream::connect(&webhook_addr)
+                            .await
+                            .map_err(|e| format!("connect {webhook_addr}: {e}"))?;
+                        client
+                            .write_all(req.as_bytes())
+                            .await
+                            .map_err(|e| format!("write {webhook_addr}: {e}"))?;
+                        let mut resp = String::new();
+                        let read_err = client.read_to_string(&mut resp).await.err();
+                        if resp.starts_with("HTTP/1.1 200") && resp.ends_with("\r\n\r\nOK") {
+                            Ok(())
+                        } else {
+                            Err(format!(
+                                "unexpected webhook response from {webhook_addr}: {resp:?} (read_err={read_err:?})"
+                            ))
                         }
                     },
-                    "secrets": {
-                        "placeholders": {
-                            "otp": { "code_source": "hook", "domains": [OTP_DOMAIN] }
-                        }
-                    },
-                    "session": { "recovery": { "human_pause": false } }
-                }))
-                .await;
-            assert!(started.get("result").is_some(), "run.start failed: {started}");
+                )
+                .await
+                .unwrap_or_else(|_| Err(format!("timed out posting to {webhook_addr}")));
 
-            let page_id = h.open_otp_page().await;
-
-            // POST a code payload to the webhook listener.
-            let payload = json!({
-                "id": "wh-1",
-                "from": "sms@login.test",
-                "body": "Webhook code 654321",
-                "received_at": now_ts().to_string()
-            })
-            .to_string();
-            let mut client = TcpStream::connect(&webhook_addr).await.unwrap();
-            let req = format!(
-                "POST /codes/2fa HTTP/1.1\r\nHost: {webhook_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-                payload.len()
-            );
-            client.write_all(req.as_bytes()).await.unwrap();
-            let mut resp = String::new();
-            let _ = client.read_to_string(&mut resp).await;
-            assert!(resp.starts_with("HTTP/1.1 200"), "webhook POST failed: {resp}");
+                match post_outcome {
+                    Ok(()) => {
+                        ready = Some((env, h, page_id));
+                        break;
+                    }
+                    Err(err) => {
+                        last_error =
+                            format!("attempt {attempt}/{MAX_WEBHOOK_SETUP_ATTEMPTS}: {err}");
+                        h.finish().await;
+                        drop(env);
+                    }
+                }
+            }
+            let (env, mut h, page_id) = ready.unwrap_or_else(|| {
+                panic!(
+                    "webhook setup failed after {MAX_WEBHOOK_SETUP_ATTEMPTS} attempts: {last_error}"
+                )
+            });
 
             let first = h
                 .call(
@@ -865,6 +912,7 @@ fn all_six_code_source_kinds_read_once_from_local_stand_ins() {
             assert_eq!(second["error"]["data"]["failure"], json!("no_code"));
 
             h.finish().await;
+            drop(env);
         }
     });
 }

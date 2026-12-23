@@ -1,8 +1,9 @@
 //! The child processes an engine starts, such as its browsers (ADR 0024):
 //! each in a process group of its own on macOS and Linux, with `SIGKILL`
-//! as its parent-death signal and the huge-page state the engine itself was
-//! started with on Linux, which [`give_huge_pages_as_started`] also gives
-//! a Daemon its executable starts, and in a kill-on-close Job Object
+//! as its parent-death signal, the huge-page state the engine itself was
+//! started with, and a cleared `coredump_filter` on Linux (while
+//! [`give_huge_pages_as_started`] gives only the huge-page state to a
+//! Daemon its executable starts), and in a kill-on-close Job Object
 //! whose only handle the engine holds on Windows, where a child may also
 //! inherit handles, such as a browser's ends of its debugging pipe. Stopping the engine's
 //! [`Children`] kills every group it started, or its Job Object; the
@@ -20,7 +21,7 @@
     any(target_os = "linux", windows),
     expect(
         unsafe_code,
-        reason = "a child's parent-death signal, its huge-page flag, its Job Object and the handles it inherits are only set through the OS's C calls, and the flag is read from a constructor's link section (ADR 0024)"
+        reason = "a child's parent-death signal, its huge-page flag, its coredump filter, its Job Object and the handles it inherits are only set through the OS's C calls, and the huge-page flag is read from a constructor's link section (ADR 0024)"
     )
 )]
 
@@ -94,6 +95,63 @@ pub fn give_huge_pages_as_started(command: &mut std::process::Command) {
     let _ = command;
 }
 
+/// Applies the Linux post-fork, pre-exec child setup shared by
+/// [`Children::spawn`] and [`Children::spawn_with_fd`]: restores the
+/// host's transparent-huge-page state, best-effort clears
+/// `/proc/self/coredump_filter`, and arms `PR_SET_PDEATHSIG`.
+///
+/// # Safety
+///
+/// Must only be called in a forked child between `fork` and `exec` (inside
+/// `CommandExt::pre_exec`): every operation it performs (`prctl`, `open`,
+/// `write`, `close`) is POSIX async-signal-safe and does not allocate.
+#[cfg(target_os = "linux")]
+unsafe fn configure_linux_child_pre_exec(started_with: std::ffi::c_ulong) -> io::Result<()> {
+    // The engine's executable may have turned transparent huge pages off
+    // for itself (`governor.huge_pages`), a flag a child inherits through
+    // `exec`: the child gets the state the engine was started with
+    // instead. A kernel without the flag refuses the call, which leaves
+    // nothing to set.
+    // SAFETY: `prctl(PR_SET_THP_DISABLE, ...)` takes no pointer and is
+    // async-signal-safe.
+    unsafe {
+        libc::prctl(libc::PR_SET_THP_DISABLE, started_with, 0, 0, 0);
+    }
+
+    // On Linux hosts whose `core_pattern` pipes to a user-space handler
+    // (such as `apport` or `systemd-coredump`), `RLIMIT_CORE=0` does not
+    // prevent kernel `do_coredump()`. When a sandboxed Chromium renderer
+    // crashes, Crashpad writes its `.dmp` minidump and re-raises the
+    // fatal signal; if the kernel then dumps memory to the piped core
+    // handler before closing the renderer's Mojo IPC descriptors,
+    // `Inspector.targetCrashed` can stall past the navigation deadline.
+    // Clearing `/proc/self/coredump_filter` in the child leaves the parent
+    // engine untouched, keeps the Chromium sandbox and Crashpad minidumps
+    // intact, and is inherited across `exec` and `clone`. Ignore errors so
+    // minimal containers without writable `/proc` never fail `spawn`.
+    // SAFETY: `c"/proc/self/coredump_filter"` is a static NUL-terminated C
+    // string, `b"0"` is a valid 1-byte buffer, and `open`/`write`/`close`
+    // are POSIX async-signal-safe syscalls.
+    unsafe {
+        let fd = libc::open(
+            c"/proc/self/coredump_filter".as_ptr(),
+            libc::O_WRONLY | libc::O_CLOEXEC,
+        );
+        if fd >= 0 {
+            let _ = libc::write(fd, b"0".as_ptr().cast(), 1);
+            let _ = libc::close(fd);
+        }
+    }
+
+    // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGKILL)` takes no pointer and is
+    // async-signal-safe.
+    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// The children an engine started; dropping it kills each still alive.
 #[derive(Debug)]
 pub struct Children {
@@ -134,23 +192,14 @@ impl Children {
         #[cfg(unix)]
         command.process_group(0);
         #[cfg(target_os = "linux")]
-        // SAFETY: the closure runs in the child between fork and exec, and
-        // only makes async-signal-safe system calls.
-        unsafe {
+        {
             let started_with = huge_pages::started_with();
-            command.pre_exec(move || {
-                // The engine's executable may have turned transparent huge
-                // pages off for itself (`governor.huge_pages`), a flag a
-                // child inherits through `exec`: the child gets the state
-                // the engine was started with instead. A kernel without
-                // the flag refuses the call, which leaves nothing to set.
-                libc::prctl(libc::PR_SET_THP_DISABLE, started_with, 0, 0, 0);
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == 0 {
-                    Ok(())
-                } else {
-                    Err(io::Error::last_os_error())
-                }
-            });
+            // SAFETY: the closure runs in the child between fork and exec,
+            // and `configure_linux_child_pre_exec` only makes
+            // async-signal-safe system calls.
+            unsafe {
+                command.pre_exec(move || configure_linux_child_pre_exec(started_with));
+            }
         }
         #[cfg(unix)]
         let child = command.kill_on_drop(true).spawn()?;
@@ -181,15 +230,13 @@ impl Children {
         use std::os::fd::AsRawFd as _;
         let raw_fd = fd.as_raw_fd();
         command.process_group(0);
+        let started_with = huge_pages::started_with();
         // SAFETY: the closure runs in the child between fork and exec, and
-        // makes only async-signal-safe system calls (`prctl`, `dup2`/`fcntl`).
+        // makes only async-signal-safe system calls (`prctl`, `open`,
+        // `write`, `close`, `dup2`/`fcntl`).
         unsafe {
-            let started_with = huge_pages::started_with();
             command.pre_exec(move || {
-                libc::prctl(libc::PR_SET_THP_DISABLE, started_with, 0, 0, 0);
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
+                configure_linux_child_pre_exec(started_with)?;
                 if raw_fd == target_fd {
                     if libc::fcntl(target_fd, libc::F_SETFD, 0) == -1 {
                         return Err(io::Error::last_os_error());

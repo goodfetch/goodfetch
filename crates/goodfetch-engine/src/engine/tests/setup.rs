@@ -213,7 +213,7 @@ fn setup_code_older_than_24_hours_is_refused_on_paused_clock() {
 /// `reason = "setup_required"`, and `/live-view` serves normally once
 /// `daemon.setup` completes (ADRs 0031 and 0049).
 ///
-/// Covers: `story:4-27`, `error:setup_required`, `operation:daemon.setup`
+/// Covers: `story:4-27`, `operation:daemon.setup`
 #[test]
 fn exposed_daemon_refuses_live_view_until_one_time_setup_completes() {
     use futures_util::{SinkExt as _, StreamExt as _};

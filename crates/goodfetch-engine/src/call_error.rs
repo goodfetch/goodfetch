@@ -15,6 +15,12 @@ use serde_json::{Map, Value};
 
 pub mod named;
 
+/// The `tracing` target of outcome records (ADR 0072): Error codes no
+/// JSON-RPC reply carries (for example, a Run's driver or a Live view
+/// channel error). Kept equal to [`crate::runs::outcome::OUTCOME_TARGET`]
+/// by a compile-time assertion there.
+pub(crate) const OUTCOME_TARGET: &str = "goodfetch::run::outcome";
+
 /// A failure a call answers with: an Error code of the catalog, with its
 /// message and details, or a failure of the protocol itself.
 #[derive(Clone)]
@@ -261,6 +267,17 @@ impl CallError {
                 self.to_error_object()
             }
         }
+    }
+
+    /// Records, under [`OUTCOME_TARGET`], that this Error code was sent
+    /// outside JSON-RPC dispatch (for example, a Live view channel error), so
+    /// ADR 0072's exercise audit still sees it.
+    pub(crate) fn record_outcome(&self) {
+        tracing::trace!(
+            target: OUTCOME_TARGET,
+            error_code = self.code(),
+            "error sent outside rpc dispatch"
+        );
     }
 
     /// Its error object with `message` and `details`.

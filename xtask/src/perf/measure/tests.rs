@@ -10,16 +10,17 @@ use crate::perf::reference_cache::{self, CacheEntry, CacheHits, HostFingerprint,
 use crate::perf::{BENCH_FEATURE_UNIFIER_MANIFEST, BENCH_FEATURE_UNIFIER_PACKAGE};
 
 use super::{
-    Plan, PoolJob, PoolSide, PreparedRun, Reference, SKIP_AUX_ENV, STARTUP_COLLIE_BIN_ENV,
-    STARTUP_FOXHOUND_BIN_ENV, STARTUP_ISOLATED_TARGET, StartupBinarySpec, admission_command,
-    admission_filter, cargo_bench, cargo_bench_batches, cargo_command, cargo_startup_binary_builds,
-    has_valid_worktree, hash_head_executables_from_messages, is_clean_tree_at, make_bench_job,
+    Plan, PoolJob, PoolPolicy, PoolSide, PreparedRun, Reference, SKIP_AUX_ENV,
+    STARTUP_COLLIE_BIN_ENV, STARTUP_FOXHOUND_BIN_ENV, STARTUP_ISOLATED_TARGET, StartupBinarySpec,
+    TargetParallelism, admission_command, admission_filter, cargo_bench, cargo_bench_batches,
+    cargo_command, cargo_startup_binary_builds, has_valid_worktree,
+    hash_head_executables_from_messages, is_clean_tree_at, is_heavy_memory_target, make_bench_job,
     max_parallel_perf_trees, measure_at_once_with_workers, measure_head_base_aux_reports,
     move_tree, needs_size_limit_prepare, parse_bool_env_value, persist_cache_entries,
     plan_head_jobs, prepare_size_limit_trees_with, reference_cache_missing_aux, reference_tree,
     remove_reference_tree, resolve_mem_available_gib_with, run_pool, select_base_targets,
-    serial_tree_cargo_build_jobs, size_limit_prep_targets, target_priority, target_tokens,
-    verify_shadow_diff,
+    serial_tree_cargo_build_jobs, should_serialize_heavy_perf_jobs, size_limit_prep_targets,
+    target_parallelism, target_priority, target_tokens, verify_shadow_diff,
 };
 
 fn relative_from_cwd(target: &Path) -> PathBuf {
@@ -337,6 +338,7 @@ fn wait_any_pool_does_not_stall_behind_slow_oldest_job() {
             priority: 2,
             tokens: 1,
             part: temp.path().join(format!("{index}.jsonl")),
+            gungraun_home: None,
             what: format!("test job {target}"),
             command: cmd,
         }
@@ -456,6 +458,7 @@ printf '{"target":"%s","parallel":%s}\n' "$5" "$GUNGRAUN_PARALLEL""#,
             priority: target_priority(target),
             tokens,
             part: temp.path().join(format!("{index}.jsonl")),
+            gungraun_home: None,
             what: format!("budget test {target}"),
             command: cmd,
         }
@@ -489,6 +492,7 @@ fn tail_marker_gates_on_used_tokens_and_emits_once_at_drain() {
             priority: 0,
             tokens: 8,
             part: temp.path().join(format!("{index}.jsonl")),
+            gungraun_home: None,
             what: format!("heap job {index}"),
             command: cmd,
         }
@@ -928,7 +932,7 @@ fn proof1_startup_benches_skip_head_executable_hashing_and_plan_miss() {
         &plan,
         &cache_path,
         &fp,
-        1,
+        PoolPolicy::new(1, false),
         false,
         &root.join("target/gungraun"),
         &root.join("target/parts"),
@@ -1100,7 +1104,7 @@ fn persist_cache_entries_backfills_exe_reused_head_into_clean_commit() {
         &plan,
         &cache_path,
         &fp,
-        1,
+        PoolPolicy::new(1, false),
         false,
         &root.join("target/gungraun"),
         &root.join("target/parts"),
@@ -1348,7 +1352,7 @@ fn make_bench_job_passes_absolute_isolated_startup_binary_paths() {
         PoolSide::Reference,
         0,
         "goodfetch-collie/startup",
-        4,
+        PoolPolicy::new(4, false),
         &gungraun_root,
         &parts_dir,
         OsStr::new("cargo"),
@@ -1369,7 +1373,7 @@ fn make_bench_job_passes_absolute_isolated_startup_binary_paths() {
         PoolSide::Base,
         1,
         "goodfetch-foxhound/startup",
-        4,
+        PoolPolicy::new(4, false),
         &gungraun_root,
         &parts_dir,
         OsStr::new("cargo"),
@@ -1390,7 +1394,7 @@ fn make_bench_job_passes_absolute_isolated_startup_binary_paths() {
         PoolSide::Head,
         2,
         "goodfetch-foxhound/heap",
-        4,
+        PoolPolicy::new(4, false),
         &gungraun_root,
         &parts_dir,
         OsStr::new("cargo"),
@@ -1816,5 +1820,200 @@ fn select_base_targets_splits_crates_without_losing_removed_target_detection() {
     assert!(
         format!("{err:#}").contains("goodfetch-foxhound/unlisted"),
         "unexpected error: {err:#}"
+    );
+}
+
+#[test]
+fn low_memory_pool_policy_gates_on_available_ram_and_explicit_perf_jobs() {
+    assert!(should_serialize_heavy_perf_jobs(false, Some(0)));
+    assert!(should_serialize_heavy_perf_jobs(false, Some(15)));
+    assert!(should_serialize_heavy_perf_jobs(false, Some(24)));
+    assert!(!should_serialize_heavy_perf_jobs(false, Some(25)));
+    assert!(!should_serialize_heavy_perf_jobs(false, Some(114)));
+    assert!(!should_serialize_heavy_perf_jobs(false, None));
+    assert!(!should_serialize_heavy_perf_jobs(true, Some(15)));
+    assert!(!should_serialize_heavy_perf_jobs(true, Some(24)));
+
+    assert_eq!(
+        target_parallelism("goodfetch-frontier/heap", 16, false),
+        TargetParallelism {
+            pool_tokens: 8,
+            gungraun_parallel: 8,
+        }
+    );
+    assert_eq!(
+        target_parallelism("goodfetch-foxhound/heap", 16, false),
+        TargetParallelism {
+            pool_tokens: 1,
+            gungraun_parallel: 1,
+        }
+    );
+
+    let temp = tempfile::tempdir().expect("invariant: tempdir");
+    let low_mem_job = make_bench_job(
+        PoolSide::Head,
+        0,
+        "goodfetch-foxhound/heap",
+        PoolPolicy::new(4, true),
+        &temp.path().join("gungraun"),
+        &temp.path().join("parts"),
+        OsStr::new("cargo"),
+        temp.path(),
+        &temp.path().join("target"),
+    );
+    assert_eq!(low_mem_job.tokens, 4);
+    assert_eq!(
+        command_env_entry(&low_mem_job.command, "GUNGRAUN_PARALLEL"),
+        EnvEntry::Set("1".to_owned()),
+        "low-memory heavy job must set GUNGRAUN_PARALLEL=1 even when reserving all 4 pool tokens"
+    );
+    assert_eq!(
+        low_mem_job.gungraun_home,
+        Some(temp.path().join("gungraun/head-0"))
+    );
+}
+
+#[rstest::rstest]
+#[case::foxhound_heap("goodfetch-foxhound/heap", true, 4)]
+#[case::foxhound_instructions("goodfetch-foxhound/instructions", true, 4)]
+#[case::foxhound_startup("goodfetch-foxhound/startup", true, 4)]
+#[case::frontier_heap("goodfetch-frontier/heap", true, 4)]
+#[case::engine_heap("goodfetch-engine/heap", true, 4)]
+#[case::custom_heap("goodfetch-engine/custom_heap", true, 4)]
+#[case::engine_instructions("goodfetch-engine/instructions", false, 1)]
+#[case::frontier_instructions("goodfetch-frontier/instructions", false, 1)]
+#[case::collie_startup("goodfetch-collie/startup", false, 1)]
+fn low_memory_target_parallelism_serializes_heavy_targets_and_keeps_light_targets_concurrent(
+    #[case] target: &str,
+    #[case] expected_heavy: bool,
+    #[case] expected_pool_tokens: usize,
+) {
+    assert_eq!(
+        is_heavy_memory_target(target),
+        expected_heavy,
+        "unexpected heavy classification for {target}"
+    );
+    assert_eq!(
+        target_parallelism(target, 4, true),
+        TargetParallelism {
+            pool_tokens: expected_pool_tokens,
+            gungraun_parallel: 1,
+        },
+        "unexpected low-memory parallelism for {target}"
+    );
+}
+
+#[test]
+fn run_pool_serializes_heavy_low_memory_jobs_and_deletes_gungraun_home_after_each_job() {
+    let temp = tempfile::tempdir().expect("invariant: tempdir");
+    let active_dir = temp.path().join("active");
+    let homes_root = temp.path().join("gungraun");
+    std::fs::create_dir_all(&active_dir).expect("invariant: create active dir");
+    std::fs::create_dir_all(&homes_root).expect("invariant: create gungraun root");
+
+    let policy = PoolPolicy::new(4, true);
+    let make_job = |index: usize, side: PoolSide, target: &str| {
+        let parallelism = policy.target_parallelism(target);
+        let home = homes_root.join(format!("{}-{index}", side.label()));
+        let mut cmd = Command::new("sh");
+        cmd.env("GUNGRAUN_HOME", &home)
+            .env(
+                "GUNGRAUN_PARALLEL",
+                parallelism.gungraun_parallel.to_string(),
+            )
+            .args([
+                "-c",
+                r#"set -e
+active_dir="$1"
+id="$2"
+home="$3"
+target="$4"
+if [ "$GUNGRAUN_PARALLEL" != "1" ]; then
+  echo "expected GUNGRAUN_PARALLEL=1 got $GUNGRAUN_PARALLEL" >&2
+  exit 1
+fi
+mkdir -p "$home/dhat"
+printf 'dump-%s\n' "$id" > "$home/dhat/output.out"
+touch "$active_dir/$id"
+active=$(ls "$active_dir" | wc -l)
+if [ "$active" -gt 1 ]; then
+  echo "heavy job overlapped with sibling (active=$active)" >&2
+  exit 1
+fi
+sleep 0.04
+rm -f "$active_dir/$id"
+printf '{"target":"%s","id":%s}\n' "$target" "$id""#,
+                "sh",
+            ])
+            .arg(&active_dir)
+            .arg(index.to_string())
+            .arg(&home)
+            .arg(target);
+        PoolJob {
+            side,
+            target: target.to_owned(),
+            priority: target_priority(target),
+            tokens: parallelism.pool_tokens,
+            part: temp.path().join(format!("{index}.jsonl")),
+            gungraun_home: Some(home),
+            what: format!("serialized heavy job {index}"),
+            command: cmd,
+        }
+    };
+
+    let job0_home = homes_root.join("base-0");
+    let job1_home = homes_root.join("head-1");
+    let job2_home = homes_root.join("head-2");
+    // Job 2 (priority 2) runs after priority-1 jobs 0 and 1, verifying mid-run
+    // reclamation: job0_home and job1_home must already be deleted before job 2
+    // completes. Job 3 verifies missing gungraun_home directories are tolerated.
+    let mut reclaim_check_job = make_job(2, PoolSide::Head, "goodfetch-foxhound/instructions");
+    let mut check_reclaimed_cmd = Command::new("sh");
+    check_reclaimed_cmd
+        .env("GUNGRAUN_HOME", &job2_home)
+        .env("GUNGRAUN_PARALLEL", "1")
+        .args([
+            "-c",
+            r#"set -e
+if [ -e "$1" ] || [ -e "$2" ]; then
+  echo "earlier gungraun_home was not deleted mid-run" >&2
+  exit 1
+fi
+mkdir -p "$3/callgrind"
+printf 'dump-2\n' > "$3/callgrind/output.out"
+printf '{"target":"goodfetch-foxhound/instructions","id":2}\n'"#,
+            "sh",
+        ])
+        .arg(&job0_home)
+        .arg(&job1_home)
+        .arg(&job2_home);
+    reclaim_check_job.command = check_reclaimed_cmd;
+
+    let mut missing_home_cmd = Command::new("sh");
+    missing_home_cmd.args(["-c", "printf '{\"target\":\"missing-home\"}\\n'"]);
+    let missing_home_job = PoolJob {
+        side: PoolSide::Reference,
+        target: "goodfetch-engine/instructions".to_owned(),
+        priority: 2,
+        tokens: 1,
+        part: temp.path().join("3.jsonl"),
+        gungraun_home: Some(homes_root.join("never-created")),
+        what: "missing gungraun_home job".to_owned(),
+        command: missing_home_cmd,
+    };
+
+    let jobs = vec![
+        make_job(0, PoolSide::Base, "goodfetch-foxhound/heap"),
+        make_job(1, PoolSide::Head, "goodfetch-foxhound/heap"),
+        reclaim_check_job,
+        missing_home_job,
+    ];
+
+    let completed = run_pool(jobs, policy.budget, false, None)
+        .expect("low-memory pool must serialize heavy jobs and delete gungraun_home");
+    assert_eq!(completed.len(), 4);
+    assert!(
+        !job0_home.exists() && !job1_home.exists() && !job2_home.exists(),
+        "every job's gungraun_home must be deleted immediately after reading its part"
     );
 }

@@ -2184,7 +2184,7 @@ fn assert_embedded_fetch_suite() {
 /// for the chosen Fetch backend, failing to start with `capability_unavailable`
 /// when it is `unproved`, `failed`, or untested (ADR 0033; spec #597, issue 1124).
 ///
-/// Covers: `story:7-211`, `setting:fetch.backend_capabilities`, `error:capability_unavailable`
+/// Covers: `story:7-211`, `setting:fetch.backend_capabilities`
 #[test]
 fn crawl_start_requires_proved_fetch_backend_capabilities_and_collie_does_not_embed_suite() {
     assert_embedded_fetch_suite();

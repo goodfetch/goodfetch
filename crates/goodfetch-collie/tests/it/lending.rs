@@ -109,7 +109,7 @@ pub(crate) fn attach_lent_page_session(ws: &mut WebSocket<TcpStream>, id_base: u
     attached["result"]["sessionId"].as_str().unwrap().to_owned()
 }
 
-/// Covers: `story:5-105`, `operation:page.lend`, `operation:cdp_endpoint.close`, `error:session_reserved`, `error:secret_input_refused`
+/// Covers: `story:5-105`, `operation:page.lend`, `error:session_reserved`, `error:secret_input_refused`
 #[test]
 fn lent_page_command_table_interception_cleanup_and_provenance() {
     let env = TestEnv::new();

@@ -348,26 +348,261 @@ adapter_wheelhouse_native() {
 }
 
 fetch_adapter_wheels() {
-  local wheelhouse=$1 wheelhouse_native=$2 python=${3:-}
+  local wheelhouse=$1 wheelhouse_native=$2 local_wheels_native=$3 python=${4:-}
   local locked="$wheelhouse/locked.txt"
   local external="$wheelhouse/external.txt"
-  local locked_native external_native
+  local locked_native external_native pyproject_native
   locked_native=$(to_native_path "$locked")
   external_native=$(to_native_path "$external")
+  pyproject_native=$(to_native_path "$root/adapters/collie/langchain/pyproject.toml")
   local py_args=()
   if [[ -n "$python" ]]; then
     py_args=(--python "$python")
   fi
   # Resolve full transitive closure pinning the lowest direct langchain-core.
+  # Pass `--no-sources` with the local workspace wheels via `--find-links` so
+  # `uv pip compile` never relies on `[tool.uv.sources]` workspace discovery
+  # (which breaks on Windows path canonicalization).
   uv pip compile --resolution lowest-direct --quiet --no-header --no-annotate \
+    --no-sources --find-links "$local_wheels_native" \
     ${py_args[@]+"${py_args[@]}"} -o "$locked_native" \
-    adapters/collie/langchain/pyproject.toml
+    "$pyproject_native"
   tr -d '\r' <"$locked" \
     | grep -v -E '^(goodfetch[-_]collie|goodfetch[-_]collie[-_]client|goodfetch[-_]collie[-_]langchain|-e |file:|#|[[:space:]]*$)' \
     >"$external"
   uv run --frozen ${py_args[@]+"${py_args[@]}"} python -m pip download --quiet --only-binary=:all: \
     --dest "$wheelhouse_native" -r "$external_native"
   rm -f "$locked" "$external"
+}
+
+read_psi_avg10() {
+  local file=$1
+  if [[ ! -r "$file" ]]; then
+    printf '0.00\n'
+    return 0
+  fi
+  LC_ALL=C awk '
+    $1 == "some" {
+      for (i = 2; i <= NF; i++) {
+        if (index($i, "avg10=") == 1) {
+          print substr($i, 7)
+          found = 1
+          exit
+        }
+      }
+    }
+    END {
+      if (!found) {
+        print "0.00"
+      }
+    }
+  ' "$file"
+}
+
+read_proc_uptime() {
+  [[ -r /proc/uptime ]] || return 0
+  LC_ALL=C awk '{ print $1; exit }' /proc/uptime
+}
+
+compute_elapsed_ms() {
+  local before_uptime=$1 after_uptime=$2
+  LC_ALL=C awk -v before="$before_uptime" -v after="$after_uptime" '
+    BEGIN {
+      if (before != "" && after != "") {
+        delta_ms = ((after + 0) - (before + 0)) * 1000.0
+        if (delta_ms > 0) {
+          printf "%.1f\n", delta_ms
+          exit
+        }
+      }
+      print "1000.0"
+    }
+  '
+}
+
+# Matches `xtask/src/quiet_host.rs::parse_proc_stat_cpu`: aggregate `cpu `
+# line, `idle = values[3] + values[4]` (idle + iowait), `total = sum(values)`.
+read_proc_stat_cpu() {
+  [[ -r /proc/stat ]] || return 0
+  LC_ALL=C awk '
+    $1 == "cpu" {
+      n = 0
+      total = 0
+      for (i = 2; i <= NF; i++) {
+        if ($i ~ /^[0-9]+$/) {
+          n++
+          vals[n] = $i + 0
+          total += vals[n]
+        }
+      }
+      if (n >= 4) {
+        idle = vals[4] + (n >= 5 ? vals[5] : 0)
+        printf "%.0f %.0f\n", idle, total
+      }
+      exit
+    }
+  ' /proc/stat
+}
+
+compute_cpu_idle_percent() {
+  local before_stat=$1 after_stat=$2
+  local before_idle="" before_total="" after_idle="" after_total=""
+  read -r before_idle before_total <<<"$before_stat" || true
+  read -r after_idle after_total <<<"$after_stat" || true
+  LC_ALL=C awk \
+    -v bi="$before_idle" -v bt="$before_total" \
+    -v ai="$after_idle" -v at="$after_total" '
+    BEGIN {
+      if (bi == "" || bt == "" || ai == "" || at == "") {
+        print "0.0"
+        exit
+      }
+      total_delta = (at + 0) - (bt + 0)
+      if (total_delta <= 0) {
+        print "0.0"
+        exit
+      }
+      idle_delta = (ai + 0) - (bi + 0)
+      if (idle_delta < 0) idle_delta = 0
+      pct = (idle_delta / total_delta) * 100.0
+      if (pct > 100.0) pct = 100.0
+      printf "%.1f\n", pct
+    }
+  '
+}
+
+# Matches `xtask/src/quiet_host.rs::read_disk_io_ms`: `/proc/diskstats`
+# field 3 (device) and field 13 (`io_ms`), skipping `loop*` and `ram*`.
+read_disk_io_ms() {
+  [[ -r /proc/diskstats ]] || return 0
+  LC_ALL=C awk '
+    NF >= 13 && index($3, "loop") != 1 && index($3, "ram") != 1 && $13 ~ /^[0-9]+$/ {
+      print $3, $13
+    }
+  ' /proc/diskstats
+}
+
+# Matches `xtask/src/quiet_host.rs::compute_disk_busy_percent`.
+compute_disk_busy_percent() {
+  local before_disk=$1 after_disk=$2 elapsed_ms=$3
+  printf '%s\n---\n%s\n' "$before_disk" "$after_disk" | LC_ALL=C awk -v elapsed_ms="$elapsed_ms" '
+    $0 == "---" { phase = 1; next }
+    NF < 2 { next }
+    phase == 0 {
+      before[$1] = $2 + 0
+      next
+    }
+    ($1 in before) {
+      delta = ($2 + 0) - before[$1]
+      if (delta < 0) delta = 0
+      if (!seen || delta > max_delta) {
+        max_delta = delta
+        seen = 1
+      }
+    }
+    END {
+      if (!seen || elapsed_ms + 0 <= 0) {
+        print "100.0"
+        exit
+      }
+      busy = (max_delta / (elapsed_ms + 0)) * 100.0
+      if (busy < 0) busy = 0
+      if (busy > 100) busy = 100
+      printf "%.1f\n", busy
+    }
+  '
+}
+
+# Matches `xtask/src/quiet_host.rs::parse_meminfo_available_percent`.
+read_meminfo_available_percent() {
+  if [[ ! -r /proc/meminfo ]]; then
+    printf '0.0\n'
+    return 0
+  fi
+  LC_ALL=C awk '
+    $1 == "MemTotal:" && $2 ~ /^[0-9]+$/ { total = $2 + 0; has_total = 1 }
+    $1 == "MemAvailable:" && $2 ~ /^[0-9]+$/ { avail = $2 + 0; has_avail = 1 }
+    END {
+      if (has_total && has_avail && total > 0) {
+        printf "%.1f\n", (avail / total) * 100.0
+      } else {
+        print "0.0"
+      }
+    }
+  ' /proc/meminfo
+}
+
+# Matches `xtask/src/quiet_host.rs::read_max_thermal_millic`.
+read_max_thermal_millic() {
+  local max_temp=0 zone_temp raw
+  for zone_temp in /sys/class/thermal/thermal_zone*/temp; do
+    [[ -r "$zone_temp" ]] || continue
+    raw=$(LC_ALL=C awk '{ gsub(/[ \t\r\n]/, ""); print; exit }' "$zone_temp" 2>/dev/null || true)
+    if [[ "$raw" =~ ^[0-9]+$ ]] && ((10#$raw > max_temp)); then
+      max_temp=$((10#$raw))
+    fi
+  done
+  printf '%s\n' "$max_temp"
+}
+
+settle_linux_host_for_rss() {
+  [[ "$(uname -s)" == "Linux" ]] || return 0
+  sync
+  local elapsed=0
+  local max_wait=60
+  local before_uptime before_stat before_disk
+  local after_uptime after_stat after_disk
+  local elapsed_ms cpu_idle disk_busy cpu_psi io_psi mem_psi mem_avail max_temp thermal_note
+  before_uptime=$(read_proc_uptime)
+  before_stat=$(read_proc_stat_cpu)
+  before_disk=$(read_disk_io_ms)
+  while true; do
+    sleep 1
+    elapsed=$((elapsed + 1))
+    after_uptime=$(read_proc_uptime)
+    after_stat=$(read_proc_stat_cpu)
+    after_disk=$(read_disk_io_ms)
+    elapsed_ms=$(compute_elapsed_ms "$before_uptime" "$after_uptime")
+    cpu_idle=$(compute_cpu_idle_percent "$before_stat" "$after_stat")
+    disk_busy=$(compute_disk_busy_percent "$before_disk" "$after_disk" "$elapsed_ms")
+    cpu_psi=$(read_psi_avg10 /proc/pressure/cpu)
+    io_psi=$(read_psi_avg10 /proc/pressure/io)
+    mem_psi=$(read_psi_avg10 /proc/pressure/memory)
+    mem_avail=$(read_meminfo_available_percent)
+    max_temp=$(read_max_thermal_millic)
+    thermal_note=""
+    if ((max_temp >= 85000)); then
+      thermal_note=" thermal=${max_temp}mC"
+    fi
+    if LC_ALL=C awk \
+      -v cpu_idle="$cpu_idle" \
+      -v disk_busy="$disk_busy" \
+      -v cpu_psi="$cpu_psi" \
+      -v io_psi="$io_psi" \
+      -v mem_psi="$mem_psi" \
+      -v mem_avail="$mem_avail" \
+      -v max_temp="$max_temp" \
+      'BEGIN {
+        if (cpu_idle + 0 < 92.0) exit 1
+        if (disk_busy + 0 > 8.0) exit 1
+        if (cpu_psi + 0 >= 1.50) exit 1
+        if (io_psi + 0 >= 1.50) exit 1
+        if (mem_psi + 0 >= 0.75) exit 1
+        if (mem_avail + 0 < 16.0) exit 1
+        if (max_temp + 0 >= 85000) exit 1
+        exit 0
+      }'; then
+      echo "RSS host settle: calm after ${elapsed}s (cpu_idle=${cpu_idle}% disk_busy=${disk_busy}% mem_avail=${mem_avail}% PSI avg10 cpu=${cpu_psi}% io=${io_psi}% mem=${mem_psi}%)"
+      return 0
+    fi
+    if ((elapsed >= max_wait)); then
+      echo "RSS host settle: reached ${max_wait}s bound (cpu_idle=${cpu_idle}% disk_busy=${disk_busy}% mem_avail=${mem_avail}% PSI avg10 cpu=${cpu_psi}% io=${io_psi}% mem=${mem_psi}%${thermal_note}); proceeding to xtask rss measure" >&2
+      return 0
+    fi
+    before_uptime=$after_uptime
+    before_stat=$after_stat
+    before_disk=$after_disk
+  done
 }
 
 cell_cargo=(cargo)
@@ -832,10 +1067,18 @@ case "$part" in
       # A free-threaded line runs with PYTHON_GIL=0 (ADR 0069) and leaves out
       # LangChain, as ci/host/fetch.sh installed it (issue 3738).
       run_cmd=(uv run --frozen --python "$python")
+      pytest_extra=()
       case "$python" in
-        *t) run_cmd=(env PYTHON_GIL=0 "${run_cmd[@]}" --no-group langchain) ;;
+        *t)
+          run_cmd=(env PYTHON_GIL=0 "${run_cmd[@]}" --no-group langchain)
+          pytest_extra=(
+            --ignore=adapters/collie/langchain
+            --ignore=adapters/foxhound/langchain
+          )
+          ;;
       esac
       "${run_cmd[@]}" pytest -n auto "${pytest_order[@]}" \
+        ${pytest_extra[@]+"${pytest_extra[@]}"} \
         --junitxml="target/junit/pytest-$python.xml" ${skip_pytest[@]+"${skip_pytest[@]}"} || code=$?
       [[ $code -eq 0 || $code -eq 5 ]] || status=$code
     done
@@ -851,9 +1094,13 @@ case "$part" in
     wheelhouse_native=$(adapter_wheelhouse_native)
     rm -rf "$wheelhouse"
     mkdir -p "$wheelhouse"
+    local_wheels=$(mktemp -d)
+    trap '[[ -n "${local_wheels:-}" ]] && rm -rf "$local_wheels"' EXIT
+    local_wheels_native=$(to_native_path "$local_wheels")
     for pkg in sdks/python/collie-client sdks/python/collie adapters/collie/langchain; do
-      uv build --wheel --no-build-isolation --out-dir "$wheelhouse_native" "$pkg"
+      uv build --wheel --no-build-isolation --out-dir "$local_wheels_native" "$pkg"
     done
+    cp "$local_wheels/"*.whl "$wheelhouse/"
     adapter_pythons=()
     uv_python_clean=${UV_PYTHON:-}
     uv_python_clean=${uv_python_clean%$'\r'}
@@ -878,11 +1125,13 @@ case "$part" in
     fi
     if [[ ${#adapter_pythons[@]} -gt 0 ]]; then
       for python in "${adapter_pythons[@]}"; do
-        fetch_adapter_wheels "$wheelhouse" "$wheelhouse_native" "$python"
+        fetch_adapter_wheels "$wheelhouse" "$wheelhouse_native" "$local_wheels_native" "$python"
       done
     else
-      fetch_adapter_wheels "$wheelhouse" "$wheelhouse_native" ""
+      fetch_adapter_wheels "$wheelhouse" "$wheelhouse_native" "$local_wheels_native" ""
     fi
+    rm -rf "$local_wheels"
+    local_wheels=""
     if [[ -n "${GITHUB_ENV:-}" ]]; then
       printf 'GOODFETCH_ADAPTER_WHEELHOUSE=%s\n' "$wheelhouse_native" >>"$GITHUB_ENV"
     fi
@@ -979,10 +1228,25 @@ case "$part" in
     ;;
   rss)
     rm -f "$rss_peaks"
-    cargo run --quiet --locked --bin xtask -- rss measure --tools "$rss_tools" --out "$rss_peaks"
+    # Prebuild `xtask` before settling so `cargo` itself does not spike Linux
+    # host calm metrics right before `xtask rss measure` probes them (`quiet_host.rs`).
+    cargo build --quiet --locked --bin xtask
+    xtask_target_dir=${CARGO_TARGET_DIR:-"$root/target"}
+    if command -v cygpath >/dev/null 2>&1; then
+      xtask_target_dir=$(cygpath -u "$xtask_target_dir")
+    fi
+    xtask_suffix=""
+    [[ "$target" == *-windows-* ]] && xtask_suffix=.exe
+    xtask_bin="${xtask_target_dir%/}/debug/xtask${xtask_suffix}"
+    if [[ ! -x "$xtask_bin" ]]; then
+      echo "error: built xtask binary missing or not executable: $xtask_bin" >&2
+      exit 2
+    fi
+    settle_linux_host_for_rss
+    "$xtask_bin" rss measure --tools "$rss_tools" --out "$rss_peaks"
     summary=()
     [[ -n "${GITHUB_STEP_SUMMARY:-}" ]] && summary=(--summary "$GITHUB_STEP_SUMMARY")
-    cargo run --quiet --locked --bin xtask -- rss check --peaks "$rss_peaks" ${summary[@]+"${summary[@]}"}
+    exec "$xtask_bin" rss check --peaks "$rss_peaks" ${summary[@]+"${summary[@]}"}
     ;;
   *)
     echo "error: the part is build, build-tests, build-bins, tools, size, pack-handoff, unpack-handoff, rust, doctests, lazyfs, typescript, docs-site, python, adapters-fetch, adapters or rss, not $part" >&2

@@ -1061,8 +1061,6 @@ fn exact_integers_in_mixed_numeric_columns_across_parquet_arrow_and_avro() {
 
 /// Shared encoder (`PartColumns`) preserves exact integers in mixed numeric
 /// columns across Parquet, Arrow IPC, and Avro Files-mode parts.
-///
-/// Covers: `operation:run.export`
 #[rstest]
 #[case::parquet(goodfetch_protocol::foxhound::export::ExportFormat::Parquet)]
 #[case::arrow_ipc(goodfetch_protocol::foxhound::export::ExportFormat::ArrowIpc)]

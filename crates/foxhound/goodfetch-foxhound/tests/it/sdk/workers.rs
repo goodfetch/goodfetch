@@ -150,7 +150,7 @@ async fn assert_concurrent_barrier_workers_three(env: &TestEnv, site: &ProvingGr
     fast.close().await.unwrap();
 }
 
-/// Covers: `story:3-17`, `operation:crawl.serve`, `operation:crawl.start`, `error:crawl_not_importable`
+/// Covers: `story:3-17`, `operation:crawl.serve`, `operation:crawl.start`
 #[test]
 fn workers_runs_three_serving_loops_on_catalog_without_duplicate_records_or_importable_module() {
     let env = TestEnv::new();

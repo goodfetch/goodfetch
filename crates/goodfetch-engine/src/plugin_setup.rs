@@ -1,4 +1,4 @@
-//! `plugin.setup` RPC handler and attested installation of the Linux
+//! Attested installation for `plugin.setup` of the Linux
 //! `goodfetch-sandbox` helper and its AppArmor profile (ADRs 0033, 0039 and
 //! 0099; issue 884).
 //!
@@ -26,12 +26,11 @@ use goodfetch_protocol::plugin::add::{
 };
 use goodfetch_protocol::plugin::index::{ProvenanceAttestation, SignerIdentity};
 use goodfetch_protocol::plugin::setup::{
-    PLUGIN_SETUP, PluginSetupComponent, PluginSetupParams, PluginSetupResult,
+    PluginSetupComponent, PluginSetupParams, PluginSetupResult,
 };
 use goodfetch_saved_file::{os_code, reason_of};
 
 use crate::call_error::CallError;
-use crate::composition::{CallContext, Handler};
 use crate::plugin_provenance::{self, AttestationTrustRoot, AttestationVerdict};
 
 /// Default installation path of the root-owned, non-setuid `goodfetch-sandbox`
@@ -120,26 +119,6 @@ pub const fn default_component() -> PluginSetupComponent {
     } else {
         PluginSetupComponent::SandboxHelper
     }
-}
-
-/// The `plugin.setup` handler.
-pub(crate) fn handlers() -> [Handler; 1] {
-    [Handler::new(&PLUGIN_SETUP, setup_operation)]
-}
-
-async fn setup_operation(
-    params: PluginSetupParams,
-    context: CallContext,
-) -> Result<PluginSetupResult, CallError> {
-    let trust = context.engine().plugin_attestation_trust_root().clone();
-    let component = params.component.unwrap_or_else(default_component);
-    let target = SetupTarget::system_for(component);
-    context
-        .engine()
-        .owner()
-        .blocking_threads()
-        .run(move || install_verified(&params, &trust, &target))
-        .await
 }
 
 /// Verifies the Sigstore provenance attestation of the helper/broker (and

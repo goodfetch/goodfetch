@@ -54,6 +54,7 @@ fn proving_ground_copy() -> ProvingGroundCopy {
 fn smart_app_control_refusal_codes_become_named_outcomes_in_conformance_report(
     #[case] os_error: i32,
 ) {
+    let _env = goodfetch_test_support::TestEnv::new();
     assert!(CODE_INTEGRITY_REFUSALS.contains(&os_error));
     let blocked = |path: &str| {
         ExecutableAdmission::from_spawn_result(

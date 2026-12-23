@@ -13,7 +13,7 @@ from __future__ import annotations
 import concurrent.futures
 import contextlib
 import threading
-from contextvars import ContextVar
+from contextvars import Context, ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypeVar
 
@@ -119,27 +119,55 @@ _bound_group: ContextVar[CallGroup | None] = ContextVar(
 """The group the calls made in this context join; none outside `CallGroup.bound()`."""
 
 
+def start_private_portal(
+    run: Callable[[Callable[[], Awaitable[None]]], object] = anyio.run,
+) -> tuple[threading.Thread, BlockingPortal]:
+    """Starts the private loop's daemon thread and waits for its portal."""
+    ready = threading.Event()
+    holder: list[BlockingPortal] = []
+    startup_error: list[BaseException] = []
+
+    async def serve() -> None:
+        async with BlockingPortal() as portal:
+            holder.append(portal)
+            ready.set()
+            await portal.sleep_until_stopped()
+
+    def run_loop() -> None:
+        try:
+            # Free-threaded CPython 3.14+ copies the caller's Context into
+            # child threads (`thread_inherit_context=1`), which would carry
+            # `sniffio`'s running async library or `_bound_group` into this
+            # thread and make `anyio.run` fail before `ready.set()`.
+            Context().run(run, serve)
+        except BaseException as error:
+            if not holder:
+                startup_error.append(error)
+                return
+            raise
+        finally:
+            ready.set()
+
+    thread = threading.Thread(target=run_loop, name=THREAD_NAME, daemon=True)
+    thread.start()
+    ready.wait()
+    if startup_error:
+        thread.join()
+        raise startup_error[0]
+    if not holder:
+        thread.join()
+        message = "invariant: the private loop exited before becoming ready"
+        raise RuntimeError(message)
+    return thread, holder[0]
+
+
 class PrivateLoop:
     """An event loop on a daemon thread of its own."""
 
     def __init__(self) -> None:
         """Starts the thread and waits for its loop to run."""
         self._opener = OpeningProcess()
-        ready = threading.Event()
-        holder: list[BlockingPortal] = []
-
-        async def serve() -> None:
-            async with BlockingPortal() as portal:
-                holder.append(portal)
-                ready.set()
-                await portal.sleep_until_stopped()
-
-        self._thread = threading.Thread(
-            target=anyio.run, args=(serve,), name=THREAD_NAME, daemon=True
-        )
-        self._thread.start()
-        ready.wait()
-        self._portal = holder[0]
+        self._thread, self._portal = start_private_portal()
 
     def call(self, function: Callable[[], Awaitable[_T]]) -> _T:
         """Runs `function` on the loop and waits for its result.

@@ -695,7 +695,7 @@ fn a_retry_of_a_crawl_with_hooks_waits_for_a_start_to_declare_them() {
 /// `run_interrupted`), so no Record ever commits without passing through the
 /// Hook (#3542).
 ///
-/// Covers: `error:hook_undeclared`, `operation:run.retry_failed`
+/// Covers: `operation:run.retry_failed`
 #[test]
 fn two_concurrent_retries_after_one_start_never_reopen_without_hooks() {
     let env = TestEnv::new();

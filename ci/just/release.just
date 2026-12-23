@@ -109,7 +109,7 @@ release-ci cells="all" commit="":
     max_watch_reconnects=10
     while true; do
       status=0
-      gh run watch "$run" --exit-status || status=$?
+      gh run watch "$run" --interval 30 --exit-status || status=$?
       if ((status == 0)); then
         break
       fi

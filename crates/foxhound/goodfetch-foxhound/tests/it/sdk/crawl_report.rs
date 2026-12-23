@@ -359,7 +359,7 @@ fn a_finish_whose_timeout_passes_ends_only_its_wait() {
 /// A crawl whose Run failed: its `finish` and its `stop` fail with the
 /// error that failed it.
 ///
-/// Covers: `story:11-1082`, `story:3-153`, `operation:run.finish`, `operation:run.stop`
+/// Covers: `story:11-1082`, `story:3-153`
 #[test]
 fn a_failed_crawl_makes_finish_and_stop_fail_with_its_error() {
     let env = TestEnv::new();

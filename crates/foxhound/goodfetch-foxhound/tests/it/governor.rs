@@ -313,7 +313,7 @@ fn wait_for_in_flight_phase(engine: &mut Attached, run_id: &str, phase: &str) ->
 /// shows `waiting_for_admission` in `run.progress`, and ends `handler_lost`
 /// whose details name `waiting_for_admission` and `browser_page` (ADR 0040).
 ///
-/// Covers: `setting:governor.pressure`, `setting:governor.browser_page.floor`, `error:handler_lost`, `operation:run.progress`, `event:governor.waiting_for_admission`
+/// Covers: `setting:governor.pressure`, `setting:governor.browser_page.floor`, `error:handler_lost`, `operation:run.progress`
 #[test]
 fn a_handler_waiting_for_governor_admission_is_named_in_progress_and_handler_lost() {
     let env = TestEnv::new();

@@ -1,7 +1,5 @@
 //! Run-state Plugin recording and resume refusal on changed third-party
 //! digests (ADRs 0002, 0033, 0099 and 0104; issue 1036).
-//!
-//! Covers: `story:7-97`, `story:7-98`, `story:7-99`, `error:plugin_changed`
 
 use std::path::Path;
 

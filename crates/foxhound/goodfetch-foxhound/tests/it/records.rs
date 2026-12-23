@@ -1292,7 +1292,7 @@ fn remote_writer_probe_failure_surfaces_unavailable_and_confirmed_exit_drains() 
 /// - `run.records { fresh: true }` over `{1, [2 erased], 3}` paced with
 ///   1 credit then 5 credits delivers `[1, 3]` cleanly without `dataset_gap`.
 ///
-/// Covers: `operation:run.records`, `error:dataset_gap`
+/// Covers: `operation:run.records`
 #[test]
 fn fresh_one_credit_and_bounded_exact_credits_complete_cleanly() {
     let env = TestEnv::new();

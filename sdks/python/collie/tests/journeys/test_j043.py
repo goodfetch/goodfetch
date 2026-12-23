@@ -20,6 +20,7 @@ from typing import TypeVar, cast
 from urllib.parse import urlsplit
 
 import anyio.to_thread
+from browser_platform import has_chrome_for_testing_build
 from goodfetch_collie import AsyncCollie
 from goodfetch_collie_client.generated.models import PageField
 from goodfetch_test_support import BrowserDownload, JourneyRun, journey
@@ -164,6 +165,9 @@ async def test_j043(run: JourneyRun) -> None:
             for request in entries(observations, "requests")
             if request["host"] == BROWSER_BUILDS_HOST
         ]
+        if not has_chrome_for_testing_build():
+            assert downloads == []
+            return
         assert downloads == [
             {
                 "method": "GET",

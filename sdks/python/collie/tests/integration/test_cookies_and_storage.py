@@ -289,7 +289,7 @@ class TestCookiesAndStorageOnProvingGround:
         return True
 
     @COVERS_ALL
-    @pytest.mark.asyncio
+    @pytest.mark.anyio
     async def test_cookies_and_storage_on_proving_ground(
         self,
         env: Mapping[str, str],

@@ -246,3 +246,97 @@ fn a_stand_in_engine_holds_a_child_until_it_is_killed() {
         drop(children);
     });
 }
+
+/// Reads the current process's Linux `/proc/self/coredump_filter` as a hex
+/// bitmask.
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test reads /proc/self/coredump_filter outside the engine"
+)]
+fn self_coredump_filter() -> u32 {
+    let raw = std::fs::read_to_string("/proc/self/coredump_filter")
+        .expect("/proc/self/coredump_filter is readable on Linux");
+    u32::from_str_radix(raw.trim(), 16)
+        .unwrap_or_else(|e| panic!("parse /proc/self/coredump_filter {raw:?}: {e}"))
+}
+
+/// Builds a child command that prints its own `/proc/self/coredump_filter`
+/// through `/bin/sh` + `cat` (also exercising inheritance across `exec` and
+/// grandchild `fork`).
+#[cfg(target_os = "linux")]
+fn coredump_filter_reader() -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command
+        .args(["-c", "cat /proc/self/coredump_filter"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+/// A child spawned through [`Children::spawn`] or [`Children::spawn_with_fd`]
+/// on Linux inherits a cleared `/proc/self/coredump_filter` (`0`) so a piped
+/// kernel core handler cannot stall a crashed browser renderer before closing
+/// its IPC descriptors, while the parent engine's own `coredump_filter` stays
+/// unchanged.
+///
+/// Covers: story:3-15
+#[cfg(target_os = "linux")]
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test opens /dev/null for spawn_with_fd outside the engine"
+)]
+fn a_child_of_the_engine_clears_its_coredump_filter_without_changing_the_parents() {
+    let parent_before = self_coredump_filter();
+
+    runtime().block_on(async {
+        let mut children = Children::new().unwrap();
+
+        let spawned = children.spawn(coredump_filter_reader()).unwrap();
+        let output = tokio::time::timeout(DEADLINE, spawned.wait_with_output())
+            .await
+            .expect("the child finished reading its coredump_filter")
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "spawned child failed: status={} stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let child_raw = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(
+            u32::from_str_radix(child_raw.trim(), 16),
+            Ok(0),
+            "expected Children::spawn child coredump_filter == 0, got {child_raw:?}"
+        );
+
+        let dev_null: std::os::unix::io::OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        let spawned_with_fd = children
+            .spawn_with_fd(coredump_filter_reader(), dev_null, 3)
+            .unwrap();
+        let output_fd = tokio::time::timeout(DEADLINE, spawned_with_fd.wait_with_output())
+            .await
+            .expect("the spawn_with_fd child finished reading its coredump_filter")
+            .unwrap();
+        assert!(
+            output_fd.status.success(),
+            "spawn_with_fd child failed: status={} stderr={}",
+            output_fd.status,
+            String::from_utf8_lossy(&output_fd.stderr)
+        );
+        let child_fd_raw = String::from_utf8(output_fd.stdout).unwrap();
+        assert_eq!(
+            u32::from_str_radix(child_fd_raw.trim(), 16),
+            Ok(0),
+            "expected Children::spawn_with_fd child coredump_filter == 0, got {child_fd_raw:?}"
+        );
+    });
+
+    let parent_after = self_coredump_filter();
+    assert_eq!(
+        parent_after, parent_before,
+        "spawning a child changed the parent's coredump_filter from {parent_before:#x} to {parent_after:#x}"
+    );
+}

@@ -1301,23 +1301,26 @@ fn recreated_settings_journal_under_fixed_clock_does_not_collide_with_prior_idem
     // edit in the same process under the exact same fixed test clock.
     std::fs::remove_file(&journal_path).unwrap();
 
-    let second = attached_on(
+    let (second, exported) = attached_on(
         &engine_with(Product::Collie, None),
         &env,
         |mut client| async move {
             opened(&mut client, "kennel", "collie").await;
-            call(
+            let second = call(
                 &mut client,
                 1,
                 "config.user_write",
                 json!({ "changes": [{ "key": "timeout.run", "value": 90_000 }] }),
             )
-            .await
+            .await;
+            let exported = call(&mut client, 2, "audit.export", json!({})).await;
+            (second, exported)
         },
     );
     assert_eq!(second["error"], Value::Null, "{second}");
+    assert_eq!(exported["error"], Value::Null, "{exported}");
 
-    let entries = audit_entries(&env);
+    let entries = exported["result"]["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 2, "{entries:?}");
     assert_eq!(
         entries[1]["details"]["diff"][0]["key"],

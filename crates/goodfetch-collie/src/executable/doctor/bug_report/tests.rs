@@ -64,7 +64,7 @@ fn each_url_is_reduced_to_its_scheme_and_host_unless_kept_whole(
 #[test]
 fn the_recent_error_codes_are_the_log_lines_that_carry_one_newest_kept() {
     let env = TestEnv::new();
-    let folder = env.home().join("logs");
+    let folder = env.folder().join("logs");
     std::fs::create_dir_all(&folder).unwrap();
     let line = |time: String, fields: serde_json::Value| {
         json!({ "timestamp": time, "level": "ERROR", "fields": fields, "target": "goodfetch" })

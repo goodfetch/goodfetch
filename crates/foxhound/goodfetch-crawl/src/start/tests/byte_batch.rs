@@ -1908,18 +1908,14 @@ fn configured_interval_sync_defers_byte_seal_fsync_until_commit_interval() {
     );
 }
 
-/// With item A delivered and item B pending at `run_state.durability: off`:
-/// 1. A clean stop (`run.pause`) resumes only B with zero repeated delivery.
-/// 2. After an abrupt exit (`unclean` mark set), offline `run.checkpoint` is
-///    refused, `run.resume` discards the unclean Run file, and a fresh start
-///    runs A again while keeping prior external acknowledgements separate so
-///    the repeated delivery of A is identified.
-/// 3. Restoring an independent live Checkpoint saved at A resumes under a
-///    stronger durability policy (`batch`) with only B remaining and zero
-///    repeated delivery of A (spec #4746, #4781).
+/// With item A delivered and item B pending at `run_state.durability: off`,
+/// a clean stop (`run.pause`) resumes only B with zero repeated delivery;
+/// abrupt exit and independent live Checkpoint recovery are verified in
+/// `off_durability_abrupt_exit_discards_unclean_file_and_restores_saved_live_checkpoint`
+/// (spec #4746, #4781).
 ///
 /// Covers: `story:3-27`, `story:3-30`, `story:3-34`, `operation:run.pause`,
-/// `operation:run.checkpoint`, `operation:run.resume`
+/// `operation:run.resume`
 #[test]
 fn off_durability_clean_stop_abrupt_crash_and_live_checkpoint_recovery_with_delivery_reconciliation()
  {

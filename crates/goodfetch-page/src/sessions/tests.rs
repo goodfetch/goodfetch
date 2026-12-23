@@ -1534,15 +1534,19 @@ async fn run_timed_open(
     let started = clock.now();
     if let Some(lock_ms) = scenario.hold_state_lock_ms {
         let guard = sessions.state.lock().await;
+        let release = tokio_util::sync::CancellationToken::new();
+        let release_holder = release.clone();
         let holder = async move {
-            clock
-                .sleep_until(clock.now() + Duration::from_millis(lock_ms))
-                .await;
+            tokio::select! {
+                () = clock.sleep_until(clock.now() + Duration::from_millis(lock_ms)) => {}
+                () = release_holder.cancelled() => {}
+            }
             drop(guard);
         };
         let timed_open = async {
             let outcome = open_page_once(sessions, session, scenario.kind, context).await;
             let elapsed = u64::try_from((clock.now() - started).as_millis()).unwrap();
+            release.cancel();
             (outcome, elapsed)
         };
         let ((outcome, elapsed), ()) = tokio::join!(timed_open, holder);
@@ -1890,8 +1894,8 @@ fn page_opening_within_timeout_navigation_succeeds(#[case] engine_page: bool) {
 /// — closes the already-created target, leaves no ghost page in the Session,
 /// and lets a subsequent open succeed cleanly (#2683).
 #[rstest]
-#[case::pre_taken_in("adopt-timeout-pre-taken-in", Some(500), None, 0)]
-#[case::during_hold("adopt-timeout-hold", None, Some("Fetch.enable"), 500)]
+#[case::pre_taken_in("adopt-timeout-pre-taken-in", Some(3000), None, 0)]
+#[case::during_hold("adopt-timeout-hold", None, Some("Fetch.enable"), 3000)]
 fn page_opening_timeout_during_adopt_cleans_up_target(
     #[case] run_id: &str,
     #[case] hold_state_lock_ms: Option<u64>,
@@ -1900,12 +1904,17 @@ fn page_opening_timeout_during_adopt_cleans_up_target(
 ) {
     let env = TestEnv::new();
 
+    // Use an 800ms navigation budget so the unthrottled post-timeout retry
+    // (and pre-adopt target creation) stay comfortably under budget even under
+    // ASan (2-3x slower), while the 3000ms state-lock / `Fetch.enable` stalls
+    // deterministically trigger the timeout and cancel immediately once it
+    // fires.
     let reply = call_live(
         &env,
         "test.page_open_bounded",
         json!({
             "run_id": run_id,
-            "timeout_ms": 200,
+            "timeout_ms": 800,
             "per_command_ms": per_command_ms,
             "delay_method": delay_method,
             "hold_state_lock_ms": hold_state_lock_ms,
@@ -1919,9 +1928,9 @@ fn page_opening_timeout_during_adopt_cleans_up_target(
     assert_eq!(r["code"], json!("deadline_exceeded"), "{reply}");
     assert_eq!(r["retryable"], json!(true), "{reply}");
     assert_eq!(r["limit_key"], json!("timeout.navigation"), "{reply}");
-    assert_eq!(r["limit_value"], json!(200), "{reply}");
+    assert_eq!(r["limit_value"], json!(800), "{reply}");
     assert_eq!(r["waited_for"], json!("browser_answer"), "{reply}");
-    assert!(r["elapsed_ms"].as_u64().unwrap_or(0) >= 150, "{reply}");
+    assert!(r["elapsed_ms"].as_u64().unwrap_or(0) >= 650, "{reply}");
     assert_eq!(r["pages_after_timeout"], json!(0), "{reply}");
     assert!(
         r["closed_before_teardown"]
@@ -2004,9 +2013,9 @@ fn page_opening_timeout_in_seating_cancels_keep_place() {
         "test.page_open_bounded",
         json!({
             "run_id": "seating-timeout-cancels-keep-place",
-            "timeout_ms": 200,
+            "timeout_ms": 800,
             "delay_method": "Target.createBrowserContext",
-            "per_command_ms": 2000,
+            "per_command_ms": 3000,
             "probe_seat_on_timeout": true,
             "retry_after": true,
         }),
@@ -2017,9 +2026,9 @@ fn page_opening_timeout_in_seating_cancels_keep_place() {
     assert_eq!(r["code"], json!("deadline_exceeded"), "{reply}");
     assert_eq!(r["retryable"], json!(true), "{reply}");
     assert_eq!(r["limit_key"], json!("timeout.navigation"), "{reply}");
-    assert_eq!(r["limit_value"], json!(200), "{reply}");
+    assert_eq!(r["limit_value"], json!(800), "{reply}");
     assert_eq!(r["waited_for"], json!("browser_answer"), "{reply}");
-    assert!(r["elapsed_ms"].as_u64().unwrap_or(0) >= 150, "{reply}");
+    assert!(r["elapsed_ms"].as_u64().unwrap_or(0) >= 650, "{reply}");
     assert_eq!(r["seat_probe"]["is_in"], json!(false), "{reply}");
     assert!(
         r["seat_probe"]["probe_ms"].as_u64().unwrap_or(u64::MAX) < 200,

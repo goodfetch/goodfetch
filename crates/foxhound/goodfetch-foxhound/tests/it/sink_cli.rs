@@ -962,7 +962,7 @@ fn auth_cli_completes_loopback_flow_at_terminal_and_refuses_non_person_calls() {
 /// from every Foxhound SDK generated surface, every MCP profile / Code mode
 /// declaration, and every agent skill (ADR 0016; ticket #1515).
 ///
-/// Covers: `story:4-120`, `command:run.erase`
+/// Covers: `story:4-120`
 #[test]
 fn run_erase_is_absent_from_all_generated_surfaces() {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))

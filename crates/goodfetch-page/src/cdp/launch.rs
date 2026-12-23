@@ -29,6 +29,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
+use std::time::Duration;
 
 use super::Driving;
 use crate::browser_run::BrowserRun;
@@ -635,7 +636,9 @@ pub(crate) async fn launch(
     // Under AppArmor's restriction, the label the browser started under
     // says whether its sandbox can start: one the restriction holds is
     // closed before it fails on its own.
-    if let Some(label) = apparmor_held_label(probed.as_ref(), process) {
+    if let Some(label) =
+        confirm_apparmor_held_label(probed.as_ref(), process, &mut child.child, &on.clock()).await
+    {
         let _ = child.child.start_kill();
         let _ = child.child.wait().await;
         drop((connection, driver, child, held));
@@ -711,13 +714,108 @@ fn headless_shell_layer(settings: Option<&Resolved>) -> Option<SettingsLayer> {
     })
 }
 
+/// Bounded backoff intervals for re-reading `/proc/<pid>/attr/apparmor/current`
+/// when the first read immediately after `spawn()` sees a transient plain
+/// `unconfined` label.
+///
+/// Linux `fs/exec.c` (`begin_new_exec`) closes `O_CLOEXEC` descriptors (waking
+/// Rust's `Command::spawn` errpipe in the parent) before `commit_creds()`
+/// publishes the child's AppArmor profile transition. Polling only when the
+/// first read is plain `unconfined` keeps the happy path zero-overhead while
+/// letting the kernel finish `commit_creds()` under CPU contention (25 ms
+/// total, below Chromium's ~56 ms Crashpad dump floor so unprofiled browsers
+/// are killed before emitting `.dmp` files under ADR 0074).
+const APPARMOR_SETTLE_DELAYS: [Duration; 5] = [
+    Duration::from_millis(1),
+    Duration::from_millis(2),
+    Duration::from_millis(4),
+    Duration::from_millis(8),
+    Duration::from_millis(10),
+];
+
 /// Returns the AppArmor label when the startup probe saw user-namespace
-/// restriction and the launched browser inherited a restricting label.
-fn apparmor_held_label(probed: Option<&Probed>, process: Option<u32>) -> Option<String> {
-    matches!(probed, Some(Probed::Restricted))
-        .then(|| process.and_then(sandbox_probe::label_of))
-        .flatten()
-        .filter(|label| sandbox_probe::label_holds_user_namespaces(label))
+/// restriction and the launched browser stays under a restricting label after
+/// `execve`'s `commit_creds` settles.
+///
+/// The fast path (host not [`Probed::Restricted`], unreadable label, or first
+/// read already transitioned to a non-held profile) returns immediately with
+/// zero extra reads or sleeps.
+async fn confirm_apparmor_held_label(
+    probed: Option<&Probed>,
+    process: Option<u32>,
+    child: &mut Child,
+    clock: &Clock,
+) -> Option<String> {
+    let pid = process?;
+    confirm_apparmor_held_label_with(
+        probed,
+        clock,
+        || sandbox_probe::label_of(pid),
+        || matches!(child.try_wait(), Ok(Some(_))),
+    )
+    .await
+}
+
+/// Whether a user-namespace-holding AppArmor `label` is plain `unconfined`
+/// (not yet stacked with `unprivileged_userns`), which can appear transiently
+/// between Linux `fs/exec.c`'s `do_close_on_exec()` and `commit_creds()` when
+/// an unconfined parent spawns a browser whose own AppArmor profile has not
+/// yet been committed.
+///
+/// Labels already carrying `unprivileged_userns` are irrevocable under
+/// AppArmor (`audit deny change_profile`, `allow pix /** -> &unprivileged_userns`)
+/// and must refuse immediately before Chromium crashes and writes a Crashpad
+/// dump (ADR 0074).
+fn label_is_transient_unconfined(label: &str) -> bool {
+    let label = label.trim().trim_end_matches(char::from(0)).trim();
+    let profiles = label
+        .split_once(" (")
+        .map_or(label, |(profiles, _)| profiles);
+    profiles == "unconfined"
+}
+
+/// Polls `read_label` on `clock` across [`APPARMOR_SETTLE_DELAYS`] only when
+/// `probed` is [`Probed::Restricted`] and the initial read reports a transient
+/// `unconfined` label, stopping early if the label transitions out of
+/// restriction, escalates to an irrevocable `unprivileged_userns` label, or
+/// `has_exited` observes that the browser already exited. Subsequent unreadable
+/// reads keep polling and fail closed with the last observed held label if no
+/// later read confirms a non-held profile.
+async fn confirm_apparmor_held_label_with(
+    probed: Option<&Probed>,
+    clock: &Clock,
+    mut read_label: impl FnMut() -> Option<String>,
+    mut has_exited: impl FnMut() -> bool,
+) -> Option<String> {
+    if !matches!(probed, Some(Probed::Restricted)) {
+        return None;
+    }
+    let mut held =
+        read_label().filter(|label| sandbox_probe::label_holds_user_namespaces(label))?;
+    if !label_is_transient_unconfined(&held) {
+        return Some(held);
+    }
+    for delay in APPARMOR_SETTLE_DELAYS {
+        if has_exited() {
+            return Some(held);
+        }
+        clock.sleep(delay).await;
+        match read_label() {
+            Some(label) if sandbox_probe::label_holds_user_namespaces(&label) => {
+                if !label_is_transient_unconfined(&label) {
+                    return Some(label);
+                }
+                held = label;
+            }
+            Some(_) => return None,
+            None => {
+                if has_exited() {
+                    return Some(held);
+                }
+            }
+        }
+    }
+    Some(held)
 }
 
 /// Chromium's sandbox stays on unless switched off; where the startup
@@ -1442,9 +1540,9 @@ mod tests {
     use goodfetch_engine::browser_cache::INSTALLED_BROWSER_LINK;
 
     use super::{
-        BrowserChoice, CdpEndpoint, Launcher, arguments, installed_browser,
-        installed_browser_candidates, is_installed, launch_accept_language, launch_user_agent,
-        parse_major_version, supervise_cdp_endpoint,
+        BrowserChoice, CdpEndpoint, Launcher, Probed, arguments, confirm_apparmor_held_label_with,
+        installed_browser, installed_browser_candidates, is_installed, launch_accept_language,
+        launch_user_agent, parse_major_version, supervise_cdp_endpoint,
     };
     use crate::cdp::borrowed;
     use crate::live_run::LiveRun;
@@ -1781,6 +1879,331 @@ mod tests {
         assert_eq!(
             launch_accept_language(true, Some("fr_FR.UTF-8")),
             Some("fr-FR,fr,en-US,en".to_owned())
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::chrome_for_testing_profile(Some("goodfetch-chrome-for-testing (unconfined)\n"))]
+    #[case::enforced_profile(Some("chrome (enforce)\n"))]
+    #[case::unreadable_label(None)]
+    fn apparmor_check_returns_immediately_without_sleeping_when_first_label_is_not_held(
+        #[case] first_label: Option<&str>,
+    ) {
+        let rt = goodfetch_test_support::runtime();
+        let (result, polls, exit_checks, elapsed) = rt.block_on(async {
+            let clock = goodfetch_engine::clock::Clock::system();
+            let started = clock.now();
+            let mut polls = 0usize;
+            let mut exit_checks = 0usize;
+            let result = confirm_apparmor_held_label_with(
+                Some(&Probed::Restricted),
+                &clock,
+                || {
+                    polls += 1;
+                    first_label.map(str::to_owned)
+                },
+                || {
+                    exit_checks += 1;
+                    false
+                },
+            )
+            .await;
+            (
+                result,
+                polls,
+                exit_checks,
+                clock.now().duration_since(started),
+            )
+        });
+
+        assert_eq!(
+            (result, polls, exit_checks, elapsed),
+            (None, 1, 0, Duration::ZERO)
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::sandbox_off(None)]
+    #[case::host_allows_user_namespaces(Some(Probed::Starts))]
+    fn apparmor_check_skips_reading_when_host_is_not_restricted(#[case] probed: Option<Probed>) {
+        let rt = goodfetch_test_support::runtime();
+        let (result, elapsed) = rt.block_on(async {
+            let clock = goodfetch_engine::clock::Clock::system();
+            let started = clock.now();
+            let result = confirm_apparmor_held_label_with(
+                probed.as_ref(),
+                &clock,
+                || panic!("label reader must not run when host is not Probed::Restricted"),
+                || panic!("exit check must not run when host is not Probed::Restricted"),
+            )
+            .await;
+            (result, clock.now().duration_since(started))
+        });
+
+        assert_eq!((result, elapsed), (None, Duration::ZERO));
+    }
+
+    #[test]
+    fn apparmor_check_resolves_transient_unconfined_race_once_profile_commits() {
+        let rt = goodfetch_test_support::runtime();
+        let (result, polls, elapsed) = rt.block_on(async {
+            let clock = goodfetch_engine::clock::Clock::system();
+            let started = clock.now();
+            let sequence = [
+                "unconfined\n",
+                "unconfined\n",
+                "goodfetch-chrome-for-testing (unconfined)\n",
+            ];
+            let mut polls = 0usize;
+            let result = confirm_apparmor_held_label_with(
+                Some(&Probed::Restricted),
+                &clock,
+                || {
+                    let label = sequence[polls.min(sequence.len() - 1)];
+                    polls += 1;
+                    Some(label.to_owned())
+                },
+                || false,
+            )
+            .await;
+            (result, polls, clock.now().duration_since(started))
+        });
+
+        assert_eq!(
+            (result, polls, elapsed),
+            (None, 3, Duration::from_millis(3))
+        );
+    }
+
+    #[test]
+    fn apparmor_check_refuses_persistent_unconfined_after_settle_window() {
+        let rt = goodfetch_test_support::runtime();
+        let (result, poll_times, elapsed) = rt.block_on(async {
+            let clock = goodfetch_engine::clock::Clock::system();
+            let started = clock.now();
+            let mut poll_times = Vec::new();
+            let result = confirm_apparmor_held_label_with(
+                Some(&Probed::Restricted),
+                &clock,
+                || {
+                    poll_times.push(clock.now().duration_since(started));
+                    Some("unconfined\n".to_owned())
+                },
+                || false,
+            )
+            .await;
+            (result, poll_times, clock.now().duration_since(started))
+        });
+
+        assert_eq!(
+            (result.as_deref(), poll_times, elapsed),
+            (
+                Some("unconfined\n"),
+                vec![
+                    Duration::from_millis(0),
+                    Duration::from_millis(1),
+                    Duration::from_millis(3),
+                    Duration::from_millis(7),
+                    Duration::from_millis(15),
+                    Duration::from_millis(25),
+                ],
+                Duration::from_millis(25),
+            )
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::sole_unprivileged_userns("unprivileged_userns (enforce)\n")]
+    #[case::unconfined_stacked_with_unprivileged_userns(
+        "unconfined//&unprivileged_userns (enforce)\n"
+    )]
+    #[case::chrome_profile_stacked_with_unprivileged_userns(
+        "goodfetch-chrome-for-testing//&unprivileged_userns (enforce)\n"
+    )]
+    fn apparmor_check_refuses_irrevocable_unprivileged_userns_immediately(#[case] label: &str) {
+        let rt = goodfetch_test_support::runtime();
+        let (result, polls, exit_checks, elapsed) = rt.block_on(async {
+            let clock = goodfetch_engine::clock::Clock::system();
+            let started = clock.now();
+            let mut polls = 0usize;
+            let mut exit_checks = 0usize;
+            let result = confirm_apparmor_held_label_with(
+                Some(&Probed::Restricted),
+                &clock,
+                || {
+                    polls += 1;
+                    Some(label.to_owned())
+                },
+                || {
+                    exit_checks += 1;
+                    false
+                },
+            )
+            .await;
+            (
+                result,
+                polls,
+                exit_checks,
+                clock.now().duration_since(started),
+            )
+        });
+
+        assert_eq!(
+            (result.as_deref(), polls, exit_checks, elapsed),
+            (Some(label), 1, 0, Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn apparmor_check_refuses_immediately_when_unconfined_escalates_to_stacked_restriction() {
+        let rt = goodfetch_test_support::runtime();
+        let (result, polls, elapsed) = rt.block_on(async {
+            let clock = goodfetch_engine::clock::Clock::system();
+            let started = clock.now();
+            let sequence = [
+                "unconfined\n",
+                "unconfined//&unprivileged_userns (enforce)\n",
+            ];
+            let mut polls = 0usize;
+            let result = confirm_apparmor_held_label_with(
+                Some(&Probed::Restricted),
+                &clock,
+                || {
+                    let label = sequence[polls.min(sequence.len() - 1)];
+                    polls += 1;
+                    Some(label.to_owned())
+                },
+                || false,
+            )
+            .await;
+            (result, polls, clock.now().duration_since(started))
+        });
+
+        assert_eq!(
+            (result.as_deref(), polls, elapsed),
+            (
+                Some("unconfined//&unprivileged_userns (enforce)\n"),
+                2,
+                Duration::from_millis(1)
+            )
+        );
+    }
+
+    #[test]
+    fn apparmor_check_stops_early_and_refuses_when_held_browser_exits() {
+        let rt = goodfetch_test_support::runtime();
+        let (result, polls, elapsed) = rt.block_on(async {
+            let clock = goodfetch_engine::clock::Clock::system();
+            let started = clock.now();
+            let mut polls = 0usize;
+            let mut exit_checks = 0usize;
+            let result = confirm_apparmor_held_label_with(
+                Some(&Probed::Restricted),
+                &clock,
+                || {
+                    polls += 1;
+                    Some("unconfined\n".to_owned())
+                },
+                || {
+                    exit_checks += 1;
+                    exit_checks >= 2
+                },
+            )
+            .await;
+            (result, polls, clock.now().duration_since(started))
+        });
+
+        assert_eq!(
+            (result.as_deref(), polls, elapsed),
+            (Some("unconfined\n"), 2, Duration::from_millis(1))
+        );
+    }
+
+    #[test]
+    fn apparmor_check_preserves_refusal_when_held_browser_exits_and_proc_entry_disappears() {
+        let rt = goodfetch_test_support::runtime();
+        let (result, polls, elapsed) = rt.block_on(async {
+            let clock = goodfetch_engine::clock::Clock::system();
+            let started = clock.now();
+            let mut polls = 0usize;
+            let mut exit_checks = 0usize;
+            let result = confirm_apparmor_held_label_with(
+                Some(&Probed::Restricted),
+                &clock,
+                || {
+                    polls += 1;
+                    (polls == 1).then(|| "unconfined\n".to_owned())
+                },
+                || {
+                    exit_checks += 1;
+                    exit_checks >= 2
+                },
+            )
+            .await;
+            (result, polls, clock.now().duration_since(started))
+        });
+
+        assert_eq!(
+            (result.as_deref(), polls, elapsed),
+            (Some("unconfined\n"), 2, Duration::from_millis(1))
+        );
+    }
+
+    #[test]
+    fn apparmor_check_fails_closed_when_subsequent_label_stays_unreadable() {
+        let rt = goodfetch_test_support::runtime();
+        let (result, polls, elapsed) = rt.block_on(async {
+            let clock = goodfetch_engine::clock::Clock::system();
+            let started = clock.now();
+            let mut polls = 0usize;
+            let result = confirm_apparmor_held_label_with(
+                Some(&Probed::Restricted),
+                &clock,
+                || {
+                    polls += 1;
+                    (polls == 1).then(|| "unconfined\n".to_owned())
+                },
+                || false,
+            )
+            .await;
+            (result, polls, clock.now().duration_since(started))
+        });
+
+        assert_eq!(
+            (result.as_deref(), polls, elapsed),
+            (Some("unconfined\n"), 6, Duration::from_millis(25))
+        );
+    }
+
+    #[test]
+    fn apparmor_check_recovers_when_transient_unreadable_label_is_followed_by_committed_profile() {
+        let rt = goodfetch_test_support::runtime();
+        let (result, polls, elapsed) = rt.block_on(async {
+            let clock = goodfetch_engine::clock::Clock::system();
+            let started = clock.now();
+            let sequence = [
+                Some("unconfined\n"),
+                None,
+                Some("goodfetch-chrome-for-testing (unconfined)\n"),
+            ];
+            let mut polls = 0usize;
+            let result = confirm_apparmor_held_label_with(
+                Some(&Probed::Restricted),
+                &clock,
+                || {
+                    let label = sequence[polls.min(sequence.len() - 1)];
+                    polls += 1;
+                    label.map(str::to_owned)
+                },
+                || false,
+            )
+            .await;
+            (result, polls, clock.now().duration_since(started))
+        });
+
+        assert_eq!(
+            (result, polls, elapsed),
+            (None, 3, Duration::from_millis(3))
         );
     }
 }

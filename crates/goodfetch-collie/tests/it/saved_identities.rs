@@ -7,7 +7,9 @@
 )]
 
 #[cfg(unix)]
-use goodfetch_test_support::{Canaries, Output, ProvingGround, SecretKind, browser_cache};
+use goodfetch_test_support::{
+    BROWSERS_PATH_VARIABLE, Canaries, Output, ProvingGround, RuntimeFile, SecretKind, browser_cache,
+};
 use goodfetch_test_support::{TestEnv, cli};
 use serde_json::Value;
 #[cfg(unix)]
@@ -15,7 +17,11 @@ use serde_json::json;
 
 use crate::COLLIE;
 #[cfg(unix)]
-use crate::page::started_with;
+use crate::daemon::{StopsTheDaemon, runtime_file, short_idle, wait_until_stopped};
+#[cfg(unix)]
+use crate::daemon_client;
+#[cfg(unix)]
+use crate::page::{allow_private, opened, started_with};
 #[cfg(unix)]
 use crate::sessions::{page_in, session_of};
 
@@ -38,30 +44,50 @@ fn real_browser_save_and_reuse_preserves_login_cookie_ua_and_language_with_zero_
     let mut canaries = Canaries::new(env.seed());
     let login_mark = canaries.plant(SecretKind::TypedPassword).value().to_owned();
 
-    // Run 1: open a Session with an explicit locale & timezone, set login cookie on Proving ground, save_identity.
+    // Run 1: open a Session on the Daemon with an explicit locale & timezone,
+    // set login cookie on Proving ground, and save via `session save-identity`.
+    short_idle(&env, 60_000);
+    let _stops = StopsTheDaemon::of(&env, COLLIE);
+    let daemon_started = cli(&env, COLLIE)
+        .env(BROWSERS_PATH_VARIABLE, &cache)
+        .args(["daemon", "start", "--json"])
+        .run()
+        .unwrap();
+    assert_eq!(daemon_started.exit, Some(0), "{daemon_started}");
+    let found = RuntimeFile::read(&runtime_file(&env)).unwrap();
+    let mut engine1 = daemon_client(&found);
+
+    let resolve: serde_json::Map<String, Value> = proving_ground
+        .description()
+        .resolve
+        .iter()
+        .map(|(host, address)| (host.clone(), json!([address])))
+        .collect();
     let mut settings1 = serde_json::Map::new();
     settings1.insert(
         "browser".to_owned(),
         json!({ "locale": "fr-FR", "timezone_id": "Europe/Paris" }),
     );
-    let mut engine1 = started_with(
-        &env,
-        &cache,
-        &proving_ground,
-        "save-browser-1",
-        &settings1,
-        |_| {},
+    allow_private(&mut settings1, resolve.keys());
+    settings1.insert("network".to_owned(), json!({ "resolve": resolve }));
+
+    let run1 = engine1.call(
+        1,
+        "run.start",
+        &json!({ "run_id": "save-browser-1", "settings": settings1 }),
     );
-    let s1 = session_of(&engine1.ask(2, "run.new_session", &json!({ "run_id": "save-browser-1" })));
-    let p1 = page_in(&mut engine1, 3, &s1);
+    assert!(run1.get("result").is_some(), "{run1}");
+    let s1 =
+        session_of(&engine1.call(2, "run.new_session", &json!({ "run_id": "save-browser-1" })));
+    let p1 = opened(&engine1.call(3, "session.new_page", &json!({ "session_id": s1 })));
     let set_url = proving_ground.url("scope.test", "/storage?mark=proving-login-736");
-    let nav1 = engine1.ask(
+    let nav1 = engine1.call(
         4,
         "page.goto",
         &json!({ "page_id": p1.page_id, "url": set_url }),
     );
     assert_eq!(nav1["result"]["response"]["status"], 200, "{nav1}");
-    let planted = engine1.ask(
+    let planted = engine1.call(
         40,
         "page.evaluate",
         &json!({
@@ -72,7 +98,7 @@ fn real_browser_save_and_reuse_preserves_login_cookie_ua_and_language_with_zero_
     );
     assert_eq!(planted["result"]["value"], true, "{planted}");
     let check_url = proving_ground.url("scope.test", "/?pass=1");
-    let nav1_check = engine1.ask(
+    let nav1_check = engine1.call(
         5,
         "page.goto",
         &json!({ "page_id": p1.page_id, "url": check_url }),
@@ -82,13 +108,22 @@ fn real_browser_save_and_reuse_preserves_login_cookie_ua_and_language_with_zero_
         "{nav1_check}"
     );
 
-    let saved = engine1.ask(
-        6,
-        "session.save_identity",
-        &json!({ "session_id": s1, "name": "proving-portal" }),
-    );
-    assert_eq!(saved["result"]["name"], "proving-portal", "{saved}");
-    let listed = engine1.ask(7, "identity.list", &json!({}));
+    let saved = cli(&env, COLLIE)
+        .args([
+            "session",
+            "save-identity",
+            &s1.0,
+            "--name",
+            "proving-portal",
+            "--daemon",
+            "--json",
+        ])
+        .run()
+        .unwrap();
+    assert_eq!(saved.exit, Some(0), "{saved}");
+    let saved_doc: Value = serde_json::from_str(saved.stdout.trim()).unwrap();
+    assert_eq!(saved_doc["name"], "proving-portal", "{saved_doc}");
+    let listed = engine1.call(7, "identity.list", &json!({}));
     assert_eq!(
         listed["result"]["identities"][0]["locale"], "fr-FR",
         "{listed}"
@@ -106,8 +141,14 @@ fn real_browser_save_and_reuse_preserves_login_cookie_ua_and_language_with_zero_
             .any(|e| e["domain"] == "scope.test" && e["earliest_expiry"].is_string()),
         "expected earliest cookie expiry for scope.test: {listed}"
     );
-    let _ = engine1.ask(8, "run.finish", &json!({ "run_id": "save-browser-1" }));
-    assert!(engine1.finish().1);
+    let _ = engine1.call(8, "run.finish", &json!({ "run_id": "save-browser-1" }));
+    drop(engine1);
+    let stopped = cli(&env, COLLIE)
+        .args(["daemon", "stop", "--json"])
+        .run()
+        .unwrap();
+    assert_eq!(stopped.exit, Some(0), "{stopped}");
+    wait_until_stopped(&env);
 
     // Canary oracle: zero clear-text cookie anywhere in Goodfetch home!
     let leaks = canaries.leaks(&[Output::Path(env.home())]).unwrap();
@@ -190,7 +231,7 @@ fn real_browser_save_and_reuse_preserves_login_cookie_ua_and_language_with_zero_
 /// default and clear-text `--format storage-state` refused under `--json`),
 /// and `identity delete`.
 ///
-/// Covers: `story:5-63`, `command:identity.import`, `command:identity.list`, `command:identity.export`, `command:identity.delete`, `error:person_required`
+/// Covers: `story:5-63`, `command:identity.import`, `command:identity.list`, `command:identity.export`, `command:identity.delete`
 #[test]
 fn cli_identity_commands_round_trip_and_refuse_clear_text_under_json() {
     let env = TestEnv::new();

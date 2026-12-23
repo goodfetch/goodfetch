@@ -2015,6 +2015,24 @@ fn run_hook_covers_all_six_stages_endings_failures_and_hook_unknown() {
         assert_eq!(details.hook, "addTokn");
         assert_eq!(details.closest, None);
 
+        // Engine-side `crawl.run_hook` RPC also rejects an unknown Hook name with `hook_unknown`.
+        let rpc_err = engine
+            .connection()
+            .call("crawl.run_hook")
+            .params(json!({
+                "labels": { "item": {} },
+                "hooks": [{ "name": "addToken", "stage": "before_request" }],
+                "hook": "addTokn",
+                "label": "item",
+                "url": "https://shop.test/items",
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(rpc_err.code(), error_code::HOOK_UNKNOWN);
+        let rpc_details = rpc_err.details::<HookUnknownDetails>().unwrap();
+        assert_eq!(rpc_details.hook, "addTokn");
+        assert_eq!(rpc_details.closest.as_deref(), Some("addToken"));
+
         engine.close().await.unwrap();
     });
 }

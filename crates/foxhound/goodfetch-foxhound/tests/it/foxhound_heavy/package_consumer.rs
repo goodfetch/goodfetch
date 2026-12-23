@@ -189,6 +189,10 @@ fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
     let work = env.folder().join("foxhound cargo consumer");
     let prebuilt = detect_prebuilt_ci_test(&workspace_root);
     let prebuilt_target = prebuilt.as_ref().map(|item| item.target.as_str());
+    let host_env: BTreeMap<String, String> = std::env::vars().collect();
+    let zig_cache =
+        uses_zig_musl_toolchain(&host_env, prebuilt_target).then(SpaceFreeZigCache::new);
+    let zig_cache_root = zig_cache.as_ref().map(SpaceFreeZigCache::root_path);
 
     let staged = stage_publishable_foxhound(&workspace_root, &work);
     let crate_file = package_crate(&env, &staged.manifest_path, &work.join("package target"));
@@ -215,15 +219,16 @@ fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
         &env,
         &workspace_root,
         prebuilt_target,
+        zig_cache_root,
         &staged.workspace_crates,
     );
-    let host_env: BTreeMap<String, String> = std::env::vars().collect();
     let unified = write_unified_workspace(&UnifiedWorkspaceInputs {
         env: &env,
         unified_root: &unified_root,
         unpacked: &unpacked,
         workspace_root: &workspace_root,
         prebuilt_target,
+        zig_cache_root,
         root_doc: &staged.root_doc,
         patches: &staged.patches,
         patched_workspace_crates: &unified_plan.patched_workspace_crates,
@@ -245,7 +250,7 @@ fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
             PrebuiltArtifactsGuard::new(&prebuilt, work.join("prebuilt-backup"));
         let target_arg = Some(prebuilt.target.as_str());
 
-        let collie_install = build_cargo(&env, &workspace_root, target_arg)
+        let collie_install = build_cargo(&env, &workspace_root, target_arg, zig_cache_root)
             .args(["install", "--path"])
             .arg(&unified.staged_collie)
             .args(["--features", "executable", "--root"])
@@ -269,7 +274,7 @@ fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
             String::from_utf8_lossy(&collie_install.stderr),
         );
 
-        let build = build_cargo(&env, &workspace_root, target_arg)
+        let build = build_cargo(&env, &workspace_root, target_arg, zig_cache_root)
             .arg("build")
             .arg("--manifest-path")
             .arg(&unified.manifest_path)
@@ -307,7 +312,7 @@ fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
             .success()
             .stdout("goodfetch-foxhound-consumer ok\n");
 
-        let foxhound_install = build_cargo(&env, &workspace_root, target_arg)
+        let foxhound_install = build_cargo(&env, &workspace_root, target_arg, zig_cache_root)
             .args(["install", "--path"])
             .arg(&unpacked)
             .args(["--features", "executable", "--root"])
@@ -344,7 +349,7 @@ fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
         .join("foxhound-package-consumer")
         .join("unified");
 
-    let collie_install = build_cargo(&env, &workspace_root, None)
+    let collie_install = build_cargo(&env, &workspace_root, None, zig_cache_root)
         .args(["install", "--path"])
         .arg(&unified.staged_collie)
         .args(["--features", "executable", "--root"])
@@ -360,7 +365,7 @@ fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
         String::from_utf8_lossy(&collie_install.stderr),
     );
 
-    let build = build_cargo(&env, &workspace_root, None)
+    let build = build_cargo(&env, &workspace_root, None, zig_cache_root)
         .arg("build")
         .arg("--manifest-path")
         .arg(&unified.manifest_path)
@@ -390,7 +395,7 @@ fn foxhound_packaged_crate_consumer_and_dual_cargo_root() {
         .success()
         .stdout("goodfetch-foxhound-consumer ok\n");
 
-    let foxhound_install = build_cargo(&env, &workspace_root, None)
+    let foxhound_install = build_cargo(&env, &workspace_root, None, zig_cache_root)
         .args(["install", "--path"])
         .arg(&unpacked)
         .args(["--features", "executable", "--root"])
@@ -864,9 +869,10 @@ fn query_cargo_tree_normal_features(
     env: &TestEnv,
     workspace_root: &Path,
     target: Option<&str>,
+    zig_cache_root: Option<&Path>,
     packages: &[&str],
 ) -> BTreeMap<CrateId, BTreeSet<String>> {
-    let mut cmd = build_cargo(env, workspace_root, target);
+    let mut cmd = build_cargo(env, workspace_root, target, zig_cache_root);
     cmd.args(["tree", "--offline", "--locked", "--manifest-path"])
         .arg(workspace_root.join("Cargo.toml"))
         .args([
@@ -903,13 +909,25 @@ fn resolve_unified_feature_plan(
     env: &TestEnv,
     workspace_root: &Path,
     target: Option<&str>,
+    zig_cache_root: Option<&Path>,
     workspace_crates: &BTreeSet<String>,
 ) -> UnifiedFeaturePlan {
-    let tools_graph = query_cargo_tree_normal_features(env, workspace_root, target, &[]);
-    let foxhound_graph =
-        query_cargo_tree_normal_features(env, workspace_root, target, &["goodfetch-foxhound"]);
-    let collie_graph =
-        query_cargo_tree_normal_features(env, workspace_root, target, &["goodfetch-collie"]);
+    let tools_graph =
+        query_cargo_tree_normal_features(env, workspace_root, target, zig_cache_root, &[]);
+    let foxhound_graph = query_cargo_tree_normal_features(
+        env,
+        workspace_root,
+        target,
+        zig_cache_root,
+        &["goodfetch-foxhound"],
+    );
+    let collie_graph = query_cargo_tree_normal_features(
+        env,
+        workspace_root,
+        target,
+        zig_cache_root,
+        &["goodfetch-collie"],
+    );
     compute_unified_feature_plan(
         &tools_graph,
         &foxhound_graph,
@@ -1250,6 +1268,7 @@ struct UnifiedWorkspaceInputs<'a> {
     unpacked: &'a Path,
     workspace_root: &'a Path,
     prebuilt_target: Option<&'a str>,
+    zig_cache_root: Option<&'a Path>,
     root_doc: &'a toml::Table,
     patches: &'a BTreeMap<String, String>,
     patched_workspace_crates: &'a BTreeSet<String>,
@@ -1472,17 +1491,22 @@ fn write_unified_workspace(inputs: &UnifiedWorkspaceInputs<'_>) -> UnifiedWorksp
     // workspace (adding `consumer`, `feature-unifier`, and the unpacked
     // `goodfetch-foxhound` package while preserving every locked crates.io
     // version) so all three `--offline --locked` commands share one lockfile.
-    let metadata = build_cargo(inputs.env, inputs.workspace_root, inputs.prebuilt_target)
-        .args([
-            "metadata",
-            "--offline",
-            "--format-version",
-            "1",
-            "--manifest-path",
-        ])
-        .arg(&unified.manifest_path)
-        .output()
-        .expect("cargo metadata reconciles unified Cargo.lock");
+    let metadata = build_cargo(
+        inputs.env,
+        inputs.workspace_root,
+        inputs.prebuilt_target,
+        inputs.zig_cache_root,
+    )
+    .args([
+        "metadata",
+        "--offline",
+        "--format-version",
+        "1",
+        "--manifest-path",
+    ])
+    .arg(&unified.manifest_path)
+    .output()
+    .expect("cargo metadata reconciles unified Cargo.lock");
     assert!(
         metadata.status.success(),
         "cargo metadata failed for unified workspace:\nstdout: {}\nstderr: {}",
@@ -1574,10 +1598,83 @@ fn append_fpic_flag(existing: Option<&str>) -> String {
     }
 }
 
+/// Space-free temporary cache directories for `zig` and `cargo-zigbuild`
+/// (`ZIG_GLOBAL_CACHE_DIR`, `ZIG_LOCAL_CACHE_DIR`, `CARGO_ZIGBUILD_CACHE_DIR`).
+///
+/// `TestEnv` intentionally puts spaces and non-ASCII characters in `HOME` and
+/// `XDG_CACHE_HOME`. On `linux-*-musl`, `ci/musl/link-cc` captures Zig's
+/// unquoted `ZIG_VERBOSE_LINK=1` `ld.lld` command line and splits it on
+/// whitespace, so any space in Zig's cache path breaks linking (`libc.a`,
+/// `rcrt1.o`, etc.). Using a dedicated space-free temp directory cleaned up on
+/// drop avoids whitespace splitting while preserving `TestEnv` isolation from
+/// the host user's caches.
+struct SpaceFreeZigCache {
+    root: tempfile::TempDir,
+}
+
+impl SpaceFreeZigCache {
+    fn new() -> Self {
+        let mut candidates = vec![std::env::temp_dir()];
+        #[cfg(unix)]
+        candidates.push(PathBuf::from("/tmp"));
+        candidates.push(PathBuf::from(env!("CARGO_TARGET_TMPDIR")));
+        Self::in_candidates(&candidates)
+    }
+
+    fn in_candidates(candidates: &[PathBuf]) -> Self {
+        let parent = space_free_temp_parent(candidates);
+        let root = tempfile::Builder::new()
+            .prefix("gf-zig-cache-")
+            .tempdir_in(&parent)
+            .unwrap_or_else(|err| {
+                panic!("create space-free zig cache in {}: {err}", parent.display())
+            });
+        let create_subdir = |subdir: &str| {
+            let dir = root.path().join(subdir);
+            std::fs::create_dir_all(&dir)
+                .unwrap_or_else(|err| panic!("create zig cache dir {}: {err}", dir.display()));
+        };
+        create_subdir("global");
+        create_subdir("local");
+        create_subdir("zigbuild");
+        Self { root }
+    }
+
+    fn root_path(&self) -> &Path {
+        self.root.path()
+    }
+}
+
+fn space_free_temp_parent(candidates: &[PathBuf]) -> PathBuf {
+    for candidate in candidates {
+        if !candidate.as_os_str().is_empty()
+            && !candidate.to_string_lossy().chars().any(char::is_whitespace)
+            && candidate.is_dir()
+        {
+            return candidate.clone();
+        }
+    }
+    std::env::temp_dir()
+}
+
+fn uses_zig_musl_toolchain(
+    host_env: &BTreeMap<String, String>,
+    prebuilt_target: Option<&str>,
+) -> bool {
+    prebuilt_target.is_some_and(|target| target.ends_with("-linux-musl"))
+        || host_env
+            .get("GOODFETCH_MUSL_LINK_TARGET")
+            .is_some_and(|target| !target.trim().is_empty())
+        || host_env
+            .get("CARGO_ZIGBUILD_ZIG_PATH")
+            .is_some_and(|path| !path.trim().is_empty())
+}
+
 fn compute_build_cargo_env(
     host_env: &BTreeMap<String, String>,
     workspace_root: &Path,
     prebuilt_target: Option<&str>,
+    zig_cache_root: Option<&Path>,
 ) -> BTreeMap<String, OsString> {
     let mut out = BTreeMap::new();
     for (key, value) in host_env {
@@ -1626,6 +1723,22 @@ fn compute_build_cargo_env(
             out.insert(cxxflags_key, OsString::from(append_fpic_flag(existing)));
         }
     }
+    if uses_zig_musl_toolchain(host_env, prebuilt_target)
+        && let Some(cache_root) = zig_cache_root
+    {
+        out.insert(
+            "ZIG_GLOBAL_CACHE_DIR".to_owned(),
+            cache_root.join("global").into_os_string(),
+        );
+        out.insert(
+            "ZIG_LOCAL_CACHE_DIR".to_owned(),
+            cache_root.join("local").into_os_string(),
+        );
+        out.insert(
+            "CARGO_ZIGBUILD_CACHE_DIR".to_owned(),
+            cache_root.join("zigbuild").into_os_string(),
+        );
+    }
     let launcher = workspace_root.join("ci/compiler-launcher.sh");
     if launcher.is_file() {
         if !host_env.contains_key("CMAKE_C_COMPILER_LAUNCHER") {
@@ -1652,13 +1765,16 @@ fn build_cargo(
     env: &TestEnv,
     workspace_root: &Path,
     prebuilt_target: Option<&str>,
+    zig_cache_root: Option<&Path>,
 ) -> std::process::Command {
     let mut cmd = cargo_command(env);
     for name in CARGO_RUN_VARIABLES {
         cmd.env_remove(name);
     }
     let host_env: BTreeMap<String, String> = std::env::vars().collect();
-    for (key, value) in compute_build_cargo_env(&host_env, workspace_root, prebuilt_target) {
+    for (key, value) in
+        compute_build_cargo_env(&host_env, workspace_root, prebuilt_target, zig_cache_root)
+    {
         cmd.env(key, value);
     }
     // `cargo_command` rewrites `HOME` into the test's temp folder and strips
@@ -2512,14 +2628,24 @@ fn build_cargo_env_preserves_prebuilt_ci_test_fingerprints_and_handles_musl_fpic
         ),
     ]);
 
+    let zig_cache = Path::new("/tmp/gf-zig-cache-test");
+
     // Prebuilt ci-test mode: NEVER inject unset dev split-debuginfo or incremental.
-    let prebuilt = compute_build_cargo_env(&host_env, &ws, Some("aarch64-apple-darwin"));
+    let prebuilt = compute_build_cargo_env(
+        &host_env,
+        &ws,
+        Some("aarch64-apple-darwin"),
+        Some(zig_cache),
+    );
     assert_eq!(
         prebuilt.get("CARGO_PROFILE_DEV_DEBUG"),
         Some(&OsString::from("0"))
     );
     assert!(!prebuilt.contains_key("CARGO_PROFILE_DEV_SPLIT_DEBUGINFO"));
     assert!(!prebuilt.contains_key("CARGO_INCREMENTAL"));
+    assert!(!prebuilt.contains_key("ZIG_GLOBAL_CACHE_DIR"));
+    assert!(!prebuilt.contains_key("ZIG_LOCAL_CACHE_DIR"));
+    assert!(!prebuilt.contains_key("CARGO_ZIGBUILD_CACHE_DIR"));
     assert_eq!(
         prebuilt.get("GOODFETCH_REAL_CARGO"),
         Some(&OsString::from("/usr/bin/cargo"))
@@ -2554,14 +2680,19 @@ fn build_cargo_env_preserves_prebuilt_ci_test_fingerprints_and_handles_musl_fpic
     );
 
     // Prebuilt ci-test mode also does not inject CARGO_PROFILE_DEV_DEBUG when unset.
-    let prebuilt_empty =
-        compute_build_cargo_env(&BTreeMap::new(), &ws, Some("x86_64-pc-windows-msvc"));
+    let prebuilt_empty = compute_build_cargo_env(
+        &BTreeMap::new(),
+        &ws,
+        Some("x86_64-pc-windows-msvc"),
+        Some(zig_cache),
+    );
     assert!(!prebuilt_empty.contains_key("CARGO_PROFILE_DEV_DEBUG"));
     assert!(!prebuilt_empty.contains_key("CARGO_PROFILE_DEV_SPLIT_DEBUGINFO"));
     assert!(!prebuilt_empty.contains_key("CARGO_INCREMENTAL"));
+    assert!(!prebuilt_empty.contains_key("ZIG_GLOBAL_CACHE_DIR"));
 
     // Local non-prebuilt mode keeps the fast sccache defaults.
-    let local = compute_build_cargo_env(&BTreeMap::new(), &ws, None);
+    let local = compute_build_cargo_env(&BTreeMap::new(), &ws, None, Some(zig_cache));
     assert_eq!(local.get("CARGO_INCREMENTAL"), Some(&OsString::from("0")));
     assert_eq!(
         local.get("CARGO_PROFILE_DEV_DEBUG"),
@@ -2571,8 +2702,10 @@ fn build_cargo_env_preserves_prebuilt_ci_test_fingerprints_and_handles_musl_fpic
         local.get("CARGO_PROFILE_DEV_SPLIT_DEBUGINFO"),
         Some(&OsString::from("off"))
     );
+    assert!(!local.contains_key("ZIG_GLOBAL_CACHE_DIR"));
 
-    // Musl wrapper WITHOUT -fPIC: appends -fPIC to target CFLAGS/CXXFLAGS.
+    // Musl wrapper WITHOUT -fPIC: appends -fPIC to target CFLAGS/CXXFLAGS and
+    // redirects Zig / cargo-zigbuild caches into the space-free temp directory.
     let cc_no_fpic = env.folder().join("zig-cc-no-fpic");
     std::fs::write(&cc_no_fpic, "#!/usr/bin/env bash\nexec zig cc \"$@\"\n").unwrap();
     let musl_without = compute_build_cargo_env(
@@ -2588,6 +2721,7 @@ fn build_cargo_env_preserves_prebuilt_ci_test_fingerprints_and_handles_musl_fpic
         ]),
         &ws,
         Some("x86_64-unknown-linux-musl"),
+        Some(zig_cache),
     );
     assert_eq!(
         musl_without.get("CFLAGS_x86_64_unknown_linux_musl"),
@@ -2596,6 +2730,18 @@ fn build_cargo_env_preserves_prebuilt_ci_test_fingerprints_and_handles_musl_fpic
     assert_eq!(
         musl_without.get("CXXFLAGS_x86_64_unknown_linux_musl"),
         Some(&OsString::from("-fPIC"))
+    );
+    assert_eq!(
+        musl_without.get("ZIG_GLOBAL_CACHE_DIR"),
+        Some(&zig_cache.join("global").into_os_string())
+    );
+    assert_eq!(
+        musl_without.get("ZIG_LOCAL_CACHE_DIR"),
+        Some(&zig_cache.join("local").into_os_string())
+    );
+    assert_eq!(
+        musl_without.get("CARGO_ZIGBUILD_CACHE_DIR"),
+        Some(&zig_cache.join("zigbuild").into_os_string())
     );
 
     // Musl wrappers WITH -fPIC on both CC and CXX: leaves target CFLAGS/CXXFLAGS untouched.
@@ -2624,9 +2770,38 @@ fn build_cargo_env_preserves_prebuilt_ci_test_fingerprints_and_handles_musl_fpic
         ]),
         &ws,
         Some("x86_64-unknown-linux-musl"),
+        Some(zig_cache),
     );
     assert!(!musl_with.contains_key("CFLAGS_x86_64_unknown_linux_musl"));
     assert!(!musl_with.contains_key("CXXFLAGS_x86_64_unknown_linux_musl"));
+    assert_eq!(
+        musl_with.get("ZIG_GLOBAL_CACHE_DIR"),
+        Some(&zig_cache.join("global").into_os_string())
+    );
+
+    // Local musl toolchain (prebuilt_target = None with GOODFETCH_MUSL_LINK_TARGET)
+    // also gets the space-free Zig cache overrides.
+    let local_musl = compute_build_cargo_env(
+        &BTreeMap::from([(
+            "GOODFETCH_MUSL_LINK_TARGET".to_owned(),
+            "aarch64-unknown-linux-musl".to_owned(),
+        )]),
+        &ws,
+        None,
+        Some(zig_cache),
+    );
+    assert_eq!(
+        local_musl.get("ZIG_GLOBAL_CACHE_DIR"),
+        Some(&zig_cache.join("global").into_os_string())
+    );
+    assert_eq!(
+        local_musl.get("ZIG_LOCAL_CACHE_DIR"),
+        Some(&zig_cache.join("local").into_os_string())
+    );
+    assert_eq!(
+        local_musl.get("CARGO_ZIGBUILD_CACHE_DIR"),
+        Some(&zig_cache.join("zigbuild").into_os_string())
+    );
 }
 
 #[test]
@@ -2658,10 +2833,73 @@ fn cc_wrapper_fpic_requires_shebang_and_checks_cc_and_cxx_independently() {
         ]),
         &ws,
         Some("x86_64-unknown-linux-musl"),
+        None,
     );
     assert_eq!(
         env_map.get("CFLAGS_x86_64_unknown_linux_musl"),
         Some(&OsString::from("-fPIC"))
     );
     assert!(!env_map.contains_key("CXXFLAGS_x86_64_unknown_linux_musl"));
+}
+
+#[test]
+fn space_free_zig_cache_skips_spaced_parents_and_cleans_up_on_drop() {
+    let env = TestEnv::new();
+    assert!(
+        env.folder()
+            .to_string_lossy()
+            .chars()
+            .any(char::is_whitespace),
+        "TestEnv folder should contain spaces so candidate skipping is exercised"
+    );
+    let candidates = [env.folder().to_path_buf(), std::env::temp_dir()];
+    let created_path: PathBuf;
+    {
+        let cache = SpaceFreeZigCache::in_candidates(&candidates);
+        created_path = cache.root_path().to_path_buf();
+        assert!(
+            !created_path
+                .to_string_lossy()
+                .chars()
+                .any(char::is_whitespace),
+            "zig cache path must contain no whitespace: {}",
+            created_path.display()
+        );
+        assert!(
+            created_path.join("global").is_dir(),
+            "missing zig cache subdir global under {}",
+            created_path.display()
+        );
+        assert!(
+            created_path.join("local").is_dir(),
+            "missing zig cache subdir local under {}",
+            created_path.display()
+        );
+        assert!(
+            created_path.join("zigbuild").is_dir(),
+            "missing zig cache subdir zigbuild under {}",
+            created_path.display()
+        );
+    }
+    assert!(
+        !created_path.exists(),
+        "SpaceFreeZigCache must remove {} on drop",
+        created_path.display()
+    );
+
+    let unwind_path = {
+        let cache = SpaceFreeZigCache::new();
+        let path = cache.root_path().to_path_buf();
+        let outcome = std::panic::catch_unwind(move || {
+            let _guard = cache;
+            panic!("simulated musl link failure");
+        });
+        assert!(outcome.is_err());
+        path
+    };
+    assert!(
+        !unwind_path.exists(),
+        "SpaceFreeZigCache must remove {} on panic unwind",
+        unwind_path.display()
+    );
 }

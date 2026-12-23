@@ -81,6 +81,23 @@ runs:
 
         $tempDir = 'D:\gf-temp'
         $cacheRoot = 'D:\gf-cache'
+        # `D:\` inherits permissive `Users` / `Authenticated Users` ACEs, which
+        # cause `crates/goodfetch-engine/src/secrets/secretfile/acl.rs`
+        # (`owner_only`) to refuse `identity.txt` files created under
+        # `TestEnv`'s temp directory. Restrict `$tempDir` (never `$cacheRoot`)
+        # to the current user, `SYSTEM` (`S-1-5-18`), and `Administrators`
+        # (`S-1-5-32-544`), matching `%USERPROFILE%\AppData\Local\Temp`.
+        New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
+        $userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        if ([string]::IsNullOrWhiteSpace($userSid)) {
+          Write-Error 'Failed to resolve current Windows user SID for temp directory ACL lockdown.'
+          exit 1
+        }
+        & icacls.exe $tempDir /inheritance:r /grant:r "*$($userSid):(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+        if ($LASTEXITCODE -ne 0) {
+          Write-Error "icacls.exe failed to restrict ACLs on $tempDir with exit code $LASTEXITCODE"
+          exit $LASTEXITCODE
+        }
         # Use forward slashes for custom GOODFETCH_*_DOWNLOADS env vars:
         # MSYS2/Git Bash does not path-convert them, so backslashes trigger GNU
         # sha256sum filename-escaping (`\<hash>`) and mixed-separator paths in

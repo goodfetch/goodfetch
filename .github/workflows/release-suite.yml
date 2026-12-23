@@ -223,9 +223,13 @@ jobs:
           name: size-report-${{ steps.size.outputs.tree }}-x86_64-unknown-linux-gnu
           path: target/release-suite/size-report-*.json
           retention-days: 90
+      # Test jobs unpack `ci` executables from the build handoff and only read
+      # `target/$TARGET/ci-test` and `target/debug` from `rust-cache`; drop
+      # `[profile.ci]` outputs so all 5 build caches fit inside GitHub's 10 GiB
+      # repository cache cap simultaneously.
       - name: Remove transient release-suite outputs before rust-cache saves
         if: always()
-        run: rm -rf target/release-suite
+        run: rm -rf target/release-suite "target/$TARGET/ci" target/ci
 
   linux-x64-gnu:
     name: linux-x64-gnu
@@ -488,7 +492,7 @@ jobs:
           retention-days: 90
       - name: Remove transient release-suite outputs before rust-cache saves
         if: always()
-        run: rm -rf target/release-suite
+        run: rm -rf target/release-suite "target/$TARGET/ci" target/ci
 
   linux-x64-musl:
     name: linux-x64-musl
@@ -842,12 +846,15 @@ jobs:
         with:
           target: x86_64-unknown-linux-gnu
           runtimes: pre-merge
+      # Never save per-shard perf `rust-cache` entries: 14 perf shards across
+      # x64 + arm64 (~23 GiB) overflow GitHub's 10 GiB repo cache cap and evict
+      # the build/test cell caches mid-run (`perf-ref-*` measurements below are
+      # ~9 KiB each and stay cached via `actions/cache/save`).
       - name: Restore the build cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release-suite-${{ matrix.cell }}-perf-${{ matrix.shard }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
+          save-if: false
       - name: Install Valgrind and gungraun's runner
         run: ci/host/perf-tools.sh
       - name: Compute perf reference cache host fingerprint key
@@ -956,7 +963,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release-suite-skew
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: false
       - name: Build both executables and fetch the minor's dependencies and executables
         run: ci/release/skew.sh build "$JOB"
       - name: Set up the OS services the tests use
@@ -1067,7 +1074,7 @@ jobs:
           retention-days: 90
       - name: Remove transient release-suite outputs before rust-cache saves
         if: always()
-        run: rm -rf target/release-suite
+        run: rm -rf target/release-suite "target/$TARGET/ci" target/ci
 
   linux-arm64-gnu:
     name: linux-arm64-gnu
@@ -1261,7 +1268,7 @@ jobs:
           retention-days: 90
       - name: Remove transient release-suite outputs before rust-cache saves
         if: always()
-        run: rm -rf target/release-suite
+        run: rm -rf target/release-suite "target/$TARGET/ci" target/ci
 
   linux-arm64-musl:
     name: linux-arm64-musl
@@ -1409,12 +1416,12 @@ jobs:
         with:
           target: aarch64-unknown-linux-gnu
           runtimes: pre-merge
+      # Never save per-shard perf `rust-cache` entries (see `linux-x64-perf`).
       - name: Restore the build cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release-suite-${{ matrix.cell }}-perf-${{ matrix.shard }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
+          save-if: false
       - name: Install Valgrind and gungraun's runner
         run: ci/host/perf-tools.sh
       - name: Compute perf reference cache host fingerprint key
@@ -1693,7 +1700,7 @@ jobs:
           retention-days: 90
       - name: Remove transient release-suite outputs before rust-cache saves
         if: always()
-        run: rm -rf target/release-suite
+        run: rm -rf target/release-suite "target/$TARGET/ci" target/ci
 
   # The Windows x64 test stage, running against the archive and executables
   # built by `windows-x64-build` under ADR 0043's firewall deny (#412).
@@ -2866,11 +2873,12 @@ jobs:
         with:
           target: x86_64-unknown-linux-gnu
           runtimes: release-linux-x64-gnu
+      # Reuse `linux-x64-gnu-build`'s cache without competing or overwriting it.
       - name: Restore the build cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release-suite-linux-x64-gnu
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: false
       - name: Build both Products' executables, local Proving ground, OCI images and smoke tools before the deny
         run: |
           CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo run --quiet --locked --bin xtask -- test-tools build \

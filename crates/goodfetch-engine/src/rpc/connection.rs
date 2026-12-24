@@ -3246,6 +3246,8 @@ pub(crate) enum HttpStatus {
     NotFound,
     /// An internal server error or panic occurred while serving the request.
     InternalServerError,
+    /// The Daemon is stopping and cannot accept the request.
+    ServiceUnavailable,
 }
 
 /// The single answer to a `POST /v1/rpc` request.
@@ -3545,6 +3547,23 @@ fn finish_http_records_outcome(
     }
 }
 
+fn http_error_answer(
+    context: &HttpContext,
+    status: HttpStatus,
+    error: &CallError,
+    form: Form,
+) -> HttpAnswer {
+    HttpAnswer {
+        status,
+        body: Some(http_error_bytes(
+            error,
+            form,
+            &context.dispatch.masks,
+            context.dispatch.work(),
+        )),
+    }
+}
+
 async fn serve_http_records_inner(
     context: HttpContext,
     request: HttpRecordsRequest,
@@ -3567,19 +3586,15 @@ async fn serve_http_records_inner(
     .await
     {
         record(operation, Some(error.code()));
-        return HttpAnswer {
-            status: HttpStatus::BadRequest,
-            body: Some(http_error_bytes(
-                &error,
-                form,
-                &context.dispatch.masks,
-                context.dispatch.work(),
-            )),
-        };
+        return http_error_answer(&context, HttpStatus::BadRequest, &error, form);
     }
 
-    let connection = http_connection_context(&context, &accepted, form).await;
     let _opened_client = context.daemon.opened(accepted.surface, accepted.holding);
+    if let Some(error) = context.daemon.closing().error() {
+        record(operation, Some(error.code()));
+        return http_error_answer(&context, HttpStatus::ServiceUnavailable, &error, form);
+    }
+    let connection = http_connection_context(&context, &accepted, form).await;
 
     let lookahead = request.from.saturating_add(MAX_RECORDS_PER_ANSWER);
     let through = request.to.map_or(lookahead, |to| to.min(lookahead));
@@ -3704,29 +3719,17 @@ async fn serve_http_inner(
             };
             let error = refusal.into_error(handover);
             record(HELLO, Some(error.code()));
-            return HttpAnswer {
-                status: HttpStatus::BadRequest,
-                body: Some(http_error_bytes(
-                    &error,
-                    form,
-                    &context.dispatch.masks,
-                    context.dispatch.work(),
-                )),
-            };
+            return http_error_answer(&context, HttpStatus::BadRequest, &error, form);
         }
     };
     record(HELLO, None);
     if request.body.iter().all(u8::is_ascii_whitespace) {
         let error = CallError::protocol(ProtocolFailure::ParseError, "the request body is empty");
-        return HttpAnswer {
-            status: HttpStatus::BadRequest,
-            body: Some(http_error_bytes(
-                &error,
-                form,
-                &context.dispatch.masks,
-                context.dispatch.work(),
-            )),
-        };
+        return http_error_answer(&context, HttpStatus::BadRequest, &error, form);
+    }
+    let opened_client = context.daemon.opened(accepted.surface, accepted.holding);
+    if let Some(error) = context.daemon.closing().error() {
+        return http_error_answer(&context, HttpStatus::ServiceUnavailable, &error, form);
     }
     let (reply_tx, reply_rx) = oneshot::channel();
     let (outgoing, lines) = mpsc::channel(OUTGOING_LINES);
@@ -3747,7 +3750,7 @@ async fn serve_http_inner(
         }
     });
     let connection = http_connection_context(&context, &accepted, form).await;
-    let opened_client = Some(context.daemon.opened(accepted.surface, accepted.holding));
+    let opened_client = Some(opened_client);
     let closing = Some(context.daemon.closing().clone());
     let mut session = Session {
         dispatch: context.dispatch,
@@ -4383,6 +4386,7 @@ mod tests {
         token: String,
         accounts: bool,
         closing: super::Closing,
+        reject_open: bool,
     }
 
     impl super::DaemonSide for StubDaemonSide {
@@ -4427,6 +4431,17 @@ mod tests {
             _surface: Surface,
             _holding: crate::composition::Holding,
         ) -> Box<dyn Send + Sync> {
+            if self.reject_open {
+                self.closing.close(super::CallError::new(
+                    &goodfetch_protocol::connection::CALL_CANCELLED,
+                    "the Daemon stopped before `hello` could complete",
+                    &goodfetch_protocol::connection::CallCancelledDetails {
+                        by: goodfetch_protocol::connection::CancelledBy::Client,
+                        closed: Some(goodfetch_protocol::connection::ClosedValue::Connection),
+                        person: None,
+                    },
+                ));
+            }
             Box::new(())
         }
 
@@ -4485,6 +4500,7 @@ mod tests {
                 token: String::from("stub-token"),
                 accounts,
                 closing: super::Closing::default(),
+                reject_open: false,
             }),
             exposed,
         })
@@ -4913,5 +4929,165 @@ mod tests {
             drop_session(worker).await;
             drop_session(lead).await;
         });
+    }
+
+    fn stopping_http_context(
+        dispatch: Arc<Dispatch>,
+        session: &SessionParts,
+    ) -> super::HttpContext {
+        super::HttpContext {
+            dispatch,
+            runs: session.runs.clone(),
+            events: session.events.clone(),
+            daemon: Arc::new(StubDaemonSide {
+                token: String::from("stub-token"),
+                accounts: false,
+                closing: super::Closing::default(),
+                reject_open: true,
+            }),
+            exposed: false,
+            engine: session.engine_ctx.clone(),
+        }
+    }
+
+    fn stopping_http_composition(
+        rpc_op: &'static Operation,
+        records_op: &'static Operation,
+        rpc_executed: &Arc<crate::sync::AtomicBool>,
+        records_executed: &Arc<crate::sync::AtomicBool>,
+    ) -> Composition {
+        let rpc_flag = Arc::clone(rpc_executed);
+        let records_flag = Arc::clone(records_executed);
+        Composition::default().with(
+            Contribution::new("http-stopping")
+                .with_http_records_operation(records_op)
+                .with_handler(Handler::new(rpc_op, move |_: Value, _: CallContext| {
+                    let rpc_flag = Arc::clone(&rpc_flag);
+                    async move {
+                        rpc_flag.store(true, crate::sync::Ordering::SeqCst);
+                        Ok(json!({ "ran": true }))
+                    }
+                }))
+                .with_handler(
+                    Handler::new(records_op, move |_: Value, _: CallContext| {
+                        let records_flag = Arc::clone(&records_flag);
+                        async move {
+                            records_flag.store(true, crate::sync::Ordering::SeqCst);
+                            Ok(Value::Null)
+                        }
+                    })
+                    .streaming(),
+                ),
+        )
+    }
+
+    /// Both HTTP listener callers of `DaemonSide::opened()` (`POST /v1/rpc`
+    /// and `GET /v1/runs/.../records`) must check `closing().error()` and
+    /// return `503 Service Unavailable` with `call_cancelled` without
+    /// dispatching the handler when `idle_stopping` / `Stopping` already
+    /// committed.
+    #[test]
+    fn http_rpc_and_records_reject_without_dispatching_when_daemon_is_stopping() {
+        const NON_CANCELLABLE_OP: Operation = Operation {
+            name: "test.must_not_run_when_stopping",
+            cancellable: false,
+            ..GRAB_CLIENT
+        };
+        const RECORDS_OP: Operation = Operation {
+            name: "run.records",
+            kind: OperationKind::Sequence,
+            cancellable: true,
+            ..GRAB_CLIENT
+        };
+
+        let env = TestEnv::new();
+        let rpc_executed = Arc::new(crate::sync::AtomicBool::new(false));
+        let records_executed = Arc::new(crate::sync::AtomicBool::new(false));
+        let (rpc_answer, records_answer) = goodfetch_test_support::runtime().block_on(async {
+            let identity = Identity {
+                product: Product::Foxhound,
+                product_version: ProductVersion::parse("0.1.0").unwrap(),
+                channel: Channel::CratesIo,
+            };
+            let composition = stopping_http_composition(
+                &NON_CANCELLABLE_OP,
+                &RECORDS_OP,
+                &rpc_executed,
+                &records_executed,
+            );
+            let session = start_session_parts(&env, &identity).await;
+            let dispatch = test_dispatch(identity.clone(), &composition);
+
+            let rpc_request = super::HttpRequest {
+                hello: goodfetch_protocol::connection::HelloParams {
+                    protocol_version: goodfetch_protocol::catalog::PROTOCOL_VERSION,
+                    surface: Surface::HttpListener,
+                    client_surface: None,
+                    needs: Some(Product::Foxhound),
+                    product_version: identity.product_version.clone(),
+                    token: None,
+                    form: Some(Form::Catalog),
+                    log_level: None,
+                    settings: serde_json::Map::new(),
+                    handlers: BTreeMap::new(),
+                    keep_daemon_alive: false,
+                },
+                body: json!({
+                    "jsonrpc": "2.0", "id": 1,
+                    "method": NON_CANCELLABLE_OP.name, "params": {}
+                })
+                .to_string()
+                .into_bytes(),
+                fallback_trace: None,
+            };
+            let owner = TaskOwner::root(BlockingPolicy::Inline);
+            let rpc_answer = super::serve_http_request(
+                stopping_http_context(Arc::clone(&dispatch), &session),
+                rpc_request,
+                &owner,
+            )
+            .await;
+            let records_answer = super::serve_http_records(
+                stopping_http_context(dispatch, &session),
+                super::HttpRecordsRequest {
+                    hello: None,
+                    run_id: super::RunId::parse("stopping-run").unwrap(),
+                    dataset: "prices".into(),
+                    from: 1,
+                    to: Some(10),
+                    fallback_trace: None,
+                },
+                &owner,
+            )
+            .await;
+            owner.stop().await;
+
+            let SessionParts {
+                client,
+                runs,
+                events,
+                engine_ctx,
+                engine_owner,
+                lines,
+                writer,
+            } = session;
+            drop((client, runs, events, engine_ctx, lines, writer));
+            engine_owner.wait().await;
+            (rpc_answer, records_answer)
+        });
+
+        assert!(!rpc_executed.load(crate::sync::Ordering::SeqCst));
+        assert!(!records_executed.load(crate::sync::Ordering::SeqCst));
+        let assert_rejected = |answer: super::HttpAnswer| {
+            assert_eq!(answer.status, super::HttpStatus::ServiceUnavailable);
+            let body: Value = serde_json::from_slice(&answer.body.unwrap()).unwrap();
+            assert_eq!(
+                body["error"]["data"]["code"],
+                json!("call_cancelled"),
+                "{body}"
+            );
+        };
+        assert_rejected(rpc_answer);
+        assert_rejected(records_answer);
     }
 }

@@ -7,6 +7,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::stream::{FuturesUnordered, StreamExt as _};
 use goodfetch_protocol::group::{
@@ -14,18 +15,19 @@ use goodfetch_protocol::group::{
 };
 
 use super::Peering;
+use crate::call_error::CallError;
 use crate::group::identity::KeptIdentity;
 use crate::group::{ExchangeOutcome, store};
 use crate::tasks::TaskOwner;
 
-/// Result of probing one unconfirmed Group member during majority confirmation.
-enum ProbeOutcome {
-    /// Confirmation settled: the Lead Daemon is now confirmed or fenced.
-    Settled,
-    /// This peer acknowledged the current epoch, but majority is not yet reached.
-    Acknowledged,
-    /// This peer could not be reached or answered inconclusively; retry later.
-    Retry,
+/// Raw network reply from probing one unconfirmed Group member during majority
+/// confirmation. State transitions (`admit_epoch` and `record_peer_exchange`)
+/// run sequentially in the outer confirmation loop so no sibling probe can
+/// cancel an in-flight durable epoch write.
+struct ProbeReply {
+    member: store::Member,
+    sent_epoch: LeadEpoch,
+    result: Result<PeerHelloResult, CallError>,
 }
 
 /// Exchanges lead epochs with last-known Group members until `peering` is
@@ -34,8 +36,8 @@ enum ProbeOutcome {
 ///
 /// # Cancel safety
 ///
-/// Dropping the future stops further rounds; each exchange that finished has
-/// already updated durable state.
+/// Dropping the future stops further probes; durable epoch writes execute
+/// sequentially in the outer loop and are never cancelled by sibling probes.
 pub(super) async fn confirm_majority(peering: Arc<Peering>, owner: TaskOwner) {
     peering.run_confirm_majority(owner).await;
 }
@@ -48,45 +50,50 @@ impl Peering {
         }
     }
 
-    async fn probe_peer(
+    async fn probe_member(
         &self,
-        kept: &KeptIdentity,
-        peer_name: &str,
-        peer_address: &str,
-        lead_epoch: LeadEpoch,
-    ) -> ProbeOutcome {
+        kept: Arc<KeptIdentity>,
+        member: store::Member,
+        delay: Option<Duration>,
+    ) -> Option<ProbeReply> {
+        if let Some(delay) = delay {
+            self.clock.sleep(delay).await;
+        }
+        let sent_epoch = self.unconfirmed_epoch()?;
         let params = PeerHelloParams {
             protocol_version: PEER_PROTOCOL_VERSION,
             product: self.identity.product,
             product_version: self.identity.product_version.clone(),
-            lead_epoch,
+            lead_epoch: sent_epoch,
         };
-        match self
-            .ask_peer::<PeerHelloResult>(kept, peer_name, peer_address, HELLO, &params)
-            .await
-        {
+        let result = self
+            .ask_peer::<PeerHelloResult>(&kept, &member.name, &member.peer_address, HELLO, &params)
+            .await;
+        Some(ProbeReply {
+            member,
+            sent_epoch,
+            result,
+        })
+    }
+
+    /// Applies one peer's `hello` reply sequentially outside
+    /// `FuturesUnordered`, returning `true` when this peer should be retried
+    /// while confirmation remains pending.
+    async fn handle_probe_reply(
+        &self,
+        member: &store::Member,
+        sent_epoch: LeadEpoch,
+        result: Result<PeerHelloResult, CallError>,
+    ) -> bool {
+        match result {
             Ok(answered) => {
-                if answered.lead_epoch > lead_epoch {
+                if answered.lead_epoch > sent_epoch {
                     let _ = self.admit_epoch(answered.lead_epoch).await;
                 }
-                match self.record_peer_exchange(peer_name, answered.lead_epoch) {
-                    ExchangeOutcome::Confirmed | ExchangeOutcome::Fenced(_) => {
-                        ProbeOutcome::Settled
-                    }
-                    ExchangeOutcome::Pending => {
-                        if answered.lead_epoch == lead_epoch {
-                            ProbeOutcome::Acknowledged
-                        } else {
-                            ProbeOutcome::Retry
-                        }
-                    }
-                    ExchangeOutcome::Unchanged => {
-                        if self.is_unconfirmed() {
-                            ProbeOutcome::Retry
-                        } else {
-                            ProbeOutcome::Settled
-                        }
-                    }
+                match self.record_peer_exchange(&member.name, answered.lead_epoch) {
+                    ExchangeOutcome::Confirmed | ExchangeOutcome::Fenced(_) => false,
+                    ExchangeOutcome::Pending => answered.lead_epoch != sent_epoch,
+                    ExchangeOutcome::Unchanged => self.is_unconfirmed(),
                 }
             }
             Err(error) if error.code() == LEAD_EPOCH_STALE.name => {
@@ -94,20 +101,44 @@ impl Peering {
                     .details()
                     .and_then(|details| details.get("highest_lead_epoch"))
                     .and_then(serde_json::Value::as_u64)
-                    .map_or_else(|| LeadEpoch::new(lead_epoch.get() + 1), LeadEpoch::new);
-                let _ = self.admit_epoch(higher).await;
-                let _ = self.record_peer_exchange(peer_name, higher);
-                ProbeOutcome::Settled
+                    .filter(|&epoch| epoch > sent_epoch.get())
+                    .map_or_else(
+                        || LeadEpoch::new(sent_epoch.get().saturating_add(1)),
+                        LeadEpoch::new,
+                    );
+                if higher > sent_epoch {
+                    let _ = self.admit_epoch(higher).await;
+                    let _ = self.record_peer_exchange(&member.name, higher);
+                }
+                self.is_unconfirmed()
             }
             Err(error) => {
                 tracing::debug!(
-                    peer = %peer_name,
-                    address = %peer_address,
+                    peer = %member.name,
+                    address = %member.peer_address,
                     %error,
                     "a Group member could not be reached for lead confirmation"
                 );
-                ProbeOutcome::Retry
+                true
             }
+        }
+    }
+
+    /// Reloads `kept` from the group store once its certificate enters its
+    /// renewal window so a Lead Daemon isolated past `CERTIFICATE_LIFETIME`
+    /// picks up self-renewed certificates. Returns `false` if this Daemon left
+    /// its group.
+    async fn refresh_identity_if_due(&self, kept: &mut Arc<KeptIdentity>) -> bool {
+        if self.clock.wall() < kept.renew_at {
+            return true;
+        }
+        match store::identity(&self.store).await {
+            Ok(Some((fresh, _))) => {
+                *kept = Arc::new(fresh);
+                true
+            }
+            Ok(None) => false,
+            Err(_) => true,
         }
     }
 
@@ -130,35 +161,17 @@ impl Peering {
                 continue;
             };
 
-            // Probe every unconfirmed peer concurrently with independent retry
-            // loops so a single stalling peer cannot head-of-line block either
-            // the initial probe or retries of another peer.
+            let mut kept = Arc::new(kept);
+            // Keep only pure network I/O and per-peer retry sleeps inside
+            // `FuturesUnordered` so a stalling peer never head-of-line blocks
+            // other peers and no sibling probe can cancel an in-flight
+            // `admit_epoch` write.
             let mut probes = FuturesUnordered::new();
             for member in members {
                 if !unconfirmed.contains(&member.name) {
                     continue;
                 }
-                let kept = &kept;
-                probes.push(async move {
-                    loop {
-                        if !self.is_unconfirmed() {
-                            return ProbeOutcome::Settled;
-                        }
-                        let lead_epoch = self.highest_epoch().await;
-                        match self
-                            .probe_peer(kept, &member.name, &member.peer_address, lead_epoch)
-                            .await
-                        {
-                            ProbeOutcome::Settled => return ProbeOutcome::Settled,
-                            ProbeOutcome::Acknowledged => return ProbeOutcome::Acknowledged,
-                            ProbeOutcome::Retry => {}
-                        }
-                        if !self.is_unconfirmed() {
-                            return ProbeOutcome::Settled;
-                        }
-                        self.clock.sleep(self.waits().peer_control_retry).await;
-                    }
-                });
+                probes.push(self.probe_member(Arc::clone(&kept), member, None));
             }
 
             if probes.is_empty() {
@@ -169,17 +182,35 @@ impl Peering {
             }
 
             loop {
-                tokio::select! {
+                let next = tokio::select! {
                     () = owner.token().cancelled() => return,
-                    next = probes.next() => match next {
-                        Some(ProbeOutcome::Settled) => return,
-                        Some(ProbeOutcome::Acknowledged | ProbeOutcome::Retry) => {
-                            if !self.is_unconfirmed() {
+                    next = probes.next() => next,
+                };
+                match next {
+                    Some(Some(reply)) => {
+                        let should_retry = self
+                            .handle_probe_reply(&reply.member, reply.sent_epoch, reply.result)
+                            .await;
+                        if !self.is_unconfirmed() {
+                            return;
+                        }
+                        if should_retry {
+                            if !self.refresh_identity_if_due(&mut kept).await {
                                 return;
                             }
+                            probes.push(self.probe_member(
+                                Arc::clone(&kept),
+                                reply.member,
+                                Some(self.waits().peer_control_retry),
+                            ));
                         }
-                        None => break,
                     }
+                    Some(None) => {
+                        if !self.is_unconfirmed() {
+                            return;
+                        }
+                    }
+                    None => break,
                 }
             }
 

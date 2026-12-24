@@ -287,6 +287,11 @@ struct Presence {
     /// Those that hold off the idle stop and a handover to the major's
     /// pick.
     holding: u32,
+    /// Monotonic count of holding Clients opened so far, so `wait_until_idle`
+    /// resets `daemon.idle_timeout` even if a short-lived Client opens and
+    /// closes between two `watch` polls while unauthenticated `opening`
+    /// traffic never resets the idle deadline.
+    activity: u64,
     /// Main-listener Connections accepted and still completing their `hello`
     /// (bounded by `timeout.hello`), so `EngineEvent::Idle` cannot race ahead
     /// of `accept_open` and kill a newly opened Client mid-RPC.
@@ -303,6 +308,7 @@ impl Presence {
         Self {
             clients: 1,
             holding: u32::from(holding == Holding::Holds),
+            activity: 0,
             opening: 0,
             idle_stopping: false,
         }
@@ -311,6 +317,9 @@ impl Presence {
     fn add(&mut self, one: Self) {
         self.clients += one.clients;
         self.holding += one.holding;
+        if one.holding > 0 {
+            self.activity = self.activity.wrapping_add(1);
+        }
     }
 
     fn remove(&mut self, one: Self) {
@@ -627,7 +636,7 @@ impl Shared {
     }
 
     fn try_begin_idle_stop(&self) -> bool {
-        if self.keep_alive {
+        if self.keep_alive || *self.state.borrow() != EngineState::Serving {
             return false;
         }
         let mut won = false;
@@ -645,17 +654,6 @@ impl Shared {
             }
         });
         won
-    }
-
-    fn cancel_idle_stop(&self) {
-        self.presence.send_if_modified(|presence| {
-            if presence.idle_stopping {
-                presence.idle_stopping = false;
-                true
-            } else {
-                false
-            }
-        });
     }
 
     fn open_client(
@@ -804,23 +802,44 @@ impl Shared {
         let mut presence = self.presence.subscribe();
         let mut holds = self.holds.subscribe();
         let mut runs_held = self.runs_held.subscribe();
+        let mut last_activity = presence.borrow().activity;
+        let mut deadline: Option<Instant> = None;
         loop {
             let current = *presence.borrow_and_update();
             let held = *holds.borrow_and_update() + *runs_held.borrow_and_update();
-            if current.holding == 0 && current.opening == 0 && held == 0 {
+            if current.activity != last_activity {
+                last_activity = current.activity;
+                deadline = None;
+            }
+            if current.holding > 0 || held > 0 {
+                deadline = None;
                 tokio::select! {
                     biased;
                     _ = presence.changed() => {}
                     _ = holds.changed() => {}
                     _ = runs_held.changed() => {}
-                    () = clock.sleep(self.idle_timeout) => return,
                 }
             } else {
-                tokio::select! {
-                    biased;
-                    _ = presence.changed() => {}
-                    _ = holds.changed() => {}
-                    _ = runs_held.changed() => {}
+                let until = *deadline.get_or_insert_with(|| {
+                    crate::waits::saturating_deadline(clock.now(), self.idle_timeout)
+                });
+                if current.opening > 0 {
+                    tokio::select! {
+                        biased;
+                        _ = presence.changed() => {}
+                        _ = holds.changed() => { deadline = None; }
+                        _ = runs_held.changed() => { deadline = None; }
+                    }
+                } else if clock.now() >= until {
+                    return;
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = presence.changed() => {}
+                        _ = holds.changed() => { deadline = None; }
+                        _ = runs_held.changed() => { deadline = None; }
+                        () = clock.sleep_until(until) => return,
+                    }
                 }
             }
         }
@@ -1099,12 +1118,9 @@ fn enter_idle_stop(
     if !shared.try_begin_idle_stop() {
         return false;
     }
-    if let Ok(EngineState::Stopping) = transition(state, EngineEvent::Idle) {
-        decide_no_more(asked_of_the_loop);
-        return true;
-    }
-    shared.cancel_idle_stop();
-    false
+    let _ = transition(state, EngineEvent::Idle);
+    decide_no_more(asked_of_the_loop);
+    true
 }
 
 /// Serves every Connection of `listener` until the Daemon stops, its tasks

@@ -615,28 +615,42 @@ fn a_client_connecting_at_the_idle_deadline_either_completes_its_rpc_or_closes_b
 }
 
 /// A Connection accepted before the idle deadline that never sends `hello`
-/// closes at `timeout.hello` and releases its opening hold so the Daemon still
-/// stops idle cleanly.
+/// closes at `timeout.hello` and releases its opening hold without resetting
+/// `daemon.idle_timeout`, so the Daemon stops idle immediately once it drops.
 ///
 /// Covers: `story:3-18`, `setting:daemon.idle_timeout`
 #[test]
 fn a_silent_connection_accepted_before_the_idle_deadline_still_lets_the_daemon_stop_idle() {
-    let (end, closed) = daemon(
+    let (end, (closed, alive_after_drop)) = daemon(
         &engine(Product::Collie),
         &TestEnv::new(),
         the_pick(),
         |dialer| async move {
-            tokio::time::sleep(9 * MINUTE + Duration::from_secs(59)).await;
+            // An earlier unauthenticated silent connection mid-window must not
+            // reset the original 10-minute idle deadline.
+            tokio::time::sleep(5 * MINUTE).await;
+            let mut early_silent = connect(&dialer).await;
+            assert!(early_silent.next().await.is_none());
+
+            // Connect a second silent client 1s before the original 10m mark.
+            tokio::time::sleep(4 * MINUTE + Duration::from_secs(54)).await;
             let mut silent = connect(&dialer).await;
             // Wait until the Daemon closes the silent connection at `timeout.hello`.
             let closed = silent.next().await.is_none();
-            // After the silent connection drops, the Daemon stops idle after its timeout.
-            tokio::time::sleep(11 * MINUTE).await;
-            closed
+            // Because the original 10m idle deadline already passed while
+            // `silent` held `opening`, the Daemon stops right after `silent`'s
+            // 2s `connection_linger` ends without restarting another 10-minute
+            // timeout.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let alive_after_drop = answers(&dialer).await;
+            (closed, alive_after_drop)
         },
     );
 
-    assert_eq!((closed, format!("{end:?}")), (true, "Idle".to_owned()));
+    assert_eq!(
+        (closed, alive_after_drop, format!("{end:?}")),
+        (true, false, "Idle".to_owned())
+    );
 }
 
 /// Covers: `story:3-24`, `operation:daemon.status`

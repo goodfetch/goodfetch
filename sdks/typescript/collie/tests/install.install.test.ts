@@ -16,7 +16,6 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
-  rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -27,6 +26,7 @@ import { test as base } from "@goodfetch/test-support";
 import {
   installPacked,
   PACKAGE_MANAGERS,
+  removeTempFolder,
   startRegistry,
   type PackageManager,
   type Registry,
@@ -343,7 +343,7 @@ const test = base
     const registry = await startRegistry(join(folder, "registry"));
     onCleanup(async () => {
       await registry.close();
-      rmSync(folder, { recursive: true, force: true });
+      await removeTempFolder(folder);
     });
 
     const compiledDir = join(folder, "compiled");
@@ -432,7 +432,7 @@ const test = base
   })
   .extend("folder", async ({}, { onCleanup }): Promise<string> => {
     const folder = mkdtempSync(join(tmpdir(), "goodfetch-sdk-project-"));
-    onCleanup(() => rmSync(folder, { recursive: true, force: true }));
+    onCleanup(() => removeTempFolder(folder));
     return folder;
   });
 

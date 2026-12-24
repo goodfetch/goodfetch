@@ -16,7 +16,9 @@ import {
   readdirSync,
   readFileSync,
   writeFileSync,
+  type RmOptions,
 } from "node:fs";
+import { rm } from "node:fs/promises";
 import { Server } from "node:http";
 import { createRequire } from "node:module";
 import { basename, dirname, extname, join } from "node:path";
@@ -31,6 +33,33 @@ export type PackageManager = "npm" | "pnpm" | "yarn" | "bun" | "deno";
 
 /** Every package manager the harness installs with, in ADR 0069's order. */
 export const PACKAGE_MANAGERS: readonly PackageManager[] = ["npm", "pnpm", "yarn", "bun", "deno"];
+
+/**
+ * `fs/promises` `rm` options used to remove temporary install harness folders.
+ * Bounded retries tolerate transient Windows `EPERM`/`EBUSY`/`ENOTEMPTY`
+ * races while recently exited executables (`deno`, `goodfetch-collie.exe`,
+ * `goodfetch-foxhound.exe`) or Windows Defender release file handles.
+ */
+export const INSTALL_TEMP_RM_OPTIONS: Readonly<RmOptions> = {
+  recursive: true,
+  force: true,
+  maxRetries: 10,
+  retryDelay: 200,
+};
+
+/**
+ * Removes a temporary install harness folder recursively with bounded retries
+ * ({@link INSTALL_TEMP_RM_OPTIONS}) so Windows handle-release races do not
+ * fail teardown with `EPERM`.
+ *
+ * Uses `node:fs/promises` `rm` rather than `rmSync`: on Node 24, `rmSync`
+ * does not retry Windows `EPERM` (`std::errc::permission_denied`) and
+ * divides Win32 `Sleep` delays by 1000, whereas `fs/promises` `rm` retries
+ * `EPERM`/`EBUSY`/`ENOTEMPTY` with real millisecond delays.
+ */
+export async function removeTempFolder(folder: string): Promise<void> {
+  await rm(folder, INSTALL_TEMP_RM_OPTIONS);
+}
 
 /** ADR 0030's exclusion snippet for one manager: the file it goes in, from the project's root, and its text. */
 export interface ExclusionSnippet {

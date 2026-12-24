@@ -792,60 +792,160 @@ fn verify_existing_cache_ancestors(
     Ok(())
 }
 
-fn verify_contained_file(cache_root: &Path, path: &Path) -> Result<(), SinkProcessError> {
-    validate_no_parent_dir(cache_root, "sink process cache root")?;
-    validate_no_parent_dir(path, "cached sink process path")?;
-    verify_dir_no_symlink(cache_root)?;
+enum ContainmentError {
+    #[cfg(windows)]
+    Retryable(SinkProcessError),
+    Fatal(SinkProcessError),
+}
+
+#[cfg(any(windows, test))]
+fn is_windows_ntfs_deleted_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let bytes = raw.as_bytes();
+    let has_windows_root = raw.starts_with(r"\\?\")
+        || raw.starts_with(r"\\.\")
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/'));
+    if !has_windows_root {
+        return false;
+    }
+
+    let mut saw_extend = false;
+    let mut saw_deleted = false;
+    for part in raw.split(['\\', '/']).filter(|part| !part.is_empty()) {
+        if saw_deleted {
+            return true;
+        }
+        if saw_extend && part.eq_ignore_ascii_case("$Deleted") {
+            saw_deleted = true;
+        } else {
+            saw_extend = part.eq_ignore_ascii_case("$Extend");
+        }
+    }
+    false
+}
+
+#[cfg(any(windows, test))]
+fn is_windows_transient_verify_error(error: &io::Error) -> bool {
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    error.kind() == io::ErrorKind::NotFound
+        || error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND)
+        || is_windows_transient_rename_error(error)
+}
+
+#[cfg(windows)]
+fn windows_retry_backoff(attempt: usize) -> Duration {
+    let delay_ms = 5_u64
+        .saturating_add(u64::try_from(attempt).unwrap_or(0) * 5)
+        .min(25);
+    Duration::from_millis(delay_ms)
+}
+
+fn classify_windows_verify_io_error(context: String, source: io::Error) -> ContainmentError {
+    #[cfg(windows)]
+    if is_windows_transient_verify_error(&source) {
+        return ContainmentError::Retryable(SinkProcessError::Io { context, source });
+    }
+    ContainmentError::Fatal(SinkProcessError::Io { context, source })
+}
+
+fn verify_contained_file_once(cache_root: &Path, path: &Path) -> Result<(), ContainmentError> {
+    validate_no_parent_dir(cache_root, "sink process cache root")
+        .map_err(ContainmentError::Fatal)?;
+    validate_no_parent_dir(path, "cached sink process path").map_err(ContainmentError::Fatal)?;
+    verify_dir_no_symlink(cache_root).map_err(ContainmentError::Fatal)?;
 
     let rel = path.strip_prefix(cache_root).map_err(|_| {
-        invalid_path_error(
+        ContainmentError::Fatal(invalid_path_error(
             format!(
                 "checking cache containment of `{}` under `{}`",
                 path.display(),
                 cache_root.display()
             ),
             "cached sink process path escapes cache root",
-        )
+        ))
     })?;
 
     let mut cur = cache_root.to_path_buf();
     if let Some(rel_parent) = rel.parent() {
         for comp in rel_parent.components() {
             cur.push(comp);
-            verify_dir_no_symlink(&cur)?;
+            verify_dir_no_symlink(&cur).map_err(ContainmentError::Fatal)?;
         }
     }
 
-    let meta = fs::symlink_metadata(path).map_err(|source| SinkProcessError::Io {
-        context: format!("inspecting cached file `{}`", path.display()),
-        source,
+    let meta = fs::symlink_metadata(path).map_err(|source| {
+        classify_windows_verify_io_error(
+            format!("inspecting cached file `{}`", path.display()),
+            source,
+        )
     })?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(invalid_path_error(
+        return Err(ContainmentError::Fatal(invalid_path_error(
             format!("inspecting cached file `{}`", path.display()),
             "refusing symlink or non-regular file in sink process cache",
-        ));
+        )));
     }
 
-    let canon_root = fs::canonicalize(cache_root).map_err(|source| SinkProcessError::Io {
-        context: format!("canonicalizing cache root `{}`", cache_root.display()),
-        source,
+    let canon_root = fs::canonicalize(cache_root).map_err(|source| {
+        ContainmentError::Fatal(SinkProcessError::Io {
+            context: format!("canonicalizing cache root `{}`", cache_root.display()),
+            source,
+        })
     })?;
-    let canon_path = fs::canonicalize(path).map_err(|source| SinkProcessError::Io {
-        context: format!("canonicalizing cached file `{}`", path.display()),
-        source,
+    let canon_path = fs::canonicalize(path).map_err(|source| {
+        classify_windows_verify_io_error(
+            format!("canonicalizing cached file `{}`", path.display()),
+            source,
+        )
     })?;
     if !canon_path.starts_with(&canon_root) {
-        return Err(invalid_path_error(
+        let err = invalid_path_error(
             format!(
                 "checking canonical containment of `{}` under `{}`",
                 canon_path.display(),
                 canon_root.display()
             ),
             "canonical cached file path escapes cache root",
-        ));
+        );
+        #[cfg(windows)]
+        if is_windows_ntfs_deleted_path(&canon_path) {
+            return Err(ContainmentError::Retryable(err));
+        }
+        return Err(ContainmentError::Fatal(err));
     }
     Ok(())
+}
+
+#[cfg(windows)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "bounded retry for Windows NTFS POSIX-rename verification race runs on blocking threads"
+)]
+fn verify_contained_file(cache_root: &Path, path: &Path) -> Result<(), SinkProcessError> {
+    const MAX_VERIFY_ATTEMPTS: usize = 20;
+
+    let mut attempt = 0usize;
+    loop {
+        match verify_contained_file_once(cache_root, path) {
+            Ok(()) => return Ok(()),
+            Err(ContainmentError::Retryable(err)) => {
+                if attempt + 1 >= MAX_VERIFY_ATTEMPTS {
+                    return Err(err);
+                }
+                std::thread::sleep(windows_retry_backoff(attempt));
+                attempt += 1;
+            }
+            Err(ContainmentError::Fatal(err)) => return Err(err),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn verify_contained_file(cache_root: &Path, path: &Path) -> Result<(), SinkProcessError> {
+    verify_contained_file_once(cache_root, path).map_err(|ContainmentError::Fatal(err)| err)
 }
 
 #[expect(
@@ -1087,8 +1187,142 @@ fn write_atomic_file(
         });
     }
 
-    if let Err(source) = fs::rename(&tmp, target) {
-        let _ = fs::remove_file(&tmp);
+    rename_atomic_file(&tmp, target, bytes)
+}
+
+#[cfg(any(windows, test))]
+fn is_windows_transient_rename_error(error: &io::Error) -> bool {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    error.kind() == io::ErrorKind::PermissionDenied
+        || matches!(
+            error.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+        )
+}
+
+#[cfg(any(windows, test))]
+fn target_matches_regular_bytes(target: &Path, expected: &[u8]) -> Result<bool, SinkProcessError> {
+    let context = format!("verifying existing cache file `{}`", target.display());
+    let meta = match fs::symlink_metadata(target) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) if is_windows_transient_rename_error(&err) => return Ok(false),
+        Err(source) => return Err(SinkProcessError::Io { context, source }),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(invalid_path_error(
+            format!("writing `{}`", target.display()),
+            "refusing to overwrite symlink or non-regular file in cache",
+        ));
+    }
+    let expected_len = u64::try_from(expected.len()).unwrap_or(u64::MAX);
+    if meta.len() != expected_len {
+        return Ok(false);
+    }
+    let file = match open_regular_nofollow(target, &context) {
+        Ok(file) => file,
+        Err(SinkProcessError::Io { source, .. })
+            if source.kind() == io::ErrorKind::NotFound
+                || is_windows_transient_rename_error(&source) =>
+        {
+            return Ok(false);
+        }
+        Err(err) => return Err(err),
+    };
+    let mut existing = Vec::with_capacity(expected.len());
+    match file
+        .take(expected_len.saturating_add(1))
+        .read_to_end(&mut existing)
+    {
+        Ok(_) => Ok(existing.as_slice() == expected),
+        Err(err) if is_windows_transient_rename_error(&err) => Ok(false),
+        Err(source) => Err(SinkProcessError::Io { context, source }),
+    }
+}
+
+#[cfg(windows)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "bounded retry for Windows NTFS sharing/rename contention runs on blocking threads"
+)]
+fn rename_atomic_file(tmp: &Path, target: &Path, bytes: &[u8]) -> Result<(), SinkProcessError> {
+    const MAX_RENAME_ATTEMPTS: usize = 20;
+
+    let mut last_error = None;
+    for attempt in 0..MAX_RENAME_ATTEMPTS {
+        // Avoid unnecessary NTFS POSIX-semantics unlinks when another thread
+        // already installed identical regular-file bytes at `target`.
+        match target_matches_regular_bytes(target, bytes) {
+            Ok(true) => {
+                let _ = fs::remove_file(tmp);
+                return Ok(());
+            }
+            Ok(false) => {}
+            Err(err) => {
+                let _ = fs::remove_file(tmp);
+                return Err(err);
+            }
+        }
+        match fs::rename(tmp, target) {
+            Ok(()) => return Ok(()),
+            Err(source) if is_windows_transient_rename_error(&source) => {
+                last_error = Some(source);
+                if attempt + 1 < MAX_RENAME_ATTEMPTS {
+                    std::thread::sleep(windows_retry_backoff(attempt));
+                }
+            }
+            Err(source) => {
+                let _ = fs::remove_file(tmp);
+                return Err(SinkProcessError::Io {
+                    context: format!(
+                        "atomically moving `{}` into `{}`",
+                        tmp.display(),
+                        target.display()
+                    ),
+                    source,
+                });
+            }
+        }
+    }
+
+    match target_matches_regular_bytes(target, bytes) {
+        Ok(true) => {
+            let _ = fs::remove_file(tmp);
+            return Ok(());
+        }
+        Ok(false) => {}
+        Err(err) => {
+            let _ = fs::remove_file(tmp);
+            return Err(err);
+        }
+    }
+
+    let _ = fs::remove_file(tmp);
+    let source = last_error.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "exhausted atomic rename retry attempts",
+        )
+    });
+    Err(SinkProcessError::Io {
+        context: format!(
+            "atomically moving `{}` into `{}`",
+            tmp.display(),
+            target.display()
+        ),
+        source,
+    })
+}
+
+#[cfg(not(windows))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "atomic cache file rename runs on blocking threads"
+)]
+fn rename_atomic_file(tmp: &Path, target: &Path, _bytes: &[u8]) -> Result<(), SinkProcessError> {
+    if let Err(source) = fs::rename(tmp, target) {
+        let _ = fs::remove_file(tmp);
         return Err(SinkProcessError::Io {
             context: format!(
                 "atomically moving `{}` into `{}`",
@@ -2306,6 +2540,130 @@ mod tests {
                 handle.join().unwrap();
             }
         });
+    }
+
+    #[rstest]
+    #[case::verbatim_drive(r"\\?\D:\$Extend\$Deleted\001800000004456E4537619B", true)]
+    #[case::verbatim_lowercase(r"\\?\d:\$extend\$deleted\001800000004456e4537619b", true)]
+    #[case::verbatim_uppercase(r"\\?\D:\$EXTEND\$DELETED\001800000004456E4537619B", true)]
+    #[case::verbatim_mixed_case(r"\\?\C:\$extend\$Deleted\0001000000000001", true)]
+    #[case::drive_letter(r"D:\$Extend\$Deleted\001800000004456E4537619B", true)]
+    #[case::forward_slash_drive("D:/$Extend/$Deleted/001800000004456E4537619B", true)]
+    #[case::volume_guid(
+        r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\$Extend\$Deleted\001800000004456E4537619B",
+        true
+    )]
+    #[case::device_namespace(r"\\.\D:\$Extend\$Deleted\001800000004456E4537619B", true)]
+    #[case::escaped_system32(r"\\?\C:\Windows\System32\cmd.exe", false)]
+    #[case::sibling_temp_dir(r"\\?\D:\gf-temp\.tmpOther\goodfetch-plugin-sink-mongodb.exe", false)]
+    #[case::extend_without_deleted(r"\\?\D:\$Extend\001800000004456E4537619B", false)]
+    #[case::extend_other_subdir(r"\\?\D:\$Extend\$Reparse\001800000004456E4537619B", false)]
+    #[case::deleted_without_extend(r"\\?\D:\$Deleted\001800000004456E4537619B", false)]
+    #[case::deleted_dir_only(r"\\?\D:\$Extend\$Deleted", false)]
+    #[case::deleted_dir_trailing_sep(r"\\?\D:\$Extend\$Deleted\", false)]
+    #[case::extend_lookalike(r"\\?\D:\$ExtendCopy\$Deleted\001800000004456E4537619B", false)]
+    #[case::deleted_lookalike(r"\\?\D:\$Extend\$DeletedCopy\001800000004456E4537619B", false)]
+    #[case::relative_path(r"$Extend\$Deleted\001800000004456E4537619B", false)]
+    #[case::unc_hostname_lookalike(r"\\$Extend\$Deleted\001800000004456E4537619B", false)]
+    #[case::unix_path("/tmp/$Extend/$Deleted/001800000004456E4537619B", false)]
+    fn windows_ntfs_deleted_path_matches_only_deleted_entries(
+        #[case] raw_path: &str,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(
+            super::is_windows_ntfs_deleted_path(std::path::Path::new(raw_path)),
+            expected,
+            "path `{raw_path}`"
+        );
+    }
+
+    #[test]
+    fn windows_rename_idempotency_checks_regular_bytes_and_refuses_non_regular_targets() {
+        use super::{
+            is_windows_transient_rename_error, is_windows_transient_verify_error,
+            target_matches_regular_bytes,
+        };
+
+        assert!(is_windows_transient_rename_error(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
+        assert!(is_windows_transient_rename_error(
+            &std::io::Error::from_raw_os_error(5)
+        ));
+        assert!(is_windows_transient_rename_error(
+            &std::io::Error::from_raw_os_error(32)
+        ));
+        assert!(!is_windows_transient_rename_error(&std::io::Error::from(
+            std::io::ErrorKind::NotFound
+        )));
+        assert!(!is_windows_transient_rename_error(&std::io::Error::from(
+            std::io::ErrorKind::InvalidInput
+        )));
+
+        assert!(is_windows_transient_verify_error(&std::io::Error::from(
+            std::io::ErrorKind::NotFound
+        )));
+        assert!(is_windows_transient_verify_error(
+            &std::io::Error::from_raw_os_error(2)
+        ));
+        assert!(is_windows_transient_verify_error(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
+        assert!(is_windows_transient_verify_error(
+            &std::io::Error::from_raw_os_error(5)
+        ));
+        assert!(is_windows_transient_verify_error(
+            &std::io::Error::from_raw_os_error(32)
+        ));
+        assert!(!is_windows_transient_verify_error(&std::io::Error::from(
+            std::io::ErrorKind::InvalidInput
+        )));
+        assert!(!is_windows_transient_verify_error(&std::io::Error::from(
+            std::io::ErrorKind::AlreadyExists
+        )));
+
+        let temp = tempfile::tempdir().unwrap();
+        let payload = b"verified-sink-bytes";
+        let missing = temp.path().join("missing");
+        assert!(!target_matches_regular_bytes(&missing, payload).unwrap());
+
+        let matching = temp.path().join("matching");
+        std::fs::write(&matching, payload).unwrap();
+        assert!(target_matches_regular_bytes(&matching, payload).unwrap());
+
+        let tampered_same_len = temp.path().join("tampered-same-len");
+        std::fs::write(&tampered_same_len, b"TAMPERED-sink-bytes").unwrap();
+        assert!(!target_matches_regular_bytes(&tampered_same_len, payload).unwrap());
+
+        let tampered_diff_len = temp.path().join("tampered-diff-len");
+        std::fs::write(&tampered_diff_len, b"short").unwrap();
+        assert!(!target_matches_regular_bytes(&tampered_diff_len, payload).unwrap());
+
+        let tampered_longer = temp.path().join("tampered-longer");
+        std::fs::write(&tampered_longer, b"verified-sink-bytes-extra-trailing").unwrap();
+        assert!(!target_matches_regular_bytes(&tampered_longer, payload).unwrap());
+
+        let empty_file = temp.path().join("empty");
+        std::fs::write(&empty_file, b"").unwrap();
+        assert!(target_matches_regular_bytes(&empty_file, b"").unwrap());
+        assert!(!target_matches_regular_bytes(&matching, b"").unwrap());
+
+        let dir_target = temp.path().join("dir-target");
+        std::fs::create_dir(&dir_target).unwrap();
+        assert!(matches!(
+            target_matches_regular_bytes(&dir_target, payload),
+            Err(SinkProcessError::Io { .. })
+        ));
+
+        #[cfg(unix)]
+        {
+            let link_target = temp.path().join("link-target");
+            std::os::unix::fs::symlink(&matching, &link_target).unwrap();
+            assert!(matches!(
+                target_matches_regular_bytes(&link_target, payload),
+                Err(SinkProcessError::Io { .. })
+            ));
+        }
     }
 
     #[test]

@@ -845,7 +845,15 @@ fn a_running_browser_keeps_its_build_from_the_clean_up_until_it_exits() {
     let while_running = clean_up();
     let _ = engine.ask(3, "run.finish", &json!({ "run_id": "held" }));
     let _ = engine.finish();
-    let after_exit = clean_up();
+    // On Windows, Chrome child processes (Crashpad / renderer) can briefly hold
+    // file handles inside the cached build after `engine.finish()`, making
+    // `store::delete` report `Deleted::InUse` until those handles close.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut after_exit = clean_up();
+    while after_exit.is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        after_exit = clean_up();
+    }
 
     assert_eq!(
         (while_running, after_exit),

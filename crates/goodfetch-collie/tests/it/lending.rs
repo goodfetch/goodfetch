@@ -1,31 +1,46 @@
 //! Lent page command table, end-of-attach cleanup, interception preservation,
 //! Secret refusal, and Run trace / Provenance recording (ADR 0089; ticket #750).
-#![expect(
-    clippy::disallowed_methods,
-    reason = "synchronous integration test polls for asynchronous teardown outside any async worker"
+#![cfg_attr(
+    unix,
+    expect(
+        clippy::disallowed_methods,
+        reason = "synchronous integration test polls for asynchronous teardown outside any async worker"
+    )
 )]
 #![expect(
     clippy::disallowed_types,
     reason = "integration test opens its own WebSocket to the lending endpoint (ADR 0060)"
 )]
 
-use std::net::{SocketAddr, TcpStream};
-use std::time::{Duration, Instant};
+#[cfg(unix)]
+use std::net::SocketAddr;
+use std::net::TcpStream;
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
+#[cfg(unix)]
 use goodfetch_protocol::home::RUN_TRACE_PROVENANCE;
+#[cfg(unix)]
 use goodfetch_test_client::HomeLayout;
+#[cfg(unix)]
 use goodfetch_test_support::{
     Endpoint, EndpointRunner, Listener, ListenerKind, ProvingGround, TestEnv, browser_cache,
 };
-use serde_json::{Map, Value, json};
+#[cfg(unix)]
+use serde_json::Map;
+use serde_json::{Value, json};
 use tungstenite::client::IntoClientRequest as _;
 use tungstenite::http::HeaderValue;
 use tungstenite::{Message, WebSocket};
 
+#[cfg(unix)]
 use crate::page::{opened, started_with};
 
+#[cfg(unix)]
 const SEED: u64 = 750;
 
+#[cfg(unix)]
 fn read_provenance(home: &std::path::Path, run_id: &str) -> Vec<Value> {
     let path = HomeLayout::of(home).run_trace(run_id, RUN_TRACE_PROVENANCE);
     let Ok(text) = std::fs::read_to_string(path) else {
@@ -110,6 +125,7 @@ pub(crate) fn attach_lent_page_session(ws: &mut WebSocket<TcpStream>, id_base: u
 }
 
 /// Covers: `story:5-105`, `operation:page.lend`, `error:session_reserved`, `error:secret_input_refused`
+#[cfg(unix)]
 #[test]
 fn lent_page_command_table_interception_cleanup_and_provenance() {
     let env = TestEnv::new();
@@ -547,6 +563,7 @@ fn lent_page_command_table_interception_cleanup_and_provenance() {
 }
 
 /// Covers: `story:5-104`, `operation:page.lend`
+#[cfg(unix)]
 #[test]
 fn lent_page_listener_passes_endpoint_table() {
     let env = TestEnv::new();
@@ -603,6 +620,7 @@ fn lent_page_listener_passes_endpoint_table() {
 /// attaches, mutates overrides, and detaches, with re-apply running before the
 /// next engine action and recorded in Provenance (ADR 0089; ticket #921).
 /// Covers: `story:8-101`, `setting:browser.access_mode`, `setting:stealth.fingerprint_method`, `setting:stealth.allow_runtime`, `operation:page.lend`
+#[cfg(unix)]
 #[test]
 fn stealth_basic_lent_page_keeps_identity_and_records_reapply_in_provenance() {
     let env = TestEnv::new();

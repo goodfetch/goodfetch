@@ -953,6 +953,11 @@ impl Peering {
         self.leadership.lock().is_unconfirmed()
     }
 
+    /// The lead epoch this Lead Daemon is still trying to confirm, if any.
+    pub(super) fn unconfirmed_epoch(&self) -> Option<LeadEpoch> {
+        self.leadership.lock().unconfirmed_epoch()
+    }
+
     /// Last-known Group members that have not yet confirmed this Lead Daemon.
     pub(super) fn unconfirmed_peers(&self) -> Vec<String> {
         self.leadership.lock().unconfirmed_peers()

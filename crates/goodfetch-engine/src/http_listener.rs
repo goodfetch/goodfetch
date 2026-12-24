@@ -1024,6 +1024,7 @@ fn http_response(answer: HttpAnswer) -> Response<HttpBody> {
         HttpStatus::BadRequest => StatusCode::BAD_REQUEST,
         HttpStatus::NotFound => StatusCode::NOT_FOUND,
         HttpStatus::InternalServerError => StatusCode::INTERNAL_SERVER_ERROR,
+        HttpStatus::ServiceUnavailable => StatusCode::SERVICE_UNAVAILABLE,
     };
     json_response(status, answer.body)
 }

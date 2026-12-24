@@ -259,6 +259,71 @@ fn assert_methods_reported(env: &TestEnv, finished: &Value) {
     assert_eq!(chosen.len(), 4, "{chosen:?}");
 }
 
+/// Evaluates `navigator.userAgent` on `page`.
+fn user_agent_of(
+    engine: &mut goodfetch_test_client::Attached,
+    id: i64,
+    page: &goodfetch_protocol::page::PageId,
+) -> String {
+    let observed = engine.ask(
+        id,
+        "page.evaluate",
+        &json!({
+            "page_id": page,
+            "function": "() => navigator.userAgent",
+        }),
+    );
+    assert!(observed.get("result").is_some(), "{observed}");
+    observed["result"]["value"]
+        .as_str()
+        .expect("navigator.userAgent must be a string")
+        .to_owned()
+}
+
+/// Checks browser process placement across `none`, `js_injection` and `basic`
+/// Sessions in one Run (ADR 0035, #913, #4001): `none` and `js_injection`
+/// always share one browser process, and `basic` shares it when its drawn
+/// user agent matches the host browser's reduced window user agent (`host_ua`)
+/// or launches its own browser process with `--user-agent={basic_ua}` otherwise
+/// (such as for an Edge identity or a non-canonical platform Chrome token like
+/// `X11; Ubuntu; Linux x86_64` or `Windows NT 10.0; WOW64`).
+#[cfg(unix)]
+fn assert_browser_placement(env: &TestEnv, host_ua: &str, basic_ua: &str) {
+    let browsers: Vec<(u32, String)> = browser_processes(env)
+        .into_iter()
+        .filter(|(_, line)| !line.contains("--type="))
+        .collect();
+    let has_ua = |ua: &str| {
+        let flag = format!("--user-agent={ua} ");
+        browsers.iter().any(|(_, line)| line.contains(&flag))
+    };
+    if basic_ua == host_ua {
+        assert_eq!(
+            browsers.len(),
+            1,
+            "none, js_injection and host-UA basic Sessions in one Run must share one browser process: {browsers:?}"
+        );
+        assert!(
+            has_ua(host_ua),
+            "shared browser must carry host window --user-agent={host_ua}: {browsers:?}"
+        );
+    } else {
+        assert_eq!(
+            browsers.len(),
+            2,
+            "basic Session with non-host UA ({basic_ua}) must launch its own browser process alongside the shared process (#4001): {browsers:?}"
+        );
+        assert!(
+            has_ua(host_ua),
+            "shared browser must carry host window --user-agent={host_ua}: {browsers:?}"
+        );
+        assert!(
+            has_ua(basic_ua),
+            "dedicated basic browser must carry --user-agent={basic_ua} (#4001): {browsers:?}"
+        );
+    }
+}
+
 /// Across `none`, `js_injection` and `basic` Sessions in one Run:
 /// - two `none` Sessions emit `fingerprint_none` only once in the Run report,
 /// - `js_injection` masks `navigator.userAgent`, `platform`, `languages` and
@@ -266,7 +331,10 @@ fn assert_methods_reported(env: &TestEnv, finished: &Value) {
 ///   `fingerprint_js_injection`, and records main-world injection in Provenance,
 /// - every Session writes its `fingerprint_method` Provenance mark and
 ///   `fingerprint_method_chosen` Audit entry, and
-/// - all three methods share a single Chromium browser process (ADR 0035, #913).
+/// - all three methods share a single Chromium browser process when `basic`
+///   draws a host-window Chrome user agent, while a non-host user agent gets
+///   its own process with `--user-agent` for worker consistency (ADR 0035,
+///   #913, #4001).
 ///
 /// Covers: `story:8-12`, `story:8-14`, `story:8-94`, `story:8-107`
 #[test]
@@ -300,11 +368,18 @@ fn stealth_methods_warn_once_mask_js_injection_and_share_one_browser_process() {
         "run.new_session",
         &json!({
             "run_id": "methods",
-            "settings": { "stealth": { "fingerprint_method": "basic" } }
+            "settings": {
+                "stealth": {
+                    "fingerprint_method": "basic",
+                    "identity": { "brand": ["chrome"] }
+                }
+            }
         }),
     ));
 
     let url = proving_ground.url("access.test", "/identity");
+    let mut host_ua = None;
+    let mut basic_ua = None;
     for (idx, sess) in [&none_1, &none_2, &js_session, &basic_session]
         .into_iter()
         .enumerate()
@@ -317,27 +392,107 @@ fn stealth_methods_warn_once_mask_js_injection_and_share_one_browser_process() {
             &json!({ "page_id": page, "url": url }),
         );
         assert!(loaded.get("result").is_some(), "{loaded}");
-        if sess == &js_session {
+        if sess == &none_1 {
+            host_ua = Some(user_agent_of(&mut engine, base_id + 2, &page));
+        } else if sess == &js_session {
             assert_js_injection_masks(&mut engine, base_id + 2, &page);
+        } else if sess == &basic_session {
+            basic_ua = Some(user_agent_of(&mut engine, base_id + 2, &page));
         }
     }
 
+    let host_ua = host_ua.expect("none_1 visited /identity");
+    let basic_ua = basic_ua.expect("basic_session visited /identity");
+    assert!(
+        !host_ua.contains("HeadlessChrome"),
+        "none Session leaked HeadlessChrome: {host_ua}"
+    );
+    assert!(
+        !basic_ua.contains("HeadlessChrome"),
+        "basic Session leaked HeadlessChrome: {basic_ua}"
+    );
+
     #[cfg(unix)]
-    {
-        let browsers: Vec<(u32, String)> = browser_processes(&env)
-            .into_iter()
-            .filter(|(_, line)| !line.contains("--type="))
-            .collect();
-        assert_eq!(
-            browsers.len(),
-            1,
-            "none, js_injection and basic Sessions in one Run must share one browser process: {browsers:?}"
-        );
-    }
+    assert_browser_placement(&env, &host_ua, &basic_ua);
 
     let finished = engine.ask(40, "run.finish", &json!({ "run_id": "methods" }));
     let _ = engine.finish();
     assert_methods_reported(&env, &finished);
+}
+
+/// A `basic` Session whose drawn identity has a non-host user agent (such as
+/// Edge) launches its own Chromium browser process with its drawn
+/// `--user-agent` alongside the shared `none` process so shared and service
+/// workers read the same `navigator.userAgent` (ADR 0035, #4001).
+///
+/// Linux ARM64's embedded Chromium population has no Edge candidates.
+#[cfg(all(
+    unix,
+    not(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))
+))]
+#[test]
+fn basic_edge_session_uses_own_browser_process_with_edge_user_agent() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+
+    let base_settings = stealth_run(json!({ "fingerprint_method": "none", "human_input": false }));
+    let mut engine = started_with(
+        &env,
+        &cache,
+        &proving_ground,
+        "edge-own-process",
+        &base_settings,
+        |_| {},
+    );
+
+    let none_session = session_of(&engine.ask(
+        2,
+        "run.new_session",
+        &json!({ "run_id": "edge-own-process" }),
+    ));
+    let edge_session = session_of(&engine.ask(
+        3,
+        "run.new_session",
+        &json!({
+            "run_id": "edge-own-process",
+            "settings": {
+                "stealth": {
+                    "fingerprint_method": "basic",
+                    "identity": { "brand": ["edge"] }
+                }
+            }
+        }),
+    ));
+
+    let url = proving_ground.url("access.test", "/identity");
+    let none_page = page_in(&mut engine, 10, &none_session).page_id;
+    let loaded = engine.ask(
+        11,
+        "page.goto",
+        &json!({ "page_id": none_page, "url": url }),
+    );
+    assert!(loaded.get("result").is_some(), "{loaded}");
+    let host_ua = user_agent_of(&mut engine, 12, &none_page);
+
+    let edge_page = page_in(&mut engine, 20, &edge_session).page_id;
+    let loaded = engine.ask(
+        21,
+        "page.goto",
+        &json!({ "page_id": edge_page, "url": url }),
+    );
+    assert!(loaded.get("result").is_some(), "{loaded}");
+    let edge_ua = user_agent_of(&mut engine, 22, &edge_page);
+
+    assert!(
+        edge_ua.contains("Edg/"),
+        "expected Edge user agent for brand=[\"edge\"], got {edge_ua}"
+    );
+    assert_ne!(edge_ua, host_ua);
+    assert_browser_placement(&env, &host_ua, &edge_ua);
+
+    let _ = engine.ask(30, "run.finish", &json!({ "run_id": "edge-own-process" }));
+    let _ = engine.finish();
 }
 
 /// A page whose response carries a Block cause never enters the Response

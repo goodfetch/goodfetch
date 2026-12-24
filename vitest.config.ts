@@ -116,11 +116,13 @@ const coverageFolder = process.env["GOODFETCH_COVERAGE"];
 // full in T3), full `docs-samples` runners (covered by `docs-samples-changed`
 // in T2, full in T3), and path-gated `conformance/mcp` when untouched (`A4`,
 // `B4`, `B7`; mirrored in `xtask/src/gate/inventory.rs`).
+const t2UnitExcludes: string[] = [];
 const t2IntegrationExcludes: string[] = [];
 if (process.env["GOODFETCH_T2_EXCLUDE_JOURNEYS_AND_DOCS"] === "1") {
   t2IntegrationExcludes.push("**/tests/journeys/**", "**/tests/docs-samples.test.ts");
 }
 if (process.env["GOODFETCH_T2_SKIP_MCP_CONFORMANCE"] === "1") {
+  t2UnitExcludes.push("conformance/mcp/**");
   t2IntegrationExcludes.push("conformance/mcp/**");
 }
 
@@ -175,7 +177,7 @@ const config: ViteUserConfig = defineConfig({
         test: {
           name: "unit",
           include: ["**/src/**/*.test.ts"],
-          exclude: [...outside, visualTests, installTests],
+          exclude: [...outside, visualTests, installTests, ...t2UnitExcludes],
           testTimeout: 10_000,
         },
       },

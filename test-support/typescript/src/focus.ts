@@ -113,6 +113,11 @@ async function expectFocusVisible(page: Page, stop: ElementHandle<Element>): Pro
     await page.evaluate(finishAnimations);
     await page.evaluate(settlePaint);
     unfocused = await shot();
+    // Wait two animation frames between the two unfocused captures so an
+    // ongoing animation cannot be sampled twice inside one vsync frame
+    // (e.g. Gecko/WebRender returning identical back-to-back screenshots
+    // while `focused` and `unfocused` differed).
+    await page.evaluate(settlePaint);
     unfocusedAgain = await shot();
     await stop.evaluate(focus);
   } finally {

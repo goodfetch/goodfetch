@@ -519,6 +519,140 @@ fn a_hold_keeps_the_daemon_running_until_it_drops() {
     );
 }
 
+/// Regression for the accept/hello vs `EngineEvent::Idle` TOCTOU race: a
+/// Connection accepted before `daemon.idle_timeout` expires must hold off the
+/// idle stop while its `hello` completes within `timeout.hello`, then hand off
+/// atomically to its opened Client hold so the subsequent RPC never sees
+/// `connection_lost`.
+///
+/// Covers: `story:3-18`, `setting:daemon.idle_timeout`
+#[test]
+fn an_accepted_connection_completing_hello_across_the_idle_deadline_is_not_killed() {
+    let (end, info) = daemon(
+        &engine(Product::Collie),
+        &TestEnv::new(),
+        the_pick(),
+        |dialer| async move {
+            // Leave 1 second before the 10-minute idle timeout expires.
+            tokio::time::sleep(9 * MINUTE + Duration::from_secs(59)).await;
+            let mut client = connect(&dialer).await;
+            // Cross the 10-minute idle deadline while still within the 5s
+            // `timeout.hello` window before sending `hello`.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            client.send(&[cli_hello()]).await;
+            let hello = client
+                .next()
+                .await
+                .expect("accepted connection must complete hello across the idle deadline");
+            assert_eq!(hello["result"]["product"], json!("collie"), "{hello}");
+            let info = call(&mut client, 1, "engine.info", json!({})).await;
+            client.close().await;
+            info["result"]["product"].clone()
+        },
+    );
+
+    assert_eq!(
+        (info, format!("{end:?}")),
+        (json!("collie"), "Idle".to_owned())
+    );
+}
+
+/// Boundary invariant at the exact `daemon.idle_timeout` instant: a Client
+/// connecting right as the idle timeout expires either closes cleanly before
+/// receiving `hello OK` (retriable `Opening::Gone`) or, once `hello OK` is
+/// sent, its subsequent RPC is served and never killed mid-RPC by `Idle`.
+///
+/// Covers: `story:3-18`, `setting:daemon.idle_timeout`
+#[test]
+fn a_client_connecting_at_the_idle_deadline_either_completes_its_rpc_or_closes_before_hello() {
+    for _ in 0..8 {
+        let (end, outcome) = daemon(
+            &engine(Product::Collie),
+            &TestEnv::new(),
+            the_pick(),
+            |dialer| async move {
+                tokio::time::sleep(10 * MINUTE).await;
+                let Ok(connection) = dialer.connect().await else {
+                    return "unreachable".to_owned();
+                };
+                let (reader, writer) = connection.split();
+                let mut client = Client {
+                    lines: BufReader::new(reader).lines(),
+                    writer,
+                };
+                client.send(&[cli_hello()]).await;
+                let Some(hello) = client.next().await else {
+                    return "closed_pre_hello".to_owned();
+                };
+                assert_eq!(hello["result"]["product"], json!("collie"), "{hello}");
+                client
+                    .send(&[json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "engine.info",
+                        "params": {}
+                    })])
+                    .await;
+                let info = client
+                    .next()
+                    .await
+                    .expect("once hello OK is sent, Idle must never kill the connection mid-RPC");
+                assert_eq!(info["result"]["product"], json!("collie"), "{info}");
+                client.close().await;
+                "served".to_owned()
+            },
+        );
+
+        assert!(
+            matches!(
+                outcome.as_str(),
+                "unreachable" | "closed_pre_hello" | "served"
+            ),
+            "unexpected outcome: {outcome}"
+        );
+        assert_eq!(format!("{end:?}"), "Idle");
+    }
+}
+
+/// A Connection accepted before the idle deadline that never sends `hello`
+/// closes at `timeout.hello` and releases its opening hold without resetting
+/// `daemon.idle_timeout`, so the Daemon stops idle immediately once it drops.
+///
+/// Covers: `story:3-18`, `setting:daemon.idle_timeout`
+#[test]
+fn a_silent_connection_accepted_before_the_idle_deadline_still_lets_the_daemon_stop_idle() {
+    let (end, (closed, alive_after_drop)) = daemon(
+        &engine(Product::Collie),
+        &TestEnv::new(),
+        the_pick(),
+        |dialer| async move {
+            // An earlier unauthenticated silent connection mid-window must not
+            // reset the original 10-minute idle deadline.
+            tokio::time::sleep(5 * MINUTE).await;
+            let mut early_silent = connect(&dialer).await;
+            assert!(early_silent.next().await.is_none());
+
+            // Connect a second silent client 1s before the original 10m mark.
+            tokio::time::sleep(4 * MINUTE + Duration::from_secs(54)).await;
+            let mut silent = connect(&dialer).await;
+            // Wait until the Daemon closes the silent connection at `timeout.hello`.
+            let closed = silent.next().await.is_none();
+            // Because the original 10m idle deadline already passed while
+            // `silent` held `opening`, the Daemon stops right after `silent`'s
+            // 2s `connection_linger` ends without restarting another 10-minute
+            // timeout.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let alive_after_drop = answers(&dialer).await;
+            (closed, alive_after_drop)
+        },
+    );
+
+    assert_eq!(
+        (closed, alive_after_drop, format!("{end:?}")),
+        (true, false, "Idle".to_owned())
+    );
+}
+
 /// Covers: `story:3-24`, `operation:daemon.status`
 #[test]
 fn daemon_status_counts_its_clients_and_live_runs() {

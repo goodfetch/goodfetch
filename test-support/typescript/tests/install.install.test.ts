@@ -7,7 +7,7 @@
 // The Pre-merge suite takes one installed-package run, npm's; the Release
 // suite runs every manager, and a manager its runner lacks fails the run
 // with `manager_missing` (ADR 0069).
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect } from "vitest";
@@ -15,6 +15,7 @@ import { test as base } from "@goodfetch/test-support";
 import {
   installPacked,
   PACKAGE_MANAGERS,
+  removeTempFolder,
   startRegistry,
   type PackageManager,
   type Registry,
@@ -33,7 +34,7 @@ const test = base
     const registry = await startRegistry(join(folder, "registry"));
     onCleanup(async () => {
       await registry.close();
-      rmSync(folder, { recursive: true, force: true });
+      await removeTempFolder(folder);
     });
     const packages = join(folder, "packages");
     await registry.publish({ packages: writeFixtureRelease(packages, PREVIOUS), ageDays: 30 });
@@ -42,7 +43,7 @@ const test = base
   })
   .extend("folder", async ({}, { onCleanup }): Promise<string> => {
     const folder = mkdtempSync(join(tmpdir(), "goodfetch-install-"));
-    onCleanup(() => rmSync(folder, { recursive: true, force: true }));
+    onCleanup(() => removeTempFolder(folder));
     return folder;
   });
 

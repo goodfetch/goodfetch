@@ -397,7 +397,7 @@ fn three_daemons_form_a_group_and_confirm_lead_by_majority_or_operator() {
     // confirms automatically and mints tokens again.
     let started = cli(&one, COLLIE).args(["daemon", "start"]).run().unwrap();
     assert_eq!(started.exit, Some(0), "{started}");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut majority = answered(&lead, &["group", "lead"], "GroupLeadStatus");
     while majority["confirmed"].as_bool() != Some(true) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));

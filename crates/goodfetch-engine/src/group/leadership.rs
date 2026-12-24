@@ -152,6 +152,15 @@ impl Leadership {
         matches!(self.state, State::Unconfirmed { .. })
     }
 
+    /// The lead epoch this Lead Daemon is currently trying to confirm, if
+    /// still unconfirmed.
+    pub fn unconfirmed_epoch(&self) -> Option<LeadEpoch> {
+        match self.state {
+            State::Unconfirmed { epoch, .. } => Some(epoch),
+            State::NotLead | State::Confirmed { .. } | State::Fenced { .. } => None,
+        }
+    }
+
     /// The last-known Group members other than this Lead Daemon that have not
     /// yet confirmed the current lead epoch.
     pub fn unconfirmed_peers(&self) -> Vec<String> {

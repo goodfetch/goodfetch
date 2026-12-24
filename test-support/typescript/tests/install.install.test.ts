@@ -34,7 +34,7 @@ const test = base
     const registry = await startRegistry(join(folder, "registry"));
     onCleanup(async () => {
       await registry.close();
-      removeTempFolder(folder);
+      await removeTempFolder(folder);
     });
     const packages = join(folder, "packages");
     await registry.publish({ packages: writeFixtureRelease(packages, PREVIOUS), ageDays: 30 });

@@ -1,5 +1,6 @@
 // Unit tests for local Verdaccio registry configuration and temporary folder cleanup in `install.ts`.
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
@@ -18,7 +19,7 @@ describe("registryConfig", () => {
 });
 
 describe("removeTempFolder", () => {
-  test("configures bounded retries to tolerate transient Windows handle-release EPERM errors", () => {
+  test("configures bounded retries for fs/promises rm to tolerate transient Windows handle-release EPERM errors", () => {
     expect(INSTALL_TEMP_RM_OPTIONS).toEqual({
       recursive: true,
       force: true,
@@ -27,16 +28,28 @@ describe("removeTempFolder", () => {
     });
   });
 
-  test("removes nested temporary directories and succeeds when the folder is already absent", () => {
+  test("asynchronously removes nested directories with read-only files and succeeds when already absent", async () => {
     const folder = mkdtempSync(join(tmpdir(), "goodfetch-rm-unit-"));
     const nested = join(folder, "deno café", "bin");
+    const readonlyFile = join(nested, "readonly.txt");
     mkdirSync(nested, { recursive: true });
     writeFileSync(join(nested, "marker.txt"), "ok");
+    writeFileSync(readonlyFile, "locked");
+    chmodSync(readonlyFile, 0o444);
 
-    removeTempFolder(folder);
-    expect(existsSync(folder)).toBe(false);
+    try {
+      const removal = removeTempFolder(folder);
+      expect(removal).toBeInstanceOf(Promise);
+      await removal;
+      expect(existsSync(folder)).toBe(false);
 
-    // Calling again on an absent folder succeeds (`force: true`).
-    expect(() => removeTempFolder(folder)).not.toThrow();
+      // Calling again on an absent folder resolves cleanly (`force: true`).
+      await expect(removeTempFolder(folder)).resolves.toBeUndefined();
+    } finally {
+      if (existsSync(readonlyFile)) {
+        chmodSync(readonlyFile, 0o644);
+      }
+      await rm(folder, { recursive: true, force: true });
+    }
   });
 });

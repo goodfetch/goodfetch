@@ -358,7 +358,7 @@ const test = base
     const registry = await startRegistry(join(folder, "registry"));
     onCleanup(async () => {
       await registry.close();
-      removeTempFolder(folder);
+      await removeTempFolder(folder);
     });
 
     const compiledDir = join(folder, "compiled");

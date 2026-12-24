@@ -14,7 +14,9 @@ use super::parse::{
     CgroupCpuStat, ProcPidCpuTicks, format_allowed_cpus, parse_cgroup_v2_path, parse_cpu_stat,
     parse_proc_pid_stat_cpu_ticks, parse_psi_some_metrics, parse_smaps_rollup,
 };
-use super::proc_metrics::{accounting_ticks_per_second, is_zombie};
+use super::proc_metrics::{
+    accounting_ticks_per_second, is_zombie, parse_linux_proc_stat_start_time,
+};
 use super::psi::{
     BASELINE_ADVANCE_MIN_INTERVAL, MidBlockPsiStateLock, record_sut_scope_completion,
     refresh_sliding_psi_snapshot,
@@ -170,6 +172,8 @@ impl RootChildState {
     }
 }
 
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Guard guaranteeing atomic termination of the entire process tree and
 /// cgroup scope on timeout, cancellation, error, or panic drop.
 struct ScopeGuard {
@@ -180,7 +184,7 @@ struct ScopeGuard {
     use_systemd_scope: bool,
     has_dedicated_pgroup: bool,
     unit_name: String,
-    seen_pids: BTreeSet<u32>,
+    seen_pids: BTreeMap<u32, u64>,
     root_state: RootChildState,
 }
 
@@ -198,11 +202,34 @@ impl ScopeGuard {
         }
     }
 
-    fn wait_until_root_exited_unreaped(&mut self) {
-        if matches!(self.root_state, RootChildState::Running)
-            && wait_for_child_blocking(self.child.id()).is_ok()
-        {
-            self.mark_exited_unreaped();
+    fn wait_until_root_exited_unreaped(&mut self, deadline: Instant) {
+        if !matches!(self.root_state, RootChildState::Running) {
+            return;
+        }
+        let root_pid = self.child.id();
+        loop {
+            match poll_child_exited_unreaped(root_pid) {
+                Ok(ChildExitPoll::ExitedUnreaped) => {
+                    self.mark_exited_unreaped();
+                    return;
+                }
+                Ok(ChildExitPoll::NoChild) => {
+                    self.root_state = RootChildState::Reaped;
+                    self.seen_pids.remove(&root_pid);
+                    self.has_dedicated_pgroup = false;
+                    return;
+                }
+                Ok(ChildExitPoll::Running) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return;
+                    }
+                    let sleep_for =
+                        Duration::from_millis(5).min(deadline.saturating_duration_since(now));
+                    std::thread::sleep(sleep_for);
+                }
+                Err(_) => return,
+            }
         }
     }
 
@@ -214,6 +241,38 @@ impl ScopeGuard {
         // pinned unreaped, so never probe or signal PGID `root_pid` again.
         self.has_dedicated_pgroup = false;
         res
+    }
+
+    /// Records a currently discovered non-root workload member with its
+    /// `/proc/<pid>/stat` start time. Returns `true` when `(pid, starttime)`
+    /// is newly inserted or replaced with a newer process instance.
+    fn record_seen_pid(&mut self, pid: u32) -> bool {
+        if pid == self.child.id() {
+            return false;
+        }
+        let Some(start_time) = live_pid_start_time(pid) else {
+            self.seen_pids.remove(&pid);
+            return false;
+        };
+        self.seen_pids.insert(pid, start_time) != Some(start_time)
+    }
+
+    fn prune_seen_pids(&mut self) {
+        let root_pid = self.child.id();
+        self.seen_pids.retain(|&pid, &mut recorded_start| {
+            pid != root_pid && live_pid_start_time(pid) == Some(recorded_start)
+        });
+    }
+
+    fn signal_seen_pids(&mut self) {
+        let root_pid = self.child.id();
+        self.seen_pids.retain(|&pid, &mut recorded_start| {
+            if pid == root_pid || live_pid_start_time(pid) != Some(recorded_start) {
+                return false;
+            }
+            send_sigkill(pid);
+            true
+        });
     }
 
     /// Returns whether the dedicated process group is still safe to inspect or
@@ -257,16 +316,18 @@ impl ScopeGuard {
     fn record_live_members(&mut self) {
         self.refresh_scope_cgroup();
         let root_pid = self.child.id();
-        if let Some(cg) = &self.cgroup_dir {
-            self.seen_pids.extend(read_cgroup_pids(cg));
+        if let Some(cg_pids) = self.cgroup_dir.as_deref().map(read_cgroup_pids) {
+            for pid in cg_pids {
+                let _ = self.record_seen_pid(pid);
+            }
         }
         if !self.root_state.is_root_exited() {
-            self.seen_pids.extend(collect_proc_descendants(root_pid));
+            for pid in collect_proc_descendants(root_pid) {
+                let _ = self.record_seen_pid(pid);
+            }
         }
-        let pgroup_members = self.collect_live_pgroup_members();
-        self.seen_pids.extend(pgroup_members);
-        if self.root_state.is_root_exited() {
-            self.seen_pids.remove(&root_pid);
+        for pid in self.collect_live_pgroup_members() {
+            let _ = self.record_seen_pid(pid);
         }
     }
 
@@ -275,26 +336,22 @@ impl ScopeGuard {
         // sending SIGKILL so processes entering PF_EXITING / cgroup_exit or
         // getting reparented on root exit remain tracked until settled.
         self.record_live_members();
-        let root_pid = self.child.id();
-        if let Some(cg) = &self.cgroup_dir {
+        if let Some(cg) = self.cgroup_dir.as_deref() {
             let _ = std::fs::write(cg.join("cgroup.kill"), b"1");
-            self.seen_pids.extend(read_cgroup_pids(cg));
+            let cg_pids = read_cgroup_pids(cg);
+            for pid in cg_pids {
+                let _ = self.record_seen_pid(pid);
+            }
         }
         self.signal_dedicated_pgroup();
         if !self.root_state.is_root_exited() {
             let _ = self.child.kill();
         }
-        for &pid in &self.seen_pids {
-            send_sigkill(pid);
-        }
+        self.signal_seen_pids();
         for pid in self.collect_live_pgroup_members() {
-            if (!self.root_state.is_root_exited() || pid != root_pid) && self.seen_pids.insert(pid)
-            {
+            if self.record_seen_pid(pid) {
                 send_sigkill(pid);
             }
-        }
-        if self.root_state.is_root_exited() {
-            self.seen_pids.remove(&root_pid);
         }
     }
 
@@ -304,8 +361,9 @@ impl ScopeGuard {
     /// teardown.
     fn kill_and_settle_pinned(&mut self) -> u32 {
         self.send_kill_signals();
-        self.wait_until_root_exited_unreaped();
-        self.settle_survivors()
+        let settle_deadline = Instant::now() + SETTLE_TIMEOUT;
+        self.wait_until_root_exited_unreaped(settle_deadline);
+        self.settle_survivors(settle_deadline)
     }
 
     /// Cleans up any leaked descendants after `root_pid` has already exited
@@ -326,35 +384,53 @@ impl ScopeGuard {
         if survivors.is_empty() {
             return 0;
         }
-        self.seen_pids.extend(survivors);
         self.kill_and_settle_pinned()
     }
 
-    fn settle_survivors(&mut self) -> u32 {
-        let settle_deadline = Instant::now() + Duration::from_secs(2);
+    fn settle_survivors(&mut self, settle_deadline: Instant) -> u32 {
         loop {
             let survivors = self.collect_surviving_pids();
-            if survivors.is_empty() || Instant::now() >= settle_deadline {
+            let now = Instant::now();
+            if survivors.is_empty() || now >= settle_deadline {
                 return u32::try_from(survivors.len()).unwrap_or(u32::MAX);
             }
-            self.seen_pids.extend(survivors.iter().copied());
             if let Some(cg) = &self.cgroup_dir {
                 let _ = std::fs::write(cg.join("cgroup.kill"), b"1");
             }
             self.signal_dedicated_pgroup();
-            for pid in survivors {
-                send_sigkill(pid);
+            if !self.root_state.is_root_exited() && survivors.contains(&self.child.id()) {
+                let _ = self.child.kill();
             }
-            std::thread::sleep(Duration::from_millis(10));
+            self.signal_seen_pids();
+            let sleep_for =
+                Duration::from_millis(10).min(settle_deadline.saturating_duration_since(now));
+            std::thread::sleep(sleep_for);
         }
     }
 
     fn terminate_tree(&mut self) -> u32 {
         let surviving = self.kill_and_settle_pinned();
-        if !self.root_state.is_reaped() {
-            let _ = self.reap_pinned_child();
-        } else if surviving == 0 {
-            self.has_dedicated_pgroup = false;
+        match self.root_state {
+            RootChildState::ExitedUnreaped => {
+                let _ = self.reap_pinned_child();
+            }
+            RootChildState::Running => {
+                let reaped = match self.child.try_wait() {
+                    Ok(Some(_)) => true,
+                    Ok(None) => false,
+                    Err(err) => err.raw_os_error() == Some(libc::ECHILD),
+                };
+                if reaped {
+                    self.root_state = RootChildState::Reaped;
+                    self.seen_pids.remove(&self.child.id());
+                    self.has_dedicated_pgroup = false;
+                }
+            }
+            RootChildState::Reaped => {
+                if surviving == 0 {
+                    self.has_dedicated_pgroup = false;
+                }
+            }
         }
         surviving
     }
@@ -362,30 +438,28 @@ impl ScopeGuard {
     fn collect_surviving_pids(&mut self) -> BTreeSet<u32> {
         let mut survivors = BTreeSet::new();
         let root_pid = self.child.id();
-        let exclude_root = self.root_state.is_root_exited();
-        let include_pid =
-            |pid: u32| (!exclude_root || pid != root_pid) && is_pid_alive_not_zombie(pid);
-        if let Some(cg) = &self.cgroup_dir {
-            for pid in read_cgroup_pids(cg) {
-                if include_pid(pid) {
-                    survivors.insert(pid);
-                }
-            }
+        self.prune_seen_pids();
+        survivors.extend(self.seen_pids.keys().copied());
+
+        if !self.root_state.is_root_exited() && is_pid_alive_not_zombie(root_pid) {
+            survivors.insert(root_pid);
         }
+
+        let mut discovered = self
+            .cgroup_dir
+            .as_deref()
+            .map(read_cgroup_pids)
+            .unwrap_or_default();
         if !self.root_state.is_root_exited() {
-            for pid in collect_proc_descendants(root_pid) {
-                if include_pid(pid) {
-                    survivors.insert(pid);
-                }
-            }
+            discovered.extend(collect_proc_descendants(root_pid));
         }
-        for pid in self.collect_live_pgroup_members() {
-            if include_pid(pid) {
-                survivors.insert(pid);
+        discovered.extend(self.collect_live_pgroup_members());
+
+        for pid in discovered {
+            if pid == root_pid || survivors.contains(&pid) {
+                continue;
             }
-        }
-        for &pid in &self.seen_pids {
-            if include_pid(pid) {
+            if self.record_seen_pid(pid) {
                 survivors.insert(pid);
             }
         }
@@ -401,6 +475,56 @@ impl Drop for ScopeGuard {
         if let Some(dir) = self.owned_cgroup_dir.take() {
             let _ = std::fs::remove_dir(dir);
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChildExitPoll {
+    Running,
+    ExitedUnreaped,
+    NoChild,
+}
+
+#[expect(
+    unsafe_code,
+    reason = "non-blocking process-exit poll without reaping requires libc::waitid(P_PID, WEXITED | WNOWAIT | WNOHANG) (STYLE.md)"
+)]
+fn poll_child_exited_unreaped(root_pid: u32) -> Result<ChildExitPoll, std::io::Error> {
+    let id = libc::id_t::from(root_pid);
+    loop {
+        // SAFETY: zeroed `siginfo_t` is valid for `waitid` output and zeroes
+        // `si_pid` so POSIX/Linux `WNOHANG` no-event (`si_pid == 0`) is
+        // distinguishable from a waitable exited child when `waitid` returns 0.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `WEXITED | WNOWAIT | WNOHANG` polls whether `root_pid` has
+        // exited without blocking or reaping it, writing exit info into `info`.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                id,
+                &raw mut info,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+            )
+        };
+        if rc == 0 {
+            // SAFETY: `info` was zero-initialized before `waitid` and populated
+            // by the kernel on `rc == 0`; `si_pid()` is valid for both zeroed
+            // `WNOHANG` no-event and `SIGCHLD` waitable-child results.
+            let si_pid = unsafe { info.si_pid() };
+            return Ok(if si_pid != 0 {
+                ChildExitPoll::ExitedUnreaped
+            } else {
+                ChildExitPoll::Running
+            });
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        if err.raw_os_error() == Some(libc::ECHILD) {
+            return Ok(ChildExitPoll::NoChild);
+        }
+        return Err(err);
     }
 }
 
@@ -504,7 +628,7 @@ pub(super) fn run_in_rootless_cgroup(
         use_systemd_scope: launch.use_systemd_scope,
         has_dedicated_pgroup: launch.has_dedicated_pgroup,
         unit_name,
-        seen_pids: BTreeSet::from([root_pid]),
+        seen_pids: BTreeMap::new(),
         root_state: RootChildState::Running,
     };
 
@@ -625,7 +749,7 @@ fn finalize_linux_run(
             });
         }
         None => {
-            guard.wait_until_root_exited_unreaped();
+            guard.wait_until_root_exited_unreaped(Instant::now() + SETTLE_TIMEOUT);
             Instant::now()
         }
     };
@@ -720,14 +844,16 @@ fn sample_linux_tree(guard: &mut ScopeGuard, dt: f64, acc: &mut SampleAccumulato
             acc.memory_samples = acc.memory_samples.saturating_add(1);
         }
         let cg_pids = read_cgroup_pids(cg);
-        guard.seen_pids.extend(cg_pids.iter().copied());
         acc.conmon_containers.track_pids(cg, &cg_pids);
         read_final_cgroup_counters(guard, acc);
+        for &pid in &cg_pids {
+            let _ = guard.record_seen_pid(pid);
+        }
         cg_pids
     } else {
         let tree = collect_proc_descendants(guard.child.id());
         for &pid in &tree {
-            guard.seen_pids.insert(pid);
+            let _ = guard.record_seen_pid(pid);
         }
         tree
     };
@@ -1141,6 +1267,17 @@ pub(crate) fn is_pid_alive_not_zombie(pid: u32) -> bool {
         && !std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| is_zombie(&stat))
 }
 
+fn live_pid_start_time(pid: u32) -> Option<u64> {
+    if !is_pid_alive(pid) {
+        return None;
+    }
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    if is_zombie(&raw) {
+        return None;
+    }
+    parse_linux_proc_stat_start_time(&raw)
+}
+
 pub(super) fn probe_cgroup_v2() -> OptionalCapabilityState {
     if !Path::new("/sys/fs/cgroup/cgroup.controllers").is_file() {
         return OptionalCapabilityState::Unavailable {
@@ -1341,7 +1478,7 @@ mod tests {
             use_systemd_scope: false,
             has_dedicated_pgroup: true,
             unit_name: String::new(),
-            seen_pids: BTreeSet::from([root_pid]),
+            seen_pids: BTreeMap::new(),
             root_state: RootChildState::Running,
         };
 
@@ -1357,8 +1494,8 @@ mod tests {
             "terminate_tree must latch has_dedicated_pgroup false after reaping"
         );
         assert!(
-            guard.seen_pids.contains(&child_pid),
-            "terminate_tree must discover unseen descendant PID {child_pid} in process group {root_pid}"
+            !guard.seen_pids.contains_key(&child_pid),
+            "terminate_tree must prune dead descendant PID {child_pid} once settled (pgroup {root_pid})"
         );
         assert!(
             !is_pid_alive_not_zombie(child_pid),
@@ -1388,7 +1525,7 @@ mod tests {
             use_systemd_scope: false,
             has_dedicated_pgroup: true,
             unit_name: String::new(),
-            seen_pids: BTreeSet::from([root_pid]),
+            seen_pids: BTreeMap::new(),
             root_state: RootChildState::Reaped,
         };
 
@@ -1435,9 +1572,13 @@ mod tests {
             use_systemd_scope: false,
             has_dedicated_pgroup: true,
             unit_name: String::new(),
-            seen_pids: BTreeSet::from([other_pid]),
+            seen_pids: BTreeMap::new(),
             root_state: RootChildState::Reaped,
         };
+        assert!(
+            guard.record_seen_pid(other_pid),
+            "live survivor {other_pid} must record its starttime in seen_pids"
+        );
 
         let survivors = guard.collect_surviving_pids();
         assert!(
@@ -1478,7 +1619,7 @@ mod tests {
             use_systemd_scope: false,
             has_dedicated_pgroup: false,
             unit_name: String::new(),
-            seen_pids: BTreeSet::new(),
+            seen_pids: BTreeMap::new(),
             root_state: RootChildState::Reaped,
         };
         let latched_survivors = latched_guard.terminate_tree();
@@ -1516,7 +1657,7 @@ mod tests {
             use_systemd_scope: false,
             has_dedicated_pgroup: true,
             unit_name: String::new(),
-            seen_pids: BTreeSet::from([kill_root_pid]),
+            seen_pids: BTreeMap::new(),
             root_state: RootChildState::Running,
         };
 
@@ -1568,7 +1709,7 @@ mod tests {
             use_systemd_scope: false,
             has_dedicated_pgroup: true,
             unit_name: String::new(),
-            seen_pids: BTreeSet::from([clean_root_pid]),
+            seen_pids: BTreeMap::new(),
             root_state: RootChildState::Running,
         };
         clean_guard.mark_exited_unreaped();
@@ -1600,5 +1741,116 @@ mod tests {
         );
         assert_eq!(clean_guard.root_state, RootChildState::Reaped);
         assert!(!clean_guard.has_dedicated_pgroup);
+    }
+
+    #[test]
+    fn seen_pids_prunes_recycled_pid_with_mismatched_starttime_without_counting_or_signaling() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let root_pid_file = dir.path().join("root-done.pid");
+        let root_spec = sh_spec("echo $$ > \"$1\"", &root_pid_file);
+        let mut root_child = spawn_in_process_group(&root_spec).expect("spawn short-lived root");
+        let _ = root_child.wait().expect("reap short-lived root");
+
+        let unrelated_pid_file = dir.path().join("unrelated.pid");
+        let unrelated_spec = sh_spec("echo $$ > \"$1\"; exec sleep 30", &unrelated_pid_file);
+        let mut unrelated =
+            spawn_in_process_group(&unrelated_spec).expect("spawn unrelated process");
+        let unrelated_pid = wait_for_pid_file(&unrelated_pid_file);
+        let actual_start =
+            live_pid_start_time(unrelated_pid).expect("unrelated live process must have starttime");
+        let stale_start = actual_start.wrapping_add(1);
+
+        let mut guard = ScopeGuard {
+            child: root_child,
+            cgroup_dir: None,
+            owned_cgroup_dir: None,
+            use_systemd_scope: false,
+            has_dedicated_pgroup: false,
+            unit_name: String::new(),
+            seen_pids: BTreeMap::from([(unrelated_pid, stale_start)]),
+            root_state: RootChildState::Reaped,
+        };
+
+        let survivors = guard.collect_surviving_pids();
+        let counted_recycled = survivors.contains(&unrelated_pid);
+        let retained_after_collect = guard.seen_pids.contains_key(&unrelated_pid);
+
+        // Re-seed the recycled PID entry to prove `send_kill_signals` (direct
+        // timeout path) also prunes on starttime mismatch without signaling.
+        guard.seen_pids.insert(unrelated_pid, stale_start);
+        guard.send_kill_signals();
+        let retained_after_signal = guard.seen_pids.contains_key(&unrelated_pid);
+        let unrelated_still_alive = is_pid_alive_not_zombie(unrelated_pid);
+
+        let _ = unrelated.kill();
+        let _ = unrelated.wait();
+
+        assert!(
+            !counted_recycled,
+            "recycled PID {unrelated_pid} with mismatched starttime must not be counted as a survivor"
+        );
+        assert!(
+            !retained_after_collect,
+            "recycled PID {unrelated_pid} must be pruned from seen_pids during collect_surviving_pids"
+        );
+        assert!(
+            !retained_after_signal,
+            "recycled PID {unrelated_pid} must be pruned from seen_pids during send_kill_signals"
+        );
+        assert!(
+            unrelated_still_alive,
+            "recycled PID {unrelated_pid} with mismatched starttime must never receive SIGKILL"
+        );
+    }
+
+    #[test]
+    fn wait_until_root_exited_unreaped_respects_deadline_and_latches_reaped_on_echild() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("bounded-wait.pid");
+        let spec = sh_spec("echo $$ > \"$1\"; exec sleep 30", &pid_file);
+        let child = spawn_in_process_group(&spec).expect("spawn running child");
+        let _ = wait_for_pid_file(&pid_file);
+
+        let mut guard = ScopeGuard {
+            child,
+            cgroup_dir: None,
+            owned_cgroup_dir: None,
+            use_systemd_scope: false,
+            has_dedicated_pgroup: true,
+            unit_name: String::new(),
+            seen_pids: BTreeMap::new(),
+            root_state: RootChildState::Running,
+        };
+
+        let started = Instant::now();
+        guard.wait_until_root_exited_unreaped(started + Duration::from_millis(25));
+        let elapsed = started.elapsed();
+        let still_running_after_deadline = guard.root_state == RootChildState::Running;
+
+        // Kill and reap out-of-band so `waitid` observes `ECHILD` while
+        // `root_state` is still `Running`.
+        let _ = guard.child.kill();
+        let _ = guard.child.wait();
+
+        guard.wait_until_root_exited_unreaped(Instant::now() + Duration::from_millis(50));
+
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "bounded wait_until_root_exited_unreaped must return near deadline, took {elapsed:?}"
+        );
+        assert!(
+            still_running_after_deadline,
+            "running child must remain RootChildState::Running when wait deadline expires"
+        );
+        assert_eq!(
+            guard.root_state,
+            RootChildState::Reaped,
+            "ECHILD from waitid must mark root_state Reaped"
+        );
+        assert!(
+            !guard.has_dedicated_pgroup,
+            "ECHILD from waitid must latch has_dedicated_pgroup false"
+        );
     }
 }

@@ -370,6 +370,11 @@ impl ScopeGuard {
     /// (`ExitedUnreaped`) while keeping `root_pid` pinned unreaped so the
     /// caller can reap it and collect its `ExitStatus` afterwards.
     fn cleanup_after_root_exit_pinned(&mut self) -> u32 {
+        // Snapshot live cgroup and process-group members BEFORE signaling so
+        // descendants killed by `cgroup.kill` or `killpg` that leave
+        // `cgroup.procs` during kernel `cgroup_exit()` while still mid-`do_exit()`
+        // remain tracked in `seen_pids` until fully dead or zombie.
+        self.record_live_members();
         // Atomically SIGKILL the pinned dedicated pgroup (and cgroup if any)
         // BEFORE scanning `/proc`. Because `root_pid` is still an unreaped
         // zombie, its PGID is pinned (cannot be recycled), zombie `root_pid`
@@ -604,7 +609,7 @@ fn launch_contained_child(
         cgroup_dir: None,
         owned_cgroup_dir: None,
         use_systemd_scope,
-        has_dedicated_pgroup: !use_systemd_scope,
+        has_dedicated_pgroup: true,
     })
 }
 
@@ -1031,6 +1036,7 @@ fn spawn_in_systemd_scope(spec: &CommandSpec, unit_name: &str) -> Result<Child, 
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    isolate_process_group(&mut cmd);
     cmd.spawn().map_err(|source| HostError::Io {
         context: format!(
             "spawning `{}` in rootless cgroup v2 scope `{unit_name}`",

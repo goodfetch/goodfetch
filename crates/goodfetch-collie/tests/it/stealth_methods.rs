@@ -280,6 +280,17 @@ fn user_agent_of(
         .to_owned()
 }
 
+/// Extracts the `--user-agent=` flag value from a `ps` command line.
+///
+/// Chromium launch arguments always follow `--user-agent=` with another `--`
+/// switch (`arguments.rs`), and no desktop user agent contains `" --"`.
+#[cfg(unix)]
+fn user_agent_flag(line: &str) -> Option<&str> {
+    let (_, rest) = line.split_once("--user-agent=")?;
+    let value = rest.split_once(" --").map_or(rest, |(value, _)| value);
+    Some(value.trim_end())
+}
+
 /// Checks browser process placement across `none`, `js_injection` and `basic`
 /// Sessions in one Run (ADR 0035, #913, #4001): `none` and `js_injection`
 /// always share one browser process, and `basic` shares it when its drawn
@@ -293,35 +304,23 @@ fn assert_browser_placement(env: &TestEnv, host_ua: &str, basic_ua: &str) {
         .into_iter()
         .filter(|(_, line)| !line.contains("--type="))
         .collect();
-    let has_ua = |ua: &str| {
-        let flag = format!("--user-agent={ua} ");
-        browsers.iter().any(|(_, line)| line.contains(&flag))
-    };
-    if basic_ua == host_ua {
-        assert_eq!(
-            browsers.len(),
-            1,
-            "none, js_injection and host-UA basic Sessions in one Run must share one browser process: {browsers:?}"
-        );
-        assert!(
-            has_ua(host_ua),
-            "shared browser must carry host window --user-agent={host_ua}: {browsers:?}"
-        );
+    let mut actual_uas: Vec<Option<&str>> = browsers
+        .iter()
+        .map(|(_, line)| user_agent_flag(line))
+        .collect();
+    actual_uas.sort_unstable();
+
+    let mut expected_uas: Vec<Option<&str>> = if basic_ua == host_ua {
+        vec![Some(host_ua)]
     } else {
-        assert_eq!(
-            browsers.len(),
-            2,
-            "basic Session with non-host UA ({basic_ua}) must launch its own browser process alongside the shared process (#4001): {browsers:?}"
-        );
-        assert!(
-            has_ua(host_ua),
-            "shared browser must carry host window --user-agent={host_ua}: {browsers:?}"
-        );
-        assert!(
-            has_ua(basic_ua),
-            "dedicated basic browser must carry --user-agent={basic_ua} (#4001): {browsers:?}"
-        );
-    }
+        vec![Some(host_ua), Some(basic_ua)]
+    };
+    expected_uas.sort_unstable();
+
+    assert_eq!(
+        actual_uas, expected_uas,
+        "unexpected browser process placement or --user-agent flags (host_ua={host_ua:?}, basic_ua={basic_ua:?}): {browsers:?}"
+    );
 }
 
 /// Across `none`, `js_injection` and `basic` Sessions in one Run:
@@ -484,6 +483,14 @@ fn basic_edge_session_uses_own_browser_process_with_edge_user_agent() {
     assert!(loaded.get("result").is_some(), "{loaded}");
     let edge_ua = user_agent_of(&mut engine, 22, &edge_page);
 
+    assert!(
+        !host_ua.contains("HeadlessChrome"),
+        "none Session leaked HeadlessChrome: {host_ua}"
+    );
+    assert!(
+        !edge_ua.contains("HeadlessChrome"),
+        "edge basic Session leaked HeadlessChrome: {edge_ua}"
+    );
     assert!(
         edge_ua.contains("Edg/"),
         "expected Edge user agent for brand=[\"edge\"], got {edge_ua}"

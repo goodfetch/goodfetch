@@ -223,9 +223,22 @@ jobs:
           name: size-report-${{ steps.size.outputs.tree }}-x86_64-unknown-linux-gnu
           path: target/release-suite/size-report-*.json
           retention-days: 90
+      # Test jobs unpack `ci` executables and `target/tests/trybuild` from the
+      # build handoff and only read `target/$TARGET/ci-test` and `target/debug`
+      # from `rust-cache`. Drop transient handoff/nextest/trybuild outputs,
+      # `[profile.ci]` outputs, and dead C/C++ build-script intermediates (`.o`,
+      # `.obj`, BoringSSL `CMakeFiles` and source copy) so all 5 build caches
+      # fit comfortably inside GitHub's 10 GiB cap and `xtask evict-caches`'s
+      # 9 GB limit simultaneously.
       - name: Remove transient release-suite outputs before rust-cache saves
         if: always()
-        run: rm -rf target/release-suite
+        run: |
+          rm -rf target/release-suite target/tests target/nextest/ "target/$TARGET/ci" target/ci
+          if [[ -d "target/$TARGET/ci-test/build" ]]; then
+            find "target/$TARGET/ci-test/build" -type f \( -name '*.o' -o -name '*.obj' \) -delete
+            rm -rf "target/$TARGET/ci-test/build"/btls-sys-*/out/build/CMakeFiles \
+              "target/$TARGET/ci-test/build"/btls-sys-*/out/boringssl
+          fi
 
   linux-x64-gnu:
     name: linux-x64-gnu
@@ -488,7 +501,13 @@ jobs:
           retention-days: 90
       - name: Remove transient release-suite outputs before rust-cache saves
         if: always()
-        run: rm -rf target/release-suite
+        run: |
+          rm -rf target/release-suite target/tests target/nextest/ "target/$TARGET/ci" target/ci
+          if [[ -d "target/$TARGET/ci-test/build" ]]; then
+            find "target/$TARGET/ci-test/build" -type f \( -name '*.o' -o -name '*.obj' \) -delete
+            rm -rf "target/$TARGET/ci-test/build"/btls-sys-*/out/build/CMakeFiles \
+              "target/$TARGET/ci-test/build"/btls-sys-*/out/boringssl
+          fi
 
   linux-x64-musl:
     name: linux-x64-musl
@@ -842,12 +861,15 @@ jobs:
         with:
           target: x86_64-unknown-linux-gnu
           runtimes: pre-merge
+      # Never save per-shard perf `rust-cache` entries: 14 perf shards across
+      # x64 + arm64 (~23 GiB) overflow GitHub's 10 GiB repo cache cap and evict
+      # the build/test cell caches mid-run (`perf-ref-*` measurements below are
+      # ~9 KiB each and stay cached via `actions/cache/save`).
       - name: Restore the build cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release-suite-${{ matrix.cell }}-perf-${{ matrix.shard }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
+          save-if: false
       - name: Install Valgrind and gungraun's runner
         run: ci/host/perf-tools.sh
       - name: Compute perf reference cache host fingerprint key
@@ -902,7 +924,7 @@ jobs:
         with:
           path: target/perf-reference-cache.json
           key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}of${{ matrix.shards }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}-${{ steps.perf-ref-key.outputs.fp }}-${{ needs.plan.outputs.commit }}
-      - name: Remove transient perf base and reference artifacts before rust-cache saves
+      - name: Remove transient perf base and reference artifacts
         if: always()
         run: rm -rf target/perf-base-tree target/perf-base target/perf-reference target/perf/reference
 
@@ -956,7 +978,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release-suite-skew
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: false
       - name: Build both executables and fetch the minor's dependencies and executables
         run: ci/release/skew.sh build "$JOB"
       - name: Set up the OS services the tests use
@@ -1067,7 +1089,13 @@ jobs:
           retention-days: 90
       - name: Remove transient release-suite outputs before rust-cache saves
         if: always()
-        run: rm -rf target/release-suite
+        run: |
+          rm -rf target/release-suite target/tests target/nextest/ "target/$TARGET/ci" target/ci
+          if [[ -d "target/$TARGET/ci-test/build" ]]; then
+            find "target/$TARGET/ci-test/build" -type f \( -name '*.o' -o -name '*.obj' \) -delete
+            rm -rf "target/$TARGET/ci-test/build"/btls-sys-*/out/build/CMakeFiles \
+              "target/$TARGET/ci-test/build"/btls-sys-*/out/boringssl
+          fi
 
   linux-arm64-gnu:
     name: linux-arm64-gnu
@@ -1261,7 +1289,13 @@ jobs:
           retention-days: 90
       - name: Remove transient release-suite outputs before rust-cache saves
         if: always()
-        run: rm -rf target/release-suite
+        run: |
+          rm -rf target/release-suite target/tests target/nextest/ "target/$TARGET/ci" target/ci
+          if [[ -d "target/$TARGET/ci-test/build" ]]; then
+            find "target/$TARGET/ci-test/build" -type f \( -name '*.o' -o -name '*.obj' \) -delete
+            rm -rf "target/$TARGET/ci-test/build"/btls-sys-*/out/build/CMakeFiles \
+              "target/$TARGET/ci-test/build"/btls-sys-*/out/boringssl
+          fi
 
   linux-arm64-musl:
     name: linux-arm64-musl
@@ -1409,12 +1443,12 @@ jobs:
         with:
           target: aarch64-unknown-linux-gnu
           runtimes: pre-merge
+      # Never save per-shard perf `rust-cache` entries (see `linux-x64-perf`).
       - name: Restore the build cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release-suite-${{ matrix.cell }}-perf-${{ matrix.shard }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
+          save-if: false
       - name: Install Valgrind and gungraun's runner
         run: ci/host/perf-tools.sh
       - name: Compute perf reference cache host fingerprint key
@@ -1469,7 +1503,7 @@ jobs:
         with:
           path: target/perf-reference-cache.json
           key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}of${{ matrix.shards }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}-${{ steps.perf-ref-key.outputs.fp }}-${{ needs.plan.outputs.commit }}
-      - name: Remove transient perf base and reference artifacts before rust-cache saves
+      - name: Remove transient perf base and reference artifacts
         if: always()
         run: rm -rf target/perf-base-tree target/perf-base target/perf-reference target/perf/reference
 
@@ -1691,9 +1725,33 @@ jobs:
           name: size-report-${{ steps.size.outputs.tree }}-x86_64-pc-windows-msvc
           path: target/release-suite/size-report-*.json
           retention-days: 90
+      # Prune transient handoff/nextest/trybuild outputs, `[profile.ci]`
+      # outputs, compiled test/workspace `.exe`/`.pdb` binaries already packed
+      # in `windows-x64-handoff.tar`, and dead C/C++ build-script intermediates
+      # while keeping `ci-test/{deps/*.{rlib,rmeta,lib,a,dll,d},.fingerprint,build/}`
+      # and `debug/{deps/*.{rlib,rmeta,lib,a,dll,d},.fingerprint,build/,xtask.exe}`
+      # warm for `package_consumer`, `cargo test --doc`, and `xtask`.
       - name: Remove transient release-suite outputs before rust-cache saves
         if: always()
-        run: rm -rf target/release-suite
+        run: |
+          rm -rf target/release-suite target/tests target/nextest/ "target/$TARGET/ci" target/ci
+          if [[ -d "target/$TARGET/ci-test" ]]; then
+            find "target/$TARGET/ci-test" -maxdepth 1 -type f \( -name '*.exe' -o -name '*.pdb' \) -delete
+          fi
+          if [[ -d "target/$TARGET/ci-test/deps" ]]; then
+            find "target/$TARGET/ci-test/deps" -maxdepth 1 -type f \( -name '*.exe' -o -name '*.pdb' \) -delete
+          fi
+          if [[ -d "target/$TARGET/ci-test/build" ]]; then
+            find "target/$TARGET/ci-test/build" -type f \( -name '*.o' -o -name '*.obj' \) -delete
+            rm -rf "target/$TARGET/ci-test/build"/btls-sys-*/out/build/CMakeFiles \
+              "target/$TARGET/ci-test/build"/btls-sys-*/out/boringssl
+          fi
+          if [[ -d target/debug ]]; then
+            find target/debug -maxdepth 1 -type f -name '*.pdb' -delete
+          fi
+          if [[ -d target/debug/deps ]]; then
+            find target/debug/deps -maxdepth 1 -type f \( -name '*.exe' -o -name '*.pdb' \) -delete
+          fi
 
   # The Windows x64 test stage, running against the archive and executables
   # built by `windows-x64-build` under ADR 0043's firewall deny (#412).
@@ -2849,7 +2907,14 @@ jobs:
       CELL: linux-x64-gnu
       TARGET: x86_64-unknown-linux-gnu
       GOODFETCH_TEST_DNS_NAMESPACE: sudo
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # Keep Cargo profile env identical to `linux-x64-gnu-build` so
+      # `Swatinem/rust-cache` restores the exact warm key and `[profile.ci]`
+      # compiles with `codegen-units = 16` and `debug = 0`.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_CI_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_CI_DEBUG: "0"
+      CARGO_PROFILE_CI_SPLIT_DEBUGINFO: "off"
+      CARGO_PROFILE_CI_TEST_DEBUG: "0"
     steps:
       - name: Check out the commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -2866,11 +2931,12 @@ jobs:
         with:
           target: x86_64-unknown-linux-gnu
           runtimes: release-linux-x64-gnu
+      # Reuse `linux-x64-gnu-build`'s cache without competing or overwriting it.
       - name: Restore the build cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release-suite-linux-x64-gnu
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: false
       - name: Build both Products' executables, local Proving ground, OCI images and smoke tools before the deny
         run: |
           CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo run --quiet --locked --bin xtask -- test-tools build \
@@ -3030,8 +3096,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build xtask
-        uses: ./.github/actions/xtask # zizmor: ignore[self-repository] actionlint lacks the $/ form
+      # Reuse `plan`'s warm `xtask` cache without saving a duplicate 821 MB
+      # `xtask-*` cache right after `evict-caches` trims the repo below 9 GB.
+      - name: Restore the build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-suite-plan
+          save-if: false
       - name: Evict caches past 9 GB
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -3108,6 +3179,12 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Restore the build cache
+        if: steps.token.outputs.present == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-suite-plan
+          save-if: false
       - name: Check out the results store
         if: steps.token.outputs.present == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -3116,9 +3193,6 @@ jobs:
           token: ${{ secrets.TEST_RESULTS_TOKEN }}
           path: test-results
           persist-credentials: false
-      - name: Build xtask
-        if: steps.token.outputs.present == 'true'
-        uses: ./.github/actions/xtask # zizmor: ignore[self-repository] actionlint lacks the $/ form
       - name: Check the time budgets
         if: steps.token.outputs.present == 'true'
         env:

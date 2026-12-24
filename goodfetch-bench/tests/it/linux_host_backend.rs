@@ -257,6 +257,48 @@ fn linux_backend_timeout_kills_entire_process_tree_leaving_zero_orphans() {
     );
 }
 
+#[test]
+fn linux_backend_kills_leaked_background_child_after_fast_parent_exit() {
+    let backend = LinuxHostBackend::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pid_file = dir.path().join("fast-orphan.pid");
+
+    // Parent forks a long-lived child in its process group, writes its PID, and
+    // exits immediately (well before the 250ms sampler tick) so containment
+    // must still detect, kill, and settle the orphan before returning.
+    let spec = CommandSpec {
+        program: PathBuf::from("/bin/sh"),
+        args: vec![
+            "-c".to_owned(),
+            "sleep 30 & echo $! > \"$1\"".to_owned(),
+            "sh".to_owned(),
+            pid_file.to_string_lossy().into_owned(),
+        ],
+        cwd: None,
+        env: BTreeMap::new(),
+        timeout: Duration::from_secs(5),
+        page_cache: PageCacheMode::Unchanged,
+        pinned_cores: Vec::new(),
+        sample_interval: Duration::from_millis(250),
+    };
+
+    let run = backend
+        .run_workload(&spec)
+        .expect("fast parent exit returns structured WorkloadRun");
+    assert_eq!(run.termination, RunTermination::Exited { code: Some(0) });
+    assert_eq!(run.surviving_children, 0);
+
+    let child_pid: i32 = std::fs::read_to_string(&pid_file)
+        .expect("shell wrote background child pid before exiting")
+        .trim()
+        .parse()
+        .expect("valid child pid");
+    assert!(
+        !is_pid_alive(child_pid),
+        "background child PID {child_pid} left by fast-exiting parent must be dead"
+    );
+}
+
 fn load_warm_fixture_competitor(dir: &std::path::Path) -> (LoadedCompetitor, ProfileMapping) {
     let comp_dir = dir.join("warm-fixture");
     std::fs::create_dir_all(&comp_dir).expect("create fixture competitor dir");

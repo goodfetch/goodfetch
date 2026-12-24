@@ -767,12 +767,12 @@ fn rotation_within_a_provider_uses_fresh_sticky_exits_and_ends_blocked_when_budg
     );
 }
 
-/// Runs one periodic-trial crawl case, pausing past the 150 ms
+/// Runs one periodic-trial crawl case, pausing past the 1000 ms
 /// `trial_interval` while handling the URL containing `pause_on`.
 #[cfg(unix)]
 #[expect(
     clippy::disallowed_methods,
-    reason = "synchronous integration test handler waiting past the 150 ms trial_interval"
+    reason = "synchronous integration test handler waiting past the 1000 ms trial_interval"
 )]
 fn run_trial_case(
     engine: &mut Attached,
@@ -808,7 +808,7 @@ fn run_trial_case(
                 .as_str()
                 .is_some_and(|u| u.contains(pause_on))
             {
-                std::thread::sleep(Duration::from_millis(200));
+                std::thread::sleep(Duration::from_millis(1200));
             }
             json!({ "result": {} })
         },
@@ -816,7 +816,7 @@ fn run_trial_case(
     assert_eq!(finished["result"]["lifecycle"], "finished");
 }
 
-/// With `escalation.trial_interval` set short (150 ms), a periodic trial on
+/// With `escalation.trial_interval` set short (1000 ms), a periodic trial on
 /// the cheaper kind brings the domain back down after it succeeds and leaves
 /// it up after it is blocked again; `escalation.trial_interval: null` runs no
 /// trial (#1141).
@@ -860,7 +860,7 @@ fn periodic_trial_steps_down_on_success_stays_up_on_block_and_null_runs_no_trial
             "/corpus/article?case=down&n=3",
         ],
         "n=1",
-        &json!(150),
+        &json!(1000),
     );
     // 2) Short trial_interval + trial blocked -> domain stays on isp.
     run_trial_case(
@@ -874,9 +874,9 @@ fn periodic_trial_steps_down_on_success_stays_up_on_block_and_null_runs_no_trial
             "/corpus/article?case=up&n=2",
         ],
         "case=up&n=1",
-        &json!(150),
+        &json!(1000),
     );
-    // 3) trial_interval: null -> no trial runs even after waiting past 200ms.
+    // 3) trial_interval: null -> no trial runs even after waiting past 1200ms.
     run_trial_case(
         &mut engine,
         &proving_ground,

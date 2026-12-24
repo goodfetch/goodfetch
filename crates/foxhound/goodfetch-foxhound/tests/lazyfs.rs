@@ -83,41 +83,62 @@ mod lazyfs {
     }
 
     /// Reads all `(delivery_id, record_number, url)` rows from a SQLite Sink
-    /// database if its `records` table exists.
-    fn sqlite_sink_rows(path: &Path) -> Vec<(String, i64, String)> {
+    /// database if its `records` table and `url` column exist, propagating
+    /// transient SQLite errors so callers can retry `SQLITE_BUSY`/`LOCKED`.
+    fn try_sqlite_sink_rows(path: &Path) -> rusqlite::Result<Vec<(String, i64, String)>> {
         if !path.is_file() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let Ok(conn) = Connection::open(path) else {
-            return Vec::new();
-        };
-        let has_table: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'records')",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap_or(false);
-        if !has_table {
-            return Vec::new();
+        let conn = Connection::open(path)?;
+        conn.busy_timeout(Duration::from_millis(200))?;
+        // The SQLite sink creates `records` before the first record's
+        // `ALTER TABLE records ADD COLUMN url` commits; wait until the column
+        // exists rather than failing mid-poll.
+        let has_url_column: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('records') WHERE name = 'url')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_url_column {
+            return Ok(Vec::new());
         }
-        let mut stmt = conn
-            .prepare(
-                "SELECT _goodfetch_delivery_id, _goodfetch_record_number, url \
-                 FROM records ORDER BY _goodfetch_record_number",
-            )
-            .unwrap();
-        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap()
+        let mut stmt = conn.prepare(
+            "SELECT _goodfetch_delivery_id, _goodfetch_record_number, url \
+             FROM records ORDER BY _goodfetch_record_number",
+        )?;
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect()
+    }
+
+    /// Reads all `(delivery_id, record_number, url)` rows from a quiescent
+    /// SQLite Sink database once the writer has stopped.
+    fn sqlite_sink_rows(path: &Path) -> Vec<(String, i64, String)> {
+        try_sqlite_sink_rows(path).unwrap()
+    }
+
+    fn is_sqlite_busy(error: &rusqlite::Error) -> bool {
+        matches!(
+            error,
+            rusqlite::Error::SqliteFailure(err, _)
+                if matches!(
+                    err.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                )
+        )
     }
 
     /// Polls `sink_path` until at least `expected` rows are committed.
     fn wait_for_sink_rows(sink_path: &Path, expected: usize) -> Vec<(String, i64, String)> {
         let deadline = Instant::now() + SINK_WAIT_DEADLINE;
         loop {
-            let rows = sqlite_sink_rows(sink_path);
+            let rows = match try_sqlite_sink_rows(sink_path) {
+                Ok(rows) => rows,
+                Err(error) if is_sqlite_busy(&error) => Vec::new(),
+                Err(error) => panic!(
+                    "reading SQLite sink {} while polling for {expected} rows: {error}",
+                    sink_path.display()
+                ),
+            };
             if rows.len() >= expected {
                 return rows;
             }

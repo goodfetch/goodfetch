@@ -693,9 +693,29 @@ mod linux {
         let public = Ipv4Addr::new(127, 0, 0, 2);
         let rebind_flag = env.folder().join("rebind.flag");
 
-        let dns_tcp = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
-        let dns_addr = dns_tcp.local_addr().unwrap();
-        let dns_socket = UdpSocket::bind(dns_addr).unwrap();
+        // Pair an ephemeral UDP socket with a TCP listener on the same port,
+        // holding failed UDP sockets across bounded retries so collisions with
+        // another process's TCP port advance to a fresh port.
+        let (dns_tcp, dns_socket, dns_addr) = {
+            let mut held_udp = Vec::new();
+            let mut attempt = 0_usize;
+            loop {
+                attempt += 1;
+                let udp = UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+                let addr = udp.local_addr().unwrap();
+                match TcpListener::bind(addr) {
+                    Ok(tcp) => break (tcp, udp, addr),
+                    Err(error) if error.kind() == ErrorKind::AddrInUse && attempt < 256 => {
+                        held_udp.push(udp);
+                    }
+                    Err(error) => {
+                        panic!(
+                            "binding test DNS TCP socket on {addr} after {attempt} attempts: {error}"
+                        )
+                    }
+                }
+            }
+        };
         dns_tcp.set_nonblocking(true).unwrap();
         dns_socket
             .set_read_timeout(Some(Duration::from_millis(50)))

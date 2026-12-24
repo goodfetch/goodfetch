@@ -760,10 +760,17 @@ fn a_concurrent_fencing_peer_never_desyncs_memory_from_sqlite() {
             let _ = confirm_done_tx.send(());
         });
 
-        // Give `a-fencer` time to answer `LEAD_EPOCH_STALE(3)` and enqueue its
-        // `admit_epoch(3)` write, then start `z-healthy` so it replies `Ok(1)`
-        // while `admit_epoch(3)` is still awaiting the SQLite writer.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Wait deterministically until `a-fencer` has answered
+        // `LEAD_EPOCH_STALE(3)` and `admit_epoch(3)` holds `restarted.epochs`
+        // while awaiting the blocked SQLite writer, then start `z-healthy` so
+        // it replies `Ok(1)` concurrently.
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while restarted.epochs.try_lock().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a-fencer did not enter admit_epoch(3) within 4s");
         let healthy_owner = owner.part("healthy");
         healthy_owner.spawn(
             Arc::clone(&healthy_peering).serve(healthy_listener, healthy_owner.part("peer link")),

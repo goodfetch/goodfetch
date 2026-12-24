@@ -806,8 +806,10 @@ impl Shared {
         let mut deadline: Option<Instant> = None;
         loop {
             let current = *presence.borrow_and_update();
+            let hold_changed =
+                holds.has_changed().unwrap_or(false) || runs_held.has_changed().unwrap_or(false);
             let held = *holds.borrow_and_update() + *runs_held.borrow_and_update();
-            if current.activity != last_activity {
+            if current.activity != last_activity || hold_changed {
                 last_activity = current.activity;
                 deadline = None;
             }

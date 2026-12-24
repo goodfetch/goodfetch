@@ -53,7 +53,7 @@ impl Drop for StopsDaemon<'_> {
 fn configure_member_home(env: &TestEnv, is_lead: bool) {
     let layout = HomeLayout::of(env.home());
     std::fs::create_dir_all(layout.per_major()).unwrap();
-    env.user_configuration("daemon.idle_timeout = 60000\n");
+    env.user_configuration("daemon.idle_timeout = 300000\n");
     if is_lead {
         std::fs::write(
             layout.operator_policy(),

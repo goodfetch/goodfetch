@@ -79,7 +79,7 @@ use crate::product::{Channel, Identity};
 use crate::rpc::{self, Dispatch};
 use crate::run_state::install::InstallDatabase;
 use crate::runs::{ConnectionId, Draining, Runs};
-use crate::sync::{AtomicU64, Ordering};
+use crate::sync::{AtomicBool, AtomicU64, Ordering};
 use crate::tasks::{OwnerKind, TaskOwner};
 use crate::transition::engine::{self as table, EngineEvent, EngineState, InvalidEngineTransition};
 use crate::transport::{Connection, DaemonListener, TransportError};
@@ -287,6 +287,13 @@ struct Presence {
     /// Those that hold off the idle stop and a handover to the major's
     /// pick.
     holding: u32,
+    /// Main-listener Connections accepted and still completing their `hello`
+    /// (bounded by `timeout.hello`), so `EngineEvent::Idle` cannot race ahead
+    /// of `accept_open` and kill a newly opened Client mid-RPC.
+    opening: u32,
+    /// Set atomically once the Daemon's loop commits to stopping for idle
+    /// while no Client, opening Connection, hold, or outliving Run is active.
+    idle_stopping: bool,
 }
 
 impl Presence {
@@ -296,6 +303,8 @@ impl Presence {
         Self {
             clients: 1,
             holding: u32::from(holding == Holding::Holds),
+            opening: 0,
+            idle_stopping: false,
         }
     }
 
@@ -580,6 +589,7 @@ impl Shared {
         self: &Arc<Self>,
         connection: ConnectionId,
         closing: Closing,
+        opening: Option<Arc<AtomicBool>>,
     ) -> Arc<dyn DaemonSide> {
         Arc::new(ConnectionSide {
             shared: Arc::clone(self),
@@ -587,19 +597,98 @@ impl Shared {
             closing,
             token: Arc::clone(&self.token),
             live_view: self.live_view.clone(),
+            opening,
         })
     }
 
     fn daemon_dispatch(self: &Arc<Self>) -> Arc<DaemonDispatch> {
         Arc::new(DaemonDispatch {
-            side: self.connection_side(INTERNAL_CONNECTION_ID, Closing::default()),
+            side: self.connection_side(INTERNAL_CONNECTION_ID, Closing::default(), None),
             exposed: self.websocket.is_some(),
         })
     }
 
-    fn open_client(&self, surface: Surface, holding: Holding) -> Box<dyn Send + Sync> {
+    fn begin_opening(self: &Arc<Self>) -> OpeningGuard {
+        self.presence.send_modify(|presence| {
+            presence.opening += 1;
+        });
+        OpeningGuard {
+            shared: Arc::clone(self),
+            active: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    fn end_opening(&self, active: &AtomicBool) {
+        if active.swap(false, Ordering::AcqRel) {
+            self.presence.send_modify(|presence| {
+                presence.opening = presence.opening.saturating_sub(1);
+            });
+        }
+    }
+
+    fn try_begin_idle_stop(&self) -> bool {
+        if self.keep_alive {
+            return false;
+        }
+        let mut won = false;
+        self.presence.send_if_modified(|presence| {
+            if presence.holding == 0
+                && presence.opening == 0
+                && !self.holds.held()
+                && !self.runs_held.held()
+            {
+                presence.idle_stopping = true;
+                won = true;
+                true
+            } else {
+                false
+            }
+        });
+        won
+    }
+
+    fn cancel_idle_stop(&self) {
+        self.presence.send_if_modified(|presence| {
+            if presence.idle_stopping {
+                presence.idle_stopping = false;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    fn open_client(
+        &self,
+        surface: Surface,
+        holding: Holding,
+        opening: Option<&AtomicBool>,
+        closing: &Closing,
+    ) -> Box<dyn Send + Sync> {
+        let was_opening = opening.is_some_and(|flag| flag.swap(false, Ordering::AcqRel));
         let counted = Presence::of_one(holding);
-        self.presence.send_modify(|presence| presence.add(counted));
+        let mut rejected = false;
+        self.presence.send_modify(|presence| {
+            if was_opening {
+                presence.opening = presence.opening.saturating_sub(1);
+            }
+            if presence.idle_stopping
+                || *self.state.borrow() == EngineState::Stopping
+                || closing.error().is_some()
+            {
+                rejected = true;
+            } else {
+                presence.add(counted);
+            }
+        });
+        if rejected {
+            closing.close(connection_closed(
+                CancelledBy::Client,
+                None,
+                "the Daemon stopped before `hello` could complete",
+            ));
+            return Box::new(());
+        }
         self.metrics.clients(surface, 1);
         Box::new(Opened {
             presence: self.presence.clone(),
@@ -716,17 +805,19 @@ impl Shared {
         let mut holds = self.holds.subscribe();
         let mut runs_held = self.runs_held.subscribe();
         loop {
-            let holding = presence.borrow_and_update().holding;
+            let current = *presence.borrow_and_update();
             let held = *holds.borrow_and_update() + *runs_held.borrow_and_update();
-            if holding == 0 && held == 0 {
+            if current.holding == 0 && current.opening == 0 && held == 0 {
                 tokio::select! {
-                    () = clock.sleep(self.idle_timeout) => return,
+                    biased;
                     _ = presence.changed() => {}
                     _ = holds.changed() => {}
                     _ = runs_held.changed() => {}
+                    () = clock.sleep(self.idle_timeout) => return,
                 }
             } else {
                 tokio::select! {
+                    biased;
                     _ = presence.changed() => {}
                     _ = holds.changed() => {}
                     _ = runs_held.changed() => {}
@@ -794,6 +885,20 @@ struct ConnectionSide {
     closing: Closing,
     token: Arc<str>,
     live_view: LiveView,
+    opening: Option<Arc<AtomicBool>>,
+}
+
+/// Releases an accepted Connection's pre-`hello` hold if it closes or is
+/// cancelled before transitioning to an opened Client or Live view channel.
+struct OpeningGuard {
+    shared: Arc<Shared>,
+    active: Arc<AtomicBool>,
+}
+
+impl Drop for OpeningGuard {
+    fn drop(&mut self) {
+        self.shared.end_opening(&self.active);
+    }
 }
 
 /// A Client counted while it is open.
@@ -839,7 +944,8 @@ impl DaemonSide for ConnectionSide {
     }
 
     fn opened(&self, surface: Surface, holding: Holding) -> Box<dyn Send + Sync> {
-        self.shared.open_client(surface, holding)
+        self.shared
+            .open_client(surface, holding, self.opening.as_deref(), &self.closing)
     }
 
     fn refusing(&self) -> Answering<'_, bool> {
@@ -859,6 +965,9 @@ impl DaemonSide for ConnectionSide {
     }
 
     fn live_view(&self) -> LiveView {
+        if let Some(opening) = &self.opening {
+            self.shared.end_opening(opening);
+        }
         self.live_view.clone()
     }
 
@@ -885,11 +994,11 @@ fn serve_http_listener(
     let Some(options) = options else {
         return;
     };
-    let daemon = shared.connection_side(INTERNAL_CONNECTION_ID, Closing::default());
+    let daemon = shared.connection_side(INTERNAL_CONNECTION_ID, Closing::default(), None);
     let shared_for_connection = Arc::clone(shared);
     let open_connection: Arc<dyn Fn(ConnectionId, Closing) -> Arc<dyn DaemonSide> + Send + Sync> =
         Arc::new(move |connection, closing| {
-            shared_for_connection.connection_side(connection, closing)
+            shared_for_connection.connection_side(connection, closing, None)
         });
     let shared_for_hold = Arc::clone(shared);
     let context = http_listener::DaemonContext {
@@ -979,6 +1088,25 @@ async fn drain_if_entered(
     )
 }
 
+/// Atomically confirms the Daemon is still idle and transitions it to
+/// `EngineState::Stopping`; returns `false` if activity resumed in the race
+/// window so the caller resets its idle wait.
+fn enter_idle_stop(
+    shared: &Shared,
+    state: &watch::Sender<EngineState>,
+    asked_of_the_loop: &mut mpsc::Receiver<Ask>,
+) -> bool {
+    if !shared.try_begin_idle_stop() {
+        return false;
+    }
+    if let Ok(EngineState::Stopping) = transition(state, EngineEvent::Idle) {
+        decide_no_more(asked_of_the_loop);
+        return true;
+    }
+    shared.cancel_idle_stop();
+    false
+}
+
 /// Serves every Connection of `listener` until the Daemon stops, its tasks
 /// those of children of `owner`.
 pub(crate) async fn serve(
@@ -1020,7 +1148,7 @@ pub(crate) async fn serve(
     tokio::pin!(idle);
     let mut accepts =
         Accepts::new(listener, clock).with_settings(serving.engine.settings().clone());
-    let (mut idled, mut drain_asked, mut panic_told) = (false, false, false);
+    let (mut drain_asked, mut panic_told) = (false, false);
     let mut panicked = std::pin::pin!(owner.panicked());
     let mut lockout = shared.lockout();
     let end = loop {
@@ -1042,12 +1170,12 @@ pub(crate) async fn serve(
                     break Ending::HandOver(begun, None);
                 }
             }
-            () = &mut idle, if !idled => {
-                idled = true;
-                if let Ok(EngineState::Stopping) = transition(&state, EngineEvent::Idle) {
-                    decide_no_more(&mut asked_of_the_loop);
+            () = &mut idle => {
+                if enter_idle_stop(&shared, &state, &mut asked_of_the_loop) {
+                    drop((accepts, live_view_accepts));
                     return finish(DaemonEnd::Idle, &connections_owner, &shared).await;
                 }
+                idle.set(shared.wait_until_idle(clock));
             }
             () = &mut asked, if !drain_asked => {
                 drain_asked = true;
@@ -1448,7 +1576,12 @@ fn serve_connection(
 ) -> Closing {
     let token = connections.token().child_token();
     let closing = Closing::default();
-    let side = shared.connection_side(id, closing.clone());
+    let opening = matches!(door, Door::Listener).then(|| shared.begin_opening());
+    let side = shared.connection_side(
+        id,
+        closing.clone(),
+        opening.as_ref().map(|guard| Arc::clone(&guard.active)),
+    );
     let access = shared.access_for(door, side);
     let shared = Arc::clone(shared);
     let (dispatch, runs, events, engine) = (
@@ -1474,6 +1607,7 @@ fn serve_connection(
             () = cancelled.cancelled() => {}
             _ = served => {}
         }
+        drop(opening);
         its_owner.stop().await;
         let outliving = runs.stop_connection(id).await;
         // A Run that outlives the CLI command that started it holds the

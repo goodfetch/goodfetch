@@ -1638,6 +1638,13 @@ impl Session<'_> {
             .daemon
             .as_ref()
             .map(|daemon| daemon.opened(surface, holding));
+        if self
+            .closing
+            .as_ref()
+            .is_some_and(|closing| closing.error().is_some())
+        {
+            return Flow::Close;
+        }
         let _ = self.connection.behind_gateway.set(accepted.behind_gateway);
         self.connection
             .runs

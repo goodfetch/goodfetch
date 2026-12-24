@@ -245,16 +245,18 @@ fn a_restarting_three_member_lead_daemon_confirms_by_majority_once_one_peer_answ
             .into_iter()
             .map(|m| m.name)
             .collect();
-        let restarted = Peering::new(
-            identity(),
-            lead.store.clone(),
-            &lead.kept,
-            LeadEpoch::new(1),
-            members,
-            clock,
-            PeerServices::default(),
-        )
-        .unwrap();
+        let restarted = Arc::new(
+            Peering::new(
+                identity(),
+                lead.store.clone(),
+                &lead.kept,
+                LeadEpoch::new(1),
+                members,
+                clock,
+                PeerServices::default(),
+            )
+            .unwrap(),
+        );
 
         assert!(restarted.is_unconfirmed());
         assert_eq!(
@@ -262,13 +264,15 @@ fn a_restarting_three_member_lead_daemon_confirms_by_majority_once_one_peer_answ
             "lead_unconfirmed"
         );
 
-        restarted.confirm_round().await;
+        let confirm_owner = TaskOwner::root(BlockingPolicy::Inline);
+        super::confirm_majority(Arc::clone(&restarted), confirm_owner.part("confirm")).await;
 
         assert!(!restarted.is_unconfirmed());
         assert_eq!(
             restarted.require_confirmed_lead().unwrap(),
             LeadEpoch::new(1)
         );
+        confirm_owner.stop().await;
         owner1.stop().await;
     });
 }
@@ -290,18 +294,21 @@ fn a_restarting_lead_daemon_is_fenced_when_a_peer_holds_a_higher_epoch() {
             .into_iter()
             .map(|m| m.name)
             .collect();
-        let restarted = Peering::new(
-            identity(),
-            lead.store.clone(),
-            &lead.kept,
-            LeadEpoch::new(1),
-            members,
-            clock,
-            PeerServices::default(),
-        )
-        .unwrap();
+        let restarted = Arc::new(
+            Peering::new(
+                identity(),
+                lead.store.clone(),
+                &lead.kept,
+                LeadEpoch::new(1),
+                members,
+                clock,
+                PeerServices::default(),
+            )
+            .unwrap(),
+        );
 
-        restarted.confirm_round().await;
+        let confirm_owner = TaskOwner::root(BlockingPolicy::Inline);
+        super::confirm_majority(Arc::clone(&restarted), confirm_owner.part("confirm")).await;
 
         assert_eq!(
             restarted.require_confirmed_lead().unwrap_err().code(),
@@ -315,6 +322,7 @@ fn a_restarting_lead_daemon_is_fenced_when_a_peer_holds_a_higher_epoch() {
             store::identity(&lead.store).await.unwrap().unwrap().1,
             LeadEpoch::new(3)
         );
+        confirm_owner.stop().await;
         owner1.stop().await;
     });
 }
@@ -337,18 +345,25 @@ fn operator_confirmation_unblocks_an_isolated_lead_daemon() {
             .into_iter()
             .map(|m| m.name)
             .collect();
-        let restarted = Peering::new(
-            identity(),
-            lead.store.clone(),
-            &lead.kept,
-            LeadEpoch::new(1),
-            members,
-            clock,
-            PeerServices::default(),
-        )
-        .unwrap();
+        let restarted = Arc::new(
+            Peering::new(
+                identity(),
+                lead.store.clone(),
+                &lead.kept,
+                LeadEpoch::new(1),
+                members,
+                clock,
+                PeerServices::default(),
+            )
+            .unwrap(),
+        );
 
-        restarted.confirm_round().await;
+        let confirm_owner = TaskOwner::root(BlockingPolicy::Inline);
+        confirm_owner.spawn(super::confirm_majority(
+            Arc::clone(&restarted),
+            confirm_owner.part("confirm"),
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert_eq!(
             restarted.require_confirmed_lead().unwrap_err().code(),
             "lead_unconfirmed"
@@ -361,6 +376,8 @@ fn operator_confirmation_unblocks_an_isolated_lead_daemon() {
             restarted.require_confirmed_lead().unwrap(),
             LeadEpoch::new(1)
         );
+        confirm_owner.cancel();
+        confirm_owner.stop().await;
     });
 }
 
@@ -405,6 +422,188 @@ fn a_peer_link_lead_epoch_message_raises_epoch_durably() {
             store::identity(&worker_store).await.unwrap().unwrap().1,
             LeadEpoch::new(5)
         );
+        owner.stop().await;
+    });
+}
+
+#[test]
+fn a_stalling_peer_does_not_block_majority_confirmation() {
+    use std::time::Duration;
+
+    real_time_runtime().block_on(async {
+        let clock = clock_at(now());
+        let lead = lead(clock, now() + CERTIFICATE_LIFETIME).await;
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+
+        // Admit the stalling peer FIRST so sequential probing would hit its
+        // 10s `peer_opening_timeout` before ever reaching the healthy peer.
+        let stalling = listen_peer("127.0.0.1:0").await.unwrap();
+        let stall_addr = stalling.local_address().unwrap().to_string();
+        let stall_owner = owner.part("stall");
+        let stall_token = stall_owner.token().clone();
+        stall_owner.spawn(async move {
+            loop {
+                tokio::select! {
+                    () = stall_token.cancelled() => break,
+                    accepted = stalling.accept() => {
+                        if let Ok(_stream) = accepted {
+                            stall_token.cancelled().await;
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let (_w_stall, cert_stall) = lead.member("a-staller", now() + CERTIFICATE_LIFETIME);
+        lead.admit_at("a-staller", &stall_addr, cert_stall).await;
+
+        let (_w_ok, _p_ok, _s_ok, healthy_owner, _env_ok) =
+            serving_member(&lead, "z-healthy", LeadEpoch::new(1), clock).await;
+
+        let members: Vec<String> = store::members(&lead.store)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.name)
+            .collect();
+        let restarted = Arc::new(
+            Peering::new(
+                identity(),
+                lead.store.clone(),
+                &lead.kept,
+                LeadEpoch::new(1),
+                members,
+                clock,
+                PeerServices::default(),
+            )
+            .unwrap(),
+        );
+
+        let confirm_owner = owner.part("confirm");
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            super::confirm_majority(Arc::clone(&restarted), confirm_owner),
+        )
+        .await
+        .expect("confirm_majority must probe peers concurrently and return immediately on majority without waiting for the 10s stalling peer");
+
+        assert!(!restarted.is_unconfirmed());
+        assert_eq!(
+            restarted.require_confirmed_lead().unwrap(),
+            LeadEpoch::new(1)
+        );
+        stall_owner.cancel();
+        owner.stop().await;
+        healthy_owner.stop().await;
+    });
+}
+
+#[test]
+fn confirm_majority_retries_recovering_peer_while_another_peer_stalls() {
+    use std::time::Duration;
+
+    real_time_runtime().block_on(async {
+        let clock = clock_at(now());
+        let lead = lead(clock, now() + CERTIFICATE_LIFETIME).await;
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+
+        // One peer accepts TCP connections and never answers (10s timeout).
+        let stalling = listen_peer("127.0.0.1:0").await.unwrap();
+        let stall_addr = stalling.local_address().unwrap().to_string();
+        let stall_owner = owner.part("stall");
+        let stall_token = stall_owner.token().clone();
+        stall_owner.spawn(async move {
+            loop {
+                tokio::select! {
+                    () = stall_token.cancelled() => break,
+                    accepted = stalling.accept() => {
+                        if let Ok(_stream) = accepted {
+                            stall_token.cancelled().await;
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let (_w_stall, cert_stall) = lead.member("a-staller", now() + CERTIFICATE_LIFETIME);
+        lead.admit_at("a-staller", &stall_addr, cert_stall).await;
+
+        // Second peer fails its very first connection immediately (simulating
+        // a member still starting up during the initial probe), then serves
+        // normally on retry.
+        let listener = listen_peer("127.0.0.1:0").await.unwrap();
+        let recover_addr = listener.local_address().unwrap().to_string();
+        let (mut kept, cert_recover) = lead.member("z-recovering", now() + CERTIFICATE_LIFETIME);
+        kept.peer_address = recover_addr.clone();
+        lead.admit_at("z-recovering", &recover_addr, cert_recover)
+            .await;
+
+        let worker_env = goodfetch_test_support::TestEnv::new();
+        let worker_store = super::super::loopback::opened_store(&worker_env);
+        assert!(
+            store::joined(&worker_store, kept.clone(), LeadEpoch::new(1))
+                .await
+                .unwrap()
+        );
+        let worker_peering = Arc::new(
+            Peering::new(
+                identity(),
+                worker_store,
+                &kept,
+                LeadEpoch::new(1),
+                Vec::new(),
+                clock,
+                PeerServices::default(),
+            )
+            .unwrap(),
+        );
+        let worker_owner = owner.part("recovering");
+        let worker_serve_owner = worker_owner.part("peer link");
+        let worker_token = worker_owner.token().clone();
+        worker_owner.spawn(async move {
+            tokio::select! {
+                () = worker_token.cancelled() => return,
+                first = listener.accept() => {
+                    // Drop the first attempt immediately so the Lead must retry.
+                    drop(first);
+                }
+            }
+            worker_peering.serve(listener, worker_serve_owner).await;
+        });
+
+        let members: Vec<String> = store::members(&lead.store)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.name)
+            .collect();
+        let restarted = Arc::new(
+            Peering::new(
+                identity(),
+                lead.store.clone(),
+                &lead.kept,
+                LeadEpoch::new(1),
+                members,
+                clock,
+                PeerServices::default(),
+            )
+            .unwrap(),
+        );
+
+        let confirm_owner = owner.part("confirm");
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            super::confirm_majority(Arc::clone(&restarted), confirm_owner),
+        )
+        .await
+        .expect("confirm_majority must retry a recovering peer without waiting for a stalling peer's 10s timeout");
+
+        assert!(!restarted.is_unconfirmed());
+        assert_eq!(
+            restarted.require_confirmed_lead().unwrap(),
+            LeadEpoch::new(1)
+        );
+        owner.cancel();
         owner.stop().await;
     });
 }

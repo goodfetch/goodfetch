@@ -51,6 +51,11 @@ const CACHE_SIZE: &str = "512mb";
 /// mount (`EACCES`), as an AppArmor profile does outside its folders.
 const MOUNT_DENIED: &str = "fusermount3: mount failed: Permission denied";
 
+/// What LazyFS's C++ runtime prints to stderr when its unjoined
+/// `faults_handler_thread` runs its static destructor after `fuse_main`
+/// returns on unmount (`std::terminate` -> `SIGABRT`).
+const TERMINATED: &str = "terminate called";
+
 /// The command that drops every unsynced write, and LazyFS's answer to it.
 const CLEAR_CACHE: &[u8] = b"lazyfs::clear-cache\n";
 const CACHE_CLEARED: &str = "finished::clear-cache";
@@ -166,18 +171,19 @@ impl LazyFs {
         };
         let started = File::create(&output).and_then(|out| {
             let err = out.try_clone()?;
-            env.spawn_with_streams(
-                env.process_command(program)
-                    .arg(&mounted.folder)
-                    .arg("--config-path")
-                    .arg(&config)
-                    .args(["-o", "modules=subdir", "-o"])
-                    .arg(subdir_option(&backing))
-                    .arg("-f")
-                    .stdin(Stdio::null())
-                    .stdout(out)
-                    .stderr(err),
-            )
+            let mut command = env.process_command(program);
+            command
+                .arg(&mounted.folder)
+                .arg("--config-path")
+                .arg(&config)
+                .args(["-o", "modules=subdir", "-o"])
+                .arg(subdir_option(&backing))
+                .arg("-f")
+                .stdin(Stdio::null())
+                .stdout(out)
+                .stderr(err);
+            disable_core_dumps(&mut command);
+            env.spawn_with_streams(&mut command)
         });
         match started {
             Ok(child) => mounted.child = Some(child),
@@ -262,27 +268,13 @@ impl LazyFs {
                 return Err(refused(detached));
             }
         }
-        let deadline = Instant::now() + LAZYFS_DEADLINE;
-        loop {
-            let exited = self
-                .child
+        wait_for_exit_after_unmount(
+            self.child
                 .as_ref()
-                .expect("invariant: a mounted LazyFS has its process")
-                .child()
-                .try_wait()
-                .map_err(LazyFsError::Unmount)?;
-            if exited.is_some() {
-                break;
-            }
-            if Instant::now() >= deadline {
-                return Err(LazyFsError::Deadline {
-                    waiting_for: "LazyFS to exit after its unmount",
-                    output: self.output(),
-                });
-            }
-            std::thread::sleep(POLL);
-        }
-        Ok(())
+                .expect("invariant: a mounted LazyFS has its process"),
+            &self.state.join("output.txt"),
+            LAZYFS_DEADLINE,
+        )
     }
 
     /// Stops the reader thread, moves the files back into the folder and
@@ -360,9 +352,7 @@ impl LazyFs {
 
     /// What LazyFS printed, for an error.
     fn output(&self) -> String {
-        std::fs::read(self.state.join("output.txt"))
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-            .unwrap_or_default()
+        read_output(&self.state.join("output.txt"))
     }
 }
 
@@ -377,6 +367,88 @@ impl Drop for LazyFs {
             );
         }
     }
+}
+
+/// Prevents the LazyFS child from dumping its 512 MiB pre-allocated cache on
+/// exit: LazyFS 0.3.1 leaves its `faults_handler_thread` joinable when `main`
+/// returns after an unmount, so every unmount ends in `std::terminate` ->
+/// `SIGABRT`. Zeroing `RLIMIT_CORE` stops kernel core files and Ubuntu
+/// `apport`'s user core dump, and zeroing `/proc/self/coredump_filter`
+/// (preserved across `execve`) stops pipe handlers such as `systemd-coredump`
+/// from reading the anonymous heap.
+#[expect(
+    unsafe_code,
+    reason = "the forked child zeroes RLIMIT_CORE and /proc/self/coredump_filter with async-signal-safe system calls before exec, which Rust's standard library does not offer"
+)]
+fn disable_core_dumps(command: &mut Command) {
+    use std::os::unix::process::CommandExt as _;
+
+    // SAFETY: the closure runs in the forked child before exec. It allocates
+    // nothing and takes no lock: it calls only async-signal-safe system calls
+    // (`setrlimit`, `open`, `write`, `close`) on stack values and static
+    // literals, and constructs any error from `errno`.
+    unsafe {
+        command.pre_exec(|| {
+            let zero = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::setrlimit(libc::RLIMIT_CORE, &raw const zero) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // Best effort: restricted `/proc` environments still keep
+            // `RLIMIT_CORE = 0`.
+            let fd = libc::open(
+                c"/proc/self/coredump_filter".as_ptr(),
+                libc::O_WRONLY | libc::O_CLOEXEC,
+            );
+            if fd >= 0 {
+                let value = b"0";
+                let _ = libc::write(fd, value.as_ptr().cast(), value.len());
+                let _ = libc::close(fd);
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Waits up to `deadline` for LazyFS to exit after its unmount. Once LazyFS
+/// prints [`TERMINATED`], its FUSE loop has already ended and its unjoined
+/// `faults_handler_thread` destructor is calling `std::terminate` ->
+/// `SIGABRT`; sending `SIGKILL` once aborts any kernel crash-handler pipe
+/// (`apport`, `systemd-coredump`) immediately instead of waiting behind its
+/// global lock.
+fn wait_for_exit_after_unmount(
+    process: &Process,
+    output_path: &Path,
+    deadline: Duration,
+) -> Result<(), LazyFsError> {
+    let deadline = Instant::now() + deadline;
+    let mut killed_after_terminate = false;
+    loop {
+        let exited = process.child().try_wait().map_err(LazyFsError::Unmount)?;
+        if exited.is_some() {
+            return Ok(());
+        }
+        if !killed_after_terminate && read_output(output_path).contains(TERMINATED) {
+            let _ = process.child().kill();
+            killed_after_terminate = true;
+        }
+        if Instant::now() >= deadline {
+            return Err(LazyFsError::Deadline {
+                waiting_for: "LazyFS to exit after its unmount",
+                output: read_output(output_path),
+            });
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// Reads LazyFS's captured output file, returning an empty string if unreadable.
+fn read_output(path: &Path) -> String {
+    std::fs::read(path)
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default()
 }
 
 /// LazyFS's configuration: its cache without eviction, and its two FIFOs.
@@ -634,4 +706,127 @@ pub enum LazyFsError {
         /// The processes using the folder, as `<pid> <name>: <what>`.
         users: Vec<String>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    use super::{LazyFs, LazyFsError, wait_for_exit_after_unmount};
+    use crate::env::TestEnv;
+
+    #[test]
+    fn mount_program_disables_core_dumps_for_the_lazyfs_child() {
+        let env = TestEnv::for_lazyfs();
+        let program = env.folder().join("inspect-limits");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\n\
+             while IFS= read -r line; do\n\
+               case \"$line\" in\n\
+                 'Max core file size'*) printf '%s\\n' \"$line\" >&2 ;;\n\
+               esac\n\
+             done < /proc/self/limits\n\
+             IFS= read -r filter < /proc/self/coredump_filter\n\
+             printf 'coredump_filter=%s\\n' \"$filter\" >&2\n\
+             exit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let error = LazyFs::mount_program(&env, &program, env.home()).unwrap_err();
+        let LazyFsError::NotMounted { output, .. } = error else {
+            panic!("expected NotMounted with child limit output, got: {error:?}");
+        };
+
+        let core_line = output
+            .lines()
+            .find(|line| line.starts_with("Max core file size"))
+            .unwrap_or_else(|| panic!("missing Max core file size line in:\n{output}"));
+        let core_limits: Vec<&str> = core_line
+            .trim_start_matches("Max core file size")
+            .split_whitespace()
+            .collect();
+        let filter_line = output
+            .lines()
+            .find_map(|line| line.strip_prefix("coredump_filter="))
+            .unwrap_or_else(|| panic!("missing coredump_filter line in:\n{output}"));
+
+        assert_eq!(
+            (core_limits.get(..2), filter_line),
+            (Some(["0", "0"].as_slice()), "00000000"),
+            "child output:\n{output}"
+        );
+    }
+
+    #[test]
+    fn wait_for_exit_after_unmount_kills_a_child_stuck_after_std_terminate() {
+        let env = TestEnv::for_lazyfs();
+        let output = env.folder().join("output.txt");
+        let file = File::create(&output).unwrap();
+        let err = file.try_clone().unwrap();
+        let mut command = env.process_command("/bin/sh");
+        command
+            .args([
+                "-c",
+                "echo '[lazyfs]: stopping LazyFS...' >&2; \
+                 echo 'terminate called without an active exception' >&2; \
+                 exec /bin/sleep 60",
+            ])
+            .stdin(Stdio::null())
+            .stdout(file)
+            .stderr(err);
+        let process = env.spawn_with_streams(&mut command).unwrap();
+
+        let started = Instant::now();
+        let result = wait_for_exit_after_unmount(&process, &output, Duration::from_secs(2));
+        let elapsed = started.elapsed();
+
+        if result.is_err() {
+            let _ = process.stop();
+        }
+        assert!(
+            result.is_ok(),
+            "expected stuck terminated child to be killed promptly, got: {result:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "expected prompt exit after SIGKILL, waited {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn wait_for_exit_after_unmount_still_times_out_while_child_has_not_terminated() {
+        let env = TestEnv::for_lazyfs();
+        let output = env.folder().join("output.txt");
+        let file = File::create(&output).unwrap();
+        let err = file.try_clone().unwrap();
+        let mut command = env.process_command("/bin/sh");
+        command
+            .args([
+                "-c",
+                "echo '[lazyfs.faults.worker]: waiting for fault commands...' >&2; \
+                 exec /bin/sleep 60",
+            ])
+            .stdin(Stdio::null())
+            .stdout(file)
+            .stderr(err);
+        let process = env.spawn_with_streams(&mut command).unwrap();
+
+        let result = wait_for_exit_after_unmount(&process, &output, Duration::from_millis(100));
+
+        let still_running = matches!(process.child().try_wait(), Ok(None));
+        let _ = process.stop();
+        assert!(
+            matches!(result, Err(LazyFsError::Deadline { .. })),
+            "expected Deadline while passing lookup holds mount, got: {result:?}"
+        );
+        assert!(
+            still_running,
+            "child must not be killed before entering std::terminate"
+        );
+    }
 }

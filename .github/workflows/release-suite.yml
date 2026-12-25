@@ -2893,11 +2893,13 @@ jobs:
   # drain), systemd (`daemon run`), AWS Lambda RIE, edge runtimes (workerd,
   # Vercel edge-runtime, Deno), Cloud Run contract (`PORT`, `K_SERVICE`,
   # `SIGTERM` -> 10s `SIGKILL`), and Browser host smoke under the outbound deny
-  # against the local Proving ground. Named under `linux-x64-gnu ` so a red
-  # smoke run fails the Release suite and blocks the merge.
+  # against the local Proving ground. Reuses the prebuilt `[profile.ci]`
+  # executables and `test-tools.json` from `linux-x64-gnu-handoff` instead of
+  # recompiling `[profile.ci]` from scratch (#412). Named under `linux-x64-gnu `
+  # so a red smoke run fails the Release suite and blocks the merge.
   deploy-smoke:
     name: linux-x64-gnu deploy smoke
-    needs: plan
+    needs: [plan, linux-x64-gnu-build]
     if: contains(fromJSON(needs.plan.outputs.cells), 'linux-x64-gnu')
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -2906,10 +2908,10 @@ jobs:
     env:
       CELL: linux-x64-gnu
       TARGET: x86_64-unknown-linux-gnu
+      GOODFETCH_FETCH_CLAUDE_CODE: "no"
+      GOODFETCH_FETCH_LOCAL_MODELS: "no"
       GOODFETCH_TEST_DNS_NAMESPACE: sudo
-      # Keep Cargo profile env identical to `linux-x64-gnu-build` so
-      # `Swatinem/rust-cache` restores the exact warm key and `[profile.ci]`
-      # compiles with `codegen-units = 16` and `debug = 0`.
+      # Match linux-x64-gnu-build profile env for warm xtask rust-cache.
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_CI_CODEGEN_UNITS: "16"
       CARGO_PROFILE_CI_DEBUG: "0"
@@ -2921,9 +2923,6 @@ jobs:
         with:
           ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
-      # The runner's disk holds toolchains the suite never uses, and the
-      # smoke build's executables, OCI images and kind cluster need the room
-      # (ci/host/free-disk.sh).
       - name: Free the runner's disk
         run: ci/host/free-disk.sh
       - name: Install the toolchains, tools and runtimes
@@ -2931,23 +2930,22 @@ jobs:
         with:
           target: x86_64-unknown-linux-gnu
           runtimes: release-linux-x64-gnu
-      # Reuse `linux-x64-gnu-build`'s cache without competing or overwriting it.
+      # Reuse linux-x64-gnu-build's warm xtask cache without overwriting it.
       - name: Restore the build cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release-suite-linux-x64-gnu
           save-if: false
-      - name: Build both Products' executables, local Proving ground, OCI images and smoke tools before the deny
+      - name: Download the linux-x64-gnu build handoff
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-x64-gnu-handoff
+          path: target/linux-x64-gnu-handoff
+      - name: Unpack the build handoff from linux-x64-gnu-build
+        run: ci/release/cell.sh unpack-handoff
+      - name: Build both Products' OCI images and install smoke tools before the deny
         run: |
-          CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" cargo run --quiet --locked --bin xtask -- test-tools build \
-            --cargo-profile ci \
-            --target x86_64-unknown-linux-gnu \
-            --tool collie \
-            --tool foxhound \
-            --tool proving_ground \
-            --tool test_env \
-            --tool scripted_engine \
-            --out "$PWD/target/release-suite/test-tools.json"
+          rm -rf target/release-suite/tests.tar.zst target/tests
           echo "GOODFETCH_TEST_TOOLS=$PWD/target/release-suite/test-tools.json" >>"$GITHUB_ENV"
           oci_ctx="target/deploy-smoke-oci-ctx"
           rm -rf "$oci_ctx"

@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
@@ -48,7 +47,7 @@ from goodfetch_foxhound import (
 from goodfetch_test_support import Product as ToolProduct
 from goodfetch_test_support import judge_task, run_in_forked_child
 from goodfetch_test_support.ways import ASYNC_BACKENDS
-from jupyter_client.manager import KernelManager
+from jupyter_kernel import running_jupyter_kernel
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -567,22 +566,9 @@ def test_jupyter_kernel_awaits_async_foxhound_and_runs_sync_foxhound_in_cells(
         "IPYTHONDIR": str(ipython_dir),
     }
 
-    km = KernelManager(kernel_name="python3")
-    # Force the kernel to run in the workspace's exact Python interpreter.
-    assert km.kernel_spec is not None
-    km.kernel_spec.argv = [
-        sys.executable,
-        "-m",
-        "ipykernel_launcher",
-        "-f",
-        "{connection_file}",
-    ]
-    km.start_kernel(env=kernel_env)
-    kc = km.client()
-    kc.start_channels()
-    try:
-        kc.wait_for_ready(timeout=KERNEL_TIMEOUT_SECONDS)
-
+    with running_jupyter_kernel(
+        kernel_env, test_env.folder, timeout=KERNEL_TIMEOUT_SECONDS
+    ) as kc:
         # Cell 1: top-level `await` on the Jupyter kernel's own running event loop.
         cell_async = f"""
 import asyncio
@@ -705,9 +691,6 @@ Path({json.dumps(str(sync_out))}).write_text(
 )
 """
         _execute_cell(kc, cell_sync)
-    finally:
-        kc.stop_channels()
-        km.shutdown_kernel(now=False)
 
     async_data = cast("dict[str, object]", json.loads(async_out.read_text("utf-8")))
     sync_data = cast("dict[str, object]", json.loads(sync_out.read_text("utf-8")))

@@ -32,7 +32,7 @@ from goodfetch_foxhound import (
     seed,
 )
 from goodfetch_test_support import JourneyRun, journey
-from jupyter_client.manager import KernelManager
+from jupyter_kernel import running_jupyter_kernel
 from pydantic import BaseModel, Field
 
 if TYPE_CHECKING:
@@ -346,26 +346,7 @@ def _run_notebook_cell_sync(
         "JUPYTER_CONFIG_DIR": str(jupyter_dir / "config"),
         "IPYTHONDIR": str(ipython_dir),
     }
-    km = KernelManager(kernel_name="python3")
-    assert km.kernel_spec is not None
-    km.kernel_spec.argv = [
-        sys.executable,
-        "-m",
-        "ipykernel_launcher",
-        "-f",
-        "{connection_file}",
-    ]
-    kc: Any = None
-    kernel_started = False
-    nb_stdout = ""
-    nb_stderr = ""
-    try:
-        km.start_kernel(env=kernel_env)
-        kernel_started = True
-        kc = km.client()
-        kc.start_channels()
-        kc.wait_for_ready(timeout=KERNEL_TIMEOUT_SECONDS)
-        cell_code = f"""
+    cell_code = f"""
 import asyncio
 import json
 import logging
@@ -435,19 +416,12 @@ Path({json.dumps(str(out_file))}).write_text(
     encoding="utf-8",
 )
 """
+    with running_jupyter_kernel(
+        kernel_env, work_dir, timeout=KERNEL_TIMEOUT_SECONDS
+    ) as kc:
         nb_stdout, nb_stderr = _execute_notebook_cell(
             cast("_KernelClient", kc), cell_code
         )
-    finally:
-        try:
-            if kc is not None:
-                kc.stop_channels()
-        finally:
-            if kernel_started:
-                try:
-                    km.shutdown_kernel(now=False)
-                except Exception:
-                    km.shutdown_kernel(now=True)
     return (
         nb_stdout,
         nb_stderr,

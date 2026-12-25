@@ -1085,6 +1085,97 @@ fn the_crawl_probe_fails_on_a_crawl_that_fetched_fewer_pages_than_the_site_holds
     assert!(outcome.stderr.contains("1000 pages"), "{}", outcome.stderr);
 }
 
+/// A crawl that ends `complete` after all URLs were already admitted, yet
+/// silently learned a `trap_path` rule over the site, must fail the probe
+/// instead of masking a schedule-dependent completeness failure.
+#[test]
+fn the_crawl_probe_fails_when_foxhound_learns_an_unexpected_rule_on_the_site() {
+    let workspace = Workspace::from_fixture("empty");
+    let tools = goodfetch_test_support::tools().unwrap();
+    let foxhound = tools.path(Tool::Foxhound).unwrap();
+    let address = serve_identical_trap_pages();
+
+    let outcome = workspace.xtask(&[
+        "rss",
+        "probe",
+        "--scenario",
+        "crawl-100",
+        "--needs",
+        "foxhound",
+        "--address",
+        &address,
+        "--",
+        foxhound.to_str().unwrap(),
+        "attached-engine",
+    ]);
+
+    assert_eq!(outcome.code, 2, "{}", outcome.stderr);
+    assert!(
+        outcome.stderr.contains("unexpected rules"),
+        "{}",
+        outcome.stderr
+    );
+}
+
+/// A stand-in site whose first page links 105 identical sibling pages under
+/// `/sites/100/2`..=`/sites/100/106`: every URL is admitted on page 1 so the
+/// crawl finishes `complete` with 106 requests, yet the >100 duplicate leaf
+/// pages in a row still teach a `trap_path` rule on `/sites/{number}/{number}`.
+#[expect(
+    clippy::disallowed_types,
+    reason = "a test's stand-in site binds its own loopback socket; ADR 0060's sockets govern product code"
+)]
+fn serve_identical_trap_pages() -> String {
+    use std::fmt::Write as _;
+    use std::io::{BufRead as _, BufReader, Write as _};
+
+    let mut root_links = String::new();
+    for page in 2..=106 {
+        let _ = writeln!(root_links, "<a href=\"/sites/100/{page}\">Page {page}</a>");
+    }
+    let root_body = format!(
+        "<!doctype html><html><head><title>Same</title></head><body>\
+         <main><article><h1>Same</h1></article><nav>{root_links}</nav></main></body></html>"
+    );
+    let leaf_body = "<!doctype html><html><head><title>Same</title></head><body>\
+         <main><article><h1>Same</h1></article><nav><a href=\"/sites/100/1\">Home</a></nav></main></body></html>";
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request = String::new();
+            if reader.read_line(&mut request).is_err() {
+                continue;
+            }
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|read| read > 2) {
+                line.clear();
+            }
+            let path = request.split(' ').nth(1).unwrap_or_default();
+            let (status, body) = if path == "/sites/100/1" {
+                ("200 OK", root_body.as_str())
+            } else if path
+                .strip_prefix("/sites/100/")
+                .and_then(|n| n.parse::<u32>().ok())
+                .is_some_and(|n| (2..=106).contains(&n))
+            {
+                ("200 OK", leaf_body)
+            } else {
+                ("404 Not Found", "")
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    address
+}
+
 /// A stand-in site whose first page, the 1,000-page site's, links nowhere,
 /// every other path not found; returns its `<ip>:<port>`.
 #[expect(

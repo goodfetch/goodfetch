@@ -11,7 +11,9 @@ prevents `__init__` from deadlocking on `ready.wait()`.
 
 from __future__ import annotations
 
+import gc
 import threading
+import weakref
 from contextvars import ContextVar
 from typing import TYPE_CHECKING
 
@@ -108,3 +110,32 @@ def test_start_private_portal_raises_if_runner_exits_before_ready() -> None:
         start_private_portal(early_exit)
 
     assert _stray_loop_threads(earlier) == []
+
+
+def test_private_loop_call_releases_closed_over_objects_before_returning() -> None:
+    """`PrivateLoop.call` drops its callable before waking the caller thread."""
+
+    class _Token:
+        pass
+
+    loop = PrivateLoop()
+    try:
+        for _ in range(25):
+            token = _Token()
+            ref = weakref.ref(token)
+
+            def make_call(held: _Token) -> Callable[[], Awaitable[int]]:
+                async def call() -> int:
+                    await anyio.lowlevel.checkpoint()
+                    return id(held)
+
+                return call
+
+            fn = make_call(token)
+            del token
+            loop.call(fn)
+            del fn
+            gc.collect()
+            assert ref() is None
+    finally:
+        loop.stop()

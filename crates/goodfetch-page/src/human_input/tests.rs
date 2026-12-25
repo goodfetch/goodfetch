@@ -907,3 +907,89 @@ async fn cursory_recordings_load_forces_offline_under_strict_replay() {
         "empty cache under strict_replay must return None offline without downloading CURSORY_URL"
     );
 }
+
+/// Across 10,000 seeds and every move orientation (diagonal, horizontal,
+/// vertical, short first-start, and long overshoot), `ghost_cursor::path`
+/// never collapses into a near-straight line while preserving natural bow
+/// variation on both sides of the move.
+#[rstest]
+#[case::repro_diagonal(Point { x: 302.0, y: 607.0 }, Point { x: 442.0, y: 288.0 })]
+#[case::horizontal_ltr(Point { x: 120.0, y: 360.0 }, Point { x: 520.0, y: 360.0 })]
+#[case::horizontal_rtl(Point { x: 520.0, y: 360.0 }, Point { x: 120.0, y: 360.0 })]
+#[case::vertical_down(Point { x: 400.0, y: 120.0 }, Point { x: 400.0, y: 520.0 })]
+#[case::vertical_up(Point { x: 400.0, y: 520.0 }, Point { x: 400.0, y: 120.0 })]
+#[case::short_first_start(Point { x: 300.0, y: 300.0 }, Point { x: 450.0, y: 300.0 })]
+#[case::overshoot_diagonal(Point { x: 100.0, y: 600.0 }, Point { x: 900.0, y: 200.0 })]
+fn ghost_cursor_long_moves_never_collapse_into_a_straight_line(
+    #[case] from: Point,
+    #[case] to: Point,
+) {
+    let mut min_bow = f64::INFINITY;
+    let mut max_bow = 0.0_f64;
+    let mut saw_positive_side = false;
+    let mut saw_negative_side = false;
+
+    for seed in 0..10_000_u64 {
+        let mut entropy = Entropy::seeded(seed);
+        let moves = super::ghost_cursor::path(&mut entropy, from, to);
+        assert!(
+            moves.len() >= 3,
+            "seed {seed}: too few moves ({})",
+            moves.len()
+        );
+        assert_eq!(moves[moves.len() - 1].to, to, "seed {seed}");
+
+        let points: Vec<Point> = moves.iter().map(|step| step.to).collect();
+        assert!(
+            points
+                .iter()
+                .all(|point| point.x.is_finite() && point.y.is_finite()),
+            "seed {seed}: non-finite coordinates in path from {from:?} to {to:?}"
+        );
+        let full_bow = bow(from, &points);
+        let observed_bow = bow(points[0], &points);
+        let rounded_points: Vec<Point> = points
+            .iter()
+            .map(|point| Point {
+                x: point.x.round(),
+                y: point.y.round(),
+            })
+            .collect();
+        let rounded_observed_bow = bow(rounded_points[0], &rounded_points);
+        assert!(
+            full_bow > 3.0 && observed_bow > 3.0 && rounded_observed_bow > 3.0,
+            "seed {seed}: near-straight path from {from:?} to {to:?}: full_bow={full_bow:.2}, observed_bow={observed_bow:.2}, rounded_observed_bow={rounded_observed_bow:.2}"
+        );
+
+        let length = from.distance(to);
+        let signed = points
+            .iter()
+            .map(|point| {
+                ((to.x - from.x) * (from.y - point.y) - (from.x - point.x) * (to.y - from.y))
+                    / length
+            })
+            .fold(
+                0.0_f64,
+                |peak, d| {
+                    if d.abs() > peak.abs() { d } else { peak }
+                },
+            );
+        if signed > 0.0 {
+            saw_positive_side = true;
+        } else if signed < 0.0 {
+            saw_negative_side = true;
+        }
+
+        min_bow = min_bow.min(full_bow);
+        max_bow = max_bow.max(full_bow);
+    }
+
+    assert!(
+        saw_positive_side && saw_negative_side,
+        "expected curves on both sides of {from:?} -> {to:?}"
+    );
+    assert!(
+        max_bow > min_bow * 3.0,
+        "expected natural bow variation across 10,000 seeds, got min={min_bow:.2} max={max_bow:.2}"
+    );
+}

@@ -44,13 +44,75 @@ impl NameServer {
     pub(crate) async fn start<'name>(
         answers: impl IntoIterator<Item = (&'name str, Answer)>,
     ) -> Self {
-        let (tcp, udp) = loop {
-            let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-            let address = tcp.local_addr().unwrap();
-            match UdpSocket::bind(address).await {
-                Ok(udp) => break (tcp, udp),
-                Err(error) if error.kind() == ErrorKind::AddrInUse => {}
-                Err(error) => panic!("binding test name server UDP socket on {address}: {error}"),
+        // Bind UDP first so Windows skips Hyper-V/WinNAT UDP-excluded port
+        // ranges (which reject UdpSocket::bind on a TCP-allocated ephemeral
+        // port with PermissionDenied / WSAEACCES 10013). If contiguous Windows
+        // TCP exclusion blocks outlast the ephemeral attempts, fall back to a
+        // strided scan over 49152..=65535 (stride 257) to jump out of 100–300
+        // port exclusion spans immediately.
+        let is_retryable = |error: &std::io::Error| {
+            error.kind() == ErrorKind::AddrInUse
+                || (cfg!(windows) && error.kind() == ErrorKind::PermissionDenied)
+        };
+        let (tcp, udp) = {
+            let mut found = None;
+            let mut held_udp = Vec::with_capacity(32);
+            for _ in 0..32 {
+                let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+                let address = udp.local_addr().unwrap();
+                match TcpListener::bind(address).await {
+                    Ok(tcp) => {
+                        found = Some((tcp, udp));
+                        break;
+                    }
+                    Err(error) if is_retryable(&error) => held_udp.push(udp),
+                    Err(error) => {
+                        panic!("binding test name server TCP socket on {address}: {error}")
+                    }
+                }
+            }
+            drop(held_udp);
+            if let Some(pair) = found {
+                pair
+            } else {
+                const DYNAMIC_START: u16 = 49_152;
+                const DYNAMIC_COUNT: usize = 65_536 - 49_152;
+                const STRIDE: usize = 257;
+                let seed = usize::try_from(std::process::id()).unwrap_or(0) % DYNAMIC_COUNT;
+                let mut last_error = None;
+                let mut scanned = None;
+                for step in 0..256 {
+                    let offset = (seed + step * STRIDE) % DYNAMIC_COUNT;
+                    let port = DYNAMIC_START + u16::try_from(offset).unwrap();
+                    let candidate = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+                    let udp = match UdpSocket::bind(candidate).await {
+                        Ok(udp) => udp,
+                        Err(error) if is_retryable(&error) => {
+                            last_error = Some((candidate, error));
+                            continue;
+                        }
+                        Err(error) => {
+                            panic!("binding test name server UDP socket on {candidate}: {error}")
+                        }
+                    };
+                    match TcpListener::bind(candidate).await {
+                        Ok(tcp) => {
+                            scanned = Some((tcp, udp));
+                            break;
+                        }
+                        Err(error) if is_retryable(&error) => {
+                            last_error = Some((candidate, error));
+                        }
+                        Err(error) => {
+                            panic!("binding test name server TCP socket on {candidate}: {error}")
+                        }
+                    }
+                }
+                scanned.unwrap_or_else(|| {
+                    panic!(
+                        "no shared loopback UDP/TCP port available for test name server (last: {last_error:?})"
+                    )
+                })
             }
         };
         Self {

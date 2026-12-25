@@ -5,7 +5,8 @@ the parent, closes them, writes them to the connection file, and spawns the
 kernel subprocess to re-bind them with a single attempt each. Under parallel
 `pytest-xdist` workers and browser processes, another process can claim one of
 those ephemeral ports in the gap, causing `zmq.error.ZMQError: Address already
-in use` and `Kernel died before replying to kernel_info`.
+in use` (POSIX) or `Address in use` / `[WinError 10048]` (Windows) and
+`Kernel died before replying to kernel_info`.
 
 On POSIX, using private per-kernel Unix domain sockets (`transport="ipc"`) in a
 short temporary directory eliminates the TCP bind TOCTOU race altogether. On
@@ -20,12 +21,13 @@ import contextlib
 import sys
 import tempfile
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, Protocol, TypeVar
 
 from jupyter_client.manager import KernelManager
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Mapping, Sequence
+    from typing import BinaryIO
 
     from jupyter_client.blocking.client import BlockingKernelClient
 
@@ -35,8 +37,78 @@ MAX_IPC_SOCKET_PATH_BYTES = 96
 TCP_BIND_RETRY_ATTEMPTS = 3
 """Maximum TCP kernel launch attempts when hitting a ZMQ bind collision."""
 
+_TCP_PORT_CONFLICT_MARKERS: tuple[str, ...] = (
+    "address already in use",
+    "address in use",
+    "wsaeaddrinuse",
+    "winerror 10048",
+)
 
-def _kernel_exit_code(km: KernelManager) -> int | None:
+
+class _StoppableClient(Protocol):
+    """Subset of `BlockingKernelClient` needed for teardown."""
+
+    def stop_channels(self) -> None:
+        """Stops all running client channels."""
+        ...
+
+
+class _KernelClientLike(_StoppableClient, Protocol):
+    """Subset of `BlockingKernelClient` used during kernel startup and teardown."""
+
+    def start_channels(self) -> None:
+        """Starts the client channels."""
+        ...
+
+    def wait_for_ready(self, timeout: float | None = None) -> object:
+        """Waits until the kernel answers `kernel_info`."""
+        ...
+
+
+_ClientT_co = TypeVar("_ClientT_co", bound=_KernelClientLike, covariant=True)
+
+
+class _ShutdownManager(Protocol):
+    """Subset of `KernelManager` needed for teardown."""
+
+    def shutdown_kernel(self, now: bool = False, restart: bool = False) -> object:
+        """Shuts down the kernel process and cleans up manager resources."""
+        ...
+
+
+class _KernelManagerLike(_ShutdownManager, Protocol[_ClientT_co]):
+    """Subset of `KernelManager` used during kernel startup and teardown."""
+
+    @property
+    def provisioner(self) -> object:
+        """Returns the kernel provisioner when initialized."""
+        ...
+
+    def start_kernel(self, *, env: dict[str, str], stderr: BinaryIO) -> object:
+        """Starts the kernel subprocess."""
+        ...
+
+    def client(self) -> _ClientT_co:
+        """Creates a blocking client for this kernel manager."""
+        ...
+
+
+def _select_transport(
+    ipc_dir: Path | None,
+    *,
+    prefer_ipc: bool,
+    platform: str = sys.platform,
+) -> tuple[Literal["ipc", "tcp"], str | None]:
+    """Selects IPC when requested on POSIX and its socket prefix fits `sun_path`."""
+    if not prefer_ipc or platform == "win32" or ipc_dir is None:
+        return ("tcp", None)
+    candidate = str(ipc_dir / "k")
+    if len(f"{candidate}-99".encode()) <= MAX_IPC_SOCKET_PATH_BYTES:
+        return ("ipc", candidate)
+    return ("tcp", None)
+
+
+def _kernel_exit_code(km: _KernelManagerLike[_KernelClientLike]) -> int | None:
     """Returns the kernel subprocess exit code if a process was spawned."""
     provisioner = km.provisioner
     if provisioner is None:
@@ -60,21 +132,80 @@ def _read_kernel_stderr(stderr_path: Path) -> str:
 
 def _is_tcp_port_conflict(stderr_text: str) -> bool:
     """Whether kernel stderr reports a ZMQ TCP bind collision."""
-    return "Address already in use" in stderr_text or "WSAEADDRINUSE" in stderr_text
+    lowered = stderr_text.lower()
+    return any(marker in lowered for marker in _TCP_PORT_CONFLICT_MARKERS)
 
 
 def _shutdown_kernel(
-    km: KernelManager, kc: BlockingKernelClient | None, *, now: bool
+    km: _ShutdownManager, kc: _StoppableClient | None, *, now: bool
 ) -> None:
     """Stops kernel client channels and shuts down the kernel manager."""
     try:
         if kc is not None:
             kc.stop_channels()
     finally:
-        try:
-            km.shutdown_kernel(now=now)
-        except Exception:
+        if now:
             km.shutdown_kernel(now=True)
+        else:
+            try:
+                km.shutdown_kernel(now=False)
+            except Exception:
+                km.shutdown_kernel(now=True)
+
+
+def _start_kernel_attempt(
+    km: _KernelManagerLike[_ClientT_co],
+    env_dict: dict[str, str],
+    stderr_path: Path,
+    *,
+    timeout: float,
+    transport: Literal["ipc", "tcp"],
+    can_retry: bool,
+) -> _ClientT_co | None:
+    """Starts one kernel attempt, tearing down unconditionally on failure or abort.
+
+    Returns the ready client, or `None` when a retryable TCP bind collision
+    occurred and another attempt remains.
+    """
+    kc: _ClientT_co | None = None
+    try:
+        with stderr_path.open("w+b") as stderr_file:
+            km.start_kernel(env=env_dict, stderr=stderr_file)
+        kc = km.client()
+        kc.start_channels()
+        kc.wait_for_ready(timeout=timeout)
+    except BaseException as exc:
+        exit_code: int | None = None
+        teardown_error: Exception | None = None
+        try:
+            if isinstance(exc, Exception):
+                exit_code = _kernel_exit_code(km)
+        finally:
+            try:
+                _shutdown_kernel(km, kc, now=True)
+            except Exception as teardown_exc:
+                teardown_error = teardown_exc
+        if not isinstance(exc, Exception):
+            if teardown_error is not None:
+                exc.add_note(
+                    f"jupyter kernel teardown error during abort: {teardown_error!r}"
+                )
+            raise
+        stderr_text = _read_kernel_stderr(stderr_path)
+        if can_retry and transport == "tcp" and _is_tcp_port_conflict(stderr_text):
+            return None
+        msg = (
+            f"{exc} (transport={transport}, exit_code={exit_code}, "
+            f"kernel stderr:\n{stderr_text or '<empty>'})"
+        )
+        error = RuntimeError(msg)
+        if teardown_error is not None:
+            error.add_note(
+                f"jupyter kernel teardown error during startup failure: "
+                f"{teardown_error!r}"
+            )
+        raise error from exc
+    return kc
 
 
 @contextlib.contextmanager
@@ -117,14 +248,14 @@ def running_jupyter_kernel(
     )
     env_dict = dict(kernel_env)
     with contextlib.ExitStack() as stack:
-        transport: Literal["ipc", "tcp"] = "tcp"
-        ipc_prefix: str | None = None
+        ipc_dir: Path | None = None
         if prefer_ipc and sys.platform != "win32":
-            ipc_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="gfnb-"))
-            candidate = str(Path(ipc_dir) / "k")
-            if len(f"{candidate}-99".encode()) <= MAX_IPC_SOCKET_PATH_BYTES:
-                transport = "ipc"
-                ipc_prefix = candidate
+            ipc_dir = Path(
+                stack.enter_context(tempfile.TemporaryDirectory(prefix="gfnb-"))
+            )
+        transport, ipc_prefix = _select_transport(
+            ipc_dir, prefer_ipc=prefer_ipc, platform=sys.platform
+        )
 
         max_attempts = 1 if transport == "ipc" else TCP_BIND_RETRY_ATTEMPTS
         for attempt in range(max_attempts):
@@ -136,39 +267,35 @@ def running_jupyter_kernel(
             )
             assert km.kernel_spec is not None
             km.kernel_spec.argv = list(kernel_argv)
-            kc: BlockingKernelClient | None = None
-            kernel_started = False
-            try:
-                with stderr_path.open("w+b") as stderr_file:
-                    km.start_kernel(env=env_dict, stderr=stderr_file)
-                kernel_started = True
-                kc = km.client()
-                kc.start_channels()
-                kc.wait_for_ready(timeout=timeout)
-            except Exception as exc:
-                exit_code = _kernel_exit_code(km)
-                if kernel_started:
-                    _shutdown_kernel(km, kc, now=True)
-                stderr_text = _read_kernel_stderr(stderr_path)
-                if (
-                    transport == "tcp"
-                    and attempt + 1 < max_attempts
-                    and _is_tcp_port_conflict(stderr_text)
-                ):
-                    continue
-                msg = (
-                    f"{exc} (transport={transport}, exit_code={exit_code}, "
-                    f"kernel stderr:\n{stderr_text or '<empty>'})"
-                )
-                raise RuntimeError(msg) from exc
+            kc = _start_kernel_attempt(
+                km,
+                env_dict,
+                stderr_path,
+                timeout=timeout,
+                transport=transport,
+                can_retry=attempt + 1 < max_attempts,
+            )
+            if kc is None:
+                continue
 
+            body_exc: BaseException | None = None
             try:
                 yield kc
-            except Exception as exc:
-                stderr_text = _read_kernel_stderr(stderr_path)
-                if stderr_text:
-                    exc.add_note(f"jupyter kernel stderr:\n{stderr_text}")
+            except BaseException as exc:
+                body_exc = exc
+                if isinstance(exc, Exception):
+                    stderr_text = _read_kernel_stderr(stderr_path)
+                    if stderr_text:
+                        exc.add_note(f"jupyter kernel stderr:\n{stderr_text}")
                 raise
             finally:
-                _shutdown_kernel(km, kc, now=False)
+                if body_exc is None:
+                    _shutdown_kernel(km, kc, now=False)
+                else:
+                    try:
+                        _shutdown_kernel(km, kc, now=False)
+                    except Exception as teardown_exc:
+                        body_exc.add_note(
+                            f"jupyter kernel teardown error: {teardown_exc!r}"
+                        )
             return

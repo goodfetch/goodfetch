@@ -303,6 +303,12 @@ pub(crate) fn crawl(
     if report["lifecycle"] != "finished" || report["completeness"] != "complete" {
         bail!("Foxhound's crawl did not finish complete: {report}");
     }
+    if report["learned_rules"]
+        .as_array()
+        .is_some_and(|rules| !rules.is_empty())
+    {
+        bail!("Foxhound's crawl learned unexpected rules on {HOST}: {report}");
+    }
     // A crawl that ends complete on fewer pages measures a smaller one:
     // its robots.txt reading aside, it sends one request a page.
     let requests = report["usage"]["requests"].as_u64().unwrap_or_default();

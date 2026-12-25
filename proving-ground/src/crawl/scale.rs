@@ -108,9 +108,9 @@ fn item(seed: u64, number: u64) -> String {
     let (id, name) = (item_id(number), item_name(seed, number));
     let section = (number - 1) / SECTION + 1;
     document(
-        &name,
+        &format!("{name} ({id})"),
         &format!(
-            "<main>\n<article class=\"item\" data-id=\"{id}\">\n<h1 class=\"name\">{name}</h1>\n</article>\n<a href=\"/sections/{section}\">Section {section}</a>\n</main>\n"
+            "<main>\n<article class=\"item\" data-id=\"{id}\">\n<h1 class=\"name\">{name}</h1>\n<p class=\"id\">{id}</p>\n</article>\n<a href=\"/sections/{section}\">Section {section}</a>\n</main>\n"
         ),
     )
 }
@@ -184,7 +184,7 @@ pub(super) fn tree_page(seed: u64, size: u64, page: u64, links: &Links<'_>) -> S
         }
     };
     let mut body = format!(
-        "<main>\n<article class=\"item\" data-id=\"{id}\">\n<h1 class=\"name\">{name}</h1>\n</article>\n<nav>\n<a href=\"{}\">Home</a>\n",
+        "<main>\n<article class=\"item\" data-id=\"{id}\">\n<h1 class=\"name\">{name}</h1>\n<p class=\"id\">{id}</p>\n</article>\n<nav>\n<a href=\"{}\">Home</a>\n",
         href(1)
     );
     if let Links::Hosts { private, .. } = links {
@@ -214,7 +214,7 @@ pub(super) fn tree_page(seed: u64, size: u64, page: u64, links: &Links<'_>) -> S
         body.push_str("</ul>\n");
     }
     body.push_str("</nav>\n</main>\n");
-    document(&name, &body)
+    document(&format!("{name} ({id})"), &body)
 }
 
 fn xml(text: String) -> Page {
@@ -280,4 +280,99 @@ pub(super) fn tasks(seed: u64, port: Option<u16>) -> Vec<Task> {
             records(sitemapped),
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    /// Visible text of `fragment` with markup tags stripped and whitespace
+    /// collapsed, matching what a reader extracts outside `<nav>`.
+    fn visible_text(fragment: &str) -> String {
+        let mut plain = String::with_capacity(fragment.len());
+        let mut in_tag = false;
+        for ch in fragment.chars() {
+            match ch {
+                '<' => {
+                    in_tag = true;
+                    plain.push(' ');
+                }
+                '>' => in_tag = false,
+                _ if !in_tag => plain.push(ch),
+                _ => {}
+            }
+        }
+        plain.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// Extracts `<title>` and `<article ...>...</article>` visible text from a
+    /// generated scale page.
+    fn title_and_article_text(html: &str) -> (String, String) {
+        let title = html
+            .split_once("<title>")
+            .and_then(|(_, rest)| rest.split_once("</title>"))
+            .map(|(title, _)| title.split_whitespace().collect::<Vec<_>>().join(" "))
+            .expect("page must contain a <title>");
+        let article = html
+            .split_once("<article ")
+            .and_then(|(_, rest)| rest.split_once('>'))
+            .and_then(|(_, rest)| rest.split_once("</article>"))
+            .map(|(inner, _)| visible_text(inner))
+            .expect("page must contain an <article>");
+        (title, article)
+    }
+
+    #[test]
+    fn every_page_of_a_ten_thousand_page_site_has_a_distinct_title_and_article_text() {
+        const SEED: u64 = 1574;
+        const SIZE: u64 = 10_000;
+
+        let mut titles = BTreeSet::new();
+        let mut articles = BTreeSet::new();
+        for page in 1..=SIZE {
+            let html = tree_page(SEED, SIZE, page, &Links::Relative);
+            let (title, article) = title_and_article_text(&html);
+            titles.insert(title);
+            articles.insert(article);
+        }
+
+        assert_eq!(
+            titles.len(),
+            usize::try_from(SIZE).unwrap(),
+            "all {SIZE} /sites/{SIZE}/<page> pages must have distinct titles"
+        );
+        assert_eq!(
+            articles.len(),
+            usize::try_from(SIZE).unwrap(),
+            "all {SIZE} /sites/{SIZE}/<page> pages must have distinct visible article text"
+        );
+    }
+
+    #[test]
+    fn every_scale_item_page_has_a_distinct_title_and_article_text() {
+        const SEED: u64 = 1574;
+        const COUNT: u64 = 10_000;
+
+        let mut titles = BTreeSet::new();
+        let mut articles = BTreeSet::new();
+        for number in 1..=COUNT {
+            let html = item(SEED, number);
+            let (title, article) = title_and_article_text(&html);
+            titles.insert(title);
+            articles.insert(article);
+        }
+
+        assert_eq!(
+            titles.len(),
+            usize::try_from(COUNT).unwrap(),
+            "all {COUNT} /items/<number> pages must have distinct titles"
+        );
+        assert_eq!(
+            articles.len(),
+            usize::try_from(COUNT).unwrap(),
+            "all {COUNT} /items/<number> pages must have distinct visible article text"
+        );
+    }
 }

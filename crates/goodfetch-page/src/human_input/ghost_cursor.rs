@@ -23,6 +23,11 @@ const CORRECTION_SPREAD: f64 = 10.0;
 /// The target width Fitts's law is taken at when none is known.
 const DEFAULT_WIDTH: f64 = 100.0;
 
+/// Minimum fraction of `spread` each Bézier control point stands off the
+/// straight line, so long moves keep a clear human arc instead of collapsing
+/// into a near-straight path when both random draws are tiny.
+const MIN_ANCHOR_OFFSET: f64 = 0.12;
+
 /// The moves from `from` to `to`, the last one on `to`.
 pub(super) fn path(entropy: &mut Entropy, from: Point, to: Point) -> Vec<Move> {
     if from.distance(to) > OVERSHOOT_PAST {
@@ -50,8 +55,8 @@ fn curve(entropy: &mut Entropy, from: Point, to: Point, spread: Option<f64>) -> 
         anchor(entropy, from, to, spread * side),
         anchor(entropy, from, to, spread * side),
     ];
-    anchors.sort_by(|a, b| a.x.total_cmp(&b.x));
-    let controls = [from, anchors[0], anchors[1], to];
+    anchors.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let controls = [from, anchors[0].1, anchors[1].1, to];
     let length = curve_length(&controls);
     let fitts = 2.0 * (length * 0.8 / DEFAULT_WIDTH + 1.0).log2();
     let base = unit(entropy) * 25.0;
@@ -103,26 +108,30 @@ fn min_jerk_speed(u: f64) -> f64 {
     30.0 * u * u * inv * inv
 }
 
-/// An anchor: a random point of the line from `a` to `b`, moved off it
-/// perpendicularly by up to `spread` (negative for the other side).
-fn anchor(entropy: &mut Entropy, a: Point, b: Point, spread: f64) -> Point {
+/// An anchor: a random point on the line from `a` to `b`, moved off it
+/// perpendicularly by [`MIN_ANCHOR_OFFSET`]..`1.0` of `spread` (negative for
+/// the other side), paired with its normalized progress along `a -> b`.
+fn anchor(entropy: &mut Entropy, a: Point, b: Point, spread: f64) -> (f64, Point) {
     let along = unit(entropy);
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
     let middle = Point {
-        x: a.x + (b.x - a.x) * along,
-        y: a.y + (b.y - a.y) * along,
+        x: a.x + dx * along,
+        y: a.y + dy * along,
     };
-    let (dx, dy) = (middle.x - a.x, middle.y - a.y);
     let length = dx.hypot(dy);
     let (px, py) = if length > 0.0 {
         (-dy / length * spread, dx / length * spread)
     } else {
         (0.0, spread)
     };
-    let off = unit(entropy);
-    Point {
-        x: middle.x + px * off,
-        y: middle.y + py * off,
-    }
+    let off = between(entropy, (MIN_ANCHOR_OFFSET, 1.0));
+    (
+        along,
+        Point {
+            x: middle.x + px * off,
+            y: middle.y + py * off,
+        },
+    )
 }
 
 /// The cubic Bézier curve of `controls` at `t`.

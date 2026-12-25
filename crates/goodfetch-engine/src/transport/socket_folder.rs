@@ -34,6 +34,26 @@ pub fn temporary_folder_for_sockets(temporary: &Path, below: usize) -> &Path {
     temporary
 }
 
+/// Process-wide monotonic counter mixed into non-Unix socket-folder prefixes
+/// so parallel processes and rapid create/drop cycles on Windows never collide
+/// on `fastrand`'s 6-character suffixes in a shared `%TEMP%` directory
+/// (avoiding NTFS `STATUS_DELETE_PENDING` `ERROR_ACCESS_DENIED` failures).
+#[cfg(not(unix))]
+static NEXT_SOCKET_FOLDER: goodfetch_sync::StaticAtomicU64 =
+    goodfetch_sync::StaticAtomicU64::new(0);
+
+#[cfg(not(unix))]
+fn unique_folder_prefix(prefix: &str) -> io::Result<String> {
+    let seq = NEXT_SOCKET_FOLDER.fetch_add(1, goodfetch_sync::Ordering::Relaxed);
+    let mut random = [0_u8; 8];
+    getrandom::fill(&mut random).map_err(|error| io::Error::other(error.to_string()))?;
+    let token = u64::from_be_bytes(random);
+    Ok(format!(
+        "{prefix}{}-{seq}-{token:016x}-",
+        std::process::id()
+    ))
+}
+
 /// A new folder of its own, mode `0700`, named `prefix` and random
 /// characters, for the socket named `socket`: in `temporary` when the
 /// socket's path fits the OS's limit there, otherwise in `/tmp`. Removed
@@ -42,10 +62,28 @@ pub fn temporary_folder_for_sockets(temporary: &Path, below: usize) -> &Path {
 /// # Errors
 ///
 /// When the folder cannot be made.
+#[cfg(unix)]
 fn socket_folder_in(temporary: &Path, prefix: &str, socket: &str) -> io::Result<tempfile::TempDir> {
     let below = 1 + prefix.len() + RANDOM_CHARACTERS + 1 + socket.len();
     tempfile::Builder::new()
         .prefix(prefix)
+        .tempdir_in(temporary_folder_for_sockets(temporary, below))
+}
+
+/// A new folder of its own in `temporary` named `prefix`, the process ID, a
+/// monotonic counter, and random characters, avoiding cross-process collisions
+/// and NTFS delete-pending races in a shared temporary directory. Removed when
+/// the answered guard drops.
+///
+/// # Errors
+///
+/// When the folder cannot be made or the OS cannot supply randomness.
+#[cfg(not(unix))]
+fn socket_folder_in(temporary: &Path, prefix: &str, socket: &str) -> io::Result<tempfile::TempDir> {
+    let unique_prefix = unique_folder_prefix(prefix)?;
+    let below = 1 + unique_prefix.len() + RANDOM_CHARACTERS + 1 + socket.len();
+    tempfile::Builder::new()
+        .prefix(&unique_prefix)
         .tempdir_in(temporary_folder_for_sockets(temporary, below))
 }
 
@@ -62,5 +100,4 @@ pub fn socket_folder(prefix: &str, socket: &str) -> io::Result<tempfile::TempDir
 }
 
 #[cfg(test)]
-#[cfg(unix)]
 mod tests;

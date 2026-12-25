@@ -31,8 +31,8 @@ struct Listening {
 }
 
 /// Listens for wakes: on a Unix socket at `place` on macOS and Linux, and
-/// on a named pipe named after `place`'s folder and file names on Windows.
-/// Answers the endpoint a waiter's row names.
+/// on a fresh host-unique named pipe on Windows. Answers the endpoint a
+/// waiter's row names.
 ///
 /// It blocks on the file system, so it runs as its owner's blocking work
 /// ([`crate::tasks::TaskOwner::blocking`]), in the runtime's context, which
@@ -56,29 +56,59 @@ pub(crate) fn listen_wakes(place: &Path) -> io::Result<(WakeListener, String)> {
     Ok((WakeListener(Listening(listener)), endpoint))
 }
 
-/// Listens for wakes on a named pipe named after `place`'s folder and file
-/// names, as blocking work as on Unix. A pipe's name is global to the host,
-/// so the folder, made for this endpoint alone, keeps it apart from every
-/// other engine's: with the file name alone, a second engine's pipe was
-/// refused, the first holding its name as its first instance.
+/// Process-wide monotonic counter for Windows wake pipe names so two
+/// listeners in the same process never share a pipe name even if a prior
+/// folder dropped before its listener handle closed.
+#[cfg(windows)]
+static NEXT_WAKE_PIPE: goodfetch_sync::StaticAtomicU64 = goodfetch_sync::StaticAtomicU64::new(0);
+
+/// Options shared by the first and every replacement instance of a Windows
+/// wake pipe: inbound-only (clients write wakes; non-owners who only hold the
+/// default pipe DACL's read permission cannot open the pipe) and local-only
+/// (rejects remote clients).
+#[cfg(windows)]
+fn wake_pipe_options() -> tokio::net::windows::named_pipe::ServerOptions {
+    let mut options = tokio::net::windows::named_pipe::ServerOptions::new();
+    options
+        .access_inbound(true)
+        .access_outbound(false)
+        .reject_remote_clients(true);
+    options
+}
+
+/// Builds a host-unique, unguessable, lowercase Windows named-pipe path for a
+/// wake endpoint. Windows named pipes share a host-global, case-insensitive
+/// namespace (`\\.\pipe\`), so deriving the name from a temporary folder's
+/// 6-character suffix risks `ERROR_ACCESS_DENIED` (`FILE_FLAG_FIRST_PIPE_INSTANCE`)
+/// collisions across parallel processes, isolated `TEMP` directories, or a
+/// dropped folder whose listener handle has not yet closed.
+#[cfg(windows)]
+fn next_wake_pipe_name() -> io::Result<String> {
+    let seq = NEXT_WAKE_PIPE.fetch_add(1, goodfetch_sync::Ordering::Relaxed);
+    let mut random = [0_u8; 16];
+    getrandom::fill(&mut random).map_err(|error| io::Error::other(error.to_string()))?;
+    let token = u128::from_be_bytes(random);
+    Ok(format!(
+        r"\\.\pipe\goodfetch-wake-{}-{seq}-{token:032x}",
+        std::process::id()
+    ))
+}
+
+/// Listens for wakes on a fresh host-unique named pipe, as blocking work as
+/// on Unix. A pipe's name is global and case-insensitive on Windows, so each
+/// listener gets its own PID, monotonic counter, and 128-bit OS-random hex
+/// token rather than sharing `place`'s folder name, and holds it exclusively
+/// via `first_pipe_instance(true)` while rejecting remote and read-only
+/// clients.
 ///
 /// # Errors
 ///
-/// When the OS refuses the pipe.
+/// When the OS refuses the pipe or cannot supply randomness.
 #[cfg(windows)]
 pub(crate) fn listen_wakes(place: &Path) -> io::Result<(WakeListener, String)> {
-    use tokio::net::windows::named_pipe::ServerOptions;
-    let folder = place
-        .parent()
-        .and_then(Path::file_name)
-        .and_then(|name| name.to_str())
-        .unwrap_or("goodfetch");
-    let file = place
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("wake");
-    let name = format!(r"\\.\pipe\{folder}-{file}");
-    let server = ServerOptions::new()
+    let _ = place;
+    let name = next_wake_pipe_name()?;
+    let server = wake_pipe_options()
         .first_pipe_instance(true)
         .create(&name)?;
     Ok((
@@ -112,9 +142,8 @@ impl WakeListener {
         }
         #[cfg(windows)]
         {
-            use tokio::net::windows::named_pipe::ServerOptions;
             self.0.server.connect().await?;
-            let next = ServerOptions::new().create(&self.0.name)?;
+            let next = wake_pipe_options().create(&self.0.name)?;
             let connected = std::mem::replace(&mut self.0.server, next);
             connected
                 .take(LONGEST_WAKE)
@@ -151,7 +180,10 @@ pub(crate) async fn wake(endpoint: &str, message: &[u8]) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        let mut pipe = tokio::net::windows::named_pipe::ClientOptions::new().open(endpoint)?;
+        let mut pipe = tokio::net::windows::named_pipe::ClientOptions::new()
+            .read(false)
+            .write(true)
+            .open(endpoint)?;
         pipe.write_all(message).await?;
         pipe.shutdown().await
     }

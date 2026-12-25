@@ -787,6 +787,7 @@ async def test_fails_queued_typed_call_at_hello_timeout_preserving_layer_and_ori
         ],
     )
     collie = await _open_way(way, engine)
+    channel = _channel_of(collie)
     started = {
         "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
         "lifecycle": "running",
@@ -816,34 +817,70 @@ async def test_fails_queued_typed_call_at_hello_timeout_preserving_layer_and_ori
     assert expired.details["waited_for"] == "calls_in_flight"
     assert engine.methods() == ["run.start", "run.new_page", "run.list"]
 
-    # When dispatched before `hello.timeouts` passes, engine receives omitted `timeout`.
-    # And explicit `timeout=None` is never bounded by `hello.timeouts`.
+    # Explicit `timeout=None` is never bounded by `hello.timeouts`.
     async with anyio.create_task_group() as calls:
         calls.start_soon(collie.call, "run.list", _NO_PARAMS)
         await engine.until(lambda: len(engine.calls) == 4)
-        calls.start_soon(page.goto, "https://example.com/dispatched")
-        await anyio.sleep(0.002)
-        engine.answer(3, {"runs": []})
-        await engine.answer_once_sent(4, {"response": None})
-
-    dispatched_params = cast("Mapping[str, object]", engine.calls[4]["params"])
-    assert "timeout" not in dispatched_params
-
-    async with anyio.create_task_group() as calls:
-        calls.start_soon(collie.call, "run.list", _NO_PARAMS)
-        await engine.until(lambda: len(engine.calls) == 6)
 
         async def unbounded_goto() -> None:
             await page.goto("https://example.com/unbounded", timeout=None)
 
         calls.start_soon(unbounded_goto)
+        await until(
+            lambda: len(channel._queued) == 1,  # pyright: ignore[reportPrivateUsage]
+            "unbounded page.goto queued",
+            within=_ANSWERED_IN_TIME,
+            every=0.001,
+        )
         await anyio.sleep(0.08)
-        engine.answer(5, {"runs": []})
-        await engine.answer_once_sent(6, {"response": None})
-    await answering(engine, 7, {}, collie.close)
+        engine.answer(3, {"runs": []})
+        await engine.answer_once_sent(4, {"response": None})
+    await answering(engine, 5, {}, collie.close)
 
-    unbounded_params = cast("Mapping[str, object]", engine.calls[6]["params"])
+    unbounded_params = cast("Mapping[str, object]", engine.calls[4]["params"])
     assert unbounded_params["timeout"] is None
+
+    # When dispatched before `hello.timeouts` passes, engine receives omitted `timeout`.
+    # Uses generous headroom (5000 ms) and waits deterministically for queue entry so
+    # scheduling jitter under load cannot spuriously expire the queued call.
+    dispatched_engine = HandPlayedEngine(
+        1,
+        timeouts=[
+            {
+                "key": "timeout.navigation",
+                "value": 5000,
+                "layer": "run",
+                "origin": "environment",
+            }
+        ],
+    )
+    dispatched_collie = await _open_way(way, dispatched_engine)
+    dispatched_channel = _channel_of(dispatched_collie)
+    dispatched_run = await answering(
+        dispatched_engine, 0, started, dispatched_collie.start
+    )
+    dispatched_page = await answering(
+        dispatched_engine, 1, opened, dispatched_run.new_page
+    )
+
+    async with anyio.create_task_group() as calls:
+        calls.start_soon(dispatched_collie.call, "run.list", _NO_PARAMS)
+        await dispatched_engine.until(lambda: len(dispatched_engine.calls) == 3)
+        calls.start_soon(dispatched_page.goto, "https://example.com/dispatched")
+        await until(
+            lambda: len(dispatched_channel._queued) == 1,  # pyright: ignore[reportPrivateUsage]
+            "dispatched page.goto queued",
+            within=_ANSWERED_IN_TIME,
+            every=0.001,
+        )
+        dispatched_engine.answer(2, {"runs": []})
+        await dispatched_engine.answer_once_sent(3, {"response": None})
+    await answering(dispatched_engine, 4, {}, dispatched_collie.close)
+
+    dispatched_params = cast(
+        "Mapping[str, object]", dispatched_engine.calls[3]["params"]
+    )
+    assert "timeout" not in dispatched_params
 
 
 @pytest.mark.anyio

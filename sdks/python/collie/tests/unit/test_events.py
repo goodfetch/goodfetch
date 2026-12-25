@@ -310,6 +310,15 @@ async def test_logs_a_thrown_listeners_failure_at_error_once_its_page_is_release
     with caplog.at_level(logging.ERROR, CLIENT_LOGGER):
         page.on("console", failing)
         del page
+        # In the sync way, `await run.new_page()` delivered the sync `Page`
+        # through an AnyIO worker thread and `asyncio.Future`. Yielding to the
+        # loop and running a no-op on that LIFO worker ensures neither the
+        # wakeup `Handle`'s `future._result` nor the worker's frame still holds
+        # the `Page` when GC runs.
+        if way is Way.SYNC:
+            await anyio.to_thread.run_sync(lambda: None)
+        else:
+            await anyio.lowlevel.checkpoint()
         gc.collect()
         await until(lambda: sent(played, "$/cancel"), "the listener's removal")
         await run.close()

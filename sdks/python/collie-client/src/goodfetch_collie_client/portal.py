@@ -199,7 +199,18 @@ class PrivateLoop:
         self._opener.ensure_current()
         interruption = Interruption()
 
+        pending: Callable[[], Awaitable[_T]] | None = function
+
         async def kept() -> _T | _Raised | _Cancelled:
+            # Drop the closure's reference to `function` before awaiting so that
+            # `kept`'s frame release drops any handles `function` closed over
+            # prior to `BlockingPortal._call_func` waking the caller thread.
+            nonlocal pending
+            target = pending
+            pending = None
+            if target is None:
+                message = "invariant: PrivateLoop.call's task runs once"
+                raise RuntimeError(message)
             with anyio.CancelScope() as scope:
                 unheard = interruption.add(scope.cancel)
                 try:
@@ -208,9 +219,7 @@ class PrivateLoop:
                     interruption.govern()
                     group = _bound_group.get()
                     try:
-                        return await (
-                            function() if group is None else group.run(function)
-                        )
+                        return await (target() if group is None else group.run(target))
                     except BaseGoodfetchError as error:
                         if isinstance(error, Exception):
                             raise

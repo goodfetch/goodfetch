@@ -19,6 +19,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, cast
 
 import anyio
+import anyio.from_thread
 import pytest
 from anyio.abc import ByteStream
 from goodfetch_collie_client.generated.errors import (
@@ -47,6 +48,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
     from pathlib import Path
 
+    from anyio.lowlevel import EventLoopToken
     from goodfetch_collie_client.connection import ClientConnection
     from goodfetch_collie_client.generated.handles import AsyncSession, Session
     from goodfetch_collie_client.generated.models import PageRead
@@ -753,13 +755,24 @@ class _KeptResponseEngine(ByteStream):
         *,
         max_calls_in_flight: int | None = None,
         hold_first_kept: bool = False,
+        first_kept_wake: threading.Event | None = None,
     ) -> None:
         self.kept_calls: list[tuple[str, dict[str, object]]] = []
+        self.first_kept_held = anyio.Event()
+        self.first_kept_held_sync = threading.Event()
+        self.handle_answered = anyio.Event()
+        self.handle_answered_sync = threading.Event()
+        self.handle_error: object = None
+        self._first_kept_wake = first_kept_wake
         self._max_calls_in_flight = max_calls_in_flight
         self._hold_first_kept = hold_first_kept
+        self._state_lock = threading.Lock()
+        self._hold_disarmed = False
+        self._held_once = False
         self._held_id: object = None
         self._pending_finish_id: object = None
         self._handle_answered = False
+        self._token: EventLoopToken | None = None
         self._buf = ""
         self._send_stream, self._recv_stream = anyio.create_memory_object_stream[bytes](
             math.inf
@@ -768,6 +781,36 @@ class _KeptResponseEngine(ByteStream):
     def _emit(self, payload: dict[str, object]) -> None:
         raw = (json.dumps(payload) + "\n").encode()
         self._send_stream.send_nowait(raw)
+
+    def _release_held_on_loop(self) -> None:
+        with self._state_lock:
+            self._hold_disarmed = True
+            self._held_once = True
+            pending = self._held_id
+            self._held_id = None
+        if pending is None:
+            return
+        with contextlib.suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):
+            self._emit(
+                {
+                    "jsonrpc": "2.0",
+                    "id": pending,
+                    "result": self._sample_response(
+                        "req-1", "https://shop.test/api/items"
+                    ),
+                }
+            )
+
+    def release_held(self) -> None:
+        """Disarms future holds and answers any held `kept_response` on the loop."""
+        with self._state_lock:
+            self._hold_disarmed = True
+            self._held_once = True
+            token = self._token
+        if token is None:
+            return
+        with contextlib.suppress(anyio.RunFinishedError, RuntimeError):
+            anyio.from_thread.run_sync(self._release_held_on_loop, token=token)
 
     def _sample_response(self, request_id: str, url: str) -> dict[str, object]:
         return {
@@ -806,7 +849,10 @@ class _KeptResponseEngine(ByteStream):
         msg_id = msg.get("id")
         params = cast("dict[str, object]", msg.get("params") or {})
         if method is None and msg_id == "h-1":
+            self.handle_error = msg.get("error")
             self._handle_answered = True
+            self.handle_answered.set()
+            self.handle_answered_sync.set()
             self._maybe_finish()
             return
         if method == "hello":
@@ -867,9 +913,13 @@ class _KeptResponseEngine(ByteStream):
             )
             return
         if method == "$/cancel":
-            if self._held_id is not None:
-                pending = self._held_id
-                self._held_id = None
+            with self._state_lock:
+                if self._held_id is not None and params.get("id") == self._held_id:
+                    pending = self._held_id
+                    self._held_id = None
+                else:
+                    pending = None
+            if pending is not None:
                 self._emit(
                     {
                         "jsonrpc": "2.0",
@@ -888,8 +938,20 @@ class _KeptResponseEngine(ByteStream):
             return
         if method == "crawl_request.kept_response":
             self.kept_calls.append(("crawl_request.kept_response", params))
-            if self._hold_first_kept and self._held_id is None:
-                self._held_id = msg_id
+            with self._state_lock:
+                should_hold = (
+                    self._hold_first_kept
+                    and not self._held_once
+                    and not self._hold_disarmed
+                )
+                if should_hold:
+                    self._held_once = True
+                    self._held_id = msg_id
+            if should_hold:
+                self.first_kept_held.set()
+                self.first_kept_held_sync.set()
+                if self._first_kept_wake is not None:
+                    self._first_kept_wake.set()
                 return
             self._emit(
                 {
@@ -920,11 +982,19 @@ class _KeptResponseEngine(ByteStream):
             self._pending_finish_id = msg_id
             self._maybe_finish()
             return
+        if method == "run.abort":
+            self._release_held_on_loop()
+            self._emit({"jsonrpc": "2.0", "id": msg_id, "result": {}})
+            return
         if method in {"shutdown", "close"}:
             self._emit({"jsonrpc": "2.0", "id": msg_id, "result": {}})
 
     async def receive(self, max_bytes: int = 65536) -> bytes:
         del max_bytes
+        if self._token is None:
+            token = anyio.lowlevel.current_token()
+            with self._state_lock:
+                self._token = token
         try:
             return await self._recv_stream.receive()
         except anyio.ClosedResourceError:
@@ -932,6 +1002,10 @@ class _KeptResponseEngine(ByteStream):
 
     async def send(self, item: bytes) -> None:
         await anyio.lowlevel.checkpoint()
+        if self._token is None:
+            token = anyio.lowlevel.current_token()
+            with self._state_lock:
+                self._token = token
         self._buf += item.decode()
         while "\n" in self._buf:
             line, self._buf = self._buf.split("\n", 1)
@@ -1013,12 +1087,12 @@ async def test_async_kept_response_bounds_calls_in_flight() -> None:
     @crawl.handle(page)
     async def handle(ctx: AsyncCrawlContext[None]) -> None:
         async def hold_slot() -> None:
-            with contextlib.suppress(BaseException):
-                await ctx.kept_response(_glob("**/api/first"), timeout=None)
+            await ctx.kept_response(_glob("**/api/first"), timeout=None)
 
         async with anyio.create_task_group() as tg:
             tg.start_soon(hold_slot)
-            await anyio.sleep(0.015)
+            with anyio.fail_after(WAIT_SECONDS):
+                await engine.first_kept_held.wait()
             with pytest.raises(DeadlineExceededError) as err:
                 await ctx.kept_response(
                     _glob("**/api/queued"),
@@ -1028,10 +1102,22 @@ async def test_async_kept_response_bounds_calls_in_flight() -> None:
             tg.cancel_scope.cancel()
 
     foxhound = await async_connect_over(engine)
-    run = await foxhound.start_crawl(crawl, seeds=[seed("https://shop.test/", page)])
-    await run.finish()
-    await foxhound.close()
+    try:
+        run = await foxhound.start_crawl(
+            crawl, seeds=[seed("https://shop.test/", page)]
+        )
+        with anyio.fail_after(WAIT_SECONDS):
+            await engine.handle_answered.wait()
+        assert engine.handle_error is None
+        await run.finish(timeout=timedelta(seconds=WAIT_SECONDS))
+    finally:
+        await foxhound.close()
 
+    assert len(engine.kept_calls) == 1
+    assert engine.kept_calls[0][1]["url"] == {
+        "kind": "glob",
+        "pattern": "**/api/first",
+    }
     assert len(queued_error) == 1
     assert queued_error[0].code == "deadline_exceeded"
     assert queued_error[0].limit is not None
@@ -1063,10 +1149,9 @@ def test_sync_crawl_context_kept_response_and_kept_responses() -> None:
         observed["listed_urls"] = [r.url for r in listed]
         observed["filtered_urls"] = [r.url for r in filtered]
 
-    foxhound = connect_over(engine)
-    run = foxhound.start_crawl(crawl, seeds=[seed("https://shop.test/", page)])
-    run.finish()
-    foxhound.close()
+    with connect_over(engine) as foxhound:
+        run = foxhound.start_crawl(crawl, seeds=[seed("https://shop.test/", page)])
+        run.finish()
 
     assert observed["default_url"] == "https://shop.test/api/items"
     assert observed["listed_urls"] == [
@@ -1088,38 +1173,66 @@ def test_sync_crawl_context_kept_response_and_kept_responses() -> None:
     assert engine.kept_calls[4][1]["url"] == {"kind": "glob", "pattern": "**/api/*"}
 
     # Verify sync `kept_response` also bounds queue wait under `timeout.wait`.
-    capped_engine = _KeptResponseEngine(max_calls_in_flight=1, hold_first_kept=True)
+    first_kept_wake = threading.Event()
+    capped_engine = _KeptResponseEngine(
+        max_calls_in_flight=1,
+        hold_first_kept=True,
+        first_kept_wake=first_kept_wake,
+    )
     capped_crawl = Crawl()
     capped_page = capped_crawl.label("page")
     sync_queued_error: list[DeadlineExceededError] = []
+    worker_errors: list[BaseException] = []
 
     @capped_crawl.handle(capped_page)
     def handle_capped(ctx: CrawlContext[None]) -> None:
-        started = threading.Event()
-
         def hold_slot() -> None:
-            started.set()
-            with contextlib.suppress(BaseException):
+            try:
                 ctx.kept_response(_glob("**/api/first"), timeout=None)
+            except BaseException as exc:
+                worker_errors.append(exc)
+            finally:
+                first_kept_wake.set()
 
         worker = threading.Thread(target=hold_slot, daemon=True)
         worker.start()
-        started.wait(timeout=2.0)
-        time.sleep(0.02)
-        with pytest.raises(DeadlineExceededError) as err:
-            ctx.kept_response(
-                _glob("**/api/queued"),
-                timeout=timedelta(milliseconds=25),
+        try:
+            assert first_kept_wake.wait(timeout=WAIT_SECONDS)
+            if not capped_engine.first_kept_held_sync.is_set():
+                if worker_errors:
+                    raise worker_errors[0]
+                message = "hold_slot exited before the engine held **/api/first"
+                raise AssertionError(message)
+            with pytest.raises(DeadlineExceededError) as err:
+                ctx.kept_response(
+                    _glob("**/api/queued"),
+                    timeout=timedelta(milliseconds=25),
+                )
+            sync_queued_error.append(err.value)
+        finally:
+            capped_engine.release_held()
+            join_timeout = (
+                WAIT_SECONDS
+                if capped_engine.first_kept_held_sync.is_set()
+                else min(WAIT_SECONDS, 1.0)
             )
-        sync_queued_error.append(err.value)
+            worker.join(timeout=join_timeout)
+        assert not worker.is_alive()
 
-    capped_foxhound = connect_over(capped_engine)
-    capped_run = capped_foxhound.start_crawl(
-        capped_crawl, seeds=[seed("https://shop.test/", capped_page)]
-    )
-    capped_run.finish()
-    capped_foxhound.close()
+    with connect_over(capped_engine) as capped_foxhound:
+        capped_run = capped_foxhound.start_crawl(
+            capped_crawl, seeds=[seed("https://shop.test/", capped_page)]
+        )
+        assert capped_engine.handle_answered_sync.wait(timeout=WAIT_SECONDS)
+        assert capped_engine.handle_error is None
+        assert worker_errors == []
+        capped_run.finish(timeout=timedelta(seconds=WAIT_SECONDS))
 
+    assert len(capped_engine.kept_calls) == 1
+    assert capped_engine.kept_calls[0][1]["url"] == {
+        "kind": "glob",
+        "pattern": "**/api/first",
+    }
     assert len(sync_queued_error) == 1
     assert sync_queued_error[0].code == "deadline_exceeded"
     assert sync_queued_error[0].limit is not None

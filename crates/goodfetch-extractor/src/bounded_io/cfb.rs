@@ -8,7 +8,7 @@ pub(crate) const END_OF_CHAIN: u32 = 0xFFFF_FFFE;
 pub(crate) const FREE_SECTOR: u32 = 0xFFFF_FFFF;
 pub(crate) const NO_STREAM: u32 = 0xFFFF_FFFF;
 
-/// First repeated sector in a FAT or MiniFAT chain, including a cycle
+/// First repeated sector in a FAT or `MiniFAT` chain, including a cycle
 /// reached through a non-cyclic prefix. The office readers check only
 /// cycles here. Reserved and out-of-table links terminate the walk.
 /// The mail reader rejects invalid targets during its stricter walk.

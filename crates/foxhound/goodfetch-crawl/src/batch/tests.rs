@@ -732,18 +732,14 @@ fn cursor_survives_clean_epoch_migration_but_breaks_on_checkpoint_rollback() {
 #[test]
 fn malformed_envelope_and_invalid_page_caps_are_refused_with_zero_positions() {
     assert_eq!(
-        super::deliver::validate_page_caps(Some(0), None)
-            .unwrap_err()
-            .code(),
+        super::PageCaps::new(Some(0), None).unwrap_err().code(),
         "invalid_params"
     );
     assert_eq!(
-        super::deliver::validate_page_caps(Some(10), Some(0))
-            .unwrap_err()
-            .code(),
+        super::PageCaps::new(Some(10), Some(0)).unwrap_err().code(),
         "invalid_params"
     );
-    assert!(super::deliver::validate_page_caps(Some(10), Some(1024)).is_ok());
+    assert!(super::PageCaps::new(Some(10), Some(1024)).is_ok());
 
     let conn = open_batch_db();
     assert_eq!(count_positions(&conn).unwrap(), 0);

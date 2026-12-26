@@ -9,8 +9,8 @@ use goodfetch_engine::egress::Policy;
 use goodfetch_frontier::payload::Payload;
 use goodfetch_frontier::{Candidate, Declared};
 use goodfetch_protocol::foxhound::batch::{
-    AdmissionIdentityProof, BatchDeliveryKind, BatchInput, BatchInputReceipt, CrawlRequestId,
-    DatasetRecordRef, DatasetSequence, InputPosition, PositionCorrelation,
+    AdmissionIdentityProof, BatchDeliveryKind, BatchInput, BatchInputReceipt, BatchSnapshotEntry,
+    CrawlRequestId, DatasetRecordRef, DatasetSequence, InputPosition, PositionCorrelation,
 };
 use goodfetch_protocol::foxhound::frontier::{Enqueued, HttpBody, NotAddedReason};
 use goodfetch_protocol::foxhound::outcomes::CrawlRequestOutcome;
@@ -51,19 +51,6 @@ pub(crate) struct StoredDeliveryRow {
     pub(crate) outcome: Option<CrawlRequestOutcome>,
     pub(crate) record_refs: Vec<DatasetRecordRef>,
     pub(crate) chain_digest: Vec<u8>,
-}
-
-/// One raw row read for `batch.snapshot`.
-#[derive(Clone, Debug)]
-pub(crate) struct StoredSnapshotRow {
-    pub(crate) position: InputPosition,
-    pub(crate) input_url: String,
-    pub(crate) correlation: PositionCorrelation,
-    pub(crate) delivery_seq: Option<u64>,
-    pub(crate) kind: Option<BatchDeliveryKind>,
-    pub(crate) attempt_superseded: bool,
-    pub(crate) outcome: Option<CrawlRequestOutcome>,
-    pub(crate) record_refs: Vec<DatasetRecordRef>,
 }
 
 /// Returns whether the run file `connection` holds is an indexed batch Run.
@@ -610,7 +597,7 @@ pub(crate) fn read_snapshot_entries(
     total_positions: u64,
     after_position: Option<InputPosition>,
     limit: u32,
-) -> rusqlite::Result<Vec<StoredSnapshotRow>> {
+) -> rusqlite::Result<Vec<BatchSnapshotEntry>> {
     let min_pos = after_position.map_or(0, |pos| pos.get().saturating_add(1));
     let mut statement = connection.prepare_cached(
         "SELECT p.position, p.input_url, p.correlation_json,
@@ -655,7 +642,7 @@ pub(crate) fn read_snapshot_entries(
                     .as_deref()
                     .map(|raw| decode_json(7, raw))
                     .transpose()?;
-                Ok(StoredSnapshotRow {
+                Ok(BatchSnapshotEntry {
                     position,
                     input_url,
                     correlation,

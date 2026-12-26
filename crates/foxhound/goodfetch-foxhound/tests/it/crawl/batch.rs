@@ -327,6 +327,7 @@ fn batch_five_input_delivery_order_duplicate_proof_cursor_resume_and_snapshot() 
         });
         assert!(page.get("error").is_none(), "{page}");
         let items = page["result"]["items"].as_array().expect("items");
+        assert!(items.len() <= 2, "{page}");
         delivered_before_release.extend(items.iter().cloned());
         if let Some(next) = page["result"]["next"].as_str() {
             cursor = Some(next.to_owned());
@@ -419,7 +420,9 @@ fn batch_five_input_delivery_order_duplicate_proof_cursor_resume_and_snapshot() 
         through_digest = res["through_digest"].as_str().map(str::to_owned);
         through_positions = res["total_positions"].as_u64();
         assert_eq!(res["complete"], json!(true), "{res}");
-        snapshot_entries.extend(res["entries"].as_array().expect("entries").iter().cloned());
+        let entries = res["entries"].as_array().expect("entries");
+        assert!(entries.len() <= 2, "{page}");
+        snapshot_entries.extend(entries.iter().cloned());
         match res["next_after_position"].as_u64() {
             Some(pos) => after_position = Some(pos),
             None => break,
@@ -436,6 +439,35 @@ fn batch_five_input_delivery_order_duplicate_proof_cursor_resume_and_snapshot() 
     assert_eq!(snapshot_entries[2]["outcome"]["kind"], json!("succeeded"));
     assert_eq!(snapshot_entries[3]["kind"], json!("invalid_input"));
     assert_eq!(snapshot_entries[4]["kind"], json!("refused"));
+
+    // Both views count serialized items and let the first item through even
+    // if it exceeds the budget. The cursor must follow the last item sent.
+    for (method, key, rows) in [
+        ("batch.deliver", "items", &delivered_before_release),
+        ("batch.snapshot", "entries", &snapshot_entries),
+    ] {
+        let pair_bytes: usize = rows[..2]
+            .iter()
+            .map(|row| serde_json::to_vec(row).unwrap().len())
+            .sum();
+        for (max_bytes, count) in [(1, 1), (pair_bytes - 1, 1), (pair_bytes, 2)] {
+            let page = engine.call(
+                "byte-bounded",
+                method,
+                &json!({ "run_id": "batch-five", "max_bytes": max_bytes }),
+                &mut |handle| panic!("unexpected handler: {handle}"),
+            );
+            let result = &page["result"];
+            assert_eq!(result[key], json!(rows[..count]), "{page}");
+            let last = &rows[count - 1];
+            if method == "batch.deliver" {
+                assert_eq!(result["ended"], json!(false), "{page}");
+                assert_eq!(result["next"], last["cursor"], "{page}");
+            } else {
+                assert_eq!(result["next_after_position"], last["position"], "{page}");
+            }
+        }
+    }
     assert_eq!(origin.count("/fast-b"), 1);
 }
 

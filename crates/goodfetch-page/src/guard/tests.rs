@@ -2793,29 +2793,8 @@ fn start_guard_owner(
     driver: &crate::cdp::driver::PageDriver,
     live: &LiveRun,
 ) -> (TaskOwner, PageOwner, PageId, SessionId) {
-    let page_id = PageId("page-1".to_owned());
-    let session_id = SessionId("s-1".to_owned());
-    let cell = Arc::new(watch::Sender::new(page_id.clone()));
-    let parts = page_owner_tests::parts(
-        (&cell, driver, live),
-        &Dialogs::default(),
-        (
-            started(cell.subscribe(), driver, live),
-            hold_serving(&cell.subscribe(), &session_side()),
-        ),
-    );
-    let session_tasks = TaskOwner::root(BlockingPolicy::Inline);
-    let owner = PageOwner::start(
-        (&session_tasks, session_tasks.child()),
-        &tracing::Span::none(),
-        (parts, GestureOrder::new().0),
-        CallError::new(
-            &CLOSED,
-            "the page is closed",
-            &json!({ "page_id": page_id }),
-        ),
-        &Metrics::default(),
-    );
+    let (session_tasks, owner, _page_state, page_id, session_id) =
+        start_guard_owner_with_state(driver, live, &Metrics::default());
     (session_tasks, owner, page_id, session_id)
 }
 
@@ -4114,6 +4093,390 @@ fn drag_to_yields_in_phase_1_when_routed_but_never_in_phase_2() {
                 ("pointer".to_owned(), "#interloper".to_owned(), 300),
             ],
             "Phase 1 must yield while routed>0; Phase 2 must keep turn and full SLICE while button is held"
+        );
+        let work = driver.work().clone();
+        session_tasks.cancel();
+        session_tasks.stop().await;
+        drop((owner, live, driver, played));
+        tokio::join!(engine, connection);
+        assert_eq!(work.read(Row::CdpPendingOrphans), 0);
+    });
+}
+
+/// While `state.routed > 0`, a `Seen::Scroll` retry under `stealth.human_input`
+/// must keep `human_scrolled == true` across `yield_if_routed` so Iteration 2
+/// falls back to `human_scroll: false` (`scrollAlign`) and completes instead of
+/// livelocking until `timeout.action` expires (ADR 0085, `#3284`).
+#[test]
+fn guard_preserves_human_scrolled_across_routed_yield_and_falls_back_without_livelock() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let env = TestEnv::new();
+        let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let metrics = Metrics::default();
+        let (session_tasks, owner, page_state, page_id, session_id) =
+            start_guard_owner_with_state(&driver, &live, &metrics);
+        page_state.routed.send_replace(1);
+
+        let mut request =
+            click_request(Duration::from_secs(5), &live, &owner, &page_id, &session_id);
+        request.human_input = Some(test_human_input(7));
+
+        let mut check_log: Vec<(bool, u64)> = Vec::new();
+        let mut wheel_events = 0usize;
+        let outcome = {
+            let action = act(&driver, request, &clock);
+            tokio::pin!(action);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut action => break res,
+                    () = &mut engine => panic!("engine ended early"),
+                    () = &mut connection => panic!("connection ended early"),
+                    command = played.command() => {
+                        let method = command["method"].as_str().unwrap_or_default();
+                        match method {
+                            "Page.createIsolatedWorld" => {
+                                played
+                                    .send(&[replay::answer(&command, json!({ "executionContextId": 1 }))])
+                                    .await;
+                            }
+                            "Runtime.evaluate" => {
+                                played
+                                    .send(&[replay::answer(
+                                        &command,
+                                        json!({ "result": { "type": "object", "objectId": "guard-1" } }),
+                                    )])
+                                    .await;
+                            }
+                            "Runtime.callFunctionOn" => {
+                                let func = command["params"]["functionDeclaration"]
+                                    .as_str()
+                                    .unwrap_or_default();
+                                if func.contains("this.check(") {
+                                    let arg = &command["params"]["arguments"][0]["value"];
+                                    let human_scroll = arg
+                                        .get("human_scroll")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false);
+                                    let slice = arg["slice"].as_u64().expect("check carries slice");
+                                    check_log.push((human_scroll, slice));
+                                    let value = if human_scroll {
+                                        // Simulate an offscreen element (e.g. nested scroll container
+                                        // or wheel preventDefault) that human wheel scroll cannot move.
+                                        json!({
+                                            "state": "scroll",
+                                            "dx": 0.0,
+                                            "dy": 400.0,
+                                            "width": 1280.0,
+                                            "height": 720.0,
+                                        })
+                                    } else {
+                                        // Fallback `human_scroll: false` calls `scrollAlign` and arms.
+                                        json!({
+                                            "state": "armed",
+                                            "x": 100.0,
+                                            "y": 100.0,
+                                            "width": 1280.0,
+                                            "height": 720.0,
+                                            "forced": false,
+                                        })
+                                    };
+                                    played
+                                        .send(&[replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "object", "value": value } }),
+                                        )])
+                                        .await;
+                                } else if func.contains("this.disarm()") {
+                                    played
+                                        .send(&[replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "object", "value": { "state": "landed" } } }),
+                                        )])
+                                        .await;
+                                } else {
+                                    played
+                                        .send(&[replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "undefined" } }),
+                                        )])
+                                        .await;
+                                }
+                            }
+                            "Input.dispatchMouseEvent" => {
+                                if command["params"]["type"] == "mouseWheel" {
+                                    wheel_events += 1;
+                                }
+                                played.send(&[replay::answer(&command, json!({}))]).await;
+                            }
+                            _ => {
+                                played.send(&[replay::answer(&command, json!({}))]).await;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        assert!(
+            outcome.is_ok(),
+            "Seen::Scroll under human_input + routed>0 must fall back cleanly instead of livelocking: {outcome:?}"
+        );
+        assert!(
+            wheel_events > 0,
+            "expected Iteration 1 to dispatch human wheel scroll"
+        );
+        assert_eq!(
+            check_log,
+            vec![(true, 300), (false, 300)],
+            "expected human_scroll=true on Iteration 1 and fallback human_scroll=false after routed yield"
+        );
+        assert_eq!(
+            metrics.counted_work().read(Row::ActionOwnerRoundTrips),
+            2,
+            "expected routed yield between Iteration 1 and Iteration 2"
+        );
+        let work = driver.work().clone();
+        session_tasks.cancel();
+        session_tasks.stop().await;
+        drop((owner, live, driver, played));
+        tokio::join!(engine, connection);
+        assert_eq!(work.read(Row::CdpPendingOrphans), 0);
+    });
+}
+
+/// While `state.routed > 0`, `guard::attempt` must keep `isolated_probed == true`
+/// across `yield_if_routed` so Iteration 2 passes `SyncMode::AfterMiss` to
+/// `ClosedShadowCache` and re-runs `DOM.getDocument` after backoff to discover
+/// dynamically attached closed author shadow roots (`#3284`).
+#[test]
+fn guard_preserves_isolated_probed_across_routed_yield_for_closed_shadow_resync() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let env = TestEnv::new();
+        let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let driver = driver.with_progress(live.run.progress.clone(), clock);
+        let metrics = Metrics::default();
+        let (session_tasks, owner, page_state, page_id, session_id) =
+            start_guard_owner_with_state(&driver, &live, &metrics);
+        page_state.routed.send_replace(1);
+
+        let request =
+            click_request(Duration::from_secs(5), &live, &owner, &page_id, &session_id);
+
+        let mut get_document_calls = 0usize;
+        let mut closed_root_registered = false;
+        let outcome = {
+            let action = act(&driver, request, &clock);
+            tokio::pin!(action);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut action => break res,
+                    () = &mut engine => panic!("engine ended early"),
+                    () = &mut connection => panic!("connection ended early"),
+                    command = played.command() => {
+                        let method = command["method"].as_str().unwrap_or_default();
+                        match method {
+                            "Page.createIsolatedWorld" => {
+                                played
+                                    .send(&[replay::answer(&command, json!({ "executionContextId": 1 }))])
+                                    .await;
+                            }
+                            "Runtime.evaluate" => {
+                                played
+                                    .send(&[replay::answer(
+                                        &command,
+                                        json!({ "result": { "type": "object", "objectId": "guard-1" } }),
+                                    )])
+                                    .await;
+                            }
+                            "Page.getFrameTree" => {
+                                played
+                                    .send(&[replay::answer(
+                                        &command,
+                                        json!({
+                                            "frameTree": {
+                                                "frame": {
+                                                    "id": replay::FRAME,
+                                                    "loaderId": "loader-main",
+                                                    "url": "https://site.test/",
+                                                    "domainAndRegistry": "site.test",
+                                                    "securityOrigin": "https://site.test",
+                                                    "mimeType": "text/html",
+                                                    "secureContextType": "Secure",
+                                                    "crossOriginIsolatedContextType": "NotIsolated",
+                                                    "gatedAPIFeatures": [],
+                                                },
+                                                "childFrames": [],
+                                            }
+                                        }),
+                                    )])
+                                    .await;
+                            }
+                            "DOM.getDocument" => {
+                                get_document_calls += 1;
+                                let root = if get_document_calls == 1 {
+                                    // Iteration 1: no closed shadow root attached yet.
+                                    json!({
+                                        "nodeId": 1,
+                                        "backendNodeId": 1,
+                                        "nodeType": 9,
+                                        "nodeName": "#document",
+                                        "localName": "",
+                                        "nodeValue": "",
+                                        "children": [],
+                                    })
+                                } else {
+                                    // Iteration 2 (AfterMiss resync): closed shadow root attached.
+                                    json!({
+                                        "nodeId": 1,
+                                        "backendNodeId": 1,
+                                        "nodeType": 9,
+                                        "nodeName": "#document",
+                                        "localName": "",
+                                        "nodeValue": "",
+                                        "children": [{
+                                            "nodeId": 2,
+                                            "backendNodeId": 10,
+                                            "nodeType": 1,
+                                            "nodeName": "DIV",
+                                            "localName": "div",
+                                            "nodeValue": "",
+                                            "shadowRoots": [{
+                                                "nodeId": 3,
+                                                "backendNodeId": 11,
+                                                "nodeType": 11,
+                                                "nodeName": "#document-fragment",
+                                                "localName": "",
+                                                "nodeValue": "",
+                                                "shadowRootType": "closed",
+                                                "children": [],
+                                            }],
+                                        }],
+                                    })
+                                };
+                                played
+                                    .send(&[replay::answer(&command, json!({ "root": root }))])
+                                    .await;
+                            }
+                            "DOM.resolveNode" => {
+                                let backend_id = command["params"]["backendNodeId"]
+                                    .as_i64()
+                                    .unwrap_or_default();
+                                played
+                                    .send(&[replay::answer(
+                                        &command,
+                                        json!({
+                                            "object": {
+                                                "type": "object",
+                                                "objectId": format!("node-{backend_id}"),
+                                            }
+                                        }),
+                                    )])
+                                    .await;
+                            }
+                            "Runtime.callFunctionOn" => {
+                                let func = command["params"]["functionDeclaration"]
+                                    .as_str()
+                                    .unwrap_or_default();
+                                if func.contains("this.check(") {
+                                    let slice = command["params"]["arguments"][0]["value"]["slice"]
+                                        .as_u64()
+                                        .expect("check carries slice");
+                                    clock.sleep(Duration::from_millis(slice)).await;
+                                    played
+                                        .send(&[replay::answer(
+                                            &command,
+                                            json!({
+                                                "result": {
+                                                    "type": "object",
+                                                    "value": {
+                                                        "state": "waiting",
+                                                        "step": "attached",
+                                                        "observed": "no element matches #target",
+                                                    },
+                                                }
+                                            }),
+                                        )])
+                                        .await;
+                                } else if func.contains("return await check(arg, resolveLocator)") {
+                                    let value = if closed_root_registered {
+                                        json!({
+                                            "state": "armed",
+                                            "x": 100.0,
+                                            "y": 100.0,
+                                            "width": 1280.0,
+                                            "height": 720.0,
+                                            "forced": false,
+                                        })
+                                    } else {
+                                        json!({
+                                            "state": "waiting",
+                                            "step": "attached",
+                                            "observed": "no element matches #target",
+                                        })
+                                    };
+                                    played
+                                        .send(&[replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "object", "value": value } }),
+                                        )])
+                                        .await;
+                                } else if func.contains("goodfetch.guard.closedRoots") {
+                                    closed_root_registered = true;
+                                    played
+                                        .send(&[replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "undefined" } }),
+                                        )])
+                                        .await;
+                                } else if func.contains("this.disarm()") {
+                                    played
+                                        .send(&[replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "object", "value": { "state": "landed" } } }),
+                                        )])
+                                        .await;
+                                } else {
+                                    played
+                                        .send(&[replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "undefined" } }),
+                                        )])
+                                        .await;
+                                }
+                            }
+                            _ => {
+                                played.send(&[replay::answer(&command, json!({}))]).await;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        assert!(
+            outcome.is_ok(),
+            "closed shadow root resync via SyncMode::AfterMiss must succeed across routed yield: {outcome:?}"
+        );
+        assert_eq!(
+            get_document_calls, 2,
+            "expected DOM.getDocument on Iteration 1 (Cached miss) and Iteration 2 (AfterMiss resync)"
+        );
+        assert!(
+            closed_root_registered,
+            "expected resynced closed shadow root to be registered in the guard isolated world"
+        );
+        assert_eq!(
+            metrics.counted_work().read(Row::ActionOwnerRoundTrips),
+            2,
+            "expected routed yield between Iteration 1 and Iteration 2"
         );
         let work = driver.work().clone();
         session_tasks.cancel();

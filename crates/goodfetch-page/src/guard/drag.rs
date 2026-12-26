@@ -11,10 +11,10 @@ use goodfetch_protocol::page::Locator;
 use super::check::{self, CheckExtras, DRAG_SOURCE_EVENTS, Seen, Step, Target};
 use super::{
     Acted, ActionBudget, Asked, CheckOutcome, CheckTiming, DisarmOutcome, DispatchTracker,
-    HeldPointer, PendingDisarm, PendingSettle, Request, ResolvedOutcome, RoutedYield, SLICE,
-    asked_of, at_deadline, check_once, check_slice, deadline_error, landed, lift_hiding,
-    lift_hiding_for, mismatched, post_dispatch_error, resolve_landed, settled, uncertain_at,
-    uncertain_error, yield_if_routed,
+    HeldPointer, PendingDisarm, PendingSettle, Request, ResolvedOutcome, SLICE, asked_of,
+    at_deadline, check_once, check_slice, deadline_error, landed, lift_hiding, lift_hiding_for,
+    mismatched, post_dispatch_error, resolve_landed, settled, uncertain_at, uncertain_error,
+    yield_if_routed,
 };
 use crate::cdp::CdpPage;
 use crate::cdp::driver::PageDriver;
@@ -56,7 +56,7 @@ pub(super) async fn run(
     let mut answered_source = false;
     let (sx, sy, mut held) = loop {
         if should_yield {
-            turn = match yield_if_routed(
+            turn = yield_if_routed(
                 page,
                 request,
                 turn,
@@ -65,10 +65,7 @@ pub(super) async fn run(
                 &mut last_source,
                 tracker,
             )
-            .await?
-            {
-                RoutedYield::Kept(turn) | RoutedYield::Yielded(turn) => turn,
-            };
+            .await?;
         }
         should_yield = true;
         if budget

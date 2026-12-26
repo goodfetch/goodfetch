@@ -1122,7 +1122,7 @@ async fn attempt(
     let mut should_yield = false;
     loop {
         if should_yield {
-            match yield_if_routed(
+            turn = yield_if_routed(
                 page,
                 &request,
                 turn,
@@ -1131,15 +1131,7 @@ async fn attempt(
                 &mut last,
                 &tracker,
             )
-            .await?
-            {
-                RoutedYield::Kept(kept) => turn = kept,
-                RoutedYield::Yielded(reacquired) => {
-                    turn = reacquired;
-                    human_scrolled = false;
-                    isolated_probed = false;
-                }
-            }
+            .await?;
         }
         should_yield = true;
         // The pointer is the turn's from the check that arms the listener
@@ -1489,24 +1481,21 @@ pub(super) fn check_slice(routed: &watch::Receiver<usize>) -> Duration {
     }
 }
 
-/// Outcome of [`yield_if_routed`] between two actionability checks.
-pub(super) enum RoutedYield {
-    /// No route handler held a request; the turn was kept with zero extra
-    /// `PageOwner::turn` round trips.
-    Kept(Turn),
-    /// At least one route handler held a request; the turn was dropped so
-    /// handler gestures could run, then reacquired in FIFO order.
-    Yielded(Turn),
-}
-
 /// Yields `turn` between two actionability checks whenever at least one
 /// request on `page` currently waits on a route handler (`*routed > 0`), so
 /// a gesture sent by that handler never deadlocks the gesture whose target
 /// depends on the handler's answer (ADR 0085).
 ///
-/// Fast path: when `*routed == 0`, returns [`RoutedYield::Kept`] immediately
-/// with zero `PageOwner::turn` round trips so Shared path `C3` counts stay
-/// untouched.
+/// Fast path: when `*routed == 0`, returns `turn` immediately with zero
+/// `PageOwner::turn` round trips so Shared path `C3` counts stay untouched.
+///
+/// # Cancel safety
+///
+/// Dropping this future at any await point leaves no gesture turn, pointer
+/// hold, or pending CDP command behind: `turn` is dropped before awaiting the
+/// routed watch or timer, and dropping while awaiting `request.owner.turn()`
+/// closes the oneshot receiver so `GestureOrder` immediately releases the
+/// turn back to the next waiter.
 pub(super) async fn yield_if_routed(
     page: &PageDriver,
     request: &Request<'_>,
@@ -1515,9 +1504,9 @@ pub(super) async fn yield_if_routed(
     budget: &mut ActionBudget,
     last: &mut Seen,
     tracker: &DispatchTracker<'_>,
-) -> Result<RoutedYield, CallError> {
+) -> Result<Turn, CallError> {
     if *routed.borrow_and_update() == 0 {
-        return Ok(RoutedYield::Kept(turn));
+        return Ok(turn);
     }
     drop(turn);
     let clock = budget.clock;
@@ -1552,12 +1541,12 @@ pub(super) async fn yield_if_routed(
         Ok(turn_guard) => turn_guard,
         Err(error) => return Err(tracker.map_error(error, request, budget.spent())),
     };
-    Ok(RoutedYield::Yielded(Turn::granted(
+    Ok(Turn::granted(
         CdpPage::of(page),
         request.owner.worlds().clone(),
         request.operation,
         turn_guard,
-    )))
+    ))
 }
 
 /// Builds `target_unsupported` immediately when an action matched an element

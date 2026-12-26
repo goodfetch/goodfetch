@@ -23,6 +23,7 @@ mod scan;
 use scan::{RawKey, ScanError, TopLevel, nesting_exceeds, parse_object_fields, parse_top_level};
 
 pub use crate::wire::Received;
+use crate::wire::json_string;
 
 /// The longest message the engine reads, in bytes, its newline excluded.
 /// Page bodies and files travel as handles, never inline.
@@ -473,18 +474,6 @@ impl<'a> Envelope<'a> {
                 details: Map::new(),
             },
         }))
-    }
-}
-
-/// The string a JSON value slice holds: borrowed when it holds no escape.
-fn json_string(json: &str) -> Option<Cow<'_, str>> {
-    match json
-        .strip_prefix('"')
-        .and_then(|json| json.strip_suffix('"'))
-    {
-        Some(inner) if !inner.contains('\\') => Some(Cow::Borrowed(inner)),
-        Some(_) => serde_json::from_str::<String>(json).ok().map(Cow::Owned),
-        None => None,
     }
 }
 

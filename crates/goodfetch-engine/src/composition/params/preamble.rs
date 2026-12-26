@@ -19,7 +19,7 @@ use serde_json::value::RawValue;
 
 use crate::call_error::CallError;
 use crate::trace;
-use crate::wire::{Key, KeySeed, string_stop_mask_exact};
+use crate::wire::{Key, KeySeed, skip_json_ws, string_stop_mask_exact};
 
 /// The members a request's `_meta` may carry, matching [`RequestMeta`].
 const META_FIELDS: &[&str] = &["traceparent", "tracestate", "raw", "form"];
@@ -255,20 +255,6 @@ pub(super) fn parse_simple_meta_only(json: &str) -> Option<RequestMeta> {
         raw: raw.unwrap_or(false),
         form: None,
     })
-}
-
-#[inline]
-fn skip_json_ws(bytes: &[u8], mut i: usize) -> usize {
-    if bytes.get(i).is_none_or(|&b| b > b' ') {
-        return i;
-    }
-    while let Some(&b) = bytes.get(i) {
-        if b > b' ' || !matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
-            break;
-        }
-        i += 1;
-    }
-    i
 }
 
 /// Scans an unescaped JSON string starting at `bytes[pos] == b'"'`, returning

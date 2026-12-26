@@ -832,7 +832,14 @@ async def test_fails_queued_typed_call_at_hello_timeout_preserving_layer_and_ori
             within=_ANSWERED_IN_TIME,
             every=0.001,
         )
-        await anyio.sleep(0.08)
+        [queued_unbounded] = channel._queued.values()  # pyright: ignore[reportPrivateUsage]
+        assert queued_unbounded.deadline is None
+        # Prove deterministically without sleep that `timeout=None` outlives
+        # `hello.timeouts`: a sibling bounded `page.goto` queued behind it
+        # expires at `timeout.navigation` while `unbounded_goto` stays queued.
+        sentinel = await failure(page.goto("https://example.com/sentinel"))
+        assert sentinel.code == "deadline_exceeded"
+        assert len(channel._queued) == 1  # pyright: ignore[reportPrivateUsage]
         engine.answer(3, {"runs": []})
         await engine.answer_once_sent(4, {"response": None})
     await answering(engine, 5, {}, collie.close)

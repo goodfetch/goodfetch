@@ -118,23 +118,25 @@ def test_private_loop_call_releases_closed_over_objects_before_returning() -> No
     class _Token:
         pass
 
+    def invoke_once() -> weakref.ref[_Token]:
+        token = _Token()
+        ref = weakref.ref(token)
+
+        def make_call(held: _Token) -> Callable[[], Awaitable[int]]:
+            async def call() -> int:
+                await anyio.lowlevel.checkpoint()
+                return id(held)
+
+            return call
+
+        loop.call(make_call(token))
+        return ref
+
     loop = PrivateLoop()
     try:
         for _ in range(25):
-            token = _Token()
-            ref = weakref.ref(token)
-
-            def make_call(held: _Token) -> Callable[[], Awaitable[int]]:
-                async def call() -> int:
-                    await anyio.lowlevel.checkpoint()
-                    return id(held)
-
-                return call
-
-            fn = make_call(token)
-            del token
-            loop.call(fn)
-            del fn
+            ref = invoke_once()
+            gc.collect()
             gc.collect()
             assert ref() is None
     finally:

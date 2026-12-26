@@ -596,7 +596,7 @@ async def test_fails_a_connect_whose_hello_is_unanswered_past_its_timeout(
         test_env, product, "sdk-python/connect/hello-never-answered.json"
     )
     late = await failure(
-        open_collie(way, silent, connect_timeout=timedelta(milliseconds=200))
+        open_collie(way, silent, connect_timeout=timedelta(milliseconds=1000))
     )
     # The second script replaces the first in the home once its engine ended.
     answering = scripted_engine_env(
@@ -617,7 +617,7 @@ async def test_fails_a_connect_whose_hello_is_unanswered_past_its_timeout(
             late.limit.value,
             late.limit.layer,
             late.limit.origin,
-        ) == ("timeout.connect", 200, "run", "argument")
+        ) == ("timeout.connect", 1000, "run", "argument")
         assert late.details["waited_for"] == "hello"
     with client_case.check(
         "both scripts played to their end, so no engine wrote a failure"

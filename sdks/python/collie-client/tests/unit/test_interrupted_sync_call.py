@@ -179,11 +179,15 @@ def test_an_interrupted_sync_call_sends_its_cancel_before_the_next_request() -> 
             target=_interrupt_once_held, args=(engine, threading.main_thread())
         )
         interrupter.start()
-        started = time.monotonic()
         with pytest.raises(_Interrupted):
             loop.call(lambda: channel.call("slow.call", {}))
-        interrupter.join()
-        assert time.monotonic() - started < WAIT_SECONDS
+        interrupter.join(WAIT_SECONDS)
+        assert not interrupter.is_alive()
+        # Returned to the caller immediately without waiting for the held write
+        # to unblock (`engine.release` is still unset and `"answer"` unread).
+        assert engine.holding.is_set()
+        assert not engine.release.is_set()
+        assert engine.read == ["slow.call"]
 
         next_started = threading.Event()
         answers: list[object] = []

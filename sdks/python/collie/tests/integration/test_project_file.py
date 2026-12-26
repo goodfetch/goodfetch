@@ -161,15 +161,15 @@ async def test_is_found_upward_from_the_working_directory_and_none_reads_none(
     ("in_file", "connect_timeout", "limit"),
     [
         pytest.param(
-            200,
+            1000,
             not_given,
-            ("timeout.connect", 200, "project_configuration", None),
+            ("timeout.connect", 1000, "project_configuration", None),
             id="its-timeout-connect-naming-the-project-files-layer",
         ),
         pytest.param(
             60_000,
-            timedelta(milliseconds=200),
-            ("timeout.connect", 200, "run", "argument"),
+            timedelta(milliseconds=1000),
+            ("timeout.connect", 1000, "run", "argument"),
             id="the-connections-own-timeout-over-its-timeout-connect",
         ),
     ],

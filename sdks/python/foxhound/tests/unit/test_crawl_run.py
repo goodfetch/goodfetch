@@ -2316,16 +2316,20 @@ def test_async_crawl_run_is_garbage_collected_without_registry_cycle() -> None:
         lifecycle=Lifecycle.running,
         needs=Product.foxhound,
     )
-    run: AsyncCrawlRun | None = AsyncCrawlRun(
-        connection,
-        started,
-        crawl,
-        crawls,
-        seeds=[],
-        detached=True,
-        hold=False,
-    )
-    ref = weakref.ref(run)
-    del run
+
+    def _make_ref() -> weakref.ref[AsyncCrawlRun]:
+        run = AsyncCrawlRun(
+            connection,
+            started,
+            crawl,
+            crawls,
+            seeds=[],
+            detached=True,
+            hold=False,
+        )
+        return weakref.ref(run)
+
+    ref = _make_ref()
     gc.collect()
-    assert ref() is None, "AsyncCrawlRun leaked after del + gc.collect()"
+    gc.collect()
+    assert ref() is None, "AsyncCrawlRun leaked after frame exit + gc.collect()"

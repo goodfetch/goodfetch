@@ -219,7 +219,11 @@ class PrivateLoop:
                     interruption.govern()
                     group = _bound_group.get()
                     try:
-                        return await (target() if group is None else group.run(target))
+                        awaitable = target() if group is None else group.run(target)
+                        target = None
+                        outcome = await awaitable
+                        del awaitable
+                        return outcome
                     except BaseGoodfetchError as error:
                         if isinstance(error, Exception):
                             raise

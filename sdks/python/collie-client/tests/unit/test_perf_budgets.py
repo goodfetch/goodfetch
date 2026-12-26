@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import anyio
+import anyio.lowlevel
+import anyio.to_thread
 import pytest
 from anyio.abc import ByteStream
 from goodfetch_collie_client._file_saving import CHUNKS_AHEAD, save_file
@@ -184,6 +186,19 @@ async def _run_save_cycle(
         await engine.send_msg({"id": call["id"], "result": {"written": False}})
 
 
+async def _settle_for_memory_snapshot() -> None:
+    """Yields loop handles, flushes the LIFO AnyIO worker, and collects GC.
+
+    On free-threaded CPython 3.14t, transient worker frames and wakeup handles
+    from `save_file` can still hold a 128 KiB chunk across a single bare
+    `gc.collect()`.
+    """
+    await anyio.lowlevel.checkpoint()
+    await anyio.to_thread.run_sync(lambda: None)
+    gc.collect()
+    gc.collect()
+
+
 @pytest.mark.anyio
 async def test_tracemalloc_flat_memory_across_rpc_decode_and_file_save_cycles(
     tmp_path: Path,
@@ -241,6 +256,7 @@ async def test_tracemalloc_flat_memory_across_rpc_decode_and_file_save_cycles(
     target = tmp_path / "cycle.bin"
 
     # Warmup to populate caches, thread pool, and module state before measuring.
+    frames: list[object] = []
     for _ in range(300):
         frames = list(reader.feed(sample_frame))
         assert len(frames) == 1 and isinstance(frames[0], Result)
@@ -248,7 +264,8 @@ async def test_tracemalloc_flat_memory_across_rpc_decode_and_file_save_cycles(
         await _run_save_cycle(connection, engine, target, chunks_b64, chunk_bytes)
     assert target.read_bytes() == raw_part * 4
 
-    gc.collect()
+    frames = []
+    await _settle_for_memory_snapshot()
     tracemalloc.start()
     try:
         before_current, _ = tracemalloc.get_traced_memory()
@@ -257,11 +274,12 @@ async def test_tracemalloc_flat_memory_across_rpc_decode_and_file_save_cycles(
             frames = list(reader.feed(sample_frame))
             assert len(frames) == 1 and isinstance(frames[0], Result)
             assert object_members(frames[0].result) is frames[0].result
+        frames = []
 
         for _ in range(20):
             await _run_save_cycle(connection, engine, target, chunks_b64, chunk_bytes)
 
-        gc.collect()
+        await _settle_for_memory_snapshot()
         after_current, _ = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()

@@ -35,24 +35,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use goodfetch_protocol::home::RUN_TRACE_PLUGIN_CALLS;
 use goodfetch_test_client::{Attached, HomeLayout};
 use goodfetch_test_support::{
-    Canaries, Output, Placement, ProvingGround, SecretKind, TestEnv, Tool, tools,
+    Canaries, Placement, ProvingGround, SecretKind, TestEnv, Tool, tools,
 };
 use serde_json::{Map, Value, json};
 
-use crate::attached_with;
 use crate::fetch_tiers::{outcomes, requests_for};
 use crate::frontier::crawl_from;
+use crate::{assert_no_canary_leaks, attached_with, bearer_header, plugin_calls};
 
 const SEED: u64 = 691;
 const BOUND_DOMAIN: &str = "canaries.test";
 const ECHO_HOST: &str = "echo.canaries.test";
 const PROVING_HOST: &str = "4.canaries.test";
+const COOKIE_HOST: &str = "fetch-edge.test";
 const ELSEWHERE_HOST: &str = "elsewhere.test";
 
 const BACKEND_SECRET_ENV: &str = "GF_TEST_691_BACKEND_TOKEN";
+const ACCOUNT_SECRET_ENV: &str = "GF_TEST_691_ACCOUNT_TOKEN";
 const HOOK_SECRET_ENV: &str = "GF_TEST_691_HOOK_TOKEN";
 const CRAWL_SECRET_ENV: &str = "GF_TEST_691_CRAWL_TOKEN";
 const SCRIPT_SECRET_ENV: &str = "GF_TEST_691_SCRIPT_TOKEN";
@@ -411,17 +412,6 @@ fn crawl_settings(proving_ground: &ProvingGround, extra_hosts: &[&str], more: &V
     out
 }
 
-fn plugin_calls(env: &TestEnv, run_id: &str) -> Vec<Value> {
-    let trace = HomeLayout::of(env.home()).run_trace(run_id, RUN_TRACE_PLUGIN_CALLS);
-    let Ok(text) = fs::read_to_string(&trace) else {
-        return Vec::new();
-    };
-    text.lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
-}
-
 fn full_outcomes(engine: &mut Attached, run_id: &str) -> Vec<Value> {
     let answer = engine.call(
         "full-outcomes",
@@ -433,34 +423,6 @@ fn full_outcomes(engine: &mut Attached, run_id: &str) -> Vec<Value> {
         .as_array()
         .unwrap_or_else(|| panic!("no outcomes for {run_id}: {answer}"))
         .clone()
-}
-
-fn bearer_header(placeholder: &str) -> Value {
-    json!({
-        "Authorization": {
-            "form": "value",
-            "placeholder": placeholder,
-            "prefix": "Bearer ",
-        }
-    })
-}
-
-fn assert_no_canary_leaks(canaries: &Canaries, env: &TestEnv, replies: &[Value], stderr: &str) {
-    let replies_bytes = serde_json::to_vec(replies).unwrap();
-    let files = crate::collect_files(env.folder());
-    let mut outputs = vec![
-        Output::Bytes {
-            name: "replies",
-            bytes: &replies_bytes,
-        },
-        Output::Bytes {
-            name: "stderr",
-            bytes: stderr.as_bytes(),
-        },
-    ];
-    outputs.extend(files.iter().map(|path| Output::Path(path)));
-    let leaks = canaries.leaks(&outputs).unwrap();
-    assert!(leaks.is_empty(), "secret canary leaked: {leaks:?}");
 }
 
 /// A Fetch backend Process Plugin (`network_level: "none"`) runs with a
@@ -621,7 +583,7 @@ fn fetch_backend_plugin_never_sees_secret_value_and_crawl_secret_headers_bypass_
         &bypass_outcomes,
         &bypass_headers,
     );
-    assert_no_canary_leaks(&canaries, &env, &replies, &stderr);
+    assert_no_canary_leaks(&canaries, &env, None, &replies, &stderr);
 }
 
 fn assert_fetch_backend_outcomes(
@@ -884,7 +846,7 @@ fn plugin_hook_and_code_hooks_receive_only_placeholders_while_wire_gets_secret()
         &hook_secret,
         &crawl_secret,
     );
-    assert_no_canary_leaks(&canaries, &env, &replies, &stderr);
+    assert_no_canary_leaks(&canaries, &env, None, &replies, &stderr);
 }
 
 fn assert_plugin_hook_and_code_hooks(
@@ -1096,5 +1058,238 @@ fn script_hook_fails_closed_with_capability_unavailable_and_zero_secret_leak() {
         canaries.sightings(&proving_ground).unwrap().is_empty(),
         "no Secret may be transmitted when a Script Hook fails closed"
     );
-    assert_no_canary_leaks(&canaries, &env, &replies, &stderr);
+    assert_no_canary_leaks(&canaries, &env, None, &replies, &stderr);
+}
+
+/// An account Label declaring `secrets.placeholders` bypasses `fetch.backend`
+/// on every hop of its Session pool (including subsequent cookie-bearing crawl
+/// requests without `secret_headers`, and handler `page.request` calls with
+/// `secret_headers` / `json_secrets`), while an anonymous Label in the same
+/// crawl still routes through `fetch.backend` (ADRs 0033 and 0104; #689+#691).
+///
+/// Covers: `story:4-112`
+#[test]
+fn account_label_with_secrets_placeholders_bypasses_fetch_backend_for_cookies_and_page_request() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED + 1).unwrap();
+    let ca = proving_ground.description().ca.display().to_string();
+    env.user_configuration(&format!("tls.trusted_cas.\"{COOKIE_HOST}\" = ['{ca}']\n"));
+    let echo = EchoServer::start();
+    let mut canaries = Canaries::new(env.seed());
+    let backend_secret = canaries
+        .plant_through(&proving_ground, SecretKind::HeaderValue)
+        .unwrap()
+        .value()
+        .to_owned();
+    let account_secret = canaries
+        .plant_through(&proving_ground, SecretKind::HeaderValue)
+        .unwrap()
+        .value()
+        .to_owned();
+    let backend_ref = format!("env:{BACKEND_SECRET_ENV}");
+    let account_ref = format!("env:{ACCOUNT_SECRET_ENV}");
+
+    let bound_endpoint = format!("http://{ECHO_HOST}:{}", echo.port());
+    let elsewhere_endpoint = format!("http://{ELSEWHERE_HOST}:{}", echo.port());
+    install_secret_fetch_plugin(
+        env.home(),
+        "secret-backend",
+        &backend_ref,
+        BACKEND_SECRET_ENV,
+        &bound_endpoint,
+        &elsewhere_endpoint,
+    );
+
+    let mut engine = attached_with(&env, Some(Duration::from_secs(60)), |command| {
+        command
+            .env(BACKEND_SECRET_ENV, &backend_secret)
+            .env(ACCOUNT_SECRET_ENV, &account_secret);
+    });
+
+    let cookie_set = proving_ground
+        .url(COOKIE_HOST, "/redirect/cookie")
+        .replacen("http://", "https://", 1);
+    let cookie_target = proving_ground
+        .url(COOKIE_HOST, "/target?label=account")
+        .replacen("http://", "https://", 1);
+    let account_page_url = proving_ground.url(PROVING_HOST, "/api/record?from=account-page");
+    let page_req_header_url = proving_ground.url(PROVING_HOST, "/api/record?from=page-req-header");
+    let page_req_json_url = proving_ground.url(PROVING_HOST, "/api/record?from=page-req-json");
+    let anon_echo_url = echo.url(ECHO_HOST, "/echo");
+    let run_id = "secret-isolation-account-label-bypass";
+
+    let mut replies = Vec::new();
+    let mut anon_headers = Value::Null;
+    let finished = crawl_from(
+        &mut engine,
+        &json!({
+            "run_id": run_id,
+            "datasets": [{ "name": "pages" }],
+            "seeds": [
+                { "url": cookie_set, "label": "account" },
+                { "url": cookie_target, "label": "account" },
+                { "url": account_page_url, "label": "account" },
+                { "url": anon_echo_url, "label": "anonymous" },
+            ],
+            "labels": {
+                "account": {
+                    "settings": {
+                        "secrets": {
+                            "placeholders": {
+                                "account_token": {
+                                    "reference": account_ref,
+                                    "domains": [BOUND_DOMAIN],
+                                }
+                            }
+                        }
+                    }
+                },
+                "anonymous": {},
+            },
+            "settings": crawl_settings(
+                &proving_ground,
+                &[ECHO_HOST, ELSEWHERE_HOST],
+                &json!({
+                    "fetch": { "tier": "http", "backend": "secret-backend" },
+                    "session": { "pool": { "max_size": 1 } },
+                    "crawl": {
+                        "scope": { "strategy": "all" },
+                        "content_types": ["text/html", "application/json"],
+                        "handle_statuses": [401],
+                        "handler": { "concurrency": 1 },
+                        "retry": { "max": 0 },
+                    },
+                    "secrets": {
+                        "placeholders": {
+                            "backend_token": {
+                                "reference": backend_ref,
+                                "domains": [BOUND_DOMAIN],
+                            }
+                        }
+                    }
+                }),
+            ),
+        }),
+        &mut |inside, handle| {
+            replies.push(handle.clone());
+            let url = handle["crawl_request"]["url"].as_str().unwrap().to_owned();
+            let page_id = handle["page_id"].as_str().unwrap().to_owned();
+            if url == account_page_url {
+                let hdr_req = inside.call(
+                    "page.request",
+                    &json!({
+                        "page_id": page_id,
+                        "url": page_req_header_url,
+                        "secret_headers": bearer_header("account_token"),
+                    }),
+                );
+                replies.push(hdr_req.clone());
+                assert_eq!(
+                    hdr_req["result"]["status"],
+                    json!(200),
+                    "account page.request secret_headers must succeed: {hdr_req}"
+                );
+                let body_b64 = data_encoding::BASE64.encode(br#"{"token":"placeholder"}"#);
+                let json_req = inside.call(
+                    "page.request",
+                    &json!({
+                        "page_id": page_id,
+                        "url": page_req_json_url,
+                        "method": "POST",
+                        "headers": { "Content-Type": "application/json" },
+                        "post_data": body_b64,
+                        "json_secrets": [{ "pointer": "/token", "placeholder": "account_token" }],
+                    }),
+                );
+                replies.push(json_req.clone());
+                assert_eq!(
+                    json_req["result"]["status"],
+                    json!(200),
+                    "account page.request json_secrets must succeed: {json_req}"
+                );
+            } else if url == anon_echo_url {
+                anon_headers = handle["response"]["headers"].clone();
+            }
+            inside.push(handle, "pages", json!({ "url": url }));
+            json!({ "result": {} })
+        },
+    );
+    replies.push(finished.clone());
+    assert_eq!(
+        finished["result"]["lifecycle"],
+        json!("finished"),
+        "{finished}"
+    );
+    let outcome_list = outcomes(&mut engine, run_id);
+    let (rest, stderr) = engine.finish_with_stderr();
+    replies.extend(rest);
+
+    assert_eq!(outcome_list.len(), 4, "{outcome_list:?}");
+    assert!(
+        outcome_list
+            .iter()
+            .all(|(_, kind, _)| *kind == json!("succeeded")),
+        "every seed must succeed: {outcome_list:?}"
+    );
+
+    // Fetch backend must be called ONLY ONCE (for the anonymous Label), never
+    // for the account Label's cookie hops or secret page.request calls.
+    let calls = plugin_calls(&env, run_id);
+    assert_eq!(
+        calls.len(),
+        1,
+        "fetch.backend must handle only the anonymous Label, never the secrets.placeholders account Label: {calls:?}"
+    );
+    assert_eq!(calls[0]["plugin"], json!("secret-backend"));
+    assert_eq!(calls[0]["failed"], Value::Null);
+    assert_eq!(anon_headers["x-env-probe"], json!("env="));
+
+    // Positive controls on wire:
+    // 1. Account cookie was carried by the engine's own transport.
+    let cookie_reqs = requests_for(&proving_ground, COOKIE_HOST, "/target?label=account");
+    assert_eq!(cookie_reqs.len(), 1, "{cookie_reqs:?}");
+    assert_eq!(
+        cookie_reqs[0]
+            .cookies
+            .iter()
+            .find(|(name, _)| name == "hop")
+            .map(|(_, value)| value.as_str()),
+        Some("1"),
+        "account Session cookie must arrive on wire through engine transport: {cookie_reqs:?}"
+    );
+    // 2. Account page.request secret_headers + json_secrets delivered live
+    //    account_secret on wire while bypassing fetch.backend.
+    let page_req_hdrs = requests_for(
+        &proving_ground,
+        PROVING_HOST,
+        "/api/record?from=page-req-header",
+    );
+    assert_eq!(page_req_hdrs.len(), 1, "{page_req_hdrs:?}");
+    assert_eq!(
+        page_req_hdrs[0].header("authorization"),
+        Some(format!("Bearer {account_secret}").as_str()),
+        "positive control: page.request secret_headers must deliver account_secret on wire"
+    );
+    // 3. Anonymous Label reached EchoServer through fetch.backend.
+    let echoed = echo.received();
+    assert_eq!(echoed.len(), 1, "{echoed:?}");
+    assert_eq!(
+        echoed[0].authorization.as_deref(),
+        Some(format!("Bearer {backend_secret}").as_str())
+    );
+
+    let sightings = canaries.sightings(&proving_ground).unwrap();
+    assert!(
+        sightings
+            .iter()
+            .any(|s| s.part == "header:authorization" && s.placement == Placement::Planted)
+            && sightings
+                .iter()
+                .any(|s| s.part == "body" && s.placement == Placement::Planted)
+            && sightings.iter().all(|s| {
+                s.host == PROVING_HOST && matches!(s.part.as_str(), "header:authorization" | "body")
+            }),
+        "unexpected canary sightings: {sightings:?}"
+    );
+    assert_no_canary_leaks(&canaries, &env, None, &replies, &stderr);
 }

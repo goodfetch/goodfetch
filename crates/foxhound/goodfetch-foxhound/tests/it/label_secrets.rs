@@ -23,21 +23,23 @@ use std::time::Duration;
 use goodfetch_protocol::home::RUN_TRACE_PROVENANCE;
 use goodfetch_test_client::HomeLayout;
 use goodfetch_test_support::{
-    BROWSERS_PATH_VARIABLE, Canaries, Output, Placement, ProvingGround, SecretKind, TestEnv,
-    browser_cache, chrome_for_testing_files,
+    BROWSERS_PATH_VARIABLE, Canaries, Placement, ProvingGround, SecretKind, TestEnv, browser_cache,
+    chrome_for_testing_files,
 };
 use serde_json::{Map, Value, json};
 
-use crate::attached_with;
 use crate::exports::{export, save_as};
 use crate::fetch_tiers::{outcomes, requests_for};
 use crate::frontier::crawl_from;
+use crate::{assert_no_canary_leaks, attached_with, bearer_header};
 
 const SEED: u64 = 689;
 const BOUND_DOMAIN: &str = "canaries.test";
 const ENDPOINT_HOST: &str = "4.canaries.test";
 const COOKIE_HOST: &str = "fetch-edge.test";
-const ELSEWHERE_HOST: &str = "elsewhere.test";
+const UNBOUND_HOST: &str = "tiers.test";
+const EXPIRED_CERT_HOST: &str = "expired.certificates.test";
+const CERT_DOMAIN: &str = "certificates.test";
 const RUN_TOKEN_ENV: &str = "GF_TEST_689_RUN_TOKEN";
 const RUN_ONLY_ENV: &str = "GF_TEST_689_RUN_ONLY";
 const LABEL_TOKEN_ENV: &str = "GF_TEST_689_LABEL_TOKEN";
@@ -72,14 +74,12 @@ impl PlantedTokens {
 }
 
 fn crawl_settings(proving_ground: &ProvingGround, tier: &str) -> Value {
-    let address = proving_ground.address().ip().to_string();
-    let mut resolve: Map<String, Value> = proving_ground
+    let resolve: Map<String, Value> = proving_ground
         .description()
         .resolve
         .iter()
         .map(|(host, addr)| (host.clone(), json!([addr])))
         .collect();
-    resolve.insert(ELSEWHERE_HOST.to_owned(), json!([address]));
     let private_ranges: Vec<String> = resolve.keys().cloned().collect();
     json!({
         "network": { "resolve": resolve },
@@ -109,38 +109,25 @@ fn crawl_settings(proving_ground: &ProvingGround, tier: &str) -> Value {
     })
 }
 
-fn bearer_header(placeholder: &str) -> Value {
-    json!({
-        "Authorization": {
-            "form": "value",
-            "placeholder": placeholder,
-            "prefix": "Bearer ",
-        }
-    })
-}
-
-fn assert_no_canary_leaks(
-    canaries: &Canaries,
-    env: &TestEnv,
-    excluded_dir: Option<&Path>,
-    replies: &[Value],
-    stderr: &str,
+fn export_and_save(
+    engine: &mut goodfetch_test_client::Attached,
+    run_id: &str,
+    format: &str,
+    path: &Path,
+    replies: &mut Vec<Value>,
 ) {
-    let replies_bytes = serde_json::to_vec(replies).unwrap();
-    let files = crate::collect_files_excluding(env.folder(), excluded_dir);
-    let mut outputs = vec![
-        Output::Bytes {
-            name: "replies",
-            bytes: &replies_bytes,
-        },
-        Output::Bytes {
-            name: "stderr",
-            bytes: stderr.as_bytes(),
-        },
-    ];
-    outputs.extend(files.iter().map(|path| Output::Path(path)));
-    let leaks = canaries.leaks(&outputs).unwrap();
-    assert!(leaks.is_empty(), "secret canary leaked: {leaks:?}");
+    let exported = export(engine, run_id, format);
+    replies.push(exported.clone());
+    let export_id = &exported["result"]["export_id"];
+    assert!(export_id.is_string(), "run.export failed: {exported}");
+    let saved = save_as(engine, export_id, path);
+    replies.push(saved.clone());
+    assert!(
+        saved.get("result").is_some(),
+        "export.save_as failed: {saved}"
+    );
+    let bytes = std::fs::read(path).unwrap();
+    assert!(!bytes.is_empty(), "export file {format} must be non-empty");
 }
 
 fn session_override_request(
@@ -208,10 +195,11 @@ fn over_tls(proving_ground: &ProvingGround, host: &str, path: &str) -> String {
 /// `other_account.session-1`, `session-1`), keeps cookies isolated per pool on
 /// both tiers, sends each Label's own credentials and none for the anonymous
 /// Label (verified on the Proving ground's server-side record), resolves
-/// bindings nearest scope first (Session > Label > Run, inheriting sibling Run
-/// bindings), enforces bound domains and cross-origin `Authorization` drop on
-/// `page.request` (`secret_headers` and `json_secrets`), and leaves zero
-/// credential canaries in any Dataset, Export, Run trace, reply or log
+/// bindings nearest scope first (`Label > Run` inheriting sibling Run bindings
+/// and `Session > Run` via `run.new_session`), enforces bound domains on
+/// `page.request` across direct hops and cross-origin redirects (`Authorization`,
+/// `X-Api-Key`, `json_secrets` on `307` and `302` `POST -> GET`), and leaves
+/// zero credential canaries in any Dataset, Export, Run trace, reply or log
 /// (ADRs 0067, 0092, 0093, 0104 and 0118).
 ///
 /// Covers: `story:4-110`
@@ -241,11 +229,27 @@ fn label_secrets_isolate_session_pools_resolve_nearest_scope_and_never_leak(#[ca
     let account_2 = proving_ground.url(ENDPOINT_HOST, "/api/record?label=account-2");
     let account_page_req = proving_ground.url(ENDPOINT_HOST, "/api/record?label=account-page-req");
     let account_json_req = proving_ground.url(ENDPOINT_HOST, "/api/record?label=account-json-req");
-    let unbound_page_req = proving_ground.url(ELSEWHERE_HOST, "/api/record?label=unbound");
-    let redirect_target = proving_ground.url(ELSEWHERE_HOST, "/api/record?label=redirect-target");
+    let unbound_page_req = proving_ground.url(UNBOUND_HOST, "/products/1?label=unbound");
+    let redirect_target = proving_ground.url(UNBOUND_HOST, "/products/1?label=redirect-target");
+    let auth_redirect_target =
+        proving_ground.url(UNBOUND_HOST, "/products/1?label=auth-redirect-target");
+    let json_307_target = proving_ground.url(UNBOUND_HOST, "/products/1?label=json-307-target");
+    let json_302_target = proving_ground.url(UNBOUND_HOST, "/products/1?label=json-302-target");
     let cross_origin_x_api_redirect = proving_ground.url(
         ENDPOINT_HOST,
         &format!("/api/redirect/302?to={redirect_target}"),
+    );
+    let cross_origin_auth_redirect = proving_ground.url(
+        ENDPOINT_HOST,
+        &format!("/api/redirect/302?to={auth_redirect_target}"),
+    );
+    let cross_origin_json_307_redirect = proving_ground.url(
+        ENDPOINT_HOST,
+        &format!("/api/redirect/307?to={json_307_target}"),
+    );
+    let cross_origin_json_302_redirect = proving_ground.url(
+        ENDPOINT_HOST,
+        &format!("/api/redirect/302?to={json_302_target}"),
     );
     let cookie_set = over_tls(&proving_ground, COOKIE_HOST, "/redirect/cookie");
     let cookie_account = over_tls(&proving_ground, COOKIE_HOST, "/target?label=account");
@@ -306,6 +310,9 @@ fn label_secrets_isolate_session_pools_resolve_nearest_scope_and_never_leak(#[ca
     let mut replies: Vec<Value> = Vec::new();
     let mut unbound_error_code = Value::Null;
     let mut cross_origin_redirect_error_code = Value::Null;
+    let mut cross_origin_auth_redirect_error_code = Value::Null;
+    let mut cross_origin_json_307_error_code = Value::Null;
+    let mut cross_origin_json_302_status = Value::Null;
 
     let finished = crawl_from(&mut engine, &params, &mut |inside, handle| {
         replies.push(handle.clone());
@@ -400,7 +407,56 @@ fn label_secrets_isolate_session_pools_resolve_nearest_scope_and_never_leak(#[ca
             replies.push(redirect_refused.clone());
             cross_origin_redirect_error_code = redirect_refused["error"]["data"]["code"].clone();
 
-            // Session scope overrides both Run and Label bindings.
+            // Cross-origin redirect with Authorization secret header also fails
+            // with `secret_domain_not_allowed` on both `http` and `browser`
+            // tiers before reaching the unbound host (ADR 0092).
+            let auth_redirect_refused = inside.call(
+                "page.request",
+                &json!({
+                    "page_id": page_id,
+                    "url": cross_origin_auth_redirect,
+                    "secret_headers": bearer_header("api_token"),
+                }),
+            );
+            replies.push(auth_redirect_refused.clone());
+            cross_origin_auth_redirect_error_code =
+                auth_redirect_refused["error"]["data"]["code"].clone();
+
+            // Body-preserving 307 redirect with `json_secrets` to an unbound
+            // host fails with `secret_domain_not_allowed` with zero hits there.
+            let json_307_refused = inside.call(
+                "page.request",
+                &json!({
+                    "page_id": page_id,
+                    "url": cross_origin_json_307_redirect,
+                    "method": "POST",
+                    "headers": { "Content-Type": "application/json" },
+                    "post_data": body_b64,
+                    "json_secrets": [{ "pointer": "/token", "placeholder": "api_token" }],
+                }),
+            );
+            replies.push(json_307_refused.clone());
+            cross_origin_json_307_error_code = json_307_refused["error"]["data"]["code"].clone();
+
+            // 302 POST -> GET drops the JSON body before reaching the unbound
+            // host, so the redirect completes with zero secret sightings there.
+            let json_302 = inside.call(
+                "page.request",
+                &json!({
+                    "page_id": page_id,
+                    "url": cross_origin_json_302_redirect,
+                    "method": "POST",
+                    "headers": { "Content-Type": "application/json" },
+                    "post_data": body_b64,
+                    "json_secrets": [{ "pointer": "/token", "placeholder": "api_token" }],
+                }),
+            );
+            replies.push(json_302.clone());
+            cross_origin_json_302_status = json_302["result"]["status"].clone();
+
+            // Session scope overrides the Run binding (`run.new_session`);
+            // 3-layer `Session > Label > Run` stacking is covered in
+            // `goodfetch-fetch-tier`'s `choice::tests`.
             session_override_request(inside, &run_id, &session_url, &mut replies);
         }
 
@@ -425,28 +481,19 @@ fn label_secrets_isolate_session_pools_resolve_nearest_scope_and_never_leak(#[ca
 
     let outcome_list = outcomes(&mut engine, &run_id);
     assert_eq!(outcome_list.len(), 9, "{outcome_list:?}");
-    for (url, kind, err) in &outcome_list {
-        assert_eq!(*kind, json!("succeeded"), "url={url} err={err}");
-    }
+    assert!(
+        outcome_list
+            .iter()
+            .all(|(_, kind, _)| *kind == json!("succeeded")),
+        "every seed must succeed: {outcome_list:?}"
+    );
 
     // Export Dataset in both JSONL and JSON formats to disk so the canary scan
     // verifies zero credentials appear in Datasets or Exports.
     let jsonl_path = env.folder().join(format!("books-{tier}.jsonl"));
     let json_path = env.folder().join(format!("books-{tier}.json"));
-    for (format, path) in [("jsonl", &jsonl_path), ("json", &json_path)] {
-        let exported = export(&mut engine, &run_id, format);
-        replies.push(exported.clone());
-        let export_id = &exported["result"]["export_id"];
-        assert!(export_id.is_string(), "run.export failed: {exported}");
-        let saved = save_as(&mut engine, export_id, path);
-        replies.push(saved.clone());
-        assert!(
-            saved.get("result").is_some(),
-            "export.save_as failed: {saved}"
-        );
-        let bytes = std::fs::read(path).unwrap();
-        assert!(!bytes.is_empty(), "export file {format} must be non-empty");
-    }
+    export_and_save(&mut engine, &run_id, "jsonl", &jsonl_path, &mut replies);
+    export_and_save(&mut engine, &run_id, "json", &json_path, &mut replies);
 
     let (rest, stderr) = engine.finish_with_stderr();
     replies.extend(rest);
@@ -498,80 +545,135 @@ fn label_secrets_isolate_session_pools_resolve_nearest_scope_and_never_leak(#[ca
     );
 
     // 2. Proving ground's server-side record confirms exact credentials per
-    //    scope (Session > Label > Run) and zero credentials on anonymous Label.
+    //    scope (Session > Label > Run) and zero credentials on anonymous Label,
+    //    checking `X-Shared` unconditionally on every request.
     let expected_label_auth = format!("Bearer {}", tokens.label_token);
     let expected_other_auth = format!("Bearer {}", tokens.other_label_token);
     let expected_run_auth = format!("Bearer {}", tokens.run_token);
     let expected_session_auth = format!("Bearer {}", tokens.session_token);
 
-    for (path, expected_auth, expected_shared) in [
+    let expected_wire = [
         (
             "/api/record?label=account-1",
+            1usize,
             Some(expected_label_auth.as_str()),
             None,
         ),
         (
             "/api/record?label=account-2",
+            1,
             Some(expected_label_auth.as_str()),
             None,
         ),
         (
             "/api/record?label=account-page-req",
+            1,
             Some(expected_label_auth.as_str()),
             Some(tokens.run_only.as_str()),
         ),
         (
             "/api/record?label=other-1",
+            1,
             Some(expected_other_auth.as_str()),
             None,
         ),
         (
             "/api/record?label=run-bound-1",
+            1,
             Some(expected_run_auth.as_str()),
             None,
         ),
-        ("/api/record?label=anon-1", None, None),
-        ("/api/record?label=anon-2", None, None),
+        ("/api/record?label=anon-1", 1, None, None),
+        ("/api/record?label=anon-2", 1, None, None),
         (
             "/api/record?scope=session",
+            1,
             Some(expected_session_auth.as_str()),
             None,
         ),
-    ] {
-        let reqs = requests_for(&proving_ground, ENDPOINT_HOST, path);
-        assert_eq!(reqs.len(), 1, "expected 1 request for {path}, got {reqs:?}");
-        assert_eq!(
-            reqs[0].header("authorization"),
-            expected_auth,
-            "unexpected Authorization for {path}"
-        );
-        if let Some(shared) = expected_shared {
-            assert_eq!(
-                reqs[0].header("x-shared"),
-                Some(shared),
-                "Label must inherit sibling Run binding on {path}"
-            );
-        }
-    }
+    ];
+    let observed_wire: Vec<(&str, usize, Option<String>, Option<String>)> = expected_wire
+        .iter()
+        .map(|(path, _, _, _)| {
+            let reqs = requests_for(&proving_ground, ENDPOINT_HOST, path);
+            let auth = reqs
+                .first()
+                .and_then(|r| r.header("authorization").map(str::to_owned));
+            let shared = reqs
+                .first()
+                .and_then(|r| r.header("x-shared").map(str::to_owned));
+            (*path, reqs.len(), auth, shared)
+        })
+        .collect();
+    let expected_owned: Vec<(&str, usize, Option<String>, Option<String>)> = expected_wire
+        .iter()
+        .map(|(path, count, auth, shared)| {
+            (
+                *path,
+                *count,
+                auth.map(str::to_owned),
+                shared.map(str::to_owned),
+            )
+        })
+        .collect();
+    assert_eq!(observed_wire, expected_owned);
 
     assert_eq!(unbound_error_code, json!("secret_domain_not_allowed"));
     assert_eq!(
         cross_origin_redirect_error_code,
         json!("secret_domain_not_allowed")
     );
+    assert_eq!(
+        cross_origin_auth_redirect_error_code,
+        json!("secret_domain_not_allowed")
+    );
+    assert_eq!(
+        cross_origin_json_307_error_code,
+        json!("secret_domain_not_allowed")
+    );
+    assert_eq!(cross_origin_json_302_status, json!(200));
     assert!(
-        requests_for(&proving_ground, ELSEWHERE_HOST, "/api/record?label=unbound").is_empty(),
+        requests_for(&proving_ground, UNBOUND_HOST, "/products/1?label=unbound").is_empty(),
         "unbound host must receive zero requests"
     );
     assert!(
         requests_for(
             &proving_ground,
-            ELSEWHERE_HOST,
-            "/api/record?label=redirect-target"
+            UNBOUND_HOST,
+            "/products/1?label=redirect-target"
         )
         .is_empty(),
-        "cross-origin redirect target must receive zero requests for non-Authorization secret"
+        "cross-origin redirect target must receive zero requests for X-Api-Key secret"
     );
+    assert!(
+        requests_for(
+            &proving_ground,
+            UNBOUND_HOST,
+            "/products/1?label=auth-redirect-target"
+        )
+        .is_empty(),
+        "cross-origin redirect target must receive zero requests for Authorization secret"
+    );
+    assert!(
+        requests_for(
+            &proving_ground,
+            UNBOUND_HOST,
+            "/products/1?label=json-307-target"
+        )
+        .is_empty(),
+        "cross-origin 307 redirect target must receive zero requests for json_secrets"
+    );
+    let json_302_reqs = requests_for(
+        &proving_ground,
+        UNBOUND_HOST,
+        "/products/1?label=json-302-target",
+    );
+    assert_eq!(
+        json_302_reqs.len(),
+        1,
+        "302 POST -> GET drops the JSON body and reaches target cleanly: {json_302_reqs:?}"
+    );
+    assert_eq!(json_302_reqs[0].method, "GET");
 
     // 3. Sightings exist ONLY on ENDPOINT_HOST (Authorization, X-Shared,
     //    X-Api-Key on initial hop, and JSON body), Run trace exists, and zero
@@ -600,6 +702,112 @@ fn label_secrets_isolate_session_pools_resolve_nearest_scope_and_never_leak(#[ca
         provenance_path.is_file(),
         "Run trace provenance file must exist at {}",
         provenance_path.display()
+    );
+    let excluded = chrome_for_testing_files(&cache);
+    assert_no_canary_leaks(&canaries, &env, Some(&excluded), &replies, &stderr);
+}
+
+/// First-hop `page.request` carrying a Secret placeholder to an HTTPS host
+/// covered by `tls.accept_invalid_certs` (`expired.certificates.test`) fails
+/// closed with `secret_input_refused` (`invalid_certificate_exception`) on
+/// both `http` and `browser` tiers before any handshake or secret transmission
+/// leaves (ADR 0042).
+///
+/// Covers: `story:4-110`
+#[rstest::rstest]
+#[case::http("http")]
+#[case::browser("browser")]
+fn page_request_secret_refuses_invalid_certificate_exception_on_first_hop(#[case] tier: &str) {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED + 1).unwrap();
+    let mut canaries = Canaries::new(env.seed());
+    let token = canaries
+        .plant_through(&proving_ground, SecretKind::HeaderValue)
+        .unwrap()
+        .value()
+        .to_owned();
+    let cache = browser_cache(&env).expect("Playwright's Chrome for Testing is installed");
+
+    let mut engine = attached_with(&env, Some(Duration::from_secs(90)), |command| {
+        command
+            .env(LABEL_TOKEN_ENV, &token)
+            .env(BROWSERS_PATH_VARIABLE, &cache);
+    });
+
+    let seed_url = proving_ground.url(ENDPOINT_HOST, "/api/record?label=tls-seed");
+    let expired_url = over_tls(&proving_ground, EXPIRED_CERT_HOST, "/");
+    let run_id = format!("label-secrets-tls-exception-{tier}");
+
+    let mut settings = crawl_settings(&proving_ground, tier);
+    settings["tls"] = json!({ "accept_invalid_certs": { CERT_DOMAIN: null } });
+
+    let mut replies = Vec::new();
+    let mut refused_reply = Value::Null;
+    let finished = crawl_from(
+        &mut engine,
+        &json!({
+            "run_id": run_id,
+            "datasets": [{ "name": "books" }],
+            "seeds": [{ "url": seed_url, "label": "account" }],
+            "labels": {
+                "account": {
+                    "settings": {
+                        "secrets": {
+                            "placeholders": {
+                                "api_token": {
+                                    "reference": format!("env:{LABEL_TOKEN_ENV}"),
+                                    "domains": [BOUND_DOMAIN, CERT_DOMAIN],
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "settings": settings,
+        }),
+        &mut |inside, handle| {
+            replies.push(handle.clone());
+            let page_id = handle["page_id"].as_str().unwrap().to_owned();
+            let req = inside.call(
+                "page.request",
+                &json!({
+                    "page_id": page_id,
+                    "url": expired_url,
+                    "secret_headers": bearer_header("api_token"),
+                }),
+            );
+            replies.push(req.clone());
+            refused_reply = req;
+            inside.push(handle, "books", json!({ "url": seed_url }));
+            json!({ "result": {} })
+        },
+    );
+    replies.push(finished.clone());
+    assert_eq!(
+        finished["result"]["lifecycle"],
+        json!("finished"),
+        "{finished}"
+    );
+    let (rest, stderr) = engine.finish_with_stderr();
+    replies.extend(rest);
+
+    assert_eq!(
+        refused_reply["error"]["data"]["code"],
+        json!("secret_input_refused"),
+        "first-hop secret page.request over tls.accept_invalid_certs must fail closed on {tier}: {refused_reply}"
+    );
+    assert_eq!(
+        refused_reply["error"]["data"]["reason"],
+        json!("invalid_certificate_exception"),
+        "{refused_reply}"
+    );
+    assert!(
+        requests_for(&proving_ground, EXPIRED_CERT_HOST, "/").is_empty(),
+        "expired.certificates.test must receive zero requests on {tier}"
+    );
+    assert!(
+        canaries.sightings(&proving_ground).unwrap().is_empty(),
+        "zero secret canaries may reach the wire over an invalid-certificate exception on {tier}"
     );
     let excluded = chrome_for_testing_files(&cache);
     assert_no_canary_leaks(&canaries, &env, Some(&excluded), &replies, &stderr);

@@ -377,6 +377,17 @@ struct Executable {
     pinned_major: Option<u32>,
 }
 
+impl Executable {
+    fn installed(path: PathBuf, kind: &'static str) -> Self {
+        Self {
+            path,
+            held: None,
+            kind,
+            pinned_major: None,
+        }
+    }
+}
+
 /// The browser's executable, the build it holds while it runs, and its
 /// kind, as `goodfetch.browser.running`'s `browser` label names it: the
 /// pinned release's headless shell under `browser.headless_shell`, which
@@ -409,12 +420,7 @@ async fn executable(
             .owner()
             .blocking(move || resolve_installed_executable(browser, &roots))
             .await?;
-        return Ok(Executable {
-            path,
-            held: None,
-            kind: browser.as_str(),
-            pinned_major: None,
-        });
+        return Ok(Executable::installed(path, browser.as_str()));
     }
     let choice = get_or_default::<Option<&str>>(
         on.settings().map(RunSettings::resolved),
@@ -480,12 +486,7 @@ async fn executable(
             )
             .await
             .map_err(|error| error.to_call_error())?;
-            Ok(Executable {
-                path,
-                held: None,
-                kind: "chromium",
-                pinned_major: None,
-            })
+            Ok(Executable::installed(path, "chromium"))
         }
     }
 }

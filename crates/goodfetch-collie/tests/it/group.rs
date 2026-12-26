@@ -127,16 +127,27 @@ fn home() -> TestEnv {
 }
 
 /// Tests that reuse a peer address need it to stay free while the peer is down.
-/// Linux routes all of 127/8 locally. Give each nextest process its own
-/// host away from localhost and the fixture aliases, still using port zero.
-/// Elsewhere keep localhost so the test needs no extra loopback aliases.
+/// Where Linux routes all of 127/8 locally, give each nextest process its
+/// own host away from localhost and the fixture aliases.
 fn restartable_peer_bind() -> String {
-    if cfg!(target_os = "linux") {
-        let [_, high, middle, low] = std::process::id().to_be_bytes();
-        let host = Ipv4Addr::new(127, high | 0x80, middle, low);
-        SocketAddr::from((host, 0)).to_string()
-    } else {
-        LOCAL_PEER.to_owned()
+    if !cfg!(target_os = "linux") {
+        return LOCAL_PEER.to_owned();
+    }
+    let [_, high, middle, low] = std::process::id().to_be_bytes();
+    let host = Ipv4Addr::new(127, high | 0x80, middle, low);
+    let bind = SocketAddr::from((host, 0));
+
+    // Some network namespaces have only 127.0.0.1. Probe the host alone.
+    // The Daemon still chooses the port and must reclaim it on restart.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the test checks its own loopback address outside the engine (ADR 0060)"
+    )]
+    let probe = std::net::TcpListener::bind(bind).map(drop);
+    match probe {
+        Ok(()) => bind.to_string(),
+        Err(error) if error.kind() == std::io::ErrorKind::AddrNotAvailable => LOCAL_PEER.to_owned(),
+        Err(error) => panic!("checking the peer listener address {host}: {error}"),
     }
 }
 

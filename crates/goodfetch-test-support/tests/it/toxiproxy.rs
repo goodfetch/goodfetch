@@ -36,7 +36,10 @@ pub(crate) fn echo() -> SocketAddr {
     let listener = TcpListener::bind((LOOPBACK, 0)).unwrap();
     let address = listener.local_addr().unwrap();
     std::thread::spawn(move || {
-        for stream in listener.incoming().map_while(Result::ok) {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else {
+                continue;
+            };
             std::thread::spawn(move || -> io::Result<()> {
                 let mut writer = stream.try_clone()?;
                 for line in BufReader::new(stream).lines() {
@@ -50,10 +53,13 @@ pub(crate) fn echo() -> SocketAddr {
 }
 
 /// What a line sent to `address` meets.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reach {
     /// The connection is refused.
     Refused,
+    /// The connection closed or reset before answering (transient during
+    /// Toxiproxy `cut`/`heal` listener transitions).
+    Closed,
     /// The line comes back within the wait.
     Answered,
     /// Nothing comes back within the wait.
@@ -69,9 +75,20 @@ pub(crate) fn reach(address: SocketAddr, wait: Duration) -> Reach {
         Err(error) => panic!("connecting to {address} failed otherwise than refused: {error}"),
     };
     stream.set_read_timeout(Some(wait)).unwrap();
-    writeln!(&stream, "ping").unwrap();
+    if let Err(error) = writeln!(&stream, "ping") {
+        if matches!(
+            error.kind(),
+            io::ErrorKind::BrokenPipe
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+        ) {
+            return Reach::Closed;
+        }
+        panic!("writing to {address} failed: {error}");
+    }
     let mut line = String::new();
     match BufReader::new(&stream).read_line(&mut line) {
+        Ok(0) => Reach::Closed,
         Ok(_) if line == "ping\n" => Reach::Answered,
         Ok(_) => panic!("{address} answered {line:?}, not the line sent"),
         Err(error)
@@ -82,7 +99,31 @@ pub(crate) fn reach(address: SocketAddr, wait: Duration) -> Reach {
         {
             Reach::Silent
         }
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::UnexpectedEof
+            ) =>
+        {
+            Reach::Closed
+        }
         Err(error) => panic!("reading from {address} failed: {error}"),
+    }
+}
+
+/// Polls [`reach`] until `expected` is observed or `deadline` passes,
+/// absorbing transient states while Toxiproxy finishes tearing down or
+/// reopening a proxy listener after `cut` or `heal`.
+pub(crate) fn wait_until_reach(address: SocketAddr, expected: Reach, deadline: Duration) -> Reach {
+    let started = Instant::now();
+    loop {
+        let observed = reach(address, deadline);
+        if observed == expected || started.elapsed() >= deadline {
+            return observed;
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -102,10 +143,16 @@ fn a_cut_proxy_refuses_connections_until_healed() {
     assert_eq!(reach(proxy, ANSWER_DEADLINE), Reach::Answered);
 
     toxiproxy.cut("store").unwrap();
-    assert_eq!(reach(proxy, ANSWER_DEADLINE), Reach::Refused);
+    assert_eq!(
+        wait_until_reach(proxy, Reach::Refused, ANSWER_DEADLINE),
+        Reach::Refused
+    );
 
     toxiproxy.heal("store").unwrap();
-    assert_eq!(reach(proxy, ANSWER_DEADLINE), Reach::Answered);
+    assert_eq!(
+        wait_until_reach(proxy, Reach::Answered, ANSWER_DEADLINE),
+        Reach::Answered
+    );
 }
 
 #[test]
@@ -133,7 +180,10 @@ fn a_partitioned_proxy_drops_data_until_healed() {
     assert_eq!(reach(proxy, SILENCE), Reach::Silent);
 
     toxiproxy.heal("peer").unwrap();
-    assert_eq!(reach(proxy, ANSWER_DEADLINE), Reach::Answered);
+    assert_eq!(
+        wait_until_reach(proxy, Reach::Answered, ANSWER_DEADLINE),
+        Reach::Answered
+    );
 }
 
 #[test]

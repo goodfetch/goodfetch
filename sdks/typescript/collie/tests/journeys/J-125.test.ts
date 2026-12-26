@@ -281,7 +281,7 @@ test(
       });
 
       await run.step(STEP_PROGRAM, async () => {
-        const url = `wss://localhost:${String(port)}`;
+        const url = `wss://${host}:${String(port)}`;
         const collie = await Collie.connect({
           engine: { url, token: PROGRAM_TOKEN },
           env: {},
@@ -297,7 +297,7 @@ test(
       });
 
       await run.step(STEP_REFUSALS, async () => {
-        const url = `wss://localhost:${String(port)}`;
+        const url = `wss://${host}:${String(port)}`;
         let sdkRefused = false;
         try {
           const bad = await Collie.connect({ engine: { url, token: "" }, env: {} });

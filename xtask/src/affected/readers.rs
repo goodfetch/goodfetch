@@ -27,10 +27,12 @@
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::Result;
+use proc_macro2::{TokenStream, TokenTree};
+use syn::visit::{self, Visit};
 
 use super::selection::{TESTS_FOLDER, needs_no_tests, tests_folder};
 use super::{ChangedParts, RepoPath, WorkspaceMembers};
@@ -332,8 +334,16 @@ struct TestsSegment<'a> {
 }
 
 /// Extracts every valid `tests` path segment from `code` once per file.
-fn parse_tests_segments(code: &str, prose: bool) -> Vec<TestsSegment<'_>> {
+/// For Rust `.rs` files (`rust_source = Some(raw)`), bare `"tests"` string
+/// literals are skipped only when the parsed `syn` AST proves every bare
+/// `"tests"` literal in the file is an exclusion conjunct of a safe `if` guard.
+fn parse_tests_segments<'a>(
+    code: &'a str,
+    prose: bool,
+    rust_source: Option<&str>,
+) -> Vec<TestsSegment<'a>> {
     let mut segments = Vec::new();
+    let mut safe_rust_bare_tests: Option<bool> = None;
     let quoted = |c: Option<char>| c.is_some_and(|c| QUOTES.contains(&c));
     for (start, _) in code.match_indices(TESTS_FOLDER) {
         let before = &code[..start];
@@ -347,6 +357,14 @@ fn parse_tests_segments(code: &str, prose: bool) -> Vec<TestsSegment<'_>> {
             || next == Some('/')
             || (quoted(previous) && quoted(next));
         if !a_segment {
+            continue;
+        }
+        if previous == Some('"')
+            && next == Some('"')
+            && let Some(raw_source) = rust_source
+            && *safe_rust_bare_tests
+                .get_or_insert_with(|| all_bare_tests_literals_are_safe_rust_exclusions(raw_source))
+        {
             continue;
         }
         let line = before.rsplit('\n').next().unwrap_or_default();
@@ -388,6 +406,239 @@ fn parse_tests_segments(code: &str, prose: bool) -> Vec<TestsSegment<'_>> {
         });
     }
     segments
+}
+
+const QUOTED_TESTS: [&str; 3] = ["\"tests\"", "'tests'", "`tests`"];
+const DIVERGING_CALLEES: [&str; 5] = ["panic", "panic_any", "begin_panic", "abort", "exit"];
+
+/// Whether every bare `"tests"` literal in a Rust `.rs` source file is provably
+/// an exclusion conjunct (`name != "tests"` or `"tests" != name`) of an `if`
+/// statement with no `else` branch whose condition and body both fit a strict
+/// positive AST allowlist (pure `!=` / `&&` comparisons on simple paths/fields
+/// and plain non-diverging call statements with immutable arguments). Fails
+/// closed (`false`) on parse errors, shebangs, empty exclusion sets, diverging
+/// `use` aliases, verbatim/macro/attribute token streams mentioning `tests`,
+/// byte/C/raw string literals, embedded `"tests"` literals (including
+/// doctests), and every other construct.
+fn all_bare_tests_literals_are_safe_rust_exclusions(raw_source: &str) -> bool {
+    let Ok(file) = syn::parse_file(raw_source) else {
+        return false;
+    };
+    if file.shebang.is_some() {
+        return false;
+    }
+    let mut visitor = BareTestsVisitor::default();
+    visitor.visit_file(&file);
+    !visitor.safe_lit_addrs.is_empty() && !visitor.has_unexcluded_tests
+}
+
+#[derive(Default)]
+struct BareTestsVisitor {
+    safe_lit_addrs: BTreeSet<usize>,
+    has_unexcluded_tests: bool,
+}
+
+impl<'ast> Visit<'ast> for BareTestsVisitor {
+    fn visit_token_stream(&mut self, tokens: &'ast TokenStream) {
+        if tokens_mention_bare_tests(tokens) {
+            self.has_unexcluded_tests = true;
+        }
+    }
+
+    fn visit_use_rename(&mut self, rename: &'ast syn::UseRename) {
+        if DIVERGING_CALLEES.contains(&rename.ident.to_string().as_str()) {
+            self.has_unexcluded_tests = true;
+        }
+        visit::visit_use_rename(self, rename);
+    }
+
+    fn visit_expr_if(&mut self, expr_if: &'ast syn::ExprIf) {
+        if expr_if.else_branch.is_none()
+            && is_safe_exclusion_condition(&expr_if.cond)
+            && is_safe_exclusion_block(&expr_if.then_branch)
+        {
+            collect_safe_tests_literals(&expr_if.cond, &mut self.safe_lit_addrs);
+        }
+        visit::visit_expr_if(self, expr_if);
+    }
+
+    fn visit_lit(&mut self, lit: &'ast syn::Lit) {
+        match lit {
+            syn::Lit::ByteStr(byte_str)
+                if raw_or_bytes_mention_bare_tests(
+                    &byte_str.token().to_string(),
+                    &byte_str.value(),
+                ) =>
+            {
+                self.has_unexcluded_tests = true;
+            }
+            syn::Lit::CStr(c_str)
+                if raw_or_bytes_mention_bare_tests(
+                    &c_str.token().to_string(),
+                    c_str.value().as_bytes(),
+                ) =>
+            {
+                self.has_unexcluded_tests = true;
+            }
+            syn::Lit::Verbatim(verbatim) if verbatim.to_string().contains(TESTS_FOLDER) => {
+                self.has_unexcluded_tests = true;
+            }
+            _ => {}
+        }
+        visit::visit_lit(self, lit);
+    }
+
+    fn visit_lit_str(&mut self, lit: &'ast syn::LitStr) {
+        let addr = std::ptr::from_ref(lit).addr();
+        if !self.safe_lit_addrs.contains(&addr)
+            && raw_or_str_mentions_bare_tests(&lit.token().to_string(), &lit.value())
+        {
+            self.has_unexcluded_tests = true;
+        }
+    }
+}
+
+/// Positive AST allowlist for `if` conditions in safe `"tests"` exclusions:
+/// only `&&` conjunctions of `!=` comparisons over simple immutable values.
+fn is_safe_exclusion_condition(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Group(group) => is_safe_exclusion_condition(&group.expr),
+        syn::Expr::Paren(paren) => is_safe_exclusion_condition(&paren.expr),
+        syn::Expr::Binary(bin) => match bin.op {
+            syn::BinOp::And(_) => {
+                is_safe_exclusion_condition(&bin.left) && is_safe_exclusion_condition(&bin.right)
+            }
+            syn::BinOp::Ne(_) => {
+                is_simple_immutable_operand(&bin.left) && is_simple_immutable_operand(&bin.right)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Positive AST allowlist for `then_branch` blocks in safe `"tests"`
+/// exclusions: only non-empty plain call statements (`callee(args...)`) with a
+/// non-diverging path callee and simple immutable arguments.
+fn is_safe_exclusion_block(block: &syn::Block) -> bool {
+    !block.stmts.is_empty()
+        && block.stmts.iter().all(|stmt| match stmt {
+            syn::Stmt::Expr(syn::Expr::Call(call), _) => {
+                is_safe_call_callee(&call.func) && call.args.iter().all(is_simple_immutable_operand)
+            }
+            _ => false,
+        })
+}
+
+fn is_safe_call_callee(expr: &syn::Expr) -> bool {
+    let syn::Expr::Path(expr_path) = expr else {
+        return false;
+    };
+    expr_path.qself.is_none()
+        && expr_path
+            .path
+            .segments
+            .last()
+            .is_some_and(|segment| !DIVERGING_CALLEES.contains(&segment.ident.to_string().as_str()))
+}
+
+fn is_simple_immutable_operand(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Group(group) => is_simple_immutable_operand(&group.expr),
+        syn::Expr::Paren(paren) => is_simple_immutable_operand(&paren.expr),
+        syn::Expr::Path(expr_path) => expr_path.qself.is_none(),
+        syn::Expr::Field(field) => is_simple_immutable_operand(&field.base),
+        syn::Expr::Reference(reference) => {
+            reference.mutability.is_none() && is_simple_immutable_operand(&reference.expr)
+        }
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(_),
+            ..
+        }) => true,
+        _ => false,
+    }
+}
+
+/// Collects the addresses of exact `"tests"` `LitStr` nodes appearing as a
+/// top-level `&&` conjunct of `!=` in an `if` condition, unwrapping only
+/// grouping/parentheses around `&&` or `!=`.
+fn collect_safe_tests_literals(expr: &syn::Expr, safe_lit_addrs: &mut BTreeSet<usize>) {
+    match expr {
+        syn::Expr::Group(group) => collect_safe_tests_literals(&group.expr, safe_lit_addrs),
+        syn::Expr::Paren(paren) => collect_safe_tests_literals(&paren.expr, safe_lit_addrs),
+        syn::Expr::Binary(bin) => match bin.op {
+            syn::BinOp::And(_) => {
+                collect_safe_tests_literals(&bin.left, safe_lit_addrs);
+                collect_safe_tests_literals(&bin.right, safe_lit_addrs);
+            }
+            syn::BinOp::Ne(_) => {
+                if let Some(lit) = bare_tests_lit(&bin.left) {
+                    safe_lit_addrs.insert(std::ptr::from_ref(lit).addr());
+                } else if let Some(lit) = bare_tests_lit(&bin.right) {
+                    safe_lit_addrs.insert(std::ptr::from_ref(lit).addr());
+                }
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+fn bare_tests_lit(expr: &syn::Expr) -> Option<&syn::LitStr> {
+    match expr {
+        syn::Expr::Group(group) => bare_tests_lit(&group.expr),
+        syn::Expr::Paren(paren) => bare_tests_lit(&paren.expr),
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(lit),
+            ..
+        }) if lit.value() == TESTS_FOLDER => Some(lit),
+        _ => None,
+    }
+}
+
+fn raw_or_str_mentions_bare_tests(raw: &str, value: &str) -> bool {
+    raw_mentions_quoted_tests(raw) || str_mentions_bare_tests(value)
+}
+
+fn raw_or_bytes_mention_bare_tests(raw: &str, bytes: &[u8]) -> bool {
+    raw_mentions_quoted_tests(raw) || bytes_mention_bare_tests(bytes)
+}
+
+fn raw_mentions_quoted_tests(raw: &str) -> bool {
+    QUOTED_TESTS.iter().any(|quoted| raw.contains(quoted))
+}
+
+fn str_mentions_bare_tests(value: &str) -> bool {
+    value == TESTS_FOLDER
+        || raw_mentions_quoted_tests(value)
+        || QUOTES.iter().any(|quote| {
+            value
+                .strip_prefix(TESTS_FOLDER)
+                .is_some_and(|rest| rest.starts_with(*quote))
+                || value
+                    .strip_suffix(TESTS_FOLDER)
+                    .is_some_and(|rest| rest.ends_with(*quote))
+        })
+}
+
+fn bytes_mention_bare_tests(bytes: &[u8]) -> bool {
+    bytes == TESTS_FOLDER.as_bytes()
+        || std::str::from_utf8(bytes).map_or_else(
+            |_| {
+                bytes
+                    .windows(TESTS_FOLDER.len())
+                    .any(|window| window == TESTS_FOLDER.as_bytes())
+            },
+            str_mentions_bare_tests,
+        )
+}
+
+fn tokens_mention_bare_tests(tokens: &TokenStream) -> bool {
+    tokens.clone().into_iter().any(|tree| match tree {
+        TokenTree::Group(group) => tokens_mention_bare_tests(&group.stream()),
+        TokenTree::Literal(literal) => literal.to_string().contains(TESTS_FOLDER),
+        TokenTree::Ident(_) | TokenTree::Punct(_) => false,
+    })
 }
 
 /// Extracts quoted glob literals around `tests` at `start` along with their
@@ -528,10 +779,13 @@ pub(crate) fn tests_read_elsewhere(
         if !code.contains(TESTS_FOLDER) {
             continue;
         }
-        let prose = Path::new(file.as_str())
+        let ext = Path::new(file.as_str())
             .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("md"));
-        let segments = parse_tests_segments(&code, prose);
+            .and_then(|extension| extension.to_str())
+            .unwrap_or_default();
+        let prose = ext.eq_ignore_ascii_case("md");
+        let rust_source = ext.eq_ignore_ascii_case("rs").then_some(text.as_str());
+        let segments = parse_tests_segments(&code, prose, rust_source);
         if segments.is_empty() {
             continue;
         }

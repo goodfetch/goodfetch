@@ -5301,9 +5301,10 @@ fn step_that_dirties_worktree_fails_immediately_names_files_and_does_not_record_
     let workspace = Workspace::from_fixture("empty");
     init_clean_git_fixture(&workspace);
     let stand_in = stand_in_just(&workspace);
-    // Reuse the concurrent non-Cargo docs steps in `Stage::QuickAndLint`
-    // (`R-7`, #4529) so `lint` runs alone in Stage 2 and its dirty worktree
-    // cannot race an unrelated `docs-site-build` `_gate-record` call.
+    // Reuse all other Stage 2 (`Stage::QuickAndLint`) siblings in `Form::Quick`
+    // so `lint` runs strictly alone in Stage 2 (leaving only downstream `quick`
+    // skipped after the dirty halt) and its dirty worktree cannot race any
+    // sibling's `_gate-record` call (`R-7`, #4529).
     let dirty_plan = plan(
         &workspace,
         "earlier",
@@ -5311,6 +5312,10 @@ fn step_that_dirties_worktree_fails_immediately_names_files_and_does_not_record_
         "-",
         "-",
         &[
+            ("cross-compile", "reuse", "-", "green earlier"),
+            ("counts-fast", "reuse", "-", "green earlier"),
+            ("journeys-tasks", "reuse", "-", "green earlier"),
+            ("codegen-tests", "reuse", "-", "green earlier"),
             ("docs-site-build", "reuse", "-", "green earlier"),
             ("docs-site-links", "reuse", "-", "green earlier"),
         ],

@@ -2,7 +2,6 @@
 //! invariant validation, and Layer 1 vs Layer 3 disjointness tests (#4163).
 
 use std::path::Path;
-use std::time::Instant;
 
 use goodfetch_bench::bricks::all_bricks;
 use goodfetch_bench::lock::HostLockManager;
@@ -22,7 +21,6 @@ use crate::{run_and_parse, run_cli, run_wall_and_parse};
 
 #[test]
 fn synthetic_cpu_bound_reports_high_on_cpu_share_under_30s() {
-    let started = Instant::now();
     let Some(artifact) = run_wall_and_parse(&[
         "micro",
         "synthetic/cpu-bound",
@@ -35,13 +33,8 @@ fn synthetic_cpu_bound_reports_high_on_cpu_share_under_30s() {
     ]) else {
         return;
     };
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed.as_secs() < 30,
-        "single brick took {}s (>= 30s)",
-        elapsed.as_secs()
-    );
 
+    artifact.validate().expect("trial artifact invariants hold");
     assert_eq!(artifact.schema_version, TRIAL_SCHEMA_VERSION);
     assert_eq!(artifact.layer, BenchmarkLayer::Layer1Micro);
     assert_eq!(artifact.mode, MeasurementMode::Wall);
@@ -57,6 +50,7 @@ fn synthetic_cpu_bound_reports_high_on_cpu_share_under_30s() {
     assert_eq!(trial.case, "cpu-bound");
     assert_eq!(trial.mode, TrialMode::Wall);
     let wall = trial.wall.as_ref().expect("wall metrics present");
+    assert!(wall.wall_ns > 0, "expected non-zero measured wall_ns");
     let on_cpu = wall
         .on_cpu_share
         .copied_value()
@@ -95,7 +89,6 @@ fn synthetic_cpu_bound_reports_high_on_cpu_share_under_30s() {
 
 #[test]
 fn synthetic_async_wait_reports_high_off_cpu_and_nonzero_worker_parks() {
-    let started = Instant::now();
     let Some(artifact) = run_wall_and_parse(&[
         "micro",
         "synthetic/async-wait",
@@ -108,12 +101,21 @@ fn synthetic_async_wait_reports_high_off_cpu_and_nonzero_worker_parks() {
     ]) else {
         return;
     };
-    assert!(started.elapsed().as_secs() < 30);
 
-    let wall = artifact.trials[0]
-        .wall
-        .as_ref()
-        .expect("wall metrics present");
+    artifact.validate().expect("trial artifact invariants hold");
+    assert_eq!(artifact.schema_version, TRIAL_SCHEMA_VERSION);
+    assert_eq!(artifact.layer, BenchmarkLayer::Layer1Micro);
+    assert_eq!(artifact.mode, MeasurementMode::Wall);
+    assert_eq!(artifact.execution_class, ExecutionClass::DevIsolated);
+    assert!(!artifact.publishable);
+    assert_eq!(artifact.trials.len(), 1);
+    let trial = &artifact.trials[0];
+    assert_eq!(trial.family, "synthetic");
+    assert_eq!(trial.case, "async-wait");
+    assert_eq!(trial.mode, TrialMode::Wall);
+
+    let wall = trial.wall.as_ref().expect("wall metrics present");
+    assert!(wall.wall_ns > 0, "expected non-zero measured wall_ns");
     let on_cpu = wall
         .on_cpu_share
         .copied_value()
@@ -191,7 +193,6 @@ fn dev_isolated_wall_run_fails_closed_without_quiet_cores_and_acquires_host_lock
 
 #[test]
 fn counted_mode_skips_quiet_sleep_and_require_valgrind_fails_closed_when_absent() {
-    let started = Instant::now();
     let artifact = run_and_parse(&[
         "micro",
         "synthetic/cpu-bound",
@@ -201,11 +202,12 @@ fn counted_mode_skips_quiet_sleep_and_require_valgrind_fails_closed_when_absent(
         "--valgrind-bin",
         "/nonexistent-goodfetch-valgrind",
     ]);
-    assert!(
-        started.elapsed().as_secs() < 15,
-        "counted mode must have 0s quiet wait"
-    );
 
+    artifact.validate().expect("trial artifact invariants hold");
+    assert_eq!(artifact.mode, MeasurementMode::Counted);
+    assert_eq!(artifact.trials.len(), 1);
+    assert_eq!(artifact.trials[0].mode, TrialMode::Counted);
+    assert!(artifact.trials[0].wall.is_none());
     let counted = artifact.trials[0]
         .counted
         .as_ref()

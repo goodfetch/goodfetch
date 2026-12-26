@@ -3021,6 +3021,7 @@ dependencies = [
  "goodfetch-schedule",
  "goodfetch-secret-providers",
  "goodfetch-test-client",
+ "goodfetch-test-lazyfs",
  "goodfetch-test-support",
  "goodfetch-workspace-hack",
  "gungraun",
@@ -3497,6 +3498,7 @@ dependencies = [
  "goodfetch-saved-file",
  "goodfetch-simulation",
  "goodfetch-sync",
+ "goodfetch-test-lazyfs",
  "goodfetch-test-support",
  "goodfetch-workspace-hack",
  "gungraun",
@@ -3735,6 +3737,7 @@ dependencies = [
  "goodfetch-sql-tab",
  "goodfetch-sync",
  "goodfetch-test-client",
+ "goodfetch-test-lazyfs",
  "goodfetch-test-support",
  "goodfetch-workspace-hack",
  "goodfetch-x402-wire",
@@ -4435,6 +4438,18 @@ dependencies = [
  "goodfetch-workspace-hack",
  "rusqlite",
  "serde_json",
+]
+
+[[package]]
+name = "goodfetch-test-lazyfs"
+version = "0.0.0"
+dependencies = [
+ "goodfetch-dev-workspace-hack",
+ "goodfetch-test-support",
+ "goodfetch-workspace-hack",
+ "libc",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

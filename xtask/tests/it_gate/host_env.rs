@@ -157,13 +157,14 @@ fn run_xtask_with_path(
         .unwrap()
 }
 
-fn record_and_close_quick_pass(
+fn record_and_close_step_pass(
     workspace: &Path,
     bin: &Path,
     base_path: &str,
     records: &str,
     head: &str,
     host_tag: &str,
+    step: &str,
 ) {
     let record = run_xtask_with_path(
         workspace,
@@ -181,7 +182,7 @@ fn record_and_close_quick_pass(
             "--now",
             "1800000000",
             "--step",
-            "quick",
+            step,
             "--status",
             "pass",
             "--host-tag",
@@ -213,6 +214,17 @@ fn record_and_close_quick_pass(
         "{}",
         String::from_utf8_lossy(&close.stderr)
     );
+}
+
+fn record_and_close_quick_pass(
+    workspace: &Path,
+    bin: &Path,
+    base_path: &str,
+    records: &str,
+    head: &str,
+    host_tag: &str,
+) {
+    record_and_close_step_pass(workspace, bin, base_path, records, head, host_tag, "quick");
 }
 
 #[test]
@@ -382,6 +394,10 @@ fn host_check_preserves_key_value_default_and_renders_secret_free_explain() {
         "{explain_out}"
     );
     assert!(explain_out.contains("mold --version"), "{explain_out}");
+    assert!(
+        !explain_out.contains("dpkg-query"),
+        "explain output must omit removed dpkg-query probe:\n{explain_out}"
+    );
     assert!(
         explain_out.contains("Shared quiet-share host lock:"),
         "{explain_out}"
@@ -566,5 +582,273 @@ fn nextest_no_pager_is_allowed_by_narrowing_guard_and_excluded_from_host_fingerp
         plan_host_tag("CI="),
         plan_host_tag("CI=\nNEXTEST_NO_PAGER=1"),
         "host fingerprint must match with and without NEXTEST_NO_PAGER=1"
+    );
+}
+
+#[test]
+fn host_fingerprint_preserves_reuse_across_dpkg_query_mutations_while_mold_still_invalidates() {
+    let workspace = crate::affected::repository();
+    let records_dir = tempfile::tempdir().unwrap();
+    let records = records_dir
+        .path()
+        .join("gate-runs")
+        .to_string_lossy()
+        .into_owned();
+    let target = records_dir
+        .path()
+        .join("target")
+        .to_string_lossy()
+        .into_owned();
+
+    let bin_v1 = tempfile::tempdir().unwrap();
+    write_executable(
+        &bin_v1.path().join("mold"),
+        "#!/usr/bin/env bash\necho 'mold 2.35.0 (compatible with GNU ld)'\n",
+    );
+    write_executable(
+        &bin_v1.path().join("dpkg-query"),
+        "#!/usr/bin/env bash\nprintf 'libc6=2.43-2ubuntu2.7\\nlibexpat1=2.7.1-1\\nvalgrind=1:3.25.0-1\\n'\n",
+    );
+
+    let bin_dpkg_mutated = tempfile::tempdir().unwrap();
+    write_executable(
+        &bin_dpkg_mutated.path().join("mold"),
+        "#!/usr/bin/env bash\necho 'mold 2.35.0 (compatible with GNU ld)'\n",
+    );
+    write_executable(
+        &bin_dpkg_mutated.path().join("dpkg-query"),
+        "#!/usr/bin/env bash\nprintf 'libc6=2.43-2ubuntu2.8\\nlibexpat1=2.7.1-2\\nperl=5.40.1-1\\nvalgrind=1:3.25.1-1\\n'\n",
+    );
+
+    let bin_mold_mutated = tempfile::tempdir().unwrap();
+    write_executable(
+        &bin_mold_mutated.path().join("mold"),
+        "#!/usr/bin/env bash\necho 'mold 2.36.0 (compatible with GNU ld)'\n",
+    );
+    write_executable(
+        &bin_mold_mutated.path().join("dpkg-query"),
+        "#!/usr/bin/env bash\nprintf 'libc6=2.43-2ubuntu2.8\\nlibexpat1=2.7.1-2\\nperl=5.40.1-1\\nvalgrind=1:3.25.1-1\\n'\n",
+    );
+
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let plan_args = [
+        "gate",
+        "plan",
+        "--records",
+        &records,
+        "--now",
+        "1800000000",
+        "--target-dir",
+        &target,
+        "--environment",
+        "CI=",
+        "--form",
+        "quick",
+    ];
+    let first = run_xtask_with_path(workspace.path(), bin_v1.path(), &base_path, &plan_args);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_stdout = String::from_utf8_lossy(&first.stdout);
+    let head = first_stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("head="))
+        .unwrap()
+        .to_owned();
+    let host_tag = first_stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("host.tag="))
+        .unwrap()
+        .to_owned();
+
+    record_and_close_quick_pass(
+        workspace.path(),
+        bin_v1.path(),
+        &base_path,
+        &records,
+        &head,
+        &host_tag,
+    );
+
+    // Mutating `dpkg-query` output (even for libc6/valgrind/libexpat1) must
+    // preserve the host fingerprint and reuse `quick`.
+    let after_dpkg = run_xtask_with_path(
+        workspace.path(),
+        bin_dpkg_mutated.path(),
+        &base_path,
+        &plan_args,
+    );
+    assert!(
+        after_dpkg.status.success(),
+        "{}",
+        String::from_utf8_lossy(&after_dpkg.stderr)
+    );
+    let after_dpkg_stdout = String::from_utf8_lossy(&after_dpkg.stdout);
+    assert!(
+        after_dpkg_stdout.contains("quick.action=reuse\n"),
+        "dpkg-query mutation must preserve reuse:\n{after_dpkg_stdout}"
+    );
+
+    // Changing `mold --version` must still invalidate the host fingerprint.
+    let after_mold = run_xtask_with_path(
+        workspace.path(),
+        bin_mold_mutated.path(),
+        &base_path,
+        &plan_args,
+    );
+    assert!(after_mold.status.success());
+    let after_mold_stdout = String::from_utf8_lossy(&after_mold.stdout);
+    assert!(
+        after_mold_stdout.contains("quick.action=run\n"),
+        "mold version change must still invalidate host fingerprint:\n{after_mold_stdout}"
+    );
+}
+
+#[test]
+fn host_fingerprint_invalidates_lint_reuse_when_shellcheck_changes_while_dpkg_query_preserves_reuse()
+ {
+    let workspace = crate::affected::repository();
+    workspace.write(
+        "ci/quality-register.toml",
+        br#"version = 1
+
+[[row]]
+id = "F1.file_opens"
+path = "F1"
+family = "B1"
+unit = "pages"
+metric = "files opened per page"
+tier = "enforced"
+runs_at = "counts_fast"
+scaling = "marginal_slope"
+contract = { max = 0, text = "0" }
+today = { value = 0 }
+tolerance = 0
+checked_by = "`just counts --fast`"
+"#,
+    );
+    workspace.write("quarantine.toml", b"");
+    crate::affected::commit_all(&workspace, "Add minimal register and quarantine files");
+    let records_dir = tempfile::tempdir().unwrap();
+    let records = records_dir
+        .path()
+        .join("gate-runs")
+        .to_string_lossy()
+        .into_owned();
+    let target = records_dir
+        .path()
+        .join("target")
+        .to_string_lossy()
+        .into_owned();
+
+    let bin_v1 = tempfile::tempdir().unwrap();
+    write_executable(
+        &bin_v1.path().join("shellcheck"),
+        "#!/usr/bin/env bash\necho 'ShellCheck - shell script analysis tool'\necho 'version: 0.9.0'\n",
+    );
+    write_executable(
+        &bin_v1.path().join("dpkg-query"),
+        "#!/usr/bin/env bash\nprintf 'libc6=2.43-2ubuntu2.7\\nlibexpat1=2.7.1-1\\n'\n",
+    );
+
+    let bin_dpkg_mutated = tempfile::tempdir().unwrap();
+    write_executable(
+        &bin_dpkg_mutated.path().join("shellcheck"),
+        "#!/usr/bin/env bash\necho 'ShellCheck - shell script analysis tool'\necho 'version: 0.9.0'\n",
+    );
+    write_executable(
+        &bin_dpkg_mutated.path().join("dpkg-query"),
+        "#!/usr/bin/env bash\nprintf 'libc6=2.43-2ubuntu2.8\\nlibexpat1=2.7.1-2\\ncurl=8.12.1-1\\n'\n",
+    );
+
+    let bin_shellcheck_upgraded = tempfile::tempdir().unwrap();
+    write_executable(
+        &bin_shellcheck_upgraded.path().join("shellcheck"),
+        "#!/usr/bin/env bash\necho 'ShellCheck - shell script analysis tool'\necho 'version: 0.11.0'\n",
+    );
+    write_executable(
+        &bin_shellcheck_upgraded.path().join("dpkg-query"),
+        "#!/usr/bin/env bash\nprintf 'libc6=2.43-2ubuntu2.8\\nlibexpat1=2.7.1-2\\ncurl=8.12.1-1\\n'\n",
+    );
+
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let plan_args = [
+        "gate",
+        "plan",
+        "--records",
+        &records,
+        "--now",
+        "1800000000",
+        "--target-dir",
+        &target,
+        "--environment",
+        "CI=",
+        "--form",
+        "quick",
+    ];
+    let first = run_xtask_with_path(workspace.path(), bin_v1.path(), &base_path, &plan_args);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_stdout = String::from_utf8_lossy(&first.stdout);
+    let head = first_stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("head="))
+        .unwrap()
+        .to_owned();
+    let host_tag = first_stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("host.tag="))
+        .unwrap()
+        .to_owned();
+
+    record_and_close_step_pass(
+        workspace.path(),
+        bin_v1.path(),
+        &base_path,
+        &records,
+        &head,
+        &host_tag,
+        "lint",
+    );
+
+    // Mutating `dpkg-query` output must still preserve `lint` reuse.
+    let after_dpkg = run_xtask_with_path(
+        workspace.path(),
+        bin_dpkg_mutated.path(),
+        &base_path,
+        &plan_args,
+    );
+    assert!(
+        after_dpkg.status.success(),
+        "{}",
+        String::from_utf8_lossy(&after_dpkg.stderr)
+    );
+    let after_dpkg_stdout = String::from_utf8_lossy(&after_dpkg.stdout);
+    assert!(
+        after_dpkg_stdout.contains("lint.action=reuse\n"),
+        "dpkg-query mutation must preserve lint reuse:\n{after_dpkg_stdout}"
+    );
+
+    // Upgrading `shellcheck --version` must invalidate the host fingerprint and force `lint` rerun.
+    let after_shellcheck = run_xtask_with_path(
+        workspace.path(),
+        bin_shellcheck_upgraded.path(),
+        &base_path,
+        &plan_args,
+    );
+    assert!(
+        after_shellcheck.status.success(),
+        "{}",
+        String::from_utf8_lossy(&after_shellcheck.stderr)
+    );
+    let after_shellcheck_stdout = String::from_utf8_lossy(&after_shellcheck.stdout);
+    assert!(
+        after_shellcheck_stdout.contains("lint.action=run\n"),
+        "shellcheck version change must invalidate lint reuse:\n{after_shellcheck_stdout}"
     );
 }

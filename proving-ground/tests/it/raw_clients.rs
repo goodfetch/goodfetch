@@ -433,3 +433,131 @@ fn outcome_of(error: &h2::Error) -> Http2Outcome {
             .map_or(Http2Outcome::GoneAway(None), Http2Outcome::Reset)
     }
 }
+
+/// One raw HTTP/2 frame read from [`RawHttp2`].
+pub(crate) struct RawHttp2Frame {
+    pub(crate) kind: u8,
+    pub(crate) flags: u8,
+    pub(crate) stream: u32,
+    pub(crate) payload: Vec<u8>,
+}
+
+/// A frame-level TLS+HTTP/2 test client that lets tests control exact frame
+/// interleaving and `PING(ACK)` timing without `h2`'s automatic framing.
+pub(crate) struct RawHttp2 {
+    stream: StreamOwned<ClientConnection, TcpStream>,
+    encoder: loona_hpack::Encoder<'static>,
+    decoder: loona_hpack::Decoder<'static>,
+    authority: String,
+}
+
+impl RawHttp2 {
+    pub(crate) const DATA: u8 = 0x0;
+    pub(crate) const HEADERS: u8 = 0x1;
+    pub(crate) const RST_STREAM: u8 = 0x3;
+    pub(crate) const SETTINGS: u8 = 0x4;
+    pub(crate) const PING: u8 = 0x6;
+    pub(crate) const WINDOW_UPDATE: u8 = 0x8;
+
+    pub(crate) const END_STREAM: u8 = 0x1;
+    pub(crate) const ACK: u8 = 0x1;
+    pub(crate) const END_HEADERS: u8 = 0x4;
+
+    /// Connects over TLS with ALPN `h2`, exchanges the client preface and
+    /// initial `SETTINGS`, and sets a 5 s read timeout so regressions fail fast.
+    pub(crate) fn connect(proving_ground: &ProvingGround, host: &str) -> Self {
+        let mut stream = connect(proving_ground, host, trusting(proving_ground, &["h2"]));
+        stream
+            .sock
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .expect("read timeout");
+        stream
+            .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+            .expect("client preface");
+        let mut client = Self {
+            stream,
+            encoder: loona_hpack::Encoder::new(),
+            decoder: loona_hpack::Decoder::new(),
+            authority: format!("{host}:{}", proving_ground.port()),
+        };
+        client.send_frame(Self::SETTINGS, 0, 0, &[]);
+        loop {
+            let frame = client.read_frame();
+            if frame.kind == Self::SETTINGS && frame.flags & Self::ACK == 0 {
+                client.send_frame(Self::SETTINGS, Self::ACK, 0, &[]);
+                break;
+            }
+        }
+        client
+    }
+
+    pub(crate) fn send_frame(&mut self, kind: u8, flags: u8, stream: u32, payload: &[u8]) {
+        let length = u32::try_from(payload.len())
+            .expect("frame length")
+            .to_be_bytes();
+        let mut bytes = Vec::with_capacity(9 + payload.len());
+        bytes.extend_from_slice(&length[1..]);
+        bytes.push(kind);
+        bytes.push(flags);
+        bytes.extend_from_slice(&stream.to_be_bytes());
+        bytes.extend_from_slice(payload);
+        self.stream.write_all(&bytes).expect("frame write");
+        self.stream.flush().expect("frame flush");
+    }
+
+    pub(crate) fn send_request_headers(
+        &mut self,
+        stream: u32,
+        method: &str,
+        path: &str,
+        end_stream: bool,
+    ) {
+        let block = self.encoder.encode(vec![
+            (b":method".as_slice(), method.as_bytes()),
+            (b":scheme".as_slice(), b"https".as_slice()),
+            (b":authority".as_slice(), self.authority.as_bytes()),
+            (b":path".as_slice(), path.as_bytes()),
+        ]);
+        let flags = Self::END_HEADERS | if end_stream { Self::END_STREAM } else { 0 };
+        self.send_frame(Self::HEADERS, flags, stream, &block);
+    }
+
+    pub(crate) fn read_frame(&mut self) -> RawHttp2Frame {
+        let mut header = [0_u8; 9];
+        self.stream.read_exact(&mut header).expect("frame header");
+        let length =
+            usize::from(header[0]) << 16 | usize::from(header[1]) << 8 | usize::from(header[2]);
+        let kind = header[3];
+        let flags = header[4];
+        let stream = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & 0x7fff_ffff;
+        let mut payload = vec![0_u8; length];
+        self.stream.read_exact(&mut payload).expect("frame payload");
+        RawHttp2Frame {
+            kind,
+            flags,
+            stream,
+            payload,
+        }
+    }
+
+    pub(crate) fn decode_status(&mut self, block: &[u8]) -> Option<u16> {
+        let fields = self.decoder.decode(block).expect("valid HPACK response");
+        fields.into_iter().find_map(|(name, value)| {
+            (name == b":status")
+                .then(|| std::str::from_utf8(&value).ok()?.parse::<u16>().ok())
+                .flatten()
+        })
+    }
+
+    /// Sends `GOAWAY(NO_ERROR)`, flushes TLS `close_notify`, shuts down our
+    /// write half, and drains the TCP socket to server EOF so server-side
+    /// delivery and observation records are guaranteed complete.
+    pub(crate) fn close_and_drain(mut self) {
+        self.send_frame(0x7, 0, 0, &[0_u8; 8]);
+        self.stream.conn.send_close_notify();
+        let _ = self.stream.flush();
+        let _ = self.stream.sock.shutdown(std::net::Shutdown::Write);
+        let mut trailing = [0_u8; 256];
+        while matches!(self.stream.sock.read(&mut trailing), Ok(read) if read > 0) {}
+    }
+}

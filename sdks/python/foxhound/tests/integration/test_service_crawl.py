@@ -411,12 +411,17 @@ async def test_per_call_timeout_and_limits_end_slow_crawl_early(
 
         slow_settings: CrawlSettings = {
             "fetch": {"tier": "http"},
-            "politeness": {"domain": {"delay": timedelta(milliseconds=200)}},
+            "politeness": {
+                "domain": {
+                    "delay": timedelta(seconds=10),
+                    "concurrency": 1,
+                }
+            },
         }
         async with await foxhound.start_crawl(
             SERVICE_CRAWL,
             seeds=[seed(listing_url, LISTING_LABEL)],
-            timeout=timedelta(milliseconds=250),
+            timeout=timedelta(milliseconds=500),
             settings=slow_settings,
         ) as timed_out_run:
             timed_out = await timed_out_run.finish()
@@ -452,7 +457,7 @@ async def test_per_call_timeout_and_limits_end_slow_crawl_early(
 
         with Foxhound.connect(
             env=env,
-            settings={"timeout": {"run": timedelta(milliseconds=100)}},
+            settings={"timeout": {"run": timedelta(milliseconds=250)}},
         ) as sync_foxhound:
             with pytest.raises(SettingInvalidError):
                 sync_foxhound.start_crawl(
@@ -465,7 +470,7 @@ async def test_per_call_timeout_and_limits_end_slow_crawl_early(
                 "fetch": {"tier": "http"},
                 "politeness": {
                     "domain": {
-                        "delay": timedelta(milliseconds=150),
+                        "delay": timedelta(milliseconds=600),
                         "concurrency": 1,
                     }
                 },

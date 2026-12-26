@@ -107,6 +107,176 @@ fn an_http2_stream_is_reset_after_its_headers_or_ended_by_its_connection() {
     assert_eq!(ended["end"], json!({ "kind": "connection_closed" }));
 }
 
+#[rstest::rstest]
+#[case::plain("/cut/late/reset")]
+#[case::cached("/cut/cached/late/reset")]
+fn a_late_http2_stream_reset_records_delivery_before_reset_on_ping_ack(#[case] path: &str) {
+    let proving_ground = ProvingGround::start(SEED);
+
+    let outcomes = raw_clients::http2(&proving_ground, HTTP2, &[path]);
+    assert!(
+        matches!(outcomes[..], [Http2Outcome::BodyCut { status: 200, .. }]),
+        "{path}: {outcomes:?}"
+    );
+    let delivery = &request_for(&proving_ground.observations(), HTTP2, path)["delivery"];
+    assert_eq!(
+        delivery["end"],
+        json!({ "kind": "stream_reset", "error_code": "INTERNAL_ERROR" }),
+        "{path}"
+    );
+    assert!(delivery["body_sent"].as_u64() < delivery["declared_length"].as_u64());
+}
+
+#[rstest::rstest]
+#[case::plain("/cut/late/reset")]
+#[case::cached("/cut/cached/late/reset")]
+fn a_late_http2_stream_reset_emits_ping_and_falls_back_without_ping_ack(#[case] path: &str) {
+    let proving_ground = ProvingGround::start(SEED);
+
+    let mut h2 = raw_clients::RawHttp2::connect(&proving_ground, HTTP2);
+    h2.send_request_headers(1, "GET", path, true);
+    let mut saw_headers = false;
+    let mut saw_data = false;
+    let mut saw_ping = false;
+    let reset_code = loop {
+        let frame = h2.read_frame();
+        match frame.kind {
+            raw_clients::RawHttp2::HEADERS if frame.stream == 1 => {
+                assert_eq!(h2.decode_status(&frame.payload), Some(200));
+                saw_headers = true;
+            }
+            raw_clients::RawHttp2::DATA if frame.stream == 1 => {
+                assert_ne!(frame.payload.len(), 0);
+                saw_data = true;
+            }
+            raw_clients::RawHttp2::PING if frame.flags & raw_clients::RawHttp2::ACK == 0 => {
+                assert!(
+                    saw_headers && saw_data,
+                    "{path}: server PING must follow HEADERS and partial DATA"
+                );
+                saw_ping = true;
+                // Intentionally do NOT reply with PING(ACK) to exercise fallback.
+            }
+            raw_clients::RawHttp2::RST_STREAM if frame.stream == 1 => {
+                assert_eq!(frame.payload.len(), 4);
+                break u32::from_be_bytes([
+                    frame.payload[0],
+                    frame.payload[1],
+                    frame.payload[2],
+                    frame.payload[3],
+                ]);
+            }
+            _ => {}
+        }
+    };
+    assert!(saw_ping, "{path}: expected Cut::LateStream to emit PING");
+    assert_eq!(reset_code, 0x2, "{path}: expected INTERNAL_ERROR");
+
+    let delivery = &request_for(&proving_ground.observations(), HTTP2, path)["delivery"];
+    assert_eq!(
+        delivery["end"],
+        json!({ "kind": "stream_reset", "error_code": "INTERNAL_ERROR" }),
+        "{path}"
+    );
+    assert!(delivery["body_sent"].as_u64() < delivery["declared_length"].as_u64());
+}
+
+#[test]
+fn an_interleaved_stream_during_a_late_http2_stream_reset_is_not_dropped() {
+    let proving_ground = ProvingGround::start(SEED);
+    let mut h2 = raw_clients::RawHttp2::connect(&proving_ground, HTTP2);
+
+    // Open Stream 1 (POST /target, awaiting DATA) and Stream 3 (/cut/late/reset).
+    h2.send_request_headers(1, "POST", "/target", false);
+    h2.send_request_headers(3, "GET", "/cut/late/reset", true);
+
+    let mut saw_s3_headers = false;
+    let mut saw_s3_data = false;
+    let ping_cookie = loop {
+        let frame = h2.read_frame();
+        match frame.kind {
+            raw_clients::RawHttp2::HEADERS if frame.stream == 3 => {
+                assert_eq!(h2.decode_status(&frame.payload), Some(200));
+                saw_s3_headers = true;
+            }
+            raw_clients::RawHttp2::DATA if frame.stream == 3 => {
+                saw_s3_data = true;
+            }
+            raw_clients::RawHttp2::PING if frame.flags & raw_clients::RawHttp2::ACK == 0 => {
+                assert!(saw_s3_headers && saw_s3_data);
+                break frame.payload;
+            }
+            _ => {}
+        }
+    };
+
+    // While the server is parked in `Cut::LateStream` waiting on `PING(ACK)`,
+    // send Stream 1's `DATA|END_STREAM`, then acknowledge the `PING`.
+    h2.send_frame(
+        raw_clients::RawHttp2::DATA,
+        raw_clients::RawHttp2::END_STREAM,
+        1,
+        b"interleaved-post-body",
+    );
+    h2.send_frame(
+        raw_clients::RawHttp2::PING,
+        raw_clients::RawHttp2::ACK,
+        0,
+        &ping_cookie,
+    );
+
+    let mut s3_reset_code = None;
+    let mut s1_window_update = false;
+    let mut s1_status = None;
+    let mut s1_body = Vec::new();
+    let mut s1_end_stream = false;
+    while s3_reset_code.is_none() || !s1_end_stream {
+        let frame = h2.read_frame();
+        match frame.kind {
+            raw_clients::RawHttp2::RST_STREAM if frame.stream == 3 => {
+                assert_eq!(frame.payload.len(), 4);
+                s3_reset_code = Some(u32::from_be_bytes([
+                    frame.payload[0],
+                    frame.payload[1],
+                    frame.payload[2],
+                    frame.payload[3],
+                ]));
+            }
+            raw_clients::RawHttp2::WINDOW_UPDATE if frame.stream == 1 => {
+                s1_window_update = true;
+            }
+            raw_clients::RawHttp2::HEADERS if frame.stream == 1 => {
+                s1_status = h2.decode_status(&frame.payload);
+                if frame.flags & raw_clients::RawHttp2::END_STREAM != 0 {
+                    s1_end_stream = true;
+                }
+            }
+            raw_clients::RawHttp2::DATA if frame.stream == 1 => {
+                s1_body.extend_from_slice(&frame.payload);
+                if frame.flags & raw_clients::RawHttp2::END_STREAM != 0 {
+                    s1_end_stream = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    assert_eq!(s3_reset_code, Some(0x2), "expected Stream 3 INTERNAL_ERROR");
+    assert!(s1_window_update, "expected Stream 1 WINDOW_UPDATE");
+    assert_eq!(s1_status, Some(200), "expected Stream 1 200 OK");
+    assert_ne!(s1_body.len(), 0, "expected non-empty Stream 1 body");
+    h2.close_and_drain();
+
+    let observations = proving_ground.observations();
+    let cut_delivery = &request_for(&observations, HTTP2, "/cut/late/reset")["delivery"];
+    assert_eq!(
+        cut_delivery["end"],
+        json!({ "kind": "stream_reset", "error_code": "INTERNAL_ERROR" })
+    );
+    let target_delivery = &request_for(&observations, HTTP2, "/target")["delivery"];
+    assert_eq!(target_delivery["end"], json!({ "kind": "complete" }));
+}
+
 #[test]
 fn a_gzip_body_stops_before_its_stream_ends() {
     let proving_ground = ProvingGround::start(SEED);

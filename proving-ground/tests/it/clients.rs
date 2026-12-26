@@ -19,6 +19,7 @@ use std::time::Duration;
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 /// A client configuration that trusts only `authority` (PEM) and offers
 /// `alpn`.
@@ -222,12 +223,21 @@ pub(crate) fn raw_tls(
         stream.read_to_end(&mut response).map(|_| response)
     });
     match outcome {
-        Ok(response) => Ok(Exchange {
-            response,
-            written: stream.sock.written,
-            read: stream.sock.read,
-            source: stream.sock.source(),
-        }),
+        Ok(response) => {
+            // `rustls` returns EOF from `read_to_end` on TLS `close_notify`,
+            // before the server's `Wire::poll_write` has necessarily finished
+            // recording those bytes and closed TCP via `poll_shutdown`. Drain
+            // the underlying socket to TCP EOF so every byte counted by `Wire`
+            // is visible to a subsequent `GET /observations`.
+            let mut trailing = [0_u8; 64];
+            while matches!(stream.sock.read(&mut trailing), Ok(read) if read > 0) {}
+            Ok(Exchange {
+                response,
+                written: stream.sock.written,
+                read: stream.sock.read,
+                source: stream.sock.source(),
+            })
+        }
         Err(error) => Err(*error
             .into_inner()
             .and_then(|inner| inner.downcast::<rustls::Error>().ok())
@@ -323,52 +333,78 @@ pub(crate) fn http2(
         let tcp = tokio::net::TcpStream::connect(address)
             .await
             .expect("the Proving ground accepts");
-        let name = ServerName::try_from(host.to_owned()).expect("a server name");
-        let tls = tokio_rustls::TlsConnector::from(config)
-            .connect(name, tcp)
-            .await
-            .expect("the handshake succeeds");
-        let (mut client, connection) = h2::client::Builder::new()
-            .enable_push(false)
-            .initial_window_size(settings.initial_window_size)
-            .initial_connection_window_size(settings.initial_connection_window_size)
-            .max_concurrent_streams(settings.max_concurrent_streams)
-            .header_table_size(settings.header_table_size)
-            .handshake::<_, hyper::body::Bytes>(tls)
-            .await
-            .expect("the HTTP/2 handshake succeeds");
-        let work = async {
-            let mut answers = Vec::new();
-            for path in paths {
-                let mut request = hyper::Request::get(format!("https://{host}{path}"));
-                for (name, value) in headers {
-                    request = request.header(*name, *value);
+        let std_tcp = tcp.into_std().expect("a std TCP stream");
+        let drain_std = std_tcp
+            .try_clone()
+            .expect("cloned TCP stream for EOF drain");
+        std_tcp
+            .set_nonblocking(true)
+            .expect("nonblocking TCP stream");
+        drain_std
+            .set_nonblocking(true)
+            .expect("nonblocking drain TCP stream");
+        let tcp = tokio::net::TcpStream::from_std(std_tcp).expect("a tokio TCP stream");
+        let answers = {
+            let name = ServerName::try_from(host.to_owned()).expect("a server name");
+            let tls = tokio_rustls::TlsConnector::from(config)
+                .connect(name, tcp)
+                .await
+                .expect("the handshake succeeds");
+            let (mut client, connection) = h2::client::Builder::new()
+                .enable_push(false)
+                .initial_window_size(settings.initial_window_size)
+                .initial_connection_window_size(settings.initial_connection_window_size)
+                .max_concurrent_streams(settings.max_concurrent_streams)
+                .header_table_size(settings.header_table_size)
+                .handshake::<_, hyper::body::Bytes>(tls)
+                .await
+                .expect("the HTTP/2 handshake succeeds");
+            let work = async move {
+                let mut answers = Vec::new();
+                for path in paths {
+                    let mut request = hyper::Request::get(format!("https://{host}{path}"));
+                    for (name, value) in headers {
+                        request = request.header(*name, *value);
+                    }
+                    let request = request.body(()).expect("a request");
+                    let (response, _) = client
+                        .send_request(request, true)
+                        .expect("the request is sent");
+                    let response = response.await.expect("a response");
+                    let status = response.status().as_u16();
+                    let mut body = response.into_body();
+                    let mut bytes = Vec::new();
+                    while let Some(chunk) = body.data().await {
+                        let chunk = chunk.expect("a body chunk");
+                        let _ = body.flow_control().release_capacity(chunk.len());
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    answers.push(Http2Answer {
+                        status,
+                        body: bytes,
+                    });
                 }
-                let request = request.body(()).expect("a request");
-                let (response, _) = client
-                    .send_request(request, true)
-                    .expect("the request is sent");
-                let response = response.await.expect("a response");
-                let status = response.status().as_u16();
-                let mut body = response.into_body();
-                let mut bytes = Vec::new();
-                while let Some(chunk) = body.data().await {
-                    let chunk = chunk.expect("a body chunk");
-                    let _ = body.flow_control().release_capacity(chunk.len());
-                    bytes.extend_from_slice(&chunk);
-                }
-                answers.push(Http2Answer {
-                    status,
-                    body: bytes,
-                });
-            }
+                drop(client);
+                answers
+            };
+            tokio::pin!(connection);
+            let answers = tokio::select! {
+                answers = work => answers,
+                result = &mut connection => panic!("the connection ended early: {result:?}"),
+            };
+            // Flush client HTTP/2 GOAWAY + TLS close_notify + SHUT_WR and drop
+            // the h2/TLS wrappers before draining to server TCP EOF.
+            let _ = connection.await;
             answers
         };
-        tokio::pin!(connection);
-        tokio::select! {
-            answers = work => answers,
-            result = &mut connection => panic!("the connection ended early: {result:?}"),
-        }
+        // Ensure our write half is shut down and wait for server TCP EOF, which
+        // strictly happens-after server `Tap::poll_write` and `Wire::poll_write`
+        // finish recording every byte before `GET /observations` runs.
+        let mut drain = tokio::net::TcpStream::from_std(drain_std).expect("a tokio drain stream");
+        let _ = drain.shutdown().await;
+        let mut trailing = [0_u8; 256];
+        while matches!(drain.read(&mut trailing).await, Ok(read) if read > 0) {}
+        answers
     })
 }
 
@@ -503,6 +539,8 @@ pub(crate) fn tunnel_tls(
     let mut response = Vec::new();
     tls.read_to_end(&mut response)
         .expect("the response is read");
+    let mut trailing = [0_u8; 64];
+    while matches!(tls.sock.read(&mut trailing), Ok(read) if read > 0) {}
     Tunnel {
         status,
         exchange: Some(Exchange {

@@ -74,31 +74,33 @@ fn open_daemon(env: &TestEnv) -> DaemonClient {
     client
 }
 
-fn wait_for_replicated_setting(env: &TestEnv, key: &str, layer: &str) {
-    let deadline = Instant::now() + Duration::from_secs(15);
+fn wait_for_replicated_settings(env: &TestEnv, expected: &[(&str, &str)]) {
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         let doc = cli_json(env, &["config", "explain"], "SettingsExplanation");
-        let found = doc["settings"].as_array().is_some_and(|entries| {
-            entries
-                .iter()
-                .any(|entry| entry["key"] == key && entry["layer"] == layer)
+        let all_found = doc["settings"].as_array().is_some_and(|entries| {
+            expected.iter().all(|(key, layer)| {
+                entries
+                    .iter()
+                    .any(|entry| entry["key"] == *key && entry["layer"] == *layer)
+            })
         });
-        if found {
+        if all_found {
             return;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(100));
     }
-    panic!("worker did not receive replicated `{key}` ({layer}) in time");
+    panic!("worker did not receive replicated settings {expected:?} in time");
 }
 
-fn wait_for_group_members(lead: &TestEnv, _expected: u64) {
-    let deadline = Instant::now() + Duration::from_secs(15);
+fn wait_for_lead_confirmed(lead: &TestEnv) {
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         let status = cli_json(lead, &["group", "lead"], "GroupLeadStatus");
         if status["confirmed"].as_bool() == Some(true) {
             return;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(100));
     }
     panic!("Lead Daemon did not confirm leadership in time");
 }
@@ -168,7 +170,7 @@ fn setup_two_member_group(lead: &TestEnv, worker_a: &TestEnv, settings: &Value) 
         "GroupJoined",
     );
     assert!(joined["certificate_expires_at"].is_string(), "{joined}");
-    wait_for_replicated_setting(worker_a, "politeness.sharing", "operator_policy");
+    wait_for_replicated_settings(worker_a, &[("politeness.sharing", "operator_policy")]);
 
     let mut lead_client = open_daemon(lead);
     let written = lead_client.call(
@@ -183,8 +185,15 @@ fn setup_two_member_group(lead: &TestEnv, worker_a: &TestEnv, settings: &Value) 
         }),
     );
     assert!(written.get("error").is_none(), "{written}");
-    wait_for_replicated_setting(worker_a, "network.resolve", "user_configuration");
-    wait_for_group_members(lead, 2);
+    wait_for_replicated_settings(
+        worker_a,
+        &[
+            ("network.resolve", "user_configuration"),
+            ("egress.private_ranges", "user_configuration"),
+            ("fetch.tier", "user_configuration"),
+        ],
+    );
+    wait_for_lead_confirmed(lead);
     lead_client
 }
 

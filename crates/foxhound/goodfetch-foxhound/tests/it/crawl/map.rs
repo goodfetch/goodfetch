@@ -166,21 +166,6 @@ fn allow_local_settings() -> Value {
 #[test]
 fn map_lists_four_candidates_with_zero_candidate_probes_and_supports_sitemaps_only() {
     let mut routes = BTreeMap::new();
-    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
-    drop(probe);
-    // Start origin first with placeholder; populate absolute URLs using origin.url().
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
-    let _ = addr;
-
-    let origin = MapOrigin::start(BTreeMap::new());
-    let base = format!("http://{}", origin.addr);
-    drop(origin);
-
-    // Use relative Sitemap/loc paths or build origin with routes that know its port via relative URLs:
-    // robots.txt Sitemap uses relative-resolved URL or we spin a tiny origin with dynamic host header?
-    // Even simpler: serve /sitemap.xml (discovered cleanly from robots.txt without needing port in body!)
     routes.insert(
         "/robots.txt".to_owned(),
         ResponseSpec::ok(
@@ -209,7 +194,6 @@ fn map_lists_four_candidates_with_zero_candidate_probes_and_supports_sitemaps_on
 </body></html>"#,
         ),
     );
-    let _ = base;
     let origin = MapOrigin::start(routes);
 
     // 1. Default `sitemaps_and_seed` mode: 4 candidates incl. seed (3 eligible, 1 denied).

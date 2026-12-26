@@ -10,16 +10,16 @@
 
 use std::io::{BufRead as _, BufReader};
 use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 use goodfetch_protocol::catalog::Product;
-use goodfetch_test_client::HomeLayout;
+use goodfetch_test_client::{Attached, Hello, HomeLayout};
 use goodfetch_test_support::{RuntimeFile, TestEnv};
-use rusqlite::Connection;
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 use serde_json::{Value, json};
 
 use crate::daemon::{StopsTheDaemon, json_of};
 use crate::daemon_client;
-use goodfetch_test_client::{Attached, hello};
 
 const COLLIE: &str = env!("CARGO_BIN_EXE_goodfetch-collie");
 
@@ -35,14 +35,35 @@ fn layout(env: &TestEnv) -> HomeLayout {
 
 /// The Run index row of `run_id`: its owner and lifecycle.
 fn index_row(env: &TestEnv, run_id: &str) -> Value {
-    let index = Connection::open(layout(env).run_index()).unwrap();
-    let row: String = index
-        .query_row(
-            "SELECT json_object('owner', json(owner), 'lifecycle', lifecycle) FROM runs WHERE run_id = ?1",
-            [run_id],
-            |row| row.get(0),
+    let is_busy = |err: &rusqlite::Error| {
+        matches!(
+            err,
+            rusqlite::Error::SqliteFailure(inner, _)
+                if matches!(inner.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
         )
-        .unwrap();
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let row: String = loop {
+        let attempt = (|| -> rusqlite::Result<String> {
+            let index = Connection::open_with_flags(
+                layout(env).run_index(),
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            index.busy_timeout(Duration::from_secs(10))?;
+            index.query_row(
+                "SELECT json_object('owner', json(owner), 'lifecycle', lifecycle) FROM runs WHERE run_id = ?1",
+                [run_id],
+                |row| row.get(0),
+            )
+        })();
+        match attempt {
+            Ok(row) => break row,
+            Err(err) if is_busy(&err) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => panic!("failed to read run index row for {run_id}: {err}"),
+        }
+    };
     serde_json::from_str(&row).unwrap()
 }
 
@@ -52,11 +73,11 @@ fn an_attached_engine_in_the_per_install_layout_hands_its_runs_to_the_daemon() {
     let env = TestEnv::new();
     per_install(&env);
     let _stops = StopsTheDaemon::of(&env, COLLIE);
-    let mut engine = Attached::start(&env, COLLIE);
+    let mut engine = Attached::start_with(&env, COLLIE, Duration::from_secs(60), |_| {});
 
-    engine.send(&hello(Product::Collie));
-    let opened = engine.next().unwrap();
+    let opened = engine.open(&Hello::needing(Product::Collie));
     let started = engine.ask(1, "run.start", &json!({ "run_id": "handed" }));
+    assert!(started.get("result").is_some(), "{started}");
     let owner = index_row(&env, "handed")["owner"].clone();
     let _ = engine.finish();
 

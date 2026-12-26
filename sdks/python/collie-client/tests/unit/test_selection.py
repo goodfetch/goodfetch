@@ -25,6 +25,7 @@ from goodfetch_collie_client.generated.errors import (
     ERROR_CLASSES,
     CallCancelledError,
     ConnectionLostError,
+    ConnectionOverloadedError,
     ProgramError,
 )
 from goodfetch_collie_client.generated.models import NeedsYouItem, RunId, RunReport
@@ -241,11 +242,16 @@ async def test_channel_resend_false_suppresses_replay_across_reconnect() -> None
 
     channel = Channel(first, _Owner(), ERROR_CLASSES)
 
+    closing = False
+    greeted = anyio.Event()
+    invoke_done = anyio.Event()
+
     async def reopen() -> ByteStream:
         return second
 
     async def greet(ahead: object) -> None:
         del ahead
+        greeted.set()
 
     channel.relink_with(
         ChannelRelinking(
@@ -253,7 +259,7 @@ async def test_channel_resend_false_suppresses_replay_across_reconnect() -> None
                 OPERATION_CLASSES.get(method) in {"read", "idempotent_write"}
             ),
             within=5.0,
-            closing=lambda: False,
+            closing=lambda: closing,
             reopen=reopen,
             greet=greet,
             gave_up=lambda _: CallCancelledError("gave up"),
@@ -261,6 +267,9 @@ async def test_channel_resend_false_suppresses_replay_across_reconnect() -> None
     )
 
     caught: list[BaseException] = []
+
+    async def wait_relink() -> None:
+        await channel.wait_ended()
 
     async def invoke() -> None:
         try:
@@ -274,16 +283,26 @@ async def test_channel_resend_false_suppresses_replay_across_reconnect() -> None
             )
         except BaseException as err:
             caught.append(err)
+        finally:
+            invoke_done.set()
 
     async def drive() -> None:
+        nonlocal closing
         frame = await first.next_frame()
         assert frame["method"] == "run.stop"
-        # Drop the first link without replying; relink opens `second`.
+        # Drop the first link without replying; wait until relink greets `second`
+        # and the in-flight call settles with ConnectionLostError before closing.
         await first.send_eof()
-        await anyio.sleep(0.35)
+        with anyio.fail_after(5.0):
+            await greeted.wait()
+            await invoke_done.wait()
+        await anyio.lowlevel.checkpoint()
+        closing = True
         await channel.close()
+        await second.send_eof()
 
     async with anyio.create_task_group() as group:
+        group.start_soon(wait_relink)
         group.start_soon(invoke)
         group.start_soon(drive)
 
@@ -823,7 +842,7 @@ async def test_async_run_selection_no_resend_on_reconnect() -> None:
 @pytest.mark.anyio
 async def test_async_run_selection_4870_queue_expiry_and_overload() -> None:
     """#4870: queued expiry (calls_in_flight) & overload classify unsent, 0 sends."""
-    # 1. max_calls_in_flight=1 + dispatch_timeout=80ms -> queued entry expires unsent.
+    # 1. max_calls_in_flight=1 + dispatch_timeout -> queued entry expires unsent.
     peer = _ScriptedPeer()
     conn = await _open_client(peer, max_calls_in_flight=1)
     adapter = _FakeAsyncConnection(conn)
@@ -834,24 +853,32 @@ async def test_async_run_selection_4870_queue_expiry_and_overload() -> None:
     review = sel.review()
 
     outcomes: list[StartRunOutcome[AsyncRun]] = []
+    expiry_done = anyio.Event()
 
     async def run_expiry() -> None:
-        outcomes.extend(
-            await sel.start(
-                review,
-                adapter,  # type: ignore[arg-type]
-                StartSelectionOptions(
-                    max_concurrency=2,
-                    dispatch_timeout=timedelta(milliseconds=80),
-                ),
+        try:
+            outcomes.extend(
+                await sel.start(
+                    review,
+                    adapter,  # type: ignore[arg-type]
+                    StartSelectionOptions(
+                        max_concurrency=2,
+                        dispatch_timeout=timedelta(milliseconds=250),
+                    ),
+                )
             )
-        )
+        finally:
+            expiry_done.set()
 
     async def drive_expiry() -> None:
         first_req = await peer.next_frame()
         assert first_req["method"] == "run.start"
-        # Hold the single slot past 80ms so the queued entry expires in the queue.
-        await anyio.sleep(0.15)
+        # Hold the single slot until dispatch_timeout expires both the queued
+        # entry (unsent) and the unanswered in-flight call (uncertain).
+        with anyio.fail_after(5.0):
+            cancel_frame = await peer.next_frame()
+            assert cancel_frame["method"] == "$/cancel"
+            await expiry_done.wait()
 
     async with anyio.create_task_group() as group:
         group.start_soon(run_expiry)
@@ -869,7 +896,17 @@ async def test_async_run_selection_4870_queue_expiry_and_overload() -> None:
     # 2. max_pending_calls=1 -> second concurrent start rejected locally as overloaded.
     peer2 = _ScriptedPeer()
     conn2 = await _open_client(peer2, max_pending_calls=1)
-    adapter2 = _FakeAsyncConnection(conn2)
+    overloaded_seen = anyio.Event()
+
+    class _LatchingConnection(_FakeAsyncConnection):
+        async def start(self, **kwargs: object) -> object:
+            try:
+                return await super().start(**kwargs)
+            except ConnectionOverloadedError:
+                overloaded_seen.set()
+                raise
+
+    adapter2 = _LatchingConnection(conn2)
 
     sel2 = AsyncRunSelection()
     sel2.add(SelectedRunSpec.run())
@@ -890,7 +927,10 @@ async def test_async_run_selection_4870_queue_expiry_and_overload() -> None:
         req = await peer2.next_frame()
         assert req["method"] == "run.start"
         started_id = str(cast("dict[str, object]", req["params"])["run_id"])
-        await anyio.sleep(0.05)
+        # Wait deterministically for the concurrent start to hit local overload
+        # before replying and freeing the single pending slot.
+        with anyio.fail_after(5.0):
+            await overloaded_seen.wait()
         peer2.reply(
             {
                 "jsonrpc": "2.0",

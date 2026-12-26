@@ -311,15 +311,18 @@ async def test_a_loopback_resolve_entry_is_reached_any_other_host_is_refused(
     reached = await anyio.to_thread.run_sync(proving_ground.start_url, "statuses/1")
     before = tree(cache)
     engine = await start(way, env, resolve)
-    run = await connection_of(way, engine).start()
-    page = await run.new_page()
+    try:
+        run = await connection_of(way, engine).start()
+        page = await run.new_page()
 
-    navigated = await page.goto(reached)
-    assert navigated is not None, "a document has a response"
-    status = response_on(way, navigated).status
-    refused = await failure(page.goto(proving_ground.url(PUBLIC_HOST, "/")))
-    await run.finish()
-    await engine.close()
+        navigated = await page.goto(reached)
+        assert navigated is not None, "a document has a response"
+        status = response_on(way, navigated).status
+        refused = await failure(page.goto(proving_ground.url(PUBLIC_HOST, "/")))
+        await page.close()
+        await run.finish()
+    finally:
+        await engine.close()
 
     assert (status, type(refused)) == (200, ResponseNotRecordedError)
     assert tree(cache) == before

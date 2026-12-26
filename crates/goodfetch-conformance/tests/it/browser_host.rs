@@ -26,7 +26,7 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -1668,6 +1668,8 @@ fn browser_host_syncs_cert_pins_and_reports_first_pin_back_to_engine() {
 /// Covers: `story:5-111`, `command:browser-host`, `setting:browser.host`
 #[test]
 fn personal_browser_host_connects_out_pauses_offline_reconnects_and_wipes_nothing() {
+    const MAX_BIND_ATTEMPTS: usize = 16;
+
     let engine_env = TestEnv::new();
     let person_env = TestEnv::new();
     let copy = LocalCopy::start(&engine_env, engine_env.seed()).unwrap();
@@ -1682,87 +1684,37 @@ fn personal_browser_host_connects_out_pauses_offline_reconnects_and_wipes_nothin
     let sentinel = person_env.home().join("personal-profile-sentinel.txt");
     std::fs::write(&sentinel, "do-not-wipe").unwrap();
 
-    // Reserve a free loopback port for the engine's personal listener.
-    let free_port = {
-        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
-        probe.local_addr().unwrap().port()
-    };
-    let listen_addr = format!("127.0.0.1:{free_port}");
-
-    engine_env.user_configuration(&format!(
-        "egress.private_ranges = [\"127.0.0.0/8\"]\n\
-         browser.host = {{ address = \"{listen_addr}\", token_file = {}, mode = \"personal\" }}\n",
-        toml_path(&token_path)
-    ));
-
-    let mut engine = Command::new(&collie)
-        .env_clear()
-        .envs(engine_env.env())
-        .env(BROWSERS_PATH_VARIABLE, &browsers)
-        .arg(goodfetch_protocol::cli::ATTACHED_ENGINE)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut stdin = engine.stdin.take().unwrap();
-    let mut reader = BufReader::new(engine.stdout.take().unwrap());
-    let rpc = |stdin: &mut std::process::ChildStdin,
-               reader: &mut BufReader<std::process::ChildStdout>,
-               msg: Value|
-     -> Value {
-        writeln!(stdin, "{msg}").unwrap();
-        stdin.flush().unwrap();
-        loop {
+    let start_stdout_reader = |stdout: std::process::ChildStdout| -> mpsc::Receiver<Value> {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
             let mut line = String::new();
-            assert!(reader.read_line(&mut line).unwrap() > 0);
-            let parsed: Value = serde_json::from_str(line.trim()).unwrap();
-            if parsed.get("id").is_some() {
-                return parsed;
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                if let Ok(parsed) = serde_json::from_str::<Value>(line.trim())
+                    && tx.send(parsed).is_err()
+                {
+                    break;
+                }
+                line.clear();
             }
-        }
+        });
+        rx
     };
 
-    let _ = rpc(
-        &mut stdin,
-        &mut reader,
-        json!({
-            "jsonrpc": "2.0", "id": 1, "method": "hello",
-            "params": {
-                "protocol_version": PROTOCOL_VERSION.to_string(),
-                "surface": "rust", "needs": "collie", "product_version": "0.0.0",
+    let rpc =
+        |stdin: &mut std::process::ChildStdin, rx: &mpsc::Receiver<Value>, msg: Value| -> Value {
+            let expected_id = msg.get("id").cloned();
+            writeln!(stdin, "{msg}").unwrap();
+            stdin.flush().unwrap();
+            loop {
+                let parsed = rx.recv().expect("engine stdout closed before RPC reply");
+                if parsed.get("id") == expected_id.as_ref() && parsed.get("method").is_none() {
+                    return parsed;
+                }
             }
-        }),
-    );
-    let _ = rpc(
-        &mut stdin,
-        &mut reader,
-        json!({
-            "jsonrpc": "2.0", "id": 2, "method": "run.start",
-            "params": { "run_id": "personal-756" }
-        }),
-    );
+        };
 
-    // Send `run.new_session` (which binds the engine's personal listener and
-    // waits for `browser-host --connect`), then spawn the person's host.
-    writeln!(
-        stdin,
-        "{}",
-        json!({
-            "jsonrpc": "2.0", "id": 3, "method": "run.new_session",
-            "params": { "run_id": "personal-756" }
-        })
-    )
-    .unwrap();
-    stdin.flush().unwrap();
-
-    let spawn_personal = |connect_addr: &str| -> Child {
-        for _ in 0..50 {
-            if TcpStream::connect(connect_addr).is_ok() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
+    let spawn_personal_now = |connect_addr: &str| -> Child {
         Command::new(&collie)
             .env_clear()
             .envs(person_env.env())
@@ -1781,22 +1733,174 @@ fn personal_browser_host_connects_out_pauses_offline_reconnects_and_wipes_nothin
             .unwrap()
     };
 
-    let mut host1 = spawn_personal(&listen_addr);
-    let opened: Value = loop {
-        let mut line = String::new();
-        assert!(reader.read_line(&mut line).unwrap() > 0);
-        let parsed: Value = serde_json::from_str(line.trim()).unwrap();
-        if parsed.get("id") == Some(&json!(3)) {
-            break parsed;
+    // Guard the ephemeral-port TOCTOU window: retry with a fresh loopback port
+    // ONLY when `PersonalHostRegistry` reports an OS bind collision (`AddrInUse`).
+    let mut attempt = 0;
+    let (run_id, listen_addr, mut engine, mut stdin, rx, mut host1, sid) = loop {
+        attempt += 1;
+        let run_id = if attempt == 1 {
+            "personal-756".to_owned()
+        } else {
+            format!("personal-756-{attempt}")
+        };
+        let free_port = {
+            let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let listen_addr = format!("127.0.0.1:{free_port}");
+
+        engine_env.user_configuration(&format!(
+            "egress.private_ranges = [\"127.0.0.0/8\"]\n\
+             browser.host = {{ address = \"{listen_addr}\", token_file = {}, mode = \"personal\" }}\n",
+            toml_path(&token_path)
+        ));
+
+        let mut engine = Command::new(&collie)
+            .env_clear()
+            .envs(engine_env.env())
+            .env(BROWSERS_PATH_VARIABLE, &browsers)
+            .arg(goodfetch_protocol::cli::ATTACHED_ENGINE)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = engine.stdin.take().unwrap();
+        let rx = start_stdout_reader(engine.stdout.take().unwrap());
+
+        let _ = rpc(
+            &mut stdin,
+            &rx,
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "hello",
+                "params": {
+                    "protocol_version": PROTOCOL_VERSION.to_string(),
+                    "surface": "rust", "needs": "collie", "product_version": "0.0.0",
+                }
+            }),
+        );
+        let _ = rpc(
+            &mut stdin,
+            &rx,
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "run.start",
+                "params": { "run_id": run_id }
+            }),
+        );
+
+        // Send `run.new_session` (which binds the engine's personal listener and
+        // waits for `browser-host --connect`). Poll stdout for an immediate bind
+        // error before probing `listen_addr` so bind collisions or non-AddrInUse
+        // errors return immediately without spawning `browser-host` against a
+        // foreign listener or spinning for 5s.
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "run.new_session",
+                "params": { "run_id": run_id }
+            })
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+
+        let mut early_opened: Option<Value> = None;
+        for attempt_poll in 0..250 {
+            let poll_timeout = if attempt_poll == 0 {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_millis(20)
+            };
+            match rx.recv_timeout(poll_timeout) {
+                Ok(parsed)
+                    if parsed.get("id") == Some(&json!(3)) && parsed.get("method").is_none() =>
+                {
+                    early_opened = Some(parsed);
+                    break;
+                }
+                Ok(_) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    drop(stdin);
+                    let _ = engine.wait();
+                    panic!("engine stdout closed before run.new_session reply (attempt {attempt})");
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if TcpStream::connect(&listen_addr).is_ok() {
+                while let Ok(parsed) = rx.try_recv() {
+                    if parsed.get("id") == Some(&json!(3)) && parsed.get("method").is_none() {
+                        early_opened = Some(parsed);
+                        break;
+                    }
+                }
+                break;
+            }
         }
+
+        let (mut host1, opened) = if let Some(opened) = early_opened {
+            (None, opened)
+        } else {
+            let mut host = spawn_personal_now(&listen_addr);
+            let opened = loop {
+                let Ok(parsed) = rx.recv() else {
+                    let _ = host.kill();
+                    let _ = host.wait();
+                    drop(stdin);
+                    let _ = engine.wait();
+                    panic!("engine stdout closed before run.new_session reply (attempt {attempt})");
+                };
+                if parsed.get("id") == Some(&json!(3)) && parsed.get("method").is_none() {
+                    break parsed;
+                }
+            };
+            (Some(host), opened)
+        };
+        if let Some(sid) = opened["result"]["session_id"].as_str() {
+            break (
+                run_id,
+                listen_addr,
+                engine,
+                stdin,
+                rx,
+                host1.expect("personal host spawned before session_id"),
+                sid.to_owned(),
+            );
+        }
+        let bind_collision = opened["error"]["message"].as_str().is_some_and(|message| {
+            let lower = message.to_ascii_lowercase();
+            message.contains("could not bind personal Browser host listener")
+                && (lower.contains("address in use")
+                    || lower.contains("already in use")
+                    || lower.contains("only one usage of each socket address"))
+        });
+        if bind_collision && attempt < MAX_BIND_ATTEMPTS {
+            if let Some(mut host) = host1.take() {
+                let _ = host.kill();
+                let _ = host.wait();
+            }
+            let _ = rpc(
+                &mut stdin,
+                &rx,
+                json!({
+                    "jsonrpc": "2.0", "id": 998, "method": "run.finish",
+                    "params": { "run_id": run_id }
+                }),
+            );
+            drop(stdin);
+            let _ = engine.wait();
+            continue;
+        }
+        if let Some(mut host) = host1.take() {
+            let _ = host.kill();
+            let _ = host.wait();
+        }
+        drop(stdin);
+        let _ = engine.wait();
+        panic!("expected personal session_id (attempt {attempt}): {opened}");
     };
-    let sid = opened["result"]["session_id"]
-        .as_str()
-        .unwrap_or_else(|| panic!("expected personal session_id: {opened}"))
-        .to_owned();
     let page = rpc(
         &mut stdin,
-        &mut reader,
+        &rx,
         json!({
             "jsonrpc": "2.0", "id": 4, "method": "session.new_page",
             "params": { "session_id": sid }
@@ -1805,7 +1909,7 @@ fn personal_browser_host_connects_out_pauses_offline_reconnects_and_wipes_nothin
     let pid = page["result"]["page_id"].as_str().unwrap().to_owned();
     let nav = rpc(
         &mut stdin,
-        &mut reader,
+        &rx,
         json!({
             "jsonrpc": "2.0", "id": 5, "method": "page.goto",
             "params": { "page_id": pid, "url": url }
@@ -1822,10 +1926,10 @@ fn personal_browser_host_connects_out_pauses_offline_reconnects_and_wipes_nothin
     for attempt in 0..40 {
         let progress = rpc(
             &mut stdin,
-            &mut reader,
+            &rx,
             json!({
                 "jsonrpc": "2.0", "id": 100 + attempt, "method": "run.progress",
-                "params": { "run_id": "personal-756" }
+                "params": { "run_id": run_id }
             }),
         );
         if let Some(pauses) = progress["result"]["pauses"].as_array()
@@ -1845,15 +1949,15 @@ fn personal_browser_host_connects_out_pauses_offline_reconnects_and_wipes_nothin
 
     // Reconnect a second personal Browser host with the same Session token;
     // the offline Human pause must clear automatically.
-    let mut host2 = spawn_personal(&listen_addr);
+    let mut host2 = spawn_personal_now(&listen_addr);
     let mut pause_cleared = false;
     for attempt in 0..60 {
         let progress = rpc(
             &mut stdin,
-            &mut reader,
+            &rx,
             json!({
                 "jsonrpc": "2.0", "id": 200 + attempt, "method": "run.progress",
-                "params": { "run_id": "personal-756" }
+                "params": { "run_id": run_id }
             }),
         );
         if let Some(pauses) = progress["result"]["pauses"].as_array()
@@ -1871,10 +1975,10 @@ fn personal_browser_host_connects_out_pauses_offline_reconnects_and_wipes_nothin
 
     let _ = rpc(
         &mut stdin,
-        &mut reader,
+        &rx,
         json!({
             "jsonrpc": "2.0", "id": 999, "method": "run.finish",
-            "params": { "run_id": "personal-756" }
+            "params": { "run_id": run_id }
         }),
     );
     drop(stdin);

@@ -2,8 +2,9 @@
 //! one at a time, each request answered once its stream's last frame
 //! arrives, in turn. Header blocks are coded with HPACK (RFC 7541).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
+use std::time::Duration;
 
 use loona_hpack::{Decoder, Encoder};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -12,7 +13,7 @@ use super::{
     Answer, Context, Cut, ErrorCode, LATE, Page, Pages, READ_LIMIT, Refusal, Request, settle,
 };
 use crate::linger::linger;
-use crate::observation::{End, Protocol};
+use crate::observation::{End, Protocol, RequestId};
 
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
@@ -33,6 +34,27 @@ const PRIORITY: u8 = 0x20;
 
 /// The largest frame payload either side sends by default.
 const FRAME_SIZE: usize = 16_384;
+
+/// Maximum wait for a peer's `PING(ACK)` on [`Cut::LateStream`] before
+/// resetting the stream anyway (fallback for peers that ignore `PING`).
+const LATE_STREAM_PING_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Delivery margin after `PING(ACK)` on [`Cut::LateStream`] so Chromium's
+/// `NetworkService` -> Browser Mojo IPC delivers `Fetch.requestPaused` and
+/// `Fetch.getResponseBody` before `RST_STREAM` arrives (even on slow ARM64).
+const LATE_STREAM_DELIVERY_MARGIN: Duration = Duration::from_millis(150);
+
+/// How one wait phase of [`Cut::LateStream`] ended.
+enum LateStreamPhase {
+    /// The peer answered our `PING` cookie with `PING(ACK)`.
+    PingAcked,
+    /// The phase duration elapsed.
+    TimedOut,
+    /// The client already reset the cut stream while the connection stays open.
+    ClientReset,
+    /// The client closed or sent `GOAWAY` on the connection.
+    ConnectionClosed,
+}
 
 /// A frame as read.
 struct Frame {
@@ -87,6 +109,11 @@ struct Connection<S> {
     /// The last stream answered or refused, which a `GOAWAY` names.
     last_processed: u32,
     requests: usize,
+    /// Bytes already read from `stream` for cancel-safe frame decoding.
+    read_buf: Vec<u8>,
+    /// Frames already read while waiting during [`Cut::LateStream`], replayed
+    /// in FIFO order by the main loop so interleaved streams are never dropped.
+    pending_frames: VecDeque<Frame>,
 }
 
 /// Serves the connection's streams until the client or an answer ends it.
@@ -101,6 +128,8 @@ where
         encoder: Encoder::new(),
         last_processed: 0,
         requests: 0,
+        read_buf: Vec::new(),
+        pending_frames: VecDeque::new(),
     };
     let _ = connection.run(context, pages).await;
 }
@@ -116,7 +145,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         let mut open: BTreeMap<u32, Open> = BTreeMap::new();
         let mut block: Option<(u32, u8, Vec<u8>)> = None;
         loop {
-            let frame = self.read_frame().await?;
+            let frame = self.next_frame().await?;
             match frame.kind {
                 SETTINGS if frame.flags & ACK == 0 => self.frame(SETTINGS, ACK, 0, &[]).await?,
                 PING if frame.flags & ACK == 0 => {
@@ -247,8 +276,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                 match cut {
                     Cut::Stream => {
                         let code = ErrorCode::InternalError;
-                        self.frame(RST_STREAM, 0, stream, &code.value().to_be_bytes())
-                            .await?;
                         context.delivered(
                             request.recorded,
                             Some(page.body.len()),
@@ -257,7 +284,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                                 error_code: code.name(),
                             },
                         );
+                        self.frame(RST_STREAM, 0, stream, &code.value().to_be_bytes())
+                            .await?;
                         Ok(false)
+                    }
+                    Cut::LateStream => {
+                        self.finish_late_stream_cut(
+                            stream,
+                            request.recorded,
+                            page.body.len(),
+                            sent,
+                            context,
+                        )
+                        .await
                     }
                     Cut::Connection | Cut::Late => {
                         if cut == Cut::Late {
@@ -273,40 +312,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                     }
                 }
             }
-            Answer::Refuse(Refusal::Reset(code)) => {
-                self.frame(RST_STREAM, 0, stream, &code.value().to_be_bytes())
-                    .await?;
-                self.last_processed = stream;
-                context.delivered(
-                    request.recorded,
-                    None,
-                    0,
-                    End::StreamReset {
-                        error_code: code.name(),
-                    },
-                );
-                Ok(false)
-            }
-            Answer::Refuse(Refusal::GoAway) => {
-                let code = ErrorCode::NoError;
-                let mut payload = self.last_processed.to_be_bytes().to_vec();
-                payload.extend_from_slice(&code.value().to_be_bytes());
-                self.frame(GOAWAY, 0, 0, &payload).await?;
-                context.delivered(
-                    request.recorded,
-                    None,
-                    0,
-                    End::GoAway {
-                        last_stream: self.last_processed,
-                        error_code: code.name(),
-                    },
-                );
-                linger(&mut self.stream).await;
-                Ok(true)
-            }
-            Answer::Refuse(Refusal::Close) => {
-                context.delivered(request.recorded, None, 0, End::ConnectionClosed);
-                Ok(true)
+            Answer::Refuse(refusal) => {
+                self.refuse(stream, request.recorded, refusal, context)
+                    .await
             }
             Answer::Filler { .. }
             | Answer::Stalled { .. }
@@ -315,6 +323,54 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                 unreachable!(
                     "invariant: HTTP/1.1-only answers are reset above and `settle` resolves waits"
                 )
+            }
+        }
+    }
+
+    /// Sends a refusal frame (`RST_STREAM`, `GOAWAY`, or close) and records its
+    /// delivery; returns whether the connection ends.
+    async fn refuse(
+        &mut self,
+        stream: u32,
+        recorded: Option<RequestId>,
+        refusal: Refusal,
+        context: &Context,
+    ) -> std::io::Result<bool> {
+        match refusal {
+            Refusal::Reset(code) => {
+                self.last_processed = stream;
+                context.delivered(
+                    recorded,
+                    None,
+                    0,
+                    End::StreamReset {
+                        error_code: code.name(),
+                    },
+                );
+                self.frame(RST_STREAM, 0, stream, &code.value().to_be_bytes())
+                    .await?;
+                Ok(false)
+            }
+            Refusal::GoAway => {
+                let code = ErrorCode::NoError;
+                let mut payload = self.last_processed.to_be_bytes().to_vec();
+                payload.extend_from_slice(&code.value().to_be_bytes());
+                context.delivered(
+                    recorded,
+                    None,
+                    0,
+                    End::GoAway {
+                        last_stream: self.last_processed,
+                        error_code: code.name(),
+                    },
+                );
+                self.frame(GOAWAY, 0, 0, &payload).await?;
+                linger(&mut self.stream).await;
+                Ok(true)
+            }
+            Refusal::Close => {
+                context.delivered(recorded, None, 0, End::ConnectionClosed);
+                Ok(true)
             }
         }
     }
@@ -351,22 +407,162 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         Ok(())
     }
 
-    async fn read_frame(&mut self) -> std::io::Result<Frame> {
-        let mut header = [0; 9];
-        self.stream.read_exact(&mut header).await?;
-        let length =
-            usize::from(header[0]) << 16 | usize::from(header[1]) << 8 | usize::from(header[2]);
-        if length > READ_LIMIT {
-            return Err(std::io::Error::other("a frame past the read limit"));
+    /// Synchronizes a [`Cut::LateStream`] reset via a `PING(ACK)` round-trip
+    /// plus a delivery margin, records delivery before sending
+    /// `RST_STREAM(INTERNAL_ERROR)`, and buffers all interleaved frames on
+    /// other streams into `self.pending_frames`.
+    async fn finish_late_stream_cut(
+        &mut self,
+        stream: u32,
+        recorded: Option<RequestId>,
+        declared_len: usize,
+        sent: usize,
+        context: &Context,
+    ) -> std::io::Result<bool> {
+        let mut cookie = [0_u8; 8];
+        cookie[..4].copy_from_slice(&stream.to_be_bytes());
+        cookie[4..].copy_from_slice(
+            &u32::try_from(self.requests)
+                .unwrap_or(u32::MAX)
+                .to_be_bytes(),
+        );
+        if self.frame(PING, 0, 0, &cookie).await.is_err() {
+            context.delivered(recorded, Some(declared_len), sent, End::ConnectionClosed);
+            return Ok(true);
         }
-        let mut payload = vec![0; length];
-        self.stream.read_exact(&mut payload).await?;
-        Ok(Frame {
-            kind: header[3],
-            flags: header[4],
-            stream: u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & 0x7fff_ffff,
-            payload,
-        })
+        let phase = match self
+            .wait_late_stream_phase(stream, LATE_STREAM_PING_TIMEOUT, Some(cookie))
+            .await
+        {
+            LateStreamPhase::PingAcked => {
+                self.wait_late_stream_phase(stream, LATE_STREAM_DELIVERY_MARGIN, None)
+                    .await
+            }
+            other => other,
+        };
+        match phase {
+            LateStreamPhase::PingAcked | LateStreamPhase::TimedOut => {
+                let code = ErrorCode::InternalError;
+                context.delivered(
+                    recorded,
+                    Some(declared_len),
+                    sent,
+                    End::StreamReset {
+                        error_code: code.name(),
+                    },
+                );
+                self.frame(RST_STREAM, 0, stream, &code.value().to_be_bytes())
+                    .await?;
+                Ok(false)
+            }
+            LateStreamPhase::ClientReset => {
+                context.delivered(recorded, Some(declared_len), sent, End::ConnectionClosed);
+                Ok(false)
+            }
+            LateStreamPhase::ConnectionClosed => {
+                context.delivered(recorded, Some(declared_len), sent, End::ConnectionClosed);
+                Ok(true)
+            }
+        }
+    }
+
+    /// Waits for `duration`, or until a `PING(ACK)` matching `expect_ping`
+    /// arrives when `Some`, replying to incoming non-ACK `PING`/`SETTINGS` and
+    /// queuing every other frame in `self.pending_frames` in arrival order.
+    async fn wait_late_stream_phase(
+        &mut self,
+        stream: u32,
+        duration: Duration,
+        expect_ping: Option<[u8; 8]>,
+    ) -> LateStreamPhase {
+        let timeout = tokio::time::sleep(duration);
+        tokio::pin!(timeout);
+        loop {
+            let frame = tokio::select! {
+                biased;
+                frame = self.read_frame() => match frame {
+                    Ok(frame) => frame,
+                    Err(_) => return LateStreamPhase::ConnectionClosed,
+                },
+                () = &mut timeout => return LateStreamPhase::TimedOut,
+            };
+            match frame.kind {
+                SETTINGS if frame.flags & ACK == 0 => {
+                    if self.frame(SETTINGS, ACK, 0, &[]).await.is_err() {
+                        return LateStreamPhase::ConnectionClosed;
+                    }
+                }
+                PING if frame.flags & ACK == 0 => {
+                    if self.frame(PING, ACK, 0, &frame.payload).await.is_err() {
+                        return LateStreamPhase::ConnectionClosed;
+                    }
+                }
+                PING if frame.flags & ACK != 0
+                    && expect_ping.is_some_and(|cookie| frame.payload.as_slice() == cookie) =>
+                {
+                    return LateStreamPhase::PingAcked;
+                }
+                GOAWAY => return LateStreamPhase::ConnectionClosed,
+                RST_STREAM if frame.stream == stream => return LateStreamPhase::ClientReset,
+                _ => {
+                    self.pending_frames.push_back(frame);
+                }
+            }
+        }
+    }
+
+    async fn next_frame(&mut self) -> std::io::Result<Frame> {
+        if let Some(frame) = self.pending_frames.pop_front() {
+            return Ok(frame);
+        }
+        self.read_frame().await
+    }
+
+    /// Reads the next HTTP/2 frame.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel safe: bytes read from `self.stream` stay buffered in
+    /// `self.read_buf` if the future is dropped before a complete frame
+    /// arrives.
+    async fn read_frame(&mut self) -> std::io::Result<Frame> {
+        loop {
+            if self.read_buf.len() >= 9 {
+                let length = usize::from(self.read_buf[0]) << 16
+                    | usize::from(self.read_buf[1]) << 8
+                    | usize::from(self.read_buf[2]);
+                if length > READ_LIMIT {
+                    return Err(std::io::Error::other("a frame past the read limit"));
+                }
+                let frame_len = 9 + length;
+                if self.read_buf.len() >= frame_len {
+                    let kind = self.read_buf[3];
+                    let flags = self.read_buf[4];
+                    let stream = u32::from_be_bytes([
+                        self.read_buf[5],
+                        self.read_buf[6],
+                        self.read_buf[7],
+                        self.read_buf[8],
+                    ]) & 0x7fff_ffff;
+                    let payload = self.read_buf[9..frame_len].to_vec();
+                    self.read_buf.drain(..frame_len);
+                    return Ok(Frame {
+                        kind,
+                        flags,
+                        stream,
+                        payload,
+                    });
+                }
+            }
+            self.read_buf.reserve(4096);
+            let read = self.stream.read_buf(&mut self.read_buf).await?;
+            if read == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "connection closed before next HTTP/2 frame",
+                ));
+            }
+        }
     }
 
     async fn frame(

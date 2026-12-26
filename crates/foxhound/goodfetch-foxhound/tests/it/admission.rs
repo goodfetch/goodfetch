@@ -235,6 +235,7 @@ fn a_crawls_own_domain_keys_put_two_sites_in_one_queue() {
 #[test]
 fn an_operator_policy_cap_bounds_the_rate_of_a_crawl_that_set_none() {
     let env = TestEnv::new();
+    env.user_configuration(GOVERNOR);
     let layout = HomeLayout::of(env.home());
     std::fs::create_dir_all(layout.per_major()).unwrap();
     std::fs::write(
@@ -248,34 +249,55 @@ fn an_operator_policy_cap_bounds_the_rate_of_a_crawl_that_set_none() {
         "jsonrpc": "2.0", "id": "start", "method": "crawl.start",
         "params": { "run_id": "paced", "seeds": [seed(&site.url("a.test", "/1"), 0), seed(&site.url("b.test", "/1"), 0)], "labels": { "page": {} } },
     }));
-    let first = loop {
-        let message = engine.next().unwrap();
+    let (mut started, mut first) = (false, None);
+    while !started || first.is_none() {
+        let message = engine
+            .next()
+            .expect("engine closed before crawl started and dispatched first request");
         if message["method"] == "crawl_request.handle" {
-            break message;
+            assert!(
+                first.is_none(),
+                "rate cap of 1/min must not admit a second request: {message}"
+            );
+            first = Some(message);
+        } else if message["id"] == "start" && message.get("method").is_none() {
+            assert!(message.get("result").is_some(), "{message}");
+            started = true;
         }
-    };
+    }
+    let first = first.unwrap();
     engine.send(&json!({ "jsonrpc": "2.0", "id": first["id"], "result": {} }));
 
-    // Wait until the first request's outcome is written and counted
-    // (`requests.succeeded == 1`) AND `b.test` is waiting under `rate_cap`;
-    // otherwise `run.abort` can race ahead of `a.test/1`'s commit and return
-    // it to `pending`.
+    // Wait until the first request's outcome is written, counted
+    // (`requests.succeeded == 1`), and out of `in_flight` AND `b.test` is
+    // waiting under `rate_cap`; otherwise `run.abort` can race ahead of
+    // `a.test/1`'s settlement and return it to `pending`.
     let group = {
         let mut params = json!({ "run_id": "paced" });
+        let mut seq = 0_u64;
         loop {
+            seq += 1;
+            let id = format!("progress-{seq}");
             engine.send(&json!({
                 "jsonrpc": "2.0",
-                "id": "progress",
+                "id": id,
                 "method": "run.progress",
                 "params": params,
             }));
             let progress = loop {
-                let message = engine.next().unwrap();
-                if message["id"] == "progress" {
+                let message = engine
+                    .next()
+                    .expect("engine closed before run.progress replied");
+                if message["id"] == id && message.get("method").is_none() {
+                    assert!(
+                        message.get("result").is_some(),
+                        "run.progress failed: {message}"
+                    );
                     break message["result"].clone();
                 }
             };
             if progress["requests"]["succeeded"] == 1
+                && progress["in_flight"].as_array().is_some_and(Vec::is_empty)
                 && let Some(group) = progress["waiting"]
                     .as_array()
                     .and_then(|groups| groups.iter().find(|group| group["reason"] == "rate_cap"))

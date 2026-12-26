@@ -137,6 +137,7 @@ describe("SDK handlers in TypeScript", { tags: ["hermetic"] }, () => {
     }> = [];
     let aborted = false;
     let releaseBlocked: (() => void) | undefined;
+    const { promise: slowStarted, resolve: markSlowStarted } = Promise.withResolvers<void>();
     const programMarker = "visible-in-ts-program";
 
     const extractor: ExtractHandler = async (params, options) => {
@@ -163,6 +164,7 @@ describe("SDK handlers in TypeScript", { tags: ["hermetic"] }, () => {
             },
             { once: true },
           );
+          markSlowStarted();
         });
         return { title: "Late", text: "late", markdown: "late", metadata: {} };
       }
@@ -356,7 +358,7 @@ describe("SDK handlers in TypeScript", { tags: ["hermetic"] }, () => {
         handler: "custom",
       },
     });
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await slowStarted;
     peer.sendFromEngine({ method: "$/cancel", params: { id: 104 } });
     const cancelReply = await peer.nextFromClient();
     expect(cancelReply.id).toBe(104);

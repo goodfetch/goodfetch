@@ -10,7 +10,6 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -497,17 +496,23 @@ async def test_replays_recorded_catalog_crawl_offline_without_politeness_delay(
         "network": {"resolve": resolve},
         "egress": {"private_ranges": list(resolve)},
         "crawl": {"handler": {"concurrency": 1}},
-        "politeness": {"domain": {"delay": timedelta(milliseconds=300)}},
+        "politeness": {"domain": {"delay": timedelta(0)}},
     }
+    # A 300 s per-domain delay on a sequential multi-page crawl exceeds the
+    # 60 s run timeout by 5x, so finishing proves replay bypassed Politeness
+    # without asserting wall-clock elapsed duration (ADR 0064).
     replay_settings: CrawlSettings = {
         "fetch": {"tier": "http"},
         "crawl": {"handler": {"concurrency": 1}},
-        "politeness": {"domain": {"delay": timedelta(seconds=2)}},
+        "politeness": {
+            "sharing": "shared",
+            "domain": {"delay": timedelta(seconds=300), "concurrency": 1},
+        },
     }
+    replay_run_timeout = timedelta(seconds=60)
 
     live_catalog = AsyncCatalog()
     live_records: list[object] = []
-    live_start = time.monotonic()
     async with AsyncFoxhound.connect(env=env) as foxhound:
         live_run = await foxhound.start_crawl(
             live_catalog.crawl,
@@ -516,7 +521,6 @@ async def test_replays_recorded_catalog_crawl_offline_without_politeness_delay(
             settings=live_settings,
         )
         live_report = await live_run.finish()
-        live_elapsed = time.monotonic() - live_start
         assert live_report.lifecycle == "finished"
         async with live_run.records(live_catalog.products) as read:
             live_records = [rec.value async for rec in read]
@@ -535,39 +539,47 @@ async def test_replays_recorded_catalog_crawl_offline_without_politeness_delay(
 
     if way is Way.SYNC:
 
-        def _sync_replay() -> tuple[CrawlRunReport, list[object], float]:
+        def _sync_replay() -> tuple[CrawlRunReport, list[object], bool]:
             sync_catalog = Catalog()
             with TestEngine.start(env=env) as engine:
-                t0 = time.monotonic()
+                home = engine.connection.engine.home
+                assert home is not None
                 run = engine.connection.start_crawl(
                     sync_catalog.crawl,
                     seeds=[seed(start, sync_catalog.listing)],
                     recording=Recording(mode=RecordingMode.replay, path=str(warc_path)),
+                    timeout=replay_run_timeout,
                     settings=replay_settings,
                 )
                 report = run.finish()
-                elapsed = time.monotonic() - t0
                 with run.records(sync_catalog.products) as read:
                     records: list[object] = [rec.value for rec in read]
-                return report, records, elapsed
+                politeness_written = any(Path(home).rglob("politeness.sqlite*"))
+                return report, records, politeness_written
 
-        replay_report, replay_records, replay_elapsed = await anyio.to_thread.run_sync(
-            _sync_replay
-        )
+        (
+            replay_report,
+            replay_records,
+            politeness_written,
+        ) = await anyio.to_thread.run_sync(_sync_replay)
     else:
         replay_catalog = AsyncCatalog()
         async with AsyncTestEngine.start(env=env) as engine:
-            t0 = time.monotonic()
+            home = engine.connection.engine.home
+            assert home is not None
             replay_run = await engine.connection.start_crawl(
                 replay_catalog.crawl,
                 seeds=[seed(start, replay_catalog.listing)],
                 recording=Recording(mode=RecordingMode.replay, path=str(warc_path)),
+                timeout=replay_run_timeout,
                 settings=replay_settings,
             )
             replay_report = await replay_run.finish()
-            replay_elapsed = time.monotonic() - t0
             async with replay_run.records(replay_catalog.products) as read:
                 replay_records = [rec.value async for rec in read]
+            politeness_written = await anyio.to_thread.run_sync(
+                lambda: any(Path(home).rglob("politeness.sqlite*"))
+            )
 
     after_obs = len(
         cast(
@@ -578,16 +590,15 @@ async def test_replays_recorded_catalog_crawl_offline_without_politeness_delay(
     assert after_obs == live_obs
     assert replay_records == live_records
     assert replay_report.lifecycle == "finished"
+    assert not politeness_written
     rec_report = replay_report.recording
     assert rec_report is not None
     assert rec_report.mode == "replay"
     assert list(rec_report.misses or []) == []
-    assert rec_report.responses_used >= 1
+    assert rec_report.responses_used >= 2
     assert rec_report.recorded_from is not None
     assert rec_report.recorded_to is not None
     assert rec_report.written_by
-    assert replay_elapsed < live_elapsed
-    assert replay_elapsed < 2.0
 
 
 @pytest.mark.covers("story:11-1115", "story:11-1116")

@@ -9,10 +9,9 @@
 #               the resident-memory check runs and the size report reads;
 #   build-tests before the deny: the test archive, `ci-test` test tool
 #               manifest, quarantine exclusions and `trybuild` pre-warm half
-#               of `build`, for parallel split build jobs (`macos-x64`);
+#               of `build`, for parallel split build jobs;
 #   build-bins  before the deny: the thin-LTO `ci` executables and `rss-tools`
-#               manifest half of `build`, for parallel split build jobs
-#               (`macos-x64`);
+#               manifest half of `build`, for parallel split build jobs;
 #   tools       before the deny, for a job that runs no Rust test (the
 #               nightly tier's free-threaded CPython, ADR 0069): the test
 #               tool manifest and the quarantine's exclusions alone;
@@ -26,10 +25,27 @@
 #               quarantine exclusions, executables, and trybuild cache into
 #               `target/release-suite/${CELL}-handoff.tar` for a split test
 #               stage;
+#   pack-tests-handoff
+#               packs the cell's built test archive, `test-tools.json`,
+#               quarantine exclusions, `ci-test` executables, and trybuild
+#               cache into `target/release-suite/${CELL}-tests-handoff.tar`
+#               for split `build-tests` jobs;
+#   pack-bins-handoff
+#               packs `rss-tools.json` and the `ci` executables it names into
+#               `target/release-suite/${CELL}-bins-handoff.tar` for split
+#               `build-bins` jobs;
 #   unpack-handoff
 #               unpacks `target/${CELL}-handoff/${CELL}-handoff.tar`, rewrites
 #               manifest tool paths to the current workspace, and verifies
 #               every manifest executable and `xtask` are executable;
+#   unpack-tests-handoff
+#               unpacks `target/${CELL}-tests-handoff/${CELL}-tests-handoff.tar`,
+#               rewrites `test-tools.json` paths, and verifies every tool and
+#               `xtask` are present;
+#   unpack-bins-handoff
+#               unpacks `target/${CELL}-bins-handoff/${CELL}-bins-handoff.tar`,
+#               rewrites `rss-tools.json` paths, and verifies every tool is
+#               present;
 #   rust        one shard of the archive (`--partition hash:<k>/<n>`, never
 #               by timings), then the doctests (unless `GOODFETCH_SKIP_DOCTESTS=1`),
 #               of every crate but those GOODFETCH_RELEASE_REUSED names;
@@ -165,7 +181,7 @@ export_musl_trybuild_env() {
   export "AR_${target_snake}=$musl_wrappers/zig-ar"
 }
 
-part=${1:?usage: ci/release/cell.sh build|build-tests|build-bins|tools|size|pack-handoff|unpack-handoff|rust|doctests|lazyfs|typescript|docs-site|python|adapters-fetch|adapters|rss}
+part=${1:?usage: ci/release/cell.sh build|build-tests|build-bins|tools|size|pack-handoff|pack-tests-handoff|pack-bins-handoff|unpack-handoff|unpack-tests-handoff|unpack-bins-handoff|rust|doctests|lazyfs|typescript|docs-site|python|adapters-fetch|adapters|rss}
 cell=${CELL:?the job sets CELL}
 target=${TARGET:?the job sets TARGET}
 shard=${SHARD:-1/1}
@@ -345,6 +361,23 @@ to_native_path() {
 
 adapter_wheelhouse_native() {
   to_native_path "$root/target/release-suite/adapter-wheelhouse"
+}
+
+# Matches a full CPython version from GOODFETCH_PYTHONS (e.g. `3.14.2` or
+# `3.14.2t`) against an optional GOODFETCH_PYTHON_FILTER (e.g. `3.14`, `3.14t`,
+# or an exact version):
+# - empty filter matches every version;
+# - `<line>t` matches exact `<line>t` or `<line>.*t`;
+# - non-`t` `<line>` matches exact `<line>` or `<line>.*` that does not end in `t`.
+python_matches_filter() {
+  local python=$1 filter=${2:-}
+  [[ -z "$filter" ]] && return 0
+  if [[ "$filter" == *t ]]; then
+    local base=${filter%t}
+    [[ "$python" == "$filter" || "$python" == "${base}."*t ]]
+  else
+    [[ "$python" != *t && ("$python" == "$filter" || "$python" == "${filter}."*) ]]
+  fi
 }
 
 fetch_adapter_wheels() {
@@ -736,6 +769,279 @@ build_ci_binaries() {
     --tool collie --tool foxhound --tool proving_ground --out "$rss_tools"
 }
 
+pack_manifest_rel_path() {
+  local abs_path=$1 pwd_logical=$2 pwd_physical=$3
+  local norm rel_path
+  abs_path=${abs_path%$'\r'}
+  if [[ "$target" == *-windows-* ]]; then
+    norm="${abs_path//\\//}"
+    if [[ "$norm" != */target/* ]]; then
+      echo "error: manifest path $abs_path has no /target/ segment" >&2
+      return 1
+    fi
+    rel_path="target/${norm#*/target/}"
+  else
+    rel_path="${abs_path#"$pwd_logical/"}"
+    if [[ "$rel_path" == "$abs_path" ]]; then
+      rel_path="${abs_path#"$pwd_physical/"}"
+    fi
+    if [[ "$rel_path" == "$abs_path" ]]; then
+      echo "error: manifest path $abs_path is outside workspace $pwd_physical" >&2
+      return 1
+    fi
+  fi
+  if [[ ! -f "$rel_path" ]]; then
+    echo "error: manifest executable missing: $rel_path" >&2
+    return 1
+  fi
+  printf '%s\n' "$rel_path"
+}
+
+rewrite_and_verify_manifest() {
+  local manifest=$1
+  if [[ ! -f "$manifest" ]]; then
+    echo "error: missing $manifest after unpack" >&2
+    return 1
+  fi
+  local tmp="$manifest.tmp"
+  if [[ "$target" == *-windows-* ]]; then
+    local win_root
+    win_root=$(cygpath -w "$(pwd -P)")
+    jq --arg root "$win_root" \
+      'with_entries(.value |= (gsub("\\\\"; "/") | sub("^.*/target/"; ($root | gsub("\\\\"; "/")) + "/target/") | gsub("/"; "\\")))' \
+      "$manifest" >"$tmp"
+    mv "$tmp" "$manifest"
+    while IFS= read -r exe; do
+      exe=${exe%$'\r'}
+      if [[ ! -f "$exe" ]]; then
+        echo "error: missing tool from $manifest: $exe" >&2
+        return 1
+      fi
+    done < <(jq -r '.[]' "$manifest")
+  else
+    local physical_root
+    physical_root=$(pwd -P)
+    jq --arg root "$physical_root" 'with_entries(.value |= sub("^.*/target/"; $root + "/target/"))' "$manifest" >"$tmp"
+    mv "$tmp" "$manifest"
+    while IFS= read -r exe; do
+      if [[ ! -x "$exe" ]]; then
+        echo "error: missing or non-executable tool from $manifest: $exe" >&2
+        return 1
+      fi
+    done < <(jq -r '.[]' "$manifest")
+  fi
+}
+
+create_handoff_tar() {
+  local out_tar=$1
+  shift
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    COPYFILE_DISABLE=1 tar -cf "$out_tar" "$@"
+  else
+    tar -cf "$out_tar" "$@"
+  fi
+  ls -lh "$out_tar"
+}
+
+# Runs `xtask` preferring `GOODFETCH_XTASK_BIN`, the unpacked cell
+# `target/$target/ci-test/xtask`, or an already-built `debug/xtask` before
+# falling back to `cargo run --quiet --locked --bin xtask --`.
+run_xtask() {
+  local xtask_suffix=""
+  [[ "$target" == *-windows-* ]] && xtask_suffix=.exe
+  if [[ -n "${GOODFETCH_XTASK_BIN:-}" && -x "$GOODFETCH_XTASK_BIN" ]]; then
+    "$GOODFETCH_XTASK_BIN" "$@"
+    return
+  fi
+  local candidate="target/$target/ci-test/xtask${xtask_suffix}"
+  if [[ -x "$candidate" || (-n "$xtask_suffix" && -f "$candidate") ]]; then
+    "$candidate" "$@"
+    return
+  fi
+  local target_dir="${CARGO_TARGET_DIR:-$root/target}"
+  if command -v cygpath >/dev/null 2>&1; then
+    target_dir=$(cygpath -u "$target_dir")
+  fi
+  candidate="${target_dir%/}/debug/xtask${xtask_suffix}"
+  if [[ -x "$candidate" || (-n "$xtask_suffix" && -f "$candidate") ]]; then
+    "$candidate" "$@"
+    return
+  fi
+  cargo run --quiet --locked --bin xtask -- "$@"
+}
+
+# Appends `(cell, runner, test_id, commit, run_url)` rows to
+# `target/junit/release-flake-audit.{tsv,json}` after an ADR 0064 audited 1x
+# targeted retry turns a failing test green (`FAIL -> PASS`).
+record_release_flake_audit() {
+  local runner=$1 inspect_json=$2
+  local commit run_url audit_tsv audit_json new_entries tmp_json id_summary
+  commit=$(git rev-parse HEAD 2>/dev/null || printf 'unknown')
+  run_url=""
+  if [[ -n "${GITHUB_RUN_ID:-}" && -n "${GITHUB_REPOSITORY:-}" ]]; then
+    run_url="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+  fi
+  audit_tsv="target/junit/release-flake-audit.tsv"
+  audit_json="target/junit/release-flake-audit.json"
+  mkdir -p target/junit
+  if [[ ! -f "$audit_tsv" ]]; then
+    printf 'cell\trunner\ttest_id\tcommit\trun_url\n' >"$audit_tsv"
+  fi
+  jq -r --arg cell "$cell" --arg runner "$runner" --arg commit "$commit" --arg run_url "$run_url" \
+    '.ids[] | [$cell, $runner, ., $commit, $run_url] | map(gsub("[\t\r\n]"; " ")) | @tsv' \
+    <<<"$inspect_json" >>"$audit_tsv"
+  new_entries=$(jq --arg cell "$cell" --arg runner "$runner" --arg commit "$commit" --arg run_url "$run_url" \
+    '[.ids[] | {cell: $cell, runner: $runner, test_id: ., commit: $commit, run_url: $run_url}]' \
+    <<<"$inspect_json")
+  tmp_json="${audit_json}.tmp.$$"
+  if [[ -f "$audit_json" ]]; then
+    jq --argjson added "$new_entries" '. + $added' "$audit_json" >"$tmp_json"
+  else
+    printf '%s\n' "$new_entries" >"$tmp_json"
+  fi
+  mv "$tmp_json" "$audit_json"
+  id_summary=$(jq -r '.ids | join(", ")' <<<"$inspect_json")
+  echo "warning[adr-0064-release-retry-fail-to-pass] cell=$cell runner=$runner tests=[$id_summary] (merged into final JUnit; raw attempts in target/junit/raw-attempts/; recorded in $audit_json)" >&2
+}
+
+# Finalizes an ADR 0064 1x targeted retry: archives attempt 2, merges attempt 1
+# + attempt 2 into `final_junit` via `xtask release-suite merge-retry-junit` so
+# all other passing tests remain intact, records `release-flake-audit.{tsv,json}`,
+# and returns 0. On attempt-2 or merge failure, archives attempt 2 if present,
+# restores attempt 1 into `final_junit`, and returns 1.
+finalize_release_retry() {
+  local runner=$1 stem=$2 final_junit=$3 attempt1_xml=$4 retry_status=$5 inspect_json=$6
+  local attempt2_xml="target/junit/raw-attempts/${stem}-attempt-2.xml"
+  local merge_tmp="${final_junit}.merged.$$"
+  local id_summary
+  id_summary=$(jq -r '.ids | join(", ")' <<<"$inspect_json")
+  if [[ -f "$final_junit" ]]; then
+    cp "$final_junit" "$attempt2_xml"
+  fi
+  if [[ $retry_status -eq 0 && -f "$attempt2_xml" ]]; then
+    if run_xtask release-suite merge-retry-junit --runner "$runner" \
+      --attempt1 "$attempt1_xml" --attempt2 "$attempt2_xml" --out "$merge_tmp"; then
+      mv "$merge_tmp" "$final_junit"
+      record_release_flake_audit "$runner" "$inspect_json"
+      return 0
+    fi
+    rm -f "$merge_tmp"
+    echo "Release retry merge failed for $runner ($stem) [$id_summary]; restoring attempt-1 JUnit and failing" >&2
+  else
+    echo "Release 1x targeted retry FAILED for $runner ($stem) [$id_summary]; failing normally" >&2
+  fi
+  cp "$attempt1_xml" "$final_junit"
+  return 1
+}
+
+# ADR 0064 audited 1x targeted retry for Vitest (`1..=2` isolated failures).
+# Runs without `--shard` or quarantine `--testNamePattern` (attempt 1 already
+# applied both, and the retry passes an anchored inclusion `--testNamePattern`).
+retry_vitest_once() {
+  local folder=$1 primary_node=$2 final_junit=$3 stem=$4
+  shift 4
+  [[ -f "$final_junit" ]] || return 1
+  local inspect_json
+  if ! inspect_json=$(run_xtask release-suite inspect-failures --runner vitest --junit "$final_junit"); then
+    return 1
+  fi
+  mkdir -p target/junit/raw-attempts
+  local attempt1_xml="target/junit/raw-attempts/${stem}-attempt-1.xml"
+  cp "$final_junit" "$attempt1_xml"
+  rm -f "$final_junit" "target/junit/raw-attempts/${stem}-attempt-2.xml"
+  local retry_args=() arg
+  while IFS= read -r arg; do
+    retry_args+=("$arg")
+  done < <(jq -r '.args[]' <<<"$inspect_json" | tr -d '\r')
+  local id_summary
+  id_summary=$(jq -r '.ids | join(", ")' <<<"$inspect_json")
+  echo "Release: isolated failure(s) in vitest ($stem) [$id_summary]; running ADR 0064 audited 1x targeted retry" >&2
+  local retry_status=0
+  PATH="$folder:$PATH" GOODFETCH_SMOKE_PRIMARY_NODE="$primary_node" \
+    pnpm exec vitest run ${@+"$@"} \
+    --outputFile.junit="$final_junit" \
+    ${retry_args[@]+"${retry_args[@]}"} || retry_status=$?
+  finalize_release_retry vitest "$stem" "$final_junit" "$attempt1_xml" "$retry_status" "$inspect_json"
+}
+
+# ADR 0064 audited 1x targeted retry for Playwright (`1..=2` isolated failures).
+# Runs without `--shard` or `--pass-with-no-tests` so a broken filter fails closed.
+retry_playwright_once() {
+  local folder=$1 exclude_docs_site=$2 docs_site_prebuilt=$3 final_junit=$4 stem=$5
+  shift 5
+  [[ -f "$final_junit" ]] || return 1
+  local inspect_json
+  if ! inspect_json=$(run_xtask release-suite inspect-failures --runner playwright --junit "$final_junit"); then
+    return 1
+  fi
+  mkdir -p target/junit/raw-attempts
+  local attempt1_xml="target/junit/raw-attempts/${stem}-attempt-1.xml"
+  cp "$final_junit" "$attempt1_xml"
+  rm -f "$final_junit" "target/junit/raw-attempts/${stem}-attempt-2.xml"
+  local retry_args=() arg
+  while IFS= read -r arg; do
+    retry_args+=("$arg")
+  done < <(jq -r '.args[]' <<<"$inspect_json" | tr -d '\r')
+  local id_summary
+  id_summary=$(jq -r '.ids | join(", ")' <<<"$inspect_json")
+  echo "Release: isolated failure(s) in playwright ($stem) [$id_summary]; running ADR 0064 audited 1x targeted retry" >&2
+  local retry_status=0
+  if [[ "$docs_site_prebuilt" == "1" ]]; then
+    GOODFETCH_DOCS_SITE_PREBUILT=1 \
+      PLAYWRIGHT_JUNIT_OUTPUT_FILE="$final_junit" \
+      pnpm exec playwright test \
+      --project=docs-site --project=docs-site-firefox --project=docs-site-webkit \
+      ${@+"$@"} ${retry_args[@]+"${retry_args[@]}"} || retry_status=$?
+  else
+    PATH="$folder:$PATH" GOODFETCH_EXCLUDE_DOCS_SITE="$exclude_docs_site" \
+      PLAYWRIGHT_JUNIT_OUTPUT_FILE="$final_junit" \
+      pnpm exec playwright test \
+      ${@+"$@"} ${retry_args[@]+"${retry_args[@]}"} || retry_status=$?
+  fi
+  finalize_release_retry playwright "$stem" "$final_junit" "$attempt1_xml" "$retry_status" "$inspect_json"
+}
+
+# ADR 0064 audited 1x targeted retry for pytest (`1..=2` isolated failures).
+# Runs directly on the exact failing node IDs (omitting `-n auto`), treating
+# only exit code 0 (never exit 5 / no tests collected) as pass.
+retry_pytest_once() {
+  local python=$1 final_junit=$2 stem=$3
+  shift 3
+  [[ -f "$final_junit" ]] || return 1
+  local inspect_json
+  if ! inspect_json=$(run_xtask release-suite inspect-failures --runner pytest --junit "$final_junit"); then
+    return 1
+  fi
+  mkdir -p target/junit/raw-attempts
+  local attempt1_xml="target/junit/raw-attempts/${stem}-attempt-1.xml"
+  cp "$final_junit" "$attempt1_xml"
+  rm -f "$final_junit" "target/junit/raw-attempts/${stem}-attempt-2.xml"
+  local retry_args=() arg
+  while IFS= read -r arg; do
+    retry_args+=("$arg")
+  done < <(jq -r '.args[]' <<<"$inspect_json" | tr -d '\r')
+  local id_summary
+  id_summary=$(jq -r '.ids | join(", ")' <<<"$inspect_json")
+  echo "Release: isolated failure(s) in pytest ($stem) [$id_summary]; running ADR 0064 audited 1x targeted retry" >&2
+  local retry_cmd=(uv run --frozen --python "$python")
+  local extra_args=()
+  case "$python" in
+    *t)
+      retry_cmd=(env PYTHON_GIL=0 "${retry_cmd[@]}" --no-group langchain)
+      extra_args=(
+        --ignore=adapters/collie/langchain
+        --ignore=adapters/foxhound/langchain
+      )
+      ;;
+  esac
+  local retry_status=0
+  "${retry_cmd[@]}" pytest ${@+"$@"} \
+    ${extra_args[@]+"${extra_args[@]}"} \
+    --junitxml="$final_junit" \
+    ${retry_args[@]+"${retry_args[@]}"} || retry_status=$?
+  finalize_release_retry pytest "$stem" "$final_junit" "$attempt1_xml" "$retry_status" "$inspect_json"
+}
+
 case "$part" in
   build)
     build_test_archive
@@ -891,18 +1197,27 @@ case "$part" in
     while IFS= read -r argument; do skipped+=("$argument"); done < <(skip nextest)
     # The crates whose Pre-merge unit a hosted run passed on this tree
     # (ci/release/reuse.sh, #3384) run neither their tests nor their
-    # doctests again.
-    reused=()
+    # doctests again. On cells other than `linux-x64-gnu`, skip `xtask`'s
+    # self-tests (covered on `linux-x64-gnu`; the `xtask` binary itself stays
+    # built and packed for CI steps).
+    nextest_exclusions=()
     filter=()
     excluded=()
     for krate in ${GOODFETCH_RELEASE_REUSED:-}; do
-      reused+=("package($krate)")
+      nextest_exclusions+=("package($krate)")
       excluded+=(--exclude "$krate")
     done
-    if [[ ${#reused[@]} -gt 0 ]]; then
-      joined=$(printf ' | %s' "${reused[@]}")
-      filter=(-E "not (${joined:3})")
+    if [[ -n "${GOODFETCH_RELEASE_REUSED:-}" ]]; then
       echo "Release: skipping the tests of the crates a hosted run passed on this tree: ${GOODFETCH_RELEASE_REUSED}"
+    fi
+    if [[ "$cell" != "linux-x64-gnu" ]]; then
+      nextest_exclusions+=("package(xtask)")
+      excluded+=(--exclude xtask)
+      echo "Release: skipping xtask self-tests on $cell (covered on linux-x64-gnu; xtask binary stays built)"
+    fi
+    if [[ ${#nextest_exclusions[@]} -gt 0 ]]; then
+      joined=$(printf ' | %s' "${nextest_exclusions[@]}")
+      filter=(-E "not (${joined:3})")
     fi
     rm -rf "target/$target/ci/deps" "target/$target/ci/build" \
       "target/$target/ci/examples" "target/$target/ci/incremental" \
@@ -949,20 +1264,53 @@ case "$part" in
     if command -v cygpath >/dev/null 2>&1; then
       extract_dir_native=$(cygpath -m "$extract_dir")
     fi
+    nextest_status=0
     GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA="$extract_dir_native/target/nextest/binaries-metadata.json" \
       GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA="$extract_dir_native/target/nextest/cargo-metadata.json" \
       GOODFETCH_GATE_RUNTIME_NEXTEST_TARGET_DIR_REMAP="$extract_dir_native/target" \
       "${nextest[@]}" run --archive-file "$archive" --extract-to "$extract_dir_native" --workspace-remap . \
-      --profile ci --partition "hash:$shard" ${filter[@]+"${filter[@]}"} ${skipped[@]+"${skipped[@]}"} || status=$?
+      --profile ci --partition "hash:$shard" ${filter[@]+"${filter[@]}"} ${skipped[@]+"${skipped[@]}"} || nextest_status=$?
     rm -rf "$extract_dir"
     extract_dir=""
+    if [[ $nextest_status -ne 0 && -f target/nextest/ci/junit.xml ]]; then
+      if inspect_json=$(run_xtask release-suite inspect-failures --runner nextest --junit target/nextest/ci/junit.xml); then
+        mkdir -p target/junit/raw-attempts
+        attempt1_xml="target/junit/raw-attempts/nextest-$cell-attempt-1.xml"
+        cp target/nextest/ci/junit.xml "$attempt1_xml"
+        rm -f target/nextest/ci/junit.xml "target/junit/raw-attempts/nextest-$cell-attempt-2.xml"
+        retry_args=()
+        while IFS= read -r arg; do
+          retry_args+=("$arg")
+        done < <(jq -r '.args[]' <<<"$inspect_json" | tr -d '\r')
+        id_summary=$(jq -r '.ids | join(", ")' <<<"$inspect_json")
+        echo "Release: isolated failure(s) in nextest (nextest-$cell) [$id_summary]; running ADR 0064 audited 1x targeted retry" >&2
+        extract_dir=$(mktemp -d)
+        extract_dir_native=$extract_dir
+        if command -v cygpath >/dev/null 2>&1; then
+          extract_dir_native=$(cygpath -m "$extract_dir")
+        fi
+        retry_status=0
+        NEXTEST_NO_TESTS=fail \
+          GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA="$extract_dir_native/target/nextest/binaries-metadata.json" \
+          GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA="$extract_dir_native/target/nextest/cargo-metadata.json" \
+          GOODFETCH_GATE_RUNTIME_NEXTEST_TARGET_DIR_REMAP="$extract_dir_native/target" \
+          "${nextest[@]}" run --archive-file "$archive" --extract-to "$extract_dir_native" --workspace-remap . \
+          --profile ci ${retry_args[@]+"${retry_args[@]}"} || retry_status=$?
+        rm -rf "$extract_dir"
+        extract_dir=""
+        if finalize_release_retry nextest "nextest-$cell" "target/nextest/ci/junit.xml" "$attempt1_xml" "$retry_status" "$inspect_json"; then
+          nextest_status=0
+        fi
+      fi
+    fi
+    [[ $nextest_status -ne 0 ]] && status=$nextest_status
     [[ -f target/nextest/ci/junit.xml ]] && cp target/nextest/ci/junit.xml "target/junit/nextest-$cell.xml"
     # Reclaim transient `target/tests` build trees (incl. `trybuild`) and
     # (except on `linux-x64-gnu`, where `lazyfs` still reads the archive)
     # `tests.tar.zst` while keeping `target/$target/ci-test` intact for
     # `cargo test --doc`.
     rm -rf target/tests
-    if [[ "$cell" != "linux-x64-gnu" ]]; then
+    if [[ "$cell" != "linux-x64-gnu" || "$shard" != 1/* ]]; then
       rm -f "$archive"
     fi
     # nextest's archive holds no doctests; the first shard runs them unless
@@ -978,6 +1326,9 @@ case "$part" in
     for krate in ${GOODFETCH_RELEASE_REUSED:-}; do
       excluded+=(--exclude "$krate")
     done
+    if [[ "$cell" != "linux-x64-gnu" ]]; then
+      excluded+=(--exclude xtask)
+    fi
     if [[ "$target" == *-linux-musl ]]; then
       export_musl_trybuild_env
       export GOODFETCH_REAL_CARGO="${GOODFETCH_REAL_CARGO:-$(rustup which cargo 2>/dev/null || command -v cargo)}"
@@ -1008,7 +1359,10 @@ case "$part" in
     while IFS= read -r argument; do skip_playwright+=("$argument"); done < <(skip playwright)
     vitest_order=()
     while IFS= read -r argument; do vitest_order+=("$argument"); done < <(ci/order-arguments.sh vitest)
-    vitest_seed="${vitest_order[2]#--sequence.seed=}"
+    vitest_seed=""
+    if [[ ${#vitest_order[@]} -ge 3 ]]; then
+      vitest_seed="${vitest_order[2]#--sequence.seed=}"
+    fi
     echo "Test order seed: $GOODFETCH_ORDER_SEED (Vitest seed: $vitest_seed)"
     playwright_order=()
     while IFS= read -r argument; do playwright_order+=("$argument"); done < <(ci/order-arguments.sh playwright)
@@ -1019,14 +1373,37 @@ case "$part" in
       echo "Node $line ($folder)"
       # Run Bun and Deno smoke scripts on the primary Node line only so each
       # Release cell executes them once instead of once per Node line (ADR 0069).
+      vitest_junit="target/junit/vitest-node$line.xml"
+      rm -f "$vitest_junit"
+      vitest_status=0
       PATH="$folder:$PATH" GOODFETCH_SMOKE_PRIMARY_NODE="$primary_node" \
-        pnpm exec vitest run --shard="$shard" "${vitest_order[@]}" \
-        --outputFile.junit="target/junit/vitest-node$line.xml" \
-        ${skip_vitest[@]+"${skip_vitest[@]}"} || status=$?
+        pnpm exec vitest run --shard="$shard" ${vitest_order[@]+"${vitest_order[@]}"} \
+        --outputFile.junit="$vitest_junit" \
+        ${skip_vitest[@]+"${skip_vitest[@]}"} || vitest_status=$?
+      if [[ $vitest_status -ne 0 ]]; then
+        if retry_vitest_once "$folder" "$primary_node" "$vitest_junit" "vitest-node$line" \
+          ${vitest_order[@]+"${vitest_order[@]}"}; then
+          vitest_status=0
+        fi
+      fi
+      [[ $vitest_status -ne 0 ]] && status=$vitest_status
+
+      pw_junit="target/junit/playwright-node$line.xml"
+      rm -f "$pw_junit"
+      pw_status=0
       PATH="$folder:$PATH" GOODFETCH_EXCLUDE_DOCS_SITE=1 \
-        PLAYWRIGHT_JUNIT_OUTPUT_FILE="target/junit/playwright-node$line.xml" \
-        pnpm exec playwright test --shard="$shard" --pass-with-no-tests "${playwright_order[@]}" \
-        ${skip_playwright[@]+"${skip_playwright[@]}"} || status=$?
+        PLAYWRIGHT_JUNIT_OUTPUT_FILE="$pw_junit" \
+        pnpm exec playwright test --shard="$shard" --pass-with-no-tests \
+        ${playwright_order[@]+"${playwright_order[@]}"} \
+        ${skip_playwright[@]+"${skip_playwright[@]}"} || pw_status=$?
+      if [[ $pw_status -ne 0 ]]; then
+        if retry_playwright_once "$folder" "1" "0" "$pw_junit" "playwright-node$line" \
+          ${playwright_order[@]+"${playwright_order[@]}"} \
+          ${skip_playwright[@]+"${skip_playwright[@]}"}; then
+          pw_status=0
+        fi
+      fi
+      [[ $pw_status -ne 0 ]] && status=$pw_status
       primary_node=0
     done
     exit "$status"
@@ -1037,12 +1414,21 @@ case "$part" in
     while IFS= read -r argument; do skip_playwright+=("$argument"); done < <(skip playwright)
     playwright_order=()
     while IFS= read -r argument; do playwright_order+=("$argument"); done < <(ci/order-arguments.sh playwright)
+    pw_junit="target/junit/playwright.xml"
+    rm -f "$pw_junit"
     GOODFETCH_DOCS_SITE_PREBUILT=1 \
-      PLAYWRIGHT_JUNIT_OUTPUT_FILE="target/junit/playwright.xml" \
+      PLAYWRIGHT_JUNIT_OUTPUT_FILE="$pw_junit" \
       pnpm exec playwright test \
       --project=docs-site --project=docs-site-firefox --project=docs-site-webkit \
-      --shard="$shard" --pass-with-no-tests "${playwright_order[@]}" \
+      --shard="$shard" --pass-with-no-tests ${playwright_order[@]+"${playwright_order[@]}"} \
       ${skip_playwright[@]+"${skip_playwright[@]}"} || status=$?
+    if [[ $status -ne 0 ]]; then
+      if retry_playwright_once "" "0" "1" "$pw_junit" "playwright" \
+        ${playwright_order[@]+"${playwright_order[@]}"} \
+        ${skip_playwright[@]+"${skip_playwright[@]}"}; then
+        status=0
+      fi
+    fi
     exit "$status"
     ;;
   python)
@@ -1082,8 +1468,15 @@ case "$part" in
     while IFS= read -r argument; do skip_pytest+=("$argument"); done < <(skip pytest)
     pytest_order=()
     while IFS= read -r argument; do pytest_order+=("$argument"); done < <(ci/order-arguments.sh pytest)
+    python_filter=${GOODFETCH_PYTHON_FILTER:-}
+    python_filter=${python_filter%$'\r'}
+    matched_pythons=0
     for python in ${GOODFETCH_PYTHONS:?host-tools sets GOODFETCH_PYTHONS}; do
       python=${python%$'\r'}
+      if ! python_matches_filter "$python" "$python_filter"; then
+        continue
+      fi
+      matched_pythons=$((matched_pythons + 1))
       echo "CPython $python"
       # pytest exits 5 when it collects no test, as before any Python test exists.
       code=0
@@ -1100,19 +1493,68 @@ case "$part" in
           )
           ;;
       esac
-      "${run_cmd[@]}" pytest -n auto "${pytest_order[@]}" \
+      pytest_junit="target/junit/pytest-$python.xml"
+      rm -f "$pytest_junit"
+      "${run_cmd[@]}" pytest -n auto ${pytest_order[@]+"${pytest_order[@]}"} \
         ${pytest_extra[@]+"${pytest_extra[@]}"} \
-        --junitxml="target/junit/pytest-$python.xml" ${skip_pytest[@]+"${skip_pytest[@]}"} || code=$?
+        --junitxml="$pytest_junit" ${skip_pytest[@]+"${skip_pytest[@]}"} || code=$?
+      if [[ $code -ne 0 && $code -ne 5 ]]; then
+        if retry_pytest_once "$python" "$pytest_junit" "pytest-$python" \
+          ${pytest_order[@]+"${pytest_order[@]}"} \
+          ${skip_pytest[@]+"${skip_pytest[@]}"}; then
+          code=0
+        fi
+      fi
       [[ $code -eq 0 || $code -eq 5 ]] || status=$code
     done
+    if [[ $matched_pythons -eq 0 ]]; then
+      echo "error: GOODFETCH_PYTHON_FILTER=${python_filter:-<empty>} matched 0 CPython builds in GOODFETCH_PYTHONS (${GOODFETCH_PYTHONS})" >&2
+      exit 2
+    fi
     exit "$status"
     ;;
   adapters-fetch)
     # Prepare the offline wheelhouse for `goodfetch-collie-langchain`'s
     # lowest-direct peer-range check before ADR 0043's deny (ADR 0070;
     # issue 1382). Download wheels for every non-free-threaded CPython line in
-    # GOODFETCH_PYTHONS so ABI-specific wheels (cp311, cp314, etc.) are present
-    # for every line tested in `python` and `adapters`.
+    # GOODFETCH_PYTHONS (filtered by GOODFETCH_PYTHON_FILTER when set) so
+    # ABI-specific wheels (cp311, cp314, etc.) are present for every line
+    # tested in `python` and `adapters`.
+    python_filter=${GOODFETCH_PYTHON_FILTER:-}
+    python_filter=${python_filter%$'\r'}
+    if [[ "$python_filter" == *t ]]; then
+      echo "Skipping adapters-fetch for free-threaded CPython filter $python_filter"
+      exit 0
+    fi
+    adapter_pythons=()
+    uv_python_clean=${UV_PYTHON:-}
+    uv_python_clean=${uv_python_clean%$'\r'}
+    uv_python_deferred=""
+    for python in ${GOODFETCH_PYTHONS:-}; do
+      python=${python%$'\r'}
+      case "$python" in
+        "" | *t) continue ;;
+      esac
+      if ! python_matches_filter "$python" "$python_filter"; then
+        continue
+      fi
+      # Run UV_PYTHON last so the workspace `.venv` stays synced to UV_PYTHON.
+      if [[ -n "$uv_python_clean" && "$python" == "$uv_python_clean" ]]; then
+        uv_python_deferred=$python
+      else
+        adapter_pythons+=("$python")
+      fi
+    done
+    if [[ -n "$uv_python_deferred" ]]; then
+      adapter_pythons+=("$uv_python_deferred")
+    fi
+    if [[ -n "$python_filter" && ${#adapter_pythons[@]} -eq 0 ]]; then
+      echo "error: GOODFETCH_PYTHON_FILTER=$python_filter matched 0 non-free-threaded CPython builds in GOODFETCH_PYTHONS (${GOODFETCH_PYTHONS:-})" >&2
+      exit 2
+    fi
+    if [[ ${#adapter_pythons[@]} -eq 0 && -n "$uv_python_clean" && "$uv_python_clean" != *t ]]; then
+      adapter_pythons+=("$uv_python_clean")
+    fi
     wheelhouse="$root/target/release-suite/adapter-wheelhouse"
     wheelhouse_native=$(adapter_wheelhouse_native)
     rm -rf "$wheelhouse"
@@ -1124,28 +1566,6 @@ case "$part" in
       uv build --wheel --no-build-isolation --out-dir "$local_wheels_native" "$pkg"
     done
     cp "$local_wheels/"*.whl "$wheelhouse/"
-    adapter_pythons=()
-    uv_python_clean=${UV_PYTHON:-}
-    uv_python_clean=${uv_python_clean%$'\r'}
-    uv_python_deferred=""
-    for python in ${GOODFETCH_PYTHONS:-}; do
-      python=${python%$'\r'}
-      case "$python" in
-        "" | *t) continue ;;
-      esac
-      # Run UV_PYTHON last so the workspace `.venv` stays synced to UV_PYTHON.
-      if [[ -n "$uv_python_clean" && "$python" == "$uv_python_clean" ]]; then
-        uv_python_deferred=$python
-      else
-        adapter_pythons+=("$python")
-      fi
-    done
-    if [[ -n "$uv_python_deferred" ]]; then
-      adapter_pythons+=("$uv_python_deferred")
-    fi
-    if [[ ${#adapter_pythons[@]} -eq 0 && -n "$uv_python_clean" && "$uv_python_clean" != *t ]]; then
-      adapter_pythons+=("$uv_python_clean")
-    fi
     if [[ ${#adapter_pythons[@]} -gt 0 ]]; then
       for python in "${adapter_pythons[@]}"; do
         fetch_adapter_wheels "$wheelhouse" "$wheelhouse_native" "$local_wheels_native" "$python"
@@ -1187,28 +1607,25 @@ case "$part" in
     )
     handoff_bins=()
     while IFS= read -r abs_path; do
+      abs_path=${abs_path%$'\r'}
       [[ -n "$abs_path" ]] || continue
-      rel_path="${abs_path#"$pwd_logical/"}"
-      if [[ "$rel_path" == "$abs_path" ]]; then
-        rel_path="${abs_path#"$pwd_physical/"}"
-      fi
-      if [[ "$rel_path" == "$abs_path" ]]; then
-        echo "error: manifest path $abs_path is outside workspace $pwd_physical" >&2
-        exit 1
-      fi
-      if [[ ! -f "$rel_path" ]]; then
-        echo "error: manifest executable missing: $rel_path" >&2
-        exit 1
-      fi
+      rel_path=$(pack_manifest_rel_path "$abs_path" "$pwd_logical" "$pwd_physical")
       handoff_bins+=("$rel_path")
     done < <(
-      jq -r '.[]' target/release-suite/test-tools.json target/release-suite/rss-tools.json |
-        sort -u
+      jq -r '.[]' target/release-suite/test-tools.json target/release-suite/rss-tools.json \
+        | tr -d '\r' | sort -u
     )
-    for bin_path in "target/$target/ci-test/"*; do
-      [[ -f "$bin_path" && ! -L "$bin_path" && -x "$bin_path" ]] || continue
-      handoff_bins+=("$bin_path")
-    done
+    if [[ "$target" == *-windows-* ]]; then
+      for bin_path in "target/$target/ci-test/"*.exe; do
+        [[ -f "$bin_path" ]] || continue
+        handoff_bins+=("$bin_path")
+      done
+    else
+      for bin_path in "target/$target/ci-test/"*; do
+        [[ -f "$bin_path" && ! -L "$bin_path" && -x "$bin_path" ]] || continue
+        handoff_bins+=("$bin_path")
+      done
+    fi
     packed_bins=0
     while IFS= read -r rel_path; do
       [[ -n "$rel_path" ]] || continue
@@ -1220,34 +1637,108 @@ case "$part" in
       rm -rf target/tests/trybuild/target/debug/incremental
       entries+=(target/tests/trybuild)
     fi
-    tar -cf "target/release-suite/${cell}-handoff.tar" "${entries[@]}"
-    ls -lh "target/release-suite/${cell}-handoff.tar"
+    create_handoff_tar "target/release-suite/${cell}-handoff.tar" "${entries[@]}"
+    ;;
+  pack-tests-handoff)
+    pwd_logical=$(pwd)
+    pwd_physical=$(pwd -P)
+    entries=(
+      target/release-suite/tests.tar.zst
+      target/release-suite/test-tools.json
+      target/release-suite/quarantine.json
+    )
+    handoff_bins=()
+    while IFS= read -r abs_path; do
+      abs_path=${abs_path%$'\r'}
+      [[ -n "$abs_path" ]] || continue
+      rel_path=$(pack_manifest_rel_path "$abs_path" "$pwd_logical" "$pwd_physical")
+      handoff_bins+=("$rel_path")
+    done < <(jq -r '.[]' target/release-suite/test-tools.json | tr -d '\r' | sort -u)
+    if [[ "$target" == *-windows-* ]]; then
+      for bin_path in "target/$target/ci-test/"*.exe; do
+        [[ -f "$bin_path" ]] || continue
+        handoff_bins+=("$bin_path")
+      done
+    else
+      for bin_path in "target/$target/ci-test/"*; do
+        [[ -f "$bin_path" && ! -L "$bin_path" && -x "$bin_path" ]] || continue
+        handoff_bins+=("$bin_path")
+      done
+    fi
+    packed_bins=0
+    while IFS= read -r rel_path; do
+      [[ -n "$rel_path" ]] || continue
+      entries+=("$rel_path")
+      packed_bins=$((packed_bins + 1))
+    done < <(printf '%s\n' ${handoff_bins[@]+"${handoff_bins[@]}"} | LC_ALL=C sort -u)
+    echo "Packing $packed_bins unique binary artifact(s) into $cell tests handoff"
+    if [[ -d target/tests/trybuild ]]; then
+      rm -rf target/tests/trybuild/target/debug/incremental
+      entries+=(target/tests/trybuild)
+    fi
+    create_handoff_tar "target/release-suite/${cell}-tests-handoff.tar" "${entries[@]}"
+    ;;
+  pack-bins-handoff)
+    pwd_logical=$(pwd)
+    pwd_physical=$(pwd -P)
+    entries=(
+      target/release-suite/rss-tools.json
+    )
+    handoff_bins=()
+    while IFS= read -r abs_path; do
+      abs_path=${abs_path%$'\r'}
+      [[ -n "$abs_path" ]] || continue
+      rel_path=$(pack_manifest_rel_path "$abs_path" "$pwd_logical" "$pwd_physical")
+      handoff_bins+=("$rel_path")
+    done < <(jq -r '.[]' target/release-suite/rss-tools.json | tr -d '\r' | sort -u)
+    packed_bins=0
+    while IFS= read -r rel_path; do
+      [[ -n "$rel_path" ]] || continue
+      entries+=("$rel_path")
+      packed_bins=$((packed_bins + 1))
+    done < <(printf '%s\n' ${handoff_bins[@]+"${handoff_bins[@]}"} | LC_ALL=C sort -u)
+    echo "Packing $packed_bins unique binary artifact(s) into $cell bins handoff"
+    create_handoff_tar "target/release-suite/${cell}-bins-handoff.tar" "${entries[@]}"
     ;;
   unpack-handoff)
     rm -f target/release-suite/*.inputs.json
     tar -xf "target/${cell}-handoff/${cell}-handoff.tar"
     rm -rf "target/${cell}-handoff"
     rm -f target/release-suite/*.inputs.json
-    if [[ ! -x "target/$target/ci-test/xtask" ]]; then
+    if [[ "$target" == *-windows-* ]]; then
+      if [[ ! -f "target/$target/ci-test/xtask.exe" ]]; then
+        echo "error: missing target/$target/ci-test/xtask.exe after unpack" >&2
+        exit 1
+      fi
+    elif [[ ! -x "target/$target/ci-test/xtask" ]]; then
       echo "error: missing or non-executable target/$target/ci-test/xtask after unpack" >&2
       exit 1
     fi
-    physical_root=$(pwd -P)
-    for manifest in target/release-suite/test-tools.json target/release-suite/rss-tools.json; do
-      if [[ ! -f "$manifest" ]]; then
-        echo "error: missing $manifest after unpack" >&2
+    rewrite_and_verify_manifest target/release-suite/test-tools.json
+    rewrite_and_verify_manifest target/release-suite/rss-tools.json
+    ;;
+  unpack-tests-handoff)
+    rm -f target/release-suite/*.inputs.json
+    tar -xf "target/${cell}-tests-handoff/${cell}-tests-handoff.tar"
+    rm -rf "target/${cell}-tests-handoff"
+    rm -f target/release-suite/*.inputs.json
+    if [[ "$target" == *-windows-* ]]; then
+      if [[ ! -f "target/$target/ci-test/xtask.exe" ]]; then
+        echo "error: missing target/$target/ci-test/xtask.exe after unpack" >&2
         exit 1
       fi
-      tmp="$manifest.tmp"
-      jq --arg root "$physical_root" 'with_entries(.value |= sub("^.*/target/"; $root + "/target/"))' "$manifest" >"$tmp"
-      mv "$tmp" "$manifest"
-      while IFS= read -r exe; do
-        if [[ ! -x "$exe" ]]; then
-          echo "error: missing or non-executable tool from $manifest: $exe" >&2
-          exit 1
-        fi
-      done < <(jq -r '.[]' "$manifest")
-    done
+    elif [[ ! -x "target/$target/ci-test/xtask" ]]; then
+      echo "error: missing or non-executable target/$target/ci-test/xtask after unpack" >&2
+      exit 1
+    fi
+    rewrite_and_verify_manifest target/release-suite/test-tools.json
+    ;;
+  unpack-bins-handoff)
+    rm -f target/release-suite/*.inputs.json
+    tar -xf "target/${cell}-bins-handoff/${cell}-bins-handoff.tar"
+    rm -rf "target/${cell}-bins-handoff"
+    rm -f target/release-suite/*.inputs.json
+    rewrite_and_verify_manifest target/release-suite/rss-tools.json
     ;;
   rss)
     rm -f "$rss_peaks"
@@ -1272,7 +1763,7 @@ case "$part" in
     exec "$xtask_bin" rss check --peaks "$rss_peaks" ${summary[@]+"${summary[@]}"}
     ;;
   *)
-    echo "error: the part is build, build-tests, build-bins, tools, size, pack-handoff, unpack-handoff, rust, doctests, lazyfs, typescript, docs-site, python, adapters-fetch, adapters or rss, not $part" >&2
+    echo "error: the part is build, build-tests, build-bins, tools, size, pack-handoff, pack-tests-handoff, pack-bins-handoff, unpack-handoff, unpack-tests-handoff, unpack-bins-handoff, rust, doctests, lazyfs, typescript, docs-site, python, adapters-fetch, adapters or rss, not $part" >&2
     exit 2
     ;;
 esac

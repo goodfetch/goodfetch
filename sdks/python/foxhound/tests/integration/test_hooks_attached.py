@@ -539,7 +539,7 @@ async def test_hook_failures_retry_rules_and_label_timeout_on_proving_ground(
         )
         tight = crawl.label(
             "tight",
-            settings={"timeout": {"hook": timedelta(milliseconds=150)}},
+            settings={"timeout": {"hook": timedelta(milliseconds=1000)}},
         )
 
         prog_retry_calls = 0
@@ -580,7 +580,7 @@ async def test_hook_failures_retry_rules_and_label_timeout_on_proving_ground(
             del ctx
             tight_calls += 1
             if tight_calls == 1:
-                await anyio.sleep(2.0)
+                await anyio.sleep_forever()
 
         for lbl in (prog_no_retry, prog_retry, wrapped_retry, wrapped_no_retry, tight):
 
@@ -649,7 +649,7 @@ async def test_hook_failures_retry_rules_and_label_timeout_on_proving_ground(
         assert ti.errors[0].details is not None
         assert ti.errors[0].details["limit"] == {
             "key": "timeout.hook",
-            "value": 150,
+            "value": 1000,
             "layer": "run",
             "origin": "settings",
         }

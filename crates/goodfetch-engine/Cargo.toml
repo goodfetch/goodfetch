@@ -219,6 +219,9 @@ goodfetch-simulation.workspace = true
 [target.'cfg(goodfetch_loom)'.dev-dependencies]
 loom.workspace = true
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+goodfetch-test-lazyfs.workspace = true
+
 # ADR 0140: B3's counts benchmark, uniquely named so all `--profile bench`
 # counts examples compile in one Cargo invocation.
 [[example]]

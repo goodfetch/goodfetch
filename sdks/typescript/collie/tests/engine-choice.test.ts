@@ -229,7 +229,7 @@ describe("Collie.connect() finds the engine", { tags: ["hermetic"] }, () => {
         GOODFETCH_URL: "ws://127.0.0.1:1",
         GOODFETCH_TOKEN: "not-the-token",
       };
-      const url = `ws://localhost:${daemon.address.slice(daemon.address.lastIndexOf(":") + 1)}`;
+      const url = `ws://${daemon.address}`;
 
       const collie = await Collie.connect({ env, engine: { url, token: CANARY.value } });
       const engine = collie.engine();

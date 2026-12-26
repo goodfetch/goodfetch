@@ -185,6 +185,7 @@ describe("workers IPC teardown", () => {
 
   it("does not crash with ERR_UNHANDLED_REJECTION when crawl.serve rejects before ready IPC resolves", async () => {
     let closeClientSocket: (() => Promise<void>) | undefined;
+    const { promise: serveReceived, resolve: markServeReceived } = Promise.withResolvers<void>();
     const server = createServer((socket) => {
       closeClientSocket = () =>
         new Promise<void>((resolveClosed) => {
@@ -199,27 +200,34 @@ describe("workers IPC teardown", () => {
       socket.setEncoding("utf8");
       socket.on("data", (chunk: string) => {
         buffer += chunk;
-        const newline = buffer.indexOf("\n");
-        if (newline === -1) return;
-        const line = buffer.slice(0, newline);
-        buffer = buffer.slice(newline + 1);
-        const parsed: unknown = JSON.parse(line);
-        if (!isRecord(parsed) || parsed.method !== "hello") return;
-        const params = isRecord(parsed.params) ? parsed.params : {};
-        const protocolVersion =
-          typeof params.protocol_version === "string" ? params.protocol_version : "1";
-        socket.write(
-          `${JSON.stringify({
-            jsonrpc: "2.0",
-            id: parsed.id,
-            result: {
-              protocol_version: protocolVersion,
-              product: "foxhound",
-              product_version: "0.0.0",
-              engine_instance: "test-engine",
-            },
-          })}\n`,
-        );
+        for (;;) {
+          const newline = buffer.indexOf("\n");
+          if (newline === -1) break;
+          const line = buffer.slice(0, newline);
+          buffer = buffer.slice(newline + 1);
+          if (line.trim() === "") continue;
+          const parsed: unknown = JSON.parse(line);
+          if (!isRecord(parsed)) continue;
+          if (parsed.method === "hello") {
+            const params = isRecord(parsed.params) ? parsed.params : {};
+            const protocolVersion =
+              typeof params.protocol_version === "string" ? params.protocol_version : "1";
+            socket.write(
+              `${JSON.stringify({
+                jsonrpc: "2.0",
+                id: parsed.id,
+                result: {
+                  protocol_version: protocolVersion,
+                  product: "foxhound",
+                  product_version: "0.0.0",
+                  engine_instance: "test-engine",
+                },
+              })}\n`,
+            );
+          } else if (parsed.method === "crawl.serve") {
+            markServeReceived();
+          }
+        }
       });
     });
 
@@ -233,22 +241,44 @@ describe("workers IPC teardown", () => {
       throw new Error("expected TCP server address");
     }
 
-    // Delay only the `"ready"` IPC callback by one timer turn to deterministically
-    // open the window between `calls.call("crawl.serve", ...)` and `await serving`.
-    const delayReadySendPreload = `data:text/javascript,${encodeURIComponent(
-      `const origSend = process.send?.bind(process);
+    // Hold the `"ready"` IPC completion callback until the worker's engine socket has
+    // closed and yielded two event-loop turns, deterministically keeping `await sendToParent`
+    // suspended while `calls.call("crawl.serve", ...)` rejects.
+    const gateReadySendPreload = `data:text/javascript,${encodeURIComponent(
+      `import net from "node:net";
+       const origSend = process.send?.bind(process);
+       const origConnect = net.Socket.prototype.connect;
+       let releaseReady;
+       let socketClosed = false;
+       const tryRelease = () => {
+         if (releaseReady && socketClosed) {
+           const fn = releaseReady;
+           releaseReady = undefined;
+           setImmediate(() => setImmediate(fn));
+         }
+       };
+       net.Socket.prototype.connect = function (...args) {
+         this.once("close", () => {
+           socketClosed = true;
+           tryRelease();
+         });
+         return origConnect.apply(this, args);
+       };
        if (origSend) {
          process.send = (msg, ...rest) => {
            if (msg && typeof msg === "object" && msg.type === "ready" && typeof rest.at(-1) === "function") {
              const cb = rest.pop();
-             return origSend(msg, ...rest, (err) => setTimeout(() => cb(err), 25));
+             return origSend(msg, ...rest, (err) => {
+               releaseReady = () => cb(err);
+               tryRelease();
+             });
            }
            return origSend(msg, ...rest);
          };
        }`,
     )}`;
     const child = fork(WORKER_ENTRY_PATH, [], {
-      execArgv: [...process.execArgv, "--import", delayReadySendPreload],
+      execArgv: [...process.execArgv, "--import", gateReadySendPreload],
       stdio: ["ignore", "ignore", "pipe", "ipc"],
     });
     const stderrChunks: string[] = [];
@@ -258,20 +288,28 @@ describe("workers IPC teardown", () => {
     });
 
     try {
-      const connected = new Promise<void>((resolveConnected, rejectConnected) => {
-        const onMessage = (raw: unknown) => {
-          if (isRecord(raw) && raw.type === "connected") {
-            child.off("message", onMessage);
-            resolveConnected();
-          } else if (isRecord(raw) && raw.type === "error") {
-            child.off("message", onMessage);
-            rejectConnected(new Error(String(raw.message)));
-          }
-        };
-        child.on("message", onMessage);
-      });
+      const {
+        promise: connected,
+        resolve: markConnected,
+        reject: rejectConnected,
+      } = Promise.withResolvers<void>();
+      const { promise: readyReceived, resolve: markReadyReceived } = Promise.withResolvers<void>();
+      const onMessage = (raw: unknown) => {
+        if (!isRecord(raw)) return;
+        if (raw.type === "connected") {
+          markConnected();
+        } else if (raw.type === "ready") {
+          markReadyReceived();
+        } else if (raw.type === "error") {
+          rejectConnected(new Error(String(raw.message)));
+        }
+      };
+      child.on("message", onMessage);
       const closed = new Promise<number | null>((resolveClosed) => {
-        child.once("close", (code) => resolveClosed(code));
+        child.once("close", (code) => {
+          child.off("message", onMessage);
+          resolveClosed(code);
+        });
       });
 
       const init: ParentToWorkerMessage = {
@@ -288,15 +326,14 @@ describe("workers IPC teardown", () => {
       child.send(init);
       await connected;
 
-      // Close the engine socket before `serve` so `calls.call("crawl.serve", ...)`
-      // rejects immediately while `await sendToParent({ type: "ready" })` is still
-      // yielding across the IPC callback turn.
+      child.send({ type: "serve", runId: "run-early-reject" } satisfies ParentToWorkerMessage);
+      await Promise.all([serveReceived, readyReceived]);
+
+      // Close the engine socket while `await sendToParent({ type: "ready" })` is held
+      // in the child so `calls.call("crawl.serve", ...)` rejects before `await serving`.
       if (closeClientSocket !== undefined) {
         await closeClientSocket();
       }
-      await new Promise((resolveWait) => setTimeout(resolveWait, 25));
-
-      child.send({ type: "serve", runId: "run-early-reject" } satisfies ParentToWorkerMessage);
 
       const exitCode = await closed;
       const stderr = stderrChunks.join("");

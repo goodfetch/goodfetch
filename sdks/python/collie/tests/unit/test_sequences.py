@@ -15,6 +15,8 @@ import gc
 from typing import TYPE_CHECKING, Literal, cast
 
 import anyio
+import anyio.lowlevel
+import anyio.to_thread
 import pytest
 from goodfetch_collie import AsyncCollie
 from goodfetch_collie.testing import async_connect_over, connect_over
@@ -53,25 +55,56 @@ async def read_to_the_end(way: Way, run: "AsyncRun") -> list[str]:
     return [key async for key in run.key_value_store.keys(prefix=PREFIX)]
 
 
+async def _read_one_async_and_release(run: "AsyncRun") -> str:
+    """Reads one key from a scoped `AsyncSequence` so its frame drops before GC."""
+    keys = run.key_value_store.keys(prefix=PREFIX)
+    return await anext(keys)
+
+
+def _read_one_sync_and_release(run: "Run") -> str:
+    """Reads one key from a scoped `Sequence` so its frame drops before GC."""
+    keys = run.key_value_store.keys(prefix=PREFIX)
+    return next(keys)
+
+
+async def _flush_released_sequence(way: Way) -> None:
+    """Yields loop handles / flushes the LIFO AnyIO worker before collecting GC.
+
+    On free-threaded CPython 3.14t, `asyncio`'s `Task.__wakeup` Handle and the
+    AnyIO worker thread's frame can transiently retain the iterator across a
+    bare `gc.collect()` unless flushed first.
+    """
+    if way is Way.SYNC:
+        await anyio.to_thread.run_sync(lambda: None)
+    else:
+        await anyio.lowlevel.checkpoint()
+    gc.collect()
+    gc.collect()
+
+
 async def read_one_then_stop(way: Way, run: "AsyncRun", stop: Stop) -> list[str]:
     """The first key under `PREFIX`, then what reading on gives once `stop` stopped it.
 
     `break` and `release` leave no iterator to read on, so give nothing more.
     """
     if way is Way.SYNC:
-        return await anyio.to_thread.run_sync(
+        sync_read = await anyio.to_thread.run_sync(
             functools.partial(_sync_read_one_then_stop, sync_run(run), stop)
         )
+        if stop in {"break", "release"}:
+            await _flush_released_sequence(way)
+        return sync_read
     store = run.key_value_store
     read: list[str] = []
     if stop == "break":
         async for key in store.keys(prefix=PREFIX):
             read.append(key)
             break
+        await _flush_released_sequence(way)
         return read
     if stop == "release":
-        read.append(await anext(store.keys(prefix=PREFIX)))
-        gc.collect()
+        read.append(await _read_one_async_and_release(run))
+        await _flush_released_sequence(way)
         return read
     keys: AsyncSequence[str] = store.keys(prefix=PREFIX)
     if stop == "with":
@@ -96,7 +129,7 @@ def _sync_read_one_then_stop(run: "Run", stop: Stop) -> list[str]:
             break
         return read
     if stop == "release":
-        read.append(next(store.keys(prefix=PREFIX)))
+        read.append(_read_one_sync_and_release(run))
         gc.collect()
         return read
     keys: Sequence[str] = store.keys(prefix=PREFIX)

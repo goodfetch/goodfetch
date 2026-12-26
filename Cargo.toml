@@ -266,6 +266,9 @@ goodfetch-x402-wire = { path = "crates/foxhound/goodfetch-x402-wire" }
 # The protocol-aware test helpers; only ever a dev-dependency (ADR 0062's note
 # of 2026-11-07; `xtask dependency-direction`).
 goodfetch-test-client = { path = "crates/goodfetch-test-client" }
+# Linux LazyFS power-cut test helper; only ever a dev-dependency (ADR 0060;
+# `xtask dependency-direction`).
+goodfetch-test-lazyfs = { path = "crates/goodfetch-test-lazyfs" }
 # Only ever a dev-dependency (ADR 0062; `xtask dependency-direction`).
 goodfetch-test-support = { path = "crates/goodfetch-test-support" }
 # One feature resolution of the build side for every package selection

@@ -6,20 +6,119 @@
 //! the Lead Daemon off and durably raises its epoch.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use goodfetch_protocol::group::{
     HELLO, LEAD_EPOCH, LeadEpoch, LeadEpochParams, LeadEpochResult, PEER_PROTOCOL_VERSION,
     PeerHelloParams, PeerHelloResult,
 };
 use goodfetch_test_support::real_time_runtime;
+use tracing_subscriber::layer::SubscriberExt as _;
 
 use super::super::loopback::{clock_at, closed_address, identity, lead, now};
 use super::super::{PeerServices, Peering, ask_peer};
 use crate::group::CERTIFICATE_LIFETIME;
 use crate::group::identity::KeptIdentity;
 use crate::group::store;
+use crate::sync::{AtomicUsize, Ordering};
 use crate::tasks::{BlockingPolicy, TaskOwner};
 use crate::transport::listen_peer;
+
+/// Tracing layer observing `confirmation.rs`'s unreachable-peer debug event so
+/// tests wait deterministically for failed confirmation probes instead of
+/// sleeping.
+struct UnreachableProbeLayer {
+    peer: Option<&'static str>,
+    hits: Arc<AtomicUsize>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for UnreachableProbeLayer {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        struct Visitor {
+            message: String,
+            peer: String,
+        }
+
+        impl tracing::field::Visit for Visitor {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "peer" {
+                    self.peer = value.to_owned();
+                }
+            }
+
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.message = format!("{value:?}");
+                } else if field.name() == "peer" && self.peer.is_empty() {
+                    self.peer = format!("{value:?}");
+                }
+            }
+        }
+
+        let mut visitor = Visitor {
+            message: String::new(),
+            peer: String::new(),
+        };
+        event.record(&mut visitor);
+        if visitor
+            .message
+            .contains("a Group member could not be reached for lead confirmation")
+            && self
+                .peer
+                .is_none_or(|expected| visitor.peer.trim_matches('"') == expected)
+        {
+            self.hits.fetch_add(1, Ordering::SeqCst);
+            self.notify.notify_waiters();
+        }
+    }
+}
+
+/// Installs a thread-local tracing subscriber watching unreachable-peer
+/// confirmation events, returning the guard and a counter/notifier pair.
+fn watch_unreachable_probes(
+    peer: Option<&'static str>,
+) -> (
+    tracing::subscriber::DefaultGuard,
+    Arc<AtomicUsize>,
+    Arc<tokio::sync::Notify>,
+) {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let subscriber = tracing_subscriber::registry().with(UnreachableProbeLayer {
+        peer,
+        hits: Arc::clone(&hits),
+        notify: Arc::clone(&notify),
+    });
+    let guard = tracing::subscriber::set_default(subscriber);
+    tracing::callsite::rebuild_interest_cache();
+    (guard, hits, notify)
+}
+
+async fn wait_for_unreachable_probes(hits: &AtomicUsize, notify: &tokio::sync::Notify, min: usize) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while hits.load(Ordering::SeqCst) < min {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if hits.load(Ordering::SeqCst) >= min {
+                break;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for {min} unreachable confirmation probes (got {})",
+            hits.load(Ordering::SeqCst)
+        )
+    });
+}
 
 /// Starts a Group member listening on its own loopback port, serving `peering`.
 async fn serving_member(
@@ -358,12 +457,13 @@ fn operator_confirmation_unblocks_an_isolated_lead_daemon() {
             .unwrap(),
         );
 
+        let (_guard, unreachable_hits, unreachable_notify) = watch_unreachable_probes(None);
         let confirm_owner = TaskOwner::root(BlockingPolicy::Inline);
         confirm_owner.spawn(super::confirm_majority(
             Arc::clone(&restarted),
             confirm_owner.part("confirm"),
         ));
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        wait_for_unreachable_probes(&unreachable_hits, &unreachable_notify, 2).await;
         assert_eq!(
             restarted.require_confirmed_lead().unwrap_err().code(),
             "lead_unconfirmed"
@@ -763,22 +863,50 @@ fn a_concurrent_fencing_peer_never_desyncs_memory_from_sqlite() {
         // Wait deterministically until `a-fencer` has answered
         // `LEAD_EPOCH_STALE(3)` and `admit_epoch(3)` holds `restarted.epochs`
         // while awaiting the blocked SQLite writer, then start `z-healthy` so
-        // it replies `Ok(1)` concurrently.
-        tokio::time::timeout(Duration::from_secs(4), async {
+        // it accepts the concurrent probe connection before the SQLite writer
+        // is released. Note: `FuturesUnordered` is not polled while
+        // `handle_probe_reply` awaits SQLite, so the TLS Client Finished
+        // flight cannot complete until `release_writer_tx` fires.
+        tokio::time::timeout(Duration::from_secs(10), async {
             while restarted.epochs.try_lock().is_some() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .expect("a-fencer did not enter admit_epoch(3) within 4s");
+        .expect("a-fencer did not enter admit_epoch(3) within 10s");
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
         let healthy_owner = owner.part("healthy");
-        healthy_owner.spawn(
-            Arc::clone(&healthy_peering).serve(healthy_listener, healthy_owner.part("peer link")),
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let peer_link_owner = healthy_owner.part("peer link");
+        let healthy_token = healthy_owner.token().clone();
+        healthy_owner.spawn(async move {
+            tokio::select! {
+                () = healthy_token.cancelled() => return,
+                accepted = healthy_listener.accept() => {
+                    if let Ok(stream) = accepted {
+                        let _ = accepted_tx.send(());
+                        let peering_for_first = Arc::clone(&healthy_peering);
+                        let first_token = healthy_token.clone();
+                        peer_link_owner.spawn(async move {
+                            tokio::select! {
+                                () = peering_for_first.answer(stream) => {}
+                                () = first_token.cancelled() => {}
+                            }
+                        });
+                    }
+                }
+            }
+            healthy_peering
+                .serve(healthy_listener, peer_link_owner)
+                .await;
+        });
+        tokio::time::timeout(Duration::from_secs(10), accepted_rx)
+            .await
+            .expect("z-healthy did not accept probe TCP connection within 10s")
+            .unwrap();
+        tokio::task::yield_now().await;
 
         let _ = release_writer_tx.send(());
-        tokio::time::timeout(Duration::from_secs(4), confirm_done_rx)
+        tokio::time::timeout(Duration::from_secs(10), confirm_done_rx)
             .await
             .expect("confirm_majority must finish once SQLite writer unblocks")
             .unwrap();
@@ -857,6 +985,7 @@ fn confirm_majority_reloads_renewed_identity_after_renew_at() {
             .unwrap(),
         );
 
+        let (_guard, unreachable_hits, unreachable_notify) = watch_unreachable_probes(Some("w1"));
         let (confirm_done_tx, confirm_done_rx) = tokio::sync::oneshot::channel();
         let confirm_owner = owner.part("confirm");
         let restarted_for_confirm = Arc::clone(&restarted);
@@ -865,7 +994,7 @@ fn confirm_majority_reloads_renewed_identity_after_renew_at() {
             let _ = confirm_done_tx.send(());
         });
 
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        wait_for_unreachable_probes(&unreachable_hits, &unreachable_notify, 1).await;
         assert!(
             restarted.is_unconfirmed(),
             "expired initial cert must fail TLS handshake before renewal"
@@ -890,7 +1019,7 @@ fn confirm_majority_reloads_renewed_identity_after_renew_at() {
         });
         assert!(store::renew(&lead.store, renewed).await.unwrap());
 
-        tokio::time::timeout(Duration::from_secs(4), confirm_done_rx)
+        tokio::time::timeout(Duration::from_secs(10), confirm_done_rx)
             .await
             .expect("confirm_majority must reload renewed identity from store and confirm")
             .unwrap();

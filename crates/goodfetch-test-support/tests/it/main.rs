@@ -27,8 +27,6 @@ mod hostile_tables;
 mod identity_consistency;
 mod journey_run;
 mod journey_surfaces;
-#[cfg(target_os = "linux")]
-mod lazyfs;
 mod local_model;
 mod media_samples;
 mod net_log;

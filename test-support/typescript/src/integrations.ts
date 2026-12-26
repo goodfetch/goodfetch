@@ -125,6 +125,41 @@ const REPO_ROOT = resolve(fileURLToPath(new URL("../../..", import.meta.url)));
 const DEFAULT_IMAGES_FILE = join(REPO_ROOT, "ci", "integrations", "images.toml");
 const ACTIVEPIECES_CONTAINER_PORT = 3000;
 const PER_REQUEST_TIMEOUT_CAP_MS = 10_000;
+const BRIDGE_READY_POLL_SECONDS = "0.05";
+const BRIDGE_READY_MAX_ATTEMPTS = 300; // 15s at 50ms poll interval
+
+/**
+ * POSIX `sh` prefix that starts `/tmp/bridge/bridge.cjs` and waits up to
+ * {@link BRIDGE_READY_MAX_ATTEMPTS} polls for `/tmp/bridge/ready`, failing fast
+ * with diagnostics if the bridge exits early (zombie-safe via `bridge.exit`) or
+ * exceeds its startup deadline.
+ */
+function containerBridgeStartupPrefix(): string {
+  return [
+    "rm -f /tmp/bridge/ready /tmp/bridge/bridge.exit;",
+    '(node /tmp/bridge/bridge.cjs; printf "%s\\n" "$?" > /tmp/bridge/bridge.exit) &',
+    "bridge_pid=$!;",
+    "bridge_tries=0;",
+    "while [ ! -f /tmp/bridge/ready ]; do",
+    "  if [ -f /tmp/bridge/bridge.exit ]; then",
+    "    bridge_rc=$(cat /tmp/bridge/bridge.exit 2>/dev/null || echo unknown);",
+    '    echo "goodfetch-test-support: container bridge exited early (exit $bridge_rc) before writing /tmp/bridge/ready" >&2;',
+    "    exit 1;",
+    "  fi;",
+    '  if ! kill -0 "$bridge_pid" 2>/dev/null; then',
+    '    echo "goodfetch-test-support: container bridge (pid $bridge_pid) disappeared before writing /tmp/bridge/ready" >&2;',
+    "    exit 1;",
+    "  fi;",
+    "  bridge_tries=$((bridge_tries + 1));",
+    `  if [ "$bridge_tries" -ge ${String(BRIDGE_READY_MAX_ATTEMPTS)} ]; then`,
+    `    echo "goodfetch-test-support: container bridge (pid $bridge_pid) did not write /tmp/bridge/ready within 15s" >&2;`,
+    '    kill "$bridge_pid" 2>/dev/null || true;',
+    "    exit 1;",
+    "  fi;",
+    `  sleep ${BRIDGE_READY_POLL_SECONDS};`,
+    "done; ",
+  ].join(" ");
+}
 
 /**
  * Tiny CommonJS TCP <-> Unix-socket bridge executed by the Node.js runtime
@@ -474,8 +509,7 @@ export async function runN8nWorkflow(options: N8nWorkflowOptions): Promise<N8nWo
         "-e",
         "BRIDGE_READY=/tmp/bridge/ready",
       );
-      startupPrefix =
-        "node /tmp/bridge/bridge.cjs & until [ -f /tmp/bridge/ready ]; do sleep 0.05; done; ";
+      startupPrefix = containerBridgeStartupPrefix();
     }
     for (const [key, value] of Object.entries(options.env ?? {})) {
       args.push("-e", `${key}=${value}`);

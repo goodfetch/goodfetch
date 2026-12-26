@@ -1,6 +1,8 @@
 //! The dependency-direction check: `goodfetch-test-support` depends on no
 //! Goodfetch crate and is only ever a dev-dependency (ADR 0062);
-//! `goodfetch-test-client` depends on no Goodfetch crate but
+//! `goodfetch-test-lazyfs` (`publish = false`, ADR 0060) depends on no
+//! Goodfetch crate but `goodfetch-test-support` and is only ever a
+//! dev-dependency; `goodfetch-test-client` depends on no Goodfetch crate but
 //! `goodfetch-protocol` and `goodfetch-test-support`, is only ever a
 //! dev-dependency and is never taken by `goodfetch-protocol` (ADR 0062's
 //! note of 2026-11-07); a test adapter crate, such as
@@ -704,6 +706,163 @@ fn product_crate_depending_on_goodfetch_bench_or_publishing_it_fails() {
             finding("bench-not-shipped", "goodfetch-engine"),
             finding("bench-published", "goodfetch-bench"),
         ],
+        "{}",
+        outcome.stderr
+    );
+    assert_eq!(outcome.code, 1);
+}
+
+fn write_test_lazyfs(workspace: &Workspace, manifest: &str) {
+    workspace.write(
+        "crates/goodfetch-test-lazyfs/Cargo.toml",
+        manifest.as_bytes(),
+    );
+    workspace.write(
+        "crates/goodfetch-test-lazyfs/src/lib.rs",
+        b"//! Fixture LazyFS test helper.\n",
+    );
+}
+
+const VALID_TEST_LAZYFS_MANIFEST: &str = concat!(
+    "[package]\n",
+    "name = \"goodfetch-test-lazyfs\"\n",
+    "version = \"0.0.0\"\n",
+    "edition = \"2024\"\n",
+    "publish = false\n",
+    "\n",
+    "[dependencies]\n",
+    "goodfetch-workspace-hack = { path = \"../goodfetch-workspace-hack\" }\n",
+    "goodfetch-test-support = { path = \"../goodfetch-test-support\" }\n",
+);
+
+/// `goodfetch-test-lazyfs` (`publish = false`, ADR 0060) may take
+/// `goodfetch-test-support` as a normal dependency and be taken by product
+/// crates in `[dev-dependencies]`.
+#[test]
+fn goodfetch_test_lazyfs_with_test_support_and_as_dev_dependency_passes() {
+    let workspace = Workspace::from_fixture("dependency-direction");
+    write_test_lazyfs(&workspace, VALID_TEST_LAZYFS_MANIFEST);
+    workspace.write(
+        "crates/goodfetch-engine/Cargo.toml",
+        concat!(
+            "[package]\n",
+            "name = \"goodfetch-engine\"\n",
+            "version = \"0.0.0\"\n",
+            "edition = \"2024\"\n",
+            "publish = false\n",
+            "\n",
+            "[dependencies]\n",
+            "goodfetch-workspace-hack = { path = \"../goodfetch-workspace-hack\" }\n",
+            "\n",
+            "[dev-dependencies]\n",
+            "goodfetch-test-client = { path = \"../goodfetch-test-client\" }\n",
+            "goodfetch-test-lazyfs = { path = \"../goodfetch-test-lazyfs\" }\n",
+            "goodfetch-test-support = { path = \"../goodfetch-test-support\" }\n",
+        )
+        .as_bytes(),
+    );
+
+    let outcome = workspace.xtask(&["dependency-direction"]);
+
+    assert_eq!(outcome.findings(), vec![], "{}", outcome.stderr);
+    assert_eq!(outcome.code, 0);
+}
+
+/// `goodfetch-test-lazyfs` is never published: `publish = false`, not left
+/// unset nor naming a registry (ADR 0060).
+#[rstest]
+#[case::publish_unset("")]
+#[case::publish_to_a_registry("publish = [\"crates-io\"]\n")]
+fn goodfetch_test_lazyfs_without_publish_false_fails(#[case] publish: &str) {
+    let workspace = Workspace::from_fixture("dependency-direction");
+    let manifest = format!(
+        "[package]\n\
+         name = \"goodfetch-test-lazyfs\"\n\
+         version = \"0.0.0\"\n\
+         edition = \"2024\"\n\
+         {publish}\n\
+         [dependencies]\n\
+         goodfetch-workspace-hack = {{ path = \"../goodfetch-workspace-hack\" }}\n\
+         goodfetch-test-support = {{ path = \"../goodfetch-test-support\" }}\n"
+    );
+    write_test_lazyfs(&workspace, &manifest);
+
+    let outcome = workspace.xtask(&["dependency-direction"]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding("test-lazyfs-published", "goodfetch-test-lazyfs")],
+        "{}",
+        outcome.stderr
+    );
+    assert_eq!(outcome.code, 1);
+}
+
+#[test]
+fn goodfetch_test_lazyfs_depending_on_more_than_test_support_fails() {
+    let workspace = Workspace::from_fixture("dependency-direction");
+    write_test_lazyfs(
+        &workspace,
+        concat!(
+            "[package]\n",
+            "name = \"goodfetch-test-lazyfs\"\n",
+            "version = \"0.0.0\"\n",
+            "edition = \"2024\"\n",
+            "publish = false\n",
+            "\n",
+            "[dependencies]\n",
+            "goodfetch-workspace-hack = { path = \"../goodfetch-workspace-hack\" }\n",
+            "goodfetch-test-support = { path = \"../goodfetch-test-support\" }\n",
+            "goodfetch-engine = { path = \"../goodfetch-engine\" }\n",
+        ),
+    );
+
+    let outcome = workspace.xtask(&["dependency-direction"]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding(
+            "test-lazyfs-depends-on-more-than-test-support",
+            "goodfetch-test-lazyfs"
+        )],
+        "{}",
+        outcome.stderr
+    );
+    assert_eq!(outcome.code, 1);
+}
+
+#[rstest]
+#[case::normal_dependency(concat!(
+    "[dependencies]\n",
+    "goodfetch-workspace-hack = { path = \"../goodfetch-workspace-hack\" }\n",
+    "goodfetch-test-lazyfs = { path = \"../goodfetch-test-lazyfs\" }\n",
+))]
+#[case::build_dependency(concat!(
+    "[dependencies]\n",
+    "goodfetch-workspace-hack = { path = \"../goodfetch-workspace-hack\" }\n",
+    "\n",
+    "[build-dependencies]\n",
+    "goodfetch-test-lazyfs = { path = \"../goodfetch-test-lazyfs\" }\n",
+))]
+fn goodfetch_test_lazyfs_outside_dev_dependencies_fails(#[case] dependencies: &str) {
+    let workspace = Workspace::from_fixture("dependency-direction");
+    write_test_lazyfs(&workspace, VALID_TEST_LAZYFS_MANIFEST);
+    let manifest = format!(
+        "[package]\n\
+         name = \"goodfetch-engine\"\n\
+         version = \"0.0.0\"\n\
+         edition = \"2024\"\n\
+         publish = false\n\
+         \n\
+         {dependencies}"
+    );
+    workspace.write("crates/goodfetch-engine/Cargo.toml", manifest.as_bytes());
+
+    let outcome = workspace.xtask(&["dependency-direction"]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding("test-lazyfs-not-dev-only", "goodfetch-engine")],
         "{}",
         outcome.stderr
     );

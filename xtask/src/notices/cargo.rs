@@ -22,10 +22,11 @@ const CRATES_IO: [&str; 2] = [
 /// The members no Product ships: the build tool, the test-only crates and
 /// the workspace-hack crates (STYLE.md, Workspace and crates; TESTING.md,
 /// Shared helpers; ADR 0094).
-const NEVER_SHIPPED: [&str; 5] = [
+const NEVER_SHIPPED: [&str; 6] = [
     "xtask",
     "goodfetch-test-support",
     "goodfetch-test-client",
+    "goodfetch-test-lazyfs",
     "goodfetch-workspace-hack",
     "goodfetch-dev-workspace-hack",
 ];

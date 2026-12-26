@@ -4375,18 +4375,15 @@ fn daemon_backlog_mid_pass_fence_stops_outbound_chunks_on_discard_replace_and_re
             MidPassFenceAction::DiscardUnlinked | MidPassFenceAction::DiscardAndStartGen2
         );
 
-        let held = Arc::new(tokio::sync::Mutex::new(Some(HeldClock::acquire())));
-        let h_held = Arc::clone(&held);
         let outcome = run_backlog_test_engine(
             &env,
             Clock::paused(env.start_time()),
             BlockingPolicy::Threads,
-            false,
+            true,
             vec![("HOOK_URL".into(), hook_url.as_str().into())],
             move |_params, context| {
                 let pause = Arc::clone(&h_pause);
                 let control = Arc::clone(&h_control);
-                let held = Arc::clone(&h_held);
                 async move {
                     let id = RunId::parse("midpass-backlog").unwrap();
                     let run1 = start_crawl_run(&context, id.as_str()).await;
@@ -4414,15 +4411,17 @@ fn daemon_backlog_mid_pass_fence_stops_outbound_chunks_on_discard_replace_and_re
                         tokio::task::yield_now().await;
                     }
                     del1.finish(true).await;
-                    for _ in 0..4 {
-                        tokio::task::yield_now().await;
-                    }
                     // Advance past the 1 s retry wait and refill all 3 burst
-                    // tokens while `run1` is still live so `deliver_backlog`
-                    // parks on `run_reader.changed()` with full burst headroom.
-                    if let Some(guard) = held.lock().await.as_mut() {
-                        guard.advance(Duration::from_secs(3)).await;
+                    // tokens while `run1` is still live (keeping `HeldClock`
+                    // continuously active so real I/O and blocking threads can
+                    // never trigger paused-clock auto-advance), so
+                    // `deliver_backlog` wakes from `clock.sleep(1s)` and parks
+                    // on `run_reader.changed()` with full burst headroom.
+                    for _ in 0..3 {
+                        tokio::task::yield_now().await;
+                        tokio::time::advance(Duration::from_secs(1)).await;
                     }
+                    tokio::task::yield_now().await;
 
                     control.arm("midpass-rec-1", StatusCode::OK, "chunk-1-ok");
                     run1.end.end(Ending::Finished(Vec::new())).await;
@@ -4545,9 +4544,6 @@ fn daemon_backlog_mid_pass_fence_stops_outbound_chunks_on_discard_replace_and_re
             },
         )
         .await;
-        if let Some(guard) = held.lock().await.take() {
-            guard.finish().await;
-        }
 
         let deliveries = receiver.deliveries();
         let count_matching = |needle: &str| {

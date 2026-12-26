@@ -147,14 +147,19 @@ pub(crate) fn file_runtime(file_name: &str) -> Option<&str> {
         .strip_prefix(runner)?
         .strip_prefix('-')
         .filter(|runtime| !runtime.is_empty())?;
-    // Level 2 raw attempt archives (`<runner>-attempt-<n>.xml`) share the host
-    // config with normal single-attempt JUnit reports so `xtask results scan`
-    // groups FAIL and PASS attempts together for flake detection (ADR 0064).
-    if suffix
-        .strip_prefix("attempt-")
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    {
+    let is_digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    // Level 2 and Release raw attempt archives (`<runner>-attempt-<n>.xml`,
+    // `<runner>-<runtime>-attempt-<n>.xml`) share the host/runtime config with
+    // normal single-attempt JUnit reports so `xtask results scan` groups FAIL
+    // and PASS attempts together for flake detection (ADR 0064).
+    if suffix.strip_prefix("attempt-").is_some_and(is_digits) {
         return None;
+    }
+    if let Some((runtime, digits)) = suffix.rsplit_once("-attempt-")
+        && !runtime.is_empty()
+        && is_digits(digits)
+    {
+        return Some(runtime);
     }
     Some(suffix)
 }
@@ -1439,6 +1444,17 @@ mod tests {
     #[case::pytest_free_threaded("pytest-3.14t.xml", Some("3.14t"))]
     #[case::no_suffix("playwright.xml", None)]
     #[case::nextest_profile("nextest-ci.xml", None)]
+    #[case::vitest_node_attempt_1("vitest-node24-attempt-1.xml", Some("node24"))]
+    #[case::vitest_node_attempt_2("vitest-node24-attempt-2.xml", Some("node24"))]
+    #[case::pytest_version_attempt_2("pytest-3.14.2-attempt-2.xml", Some("3.14.2"))]
+    #[case::pytest_free_threaded_attempt_1("pytest-3.14.2t-attempt-1.xml", Some("3.14.2t"))]
+    #[case::playwright_node_attempt_1("playwright-node26-attempt-1.xml", Some("node26"))]
+    #[case::playwright_attempt_1("playwright-attempt-1.xml", None)]
+    #[case::nextest_cell_attempt_1("nextest-linux-x64-gnu-attempt-1.xml", None)]
+    #[case::non_numeric_attempt_preserved(
+        "vitest-node24-attempt-abc.xml",
+        Some("node24-attempt-abc")
+    )]
     fn junit_file_name_gives_its_runtime(#[case] file: &str, #[case] expected: Option<&str>) {
         assert_eq!(file_runtime(file), expected);
     }

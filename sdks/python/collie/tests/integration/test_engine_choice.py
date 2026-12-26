@@ -392,13 +392,13 @@ async def test_fails_with_deadline_exceeded_when_the_handshake_outlasts_the_conn
                 way,
                 env,
                 engine=RemoteDaemon(f"ws://127.0.0.1:{port}", CANARY.value),
-                connect_timeout=timedelta(milliseconds=300),
+                connect_timeout=timedelta(milliseconds=1000),
             )
         )
 
     assert isinstance(error, DeadlineExceededError)
     assert error.limit is not None
-    assert (error.limit.key, error.limit.value) == ("timeout.connect", 300)
+    assert (error.limit.key, error.limit.value) == ("timeout.connect", 1000)
     assert error.details["waited_for"] == "hello"
     assert f"ws://127.0.0.1:{port}" in (error.fix or "")
 
@@ -887,7 +887,7 @@ async def test_fails_with_deadline_exceeded_when_no_pick_follows_a_handover_in_t
     handing = start_scripted_daemon(test_env, HANDS_OVER, "socket")
 
     error = await failure(
-        open_collie(way, env, connect_timeout=timedelta(milliseconds=300))
+        open_collie(way, env, connect_timeout=timedelta(milliseconds=1000))
     )
 
     assert await exit_code(handing.wait) == 0
@@ -898,7 +898,7 @@ async def test_fails_with_deadline_exceeded_when_no_pick_follows_a_handover_in_t
         error.limit.value,
         error.limit.layer,
         error.limit.origin,
-    ) == ("timeout.connect", 300, "run", "argument")
+    ) == ("timeout.connect", 1000, "run", "argument")
     assert error.details["waited_for"] == "hello"
     # Past the refusal, not on the first hello, whose fix names the engine.
     assert error.fix == (

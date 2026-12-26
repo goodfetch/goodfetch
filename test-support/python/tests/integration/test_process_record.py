@@ -3,7 +3,6 @@
 import json
 import shutil
 import sys
-import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -111,12 +110,23 @@ def test_teardown_fails_when_goodfetch_test_env_stays_alive(test_env: TestEnv) -
         {**test_env.env, "GOODFETCH_TEST_TOOLS": str(manifest)},
         teardown_deadline=0.2,
     )
-    began = time.monotonic()
+    observed_timeouts: list[float | None] = []
+    process = setup._process  # pyright: ignore[reportPrivateUsage]
+    real_wait = process.wait
 
-    with pytest.raises(ProcessesAlive):
-        setup.close()
+    def record_wait(timeout: float | None = None) -> int:
+        observed_timeouts.append(timeout)
+        return real_wait(timeout)
 
-    assert time.monotonic() - began < 5
+    process.wait = record_wait
+    try:
+        with pytest.raises(ProcessesAlive) as exc_info:
+            setup.close()
+    finally:
+        del process.wait
+
+    assert exc_info.value.commands == [[str(program), "--test-name", "stays-alive"]]
+    assert observed_timeouts == [0.2, None]
 
 
 FAILING_FOLDER_TEST = """

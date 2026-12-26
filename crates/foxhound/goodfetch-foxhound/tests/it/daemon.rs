@@ -465,10 +465,14 @@ fn collie_reads_a_foxhound_crawl_run_and_refuses_to_resume_it_with_not_in_produc
 
     let env = TestEnv::new();
     let mut fh = Attached::start(&env, FOXHOUND);
-    fh.send(&Hello::needing(Product::Foxhound).message());
-    let _ = fh.next();
-    let started = fh.ask(
-        1,
+    let fh_hello = fh.open(&Hello::needing(Product::Foxhound).id("hello"));
+    assert_eq!(
+        fh_hello["result"]["product"],
+        json!("foxhound"),
+        "{fh_hello}"
+    );
+    let started = fh.call(
+        "start",
         "crawl.start",
         &json!({
             "run_id": "fh-crawl-141",
@@ -476,18 +480,34 @@ fn collie_reads_a_foxhound_crawl_run_and_refuses_to_resume_it_with_not_in_produc
             "seeds": [{ "url": "https://example.test/", "label": "page" }],
             "labels": { "page": {} },
         }),
+        &mut |_| None,
     );
     assert!(started.get("result").is_some(), "{started}");
-    let stopped = fh.ask(2, "run.stop", &json!({ "run_id": "fh-crawl-141" }));
+    let stopped = fh.call(
+        "stop",
+        "run.stop",
+        &json!({ "run_id": "fh-crawl-141" }),
+        &mut |_| None,
+    );
     assert!(stopped.get("result").is_some(), "{stopped}");
     let _ = fh.finish();
 
     let mut co = Attached::start(&env, collie());
-    co.send(&Hello::needing(Product::Collie).message());
-    let _ = co.next();
-    let listed = co.ask(1, "run.list", &json!({}));
-    let reported = co.ask(2, "run.report", &json!({ "run_id": "fh-crawl-141" }));
-    let resumed = co.ask(3, "run.resume", &json!({ "run_id": "fh-crawl-141" }));
+    let co_hello = co.open(&Hello::needing(Product::Collie).id("hello"));
+    assert_eq!(co_hello["result"]["product"], json!("collie"), "{co_hello}");
+    let listed = co.call("list", "run.list", &json!({}), &mut |_| None);
+    let reported = co.call(
+        "report",
+        "run.report",
+        &json!({ "run_id": "fh-crawl-141" }),
+        &mut |_| None,
+    );
+    let resumed = co.call(
+        "resume",
+        "run.resume",
+        &json!({ "run_id": "fh-crawl-141" }),
+        &mut |_| None,
+    );
     let _ = co.finish();
 
     let entry = listed["result"]["runs"]

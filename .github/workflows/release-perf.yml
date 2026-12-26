@@ -1,0 +1,253 @@
+# The counted performance gates for Linux x64 and Linux arm64 (ADRs 0071 and
+# 0108), extracted from release-suite.yml into an on-demand workflow decoupled
+# from `xtask release-suite verdict` so slow Valgrind/gungraun shards never
+# block Release suite pass/fail certification (D3 Two-Speed Operating Model).
+#
+# Each cell runs 7 parallel shards under ADR 0043's outbound-traffic deny:
+# `goodfetch-foxhound/heap` (shard 1), `goodfetch-collie/startup` + aux
+# brotli/wire-bytes checks (shard 2), `goodfetch-foxhound/startup` (shard 3),
+# `goodfetch-foxhound/instructions` (shard 4), and remaining crates balanced
+# across shards 5-7 (`--all-head-targets` preserves ADR 0134 removal checks).
+# Every job is declared in ci/egress/endpoints.toml.
+name: release perf
+run-name: "release perf (${{ inputs.cells }}${{ inputs.commit != '' && format(' @{0}', inputs.commit) || '' }})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      cells:
+        description: "The perf cells to run: all, or comma-separated names (linux-x64-gnu, linux-arm64-gnu)"
+        type: string
+        default: all
+      commit:
+        description: "Commit SHA to measure (defaults to the dispatched branch head when empty)"
+        type: string
+        default: ""
+
+permissions: {}
+
+env:
+  GOODFETCH_FETCH_CLAUDE_CODE: "no"
+  GOODFETCH_FETCH_LOCAL_MODELS: "no"
+
+concurrency:
+  group: release-perf-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # The counted performance gates for linux-x64-gnu (ADR 0071), sharded across
+  # 7 parallel jobs.
+  linux-x64-perf:
+    name: ${{ matrix.cell }} perf ${{ matrix.shard }}/${{ matrix.shards }}
+    if: inputs.cells == 'all' || contains(format(',{0},', inputs.cells), ',linux-x64-gnu,') || contains(format(',{0},', inputs.cells), ', linux-x64-gnu,')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      # `xtask perf` reads the "Performance change" section of the pull
+      # request that merged the commit (ADR 0071).
+      pull-requests: read
+    strategy:
+      fail-fast: false
+      matrix:
+        cell: [linux-x64-gnu]
+        shard: [1, 2, 3, 4, 5, 6, 7]
+        shards: [7]
+    env:
+      CELL: ${{ matrix.cell }}
+      TARGET: x86_64-unknown-linux-gnu
+      PERF_SHARD: ${{ matrix.shard }}
+      PERF_SHARDS: ${{ matrix.shards }}
+      GOODFETCH_FETCH_CLAUDE_CODE: "no"
+      GOODFETCH_FETCH_LOCAL_MODELS: "no"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+          persist-credentials: false
+          # `xtask perf`'s base is the commit's first parent, and its
+          # reference build the older commit or release tag
+          # ci/perf-reference.toml pins: the whole history, with its tags.
+          fetch-depth: 0
+      - name: Free the runner's disk
+        run: ci/host/free-disk.sh
+      - name: Install the toolchains, tools and runtimes
+        uses: ./.github/actions/host-tools
+        with:
+          target: x86_64-unknown-linux-gnu
+          runtimes: pre-merge
+      # Never save per-shard perf `rust-cache` entries: 14 perf shards across
+      # x64 + arm64 (~23 GiB) overflow GitHub's 10 GiB repo cache cap and evict
+      # the build/test cell caches mid-run (`perf-ref-*` measurements below are
+      # ~9 KiB each and stay cached via `actions/cache/save`).
+      - name: Restore the build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-suite-${{ matrix.cell }}-perf-${{ matrix.shard }}
+          save-if: false
+      - name: Install Valgrind and gungraun's runner
+        run: ci/host/perf-tools.sh
+      - name: Compute perf reference cache host fingerprint key
+        id: perf-ref-key
+        run: ci/release/perf.sh cache-key >>"$GITHUB_OUTPUT"
+      # Restored separately and saved via `actions/cache/save` under `if: always()`
+      # before `Remove transient perf base and reference artifacts` so reference
+      # measurements survive a later benchmark failure without relying on
+      # `actions/cache`'s deprecated `save-always` input.
+      - name: Restore perf reference measurements
+        id: perf-ref-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/perf-reference-cache.json
+          key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}of${{ matrix.shards }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}-${{ steps.perf-ref-key.outputs.fp }}-${{ inputs.commit || github.sha }}
+          restore-keys: |
+            perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}of${{ matrix.shards }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}-${{ steps.perf-ref-key.outputs.fp }}-
+            perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}of${{ matrix.shards }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}-
+      - name: Build the base's and the commit's benchmarks
+        run: ci/release/perf.sh build
+      - name: Read the merging pull request's Performance change section
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ci/release/perf.sh pull-request
+      - name: Deny outbound traffic
+        run: ci/egress/egress.sh deny
+      - name: Refuse the Egress canary
+        run: ci/egress/egress.sh canary
+      - name: Measure the base, then the commit, against the Performance budget
+        run: ci/egress/under-deny.sh ci/release/perf.sh run
+      - name: Check that the deny refused nothing else
+        if: always()
+        run: ci/egress/egress.sh check
+      - name: Record the job's context beside its JUnit files
+        if: always()
+        shell: bash
+        run: ci/junit-context.sh
+      - name: Scan the job's outputs for secrets before they upload
+        id: leaks
+        if: always()
+        run: ci/leaks.sh target/junit/
+      - name: Upload the JUnit files
+        if: always() && steps.leaks.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: junit-release-dispatch-${{ matrix.cell }}-perf-${{ matrix.shard }}
+          path: target/junit/
+          if-no-files-found: ignore
+      - name: Save perf reference measurements
+        if: always() && steps.perf-ref-cache.outputs.cache-hit != 'true' && steps.perf-ref-key.outputs.fp != '' && hashFiles('target/perf-reference-cache.json') != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/perf-reference-cache.json
+          key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}of${{ matrix.shards }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}-${{ steps.perf-ref-key.outputs.fp }}-${{ inputs.commit || github.sha }}
+      - name: Remove transient perf base and reference artifacts
+        if: always()
+        run: rm -rf target/perf-base-tree target/perf-base target/perf-reference target/perf/reference
+
+  # The counted performance gates for linux-arm64-gnu (ADR 0071), sharded
+  # across 7 parallel jobs.
+  linux-arm64-perf:
+    name: ${{ matrix.cell }} perf ${{ matrix.shard }}/${{ matrix.shards }}
+    if: inputs.cells == 'all' || contains(format(',{0},', inputs.cells), ',linux-arm64-gnu,') || contains(format(',{0},', inputs.cells), ', linux-arm64-gnu,')
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      # `xtask perf` reads the "Performance change" section of the pull
+      # request that merged the commit (ADR 0071).
+      pull-requests: read
+    strategy:
+      fail-fast: false
+      matrix:
+        cell: [linux-arm64-gnu]
+        shard: [1, 2, 3, 4, 5, 6, 7]
+        shards: [7]
+    env:
+      CELL: ${{ matrix.cell }}
+      TARGET: aarch64-unknown-linux-gnu
+      PERF_SHARD: ${{ matrix.shard }}
+      PERF_SHARDS: ${{ matrix.shards }}
+      GOODFETCH_FETCH_CLAUDE_CODE: "no"
+      GOODFETCH_FETCH_LOCAL_MODELS: "no"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+          persist-credentials: false
+          # `xtask perf`'s base is the commit's first parent, and its
+          # reference build the older commit or release tag
+          # ci/perf-reference.toml pins: the whole history, with its tags.
+          fetch-depth: 0
+      - name: Free the runner's disk
+        run: ci/host/free-disk.sh
+      - name: Install the toolchains, tools and runtimes
+        uses: ./.github/actions/host-tools
+        with:
+          target: aarch64-unknown-linux-gnu
+          runtimes: pre-merge
+      # Never save per-shard perf `rust-cache` entries (see `linux-x64-perf`).
+      - name: Restore the build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-suite-${{ matrix.cell }}-perf-${{ matrix.shard }}
+          save-if: false
+      - name: Install Valgrind and gungraun's runner
+        run: ci/host/perf-tools.sh
+      - name: Compute perf reference cache host fingerprint key
+        id: perf-ref-key
+        run: ci/release/perf.sh cache-key >>"$GITHUB_OUTPUT"
+      # Restored separately and saved via `actions/cache/save` under `if: always()`
+      # before `Remove transient perf base and reference artifacts` so reference
+      # measurements survive a later benchmark failure without relying on
+      # `actions/cache`'s deprecated `save-always` input.
+      - name: Restore perf reference measurements
+        id: perf-ref-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/perf-reference-cache.json
+          key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}of${{ matrix.shards }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}-${{ steps.perf-ref-key.outputs.fp }}-${{ inputs.commit || github.sha }}
+          restore-keys: |
+            perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}of${{ matrix.shards }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}-${{ steps.perf-ref-key.outputs.fp }}-
+            perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}of${{ matrix.shards }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}-
+      - name: Build the base's and the commit's benchmarks
+        run: ci/release/perf.sh build
+      - name: Read the merging pull request's Performance change section
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ci/release/perf.sh pull-request
+      - name: Deny outbound traffic
+        run: ci/egress/egress.sh deny
+      - name: Refuse the Egress canary
+        run: ci/egress/egress.sh canary
+      - name: Measure the base, then the commit, against the Performance budget
+        run: ci/egress/under-deny.sh ci/release/perf.sh run
+      - name: Check that the deny refused nothing else
+        if: always()
+        run: ci/egress/egress.sh check
+      - name: Record the job's context beside its JUnit files
+        if: always()
+        shell: bash
+        run: ci/junit-context.sh
+      - name: Scan the job's outputs for secrets before they upload
+        id: leaks
+        if: always()
+        run: ci/leaks.sh target/junit/
+      - name: Upload the JUnit files
+        if: always() && steps.leaks.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: junit-release-dispatch-${{ matrix.cell }}-perf-${{ matrix.shard }}
+          path: target/junit/
+          if-no-files-found: ignore
+      - name: Save perf reference measurements
+        if: always() && steps.perf-ref-cache.outputs.cache-hit != 'true' && steps.perf-ref-key.outputs.fp != '' && hashFiles('target/perf-reference-cache.json') != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/perf-reference-cache.json
+          key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}of${{ matrix.shards }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}-${{ steps.perf-ref-key.outputs.fp }}-${{ inputs.commit || github.sha }}
+      - name: Remove transient perf base and reference artifacts
+        if: always()
+        run: rm -rf target/perf-base-tree target/perf-base target/perf-reference target/perf/reference

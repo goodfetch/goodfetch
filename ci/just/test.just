@@ -1790,7 +1790,7 @@ lazyfs-test:
       export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
     fi
     export GOODFETCH_LAZYFS GOODFETCH_TEST_SUITE=release
-    cargo nextest run -p goodfetch-test-support -p goodfetch-engine -p goodfetch-collie -p goodfetch-foxhound --profile ci \
+    cargo nextest run -p goodfetch-test-lazyfs -p goodfetch-engine -p goodfetch-collie -p goodfetch-foxhound --profile ci \
       --cargo-profile {{ test_profile }} --ignore-default-filter \
       -E 'kind(test) & test(/^lazyfs::/)'
 

@@ -232,6 +232,7 @@ pub fn container_logs(engine: &str, container: &str) -> String {
 pub fn is_bind_conflict_text(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("address already in use")
+        || lower.contains("address in use")
         || lower.contains("eaddrinuse")
         || lower.contains("port is already allocated")
         || lower.contains("could not create server tcp listening socket")
@@ -385,6 +386,11 @@ mod tests {
             "Error: short-name did not resolve to an alias"
         ));
         assert!(!is_bind_conflict_text("Fatal config file error on line 2"));
+    }
+
+    #[test]
+    fn bind_conflict_classifier_matches_musl_eaddrinuse_text() {
+        assert!(is_bind_conflict_text("Address in use (os error 98)"));
     }
 
     #[test]

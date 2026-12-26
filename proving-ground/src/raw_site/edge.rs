@@ -341,11 +341,13 @@ fn retry_after(rest: &str, first: bool, path: &str) -> Answer {
 
 /// `/cut/<rest>`: a body broken off halfway; under `/cut/late/`, by a
 /// connection closed a while after that half, once a client reading the
-/// body as it arrives read it (#1732); under `/cut/cached/`, carrying fresh
-/// `Cache-Control` and `ETag` headers so a Response cache that wrongly stored
-/// a cut body would serve it fresh on the next fetch (#2382); under
-/// `/cut/charset/` (and `/cut/late/charset/`), serving unlabelled UTF-8 HTML
-/// with no `charset` header or `<meta charset>` (#1783).
+/// body as it arrives read it (#1732), or for `/cut/late/reset` an HTTP/2
+/// stream reset synchronized with a peer `PING(ACK)` plus a delivery margin
+/// before `RST_STREAM`; under `/cut/cached/`, carrying fresh `Cache-Control`
+/// and `ETag` headers so a Response cache that wrongly stored a cut body would
+/// serve it fresh on the next fetch (#2382); under `/cut/charset/` (and
+/// `/cut/late/charset/`), serving unlabelled UTF-8 HTML with no `charset`
+/// header or `<meta charset>` (#1783).
 fn cut(rest: &str, path: &str) -> Answer {
     cut_with(rest, path, false)
 }
@@ -376,6 +378,15 @@ fn cut_with(rest: &str, path: &str, charset_sniffed: bool) -> Answer {
                 page,
                 sent,
                 cut: Cut::Late,
+            },
+            Answer::Cut {
+                page,
+                sent,
+                cut: Cut::Stream,
+            } => Answer::Cut {
+                page,
+                sent,
+                cut: Cut::LateStream,
             },
             _ => not_found(),
         };

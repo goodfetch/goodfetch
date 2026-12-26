@@ -85,8 +85,6 @@ mod invariants;
 mod journey_run;
 mod journey_surfaces;
 mod kill;
-#[cfg(target_os = "linux")]
-mod lazyfs;
 mod local_model;
 mod locales;
 mod media_samples;
@@ -244,8 +242,6 @@ pub use journey_surfaces::{
     McpStdioJourneyClient, configure_journey_proving_ground_access, read_installed_skills_over_mcp,
 };
 pub use kill::{KILL_DEADLINE, KillAtError, Killed, Moment, kill_at, kill_at_within};
-#[cfg(target_os = "linux")]
-pub use lazyfs::{LAZYFS_DEADLINE, LazyFs, LazyFsError};
 pub use local_model::{
     LOCAL_MODEL_DEADLINE, LocalModel, LocalModelConfig, LocalModelError, LocalModelKind,
     LocalModelPins, PinnedModel, PinnedServer, PinnedServerPlatform, local_model_pins,

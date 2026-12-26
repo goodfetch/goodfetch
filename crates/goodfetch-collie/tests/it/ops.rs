@@ -23,13 +23,13 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use goodfetch_protocol::catalog::Metric;
+use goodfetch_protocol::catalog::{Metric, Product};
 use goodfetch_protocol::entries::{MODULES, metric_label_values};
 use goodfetch_protocol::home::DaemonFile;
-use goodfetch_test_client::HomeLayout;
+use goodfetch_test_client::{Attached, Hello, HomeLayout};
 use goodfetch_test_support::{
-    Canaries, DaemonEndpoint, Endpoint, EndpointRunner, Listener, ListenerKind, ProvingGround,
-    TestEnv, Variables, browser_cache, cli,
+    BROWSERS_PATH_VARIABLE, Canaries, DaemonEndpoint, Endpoint, EndpointRunner, Listener,
+    ListenerKind, ProvingGround, TestEnv, Variables, browser_cache, cli,
 };
 pub(crate) use goodfetch_test_support::{ops_get as get, prometheus_series as series};
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
@@ -549,12 +549,63 @@ fn free_port() -> u16 {
 /// Covers: `setting:ops.attached_address`, `story:3-101`
 #[test]
 fn an_attached_engine_serves_its_counted_work_at_ops_attached_address() {
+    // Retry binding `ops.attached_address` across ephemeral port races from
+    // `free_port()` TOCTOU under parallel test load.
+    const MAX_ATTACHED_OPS_BIND_ATTEMPTS: usize = 8;
+
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let cache = browser_cache(&env).unwrap();
-    let address = SocketAddr::from(([127, 0, 0, 1], free_port()));
-    env.user_configuration(&format!("ops.attached_address = \"{address}\"\n"));
-    let mut engine = crate::page::started(&env, &cache, &proving_ground, "counted");
+    let (address, mut engine) = {
+        let mut attempt = 0;
+        loop {
+            let address = SocketAddr::from(([127, 0, 0, 1], free_port()));
+            env.user_configuration(&format!("ops.attached_address = \"{address}\"\n"));
+            let mut engine =
+                Attached::start_with(&env, COLLIE, crate::page::BROWSER_DEADLINE, |command| {
+                    command.env(BROWSERS_PATH_VARIABLE, &cache);
+                });
+            let sent = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                engine.send(&Hello::needing(Product::Collie).message());
+            }));
+            let reply = if sent.is_ok() { engine.next() } else { None };
+            if let Some(reply) = reply {
+                assert!(reply.get("result").is_some(), "{reply}");
+                let resolve: serde_json::Map<String, Value> = proving_ground
+                    .description()
+                    .resolve
+                    .iter()
+                    .map(|(host, addr)| (host.clone(), json!([addr])))
+                    .collect();
+                let mut settings = serde_json::Map::new();
+                crate::page::allow_private(&mut settings, resolve.keys());
+                settings
+                    .entry("network")
+                    .or_insert_with(|| json!({}))
+                    .as_object_mut()
+                    .expect("a test's `network` settings are a table")
+                    .insert("resolve".to_owned(), Value::Object(resolve));
+                let started = engine.ask(
+                    1,
+                    "run.start",
+                    &json!({ "run_id": "counted", "settings": settings }),
+                );
+                assert!(started.get("result").is_some(), "{started}");
+                break (address, engine);
+            }
+            let (_, stderr) = engine.finish_with_stderr();
+            attempt += 1;
+            let stderr_lower = stderr.to_ascii_lowercase();
+            let bind_conflict = stderr.contains("ops.attached_address")
+                && (stderr_lower.contains("in use")
+                    || stderr_lower.contains("eaddrinuse")
+                    || stderr_lower.contains("10048"));
+            assert!(
+                bind_conflict && attempt < MAX_ATTACHED_OPS_BIND_ATTEMPTS,
+                "attached engine failed to start ops listener on {address} (attempt {attempt}):\n{stderr}"
+            );
+        }
+    };
     let page = crate::page::opened(&engine.ask(2, "run.new_page", &json!({ "run_id": "counted" })));
     let went = engine.ask(
         3,

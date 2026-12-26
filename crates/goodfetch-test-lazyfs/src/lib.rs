@@ -19,6 +19,7 @@
 //! through it, as `lsof` and `df` make when they stat every mount point on
 //! the machine. When no process uses the folder, the end detaches the mount
 //! and waits for LazyFS to exit, which it does once such a lookup is done.
+#![cfg(target_os = "linux")]
 #![expect(
     clippy::disallowed_methods,
     reason = "test support mounts, polls and reads files, reads LazyFS's answers on a thread of its own and times its deadlines on the real clock, outside any async worker and any simulated clock (ADR 0062)"
@@ -33,9 +34,9 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use crate::env::TestEnv;
-use crate::process::Process;
-use crate::variables::{LAZYFS_FOLDER_VARIABLE, LAZYFS_VARIABLE, Variables};
+use goodfetch_test_support::{
+    LAZYFS_FOLDER_VARIABLE, LAZYFS_VARIABLE, Process, TestEnv, Variables,
+};
 
 /// How long a mount, an unmount or a command may take.
 pub const LAZYFS_DEADLINE: Duration = Duration::from_secs(10);
@@ -715,8 +716,9 @@ mod tests {
     use std::process::Stdio;
     use std::time::Duration;
 
+    use goodfetch_test_support::TestEnv;
+
     use super::{LazyFs, LazyFsError, wait_for_exit_after_unmount};
-    use crate::env::TestEnv;
 
     #[test]
     fn mount_program_disables_core_dumps_for_the_lazyfs_child() {

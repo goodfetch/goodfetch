@@ -75,6 +75,7 @@ struct HopSpy {
     held_arrived: Arc<Notify>,
     release_held: Arc<Notify>,
     close_notify: Arc<Notify>,
+    blank_notify: Arc<Notify>,
     commands: Arc<Mutex<Vec<String>>>,
     durable_configs: Arc<Mutex<Vec<DurableConfig>>>,
 }
@@ -101,9 +102,11 @@ impl HopSpy {
     }
 
     async fn wait_for_hidden_closes(&self, min: u64) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while self.hidden_closed() < min {
             let notified = self.close_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.hidden_closed() >= min {
                 break;
             }
@@ -119,9 +122,11 @@ impl HopSpy {
     }
 
     async fn wait_for_visible_closes(&self, min: u64) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while self.visible_closed() < min {
             let notified = self.close_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.visible_closed() >= min {
                 break;
             }
@@ -140,14 +145,36 @@ impl HopSpy {
         self.blank_navigations.load(Ordering::SeqCst)
     }
 
+    async fn wait_for_blank_navigations(&self, min: u64) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while self.blank_navigations() < min {
+            let notified = self.blank_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.blank_navigations() >= min {
+                break;
+            }
+            tokio::time::timeout_at(deadline, notified)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "timed out waiting for {min} about:blank navigations (got {})",
+                        self.blank_navigations()
+                    )
+                });
+        }
+    }
+
     fn browsers_launched(&self) -> u64 {
         self.browsers_launched.load(Ordering::SeqCst)
     }
 
     async fn wait_for_closes(&self, min: u64) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while self.closed() < min {
             let notified = self.close_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.closed() >= min {
                 break;
             }
@@ -163,9 +190,11 @@ impl HopSpy {
     }
 
     async fn wait_for_held(&self, count: u64) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while self.held_count.load(Ordering::SeqCst) < count {
             let notified = self.held_arrived.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.held_count.load(Ordering::SeqCst) >= count {
                 break;
             }
@@ -199,6 +228,84 @@ fn base_settings() -> Map<String, Value> {
         "egress".to_owned(),
         json!({ "private_ranges": [PAGES_RANGE] }),
     )])
+}
+
+async fn wait_for_work_at_least(label: &str, min: u64, read: impl Fn() -> u64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while read() < min {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {label} >= {min} (got {})",
+            read()
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn alive_tasks_roundtrip(client: &mut Client) {
+    for _ in 0..2 {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.call("test.alive_tasks", &json!({})),
+        )
+        .await
+        .expect("timed out waiting for test.alive_tasks round-trip");
+    }
+}
+
+async fn wait_for_system_info(
+    client: &mut Client,
+    min_samples: usize,
+    mut predicate: impl FnMut(&Value) -> bool,
+) -> Value {
+    let sub_id = client
+        .start("events.subscribe", &json!({ "system_info": true }))
+        .await;
+    client
+        .write(&json!({
+            "jsonrpc": "2.0",
+            "method": "$/credit",
+            "params": { "id": sub_id, "credits": 1 },
+        }))
+        .await;
+    let mut seen = 0_usize;
+    let matched = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let msg = client.wait_for_method("$/events").await;
+            if msg["params"]["id"].as_u64() != Some(sub_id) {
+                continue;
+            }
+            for event in msg["params"]["events"].as_array().into_iter().flatten() {
+                if event["event"] == "engine.system_info" {
+                    seen += 1;
+                    let data = &event["data"];
+                    if seen >= min_samples && predicate(data) {
+                        return data.clone();
+                    }
+                }
+            }
+            client
+                .write(&json!({
+                    "jsonrpc": "2.0",
+                    "method": "$/credit",
+                    "params": { "id": sub_id, "credits": 1 },
+                }))
+                .await;
+        }
+    })
+    .await
+    .expect("timed out waiting for engine.system_info sample");
+    client
+        .write(&json!({
+            "jsonrpc": "2.0",
+            "method": "$/cancel",
+            "params": { "id": sub_id },
+        }))
+        .await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), client.answer(sub_id))
+        .await
+        .expect("timed out waiting for events.subscribe cancel answer");
+    matched
 }
 
 async fn spy_browser(mut wire: Wire, spy: HopSpy) {
@@ -327,6 +434,7 @@ async fn spy_browser(mut wire: Wire, spy: HopSpy) {
                     .unwrap_or_else(|| "page-target".to_owned());
                 if url == "about:blank" {
                     spy.blank_navigations.fetch_add(1, Ordering::SeqCst);
+                    spy.blank_notify.notify_waiters();
                     let evs = vec![
                         json!({
                             "method": "Page.frameNavigated",
@@ -951,7 +1059,7 @@ fn kept_hop_page_reuses_target_with_zero_opens_four_commands_and_two_pauses() {
                     &json!({ "page_id": p1, "reuse": true, "healthy": true }),
                 )
                 .await;
-            tokio::time::sleep(Duration::from_millis(40)).await;
+            tokio::task::yield_now().await;
             let hop_after_spare = client
                 .call(
                     "test.fetch_pool_hop",
@@ -1190,7 +1298,11 @@ fn concurrent_hops_keep_one_page_per_in_flight_hop_and_blank_navigates_to_about_
             spy.release_all_held();
             let _ = client.answer(h3).await;
             let _ = client.answer(h4).await;
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            spy.wait_for_blank_navigations(2).await;
+            wait_for_work_at_least("PageReleaseCommands", release_before + 2, || {
+                work.read(Row::PageReleaseCommands)
+            })
+            .await;
             assert_eq!(
                 spy.blank_navigations(),
                 2,
@@ -1321,7 +1433,12 @@ fn browser_recycle_closes_kept_hop_page_and_next_hop_opens_in_fresh_browser() {
 
             // Push browser 1's PSS above memory_cap so the governor marks it recycled.
             fake_proc.set_browser_pss_mib(250);
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            wait_for_system_info(&mut client, 1, |data| {
+                data["memory"]["browsers"]
+                    .as_u64()
+                    .is_some_and(|bytes| bytes >= 200 << 20)
+            })
+            .await;
             // Hop 2 triggers pool recycle check / watch_spares closes kept hop page on browser 1.
             client
                 .call(
@@ -1414,7 +1531,7 @@ fn kept_hop_page_holds_no_browser_page_admission_and_survives_waiting_run() {
             // With all 1/1 browser_page places occupied, a hop still runs immediately
             // and its hidden page is kept and reused by a second hop.
             let h1 = tokio::time::timeout(
-                Duration::from_secs(3),
+                Duration::from_secs(10),
                 client.call(
                     "test.fetch_pool_hop",
                     &json!({ "run_id": run_a, "url": URL_A, "pooled": "a-hop", "page_reuse": true }),
@@ -1426,7 +1543,7 @@ fn kept_hop_page_holds_no_browser_page_admission_and_survives_waiting_run() {
             assert_eq!(spy.hidden_created(), 1);
 
             let h2 = tokio::time::timeout(
-                Duration::from_secs(3),
+                Duration::from_secs(10),
                 client.call(
                     "test.fetch_pool_hop",
                     &json!({ "run_id": run_a, "url": URL_B, "pooled": "a-hop", "page_reuse": true }),
@@ -1446,8 +1563,9 @@ fn kept_hop_page_holds_no_browser_page_admission_and_survives_waiting_run() {
                     &json!({ "run_id": run_b, "url": URL_C, "pooled": "b-0" }),
                 )
                 .await;
+            wait_for_system_info(&mut client, 2, |_| true).await;
             let b_early =
-                tokio::time::timeout(Duration::from_millis(120), client.answer(b_wait)).await;
+                tokio::time::timeout(Duration::from_millis(250), client.answer(b_wait)).await;
             assert!(
                 b_early.is_err(),
                 "Run B must wait while Run A holds the 1 browser_page place"
@@ -1528,7 +1646,7 @@ fn memory_pressure_closes_kept_hop_pages_and_prevents_keeping_while_pressured() 
 
             // Once memory returns to normal, subsequent hops keep and reuse again.
             fake_proc.set_normal_memory();
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            wait_for_system_info(&mut client, 1, |data| data["level"] == "normal").await;
             client
                 .call(
                     "test.fetch_pool_hop",
@@ -1601,7 +1719,7 @@ fn cpu_pressure_closes_no_kept_hop_pages() {
                     )
                     .await;
             }
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            wait_for_system_info(&mut client, 1, |_| true).await;
 
             // Run 2 concurrent hops so 2 kept hop pages are held beside the 4 Spares.
             spy.hold_hops.store(true, Ordering::SeqCst);
@@ -1629,10 +1747,10 @@ fn cpu_pressure_closes_no_kept_hop_pages() {
             // target (4 -> 2), closing 2 program Spare pages (positive control!),
             // while closing ZERO kept hop pages!
             fake_proc.set_cpu_ticks(10_000);
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            wait_for_system_info(&mut client, 1, |_| true).await;
             fake_proc.set_cpu_ticks(30_000);
             spy.wait_for_visible_closes(2).await;
-            tokio::time::sleep(Duration::from_millis(220)).await;
+            wait_for_system_info(&mut client, 1, |_| true).await;
             assert_eq!(
                 spy.hidden_closed(),
                 0,
@@ -1720,7 +1838,7 @@ fn cancelling_hop_reuse_while_awaiting_release_closes_target() {
                     }),
                 )
                 .await;
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            alive_tasks_roundtrip(&mut client).await;
             client
                 .write(&json!({
                     "jsonrpc": "2.0",
@@ -1728,7 +1846,7 @@ fn cancelling_hop_reuse_while_awaiting_release_closes_target() {
                     "params": { "id": h2 },
                 }))
                 .await;
-            let ans = tokio::time::timeout(Duration::from_secs(2), client.answer(h2))
+            let ans = tokio::time::timeout(Duration::from_secs(10), client.answer(h2))
                 .await
                 .expect("cancelled hop answers");
             assert!(

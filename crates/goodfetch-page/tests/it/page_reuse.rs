@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
@@ -87,6 +87,8 @@ struct BrowserSpy {
     inject: Arc<Mutex<Option<mpsc::UnboundedSender<Injected>>>>,
     /// Notified whenever a foreground target closes.
     close_notify: Arc<Notify>,
+    /// Notified whenever a foreground CDP command is recorded.
+    command_notify: Arc<Notify>,
 }
 
 enum Injected {
@@ -164,51 +166,81 @@ impl BrowserSpy {
         }
     }
 
+    fn command_count(
+        &self,
+        method: &str,
+        predicate: impl Fn(Option<&str>, &Value) -> bool,
+    ) -> usize {
+        self.commands
+            .lock()
+            .expect("invariant: spy lock")
+            .iter()
+            .filter(|(s, m, p)| m == method && predicate(s.as_deref(), p))
+            .count()
+    }
+
+    async fn wait_for_command_count(
+        &self,
+        method: &str,
+        expected: usize,
+        predicate: impl Fn(Option<&str>, &Value) -> bool,
+    ) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let notified = self.command_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.command_count(method, &predicate) >= expected {
+                return;
+            }
+            tokio::time::timeout_at(deadline, notified)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "timed out waiting for {expected} CDP `{method}` commands (got {})",
+                        self.command_count(method, &predicate)
+                    )
+                });
+        }
+    }
+
     async fn wait_for_command(
         &self,
         method: &str,
         predicate: impl Fn(Option<&str>, &Value) -> bool,
     ) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        loop {
-            let matched = self
-                .commands
-                .lock()
-                .expect("invariant: spy lock")
-                .iter()
-                .any(|(s, m, p)| m == method && predicate(s.as_deref(), p));
-            if matched {
-                return;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "timed out waiting for CDP command `{method}`"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        self.wait_for_command_count(method, 1, predicate).await;
     }
 
     async fn wait_for_closes(&self, expected: u64) {
-        let deadline = Duration::from_secs(3);
-        let start = tokio::time::Instant::now();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while self.closed() < expected {
             let notified = self.close_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.closed() >= expected {
                 return;
             }
-            let remaining = deadline.saturating_sub(start.elapsed());
-            assert!(
-                !remaining.is_zero(),
-                "timed out waiting for {expected} target closes (got {})",
-                self.closed()
-            );
-            let _ = tokio::time::timeout(remaining, notified).await;
+            tokio::time::timeout_at(deadline, notified)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "timed out waiting for {expected} target closes (got {})",
+                        self.closed()
+                    )
+                });
         }
     }
 
     async fn wait_for_hold_arrived(&self) {
-        while !self.hold_seen.load(Ordering::SeqCst) {
-            self.hold_arrived.notified().await;
+        loop {
+            let notified = self.hold_arrived.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.hold_seen.load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -218,8 +250,14 @@ impl BrowserSpy {
     }
 
     async fn wait_until_hold_released(&self) {
-        while !self.hold_released.load(Ordering::SeqCst) {
-            self.hold_release.notified().await;
+        loop {
+            let notified = self.hold_release.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.hold_released.load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
         }
     }
 }
@@ -476,6 +514,7 @@ async fn spy_browser(mut wire: Wire, spy: BrowserSpy) {
                 method.to_owned(),
                 params.clone(),
             ));
+            spy.command_notify.notify_waiters();
         }
 
         if method == "Page.removeScriptToEvaluateOnNewDocument"
@@ -671,6 +710,116 @@ fn base_settings() -> Map<String, Value> {
         "egress".to_owned(),
         json!({ "private_ranges": [PAGES_RANGE] }),
     )])
+}
+
+async fn wait_for_work_at_least(label: &str, min: u64, read: impl Fn() -> u64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while read() < min {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {label} >= {min} (got {})",
+            read()
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn alive_tasks_roundtrip(client: &mut Client) {
+    for _ in 0..2 {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.call("test.alive_tasks", &json!({})),
+        )
+        .await
+        .expect("timed out waiting for test.alive_tasks round-trip");
+    }
+}
+
+async fn cdp_barrier(
+    client: &mut Client,
+    spy: &BrowserSpy,
+    page_id: &str,
+    target_index: usize,
+    tag: &str,
+) {
+    let tid = spy.target_id(target_index);
+    spy.inject_event(
+        Some(target_index),
+        "Page.navigatedWithinDocument",
+        json!({
+            "frameId": tid,
+            "url": format!("{URL_A}#{tag}"),
+            "navigationType": "fragment",
+        }),
+    );
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        client.call(
+            "page.wait_for_url",
+            &json!({
+                "page_id": page_id,
+                "url": { "kind": "glob", "pattern": format!("**/*#{tag}") },
+            }),
+        ),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for CDP barrier `{tag}`"));
+    alive_tasks_roundtrip(client).await;
+}
+
+async fn wait_for_system_info(
+    client: &mut Client,
+    min_samples: usize,
+    mut predicate: impl FnMut(&Value) -> bool,
+) -> Value {
+    let sub_id = client
+        .start("events.subscribe", &json!({ "system_info": true }))
+        .await;
+    client
+        .write(&json!({
+            "jsonrpc": "2.0",
+            "method": "$/credit",
+            "params": { "id": sub_id, "credits": 1 },
+        }))
+        .await;
+    let mut seen = 0_usize;
+    let matched = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let msg = client.wait_for_method("$/events").await;
+            if msg["params"]["id"].as_u64() != Some(sub_id) {
+                continue;
+            }
+            for event in msg["params"]["events"].as_array().into_iter().flatten() {
+                if event["event"] == "engine.system_info" {
+                    seen += 1;
+                    let data = &event["data"];
+                    if seen >= min_samples && predicate(data) {
+                        return data.clone();
+                    }
+                }
+            }
+            client
+                .write(&json!({
+                    "jsonrpc": "2.0",
+                    "method": "$/credit",
+                    "params": { "id": sub_id, "credits": 1 },
+                }))
+                .await;
+        }
+    })
+    .await
+    .expect("timed out waiting for engine.system_info sample");
+    client
+        .write(&json!({
+            "jsonrpc": "2.0",
+            "method": "$/cancel",
+            "params": { "id": sub_id },
+        }))
+        .await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), client.answer(sub_id))
+        .await
+        .expect("timed out waiting for events.subscribe cancel answer");
+    matched
 }
 
 fn provenance_entries(home: &Path, run_id: &str) -> Vec<Value> {
@@ -1024,7 +1173,7 @@ fn unhealthy_states_close_page_instead_of_reusing() {
                     "suggestedFilename": "file.bin",
                 }),
             );
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            cdp_barrier(&mut client, &spy, &p, 2, "dl-barrier").await;
             client
                 .call(
                     "test.release_pool_page",
@@ -1047,20 +1196,40 @@ fn unhealthy_states_close_page_instead_of_reusing() {
             let _dlg_sub = client
                 .start("page.on_dialog", &json!({ "page_id": p }))
                 .await;
-            tokio::time::sleep(Duration::from_millis(30)).await;
-            spy.inject_event(
-                None,
-                "Page.javascriptDialogOpening",
-                json!({
-                    "url": URL_A,
-                    "frameId": spy.target_id(3),
-                    "message": "confirm?",
-                    "type": "confirm",
-                    "hasBrowserHandler": false,
-                    "defaultPrompt": "",
-                }),
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            let dlg_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            let mut dismissed = spy.command_count("Page.handleJavaScriptDialog", |_, _| true);
+            loop {
+                spy.inject_event(
+                    None,
+                    "Page.javascriptDialogOpening",
+                    json!({
+                        "url": URL_A,
+                        "frameId": spy.target_id(3),
+                        "message": "confirm?",
+                        "type": "confirm",
+                        "hasBrowserHandler": false,
+                        "defaultPrompt": "",
+                    }),
+                );
+                let next_dismissed = dismissed + 1;
+                let got_dialog = tokio::time::timeout_at(dlg_deadline, async {
+                    tokio::select! {
+                        _req = client.wait_for_method("dialog.handle") => true,
+                        () = spy.wait_for_command_count(
+                            "Page.handleJavaScriptDialog",
+                            next_dismissed,
+                            |_, _| true,
+                        ) => false,
+                    }
+                })
+                .await
+                .expect("timed out waiting for dialog.handle");
+                if got_dialog {
+                    break;
+                }
+                dismissed = spy.command_count("Page.handleJavaScriptDialog", |_, _| true);
+                tokio::task::yield_now().await;
+            }
             client
                 .call(
                     "test.release_pool_page",
@@ -1081,7 +1250,23 @@ fn unhealthy_states_close_page_instead_of_reusing() {
                 .to_owned();
             assert_eq!(spy.created(), 5);
             spy.inject_event(None, "Inspector.targetCrashed", json!({}));
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            let crash_wait = client
+                .start(
+                    "page.wait_for_url",
+                    &json!({
+                        "page_id": p,
+                        "url": { "kind": "glob", "pattern": "**/*#crash-barrier" },
+                    }),
+                )
+                .await;
+            let crash_ans =
+                tokio::time::timeout(Duration::from_secs(10), client.answer(crash_wait))
+                    .await
+                    .expect("crashed page wait_for_url answered");
+            assert!(
+                crash_ans.get("error").is_some(),
+                "expected page.wait_for_url to fail after Inspector.targetCrashed: {crash_ans}"
+            );
             client
                 .call(
                     "test.release_pool_page",
@@ -1196,7 +1381,9 @@ fn armed_init_script_and_failed_removal_and_route_dialog_cleanup() {
             let dlg_call = client
                 .start("page.on_dialog", &json!({ "page_id": p1 }))
                 .await;
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            spy.wait_for_command_count("Page.addScriptToEvaluateOnNewDocument", 1, |_, _| true)
+                .await;
+            cdp_barrier(&mut client, &spy, &p1, 0, "init-1").await;
 
             // Release under live: removes the init script via CDP (counted in C7.release_commands)
             // and clears routes/dialogs.
@@ -1206,7 +1393,12 @@ fn armed_init_script_and_failed_removal_and_route_dialog_cleanup() {
                     &json!({ "page_id": p1, "reuse": true, "healthy": true, "spare_page": "live" }),
                 )
                 .await;
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            spy.wait_for_command_count("Page.removeScriptToEvaluateOnNewDocument", 1, |_, _| true)
+                .await;
+            wait_for_work_at_least("PageReleaseCommands", 1, || {
+                work.read(Row::PageReleaseCommands)
+            })
+            .await;
             assert!(
                 !spy.commands_of("Page.removeScriptToEvaluateOnNewDocument")
                     .is_empty(),
@@ -1231,14 +1423,15 @@ fn armed_init_script_and_failed_removal_and_route_dialog_cleanup() {
 
             // Confirm p1's armed route and dialog subscriptions ended cleanly at release
             // and do NOT intercept a matching request or dialog on reused p2 (#2182 AC2).
-            let route_end = tokio::time::timeout(Duration::from_secs(2), client.answer(route_call))
-                .await
-                .expect("p1 route subscription ended on release");
+            let route_end =
+                tokio::time::timeout(Duration::from_secs(10), client.answer(route_call))
+                    .await
+                    .expect("p1 route subscription ended on release");
             assert!(
                 route_end.get("error").is_none(),
                 "p1 route subscription ended cleanly: {route_end}"
             );
-            let dlg_end = tokio::time::timeout(Duration::from_secs(2), client.answer(dlg_call))
+            let dlg_end = tokio::time::timeout(Duration::from_secs(10), client.answer(dlg_call))
                 .await
                 .expect("p1 dialog subscription ended on release");
             assert!(
@@ -1288,7 +1481,9 @@ fn armed_init_script_and_failed_removal_and_route_dialog_cleanup() {
                     &json!({ "page_id": p2, "function": "window.__fail = true;" }),
                 )
                 .await;
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            spy.wait_for_command_count("Page.addScriptToEvaluateOnNewDocument", 2, |_, _| true)
+                .await;
+            cdp_barrier(&mut client, &spy, &p2, 0, "init-2").await;
             spy.fail_remove_init_script.store(true, Ordering::SeqCst);
 
             client
@@ -1350,7 +1545,6 @@ fn live_spare_refuses_self_navigation_and_blank_navigates_to_about_blank() {
                     &json!({ "page_id": p1, "reuse": true, "healthy": true, "spare_page": "live" }),
                 )
                 .await;
-            tokio::time::sleep(Duration::from_millis(60)).await;
 
             // Simulate the idle live document starting a main-frame navigation on its own.
             spy.inject_event(
@@ -1396,7 +1590,12 @@ fn live_spare_refuses_self_navigation_and_blank_navigates_to_about_blank() {
                     &json!({ "page_id": p2, "reuse": true, "healthy": true, "spare_page": "blank" }),
                 )
                 .await;
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            spy.wait_for_command("Page.navigate", |_, p| p["url"] == "about:blank")
+                .await;
+            wait_for_work_at_least("PageReleaseCommands", before_release + 1, || {
+                work.read(Row::PageReleaseCommands)
+            })
+            .await;
             assert_eq!(
                 work.read(Row::PageReleaseCommands) - before_release,
                 1,
@@ -1435,20 +1634,23 @@ fn idle_timeout_closes_at_30s_on_paused_clock_and_never_when_unset() {
     let spy = BrowserSpy::default();
     let rt = goodfetch_runtime::current_thread()
         .enable_all()
+        .start_paused(true)
         .build()
         .expect("runtime");
     rt.block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
         run_engine_with_client(
             home.path(),
             Metrics::none(),
             None,
-            None,
+            Some(clock),
             None,
             spy,
             |mut client, spy| async move {
+                let mut clock_hold = goodfetch_test_support::HeldClock::acquire();
                 client.start_run(base_settings()).await;
 
-                // Release with 250 ms idle timeout.
+                // Release with 30 s idle timeout on paused clock.
                 let p1 = client
                     .call(
                         "test.open_pool_page",
@@ -1461,14 +1663,21 @@ fn idle_timeout_closes_at_30s_on_paused_clock_and_never_when_unset() {
                 client
                     .call(
                         "test.release_pool_page",
-                        &json!({ "page_id": p1, "reuse": true, "healthy": true, "idle_ms": 250 }),
+                        &json!({ "page_id": p1, "reuse": true, "healthy": true, "idle_ms": 30_000 }),
                     )
                     .await;
-                // Wait 100ms: Spare page must still be open.
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                // Advance 29 s: Spare page must still be open.
+                clock_hold.advance(Duration::from_secs(29)).await;
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
                 assert_eq!(spy.closed(), 0, "must not close before idle_ms");
 
-                // Wait past 250ms: Spare page closes with `idle_timeout`.
+                // Advance past 30 s: Spare page closes with `idle_timeout`.
+                clock_hold.advance(Duration::from_secs(2)).await;
                 spy.wait_for_closes(1).await;
 
                 // Release with idle timeout unset (`null`): must stay open.
@@ -1488,7 +1697,13 @@ fn idle_timeout_closes_at_30s_on_paused_clock_and_never_when_unset() {
                         &json!({ "page_id": p2, "reuse": true, "healthy": true, "idle_ms": Value::Null }),
                     )
                     .await;
-                tokio::time::sleep(Duration::from_millis(350)).await;
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+                clock_hold.advance(Duration::from_secs(3_600)).await;
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
                 assert_eq!(spy.closed(), 1, "unset idle timeout never closes Spare page");
 
                 let _p3 = client
@@ -1500,6 +1715,7 @@ fn idle_timeout_closes_at_30s_on_paused_clock_and_never_when_unset() {
                 assert_eq!(spy.created(), 2, "unset-idle Spare page was reused");
 
                 client.close().await;
+                clock_hold.finish().await;
             },
         )
         .await;
@@ -1544,7 +1760,7 @@ fn release_work_runs_off_attempt_return_path_and_next_request_waits_for_it() {
 
             // `release` must return immediately without waiting for `Page.navigate`.
             tokio::time::timeout(
-                Duration::from_secs(2),
+                Duration::from_secs(10),
                 client.call(
                     "test.release_pool_page",
                     &json!({ "page_id": p1, "reuse": true, "healthy": true, "spare_page": "blank" }),
@@ -1553,7 +1769,7 @@ fn release_work_runs_off_attempt_return_path_and_next_request_waits_for_it() {
             .await
             .expect("release must return off the request path");
 
-            tokio::time::timeout(Duration::from_secs(2), spy.wait_for_hold_arrived())
+            tokio::time::timeout(Duration::from_secs(10), spy.wait_for_hold_arrived())
                 .await
                 .expect("background release task sent Page.navigate");
 
@@ -1574,7 +1790,7 @@ fn release_work_runs_off_attempt_return_path_and_next_request_waits_for_it() {
             // Clear hold so `about:blank` and next navigation answer cleanly.
             *spy.hold_method.lock().expect("lock") = None;
             spy.release_hold();
-            let answered = tokio::time::timeout(Duration::from_secs(2), client.answer(next_id))
+            let answered = tokio::time::timeout(Duration::from_secs(10), client.answer(next_id))
                 .await
                 .expect("next request completes once release finishes");
             assert!(answered.get("error").is_none(), "next open failed: {answered}");
@@ -1637,7 +1853,9 @@ fn concurrent_session_holds_two_spare_pages_and_reuses_newest_lifo() {
                     &json!({ "page_id": p2, "reuse": true, "healthy": true }),
                 )
                 .await;
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
             assert_eq!(spy.closed(), 0, "both Spare pages stay open");
 
             // Next request in s1 must navigate on p2's session (`page-session-2`, LIFO).
@@ -1717,7 +1935,9 @@ fn console_listener_sends_runtime_disable_on_page_and_oop_iframe_and_failed_disa
             let _console_sub = client
                 .start("page.on", &json!({ "page_id": p1, "event": "console" }))
                 .await;
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            spy.wait_for_command_count("Runtime.enable", 1, |_, _| true)
+                .await;
+            cdp_barrier(&mut client, &spy, &p1, 0, "console-1").await;
 
             // Attach an out-of-process iframe target so `Runtime` is enabled on both page & iframe.
             spy.inject_event(
@@ -1736,7 +1956,15 @@ fn console_listener_sends_runtime_disable_on_page_and_oop_iframe_and_failed_disa
                     "waitingForDebugger": true,
                 }),
             );
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            spy.wait_for_command("Runtime.enable", |sid, _| {
+                sid == Some("oop-iframe-session-1")
+            })
+            .await;
+            spy.wait_for_command("Runtime.runIfWaitingForDebugger", |sid, _| {
+                sid == Some("oop-iframe-session-1")
+            })
+            .await;
+            cdp_barrier(&mut client, &spy, &p1, 0, "oop-iframe-1").await;
 
             let before_release = work.read(Row::PageReleaseCommands);
             client
@@ -1745,7 +1973,16 @@ fn console_listener_sends_runtime_disable_on_page_and_oop_iframe_and_failed_disa
                     &json!({ "page_id": p1, "reuse": true, "healthy": true, "spare_page": "live" }),
                 )
                 .await;
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            spy.wait_for_command_count("Runtime.disable", 2, |_, _| true)
+                .await;
+            spy.wait_for_command("Runtime.disable", |sid, _| {
+                sid == Some("oop-iframe-session-1")
+            })
+            .await;
+            wait_for_work_at_least("PageReleaseCommands", before_release + 2, || {
+                work.read(Row::PageReleaseCommands)
+            })
+            .await;
 
             let disables = spy.commands_of("Runtime.disable");
             assert!(
@@ -1777,10 +2014,13 @@ fn console_listener_sends_runtime_disable_on_page_and_oop_iframe_and_failed_disa
             assert_eq!(spy.created(), 1, "page reused after Runtime.disable");
 
             // Now arm `page.on("page_error")` on p2 and inject `Runtime.disable` failure.
+            let enables_before = spy.command_count("Runtime.enable", |_, _| true);
             let _err_sub = client
                 .start("page.on", &json!({ "page_id": p2, "event": "page_error" }))
                 .await;
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            spy.wait_for_command_count("Runtime.enable", enables_before + 1, |_, _| true)
+                .await;
+            cdp_barrier(&mut client, &spy, &p2, 0, "page-error-2").await;
             spy.fail_runtime_disable.store(true, Ordering::SeqCst);
             client
                 .call(
@@ -1843,7 +2083,7 @@ fn recycled_browser_holding_spare_page_closes_it_and_drains() {
                     &json!({ "page_id": p1, "reuse": true, "healthy": true }),
                 )
                 .await;
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            wait_for_system_info(&mut client, 1, |_| true).await;
             assert_eq!(spy.closed(), 0);
 
             // Grow browser PSS above 100 MiB memory_cap -> pool marks browser Retiring ->
@@ -1899,12 +2139,12 @@ fn governor_intra_run_waiting_session_evicts_oldest_spare_page() {
                     &json!({ "page_id": p_a, "reuse": true, "healthy": true }),
                 )
                 .await;
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            wait_for_system_info(&mut client, 1, |_| true).await;
             assert_eq!(spy.closed(), 0);
 
             // Session B asks to open a page -> evicts Session A's Spare page and gets its place.
             let p_b = tokio::time::timeout(
-                Duration::from_secs(3),
+                Duration::from_secs(10),
                 client.call(
                     "test.open_pool_page",
                     &json!({ "run_id": RUN, "url": URL_B, "pooled": "session-b" }),
@@ -1970,7 +2210,7 @@ fn a_popup_over_the_share_evicts_a_spare_page_and_frees_its_place_on_close() {
                 )
                 .await;
             assert_eq!(spy.created(), 2);
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            wait_for_system_info(&mut client, 1, |_| true).await;
             assert_eq!(spy.closed(), 0);
 
             // Session B's page opens a popup over the share: the Spare page gives its place.
@@ -2081,16 +2321,14 @@ fn governor_two_runs_four_places_fair_share_and_remaining_spares_reused() {
                         &json!({ "page_id": p, "reuse": true, "healthy": true }),
                     )
                     .await;
-                // Space releases slightly so detached release finishes in a-0..a-3 order.
-                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            wait_for_system_info(&mut client, 1, |_| true).await;
             assert_eq!(spy.created(), 4);
             assert_eq!(spy.closed(), 0);
 
             // Run B opens 2 pages one after the other -> takes 2 places from Run A's oldest Spares.
             let _b1 = tokio::time::timeout(
-                Duration::from_secs(3),
+                Duration::from_secs(10),
                 client.call(
                     "test.open_pool_page",
                     &json!({ "run_id": run_b, "url": URL_B, "pooled": "b-0" }),
@@ -2099,7 +2337,7 @@ fn governor_two_runs_four_places_fair_share_and_remaining_spares_reused() {
             .await
             .expect("B1 admitted");
             let _b2 = tokio::time::timeout(
-                Duration::from_secs(3),
+                Duration::from_secs(10),
                 client.call(
                     "test.open_pool_page",
                     &json!({ "run_id": run_b, "url": URL_B, "pooled": "b-1" }),
@@ -2116,6 +2354,7 @@ fn governor_two_runs_four_places_fair_share_and_remaining_spares_reused() {
                     &json!({ "run_id": run_b, "url": URL_B, "pooled": "b-2" }),
                 )
                 .await;
+            wait_for_system_info(&mut client, 2, |_| true).await;
             let b3_early =
                 tokio::time::timeout(Duration::from_millis(120), client.answer(b3_id)).await;
             assert!(b3_early.is_err(), "B's third page must wait");
@@ -2127,7 +2366,7 @@ fn governor_two_runs_four_places_fair_share_and_remaining_spares_reused() {
             for i in [2, 3] {
                 let p =
                     tokio::time::timeout(
-                        Duration::from_secs(3),
+                        Duration::from_secs(10),
                         client.call(
                             "test.open_pool_page",
                             &json!({ "run_id": run_a, "url": URL_C, "pooled": format!("a-{i}") }),
@@ -2152,7 +2391,7 @@ fn governor_two_runs_four_places_fair_share_and_remaining_spares_reused() {
             client
                 .call("test.close_pool_page", &json!({ "page_id": reused_a[0] }))
                 .await;
-            let b3_res = tokio::time::timeout(Duration::from_secs(3), client.answer(b3_id))
+            let b3_res = tokio::time::timeout(Duration::from_secs(10), client.answer(b3_id))
                 .await
                 .expect("B3 admitted once a-2 closed");
             assert!(b3_res.get("error").is_none(), "B3 opened: {b3_res}");
@@ -2162,7 +2401,7 @@ fn governor_two_runs_four_places_fair_share_and_remaining_spares_reused() {
                     &json!({ "page_id": reused_a[1], "reuse": true, "healthy": true }),
                 )
                 .await;
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            wait_for_system_info(&mut client, 1, |_| true).await;
             let closed_before_b4 = spy.closed();
             let b4_id = client
                 .start(
@@ -2170,6 +2409,7 @@ fn governor_two_runs_four_places_fair_share_and_remaining_spares_reused() {
                     &json!({ "run_id": run_b, "url": URL_B, "pooled": "b-3" }),
                 )
                 .await;
+            wait_for_system_info(&mut client, 2, |_| true).await;
             let b4_early =
                 tokio::time::timeout(Duration::from_millis(120), client.answer(b4_id)).await;
             assert!(
@@ -2186,7 +2426,7 @@ fn governor_two_runs_four_places_fair_share_and_remaining_spares_reused() {
             let created_before_a3_reuse = spy.created();
             let opening_before_a3_reuse = work.read(Row::PageOpeningCommands);
             let a3_reused = tokio::time::timeout(
-                Duration::from_secs(3),
+                Duration::from_secs(10),
                 client.call(
                     "test.open_pool_page",
                     &json!({ "run_id": run_a, "url": URL_A, "pooled": "a-3" }),
@@ -2210,21 +2450,21 @@ fn governor_two_runs_four_places_fair_share_and_remaining_spares_reused() {
             );
 
             tokio::time::timeout(
-                Duration::from_secs(2),
+                Duration::from_secs(10),
                 client.call("run.stop", &json!({ "run_id": run_b })),
             )
             .await
             .expect("run_b stop timed out");
-            let _ = tokio::time::timeout(Duration::from_secs(2), client.answer(b4_id))
+            let _ = tokio::time::timeout(Duration::from_secs(10), client.answer(b4_id))
                 .await
                 .expect("b4 answer after run_b stop timed out");
             tokio::time::timeout(
-                Duration::from_secs(2),
+                Duration::from_secs(10),
                 client.call("run.stop", &json!({ "run_id": run_a })),
             )
             .await
             .expect("run_a stop timed out");
-            tokio::time::timeout(Duration::from_secs(3), client.close())
+            tokio::time::timeout(Duration::from_secs(10), client.close())
                 .await
                 .expect("client.close timed out");
         },
@@ -2275,7 +2515,7 @@ fn governor_two_runs_in_use_protected_and_one_place_alternates() {
                     &json!({ "run_id": "run-b", "url": URL_B, "pooled": "b" }),
                 )
                 .await;
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            wait_for_system_info(&mut client, 2, |_| true).await;
             assert_eq!(
                 spy.closed(),
                 0,
@@ -2290,7 +2530,7 @@ fn governor_two_runs_in_use_protected_and_one_place_alternates() {
                     &json!({ "page_id": p_a1, "reuse": true, "healthy": true }),
                 )
                 .await;
-            let run_b_page = tokio::time::timeout(Duration::from_secs(3), client.answer(b_req))
+            let run_b_page = tokio::time::timeout(Duration::from_secs(10), client.answer(b_req))
                 .await
                 .expect("Run B admitted once Run A released")["result"]["page_id"]
                 .as_str()
@@ -2306,14 +2546,14 @@ fn governor_two_runs_in_use_protected_and_one_place_alternates() {
                     &json!({ "run_id": "run-a", "url": URL_C, "pooled": "a" }),
                 )
                 .await;
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            wait_for_system_info(&mut client, 2, |_| true).await;
             client
                 .call(
                     "test.release_pool_page",
                     &json!({ "page_id": run_b_page, "reuse": true, "healthy": true }),
                 )
                 .await;
-            let a2 = tokio::time::timeout(Duration::from_secs(3), client.answer(a_req))
+            let a2 = tokio::time::timeout(Duration::from_secs(10), client.answer(a_req))
                 .await
                 .expect("Run A admitted once Run B released");
             assert!(a2.get("error").is_none());
@@ -2374,7 +2614,7 @@ fn governor_three_runs_six_places_and_fair_share_with_one_spare() {
                     )
                     .await;
             }
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            wait_for_system_info(&mut client, 1, |_| true).await;
 
             // X waits for a 4th page: X already has 3 (>= fair share 3), so Y keeps its 3 Spares.
             let x4 = client
@@ -2383,7 +2623,7 @@ fn governor_three_runs_six_places_and_fair_share_with_one_spare() {
                     &json!({ "run_id": "run-x", "url": URL_B, "pooled": "x-3" }),
                 )
                 .await;
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            wait_for_system_info(&mut client, 2, |_| true).await;
             assert_eq!(
                 spy.closed(),
                 0,
@@ -2392,7 +2632,7 @@ fn governor_three_runs_six_places_and_fair_share_with_one_spare() {
 
             // Z opens a page: Y owes 1 (3 > fair share 2), so exactly 1 of Y closes, Z opens, X still waits.
             let z1 = tokio::time::timeout(
-                Duration::from_secs(3),
+                Duration::from_secs(10),
                 client.call(
                     "test.open_pool_page",
                     &json!({ "run_id": "run-z", "url": URL_C, "pooled": "z-0" }),
@@ -2459,7 +2699,7 @@ fn governor_memory_pressure_closes_all_spares_while_cpu_lowered_count_closes_exc
                     )
                     .await;
             }
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            wait_for_system_info(&mut client, 1, |_| true).await;
             assert_eq!(spy.closed(), 0);
 
             // Trigger CPU pressure by raising engine CPU ticks sharply (target drops from 4 -> 2
@@ -2467,7 +2707,7 @@ fn governor_memory_pressure_closes_all_spares_while_cpu_lowered_count_closes_exc
             // NOT all 4.
             fake_proc.set_cpu_ticks(50_000);
             spy.wait_for_closes(2).await;
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            wait_for_system_info(&mut client, 1, |_| true).await;
             let closed_under_cpu = spy.closed();
             assert_eq!(
                 closed_under_cpu, 2,
@@ -2577,18 +2817,23 @@ fn real_chromium_runtime_disable_at_release_reads_like_never_enabled() {
             let _console_sub = client
                 .start("page.on", &json!({ "page_id": p1, "event": "console" }))
                 .await;
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            let while_enabled = client
-                .call(
-                    "page.evaluate",
-                    &json!({ "page_id": p1, "function": probe_fn }),
-                )
-                .await;
-            assert_eq!(
-                while_enabled["value"].as_str(),
-                Some("DETECTED"),
-                "sanity check: while Runtime is enabled, Error.prepareStackTrace probe fires"
-            );
+            let detect_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let while_enabled = client
+                    .call(
+                        "page.evaluate",
+                        &json!({ "page_id": p1, "function": probe_fn }),
+                    )
+                    .await;
+                if while_enabled["value"].as_str() == Some("DETECTED") {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < detect_deadline,
+                    "sanity check: while Runtime is enabled, Error.prepareStackTrace probe fires (last={while_enabled})"
+                );
+                tokio::task::yield_now().await;
+            }
 
             // Release under `live`: sends `Runtime.disable` (counted in C7.release_commands).
             let opening_before = work.read(Row::PageOpeningCommands);
@@ -2681,33 +2926,47 @@ fn route_failure_from_earlier_handler_clears_before_reused_page_first_call() {
                     }),
                 )
                 .await;
-            tokio::time::sleep(Duration::from_millis(50)).await;
 
             // Trigger a matching request on p1 and fail the route handler so a
             // `page_handler_failed` failure stays queued on p1's interception.
-            spy.inject_event(
-                Some(0),
-                "Fetch.requestPaused",
-                json!({
-                    "requestId": "a-fail-req",
-                    "request": {
-                        "url": "http://192.0.2.1/api/boom",
-                        "method": "GET",
-                        "headers": {},
-                        "initialPriority": "High",
-                        "referrerPolicy": "strict-origin-when-cross-origin",
-                    },
-                    "frameId": spy.target_id(0),
-                    "resourceType": "Fetch",
-                    "networkId": "a-fail-net",
-                }),
-            );
-            let handle_req = tokio::time::timeout(
-                Duration::from_secs(2),
-                client.wait_for_method("route.handle"),
-            )
-            .await
-            .expect("engine invoked route.handle for handler A");
+            let route_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            let mut attempt = 0_u64;
+            let handle_req = loop {
+                attempt += 1;
+                let req_id = format!("a-fail-req-{attempt}");
+                let net_id = format!("a-fail-net-{attempt}");
+                spy.inject_event(
+                    Some(0),
+                    "Fetch.requestPaused",
+                    json!({
+                        "requestId": req_id,
+                        "request": {
+                            "url": "http://192.0.2.1/api/boom",
+                            "method": "GET",
+                            "headers": {},
+                            "initialPriority": "High",
+                            "referrerPolicy": "strict-origin-when-cross-origin",
+                        },
+                        "frameId": spy.target_id(0),
+                        "resourceType": "Fetch",
+                        "networkId": net_id,
+                    }),
+                );
+                let maybe_handle = tokio::time::timeout_at(route_deadline, async {
+                    tokio::select! {
+                        req = client.wait_for_method("route.handle") => Some(req),
+                        () = spy.wait_for_command("Fetch.continueRequest", |_, params| {
+                            params["requestId"].as_str() == Some(req_id.as_str())
+                        }) => None,
+                    }
+                })
+                .await
+                .expect("engine invoked route.handle for handler A");
+                if let Some(req) = maybe_handle {
+                    break req;
+                }
+                tokio::task::yield_now().await;
+            };
             client
                 .write(&json!({
                     "jsonrpc": "2.0",
@@ -2715,9 +2974,10 @@ fn route_failure_from_earlier_handler_clears_before_reused_page_first_call() {
                     "error": { "code": -32000, "message": "handler A failed" },
                 }))
                 .await;
-            let route_ans = tokio::time::timeout(Duration::from_secs(2), client.answer(route_call))
-                .await
-                .expect("page.route ends with handler A failure");
+            let route_ans =
+                tokio::time::timeout(Duration::from_secs(10), client.answer(route_call))
+                    .await
+                    .expect("page.route ends with handler A failure");
             assert_eq!(
                 route_ans["error"]["data"]["code"].as_str(),
                 Some("page_handler_failed"),
@@ -2750,7 +3010,7 @@ fn route_failure_from_earlier_handler_clears_before_reused_page_first_call() {
                 )
                 .await;
             let formats_ans =
-                tokio::time::timeout(Duration::from_secs(2), client.answer(formats_id))
+                tokio::time::timeout(Duration::from_secs(10), client.answer(formats_id))
                     .await
                     .expect("handler B first call answered");
             assert!(
@@ -2802,7 +3062,7 @@ fn cancelling_spare_reuse_while_awaiting_release_closes_target() {
                     &json!({ "page_id": p1, "reuse": true, "healthy": true, "spare_page": "blank" }),
                 )
                 .await;
-            tokio::time::timeout(Duration::from_secs(2), spy.wait_for_hold_arrived())
+            tokio::time::timeout(Duration::from_secs(10), spy.wait_for_hold_arrived())
                 .await
                 .expect("release task reached held Page.navigate");
 
@@ -2813,7 +3073,7 @@ fn cancelling_spare_reuse_while_awaiting_release_closes_target() {
                     &json!({ "run_id": RUN, "url": URL_B, "pooled": "s-cancel" }),
                 )
                 .await;
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            alive_tasks_roundtrip(&mut client).await;
             client
                 .write(&json!({
                     "jsonrpc": "2.0",
@@ -2821,7 +3081,7 @@ fn cancelling_spare_reuse_while_awaiting_release_closes_target() {
                     "params": { "id": p2_call },
                 }))
                 .await;
-            let ans = tokio::time::timeout(Duration::from_secs(2), client.answer(p2_call))
+            let ans = tokio::time::timeout(Duration::from_secs(10), client.answer(p2_call))
                 .await
                 .expect("cancelled open_pool_page answered");
             assert!(
@@ -2874,7 +3134,9 @@ fn spare_close_emits_debug_log_with_reason_and_ids() {
                         &json!({ "page_id": p1, "reuse": true, "healthy": true }),
                     )
                     .await;
-                tokio::time::sleep(Duration::from_millis(60)).await;
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
                 tracing::callsite::rebuild_interest_cache();
                 client
                     .call(

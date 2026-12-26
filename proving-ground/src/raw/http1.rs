@@ -68,7 +68,7 @@ where
                 // connection, a late one once it waited.
                 match cut {
                     Cut::Connection | Cut::Stream => {}
-                    Cut::Late => tokio::time::sleep(LATE).await,
+                    Cut::Late | Cut::LateStream => tokio::time::sleep(LATE).await,
                 }
                 context.delivered(request.recorded, declared, sent, End::ConnectionClosed);
                 // Dropped without a TLS `close_notify`: the client sees the

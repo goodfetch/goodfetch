@@ -1492,7 +1492,6 @@ pub struct Composition {
 
 /// A composition no engine can start from.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 pub enum CompositionError {
     /// Two handlers for one operation.
     #[error("`{operation}` has a handler from both `{first}` and `{second}`")]

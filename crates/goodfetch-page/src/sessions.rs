@@ -6281,7 +6281,7 @@ fn no_source(run: &Arc<BrowserRun>, error: RunKeyError, context: &CallContext) -
     match error {
         RunKeyError::Secret(error) => secret_error(&error),
         RunKeyError::State(error) => unavailable_state(run, &error, context),
-        error => unavailable(run, &error, context),
+        error @ RunKeyError::Key(_) => unavailable(run, &error, context),
     }
 }
 

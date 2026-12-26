@@ -86,7 +86,6 @@ impl fmt::Debug for EngineLinkConfig {
 
 /// Errors opening or shutting down an [`EngineLink`].
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum EngineLinkError {
     /// The engine refused `hello` or local connection bounds were invalid.
     #[error("engine refused hello: {}", .0.message)]

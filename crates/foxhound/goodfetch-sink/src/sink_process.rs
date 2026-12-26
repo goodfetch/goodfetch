@@ -225,7 +225,6 @@ impl fmt::Display for Sha256Digest {
 /// Errors raised while resolving, verifying, caching, or spawning a
 /// first-party Sink process.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum SinkProcessError {
     /// A digest string was malformed.
     #[error("invalid sink process digest: {0}")]

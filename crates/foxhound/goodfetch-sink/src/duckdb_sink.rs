@@ -24,7 +24,6 @@ pub const DEFAULT_DUCKDB_TARGET: &str = "records";
 
 /// Errors returned by [`DuckDbSink`] before translation.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum DuckDbError {
     /// Invalid configuration (empty path or table name).
     #[error("invalid DuckDB Sink configuration: {0}")]

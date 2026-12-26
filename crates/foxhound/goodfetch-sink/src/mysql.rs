@@ -24,7 +24,6 @@ pub const DEFAULT_MYSQL_TARGET: &str = "records";
 
 /// Errors returned by [`MySqlSink`] before translation.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum MySqlError {
     /// Invalid configuration (bad URL or empty table name).
     #[error("invalid MySQL Sink configuration: {0}")]

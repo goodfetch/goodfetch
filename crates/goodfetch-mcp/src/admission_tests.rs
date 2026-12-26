@@ -1143,7 +1143,9 @@ fn invalid_bounds_rejected_with_setting_invalid() {
                 assert_eq!(obj.data.code, "setting_invalid");
                 assert_eq!(obj.data.details["key"], "connection.max_pending_calls");
             }
-            other => panic!("expected Refused(setting_invalid), got {other:?}"),
+            other @ EngineLinkError::Transport(_) => {
+                panic!("expected Refused(setting_invalid), got {other:?}")
+            }
         }
 
         let (a, _b) = tokio::io::duplex(1024);
@@ -1162,7 +1164,9 @@ fn invalid_bounds_rejected_with_setting_invalid() {
                 assert_eq!(obj.data.code, "setting_invalid");
                 assert_eq!(obj.data.details["key"], "connection.max_queued_write_bytes");
             }
-            other => panic!("expected Refused(setting_invalid), got {other:?}"),
+            other @ EngineLinkError::Transport(_) => {
+                panic!("expected Refused(setting_invalid), got {other:?}")
+            }
         }
     });
 }

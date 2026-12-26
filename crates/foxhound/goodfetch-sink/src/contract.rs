@@ -179,7 +179,6 @@ pub enum FailureKind {
 /// the text.
 #[derive(Clone, Debug, thiserror::Error)]
 #[error("a Sink's write failed: {kind:?}")]
-#[non_exhaustive]
 pub struct Failure {
     kind: FailureKind,
     retry_after: Option<Duration>,

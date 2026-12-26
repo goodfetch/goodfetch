@@ -16,7 +16,10 @@ use goodfetch_protocol::catalog::Operation;
 use goodfetch_protocol::foxhound::batch::BATCH_START;
 use serde_json::{Map, Value, json};
 
-use super::crawl_start::{add_extraction_and_recording_args, read_source, resolve_recording_path};
+use super::input::{
+    ExtractionFlags, RECORDING, add_extraction_and_recording_args, add_recording, input_lines,
+    resolve_recording_path,
+};
 
 /// `batch start <url>…`, written by hand in place of `batch.start`'s generated
 /// command so positional URLs, `--inputs-file`, and extraction flags replace
@@ -37,15 +40,11 @@ const REPLACES: &[&str] = &[
     "labels",
     "datasets",
     "hooks",
-    "recording",
+    RECORDING,
 ];
 
 const URL: &str = "url";
 const INPUTS_FILE: &str = "inputs-file";
-const FORMAT: &str = "format";
-const FIELD: &str = "field";
-const FIELDS: &str = "fields";
-const RECORDING: &str = "recording";
 
 fn args(command: Command, _operation: &Operation) -> Command {
     let command = command
@@ -61,7 +60,7 @@ fn args(command: Command, _operation: &Operation) -> Command {
             Arg::new(INPUTS_FILE)
                 .long(INPUTS_FILE)
                 .value_name("FILE|-")
-                .value_parser(inputs_file)
+                .value_parser(|file: &str| input_lines(file, url_input))
                 .help("Reads more batch inputs from FILE or `-`, one per line: a URL or a BatchInput JSON object"),
         );
     add_extraction_and_recording_args(
@@ -71,16 +70,8 @@ fn args(command: Command, _operation: &Operation) -> Command {
     )
 }
 
-fn inputs_file(source: &str) -> Result<Vec<Value>, String> {
-    Ok(read_source(source)?
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(|line| match serde_json::from_str(line) {
-            Ok(Value::Object(input)) => Value::Object(input),
-            _ => json!({ "url": line }),
-        })
-        .collect())
+fn url_input(url: &str) -> Value {
+    json!({ "url": url })
 }
 
 fn read_own(matches: &ArgMatches, params: &mut Map<String, Value>) -> Box<dyn OwnCall> {
@@ -88,42 +79,18 @@ fn read_own(matches: &ArgMatches, params: &mut Map<String, Value>) -> Box<dyn Ow
         .get_many::<String>(URL)
         .into_iter()
         .flatten()
-        .map(|url| json!({ "url": url }))
+        .map(|url| url_input(url))
         .collect();
     if let Some(filed) = matches.get_one::<Vec<Value>>(INPUTS_FILE) {
         inputs.extend(filed.iter().cloned());
     }
     params.insert("inputs".to_owned(), Value::Array(inputs));
 
-    let mut named = matches
-        .get_one::<Map<String, Value>>(FIELDS)
-        .cloned()
-        .unwrap_or_default();
-    for (name, spec) in matches
-        .get_many::<(String, Value)>(FIELD)
-        .into_iter()
-        .flatten()
-    {
-        named.insert(name.clone(), spec.clone());
+    let extraction = ExtractionFlags::read(matches);
+    if !extraction.is_empty() {
+        params.insert("extraction".to_owned(), extraction.into_crawl(Some("none")));
     }
-    let formats: Map<String, Value> = matches
-        .get_many::<String>(FORMAT)
-        .into_iter()
-        .flatten()
-        .map(|name| (name.clone(), Value::Bool(true)))
-        .collect();
-    if !formats.is_empty() || !named.is_empty() {
-        let mut extraction = Map::new();
-        extraction.insert("formats".to_owned(), Value::Object(formats));
-        extraction.insert("follow".to_owned(), Value::String("none".to_owned()));
-        if !named.is_empty() {
-            extraction.insert("fields".to_owned(), Value::Object(named));
-        }
-        params.insert("extraction".to_owned(), Value::Object(extraction));
-    }
-    if let Some(rec) = matches.get_one::<Value>(RECORDING) {
-        params.insert(RECORDING.to_owned(), rec.clone());
-    }
+    add_recording(matches, params);
     Box::new(OwnBatchStart)
 }
 

@@ -19,7 +19,7 @@ use std::path::PathBuf;
 
 use goodfetch_protocol::audit::Actor;
 use goodfetch_protocol::catalog::Operation;
-use goodfetch_protocol::catalog::{Product, SettingScope};
+use goodfetch_protocol::catalog::{Product, Setting, SettingScope};
 use goodfetch_protocol::checkpoint::{
     CHECKPOINT_BEHIND, CHECKPOINT_INTERVAL, CheckpointBehindDetails, FILE_WRITE_FAILED,
     FORMAT_VERSION_UNSUPPORTED, FileWriteFailedDetails, FormatVersionUnsupportedDetails,
@@ -1466,21 +1466,72 @@ pub fn source_requires_browser(source: &SessionSource) -> bool {
     }
 }
 
-fn strict_http_conflict(
-    key: &str,
-    layer: SettingsLayer,
-    message: String,
-    fix: String,
-) -> CallError {
-    CallError::new(
-        &SETTING_NOT_APPLICABLE,
-        message,
-        &SettingNotApplicableDetails {
-            key: key.to_owned(),
-            layer,
-            fix,
-        },
-    )
+/// The setting and remedy for one conflict with strict HTTP. Each scope
+/// supplies the explanation for its own value, including any Label name.
+pub struct StrictHttpConflict {
+    setting: &'static Setting,
+    fix: &'static str,
+}
+
+impl StrictHttpConflict {
+    const CONSENT: Self = Self {
+        setting: &CONSENT_HANDLING,
+        fix: "`consent.handling: off` or `fetch.strict_http: false`",
+    };
+    const ON_WALL: Self = Self {
+        setting: &CONSENT_ON_WALL,
+        fix: "`consent.on_wall: report` or `fetch.strict_http: false`",
+    };
+    const TIER_RACE: Self = Self {
+        setting: STRICT_HTTP_RULE.tier_race,
+        fix: "`fetch.tier_race: false` or `fetch.strict_http: false`",
+    };
+    const LIGHT_BROWSER: Self = Self {
+        setting: STRICT_HTTP_RULE.light_browser,
+        fix: "`fetch.light_browser: false` or `fetch.strict_http: false`",
+    };
+    /// A browser-backed value of `fetch.tier`.
+    pub const TIER: Self = Self {
+        setting: STRICT_HTTP_RULE.tier,
+        fix: "`fetch.tier: http` or `fetch.strict_http: false`",
+    };
+    /// A browser-backed value of `fetch.http_from`.
+    pub const HTTP_FROM: Self = Self {
+        setting: STRICT_HTTP_RULE.http_from,
+        fix: "`fetch.http_from: learned` or `fetch.strict_http: false`",
+    };
+    /// A browser-backed value of `session.source`.
+    pub const SOURCE: Self = Self {
+        setting: &SESSION_SOURCE,
+        fix: "`fetch.strict_http: false` or remove the browser `session.source`",
+    };
+    /// A browser-backed value of `session.pool.sources`.
+    pub const POOL_SOURCES: Self = Self {
+        setting: STRICT_HTTP_RULE.pool_sources,
+        fix: "`fetch.strict_http: false` or remove the browser `session.pool.sources` entry",
+    };
+
+    fn in_run(&self, settings: &Resolved, conflict: impl std::fmt::Display) -> CallError {
+        let layer = settings
+            .effective(self.setting)
+            .or_else(|| settings.effective(STRICT_HTTP_RULE.setting))
+            .map_or(SettingsLayer::Run, |effective| effective.layer);
+        self.at(layer, conflict)
+    }
+
+    /// Report a strict HTTP refusal at the layer that set the conflicting value.
+    #[must_use]
+    pub fn at(&self, layer: SettingsLayer, conflict: impl std::fmt::Display) -> CallError {
+        CallError::new(
+            &SETTING_NOT_APPLICABLE,
+            format!("`fetch.strict_http` prohibits browser work, which conflicts with {conflict}"),
+            &SettingNotApplicableDetails {
+                key: self.setting.name.to_owned(),
+                layer,
+                fix: self.fix.to_owned(),
+            },
+        )
+    }
 }
 
 /// Rejects any Run-level resolved setting that requires a browser when
@@ -1494,110 +1545,75 @@ pub fn refuse_strict_http_run_conflicts(settings: &Resolved) -> Result<(), CallE
     if !settings.is_strict_http() {
         return Ok(());
     }
-    let strict_layer = settings
-        .effective(STRICT_HTTP_RULE.setting)
-        .map_or(SettingsLayer::Run, |effective| effective.layer);
-    let consent = settings.get::<&str>(&CONSENT_HANDLING);
+    let consent = settings.get::<&str>(StrictHttpConflict::CONSENT.setting);
     if consent != "off" {
-        let layer = settings
-            .effective(&CONSENT_HANDLING)
-            .map_or(strict_layer, |effective| effective.layer);
-        return Err(strict_http_conflict(
-            CONSENT_HANDLING.name,
-            layer,
-            format!(
-                "`fetch.strict_http` prohibits browser work, which conflicts with `consent.handling: {consent}` (the consent prompt runner and wall test require a browser, and strict HTTP never weakens consent policy): set `consent.handling: off` where authorized, or disable `fetch.strict_http`."
+        return Err(StrictHttpConflict::CONSENT.in_run(
+            settings,
+            format_args!(
+                "`consent.handling: {consent}` (the consent prompt runner and wall test require a browser, and strict HTTP never weakens consent policy): set `consent.handling: off` where authorized, or disable `fetch.strict_http`."
             ),
-            "`consent.handling: off` or `fetch.strict_http: false`".to_owned(),
         ));
     }
-    let on_wall = settings.get::<&str>(&CONSENT_ON_WALL);
+    let on_wall = settings.get::<&str>(StrictHttpConflict::ON_WALL.setting);
     if on_wall != "report" {
-        let layer = settings
-            .effective(&CONSENT_ON_WALL)
-            .map_or(strict_layer, |effective| effective.layer);
-        return Err(strict_http_conflict(
-            CONSENT_ON_WALL.name,
-            layer,
-            format!(
-                "`fetch.strict_http` prohibits browser work, which conflicts with `consent.on_wall: {on_wall}`: set `consent.on_wall: report` or disable `fetch.strict_http`."
+        return Err(StrictHttpConflict::ON_WALL.in_run(
+            settings,
+            format_args!(
+                "`consent.on_wall: {on_wall}`: set `consent.on_wall: report` or disable `fetch.strict_http`."
             ),
-            "`consent.on_wall: report` or `fetch.strict_http: false`".to_owned(),
         ));
     }
-    if settings.get::<bool>(STRICT_HTTP_RULE.tier_race) {
-        let layer = settings
-            .effective(STRICT_HTTP_RULE.tier_race)
-            .map_or(strict_layer, |effective| effective.layer);
-        return Err(strict_http_conflict(
-            STRICT_HTTP_RULE.tier_race.name,
-            layer,
-            "`fetch.strict_http` prohibits browser work, which conflicts with `fetch.tier_race: true`: switch `fetch.tier_race` off or disable `fetch.strict_http`.".to_owned(),
-            "`fetch.tier_race: false` or `fetch.strict_http: false`".to_owned(),
+    if settings.get::<bool>(StrictHttpConflict::TIER_RACE.setting) {
+        return Err(StrictHttpConflict::TIER_RACE.in_run(
+            settings,
+            "`fetch.tier_race: true`: switch `fetch.tier_race` off or disable `fetch.strict_http`.",
         ));
     }
-    if settings.get::<bool>(STRICT_HTTP_RULE.light_browser) {
-        let layer = settings
-            .effective(STRICT_HTTP_RULE.light_browser)
-            .map_or(strict_layer, |effective| effective.layer);
-        return Err(strict_http_conflict(
-            STRICT_HTTP_RULE.light_browser.name,
-            layer,
-            "`fetch.strict_http` prohibits browser work, which conflicts with `fetch.light_browser: true`: switch `fetch.light_browser` off or disable `fetch.strict_http`.".to_owned(),
-            "`fetch.light_browser: false` or `fetch.strict_http: false`".to_owned(),
+    if settings.get::<bool>(StrictHttpConflict::LIGHT_BROWSER.setting) {
+        return Err(StrictHttpConflict::LIGHT_BROWSER.in_run(
+            settings,
+            "`fetch.light_browser: true`: switch `fetch.light_browser` off or disable `fetch.strict_http`.",
         ));
     }
-    if let Some(effective) = settings.effective(STRICT_HTTP_RULE.tier)
+    if let Some(effective) = settings.effective(StrictHttpConflict::TIER.setting)
         && let Some(tier) = effective.value.as_str()
         && tier != "auto"
         && tier != "http"
     {
-        return Err(strict_http_conflict(
-            STRICT_HTTP_RULE.tier.name,
+        return Err(StrictHttpConflict::TIER.at(
             effective.layer,
-            format!(
-                "`fetch.strict_http` prohibits browser work, which conflicts with the Run's `fetch.tier: {tier}`: set `fetch.tier` to `http` or `auto`, or disable `fetch.strict_http`."
+            format_args!(
+                "the Run's `fetch.tier: {tier}`: set `fetch.tier` to `http` or `auto`, or disable `fetch.strict_http`."
             ),
-            "`fetch.tier: http` or `fetch.strict_http: false`".to_owned(),
         ));
     }
-    if settings.get::<&str>(STRICT_HTTP_RULE.http_from) == "browser" {
-        let layer = settings
-            .effective(STRICT_HTTP_RULE.http_from)
-            .map_or(strict_layer, |effective| effective.layer);
-        return Err(strict_http_conflict(
-            STRICT_HTTP_RULE.http_from.name,
-            layer,
-            "`fetch.strict_http` prohibits browser work, which conflicts with `fetch.http_from: browser`: leave `fetch.http_from` at `learned`/`transport` or disable `fetch.strict_http`.".to_owned(),
-            "`fetch.http_from: learned` or `fetch.strict_http: false`".to_owned(),
+    if settings.get::<&str>(StrictHttpConflict::HTTP_FROM.setting) == "browser" {
+        return Err(StrictHttpConflict::HTTP_FROM.in_run(
+            settings,
+            "`fetch.http_from: browser`: leave `fetch.http_from` at `learned`/`transport` or disable `fetch.strict_http`.",
         ));
     }
     refuse_strict_http_session_sources(settings)
 }
 
 fn refuse_strict_http_session_sources(settings: &Resolved) -> Result<(), CallError> {
-    if let Some(effective) = settings.effective(&SESSION_SOURCE)
+    if let Some(effective) = settings.effective(StrictHttpConflict::SOURCE.setting)
         && let Ok(Some(source)) =
             serde_json::from_value::<Option<SessionSource>>(effective.value.clone())
         && source_requires_browser(&source)
     {
-        return Err(strict_http_conflict(
-            SESSION_SOURCE.name,
+        return Err(StrictHttpConflict::SOURCE.at(
             effective.layer,
-            "`fetch.strict_http` prohibits browser work, which conflicts with a browser-backed `session.source`: unset `session.source` or disable `fetch.strict_http`.".to_owned(),
-            "`fetch.strict_http: false` or remove the browser `session.source`".to_owned(),
+            "a browser-backed `session.source`: unset `session.source` or disable `fetch.strict_http`.",
         ));
     }
-    if let Some(effective) = settings.effective(STRICT_HTTP_RULE.pool_sources)
+    if let Some(effective) = settings.effective(StrictHttpConflict::POOL_SOURCES.setting)
         && let Ok(sources) = serde_json::from_value::<Vec<SessionSource>>(effective.value.clone())
         && sources.iter().any(source_requires_browser)
     {
-        return Err(strict_http_conflict(
-            STRICT_HTTP_RULE.pool_sources.name,
+        return Err(StrictHttpConflict::POOL_SOURCES.at(
             effective.layer,
-            "`fetch.strict_http` prohibits browser work, which conflicts with a browser-backed entry in `session.pool.sources`: remove browser sources or disable `fetch.strict_http`.".to_owned(),
-            "`fetch.strict_http: false` or remove the browser `session.pool.sources` entry"
-                .to_owned(),
+            "a browser-backed entry in `session.pool.sources`: remove browser sources or disable `fetch.strict_http`.",
         ));
     }
     Ok(())

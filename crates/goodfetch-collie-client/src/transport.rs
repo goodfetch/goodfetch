@@ -516,14 +516,18 @@ fn attached_pipe(name: &str, parent_writes: bool) -> io::Result<(AttachedPipe, s
     Ok((server, child_end))
 }
 
+#[expect(
+    deprecated,
+    reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
+)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 #[cfg(windows)]
 fn random_pipe_token() -> io::Result<u128> {
     let mut bytes = [0_u8; 16];
-    #[expect(
-        deprecated,
-        reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
-    )]
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = ring_provider();
     provider
         .secure_random
         .fill(&mut bytes)
@@ -623,11 +627,7 @@ fn tls_client_config(ca_file: Option<&Path>) -> io::Result<ClientConfig> {
             roots.add(cert).map_err(io::Error::other)?;
         }
     }
-    #[expect(
-        deprecated,
-        reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
-    )]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(ring_provider());
     ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(io::Error::other)

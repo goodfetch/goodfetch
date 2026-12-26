@@ -7,23 +7,23 @@
 
 use std::io::Cursor;
 
-use goodfetch_protocol::page::Table;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
 use zip::ZipArchive;
 
-use crate::bounded_io::{ExpansionBudget, limit_exceeded_error, unreadable_document_error};
+use crate::bounded_io::{
+    ExpansionBudget, decode_xml_bounded, limit_exceeded_error, unreadable_document_error,
+    xml_local_name,
+};
 use crate::convert_error::ConvertError;
-use crate::whitespace::collapsed;
 
 use super::render::{
-    MAX_TOTAL_TABLE_CELLS, WordDocumentBuilder, decode_xml_bounded, enter_xml_depth,
-    finish_nested_table, index_zip_entries, parse_dc_metadata_xml, push_xml_general_ref,
-    read_zip_member_bounded, xml_local_name,
+    MAX_TABLE_NESTING, MAX_TOTAL_TABLE_CELLS, WordDocumentBuilder, XmlParagraph, XmlTable,
+    enter_xml_depth, index_zip_entries, parse_dc_metadata_xml, push_xml_general_ref,
+    read_zip_member_bounded,
 };
 use super::{ODT_CONTENT_TYPE, ParsedWordDocument};
 
-const MAX_TABLE_NESTING: usize = 32;
 const MAX_CELL_REPEAT: usize = 64;
 
 /// Parses an `.odt` byte slice into a [`ParsedWordDocument`] using a single
@@ -132,15 +132,12 @@ fn parse_odt_meta(xml: &str, builder: &mut WordDocumentBuilder) -> Result<(), Co
 
 #[derive(Default)]
 struct OdtTableState {
-    header_rows: Vec<Vec<String>>,
-    body_rows: Vec<Vec<String>>,
-    nested_tables: Vec<Table>,
+    rows: XmlTable,
     in_header_section: bool,
     in_row: bool,
-    in_cell: bool,
+    cell: Option<String>,
     cell_repeat: usize,
     current_row: Vec<String>,
-    cell_paragraphs: Vec<String>,
 }
 
 struct OdtParserState<'a> {
@@ -149,8 +146,7 @@ struct OdtParserState<'a> {
     text_body_depth: Option<usize>,
     skip_depth: Option<usize>,
     paragraph_depth: Option<usize>,
-    paragraph_heading: Option<u8>,
-    paragraph_text: String,
+    paragraph: XmlParagraph,
     table_stack: Vec<OdtTableState>,
     total_cells_seen: usize,
     pending_table_bytes: usize,
@@ -189,26 +185,28 @@ impl OdtParserState<'_> {
             b"h" if !is_empty && self.paragraph_depth.is_none() => {
                 let level = parse_outline_level(e)?.unwrap_or(1);
                 self.paragraph_depth = Some(elem_depth);
-                self.paragraph_heading = Some(level);
-                self.paragraph_text.clear();
+                self.paragraph.heading = Some(level);
+                self.paragraph.text.clear();
             }
             b"p" if !is_empty && self.paragraph_depth.is_none() => {
                 self.paragraph_depth = Some(elem_depth);
-                self.paragraph_heading = None;
-                self.paragraph_text.clear();
+                self.paragraph.heading = None;
+                self.paragraph.text.clear();
             }
             b"s" if self.paragraph_depth.is_some() => {
                 let count = parse_usize_attr(e, b"c")?.unwrap_or(1);
-                if count > 0 && !self.paragraph_text.ends_with(' ') {
-                    self.paragraph_text.push(' ');
+                if count > 0 && !self.paragraph.text.ends_with(' ') {
+                    self.paragraph.text.push(' ');
                 }
             }
             b"tab" if self.paragraph_depth.is_some() => {
-                self.paragraph_text
+                self.paragraph
+                    .text
                     .push(if self.in_table_cell() { ' ' } else { '\t' });
             }
             b"line-break" if self.paragraph_depth.is_some() => {
-                self.paragraph_text
+                self.paragraph
+                    .text
                     .push(if self.in_table_cell() { ' ' } else { '\n' });
             }
             b"table" if !is_empty => {
@@ -241,9 +239,8 @@ impl OdtParserState<'_> {
                 } else if let Some(tbl) = self.table_stack.last_mut()
                     && tbl.in_row
                 {
-                    tbl.in_cell = true;
+                    tbl.cell = Some(String::new());
                     tbl.cell_repeat = repeat;
-                    tbl.cell_paragraphs.clear();
                 }
             }
             _ => {}
@@ -276,21 +273,23 @@ impl OdtParserState<'_> {
         if let Some(para_at) = self.paragraph_depth
             && closing_depth == para_at
         {
-            self.flush_paragraph()?;
+            self.paragraph_depth = None;
+            let cell = self
+                .table_stack
+                .last_mut()
+                .and_then(|tbl| tbl.cell.as_mut());
+            self.paragraph.finish(self.builder, cell)?;
             return Ok(());
         }
 
         match xml_local_name(raw_name) {
             b"table-cell" => {
                 if let Some(tbl) = self.table_stack.last_mut()
-                    && tbl.in_cell
+                    && let Some(cell) = tbl.cell.take()
                 {
-                    let joined = collapsed(&tbl.cell_paragraphs.join(" "));
                     let repeat = tbl.cell_repeat;
-                    tbl.cell_paragraphs.clear();
-                    tbl.in_cell = false;
                     tbl.cell_repeat = 1;
-                    self.push_repeated_cell(&joined, repeat)?;
+                    self.push_repeated_cell(&cell, repeat)?;
                 }
             }
             b"table-row" => {
@@ -302,13 +301,7 @@ impl OdtParserState<'_> {
                         row.pop();
                         self.pending_table_bytes = self.pending_table_bytes.saturating_sub(8);
                     }
-                    if !row.is_empty() {
-                        if tbl.in_header_section {
-                            tbl.header_rows.push(row);
-                        } else {
-                            tbl.body_rows.push(row);
-                        }
-                    }
+                    tbl.rows.push_row(row, tbl.in_header_section);
                     tbl.in_row = false;
                 }
             }
@@ -319,11 +312,8 @@ impl OdtParserState<'_> {
             }
             b"table" => {
                 if let Some(finished) = self.table_stack.pop() {
-                    finish_nested_table(
-                        finished.header_rows,
-                        finished.body_rows,
-                        finished.nested_tables,
-                        self.table_stack.last_mut().map(|p| &mut p.nested_tables),
+                    finished.rows.finish(
+                        self.table_stack.last_mut().map(|parent| &mut parent.rows),
                         self.builder,
                     )?;
                     if self.table_stack.is_empty() {
@@ -364,29 +354,9 @@ impl OdtParserState<'_> {
     }
 
     fn in_table_cell(&self) -> bool {
-        self.table_stack.last().is_some_and(|tbl| tbl.in_cell)
-    }
-
-    fn flush_paragraph(&mut self) -> Result<(), ConvertError> {
-        let text = std::mem::take(&mut self.paragraph_text);
-        let heading = self.paragraph_heading.take();
-        self.paragraph_depth = None;
-
-        if let Some(tbl) = self.table_stack.last_mut()
-            && tbl.in_cell
-        {
-            let clean = collapsed(&text);
-            if !clean.is_empty() {
-                tbl.cell_paragraphs.push(clean);
-            }
-            return Ok(());
-        }
-
-        if let Some(level) = heading {
-            self.builder.push_heading(level, &text)
-        } else {
-            self.builder.push_paragraph(&text)
-        }
+        self.table_stack
+            .last()
+            .is_some_and(|tbl| tbl.cell.is_some())
     }
 }
 
@@ -398,8 +368,7 @@ fn parse_odt_content(xml: &str, builder: &mut WordDocumentBuilder) -> Result<(),
         text_body_depth: None,
         skip_depth: None,
         paragraph_depth: None,
-        paragraph_heading: None,
-        paragraph_text: String::new(),
+        paragraph: XmlParagraph::default(),
         table_stack: Vec::new(),
         total_cells_seen: 0,
         pending_table_bytes: 0,
@@ -414,7 +383,7 @@ fn parse_odt_content(xml: &str, builder: &mut WordDocumentBuilder) -> Result<(),
                     let content = t.xml10_content().map_err(|err| {
                         unreadable_document_error(format!("ODT text decode error: {err}"))
                     })?;
-                    state.paragraph_text.push_str(&content);
+                    state.paragraph.text.push_str(&content);
                 }
             }
             Ok(Event::CData(ref c)) => {
@@ -422,12 +391,12 @@ fn parse_odt_content(xml: &str, builder: &mut WordDocumentBuilder) -> Result<(),
                     let content = c.decode().map_err(|err| {
                         unreadable_document_error(format!("ODT CDATA decode error: {err}"))
                     })?;
-                    state.paragraph_text.push_str(&content);
+                    state.paragraph.text.push_str(&content);
                 }
             }
             Ok(Event::GeneralRef(ref r)) => {
                 if state.skip_depth.is_none() && state.paragraph_depth.is_some() {
-                    push_xml_general_ref(&mut state.paragraph_text, r)?;
+                    push_xml_general_ref(&mut state.paragraph.text, r)?;
                 }
             }
             Ok(Event::End(ref e)) => state.handle_end(e.name().as_ref())?,

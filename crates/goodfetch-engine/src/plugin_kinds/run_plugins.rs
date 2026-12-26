@@ -42,8 +42,8 @@ use serde_json::{Value, json};
 
 use super::SdkHandlers;
 use super::content_type_extractor::{
-    SelectedExtractor, extractor_unsupported, manifest_handles_html, select_for_content_type,
-    settings_has_configured_plugins, verify_declared_content_type,
+    ContentTypeExtractors, extractor_unsupported, manifest_handles_html,
+    verify_declared_content_type,
 };
 use super::extractor::{ProcessExtractor, RunExtractor, SdkExtractor, unavailable};
 use super::hook::{ProcessHook, hook_failed};
@@ -397,39 +397,14 @@ impl RunPlugins {
         settings: Option<&Resolved>,
         is_builtin: bool,
     ) -> Result<Option<Installed>, CallError> {
-        let plugins_configured = settings_has_configured_plugins(settings);
-        if explicit.is_none() && !plugins_configured && is_builtin {
-            return Ok(None);
+        ContentTypeExtractors {
+            owner: &self.owner,
+            store: &self.store,
+            sdk_handlers: self.sdk_handlers.as_ref().map(SdkHandlers::declared),
+            settings,
         }
-        let store = self.store.clone();
-        let essence_owned = essence.to_owned();
-        let explicit_owned = explicit.map(str::to_owned);
-        let sdk_extractors = self
-            .sdk_handlers
-            .as_ref()
-            .and_then(|handlers| {
-                handlers
-                    .declared()
-                    .get(goodfetch_protocol::plugin::extractor::EXTRACTOR.name)
-            })
-            .cloned();
-        let selected = self
-            .owner
-            .blocking(move || {
-                select_for_content_type(
-                    &store,
-                    &essence_owned,
-                    explicit_owned.as_deref(),
-                    sdk_extractors.as_ref(),
-                    plugins_configured,
-                    is_builtin,
-                )
-            })
-            .await?;
-        Ok(match selected {
-            SelectedExtractor::None => None,
-            SelectedExtractor::Matched(installed) => Some(*installed),
-        })
+        .select(essence, explicit, is_builtin)
+        .await
     }
 
     /// Starts or reuses the confined process Extractor Plugin `installed` for
@@ -1042,17 +1017,14 @@ impl RunPlugins {
                 let mut kept = Vec::new();
                 let mut matched = Vec::new();
                 for record in std::mem::take(records) {
-                    let effective_signer = record.signer.as_ref().or_else(|| {
-                        index
-                            .entry(&name)
-                            .filter(|entry| {
-                                record.digest.as_deref().is_none_or(|d| entry.digest == d)
-                            })
-                            .map(|entry| &entry.signer)
-                    });
-                    if let Some(revocation) =
-                        index.revocation_for(record.digest.as_deref(), effective_signer)
-                    {
+                    let digest = record.digest.as_deref();
+                    let signer = plugin_index::effective_signer(
+                        Some(index),
+                        &name,
+                        digest,
+                        record.signer.as_ref(),
+                    );
+                    if let Some(revocation) = index.revocation_for(digest, signer) {
                         matched.push((record, revocation.clone()));
                     } else {
                         kept.push(record);
@@ -2111,15 +2083,9 @@ impl RunPlugins {
                 tracing::warn!(extractor = name, %error, "the Plugin index could not be read");
                 StartError::Refused(unavailable(name))
             })?;
-        let effective_signer = signer.cloned().or_else(|| {
-            status
-                .index()
-                .and_then(|idx| idx.entry(name))
-                .filter(|entry| digest.is_none_or(|d| entry.digest == d))
-                .map(|entry| entry.signer.clone())
-        });
-        match plugin_index::check_load(&status, name, digest, effective_signer.as_ref()) {
-            Ok(origin) => Ok((origin, effective_signer)),
+        let signer = plugin_index::effective_signer(status.index(), name, digest, signer);
+        match plugin_index::check_load(&status, name, digest, signer) {
+            Ok(origin) => Ok((origin, signer.cloned())),
             Err(LoadRefusal::Revoked { revocation, error }) => {
                 if let Some(audit) = &self.audit {
                     plugin_index::audit_revocation(

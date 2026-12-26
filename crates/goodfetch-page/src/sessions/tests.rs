@@ -6497,30 +6497,24 @@ async fn strict_http_reopen_persisted_session(
         .reimport_source(&opened.session_id, &context)
         .await
         .expect_err("session.reimport_source must refuse under strict_http");
-    let pins = goodfetch_engine::browser_cache::Pins {
-        pinned_by: goodfetch_protocol::browser_cache::PinnedBy {
-            product: context.identity().product,
-            product_version: context.identity().product_version.clone(),
-        },
-        artifacts: Vec::new(),
+    let config = crate::cdp::launch::LocalBrowserConfig {
+        run: Arc::clone(&browser2),
+        launcher: Launcher::Executable,
+        home: context.engine().home().clone(),
+        pins: Arc::new(sessions2.browser_pins(&context)),
+        number: 1,
+        window: crate::cdp::launch::Window::Headless,
+        mode: crate::cdp::launch::LaunchMode::Standard,
+        authority: None,
+        gpc: false,
+        profile: None,
+        user_agent: None,
     };
-    let launch_err = crate::cdp::launch::launch(
-        (&browser2, &run2.identity),
-        (&Launcher::Executable, context.engine().home(), &pins),
-        (
-            1,
-            crate::cdp::launch::Window::Headless,
-            crate::cdp::launch::LaunchMode::Standard,
-            None,
-            false,
-            None,
-            None,
-        ),
-        run2.identity.owner().child_token(),
-    )
-    .await
-    .err()
-    .expect("cdp::launch::launch must refuse under strict_http");
+    let launch_err =
+        crate::cdp::launch::launch(&config, &run2.identity, run2.identity.owner().child_token())
+            .await
+            .err()
+            .expect("cdp::launch::launch must refuse under strict_http");
 
     // `session.close` still succeeds on a strict_http reopened Session.
     sessions2.close(&opened.session_id, &context).await?;

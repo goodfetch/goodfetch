@@ -8,15 +8,14 @@ use goodfetch_engine::run::{run_error, through_owner};
 use goodfetch_engine::runs::RunError;
 use goodfetch_engine::{CallContext, CallError, Handler};
 use goodfetch_protocol::foxhound::batch::{
-    BATCH_SNAPSHOT, BatchSnapshotEntry, BatchSnapshotPage, BatchSnapshotParams, InputPosition,
+    BATCH_SNAPSHOT, BatchSnapshotPage, BatchSnapshotParams, InputPosition,
 };
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 
-use super::deliver::{cursor_invalid_error, validate_page_caps};
+use super::{PageCaps, cursor_invalid_error};
 use crate::batch_ledger::{
-    CallerAuthority, CursorRejection, StoredSnapshotRow, authorize_batch, count_positions,
-    read_meta, read_snapshot_entries, read_snapshot_head, snapshot_is_complete,
-    verify_snapshot_pin,
+    CallerAuthority, CursorRejection, authorize_batch, count_positions, read_meta,
+    read_snapshot_entries, read_snapshot_head, snapshot_is_complete, verify_snapshot_pin,
 };
 
 /// Returns the RPC handler for `batch.snapshot`.
@@ -28,7 +27,7 @@ async fn snapshot(
     params: BatchSnapshotParams,
     context: CallContext,
 ) -> Result<BatchSnapshotPage, CallError> {
-    let (limit, max_bytes) = validate_page_caps(params.limit, params.max_bytes)?;
+    let caps = PageCaps::new(params.limit, params.max_bytes)?;
     if params.through_delivery.is_none()
         && (params.through_digest.is_some()
             || params.through_positions.is_some()
@@ -56,7 +55,7 @@ async fn snapshot(
     let through_digest_param = params.through_digest;
     let through_positions_param = params.through_positions;
     let after_position = params.after_position;
-    let fetch_limit = limit.saturating_add(1);
+    let fetch_limit = caps.fetch_limit();
 
     let (through_delivery, through_digest, total_positions, rows, complete) = reader
         .read(move |connection| {
@@ -118,7 +117,7 @@ async fn snapshot(
         .await
         .map_err(failed)??;
 
-    let (entries, has_more) = pack_snapshot_page(rows, limit, max_bytes);
+    let (entries, has_more) = caps.pack(rows.into_iter());
     let next_after_position: Option<InputPosition> = has_more
         .then(|| entries.last().map(|entry| entry.position))
         .flatten();
@@ -132,42 +131,4 @@ async fn snapshot(
         next_after_position,
         complete,
     })
-}
-
-fn pack_snapshot_page(
-    rows: Vec<StoredSnapshotRow>,
-    limit: u32,
-    max_bytes: u64,
-) -> (Vec<BatchSnapshotEntry>, bool) {
-    let cap = usize::try_from(limit).unwrap_or(usize::MAX);
-    let mut entries = Vec::with_capacity(rows.len().min(cap));
-    let mut used_bytes: u64 = 0;
-    let mut has_more = false;
-
-    for row in rows {
-        if entries.len() >= cap {
-            has_more = true;
-            break;
-        }
-        let entry = BatchSnapshotEntry {
-            position: row.position,
-            input_url: row.input_url,
-            correlation: row.correlation,
-            delivery_seq: row.delivery_seq,
-            kind: row.kind,
-            attempt_superseded: row.attempt_superseded,
-            outcome: row.outcome,
-            record_refs: row.record_refs,
-        };
-        let entry_bytes = serde_json::to_vec(&entry)
-            .map_or(0, |buf| u64::try_from(buf.len()).unwrap_or(u64::MAX));
-        if !entries.is_empty() && used_bytes.saturating_add(entry_bytes) > max_bytes {
-            has_more = true;
-            break;
-        }
-        used_bytes = used_bytes.saturating_add(entry_bytes);
-        entries.push(entry);
-    }
-
-    (entries, has_more)
 }

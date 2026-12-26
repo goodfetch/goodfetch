@@ -65,7 +65,6 @@ async fn handle(params: ConvertParams, context: &CallContext) -> Result<ConvertR
             OfflineConvertRequest {
                 essence: &essence,
                 is_builtin,
-                base64_bytes: &params.bytes,
                 raw_bytes_length: decoded_len,
                 params: &params,
             },
@@ -126,7 +125,6 @@ async fn handle(params: ConvertParams, context: &CallContext) -> Result<ConvertR
                     OfflineConvertRequest {
                         essence,
                         is_builtin: false,
-                        base64_bytes: &params.bytes,
                         raw_bytes_length: decoded_len,
                         params: &params,
                     },

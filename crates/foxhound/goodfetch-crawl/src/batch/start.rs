@@ -13,19 +13,18 @@ use goodfetch_engine::run::run_error;
 use goodfetch_engine::run_state::run_row;
 use goodfetch_engine::runs::RunError;
 use goodfetch_engine::{CallContext, CallError};
-use goodfetch_protocol::foxhound::batch::{
-    BatchInput, BatchInputReceipt, BatchStartParams, BatchStarted, InputPosition,
-};
+#[cfg(doc)]
+use goodfetch_protocol::foxhound::batch::InputPosition;
+use goodfetch_protocol::foxhound::batch::{BatchInput, BatchStartParams, BatchStarted};
 use goodfetch_protocol::foxhound::crawl::{
     CODE_FREE_LABEL, CrawlExtraction, CrawlStartParams, CrawlStarted, ExtractionFollow,
     RequestSeed, Seed, Seeds,
 };
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::{Asked, FormatsRequest, MarkdownFormat};
-use rusqlite::Connection;
 
 use crate::batch_ledger::{
-    BatchAdmitResult, BatchMeta, CallerAuthority, authorize_batch, read_meta,
+    BatchAdmitResult, BatchMeta, CallerAuthority, authorize_batch, read_existing_batch, read_meta,
 };
 
 /// Outcome captured by the opening transaction of a new batch Run.
@@ -200,37 +199,4 @@ pub(crate) async fn finish(
         initial_upper_bound: upper_bound,
         positions,
     })
-}
-
-fn read_existing_batch(connection: &Connection) -> rusqlite::Result<(u64, Vec<BatchInputReceipt>)> {
-    let upper_bound: u64 = connection
-        .prepare_cached("SELECT coalesce(max(delivery_seq), 0) FROM batch_deliveries")?
-        .query_row([], |row| {
-            Ok(u64::try_from(row.get::<_, i64>(0)?).unwrap_or_default())
-        })?;
-    let mut statement = connection.prepare_cached(
-        "SELECT position, input_url, correlation_json
-         FROM batch_positions
-         ORDER BY position ASC",
-    )?;
-    let receipts = statement
-        .query_map([], |row| {
-            let pos = u64::try_from(row.get::<_, i64>(0)?).unwrap_or_default();
-            let input_url: String = row.get(1)?;
-            let corr_json: String = row.get(2)?;
-            let correlation = serde_json::from_str(&corr_json).map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    2,
-                    rusqlite::types::Type::Text,
-                    Box::new(error),
-                )
-            })?;
-            Ok(BatchInputReceipt {
-                position: InputPosition(pos),
-                input_url,
-                correlation,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok((upper_bound, receipts))
 }

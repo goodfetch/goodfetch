@@ -248,7 +248,7 @@ const SELECT_LATEST_HEAD: &str =
 /// Outcome of an idempotent Audit log append keyed by a durable recovery key
 /// (spec #4878, issue #4941).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum IdempotentAppendOutcome {
+enum IdempotentAppendOutcome {
     /// Appended as a new chained entry.
     Recorded(AuditEntry),
     /// Already appended earlier; the head file was verified/repaired with no duplicate.
@@ -256,13 +256,13 @@ pub(crate) enum IdempotentAppendOutcome {
 }
 
 /// Parameters for [`Store::commit_idempotent_entry`].
-struct IdempotentEntry<'a> {
-    key: &'a str,
+struct IdempotentEntry {
+    key: String,
     origin: Origin,
     kind: String,
     details: Value,
     now: Timestamp,
-    group_member: Option<&'a str>,
+    group_member: Option<String>,
 }
 
 /// Outcome of appending one Group member's Audit log entry at the Lead Daemon
@@ -554,7 +554,7 @@ impl AuditLog {
             .await
     }
 
-    /// Appends one chained entry atomically keyed by `key` so recovery retries
+    /// Appends a settings edit under its durable intent key so recovery retries
     /// never duplicate an entry already committed before a head-file failure or
     /// crash (spec #4878, issue #4941). Generic [`AuditLog::record`] never
     /// touches the idempotency table (E2).
@@ -566,37 +566,38 @@ impl AuditLog {
     ///
     /// # Cancel safety
     ///
-    /// Dropping the future may leave the entry appended; retrying with the same
-    /// `key` observes [`IdempotentAppendOutcome::AlreadyRecorded`].
-    pub(crate) async fn record_idempotent(
+    /// Dropping the future may leave the entry appended. Retrying with the
+    /// same intent repairs the head file without publishing a duplicate.
+    pub(crate) async fn record_settings_edit(
         &self,
-        key: String,
-        origin: Origin,
-        kind: String,
-        details: Value,
+        intent: &settings_journal::PendingIntent,
         now: Timestamp,
-    ) -> Result<IdempotentAppendOutcome, AuditError> {
-        let group_member = self.group_member();
+    ) -> Result<(), AuditError> {
+        let entry = IdempotentEntry {
+            key: intent.idempotency_key.clone(),
+            origin: Origin {
+                actor: Actor::Person {
+                    name: intent.person.clone(),
+                },
+                surface: Some(intent.surface),
+                layer: Some(intent.layer),
+                run_id: None,
+            },
+            kind: intent.kind.clone(),
+            details: intent.details.clone(),
+            now,
+            group_member: self.group_member(),
+        };
         let appended_tx = self.appended_tx.clone();
         self.write(move |store, held| {
-            let outcome = store.commit_idempotent_entry(
-                held,
-                IdempotentEntry {
-                    key: &key,
-                    origin,
-                    kind,
-                    details,
-                    now,
-                    group_member: group_member.as_deref(),
-                },
-            )?;
-            if let IdempotentAppendOutcome::Recorded(ref entry) = outcome
+            if let IdempotentAppendOutcome::Recorded(entry) =
+                store.commit_idempotent_entry(held, entry)?
                 && appended_tx.receiver_count() > 0
                 && !is_local_maintenance_kind(&entry.kind)
             {
-                let _ = appended_tx.send(entry.clone());
+                let _ = appended_tx.send(entry);
             }
-            Ok(outcome)
+            Ok(())
         })
         .await
     }
@@ -892,7 +893,7 @@ impl Store {
     fn commit_idempotent_entry(
         &self,
         held: &mut Held,
-        entry: IdempotentEntry<'_>,
+        entry: IdempotentEntry,
     ) -> Result<IdempotentAppendOutcome, AuditError> {
         let IdempotentEntry {
             key,
@@ -918,7 +919,7 @@ impl Store {
                 .prepare_cached(SELECT_IDEMPOTENT_ENTRY)
                 .and_then(|mut statement| {
                     statement
-                        .query_row([key], |row| row.get::<_, i64>(0))
+                        .query_row([&key], |row| row.get::<_, i64>(0))
                         .optional()
                 })
                 .map_err(|error| failed(&error))?;
@@ -951,7 +952,7 @@ impl Store {
                 run_id: origin.run_id,
                 details,
                 chained: true,
-                group_member: group_member.map(str::to_owned),
+                group_member,
             };
             let (canonical, hash) = self.append(transaction, &tail.previous, &entry)?;
             tail.previous =

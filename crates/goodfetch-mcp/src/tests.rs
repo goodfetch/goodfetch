@@ -1121,6 +1121,64 @@ fn resolved_profile_list_tools_serves_cached_shared_slice() {
     );
 }
 
+// The same wire-byte and pinned o200k_base token ceilings apply with and
+// without continuation. The original snapshots left ~5% headroom (#4708).
+pub(super) struct ToolsListCap {
+    product: Product,
+    profile: ProfileName,
+    bytes: usize,
+    tokens: usize,
+}
+
+pub(super) const BROWSER_CAP: ToolsListCap = ToolsListCap {
+    product: Product::Collie,
+    profile: ProfileName::Browser,
+    bytes: 143_000,
+    tokens: 36_000,
+};
+pub(super) const CRAWL_CAP: ToolsListCap = ToolsListCap {
+    product: Product::Foxhound,
+    profile: ProfileName::Crawl,
+    bytes: 172_000,
+    tokens: 44_000,
+};
+pub(super) const FULL_CAP: ToolsListCap = ToolsListCap {
+    product: Product::Foxhound,
+    profile: ProfileName::Full,
+    bytes: 253_000,
+    tokens: 64_000,
+};
+
+impl ToolsListCap {
+    pub(super) fn resolve(&self) -> ResolvedProfile {
+        ResolvedProfile::for_product(self.product, self.profile)
+    }
+
+    fn check_plain(&self) -> Result<(), String> {
+        self.check(&self.resolve().list_tools())
+    }
+
+    pub(super) fn check(&self, tools: &[rmcp::model::Tool]) -> Result<(), String> {
+        // Verify tools_list_wire_bytes matches rmcp's ListToolsResult serialization exactly.
+        let rmcp_bytes = serde_json::to_vec(&rmcp::model::ListToolsResult::with_all_items(
+            tools.to_vec(),
+        ))
+        .expect("rmcp ListToolsResult serializes")
+        .len();
+        assert_eq!(
+            crate::projection::tools_list_wire_bytes(tools),
+            rmcp_bytes,
+            "tools_list_wire_bytes must match rmcp ListToolsResult wire bytes"
+        );
+
+        let (bytes, tokens) = check_tools_list_caps(tools, self.bytes, self.tokens)
+            .map_err(|err| format!("{:?}/{}: {err}", self.product, self.profile.as_str()))?;
+        assert!(bytes > 0 && tokens > 0);
+        assert_eq!(bytes, rmcp_bytes);
+        Ok(())
+    }
+}
+
 fn check_tools_list_caps(
     tools: &[rmcp::model::Tool],
     max_bytes: usize,
@@ -1143,49 +1201,68 @@ fn check_tools_list_caps(
     Ok((wire_bytes, tokens))
 }
 
+fn refuses_oversized_browser_tools(bytes: usize, tokens: usize) -> bool {
+    let mut tools = BROWSER_CAP.resolve().list_tools().to_vec();
+    let filler = "oversized tool description filler token ".repeat(2_000);
+    tools[0].description = Some(std::borrow::Cow::Owned(filler));
+    check_tools_list_caps(&tools, bytes, tokens).is_err()
+}
+
+#[test]
+fn browser_tools_list_stays_within_ceilings() {
+    BROWSER_CAP.check_plain().expect("Browser fits its budget");
+}
+
+#[test]
+fn crawl_tools_list_stays_within_ceilings() {
+    CRAWL_CAP.check_plain().expect("Crawl fits its budget");
+}
+
+#[test]
+fn full_tools_list_stays_within_ceilings() {
+    FULL_CAP.check_plain().expect("Full fits its budget");
+}
+
+// Keep the exact Quality register witness in addition to the individual cases.
 #[test]
 fn per_profile_tools_list_byte_and_o200k_token_caps_enforce_and_fail_closed() {
-    // Separate from image-content proofs: enforce deterministic wire-byte and
-    // pinned o200k_base token ceilings across browser, crawl, and full profiles.
-    // Ceilings keep ~5% headroom over current snapshots (measured at #4708).
-    let caps: [(Product, ProfileName, usize, usize); 3] = [
-        (Product::Collie, ProfileName::Browser, 143_000, 36_000),
-        (Product::Foxhound, ProfileName::Crawl, 172_000, 44_000),
-        (Product::Foxhound, ProfileName::Full, 253_000, 64_000),
+    let profiles = [
+        BROWSER_CAP.check_plain(),
+        CRAWL_CAP.check_plain(),
+        FULL_CAP.check_plain(),
     ];
+    let refused = [
+        refuses_oversized_browser_tools(BROWSER_CAP.bytes, BROWSER_CAP.tokens),
+        refuses_oversized_browser_tools(BROWSER_CAP.bytes, usize::MAX),
+        refuses_oversized_browser_tools(usize::MAX, BROWSER_CAP.tokens),
+    ];
+    assert_eq!(
+        (profiles, refused),
+        ([Ok(()), Ok(()), Ok(())], [true, true, true]),
+        "ordinary profiles (browser, crawl, full) and oversized input (both, bytes, tokens)"
+    );
+}
 
-    for (product, profile_name, max_bytes, max_tokens) in caps {
-        let resolved = ResolvedProfile::for_product(product, profile_name);
-        let tools = resolved.list_tools();
-        // Verify tools_list_wire_bytes matches rmcp's ListToolsResult serialization exactly.
-        let rmcp_bytes = serde_json::to_vec(&rmcp::model::ListToolsResult::with_all_items(
-            tools.to_vec(),
-        ))
-        .expect("rmcp ListToolsResult serializes")
-        .len();
-        assert_eq!(
-            crate::projection::tools_list_wire_bytes(&tools),
-            rmcp_bytes,
-            "tools_list_wire_bytes must match rmcp ListToolsResult wire bytes"
-        );
+#[test]
+fn oversized_descriptions_fail_with_both_browser_caps_enabled() {
+    assert!(refuses_oversized_browser_tools(
+        BROWSER_CAP.bytes,
+        BROWSER_CAP.tokens
+    ));
+}
 
-        let (bytes, tokens) = check_tools_list_caps(&tools, max_bytes, max_tokens)
-            .unwrap_or_else(|err| panic!("{product:?}/{}: {err}", profile_name.as_str()));
-        assert!(bytes > 0 && tokens > 0);
-    }
-
-    // Negative control: injecting an oversized tool description must fail closed
-    // on both byte and pinned o200k_base token caps.
-    let browser = ResolvedProfile::for_product(Product::Collie, ProfileName::Browser);
-    let mut poisoned = browser.list_tools().to_vec();
-    let filler = "oversized tool description filler token ".repeat(2_000);
-    poisoned[0].description = Some(std::borrow::Cow::Owned(filler));
+#[test]
+fn oversized_descriptions_breach_the_browser_byte_cap_alone() {
     assert!(
-        check_tools_list_caps(&poisoned, 143_000, 36_000).is_err(),
+        refuses_oversized_browser_tools(BROWSER_CAP.bytes, usize::MAX),
         "oversized tool description must breach tools/list byte cap"
     );
+}
+
+#[test]
+fn oversized_descriptions_breach_the_browser_token_cap_alone() {
     assert!(
-        check_tools_list_caps(&poisoned, usize::MAX, 36_000).is_err(),
+        refuses_oversized_browser_tools(usize::MAX, BROWSER_CAP.tokens),
         "oversized tool description must breach tools/list o200k_base token cap"
     );
 }
@@ -2704,17 +2781,11 @@ fn test_http_client(extra_roots: &[rustls::pki_types::CertificateDer<'static>]) 
     for cert in extra_roots {
         roots.add(cert.clone()).unwrap();
     }
-    #[expect(
-        deprecated,
-        reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
-    )]
-    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(crate::oauth::ring_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     reqwest::Client::builder()
         .tls_backend_preconfigured(tls)
         .no_proxy()
@@ -3016,12 +3087,8 @@ fn remote_mcp_tls_and_oauth_enforces_metadata_audience_issuer_exp_and_no_passthr
         let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
             rustls::pki_types::PrivatePkcs8KeyDer::from(key_pair.serialize_der()),
         );
-        #[expect(
-            deprecated,
-            reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
-        )]
         let server_tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            crate::oauth::ring_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -3546,11 +3613,7 @@ fn sign_rs256_jwt(pkcs1_b64: &str, kid: &str, claims: &Value) -> String {
     use rustls::pki_types::PrivateKeyDer;
 
     let der = BASE64.decode(pkcs1_b64.as_bytes()).unwrap();
-    #[expect(
-        deprecated,
-        reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
-    )]
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::oauth::ring_provider();
     let key = provider
         .key_provider
         .load_private_key(PrivateKeyDer::Pkcs1(der.into()))
@@ -3739,11 +3802,7 @@ fn streamable_http_upstream_tls_honors_trusted_proxy_headers_and_refuses_untrust
             let _ = bound_untrusted.serve().await;
         });
 
-        #[expect(
-            deprecated,
-            reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
-        )]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::oauth::ring_provider().install_default();
         let http = reqwest::Client::new();
 
         assert_eq!(

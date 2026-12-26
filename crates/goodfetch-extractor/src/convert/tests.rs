@@ -395,6 +395,39 @@ fn unified_classifier_and_builtin_document_registry_cover_all_families() {
     );
 }
 
+fn convert_rtf_without_properties(metadata: Option<bool>) -> serde_json::Value {
+    let fields = BTreeMap::new();
+    let mut input = default_input(br"{\rtf1\ansi Hello}", &fields);
+    input.formats = Some(ConvertFormats {
+        text: Some(true),
+        metadata,
+        ..ConvertFormats::default()
+    });
+    let result = convert_bytes(&input, &CountedWork::default()).expect("RTF converts");
+    serde_json::to_value(result).expect("serialize conversion")
+}
+
+#[rstest::rstest]
+#[case::omitted(None)]
+#[case::disabled(Some(false))]
+fn convert_omits_unrequested_metadata(#[case] metadata: Option<bool>) {
+    let result = convert_rtf_without_properties(metadata);
+    assert_eq!(result["text"], "Hello");
+    assert!(result.get("metadata").is_none());
+}
+
+#[test]
+fn convert_reports_empty_metadata_fields_when_requested() {
+    let result = convert_rtf_without_properties(Some(true));
+    assert_eq!(
+        result["metadata"],
+        json!({
+            "title": null, "description": null, "canonical": null, "lang": null,
+            "open_graph": [], "twitter": [], "json_ld": [], "microdata": [], "meta": {}
+        })
+    );
+}
+
 #[test]
 fn convert_bytes_dispatches_all_five_new_families_with_single_document_parse() {
     let fields = BTreeMap::new();

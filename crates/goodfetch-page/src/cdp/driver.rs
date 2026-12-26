@@ -69,10 +69,8 @@ use goodfetch_cdp::{
 };
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::CallError;
-use goodfetch_engine::browser_cache::Pins;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::deadline::Deadline;
-use goodfetch_engine::home::Home;
 use goodfetch_engine::lease::{LeaseCheck, LeaseEnded};
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::RunSettings;
@@ -100,12 +98,11 @@ pub(crate) type LentTargetsGuard = self::popups::LentTargetsGuard<OnPopup>;
 pub(crate) use self::targets::{mouse_event, pointer_click};
 use super::borrowed::{self, CdpUrl, ConnectError, ConnectedBorrowed};
 use super::failures::call_error;
-use super::launch::{LaunchMode, Launcher, Window, launch};
+use super::launch::{LocalBrowserConfig, launch};
 use super::provider_limits::{PermitOutcome, ProviderLimits, ProviderPermit};
 use super::{FrameId, TargetId};
 use crate::browser_run::BrowserRun;
 use crate::egress_relay::EgressRelay;
-use crate::egress_relay::authority::Authority;
 use crate::emulation::SessionEmulation;
 use crate::errors::Call;
 use crate::page_value::{self, PageValue};
@@ -3139,13 +3136,7 @@ impl BorrowedBrowser {
 /// pool, on the first Session that needs it, showing its pages as its
 /// window says; it closes when the Run stops or the pool closes it.
 pub(crate) struct LocalBrowser {
-    run: Arc<BrowserRun>,
-    launcher: Launcher,
-    home: Home,
-    pins: Pins,
-    number: u64,
-    window: Window,
-    mode: LaunchMode,
+    config: LocalBrowserConfig,
     /// The browser's owner, beside its Run's Sessions (ADR 0146): it
     /// supervises the browser's process, reads its own events and holds
     /// every task started for it, so its stop closes the browser and ends
@@ -3162,70 +3153,19 @@ pub(crate) struct LocalBrowser {
     /// Browser data folder with it: a launch whose browser did not come up
     /// waits for it before it takes the same folder.
     released: Mutex<Option<CancellationToken>>,
-    /// The egress relay's certificate authority, which it trusts.
-    authority: Option<Arc<Authority>>,
-    /// Whether this dedicated browser enables Global Privacy Control
-    /// (`GlobalPrivacyControlApi` + `Browser.setGlobalPrivacyControl`,
-    /// ADR 0048, issue 758).
-    gpc: bool,
-    /// When this dedicated browser launches on a user's Profile directory in
-    /// place (ADR 0056, ticket #737).
-    profile: Option<crate::profile_directory::ProfileDirectory>,
-    /// When this dedicated browser launches with a Session-specific
-    /// `--user-agent` template (refreshed to the browser's version at launch)
-    /// so shared and service workers match its `basic` identity (#4001).
-    user_agent: Option<String>,
-}
-
-/// Configuration required to construct a [`LocalBrowser`].
-pub(crate) struct LocalBrowserConfig {
-    pub(crate) run: Arc<BrowserRun>,
-    pub(crate) launcher: Launcher,
-    pub(crate) home: Home,
-    pub(crate) pins: Pins,
-    pub(crate) number: u64,
-    pub(crate) window: Window,
-    pub(crate) mode: LaunchMode,
-    pub(crate) authority: Option<Arc<Authority>>,
-    pub(crate) gpc: bool,
-    pub(crate) profile: Option<crate::profile_directory::ProfileDirectory>,
-    pub(crate) user_agent: Option<String>,
 }
 
 impl LocalBrowser {
     pub(crate) fn new(config: LocalBrowserConfig) -> Self {
-        let LocalBrowserConfig {
-            run,
-            launcher,
-            home,
-            pins,
-            number,
-            window,
-            mode,
-            authority,
-            gpc,
-            profile,
-            user_agent,
-        } = config;
-        let owner = run.identity.owner().child();
+        let owner = config.run.identity.owner().child();
         let state = Arc::new(BrowserState::with_tasks(TaskStarter::clone(&owner)));
         Self {
-            run,
-            launcher,
-            home,
-            pins,
-            number,
-            window,
-            mode,
+            config,
             owner,
             close_browser: CancellationToken::new(),
             state,
             launched: OnceCell::new(),
             released: Mutex::new(None),
-            authority,
-            gpc,
-            profile,
-            user_agent,
         }
     }
 
@@ -3330,7 +3270,7 @@ impl Drop for LocalBrowser {
 
 impl Connect for LocalBrowser {
     fn uses_default_context(&self) -> bool {
-        self.profile.is_some()
+        self.config.profile.is_some()
     }
 
     /// Launches the browser on the first call, then answers its connection.
@@ -3343,23 +3283,10 @@ impl Connect for LocalBrowser {
                 if let Some(released) = earlier {
                     released.cancelled().await;
                 }
-                let tasks = self.run.identity.starting_on(&self.owner);
+                let run = &self.config.run;
+                let tasks = run.identity.starting_on(&self.owner);
                 let attempt = self.close_browser.child_token();
-                let launched = launch(
-                    (&self.run, &tasks),
-                    (&self.launcher, &self.home, &self.pins),
-                    (
-                        self.number,
-                        self.window,
-                        self.mode,
-                        self.authority.as_deref().map(Authority::spki_sha256),
-                        self.gpc,
-                        self.profile.as_ref(),
-                        self.user_agent.as_deref(),
-                    ),
-                    attempt.clone(),
-                )
-                .await?;
+                let launched = launch(&self.config, &tasks, attempt.clone()).await?;
                 *self.released.lock().await = Some(launched.released.clone());
                 let coming_up = Attempt(Some(attempt.clone().drop_guard()));
                 let mut browser = Browser::new(BrowserShared {
@@ -3373,7 +3300,7 @@ impl Connect for LocalBrowser {
                     closing: attempt,
                     launched: true,
                     ownership: BrowserOwnership::Exclusive,
-                    default_context: self.profile.is_some(),
+                    default_context: self.config.profile.is_some(),
                     local_cdp: false,
                     build: if launched.headless_shell {
                         BrowserBuild::HeadlessShell
@@ -3383,15 +3310,15 @@ impl Connect for LocalBrowser {
                     gpc_delivery: GpcDelivery::Native,
                     state: Arc::clone(&self.state),
                     root_fell_behind: CancellationToken::new(),
-                    deadlines: Deadlines::of(&self.run.identity),
-                    clock: self.run.identity.clock(),
-                    work: self.run.identity.metrics().counted_work().clone(),
+                    deadlines: Deadlines::of(&run.identity),
+                    clock: run.identity.clock(),
+                    work: run.identity.metrics().counted_work().clone(),
                 });
                 // The first answer says the browser is up.
                 let version = browser
                     .send(None, &browser::GetVersionParams {}, &browser.launching())
                     .await?;
-                if self.gpc {
+                if self.config.gpc {
                     let gpc_delivery = browser.enable_gpc_or_fallback().await?;
                     browser.set_gpc_delivery(gpc_delivery);
                 }
@@ -3405,12 +3332,7 @@ impl Connect for LocalBrowser {
                         identity::read(&browser, &version.user_agent, &version.product).await?;
                     browser.set_identity(identity);
                 }
-                crate::version_check::check(
-                    &self.run.identity,
-                    &self.run.warnings,
-                    &version.product,
-                )
-                .await;
+                crate::version_check::check(&run.identity, &run.warnings, &version.product).await;
                 browser.set_product(Arc::from(version.product));
                 browser.start_target_watchers(&tasks).await?;
                 coming_up.up();

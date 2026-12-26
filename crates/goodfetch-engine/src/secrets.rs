@@ -98,7 +98,6 @@ pub trait SecretProvider: Send + Sync {
 /// How a provider failed to give a value, which the driver turns into
 /// [`SecretFailure`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum ProviderFailure {
     /// It holds no value for the reference, such as an unset variable:
     /// `missing`.

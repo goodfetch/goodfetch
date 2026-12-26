@@ -685,11 +685,7 @@ impl RtfParser<'_> {
         }
         self.flush_active_table()?;
         let text = std::mem::take(&mut self.para_buf);
-        if let Some(level) = self.para_heading {
-            self.builder.push_heading(level, &text)
-        } else {
-            self.builder.push_paragraph(&text)
-        }
+        self.builder.push_paragraph(&text, self.para_heading)
     }
 
     fn flush_active_table(&mut self) -> Result<(), ConvertError> {
@@ -713,13 +709,7 @@ impl RtfParser<'_> {
             if self.in_table_para {
                 self.push_table_cell()?;
             } else {
-                self.flush_active_table()?;
-                let text = std::mem::take(&mut self.para_buf);
-                if let Some(level) = self.para_heading {
-                    self.builder.push_heading(level, &text)?;
-                } else {
-                    self.builder.push_paragraph(&text)?;
-                }
+                self.handle_par()?;
             }
         }
         self.flush_active_table()

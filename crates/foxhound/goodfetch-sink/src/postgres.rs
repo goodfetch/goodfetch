@@ -38,7 +38,6 @@ pub const DEFAULT_POSTGRES_TARGET: &str = "records";
 
 /// Errors returned by [`PostgresSink`] before translation.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum PostgresError {
     /// Invalid destination connection string or table identifier.
     #[error("invalid PostgreSQL Sink configuration: {0}")]
@@ -219,12 +218,8 @@ impl PostgresSink {
         }
         let roots =
             rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        #[expect(
-            deprecated,
-            reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
-        )]
         let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            goodfetch_engine::tls::ring_provider(),
         ))
         .with_safe_default_protocol_versions()
         .map_err(|err| PostgresError::Config(format!("TLS config error: {err}")))?

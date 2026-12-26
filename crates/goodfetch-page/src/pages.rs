@@ -1433,21 +1433,23 @@ struct EnginePendingBody {
     sessions: crate::sessions::Sessions,
     session: SessionId,
     reuse: crate::page_value::ReleaseOptions,
-    engine_page: Option<crate::sessions::EnginePage>,
-    pending: Option<browser_fetch::PendingBody>,
+    unread: Option<UnreadPage>,
+}
+
+/// The paused response and its page are always claimed together.
+struct UnreadPage {
+    engine_page: crate::sessions::EnginePage,
+    pending: browser_fetch::PendingBody,
 }
 
 impl crate::page_value::PendingBodyDriver for EnginePendingBody {
     fn read(mut self: Box<Self>) -> Opening<'static, Result<FetchedBody, CallError>> {
         Box::pin(async move {
-            let Some(mut engine_page) = self.engine_page.take() else {
-                return Err(crate::errors::network_error(
-                    "",
-                    "the browser closed the request's page",
-                ));
-            };
-            let Some(pending) = self.pending.take() else {
-                engine_page.close().await;
+            let Some(UnreadPage {
+                mut engine_page,
+                pending,
+            }) = self.unread.take()
+            else {
                 return Err(crate::errors::network_error(
                     "",
                     "the browser closed the request's page",
@@ -1477,10 +1479,12 @@ impl crate::page_value::PendingBodyDriver for EnginePendingBody {
 
     fn abort(mut self: Box<Self>) -> Opening<'static, ()> {
         Box::pin(async move {
-            if let Some(engine_page) = self.engine_page.take() {
-                if let Some(pending) = self.pending.take() {
-                    pending.abort(engine_page.driver()).await;
-                }
+            if let Some(UnreadPage {
+                engine_page,
+                pending,
+            }) = self.unread.take()
+            {
+                pending.abort(engine_page.driver()).await;
                 engine_page.close().await;
             }
         })
@@ -1489,11 +1493,12 @@ impl crate::page_value::PendingBodyDriver for EnginePendingBody {
 
 impl Drop for EnginePendingBody {
     fn drop(&mut self) {
-        if let Some(engine_page) = self.engine_page.take()
-            && let Some(pending) = self.pending.take()
-            && let Some(paused_id) = pending.paused_id()
+        if let Some(UnreadPage {
+            engine_page,
+            pending,
+        }) = self.unread.take()
         {
-            engine_page.close_failing(paused_id.clone());
+            engine_page.close_failing(pending.paused_id().clone());
         }
     }
 }
@@ -1925,8 +1930,10 @@ impl BrowserPages for Opener {
                             sessions: self.pages.sessions.clone(),
                             session,
                             reuse: request.reuse,
-                            engine_page: Some(engine_page),
-                            pending: Some(*pending),
+                            unread: Some(UnreadPage {
+                                engine_page,
+                                pending: *pending,
+                            }),
                         },
                     ))),
                     forwarded,

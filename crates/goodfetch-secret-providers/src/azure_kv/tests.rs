@@ -35,7 +35,7 @@ fn meaning(failure: &ProviderFailure) -> Meaning {
         ProviderFailure::NotConfigured(_) => Meaning::NotConfigured,
         ProviderFailure::Busy { .. } => Meaning::Busy,
         ProviderFailure::Unrecognized(_) => Meaning::Unrecognized,
-        other => panic!("not a translation's answer: {other:?}"),
+        other @ ProviderFailure::NoCode { .. } => panic!("not a translation's answer: {other:?}"),
     }
 }
 

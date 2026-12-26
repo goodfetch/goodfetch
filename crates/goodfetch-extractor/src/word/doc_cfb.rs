@@ -3,15 +3,13 @@
 
 use encoding_rs::WINDOWS_1252;
 
+use crate::bounded_io::cfb::{
+    CFB_MAGIC, END_OF_CHAIN, FREE_SECTOR, MAX_REGULAR_SECTOR, sector_cycle,
+};
 use crate::bounded_io::{ExpansionBudget, checked_capacity, unreadable_document_error};
 use crate::convert_error::ConvertError;
 
 use super::render::WordDocumentBuilder;
-
-const CFB_MAGIC: &[u8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1";
-const CFB_MAX_REGULAR_SECTOR: u32 = 0xFFFF_FFFA;
-const CFB_END_OF_CHAIN: u32 = 0xFFFF_FFFE;
-const CFB_FREE_SECTOR: u32 = 0xFFFF_FFFF;
 
 const MAX_PAPX_FKP_PAGES: usize = 16_384;
 const FKP_PAGE_SIZE: usize = 512;
@@ -75,9 +73,9 @@ fn collect_cfb_difat(
 
     let mut visited_difat = vec![false; num_sectors];
     let mut cur_difat = le_u32(bytes, 68)?;
-    while cur_difat != CFB_END_OF_CHAIN && cur_difat != CFB_FREE_SECTOR {
+    while cur_difat != END_OF_CHAIN && cur_difat != FREE_SECTOR {
         let sector_idx = usize::try_from(cur_difat).unwrap_or(usize::MAX);
-        if cur_difat > CFB_MAX_REGULAR_SECTOR || sector_idx >= num_sectors {
+        if cur_difat > MAX_REGULAR_SECTOR || sector_idx >= num_sectors {
             return Err(unreadable_document_error(format!(
                 "CFB DIFAT chain references invalid sector {cur_difat}"
             )));
@@ -96,7 +94,7 @@ fn collect_cfb_difat(
         cur_difat = le_u32(sector_bytes, (entries_per_sector - 1) * 4)?;
     }
 
-    while difat.last() == Some(&CFB_FREE_SECTOR) {
+    while difat.last() == Some(&FREE_SECTOR) {
         difat.pop();
     }
     Ok(difat)
@@ -113,11 +111,11 @@ fn collect_cfb_fat(
     let mut seen_fat = vec![false; num_sectors];
     let mut fat = Vec::with_capacity(checked_capacity(num_sectors, max_prealloc / 4));
     for &fat_sector in difat {
-        if fat_sector == CFB_FREE_SECTOR {
+        if fat_sector == FREE_SECTOR {
             continue;
         }
         let sector_idx = usize::try_from(fat_sector).unwrap_or(usize::MAX);
-        if fat_sector > CFB_MAX_REGULAR_SECTOR || sector_idx >= num_sectors {
+        if fat_sector > MAX_REGULAR_SECTOR || sector_idx >= num_sectors {
             return Err(unreadable_document_error(format!(
                 "CFB DIFAT references out-of-range FAT sector {fat_sector}"
             )));
@@ -150,13 +148,13 @@ fn verify_minifat_acyclic(
 ) -> Result<(), ConvertError> {
     let entries_per_sector = sector_len / 4;
     let first_minifat = le_u32(bytes, 60)?;
-    if first_minifat == CFB_END_OF_CHAIN || first_minifat == CFB_FREE_SECTOR {
+    if first_minifat == END_OF_CHAIN || first_minifat == FREE_SECTOR {
         return Ok(());
     }
     let mut minifat = Vec::new();
     let mut cur = first_minifat;
     let mut steps = 0usize;
-    while cur != CFB_END_OF_CHAIN && cur != CFB_FREE_SECTOR {
+    while cur != END_OF_CHAIN && cur != FREE_SECTOR {
         steps += 1;
         if steps > num_sectors {
             return Err(unreadable_document_error(
@@ -164,7 +162,7 @@ fn verify_minifat_acyclic(
             ));
         }
         let sector_idx = usize::try_from(cur).unwrap_or(usize::MAX);
-        if cur > CFB_MAX_REGULAR_SECTOR || sector_idx >= num_sectors {
+        if cur > MAX_REGULAR_SECTOR || sector_idx >= num_sectors {
             return Err(unreadable_document_error(format!(
                 "CFB MiniFAT references out-of-range sector {cur}"
             )));
@@ -173,7 +171,7 @@ fn verify_minifat_acyclic(
         for entry_idx in 0..entries_per_sector {
             minifat.push(le_u32(sector_bytes, entry_idx * 4)?);
         }
-        cur = fat.get(sector_idx).copied().unwrap_or(CFB_END_OF_CHAIN);
+        cur = fat.get(sector_idx).copied().unwrap_or(END_OF_CHAIN);
     }
     verify_acyclic_table(&minifat, "CFB MiniFAT")
 }
@@ -195,41 +193,11 @@ fn cfb_sector_slice(
     })
 }
 
-/// Iterative `O(N)` 3-color cycle detector on a functional graph (`table[i] = next`).
-/// Rejects self-loops, pure cycles, and rho-shaped cycles (`A -> B -> C -> B`).
 fn verify_acyclic_table(table: &[u32], label: &str) -> Result<(), ConvertError> {
-    let mut state = vec![0u8; table.len()];
-    let mut trail = Vec::new();
-    for start in 0..table.len() {
-        if state[start] != 0 {
-            continue;
-        }
-        trail.clear();
-        let mut cur = start;
-        loop {
-            state[cur] = 1;
-            trail.push(cur);
-            let next = table[cur];
-            if next > CFB_MAX_REGULAR_SECTOR {
-                break;
-            }
-            let next_idx = usize::try_from(next).unwrap_or(usize::MAX);
-            if next_idx >= table.len() {
-                break;
-            }
-            match state[next_idx] {
-                0 => cur = next_idx,
-                1 => {
-                    return Err(unreadable_document_error(format!(
-                        "{label} contains a sector cycle at index {next_idx}"
-                    )));
-                }
-                _ => break,
-            }
-        }
-        for &node in &trail {
-            state[node] = 2;
-        }
+    if let Some(index) = sector_cycle(table) {
+        return Err(unreadable_document_error(format!(
+            "{label} contains a sector cycle at index {index}"
+        )));
     }
     Ok(())
 }

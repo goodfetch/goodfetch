@@ -38,6 +38,7 @@ use encoding_rs::Encoding;
 use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::deadline::Enclosing;
 use goodfetch_engine::home::Home;
+use goodfetch_engine::run::StrictHttpConflict;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::{
@@ -55,8 +56,8 @@ use goodfetch_protocol::browser_cache::PinnedBy;
 use goodfetch_protocol::connection::CLOSED;
 use goodfetch_protocol::foxhound::crawl::{CRAWL_CONTENT_TYPES, CRAWL_START, CrawlRequest};
 use goodfetch_protocol::foxhound::fetch::{
-    FETCH_BACKEND, FETCH_ENCODING, FETCH_HEDGE_ENABLED, FETCH_HTTP_FROM, FETCH_LIGHT_BROWSER,
-    FETCH_STRICT_HTTP, FETCH_TIER, FETCH_TIER_RACE, FetchTier,
+    FETCH_BACKEND, FETCH_ENCODING, FETCH_HEDGE_ENABLED, FETCH_LIGHT_BROWSER, FETCH_TIER,
+    FETCH_TIER_RACE, FetchTier,
 };
 use goodfetch_protocol::foxhound::frontier::{CRAWL_REQUEST_LINKS, HttpBody};
 use goodfetch_protocol::foxhound::provenance::{CertificateExceptionMark, EncodingProvenance};
@@ -70,8 +71,8 @@ use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::settings::page_check::PageCheck;
 use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{
-    CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SETTING_INVALID, SETTING_NOT_APPLICABLE,
-    SettingInvalidDetails, SettingNotApplicableDetails, SettingsLayer,
+    CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SETTING_INVALID, SettingInvalidDetails,
+    SettingsLayer,
 };
 use url::Url;
 
@@ -135,25 +136,6 @@ pub struct FetchTiers {
     served: Arc<Served>,
 }
 
-fn strict_http_conflict(
-    key: &str,
-    layer: SettingsLayer,
-    message: String,
-    fix: String,
-) -> CallError {
-    CallError::new(
-        &SETTING_NOT_APPLICABLE,
-        message,
-        &SettingNotApplicableDetails {
-            key: key.to_owned(),
-            layer,
-            fix,
-        },
-    )
-}
-
-pub use goodfetch_engine::run::source_requires_browser;
-
 /// Rejects any resolved setting or Label policy that requires a browser before
 /// choosing tiers, preparing executables or dispatching when
 /// `fetch.strict_http` is enabled (Spec #4754 / #4850; ADR 0048).
@@ -161,7 +143,7 @@ fn refuse_strict_http_conflicts(
     settings: &Resolved,
     labels: &LabelSettings,
 ) -> Result<(), CallError> {
-    if !FetchTiers::strict_http(settings) {
+    if !settings.is_strict_http() {
         return Ok(());
     }
     goodfetch_engine::run::refuse_strict_http_run_conflicts(settings)?;
@@ -171,26 +153,22 @@ fn refuse_strict_http_conflicts(
 fn refuse_strict_http_label_conflicts(labels: &LabelSettings) -> Result<(), CallError> {
     for (label, tier) in labels.forced() {
         if tier != FetchTier::Http {
-            return Err(strict_http_conflict(
-                FETCH_TIER.name,
+            return Err(StrictHttpConflict::TIER.at(
                 SettingsLayer::Run,
-                format!(
-                    "`fetch.strict_http` prohibits browser work, which conflicts with Label `{label}` forcing `fetch.tier: {}`: set `fetch.tier` to `http` or `auto`, or disable `fetch.strict_http`.",
+                format_args!(
+                    "Label `{label}` forcing `fetch.tier: {}`: set `fetch.tier` to `http` or `auto`, or disable `fetch.strict_http`.",
                     tier.as_str()
                 ),
-                "`fetch.tier: http` or `fetch.strict_http: false`".to_owned(),
             ));
         }
     }
     for (label, http_from) in labels.own_http_from() {
         if http_from == crate::choice::HttpFrom::Browser {
-            return Err(strict_http_conflict(
-                FETCH_HTTP_FROM.name,
+            return Err(StrictHttpConflict::HTTP_FROM.at(
                 SettingsLayer::Run,
-                format!(
-                    "`fetch.strict_http` prohibits browser work, which conflicts with Label `{label}` setting `fetch.http_from: browser`: remove `fetch.http_from: browser` or disable `fetch.strict_http`."
+                format_args!(
+                    "Label `{label}` setting `fetch.http_from: browser`: remove `fetch.http_from: browser` or disable `fetch.strict_http`."
                 ),
-                "`fetch.http_from: learned` or `fetch.strict_http: false`".to_owned(),
             ));
         }
     }
@@ -476,18 +454,10 @@ impl FetchTiers {
         }
     }
 
-    /// Whether `fetch.strict_http` prohibits every browser invocation,
-    /// executable discovery, `--version` probe, download and wall probe for
-    /// this Run (Spec #4754 / #4850).
-    #[must_use]
-    pub fn strict_http(settings: &Resolved) -> bool {
-        settings.get(&FETCH_STRICT_HTTP)
-    }
-
     /// The Run's own `fetch.tier`: strict HTTP when `fetch.strict_http` is
     /// enabled, else the tier `fetch.tier` forces, else `auto`.
     pub fn run_tier(settings: &Resolved) -> RunTier {
-        if Self::strict_http(settings) {
+        if settings.is_strict_http() {
             RunTier::StrictHttp
         } else {
             forced(settings).map_or(RunTier::Auto, |(tier, _)| RunTier::Forced(tier))

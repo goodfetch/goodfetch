@@ -27,9 +27,7 @@ use goodfetch_page::BrowserRun;
 use goodfetch_page::document_request::{DocumentRequest, Unread};
 use goodfetch_page::page_value::{BrowserPages, PageValue, PooledSession, ReleaseOptions};
 use goodfetch_protocol::catalog::{Product, Setting};
-use goodfetch_protocol::foxhound::fetch::{
-    FETCH_BACKEND, FETCH_STRICT_HTTP, FetchTier, IDENTIFIED_CONTACT,
-};
+use goodfetch_protocol::foxhound::fetch::{FETCH_BACKEND, FetchTier, IDENTIFIED_CONTACT};
 use goodfetch_protocol::foxhound::report::BROWSER_VERSION_UNREAD;
 use goodfetch_protocol::page::emulation::BROWSER_LOCALE;
 use goodfetch_protocol::page::proxy::{PROXY_COUNTRY, PROXY_KIND, PROXY_PROVIDER, PROXY_SERVER};
@@ -455,7 +453,7 @@ async fn transport_identity(
     }
     // Strict HTTP prohibits every browser executable discovery, `--version`
     // call, download and probe (Spec #4754 / #4850).
-    if settings.get::<bool>(&FETCH_STRICT_HTTP) {
+    if settings.is_strict_http() {
         return Ok(None);
     }
     let request = match browser {
@@ -851,6 +849,56 @@ impl HttpTier {
         )
     }
 
+    fn with_session_cookies(&self, transport: Arc<dyn Transport>) -> Arc<dyn Transport> {
+        match &self.jar {
+            Some(jar) => Arc::new(WithJar {
+                transport,
+                jar: Arc::clone(jar),
+            }),
+            None => transport,
+        }
+    }
+
+    // Documents are captured in both WARC modes. Their caller decides whether
+    // the underlying transport bypasses the cache or defers stores.
+    fn document_transport(&self, transport: Arc<dyn Transport>) -> Arc<dyn Transport> {
+        let with_cookies = self.with_session_cookies(transport);
+        match &self.warc {
+            Some(capture) => crate::warc::wrap(capture.clone(), with_cookies),
+            None => with_cookies,
+        }
+    }
+
+    fn ordinary_transport(
+        &self,
+        uncached: &Arc<dyn Transport>,
+        warc: Option<&crate::warc::WarcCapture>,
+    ) -> Arc<dyn Transport> {
+        let cached = answering(self.caching.as_ref(), uncached);
+        wrap_warc_if_all(warc, self.with_session_cookies(cached))
+    }
+
+    fn with_base_transport(
+        &self,
+        uncached: Arc<dyn Transport>,
+        backend: Option<Arc<FetchBackendTransport>>,
+        session_upstream: Option<Arc<SessionUpstream>>,
+        session_proxy: Option<Arc<crate::proxied::Proxied>>,
+    ) -> Self {
+        Self {
+            config: Arc::clone(&self.config),
+            transport: self.ordinary_transport(&uncached, self.warc.as_ref()),
+            uncached,
+            site_transport: Arc::clone(&self.site_transport),
+            backend,
+            session_upstream,
+            session_proxy,
+            caching: self.caching.clone(),
+            jar: self.jar.clone(),
+            warc: self.warc.clone(),
+        }
+    }
+
     /// Builds the transport for a secret-bearing crawl hop: replays through
     /// `serve_transport` when replaying, otherwise uses the engine's uncached
     /// transport with Session cookies and optional WARC tap so plaintext
@@ -867,18 +915,7 @@ impl HttpTier {
             .backend
             .as_ref()
             .map_or_else(|| Arc::clone(&self.uncached), |backend| backend.fallback());
-        let base: Arc<dyn Transport> = if let Some(jar) = &self.jar {
-            Arc::new(WithJar {
-                transport: uncached,
-                jar: Arc::clone(jar),
-            })
-        } else {
-            uncached
-        };
-        match &self.warc {
-            Some(capture) => crate::warc::wrap(capture.clone(), base),
-            None => base,
-        }
+        self.document_transport(uncached)
     }
 
     /// Sends one hop on this tier's active transport under its bounds.
@@ -1037,26 +1074,7 @@ impl HttpTier {
             // The Run's own transport, already answering from its source.
             return Ok(self.clone());
         }
-        let cached = answering(self.caching.as_ref(), &uncached);
-        let with_jar: Arc<dyn Transport> = match &self.jar {
-            Some(jar) => Arc::new(WithJar {
-                transport: cached,
-                jar: Arc::clone(jar),
-            }),
-            None => cached,
-        };
-        Ok(HttpTier {
-            config: Arc::clone(&self.config),
-            transport: wrap_warc_if_all(self.warc.as_ref(), with_jar),
-            uncached,
-            site_transport: Arc::clone(&self.site_transport),
-            backend,
-            session_upstream,
-            session_proxy,
-            caching: self.caching.clone(),
-            jar: self.jar.clone(),
-            warc: self.warc.clone(),
-        })
+        Ok(self.with_base_transport(uncached, backend, session_upstream, session_proxy))
     }
 
     /// Whether this Session's proxy has not finished opening yet (spec #600;
@@ -1119,24 +1137,17 @@ impl HttpTier {
     /// captured when `capture.content` is `all`.
     #[must_use]
     pub fn with_warc_capture(&self, capture: crate::warc::WarcCapture) -> HttpTier {
-        let with_jar: Arc<dyn Transport> = match &self.warc {
+        let transport = match &self.warc {
             Some(existing)
                 if existing.content == goodfetch_protocol::foxhound::warc::WarcContent::All =>
             {
-                let base = answering(self.caching.as_ref(), &self.uncached);
-                match &self.jar {
-                    Some(jar) => Arc::new(WithJar {
-                        transport: base,
-                        jar: Arc::clone(jar),
-                    }),
-                    None => base,
-                }
+                self.ordinary_transport(&self.uncached, Some(&capture))
             }
-            _ => Arc::clone(&self.transport),
+            _ => wrap_warc_if_all(Some(&capture), Arc::clone(&self.transport)),
         };
         HttpTier {
             config: Arc::clone(&self.config),
-            transport: wrap_warc_if_all(Some(&capture), with_jar),
+            transport,
             uncached: Arc::clone(&self.uncached),
             site_transport: Arc::clone(&self.site_transport),
             backend: self.backend.clone(),
@@ -1167,18 +1178,7 @@ impl HttpTier {
         let deferred = cached::DeferredStores::default();
         let cached_transport =
             cached::over_deferred(caching, Arc::clone(&self.uncached), deferred.clone());
-        let base: Arc<dyn Transport> = match &self.jar {
-            Some(jar) => Arc::new(WithJar {
-                transport: cached_transport,
-                jar: Arc::clone(jar),
-            }),
-            None => cached_transport,
-        };
-        let transport = match &self.warc {
-            Some(capture) => crate::warc::wrap(capture.clone(), base),
-            None => base,
-        };
-        (transport, deferred)
+        (self.document_transport(cached_transport), deferred)
     }
 
     /// Returns a clone whose Fetch backend transport is bound to `lease` and
@@ -1195,26 +1195,12 @@ impl HttpTier {
         };
         let bound = Arc::new(backend.for_attempt(lease, label_settings));
         let uncached: Arc<dyn Transport> = Arc::clone(&bound) as Arc<dyn Transport>;
-        let cached = answering(self.caching.as_ref(), &uncached);
-        let transport: Arc<dyn Transport> = match &self.jar {
-            Some(jar) => Arc::new(WithJar {
-                transport: cached,
-                jar: Arc::clone(jar),
-            }),
-            None => cached,
-        };
-        Self {
-            config: Arc::clone(&self.config),
-            transport: wrap_warc_if_all(self.warc.as_ref(), transport),
+        self.with_base_transport(
             uncached,
-            site_transport: Arc::clone(&self.site_transport),
-            backend: Some(bound),
-            session_upstream: self.session_upstream.clone(),
-            session_proxy: self.session_proxy.clone(),
-            caching: self.caching.clone(),
-            jar: self.jar.clone(),
-            warc: self.warc.clone(),
-        }
+            Some(bound),
+            self.session_upstream.clone(),
+            self.session_proxy.clone(),
+        )
     }
 
     /// Returns a clone whose HTTP transport uses the engine's own client
@@ -1226,27 +1212,12 @@ impl HttpTier {
         let Some(backend) = &self.backend else {
             return self.clone();
         };
-        let uncached = backend.fallback();
-        let cached = answering(self.caching.as_ref(), &uncached);
-        let transport: Arc<dyn Transport> = match &self.jar {
-            Some(jar) => Arc::new(WithJar {
-                transport: cached,
-                jar: Arc::clone(jar),
-            }),
-            None => cached,
-        };
-        Self {
-            config: Arc::clone(&self.config),
-            transport: wrap_warc_if_all(self.warc.as_ref(), transport),
-            uncached,
-            site_transport: Arc::clone(&self.site_transport),
-            backend: None,
-            session_upstream: self.session_upstream.clone(),
-            session_proxy: self.session_proxy.clone(),
-            caching: self.caching.clone(),
-            jar: self.jar.clone(),
-            warc: self.warc.clone(),
-        }
+        self.with_base_transport(
+            backend.fallback(),
+            None,
+            self.session_upstream.clone(),
+            self.session_proxy.clone(),
+        )
     }
 
     /// The Session's engine HTTP transport, bypassing any Fetch backend while
@@ -1258,15 +1229,7 @@ impl HttpTier {
         let Some(backend) = &self.backend else {
             return Arc::clone(&self.transport);
         };
-        let fallback = answering(self.caching.as_ref(), &backend.fallback());
-        let with_jar: Arc<dyn Transport> = match &self.jar {
-            Some(jar) => Arc::new(WithJar {
-                transport: fallback,
-                jar: Arc::clone(jar),
-            }),
-            None => fallback,
-        };
-        wrap_warc_if_all(self.warc.as_ref(), with_jar)
+        self.ordinary_transport(&backend.fallback(), self.warc.as_ref())
     }
 
     /// The tier Provenance names for a document this tier fetched under

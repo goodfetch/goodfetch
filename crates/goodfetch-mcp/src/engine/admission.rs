@@ -13,7 +13,7 @@ use goodfetch_protocol::connection::{
     CONNECTION_OVERLOADED, CancelledBy, ConnectionOverloadedDetails, DEADLINE_EXCEEDED,
     DeadlineExceededDetails, OverloadedBound, WaitedFor, cancelled_call,
 };
-use goodfetch_protocol::jsonrpc::{ErrorObject, Request, RequestId, Version};
+use goodfetch_protocol::jsonrpc::{ErrorObject, META, RequestMeta, TraceContext};
 use goodfetch_protocol::settings::{
     RunOrigin, SETTING_INVALID, SettingInvalidDetails, SettingLimit, SettingsLayer,
 };
@@ -21,7 +21,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
-use super::write_queue::{Frame, Unwritten};
+use super::write_queue::{Frame, Unwritten, encode_request};
 use super::{CallOutcome, ProgressUpdate, SequenceSpec};
 use crate::sync::{AtomicUsize, Mutex, Ordering};
 
@@ -169,7 +169,7 @@ pub(super) enum ExplicitTimeout {
 
 impl ExplicitTimeout {
     /// Inspects `"timeout"` inside raw tool `arguments`.
-    pub(super) fn parse(arguments: &Map<String, Value>) -> Self {
+    fn parse(arguments: &Map<String, Value>) -> Self {
         match arguments.get("timeout") {
             None => Self::Missing,
             Some(value) => match value.as_u64().filter(|&ms| ms >= 1) {
@@ -289,26 +289,10 @@ impl ActiveDeadline {
         let remaining = self.expires_at.saturating_duration_since(at);
         let left_ms = wire_millis(remaining).max(1);
         if left_ms < self.orig_ms {
-            rewrite_frame_timeout(frame, left_ms);
+            frame.rewrite_timeout(left_ms);
             return Ok(Some(left_ms));
         }
         Ok(None)
-    }
-}
-
-/// Rewrites `params.timeout` on an encoded JSON-RPC request [`Frame`] and
-/// updates its [`Unwritten`] byte accounting atomically.
-fn rewrite_frame_timeout(frame: &mut Frame, left_ms: u64) {
-    let Ok(mut value) = serde_json::from_slice::<Value>(frame.as_bytes()) else {
-        return;
-    };
-    let Some(params) = value.get_mut("params").and_then(Value::as_object_mut) else {
-        return;
-    };
-    params.insert("timeout".to_owned(), Value::from(left_ms));
-    if let Ok(mut rewritten) = serde_json::to_vec(&value) {
-        rewritten.push(b'\n');
-        frame.replace_line(rewritten);
     }
 }
 
@@ -381,12 +365,9 @@ impl Drop for Permit {
     }
 }
 
-/// One admitted call handed from [`Admission`] to the engine actor.
-pub(super) struct SubmittedCall {
-    pub(super) id: i64,
+/// Resources owned by an admitted call until its first dispatch.
+pub(super) struct PendingCall {
     pub(super) frame: Frame,
-    pub(super) meta: CallMeta,
-    pub(super) explicit_timeout: ExplicitTimeout,
     pub(super) run_id: Option<String>,
     pub(super) progress: Option<mpsc::Sender<ProgressUpdate>>,
     pub(super) sequence: Option<SequenceSpec>,
@@ -394,18 +375,47 @@ pub(super) struct SubmittedCall {
     pub(super) permit: Permit,
 }
 
+impl PendingCall {
+    pub(super) fn cancel(self, reply: CancelReply) {
+        if reply == CancelReply::AwaitTerminal {
+            self.fail(cancelled_call_error(
+                CancelledBy::Client,
+                "The continued call was cancelled before dispatch.",
+            ));
+        }
+    }
+
+    pub(super) fn fail(self, error: ErrorObject) {
+        // Release frame bytes, admission and progress before waking the caller.
+        drop(self.frame);
+        drop(self.permit);
+        drop(self.progress);
+        let _ = self.reply.send(Err(error));
+    }
+}
+
+/// One admitted call handed from [`Admission`] to the engine actor.
+pub(super) struct SubmittedCall {
+    pub(super) id: i64,
+    pub(super) meta: CallMeta,
+    pub(super) explicit_timeout: ExplicitTimeout,
+    pub(super) call: PendingCall,
+}
+
+/// A supervised caller can request cancellation and later abandon its wait.
+/// Each cancellation carries its own reply policy.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CancelReply {
+    Discard,
+    /// Preserve the reply channel so the engine's actual terminal outcome
+    /// (normal response vs. confirmed `call_cancelled`) resolves the race.
+    AwaitTerminal,
+}
+
 /// Events delivered from callers to the engine actor via [`Admission`].
 pub(super) enum ActorEvent {
     Submit(Box<SubmittedCall>),
-    Cancel {
-        id: i64,
-    },
-    /// Requests cancellation of a supervised call without discarding its reply
-    /// channel so the engine's actual terminal outcome (normal response vs.
-    /// confirmed `call_cancelled`) resolves any cancel-vs-delivery race.
-    RequestCancel {
-        id: i64,
-    },
+    Cancel { id: i64, reply: CancelReply },
     Close,
 }
 
@@ -487,20 +497,21 @@ impl Admission {
     ///
     /// Never awaits; returns `connection_overloaded` immediately when past
     /// either bound or `connection_lost` once closed.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "synchronous admission entry point receives the unpacked call fields once"
-    )]
     pub(super) fn submit(
         self: &Arc<Self>,
         method: &str,
-        params: Value,
-        explicit_timeout: ExplicitTimeout,
+        arguments: Map<String, Value>,
+        trace: TraceContext,
         meta: CallMeta,
-        run_id: Option<String>,
         progress: Option<mpsc::Sender<ProgressUpdate>>,
         sequence: Option<SequenceSpec>,
     ) -> Result<(i64, oneshot::Receiver<Result<CallOutcome, ErrorObject>>), ErrorObject> {
+        let explicit_timeout = ExplicitTimeout::parse(&arguments);
+        let run_id = arguments
+            .get("run_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let params = attach_trace_meta(arguments, trace);
         let mut state = self.state.lock();
         if state.closed {
             return Err(connection_closed_error("The engine connection is closed."));
@@ -509,15 +520,8 @@ impl Admission {
             return Err(refused);
         }
         let id = state.next_id;
-        let request = Request {
-            jsonrpc: Version,
-            id: RequestId::Number(id),
-            method: method.to_owned(),
-            params: Some(params),
-        };
-        let mut encoded = serde_json::to_vec(&request)
+        let encoded = encode_request(id, method, params)
             .map_err(|err| connection_closed_error(&format!("failed to encode request: {err}")))?;
-        encoded.push(b'\n');
 
         let waiting = self.unwritten.bytes();
         if let Some(refused) = self.bounds.check_bytes(waiting, encoded.len()) {
@@ -535,14 +539,16 @@ impl Admission {
             .inbox
             .push_back(ActorEvent::Submit(Box::new(SubmittedCall {
                 id,
-                frame,
                 meta,
                 explicit_timeout,
-                run_id,
-                progress,
-                sequence,
-                reply: reply_tx,
-                permit,
+                call: PendingCall {
+                    frame,
+                    run_id,
+                    progress,
+                    sequence,
+                    reply: reply_tx,
+                    permit,
+                },
             })));
         drop(state);
 
@@ -550,68 +556,24 @@ impl Admission {
         Ok((id, reply_rx))
     }
 
-    /// Requests cancellation of call `id`. If `id` has not yet been pulled by
-    /// the actor, removes it synchronously from the inbox without waking the
-    /// actor or sending `$/cancel`.
-    pub(super) fn cancel(&self, id: i64) {
-        let mut removed_unsent: Option<Box<SubmittedCall>> = None;
-        let mut should_wake = false;
+    /// Withdraw a submission still in the inbox without waking the actor or
+    /// sending `$/cancel`. Once the actor has picked it up, queue the request.
+    pub(super) fn cancel(&self, id: i64, reply: CancelReply) {
+        let mut state = self.state.lock();
+        if let Some(pos) = state
+            .inbox
+            .iter()
+            .position(|event| matches!(event, ActorEvent::Submit(call) if call.id == id))
         {
-            let mut state = self.state.lock();
-            if let Some(pos) = state
-                .inbox
-                .iter()
-                .position(|event| matches!(event, ActorEvent::Submit(call) if call.id == id))
-            {
-                if let Some(ActorEvent::Submit(call)) = state.inbox.remove(pos) {
-                    removed_unsent = Some(call);
-                }
-            } else if !state.closed {
-                state.inbox.push_back(ActorEvent::Cancel { id });
-                should_wake = true;
+            let removed = state.inbox.remove(pos);
+            // Dropping a Permit reacquires this mutex.
+            drop(state);
+            if let Some(ActorEvent::Submit(submit)) = removed {
+                submit.call.cancel(reply);
             }
-        }
-        // Drop any removed call (and its Permit/Frame) strictly outside the mutex.
-        drop(removed_unsent);
-        if should_wake {
-            let _ = self.wake.try_send(());
-        }
-    }
-
-    /// Requests cancellation of a supervised call `id` while preserving its
-    /// reply channel so either the engine's normal response or confirmed
-    /// `call_cancelled` wins atomically. If `id` has not yet been pulled by
-    /// the actor, withdraws it unsent and answers its reply channel with
-    /// `call_cancelled` directly.
-    pub(super) fn request_cancel(&self, id: i64) {
-        let mut removed_unsent: Option<Box<SubmittedCall>> = None;
-        let mut should_wake = false;
-        {
-            let mut state = self.state.lock();
-            if let Some(pos) = state
-                .inbox
-                .iter()
-                .position(|event| matches!(event, ActorEvent::Submit(call) if call.id == id))
-            {
-                if let Some(ActorEvent::Submit(call)) = state.inbox.remove(pos) {
-                    removed_unsent = Some(call);
-                }
-            } else if !state.closed {
-                state.inbox.push_back(ActorEvent::RequestCancel { id });
-                should_wake = true;
-            }
-        }
-        if let Some(call) = removed_unsent {
-            let reply = call.reply;
-            drop(call.frame);
-            drop(call.permit);
-            drop(call.progress);
-            let _ = reply.send(Err(cancelled_call_error(
-                CancelledBy::Client,
-                "The continued call was cancelled before dispatch.",
-            )));
-        }
-        if should_wake {
+        } else if !state.closed {
+            state.inbox.push_back(ActorEvent::Cancel { id, reply });
+            drop(state);
             let _ = self.wake.try_send(());
         }
     }
@@ -641,17 +603,34 @@ impl Admission {
 
     /// Marks the admission gate closed and returns any unconsumed submissions
     /// so the actor can fail them with `connection_lost`.
-    pub(super) fn mark_closed_and_drain(&self) -> Vec<SubmittedCall> {
+    pub(super) fn mark_closed_and_drain(&self) -> Vec<PendingCall> {
         let mut drained = Vec::new();
         let mut state = self.state.lock();
         state.closed = true;
         while let Some(event) = state.inbox.pop_front() {
-            if let ActorEvent::Submit(call) = event {
-                drained.push(*call);
+            if let ActorEvent::Submit(submit) = event {
+                drained.push(submit.call);
             }
         }
         drained
     }
+}
+
+/// Attaches `_meta` carrying `traceparent` and `tracestate` (never `baggage`)
+/// when either is present (ADR 0132).
+fn attach_trace_meta(mut arguments: Map<String, Value>, trace: TraceContext) -> Value {
+    if trace.traceparent.is_some() || trace.tracestate.is_some() {
+        let meta = RequestMeta {
+            traceparent: trace.traceparent,
+            tracestate: trace.tracestate,
+            raw: false,
+            form: None,
+        };
+        if let Ok(value) = serde_json::to_value(meta) {
+            arguments.insert(META.to_owned(), value);
+        }
+    }
+    Value::Object(arguments)
 }
 
 /// Builds a JSON-RPC [`ErrorObject`] from a canonical [`ErrorCodeDefinition`].

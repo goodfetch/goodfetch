@@ -52,7 +52,6 @@ const SYSTEM_COLUMNS: [&str; 8] = [
 
 /// A failure from the SQLite Sink before translation into [`Failure`].
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum SqliteError {
     /// SQLite returned an error.
     #[error(transparent)]

@@ -92,7 +92,7 @@ pub(super) fn kept_responses_for_run(
 /// custom `fetch.backend` handles HTTP fetches, or the Run is replaying a
 /// WARC recording.
 fn skip_forced_wall_test(settings: &Resolved, replaying: bool) -> bool {
-    FetchTiers::strict_http(settings)
+    settings.is_strict_http()
         || settings.get::<&str>(&CONSENT_HANDLING) == "off"
         || settings
             .value(&FETCH_BACKEND)

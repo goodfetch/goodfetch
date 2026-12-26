@@ -10,7 +10,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 
-use super::{is_bare_blockquote_line, parse_atx_heading, strip_line_ending};
+use super::{Fence, is_bare_blockquote_line, next_line_end, parse_atx_heading, strip_line_ending};
 
 /// Shared numbering state so links are numbered consistently across multiple
 /// chunks of a selected output without colliding with pre-existing numeric
@@ -177,22 +177,15 @@ enum ContainerLayer {
 
 #[derive(Clone, Copy)]
 struct ActiveFence {
-    layers: [ContainerLayer; MAX_CONTAINER_LAYERS],
-    layer_count: usize,
+    prefix: ContainerPrefix,
     min_indent: usize,
-    fence_char: char,
-    fence_len: usize,
+    fence: Fence,
 }
 
 fn strip_one_blockquote_prefix(line: &str) -> Option<&str> {
     let lead = line.bytes().take(3).take_while(|&b| b == b' ').count();
     let after_gt = line[lead..].strip_prefix('>')?;
-    Some(
-        after_gt
-            .strip_prefix(' ')
-            .or_else(|| after_gt.strip_prefix('\t'))
-            .unwrap_or(after_gt),
-    )
+    Some(after_gt.strip_prefix([' ', '\t']).unwrap_or(after_gt))
 }
 
 fn strip_indent_columns(line: &str, min_cols: usize) -> Option<&str> {
@@ -217,71 +210,76 @@ fn strip_indent_columns(line: &str, min_cols: usize) -> Option<&str> {
     (cols >= min_cols).then_some(&line[bytes..])
 }
 
-fn strip_container_layers<'a>(mut line: &'a str, fence: &ActiveFence) -> Option<&'a str> {
-    for &layer in &fence.layers[..fence.layer_count] {
-        line = match layer {
-            ContainerLayer::Indent(min_cols) => strip_indent_columns(line, min_cols)?,
-            ContainerLayer::Blockquote => strip_one_blockquote_prefix(line)?,
-        };
-    }
-    Some(line)
-}
-
 #[derive(Clone, Copy)]
 struct ContainerPrefix {
     layers: [ContainerLayer; MAX_CONTAINER_LAYERS],
     layer_count: usize,
 }
 
+impl ContainerPrefix {
+    const EMPTY: Self = Self {
+        layers: [ContainerLayer::Blockquote; MAX_CONTAINER_LAYERS],
+        layer_count: 0,
+    };
+
+    fn push(&mut self, layer: ContainerLayer) -> Option<()> {
+        *self.layers.get_mut(self.layer_count)? = layer;
+        self.layer_count += 1;
+        Some(())
+    }
+
+    /// Collect quote and list layers, returning the final indent and content.
+    /// On overflow the recorded prefix remains usable for a link title, but
+    /// the line cannot open a fence.
+    fn read<'a>(&mut self, mut rest: &'a str) -> Option<(usize, &'a str)> {
+        let mut pending_indent = 0usize;
+        loop {
+            let (ws_bytes, ws_cols) = leading_indent_columns(rest);
+            let after_ws = &rest[ws_bytes..];
+            if let Some(after_gt) = after_ws.strip_prefix('>') {
+                if ws_cols >= 4 {
+                    pending_indent = pending_indent.saturating_add(ws_cols);
+                }
+                if pending_indent > 0 {
+                    self.push(ContainerLayer::Indent(pending_indent))?;
+                }
+                self.push(ContainerLayer::Blockquote)?;
+                pending_indent = 0;
+                rest = after_gt.strip_prefix([' ', '\t']).unwrap_or(after_gt);
+            } else if let Some((cols, after_marker)) = strip_list_marker_prefix(rest) {
+                pending_indent = pending_indent.saturating_add(cols);
+                rest = after_marker;
+            } else {
+                return Some((pending_indent.saturating_add(ws_cols), after_ws));
+            }
+        }
+    }
+
+    /// A link title drops the matching layers. A fenced line must match all of them.
+    fn strip_from(&self, line: &mut &str) -> bool {
+        for &layer in &self.layers[..self.layer_count] {
+            let next = match layer {
+                ContainerLayer::Indent(min_cols) => strip_indent_columns(line, min_cols),
+                ContainerLayer::Blockquote => strip_one_blockquote_prefix(line),
+            };
+            let Some(rest) = next else {
+                return false;
+            };
+            *line = rest;
+        }
+        true
+    }
+}
+
 fn container_prefix_before(block: &str, idx: usize) -> ContainerPrefix {
     let line_start = block[..idx].rfind('\n').map_or(0, |nl| nl + 1);
-    let mut rest = &block[line_start..idx];
-    let mut layers = [ContainerLayer::Blockquote; MAX_CONTAINER_LAYERS];
-    let mut layer_count = 0usize;
-    let mut pending_indent = 0usize;
-
-    loop {
-        let (ws_bytes, ws_cols) = leading_indent_columns(rest);
-        let after_ws = &rest[ws_bytes..];
-        if let Some(after_gt) = after_ws.strip_prefix('>') {
-            let needed_indent = if ws_cols >= 4 {
-                pending_indent.saturating_add(ws_cols)
-            } else {
-                pending_indent
-            };
-            if needed_indent > 0 && layer_count < MAX_CONTAINER_LAYERS {
-                layers[layer_count] = ContainerLayer::Indent(needed_indent);
-                layer_count += 1;
-            }
-            pending_indent = 0;
-            if layer_count >= MAX_CONTAINER_LAYERS {
-                break;
-            }
-            layers[layer_count] = ContainerLayer::Blockquote;
-            layer_count += 1;
-            rest = after_gt
-                .strip_prefix(' ')
-                .or_else(|| after_gt.strip_prefix('\t'))
-                .unwrap_or(after_gt);
-            continue;
-        }
-        if let Some((cols, after_marker)) = strip_list_marker_prefix(rest) {
-            pending_indent = pending_indent.saturating_add(cols);
-            rest = after_marker;
-            continue;
-        }
-        let final_indent = pending_indent.saturating_add(ws_cols);
-        if final_indent > 0 && layer_count < MAX_CONTAINER_LAYERS {
-            layers[layer_count] = ContainerLayer::Indent(final_indent);
-            layer_count += 1;
-        }
-        break;
+    let mut prefix = ContainerPrefix::EMPTY;
+    if let Some((indent, _)) = prefix.read(&block[line_start..idx])
+        && indent > 0
+    {
+        let _ = prefix.push(ContainerLayer::Indent(indent));
     }
-
-    ContainerPrefix {
-        layers,
-        layer_count,
-    }
+    prefix
 }
 
 fn clean_reference_definition<'a>(def: &'a str, prefix: &ContainerPrefix) -> Cow<'a, str> {
@@ -297,16 +295,7 @@ fn clean_reference_definition<'a>(def: &'a str, prefix: &ContainerPrefix) -> Cow
         let line_end = rel_nl.map_or(bytes.len(), |r| pos + r);
         let mut line = &def[pos..line_end];
         if line_idx > 0 {
-            for &layer in &prefix.layers[..prefix.layer_count] {
-                let next = match layer {
-                    ContainerLayer::Indent(min_cols) => strip_indent_columns(line, min_cols),
-                    ContainerLayer::Blockquote => strip_one_blockquote_prefix(line),
-                };
-                match next {
-                    Some(rest) => line = rest,
-                    None => break,
-                }
-            }
+            prefix.strip_from(&mut line);
         }
         out.push_str(line);
         if line_end < bytes.len() {
@@ -368,88 +357,22 @@ fn strip_list_marker_prefix(line: &str) -> Option<(usize, &str)> {
     Some((total_cols, &rest[marker_len + after_ws_bytes..]))
 }
 
-fn parse_fence_opener(trimmed: &str) -> Option<(char, usize)> {
-    let first = trimmed.chars().next()?;
-    if first != '`' && first != '~' {
-        return None;
-    }
-    let count = trimmed.chars().take_while(|&c| c == first).count();
-    if count < 3 {
-        return None;
-    }
-    if first == '`' && trimmed[count..].contains('`') {
-        return None;
-    }
-    Some((first, count))
-}
-
 fn opening_fence_in_container(line: &str) -> Option<ActiveFence> {
-    let mut rest = strip_line_ending(line);
-    let mut layers = [ContainerLayer::Blockquote; MAX_CONTAINER_LAYERS];
-    let mut layer_count = 0usize;
-    let mut pending_indent = 0usize;
-
-    loop {
-        let (ws_bytes, ws_cols) = leading_indent_columns(rest);
-        let after_ws = &rest[ws_bytes..];
-        if let Some(after_gt) = after_ws.strip_prefix('>') {
-            let needed_indent = if ws_cols >= 4 {
-                pending_indent.saturating_add(ws_cols)
-            } else {
-                pending_indent
-            };
-            if needed_indent > 0 {
-                if layer_count >= MAX_CONTAINER_LAYERS {
-                    return None;
-                }
-                layers[layer_count] = ContainerLayer::Indent(needed_indent);
-                layer_count += 1;
-            }
-            pending_indent = 0;
-            if layer_count >= MAX_CONTAINER_LAYERS {
-                return None;
-            }
-            layers[layer_count] = ContainerLayer::Blockquote;
-            layer_count += 1;
-            rest = after_gt
-                .strip_prefix(' ')
-                .or_else(|| after_gt.strip_prefix('\t'))
-                .unwrap_or(after_gt);
-            continue;
-        }
-        if let Some((cols, after_marker)) = strip_list_marker_prefix(rest) {
-            pending_indent = pending_indent.saturating_add(cols);
-            rest = after_marker;
-            continue;
-        }
-        break;
-    }
-
-    let (ws_bytes, ws_cols) = leading_indent_columns(rest);
-    let total_indent = pending_indent.saturating_add(ws_cols);
-    let min_indent = if total_indent >= 4 { total_indent } else { 0 };
-    let candidate = &rest[ws_bytes..];
-    let (fence_char, fence_len) = parse_fence_opener(candidate)?;
+    let mut prefix = ContainerPrefix::EMPTY;
+    let (indent, candidate) = prefix.read(strip_line_ending(line))?;
     Some(ActiveFence {
-        layers,
-        layer_count,
-        min_indent,
-        fence_char,
-        fence_len,
+        prefix,
+        min_indent: if indent >= 4 { indent } else { 0 },
+        fence: Fence::parse(candidate)?,
     })
 }
 
-fn is_closing_fence_in_container(rest: &str, fence: &ActiveFence) -> bool {
+fn is_closing_fence_in_container(rest: &str, active: &ActiveFence) -> bool {
     let (lead_bytes, lead_cols) = leading_indent_columns(rest);
-    if lead_cols > fence.min_indent + 3 {
+    if lead_cols > active.min_indent + 3 {
         return false;
     }
-    let trimmed = &rest[lead_bytes..];
-    let count = trimmed
-        .chars()
-        .take_while(|&c| c == fence.fence_char)
-        .count();
-    count >= fence.fence_len && trimmed[count..].chars().all(|c| c == ' ' || c == '\t')
+    active.fence.closes(&rest[lead_bytes..])
 }
 
 /// Partitions `markdown` into contiguous segments, invoking `on_segment(slice, verbatim)`.
@@ -465,15 +388,13 @@ fn for_each_markdown_segment(markdown: &str, mut on_segment: impl FnMut(&str, bo
     let len = markdown.len();
 
     while pos < len {
-        let line_end = match markdown[pos..].find('\n') {
-            Some(rel) => pos + rel + 1,
-            None => len,
-        };
+        let line_end = next_line_end(markdown, pos);
         let line = &markdown[pos..line_end];
         let line_no_nl = strip_line_ending(line);
 
         if let Some(fence) = active_fence {
-            if let Some(rest) = strip_container_layers(line_no_nl, &fence) {
+            let mut rest = line_no_nl;
+            if fence.prefix.strip_from(&mut rest) {
                 let stays_in_container = rest.trim().is_empty()
                     || fence.min_indent < 4
                     || leading_indent_columns(rest).1 >= fence.min_indent;

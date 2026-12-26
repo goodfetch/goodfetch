@@ -254,6 +254,25 @@ impl StopRunTarget {
         self.timeout = Some(None);
         self
     }
+
+    pub(crate) fn into_stop_call(
+        self,
+        view: &RunView,
+    ) -> (
+        RunId,
+        impl IntoFuture<Output = Result<Answer<RunReport>, Error>, IntoFuture: Send> + use<>,
+    ) {
+        let mut call = view.stop().no_resend();
+        if let Some(expected_instance) = self.expected_instance {
+            call = call.expected_instance(expected_instance);
+        }
+        let call = match self.timeout {
+            Some(Some(timeout)) => call.timeout(timeout),
+            Some(None) => call.no_timeout(),
+            None => call,
+        };
+        (self.run_id, call)
+    }
 }
 
 impl From<RunId> for StopRunTarget {
@@ -368,7 +387,7 @@ fn is_stop_refusal(error: &Error) -> bool {
         || is_authorization_refusal(error)
 }
 
-async fn race_cancel<T>(
+pub(crate) async fn race_cancel<T>(
     cancel: Option<&SelectionCancel>,
     future: impl IntoFuture<Output = Result<T, Error>>,
 ) -> Result<T, Error> {
@@ -601,17 +620,9 @@ where
                 continue;
             }
         };
-        let mut call = view.stop().no_resend();
-        if let Some(expected_instance) = target.expected_instance {
-            call = call.expected_instance(expected_instance);
-        }
-        match target.timeout {
-            Some(Some(timeout)) => call = call.timeout(timeout),
-            Some(None) => call = call.no_timeout(),
-            None => {}
-        }
+        let (run_id, call) = target.into_stop_call(&view);
         let outcome = race_cancel(cancel, call).await;
-        outcomes.push(classify_stop_outcome(target.run_id, outcome));
+        outcomes.push(classify_stop_outcome(run_id, outcome));
         view.close();
     }
     outcomes

@@ -19,7 +19,8 @@ use goodfetch_protocol::checkpoint::{
 };
 use goodfetch_protocol::connection::{CALL_CANCELLED, CallCancelledDetails, CancelledBy};
 use goodfetch_saved_file::{
-    FOLDER_BUNDLE_MAGIC, FolderError, PartialFolder, unpack_bundle_to_folder,
+    FOLDER_BUNDLE_MAGIC, FOLDER_BUNDLE_MAX_PATH_BYTES, FolderError, PartialFolder,
+    unpack_bundle_to_folder,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -107,7 +108,7 @@ pub(super) async fn summarize_bundle(
 )]
 fn summarize_bundle_sync(bundle_path: &Path) -> io::Result<Option<BundleSummary>> {
     let mut file = File::open(bundle_path)?;
-    let mut magic = [0_u8; 6];
+    let mut magic = [0_u8; FOLDER_BUNDLE_MAGIC.len()];
     if file.read_exact(&mut magic).is_err() || &magic != FOLDER_BUNDLE_MAGIC {
         return Ok(None);
     }
@@ -123,7 +124,7 @@ fn summarize_bundle_sync(bundle_path: &Path) -> io::Result<Option<BundleSummary>
         if path_len == 0 {
             break;
         }
-        if path_len > 4096 {
+        if path_len > FOLDER_BUNDLE_MAX_PATH_BYTES {
             return Ok(None);
         }
         let mut path_bytes = vec![0_u8; path_len];

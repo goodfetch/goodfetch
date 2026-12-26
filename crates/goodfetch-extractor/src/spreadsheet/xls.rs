@@ -14,6 +14,7 @@ use std::collections::BTreeSet;
 use std::io::Cursor;
 
 use cfb::CompoundFile;
+use goodfetch_protocol::page::Metadata;
 
 use super::cfb_preflight::preflight_cfb;
 use super::table_render::{
@@ -23,7 +24,6 @@ use super::xls_codec::{
     ContinueReader, biff_error_text, decode_biff_chars, decode_rk, parse_inline_xl_string,
     parse_sst, read_f64_le, read_u16_le, read_u32_le,
 };
-use super::zip_xml::empty_metadata;
 use super::{RawDocument, RawSection};
 use crate::bounded_io::{
     ExpansionBudget, limit_exceeded_error, read_bounded, unreadable_document_error,
@@ -203,7 +203,7 @@ pub(super) fn parse_xls(
 
     Ok(RawDocument {
         sections,
-        metadata: empty_metadata(),
+        metadata: Metadata::default(),
     })
 }
 

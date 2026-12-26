@@ -9,28 +9,28 @@
 use std::collections::BTreeMap;
 use std::io::Cursor;
 
-use goodfetch_protocol::page::Table;
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use zip::ZipArchive;
 
-use crate::bounded_io::{ExpansionBudget, limit_exceeded_error, unreadable_document_error};
+use crate::bounded_io::cfb::CFB_MAGIC;
+use crate::bounded_io::{
+    ExpansionBudget, decode_xml_bounded, limit_exceeded_error, unreadable_document_error,
+    xml_local_name,
+};
 use crate::convert_error::ConvertError;
-use crate::whitespace::collapsed;
 
 use super::docx_parts::{
     attr_val, collect_extra_text_parts, detect_cfb_docx_error, parse_core_properties, parse_styles,
     read_document_internal_rels, resolve_main_document_path,
 };
 use super::render::{
-    MAX_TOTAL_TABLE_CELLS, WordDocumentBuilder, decode_xml_bounded, enter_xml_depth,
-    finish_nested_table, heading_level_from_style_name, index_zip_entries, push_xml_general_ref,
-    read_zip_member_bounded, xml_local_name,
+    MAX_TABLE_NESTING, MAX_TOTAL_TABLE_CELLS, WordDocumentBuilder, XmlParagraph, XmlTable,
+    enter_xml_depth, heading_level_from_style_name, index_zip_entries, push_xml_general_ref,
+    read_zip_member_bounded,
 };
 use super::{DOCX_CONTENT_TYPE, ParsedWordDocument};
 
-const CFB_MAGIC: &[u8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1";
-const MAX_TABLE_NESTING: usize = 32;
 const MAX_OPTIONAL_PARTS: usize = 64;
 
 /// Parses a `.docx` byte slice into a [`ParsedWordDocument`] using a single
@@ -97,14 +97,11 @@ pub(super) fn parse_docx(
 
 #[derive(Default)]
 struct DocxTableState {
-    header_rows: Vec<Vec<String>>,
-    body_rows: Vec<Vec<String>>,
-    nested_tables: Vec<Table>,
+    rows: XmlTable,
     current_row: Vec<String>,
     row_is_header: bool,
     in_row: bool,
-    in_cell: bool,
-    cell_paragraphs: Vec<String>,
+    cell: Option<String>,
 }
 
 struct DocxParserState<'a> {
@@ -114,8 +111,7 @@ struct DocxParserState<'a> {
     skip_depth: Option<usize>,
     in_paragraph: bool,
     in_text: bool,
-    paragraph_text: String,
-    paragraph_heading: Option<u8>,
+    paragraph: XmlParagraph,
     table_stack: Vec<DocxTableState>,
     total_cells_seen: usize,
 }
@@ -141,8 +137,8 @@ impl DocxParserState<'_> {
         match name {
             b"p" if !is_empty => {
                 self.in_paragraph = true;
-                self.paragraph_text.clear();
-                self.paragraph_heading = None;
+                self.paragraph.text.clear();
+                self.paragraph.heading = None;
             }
             b"pStyle" if self.in_paragraph => {
                 if let Some(style_id) = attr_val(e, b"val")? {
@@ -152,7 +148,7 @@ impl DocxParserState<'_> {
                         .copied()
                         .or_else(|| heading_level_from_style_name(&style_id));
                     if level.is_some() {
-                        self.paragraph_heading = level;
+                        self.paragraph.heading = level;
                     }
                 }
             }
@@ -161,18 +157,20 @@ impl DocxParserState<'_> {
                     && let Ok(lvl) = val.trim().parse::<u8>()
                     && lvl < 9
                 {
-                    self.paragraph_heading = Some(lvl.saturating_add(1).min(6));
+                    self.paragraph.heading = Some(lvl.saturating_add(1).min(6));
                 }
             }
             b"t" if self.in_paragraph && !is_empty => {
                 self.in_text = true;
             }
             b"tab" if self.in_paragraph => {
-                self.paragraph_text
+                self.paragraph
+                    .text
                     .push(if self.in_table_cell() { ' ' } else { '\t' });
             }
             b"br" | b"cr" if self.in_paragraph => {
-                self.paragraph_text
+                self.paragraph
+                    .text
                     .push(if self.in_table_cell() { ' ' } else { '\n' });
             }
             b"tbl" if !is_empty => {
@@ -201,8 +199,7 @@ impl DocxParserState<'_> {
                 if let Some(tbl) = self.table_stack.last_mut()
                     && tbl.in_row
                 {
-                    tbl.in_cell = true;
-                    tbl.cell_paragraphs.clear();
+                    tbl.cell = Some(String::new());
                 }
             }
             _ => {}
@@ -225,11 +222,17 @@ impl DocxParserState<'_> {
                 self.in_text = false;
             }
             b"p" => {
-                self.flush_paragraph()?;
+                self.in_paragraph = false;
+                self.in_text = false;
+                let cell = self
+                    .table_stack
+                    .last_mut()
+                    .and_then(|tbl| tbl.cell.as_mut());
+                self.paragraph.finish(self.builder, cell)?;
             }
             b"tc" => {
                 if let Some(tbl) = self.table_stack.last_mut()
-                    && tbl.in_cell
+                    && let Some(cell) = tbl.cell.take()
                 {
                     self.total_cells_seen = self.total_cells_seen.saturating_add(1);
                     if self.total_cells_seen > MAX_TOTAL_TABLE_CELLS {
@@ -237,10 +240,7 @@ impl DocxParserState<'_> {
                             "DOCX table cell count exceeded limit ({MAX_TOTAL_TABLE_CELLS})"
                         )));
                     }
-                    let joined = collapsed(&tbl.cell_paragraphs.join(" "));
-                    tbl.current_row.push(joined);
-                    tbl.cell_paragraphs.clear();
-                    tbl.in_cell = false;
+                    tbl.current_row.push(cell);
                 }
             }
             b"tr" => {
@@ -248,24 +248,16 @@ impl DocxParserState<'_> {
                     && tbl.in_row
                 {
                     let row = std::mem::take(&mut tbl.current_row);
-                    if !row.is_empty() {
-                        if tbl.row_is_header && tbl.body_rows.is_empty() {
-                            tbl.header_rows.push(row);
-                        } else {
-                            tbl.body_rows.push(row);
-                        }
-                    }
+                    let header = tbl.row_is_header && !tbl.rows.has_body();
+                    tbl.rows.push_row(row, header);
                     tbl.in_row = false;
                     tbl.row_is_header = false;
                 }
             }
             b"tbl" => {
                 if let Some(finished) = self.table_stack.pop() {
-                    finish_nested_table(
-                        finished.header_rows,
-                        finished.body_rows,
-                        finished.nested_tables,
-                        self.table_stack.last_mut().map(|p| &mut p.nested_tables),
+                    finished.rows.finish(
+                        self.table_stack.last_mut().map(|parent| &mut parent.rows),
                         self.builder,
                     )?;
                 }
@@ -276,30 +268,9 @@ impl DocxParserState<'_> {
     }
 
     fn in_table_cell(&self) -> bool {
-        self.table_stack.last().is_some_and(|tbl| tbl.in_cell)
-    }
-
-    fn flush_paragraph(&mut self) -> Result<(), ConvertError> {
-        let text = std::mem::take(&mut self.paragraph_text);
-        let heading = self.paragraph_heading.take();
-        self.in_paragraph = false;
-        self.in_text = false;
-
-        if let Some(tbl) = self.table_stack.last_mut()
-            && tbl.in_cell
-        {
-            let clean = collapsed(&text);
-            if !clean.is_empty() {
-                tbl.cell_paragraphs.push(clean);
-            }
-            return Ok(());
-        }
-
-        if let Some(level) = heading {
-            self.builder.push_heading(level, &text)
-        } else {
-            self.builder.push_paragraph(&text)
-        }
+        self.table_stack
+            .last()
+            .is_some_and(|tbl| tbl.cell.is_some())
     }
 }
 
@@ -316,8 +287,7 @@ fn parse_wordprocessing_xml(
         skip_depth: None,
         in_paragraph: false,
         in_text: false,
-        paragraph_text: String::new(),
-        paragraph_heading: None,
+        paragraph: XmlParagraph::default(),
         table_stack: Vec::new(),
         total_cells_seen: 0,
     };
@@ -331,7 +301,7 @@ fn parse_wordprocessing_xml(
                     let content = t.xml10_content().map_err(|err| {
                         unreadable_document_error(format!("DOCX text decode error: {err}"))
                     })?;
-                    state.paragraph_text.push_str(&content);
+                    state.paragraph.text.push_str(&content);
                 }
             }
             Ok(Event::CData(ref c)) => {
@@ -339,12 +309,12 @@ fn parse_wordprocessing_xml(
                     let content = c.decode().map_err(|err| {
                         unreadable_document_error(format!("DOCX CDATA decode error: {err}"))
                     })?;
-                    state.paragraph_text.push_str(&content);
+                    state.paragraph.text.push_str(&content);
                 }
             }
             Ok(Event::GeneralRef(ref r)) => {
                 if state.skip_depth.is_none() && state.in_text {
-                    push_xml_general_ref(&mut state.paragraph_text, r)?;
+                    push_xml_general_ref(&mut state.paragraph.text, r)?;
                 }
             }
             Ok(Event::End(ref e)) => state.handle_end(e.name().as_ref())?,

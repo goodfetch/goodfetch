@@ -91,19 +91,29 @@ async fn validate_settings(
     allow_remote_transfer: bool,
     checkpoint: Option<&str>,
 ) -> Result<String, CallError> {
-    let dir = tempfile::tempdir().unwrap();
     let resolved = resolved_with(layer, settings);
+    validate_replay(&resolved, exposed, allow_remote_transfer, checkpoint, None).await
+}
+
+async fn validate_replay(
+    resolved: &Resolved,
+    exposed: bool,
+    allow_remote_transfer: bool,
+    checkpoint: Option<&str>,
+    sdk_handlers: Option<&BTreeMap<String, BTreeSet<String>>>,
+) -> Result<String, CallError> {
+    let env = goodfetch_test_support::TestEnv::new();
     let owner = TaskOwner::root(BlockingPolicy::Inline);
-    let store = PluginStore::new(dir.path().join("plugins"));
+    let store = PluginStore::new(env.home().join("plugins"));
     let probe = SandboxProbe::of(confined_host, BTreeMap::new());
     validate_strict_replay(&StrictReplayContext {
-        resolved: &resolved,
+        resolved,
         exposed,
         allow_remote_transfer,
         checkpoint,
         plugin_store: &store,
         sandbox_probe: &probe,
-        sdk_handlers: None,
+        sdk_handlers,
         owner: &owner,
     })
     .await
@@ -547,21 +557,70 @@ async fn refuses_network_and_embedding_sinks_while_allowing_local_sqlite_sink() 
     assert_eq!(ext_details.service.as_deref(), Some("secret_provider"));
 }
 
-#[test]
-fn refuses_every_forbidden_sdk_callback_kind_and_allows_non_outbound_hooks() {
-    for kind in FORBIDDEN_SDK_CALLBACK_KINDS {
-        let declared = BTreeMap::from([(
-            (*kind).to_owned(),
-            BTreeSet::from(["custom-handler".to_owned()]),
-        )]);
-        let err =
-            check_declared_callbacks(&declared).expect_err("outbound SDK callback must refuse");
-        let details = parse_details(&err);
-        assert_eq!(details.reason.as_deref(), Some("incompatible_callback"));
-    }
+#[rstest]
+#[case::model(&["model"], "model_provider")]
+#[case::decision(&["decision"], "model_provider")]
+#[case::secret(&["secret"], "secret_provider")]
+#[case::notification(&["notification"], "notification_channel")]
+#[case::proxy(&["proxy"], "proxy")]
+#[case::sink(&["sink"], "sink")]
+#[case::search(&["search"], "callback")]
+#[case::challenge(&["challenge"], "callback")]
+#[case::browser(&["browser"], "callback")]
+#[case::code(&["code"], "callback")]
+#[case::secret_before_decision(&["decision", "secret"], "secret_provider")]
+#[tokio::test]
+async fn refuses_the_first_outbound_sdk_service(#[case] kinds: &[&str], #[case] service: &str) {
+    let declared = kinds
+        .iter()
+        .map(|&kind| {
+            (
+                kind.to_owned(),
+                BTreeSet::from(["custom-handler".to_owned()]),
+            )
+        })
+        .collect();
+    let err = validate_replay(&default_resolved(), false, false, None, Some(&declared))
+        .await
+        .expect_err("outbound SDK callback must refuse");
+    let details = parse_details(&err);
+    assert_eq!(details.reason.as_deref(), Some("incompatible_callback"));
+    assert_eq!(details.service.as_deref(), Some(service));
+}
 
-    let safe = BTreeMap::from([("hook".to_owned(), BTreeSet::from(["local-hook".to_owned()]))]);
-    check_declared_callbacks(&safe).expect("non-outbound handler kind allowed");
+#[tokio::test]
+async fn refuses_every_forbidden_sdk_callback_kind_and_allows_non_outbound_hooks() {
+    // One Connection can advertise both local hooks and outbound handlers.
+    // Browser sorts before model, but the model service has first refusal.
+    let declared = ["hook", "browser", "decision", "model", "secret"]
+        .into_iter()
+        .map(|kind| (kind.to_owned(), BTreeSet::from(["handler".to_owned()])))
+        .collect();
+    let err = validate_replay(&default_resolved(), false, false, None, Some(&declared))
+        .await
+        .expect_err("model takes precedence");
+    let details = parse_details(&err);
+    assert_eq!(details.reason.as_deref(), Some("incompatible_callback"));
+    assert_eq!(details.service.as_deref(), Some("model_provider"));
+}
+
+#[tokio::test]
+async fn allows_a_local_hook_on_its_own() {
+    let declared = BTreeMap::from([("hook".to_owned(), BTreeSet::from(["local-hook".to_owned()]))]);
+    validate_replay(&default_resolved(), false, false, None, Some(&declared))
+        .await
+        .expect("non-outbound hook is allowed");
+}
+
+#[tokio::test]
+async fn allows_local_hooks_and_empty_outbound_registrations() {
+    let declared = BTreeMap::from([
+        ("hook".to_owned(), BTreeSet::from(["local-hook".to_owned()])),
+        ("model".to_owned(), BTreeSet::new()),
+    ]);
+    validate_replay(&default_resolved(), false, false, None, Some(&declared))
+        .await
+        .expect("a hook and an empty registration are allowed");
 }
 
 #[tokio::test]
@@ -833,9 +892,80 @@ fn restrictions_fingerprint_detects_confinement_and_policy_drift() {
     );
 }
 
+fn directory_with_warc(home: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let dir = home.join("recordings");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join(name), record(&[("WARC-Type", "warcinfo")], b"")).unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn replay_refuses_a_directory_without_warc_parts() {
+    let env = goodfetch_test_support::TestEnv::new();
+    let dir = directory_with_warc(env.home(), "notes.txt");
+    let path = dir.to_str().unwrap();
+    let owner = TaskOwner::root(BlockingPolicy::Inline);
+    let error = Recordings::default()
+        .open_replay(path, Masks::new(), DEFAULT_MAX_DECOMPRESSION_RATIO, &owner)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "recording_invalid");
+    assert_eq!(error.details().unwrap()["recording"], path);
+}
+
+#[tokio::test]
+async fn replay_opens_a_directory_with_a_warc_part() {
+    let env = goodfetch_test_support::TestEnv::new();
+    let dir = directory_with_warc(env.home(), "notes.warc");
+    let path = dir.to_str().unwrap();
+    let owner = TaskOwner::root(BlockingPolicy::Inline);
+    let opened = Recordings::default()
+        .open_replay(path, Masks::new(), DEFAULT_MAX_DECOMPRESSION_RATIO, &owner)
+        .await
+        .expect("the same bytes are a valid WARC part");
+    assert_eq!(opened.path(), path);
+}
+
+#[tokio::test]
+async fn malformed_replay_reports_the_same_recording_and_reason_from_disk_or_the_sdk() {
+    let env = goodfetch_test_support::TestEnv::new();
+    let owner = TaskOwner::root(BlockingPolicy::Inline);
+    let recordings = Recordings::default();
+    let file = env.home().join("broken.warc");
+    let display = file.to_str().unwrap();
+    let bytes = Bytes::from_static(b"not a WARC");
+    std::fs::write(&file, &bytes).unwrap();
+
+    let disk = recordings
+        .open_replay(
+            display,
+            Masks::new(),
+            DEFAULT_MAX_DECOMPRESSION_RATIO,
+            &owner,
+        )
+        .await
+        .unwrap_err();
+    let sdk = recordings
+        .open_replay_bytes(
+            display,
+            bytes,
+            Masks::new(),
+            DEFAULT_MAX_DECOMPRESSION_RATIO,
+            &owner,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(disk.code(), "recording_invalid");
+    assert_eq!(sdk.code(), disk.code());
+    let details = disk.details().unwrap();
+    assert_eq!(details["recording"], display);
+    assert_ne!(details["reason"].as_str().unwrap(), "");
+    assert_eq!(sdk.details(), Some(details));
+}
+
 #[tokio::test]
 async fn open_replay_computes_single_pass_archive_sha256_for_file_and_directory_and_strict_mode() {
-    let dir = tempfile::tempdir().unwrap();
+    let env = goodfetch_test_support::TestEnv::new();
     let owner = TaskOwner::root(BlockingPolicy::Inline);
     let recordings = Recordings::default();
 
@@ -858,8 +988,8 @@ async fn open_replay_computes_single_pass_archive_sha256_for_file_and_directory_
         b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 3\r\n\r\ntwo",
     );
 
-    // 1. Single file hash matches sha256_hex(bytes) and changes when bytes mutate (same length!).
-    let file_path = dir.path().join("single.warc");
+    // The fingerprint changes when file contents change at the same length.
+    let file_path = env.home().join("single.warc");
     std::fs::write(&file_path, &warc_one).unwrap();
     let opened = recordings
         .open_replay(
@@ -870,7 +1000,11 @@ async fn open_replay_computes_single_pass_archive_sha256_for_file_and_directory_
         )
         .await
         .expect("single file opens");
-    assert_eq!(opened.archive_sha256(), sha256_hex(&warc_one));
+    // The fingerprint covers the unmodified WARC, including its line endings.
+    let first_digest = "fc656fa603783334e62daa71a4aeacb8d55f00d043c558f0ba4e54b880ce6533";
+    assert_eq!(opened.path(), file_path.to_str().unwrap());
+    assert_eq!(opened.archive_sha256(), first_digest);
+    assert_eq!(warc_one.len(), warc_two.len());
     assert_eq!(opened.report().mode, "replay");
     assert_eq!(opened.with_strict(true).report().mode, "strict_replay");
 
@@ -884,11 +1018,14 @@ async fn open_replay_computes_single_pass_archive_sha256_for_file_and_directory_
         )
         .await
         .expect("mutated file opens");
-    assert_ne!(mutated.archive_sha256(), sha256_hex(&warc_one));
-    assert_eq!(mutated.archive_sha256(), sha256_hex(&warc_two));
+    assert_ne!(mutated.archive_sha256(), first_digest);
+    assert_eq!(
+        mutated.archive_sha256(),
+        "c879bf17adf5cbcbe17573bc5c235ea352b13a01532b56502807dbaca517825d"
+    );
 
-    // 2. Directory hash hashes sorted parts in one pass and detects part mutation.
-    let multi = dir.path().join("multi");
+    // The directory fingerprint covers the sorted parts and changes on mutation.
+    let multi = env.home().join("multi");
     std::fs::create_dir(&multi).unwrap();
     std::fs::write(multi.join("0001.warc"), &warc_one).unwrap();
     std::fs::write(multi.join("0002.warc"), &warc_two).unwrap();
@@ -910,6 +1047,11 @@ async fn open_replay_computes_single_pass_archive_sha256_for_file_and_directory_
         )
         .await
         .expect("dir opens deterministically");
+    // Each sorted filename and payload starts with its length as little-endian u64.
+    assert_eq!(
+        dir_a.archive_sha256(),
+        "82d387d576aafcc52aba45bee3d43e20739907406a390c5f2bca029ad040199f"
+    );
     assert_eq!(dir_a.archive_sha256(), dir_a_again.archive_sha256());
 
     std::fs::write(multi.join("0002.warc"), &warc_one).unwrap();
@@ -940,6 +1082,9 @@ async fn open_replay_computes_single_pass_archive_sha256_for_file_and_directory_
         )
         .await
         .unwrap();
+    assert_eq!(rec.path(), "mem.warc");
+    assert_eq!(rec.archive_sha256(), first_digest);
+    assert_eq!(rec.report().mode, "replay");
     let ordinary = ResponseSource::default()
         .recording(Arc::new(rec.clone()))
         .resolve(Arc::clone(&resolve))

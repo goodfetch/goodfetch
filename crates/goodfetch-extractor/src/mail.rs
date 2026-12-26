@@ -593,14 +593,8 @@ impl DispatchedContainer for DispatchedMailbox<NestedDispatchOutcome> {
         });
         Metadata {
             title,
-            description: None,
-            canonical: None,
-            lang: None,
-            open_graph: Vec::new(),
-            twitter: Vec::new(),
-            json_ld: Vec::new(),
-            microdata: Vec::new(),
             meta,
+            ..Metadata::default()
         }
     }
 

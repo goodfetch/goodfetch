@@ -11,7 +11,6 @@ use std::ops::Range;
 use goodfetch_protocol::jsonrpc::{ErrorObject, ErrorResponse, RequestId, Version};
 use serde::de::{self, DeserializeOwned, DeserializeSeed, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::value::RawValue;
 
 /// One line a Connection sends, and whether its bytes are its message's
 /// one encode, which its writer counts (ADR 0140's E1): a `$/events` batch
@@ -234,9 +233,23 @@ pub(crate) const fn string_stop_mask_exact(word: u64) -> u64 {
     (ctrl | quote | slash) & HIGHS
 }
 
-/// The string a JSON value holds: where it is, when it holds no escape.
-pub(crate) fn text(value: &RawValue) -> Option<Cow<'_, str>> {
-    let json = value.get();
+/// Skip only the four JSON whitespace bytes. Other controls must reach the parser.
+#[inline]
+pub(crate) fn skip_json_ws(bytes: &[u8], mut i: usize) -> usize {
+    if bytes.get(i).is_none_or(|&b| b > b' ') {
+        return i;
+    }
+    while let Some(&b) = bytes.get(i) {
+        if b > b' ' || !matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// Read a string from an already scanned JSON value, borrowing unescaped text.
+pub(crate) fn json_string(json: &str) -> Option<Cow<'_, str>> {
     match json
         .strip_prefix('"')
         .and_then(|json| json.strip_suffix('"'))

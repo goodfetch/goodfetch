@@ -18,29 +18,27 @@ use std::time::{Duration, Instant};
 
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::Surface;
-use goodfetch_protocol::home::DaemonFile;
 use goodfetch_test_client::{DaemonClient, Hello, HomeLayout};
-use goodfetch_test_support::{ProvingGround, RuntimeFile, TestEnv, cli as command_line};
+use goodfetch_test_support::{Daemon, ProvingGround, TestEnv, cli as command_line};
 use serde_json::{Value, json};
+
+use crate::crawl_commands::{short_idle, start_home_daemon};
 
 const FOXHOUND: &str = env!("CARGO_BIN_EXE_goodfetch-foxhound");
 const LEAD_NAME: &str = "member-2";
 const WORKER_A_NAME: &str = "member-3";
 
-struct StopsDaemon<'a>(&'a TestEnv);
-
-impl Drop for StopsDaemon<'_> {
-    fn drop(&mut self) {
-        let _ = command_line(self.0, FOXHOUND)
-            .args(["daemon", "stop"])
-            .run();
-    }
+struct TwoMemberGroup {
+    client: DaemonClient,
+    // Drop the Connection before its Daemons, and the worker before the lead.
+    worker: Daemon,
+    _lead: Daemon,
 }
 
-fn configure_home(env: &TestEnv, is_lead: bool) {
+fn start_member(env: &TestEnv, is_lead: bool) -> Daemon {
     let layout = HomeLayout::of(env.home());
     std::fs::create_dir_all(layout.per_major()).unwrap();
-    env.user_configuration("daemon.idle_timeout = 60000\n");
+    short_idle(env);
     if is_lead {
         std::fs::write(
             layout.operator_policy(),
@@ -48,6 +46,10 @@ fn configure_home(env: &TestEnv, is_lead: bool) {
         )
         .unwrap();
     }
+    let daemon = start_home_daemon(env);
+    let status = cli_json(env, &["daemon", "status"], "DaemonStatus");
+    assert_eq!(status["pid"], daemon.pid(), "{status}");
+    daemon
 }
 
 fn cli_json(env: &TestEnv, args: &[&str], definition: &str) -> Value {
@@ -60,15 +62,13 @@ fn cli_json(env: &TestEnv, args: &[&str], definition: &str) -> Value {
     checked.documents[0].clone()
 }
 
-fn open_daemon(env: &TestEnv) -> DaemonClient {
-    let runtime = HomeLayout::of(env.home()).daemon_file(DaemonFile::RuntimeFile);
-    let found = RuntimeFile::read(&runtime).unwrap();
-    let mut client = DaemonClient::connect(&found.endpoint);
+fn open_daemon(daemon: &Daemon) -> DaemonClient {
+    let mut client = DaemonClient::connect(daemon.endpoint());
     let hello = client.open(
         &Hello::needing(Product::Foxhound)
             .id("hello")
             .surface(Surface::Cli)
-            .token(&found.token),
+            .token(&daemon.description().token),
     );
     assert_eq!(hello["result"]["product"], "foxhound", "{hello}");
     client
@@ -129,13 +129,9 @@ fn resolving_settings(proving_ground: &ProvingGround, domain_delay_ms: u64) -> V
     })
 }
 
-fn setup_two_member_group(lead: &TestEnv, worker_a: &TestEnv, settings: &Value) -> DaemonClient {
-    configure_home(lead, true);
-    configure_home(worker_a, false);
-    for env in [lead, worker_a] {
-        let status = cli_json(env, &["daemon", "start"], "DaemonStatus");
-        assert!(status["pid"].is_number(), "{status}");
-    }
+fn setup_two_member_group(lead: &TestEnv, worker_a: &TestEnv, settings: &Value) -> TwoMemberGroup {
+    let lead_daemon = start_member(lead, true);
+    let worker_daemon = start_member(worker_a, false);
     let formed = cli_json(
         lead,
         &[
@@ -172,7 +168,7 @@ fn setup_two_member_group(lead: &TestEnv, worker_a: &TestEnv, settings: &Value) 
     assert!(joined["certificate_expires_at"].is_string(), "{joined}");
     wait_for_replicated_settings(worker_a, &[("politeness.sharing", "operator_policy")]);
 
-    let mut lead_client = open_daemon(lead);
+    let mut lead_client = open_daemon(&lead_daemon);
     let written = lead_client.call(
         1,
         "config.user_write",
@@ -194,7 +190,11 @@ fn setup_two_member_group(lead: &TestEnv, worker_a: &TestEnv, settings: &Value) 
         ],
     );
     wait_for_lead_confirmed(lead);
-    lead_client
+    TwoMemberGroup {
+        client: lead_client,
+        worker: worker_daemon,
+        _lead: lead_daemon,
+    }
 }
 
 fn code_free_start_params(
@@ -234,10 +234,7 @@ fn code_free_start_params(
 /// Covers: `story:3-36`
 fn partitioned_crawl_refusals_and_auto_placement() {
     let solo = TestEnv::new();
-    let _stop_solo = StopsDaemon(&solo);
-    configure_home(&solo, false);
-    let status = cli_json(&solo, &["daemon", "start"], "DaemonStatus");
-    assert!(status["pid"].is_number(), "{status}");
+    let solo_daemon = start_member(&solo, false);
 
     let proving_ground = ProvingGround::start(&solo, solo.seed()).expect("Proving ground starts");
     let settings = resolving_settings(&proving_ground, 0);
@@ -248,7 +245,7 @@ fn partitioned_crawl_refusals_and_auto_placement() {
         json!({ "url": extraction_url, "label": "page" }),
     ];
 
-    let mut solo_client = open_daemon(&solo);
+    let mut solo_client = open_daemon(&solo_daemon);
     for (id, part) in [(1, json!(2)), (2, json!("auto"))] {
         let reply = solo_client.call(
             id,
@@ -265,9 +262,8 @@ fn partitioned_crawl_refusals_and_auto_placement() {
     // Now test refusals and `"auto"` inside a 2-member Daemon group.
     let lead = TestEnv::new();
     let worker_a = TestEnv::new();
-    let _stop_lead = StopsDaemon(&lead);
-    let _stop_a = StopsDaemon(&worker_a);
-    let mut lead_client = setup_two_member_group(&lead, &worker_a, &settings);
+    let mut group = setup_two_member_group(&lead, &worker_a, &settings);
+    let lead_client = &mut group.client;
 
     // 1. partitions > eligible members -> `partitions_exceed_group_members`.
     let too_many = lead_client.call(
@@ -379,12 +375,11 @@ fn partitioned_crawl_refusals_and_auto_placement() {
 fn partitioned_crawl_checkpoint_abort_and_binding_limit() {
     let lead = TestEnv::new();
     let worker_a = TestEnv::new();
-    let _stop_lead = StopsDaemon(&lead);
-    let _stop_a = StopsDaemon(&worker_a);
 
     let proving_ground = ProvingGround::start(&lead, lead.seed()).expect("Proving ground starts");
     let settings = resolving_settings(&proving_ground, 20);
-    let mut lead_client = setup_two_member_group(&lead, &worker_a, &settings);
+    let mut group = setup_two_member_group(&lead, &worker_a, &settings);
+    let lead_client = &mut group.client;
 
     let catalog_url = proving_ground.start_url("catalog/1").unwrap();
     let extraction_url = proving_ground.start_url("extraction/1").unwrap();
@@ -465,4 +460,57 @@ fn partitioned_crawl_checkpoint_abort_and_binding_limit() {
         json!("stopped"),
         "binding partitioned_crawl Limit must stop the Partitioned crawl: {report}"
     );
+}
+
+#[test]
+fn partitioned_crawl_controls_preserve_the_stop_timeout() {
+    let lead = TestEnv::new();
+    let worker = TestEnv::new();
+
+    let ground = ProvingGround::start(&lead, lead.seed()).expect("Proving ground starts");
+    let mut settings = resolving_settings(&ground, 20);
+    let mut group = setup_two_member_group(&lead, &worker, &settings);
+    let client = &mut group.client;
+    settings["crawl"]["keep_alive"] = json!(true);
+    let seed = json!({ "url": ground.start_url("catalog/1").unwrap(), "label": "page" });
+    let crawl = "part-stop";
+    let started = client.call(
+        20,
+        "crawl.start",
+        &code_free_start_params(crawl, &json!(2), &[seed], &settings, &[]),
+    );
+    assert_eq!(
+        started["result"]["partitions"].as_array().map(Vec::len),
+        Some(2),
+        "{started}"
+    );
+
+    let refused = client.call(21, "run.stop", &json!({ "run_id": crawl, "timeout": 0 }));
+    assert_eq!(
+        refused["error"]["data"]["code"], "setting_invalid",
+        "{refused}"
+    );
+
+    let stopped = client.call(22, "run.stop", &json!({ "run_id": crawl, "timeout": null }));
+    assert_eq!(stopped["result"]["run_id"], crawl, "{stopped}");
+    assert_eq!(stopped["result"]["lifecycle"], "stopped", "{stopped}");
+
+    // One stopped member would also produce a stopped aggregate.
+    let assert_stopped = |member: &str, connection: &mut DaemonClient| {
+        let partition = started["result"]["partitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|part| part["member"] == member)
+            .expect("one Partition on each member");
+        let run_id = &partition["run_id"];
+        let report = connection.call(23, "run.report", &json!({ "run_id": run_id }));
+        assert_eq!(&report["result"]["run_id"], run_id, "{member}: {report}");
+        assert_eq!(
+            report["result"]["lifecycle"], "stopped",
+            "{member}: {report}"
+        );
+    };
+    assert_stopped(LEAD_NAME, client);
+    assert_stopped(WORKER_A_NAME, &mut open_daemon(&group.worker));
 }

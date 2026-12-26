@@ -748,7 +748,6 @@ pub enum Started {
 
 /// Why a start failed.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum StartError {
     /// The Run ID names a Run of other inputs.
     #[error("the Run ID `{run_id}` names a Run of other inputs")]
@@ -1105,7 +1104,6 @@ struct Unwrapped {
 
 /// Why a Run has no data key.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum RunKeyError {
     /// The key-encryption key gave no value.
     #[error(transparent)]
@@ -1120,7 +1118,6 @@ pub enum RunKeyError {
 
 /// Why the Run index could not be listed.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum ListError {
     /// The registry has stopped.
     #[error("the engine's Runs have stopped")]
@@ -1164,7 +1161,6 @@ impl From<RunStateError> for ListError {
 
 /// Why a Run could not be finished or aborted.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum RunError {
     /// No Run has this Run ID.
     #[error("no Run has the Run ID `{0}`")]

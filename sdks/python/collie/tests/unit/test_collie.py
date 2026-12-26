@@ -34,8 +34,11 @@ from goodfetch_collie import (
     PageCrashedError,
     Product,
     ProtocolVersionUnsupportedError,
+    RunStateUnavailableError,
     SettingInvalidError,
     StartedAs,
+    TokenNotAuthorizedError,
+    async_inspect_runs,
 )
 from goodfetch_collie.testing import async_connect_over, connect_over
 from goodfetch_test_support import (
@@ -141,6 +144,30 @@ async def test_page_crash_after_a_click_stays_non_retryable(way: Way) -> None:
     assert error.retryable is False
     assert error.operation == "locator.click"
     assert played.done() == Finished()
+
+
+@pytest.mark.anyio
+async def test_report_denial_after_listing() -> None:
+    """Only lost authorization hides a listed row when its report fails."""
+    played = play_script("sdk-python/run/report-denial-after-listing.json")
+    async with async_connect_over(played.transport) as collie:
+        unavailable, denied = await async_inspect_runs(
+            collie, ["offline", "revoked"], include_report=True
+        )
+
+    assert played.done() == Finished()
+    assert unavailable.kind == "inspected"
+    assert unavailable.row is not None
+    assert unavailable.row.run_id.root == "offline"
+    assert unavailable.report is None
+    assert isinstance(unavailable.error, RunStateUnavailableError)
+    assert unavailable.error.run_id == "offline"
+    assert denied.kind == "denied"
+    assert denied.row is None and denied.report is None
+    assert isinstance(denied.error, TokenNotAuthorizedError)
+    assert denied.error.operation == "run.report"
+    assert denied.error.typed_details is not None
+    assert denied.error.typed_details.reason == "revoked"
 
 
 @pytest.mark.covers("story:11-54", "story:11-179")

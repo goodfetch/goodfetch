@@ -490,11 +490,11 @@ impl Shared {
             }
         }
         if let Some(accounts) = &self.accounts {
-            let accounts = Arc::clone(accounts);
+            let lookup = Arc::clone(accounts);
             let candidate = secrecy::SecretString::from(token.to_owned());
             let found = self
                 .blocking
-                .blocking(move || accounts.named_token_record(NamedTokenLookup::Secret(&candidate)))
+                .blocking(move || lookup.named_token_record(NamedTokenLookup::Secret(&candidate)))
                 .await;
             if let Ok(Some(record)) = found
                 && !record.revoked
@@ -502,11 +502,7 @@ impl Shared {
                 return TokenAcceptance::NamedToken(NamedTokenGrant {
                     name: Arc::from(record.name),
                     scope: record.scope,
-                    revocations: self
-                        .accounts
-                        .as_ref()
-                        .expect("invariant: checked Some above")
-                        .revocations(),
+                    revocations: accounts.revocations(),
                 });
             }
         }

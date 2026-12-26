@@ -7,6 +7,7 @@ use std::time::SystemTime;
 
 use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::egress::Policy;
+use goodfetch_engine::run_state::RunStateOptions;
 use goodfetch_frontier::payload::TABLES as PAYLOAD_TABLES;
 use goodfetch_frontier::{
     BOUNDS_TABLES, Patterns, RULES_TABLES, SCOPE_TABLES, Scope, ScopeStrategy, VISITED_TABLES,
@@ -21,8 +22,10 @@ use goodfetch_protocol::foxhound::outcomes::{
     AttemptError, CrawlRequestOutcome, Ending, OutcomeKind, OutcomeRequest,
 };
 use goodfetch_protocol::run::RunId;
+use goodfetch_test_support::TestEnv;
+use rstest::rstest;
 use rusqlite::Connection;
-use serde_json::Map;
+use serde_json::{Map, Value, json};
 
 use crate::batch_ledger::{
     BatchMeta, CallerAuthority, TABLES as BATCH_TABLES, admit_inputs, authorize_batch,
@@ -33,6 +36,7 @@ use crate::batch_ledger::{
 };
 use crate::invariants::fixture::{PAGE_DECLARED, within};
 use crate::labels::TABLES as LABEL_TABLES;
+use crate::start::tests::{Reply, crawl, dependencies, run_folder};
 use crate::work_items::{
     self, Changed, Failure, Positions, TABLES as WORK_ITEMS_TABLES, Unsuccessful,
 };
@@ -150,6 +154,48 @@ fn insert_outcome(conn: &Connection, work_item: &str, url: &str, kind: &OutcomeK
 }
 
 #[test]
+fn starting_an_ended_batch_again_returns_its_receipts_and_latest_delivery_bound() {
+    let env = TestEnv::new();
+    let params = json!({
+        "run_id": "batch-again",
+        "inputs": [{ "url": "invalid" }, { "url": "https://shop.test/page/1" }],
+        "settings": {
+            "fetch": { "tier": "http" },
+            "network": { "resolve": goodfetch_memory_site::resolve(["shop.test"]) },
+        },
+    });
+
+    let (opened, repeated) = crawl(
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let opened = client
+                .call("batch.start", params.clone(), &mut |_| Reply::Silent)
+                .await;
+            let finished = client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "batch-again" }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            assert!(finished.get("error").is_none(), "{finished}");
+            let repeated = client
+                .call("batch.start", params, &mut |_| Reply::Silent)
+                .await;
+            (opened, repeated)
+        },
+    );
+
+    assert_eq!(opened["result"]["initial_upper_bound"], 1, "{opened}");
+    assert_eq!(repeated["result"]["initial_upper_bound"], 2, "{repeated}");
+    assert_eq!(repeated["result"]["accepted_positions"], 2);
+    assert_eq!(
+        repeated["result"]["positions"],
+        opened["result"]["positions"]
+    );
+}
+
+#[test]
 fn non_batch_run_reports_false_and_rejects_access() {
     let conn = open_batch_db();
     assert!(!is_batch_run(&conn).unwrap());
@@ -242,6 +288,24 @@ fn five_input_batch_correlates_proven_duplicates_and_delivers_fast_before_slow()
         }
     );
     assert_eq!(admitted.upper_bound_delivery, 2);
+
+    // The indexed columns must agree with the receipt even for fields the
+    // reader takes directly from correlation_json.
+    let mismatches: i64 = conn
+        .prepare_cached(
+            "SELECT count(*) FROM batch_positions
+             WHERE crawl_request_id IS NOT json_extract(correlation_json, '$.crawl_request_id')
+                OR duplicate_of_request_id IS NOT json_extract(correlation_json, '$.original_crawl_request_id')
+                OR duplicate_proof_identity IS NOT json_extract(correlation_json, '$.proof.matched_identity')
+                OR refusal_reason IS NOT CASE json_extract(correlation_json, '$.kind')
+                     WHEN 'refused' THEN json_extract(correlation_json, '$.reason') END
+                OR invalid_reason IS NOT CASE json_extract(correlation_json, '$.kind')
+                     WHEN 'invalid_input' THEN json_extract(correlation_json, '$.reason') END",
+        )
+        .unwrap()
+        .query_row([], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mismatches, 0);
 
     // Same URL with a distinct explicit key is NOT falsely joined by URL.
     let mut keyed_b = input_url("https://allowed.example/fast-b");
@@ -378,6 +442,39 @@ fn unavailable_original_exposes_refusal_alone_and_auth_blocks_foreign_caller() {
     assert_eq!(deliveries[0].kind, BatchDeliveryKind::Refused);
 }
 
+fn settle_across_datasets(conn: &Connection, id: &str) {
+    conn.prepare_cached(
+        "INSERT INTO records (dataset, number, work_item) VALUES ('items', 2, ?1), ('items', 1, ?1), ('alpha', 3, ?1)",
+    )
+    .unwrap()
+    .execute([id])
+    .unwrap();
+    insert_outcome(
+        conn,
+        id,
+        "https://allowed.example/many",
+        &OutcomeKind::Succeeded,
+    );
+    record_work_item_outcome(conn, id).unwrap();
+}
+
+fn ordered_record_refs() -> Vec<DatasetRecordRef> {
+    vec![
+        DatasetRecordRef {
+            dataset: "alpha".to_owned(),
+            sequence: DatasetSequence(3),
+        },
+        DatasetRecordRef {
+            dataset: "items".to_owned(),
+            sequence: DatasetSequence(1),
+        },
+        DatasetRecordRef {
+            dataset: "items".to_owned(),
+            sequence: DatasetSequence(2),
+        },
+    ]
+}
+
 #[test]
 fn delivery_records_zero_one_and_multiple_record_refs() {
     let conn = open_batch_db();
@@ -444,19 +541,7 @@ fn delivery_records_zero_one_and_multiple_record_refs() {
     record_work_item_outcome(&conn, &ids[1]).unwrap();
 
     // N records across multiple datasets for ids[2]
-    conn.prepare_cached(
-        "INSERT INTO records (dataset, number, work_item) VALUES ('items', 2, ?1), ('items', 1, ?1), ('alpha', 3, ?1)",
-    )
-    .unwrap()
-    .execute([&ids[2]])
-    .unwrap();
-    insert_outcome(
-        &conn,
-        &ids[2],
-        "https://allowed.example/many",
-        &OutcomeKind::Succeeded,
-    );
-    record_work_item_outcome(&conn, &ids[2]).unwrap();
+    settle_across_datasets(&conn, &ids[2]);
 
     let rows = read_deliveries_after(&conn, 0, 10).unwrap();
     assert_eq!(rows.len(), 3);
@@ -468,23 +553,61 @@ fn delivery_records_zero_one_and_multiple_record_refs() {
             sequence: DatasetSequence(1),
         }]
     );
-    assert_eq!(
-        rows[2].record_refs,
-        vec![
-            DatasetRecordRef {
-                dataset: "alpha".to_owned(),
-                sequence: DatasetSequence(3),
-            },
-            DatasetRecordRef {
-                dataset: "items".to_owned(),
-                sequence: DatasetSequence(1),
-            },
-            DatasetRecordRef {
-                dataset: "items".to_owned(),
-                sequence: DatasetSequence(2),
-            },
-        ]
-    );
+    assert_eq!(rows[2].record_refs, ordered_record_refs());
+}
+
+#[test]
+fn admitting_a_duplicate_after_settlement_delivers_the_outcome_and_ordered_record_refs() {
+    let conn = open_batch_db();
+    let invariants = within(&conn, open_scope()).unwrap();
+    let policy = empty_policy();
+    let work = CountedWork::default();
+    let mut positions = Positions::of(&conn).unwrap();
+    let first = admit_inputs(
+        &conn,
+        &mut positions,
+        &invariants,
+        &policy,
+        &work,
+        &[input_url("https://allowed.example/many")],
+        "page",
+    )
+    .unwrap();
+    let PositionCorrelation::Admitted { crawl_request_id } = &first.receipts[0].correlation else {
+        panic!("expected an admitted original");
+    };
+    settle_across_datasets(&conn, crawl_request_id.as_str());
+    let original = read_deliveries_after(&conn, 0, 1).unwrap().pop().unwrap();
+
+    let late = admit_inputs(
+        &conn,
+        &mut positions,
+        &invariants,
+        &policy,
+        &work,
+        &[input_url("https://allowed.example/many#late")],
+        "page",
+    )
+    .unwrap();
+    assert_eq!(late.upper_bound_delivery, 2);
+    let appended = read_deliveries_after(&conn, original.delivery_seq, 10).unwrap();
+    assert_eq!(appended.len(), 1);
+    assert_eq!(appended[0].delivery_seq, 2);
+    assert_eq!(appended[0].position, InputPosition(1));
+    assert_eq!(appended[0].kind, BatchDeliveryKind::Outcome);
+    assert_eq!(appended[0].correlation, late.receipts[0].correlation);
+    assert!(matches!(
+        appended[0].correlation,
+        PositionCorrelation::DuplicateOf {
+            original_position: Some(InputPosition(0)),
+            ..
+        }
+    ));
+    assert!(original.outcome.is_some());
+    assert_eq!(appended[0].outcome, original.outcome);
+    assert_eq!(appended[0].record_refs, ordered_record_refs());
+    assert_eq!(appended[0].record_refs, original.record_refs);
+    assert!(!appended[0].attempt_superseded);
 }
 
 #[test]
@@ -684,6 +807,9 @@ fn cursor_survives_clean_epoch_migration_but_breaks_on_checkpoint_rollback() {
     let rows = read_deliveries_after(&conn, 0, 10).unwrap();
     assert_eq!(rows.len(), 7);
     let cursor7 = encode_cursor(&run_id, rows[6].delivery_seq, &rows[6].chain_digest);
+    // A snapshot pinned before the writer was consolidated must still resume.
+    let pinned = "21f74b0fd518e46bf44e89ab2a26f3cd5cc527b13cd92f3821d82597e26e2cca";
+    assert_eq!(verify_snapshot_pin(&conn, 7, Some(pinned)).unwrap(), Ok(()));
 
     // Clean writer-epoch migration (epoch 1 -> 2) with identical history preserves cursor!
     conn.prepare_cached("UPDATE run SET epoch = 2 WHERE id = 1")
@@ -729,24 +855,69 @@ fn cursor_survives_clean_epoch_migration_but_breaks_on_checkpoint_rollback() {
     );
 }
 
+fn assert_refused_without_positions(method: &str, mut params: Value) {
+    let env = TestEnv::new();
+    params["run_id"] = json!("batch-missing");
+    let refused = crawl(
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| client.call(method, params, &mut |_| Reply::Silent).await,
+    );
+
+    assert_eq!(
+        refused["error"]["data"]["code"], "invalid_params",
+        "{refused}"
+    );
+    assert!(
+        !run_folder(&env, "batch-missing")
+            .join("run.sqlite")
+            .exists()
+    );
+}
+
 #[test]
 fn malformed_envelope_and_invalid_page_caps_are_refused_with_zero_positions() {
-    assert_eq!(
-        super::deliver::validate_page_caps(Some(0), None)
-            .unwrap_err()
-            .code(),
-        "invalid_params"
-    );
-    assert_eq!(
-        super::deliver::validate_page_caps(Some(10), Some(0))
-            .unwrap_err()
-            .code(),
-        "invalid_params"
-    );
-    assert!(super::deliver::validate_page_caps(Some(10), Some(1024)).is_ok());
+    assert_refused_without_positions("batch.start", json!({ "inputs": [] }));
+}
 
-    let conn = open_batch_db();
-    assert_eq!(count_positions(&conn).unwrap(), 0);
+#[rstest]
+#[case::delivery_zero_limit("batch.deliver", json!({"limit": 0}))]
+#[case::delivery_excessive_limit("batch.deliver", json!({"limit": 1025}))]
+#[case::delivery_zero_bytes("batch.deliver", json!({"limit": 10, "max_bytes": 0}))]
+#[case::snapshot_zero_limit("batch.snapshot", json!({"limit": 0}))]
+#[case::snapshot_excessive_limit("batch.snapshot", json!({"limit": 1025}))]
+#[case::snapshot_zero_bytes("batch.snapshot", json!({"limit": 10, "max_bytes": 0}))]
+fn invalid_page_caps_are_refused_before_run_lookup(#[case] method: &str, #[case] caps: Value) {
+    assert_refused_without_positions(method, caps);
+}
+
+#[rstest]
+#[case::delivery("batch.deliver", "items")]
+#[case::snapshot("batch.snapshot", "entries")]
+fn valid_page_caps_return_the_committed_position(#[case] method: &str, #[case] rows: &str) {
+    let env = TestEnv::new();
+    let page = crawl(
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let started = client
+                .call(
+                    "batch.start",
+                    json!({"run_id": "batch-page", "inputs": [{"url": "invalid"}]}),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            assert!(started.get("error").is_none(), "{started}");
+            client
+                .call(
+                    method,
+                    json!({"run_id": "batch-page", "limit": 10, "max_bytes": 1024}),
+                    &mut |_| Reply::Silent,
+                )
+                .await
+        },
+    );
+
+    assert!(page.get("error").is_none(), "{page}");
+    assert_eq!(page["result"][rows][0]["position"], 0, "{page}");
 }
 
 #[test]

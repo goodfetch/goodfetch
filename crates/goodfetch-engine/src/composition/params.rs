@@ -26,7 +26,7 @@ use serde_json::value::RawValue;
 
 use crate::call_error::CallError;
 use crate::trace::ID_FIELDS;
-use crate::wire::{Key, KeySeed, text};
+use crate::wire::{Key, KeySeed, json_string};
 
 mod preamble;
 
@@ -201,7 +201,8 @@ impl<'a> Params<'a> {
     /// takes of them, and `None` when dispatch refuses them.
     pub fn page(&self) -> Option<Cow<'a, str>> {
         self.0.check().ok()?;
-        text(self.0.page.get()?)
+        let page = self.0.page.get()?;
+        json_string(page.get())
     }
 }
 
@@ -599,7 +600,7 @@ impl<'de, A: MapAccess<'de>> MapAccess<'de> for Strict<'_, 'de, A> {
         // more.
         let value: &'de RawValue = self.inner.next_value()?;
         match note {
-            Note::Id(at) => noted.found.ids[at] = text(value),
+            Note::Id(at) => noted.found.ids[at] = json_string(value.get()),
             Note::Page => noted.page = Some(value),
             Note::Located => noted.located = Some(value),
             Note::Locator => {}

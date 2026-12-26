@@ -198,21 +198,12 @@ impl PluginFetch {
             }
             EgressClass::PageReachable => Vec::new(),
         };
-        let run_page = Policy::of(settings)?;
+        // Only a configured Plugin adds endpoints and enables network calls.
         Ok(Self {
             endpoints,
             settings_class,
-            page: run_page.clone().for_plugin(),
-            run_page,
-            target_connections: false,
             forbid_network: false,
-            waits: settings.waits(),
-            settings: EndpointSettings::of(settings, clock, blocking),
-            max_body_size: Limits::of(settings).max_body_size,
-            trust: OnceCell::new(),
-            inserting: None,
-            effects: None,
-            streams: None,
+            ..Self::offline_conversion(settings, clock, blocking)?
         })
     }
 
@@ -892,28 +883,28 @@ pub(crate) fn permission_denied(name: &str, permission: Permission) -> CallError
 
 /// Admits or refuses a Plugin's call back naming `call_id`, while its
 /// instance awaits the answers to the calls `awaited` and runs `running`
-/// call backs.
+/// call backs. Returns the active call that owns the call back.
 ///
 /// # Errors
 ///
 /// `plugin_call_back_refused` when `call_id` names no call `awaited` holds,
 /// or when [`CALL_BACKS`] already run.
-pub(crate) fn admit_call_back<V>(
-    awaited: &BTreeMap<RequestId, V>,
+pub(crate) fn admit_call_back<'a, V>(
+    awaited: &'a BTreeMap<RequestId, V>,
     running: usize,
     call_id: &RequestId,
-) -> Result<(), CallError> {
-    if !awaited.contains_key(call_id) {
+) -> Result<&'a V, CallError> {
+    let Some(active) = awaited.get(call_id) else {
         return Err(refused(&format!(
             "the Plugin called back naming {call_id:?}, which is no call it serves"
         )));
-    }
+    };
     if running >= CALL_BACKS {
         return Err(refused(&format!(
             "the Plugin has {CALL_BACKS} call backs running, the most at once"
         )));
     }
-    Ok(())
+    Ok(active)
 }
 
 /// Collects into `origins` the origin of each `http` or `https` URL that

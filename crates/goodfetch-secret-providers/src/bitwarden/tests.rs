@@ -27,7 +27,7 @@ fn meaning(failure: &ProviderFailure) -> Meaning {
         ProviderFailure::Refused { .. } => Meaning::Refused,
         ProviderFailure::NoCode { .. } => Meaning::NoCode,
         ProviderFailure::Unrecognized(_) => Meaning::Unrecognized,
-        other => panic!("`bw` never answers {other:?}"),
+        other @ ProviderFailure::Busy { .. } => panic!("`bw` never answers {other:?}"),
     }
 }
 

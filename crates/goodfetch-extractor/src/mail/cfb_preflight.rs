@@ -3,22 +3,18 @@
 //! references, and cyclic or oversized directory trees before `cfb::CompoundFile`
 //! opens the buffer (spec #4755, #4858).
 
+use crate::bounded_io::cfb::{CFB_MAGIC, END_OF_CHAIN, FREE_SECTOR, MAX_REGULAR_SECTOR, NO_STREAM};
 use crate::bounded_io::{limit_exceeded_error, unreadable_document_error};
 use crate::convert_error::ConvertError;
 
-const CFB_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 const CFB_HEADER_LEN: usize = 512;
 const CFB_DIR_ENTRY_LEN: usize = 128;
 const CFB_BYTE_ORDER_LE: u16 = 0xFFFE;
 const CFB_MINI_SECTOR_SHIFT: u16 = 6;
 const CFB_HEADER_DIFAT_COUNT: usize = 109;
 
-const MAX_REGULAR_SECTOR: u32 = 0xFFFF_FFFA;
 const DIFAT_SECTOR: u32 = 0xFFFF_FFFC;
 const FAT_SECTOR: u32 = 0xFFFF_FFFD;
-const END_OF_CHAIN: u32 = 0xFFFF_FFFE;
-const FREE_SECTOR: u32 = 0xFFFF_FFFF;
-const NO_STREAM: u32 = 0xFFFF_FFFF;
 
 /// Maximum FAT / `MiniFAT` table entries scanned in one preflight pass (4M entries
 /// corresponds to >= 2 GiB of v3 sectors and bounds adversarial header claims).
@@ -68,7 +64,7 @@ fn parse_cfb_header(bytes: &[u8]) -> Result<CfbHeaderInfo, ConvertError> {
             "CFB file is smaller than the 512-byte header".to_owned(),
         ));
     }
-    if bytes[..8] != CFB_MAGIC {
+    if !bytes.starts_with(CFB_MAGIC) {
         return Err(unreadable_document_error(
             "input does not begin with Compound File Binary magic bytes".to_owned(),
         ));

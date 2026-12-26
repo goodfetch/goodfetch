@@ -36,6 +36,7 @@ use crate::engine_choice::daemon_dispatched;
 
 const COLLIE: &str = env!("CARGO_BIN_EXE_goodfetch-collie");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const LOCAL_PEER: &str = "127.0.0.1:0";
 
 /// An authority key no group has: the SHA-256 form, of 32 zero bytes.
 const NO_GROUPS_KEY: &str = "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
@@ -125,10 +126,40 @@ fn home() -> TestEnv {
     env
 }
 
+/// Tests that reuse a peer address need it to stay free while the peer is down.
+/// Give each nextest process its own host away from localhost and the
+/// fixture aliases when Linux can verify that the host is local.
+fn restartable_peer_bind() -> String {
+    // Read the socket policy on the test thread. A nonlocal bind can
+    // succeed even when dialing the candidate would use the default gateway.
+    let requires_local_bind = cfg!(target_os = "linux")
+        && std::fs::read_to_string("/proc/sys/net/ipv4/ip_nonlocal_bind")
+            .is_ok_and(|value| value.trim() == "0");
+    if !requires_local_bind {
+        return LOCAL_PEER.to_owned();
+    }
+    let [_, high, middle, low] = std::process::id().to_be_bytes();
+    let host = Ipv4Addr::new(127, high | 0x80, middle, low);
+    let bind = SocketAddr::from((host, 0));
+
+    // Some network namespaces have only 127.0.0.1. Probe the host alone.
+    // The Daemon still chooses the port and must reclaim it on restart.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the test checks its own loopback address outside the engine (ADR 0060)"
+    )]
+    let probe = std::net::TcpListener::bind(bind);
+    match probe {
+        Ok(_) => bind.to_string(),
+        Err(error) if error.kind() == std::io::ErrorKind::AddrNotAvailable => LOCAL_PEER.to_owned(),
+        Err(error) => panic!("checking the peer listener address {host}: {error}"),
+    }
+}
+
 /// The arguments of `group join` to `lead` with `token`, pinning `key`,
 /// as the Group member `name`.
 fn join<'a>(lead: &'a str, token: &'a str, key: &'a str, name: &'a str) -> [&'a str; 12] {
-    join_at(lead, token, key, name, "127.0.0.1:0")
+    join_at(lead, token, key, name, LOCAL_PEER)
 }
 
 /// The arguments of `group join` of [`join`], listening for peer links at
@@ -187,7 +218,7 @@ fn joined(lead: &TestEnv, formed: &Value, member: &TestEnv, peer_address: &str) 
     joined_as(lead, formed, member, "worker", peer_address)
 }
 
-fn formed(env: &TestEnv) -> Value {
+fn formed(env: &TestEnv, peer_address: &str) -> Value {
     answered(
         env,
         &[
@@ -196,7 +227,7 @@ fn formed(env: &TestEnv) -> Value {
             "--name",
             "lead",
             "--peer-address",
-            "127.0.0.1:0",
+            peer_address,
         ],
         "GroupFormed",
     )
@@ -211,7 +242,7 @@ fn group_init_and_token_run_on_the_daemon_for_one_authority() {
     let env = home();
     let _stops = StopsTheDaemon::of(&env, COLLIE);
 
-    let formed = formed(&env);
+    let formed = formed(&env, LOCAL_PEER);
     let minted = answered(&env, &["group", "token"], "JoinTokenMinted");
 
     assert_eq!(
@@ -236,7 +267,7 @@ fn group_init_and_token_run_on_the_daemon_for_one_authority() {
 fn a_daemon_joins_the_lead_daemons_group_once_per_token() {
     let (lead, member, late) = (home(), home(), home());
     let _stops = [&lead, &member, &late].map(|env| StopsTheDaemon::of(env, COLLIE));
-    let formed = formed(&lead);
+    let formed = formed(&lead, LOCAL_PEER);
     let minted = answered(&lead, &["group", "token"], "JoinTokenMinted");
     let (address, token, key) = (
         formed["peer_address"].as_str().unwrap(),
@@ -277,8 +308,8 @@ fn a_daemon_joins_the_lead_daemons_group_once_per_token() {
 fn a_group_member_leaves_and_may_join_again() {
     let (lead, member) = (home(), home());
     let _stops = [&lead, &member].map(|env| StopsTheDaemon::of(env, COLLIE));
-    let formed = formed(&lead);
-    let first = joined(&lead, &formed, &member, "127.0.0.1:0");
+    let formed = formed(&lead, LOCAL_PEER);
+    let first = joined(&lead, &formed, &member, &restartable_peer_bind());
     let address = first["peer_address"].as_str().unwrap();
 
     let lead_leaves = refused(&lead, &["group", "leave"]);
@@ -313,8 +344,8 @@ fn a_group_member_leaves_and_may_join_again() {
 fn the_lead_daemon_revokes_a_group_member_once() {
     let (lead, member) = (home(), home());
     let _stops = [&lead, &member].map(|env| StopsTheDaemon::of(env, COLLIE));
-    let formed = formed(&lead);
-    joined(&lead, &formed, &member, "127.0.0.1:0");
+    let formed = formed(&lead, LOCAL_PEER);
+    joined(&lead, &formed, &member, LOCAL_PEER);
     let revoke = |name| ["group", "revoke", "--name", name];
 
     let refusals = [
@@ -358,9 +389,10 @@ fn stop_daemon(env: &TestEnv) {
 fn three_daemons_form_a_group_and_confirm_lead_by_majority_or_operator() {
     let (lead, one, two) = (home(), home(), home());
     let _stops = [&lead, &one, &two].map(|env| StopsTheDaemon::of(env, COLLIE));
-    let formed = formed(&lead);
-    joined_as(&lead, &formed, &one, "worker-one", "127.0.0.1:0");
-    joined_as(&lead, &formed, &two, "worker-two", "127.0.0.1:0");
+    let bind = restartable_peer_bind();
+    let formed = formed(&lead, &bind);
+    joined_as(&lead, &formed, &one, "worker-one", &bind);
+    joined_as(&lead, &formed, &two, "worker-two", &bind);
 
     let initial = answered(&lead, &["group", "lead"], "GroupLeadStatus");
     let worker_lead = refused(&one, &["group", "lead"]);
@@ -442,7 +474,7 @@ fn three_daemons_form_a_group_and_confirm_lead_by_majority_or_operator() {
 fn a_second_member_is_refused_without_shared_politeness_or_operator_policy() {
     let (lead, member) = (bare_home(), bare_home());
     let _stops = [&lead, &member].map(|env| StopsTheDaemon::of(env, COLLIE));
-    let formed = formed(&lead);
+    let formed = formed(&lead, &restartable_peer_bind());
     let minted = answered(&lead, &["group", "token"], "JoinTokenMinted");
     let (address, token, key) = (
         formed["peer_address"].as_str().unwrap(),
@@ -499,8 +531,8 @@ fn run_index_owner(env: &TestEnv, run_id: &str) -> Option<(Option<Value>, String
 fn a_group_member_feeds_the_lead_daemons_run_index_and_runs_reindex_re_reports() {
     let (lead, member) = (home(), home());
     let _stops = [&lead, &member].map(|env| StopsTheDaemon::of(env, COLLIE));
-    let formed = formed(&lead);
-    let _joined = joined(&lead, &formed, &member, "127.0.0.1:0");
+    let formed = formed(&lead, LOCAL_PEER);
+    let _joined = joined(&lead, &formed, &member, LOCAL_PEER);
 
     // Start and finish a Run on the member's Daemon so its local Run index
     // writes a row and feeds it to the Lead Daemon.
@@ -636,12 +668,8 @@ fn open_live_peer_link(
 ) -> BufReader<StreamOwned<ClientConnection, std::net::TcpStream>> {
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(ca_der.to_vec())).unwrap();
-    #[expect(
-        deprecated,
-        reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
-    )]
     let config = Arc::new(
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        ClientConfig::builder_with_provider(Arc::new(goodfetch_test_support::ring_provider()))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_root_certificates(roots)
@@ -682,10 +710,10 @@ fn open_live_peer_link(
 fn the_peer_link_passes_its_column_of_the_endpoint_table() {
     let (lead, valid, to_revoke) = (home(), home(), home());
     let _stops = [&lead, &valid, &to_revoke].map(|env| StopsTheDaemon::of(env, COLLIE));
-    let formed = formed(&lead);
+    let formed = formed(&lead, LOCAL_PEER);
     let address: SocketAddr = formed["peer_address"].as_str().unwrap().parse().unwrap();
-    let _ = joined_as(&lead, &formed, &valid, "valid-member", "127.0.0.1:0");
-    let _ = joined_as(&lead, &formed, &to_revoke, "revoked-member", "127.0.0.1:0");
+    let _ = joined_as(&lead, &formed, &valid, "valid-member", LOCAL_PEER);
+    let _ = joined_as(&lead, &formed, &to_revoke, "revoked-member", LOCAL_PEER);
 
     let hello = json!({
         "protocol_version": PEER_PROTOCOL_VERSION,
@@ -781,19 +809,15 @@ fn the_peer_link_passes_its_column_of_the_endpoint_table() {
 fn refused_peer_versions_are_refused_in_reply_to_hello_by_collie() {
     let (lead, member) = (home(), home());
     let _stops = [&lead, &member].map(|env| StopsTheDaemon::of(env, COLLIE));
-    let formed = formed(&lead);
+    let formed = formed(&lead, LOCAL_PEER);
     let address: SocketAddr = formed["peer_address"].as_str().unwrap().parse().unwrap();
-    let _ = joined(&lead, &formed, &member, "127.0.0.1:0");
+    let _ = joined(&lead, &formed, &member, LOCAL_PEER);
 
     let (key_der, cert_der, ca_der, lead_name) = stored_peer_identity(&member);
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(ca_der)).unwrap();
-    #[expect(
-        deprecated,
-        reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
-    )]
     let config = Arc::new(
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        ClientConfig::builder_with_provider(Arc::new(goodfetch_test_support::ring_provider()))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_root_certificates(roots)
@@ -880,7 +904,7 @@ fn refused_peer_versions_are_refused_in_reply_to_hello_by_collie() {
 fn toxiproxy_partition_blocks_a_group_member_until_healed() {
     let (lead, member) = (home(), home());
     let _stops = [&lead, &member].map(|env| StopsTheDaemon::of(env, COLLIE));
-    let formed = formed(&lead);
+    let formed = formed(&lead, LOCAL_PEER);
     let lead_addr: SocketAddr = formed["peer_address"].as_str().unwrap().parse().unwrap();
 
     let toxiproxy = Toxiproxy::start(&lead).unwrap();
@@ -965,7 +989,7 @@ executable_path = "/opt/browsers/worker-b"
     .unwrap();
     lead.append_user_configuration("timeout.action = 12000\n");
 
-    let formed = formed(&lead);
+    let formed = formed(&lead, LOCAL_PEER);
     let minted = answered(&lead, &["group", "token"], "JoinTokenMinted");
     let _joined = answered(
         &worker,
@@ -1066,52 +1090,17 @@ fn wait_for_member_owners(lead: &TestEnv, member: &str, run_ids: &[&str]) {
 }
 
 fn form_three_member_group(lead: &TestEnv, worker_a: &TestEnv, worker_b: &TestEnv) {
-    for (env, is_lead) in [(lead, true), (worker_a, false), (worker_b, false)] {
-        let layout = HomeLayout::of(env.home());
-        std::fs::create_dir_all(layout.per_major()).unwrap();
-        env.user_configuration("daemon.idle_timeout = 60000\n");
-        if is_lead {
-            std::fs::write(
-                layout.operator_policy(),
-                "version = \"0.1\"\n\n[settings.politeness]\nsharing = \"per_daemon\"\n",
-            )
-            .unwrap();
-        }
-    }
-
-    let formed = answered(
-        lead,
-        &[
-            "group",
-            "init",
-            "--name",
-            "lead",
-            "--peer-address",
-            "127.0.0.1:0",
-        ],
-        "GroupFormed",
-    );
-    let lead_peer = formed["peer_address"].as_str().unwrap().to_owned();
-    let auth_key = formed["authority_key"].as_str().unwrap().to_owned();
+    let bind = restartable_peer_bind();
+    let formed = formed(lead, &bind);
+    let lead_peer = formed["peer_address"].as_str().unwrap();
+    let auth_key = formed["authority_key"].as_str().unwrap();
 
     for (env, name) in [(worker_a, "worker-a"), (worker_b, "worker-b")] {
         let minted = answered(lead, &["group", "token"], "JoinTokenMinted");
-        let _ = answered(
+        let token = minted["token"].as_str().unwrap();
+        answered(
             env,
-            &[
-                "group",
-                "join",
-                "--lead",
-                &lead_peer,
-                "--token",
-                minted["token"].as_str().unwrap(),
-                "--authority-key",
-                &auth_key,
-                "--name",
-                name,
-                "--peer-address",
-                "127.0.0.1:0",
-            ],
+            &join_at(lead_peer, token, auth_key, name, &bind),
             "GroupJoined",
         );
     }
@@ -1125,9 +1114,7 @@ fn form_three_member_group(lead: &TestEnv, worker_a: &TestEnv, worker_b: &TestEn
 /// Covers: `story:3-111`, `command:runs.adopt`
 #[test]
 fn runs_adopt_brings_leftover_run_into_group_and_restarted_member_resumes_only_assigned() {
-    let lead = TestEnv::new();
-    let worker_a = TestEnv::new();
-    let worker_b = TestEnv::new();
+    let (lead, worker_a, worker_b) = (home(), bare_home(), bare_home());
     let _stop_lead = StopsTheDaemon::of(&lead, COLLIE);
     let _stop_a = StopsTheDaemon::of(&worker_a, COLLIE);
     let _stop_b = StopsTheDaemon::of(&worker_b, COLLIE);
@@ -1217,8 +1204,14 @@ fn runs_adopt_brings_leftover_run_into_group_and_restarted_member_resumes_only_a
 fn unreachable_group_member_rpc_forward_emits_group_member_unreachable() {
     let (lead, worker_a) = (home(), home());
     let _stops = [&lead, &worker_a].map(|env| StopsTheDaemon::of(env, COLLIE));
-    let formed = formed(&lead);
-    let joined_a = joined_as(&lead, &formed, &worker_a, "worker-a", "127.0.0.1:0");
+    let formed = formed(&lead, LOCAL_PEER);
+    let joined_a = joined_as(
+        &lead,
+        &formed,
+        &worker_a,
+        "worker-a",
+        &restartable_peer_bind(),
+    );
     let worker_peer_address = joined_a["peer_address"].as_str().unwrap().to_owned();
 
     let worker_rt = RuntimeFile::read(&runtime_file(&worker_a)).unwrap();

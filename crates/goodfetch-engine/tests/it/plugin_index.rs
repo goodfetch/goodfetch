@@ -22,7 +22,9 @@ use goodfetch_engine::plugin_gate::PluginFetch;
 use goodfetch_engine::plugin_host::instance::{
     InMemoryPeer, InMemoryPlugin, PluginInstance, Scope,
 };
-use goodfetch_engine::plugin_index::{IndexError, PluginIndexStore, check_load};
+use goodfetch_engine::plugin_index::{
+    IndexError, IndexStatus, LoadRefusal, PluginIndexStore, check_load,
+};
 use goodfetch_engine::plugin_kinds::run_plugins::{RunPlugins, StartError};
 use goodfetch_engine::plugin_oci::TAR_GZIP_MEDIA_TYPE;
 use goodfetch_engine::plugin_store::PluginStore;
@@ -733,6 +735,70 @@ fn plugin_index_refreshes_over_https_and_refuses_stale_replay() {
     });
 }
 
+fn signer_entry() -> IndexEntry {
+    let revoked_signer = SignerIdentity {
+        issuer: "https://token.actions.githubusercontent.com".to_owned(),
+        workflow: "https://github.com/evil/plugin/.github/workflows/release.yml@refs/tags/v1.0.0"
+            .to_owned(),
+        repository: "github.com/evil/plugin".to_owned(),
+    };
+    let mut entry = index_entry("signer-ext", DIGEST_THIRD_PARTY, Origin::ThirdParty);
+    entry.signer = revoked_signer;
+    entry
+}
+
+fn revoke_signer(entry: IndexEntry, now: Timestamp, expires: Timestamp) -> PluginIndex {
+    let revoked_signer = entry.signer.clone();
+    sample_index(
+        2,
+        now,
+        expires,
+        vec![entry],
+        vec![Revocation {
+            digest: None,
+            signer: Some(revoked_signer),
+            reason: "signer compromised".to_owned(),
+            revoked_at: now.to_string(),
+        }],
+    )
+}
+
+fn signer_revocation_status() -> IndexStatus {
+    let env = TestEnv::new();
+    let home = Home::new(env.home().to_path_buf());
+    let store = PluginIndexStore::new(home.plugin_index());
+    let (signer, trust) = test_signer();
+    let now = ts(1_760_000_000);
+    let index = revoke_signer(signer_entry(), now, ts(1_760_000_000 + 14 * 86_400));
+    store
+        .apply(signer.sign(index).unwrap(), &trust, now)
+        .unwrap();
+    store.status(now).unwrap()
+}
+
+#[rstest::rstest]
+#[case::unknown_digest(None)]
+#[case::matching_digest(Some(DIGEST_THIRD_PARTY))]
+fn missing_signer_uses_the_matching_index_revocation(#[case] digest: Option<&str>) {
+    let status = signer_revocation_status();
+    assert!(matches!(
+        check_load(&status, "signer-ext", digest, None),
+        Err(LoadRefusal::Revoked { .. })
+    ));
+}
+
+#[rstest::rstest]
+#[case::different_digest(DIGEST_FIRST_PARTY, None)]
+#[case::installed_signer(DIGEST_THIRD_PARTY, Some(test_signer_identity()))]
+fn listed_signer_cannot_override_the_installed_identity(
+    #[case] digest: &str,
+    #[case] recorded: Option<SignerIdentity>,
+) {
+    let status = signer_revocation_status();
+    check_load(&status, "signer-ext", Some(digest), recorded.as_ref())
+        .expect("an unrelated index signer cannot revoke the installed bundle");
+}
+
 /// A signer-only revocation (`digest: None, signer: Some(...)`) blocks starting
 /// a Plugin whose signer is resolved from the store/index and stops a running
 /// instance tracked with that signer (ADR 0033, issue 911).
@@ -746,14 +812,8 @@ fn signer_only_revocation_blocks_start_and_stops_running_instance() {
     let now = ts(1_760_000_000);
     let expires = ts(1_760_000_000 + 14 * 86_400);
 
-    let revoked_signer = SignerIdentity {
-        issuer: "https://token.actions.githubusercontent.com".to_owned(),
-        workflow: "https://github.com/evil/plugin/.github/workflows/release.yml@refs/tags/v1.0.0"
-            .to_owned(),
-        repository: "github.com/evil/plugin".to_owned(),
-    };
-    let mut entry = index_entry("signer-ext", DIGEST_THIRD_PARTY, Origin::ThirdParty);
-    entry.signer = revoked_signer.clone();
+    let entry = signer_entry();
+    let revoked_signer = entry.signer.clone();
 
     // v1 lists `signer-ext` cleanly.
     let v1 = sample_index(1, now, expires, vec![entry.clone()], Vec::new());
@@ -772,18 +832,7 @@ fn signer_only_revocation_blocks_start_and_stops_running_instance() {
         .unwrap();
 
     // v2 revokes ONLY the signer (no digest in the revocation entry).
-    let v2 = sample_index(
-        2,
-        now,
-        expires,
-        vec![entry],
-        vec![Revocation {
-            digest: None,
-            signer: Some(revoked_signer.clone()),
-            reason: "signer compromised".to_owned(),
-            revoked_at: now.to_string(),
-        }],
-    );
+    let v2 = revoke_signer(entry, now, expires);
 
     goodfetch_test_support::runtime().block_on(async {
         let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
@@ -829,6 +878,7 @@ fn signer_only_revocation_blocks_start_and_stops_running_instance() {
             .unwrap();
         let stopped = plugins.enforce_revocations(&applied).await;
         assert_eq!(stopped, vec!["signer-ext".to_owned()]);
+
         let ended = instance
             .ended()
             .expect("signer-revoked instance must have ended");

@@ -208,9 +208,9 @@ fn a_request_a_plugin_may_not_send_is_refused_before_any_connection(
 
 /// The calls an instance awaits, by their ids; each value stands in for
 /// what the instance keeps for a call.
-fn awaiting(ids: impl IntoIterator<Item = i64>) -> BTreeMap<RequestId, &'static str> {
+fn awaiting(ids: impl IntoIterator<Item = i64>) -> BTreeMap<RequestId, i64> {
     ids.into_iter()
-        .map(|id| (RequestId::Number(id), "extract"))
+        .map(|id| (RequestId::Number(id), id))
         .collect()
 }
 
@@ -228,7 +228,8 @@ proptest! {
     ) {
         let inside_a_call = awaited.contains(&named);
 
-        let admitted = admit_call_back(&awaiting(awaited), running, &RequestId::Number(named));
+        let calls = awaiting(awaited);
+        let admitted = admit_call_back(&calls, running, &RequestId::Number(named));
 
         prop_assert_eq!(admitted.is_ok(), inside_a_call && running < CALL_BACKS);
         if let Err(error) = admitted {
@@ -250,13 +251,14 @@ fn a_call_back_is_admitted_inside_the_call_it_names(
     #[case] named: i64,
     #[case] admitted: bool,
 ) {
-    let decision = admit_call_back(
-        &awaiting(awaited.iter().copied()),
-        running,
-        &RequestId::Number(named),
-    );
+    let calls = awaiting(awaited.iter().copied());
+    let decision = admit_call_back(&calls, running, &RequestId::Number(named));
 
-    assert_eq!(decision.is_ok(), admitted, "{decision:?}");
+    assert_eq!(
+        decision.as_deref().ok(),
+        admitted.then_some(&named),
+        "{decision:?}"
+    );
 }
 
 /// Covers: `story:7-111`

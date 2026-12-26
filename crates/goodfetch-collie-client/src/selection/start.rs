@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::join_all;
-use goodfetch_protocol::connection::{DeadlineExceededDetails, WaitedFor};
+use goodfetch_protocol::connection::WaitedFor;
 use goodfetch_protocol::error_code::ErrorCode;
 use goodfetch_protocol::run::{CatalogTarget, RunId};
 use tokio::sync::Semaphore;
@@ -25,7 +25,7 @@ use crate::error::Error;
 use crate::generated::handles::Run;
 use crate::handlerless::HandlerlessStart;
 use crate::run::{DispatchFlag, Start};
-use crate::selection::{SelectionCancel, is_cancelled};
+use crate::selection::{SelectionCancel, is_cancelled, race_cancel};
 
 /// Why a planned Run was never sent to the engine; its planned [`RunId`] is
 /// strictly distinct from proof of acceptance (ADR 0081).
@@ -372,14 +372,6 @@ pub fn classify_start_error(error: &Error, dispatched: bool) -> StartFailureKind
         return StartFailureKind::Unsent(UnsentReason::Overloaded);
     }
     if error.code() == ErrorCode::DEADLINE_EXCEEDED
-        && let Some(details) = error.details::<DeadlineExceededDetails>()
-        && matches!(details.waited_for.as_str(), "calls_in_flight" | "hello")
-    {
-        return StartFailureKind::Unsent(UnsentReason::QueueExpired {
-            waited_for: details.waited_for.as_str().to_owned(),
-        });
-    }
-    if error.code() == ErrorCode::DEADLINE_EXCEEDED
         && let Some(waited_for) = error.detail_text("waited_for")
         && (waited_for == WaitedFor::CALLS_IN_FLIGHT.as_str()
             || waited_for == WaitedFor::HELLO.as_str())
@@ -594,14 +586,7 @@ where
         .into_future(),
     };
 
-    let result = match cancel {
-        Some(cancel) => tokio::select! {
-            biased;
-            () = cancel.wait() => Err(Error::cancelled_by_program()),
-            outcome = fut => outcome,
-        },
-        None => fut.await,
-    };
+    let result = race_cancel(cancel, fut).await;
 
     StartRunOutcome::from_result(
         planned.position,

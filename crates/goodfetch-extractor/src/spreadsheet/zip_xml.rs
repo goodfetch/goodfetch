@@ -16,19 +16,18 @@ use quick_xml::{Reader, XmlVersion};
 use zip::ZipArchive;
 use zip::result::ZipError;
 
+use crate::bounded_io::cfb::CFB_MAGIC;
+#[cfg(doc)]
+use crate::bounded_io::reject_xml_dtd_or_entity;
 use crate::bounded_io::{
-    ExpansionBudget, decode_text_bytes_for, limit_exceeded_error, read_bounded,
-    reject_xml_dtd_or_entity, sanitize_archive_path, unreadable_document_error,
+    ExpansionBudget, decode_xml_bounded, limit_exceeded_error, read_bounded, sanitize_archive_path,
+    unreadable_document_error,
 };
 use crate::convert_error::ConvertError;
 use crate::whitespace::collapsed;
 
 /// Maximum spaces expanded for a single `OpenDocument` `<text:s text:c="N"/>` element.
 const MAX_OPENDOCUMENT_SPACE_REPEAT: usize = 1_024;
-
-/// Compound File Binary (OLE2) magic bytes — also used by password-encrypted
-/// OOXML packages wrapped in an OLE2 `EncryptedPackage` container.
-const CFB_MAGIC: &[u8; 8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1";
 
 /// Bounded, read-only ZIP package over caller-supplied bytes.
 pub(super) struct BoundedZipPackage<'a> {
@@ -126,9 +125,7 @@ impl<'a> BoundedZipPackage<'a> {
         let Some(raw) = self.read_part_bytes(path, budget)? else {
             return Ok(None);
         };
-        reject_xml_dtd_or_entity(&raw)?;
-        let decoded = decode_text_bytes_for(&raw, "application/xml", None, None)?;
-        Ok(Some(decoded.text))
+        Ok(Some(decode_xml_bounded(&raw)?.text))
     }
 }
 
@@ -489,21 +486,6 @@ pub(super) fn reject_opendocument_encryption(
     Ok(())
 }
 
-/// Returns an empty protocol [`Metadata`] value.
-pub(super) fn empty_metadata() -> Metadata {
-    Metadata {
-        title: None,
-        description: None,
-        canonical: None,
-        lang: None,
-        open_graph: Vec::new(),
-        twitter: Vec::new(),
-        json_ld: Vec::new(),
-        microdata: Vec::new(),
-        meta: BTreeMap::new(),
-    }
-}
-
 /// Extracts optional Dublin Core metadata from OOXML `docProps/core.xml` or
 /// `OpenDocument` `meta.xml` under `budget`.
 pub(super) fn read_package_metadata(
@@ -514,7 +496,7 @@ pub(super) fn read_package_metadata(
     max_depth: usize,
 ) -> Result<Metadata, ConvertError> {
     let Some(xml) = package.read_xml_part(path, budget)? else {
-        return Ok(empty_metadata());
+        return Ok(Metadata::default());
     };
     parse_dc_metadata_xml(&xml, max_events, max_depth)
 }
@@ -524,7 +506,7 @@ fn parse_dc_metadata_xml(
     max_events: usize,
     max_depth: usize,
 ) -> Result<Metadata, ConvertError> {
-    let mut metadata = empty_metadata();
+    let mut metadata = Metadata::default();
     let mut reader = xml_reader(xml);
     let mut guard = XmlGuard::new(max_events, max_depth);
     let mut active_tag: Option<String> = None;

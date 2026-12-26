@@ -314,16 +314,16 @@ fn part_issue_bytes(part: &[u8]) -> Option<PathIssue> {
     if part.ends_with(b".") || part.ends_with(b" ") {
         return Some(PathIssue::TrailingDotOrSpace);
     }
-    if is_reserved_bytes(part) {
+    if is_windows_device_name(part) {
         return Some(PathIssue::ReservedName);
     }
     (part.len() > NAME_MAX_BYTES).then_some(PathIssue::Overlong)
 }
 
-/// Whether `part` is a device name Windows reserves: alone, or before an
-/// extension, in any case, spaces before the extension dropped as Windows
-/// drops them.
-fn is_reserved_bytes(part: &[u8]) -> bool {
+/// Whether one path component names a reserved Windows device. Windows
+/// ignores case, the extension and any spaces just before the extension.
+#[must_use]
+pub fn is_windows_device_name(part: &[u8]) -> bool {
     let stem = part.split(|&byte| byte == b'.').next().unwrap_or(part);
     let end = stem
         .iter()

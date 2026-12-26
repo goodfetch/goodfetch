@@ -828,8 +828,8 @@ fn peek_reads_without_advancing_the_sequential_replay_cursor() {
     }
 }
 
-#[test]
-fn replayed_cut_emits_typed_truncated_details_for_original_revisits_empty_and_order() {
+#[tokio::test]
+async fn replayed_cut_emits_typed_truncated_details_for_original_revisits_empty_and_order() {
     use goodfetch_protocol::page::ResponseTruncatedDetails;
 
     let cut_url = "https://example.test/cut";
@@ -896,12 +896,17 @@ fn replayed_cut_emits_typed_truncated_details_for_original_revisits_empty_and_or
         "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\ncomplete",
     ));
 
-    let replayed = super::Replayed {
-        path: "cut-test.warc".to_owned(),
-        strict: false,
-        archive_sha256: super::strict::sha256_hex(&file),
-        replay: Arc::new(replay(file)),
-    };
+    let owner = crate::tasks::TaskOwner::root(crate::tasks::BlockingPolicy::Inline);
+    let replayed = super::Recordings::default()
+        .open_replay_bytes(
+            "cut-test.warc",
+            Bytes::from(file),
+            Masks::new(),
+            DEFAULT_MAX_DECOMPRESSION_RATIO,
+            &owner,
+        )
+        .await
+        .expect("a Response recording with truncated responses");
 
     let parse_truncated = |err: crate::CallError| -> ResponseTruncatedDetails {
         assert_eq!(err.code(), "response_truncated");

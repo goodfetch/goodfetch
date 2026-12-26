@@ -16,9 +16,7 @@ use goodfetch_protocol::convert::{
 };
 use goodfetch_protocol::page::Metadata;
 use goodfetch_protocol::plugin::approvals::{Origin, Permission};
-use goodfetch_protocol::plugin::extractor::{
-    EXTRACTOR, ExtractContentParams, ExtractContentResult,
-};
+use goodfetch_protocol::plugin::extractor::{ExtractContentParams, ExtractContentResult};
 use goodfetch_protocol::plugin::{NetworkLevel, Runtime};
 use goodfetch_protocol::run::PluginConfinement;
 use goodfetch_protocol::settings::{SettingsLayer, TIMEOUT_PLUGIN};
@@ -34,10 +32,7 @@ use crate::plugin_gate::{PluginFetch, permission_denied};
 use crate::plugin_host::instance::{self, InstanceHooks, PluginInstance, Scope};
 use crate::plugin_host::settings::{self as plugin_settings, EnvironmentError, PluginSettings};
 use crate::plugin_index::{self, LoadRefusal, PluginIndexStore};
-use crate::plugin_kinds::content_type_extractor::{
-    SelectedExtractor, extractor_unsupported, select_for_content_type,
-    settings_has_configured_plugins,
-};
+use crate::plugin_kinds::content_type_extractor::{ContentTypeExtractors, extractor_unsupported};
 use crate::plugin_kinds::extractor::{ExtractorDriver, ProcessExtractor, unavailable};
 use crate::plugin_kinds::run_plugins::{SetUp, StartError, admitted, set_up};
 use crate::plugin_kinds::{Accounts, PluginCall};
@@ -56,8 +51,6 @@ pub struct OfflineConvertRequest<'a> {
     /// the zero-scan fast path and enforce `ExtractorConflict` on implicit
     /// Plugin claims.
     pub is_builtin: bool,
-    /// Validated standard Base64 encoding of the raw input bytes.
-    pub base64_bytes: &'a str,
     /// Length of the decoded raw bytes.
     pub raw_bytes_length: u64,
     /// Original `document.convert` parameters.
@@ -92,32 +85,21 @@ pub async fn try_convert_with_plugin(
     resolved: Option<&Resolved>,
     request: OfflineConvertRequest<'_>,
 ) -> Result<Option<ConvertResult>, CallError> {
-    let plugins_configured = settings_has_configured_plugins(resolved);
-    let is_builtin = request.is_builtin;
-    if request.params.extractor.is_none() && !plugins_configured && is_builtin {
-        return Ok(None);
-    }
-
     let engine = context.engine();
-    let store = PluginStore::new(engine.home().plugins());
-    let essence_owned = request.essence.to_owned();
-    let explicit_owned = request.params.extractor.clone();
-    let sdk_extractors = context.sdk_handlers().get(EXTRACTOR.name).cloned();
-    let selected = engine
-        .owner()
-        .blocking(move || {
-            select_for_content_type(
-                &store,
-                &essence_owned,
-                explicit_owned.as_deref(),
-                sdk_extractors.as_ref(),
-                plugins_configured,
-                is_builtin,
-            )
-        })
-        .await?;
-
-    let SelectedExtractor::Matched(installed) = selected else {
+    let extractors = ContentTypeExtractors {
+        owner: engine.owner(),
+        store: &PluginStore::new(engine.home().plugins()),
+        sdk_handlers: Some(context.sdk_handlers()),
+        settings: resolved,
+    };
+    let Some(installed) = extractors
+        .select(
+            request.essence,
+            request.params.extractor.as_deref(),
+            request.is_builtin,
+        )
+        .await?
+    else {
         return Ok(None);
     };
 
@@ -138,7 +120,7 @@ pub async fn try_convert_with_plugin(
 
     let prepared = prepare_offline_plugin(
         engine,
-        *installed,
+        installed,
         request.essence,
         resolved,
         effective_settings,
@@ -311,23 +293,11 @@ async fn check_offline_index(
             tracing::warn!(extractor = name, %error, "the Plugin index could not be read");
             unavailable(name)
         })?;
-    let effective_signer = installed.signer.clone().or_else(|| {
-        status
-            .index()
-            .and_then(|idx| idx.entry(name))
-            .filter(|entry| {
-                installed
-                    .digest
-                    .as_deref()
-                    .is_none_or(|digest| entry.digest == digest)
-            })
-            .map(|entry| entry.signer.clone())
-    });
     match plugin_index::check_load(
         &status,
         name,
         installed.digest.as_deref(),
-        effective_signer.as_ref(),
+        installed.signer.as_ref(),
     ) {
         Ok(origin) => Ok(origin),
         Err(LoadRefusal::Revoked { revocation, error }) => {
@@ -494,7 +464,7 @@ async fn run_offline_extractor(
         html: String::new(),
         handler: None,
         content_type: Some(request.essence.to_owned()),
-        bytes: Some(request.base64_bytes.to_owned()),
+        bytes: Some(request.params.bytes.clone()),
         filename: request.params.filename.clone(),
     };
 
@@ -595,14 +565,8 @@ fn build_convert_result(
 ) -> ConvertResult {
     let metadata = (formats.metadata == Some(true)).then(|| Metadata {
         title: result.title,
-        description: None,
-        canonical: None,
-        lang: None,
-        open_graph: Vec::new(),
-        twitter: Vec::new(),
-        json_ld: Vec::new(),
-        microdata: Vec::new(),
         meta: result.metadata,
+        ..Metadata::default()
     });
     ConvertResult {
         content_type: essence.to_owned(),

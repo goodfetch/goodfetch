@@ -673,13 +673,9 @@ fn tls_proxy_server_and_trust() -> (std::sync::Arc<rustls::ServerConfig>, Trust)
         super::terminate_tests::Made::Valid,
         &authority,
     );
-    #[expect(
-        deprecated,
-        reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
-    )]
     let server = std::sync::Arc::new(
         rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
+            goodfetch_test_support::ring_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()

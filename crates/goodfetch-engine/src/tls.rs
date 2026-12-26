@@ -713,12 +713,13 @@ fn read_private_key(file: &[u8]) -> Result<PrivateKeyDer<'static>, KeyFileError>
     Ok(key)
 }
 
-/// The workspace's rustls `ring` crypto provider.
+/// Select the workspace's rustls `ring` provider without changing the process default.
+#[must_use]
 #[expect(
     deprecated,
     reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
 )]
-pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
+pub fn ring_provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()
 }
 

@@ -767,13 +767,9 @@ fn tls_proxy_identity_pem() -> (Arc<rustls::ServerConfig>, Vec<u8>, String) {
     let leaf_der = leaf_cert.der().to_vec();
     let key_der = leaf_key.serialize_der();
 
-    #[expect(
-        deprecated,
-        reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
-    )]
     let config = Arc::new(
         rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            goodfetch_test_support::ring_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()

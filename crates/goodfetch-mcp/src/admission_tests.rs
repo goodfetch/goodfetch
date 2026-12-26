@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use crate::engine::{
     CallMeta, EngineConnector, EngineLink, EngineLinkBounds, EngineLinkConfig, EngineLinkError,
-    SharedEngineConnector,
+    SharedEngineConnector, SupervisedEngineCall,
 };
 use crate::profiles::{ProfileName, ResolvedProfile};
 use crate::resources::ResourceStore;
@@ -21,6 +21,7 @@ use crate::transports;
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::jsonrpc::{Message, Request, RequestId, TraceContext};
+use goodfetch_protocol::page::{Navigated, PageResponse};
 use goodfetch_sync::Mutex;
 use rmcp::handler::client::ClientHandler;
 use rmcp::model::{
@@ -132,6 +133,17 @@ impl FakeEngine {
             tokio::task::yield_now().await;
         }
         None
+    }
+
+    async fn expect_cancel(&mut self, id: &RequestId) {
+        let Message::Notification(notification) = self.read_message().await else {
+            panic!("expected a cancellation notification");
+        };
+        assert_eq!(notification.method, "$/cancel");
+        let number = notification.params.unwrap()["id"]
+            .as_i64()
+            .expect("numeric request ID");
+        assert_eq!(&RequestId::Number(number), id);
     }
 
     async fn assert_no_message(&mut self, context: &str) {
@@ -409,16 +421,7 @@ fn cap_one_interleaves_tools_skips_subscription_and_keeps_cancel_control_availab
             .await
             .expect("cancel notification sent");
 
-        match harness.engine.read_message().await {
-            Message::Notification(notif) => {
-                assert_eq!(notif.method, "$/cancel");
-                assert_eq!(
-                    RequestId::Number(notif.params.unwrap()["id"].as_i64().unwrap()),
-                    req1.id
-                );
-            }
-            other => panic!("expected $/cancel notification, got {other:?}"),
-        }
+        harness.engine.expect_cancel(&req1.id).await;
 
         harness
             .engine
@@ -1143,7 +1146,9 @@ fn invalid_bounds_rejected_with_setting_invalid() {
                 assert_eq!(obj.data.code, "setting_invalid");
                 assert_eq!(obj.data.details["key"], "connection.max_pending_calls");
             }
-            other => panic!("expected Refused(setting_invalid), got {other:?}"),
+            other @ EngineLinkError::Transport(_) => {
+                panic!("expected Refused(setting_invalid), got {other:?}")
+            }
         }
 
         let (a, _b) = tokio::io::duplex(1024);
@@ -1162,7 +1167,9 @@ fn invalid_bounds_rejected_with_setting_invalid() {
                 assert_eq!(obj.data.code, "setting_invalid");
                 assert_eq!(obj.data.details["key"], "connection.max_queued_write_bytes");
             }
-            other => panic!("expected Refused(setting_invalid), got {other:?}"),
+            other @ EngineLinkError::Transport(_) => {
+                panic!("expected Refused(setting_invalid), got {other:?}")
+            }
         }
     });
 }
@@ -1461,16 +1468,7 @@ fn inflight_cancellable_vs_non_cancellable_cancel_holds_slot_and_isolates_siblin
             .cancel(Some("cancel in flight".to_owned()))
             .await
             .expect("cancel in-flight");
-        match harness.engine.read_message().await {
-            Message::Notification(notif) => {
-                assert_eq!(notif.method, "$/cancel");
-                assert_eq!(
-                    RequestId::Number(notif.params.unwrap()["id"].as_i64().unwrap()),
-                    cancel_req.id
-                );
-            }
-            other => panic!("expected $/cancel for cancellable in-flight tool, got {other:?}"),
-        }
+        harness.engine.expect_cancel(&cancel_req.id).await;
         harness
             .engine
             .assert_no_message("waiter must wait until cancelled call gets its reply")
@@ -1882,6 +1880,178 @@ fn spawn_direct_call(
         )
         .await
     })
+}
+
+fn navigation_reply(request_id: &str) -> Value {
+    serde_json::to_value(Navigated {
+        response: Some(PageResponse {
+            url: "https://example.test/".to_owned(),
+            status: 200,
+            status_text: "OK".to_owned(),
+            headers: BTreeMap::new(),
+            encoding: Some("UTF-8".to_owned()),
+            request_id: request_id.to_owned(),
+            from_service_worker: false,
+            redirect_chain: Vec::new(),
+        }),
+    })
+    .expect("navigation response encodes")
+}
+
+fn supervised_navigation(
+    link: &EngineLink,
+    page: &str,
+    progress: Option<tokio::sync::mpsc::Sender<crate::engine::ProgressUpdate>>,
+) -> SupervisedEngineCall {
+    let args = page_goto_args(page, "https://example.test/", Some(json!(5000)));
+    link.start_supervised_call(
+        "page.goto",
+        args.as_object().cloned().expect("navigation arguments"),
+        TraceContext::default(),
+        progress,
+        CallMeta {
+            cancellable: true,
+            timeout_setting: Some("timeout.navigation"),
+        },
+    )
+    .expect("admit navigation")
+}
+
+#[test]
+fn supervised_cancel_before_actor_poll_frees_the_pending_slot_immediately() {
+    paused_runtime().block_on(async {
+        let tasks = TaskTracker::new();
+        let bounds = EngineLinkBounds {
+            max_pending_calls: Some(1),
+            max_queued_write_bytes: Some(1),
+        };
+        let (link, mut engine) = connect_direct_link(&tasks, 16 * 1024, bounds, Some(1)).await;
+        let first = supervised_navigation(&link, "first", None);
+        first.cancel_handle().request_cancel();
+        let next = supervised_navigation(&link, "next", None);
+        let err = poll_once(Box::pin(first.wait()))
+            .await
+            .expect("withdrawal replies before the actor runs")
+            .expect_err("withdrawn");
+        assert_eq!(err.data.code, "call_cancelled");
+        assert_eq!(err.data.details["by"], "client");
+        let request = engine.read_request().await;
+        assert_eq!(request.params.unwrap()["page_id"], "next");
+        engine
+            .assert_no_message("no cancel for an unsent call")
+            .await;
+        engine
+            .reply_ok(&request.id, navigation_reply("next-hop"))
+            .await;
+        next.wait().await.expect("replacement completes");
+        link.close().await;
+        tasks.close();
+        tasks.wait().await;
+    });
+}
+
+#[test]
+fn supervised_cancel_behind_an_active_call_answers_without_sending_a_frame() {
+    paused_runtime().block_on(async {
+        let tasks = TaskTracker::new();
+        let (link, mut engine) =
+            connect_direct_link(&tasks, 16 * 1024, EngineLinkBounds::default(), Some(1)).await;
+        let first = supervised_navigation(&link, "active", None);
+        let request = engine.read_request().await;
+        let (progress, updates) = tokio::sync::mpsc::channel(1);
+        let queued = supervised_navigation(&link, "queued", Some(progress));
+        engine.assert_no_message("one in-flight slot").await;
+        queued.cancel_handle().request_cancel();
+        let mut reply = tasks.spawn(queued.wait());
+        let err = await_handle(&mut reply, "supervised queue cancellation")
+            .await
+            .expect_err("queued call cancelled");
+        assert_eq!(err.data.code, "call_cancelled");
+        assert_eq!(err.data.details["by"], "client");
+        assert!(updates.is_closed());
+        engine
+            .reply_ok(&request.id, navigation_reply("active-hop"))
+            .await;
+        first.wait().await.expect("active call survives");
+        engine
+            .assert_no_message("queued call never reaches the wire")
+            .await;
+        link.close().await;
+        tasks.close();
+        tasks.wait().await;
+    });
+}
+
+#[test]
+fn repeated_supervised_cancel_sends_once_and_keeps_the_engine_reply_and_slot() {
+    paused_runtime().block_on(async {
+        let tasks = TaskTracker::new();
+        let (link, mut engine) =
+            connect_direct_link(&tasks, 16 * 1024, EngineLinkBounds::default(), Some(1)).await;
+        let active = supervised_navigation(&link, "active", None);
+        let request = engine.read_request().await;
+        let next = supervised_navigation(&link, "next", None);
+        let cancel = active.cancel_handle();
+        cancel.request_cancel();
+        cancel.request_cancel();
+        engine.expect_cancel(&request.id).await;
+        engine
+            .assert_no_message("no second cancel or premature dispatch")
+            .await;
+        let result = navigation_reply("retained-hop");
+        engine.reply_ok(&request.id, result.clone()).await;
+        let reply = active.wait().await.expect("engine reply wins");
+        assert_eq!(reply["response"]["request_id"], "retained-hop");
+        assert_eq!(reply, result);
+        let successor = engine.read_request().await;
+        assert_eq!(successor.params.unwrap()["page_id"], "next");
+        engine
+            .reply_ok(&successor.id, navigation_reply("next-hop"))
+            .await;
+        next.wait().await.expect("successor completes");
+        link.close().await;
+        tasks.close();
+        tasks.wait().await;
+    });
+}
+
+#[test]
+fn dropping_a_supervised_wait_after_cancellation_frees_admission_but_keeps_the_wire_slot() {
+    paused_runtime().block_on(async {
+        let tasks = TaskTracker::new();
+        let bounds = EngineLinkBounds {
+            max_pending_calls: Some(1),
+            ..EngineLinkBounds::default()
+        };
+        let (link, mut engine) = connect_direct_link(&tasks, 16 * 1024, bounds, Some(1)).await;
+        let active = supervised_navigation(&link, "active", None);
+        let request = engine.read_request().await;
+        let cancel = active.cancel_handle();
+        let mut waiting = Box::pin(active.wait());
+        assert!(poll_once(&mut waiting).await.is_none());
+        cancel.request_cancel();
+        engine.expect_cancel(&request.id).await;
+        drop(waiting);
+        engine
+            .assert_no_message("abandoning a wait does not send a second cancel")
+            .await;
+        let next = supervised_navigation(&link, "next", None);
+        engine
+            .assert_no_message("the engine still owes a reply")
+            .await;
+        engine
+            .reply_ok(&request.id, navigation_reply("abandoned-hop"))
+            .await;
+        let successor = engine.read_request().await;
+        assert_eq!(successor.params.unwrap()["page_id"], "next");
+        engine
+            .reply_ok(&successor.id, navigation_reply("next-hop"))
+            .await;
+        next.wait().await.expect("successor completes");
+        link.close().await;
+        tasks.close();
+        tasks.wait().await;
+    });
 }
 
 async fn assert_queued_bytes_overloaded(link: &EngineLink, run_id: &str, expected_bound: u64) {

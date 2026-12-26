@@ -7,6 +7,7 @@ use goodfetch_encoding::{MAX_BYTES_TO_SNIFF, content_type, declared_content_type
 use crate::archive::{
     ArchiveFormat, TAR_CONTENT_TYPE, TAR_GZ_CONTENT_TYPE, TAR_ZST_CONTENT_TYPE, ZIP_CONTENT_TYPE,
 };
+use crate::bounded_io::cfb::CFB_MAGIC;
 use crate::ebook::{
     is_supported_ebook_content_type, is_unsupported_ebook_content_type, sniff_ebook_content_type,
 };
@@ -19,8 +20,6 @@ use crate::pdf::PDF_CONTENT_TYPE;
 use crate::source::{is_supported_source_content_type, sniff_source_content_type};
 use crate::spreadsheet::{ODP_CONTENT_TYPE, ODS_CONTENT_TYPE, SpreadsheetFormat};
 use crate::word::{ODT_CONTENT_TYPE, RTF_CONTENT_TYPE, WordFormat};
-
-const CFB_MAGIC: &[u8; 8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1";
 
 /// Returns `true` when `essence` (ASCII case-insensitive MIME type without
 /// parameters) is handled by one of Goodfetch's built-in non-HTML offline

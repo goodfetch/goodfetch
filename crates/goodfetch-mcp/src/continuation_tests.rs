@@ -44,12 +44,11 @@ use crate::oauth::{
 use crate::profiles::{
     CONTINUATION_CANCEL_TOOL_NAME, CONTINUATION_READ_TOOL_NAME, ProfileName, ResolvedProfile,
 };
-use crate::projection::{
-    tools_list_wire_bytes, tools_list_wire_json, verify_zero_inline_base64_in_json,
-};
+use crate::projection::{tools_list_wire_bytes, verify_zero_inline_base64_in_json};
 use crate::resources::ResourceStore;
 use crate::server::{McpServer, ServerOptions};
 use crate::sync::{AtomicUsize, Mutex, Ordering};
+use crate::tests::{BROWSER_CAP, CRAWL_CAP, FULL_CAP, ToolsListCap};
 use crate::transports;
 
 fn test_runtime() -> tokio::runtime::Runtime {
@@ -179,30 +178,20 @@ where
     (client, tasks)
 }
 
-fn assert_profile_within_caps(
-    product: Product,
-    profile_name: ProfileName,
-    max_bytes: usize,
-    max_tokens: usize,
-) {
-    let resolved = ResolvedProfile::for_product(product, profile_name).with_continuation();
-    let tools = resolved.list_tools();
-    let wire_json = tools_list_wire_json(&tools);
-    let wire_bytes = wire_json.len();
-    assert_eq!(tools_list_wire_bytes(&tools), wire_bytes);
-    let tokens = tiktoken_rs::o200k_base_singleton()
-        .encode_ordinary(&wire_json)
-        .len();
-    assert!(
-        wire_bytes <= max_bytes,
-        "{product:?}/{} with continuation exceeded byte cap: {wire_bytes} > {max_bytes}",
-        profile_name.as_str()
-    );
-    assert!(
-        tokens <= max_tokens,
-        "{product:?}/{} with continuation exceeded o200k token cap: {tokens} > {max_tokens}",
-        profile_name.as_str()
-    );
+#[test]
+fn browser_tools_list_with_continuation_stays_within_ceilings() {
+    assert_profile_within_caps(&BROWSER_CAP);
+}
+
+#[test]
+fn crawl_tools_list_with_continuation_stays_within_ceilings() {
+    assert_profile_within_caps(&CRAWL_CAP);
+}
+
+fn assert_profile_within_caps(cap: &ToolsListCap) {
+    let tools = cap.resolve().with_continuation().list_tools();
+    cap.check(&tools)
+        .expect("continuation fits the profile budget");
     assert!(
         tools
             .iter()
@@ -357,9 +346,7 @@ fn disabled_by_default_adds_zero_tools_and_refuses_before_engine() {
 #[test]
 fn enabled_discovery_schemas_and_tools_list_caps_stay_within_ceilings() {
     // 1. Enforced wire-byte and o200k_base token ceilings stay respected even with continuation enabled (AV 6).
-    assert_profile_within_caps(Product::Collie, ProfileName::Browser, 143_000, 36_000);
-    assert_profile_within_caps(Product::Foxhound, ProfileName::Crawl, 172_000, 44_000);
-    assert_profile_within_caps(Product::Foxhound, ProfileName::Full, 253_000, 64_000);
+    assert_profile_within_caps(&FULL_CAP);
 
     // 2. Profiles with zero eligible operations (`run`, `data`) remain untouched.
     let run_plain = ResolvedProfile::for_product(Product::Collie, ProfileName::Run);
@@ -1790,11 +1777,7 @@ fn http_two_sessions_isolation_stateless_oauth_revocation_and_shared_link_progre
             let _ = bound_launch.serve().await;
         });
 
-        #[expect(
-            deprecated,
-            reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
-        )]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::oauth::ring_provider().install_default();
         #[expect(
             clippy::disallowed_methods,
             reason = "in-process HTTP transport test uses reqwest client against loopback BoundHttpServer"

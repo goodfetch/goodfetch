@@ -41,7 +41,6 @@ use crate::throughput::DEFAULT_WRITE_TIMEOUT;
 
 /// Errors returned by [`PluginSink`] before mapping to [`Failure`].
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum PluginSinkError {
     /// A typed engine/protocol failure from calling the Plugin or SDK handler
     /// (`sink_handler_failed`, `sink_unavailable`, `deadline_exceeded`,

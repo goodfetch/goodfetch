@@ -29,10 +29,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::Driving;
 use crate::browser_run::BrowserRun;
+use crate::egress_relay::authority::Authority;
 use goodfetch_cdp::{CommandLog, Connection};
 use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::browser_cache::{
@@ -187,6 +189,31 @@ impl Window {
     }
 }
 
+/// The pool's configuration for a local browser, shared across launch attempts.
+/// Each attempt starts its tasks on the browser's child owner (ADR 0146).
+pub(crate) struct LocalBrowserConfig {
+    pub(crate) run: Arc<BrowserRun>,
+    pub(crate) launcher: Launcher,
+    pub(crate) home: Home,
+    pub(crate) pins: Arc<Pins>,
+    pub(crate) number: u64,
+    pub(crate) window: Window,
+    pub(crate) mode: LaunchMode,
+    /// The egress relay's certificate authority, which it trusts.
+    pub(crate) authority: Option<Arc<Authority>>,
+    /// Whether this dedicated browser enables Global Privacy Control
+    /// (`GlobalPrivacyControlApi` + `Browser.setGlobalPrivacyControl`,
+    /// ADR 0048, issue 758).
+    pub(crate) gpc: bool,
+    /// When this dedicated browser launches on a user's Profile directory in
+    /// place (ADR 0056, ticket #737).
+    pub(crate) profile: Option<crate::profile_directory::ProfileDirectory>,
+    /// When this dedicated browser launches with a Session-specific
+    /// `--user-agent` template (refreshed to the browser's version at launch)
+    /// so shared and service workers match its `basic` identity (#4001).
+    pub(crate) user_agent: Option<String>,
+}
+
 /// The executable of Chrome for Testing's build for `platform`, its
 /// headless shell when `shell`, in the folder its archive unpacks to.
 fn executable_in(files: &Path, platform: BuildPlatform, shell: bool) -> Option<PathBuf> {
@@ -265,7 +292,9 @@ fn launch_accept_language(headless_shell: bool, host_lang: Option<&str>) -> Opti
 /// or hashing the whole tree.
 pub(crate) async fn is_installed(
     on: &RunIdentity,
-    (launcher, home, pins): (&Launcher, &Home, &Pins),
+    launcher: &Launcher,
+    home: &Home,
+    pins: &Pins,
 ) -> bool {
     if on.is_strict_http() {
         return false;
@@ -339,6 +368,26 @@ fn browser_cache(on: &RunIdentity, home: &Home) -> BrowserCache {
     .with_work(on.metrics().counted_work().clone())
 }
 
+/// A resolved browser build. Only a pinned build holds a cache lock and
+/// can supply a major version without running the executable.
+struct Executable {
+    path: PathBuf,
+    held: Option<HeldArtifact>,
+    kind: &'static str,
+    pinned_major: Option<u32>,
+}
+
+impl Executable {
+    fn installed(path: PathBuf, kind: &'static str) -> Self {
+        Self {
+            path,
+            held: None,
+            kind,
+            pinned_major: None,
+        }
+    }
+}
+
 /// The browser's executable, the build it holds while it runs, and its
 /// kind, as `goodfetch.browser.running`'s `browser` label names it: the
 /// pinned release's headless shell under `browser.headless_shell`, which
@@ -347,12 +396,18 @@ fn browser_cache(on: &RunIdentity, home: &Home) -> BrowserCache {
 /// (ADR 0056; ticket #737). Its blocking work runs on `on`'s owner, the
 /// browser's.
 async fn executable(
-    (run, on): (&BrowserRun, &RunIdentity),
-    (home, pins): (&Home, &Pins),
+    config: &LocalBrowserConfig,
+    on: &RunIdentity,
     shell: Option<SettingsLayer>,
-    profile: Option<&crate::profile_directory::ProfileDirectory>,
-) -> Result<(PathBuf, Option<HeldArtifact>, &'static str, Option<u32>), CallError> {
+) -> Result<Executable, CallError> {
     use goodfetch_protocol::settings::session_source::BrowserName;
+    let LocalBrowserConfig {
+        run,
+        home,
+        pins,
+        profile,
+        ..
+    } = config;
     if let Some(profile) = profile
         && matches!(
             profile.browser,
@@ -365,7 +420,7 @@ async fn executable(
             .owner()
             .blocking(move || resolve_installed_executable(browser, &roots))
             .await?;
-        return Ok((path, None, browser.as_str(), None));
+        return Ok(Executable::installed(path, browser.as_str()));
     }
     let choice = get_or_default::<Option<&str>>(
         on.settings().map(RunSettings::resolved),
@@ -409,7 +464,12 @@ async fn executable(
             let files = prepared.artifact.files();
             let executable = executable_in(&files, platform, shell.is_some())
                 .ok_or_else(|| launch_failed(&files, None, "no executable for this platform"))?;
-            Ok((executable, Some(prepared.artifact), kind, major))
+            Ok(Executable {
+                path: executable,
+                held: Some(prepared.artifact),
+                kind,
+                pinned_major: major,
+            })
         }
         BrowserSource::Installed { candidates, notice } => {
             if let Some(layer) = shell {
@@ -426,7 +486,7 @@ async fn executable(
             )
             .await
             .map_err(|error| error.to_call_error())?;
-            Ok((path, None, "chromium", None))
+            Ok(Executable::installed(path, "chromium"))
         }
     }
 }
@@ -461,32 +521,29 @@ async fn probe_browser_major(executable: &Path, clock: &Clock) -> Option<u32> {
 /// shared and service workers read one `navigator.userAgent` with no
 /// `HeadlessChrome` (#4001, #3297): a Session's custom identity user agent
 /// (refreshed to the launched browser's major version) when one is requested,
-/// else the host's reduced window user agent for `kind` on any headless launch
+/// else the host's reduced window user agent for the build on any headless launch
 /// (full build or `chrome-headless-shell`).
 async fn launch_user_agent(
-    (executable, kind, pinned_major): (&Path, &str, Option<u32>),
+    executable: &Executable,
     clock: &Clock,
     headless: bool,
     custom_user_agent: Option<&str>,
 ) -> Option<String> {
-    if let Some(template) = custom_user_agent.filter(|text| !text.trim().is_empty()) {
-        let major = match pinned_major {
-            Some(major) => Some(major),
-            None => probe_browser_major(executable, clock).await,
-        };
-        return Some(major.map_or_else(
+    let custom = custom_user_agent.filter(|text| !text.trim().is_empty());
+    if !headless && custom.is_none() {
+        return None;
+    }
+    let major = match executable.pinned_major {
+        Some(major) => Some(major),
+        None => probe_browser_major(&executable.path, clock).await,
+    };
+    match custom {
+        Some(template) => Some(major.map_or_else(
             || template.to_owned(),
             |major| goodfetch_identity_profile::refresh_chromium_user_agent(template, major),
-        ));
+        )),
+        None => major.map(|major| arguments::host_window_user_agent_for(executable.kind, major)),
     }
-    if headless {
-        let major = match pinned_major {
-            Some(major) => Some(major),
-            None => probe_browser_major(executable, clock).await,
-        };
-        return major.map(|major| arguments::host_window_user_agent_for(kind, major));
-    }
-    None
 }
 
 fn notice_of(notice: Option<PlatformNotice>) {
@@ -538,15 +595,13 @@ fn exit_of(status: std::process::ExitStatus) -> BrowserExit {
     }
 }
 
-/// Launches a browser of the Run from the Browser cache of `home`, under
-/// the Run's settings, on the Browser data folder numbered `number` in the Run's
-/// folder, trusting `relay_authority`, the egress relay's key hash, when the Run has one,
-/// showing its pages as `window` says: in a window, on Linux where the
-/// engine's environment names no display server, on a virtual display of
-/// its own, stopped once the browser exited;
-/// its supervision and its blocking work are tasks of `on`'s owner, the
-/// browser's (ADR 0146), and `stopping`, cancelled when that owner is,
-/// closes it. A scripted `launcher` hands its browser on instead.
+/// Launches a browser with the pool's cache, build, window and relay trust.
+/// A local process uses its numbered data folder or the in-place profile.
+/// Headful launches without a display server on Linux get a virtual display
+/// of their own, stopped once the browser exits. A loopback endpoint instead
+/// supplies the browser over WebSocket.
+/// Supervision and blocking work run on `on`'s owner, the browser's
+/// (ADR 0146). Cancelling `stopping` closes the browser.
 ///
 /// # Errors
 ///
@@ -570,29 +625,21 @@ fn exit_of(status: std::process::ExitStatus) -> BrowserExit {
 /// Dropping the future before the browser started leaves no process; after,
 /// the stop of the browser's owner closes it.
 pub(crate) async fn launch(
-    (run, on): (&BrowserRun, &RunIdentity),
-    (launcher, home, pins): (&Launcher, &Home, &Pins),
-    (number, window, mode, relay_authority, gpc_feature, profile, custom_user_agent): (
-        u64,
-        Window,
-        LaunchMode,
-        Option<&str>,
-        bool,
-        Option<&crate::profile_directory::ProfileDirectory>,
-        Option<&str>,
-    ),
+    config: &LocalBrowserConfig,
+    on: &RunIdentity,
     stopping: CancellationToken,
 ) -> Result<Launched, CallError> {
+    let run = &config.run;
     if on.is_strict_http() || run.identity.is_strict_http() {
         return Err(goodfetch_engine::run::strict_http_browser_required(
             "browser.launch",
         ));
     }
-    if let Launcher::CdpEndpoint(endpoint) = launcher {
-        return launch_cdp_endpoint((run, on), (endpoint, home, pins), window, stopping).await;
+    if let Launcher::CdpEndpoint(endpoint) = &config.launcher {
+        return launch_cdp_endpoint(config, on, endpoint, stopping).await;
     }
     let settings = run.identity.settings().map(RunSettings::resolved);
-    let headless = window == Window::Headless;
+    let headless = config.window == Window::Headless;
     let shell = headless_shell_layer(settings);
     if let Some(refusal) =
         gui_session::refusal(shell.is_some(), headless, gui_session::graphic_access)
@@ -601,37 +648,34 @@ pub(crate) async fn launch(
     }
     let sandbox = get_or_default(settings, &SECURITY_BROWSER_SANDBOX);
     let probed = check_sandbox_probe(run, on, sandbox).await?;
-    let (executable, held, kind, pinned_major) =
-        executable((run, on), (home, pins), shell, profile).await?;
-    let data_folder = prepare_data_folder(run, on, number, profile, &executable).await?;
+    let executable = executable(config, on, shell).await?;
+    let profile = config.profile.as_ref();
+    let data_folder =
+        prepare_data_folder(run, on, config.number, profile, &executable.path).await?;
     let remove_data_folder = profile.is_none().then(|| data_folder.clone());
-    let user_agent = launch_user_agent(
-        (&executable, kind, pinned_major),
-        &on.clock(),
-        headless,
-        custom_user_agent,
-    )
-    .await;
-    let accept_language = launch_accept_language(shell.is_some(), run.engine.host_lang());
-    let (arguments, environment) = command_line(
+    let command = browser_command(
+        config,
         on,
-        settings,
+        &executable,
         &data_folder,
-        (
-            headless,
-            shell.is_some(),
-            user_agent.as_deref(),
-            accept_language.as_deref(),
-            mode,
-        ),
-        (sandbox, gpc_feature),
-        relay_authority,
-        profile,
+        settings,
+        sandbox,
+        shell.is_some(),
     )
     .await;
-    let command = browser_command(&executable, &arguments, environment);
-    let (connection, driver, mut child, display) =
-        start_browser(run, on, command, &executable, !headless && shell.is_none()).await?;
+    let StartedBrowser {
+        connection,
+        driver,
+        process: mut child,
+        display,
+    } = start_browser(
+        run,
+        on,
+        command,
+        &executable.path,
+        !headless && shell.is_none(),
+    )
+    .await?;
     let process = child.child.id();
     // Under AppArmor's restriction, the label the browser started under
     // says whether its sandbox can start: one the restriction holds is
@@ -641,34 +685,28 @@ pub(crate) async fn launch(
     {
         let _ = child.child.start_kill();
         let _ = child.child.wait().await;
-        drop((connection, driver, child, held));
+        drop((connection, driver, child, executable.held));
         stop_display(display, &on.clock()).await;
-        return Err(sandbox_probe::apparmor_refusal(&executable, &label));
+        return Err(sandbox_probe::apparmor_refusal(&executable.path, &label));
     }
-    let (exits, exit) = watch::channel(None);
-    let released = CancellationToken::new();
-    on.spawn(supervise(Supervised {
-        on: on.clone(),
-        stopping,
-        process: child,
-        connection: connection.clone(),
-        driver,
-        exits,
-        held,
+    let supervisor = Supervised::new(on, stopping, connection, driver, executable.held);
+    let launched = supervisor.launched(executable.path, config.window, shell.is_some(), process);
+    on.spawn(supervise(
+        supervisor,
+        child,
         display,
         remove_data_folder,
-        running: run.identity.metrics().browser_running(kind),
-        released: released.clone(),
-    }));
-    Ok(Launched {
-        connection,
-        exit,
-        executable,
-        headless,
-        headless_shell: shell.is_some(),
-        process,
-        released,
-    })
+        run.identity.metrics().browser_running(executable.kind),
+    ));
+    Ok(launched)
+}
+
+/// Resources to shut down together if the post-launch sandbox check fails.
+struct StartedBrowser {
+    connection: Connection,
+    driver: Driving,
+    process: Process,
+    display: Option<Display>,
 }
 
 /// Starts the browser process, stopping `display` on startup failure.
@@ -678,7 +716,7 @@ async fn start_browser(
     mut command: Command,
     executable: &Path,
     need_display: bool,
-) -> Result<(Connection, Driving, Process, Option<Display>), CallError> {
+) -> Result<StartedBrowser, CallError> {
     let log = command_log(run, executable).await?;
     let display = display_for(run, &on.clock(), need_display).await?;
     if let Some(display) = &display {
@@ -694,7 +732,12 @@ async fn start_browser(
     )
     .await;
     match started {
-        Ok((connection, driver, child)) => Ok((connection, driver, child, display)),
+        Ok((connection, driver, process)) => Ok(StartedBrowser {
+            connection,
+            driver,
+            process,
+            display,
+        }),
         Err(error) => {
             stop_display(display, &on.clock()).await;
             Err(
@@ -851,11 +894,14 @@ async fn check_sandbox_probe(
 /// `browser_launch_failed` when `endpoint.url()` is not a loopback `ws://`
 /// address, refuses the connection, or the Run trace's CDP log cannot start.
 async fn launch_cdp_endpoint(
-    (run, on): (&BrowserRun, &RunIdentity),
-    (endpoint, home, pins): (&CdpEndpoint, &Home, &Pins),
-    window: Window,
+    config: &LocalBrowserConfig,
+    on: &RunIdentity,
+    endpoint: &CdpEndpoint,
     stopping: CancellationToken,
 ) -> Result<Launched, CallError> {
+    let LocalBrowserConfig {
+        run, home, pins, ..
+    } = config;
     let held = if let Some(pinned) = pins
         .for_platform(None)
         .find(|artifact| artifact.id.kind == ArtifactKind::Browser)
@@ -889,23 +935,15 @@ async fn launch_cdp_endpoint(
         hook,
         stop_transport.clone(),
     );
-    let (exits, exit) = watch::channel(None);
-    let released = CancellationToken::new();
-    on.spawn(supervise_cdp_endpoint(
-        on.clone(),
-        (connection.clone(), driver, bridge, stop_transport),
-        stopping,
-        (exits, released.clone(), held),
-    ));
-    Ok(Launched {
-        connection,
-        exit,
-        executable: executable.to_path_buf(),
-        headless: window == Window::Headless,
-        headless_shell: false,
-        process: endpoint.process(),
-        released,
-    })
+    let supervisor = Supervised::new(on, stopping, connection, driver, held);
+    let launched = supervisor.launched(
+        executable.to_path_buf(),
+        config.window,
+        false,
+        endpoint.process(),
+    );
+    on.spawn(supervise_cdp_endpoint(supervisor, bridge, stop_transport));
+    Ok(launched)
 }
 
 /// Runs a loopback CDP endpoint's connection and WebSocket bridge until either
@@ -914,20 +952,19 @@ async fn launch_cdp_endpoint(
 /// always closed and drained (issue 2594), reports how it ended, and releases
 /// it.
 async fn supervise_cdp_endpoint(
-    on: RunIdentity,
-    (connection, driver, bridge, stop_transport): (
-        Connection,
-        Driving,
-        Pin<Box<dyn Future<Output = ()> + Send>>,
-        CancellationToken,
-    ),
-    stopping: CancellationToken,
-    (exits, released, held): (
-        watch::Sender<Option<BrowserExit>>,
-        CancellationToken,
-        Option<HeldArtifact>,
-    ),
+    supervisor: Supervised,
+    bridge: Pin<Box<dyn Future<Output = ()> + Send>>,
+    stop_transport: CancellationToken,
 ) {
+    let Supervised {
+        on,
+        stopping,
+        connection,
+        driver,
+        exits,
+        held,
+        released,
+    } = supervisor;
     let close = Deadline::of_resolved(on.settings().map(RunSettings::resolved), &TIMEOUT_CLOSE);
     let closed = async {
         stopping.cancelled().await;
@@ -988,24 +1025,28 @@ async fn write_preferences(on: &RunIdentity, data_folder: &Path) -> std::io::Res
         .await
 }
 
-/// The browser's command line under the Run's `settings`, on `data_folder`,
-/// and the variables it starts with beside the engine's own; the warnings
-/// of a degraded launch are logged.
-async fn command_line(
+/// Build the process command from the Run's settings and the resolved build.
+/// Log degraded launch warnings and close the standard streams. Use `/tmp`
+/// when the temporary folder is too deep for Chromium's socket.
+async fn browser_command(
+    config: &LocalBrowserConfig,
     on: &RunIdentity,
-    settings: Option<&Resolved>,
+    executable: &Executable,
     data_folder: &Path,
-    (headless, headless_shell, user_agent, accept_language, mode): (
-        bool,
-        bool,
-        Option<&str>,
-        Option<&str>,
-        LaunchMode,
-    ),
-    (sandbox, gpc_feature): (bool, bool),
-    relay_authority: Option<&str>,
-    profile: Option<&crate::profile_directory::ProfileDirectory>,
-) -> (Vec<String>, &'static [(&'static str, &'static str)]) {
+    settings: Option<&Resolved>,
+    sandbox: bool,
+    headless_shell: bool,
+) -> Command {
+    let headless = config.window == Window::Headless;
+    let user_agent = launch_user_agent(
+        executable,
+        &on.clock(),
+        headless,
+        config.user_agent.as_deref(),
+    )
+    .await;
+    let accept_language = launch_accept_language(headless_shell, config.run.engine.host_lang());
+    let profile = config.profile.as_ref();
     let strict_replay = on.is_strict_replay();
     let resolve = if strict_replay {
         HostMapping::default()
@@ -1028,14 +1069,14 @@ async fn command_line(
         data_folder,
         headless,
         headless_shell,
-        user_agent,
-        accept_language,
+        user_agent: user_agent.as_deref(),
+        accept_language: accept_language.as_deref(),
         resolve: &resolve,
         shared_memory: shared_memory(on).await,
         proxy_script: proxy_script.as_deref(),
         sandbox,
-        relay_authority,
-        gpc: if gpc_feature {
+        relay_authority: config.authority.as_deref().map(Authority::spki_sha256),
+        gpc: if config.gpc {
             arguments::GlobalPrivacyControl::On
         } else {
             arguments::GlobalPrivacyControl::Off
@@ -1046,7 +1087,7 @@ async fn command_line(
             },
             None => arguments::ProfileMode::Fresh,
         },
-        mode,
+        mode: config.mode,
         strict_replay: if strict_replay {
             arguments::StrictReplay::On
         } else {
@@ -1056,7 +1097,19 @@ async fn command_line(
     for warning in &built.warnings {
         tracing::warn!(%warning, "the Run's browser launches degraded");
     }
-    (built.command_line, built.environment)
+    let mut command = Command::new(&executable.path);
+    command
+        .args(built.command_line)
+        .envs(built.environment.iter().copied())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let temporary = std::env::temp_dir();
+    let browsers = transport::temporary_folder_for_sockets(&temporary, CHROMIUM_SOCKET.len());
+    if browsers != temporary {
+        command.env("TMPDIR", browsers);
+    }
+    command
 }
 
 async fn prepare_data_folder(
@@ -1078,29 +1131,6 @@ async fn prepare_data_folder(
         .await
         .map_err(|error| launch_failed(executable, None, &error.to_string()))?;
     Ok(data_folder)
-}
-
-/// The command that starts `executable` with `arguments` and
-/// `environment`, its standard streams closed. A temporary folder too deep
-/// for Chromium's socket is replaced by `/tmp`, where it fits.
-fn browser_command(
-    executable: &Path,
-    arguments: &[String],
-    environment: &[(&str, &str)],
-) -> Command {
-    let mut command = Command::new(executable);
-    command
-        .args(arguments)
-        .envs(environment.iter().copied())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let temporary = std::env::temp_dir();
-    let browsers = transport::temporary_folder_for_sockets(&temporary, CHROMIUM_SOCKET.len());
-    if browsers != temporary {
-        command.env("TMPDIR", browsers);
-    }
-    command
 }
 
 /// The size of `/dev/shm`, where Linux mounts one of its own.
@@ -1426,8 +1456,6 @@ struct Supervised {
     /// Cancelled when the browser's owner is: its Run stops or the pool
     /// closes the browser.
     stopping: CancellationToken,
-    /// Its process.
-    process: Process,
     /// Its connection, through which it is asked to close.
     connection: Connection,
     /// The connection's driver, which the supervisor runs.
@@ -1436,33 +1464,66 @@ struct Supervised {
     exits: watch::Sender<Option<BrowserExit>>,
     /// The build it runs, held until it exits.
     held: Option<HeldArtifact>,
-    /// The virtual display it shows its window on, if it needs one,
-    /// stopped once it exited.
-    display: Option<Display>,
-    /// Its ephemeral Browser data folder, removed once it exited (`None` for
-    /// an in-place `profile_directory` launch, whose directory must stay intact).
-    remove_data_folder: Option<PathBuf>,
-    /// Its count among the running browsers.
-    running: Counted,
-    /// Cancelled once it exited and its data folder is gone.
+    /// Cancelled once the browser and any ephemeral data folder are gone.
     released: CancellationToken,
+}
+
+impl Supervised {
+    fn new(
+        on: &RunIdentity,
+        stopping: CancellationToken,
+        connection: Connection,
+        driver: Driving,
+        held: Option<HeldArtifact>,
+    ) -> Self {
+        Self {
+            on: on.clone(),
+            stopping,
+            connection,
+            driver,
+            exits: watch::Sender::new(None),
+            held,
+            released: CancellationToken::new(),
+        }
+    }
+
+    /// Subscribe before spawning either supervisor so a fast exit is observed.
+    fn launched(
+        &self,
+        executable: PathBuf,
+        window: Window,
+        headless_shell: bool,
+        process: Option<u32>,
+    ) -> Launched {
+        Launched {
+            connection: self.connection.clone(),
+            exit: self.exits.subscribe(),
+            executable,
+            headless: window == Window::Headless,
+            headless_shell,
+            process,
+            released: self.released.clone(),
+        }
+    }
 }
 
 /// Runs the browser's connection, waits for its process to exit or for
 /// `stopping`, closes it then, within the Run's `timeout.close`, after
 /// which it is killed, and releases its build and data folder.
-async fn supervise(supervised: Supervised) {
+async fn supervise(
+    supervised: Supervised,
+    process: Process,
+    display: Option<Display>,
+    remove_data_folder: Option<PathBuf>,
+    running: Counted,
+) {
     let Supervised {
         on,
         stopping,
-        process,
         connection,
         driver,
         exits,
         held,
-        display,
-        remove_data_folder,
-        running,
         released,
     } = supervised;
     let Process {
@@ -1527,22 +1588,21 @@ async fn supervise(supervised: Supervised) {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
     use std::time::Duration;
 
     use goodfetch_cdp::Failure;
     use goodfetch_counted_work::CountedWork;
     use goodfetch_test_support::{CdpPipeAction, CertifiedFakeCdp, CertifiedFakeCdpWs, TestEnv};
     use serde_json::json;
-    use tokio::sync::watch;
     use tokio_util::sync::CancellationToken;
 
     use goodfetch_engine::browser_cache::INSTALLED_BROWSER_LINK;
 
     use super::{
-        BrowserChoice, CdpEndpoint, Launcher, Probed, arguments, confirm_apparmor_held_label_with,
-        installed_browser, installed_browser_candidates, is_installed, launch_accept_language,
-        launch_user_agent, parse_major_version, supervise_cdp_endpoint,
+        BrowserChoice, CdpEndpoint, Executable, Launcher, Probed, Supervised, arguments,
+        confirm_apparmor_held_label_with, installed_browser, installed_browser_candidates,
+        is_installed, launch_accept_language, launch_user_agent, parse_major_version,
+        supervise_cdp_endpoint,
     };
     use crate::cdp::borrowed;
     use crate::live_run::LiveRun;
@@ -1588,17 +1648,18 @@ mod tests {
                 std::sync::Arc::new(|| {}),
                 stop_transport.clone(),
             );
-            let (exits, _exit) = watch::channel(None);
-            let released = CancellationToken::new();
+            let supervisor = Supervised::new(
+                &live.run.identity,
+                stopping,
+                connection.clone(),
+                driver,
+                None,
+            );
+            let released = supervisor.released.clone();
 
             let ((), (), result) = tokio::join!(
                 served,
-                supervise_cdp_endpoint(
-                    live.run.identity.clone(),
-                    (connection.clone(), driver, bridge, stop_transport),
-                    stopping,
-                    (exits, released.clone(), None),
-                ),
+                supervise_cdp_endpoint(supervisor, bridge, stop_transport),
                 async move {
                     let res = connection
                         .send_raw("Page.enable", None, json!({}), Duration::from_secs(10))
@@ -1643,7 +1704,7 @@ mod tests {
                     },
                     artifacts: Vec::new(),
                 };
-                let installed = is_installed(&live.run.identity, (&remote, &home, &pins)).await;
+                let installed = is_installed(&live.run.identity, &remote, &home, &pins).await;
                 let connect_err =
                     borrowed::open_local_ws("ws://192.0.2.1:9222/devtools/browser/fake")
                         .await
@@ -1683,11 +1744,16 @@ mod tests {
             .enable_all()
             .build()
             .expect("invariant: runtime starts");
-        let missing = Path::new("/nonexistent/chrome");
+        let build = |kind| Executable {
+            path: "/nonexistent/chrome".into(),
+            held: None,
+            kind,
+            pinned_major: Some(156),
+        };
         let clock = goodfetch_engine::clock::Clock::system();
         rt.block_on(async {
             let headless = launch_user_agent(
-                (missing, "chrome_for_testing", Some(156)),
+                &build("chrome_for_testing"),
                 &clock,
                 true,
                 None,
@@ -1695,7 +1761,7 @@ mod tests {
             .await;
             assert_eq!(headless, Some(arguments::host_window_user_agent(156)));
             let headless_edge = launch_user_agent(
-                (missing, "edge", Some(156)),
+                &build("edge"),
                 &clock,
                 true,
                 None,
@@ -1710,7 +1776,7 @@ mod tests {
             );
             assert_eq!(
                 launch_user_agent(
-                    (missing, "chrome_headless_shell", Some(156)),
+                    &build("chrome_headless_shell"),
                     &clock,
                     true,
                     None,
@@ -1720,7 +1786,7 @@ mod tests {
             );
             assert_eq!(
                 launch_user_agent(
-                    (missing, "chrome_for_testing", Some(156)),
+                    &build("chrome_for_testing"),
                     &clock,
                     false,
                     None,
@@ -1730,7 +1796,7 @@ mod tests {
             );
             assert_eq!(
                 launch_user_agent(
-                    (missing, "chrome_for_testing", Some(156)),
+                    &build("chrome_for_testing"),
                     &clock,
                     false,
                     Some("   "),
@@ -1740,7 +1806,7 @@ mod tests {
             );
             assert_eq!(
                 launch_user_agent(
-                    (missing, "chrome_for_testing", Some(156)),
+                    &build("chrome_for_testing"),
                     &clock,
                     true,
                     Some(""),
@@ -1749,7 +1815,7 @@ mod tests {
                 Some(arguments::host_window_user_agent(156))
             );
             let custom = launch_user_agent(
-                (missing, "chrome_for_testing", Some(156)),
+                &build("chrome_for_testing"),
                 &clock,
                 false,
                 Some(

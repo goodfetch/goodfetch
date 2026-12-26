@@ -197,13 +197,9 @@ fn render_source_kind(
                 metadata: Metadata {
                     title: parsed_md.title,
                     description: parsed_md.description,
-                    canonical: None,
                     lang: parsed_md.lang,
-                    open_graph: Vec::new(),
-                    twitter: Vec::new(),
-                    json_ld: Vec::new(),
-                    microdata: Vec::new(),
                     meta,
+                    ..Metadata::default()
                 },
                 neutralized_references: parsed_md.neutralized_references,
             }
@@ -217,15 +213,8 @@ fn render_source_kind(
                 text: normalized.to_owned(),
                 markdown: normalized.to_owned(),
                 metadata: Metadata {
-                    title: None,
-                    description: None,
-                    canonical: None,
-                    lang: None,
-                    open_graph: Vec::new(),
-                    twitter: Vec::new(),
-                    json_ld: Vec::new(),
-                    microdata: Vec::new(),
                     meta,
+                    ..Metadata::default()
                 },
                 neutralized_references: 0,
             }
@@ -244,15 +233,8 @@ fn render_source_kind(
                 text: normalized.to_owned(),
                 markdown: fenced_md,
                 metadata: Metadata {
-                    title: None,
-                    description: None,
-                    canonical: None,
-                    lang: None,
-                    open_graph: Vec::new(),
-                    twitter: Vec::new(),
-                    json_ld: Vec::new(),
-                    microdata: Vec::new(),
                     meta,
+                    ..Metadata::default()
                 },
                 neutralized_references: 0,
             }

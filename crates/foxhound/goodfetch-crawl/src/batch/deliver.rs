@@ -7,16 +7,13 @@ use goodfetch_engine::run::{run_error, through_owner};
 use goodfetch_engine::runs::RunError;
 use goodfetch_engine::{CallContext, CallError, Handler};
 use goodfetch_protocol::foxhound::batch::{
-    BATCH_DEFAULT_MAX_BYTES, BATCH_DEFAULT_PAGE_LIMIT, BATCH_DELIVER, BATCH_MAX_PAGE_LIMIT,
-    BatchDeliverParams, BatchDeliveriesPage, BatchDeliveryItem, CURSOR_INVALID,
-    CursorInvalidDetails, DeliveryCursor,
+    BATCH_DELIVER, BatchDeliverParams, BatchDeliveriesPage, BatchDeliveryItem,
 };
-use goodfetch_protocol::jsonrpc::ProtocolFailure;
-use goodfetch_protocol::run::RunId;
 
+use super::{PageCaps, cursor_invalid_error};
 use crate::batch_ledger::{
-    CallerAuthority, CursorRejection, StoredDeliveryRow, authorize_batch, encode_cursor,
-    read_deliveries_after, read_meta, verify_cursor,
+    CallerAuthority, StoredDeliveryRow, authorize_batch, encode_cursor, read_deliveries_after,
+    read_meta, verify_cursor,
 };
 
 /// Returns the RPC handler for `batch.deliver`.
@@ -24,46 +21,11 @@ pub(crate) fn handler() -> Handler {
     Handler::new(&BATCH_DELIVER, deliver)
 }
 
-pub(super) fn validate_page_caps(
-    limit: Option<u32>,
-    max_bytes: Option<u64>,
-) -> Result<(u32, u64), CallError> {
-    let limit = limit.unwrap_or(BATCH_DEFAULT_PAGE_LIMIT);
-    if limit == 0 || limit > BATCH_MAX_PAGE_LIMIT {
-        return Err(CallError::protocol(
-            ProtocolFailure::InvalidParams,
-            format!("`limit` must be between 1 and {BATCH_MAX_PAGE_LIMIT} (got {limit})."),
-        ));
-    }
-    let max_bytes = max_bytes.unwrap_or(BATCH_DEFAULT_MAX_BYTES);
-    if max_bytes == 0 {
-        return Err(CallError::protocol(
-            ProtocolFailure::InvalidParams,
-            "`max_bytes` must be at least 1.".to_owned(),
-        ));
-    }
-    Ok((limit, max_bytes))
-}
-
-pub(super) fn cursor_invalid_error(run_id: &RunId, rejection: CursorRejection) -> CallError {
-    CallError::new(
-        &CURSOR_INVALID,
-        format!(
-            "Delivery cursor rejected for batch `{run_id}`: {}",
-            rejection.reason
-        ),
-        &CursorInvalidDetails {
-            run_id: run_id.clone(),
-            reason: rejection.reason,
-        },
-    )
-}
-
 async fn deliver(
     params: BatchDeliverParams,
     context: CallContext,
 ) -> Result<BatchDeliveriesPage, CallError> {
-    let (limit, max_bytes) = validate_page_caps(params.limit, params.max_bytes)?;
+    let caps = PageCaps::new(params.limit, params.max_bytes)?;
     if let Some(answer) = through_owner(&context, &BATCH_DELIVER, &params.run_id, &params).await? {
         return Ok(answer);
     }
@@ -97,7 +59,7 @@ async fn deliver(
         .await
         .map_err(failed)??;
 
-    let fetch_limit = limit.saturating_add(1);
+    let fetch_limit = caps.fetch_limit();
     let mut last_cursor = params.after;
     loop {
         context.check_authority()?;
@@ -119,7 +81,17 @@ async fn deliver(
             .await
             .map_err(failed)??;
 
-        let (items, has_more) = pack_delivery_page(&params.run_id, rows, limit, max_bytes);
+        let (items, has_more) = caps.pack(rows.into_iter().map(|row| BatchDeliveryItem {
+            delivery_seq: row.delivery_seq,
+            cursor: encode_cursor(&params.run_id, row.delivery_seq, &row.chain_digest),
+            position: row.position,
+            input_url: row.input_url,
+            kind: row.kind,
+            correlation: row.correlation,
+            attempt_superseded: row.attempt_superseded,
+            outcome: row.outcome,
+            record_refs: row.record_refs,
+        }));
         if let Some(last) = items.last() {
             last_cursor = Some(last.cursor.clone());
         }
@@ -133,48 +105,4 @@ async fn deliver(
         }
         reader.changed().await;
     }
-}
-
-fn pack_delivery_page(
-    run_id: &RunId,
-    rows: Vec<StoredDeliveryRow>,
-    limit: u32,
-    max_bytes: u64,
-) -> (Vec<BatchDeliveryItem>, bool) {
-    let cap = usize::try_from(limit).unwrap_or(usize::MAX);
-    let mut items = Vec::with_capacity(rows.len().min(cap));
-    let mut used_bytes: u64 = 0;
-    let mut has_more = false;
-
-    for row in rows {
-        if items.len() >= cap {
-            has_more = true;
-            break;
-        }
-        let cursor: DeliveryCursor = encode_cursor(run_id, row.delivery_seq, &row.chain_digest);
-        let item = BatchDeliveryItem {
-            delivery_seq: row.delivery_seq,
-            cursor,
-            position: row.position,
-            input_url: row.input_url,
-            kind: row.kind,
-            correlation: row.correlation,
-            attempt_superseded: row.attempt_superseded,
-            outcome: row.outcome,
-            record_refs: row.record_refs,
-        };
-        let item_bytes = serialized_size(&item);
-        if !items.is_empty() && used_bytes.saturating_add(item_bytes) > max_bytes {
-            has_more = true;
-            break;
-        }
-        used_bytes = used_bytes.saturating_add(item_bytes);
-        items.push(item);
-    }
-
-    (items, has_more)
-}
-
-fn serialized_size<T: serde::Serialize>(value: &T) -> u64 {
-    serde_json::to_vec(value).map_or(0, |buf| u64::try_from(buf.len()).unwrap_or(u64::MAX))
 }

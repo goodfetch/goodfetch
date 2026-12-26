@@ -806,13 +806,8 @@ fn extract_pdf_metadata(
     Ok(Metadata {
         title,
         description,
-        canonical: None,
-        lang: None,
-        open_graph: Vec::new(),
-        twitter: Vec::new(),
-        json_ld: Vec::new(),
-        microdata: Vec::new(),
         meta,
+        ..Metadata::default()
     })
 }
 

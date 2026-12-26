@@ -866,7 +866,7 @@ impl PluginInstance {
         }
         let id = RequestId::Number(self.next.fetch_add(1, Ordering::Relaxed));
         let line = wire::request_line(&id, method, params).map_err(|error| {
-            CallFailure::Unavailable(internal(&format!(
+            CallFailure::Unavailable(internal(format!(
                 "the params of `{method}` encode: {error}"
             )))
         })?;
@@ -1195,6 +1195,21 @@ struct CallBacks {
 }
 
 impl CallBacks {
+    /// Count an admitted call back and tie its lifetime to the parent call.
+    fn start(&mut self, call_id: RequestId, stopping: &CancellationToken) -> CancellationToken {
+        let stopped = self
+            .serving
+            .entry(call_id)
+            .or_insert_with(|| stopping.child_token())
+            .child_token();
+        self.running += 1;
+        stopped
+    }
+
+    fn finished(&mut self) {
+        self.running = self.running.saturating_sub(1);
+    }
+
     /// Cancels the call backs that serve the call `id`, which is answered
     /// or abandoned.
     fn answered(&mut self, id: &RequestId) {
@@ -1406,8 +1421,8 @@ impl Running {
                 Some(self.take_stop_reason())
             }
             Ok(InstanceEffect::Nothing) => None,
-            Ok(other) => Some(internal(&format!("crash event led to {other:?}"))),
-            Err(refused) => Some(internal(&refused.to_string())),
+            Ok(other) => Some(internal(format!("crash event led to {other:?}"))),
+            Err(refused) => Some(internal(refused.to_string())),
         }
     }
 
@@ -1442,14 +1457,14 @@ impl Running {
                 ping_missed: false,
                 reason: code(
                     &PLUGIN_CRASHED,
-                    &format!("the Plugin exited with the status {status:?}"),
+                    format!("the Plugin exited with the status {status:?}"),
                 ),
             },
             Err(error) => Exit::Crashed {
                 ping_missed: false,
                 reason: code(
                     &PLUGIN_CRASHED,
-                    &format!("the Plugin's end cannot be told: {error}"),
+                    format!("the Plugin's end cannot be told: {error}"),
                 ),
             },
         }
@@ -1771,7 +1786,7 @@ impl Running {
                 {
                     return Exit::Failed(refusal);
                 }
-                return Exit::Failed(internal(&format!(
+                return Exit::Failed(internal(format!(
                     "the Plugin's launcher did not start: {error}"
                 )));
             }
@@ -1866,7 +1881,7 @@ impl Running {
                         Ok(effect) => answer_internal(call, effect),
                         Err(refused) => {
                             let _ = call.answer.send(Err(CallFailure::Unavailable(internal(
-                                &refused.to_string(),
+                                refused.to_string(),
                             ))));
                         }
                     }
@@ -1978,7 +1993,7 @@ impl Running {
             network_level: self.config.manifest.network_level,
         };
         wire::request_line(&RequestId::Number(HELLO_ID), HELLO, &params)
-            .map_err(|error| internal(&format!("`hello` encodes: {error}")))
+            .map_err(|error| internal(format!("`hello` encodes: {error}")))
     }
 
     /// Serves one generation of the instance until it stops, crashes, misses
@@ -2067,7 +2082,7 @@ impl Running {
                 }
                 // The instance holds a sender, so this never ends.
                 Some(line) = pipes.call_backs_answered.recv() => {
-                    self.call_backs.running = self.call_backs.running.saturating_sub(1);
+                    self.call_backs.finished();
                     write(&self.stopping, pipes.stdin, &line).await;
                 }
                 Some(event) = pipes.stream_events.recv() => {
@@ -2284,7 +2299,7 @@ impl Running {
                     Ok(line) => line,
                     Err(error) => wire::failure_line(
                         Some(id),
-                        internal(&format!("a `{USAGE_REPORT}` result encodes: {error}"))
+                        internal(format!("a `{USAGE_REPORT}` result encodes: {error}"))
                             .to_error_object(),
                     ),
                 },
@@ -2303,7 +2318,7 @@ impl Running {
         {
             let error = code(
                 &PLUGIN_CALL_BACK_REFUSED,
-                &format!(
+                format!(
                     "a Hook Plugin may only call `net.fetch` and its stage's `page.*` operations, never `{}`",
                     call.method()
                 ),
@@ -2311,8 +2326,8 @@ impl Running {
             return write(&self.stopping, stdin, &call_back_line(id, Some(Err(error)))).await;
         }
         let admitted = served(call).and_then(|params| {
-            admit_call_back(&self.waiting, self.call_backs.running, &params.call_id)
-                .map(|()| params)
+            self.admit_network_call_back(NET_FETCH, &params.call_id)?;
+            Ok(params)
         });
         let params = match admitted {
             Ok(params) => params,
@@ -2320,32 +2335,33 @@ impl Running {
                 return write(&self.stopping, stdin, &call_back_line(id, Some(Err(error)))).await;
             }
         };
-        if self.config.fetch.is_network_forbidden()
-            || self
-                .waiting
-                .get(&params.call_id)
-                .is_some_and(|active| active.forbid_network_callbacks)
-        {
-            let error = code(
-                &PLUGIN_CALL_BACK_REFUSED,
-                "`net.fetch` is refused during offline conversion or content-type extraction",
-            );
-            return write(&self.stopping, stdin, &call_back_line(id, Some(Err(error)))).await;
-        }
-        let call_backs = &mut self.call_backs;
-        let stopped = call_backs
-            .serving
-            .entry(params.call_id.clone())
-            .or_insert_with(|| self.stopping.child_token())
-            .child_token();
-        call_backs.running += 1;
-        let answers = call_backs.answers.clone();
+        let stopped = self
+            .call_backs
+            .start(params.call_id.clone(), &self.stopping);
+        let answers = self.call_backs.answers.clone();
         let fetch = Arc::clone(&self.config.fetch);
         self.owner.spawn(async move {
             let outcome = stopped.run_until_cancelled(fetch.fetch(params)).await;
             // An instance that ended reads no answer.
             let _ = answers.send(call_back_line(id, outcome)).await;
         });
+    }
+
+    fn admit_network_call_back(
+        &self,
+        method: &str,
+        call_id: &RequestId,
+    ) -> Result<&Call, CallError> {
+        let active = admit_call_back(&self.waiting, self.call_backs.running, call_id)?;
+        if self.config.fetch.is_network_forbidden() || active.forbid_network_callbacks {
+            return Err(code(
+                &PLUGIN_CALL_BACK_REFUSED,
+                format!(
+                    "`{method}` is refused during offline conversion or content-type extraction"
+                ),
+            ));
+        }
+        Ok(active)
     }
 
     /// Serves a `net.connect` call back (ADR 0033, issue 833): refuses Hook
@@ -2379,38 +2395,18 @@ impl Running {
                 )
             })
             .and_then(|params| {
-                admit_call_back(&self.waiting, self.call_backs.running, &params.call_id)
-                    .map(|()| params)
+                let active = self.admit_network_call_back(NET_CONNECT, &params.call_id)?;
+                Ok((params, active.fetch_target.clone()))
             });
-        let params = match parsed {
-            Ok(params) => params,
+        let (params, fetch_target) = match parsed {
+            Ok(admitted) => admitted,
             Err(error) => {
                 return write(&self.stopping, stdin, &call_back_line(id, Some(Err(error)))).await;
             }
         };
-        if self.config.fetch.is_network_forbidden()
-            || self
-                .waiting
-                .get(&params.call_id)
-                .is_some_and(|active| active.forbid_network_callbacks)
-        {
-            let error = code(
-                &PLUGIN_CALL_BACK_REFUSED,
-                "`net.connect` is refused during offline conversion or content-type extraction",
-            );
-            return write(&self.stopping, stdin, &call_back_line(id, Some(Err(error)))).await;
-        }
-        let fetch_target = self
-            .waiting
-            .get(&params.call_id)
-            .and_then(|call| call.fetch_target.clone());
-        let call_backs = &mut self.call_backs;
-        let stopped = call_backs
-            .serving
-            .entry(params.call_id.clone())
-            .or_insert_with(|| self.stopping.child_token())
-            .child_token();
-        call_backs.running += 1;
+        let stopped = self
+            .call_backs
+            .start(params.call_id.clone(), &self.stopping);
         let events = self.streams.sender();
         let fetch = Arc::clone(&self.config.fetch);
         self.owner.spawn(async move {
@@ -2448,7 +2444,7 @@ impl Running {
                 port,
                 outcome,
             } => {
-                self.call_backs.running = self.call_backs.running.saturating_sub(1);
+                self.call_backs.finished();
                 let line = match outcome {
                     Some(Ok(tcp)) => {
                         if let Some(lease_token) = self.call_backs.serving.get(&call_id)
@@ -2472,7 +2468,7 @@ impl Running {
                                 Ok(line) => line,
                                 Err(error) => wire::failure_line(
                                     Some(reply_id),
-                                    internal(&format!("a `{NET_CONNECT}` result encodes: {error}"))
+                                    internal(format!("a `{NET_CONNECT}` result encodes: {error}"))
                                         .to_error_object(),
                                 ),
                             }
@@ -2513,17 +2509,13 @@ impl Running {
     ) {
         let method = call.method().to_owned();
         let parsed = parse_page_call_back(call).and_then(|(call_id, params)| {
-            admit_call_back(&self.waiting, self.call_backs.running, &call_id)?;
-            let callback = self
-                .waiting
-                .get(&call_id)
-                .and_then(|active| active.page_callback.clone())
-                .ok_or_else(|| {
-                    code(
-                        &PLUGIN_CALL_BACK_REFUSED,
-                        &format!("`{method}` is not served outside a page-stage Hook call"),
-                    )
-                })?;
+            let active = admit_call_back(&self.waiting, self.call_backs.running, &call_id)?;
+            let callback = active.page_callback.clone().ok_or_else(|| {
+                code(
+                    &PLUGIN_CALL_BACK_REFUSED,
+                    format!("`{method}` is not served outside a page-stage Hook call"),
+                )
+            })?;
             Ok((call_id, params, callback))
         });
         let (call_id, params, callback) = match parsed {
@@ -2533,14 +2525,8 @@ impl Running {
                 return write(&self.stopping, stdin, &line).await;
             }
         };
-        let call_backs = &mut self.call_backs;
-        let stopped = call_backs
-            .serving
-            .entry(call_id)
-            .or_insert_with(|| self.stopping.child_token())
-            .child_token();
-        call_backs.running += 1;
-        let answers = call_backs.answers.clone();
+        let stopped = self.call_backs.start(call_id, &self.stopping);
+        let answers = self.call_backs.answers.clone();
         self.owner.spawn(async move {
             let outcome = stopped
                 .run_until_cancelled(callback.call(&method, params))
@@ -2564,7 +2550,7 @@ impl Running {
         let Some(active) = self.waiting.get(&params.call_id) else {
             return Err(code(
                 &PLUGIN_CALL_BACK_REFUSED,
-                &format!(
+                format!(
                     "`{USAGE_REPORT}` named call `{:?}`, which this instance does not await",
                     params.call_id
                 ),
@@ -2573,7 +2559,7 @@ impl Running {
         if !self.config.manifest.spend.contains_key(&params.unit) {
             return Err(code(
                 &PLUGIN_CALL_BACK_REFUSED,
-                &format!(
+                format!(
                     "`{USAGE_REPORT}` named unit `{}`, which `{}`'s manifest does not declare",
                     params.unit, self.config.manifest.name
                 ),
@@ -2604,7 +2590,7 @@ impl Running {
                         &PLUGIN_QUARANTINED,
                         "the Plugin is quarantined for the rest of its run",
                     ),
-                    Refusal::Internal => internal(&refused.to_string()),
+                    Refusal::Internal => internal(refused.to_string()),
                 };
                 let _ = call.answer.send(Err(CallFailure::Unavailable(reason)));
             }
@@ -2721,9 +2707,9 @@ impl Running {
             }
             Ok(effect) => answer_internal(call, effect),
             Err(refused) => {
-                let _ = call.answer.send(Err(CallFailure::Unavailable(internal(
-                    &refused.to_string(),
-                ))));
+                let _ = call
+                    .answer
+                    .send(Err(CallFailure::Unavailable(internal(refused.to_string()))));
             }
         }
         self.drain_queued(stdin).await;
@@ -2752,7 +2738,7 @@ impl Running {
                 InstanceEvent::HelloRefused,
                 Some(code(
                     &PLUGIN_MANIFEST_MISMATCH,
-                    &format!("the Plugin's `hello` is not its approved manifest's: {detail}"),
+                    format!("the Plugin's `hello` is not its approved manifest's: {detail}"),
                 )),
             ),
         };
@@ -2766,10 +2752,10 @@ impl Running {
                     internal("a `hello` refused with no reason")
                 })))
             }
-            Ok(effect) => Some(Exit::Failed(internal(&format!(
+            Ok(effect) => Some(Exit::Failed(internal(format!(
                 "{event:?} led to {effect:?}"
             )))),
-            Err(refused) => Some(Exit::Failed(internal(&refused.to_string()))),
+            Err(refused) => Some(Exit::Failed(internal(refused.to_string()))),
         }
     }
 
@@ -2909,12 +2895,12 @@ fn page_call_back_line(
     let failure = match outcome {
         Some(Ok(result)) => match wire::success_line(&id, &result) {
             Ok(line) => return line,
-            Err(error) => internal(&format!("a `{method}` result encodes: {error}")),
+            Err(error) => internal(format!("a `{method}` result encodes: {error}")),
         },
         Some(Err(error)) => error,
         None => code(
             &CALL_CANCELLED,
-            &format!(
+            format!(
                 "the call the Plugin's `{method}` served was answered, or the instance stopped"
             ),
         ),
@@ -2952,7 +2938,7 @@ fn call_back_line(id: RequestId, outcome: Option<Result<NetFetchResult, CallErro
     let failure = match outcome {
         Some(Ok(result)) => match wire::success_line(&id, &result) {
             Ok(line) => return line,
-            Err(error) => internal(&format!("a `net.fetch` result encodes: {error}")),
+            Err(error) => internal(format!("a `net.fetch` result encodes: {error}")),
         },
         Some(Err(error)) => error,
         None => code(
@@ -2973,7 +2959,7 @@ fn stray(detail: &str) {
 
 /// Fails `call` when its event led to an effect the table never gives it.
 fn answer_internal(call: Call, effect: InstanceEffect) {
-    let reason = internal(&format!("a call led to {effect:?}"));
+    let reason = internal(format!("a call led to {effect:?}"));
     let _ = call.answer.send(Err(CallFailure::Unavailable(reason)));
 }
 
@@ -2984,11 +2970,11 @@ fn refused(refusal: &HelloRefusal) -> CallError {
     } else {
         &PLUGIN_MANIFEST_MISMATCH
     };
-    code(definition, &refusal.to_string())
+    code(definition, refusal.to_string())
 }
 
 /// A failure with `definition`'s code and `message`.
-fn code(definition: &'static ErrorCodeDefinition, message: &str) -> CallError {
+fn code(definition: &'static ErrorCodeDefinition, message: impl Into<String>) -> CallError {
     CallError::new(definition, message, &())
 }
 
@@ -2996,7 +2982,7 @@ fn code(definition: &'static ErrorCodeDefinition, message: &str) -> CallError {
 fn quarantined_error(plugin: &str) -> CallError {
     code(
         &PLUGIN_QUARANTINED,
-        &format!("the Plugin `{plugin}` is quarantined for the rest of its run"),
+        format!("the Plugin `{plugin}` is quarantined for the rest of its run"),
     )
 }
 
@@ -3027,7 +3013,7 @@ fn limit_exceeded_error(plugin: &str, resource: PluginResourceLimit, limit: u64)
 }
 
 /// A failure only a bug in Goodfetch can cause.
-fn internal(message: &str) -> CallError {
+fn internal(message: impl Into<String>) -> CallError {
     code(&INTERNAL, message)
 }
 

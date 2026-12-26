@@ -26,6 +26,7 @@ mod batch;
 mod crawl_start;
 mod dataset_erase;
 mod erase;
+mod input;
 mod map;
 mod read;
 mod run_erase;

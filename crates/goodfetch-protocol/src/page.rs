@@ -2073,7 +2073,7 @@ pub enum MicrodataValue {
 }
 
 /// The page's metadata, each value as the document writes it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Metadata {
     /// Its first `<title>`'s text, white space collapsed; `null` when it

@@ -12,15 +12,13 @@ use zip::ZipArchive;
 use zip::result::ZipError;
 
 use super::opf::{ParsedOpf, parse_container_rootfile, parse_opf_document};
-use super::path::{
-    archive_parent_dir, preflight_xhtml_chapter, preflight_xml_strict,
-    resolve_container_rootfile_path,
-};
+use super::path::{archive_parent_dir, preflight_xhtml_chapter, resolve_container_rootfile_path};
 use super::xhtml::extract_xhtml_chapter;
 use super::{EPUB_CONTENT_TYPE, MAX_EBOOK_OUTPUT_BYTES, ParsedEbook, ParsedEbookChapter};
 use crate::bounded_io::{
-    ExpansionBudget, decode_text_bytes_for, limit_exceeded_error, read_bounded,
-    sanitize_archive_path, unreadable_document_error,
+    ExpansionBudget, decode_text_bytes_for, decode_xml_bounded, decode_xml_bounded_for,
+    limit_exceeded_error, read_bounded, reject_xml_dtd_or_entity, sanitize_archive_path,
+    unreadable_document_error,
 };
 use crate::convert_error::ConvertError;
 
@@ -64,8 +62,7 @@ pub(super) fn parse_epub_with_budget(
         )
     })?;
     let container_bytes = read_zip_member(&mut archive, container_idx, &mut depth_guard)?;
-    preflight_xml_strict(&container_bytes)?;
-    let container_decoded = decode_text_bytes_for(&container_bytes, "application/xml", None, None)?;
+    let container_decoded = decode_xml_bounded(&container_bytes)?;
     let raw_rootfile = parse_container_rootfile(&container_decoded.text)?;
     let opf_path = resolve_container_rootfile_path(&raw_rootfile)?;
 
@@ -76,9 +73,7 @@ pub(super) fn parse_epub_with_budget(
         ))
     })?;
     let opf_bytes = read_zip_member(&mut archive, opf_idx, &mut depth_guard)?;
-    preflight_xml_strict(&opf_bytes)?;
-    let opf_decoded =
-        decode_text_bytes_for(&opf_bytes, "application/oebps-package+xml", None, None)?;
+    let opf_decoded = decode_xml_bounded_for(&opf_bytes, "application/oebps-package+xml")?;
     let opf_dir = archive_parent_dir(&opf_path);
     let opf = parse_opf_document(&opf_decoded.text, opf_dir, limits.max_entries)?;
 
@@ -128,7 +123,7 @@ fn reject_drm_or_encryption(
     }
     if let Some(enc_idx) = find_entry_ci(index, ENCRYPTION_PATH_LOWER) {
         let enc_bytes = read_zip_member(archive, enc_idx, budget)?;
-        preflight_xml_strict(&enc_bytes)?;
+        reject_xml_dtd_or_entity(&enc_bytes)?;
         return Err(unreadable_document_error(
             "EPUB contains encrypted or obfuscated content (`META-INF/encryption.xml` present) and cannot be read without decryption".to_owned(),
         ));

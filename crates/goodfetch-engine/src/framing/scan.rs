@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 use super::MAX_DEPTH;
-use crate::wire::string_stop_mask_exact;
+use crate::wire::{skip_json_ws, string_stop_mask_exact};
 
 /// What a JSON line's top-level value is.
 pub(super) enum TopLevel {
@@ -47,20 +47,6 @@ impl RawKey {
             Self::Unescaped(text) => Cow::Owned(text),
         }
     }
-}
-
-#[inline]
-fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
-    if bytes.get(i).is_none_or(|&b| b > b' ') {
-        return i;
-    }
-    while let Some(&b) = bytes.get(i) {
-        if b > b' ' || !matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
-            break;
-        }
-        i += 1;
-    }
-    i
 }
 
 /// Fast 8-byte SWAR stop mask setting bit 7 of any byte lane holding `< 0x23`
@@ -252,7 +238,7 @@ fn scan_number(bytes: &[u8], start: usize) -> Result<usize, ScanError> {
 #[inline]
 fn scan_object_key(bytes: &[u8], pos: usize) -> Result<usize, ScanError> {
     let (next, _) = scan_string(bytes, pos)?;
-    let next = skip_ws(bytes, next);
+    let next = skip_json_ws(bytes, next);
     if bytes.get(next) != Some(&b':') {
         return Err(ScanError::Syntax("expected `:` after object key"));
     }
@@ -319,13 +305,13 @@ fn scan_container(
                 if depth >= limit {
                     return Err(ScanError::TooDeep);
                 }
-                i = skip_ws(bytes, i + 1);
+                i = skip_json_ws(bytes, i + 1);
                 if bytes.get(i) == Some(&b'}') {
                     i += 1;
                 } else {
                     is_object |= 1_u64 << depth;
                     depth += 1;
-                    i = skip_ws(bytes, scan_object_key(bytes, i)?);
+                    i = skip_json_ws(bytes, scan_object_key(bytes, i)?);
                     continue 'value;
                 }
             }
@@ -333,7 +319,7 @@ fn scan_container(
                 if depth >= limit {
                     return Err(ScanError::TooDeep);
                 }
-                i = skip_ws(bytes, i + 1);
+                i = skip_json_ws(bytes, i + 1);
                 if bytes.get(i) == Some(&b']') {
                     i += 1;
                 } else {
@@ -365,12 +351,12 @@ fn scan_container(
         }
 
         while depth > start_depth {
-            i = skip_ws(bytes, i);
+            i = skip_json_ws(bytes, i);
             if (is_object & (1_u64 << (depth - 1))) != 0 {
                 match bytes.get(i) {
                     Some(b',') => {
-                        i = skip_ws(bytes, i + 1);
-                        i = skip_ws(bytes, scan_object_key(bytes, i)?);
+                        i = skip_json_ws(bytes, i + 1);
+                        i = skip_json_ws(bytes, scan_object_key(bytes, i)?);
                         continue 'value;
                     }
                     Some(b'}') => {
@@ -382,7 +368,7 @@ fn scan_container(
             } else {
                 match bytes.get(i) {
                     Some(b',') => {
-                        i = skip_ws(bytes, i + 1);
+                        i = skip_json_ws(bytes, i + 1);
                         continue 'value;
                     }
                     Some(b']') => {
@@ -410,7 +396,7 @@ fn parse_object_body(
         return Err(ScanError::TooDeep);
     }
     let bytes = line.as_bytes();
-    pos = skip_ws(bytes, pos);
+    pos = skip_json_ws(bytes, pos);
     if bytes.get(pos) == Some(&b'}') {
         pos += 1;
     } else {
@@ -424,18 +410,18 @@ fn parse_object_body(
             } else {
                 RawKey::Plain(key_start + 1..key_end - 1)
             };
-            pos = skip_ws(bytes, key_end);
+            pos = skip_json_ws(bytes, key_end);
             if bytes.get(pos) != Some(&b':') {
                 return Err(ScanError::Syntax("expected `:` after object key"));
             }
-            pos = skip_ws(bytes, pos + 1);
+            pos = skip_json_ws(bytes, pos + 1);
             let value_start = pos;
             let (value_end, value_escaped) = scan_value(bytes, pos, 1, max_depth)?;
             on_field(key, value_start..value_end, value_escaped);
-            pos = skip_ws(bytes, value_end);
+            pos = skip_json_ws(bytes, value_end);
             match bytes.get(pos) {
                 Some(b',') => {
-                    pos = skip_ws(bytes, pos + 1);
+                    pos = skip_json_ws(bytes, pos + 1);
                 }
                 Some(b'}') => {
                     pos += 1;
@@ -445,7 +431,7 @@ fn parse_object_body(
             }
         }
     }
-    pos = skip_ws(bytes, pos);
+    pos = skip_json_ws(bytes, pos);
     if pos != bytes.len() {
         return Err(ScanError::Syntax("trailing characters"));
     }
@@ -460,7 +446,7 @@ pub(super) fn parse_object_fields(
     on_field: impl FnMut(RawKey, Range<usize>, bool),
 ) -> Result<(), ScanError> {
     let bytes = line.as_bytes();
-    let pos = skip_ws(bytes, 0);
+    let pos = skip_json_ws(bytes, 0);
     if bytes.get(pos) != Some(&b'{') {
         return Err(ScanError::Syntax("expected a JSON object"));
     }
@@ -475,7 +461,7 @@ pub(super) fn parse_top_level(
     on_field: impl FnMut(RawKey, Range<usize>, bool),
 ) -> Result<TopLevel, ScanError> {
     let bytes = line.as_bytes();
-    let pos = skip_ws(bytes, 0);
+    let pos = skip_json_ws(bytes, 0);
     match bytes.get(pos) {
         Some(b'{') => {
             parse_object_body(line, pos + 1, max_depth, on_field)?;
@@ -483,7 +469,7 @@ pub(super) fn parse_top_level(
         }
         Some(b'[') => {
             let next = scan_container(bytes, pos, 0, max_depth)?;
-            if skip_ws(bytes, next) != bytes.len() {
+            if skip_json_ws(bytes, next) != bytes.len() {
                 return Err(ScanError::Syntax("trailing characters"));
             }
             Ok(TopLevel::Batch)
@@ -494,14 +480,14 @@ pub(super) fn parse_top_level(
                 serde_json::from_str::<String>(&line[pos..next])
                     .map_err(|_| ScanError::Syntax("invalid escaped scalar string"))?;
             }
-            if skip_ws(bytes, next) != bytes.len() {
+            if skip_json_ws(bytes, next) != bytes.len() {
                 return Err(ScanError::Syntax("trailing characters"));
             }
             Ok(TopLevel::Scalar)
         }
         Some(_) => {
             let (next, _) = scan_value(bytes, pos, 0, max_depth)?;
-            if skip_ws(bytes, next) != bytes.len() {
+            if skip_json_ws(bytes, next) != bytes.len() {
                 return Err(ScanError::Syntax("trailing characters"));
             }
             Ok(TopLevel::Scalar)

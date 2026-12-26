@@ -1532,27 +1532,15 @@ fn dispatch_partitioned_run_op(
             Answered::encode(&context, &progress)
         })),
         name if name == RUN_STOP.name => {
-            let params = typed.get::<RunStopParams>()?.clone();
-            Some(Box::pin(async move {
-                state.cancel_reconciler(&record.crawl_id);
-                state.cancel_forwarders_for_crawl(&record);
-                let report = handle_stop(&record, params, &context).await?;
-                Answered::encode(&context, &report)
-            }))
+            let stop = PartitionControl::Stop(typed.get::<RunStopParams>()?.clone());
+            Some(stop.dispatch(state, record, context))
         }
-        name if name == RUN_PAUSE.name => Some(Box::pin(async move {
-            state.cancel_reconciler(&record.crawl_id);
-            let report = handle_fanout_report(&record, RUN_PAUSE.name, &context).await?;
-            Answered::encode(&context, &report)
-        })),
+        name if name == RUN_PAUSE.name => {
+            Some(PartitionControl::Pause.dispatch(state, record, context))
+        }
         name if name == RUN_ABORT.name => {
-            let params = typed.get::<RunAbortParams>()?.clone();
-            Some(Box::pin(async move {
-                state.cancel_reconciler(&record.crawl_id);
-                state.cancel_forwarders_for_crawl(&record);
-                let report = handle_abort(&record, params, &context).await?;
-                Answered::encode(&context, &report)
-            }))
+            let abort = PartitionControl::Abort(typed.get::<RunAbortParams>()?.clone());
+            Some(abort.dispatch(state, record, context))
         }
         name if name == RUN_CHECKPOINT.name => {
             let params = typed.get::<RunCheckpointParams>()?.clone();
@@ -3427,104 +3415,75 @@ async fn handle_progress(
     Ok(first)
 }
 
-async fn handle_stop(
-    record: &PartitionedCrawlRecord,
-    params: RunStopParams,
-    context: &CallContext,
-) -> Result<RunReport, CallError> {
-    let peer = require_peer(context)?;
-    let mut reports = Vec::with_capacity(record.map.slots.len() + record.departed.len());
-    let member_report_unavailable = append_departed_reports(record, &mut reports);
-    for slot in &record.map.slots {
-        let mut p = params.clone();
-        p.run_id = slot.run_id.clone();
-        let val = peer
-            .call_member_rpc(
-                slot.member.clone(),
-                slot.peer_address.clone(),
-                RUN_STOP.name.to_owned(),
-                serde_json::to_value(&p).expect("invariant: RunStopParams encodes"),
-            )
-            .await?;
-        let report: RunReport = serde_json::from_value(val).map_err(|error| {
-            CallError::protocol(
-                ProtocolFailure::InternalError,
-                format!("decoding Partition stop report failed: {error}"),
-            )
-        })?;
-        reports.push(report);
-    }
-    Ok(aggregate_reports_with_availability(
-        &record.crawl_id,
-        &reports,
-        member_report_unavailable,
-    ))
+/// Lifecycle commands must reach every live Partition in order. Unlike
+/// `run.report`, they propagate the first peer failure to the caller.
+enum PartitionControl {
+    Stop(RunStopParams),
+    Pause,
+    Abort(RunAbortParams),
 }
 
-async fn handle_fanout_report(
-    record: &PartitionedCrawlRecord,
-    method: &str,
-    context: &CallContext,
-) -> Result<RunReport, CallError> {
-    let peer = require_peer(context)?;
-    let mut reports = Vec::with_capacity(record.map.slots.len() + record.departed.len());
-    let member_report_unavailable = append_departed_reports(record, &mut reports);
-    for slot in &record.map.slots {
-        let val = peer
-            .call_member_rpc(
-                slot.member.clone(),
-                slot.peer_address.clone(),
-                method.to_owned(),
-                json!({ "run_id": slot.run_id }),
-            )
-            .await?;
-        let report: RunReport = serde_json::from_value(val).map_err(|error| {
-            CallError::protocol(
-                ProtocolFailure::InternalError,
-                format!("decoding Partition `{method}` report failed: {error}"),
-            )
-        })?;
-        reports.push(report);
-    }
-    Ok(aggregate_reports_with_availability(
-        &record.crawl_id,
-        &reports,
-        member_report_unavailable,
-    ))
-}
+impl PartitionControl {
+    fn dispatch(
+        mut self,
+        state: Arc<State>,
+        record: PartitionedCrawlRecord,
+        context: CallContext,
+    ) -> goodfetch_engine::GuardAnswer {
+        Box::pin(async move {
+            state.cancel_reconciler(&record.crawl_id);
+            if !matches!(self, Self::Pause) {
+                state.cancel_forwarders_for_crawl(&record);
+            }
 
-async fn handle_abort(
-    record: &PartitionedCrawlRecord,
-    params: RunAbortParams,
-    context: &CallContext,
-) -> Result<RunReport, CallError> {
-    let peer = require_peer(context)?;
-    let mut reports = Vec::with_capacity(record.map.slots.len() + record.departed.len());
-    let member_report_unavailable = append_departed_reports(record, &mut reports);
-    for slot in &record.map.slots {
-        let mut p = params.clone();
-        p.run_id = slot.run_id.clone();
-        let val = peer
-            .call_member_rpc(
-                slot.member.clone(),
-                slot.peer_address.clone(),
-                RUN_ABORT.name.to_owned(),
-                serde_json::to_value(&p).expect("invariant: RunAbortParams encodes"),
-            )
-            .await?;
-        let report: RunReport = serde_json::from_value(val).map_err(|error| {
-            CallError::protocol(
-                ProtocolFailure::InternalError,
-                format!("decoding Partition abort report failed: {error}"),
-            )
-        })?;
-        reports.push(report);
+            let peer = require_peer(&context)?;
+            let (method, action) = match self {
+                Self::Stop(_) => (RUN_STOP.name, "stop"),
+                Self::Pause => (RUN_PAUSE.name, "`run.pause`"),
+                Self::Abort(_) => (RUN_ABORT.name, "abort"),
+            };
+            let mut reports = Vec::with_capacity(record.map.slots.len() + record.departed.len());
+            let member_report_unavailable = append_departed_reports(&record, &mut reports);
+            for slot in &record.map.slots {
+                let value = peer
+                    .call_member_rpc(
+                        slot.member.clone(),
+                        slot.peer_address.clone(),
+                        method.to_owned(),
+                        self.params_for(&slot.run_id),
+                    )
+                    .await?;
+                let report = serde_json::from_value(value).map_err(|error| {
+                    CallError::protocol(
+                        ProtocolFailure::InternalError,
+                        format!("decoding Partition {action} report failed: {error}"),
+                    )
+                })?;
+                reports.push(report);
+            }
+            let report = aggregate_reports_with_availability(
+                &record.crawl_id,
+                &reports,
+                member_report_unavailable,
+            );
+            drop(reports);
+            Answered::encode(&context, &report)
+        })
     }
-    Ok(aggregate_reports_with_availability(
-        &record.crawl_id,
-        &reports,
-        member_report_unavailable,
-    ))
+
+    fn params_for(&mut self, run_id: &RunId) -> Value {
+        match self {
+            Self::Stop(params) => {
+                params.run_id.clone_from(run_id);
+                serde_json::to_value(params).expect("invariant: RunStopParams encodes")
+            }
+            Self::Pause => json!({ "run_id": run_id }),
+            Self::Abort(params) => {
+                params.run_id.clone_from(run_id);
+                serde_json::to_value(params).expect("invariant: RunAbortParams encodes")
+            }
+        }
+    }
 }
 
 async fn handle_checkpoint(

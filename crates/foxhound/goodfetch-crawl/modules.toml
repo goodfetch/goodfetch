@@ -48,7 +48,7 @@ yield_check = []
 append = []
 deliver = []
 retry = []
-snapshot = ["deliver"]
+snapshot = []
 start = []
 
 [submodules.batch_ledger]

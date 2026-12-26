@@ -42,8 +42,8 @@ use serde_json::{Value, json};
 
 use super::SdkHandlers;
 use super::content_type_extractor::{
-    SelectedExtractor, extractor_unsupported, manifest_handles_html, select_for_content_type,
-    settings_has_configured_plugins, verify_declared_content_type,
+    ContentTypeExtractors, extractor_unsupported, manifest_handles_html,
+    verify_declared_content_type,
 };
 use super::extractor::{ProcessExtractor, RunExtractor, SdkExtractor, unavailable};
 use super::hook::{ProcessHook, hook_failed};
@@ -397,39 +397,14 @@ impl RunPlugins {
         settings: Option<&Resolved>,
         is_builtin: bool,
     ) -> Result<Option<Installed>, CallError> {
-        let plugins_configured = settings_has_configured_plugins(settings);
-        if explicit.is_none() && !plugins_configured && is_builtin {
-            return Ok(None);
+        ContentTypeExtractors {
+            owner: &self.owner,
+            store: &self.store,
+            sdk_handlers: self.sdk_handlers.as_ref().map(SdkHandlers::declared),
+            settings,
         }
-        let store = self.store.clone();
-        let essence_owned = essence.to_owned();
-        let explicit_owned = explicit.map(str::to_owned);
-        let sdk_extractors = self
-            .sdk_handlers
-            .as_ref()
-            .and_then(|handlers| {
-                handlers
-                    .declared()
-                    .get(goodfetch_protocol::plugin::extractor::EXTRACTOR.name)
-            })
-            .cloned();
-        let selected = self
-            .owner
-            .blocking(move || {
-                select_for_content_type(
-                    &store,
-                    &essence_owned,
-                    explicit_owned.as_deref(),
-                    sdk_extractors.as_ref(),
-                    plugins_configured,
-                    is_builtin,
-                )
-            })
-            .await?;
-        Ok(match selected {
-            SelectedExtractor::None => None,
-            SelectedExtractor::Matched(installed) => Some(*installed),
-        })
+        .select(essence, explicit, is_builtin)
+        .await
     }
 
     /// Starts or reuses the confined process Extractor Plugin `installed` for

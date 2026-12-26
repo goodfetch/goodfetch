@@ -171,6 +171,31 @@ fn crawl_starts_flags_give_its_seeds_and_extraction(
     assert_eq!(call.params_value(), params);
 }
 
+const INPUT_LINES: &str =
+    "https://b.test/\n\n{\"url\":\"https://c.test/\",\"label\":\"page\",\"priority\":2}\n";
+const FILE_FIELDS: &str = r#"{"price":{"locator":{"kind":"css","selector":".price"},"fallbacks":[{"kind":"xpath","selector":"//b"}],"attribute":"data-price"},"title":{"locator":{"kind":"css","selector":"h2"}}}"#;
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test writes the files the flags read"
+)]
+fn command_input(contents: &str) -> tempfile::TempPath {
+    let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+    std::fs::write(&path, contents).unwrap();
+    path
+}
+
+fn fields_with_title_override() -> Value {
+    json!({
+        "price": {
+            "locator": { "kind": "css", "selector": ".price" },
+            "fallbacks": [{ "kind": "xpath", "selector": "//b" }],
+            "attribute": "data-price",
+        },
+        "title": { "locator": { "kind": "css", "selector": "h1" } },
+    })
+}
+
 /// `--seeds-file` adds a seed per line, a URL or a seed as JSON, after the
 /// URLs; `--fields` reads named fields in the catalog's JSON form, a
 /// locator ladder's `fallbacks` among it (issue 1972), which a
@@ -178,24 +203,9 @@ fn crawl_starts_flags_give_its_seeds_and_extraction(
 ///
 /// Covers: story:11-1132
 #[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the test writes the files the flags read"
-)]
 fn crawl_start_reads_seeds_and_fields_from_files() {
-    let folder = tempfile::tempdir().unwrap();
-    let seeds = folder.path().join("seeds.txt");
-    std::fs::write(
-        &seeds,
-        "https://b.test/\n\n{\"url\":\"https://c.test/\",\"label\":\"page\",\"priority\":2}\n",
-    )
-    .unwrap();
-    let fields = folder.path().join("fields.json");
-    std::fs::write(
-        &fields,
-        r#"{"price":{"locator":{"kind":"css","selector":".price"},"fallbacks":[{"kind":"xpath","selector":"//b"}],"attribute":"data-price"},"title":{"locator":{"kind":"css","selector":"h2"}}}"#,
-    )
-    .unwrap();
+    let seeds = command_input(INPUT_LINES);
+    let fields = command_input(FILE_FIELDS);
 
     let call = asked(
         Product::Foxhound,
@@ -224,17 +234,16 @@ fn crawl_start_reads_seeds_and_fields_from_files() {
             ]),
             json!({
                 "formats": {},
-                "fields": {
-                    "price": {
-                        "locator": { "kind": "css", "selector": ".price" },
-                        "fallbacks": [{ "kind": "xpath", "selector": "//b" }],
-                        "attribute": "data-price",
-                    },
-                    "title": { "locator": { "kind": "css", "selector": "h1" } },
-                },
+                "fields": fields_with_title_override(),
             })
         )
     );
+}
+
+#[test]
+fn batch_start_reads_inputs_and_field_overrides_with_replay_and_no_following() {
+    let seeds = command_input(INPUT_LINES);
+    let fields = command_input(FILE_FIELDS);
 
     let batch = asked(
         Product::Foxhound,
@@ -253,6 +262,27 @@ fn crawl_start_reads_seeds_and_fields_from_files() {
     )
     .unwrap()
     .params_value();
+
+    assert_eq!(
+        batch["inputs"],
+        json!([
+            { "url": "https://b.test/" },
+            { "url": "https://c.test/", "label": "page", "priority": 2 },
+        ])
+    );
+    assert_eq!(batch["extraction"]["formats"], json!({}));
+    assert_eq!(batch["extraction"]["follow"], json!("none"));
+    assert_eq!(batch["extraction"]["fields"], fields_with_title_override());
+    assert_eq!(
+        batch["recording"],
+        json!({"mode": "replay", "path": "site.warc"})
+    );
+}
+
+#[test]
+fn crawl_read_keeps_field_overrides_and_replay_without_asking_for_formats() {
+    let fields = command_input(FILE_FIELDS);
+
     let read = asked(
         Product::Foxhound,
         &[
@@ -269,26 +299,13 @@ fn crawl_start_reads_seeds_and_fields_from_files() {
     )
     .unwrap()
     .params_value();
-    assert_eq!(
-        batch["inputs"],
-        json!([
-            { "url": "https://b.test/" },
-            { "url": "https://c.test/", "label": "page", "priority": 2 },
-        ])
-    );
-    assert_eq!(batch["extraction"]["formats"], json!({}));
-    assert_eq!(batch["extraction"]["follow"], json!("none"));
-    assert_eq!(
-        batch["extraction"]["fields"],
-        params["extraction"]["fields"]
-    );
-    assert_eq!(read["fields"], params["extraction"]["fields"]);
+
+    assert_eq!(read["fields"], fields_with_title_override());
     assert!(read.get("formats").is_none());
     assert_eq!(
         read["recording"],
         json!({"mode": "replay", "path": "site.warc"})
     );
-    assert_eq!(batch["recording"], read["recording"]);
 }
 
 /// A seeds file whose seeds would pass the engine's message limit in
@@ -387,6 +404,17 @@ fn crawl_start_follows_its_run_under_follow(
     assert_eq!((flags.follow, flags.require_verified), expected);
 }
 
+fn listing_declaration() -> tempfile::TempPath {
+    command_input(
+        &json!({
+            "seeds": [{ "url": "https://a.test/catalog", "label": "listing" }],
+            "labels": [{ "name": "listing" }],
+            "datasets": [{ "name": "products" }],
+        })
+        .to_string(),
+    )
+}
+
 /// `--declaration <file>` reads a `CrawlDeclaration` JSON object from a file
 /// without emitting an `extraction` param; when no CLI URL or `--seeds-file`
 /// is given, the declaration's own `seeds` populate `crawl.start`'s `seeds`
@@ -394,29 +422,9 @@ fn crawl_start_follows_its_run_under_follow(
 ///
 /// Covers: story:11-1069
 #[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the test writes the declaration and seeds files the flags read"
-)]
 fn crawl_start_reads_a_declaration_from_a_file() {
-    let folder = tempfile::tempdir().unwrap();
-    let declaration_file = folder.path().join("declaration.json");
-    std::fs::write(
-        &declaration_file,
-        json!({
-            "seeds": [{ "url": "https://a.test/catalog", "label": "listing" }],
-            "labels": [{ "name": "listing" }],
-            "datasets": [{ "name": "products" }],
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let seeds_file = folder.path().join("seeds.txt");
-    std::fs::write(
-        &seeds_file,
-        "{\"url\":\"https://a.test/extra\",\"label\":\"listing\"}\n",
-    )
-    .unwrap();
+    let declaration_file = listing_declaration();
+    let seeds_file = command_input("{\"url\":\"https://a.test/extra\",\"label\":\"listing\"}\n");
 
     let from_declaration = asked(
         Product::Foxhound,
@@ -464,9 +472,13 @@ fn crawl_start_reads_a_declaration_from_a_file() {
             json!([{ "url": "https://a.test/catalog", "label": "listing" }]),
         )
     );
+}
 
-    let fields = folder.path().join("empty.json");
-    std::fs::write(&fields, "{}").unwrap();
+#[test]
+fn crawl_start_sends_markdown_extraction_beside_a_declaration_for_an_empty_fields_file() {
+    let declaration_file = listing_declaration();
+    let fields = command_input("{}");
+
     let both = asked(
         Product::Foxhound,
         &[
@@ -480,7 +492,14 @@ fn crawl_start_reads_a_declaration_from_a_file() {
     )
     .unwrap()
     .params_value();
-    assert_eq!(both["declaration"], from_declaration["declaration"]);
+
+    assert_eq!(
+        both["declaration"],
+        json!({
+            "labels": [{ "name": "listing" }],
+            "datasets": [{ "name": "products" }],
+        })
+    );
     assert_eq!(both["extraction"], json!({"formats": {"markdown": true}}));
 }
 

@@ -14,8 +14,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
-use goodfetch_test_client::HomeLayout;
+use goodfetch_test_client::{Attached, HomeLayout};
 use goodfetch_test_support::{TestEnv, cli};
+use rstest::rstest;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
@@ -439,36 +440,77 @@ fn batch_five_input_delivery_order_duplicate_proof_cursor_resume_and_snapshot() 
     assert_eq!(snapshot_entries[2]["outcome"]["kind"], json!("succeeded"));
     assert_eq!(snapshot_entries[3]["kind"], json!("invalid_input"));
     assert_eq!(snapshot_entries[4]["kind"], json!("refused"));
-
-    // Both views count serialized items and let the first item through even
-    // if it exceeds the budget. The cursor must follow the last item sent.
-    for (method, key, rows) in [
-        ("batch.deliver", "items", &delivered_before_release),
-        ("batch.snapshot", "entries", &snapshot_entries),
-    ] {
-        let pair_bytes: usize = rows[..2]
-            .iter()
-            .map(|row| serde_json::to_vec(row).unwrap().len())
-            .sum();
-        for (max_bytes, count) in [(1, 1), (pair_bytes - 1, 1), (pair_bytes, 2)] {
-            let page = engine.call(
-                "byte-bounded",
-                method,
-                &json!({ "run_id": "batch-five", "max_bytes": max_bytes }),
-                &mut |handle| panic!("unexpected handler: {handle}"),
-            );
-            let result = &page["result"];
-            assert_eq!(result[key], json!(rows[..count]), "{page}");
-            let last = &rows[count - 1];
-            if method == "batch.deliver" {
-                assert_eq!(result["ended"], json!(false), "{page}");
-                assert_eq!(result["next"], last["cursor"], "{page}");
-            } else {
-                assert_eq!(result["next_after_position"], last["position"], "{page}");
-            }
-        }
-    }
     assert_eq!(origin.count("/fast-b"), 1);
+}
+
+// Invalid inputs settle at admission. A third position keeps both views
+// resumable even when the first two serialized rows fit exactly.
+fn settled_batch(env: &TestEnv) -> Attached {
+    let mut engine = attached(env);
+    let started = engine.call(
+        "start",
+        "batch.start",
+        &json!({
+            "run_id": "batch-bytes",
+            "inputs": [{"url": "bad-1"}, {"url": "bad-2"}, {"url": "bad-3"}],
+        }),
+        &mut |handle| panic!("unexpected handler: {handle}"),
+    );
+    assert_eq!(started["result"]["initial_upper_bound"], 3, "{started}");
+    let finished = engine.call(
+        "finish",
+        "run.finish",
+        &json!({ "run_id": "batch-bytes" }),
+        &mut |handle| panic!("unexpected handler: {handle}"),
+    );
+    assert!(finished.get("error").is_none(), "{finished}");
+    engine
+}
+
+#[rstest]
+#[case::delivery_one_byte("batch.deliver", "items", |_| 1, 1)]
+#[case::delivery_one_byte_short_of_two("batch.deliver", "items", |pair| pair - 1, 1)]
+#[case::delivery_exactly_two("batch.deliver", "items", |pair| pair, 2)]
+#[case::snapshot_one_byte("batch.snapshot", "entries", |_| 1, 1)]
+#[case::snapshot_one_byte_short_of_two("batch.snapshot", "entries", |pair| pair - 1, 1)]
+#[case::snapshot_exactly_two("batch.snapshot", "entries", |pair| pair, 2)]
+fn a_byte_bounded_batch_page_resumes_after_the_last_returned_position(
+    #[case] method: &str,
+    #[case] key: &str,
+    #[case] budget: fn(usize) -> usize,
+    #[case] count: usize,
+) {
+    let env = TestEnv::new();
+    let mut engine = settled_batch(&env);
+    let full = engine.call(
+        "full",
+        method,
+        &json!({ "run_id": "batch-bytes" }),
+        &mut |handle| panic!("unexpected handler: {handle}"),
+    );
+    let rows = full["result"][key]
+        .as_array()
+        .expect("unbounded batch page");
+    assert_eq!(rows.len(), 3, "{full}");
+    let pair_bytes =
+        serde_json::to_vec(&rows[0]).unwrap().len() + serde_json::to_vec(&rows[1]).unwrap().len();
+
+    let page = engine.call(
+        "byte-bounded",
+        method,
+        &json!({ "run_id": "batch-bytes", "max_bytes": budget(pair_bytes) }),
+        &mut |handle| panic!("unexpected handler: {handle}"),
+    );
+
+    let result = &page["result"];
+    assert_eq!(result[key], json!(rows[..count]), "{page}");
+    let last = &rows[count - 1];
+    if method == "batch.deliver" {
+        assert_eq!(result["ended"], json!(false), "{page}");
+        assert_eq!(result["next"], last["cursor"], "{page}");
+    } else {
+        assert_eq!(result["next_after_position"], last["position"], "{page}");
+    }
 }
 
 /// Malformed batch envelope (`inputs: []`) fails atomically with `invalid_params`

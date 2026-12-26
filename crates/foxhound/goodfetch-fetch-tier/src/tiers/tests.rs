@@ -3666,28 +3666,14 @@ async fn keeping_cookies_of_with_response_cache_reuses_cached_with_jar_per_sessi
     fx.live.finish().await;
 }
 
-/// [`HttpTier::with_warc_capture`] and [`HttpTier::deferred_transport`] share
-/// the run-level `Arc<HttpTierConfig>`, preserve cached `WithJar` reuse when
-/// WARC captures documents only, and never double-wrap `WarcTap` when
-/// `warc.content` is `all` or replaced (ADRs 0105 and 0122; issue #5016).
-#[expect(
-    clippy::disallowed_methods,
-    reason = "tokio::test drives async fetch over an in-memory transport"
-)]
-#[tokio::test]
-async fn with_warc_capture_and_deferred_transport_avoid_double_wrapping() {
+fn warc_run_tier() -> (super::HttpTier, crate::driver::FetchBounds) {
     use bytes::Bytes;
-    use goodfetch_engine::mask::{Masks, Redaction};
     use goodfetch_engine::settings::{Layers, resolve};
-    use goodfetch_engine::sync::StateOwner;
     use goodfetch_protocol::catalog::Product;
     use goodfetch_protocol::foxhound::fetch::FetchTier;
-    use goodfetch_protocol::foxhound::warc::WarcContent;
-    use url::Url;
 
-    use crate::driver::{Hop, Reuse, Sending, Sent, Transport, fetch};
+    use crate::driver::{Hop, Reuse, Sending, Sent, Transport};
     use crate::headers::Headers;
-    use crate::warc::WarcCapture;
 
     struct OkTransport;
 
@@ -3718,7 +3704,42 @@ async fn with_warc_capture_and_deferred_transport_avoid_double_wrapping() {
     let resolved = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
     let (mut run_tier, bounds) = loopback_browser_run_tier(&resolved);
     run_tier.with_test_transport(Arc::new(OkTransport));
+    (run_tier, bounds)
+}
 
+fn warc_capture(
+    content: goodfetch_protocol::foxhound::warc::WarcContent,
+    masks: &goodfetch_engine::mask::Masks,
+    clock: Clock,
+) -> crate::warc::WarcCapture {
+    use goodfetch_engine::mask::Redaction;
+    use goodfetch_engine::sync::StateOwner;
+
+    crate::warc::WarcCapture::new(
+        content,
+        masks.for_run(Redaction::On),
+        clock,
+        StateOwner::new(|| {}),
+    )
+}
+
+/// [`HttpTier::with_warc_capture`] and [`HttpTier::deferred_transport`] share
+/// the run-level `Arc<HttpTierConfig>`, preserve cached `WithJar` reuse when
+/// WARC captures documents only, and never double-wrap `WarcTap` when
+/// `warc.content` is `all` or replaced (ADRs 0105 and 0122; issue #5016).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives async fetch over an in-memory transport"
+)]
+#[tokio::test]
+async fn with_warc_capture_and_deferred_transport_avoid_double_wrapping() {
+    use goodfetch_engine::mask::Masks;
+    use goodfetch_protocol::foxhound::warc::WarcContent;
+    use url::Url;
+
+    use crate::driver::{Hop, fetch};
+
+    let (run_tier, bounds) = warc_run_tier();
     let s1 = session("s-warc-1");
     let clock = Clock::system();
     let masks = Masks::new();
@@ -3728,12 +3749,7 @@ async fn with_warc_capture_and_deferred_transport_avoid_double_wrapping() {
 
     // `WarcContent::Documents`: non-document `engine_transport` reuses the
     // cached `WithJar` directly; `deferred_transport` wraps it once.
-    let docs_capture = WarcCapture::new(
-        WarcContent::Documents,
-        masks.for_run(Redaction::On),
-        clock,
-        StateOwner::new(|| {}),
-    );
+    let docs_capture = warc_capture(WarcContent::Documents, &masks, clock);
     let docs_tier = session_tier.with_warc_capture(docs_capture.clone());
     assert!(std::ptr::eq(run_tier.following(), docs_tier.following()));
     assert!(Arc::ptr_eq(&cached_with_jar, &docs_tier.engine_transport()));
@@ -3747,12 +3763,7 @@ async fn with_warc_capture_and_deferred_transport_avoid_double_wrapping() {
 
     // `WarcContent::All`: `transport` is already wrapped once, so
     // `deferred_transport` reuses it without double-capturing.
-    let all_capture = WarcCapture::new(
-        WarcContent::All,
-        masks.for_run(Redaction::On),
-        clock,
-        StateOwner::new(|| {}),
-    );
+    let all_capture = warc_capture(WarcContent::All, &masks, clock);
     let all_tier = session_tier.with_warc_capture(all_capture.clone());
     assert!(std::ptr::eq(run_tier.following(), all_tier.following()));
     let (all_deferred, _) = all_tier.deferred_transport();
@@ -3764,27 +3775,48 @@ async fn with_warc_capture_and_deferred_transport_avoid_double_wrapping() {
 
     // Replacing an existing `All` capture unwraps the previous `WarcTap` so the
     // old capture records nothing and the replacement records exactly once.
-    let replacement = WarcCapture::new(
-        WarcContent::All,
-        masks.for_run(Redaction::On),
-        clock,
-        StateOwner::new(|| {}),
-    );
+    let replacement = warc_capture(WarcContent::All, &masks, clock);
     let replaced_tier = all_tier.with_warc_capture(replacement.clone());
     replaced_tier.fetch_hop(&hop, &clock).await.unwrap();
     assert_eq!(all_capture.take().len(), 0);
     assert_eq!(replacement.take().len(), 1);
+}
 
-    // Narrowing All to Documents removes the previous tap on ordinary hops.
-    // A secret-bearing document bypasses that transport and is captured once.
-    let narrowed = all_tier.with_warc_capture(docs_capture.clone());
-    narrowed.fetch_hop(&hop, &clock).await.unwrap();
-    assert_eq!(all_capture.take().len(), 0);
-    assert_eq!(docs_capture.take().len(), 0);
-    let secret = narrowed.secret_hop_transport(&narrowed.engine_transport());
-    fetch(secret.as_ref(), &hop, &bounds, &clock).await.unwrap();
-    assert_eq!(all_capture.take().len(), 0);
-    assert_eq!(docs_capture.take().len(), 1);
+#[rstest::rstest]
+#[case::ordinary_hop(false, 0)]
+#[case::document_on_the_secret_transport(true, 1)]
+fn narrowing_warc_capture_to_documents_replaces_the_previous_capture(
+    #[case] via_secret_transport: bool,
+    #[case] expected_documents: usize,
+) {
+    use goodfetch_engine::mask::Masks;
+    use goodfetch_protocol::foxhound::warc::WarcContent;
+    use url::Url;
+
+    use crate::driver::{Hop, fetch};
+
+    goodfetch_test_support::runtime().block_on(async {
+        let (run_tier, bounds) = warc_run_tier();
+        let clock = Clock::system();
+        let masks = Masks::new();
+        let hop = Hop::get(Url::parse("http://127.0.0.1/doc").unwrap());
+        let all_capture = warc_capture(WarcContent::All, &masks, clock);
+        let docs_capture = warc_capture(WarcContent::Documents, &masks, clock);
+        let narrowed = run_tier
+            .keeping_cookies_of(&session("s-warc-1"))
+            .with_warc_capture(all_capture.clone())
+            .with_warc_capture(docs_capture.clone());
+
+        if via_secret_transport {
+            let secret = narrowed.secret_hop_transport(&narrowed.engine_transport());
+            fetch(secret.as_ref(), &hop, &bounds, &clock).await.unwrap();
+        } else {
+            narrowed.fetch_hop(&hop, &clock).await.unwrap();
+        }
+
+        assert_eq!(all_capture.take().len(), 0);
+        assert_eq!(docs_capture.take().len(), expected_documents);
+    });
 }
 
 /// Answers TCP DNS `A` queries over `listener` with `127.0.0.1` and empty

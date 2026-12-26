@@ -21,6 +21,7 @@ use crate::transports;
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::jsonrpc::{Message, Request, RequestId, TraceContext};
+use goodfetch_protocol::page::{Navigated, PageResponse};
 use goodfetch_sync::Mutex;
 use rmcp::handler::client::ClientHandler;
 use rmcp::model::{
@@ -1881,6 +1882,22 @@ fn spawn_direct_call(
     })
 }
 
+fn navigation_reply(request_id: &str) -> Value {
+    serde_json::to_value(Navigated {
+        response: Some(PageResponse {
+            url: "https://example.test/".to_owned(),
+            status: 200,
+            status_text: "OK".to_owned(),
+            headers: BTreeMap::new(),
+            encoding: Some("UTF-8".to_owned()),
+            request_id: request_id.to_owned(),
+            from_service_worker: false,
+            redirect_chain: Vec::new(),
+        }),
+    })
+    .expect("navigation response encodes")
+}
+
 fn supervised_navigation(
     link: &EngineLink,
     page: &str,
@@ -1923,7 +1940,9 @@ fn supervised_cancel_before_actor_poll_frees_the_pending_slot_immediately() {
         engine
             .assert_no_message("no cancel for an unsent call")
             .await;
-        engine.reply_ok(&request.id, json!({})).await;
+        engine
+            .reply_ok(&request.id, navigation_reply("next-hop"))
+            .await;
         next.wait().await.expect("replacement completes");
         link.close().await;
         tasks.close();
@@ -1950,7 +1969,9 @@ fn supervised_cancel_behind_an_active_call_answers_without_sending_a_frame() {
         assert_eq!(err.data.code, "call_cancelled");
         assert_eq!(err.data.details["by"], "client");
         assert!(updates.is_closed());
-        engine.reply_ok(&request.id, json!({})).await;
+        engine
+            .reply_ok(&request.id, navigation_reply("active-hop"))
+            .await;
         first.wait().await.expect("active call survives");
         engine
             .assert_no_message("queued call never reaches the wire")
@@ -1977,12 +1998,16 @@ fn repeated_supervised_cancel_sends_once_and_keeps_the_engine_reply_and_slot() {
         engine
             .assert_no_message("no second cancel or premature dispatch")
             .await;
-        let result = json!({"status": 200});
+        let result = navigation_reply("retained-hop");
         engine.reply_ok(&request.id, result.clone()).await;
-        assert_eq!(active.wait().await.expect("engine reply wins"), result);
+        let reply = active.wait().await.expect("engine reply wins");
+        assert_eq!(reply["response"]["request_id"], "retained-hop");
+        assert_eq!(reply, result);
         let successor = engine.read_request().await;
         assert_eq!(successor.params.unwrap()["page_id"], "next");
-        engine.reply_ok(&successor.id, json!({})).await;
+        engine
+            .reply_ok(&successor.id, navigation_reply("next-hop"))
+            .await;
         next.wait().await.expect("successor completes");
         link.close().await;
         tasks.close();
@@ -2014,10 +2039,14 @@ fn dropping_a_supervised_wait_after_cancellation_frees_admission_but_keeps_the_w
         engine
             .assert_no_message("the engine still owes a reply")
             .await;
-        engine.reply_ok(&request.id, json!({})).await;
+        engine
+            .reply_ok(&request.id, navigation_reply("abandoned-hop"))
+            .await;
         let successor = engine.read_request().await;
         assert_eq!(successor.params.unwrap()["page_id"], "next");
-        engine.reply_ok(&successor.id, json!({})).await;
+        engine
+            .reply_ok(&successor.id, navigation_reply("next-hop"))
+            .await;
         next.wait().await.expect("successor completes");
         link.close().await;
         tasks.close();

@@ -44,12 +44,11 @@ use crate::oauth::{
 use crate::profiles::{
     CONTINUATION_CANCEL_TOOL_NAME, CONTINUATION_READ_TOOL_NAME, ProfileName, ResolvedProfile,
 };
-use crate::projection::{
-    tools_list_wire_bytes, tools_list_wire_json, verify_zero_inline_base64_in_json,
-};
+use crate::projection::{tools_list_wire_bytes, verify_zero_inline_base64_in_json};
 use crate::resources::ResourceStore;
 use crate::server::{McpServer, ServerOptions};
 use crate::sync::{AtomicUsize, Mutex, Ordering};
+use crate::tests::{TOOLS_LIST_CAPS, check_tools_list_caps};
 use crate::transports;
 
 fn test_runtime() -> tokio::runtime::Runtime {
@@ -187,22 +186,14 @@ fn assert_profile_within_caps(
 ) {
     let resolved = ResolvedProfile::for_product(product, profile_name).with_continuation();
     let tools = resolved.list_tools();
-    let wire_json = tools_list_wire_json(&tools);
-    let wire_bytes = wire_json.len();
+    let (wire_bytes, _) =
+        check_tools_list_caps(&tools, max_bytes, max_tokens).unwrap_or_else(|err| {
+            panic!(
+                "{product:?}/{} with continuation: {err}",
+                profile_name.as_str()
+            )
+        });
     assert_eq!(tools_list_wire_bytes(&tools), wire_bytes);
-    let tokens = tiktoken_rs::o200k_base_singleton()
-        .encode_ordinary(&wire_json)
-        .len();
-    assert!(
-        wire_bytes <= max_bytes,
-        "{product:?}/{} with continuation exceeded byte cap: {wire_bytes} > {max_bytes}",
-        profile_name.as_str()
-    );
-    assert!(
-        tokens <= max_tokens,
-        "{product:?}/{} with continuation exceeded o200k token cap: {tokens} > {max_tokens}",
-        profile_name.as_str()
-    );
     assert!(
         tools
             .iter()
@@ -357,9 +348,9 @@ fn disabled_by_default_adds_zero_tools_and_refuses_before_engine() {
 #[test]
 fn enabled_discovery_schemas_and_tools_list_caps_stay_within_ceilings() {
     // 1. Enforced wire-byte and o200k_base token ceilings stay respected even with continuation enabled (AV 6).
-    assert_profile_within_caps(Product::Collie, ProfileName::Browser, 143_000, 36_000);
-    assert_profile_within_caps(Product::Foxhound, ProfileName::Crawl, 172_000, 44_000);
-    assert_profile_within_caps(Product::Foxhound, ProfileName::Full, 253_000, 64_000);
+    for (product, profile, max_bytes, max_tokens) in TOOLS_LIST_CAPS {
+        assert_profile_within_caps(product, profile, max_bytes, max_tokens);
+    }
 
     // 2. Profiles with zero eligible operations (`run`, `data`) remain untouched.
     let run_plain = ResolvedProfile::for_product(Product::Collie, ProfileName::Run);

@@ -12,7 +12,6 @@
 version = 1
 
 [blanket_disallowed_expects]
-goodfetch-collie-client = 2
 goodfetch-confinement = 5
 goodfetch-counted-work = 1
 goodfetch-crawl = 1
@@ -28,7 +27,6 @@ goodfetch-sync = 2
 
 [size_header_files]
 goodfetch-collie = 4
-goodfetch-collie-client = 2
 goodfetch-confinement = 1
 goodfetch-crawl = 9
 goodfetch-dataset = 1
@@ -46,7 +44,6 @@ goodfetch-session-pool = 1
 goodfetch-sink = 6
 
 [non_module_cfg_test_items]
-goodfetch-collie-client = 4
 goodfetch-counted-work = 4
 goodfetch-crawl = 6
 goodfetch-engine = 16

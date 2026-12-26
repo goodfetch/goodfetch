@@ -11,10 +11,6 @@
 //! bytes a Daemon streams. Its calls block:
 //! [`crate::ClientConnection::save_file`] runs them on the Connection's
 //! tracker.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "its calls block: the Connection runs them as blocking tasks on its tracker"
-)]
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -84,6 +80,10 @@ impl FileSaving {
                 ));
             }
         };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "FileSaving::create_at runs on the Connection's blocking tracker"
+        )]
         if std::fs::metadata(&path).is_ok_and(|found| found.is_dir()) {
             return Err(failure(
                 "is_a_directory",
@@ -97,6 +97,10 @@ impl FileSaving {
         // It names a file, so what is left is the file's folder.
         let mut folder = path;
         folder.pop();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "FileSaving::create_at runs on the Connection's blocking tracker"
+        )]
         std::fs::create_dir_all(&folder).map_err(|error| {
             if error.kind() == io::ErrorKind::AlreadyExists {
                 failure(
@@ -188,15 +192,126 @@ fn classify(error: io::Error, path: &Path, call: &str, doing: &str) -> Error {
     failure(reason, os_code, path, call, &detail, Some(error))
 }
 
-/// A failure syncing `path`'s folder after the file already replaced `path`:
-/// always `file_write_failed` with `side = program`, `replaced = true`, and
-/// `durability = uncertain` (never `path_not_writable`, even on `EACCES`).
-fn replaced_durability_uncertain(error: io::Error, path: &Path, call: &str) -> Error {
-    let reason = reason_of(error.kind());
-    let os_code = error.raw_os_error().and_then(os_code);
+#[derive(Clone, Copy, Debug)]
+enum SaveTargetKind {
+    File,
+    Folder,
+}
+
+impl SaveTargetKind {
+    const fn noun(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Folder => "folder",
+        }
+    }
+
+    const fn sync_folder_label(self) -> &'static str {
+        match self {
+            Self::File => "its folder",
+            Self::Folder => "its parent folder",
+        }
+    }
+
+    fn path_fix(self, reason: &'static str, call: &str) -> String {
+        match (self, reason) {
+            (Self::File, "is_a_directory") => {
+                format!("Give `{call}` a file name, not a folder.")
+            }
+            (Self::File, "not_a_directory") => {
+                format!("Give `{call}` a path whose parent folders are folders, not files.")
+            }
+            (Self::Folder, "not_a_directory") => format!(
+                "Give `{call}` a folder path whose target and parent folders are folders, not files or links."
+            ),
+            (_, "invalid_filename") => {
+                format!(
+                    "Give `{call}` a {} name this filesystem accepts.",
+                    self.noun()
+                )
+            }
+            (_, "file_too_large") => format!(
+                "Give `{call}` a path on a filesystem that holds a {} this size.",
+                self.noun()
+            ),
+            (Self::File, _) => {
+                format!("Give `{call}` a path in a folder this user can write.")
+            }
+            (Self::Folder, _) => {
+                format!("Give `{call}` a folder path in a parent folder this user can write.")
+            }
+        }
+    }
+}
+
+/// Builds a `path_not_writable` client [`Error`] for either file or folder saving.
+fn path_not_writable_error(
+    kind: SaveTargetKind,
+    reason: &'static str,
+    os_code: Option<&'static str>,
+    path: &Path,
+    call: &str,
+    detail: &str,
+    cause: Option<io::Error>,
+) -> Error {
+    let shown = path.display();
+    Error::path_not_writable(
+        &PathNotWritableDetails {
+            reason: reason.to_owned(),
+            os_code: os_code.map(str::to_owned),
+            path: shown.to_string(),
+            fix: kind.path_fix(reason, call),
+        },
+        format!("The path `{shown}` cannot be written ({detail}); nothing was written there."),
+        cause,
+    )
+}
+
+/// Builds a pre-replacement `file_write_failed` client [`Error`] for either
+/// file or folder saving.
+fn storage_write_failed_error(
+    kind: SaveTargetKind,
+    reason: &'static str,
+    os_code: Option<&'static str>,
+    path: &Path,
+    call: &str,
+    detail: &str,
+    cause: Option<io::Error>,
+) -> Error {
+    let shown = path.display();
+    Error::file_write_failed(
+        &FileWriteFailedDetails::before_replacement(
+            reason,
+            os_code.map(str::to_owned),
+            Some(shown.to_string()),
+            WriteSide::Program,
+        ),
+        format!(
+            "The {} could not be written at `{shown}` ({detail}); the path holds what it held before.",
+            kind.noun()
+        ),
+        format!("Free space where `{shown}` is, then call `{call}` again."),
+        cause,
+    )
+}
+
+/// Builds a post-replacement `file_write_failed` client [`Error`] carrying
+/// `replaced = true` and `durability = uncertain` for either file or folder
+/// saving.
+fn replaced_durability_uncertain_error(
+    kind: SaveTargetKind,
+    reason: &'static str,
+    os_code: Option<&'static str>,
+    path: &Path,
+    call: &str,
+    detail: &str,
+    source: io::Error,
+) -> Error {
     let shown = path.display();
     let message = format!(
-        "The file replaced `{shown}`, but synchronizing its folder failed (could not sync the folder: {error}); survival of a power cut is not confirmed, and a later writer may have changed that path since."
+        "The {} replaced `{shown}`, but synchronizing {} failed ({detail}); survival of a power cut is not confirmed, and a later writer may have changed that path since.",
+        kind.noun(),
+        kind.sync_folder_label()
     );
     let fix = format!("Inspect `{shown}` or issue an explicit new `{call}` call.");
     Error::file_write_failed(
@@ -208,7 +323,25 @@ fn replaced_durability_uncertain(error: io::Error, path: &Path, call: &str) -> E
         ),
         message,
         fix,
-        Some(error),
+        Some(source),
+    )
+}
+
+/// A failure syncing `path`'s folder after the file already replaced `path`:
+/// always `file_write_failed` with `side = program`, `replaced = true`, and
+/// `durability = uncertain` (never `path_not_writable`, even on `EACCES`).
+fn replaced_durability_uncertain(error: io::Error, path: &Path, call: &str) -> Error {
+    let reason = reason_of(error.kind());
+    let os_code = error.raw_os_error().and_then(os_code);
+    let detail = format!("could not sync the folder: {error}");
+    replaced_durability_uncertain_error(
+        SaveTargetKind::File,
+        reason,
+        os_code,
+        path,
+        call,
+        &detail,
+        error,
     )
 }
 
@@ -221,41 +354,24 @@ fn failure(
     detail: &str,
     cause: Option<io::Error>,
 ) -> Error {
-    let shown = path.display();
     if blames_path(reason) {
-        let fix = match reason {
-            "is_a_directory" => format!("Give `{call}` a file name, not a folder."),
-            "not_a_directory" => {
-                format!("Give `{call}` a path whose parent folders are folders, not files.")
-            }
-            "invalid_filename" => format!("Give `{call}` a file name this filesystem accepts."),
-            "file_too_large" => {
-                format!("Give `{call}` a path on a filesystem that holds a file this size.")
-            }
-            _ => format!("Give `{call}` a path in a folder this user can write."),
-        };
-        Error::path_not_writable(
-            &PathNotWritableDetails {
-                reason: reason.to_owned(),
-                os_code: os_code.map(str::to_owned),
-                path: shown.to_string(),
-                fix,
-            },
-            format!("The path `{shown}` cannot be written ({detail}); nothing was written there."),
+        path_not_writable_error(
+            SaveTargetKind::File,
+            reason,
+            os_code,
+            path,
+            call,
+            detail,
             cause,
         )
     } else {
-        Error::file_write_failed(
-            &FileWriteFailedDetails::before_replacement(
-                reason,
-                os_code.map(str::to_owned),
-                Some(shown.to_string()),
-                WriteSide::Program,
-            ),
-            format!(
-                "The file could not be written at `{shown}` ({detail}); the path holds what it held before."
-            ),
-            format!("Free space where `{shown}` is, then call `{call}` again."),
+        storage_write_failed_error(
+            SaveTargetKind::File,
+            reason,
+            os_code,
+            path,
+            call,
+            detail,
             cause,
         )
     }
@@ -347,55 +463,33 @@ impl FolderSaving {
 
 /// Maps a [`FolderError`] onto ADR 0116's typed client [`Error`].
 fn folder_error(error: FolderError, path: &Path, call: &str) -> Error {
-    let shown = path.display();
     match error {
         FolderError::Path {
             reason,
             os_code,
             message,
             source,
-        } => {
-            let fix = match reason {
-                "not_a_directory" => format!(
-                    "Give `{call}` a folder path whose target and parent folders are folders, not files or links."
-                ),
-                "invalid_filename" => {
-                    format!("Give `{call}` a folder name this filesystem accepts.")
-                }
-                "file_too_large" => {
-                    format!("Give `{call}` a path on a filesystem that holds a folder this size.")
-                }
-                _ => format!("Give `{call}` a folder path in a parent folder this user can write."),
-            };
-            Error::path_not_writable(
-                &PathNotWritableDetails {
-                    reason: reason.to_owned(),
-                    os_code: os_code.map(str::to_owned),
-                    path: shown.to_string(),
-                    fix,
-                },
-                format!(
-                    "The path `{shown}` cannot be written ({message}); nothing was written there."
-                ),
-                source,
-            )
-        }
+        } => path_not_writable_error(
+            SaveTargetKind::Folder,
+            reason,
+            os_code,
+            path,
+            call,
+            &message,
+            source,
+        ),
         FolderError::Storage {
             reason,
             os_code,
             message,
             source,
-        } => Error::file_write_failed(
-            &FileWriteFailedDetails::before_replacement(
-                reason,
-                os_code.map(str::to_owned),
-                Some(shown.to_string()),
-                WriteSide::Program,
-            ),
-            format!(
-                "The folder could not be written at `{shown}` ({message}); the path holds what it held before."
-            ),
-            format!("Free space where `{shown}` is, then call `{call}` again."),
+        } => storage_write_failed_error(
+            SaveTargetKind::Folder,
+            reason,
+            os_code,
+            path,
+            call,
+            &message,
             source,
         ),
         FolderError::ReplacedDurabilityUncertain {
@@ -403,27 +497,26 @@ fn folder_error(error: FolderError, path: &Path, call: &str) -> Error {
             os_code,
             message,
             source,
-        } => Error::file_write_failed(
-            &FileWriteFailedDetails::after_replacement(
-                reason,
-                os_code.map(str::to_owned),
-                Some(shown.to_string()),
-                WriteSide::Program,
-            ),
-            format!(
-                "The folder replaced `{shown}`, but synchronizing its parent folder failed ({message}); survival of a power cut is not confirmed, and a later writer may have changed that path since."
-            ),
-            format!("Inspect `{shown}` or issue an explicit new `{call}` call."),
-            Some(source),
+        } => replaced_durability_uncertain_error(
+            SaveTargetKind::Folder,
+            reason,
+            os_code,
+            path,
+            call,
+            &message,
+            source,
         ),
-        FolderError::InvalidBundle { message } => Error::file_write_failed(
-            &FileWriteFailedDetails::before_replacement("other", None, None, WriteSide::Engine),
-            format!(
-                "The static folder bundle could not be read ({message}); `{shown}` holds what it held before."
-            ),
-            format!("Check the engine's storage, then call `{call}` again."),
-            None,
-        ),
+        FolderError::InvalidBundle { message } => {
+            let shown = path.display();
+            Error::file_write_failed(
+                &FileWriteFailedDetails::before_replacement("other", None, None, WriteSide::Engine),
+                format!(
+                    "The static folder bundle could not be read ({message}); `{shown}` holds what it held before."
+                ),
+                format!("Check the engine's storage, then call `{call}` again."),
+                None,
+            )
+        }
         FolderError::Cancelled => Error::cancelled_by_program(),
     }
 }

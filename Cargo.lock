@@ -3089,6 +3089,7 @@ dependencies = [
  "goodfetch-protocol",
  "goodfetch-runtime",
  "goodfetch-saved-file",
+ "goodfetch-sync",
  "goodfetch-test-support",
  "goodfetch-workspace-hack",
  "gungraun",

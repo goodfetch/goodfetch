@@ -54,12 +54,32 @@ pub type AtomicU64 = std::sync::atomic::AtomicU64;
 /// `static`s and relaxed diagnostic counters that never synchronize threads.
 pub type StaticAtomicU64 = std::sync::atomic::AtomicU64;
 
+/// An atomic `i64` that stays `std`'s even under `goodfetch_loom`, for
+/// `static`s and relaxed counters that never synchronize threads.
+pub type StaticAtomicI64 = std::sync::atomic::AtomicI64;
+
 /// An atomic `usize`, loom's under `goodfetch_loom`.
 #[cfg(goodfetch_loom)]
 pub type AtomicUsize = loom::sync::atomic::AtomicUsize;
 /// An atomic `usize`, loom's under `goodfetch_loom`.
 #[cfg(not(goodfetch_loom))]
 pub type AtomicUsize = std::sync::atomic::AtomicUsize;
+
+/// An atomic `usize` that stays `std`'s even under `goodfetch_loom`, for
+/// `static`s and relaxed counters that never synchronize threads.
+pub type StaticAtomicUsize = std::sync::atomic::AtomicUsize;
+
+/// An atomic `u32` that stays `std`'s even under `goodfetch_loom`, for
+/// `static`s and relaxed counters that never synchronize threads.
+pub type StaticAtomicU32 = std::sync::atomic::AtomicU32;
+
+/// An atomic `u16` that stays `std`'s even under `goodfetch_loom`, for
+/// `static`s and relaxed counters that never synchronize threads.
+pub type StaticAtomicU16 = std::sync::atomic::AtomicU16;
+
+/// An atomic `u8` that stays `std`'s even under `goodfetch_loom`, for
+/// `static`s and relaxed counters that never synchronize threads.
+pub type StaticAtomicU8 = std::sync::atomic::AtomicU8;
 
 /// Atomic memory ordering, loom's under `goodfetch_loom`.
 #[cfg(goodfetch_loom)]

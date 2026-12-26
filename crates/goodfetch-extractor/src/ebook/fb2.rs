@@ -8,14 +8,13 @@ use goodfetch_protocol::page::Metadata;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
-use super::path::preflight_xml_strict;
-use super::xhtml_text::{decode_xml_entities, resolve_named_or_char_ref};
+use super::xhtml_text::{decode_xml_entities, local_tag_name, resolve_named_or_char_ref};
 use super::{
     EbookFormat, EbookHeading, FB2_CONTENT_TYPE, MAX_EBOOK_OUTPUT_BYTES, ParsedEbook,
     ParsedEbookChapter,
 };
 use crate::bounded_io::{
-    ExpansionBudget, decode_text_bytes_for, limit_exceeded_error, unreadable_document_error,
+    ExpansionBudget, decode_xml_bounded_for, limit_exceeded_error, unreadable_document_error,
 };
 use crate::convert_error::ConvertError;
 use crate::whitespace;
@@ -30,9 +29,7 @@ pub(super) fn parse_fb2_with_budget(
     if budget.depth() == 0 {
         budget.reserve_bytes(bytes.len())?;
     }
-    preflight_xml_strict(bytes)?;
-
-    let decoded = decode_text_bytes_for(bytes, FB2_CONTENT_TYPE, None, None)?;
+    let decoded = decode_xml_bounded_for(bytes, FB2_CONTENT_TYPE)?;
     let mut reader = Reader::from_str(&decoded.text);
     reader.config_mut().trim_text(false);
 
@@ -49,11 +46,11 @@ pub(super) fn parse_fb2_with_budget(
                         "FB2 XML nesting depth exceeded {MAX_XML_DEPTH}"
                     )));
                 }
-                let tag = local_name(start.name().as_ref());
+                let tag = local_tag_name(start.name().as_ref());
                 walker.on_start(&tag);
             }
             Event::Empty(start) => {
-                let tag = local_name(start.name().as_ref());
+                let tag = local_tag_name(start.name().as_ref());
                 if tag == "empty-line" && walker.region == Fb2Region::Body {
                     walker.push_blank_line();
                 }
@@ -85,7 +82,7 @@ pub(super) fn parse_fb2_with_budget(
             }
             Event::End(end) => {
                 walker.depth = walker.depth.saturating_sub(1);
-                let tag = local_name(end.name().as_ref());
+                let tag = local_tag_name(end.name().as_ref());
                 walker.on_end(&tag)?;
             }
             Event::Eof => break,
@@ -421,12 +418,4 @@ impl Fb2Walker {
             },
         }
     }
-}
-
-fn local_name(raw: &[u8]) -> String {
-    let slice = raw
-        .iter()
-        .rposition(|&b| b == b':')
-        .map_or(raw, |pos| &raw[pos + 1..]);
-    String::from_utf8_lossy(slice).to_ascii_lowercase()
 }

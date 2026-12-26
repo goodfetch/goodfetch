@@ -179,11 +179,6 @@ pub(super) fn is_dangerous_uri_scheme(raw: &str) -> bool {
     false
 }
 
-/// Strict XML DTD/entity preflight for EPUB metadata/container/OPF/FB2 files.
-pub(super) fn preflight_xml_strict(bytes: &[u8]) -> Result<(), ConvertError> {
-    reject_xml_dtd_or_entity(bytes)
-}
-
 /// XML DTD/entity preflight for EPUB XHTML spine chapters.
 ///
 /// Permits ONLY the bare HTML5/EPUB 3 `<!DOCTYPE html>` declaration (no

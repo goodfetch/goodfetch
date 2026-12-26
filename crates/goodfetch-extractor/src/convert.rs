@@ -13,10 +13,8 @@ use std::collections::BTreeMap;
 
 use encoding_rs::Encoding;
 use goodfetch_counted_work::{CountedWork, ParsedHtml, Row};
-use goodfetch_encoding::{EncodingOrigin, Kind, decode_with, resolve_encoding};
 use goodfetch_protocol::convert::{
-    ConvertEncodingSource, ConvertFormats, ConvertInvalidReason, ConvertResult,
-    ConvertUnsupportedReason,
+    ConvertFormats, ConvertInvalidReason, ConvertResult, ConvertUnsupportedReason,
 };
 use goodfetch_protocol::page::{Asked, FormatsRequest, HtmlFormat, HtmlOptions, MarkdownFormat};
 use serde_json::{Map, Value};
@@ -27,7 +25,7 @@ pub use self::document::{
     DocumentParseOptions, ParsedDocument, document_convert_result, document_page_formats,
     parse_document, validate_document_convert_formats, validate_document_page_formats,
 };
-use crate::bounded_io::ExpansionLimits;
+use crate::bounded_io::{ExpansionLimits, decode_text_bytes_for};
 pub use crate::convert_error::ConvertError;
 use crate::formats::{Context, Document, Serialization, measured_formats_of, parse_html_document};
 
@@ -184,25 +182,16 @@ fn convert_html(
 
     validate_fields(input.fields)?;
 
-    let resolved = resolve_encoding(
-        input.bytes,
-        Kind::of(essence),
-        header_charset,
-        forced_encoding,
-    )
-    .ok_or_else(|| ConvertError::EncodingUnresolved {
-        content_type: essence.to_owned(),
-    })?;
-    let decoded = decode_with(input.bytes, resolved);
+    let decoded = decode_text_bytes_for(input.bytes, essence, forced_encoding, header_charset)?;
 
     let formats_request = to_formats_request(formats);
-    let parsed = parse_html_document(work, &decoded);
+    let parsed = parse_html_document(work, &decoded.text);
     let resolved_base = resolve_html_base_url(&parsed, base_url, work);
     let base_str = resolved_base.as_deref().unwrap_or("");
     let url_str = base_url.map_or("", Url::as_str);
 
     let document = Document {
-        html: &decoded,
+        html: &decoded.text,
         url: url_str,
         base_url: base_str,
         serialization: Serialization::Served,
@@ -220,18 +209,10 @@ fn convert_html(
 
     let fields = evaluate_html_fields(&parsed, input.fields, work)?;
 
-    let encoding_source = match resolved.origin {
-        EncodingOrigin::Bom => ConvertEncodingSource::Bom,
-        EncodingOrigin::Forced => ConvertEncodingSource::Forced,
-        EncodingOrigin::Header => ConvertEncodingSource::Header,
-        EncodingOrigin::Meta => ConvertEncodingSource::Meta,
-        EncodingOrigin::Utf8 => ConvertEncodingSource::Utf8,
-    };
-
     Ok(ConvertResult {
         content_type: essence.to_owned(),
-        encoding: Some(resolved.encoding.name().to_owned()),
-        encoding_source: Some(encoding_source),
+        encoding: Some(decoded.resolved.encoding.name().to_owned()),
+        encoding_source: Some(decoded.encoding_source()),
         base_url: resolved_base,
         main_content: page_formats.as_ref().and_then(|f| f.main_content),
         markdown: page_formats.as_ref().and_then(|f| f.markdown.clone()),

@@ -11,9 +11,8 @@ use quick_xml::events::{BytesRef, Event};
 use zip::ZipArchive;
 
 use crate::bounded_io::{
-    DEFAULT_MAX_MEMBER_BYTES, DecodedText, ExpansionBudget, decode_text_bytes_for,
-    limit_exceeded_error, read_bounded, reject_xml_dtd_or_entity, sanitize_archive_path,
-    unreadable_document_error,
+    DEFAULT_MAX_MEMBER_BYTES, ExpansionBudget, limit_exceeded_error, read_bounded,
+    sanitize_archive_path, unreadable_document_error, xml_local_name,
 };
 use crate::convert_error::ConvertError;
 use crate::whitespace::collapsed;
@@ -383,13 +382,6 @@ fn render_plain_table(table: &Table) -> String {
     lines.join("\n")
 }
 
-/// Validates XML bytes against DTD/entity injection (XXE) and decodes them
-/// strictly through ADR 0119's XML encoding resolution.
-pub(super) fn decode_xml_bounded(raw: &[u8]) -> Result<DecodedText, ConvertError> {
-    reject_xml_dtd_or_entity(raw)?;
-    decode_text_bytes_for(raw, "application/xml", None, None)
-}
-
 /// Resolves an XML general or numeric character reference into `out`.
 /// Rejects custom entities because DTD/ENTITY declarations are disallowed.
 pub(super) fn push_xml_general_ref(
@@ -505,15 +497,6 @@ pub(super) fn enter_xml_depth(depth: &mut usize) -> Result<(), ConvertError> {
         )));
     }
     Ok(())
-}
-
-/// Returns the local name of a possibly namespace-prefixed XML element or
-/// attribute name.
-pub(super) fn xml_local_name(full: &[u8]) -> &[u8] {
-    match full.iter().rposition(|&b| b == b':') {
-        Some(pos) => &full[pos + 1..],
-        None => full,
-    }
 }
 
 /// Finalizes a closed table and its collected nested tables: appends them into

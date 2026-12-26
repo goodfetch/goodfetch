@@ -7,18 +7,15 @@ use quick_xml::XmlVersion;
 use quick_xml::events::BytesStart;
 
 use super::path::is_dangerous_uri_scheme;
+use crate::bounded_io::xml_local_name;
 
 pub(super) fn local_tag_name(raw: &[u8]) -> String {
-    let slice = raw
-        .iter()
-        .rposition(|&b| b == b':')
-        .map_or(raw, |pos| &raw[pos + 1..]);
-    String::from_utf8_lossy(slice).to_ascii_lowercase()
+    String::from_utf8_lossy(xml_local_name(raw)).to_ascii_lowercase()
 }
 
 pub(super) fn attr_value(start: &BytesStart<'_>, name: &str) -> Option<String> {
     for attr in start.attributes().flatten() {
-        if local_tag_name(attr.key.as_ref()) == name {
+        if xml_local_name(attr.key.as_ref()).eq_ignore_ascii_case(name.as_bytes()) {
             let raw = attr
                 .normalized_value(XmlVersion::Implicit1_0)
                 .ok()

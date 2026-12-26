@@ -12,14 +12,16 @@ use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
 use zip::ZipArchive;
 
-use crate::bounded_io::{ExpansionBudget, limit_exceeded_error, unreadable_document_error};
+use crate::bounded_io::{
+    ExpansionBudget, decode_xml_bounded, limit_exceeded_error, unreadable_document_error,
+    xml_local_name,
+};
 use crate::convert_error::ConvertError;
 use crate::whitespace::collapsed;
 
 use super::render::{
-    MAX_TOTAL_TABLE_CELLS, WordDocumentBuilder, decode_xml_bounded, enter_xml_depth,
-    finish_nested_table, index_zip_entries, parse_dc_metadata_xml, push_xml_general_ref,
-    read_zip_member_bounded, xml_local_name,
+    MAX_TOTAL_TABLE_CELLS, WordDocumentBuilder, enter_xml_depth, finish_nested_table,
+    index_zip_entries, parse_dc_metadata_xml, push_xml_general_ref, read_zip_member_bounded,
 };
 use super::{ODT_CONTENT_TYPE, ParsedWordDocument};
 

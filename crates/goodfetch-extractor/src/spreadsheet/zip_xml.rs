@@ -16,9 +16,11 @@ use quick_xml::{Reader, XmlVersion};
 use zip::ZipArchive;
 use zip::result::ZipError;
 
+#[cfg(doc)]
+use crate::bounded_io::reject_xml_dtd_or_entity;
 use crate::bounded_io::{
-    ExpansionBudget, decode_text_bytes_for, limit_exceeded_error, read_bounded,
-    reject_xml_dtd_or_entity, sanitize_archive_path, unreadable_document_error,
+    ExpansionBudget, decode_xml_bounded, limit_exceeded_error, read_bounded, sanitize_archive_path,
+    unreadable_document_error,
 };
 use crate::convert_error::ConvertError;
 use crate::whitespace::collapsed;
@@ -126,9 +128,7 @@ impl<'a> BoundedZipPackage<'a> {
         let Some(raw) = self.read_part_bytes(path, budget)? else {
             return Ok(None);
         };
-        reject_xml_dtd_or_entity(&raw)?;
-        let decoded = decode_text_bytes_for(&raw, "application/xml", None, None)?;
-        Ok(Some(decoded.text))
+        Ok(Some(decode_xml_bounded(&raw)?.text))
     }
 }
 

@@ -4,13 +4,17 @@
 use std::collections::BTreeMap;
 
 use goodfetch_protocol::page::Metadata;
+use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
-use quick_xml::{Reader, XmlVersion};
 
 use super::EbookFormat;
 use super::path::resolve_opf_href;
-use super::xhtml_text::{decode_xml_entities, resolve_named_or_char_ref};
-use crate::bounded_io::{checked_capacity, limit_exceeded_error, unreadable_document_error};
+use super::xhtml_text::{
+    attr_value, decode_xml_entities, local_tag_name, resolve_named_or_char_ref,
+};
+use crate::bounded_io::{
+    checked_capacity, limit_exceeded_error, unreadable_document_error, xml_local_name,
+};
 use crate::convert_error::ConvertError;
 use crate::whitespace;
 
@@ -80,11 +84,11 @@ pub(super) fn parse_container_rootfile(xml: &str) -> Result<String, ConvertError
 }
 
 fn inspect_rootfile(start: &BytesStart<'_>, fallback: &mut Option<String>) -> Option<String> {
-    if !local_name_eq(start.name().as_ref(), b"rootfile") {
+    if !xml_local_name(start.name().as_ref()).eq_ignore_ascii_case(b"rootfile") {
         return None;
     }
-    let full_path = attr_value(start, b"full-path")?;
-    let media_type = attr_value(start, b"media-type");
+    let full_path = attr_value(start, "full-path")?;
+    let media_type = attr_value(start, "media-type");
     if media_type.as_deref().is_some_and(|mt| {
         mt.trim()
             .eq_ignore_ascii_case("application/oebps-package+xml")
@@ -161,7 +165,7 @@ pub(super) fn parse_opf_document(
             }
             Event::End(end) => {
                 depth = depth.saturating_sub(1);
-                let local = local_name_string(end.name().as_ref());
+                let local = local_tag_name(end.name().as_ref());
                 if local == "metadata" {
                     state.in_metadata = false;
                 } else if local == "manifest" {
@@ -207,10 +211,10 @@ impl OpfParserState {
         max_entries: usize,
         is_empty: bool,
     ) -> Result<(), ConvertError> {
-        let local = local_name_string(start.name().as_ref());
+        let local = local_tag_name(start.name().as_ref());
         match local.as_str() {
             "package" => {
-                if let Some(version) = attr_value(start, b"version") {
+                if let Some(version) = attr_value(start, "version") {
                     let trimmed = version.trim();
                     if trimmed.starts_with("3.") || trimmed == "3" {
                         self.format = EbookFormat::Epub3;
@@ -230,10 +234,10 @@ impl OpfParserState {
             "spine" if !is_empty => self.in_spine = true,
             "meta" if self.in_metadata => {
                 if let (Some(name), Some(content)) =
-                    (attr_value(start, b"name"), attr_value(start, b"content"))
+                    (attr_value(start, "name"), attr_value(start, "content"))
                 {
                     record_metadata_value(&mut self.metadata, &name.to_ascii_lowercase(), &content);
-                } else if !is_empty && let Some(prop) = attr_value(start, b"property") {
+                } else if !is_empty && let Some(prop) = attr_value(start, "property") {
                     self.current_meta_tag = Some(prop.to_ascii_lowercase());
                     self.current_meta_buf.clear();
                 }
@@ -262,10 +266,10 @@ impl OpfParserState {
                     )));
                 }
                 if let (Some(id), Some(raw_href)) =
-                    (attr_value(start, b"id"), attr_value(start, b"href"))
+                    (attr_value(start, "id"), attr_value(start, "href"))
                 {
                     let resolved_href = resolve_opf_href(opf_dir, &raw_href)?;
-                    let media_type = attr_value(start, b"media-type")
+                    let media_type = attr_value(start, "media-type")
                         .unwrap_or_default()
                         .trim()
                         .to_ascii_lowercase();
@@ -284,8 +288,8 @@ impl OpfParserState {
                         "EPUB spine chapter count exceeded limit ({max_entries})"
                     )));
                 }
-                if let Some(idref) = attr_value(start, b"idref") {
-                    let linear = !attr_value(start, b"linear")
+                if let Some(idref) = attr_value(start, "idref") {
+                    let linear = !attr_value(start, "linear")
                         .is_some_and(|v| v.trim().eq_ignore_ascii_case("no"));
                     self.spine.push(SpineItemRef { idref, linear });
                 }
@@ -309,38 +313,6 @@ fn record_metadata_value(metadata: &mut Metadata, key: &str, raw_value: &str) {
             metadata.meta.entry(other.to_owned()).or_insert(cleaned);
         }
     }
-}
-
-fn local_name_eq(raw: &[u8], expected: &[u8]) -> bool {
-    let slice = raw
-        .iter()
-        .rposition(|&b| b == b':')
-        .map_or(raw, |pos| &raw[pos + 1..]);
-    slice.eq_ignore_ascii_case(expected)
-}
-
-fn local_name_string(raw: &[u8]) -> String {
-    let slice = raw
-        .iter()
-        .rposition(|&b| b == b':')
-        .map_or(raw, |pos| &raw[pos + 1..]);
-    String::from_utf8_lossy(slice).to_ascii_lowercase()
-}
-
-fn attr_value(start: &BytesStart<'_>, expected: &[u8]) -> Option<String> {
-    for attr in start.attributes().flatten() {
-        if local_name_eq(attr.key.as_ref(), expected) {
-            let raw = attr
-                .normalized_value(XmlVersion::Implicit1_0)
-                .ok()
-                .map_or_else(
-                    || String::from_utf8_lossy(attr.value.as_ref()).into_owned(),
-                    std::borrow::Cow::into_owned,
-                );
-            return Some(decode_xml_entities(&raw));
-        }
-    }
-    None
 }
 
 fn empty_metadata() -> Metadata {

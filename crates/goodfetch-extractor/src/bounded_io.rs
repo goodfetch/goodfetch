@@ -416,6 +416,30 @@ pub fn decode_text_bytes_for(
     Ok(DecodedText { text, resolved })
 }
 
+/// Returns the local name of a possibly namespace-prefixed XML element or
+/// attribute name.
+pub(crate) fn xml_local_name(full: &[u8]) -> &[u8] {
+    match full.iter().rposition(|&b| b == b':') {
+        Some(pos) => &full[pos + 1..],
+        None => full,
+    }
+}
+
+/// Read an XML part of an office or EPUB container.
+pub(crate) fn decode_xml_bounded(bytes: &[u8]) -> Result<DecodedText, ConvertError> {
+    decode_xml_bounded_for(bytes, "application/xml")
+}
+
+/// Check the original XML bytes for DTDs and entity declarations before
+/// honoring the document type's encoding declaration (ADR 0119).
+pub(crate) fn decode_xml_bounded_for(
+    bytes: &[u8],
+    content_type: &str,
+) -> Result<DecodedText, ConvertError> {
+    reject_xml_dtd_or_entity(bytes)?;
+    decode_text_bytes_for(bytes, content_type, None, None)
+}
+
 /// Constructs a typed [`ConvertInvalidReason::LimitExceeded`] conversion error.
 pub fn limit_exceeded_error(detail: String) -> ConvertError {
     ConvertError::Invalid {

@@ -19,7 +19,7 @@ use crate::archive::{
     archive_convert_result, archive_page_formats, parse_archive_with_dispatch,
     validate_archive_convert_formats, validate_archive_page_formats,
 };
-use crate::bounded_io::{ExpansionBudget, ExpansionLimits};
+use crate::bounded_io::{ExpansionBudget, ExpansionLimits, decode_text_bytes_for};
 use crate::convert_error::ConvertError;
 use crate::doc_formats::DispatchedContainer;
 use crate::ebook::{
@@ -534,18 +534,13 @@ fn dispatch_nested_html(
     forced_encoding: Option<&'static Encoding>,
     work: &CountedWork,
 ) -> NestedDispatchOutcome {
-    let Some(resolved) = goodfetch_encoding::resolve_encoding(
-        bytes,
-        goodfetch_encoding::Kind::of(&essence),
-        header_charset,
-        forced_encoding,
-    ) else {
+    let Ok(decoded) = decode_text_bytes_for(bytes, &essence, forced_encoding, header_charset)
+    else {
         return NestedDispatchOutcome::Skipped {
             detail: format!("unresolved character encoding for nested `{essence}`"),
         };
     };
-    let decoded = goodfetch_encoding::decode_with(bytes, resolved);
-    let parsed = crate::formats::parse_html_document(work, &decoded);
+    let parsed = crate::formats::parse_html_document(work, &decoded.text);
     let request = FormatsRequest {
         markdown: Some(goodfetch_protocol::page::MarkdownFormat::Asked(
             goodfetch_protocol::page::Asked,
@@ -555,7 +550,7 @@ fn dispatch_nested_html(
         ..FormatsRequest::default()
     };
     let document = crate::formats::Document {
-        html: &decoded,
+        html: &decoded.text,
         url: "",
         base_url: "",
         serialization: crate::formats::Serialization::Served,

@@ -8,12 +8,15 @@ use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
 use zip::ZipArchive;
 
-use crate::bounded_io::{ExpansionBudget, sanitize_archive_path, unreadable_document_error};
+use crate::bounded_io::{
+    ExpansionBudget, decode_xml_bounded, sanitize_archive_path, unreadable_document_error,
+    xml_local_name,
+};
 use crate::convert_error::ConvertError;
 
 use super::render::{
-    WordDocumentBuilder, decode_xml_bounded, enter_xml_depth, heading_level_from_style_name,
-    parse_dc_metadata_xml, read_zip_member_bounded, xml_local_name,
+    WordDocumentBuilder, enter_xml_depth, heading_level_from_style_name, parse_dc_metadata_xml,
+    read_zip_member_bounded,
 };
 
 const MAX_STYLE_INHERIT_DEPTH: usize = 16;

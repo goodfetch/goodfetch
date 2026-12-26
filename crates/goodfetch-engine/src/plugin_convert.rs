@@ -293,23 +293,11 @@ async fn check_offline_index(
             tracing::warn!(extractor = name, %error, "the Plugin index could not be read");
             unavailable(name)
         })?;
-    let effective_signer = installed.signer.clone().or_else(|| {
-        status
-            .index()
-            .and_then(|idx| idx.entry(name))
-            .filter(|entry| {
-                installed
-                    .digest
-                    .as_deref()
-                    .is_none_or(|digest| entry.digest == digest)
-            })
-            .map(|entry| entry.signer.clone())
-    });
     match plugin_index::check_load(
         &status,
         name,
         installed.digest.as_deref(),
-        effective_signer.as_ref(),
+        installed.signer.as_ref(),
     ) {
         Ok(origin) => Ok(origin),
         Err(LoadRefusal::Revoked { revocation, error }) => {

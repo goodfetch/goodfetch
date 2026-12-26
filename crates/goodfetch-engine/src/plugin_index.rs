@@ -313,6 +313,22 @@ impl PluginIndexStore {
     }
 }
 
+/// Prefer the signer recorded on installation. The index can supply a
+/// missing signer only if its entry matches the installed digest, when known.
+pub(crate) fn effective_signer<'a>(
+    index: Option<&'a PluginIndex>,
+    name: &str,
+    digest: Option<&str>,
+    installed: Option<&'a SignerIdentity>,
+) -> Option<&'a SignerIdentity> {
+    installed.or_else(|| {
+        index?
+            .entry(name)
+            .filter(|entry| digest.is_none_or(|value| entry.digest == value))
+            .map(|entry| &entry.signer)
+    })
+}
+
 /// Evaluates whether a Plugin (`name`, `digest`, `signer`) may start under
 /// `status`: returns its resolved [`Origin`] (`FirstParty`, `ThirdParty` or
 /// `Private`), or a protocol [`CallError`] (`plugin_revoked` when revoked,
@@ -330,19 +346,14 @@ pub fn check_load(
     digest: Option<&str>,
     signer: Option<&SignerIdentity>,
 ) -> Result<Origin, LoadRefusal> {
-    if let Some(index) = status.index() {
-        let effective_signer = signer.or_else(|| {
-            index
-                .entry(name)
-                .filter(|entry| digest.is_none_or(|d| entry.digest == d))
-                .map(|entry| &entry.signer)
+    if let Some(index) = status.index()
+        && let Some(revocation) =
+            index.revocation_for(digest, effective_signer(Some(index), name, digest, signer))
+    {
+        return Err(LoadRefusal::Revoked {
+            revocation: Box::new(revocation.clone()),
+            error: Box::new(revoked_error(name, digest, revocation)),
         });
-        if let Some(revocation) = index.revocation_for(digest, effective_signer) {
-            return Err(LoadRefusal::Revoked {
-                revocation: Box::new(revocation.clone()),
-                error: Box::new(revoked_error(name, digest, revocation)),
-            });
-        }
     }
     let origin = status
         .index()

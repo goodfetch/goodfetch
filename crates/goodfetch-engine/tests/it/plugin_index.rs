@@ -22,7 +22,7 @@ use goodfetch_engine::plugin_gate::PluginFetch;
 use goodfetch_engine::plugin_host::instance::{
     InMemoryPeer, InMemoryPlugin, PluginInstance, Scope,
 };
-use goodfetch_engine::plugin_index::{IndexError, PluginIndexStore, check_load};
+use goodfetch_engine::plugin_index::{IndexError, LoadRefusal, PluginIndexStore, check_load};
 use goodfetch_engine::plugin_kinds::run_plugins::{RunPlugins, StartError};
 use goodfetch_engine::plugin_oci::TAR_GZIP_MEDIA_TYPE;
 use goodfetch_engine::plugin_store::PluginStore;
@@ -829,6 +829,25 @@ fn signer_only_revocation_blocks_start_and_stops_running_instance() {
             .unwrap();
         let stopped = plugins.enforce_revocations(&applied).await;
         assert_eq!(stopped, vec!["signer-ext".to_owned()]);
+
+        // A recorded signer wins. An absent signer falls back to the index
+        // only for the listed digest or when the digest itself is unknown.
+        let status = index_store.status(now).unwrap();
+        for digest in [None, Some(DIGEST_THIRD_PARTY)] {
+            assert!(matches!(
+                check_load(&status, "signer-ext", digest, None),
+                Err(LoadRefusal::Revoked { .. })
+            ));
+        }
+        check_load(&status, "signer-ext", Some(DIGEST_FIRST_PARTY), None)
+            .expect("a different digest cannot inherit the listed signer");
+        check_load(
+            &status,
+            "signer-ext",
+            Some(DIGEST_THIRD_PARTY),
+            Some(&test_signer_identity()),
+        )
+        .expect("the installed signer takes precedence over the index");
         let ended = instance
             .ended()
             .expect("signer-revoked instance must have ended");

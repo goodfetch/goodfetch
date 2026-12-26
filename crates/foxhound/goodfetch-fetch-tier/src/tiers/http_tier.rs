@@ -256,11 +256,13 @@ fn session_other_code_may_read(run: &RunIdentity, pooled: &PooledSession) -> boo
     };
     matches!(
         source,
-        Some(SessionSource::RunningBrowser { .. })
-            | Some(SessionSource::CdpUrl {
-                exclusive: None | Some(false),
-                ..
-            })
+        Some(
+            SessionSource::RunningBrowser { .. }
+                | SessionSource::CdpUrl {
+                    exclusive: None | Some(false),
+                    ..
+                }
+        )
     )
 }
 

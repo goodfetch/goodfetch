@@ -532,7 +532,7 @@ mod tests {
         })
     }
 
-    fn label_values(placeholders: Value) -> Values {
+    fn label_values(placeholders: &Value) -> Values {
         let map = json!({ "secrets": { "placeholders": placeholders } })
             .as_object()
             .cloned()
@@ -604,10 +604,6 @@ mod tests {
         live.finish().await;
     }
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "tokio::test drives in-process LiveRun fixture"
-    )]
     #[rstest]
     #[case::missing_body(None, &[("/token", "api_token")])]
     #[case::non_json_body(Some(&b"not-json"[..]), &[("/token", "api_token")])]
@@ -634,6 +630,10 @@ mod tests {
     #[case::duplicate_pointer(
         Some(&br#"{"a":"old"}"#[..]),
         &[("/a", "api_token"), ("/a", "shared_token")],
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tokio::test drives in-process LiveRun fixture"
     )]
     #[tokio::test]
     async fn bind_refuses_invalid_or_overlapping_json_secrets(
@@ -670,7 +670,7 @@ mod tests {
         let live =
             LiveRun::start_with_env_and_policy(Some(json!({})), BTreeMap::new(), Some(policy))
                 .await;
-        let label = label_values(json!({
+        let label = label_values(&json!({
             "api_token": { "reference": "env:API_TOKEN", "domains": ["example.com"] },
         }));
         let mut params = base_params();
@@ -683,10 +683,6 @@ mod tests {
         live.finish().await;
     }
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "tokio::test drives in-process LiveRun fixture"
-    )]
     #[rstest]
     #[case::other_code_may_read(
         SecretHopAccess { other_code_may_read: true, tls_exception: false },
@@ -695,6 +691,10 @@ mod tests {
     #[case::invalid_certificate_exception(
         SecretHopAccess { other_code_may_read: false, tls_exception: true },
         SecretInputRefusedReason::InvalidCertificateException,
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tokio::test drives in-process LiveRun fixture"
     )]
     #[tokio::test]
     async fn admit_for_hop_refuses_access_guards_with_secret_input_refused(
@@ -792,7 +792,7 @@ mod tests {
             ),
         ]);
         let live = LiveRun::start_with_env_and_policy(Some(run_secret_settings()), env, None).await;
-        let label = label_values(json!({
+        let label = label_values(&json!({
             "api_token": { "reference": "env:LABEL_TOKEN", "domains": ["example.com"] },
         }));
         let body = Bytes::from_static(br#"{"items":["a"],"nested":{"a/b~c":"old"}}"#);

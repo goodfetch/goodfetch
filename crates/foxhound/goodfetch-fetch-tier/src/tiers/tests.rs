@@ -4048,12 +4048,12 @@ async fn http_tier_secret_hop_access_flags_https_and_wss_certificate_exceptions_
 
     let https_expired = Url::parse("https://expired.certificates.test/api").unwrap();
     let wss_expired = Url::parse("wss://expired.certificates.test/ws").unwrap();
-    let http_expired = Url::parse("http://expired.certificates.test/api").unwrap();
+    let plain_http_expired = Url::parse("http://expired.certificates.test/api").unwrap();
     let https_other = Url::parse("https://canaries.test/api").unwrap();
 
     assert!(tier.secret_hop_access(&https_expired).tls_exception);
     assert!(tier.secret_hop_access(&wss_expired).tls_exception);
-    assert!(!tier.secret_hop_access(&http_expired).tls_exception);
+    assert!(!tier.secret_hop_access(&plain_http_expired).tls_exception);
     assert!(!tier.secret_hop_access(&https_other).tls_exception);
     assert!(!tier.secret_hop_access(&https_expired).other_code_may_read);
 
@@ -4061,60 +4061,62 @@ async fn http_tier_secret_hop_access_flags_https_and_wss_certificate_exceptions_
     live.finish().await;
 }
 
+enum PooledSourceCase {
+    InheritRun,
+    Fresh,
+    Own(goodfetch_protocol::settings::session_source::SessionSource),
+}
+
 /// [`HttpTier::in_browser`] sets `other_code_may_read` whenever the Session's
 /// effective `SessionSource` (`pooled.source` falling back to Run
 /// `session.source`) is a Borrowed browser other code may read
 /// (`RunningBrowser` or non-exclusive `CdpUrl`), and clears it for exclusive
 /// `CdpUrl`, `SavedIdentity`, or fresh Sessions (ADR 0092).
-#[expect(
-    clippy::disallowed_methods,
-    reason = "tokio::test drives async HttpTier::build with LiveRun"
-)]
 #[rstest::rstest]
 #[case::pooled_running_browser(
     None,
-    Some(Some(goodfetch_protocol::settings::session_source::SessionSource::RunningBrowser {
+    PooledSourceCase::Own(goodfetch_protocol::settings::session_source::SessionSource::RunningBrowser {
         browser: goodfetch_protocol::settings::session_source::BrowserName::Chrome,
         domains: vec!["canaries.test".to_owned()],
         path: None,
-    })),
+    }),
     true,
 )]
 #[case::pooled_shared_cdp_url_default(
     None,
-    Some(Some(goodfetch_protocol::settings::session_source::SessionSource::CdpUrl {
+    PooledSourceCase::Own(goodfetch_protocol::settings::session_source::SessionSource::CdpUrl {
         url: "ws://127.0.0.1:9222/devtools/browser/abc".to_owned(),
         headers: None,
         domains: Some(vec!["canaries.test".to_owned()]),
         exclusive: None,
-    })),
+    }),
     true,
 )]
 #[case::pooled_shared_cdp_url_false(
     None,
-    Some(Some(goodfetch_protocol::settings::session_source::SessionSource::CdpUrl {
+    PooledSourceCase::Own(goodfetch_protocol::settings::session_source::SessionSource::CdpUrl {
         url: "ws://127.0.0.1:9222/devtools/browser/abc".to_owned(),
         headers: None,
         domains: Some(vec!["canaries.test".to_owned()]),
         exclusive: Some(false),
-    })),
+    }),
     true,
 )]
 #[case::pooled_exclusive_cdp_url(
     None,
-    Some(Some(goodfetch_protocol::settings::session_source::SessionSource::CdpUrl {
+    PooledSourceCase::Own(goodfetch_protocol::settings::session_source::SessionSource::CdpUrl {
         url: "ws://127.0.0.1:9222/devtools/browser/abc".to_owned(),
         headers: None,
         domains: Some(vec!["canaries.test".to_owned()]),
         exclusive: Some(true),
-    })),
+    }),
     false,
 )]
 #[case::pooled_saved_identity(
     None,
-    Some(Some(goodfetch_protocol::settings::session_source::SessionSource::SavedIdentity {
+    PooledSourceCase::Own(goodfetch_protocol::settings::session_source::SessionSource::SavedIdentity {
         name: "account".to_owned(),
-    })),
+    }),
     false,
 )]
 #[case::run_running_browser_inherited(
@@ -4127,7 +4129,7 @@ async fn http_tier_secret_hop_access_flags_https_and_wss_certificate_exceptions_
             }
         }
     })),
-    None,
+    PooledSourceCase::InheritRun,
     true,
 )]
 #[case::pooled_fresh_overrides_run_running_browser(
@@ -4140,15 +4142,17 @@ async fn http_tier_secret_hop_access_flags_https_and_wss_certificate_exceptions_
             }
         }
     })),
-    Some(None),
+    PooledSourceCase::Fresh,
     false,
+)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives async HttpTier::build with LiveRun"
 )]
 #[tokio::test]
 async fn http_tier_in_browser_flags_borrowed_browser_other_code_may_read(
     #[case] run_settings: Option<serde_json::Value>,
-    #[case] pooled_source: Option<
-        Option<goodfetch_protocol::settings::session_source::SessionSource>,
-    >,
+    #[case] pooled_source: PooledSourceCase,
     #[case] expected: bool,
 ) {
     use goodfetch_engine::lease::{LeaseCheck, LeaseEnded};
@@ -4179,7 +4183,11 @@ async fn http_tier_in_browser_flags_borrowed_browser_other_code_may_read(
             .expect("HttpTier::build succeeds");
     let pooled = PooledSession {
         id: session("s-browser-fetch"),
-        source: pooled_source,
+        source: match pooled_source {
+            PooledSourceCase::InheritRun => None,
+            PooledSourceCase::Fresh => Some(None),
+            PooledSourceCase::Own(source) => Some(Some(source)),
+        },
         source_origin: None,
         address_ordinal: None,
         proxy_kind: None,

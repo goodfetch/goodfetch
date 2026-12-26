@@ -14,7 +14,7 @@ use crate::folder::{FolderError, PartialFolder, StagedFile};
 pub const FOLDER_BUNDLE_MAGIC: &[u8; 6] = b"GFSE\x00\x01";
 
 /// Maximum byte length of a single relative path entry in a `GFSE` bundle.
-const MAX_ENTRY_PATH_BYTES: usize = 4096;
+pub const FOLDER_BUNDLE_MAX_PATH_BYTES: usize = 4096;
 
 /// Writes the `GFSE` bundle header (`b"GFSE\x00\x01"`).
 pub fn write_bundle_header(writer: &mut impl Write) -> io::Result<()> {
@@ -58,7 +58,7 @@ pub struct FolderBundleDecoder {
 #[derive(Debug)]
 enum DecodeState {
     Magic {
-        buf: [u8; 6],
+        buf: [u8; FOLDER_BUNDLE_MAGIC.len()],
         filled: usize,
     },
     PathLen {
@@ -93,7 +93,7 @@ impl FolderBundleDecoder {
     pub fn new() -> Self {
         Self {
             state: DecodeState::Magic {
-                buf: [0; 6],
+                buf: [0; FOLDER_BUNDLE_MAGIC.len()],
                 filled: 0,
             },
         }
@@ -203,7 +203,7 @@ impl FolderBundleDecoder {
             let path_len = usize::try_from(u32::from_be_bytes(*buf)).unwrap_or(usize::MAX);
             if path_len == 0 {
                 self.state = DecodeState::Finished;
-            } else if path_len > MAX_ENTRY_PATH_BYTES {
+            } else if path_len > FOLDER_BUNDLE_MAX_PATH_BYTES {
                 return Err(FolderError::InvalidBundle {
                     message: format!(
                         "static export bundle entry path length {path_len} exceeds limit"
@@ -355,14 +355,33 @@ mod tests {
         );
 
         // Truncated bundle fails before switch and leaves prior output untouched.
+        let prior = target.join("only-in-the-previous-export.txt");
+        std::fs::write(&prior, b"preserve").unwrap();
         let mut truncated = &encoded[..encoded.len() - 2];
         let err = unpack_bundle_to_folder(&mut truncated, &target, &|| false)
             .expect_err("truncated bundle must fail");
         assert!(matches!(err, FolderError::InvalidBundle { .. }));
+        assert_eq!(std::fs::read(prior).unwrap(), b"preserve");
         assert_eq!(
             std::fs::read(target.join("index.html")).unwrap(),
             b"<h1>hi</h1>"
         );
+    }
+
+    #[test]
+    fn bundle_checks_the_path_byte_limit_before_reading_the_path() {
+        let root = tempfile::tempdir().unwrap();
+        let mut folder = PartialFolder::create(&root.path().join("unpacked")).unwrap();
+        for length in [4096_u32, 4097] {
+            let mut decoder = FolderBundleDecoder::new();
+            decoder.push(FOLDER_BUNDLE_MAGIC, &mut folder).unwrap();
+            let result = decoder.push(&length.to_be_bytes(), &mut folder);
+            if length == 4096 {
+                result.expect("the maximum path length is accepted");
+            } else {
+                assert!(matches!(result, Err(FolderError::InvalidBundle { .. })));
+            }
+        }
     }
 
     #[test]

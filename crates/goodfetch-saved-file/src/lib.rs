@@ -17,8 +17,8 @@ mod partial;
 mod path;
 
 pub use bundle::{
-    FOLDER_BUNDLE_MAGIC, FolderBundleDecoder, unpack_bundle_to_folder, write_bundle_entry,
-    write_bundle_header, write_bundle_trailer,
+    FOLDER_BUNDLE_MAGIC, FOLDER_BUNDLE_MAX_PATH_BYTES, FolderBundleDecoder,
+    unpack_bundle_to_folder, write_bundle_entry, write_bundle_header, write_bundle_trailer,
 };
 pub use failure::{blames_path, os_code, reason_for_path, reason_of, unix_code};
 pub use folder::{FolderError, PartialFolder, StagedFile};

@@ -1,9 +1,11 @@
 //! Blocking twins of the hand-written locator constructors and combinators
 //! on [`Page`] and [`Locator`] (ADRs 0081 and 0085).
 
+use goodfetch_protocol::page::pause::PauseUntil;
 use goodfetch_protocol::page::{AriaRole, LocatorQuery, LocatorQueryParams};
 
 use super::{Locator, Page, Query};
+use crate::error::Error;
 use crate::locator::{LocatorFilterOptions, RoleOptions, TextMatch, TextOptions};
 
 impl From<&Locator> for LocatorQuery {
@@ -15,6 +17,22 @@ impl From<&Locator> for LocatorQuery {
 impl From<Locator> for LocatorQuery {
     fn from(locator: Locator) -> Self {
         locator.id().query()
+    }
+}
+
+impl TryFrom<&Locator> for PauseUntil {
+    type Error = Error;
+
+    fn try_from(locator: &Locator) -> Result<Self, Self::Error> {
+        Self::try_from(&locator.inner)
+    }
+}
+
+impl TryFrom<Locator> for PauseUntil {
+    type Error = Error;
+
+    fn try_from(locator: Locator) -> Result<Self, Self::Error> {
+        Self::try_from(&locator.inner)
     }
 }
 

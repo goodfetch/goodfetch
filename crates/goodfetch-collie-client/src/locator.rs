@@ -5,12 +5,14 @@
 //! constructor and combinator builds a lazy value without I/O; `all()` queries
 //! `count()` once without waiting and returns `nth(0..n-1)`.
 
+use goodfetch_protocol::page::pause::PauseUntil;
 use goodfetch_protocol::page::{
     AriaRole, Locator as WireLocator, LocatorBy, LocatorQuery, LocatorQueryParams, LocatorRegex,
     LocatorStep, LocatorText,
 };
 
 use crate::call::Query;
+use crate::error::Error;
 use crate::generated::handles::{Locator, Page};
 
 /// Text matched by a semantic locator constructor or filter (ADR 0085): a
@@ -253,6 +255,42 @@ impl From<Locator> for LocatorQuery {
     }
 }
 
+pub(crate) fn pause_until_from_wire(wire: &WireLocator) -> Result<PauseUntil, Error> {
+    if wire.by.is_some() || !wire.steps.is_empty() {
+        return Err(Error::refused(
+            "page.pause",
+            "a Human pause `until` condition accepts only a plain selector locator, not a semantic (`get_by_*`) or chained locator",
+            "Use `page.locator(selector)` with a plain CSS or XPath selector, or construct `PauseUntil::Visible { selector }` directly.",
+        ));
+    }
+    if wire.selector.is_empty() {
+        return Err(Error::refused(
+            "page.pause",
+            "a Human pause `until` condition requires a non-empty selector",
+            "Pass a non-empty CSS or XPath selector to `page.locator(selector)` or `PauseUntil::Visible { selector }`.",
+        ));
+    }
+    Ok(PauseUntil::Visible {
+        selector: wire.selector.clone(),
+    })
+}
+
+impl TryFrom<&Locator> for PauseUntil {
+    type Error = Error;
+
+    fn try_from(locator: &Locator) -> Result<Self, Self::Error> {
+        pause_until_from_wire(locator.id())
+    }
+}
+
+impl TryFrom<Locator> for PauseUntil {
+    type Error = Error;
+
+    fn try_from(locator: Locator) -> Result<Self, Self::Error> {
+        pause_until_from_wire(locator.id())
+    }
+}
+
 impl Page {
     fn by(&self, by: LocatorBy) -> Locator {
         Locator {
@@ -482,9 +520,69 @@ impl Locator {
 
 #[cfg(test)]
 mod tests {
-    use goodfetch_protocol::page::{AriaRole, LocatorBy, LocatorRegex, LocatorStep, LocatorText};
+    use goodfetch_protocol::catalog::ErrorGroup;
+    use goodfetch_protocol::page::pause::PauseUntil;
+    use goodfetch_protocol::page::{
+        AriaRole, Locator as WireLocator, LocatorBy, LocatorRegex, LocatorStep, LocatorText, PageId,
+    };
 
-    use super::{LocatorFilterOptions, RoleOptions, TextMatch, TextOptions};
+    use super::{LocatorFilterOptions, RoleOptions, TextMatch, TextOptions, pause_until_from_wire};
+
+    fn assert_pause_until_refused(wire: &WireLocator) {
+        let err = pause_until_from_wire(wire).unwrap_err();
+        assert_eq!(err.code().as_str(), "invalid_params", "{err:?}");
+        assert_eq!(err.group(), ErrorGroup::Program, "{err:?}");
+        assert!(!err.retryable(), "{err:?}");
+        assert_eq!(err.operation(), Some("page.pause"), "{err:?}");
+        assert!(err.fix().is_some(), "{err:?}");
+    }
+
+    #[test]
+    fn pause_until_accepts_plain_css_and_xpath_selectors() {
+        let css = WireLocator::new(PageId("p-1".to_owned()), "#dashboard-ready");
+        assert_eq!(
+            pause_until_from_wire(&css).unwrap(),
+            PauseUntil::Visible {
+                selector: "#dashboard-ready".to_owned(),
+            }
+        );
+
+        let xpath = WireLocator::new(PageId("p-1".to_owned()), "//div[@id='ready']");
+        assert_eq!(
+            pause_until_from_wire(&xpath).unwrap(),
+            PauseUntil::Visible {
+                selector: "//div[@id='ready']".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn pause_until_rejects_semantic_chained_and_empty_locators() {
+        let semantic = WireLocator::by(
+            PageId("p-1".to_owned()),
+            RoleOptions::default().into_by(AriaRole::Button),
+        );
+        assert_pause_until_refused(&semantic);
+
+        let first = WireLocator {
+            page_id: PageId("p-1".to_owned()),
+            selector: "#form".to_owned(),
+            by: None,
+            steps: vec![LocatorStep::First],
+        };
+        assert_pause_until_refused(&first);
+
+        let filtered = WireLocator {
+            page_id: PageId("p-1".to_owned()),
+            selector: "#form".to_owned(),
+            by: None,
+            steps: vec![LocatorFilterOptions::default().visible(true).into_step()],
+        };
+        assert_pause_until_refused(&filtered);
+
+        let empty = WireLocator::new(PageId("p-1".to_owned()), "");
+        assert_pause_until_refused(&empty);
+    }
 
     #[test]
     fn text_match_converts_strings_and_regexes() {

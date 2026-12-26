@@ -10,7 +10,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 
-use super::{is_bare_blockquote_line, parse_atx_heading, strip_line_ending};
+use super::{Fence, is_bare_blockquote_line, next_line_end, parse_atx_heading, strip_line_ending};
 
 /// Shared numbering state so links are numbered consistently across multiple
 /// chunks of a selected output without colliding with pre-existing numeric
@@ -180,8 +180,7 @@ struct ActiveFence {
     layers: [ContainerLayer; MAX_CONTAINER_LAYERS],
     layer_count: usize,
     min_indent: usize,
-    fence_char: char,
-    fence_len: usize,
+    fence: Fence,
 }
 
 fn strip_one_blockquote_prefix(line: &str) -> Option<&str> {
@@ -368,21 +367,6 @@ fn strip_list_marker_prefix(line: &str) -> Option<(usize, &str)> {
     Some((total_cols, &rest[marker_len + after_ws_bytes..]))
 }
 
-fn parse_fence_opener(trimmed: &str) -> Option<(char, usize)> {
-    let first = trimmed.chars().next()?;
-    if first != '`' && first != '~' {
-        return None;
-    }
-    let count = trimmed.chars().take_while(|&c| c == first).count();
-    if count < 3 {
-        return None;
-    }
-    if first == '`' && trimmed[count..].contains('`') {
-        return None;
-    }
-    Some((first, count))
-}
-
 fn opening_fence_in_container(line: &str) -> Option<ActiveFence> {
     let mut rest = strip_line_ending(line);
     let mut layers = [ContainerLayer::Blockquote; MAX_CONTAINER_LAYERS];
@@ -429,27 +413,20 @@ fn opening_fence_in_container(line: &str) -> Option<ActiveFence> {
     let total_indent = pending_indent.saturating_add(ws_cols);
     let min_indent = if total_indent >= 4 { total_indent } else { 0 };
     let candidate = &rest[ws_bytes..];
-    let (fence_char, fence_len) = parse_fence_opener(candidate)?;
     Some(ActiveFence {
         layers,
         layer_count,
         min_indent,
-        fence_char,
-        fence_len,
+        fence: Fence::parse(candidate)?,
     })
 }
 
-fn is_closing_fence_in_container(rest: &str, fence: &ActiveFence) -> bool {
+fn is_closing_fence_in_container(rest: &str, active: &ActiveFence) -> bool {
     let (lead_bytes, lead_cols) = leading_indent_columns(rest);
-    if lead_cols > fence.min_indent + 3 {
+    if lead_cols > active.min_indent + 3 {
         return false;
     }
-    let trimmed = &rest[lead_bytes..];
-    let count = trimmed
-        .chars()
-        .take_while(|&c| c == fence.fence_char)
-        .count();
-    count >= fence.fence_len && trimmed[count..].chars().all(|c| c == ' ' || c == '\t')
+    active.fence.closes(&rest[lead_bytes..])
 }
 
 /// Partitions `markdown` into contiguous segments, invoking `on_segment(slice, verbatim)`.
@@ -465,10 +442,7 @@ fn for_each_markdown_segment(markdown: &str, mut on_segment: impl FnMut(&str, bo
     let len = markdown.len();
 
     while pos < len {
-        let line_end = match markdown[pos..].find('\n') {
-            Some(rel) => pos + rel + 1,
-            None => len,
-        };
+        let line_end = next_line_end(markdown, pos);
         let line = &markdown[pos..line_end];
         let line_no_nl = strip_line_ending(line);
 

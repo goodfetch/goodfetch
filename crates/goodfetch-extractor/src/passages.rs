@@ -517,7 +517,7 @@ fn heading_path_at(
     unavailable_ranges: &[UnavailableRange],
 ) -> Vec<String> {
     let mut stack: Vec<(u8, String)> = Vec::new();
-    let mut active_fence: Option<(char, usize, Option<u32>, usize)> = None;
+    let mut active_fence: Option<(Fence, Option<u32>, usize)> = None;
     let mut pos = 0usize;
 
     while pos < markdown.len() && pos < offset {
@@ -530,25 +530,25 @@ fn heading_path_at(
             continue;
         }
 
-        if let Some((fc, fl, fence_page, fence_end)) = active_fence {
+        if let Some((fence, fence_page, fence_end)) = active_fence {
             let cur_page = page_for_range(page_spans, pos, line_content_end);
             if (!page_spans.is_empty() && cur_page != fence_page)
                 || breaks_for_unavailable(fence_end, line_content_end, unavailable_ranges)
             {
                 active_fence = None;
             } else {
-                active_fence = if is_closing_fence(line, fc, fl) {
+                active_fence = if fence.closes_line(line) {
                     None
                 } else {
-                    Some((fc, fl, fence_page, line_content_end))
+                    Some((fence, fence_page, line_content_end))
                 };
                 pos = line_end;
                 continue;
             }
         }
-        if let Some((fc, fl)) = opening_fence(line) {
+        if let Some(fence) = Fence::opening(line) {
             let fence_page = page_for_range(page_spans, pos, line_content_end);
-            active_fence = Some((fc, fl, fence_page, line_content_end));
+            active_fence = Some((fence, fence_page, line_content_end));
             pos = line_end;
             continue;
         }
@@ -561,7 +561,7 @@ fn heading_path_at(
         pos = line_end;
     }
 
-    if let Some((_, _, fence_page, fence_end)) = active_fence
+    if let Some((_, fence_page, fence_end)) = active_fence
         && ((!page_spans.is_empty() && page_for_range(page_spans, offset, offset) != fence_page)
             || breaks_for_unavailable(fence_end, offset, unavailable_ranges))
     {
@@ -656,9 +656,9 @@ pub(crate) fn segment_markdown(
 
         // Fenced code block: consume atomically through closing fence, stopping
         // before crossing a page-span or unavailable-content boundary.
-        if let Some((fence_char, fence_len)) = opening_fence(line) {
+        if let Some(fence) = Fence::opening(line) {
             let (block_end, next_pos) =
-                scanner.consume_code_block(pos, line_end, line.len(), fence_char, fence_len);
+                scanner.consume_code_block(pos, line_end, line.len(), fence);
             blocks.push(SegmentedBlock {
                 kind: PassageKind::CodeBlock,
                 start: pos,
@@ -700,7 +700,7 @@ pub(crate) fn segment_markdown(
         let (block_end, next_pos) =
             scanner.consume_lines_while(pos, line_end, line.len(), |cur_line, cursor, next_end| {
                 parse_atx_heading(cur_line).is_none()
-                    && opening_fence(cur_line).is_none()
+                    && Fence::opening(cur_line).is_none()
                     && !is_table_header_at(markdown, cursor, next_end)
             });
         blocks.push(SegmentedBlock {
@@ -733,8 +733,7 @@ impl BlockScanner<'_> {
         pos: usize,
         line_end: usize,
         first_len: usize,
-        fence_char: char,
-        fence_len: usize,
+        fence: Fence,
     ) -> (usize, usize) {
         let len = self.markdown.len();
         let mut cursor = line_end;
@@ -750,7 +749,7 @@ impl BlockScanner<'_> {
             }
             block_end = cur_end;
             cursor = next_end;
-            if is_closing_fence(cur_line, fence_char, fence_len) {
+            if fence.closes_line(cur_line) {
                 break;
             }
         }
@@ -828,33 +827,46 @@ pub(crate) fn parse_atx_heading(line: &str) -> Option<(u8, &str)> {
     u8::try_from(hashes).ok().map(|level| (level, title))
 }
 
-/// Parses an opening fenced code block line (0..=3 leading spaces, 3+ `` ` `` or
-/// `~`, no backticks in info string for backtick fences).
-pub(crate) fn opening_fence(line: &str) -> Option<(char, usize)> {
+/// Outside list and blockquote containers, a fence may be indented by at most
+/// three spaces. Link numbering removes its container prefixes separately.
+fn plain_fence_content(line: &str) -> &str {
     let line = strip_line_ending(line);
     let spaces = line.bytes().take(3).take_while(|&b| b == b' ').count();
-    let trimmed = &line[spaces..];
-    let first = trimmed.chars().next()?;
-    if first != '`' && first != '~' {
-        return None;
-    }
-    let count = trimmed.chars().take_while(|&c| c == first).count();
-    if count < 3 {
-        return None;
-    }
-    if first == '`' && trimmed[count..].contains('`') {
-        return None;
-    }
-    Some((first, count))
+    &line[spaces..]
 }
 
-/// Whether `line` closes an active fenced code block of `(fence_char, fence_len)`.
-pub(crate) fn is_closing_fence(line: &str, fence_char: char, fence_len: usize) -> bool {
-    let line = strip_line_ending(line);
-    let spaces = line.bytes().take(3).take_while(|&b| b == b' ').count();
-    let trimmed = &line[spaces..];
-    let count = trimmed.chars().take_while(|&c| c == fence_char).count();
-    count >= fence_len && trimmed[count..].chars().all(|c| c == ' ' || c == '\t')
+#[derive(Clone, Copy)]
+struct Fence {
+    marker: char,
+    length: usize,
+}
+
+impl Fence {
+    fn opening(line: &str) -> Option<Self> {
+        Self::parse(plain_fence_content(line))
+    }
+
+    fn closes_line(self, line: &str) -> bool {
+        self.closes(plain_fence_content(line))
+    }
+
+    /// A backtick fence cannot have a backtick in its info string.
+    fn parse(content: &str) -> Option<Self> {
+        let marker = content.chars().next()?;
+        if !matches!(marker, '`' | '~') {
+            return None;
+        }
+        let length = content.chars().take_while(|&c| c == marker).count();
+        if length < 3 || (marker == '`' && content[length..].contains('`')) {
+            return None;
+        }
+        Some(Self { marker, length })
+    }
+
+    fn closes(self, content: &str) -> bool {
+        let count = content.chars().take_while(|&c| c == self.marker).count();
+        count >= self.length && content[count..].chars().all(|c| matches!(c, ' ' | '\t'))
+    }
 }
 
 fn is_table_header_at(markdown: &str, pos: usize, line_end: usize) -> bool {

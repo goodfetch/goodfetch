@@ -11,8 +11,8 @@ use goodfetch_protocol::page::{
     PassageSelection, TokenCount, TokenCountMode,
 };
 
+use super::Fence;
 use super::links::LinkNumberer;
-use super::{is_closing_fence, opening_fence};
 
 /// Counter name for exact `o200k_base` token counts.
 pub const EXACT_TOKEN_COUNTER: &str = "o200k_base";
@@ -560,12 +560,12 @@ fn split_code_block_parts(excerpt: &str) -> Option<(String, Vec<&str>, String)> 
         return None;
     }
     let open = *lines.first()?;
-    let (fence_char, fence_len) = opening_fence(open)?;
+    let fence = Fence::opening(open)?;
     let last = *lines.last()?;
-    let (body, close) = if is_closing_fence(last, fence_char, fence_len) {
+    let (body, close) = if fence.closes_line(last) {
         (lines[1..lines.len() - 1].to_vec(), last.to_owned())
     } else {
-        let synthesized: String = std::iter::repeat_n(fence_char, fence_len).collect();
+        let synthesized: String = std::iter::repeat_n(fence.marker, fence.length).collect();
         (lines[1..].to_vec(), synthesized)
     };
     if body.len() <= 1 {

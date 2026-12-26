@@ -1,16 +1,20 @@
 //! Human-like input (ADR 0035): the paths, keystrokes, wheel notches and
 //! press-and-hold motions a `stealth` Session's own gestures are sent with
-//! when `stealth.human_input` is on. A pointer path is one of Cursory's
-//! recorded movements reshaped by Goodfetch's own step to end exactly on
-//! the target ([`Recordings`]), or, when the recordings are not in the
-//! Browser cache, a curve of the Rust port of ghost-cursor. Typing,
-//! scrolling and press-and-hold use Goodfetch's own model. Every random
-//! choice comes from the page's own `Entropy`, so a seed gives one path; a
-//! path never changes what a gesture targets or the value the guard checks,
-//! and fits the time the guard gives it, with at most [`EVENTS_PER_GESTURE`]
-//! moves. Human-like input applies only to the engine's own actions; a
-//! library attached to a Lent page keeps its own input (ADR 0089).
+//! when `stealth.human_input` is on. A pointer path is one of the recorded
+//! movements from the Browser cache (Boğaziçi and/or Cursory) reshaped by
+//! Goodfetch's own step to end exactly on the target ([`Recordings`]), or,
+//! when the recordings are not in the Browser cache, a curve of the Rust port
+//! of ghost-cursor. Typing, scrolling and press-and-hold use Goodfetch's own
+//! model. Every random choice comes from the page's own `Entropy`, so a seed
+//! gives one path; a path never changes what a gesture targets or the value
+//! the guard checks, and fits the time the guard gives it, with at most
+//! [`EVENTS_PER_GESTURE`] moves. Human-like input applies only to the
+//! engine's own actions; a library attached to a Lent page keeps its own
+//! input (ADR 0089).
 
+mod bogazici;
+#[cfg(test)]
+mod bogazici_cache_tests;
 #[cfg(test)]
 mod bogazici_tests;
 mod ghost_cursor;
@@ -36,11 +40,8 @@ use serde_json::json;
 use crate::browser_run::BrowserRun;
 use crate::trace;
 
-pub(crate) use self::recordings::{
-    BOGAZICI_NAME, BOGAZICI_VERSION, Recordings, bogazici_pin, bogazici_pin_with_digest,
-    bogazici_replacement_path,
-};
-pub use self::recordings::{CURSORY_NAME, cursory_pin};
+pub(crate) use self::recordings::Recordings;
+pub use self::recordings::{BOGAZICI_NAME, CURSORY_NAME, bogazici_pin, cursory_pin};
 pub(crate) use self::typing::{KeyKind, Keystroke};
 
 /// The Provenance action of a `stealth` Session's human-like input choice.
@@ -273,7 +274,7 @@ pub(crate) struct ClickPlan {
 /// Where a Run's pointer paths take their shapes from.
 #[derive(Debug)]
 pub(crate) enum Shapes {
-    /// Cursory's recordings, from the Browser cache.
+    /// Recorded movements (Boğaziçi, Cursory, or both), from the Browser cache.
     Recorded(Recordings),
     /// The ghost-cursor port, when the recordings are not there.
     GhostCursor,
@@ -283,7 +284,7 @@ impl Shapes {
     /// The source name recorded in Provenance.
     pub(crate) const fn source_name(&self) -> &'static str {
         match self {
-            Self::Recorded(_) => "cursory",
+            Self::Recorded(recordings) => recordings.source().as_str(),
             Self::GhostCursor => "ghost_cursor",
         }
     }
@@ -295,34 +296,34 @@ impl Shapes {
 }
 
 /// A `stealth` Session's human-like input plan: the shapes its pages share
-/// and the Browser cache hold that keeps Cursory's recordings on disk
-/// while the Session lives.
+/// and the Browser cache holds that keep cached recordings on disk while the
+/// Session lives.
 #[derive(Clone)]
 pub(crate) struct Plan {
     shapes: Arc<Shapes>,
-    _held: Option<Arc<HeldArtifact>>,
+    _held: Arc<[HeldArtifact]>,
 }
 
 impl Plan {
-    /// Opens a human-like input plan for `run`, loading Cursory's
-    /// recordings from the Browser cache under `home` or falling back to
-    /// the ghost-cursor port when absent or offline.
+    /// Opens a human-like input plan for `run`, loading recorded movements
+    /// (Boğaziçi and/or Cursory) from the Browser cache under `home` or
+    /// falling back to the ghost-cursor port when absent or offline.
     pub(crate) async fn open(home: &Home, run: &RunIdentity, pinned_by: &PinnedBy) -> Self {
         match recordings::load(home, run, pinned_by).await {
             Some(loaded) => Self {
                 shapes: Arc::new(Shapes::Recorded(loaded.recordings)),
-                _held: loaded.held.map(Arc::new),
+                _held: loaded.held.into(),
             },
             None => Self {
                 shapes: Arc::new(Shapes::GhostCursor),
-                _held: None,
+                _held: Arc::from([]),
             },
         }
     }
 
     /// Records the Session's human-like input choice in Provenance, and
-    /// emits `human_input_fallback` in the Run report when Cursory's
-    /// recordings were absent and the ghost-cursor port is used.
+    /// emits `human_input_fallback` in the Run report when recorded mouse
+    /// movements were absent and the ghost-cursor port is used.
     ///
     /// # Cancel safety
     ///
@@ -343,7 +344,7 @@ impl Plan {
         if self.shapes.is_fallback() {
             let warning = RunWarning {
                 code: HUMAN_INPUT_FALLBACK.to_owned(),
-                message: "Cursory's mouse-movement recordings were not in the Browser cache: human-like input fell back to the ghost-cursor port.".to_owned(),
+                message: "Mouse-movement recordings were not in the Browser cache: human-like input fell back to the ghost-cursor port.".to_owned(),
                 sessions: vec![session.0.clone()],
                 folder: None,
                 path: None,

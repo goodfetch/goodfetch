@@ -172,6 +172,7 @@ pub fn pinned_artifacts() -> Vec<PinnedArtifact> {
         })
         .collect();
     artifacts.push(goodfetch_page::cursory_pin());
+    artifacts.push(goodfetch_page::bogazici_pin());
     let version = ProductVersion::parse(env!("CARGO_PKG_VERSION"))
         .expect("invariant: CARGO_PKG_VERSION is a ProductVersion");
     let pg = proving_ground_pins(&version);

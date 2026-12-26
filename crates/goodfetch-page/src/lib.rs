@@ -88,7 +88,7 @@ pub use clean_up_versions::manifest_file;
 pub use convert::map_convert_error;
 pub use fingerprint_method::{WPT_IDENTITY_SEED, WptLaunchArgs, wpt_launch_args};
 pub use goodfetch_engine::url_pattern;
-pub use human_input::{CURSORY_NAME, cursory_pin};
+pub use human_input::{BOGAZICI_NAME, CURSORY_NAME, bogazici_pin, cursory_pin};
 pub use pages::{browser_host_contribution, contribution, contribution_with};
 pub use placeholders::HeaderPlaceholders;
 /// The proxy-or-site rule (spec #577): who answered a request sent through

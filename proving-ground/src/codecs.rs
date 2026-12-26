@@ -6,7 +6,8 @@
 //!
 //! Every video sample is one second of 160×120 frames at 10 frames a second
 //! in one color, [`COLOR`]; every audio sample is one second of a 440 Hz
-//! sine on one channel at 48 kHz.
+//! sine at 48 kHz on one channel, except HE-AAC v2 (`mp4a.40.29`), which
+//! uses two channels because Parametric Stereo is defined only for stereo.
 //!
 //! - `/samples.json`: `{tolerance, samples}`, each sample's `name`, `file`,
 //!   `media_type`, the `type` a page asks `canPlayType` and Media
@@ -34,11 +35,27 @@ pub(crate) const HOST: &str = "codecs.test";
 /// The color of every video sample's frames, as red, green and blue.
 const COLOR: [u8; 3] = [0x20, 0x60, 0xc0];
 
+/// Audio channel layout for an audio sample.
+#[derive(Clone, Copy)]
+enum Channels {
+    Mono,
+    Stereo,
+}
+
+impl Channels {
+    const fn count(self) -> u8 {
+        match self {
+            Self::Mono => 1,
+            Self::Stereo => 2,
+        }
+    }
+}
+
 /// What a sample holds.
 #[derive(Clone, Copy)]
 enum Kind {
     Video,
-    Audio,
+    Audio(Channels),
 }
 
 /// One codec's sample.
@@ -54,13 +71,23 @@ struct Sample {
 
 /// A sample of `$name`, in `fixtures/codecs/$file`.
 macro_rules! sample {
-    ($name:literal, $file:literal, $media_type:literal, $kind_type:literal, $kind:ident) => {
+    ($name:literal, $file:literal, $media_type:literal, $kind_type:literal, Video) => {
         Sample {
             name: $name,
             file: $file,
             media_type: $media_type,
             kind_type: $kind_type,
-            kind: Kind::$kind,
+            kind: Kind::Video,
+            bytes: include_bytes!(concat!("../fixtures/codecs/", $file)),
+        }
+    };
+    ($name:literal, $file:literal, $media_type:literal, $kind_type:literal, Audio($channels:ident)) => {
+        Sample {
+            name: $name,
+            file: $file,
+            media_type: $media_type,
+            kind_type: $kind_type,
+            kind: Kind::Audio(Channels::$channels),
             bytes: include_bytes!(concat!("../fixtures/codecs/", $file)),
         }
     };
@@ -68,7 +95,7 @@ macro_rules! sample {
 
 /// One sample per codec a Chromium's `canPlayType` or Media Capabilities
 /// can claim.
-const SAMPLES: [Sample; 13] = [
+const SAMPLES: [Sample; 16] = [
     sample!(
         "h264",
         "h264.mp4",
@@ -109,44 +136,65 @@ const SAMPLES: [Sample; 13] = [
         "aac.m4a",
         "audio/mp4",
         "audio/mp4; codecs=\"mp4a.40.2\"",
-        Audio
+        Audio(Mono)
     ),
-    sample!("mp3", "mp3.mp3", "audio/mpeg", "audio/mpeg", Audio),
+    sample!(
+        "he-aac",
+        "he-aac.m4a",
+        "audio/mp4",
+        "audio/mp4; codecs=\"mp4a.40.5\"",
+        Audio(Mono)
+    ),
+    sample!(
+        "he-aac-v2",
+        "he-aac-v2.m4a",
+        "audio/mp4",
+        "audio/mp4; codecs=\"mp4a.40.29\"",
+        Audio(Stereo)
+    ),
+    sample!(
+        "xhe-aac",
+        "xhe-aac.m4a",
+        "audio/mp4",
+        "audio/mp4; codecs=\"mp4a.40.42\"",
+        Audio(Mono)
+    ),
+    sample!("mp3", "mp3.mp3", "audio/mpeg", "audio/mpeg", Audio(Mono)),
     sample!(
         "opus",
         "opus.webm",
         "audio/webm",
         "audio/webm; codecs=\"opus\"",
-        Audio
+        Audio(Mono)
     ),
     sample!(
         "vorbis",
         "vorbis.ogg",
         "audio/ogg",
         "audio/ogg; codecs=\"vorbis\"",
-        Audio
+        Audio(Mono)
     ),
-    sample!("flac", "flac.flac", "audio/flac", "audio/flac", Audio),
+    sample!("flac", "flac.flac", "audio/flac", "audio/flac", Audio(Mono)),
     sample!(
         "pcm",
         "pcm.wav",
         "audio/wav",
         "audio/wav; codecs=\"1\"",
-        Audio
+        Audio(Mono)
     ),
     sample!(
         "ac3",
         "ac3.mp4",
         "audio/mp4",
         "audio/mp4; codecs=\"ac-3\"",
-        Audio
+        Audio(Mono)
     ),
     sample!(
         "eac3",
         "eac3.mp4",
         "audio/mp4",
         "audio/mp4; codecs=\"ec-3\"",
-        Audio
+        Audio(Mono)
     ),
 ];
 
@@ -199,9 +247,9 @@ fn listing() -> Value {
                     "video",
                     json!({ "width": 160, "height": 120, "duration": 1.0, "color": COLOR }),
                 ),
-                Kind::Audio => (
+                Kind::Audio(channels) => (
                     "audio",
-                    json!({ "channels": 1, "duration": 1.0, "frequency": 440 }),
+                    json!({ "channels": channels.count(), "duration": 1.0, "frequency": 440 }),
                 ),
             };
             json!({

@@ -20,8 +20,22 @@ const HOST: &str = "codecs.test";
 const ROYALTY_FREE: [&str; 8] = ["vp8", "vp9", "av1", "opus", "vorbis", "flac", "pcm", "mp3"];
 
 /// Every codec a sample is for.
-const CODECS: [&str; 13] = [
-    "h264", "hevc", "vp8", "vp9", "av1", "aac", "mp3", "opus", "vorbis", "flac", "pcm", "ac3",
+const CODECS: [&str; 16] = [
+    "h264",
+    "hevc",
+    "vp8",
+    "vp9",
+    "av1",
+    "aac",
+    "he-aac",
+    "he-aac-v2",
+    "xhe-aac",
+    "mp3",
+    "opus",
+    "vorbis",
+    "flac",
+    "pcm",
+    "ac3",
     "eac3",
 ];
 
@@ -81,6 +95,18 @@ fn each_sample_is_served_as_its_file_with_its_media_type_and_expected_result() {
             "{sample}"
         );
         assert!(sample["expected"].is_object(), "{sample}");
+        if sample["kind"] == json!("audio") {
+            let expected_channels = if sample["name"] == json!("he-aac-v2") {
+                2
+            } else {
+                1
+            };
+            assert_eq!(
+                sample["expected"]["channels"],
+                json!(expected_channels),
+                "{sample}"
+            );
+        }
     }
     assert_eq!(page.status, 200);
     assert!(page.body.contains("id=\"results\""), "{}", page.body);
@@ -128,5 +154,14 @@ fn every_codec_a_stock_chromium_claims_decodes_its_sample_to_the_expected_result
     }
     for name in ROYALTY_FREE {
         assert!(claimed(name), "{name} is claimed: {}", results[name]);
+    }
+    if claimed("aac") {
+        for profile in ["he-aac", "he-aac-v2"] {
+            assert!(
+                claimed(profile),
+                "{profile} is claimed whenever aac is claimed: {}",
+                results[profile]
+            );
+        }
     }
 }

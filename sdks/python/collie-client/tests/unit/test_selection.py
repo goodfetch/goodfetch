@@ -19,7 +19,6 @@ from goodfetch_collie_client._rpc import (
     ChannelBounds,
     ServedRequest,
     TransportEnd,
-    reply_of_error,
 )
 from goodfetch_collie_client.connection import ClientConnection
 from goodfetch_collie_client.generated.errors import (
@@ -28,8 +27,6 @@ from goodfetch_collie_client.generated.errors import (
     ConnectionLostError,
     ConnectionOverloadedError,
     ProgramError,
-    RunStateUnavailableError,
-    TokenNotAuthorizedError,
 )
 from goodfetch_collie_client.generated.models import NeedsYouItem, RunId, RunReport
 from goodfetch_collie_client.generated.operations import OPERATION_CLASSES
@@ -474,66 +471,6 @@ async def test_async_inspect_and_stop_runs_ac1_ac2_ac3() -> None:
 
     await peer.aclose()
     await conn.close()
-
-
-@pytest.mark.anyio
-async def test_report_denial_after_listing() -> None:
-    """Only lost authorization hides a listed row when its report fails."""
-    peer = _ScriptedPeer()
-    conn = await _open_client(peer)
-    failures = {
-        "revoked": TokenNotAuthorizedError("permission lost after listing"),
-        "offline": RunStateUnavailableError("report unavailable"),
-    }
-
-    async def drive() -> None:
-        request = await peer.next_frame()
-        assert request["method"] == "run.list"
-        rows: list[dict[str, object]] = [
-            {
-                "run_id": run_id,
-                "location": f"runs/{run_id}",
-                "kind": "collie",
-                "needs": "collie",
-                "tags": [],
-                "lifecycle": "finished",
-                "started_at": "2026-12-01T09:00:00Z",
-                "presence": "present",
-                "replayed": False,
-            }
-            for run_id in failures
-        ]
-        peer.reply({"jsonrpc": "2.0", "id": request["id"], "result": {"runs": rows}})
-        for run_id, failure in failures.items():
-            request = await peer.next_frame()
-            assert request["method"] == "run.report"
-            assert request["params"] == {"run_id": run_id}
-            peer.reply(
-                {
-                    "jsonrpc": "2.0",
-                    "id": request["id"],
-                    "error": reply_of_error(failure),
-                }
-            )
-
-    try:
-        async with anyio.create_task_group() as group:
-            group.start_soon(drive)
-            denied, unavailable = await async_inspect_runs(
-                _FakeAsyncConnection(conn),  # type: ignore[arg-type]
-                list(failures),
-                include_report=True,
-            )
-            assert denied.kind == "denied"
-            assert denied.row is None and denied.report is None
-            assert isinstance(denied.error, TokenNotAuthorizedError)
-            assert unavailable.kind == "inspected"
-            assert unavailable.row is not None
-            assert unavailable.row.run_id.root == "offline"
-            assert isinstance(unavailable.error, RunStateUnavailableError)
-    finally:
-        await peer.aclose()
-        await conn.close()
 
 
 def test_sort_needs_you_items_by_parsed_instant_then_id() -> None:

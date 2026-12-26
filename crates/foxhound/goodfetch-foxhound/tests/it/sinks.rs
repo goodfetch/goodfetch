@@ -287,7 +287,12 @@ fn a_failed_replace_is_reported_even_when_every_record_was_staged() {
         }),
     );
     assert!(started.get("result").is_some(), "{started}");
-    let report = engine.ask("report", "run.report", &json!({ "run_id": "failed-swap" }));
+    let report = engine.call(
+        "report",
+        "run.report",
+        &json!({ "run_id": "failed-swap" }),
+        &mut |_| None,
+    );
     assert!(engine.finished());
     let staged: i64 = destination
         .query_row(
@@ -340,8 +345,13 @@ fn manual_delivery_excludes_records_whose_swap_failed(#[case] action: &str) {
         } } },
     });
 
-    let answer = engine.ask("deliver", "sink.deliver", &delivery);
-    let report = engine.ask("report", "run.report", &json!({ "run_id": "past" }));
+    let answer = engine.call("deliver", "sink.deliver", &delivery, &mut |_| None);
+    let report = engine.call(
+        "report",
+        "run.report",
+        &json!({ "run_id": "past" }),
+        &mut |_| None,
+    );
     let staged: i64 = destination
         .query_row(
             "SELECT count(*) FROM records__goodfetch_staging",
@@ -358,8 +368,8 @@ fn manual_delivery_excludes_records_whose_swap_failed(#[case] action: &str) {
     destination
         .execute_batch("DROP TRIGGER refuse_swap")
         .unwrap();
-    let resumed = engine.ask("resume", "sink.deliver", &delivery);
-    let repeated = engine.ask("repeat", "sink.deliver", &delivery);
+    let resumed = engine.call("resume", "sink.deliver", &delivery, &mut |_| None);
+    let repeated = engine.call("repeat", "sink.deliver", &delivery, &mut |_| None);
     assert!(engine.finished());
     assert_eq!(resumed["result"]["status"], "complete", "{resumed}");
     assert_eq!(resumed["result"]["delivered"], 1, "{resumed}");
@@ -498,10 +508,11 @@ fn sink_probe_answers_the_class_a_sink_proves_or_why_it_failed() {
         },
     });
     let mut probe = |id: &str, sink: &str| {
-        engine.ask(
+        engine.call(
             id,
             "sink.probe",
             &json!({ "sink": sink, "settings": settings }),
+            &mut |_| None,
         )
     };
 
@@ -733,7 +744,12 @@ fn the_run_report_reports_each_sinks_delivery_status() {
         &settings,
     );
     assert!(started.get("result").is_some(), "{started}");
-    let report = engine.ask("report", "run.report", &json!({ "run_id": "report-sinks" }));
+    let report = engine.call(
+        "report",
+        "run.report",
+        &json!({ "run_id": "report-sinks" }),
+        &mut |_| None,
+    );
     assert!(engine.finished());
 
     let sinks = report["result"]["sinks"]
@@ -817,9 +833,24 @@ fn sink_list_reports_each_sinks_class_dead_letters_and_late_deliveries() {
     );
     assert!(started.get("result").is_some(), "{started}");
 
-    let by_run = engine.ask("list-run", "sink.list", &json!({ "run_id": "list-run" }));
-    let configured = engine.ask("list-cfg", "sink.list", &json!({ "settings": settings }));
-    let report = engine.ask("report", "run.report", &json!({ "run_id": "list-run" }));
+    let by_run = engine.call(
+        "list-run",
+        "sink.list",
+        &json!({ "run_id": "list-run" }),
+        &mut |_| None,
+    );
+    let configured = engine.call(
+        "list-cfg",
+        "sink.list",
+        &json!({ "settings": settings }),
+        &mut |_| None,
+    );
+    let report = engine.call(
+        "report",
+        "run.report",
+        &json!({ "run_id": "list-run" }),
+        &mut |_| None,
+    );
     assert!(engine.finished());
 
     assert_eq!(
@@ -880,6 +911,86 @@ fn sink_list_reports_each_sinks_class_dead_letters_and_late_deliveries() {
     );
 }
 
+/// ID-matched RPC helper exposed to `on_handle` callbacks while a crawl is
+/// live, buffering any interleaved messages (such as `$/cancel` or additional
+/// `crawl_request.handle` requests) for the outer driver loop.
+struct HandlerCrawl<'a> {
+    engine: &'a mut goodfetch_test_client::Attached,
+    pending: &'a mut std::collections::VecDeque<Value>,
+}
+
+impl HandlerCrawl<'_> {
+    fn call(&mut self, id: &str, method: &str, params: &Value) -> Value {
+        self.engine.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }));
+        loop {
+            let message = self
+                .engine
+                .next()
+                .unwrap_or_else(|| panic!("engine closed before `{method}` replied"));
+            if message["id"] == id && message.get("method").is_none() {
+                return message;
+            }
+            self.pending.push_back(message);
+        }
+    }
+}
+
+/// Waits deterministically while holding an in-flight handler (under
+/// `crawl.handler.concurrency = 1` and `politeness.domain.concurrency >= 2`)
+/// until `sink_name` records `status = "failed"` and the crawl delivery loop
+/// clears its `waiting` groups upon observing `crawl.on_sink_failure: stop`
+/// (`HandlerRoom::Held` -> `Room::None`), guaranteeing no further seeds are
+/// admitted once the held handler returns.
+fn wait_for_sink_failure_halt(crawl: &mut HandlerCrawl<'_>, run_id: &str, sink_name: &str) {
+    let mut params = json!({ "run_id": run_id });
+    let mut seq = 0_u64;
+    loop {
+        seq += 1;
+        let progress_reply = crawl.call(
+            &format!("sink-halt-progress-{seq}"),
+            "run.progress",
+            &params,
+        );
+        assert!(
+            progress_reply.get("result").is_some(),
+            "run.progress failed: {progress_reply}"
+        );
+        let progress = &progress_reply["result"];
+        let waiting_cleared = progress["waiting"].as_array().is_some_and(Vec::is_empty);
+
+        let list_reply = crawl.call(
+            &format!("sink-halt-list-{seq}"),
+            "sink.list",
+            &json!({ "run_id": run_id }),
+        );
+        assert!(
+            list_reply.get("result").is_some(),
+            "sink.list failed: {list_reply}"
+        );
+        let sink_failed = list_reply["result"]["sinks"]
+            .as_array()
+            .is_some_and(|sinks| {
+                sinks
+                    .iter()
+                    .any(|sink| sink["name"] == sink_name && sink["status"] == "failed")
+            });
+
+        if sink_failed && waiting_cleared {
+            return;
+        }
+        assert_eq!(
+            progress["last"], false,
+            "crawl ended before sink failure halted delivery: {progress}"
+        );
+        params["after"] = progress["position"].clone();
+    }
+}
+
 /// Drives a programmatic crawl on `engine`, calling `on_handle` for each
 /// `crawl_request.handle` request, until `run.finish` ends the Run; returns
 /// `run.report`'s `result`.
@@ -889,6 +1000,21 @@ fn drive_handler_crawl(
     seeds: &[Value],
     settings: &Value,
     mut on_handle: impl FnMut(usize, &Value) -> Value,
+) -> Value {
+    drive_handler_crawl_with_client(engine, run_id, seeds, settings, |_, n, params| {
+        on_handle(n, params)
+    })
+}
+
+/// Like [`drive_handler_crawl`], passing an ID-matched [`HandlerCrawl`] handle
+/// to `on_handle` so tests can synchronize against live engine state without
+/// wall-clock sleeps.
+fn drive_handler_crawl_with_client(
+    engine: &mut goodfetch_test_client::Attached,
+    run_id: &str,
+    seeds: &[Value],
+    settings: &Value,
+    mut on_handle: impl FnMut(&mut HandlerCrawl<'_>, usize, &Value) -> Value,
 ) -> Value {
     let start_id = format!("start-{run_id}");
     engine.send(&json!({
@@ -912,7 +1038,10 @@ fn drive_handler_crawl(
         if message.get("method").and_then(Value::as_str) == Some("crawl_request.handle") {
             handled += 1;
             let params = &message["params"];
-            let record = on_handle(handled, params);
+            let record = {
+                let mut crawl = HandlerCrawl { engine, pending };
+                on_handle(&mut crawl, handled, params)
+            };
             let mut interleaved = Vec::new();
             crate::site::push_and_reply(
                 engine,
@@ -936,7 +1065,7 @@ fn drive_handler_crawl(
         if handle_msg(engine, &mut pending, &message) {
             continue;
         }
-        if message["id"] == start_id {
+        if message["id"] == start_id && message.get("method").is_none() {
             assert!(message.get("result").is_some(), "{message}");
             break;
         }
@@ -954,14 +1083,15 @@ fn drive_handler_crawl(
         if handle_msg(engine, &mut pending, &message) {
             continue;
         }
-        if message["id"] == finish_id {
+        if message["id"] == finish_id && message.get("method").is_none() {
             break;
         }
     }
-    let report = engine.ask(
-        format!("report-{run_id}"),
+    let report = engine.call(
+        &format!("report-{run_id}"),
         "run.report",
         &json!({ "run_id": run_id }),
+        &mut |_| None,
     );
     assert!(report.get("result").is_some(), "{report}");
     report["result"].clone()
@@ -1043,7 +1173,7 @@ fn crawl_continues_on_sink_failure_by_default_and_stops_when_configured() {
         &proving_ground,
         &json!({
             "fetch": { "tier": "http" },
-            "politeness": { "domain": { "delay": 0 } },
+            "politeness": { "domain": { "delay": 0, "concurrency": 2 } },
             "run_state": { "batch": { "pages": 1 } },
             "crawl": {
                 "handler": { "concurrency": 1 },
@@ -1061,18 +1191,19 @@ fn crawl_continues_on_sink_failure_by_default_and_stops_when_configured() {
     let mut engine2 = crate::attached_with(&env, None, |command| {
         command.env(DESTINATION, &db_stop);
     });
-    let ended_stop = drive_handler_crawl(
+    let ended_stop = drive_handler_crawl_with_client(
         &mut engine2,
         "on-fail-stop",
         &seeds,
         &settings_stop,
-        |n, params| {
+        |crawl, n, params| {
             if n == 1 {
                 std::fs::write(&db_stop, b"corrupted mid-crawl").unwrap();
-            } else {
-                // Give the background Sink task a moment to observe page 1's
-                // commit and fail before page 2 finishes.
-                std::thread::sleep(Duration::from_millis(150));
+            } else if n == 2 {
+                // Hold page 2 in flight (with handler concurrency = 1) until
+                // the background Sink task observes page 1's commit, records
+                // failure, and signals the delivery loop to halt admission.
+                wait_for_sink_failure_halt(crawl, "on-fail-stop", "mine");
             }
             json!({ "url": params["crawl_request"]["url"] })
         },
@@ -1299,7 +1430,7 @@ fn verify_recover_since(
     assert!(t1 < t2, "expected distinct timestamps: t1={t1} t2={t2}");
 
     setup_recover_table(recover_db, false);
-    let partial = engine.ask(
+    let partial = engine.call(
         "recover-2",
         "sink.deliver",
         &json!({
@@ -1308,6 +1439,7 @@ fn verify_recover_since(
             "action": { "kind": "recover", "since": t2 },
             "settings": run_settings,
         }),
+        &mut |_| None,
     );
     assert_eq!(
         partial["result"],
@@ -1323,7 +1455,7 @@ fn verify_recover_since(
     assert_eq!(rows(recover_db).len(), 1);
     assert_eq!(rows(recover_db)[0].number, 2);
 
-    let all = engine.ask(
+    let all = engine.call(
         "recover-all",
         "sink.deliver",
         &json!({
@@ -1332,6 +1464,7 @@ fn verify_recover_since(
             "action": { "kind": "recover", "since": t1 },
             "settings": run_settings,
         }),
+        &mut |_| None,
     );
     assert_eq!(
         all["result"],
@@ -1365,7 +1498,7 @@ fn verify_redeliver_and_replay(
     assert_eq!(rows(later_db).len(), 1);
     let delivery_id = "past-run/added_later/pages/1";
     for req in ["redeliver-1", "redeliver-2"] {
-        let answer = engine.ask(
+        let answer = engine.call(
             req,
             "sink.deliver",
             &json!({
@@ -1374,6 +1507,7 @@ fn verify_redeliver_and_replay(
                 "action": { "kind": "redeliver", "delivery_id": delivery_id },
                 "settings": later_settings,
             }),
+            &mut |_| None,
         );
         assert_eq!(answer["result"]["delivered"], 1, "{answer}");
     }
@@ -1382,7 +1516,7 @@ fn verify_redeliver_and_replay(
     assert_eq!(later_rows[0].delivery_id, delivery_id);
 
     std::fs::create_dir_all(missing_dir).unwrap();
-    let replayed = engine.ask(
+    let replayed = engine.call(
         "replay-1",
         "sink.deliver",
         &json!({
@@ -1391,6 +1525,7 @@ fn verify_redeliver_and_replay(
             "action": { "kind": "replay" },
             "settings": run_settings,
         }),
+        &mut |_| None,
     );
     assert_eq!(
         replayed["result"],
@@ -1404,7 +1539,7 @@ fn verify_redeliver_and_replay(
         "{replayed}"
     );
     assert_eq!(rows(broken_db).len(), 2);
-    let replayed_again = engine.ask(
+    let replayed_again = engine.call(
         "replay-2",
         "sink.deliver",
         &json!({
@@ -1413,6 +1548,7 @@ fn verify_redeliver_and_replay(
             "action": { "kind": "replay" },
             "settings": run_settings,
         }),
+        &mut |_| None,
     );
     assert_eq!(replayed_again["result"]["delivered"], 0, "{replayed_again}");
 }
@@ -1488,7 +1624,7 @@ fn sink_deliver_redeliver_recover_replay_and_backfill() {
             },
         },
     });
-    let backfilled = engine.ask(
+    let backfilled = engine.call(
         "backfill",
         "sink.deliver",
         &json!({
@@ -1497,6 +1633,7 @@ fn sink_deliver_redeliver_recover_replay_and_backfill() {
             "action": { "kind": "backfill" },
             "settings": later_settings,
         }),
+        &mut |_| None,
     );
     assert_eq!(
         backfilled["result"],

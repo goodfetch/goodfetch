@@ -14,6 +14,8 @@
 )]
 
 #[cfg(target_os = "linux")]
+use std::collections::VecDeque;
+#[cfg(target_os = "linux")]
 use std::io::Read as _;
 #[cfg(target_os = "linux")]
 use std::net::TcpListener;
@@ -22,6 +24,8 @@ use std::process::Command;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::sync::Mutex;
 use std::sync::OnceLock;
 
 use goodfetch_protocol::foxhound::sink::SinkType;
@@ -266,12 +270,55 @@ pub(crate) fn decode_zstd_jsonl(bytes: &[u8]) -> Vec<Value> {
         .collect()
 }
 
-/// Allocates a single free ephemeral loopback TCP port (for single-port
-/// passive FTP containers without hardcoded port collisions).
+/// Minimum bind-conflict retry attempts for fixed-port container launches
+/// (such as passive FTP where container and host port must match).
+#[cfg(target_os = "linux")]
+const CONTAINER_BIND_RETRY_ATTEMPTS: usize = 8;
+
+/// Allocates a single free ephemeral loopback TCP port (only for fixed-port
+/// container launches wrapped in [`ContainerGuard::spawn_with_bind_retry`],
+/// such as single-port passive FTP). Avoids handing back a recently allocated
+/// port within the same process so consecutive retry attempts pick fresh ports.
 #[cfg(target_os = "linux")]
 pub(crate) fn allocate_ephemeral_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
+    static RECENT_PORTS: OnceLock<Mutex<VecDeque<u16>>> = OnceLock::new();
+    const MAX_RECENT: usize = 32;
+    const MAX_PROBES: usize = 16;
+
+    let recent = RECENT_PORTS.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_RECENT)));
+    let mut held = Vec::new();
+    let port = loop {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let candidate = listener.local_addr().unwrap().port();
+        let mut guard = recent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let duplicate = guard.contains(&candidate);
+        if !duplicate || held.len() >= MAX_PROBES {
+            if !duplicate {
+                if guard.len() >= MAX_RECENT {
+                    guard.pop_front();
+                }
+                guard.push_back(candidate);
+            }
+            drop(guard);
+            drop(listener);
+            break candidate;
+        }
+        drop(guard);
+        held.push(listener);
+    };
+    drop(held);
+    port
+}
+
+#[cfg(target_os = "linux")]
+fn is_container_port_conflict(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    is_bind_conflict_text(stderr)
+        || lower.contains("port is already in use")
+        || lower.contains("failed to expose port")
+        || lower.contains("cannot listen")
 }
 
 /// Detached container handle that removes the container on drop, constructed
@@ -316,16 +363,16 @@ impl ContainerGuard {
     }
 
     /// Starts a pinned container whose arguments depend on a pre-allocated host
-    /// port (such as passive FTP or `fake-gcs-server -external-url`), retrying
-    /// up to [`MAX_CONTAINER_BIND_ATTEMPTS`] times when host port binding hits
-    /// a TOCTOU conflict.
+    /// port (such as passive FTP), retrying when host port binding hits a
+    /// TOCTOU conflict.
     pub(crate) fn spawn_with_bind_retry<T>(
         image_toml: &str,
         mut prepare: impl FnMut() -> (T, Vec<String>, Vec<String>),
     ) -> (Self, T) {
         let engine = container_engine();
         let image = Self::pinned_image(image_toml);
-        retry_on_bind_conflict(MAX_CONTAINER_BIND_ATTEMPTS, |_attempt| {
+        let attempts = MAX_CONTAINER_BIND_ATTEMPTS.max(CONTAINER_BIND_RETRY_ATTEMPTS);
+        retry_on_bind_conflict(attempts, |_attempt| {
             let (state, run_args, cmd_args) = prepare();
             let mut cmd = Command::new(engine);
             cmd.args(detached_run_args(true));
@@ -336,7 +383,7 @@ impl ContainerGuard {
             if !out.status.success() {
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
                 let detail = format!("{engine} failed to start {image}: {stderr}");
-                return Err(if is_bind_conflict_text(&stderr) {
+                return Err(if is_container_port_conflict(&stderr) {
                     ContainerStartFailure::BindConflict { detail }
                 } else {
                     ContainerStartFailure::Fatal { detail }

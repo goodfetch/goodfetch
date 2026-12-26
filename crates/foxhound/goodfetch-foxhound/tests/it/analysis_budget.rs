@@ -16,9 +16,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
+use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::home::DaemonFile;
-use goodfetch_test_client::HomeLayout;
-use goodfetch_test_support::{TestEnv, cli, ops_get, prometheus_series};
+use goodfetch_test_client::{Attached, Hello, HomeLayout};
+use goodfetch_test_support::{TestEnv, cli, is_bind_conflict_text, ops_get, prometheus_series};
 use serde_json::{Value, json};
 
 use crate::site::Site;
@@ -206,12 +207,58 @@ impl Drop for FixedSizeSite {
     }
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+const MAX_OPS_BIND_ATTEMPTS: usize = 8;
+
+fn is_ops_bind_conflict(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    is_bind_conflict_text(stderr)
+        || lower.contains("only one usage of each socket address")
+        || lower.contains("already in use")
+}
+
+/// Starts Foxhound's Attached engine on `site` with an `ops.attached_address`
+/// listener, retrying ephemeral port selection when a concurrent process grabs
+/// the candidate port between probe and bind (TOCTOU).
+fn start_engine_with_ops(env: &TestEnv, site: &Site) -> (Attached, SocketAddr) {
+    let mut last_stderr = String::new();
+    for attempt in 1..=MAX_OPS_BIND_ATTEMPTS {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let ops_addr = SocketAddr::from(([127, 0, 0, 1], port));
+        env.user_configuration(&format!(
+            "{GOVERNOR}ops.attached_address = \"{ops_addr}\"\n"
+        ));
+        let mut engine = Attached::start(env, crate::FOXHOUND);
+        let hello = Hello::needing(Product::Foxhound).id("hello").message();
+        engine.send(&hello);
+        let reply = loop {
+            match engine.next() {
+                Some(message) if message["id"] == "hello" && message.get("method").is_none() => {
+                    break Some(message);
+                }
+                Some(_) => {}
+                None => break None,
+            }
+        };
+        if let Some(opened) = reply {
+            assert_eq!(opened["result"]["product"], "foxhound", "{opened}");
+            let engine = engine
+                .declaring_by_default(&["pages", "books", "items", "links"])
+                .settings_by_default(&site.settings());
+            return (engine, ops_addr);
+        }
+        let (_, stderr) = engine.finish_with_stderr();
+        assert!(
+            is_ops_bind_conflict(&stderr) && attempt < MAX_OPS_BIND_ATTEMPTS,
+            "Attached engine failed to start with ops.attached_address={ops_addr} \
+             (attempt {attempt}/{MAX_OPS_BIND_ATTEMPTS}): {stderr}"
+        );
+        last_stderr = stderr;
+    }
+    panic!("exhausted ops.attached_address bind attempts: {last_stderr}");
 }
 
 fn ops_token(env: &TestEnv) -> String {
@@ -323,11 +370,7 @@ fn proving_ground_waiting_and_all_bodies_bounds_and_refusals() {
     let site = Site::start(&env);
     let max_body: usize = 16_384;
     let fixed = FixedSizeSite::start(max_body);
-    let ops_addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
-    env.user_configuration(&format!(
-        "{GOVERNOR}ops.attached_address = \"{ops_addr}\"\n"
-    ));
-    let mut engine = site.engine(&env);
+    let (mut engine, ops_addr) = start_engine_with_ops(&env, &site);
 
     // 1. Start refusals under `all_bodies`.
     engine.send(&json!({

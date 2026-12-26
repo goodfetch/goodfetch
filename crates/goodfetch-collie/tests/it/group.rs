@@ -636,12 +636,8 @@ fn open_live_peer_link(
 ) -> BufReader<StreamOwned<ClientConnection, std::net::TcpStream>> {
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(ca_der.to_vec())).unwrap();
-    #[expect(
-        deprecated,
-        reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
-    )]
     let config = Arc::new(
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        ClientConfig::builder_with_provider(Arc::new(goodfetch_test_support::ring_provider()))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_root_certificates(roots)
@@ -788,12 +784,8 @@ fn refused_peer_versions_are_refused_in_reply_to_hello_by_collie() {
     let (key_der, cert_der, ca_der, lead_name) = stored_peer_identity(&member);
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(ca_der)).unwrap();
-    #[expect(
-        deprecated,
-        reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
-    )]
     let config = Arc::new(
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        ClientConfig::builder_with_provider(Arc::new(goodfetch_test_support::ring_provider()))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_root_certificates(roots)

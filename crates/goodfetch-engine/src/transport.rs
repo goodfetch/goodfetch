@@ -575,11 +575,7 @@ pub async fn connect_daemon_tls(
             roots.add(cert).map_err(io::Error::other)?;
         }
     }
-    #[expect(
-        deprecated,
-        reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
-    )]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::tls::ring_provider());
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(io::Error::other)?

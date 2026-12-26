@@ -2704,17 +2704,11 @@ fn test_http_client(extra_roots: &[rustls::pki_types::CertificateDer<'static>]) 
     for cert in extra_roots {
         roots.add(cert.clone()).unwrap();
     }
-    #[expect(
-        deprecated,
-        reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
-    )]
-    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(crate::oauth::ring_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     reqwest::Client::builder()
         .tls_backend_preconfigured(tls)
         .no_proxy()
@@ -3016,12 +3010,8 @@ fn remote_mcp_tls_and_oauth_enforces_metadata_audience_issuer_exp_and_no_passthr
         let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
             rustls::pki_types::PrivatePkcs8KeyDer::from(key_pair.serialize_der()),
         );
-        #[expect(
-            deprecated,
-            reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
-        )]
         let server_tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            crate::oauth::ring_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -3546,11 +3536,7 @@ fn sign_rs256_jwt(pkcs1_b64: &str, kid: &str, claims: &Value) -> String {
     use rustls::pki_types::PrivateKeyDer;
 
     let der = BASE64.decode(pkcs1_b64.as_bytes()).unwrap();
-    #[expect(
-        deprecated,
-        reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
-    )]
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::oauth::ring_provider();
     let key = provider
         .key_provider
         .load_private_key(PrivateKeyDer::Pkcs1(der.into()))
@@ -3739,11 +3725,7 @@ fn streamable_http_upstream_tls_honors_trusted_proxy_headers_and_refuses_untrust
             let _ = bound_untrusted.serve().await;
         });
 
-        #[expect(
-            deprecated,
-            reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
-        )]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::oauth::ring_provider().install_default();
         let http = reqwest::Client::new();
 
         assert_eq!(

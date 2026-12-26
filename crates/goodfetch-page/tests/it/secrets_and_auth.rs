@@ -161,13 +161,9 @@ async fn spawn_https_auth_server(
     let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
         rustls::pki_types::PrivatePkcs8KeyDer::from(leaf_key.serialize_der()),
     );
-    #[expect(
-        deprecated,
-        reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
-    )]
     let server_config = Arc::new(
         rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            goodfetch_test_support::ring_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()

@@ -473,11 +473,7 @@ mod positive_evidence_loopback {
         let pem = cert.cert.pem().into_bytes();
         let key =
             rustls::pki_types::PrivateKeyDer::try_from(cert.signing_key.serialize_der()).unwrap();
-        #[expect(
-            deprecated,
-            reason = "test server mirrors the workspace's ring rustls feature"
-        )]
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = goodfetch_test_support::ring_provider();
         let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
             .unwrap()

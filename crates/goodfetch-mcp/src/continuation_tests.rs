@@ -1790,11 +1790,7 @@ fn http_two_sessions_isolation_stateless_oauth_revocation_and_shared_link_progre
             let _ = bound_launch.serve().await;
         });
 
-        #[expect(
-            deprecated,
-            reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
-        )]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::oauth::ring_provider().install_default();
         #[expect(
             clippy::disallowed_methods,
             reason = "in-process HTTP transport test uses reqwest client against loopback BoundHttpServer"

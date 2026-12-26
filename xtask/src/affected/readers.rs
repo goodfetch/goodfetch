@@ -27,10 +27,12 @@
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::Result;
+use proc_macro2::{TokenStream, TokenTree};
+use syn::visit::{self, Visit};
 
 use super::selection::{TESTS_FOLDER, needs_no_tests, tests_folder};
 use super::{ChangedParts, RepoPath, WorkspaceMembers};
@@ -332,12 +334,16 @@ struct TestsSegment<'a> {
 }
 
 /// Extracts every valid `tests` path segment from `code` once per file.
-fn parse_tests_segments(
-    code: &str,
+/// For Rust `.rs` files (`rust_source = Some(raw)`), bare `"tests"` string
+/// literals are skipped only when the parsed `syn` AST proves every bare
+/// `"tests"` literal in the file is an exclusion conjunct of a safe `if` guard.
+fn parse_tests_segments<'a>(
+    code: &'a str,
     prose: bool,
-    syntax: Option<GuardSyntax>,
-) -> Vec<TestsSegment<'_>> {
+    rust_source: Option<&str>,
+) -> Vec<TestsSegment<'a>> {
     let mut segments = Vec::new();
+    let mut safe_rust_bare_tests: Option<bool> = None;
     let quoted = |c: Option<char>| c.is_some_and(|c| QUOTES.contains(&c));
     for (start, _) in code.match_indices(TESTS_FOLDER) {
         let before = &code[..start];
@@ -353,11 +359,11 @@ fn parse_tests_segments(
         if !a_segment {
             continue;
         }
-        if let Some(syntax) = syntax
-            && let Some(quote) = previous
-            && next == Some(quote)
-            && QUOTES.contains(&quote)
-            && is_negated_literal_comparison(before, after, quote, syntax)
+        if previous == Some('"')
+            && next == Some('"')
+            && let Some(raw_source) = rust_source
+            && *safe_rust_bare_tests
+                .get_or_insert_with(|| all_bare_tests_literals_are_safe_rust_exclusions(raw_source))
         {
             continue;
         }
@@ -402,601 +408,237 @@ fn parse_tests_segments(
     segments
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum GuardSyntax {
-    Rust,
-    Js,
-    Python,
-}
+const QUOTED_TESTS: [&str; 3] = ["\"tests\"", "'tests'", "`tests`"];
+const DIVERGING_CALLEES: [&str; 5] = ["panic", "panic_any", "begin_panic", "abort", "exit"];
 
-impl GuardSyntax {
-    fn from_extension(ext: &str) -> Option<Self> {
-        if ext.eq_ignore_ascii_case("rs") {
-            Some(Self::Rust)
-        } else if ext.eq_ignore_ascii_case("py") {
-            Some(Self::Python)
-        } else if ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"]
-            .iter()
-            .any(|js| ext.eq_ignore_ascii_case(js))
-        {
-            Some(Self::Js)
-        } else {
-            None
-        }
-    }
-}
-
-enum TokenSkip {
-    NotAtToken,
-    Advance(usize),
-    FailClosed,
-}
-
-const DISALLOWED_NEGATED_NEIGHBORS: [char; 7] = ['/', '+', '.', '\\', '"', '\'', '`'];
-
-fn is_ident_char(character: char) -> bool {
-    character.is_ascii_alphanumeric() || character == '_'
-}
-
-fn line_indent(line: &str) -> usize {
-    line.bytes()
-        .take_while(|&b| b == b' ' || b == b'\t')
-        .count()
-}
-
-fn contains_ident(haystack: &str, word: &str) -> bool {
-    haystack.match_indices(word).any(|(idx, _)| {
-        let prev_ok = haystack[..idx]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !is_ident_char(c));
-        let next_ok = haystack[idx + word.len()..]
-            .chars()
-            .next()
-            .is_none_or(|c| !is_ident_char(c));
-        prev_ok && next_ok
-    })
-}
-
-fn starts_with_ident(text: &str, word: &str) -> bool {
-    text.strip_prefix(word)
-        .is_some_and(|rest| rest.chars().next().is_none_or(|c| !is_ident_char(c)))
-}
-
-fn starts_with_python_prefixed_string(text: &str) -> bool {
-    let prefix_len = text
-        .bytes()
-        .take_while(|b| matches!(b, b'r' | b'R' | b'b' | b'B' | b'f' | b'F' | b'u' | b'U'))
-        .count();
-    (1..=2).contains(&prefix_len) && text[prefix_len..].starts_with(['"', '\''])
-}
-
-fn ends_with_adjacent_python_prefix(text: &str) -> bool {
-    let stripped = text.trim_end_matches(['r', 'R', 'b', 'B', 'f', 'F', 'u', 'U']);
-    let prefix_len = text.len() - stripped.len();
-    (1..=2).contains(&prefix_len) && stripped.trim_end().ends_with(['"', '\'', '\\'])
-}
-
-fn is_rust_raw_string_start(s: &str, idx: usize) -> bool {
-    let bytes = s.as_bytes();
-    if bytes.get(idx) != Some(&b'r') {
+/// Whether every bare `"tests"` literal in a Rust `.rs` source file is provably
+/// an exclusion conjunct (`name != "tests"` or `"tests" != name`) of an `if`
+/// statement with no `else` branch whose condition and body both fit a strict
+/// positive AST allowlist (pure `!=` / `&&` comparisons on simple paths/fields
+/// and plain non-diverging call statements with immutable arguments). Fails
+/// closed (`false`) on parse errors, shebangs, empty exclusion sets, diverging
+/// `use` aliases, verbatim/macro/attribute token streams mentioning `tests`,
+/// byte/C/raw string literals, embedded `"tests"` literals (including
+/// doctests), and every other construct.
+fn all_bare_tests_literals_are_safe_rust_exclusions(raw_source: &str) -> bool {
+    let Ok(file) = syn::parse_file(raw_source) else {
+        return false;
+    };
+    if file.shebang.is_some() {
         return false;
     }
-    let prev_ok = match s[..idx].chars().next_back() {
-        None => true,
-        Some('b' | 'c') => s[..idx - 1]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !is_ident_char(c)),
-        Some(c) => !is_ident_char(c),
-    };
-    if !prev_ok {
-        return false;
-    }
-    let hashes = bytes[idx + 1..].iter().take_while(|&&b| b == b'#').count();
-    bytes.get(idx + 1 + hashes) == Some(&b'"')
+    let mut visitor = BareTestsVisitor::default();
+    visitor.visit_file(&file);
+    !visitor.safe_lit_addrs.is_empty() && !visitor.has_unexcluded_tests
 }
 
-/// Skips a valid Rust char literal starting at `bytes[idx] == b'\''`, returning
-/// `None` for lifetimes (`'a`) and loop labels (`'a:`).
-fn skip_rust_char_literal(s: &str, idx: usize) -> Option<usize> {
-    let bytes = s.as_bytes();
-    if bytes.get(idx) != Some(&b'\'') {
-        return None;
-    }
-    let after = &s[idx + 1..];
-    if let Some(escaped) = after.strip_prefix('\\') {
-        if let Some(unicode) = escaped.strip_prefix("u{") {
-            let close = unicode.find('}')?;
-            return (close <= 8 && unicode.as_bytes().get(close + 1) == Some(&b'\''))
-                .then_some(idx + 4 + close + 2);
-        }
-        let len = if escaped.starts_with('x') { 3 } else { 1 };
-        return (escaped.len() > len && escaped.as_bytes().get(len) == Some(&b'\''))
-            .then_some(idx + 2 + len + 1);
-    }
-    let ch = after.chars().next()?;
-    (!matches!(ch, '\'' | '\\' | '\n' | '\r') && bytes.get(idx + 1 + ch.len_utf8()) == Some(&b'\''))
-        .then_some(idx + 1 + ch.len_utf8() + 1)
+#[derive(Default)]
+struct BareTestsVisitor {
+    safe_lit_addrs: BTreeSet<usize>,
+    has_unexcluded_tests: bool,
 }
 
-fn skip_comment_or_literal(s: &str, idx: usize, syntax: GuardSyntax) -> TokenSkip {
-    let bytes = s.as_bytes();
-    let Some(&byte) = bytes.get(idx) else {
-        return TokenSkip::NotAtToken;
-    };
-    if syntax != GuardSyntax::Python {
-        if bytes[idx..].starts_with(b"//") {
-            return TokenSkip::Advance(
-                bytes[idx..]
-                    .iter()
-                    .position(|&b| b == b'\n')
-                    .map_or(bytes.len(), |n| idx + n + 1),
-            );
-        }
-        if bytes[idx..].starts_with(b"/*") {
-            let mut depth = 1usize;
-            let mut cursor = idx + 2;
-            while cursor < bytes.len() {
-                if syntax == GuardSyntax::Rust && bytes[cursor..].starts_with(b"/*") {
-                    depth += 1;
-                    cursor += 2;
-                } else if bytes[cursor..].starts_with(b"*/") {
-                    depth -= 1;
-                    cursor += 2;
-                    if depth == 0 {
-                        return TokenSkip::Advance(cursor);
-                    }
-                } else {
-                    cursor += 1;
-                }
-            }
-            return TokenSkip::FailClosed;
+impl<'ast> Visit<'ast> for BareTestsVisitor {
+    fn visit_token_stream(&mut self, tokens: &'ast TokenStream) {
+        if tokens_mention_bare_tests(tokens) {
+            self.has_unexcluded_tests = true;
         }
     }
-    if syntax == GuardSyntax::Rust && is_rust_raw_string_start(s, idx) {
-        return TokenSkip::FailClosed;
-    }
-    if syntax == GuardSyntax::Python
-        && (bytes[idx..].starts_with(b"\"\"\"") || bytes[idx..].starts_with(b"'''"))
-    {
-        return TokenSkip::FailClosed;
-    }
-    if byte == b'\'' {
-        if syntax == GuardSyntax::Rust {
-            return skip_rust_char_literal(s, idx)
-                .map_or(TokenSkip::NotAtToken, TokenSkip::Advance);
-        }
-        let mut cursor = idx + 1;
-        while let Some(&b) = bytes.get(cursor) {
-            if b == b'\n' {
-                return TokenSkip::FailClosed;
-            }
-            if b == b'\\' {
-                cursor += 2;
-                continue;
-            }
-            if b == b'\'' {
-                return TokenSkip::Advance(cursor + 1);
-            }
-            cursor += 1;
-        }
-        return TokenSkip::FailClosed;
-    }
-    if byte == b'"' || (byte == b'`' && syntax == GuardSyntax::Js) {
-        let mut cursor = idx + 1;
-        while let Some(&b) = bytes.get(cursor) {
-            if b == b'\\' {
-                cursor += 2;
-                continue;
-            }
-            if b == byte {
-                return TokenSkip::Advance(cursor + 1);
-            }
-            cursor += 1;
-        }
-        return TokenSkip::FailClosed;
-    }
-    TokenSkip::NotAtToken
-}
 
-fn skip_ws_and_c_comments(mut s: &str, syntax: GuardSyntax) -> Option<&str> {
-    loop {
-        s = s.trim_start();
-        if syntax == GuardSyntax::Python {
-            return Some(s);
+    fn visit_use_rename(&mut self, rename: &'ast syn::UseRename) {
+        if DIVERGING_CALLEES.contains(&rename.ident.to_string().as_str()) {
+            self.has_unexcluded_tests = true;
         }
-        if let Some(rest) = s.strip_prefix("//") {
-            s = rest.split_once('\n').map_or("", |(_, after)| after);
-        } else if s.starts_with("/*") {
-            match skip_comment_or_literal(s, 0, syntax) {
-                TokenSkip::Advance(next) => s = &s[next..],
-                TokenSkip::FailClosed | TokenSkip::NotAtToken => return None,
-            }
-        } else {
-            return Some(s);
-        }
+        visit::visit_use_rename(self, rename);
     }
-}
 
-/// Extracts the condition slice preceding the comparison and the indentation of
-/// the line starting that condition (walking up only over explicit multi-line
-/// continuations).
-fn extract_condition_before<'a>(before_open: &'a str, after_close: &str) -> (&'a str, usize) {
-    let line_start = before_open.rfind('\n').map_or(0, |pos| pos + 1);
-    let current_line = &before_open[line_start..];
-    if let Some(delim) = current_line.rfind(['{', '}', ';']) {
-        return (&current_line[delim + 1..], line_indent(current_line));
-    }
-    let mut start = line_start;
-    let mut steps = 0;
-    while start > 0 && steps < 8 {
-        let cur_trimmed = before_open[start..].trim_start();
-        if ["if", "elif", "else", "while", "match"]
-            .into_iter()
-            .any(|kw| starts_with_ident(cur_trimmed, kw))
+    fn visit_expr_if(&mut self, expr_if: &'ast syn::ExprIf) {
+        if expr_if.else_branch.is_none()
+            && is_safe_exclusion_condition(&expr_if.cond)
+            && is_safe_exclusion_block(&expr_if.then_branch)
         {
-            break;
+            collect_safe_tests_literals(&expr_if.cond, &mut self.safe_lit_addrs);
         }
-        let prev_end = start - 1;
-        let prev_start = before_open[..prev_end].rfind('\n').map_or(0, |pos| pos + 1);
-        let prev_trimmed = before_open[prev_start..prev_end].trim();
-        if prev_trimmed.is_empty()
-            || prev_trimmed.ends_with(['{', '}', ';'])
-            || (prev_trimmed.ends_with(':') && !prev_trimmed.ends_with("::"))
-        {
-            break;
-        }
-        let continuation = cur_trimmed.starts_with("&&")
-            || starts_with_ident(cur_trimmed, "and")
-            || prev_trimmed.ends_with(['(', '\\'])
-            || prev_trimmed.ends_with("&&")
-            || prev_trimmed
-                .strip_suffix("and")
-                .is_some_and(|r| r.chars().next_back().is_none_or(|c| !is_ident_char(c)))
-            || (steps == 0 && after_close.starts_with(')'));
-        if !continuation {
-            break;
-        }
-        start = prev_start;
-        steps += 1;
+        visit::visit_expr_if(self, expr_if);
     }
-    let slice = &before_open[start..];
-    let first_line = slice.lines().next().unwrap_or(slice);
-    (slice, line_indent(first_line))
-}
 
-fn has_standalone_bang(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    bytes
-        .iter()
-        .enumerate()
-        .any(|(i, &b)| b == b'!' && bytes.get(i + 1) != Some(&b'='))
-}
-
-fn condition_has_disallowed_tokens(cond_before: &str, cond_after: &str) -> bool {
-    [cond_before, cond_after].into_iter().any(|part| {
-        part.contains("//")
-            || part.contains("/*")
-            || part.contains('#')
-            || has_standalone_bang(part)
-            || part.contains('|')
-            || part.contains('?')
-            || part.contains('^')
-            || [
-                "not", "or", "else", "elif", "false", "False", "true", "True", "let",
-            ]
-            .into_iter()
-            .any(|word| contains_ident(part, word))
-    })
-}
-
-fn body_has_early_exit(body: &str) -> bool {
-    ["continue", "return", "break", "throw", "raise"]
-        .into_iter()
-        .any(|word| contains_ident(body, word))
-}
-
-fn extract_balanced_brace_body(s: &str, syntax: GuardSyntax) -> Option<(&str, &str)> {
-    let bytes = s.as_bytes();
-    if bytes.first() != Some(&b'{') {
-        return None;
-    }
-    let mut depth = 0usize;
-    let mut idx = 0;
-    while idx < bytes.len() {
-        match skip_comment_or_literal(s, idx, syntax) {
-            TokenSkip::Advance(next) => {
-                idx = next;
-                continue;
+    fn visit_lit(&mut self, lit: &'ast syn::Lit) {
+        match lit {
+            syn::Lit::ByteStr(byte_str)
+                if raw_or_bytes_mention_bare_tests(
+                    &byte_str.token().to_string(),
+                    &byte_str.value(),
+                ) =>
+            {
+                self.has_unexcluded_tests = true;
             }
-            TokenSkip::FailClosed => return None,
-            TokenSkip::NotAtToken => {}
-        }
-        match bytes[idx] {
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some((&s[1..idx], &s[idx + 1..]));
-                }
+            syn::Lit::CStr(c_str)
+                if raw_or_bytes_mention_bare_tests(
+                    &c_str.token().to_string(),
+                    c_str.value().as_bytes(),
+                ) =>
+            {
+                self.has_unexcluded_tests = true;
+            }
+            syn::Lit::Verbatim(verbatim) if verbatim.to_string().contains(TESTS_FOLDER) => {
+                self.has_unexcluded_tests = true;
             }
             _ => {}
         }
-        idx += 1;
+        visit::visit_lit(self, lit);
     }
-    None
-}
 
-fn extract_python_suite(after_colon: &str, stmt_indent: usize) -> Option<(&str, Option<&str>)> {
-    let (same_line, rest_lines) = after_colon.split_once('\n').unwrap_or((after_colon, ""));
-    let same_trimmed = same_line.trim();
-    if same_trimmed.ends_with('\\') {
-        return None;
-    }
-    if !same_trimmed.is_empty() && !same_trimmed.starts_with('#') {
-        let next_at_same_or_less = rest_lines
-            .lines()
-            .find(|line| {
-                let trimmed = line.trim();
-                !trimmed.is_empty() && !trimmed.starts_with('#')
-            })
-            .filter(|line| line_indent(line) <= stmt_indent)
-            .map(str::trim_start);
-        return Some((same_line, next_at_same_or_less));
-    }
-    let mut offset = 0;
-    for line in rest_lines.split_inclusive('\n') {
-        let trimmed = line.trim();
-        if !trimmed.is_empty() && !trimmed.starts_with('#') && line_indent(line) <= stmt_indent {
-            let body = &rest_lines[..offset];
-            return (!body.trim().is_empty()).then_some((body, Some(line.trim_start())));
+    fn visit_lit_str(&mut self, lit: &'ast syn::LitStr) {
+        let addr = std::ptr::from_ref(lit).addr();
+        if !self.safe_lit_addrs.contains(&addr)
+            && raw_or_str_mentions_bare_tests(&lit.token().to_string(), &lit.value())
+        {
+            self.has_unexcluded_tests = true;
         }
-        offset += line.len();
     }
-    (!rest_lines.trim().is_empty()).then_some((rest_lines, None))
 }
 
-fn enclosing_paren_allowed(prefix: &str) -> bool {
-    let trimmed = prefix.trim_end();
-    trimmed.ends_with('(')
-        || trimmed.ends_with("&&")
-        || ["if", "and"].into_iter().any(|kw| {
-            trimmed
-                .strip_suffix(kw)
-                .is_some_and(|before| before.chars().next_back().is_none_or(|c| !is_ident_char(c)))
+/// Positive AST allowlist for `if` conditions in safe `"tests"` exclusions:
+/// only `&&` conjunctions of `!=` comparisons over simple immutable values.
+fn is_safe_exclusion_condition(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Group(group) => is_safe_exclusion_condition(&group.expr),
+        syn::Expr::Paren(paren) => is_safe_exclusion_condition(&paren.expr),
+        syn::Expr::Binary(bin) => match bin.op {
+            syn::BinOp::And(_) => {
+                is_safe_exclusion_condition(&bin.left) && is_safe_exclusion_condition(&bin.right)
+            }
+            syn::BinOp::Ne(_) => {
+                is_simple_immutable_operand(&bin.left) && is_simple_immutable_operand(&bin.right)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Positive AST allowlist for `then_branch` blocks in safe `"tests"`
+/// exclusions: only non-empty plain call statements (`callee(args...)`) with a
+/// non-diverging path callee and simple immutable arguments.
+fn is_safe_exclusion_block(block: &syn::Block) -> bool {
+    !block.stmts.is_empty()
+        && block.stmts.iter().all(|stmt| match stmt {
+            syn::Stmt::Expr(syn::Expr::Call(call), _) => {
+                is_safe_call_callee(&call.func) && call.args.iter().all(is_simple_immutable_operand)
+            }
+            _ => false,
         })
 }
 
-fn initial_depths(cond_before: &str, syntax: GuardSyntax) -> Option<(usize, usize, usize)> {
-    let bytes = cond_before.as_bytes();
-    let mut open_parens = Vec::new();
-    let (mut bracket, mut brace) = (0usize, 0usize);
-    let mut idx = 0;
-    while idx < bytes.len() {
-        match skip_comment_or_literal(cond_before, idx, syntax) {
-            TokenSkip::Advance(next) => {
-                idx = next;
-                continue;
+fn is_safe_call_callee(expr: &syn::Expr) -> bool {
+    let syn::Expr::Path(expr_path) = expr else {
+        return false;
+    };
+    expr_path.qself.is_none()
+        && expr_path
+            .path
+            .segments
+            .last()
+            .is_some_and(|segment| !DIVERGING_CALLEES.contains(&segment.ident.to_string().as_str()))
+}
+
+fn is_simple_immutable_operand(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Group(group) => is_simple_immutable_operand(&group.expr),
+        syn::Expr::Paren(paren) => is_simple_immutable_operand(&paren.expr),
+        syn::Expr::Path(expr_path) => expr_path.qself.is_none(),
+        syn::Expr::Field(field) => is_simple_immutable_operand(&field.base),
+        syn::Expr::Reference(reference) => {
+            reference.mutability.is_none() && is_simple_immutable_operand(&reference.expr)
+        }
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(_),
+            ..
+        }) => true,
+        _ => false,
+    }
+}
+
+/// Collects the addresses of exact `"tests"` `LitStr` nodes appearing as a
+/// top-level `&&` conjunct of `!=` in an `if` condition, unwrapping only
+/// grouping/parentheses around `&&` or `!=`.
+fn collect_safe_tests_literals(expr: &syn::Expr, safe_lit_addrs: &mut BTreeSet<usize>) {
+    match expr {
+        syn::Expr::Group(group) => collect_safe_tests_literals(&group.expr, safe_lit_addrs),
+        syn::Expr::Paren(paren) => collect_safe_tests_literals(&paren.expr, safe_lit_addrs),
+        syn::Expr::Binary(bin) => match bin.op {
+            syn::BinOp::And(_) => {
+                collect_safe_tests_literals(&bin.left, safe_lit_addrs);
+                collect_safe_tests_literals(&bin.right, safe_lit_addrs);
             }
-            TokenSkip::FailClosed => return None,
-            TokenSkip::NotAtToken => {}
-        }
-        match bytes[idx] {
-            b'(' => open_parens.push(enclosing_paren_allowed(&cond_before[..idx])),
-            b')' => {
-                open_parens.pop();
-            }
-            b'[' => bracket += 1,
-            b']' => bracket = bracket.saturating_sub(1),
-            b'{' => brace += 1,
-            b'}' => brace = brace.saturating_sub(1),
-            _ => {}
-        }
-        idx += 1;
-    }
-    open_parens
-        .iter()
-        .all(|&ok| ok)
-        .then_some((open_parens.len(), bracket, brace))
-}
-
-fn check_braceless_js_if(
-    cond_before: &str,
-    cond_after: &str,
-    rest_after_paren: &str,
-) -> Option<bool> {
-    if !cond_before
-        .trim_start()
-        .strip_prefix("if")
-        .is_some_and(|after_if| after_if.trim_start().starts_with('('))
-    {
-        return None;
-    }
-    let rest = rest_after_paren.trim_start();
-    if rest.starts_with("//") || rest.starts_with("/*") {
-        return Some(false);
-    }
-    if rest.is_empty()
-        || rest.starts_with([
-            '{', ':', ';', '}', ',', ')', '&', '|', '?', '.', '!', '=', '+', '-', '*', '/', '%',
-            '<', '>',
-        ])
-    {
-        return None;
-    }
-    if condition_has_disallowed_tokens(cond_before, cond_after) {
-        return Some(false);
-    }
-    let stmt_end = rest.find([';', '\n']).unwrap_or(rest.len());
-    let stmt = &rest[..stmt_end];
-    if stmt.contains(['{', '}'])
-        || stmt.contains("//")
-        || stmt.contains("/*")
-        || ["if", "for", "while", "do", "switch", "try", "with"]
-            .into_iter()
-            .any(|kw| starts_with_ident(stmt, kw))
-    {
-        return Some(false);
-    }
-    let after_stmt = rest[stmt_end..].trim_start_matches([';', '\n']);
-    let Some(after_stmt) = skip_ws_and_c_comments(after_stmt, GuardSyntax::Js) else {
-        return Some(false);
-    };
-    Some(!body_has_early_exit(stmt) && !starts_with_ident(after_stmt, "else"))
-}
-
-fn check_brace_if_body(
-    cond_before: &str,
-    cond_after: &str,
-    brace_rest: &str,
-    syntax: GuardSyntax,
-) -> bool {
-    if cond_after
-        .trim_end()
-        .ends_with(['&', '=', '!', '<', '>', '+', '-', '*', '/', '%', ','])
-        || condition_has_disallowed_tokens(cond_before, cond_after)
-    {
-        return false;
-    }
-    let Some((body, after_body)) = extract_balanced_brace_body(brace_rest, syntax) else {
-        return false;
-    };
-    let Some(after_body) = skip_ws_and_c_comments(after_body, syntax) else {
-        return false;
-    };
-    !body_has_early_exit(body) && !starts_with_ident(after_body, "else")
-}
-
-fn check_python_if_suite(
-    cond_before: &str,
-    cond_after: &str,
-    after_colon: &str,
-    stmt_indent: usize,
-) -> bool {
-    if condition_has_disallowed_tokens(cond_before, cond_after) {
-        return false;
-    }
-    let Some((body, next_line)) = extract_python_suite(after_colon, stmt_indent) else {
-        return false;
-    };
-    !body_has_early_exit(body)
-        && !next_line
-            .is_some_and(|line| starts_with_ident(line, "else") || starts_with_ident(line, "elif"))
-}
-
-/// Positive allowlist for bare quoted `"tests"` literals used as directory-exclusion
-/// `if` guards (`if name != "tests" { ... }`, `if (name !== "tests") ...`,
-/// `if name != "tests": ...`). Fails closed (`false`) on every non-`if` construct,
-/// missing/unattached body, inline comment, double-negation, disjunction, ternary,
-/// XOR, boolean comparison, raw string, early exit, or trailing `else`/`elif`.
-fn is_negated_literal_comparison(
-    before: &str,
-    after: &str,
-    quote: char,
-    syntax: GuardSyntax,
-) -> bool {
-    let Some(before_open) = before.strip_suffix(quote).map(str::trim_end) else {
-        return false;
-    };
-    let Some(after_close) = after.strip_prefix(quote).map(str::trim_start) else {
-        return false;
-    };
-    let lhs_negated = (before_open.ends_with("!=") || before_open.ends_with("!=="))
-        && !after_close.starts_with(DISALLOWED_NEGATED_NEIGHBORS)
-        && !starts_with_python_prefixed_string(after_close);
-    let rhs_negated = after_close.starts_with("!=")
-        && !before_open.ends_with(DISALLOWED_NEGATED_NEIGHBORS)
-        && !ends_with_adjacent_python_prefix(before_open);
-    if !lhs_negated && !rhs_negated {
-        return false;
-    }
-
-    let (cond_before, stmt_indent) = extract_condition_before(before_open, after_close);
-    if !starts_with_ident(cond_before.trim_start(), "if") {
-        return false;
-    }
-    let Some((mut paren_depth, mut bracket_depth, mut brace_depth)) =
-        initial_depths(cond_before, syntax)
-    else {
-        return false;
-    };
-    if bracket_depth > 0 || brace_depth > 0 {
-        return false;
-    }
-
-    let mut enclosing_paren = paren_depth;
-    let bytes = after_close.as_bytes();
-    let mut idx = 0;
-    while idx < bytes.len() {
-        if bytes[idx..].starts_with(b"//") || bytes[idx..].starts_with(b"/*") || bytes[idx] == b'#'
-        {
-            return false;
-        }
-        match skip_comment_or_literal(after_close, idx, syntax) {
-            TokenSkip::Advance(next) => {
-                idx = next;
-                continue;
-            }
-            TokenSkip::FailClosed => return false,
-            TokenSkip::NotAtToken => {}
-        }
-        let at_top = paren_depth == 0 && bracket_depth == 0 && brace_depth == 0;
-        match bytes[idx] {
-            b'(' => paren_depth += 1,
-            b')' => {
-                let was_one = paren_depth == 1;
-                if paren_depth == enclosing_paren && enclosing_paren > 0 {
-                    enclosing_paren -= 1;
-                    let next_tok = after_close[idx + 1..].trim_start();
-                    if next_tok.starts_with(['=', '!', '<', '>'])
-                        || starts_with_ident(next_tok, "is")
-                        || starts_with_ident(next_tok, "in")
-                    {
-                        return false;
-                    }
-                }
-                paren_depth = paren_depth.saturating_sub(1);
-                if syntax == GuardSyntax::Js
-                    && was_one
-                    && bracket_depth == 0
-                    && brace_depth == 0
-                    && let Some(allowed) = check_braceless_js_if(
-                        cond_before,
-                        &after_close[..=idx],
-                        &after_close[idx + 1..],
-                    )
-                {
-                    return allowed;
+            syn::BinOp::Ne(_) => {
+                if let Some(lit) = bare_tests_lit(&bin.left) {
+                    safe_lit_addrs.insert(std::ptr::from_ref(lit).addr());
+                } else if let Some(lit) = bare_tests_lit(&bin.right) {
+                    safe_lit_addrs.insert(std::ptr::from_ref(lit).addr());
                 }
             }
-            b'[' => bracket_depth += 1,
-            b']' => bracket_depth = bracket_depth.saturating_sub(1),
-            b'{' if syntax == GuardSyntax::Python => brace_depth += 1,
-            b'}' if syntax == GuardSyntax::Python => brace_depth = brace_depth.saturating_sub(1),
-            b'{' if at_top => {
-                return check_brace_if_body(
-                    cond_before,
-                    &after_close[..idx],
-                    &after_close[idx..],
-                    syntax,
-                );
-            }
-            b':' if syntax == GuardSyntax::Python && at_top => {
-                return check_python_if_suite(
-                    cond_before,
-                    &after_close[..idx],
-                    &after_close[idx + 1..],
-                    stmt_indent,
-                );
-            }
-            b';' | b'}' if at_top => return false,
-            b'=' if at_top && bytes.get(idx + 1) == Some(&b'>') => return false,
             _ => {}
-        }
-        idx += 1;
+        },
+        _ => {}
     }
-    false
+}
+
+fn bare_tests_lit(expr: &syn::Expr) -> Option<&syn::LitStr> {
+    match expr {
+        syn::Expr::Group(group) => bare_tests_lit(&group.expr),
+        syn::Expr::Paren(paren) => bare_tests_lit(&paren.expr),
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(lit),
+            ..
+        }) if lit.value() == TESTS_FOLDER => Some(lit),
+        _ => None,
+    }
+}
+
+fn raw_or_str_mentions_bare_tests(raw: &str, value: &str) -> bool {
+    raw_mentions_quoted_tests(raw) || str_mentions_bare_tests(value)
+}
+
+fn raw_or_bytes_mention_bare_tests(raw: &str, bytes: &[u8]) -> bool {
+    raw_mentions_quoted_tests(raw) || bytes_mention_bare_tests(bytes)
+}
+
+fn raw_mentions_quoted_tests(raw: &str) -> bool {
+    QUOTED_TESTS.iter().any(|quoted| raw.contains(quoted))
+}
+
+fn str_mentions_bare_tests(value: &str) -> bool {
+    value == TESTS_FOLDER
+        || raw_mentions_quoted_tests(value)
+        || QUOTES.iter().any(|quote| {
+            value
+                .strip_prefix(TESTS_FOLDER)
+                .is_some_and(|rest| rest.starts_with(*quote))
+                || value
+                    .strip_suffix(TESTS_FOLDER)
+                    .is_some_and(|rest| rest.ends_with(*quote))
+        })
+}
+
+fn bytes_mention_bare_tests(bytes: &[u8]) -> bool {
+    bytes == TESTS_FOLDER.as_bytes()
+        || std::str::from_utf8(bytes).map_or_else(
+            |_| {
+                bytes
+                    .windows(TESTS_FOLDER.len())
+                    .any(|window| window == TESTS_FOLDER.as_bytes())
+            },
+            str_mentions_bare_tests,
+        )
+}
+
+fn tokens_mention_bare_tests(tokens: &TokenStream) -> bool {
+    tokens.clone().into_iter().any(|tree| match tree {
+        TokenTree::Group(group) => tokens_mention_bare_tests(&group.stream()),
+        TokenTree::Literal(literal) => literal.to_string().contains(TESTS_FOLDER),
+        TokenTree::Ident(_) | TokenTree::Punct(_) => false,
+    })
 }
 
 /// Extracts quoted glob literals around `tests` at `start` along with their
@@ -1142,8 +784,8 @@ pub(crate) fn tests_read_elsewhere(
             .and_then(|extension| extension.to_str())
             .unwrap_or_default();
         let prose = ext.eq_ignore_ascii_case("md");
-        let syntax = GuardSyntax::from_extension(ext);
-        let segments = parse_tests_segments(&code, prose, syntax);
+        let rust_source = ext.eq_ignore_ascii_case("rs").then_some(text.as_str());
+        let segments = parse_tests_segments(&code, prose, rust_source);
         if segments.is_empty() {
             continue;
         }

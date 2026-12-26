@@ -78,13 +78,7 @@ impl RequestSecrets {
                 .expect("invariant: Label settings were validated at crawl start")
         });
         let headers = if let Some(map) = secret_headers {
-            check_plain_header_overlap(
-                params
-                    .headers
-                    .iter()
-                    .flat_map(|plain| plain.keys().map(String::as_str)),
-                map,
-            )?;
+            reject_header_overlap(params.headers.as_ref(), map)?;
             HeaderPlaceholders::bind((&run.identity, &run.keys), effective.as_ref(), map)?
         } else {
             None
@@ -183,25 +177,25 @@ impl RequestSecrets {
     }
 }
 
-fn check_plain_header_overlap<'a>(
-    plain_headers: impl IntoIterator<Item = &'a str>,
+fn reject_header_overlap(
+    plain: Option<&BTreeMap<String, String>>,
     secret_headers: &BTreeMap<String, SecretHeader>,
 ) -> Result<(), CallError> {
-    let plain_names: Vec<&str> = plain_headers.into_iter().collect();
-    for name in secret_headers.keys() {
-        let also_plain = plain_names
-            .iter()
-            .any(|other| other.eq_ignore_ascii_case(name));
-        if also_plain {
-            return Err(invalid(format!(
-                "the header `{name}` is named twice: once in `{}` and again in `{}` or `{}`",
-                named::parameter("secret_headers"),
-                named::parameter("headers"),
-                named::parameter("secret_headers"),
-            )));
-        }
+    let Some(plain) = plain else {
+        return Ok(());
+    };
+    let conflict = secret_headers
+        .keys()
+        .find(|secret| plain.keys().any(|p| p.eq_ignore_ascii_case(secret)));
+    match conflict {
+        Some(name) => Err(invalid(format!(
+            "the header `{name}` is named twice: once in `{}` and again in `{}` or `{}`",
+            named::parameter("secret_headers"),
+            named::parameter("headers"),
+            named::parameter("secret_headers"),
+        ))),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 fn bind_json_body(
@@ -325,7 +319,7 @@ mod tests {
     use goodfetch_protocol::settings::SettingsLayer;
     use serde_json::{Value, json};
 
-    use super::{bind_json_body, check_plain_header_overlap, set_pointer};
+    use super::{bind_json_body, reject_header_overlap, set_pointer};
 
     fn resolved_secrets(placeholders: &Value) -> goodfetch_engine::settings::Resolved {
         let map = json!({ "secrets": { "placeholders": placeholders } })
@@ -349,12 +343,18 @@ mod tests {
             },
         )]);
 
-        let err = check_plain_header_overlap(["authorization", "x-other"], &secret_headers)
+        let overlapping = BTreeMap::from([
+            ("authorization".to_owned(), "plain".to_owned()),
+            ("x-other".to_owned(), "ok".to_owned()),
+        ]);
+        let err = reject_header_overlap(Some(&overlapping), &secret_headers)
             .expect_err("case-insensitive overlap must fail");
         assert_eq!(err.code(), "invalid_params");
 
-        check_plain_header_overlap(["x-other"], &secret_headers)
+        let disjoint = BTreeMap::from([("x-other".to_owned(), "ok".to_owned())]);
+        reject_header_overlap(Some(&disjoint), &secret_headers)
             .expect("disjoint headers must pass");
+        reject_header_overlap(None, &secret_headers).expect("absent plain headers must pass");
     }
 
     #[test]

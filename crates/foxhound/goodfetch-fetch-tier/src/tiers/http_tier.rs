@@ -616,6 +616,20 @@ fn select_run_site_transport(
 /// least.
 const ROBOTS_TXT_REDIRECTS: usize = goodfetch_engine::robots_txt::MAX_REDIRECTS;
 
+/// Which transport a served page's `page.request` hop uses (ADRs 0033,
+/// 0092, 0104 and 0106).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tiers) enum PageRequestTransport {
+    /// The tier's normal transport (may use a Fetch backend or Response cache).
+    Standard,
+    /// The engine's own transport, bypassing any Fetch backend (Effects).
+    BypassBackend,
+    /// Uncached engine transport (no Fetch backend, no Response cache unless
+    /// replaying) with Session cookies and optional `warc.content: all`
+    /// capture (Secret-bearing requests).
+    Secret,
+}
+
 impl HttpTier {
     /// Builds a Run's [`HttpTier`], using `transport_override` in place of
     /// reqwest when the fetch tiers serve from an in-memory test/benchmark
@@ -939,23 +953,37 @@ impl HttpTier {
         fetch(transport.as_ref(), hop, &self.config.bounds, clock).await
     }
 
-    /// Sends one hop of a served page's `page.request`, bypassing any Fetch
-    /// backend when `bypass_backend` is true (Effects and Secret-bearing
-    /// requests; ADRs 0092, 0104 and 0106).
+    /// Sends one hop of a served page's `page.request`, selecting the
+    /// transport for `mode` (ADRs 0033, 0092, 0104 and 0106).
     pub(in crate::tiers) async fn send_page_request(
         &self,
         hop: &Hop,
         clock: &Clock,
-        bypass_backend: bool,
+        mode: PageRequestTransport,
     ) -> Result<Fetched, FetchFailure> {
-        let transport = if bypass_backend {
-            self.engine_transport()
-        } else {
-            Arc::clone(&self.transport)
+        let transport = match mode {
+            PageRequestTransport::Standard => Arc::clone(&self.transport),
+            PageRequestTransport::BypassBackend => self.engine_transport(),
+            PageRequestTransport::Secret => self.secret_page_request_transport(),
         };
         fetch(transport.as_ref(), hop, &self.config.bounds, clock).await
     }
 
+    /// Builds the transport for a secret-bearing `page.request` hop: replays
+    /// through [`Self::engine_transport`] when replaying, otherwise uses the
+    /// engine's uncached transport with Session cookies and optional
+    /// `warc.content: all` tap so plaintext Secrets never enter a Fetch
+    /// backend or Response cache (ADRs 0033 and 0092).
+    fn secret_page_request_transport(&self) -> Arc<dyn Transport> {
+        if self.replaying() {
+            return self.engine_transport();
+        }
+        let uncached = self
+            .backend
+            .as_ref()
+            .map_or_else(|| Arc::clone(&self.uncached), |backend| backend.fallback());
+        wrap_warc_if_all(self.warc.as_ref(), self.with_session_cookies(uncached))
+    }
     /// The tier as the pool Session `session`, holding the local addresses
     /// `local` and resolved `browser.locale` `locale`, sends on it: its
     /// connections and DNS queries leave from `local` (ADR 0044), from the

@@ -21,10 +21,10 @@ use goodfetch_protocol::page::{
 use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails, SettingsLayer};
 use url::Url;
 
-use super::super::http_tier::HttpTier;
+use super::super::http_tier::{HttpTier, PageRequestTransport};
 use super::super::provenance::page_response;
 use super::super::served::{Served as ServedState, ServedPage};
-use super::leased;
+use super::{leased, secrets};
 use crate::driver::{FetchFailure, Fetched, Hop};
 use crate::gate::{self, Gate, HandOver};
 use crate::redirects;
@@ -97,6 +97,8 @@ pub(super) async fn sent_with(
         headers,
         body,
     } = asked(params)?;
+    let request_secrets =
+        secrets::RequestSecrets::bind(run, &hand_over.label_settings, params, body.as_ref())?;
     let mut hop = Hop {
         url,
         read: Hop::idempotent(&method),
@@ -104,14 +106,25 @@ pub(super) async fn sent_with(
         headers,
         body,
     };
-    let has_secrets = params
-        .secret_headers
-        .as_ref()
-        .is_some_and(|m| !m.is_empty())
-        || params.json_secrets.as_ref().is_some_and(|m| !m.is_empty());
+    let mut last_origin = hop.url.origin();
+    let mut auth_dropped = false;
     let mut chain = vec![hop.url.to_string()];
     loop {
-        let fetched = send_hop(run, hand_over, &gate, http, &hop, has_secrets).await?;
+        let origin = hop.url.origin();
+        if origin != last_origin {
+            auth_dropped = true;
+            last_origin = origin;
+        }
+        let fetched = send_hop(
+            run,
+            hand_over,
+            &gate,
+            http,
+            &hop,
+            request_secrets.as_ref(),
+            auth_dropped,
+        )
+        .await?;
         match location(&fetched) {
             // A count of 0 answers the 3xx itself.
             Some(_) if max_redirects == 0 => {}
@@ -152,9 +165,15 @@ async fn send_hop(
     gate: &Gate,
     http: &HttpTier,
     hop: &Hop,
-    has_secrets: bool,
+    request_secrets: Option<&secrets::RequestSecrets>,
+    drop_authorization: bool,
 ) -> Result<Fetched, CallError> {
     leased(hand_over, PAGE_REQUEST.name)?;
+    // Domain-check every surviving Secret placeholder before DNS/egress,
+    // politeness permits, or secret resolution (ADRs 0092, 0104 and 0118).
+    if let Some(request_secrets) = request_secrets {
+        request_secrets.admit_for_hop(&hop.url, drop_authorization, hop.body.is_some())?;
+    }
     // The Run's egress policy judges the hop before anything is sent
     // for it, robots.txt included (spec #565).
     hand_over
@@ -170,6 +189,19 @@ async fn send_hop(
     };
     // The wait for the permit may outlast the lease.
     leased(hand_over, PAGE_REQUEST.name)?;
+    // Resolve surviving Secret placeholders onto a per-hop wire clone so
+    // redirect state and latency recording never hold plaintext Secrets.
+    let mut wire_hop;
+    let hop_to_send = if let Some(request_secrets) = request_secrets {
+        wire_hop = hop.clone();
+        request_secrets
+            .apply_to_hop(&mut wire_hop, drop_authorization)
+            .await?;
+        leased(hand_over, PAGE_REQUEST.name)?;
+        &wire_hop
+    } else {
+        hop
+    };
     // Record the hop's send for every run sharing its domain key before
     // it leaves (ADR 0086; #1621).
     hand_over.sent(hop.url.as_str(), false).await?;
@@ -178,13 +210,19 @@ async fn send_hop(
     run.send_window
         .sending(Some(hand_over.lease.as_ref()), PAGE_REQUEST.name)
         .await?;
-    // An Effect or Secret-bearing request a handler sends through
-    // `page.request` never goes through a Fetch backend (ADRs 0092, 0104
-    // and 0106).
-    let bypass_backend = run.send_window.in_effect() || has_secrets;
+    // A Secret-bearing `page.request` bypasses any Fetch backend and the
+    // Response cache (unless replaying); an Effect bypasses any Fetch backend
+    // (ADRs 0033, 0092, 0104 and 0106).
+    let transport_mode = if request_secrets.is_some() {
+        PageRequestTransport::Secret
+    } else if run.send_window.in_effect() {
+        PageRequestTransport::BypassBackend
+    } else {
+        PageRequestTransport::Standard
+    };
     let sent = run.identity.clock().now();
     let fetched = http
-        .send_page_request(hop, &run.identity.clock(), bypass_backend)
+        .send_page_request(hop_to_send, &run.identity.clock(), transport_mode)
         .await;
     drop(permit);
     let fetched = fetched.map_err(FetchFailure::into_error)?;

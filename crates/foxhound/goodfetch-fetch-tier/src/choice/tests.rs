@@ -549,3 +549,95 @@ fn strict_http_forces_http_across_scopes_and_names_fetch_strict_http_on_refusal(
     assert_eq!(enc_details["key"], "fetch.strict_http");
     assert_eq!(enc_details["call"], "fetch.encoding");
 }
+
+/// Nearest-scope resolution for `secrets.placeholders` (ADRs 0092 and 0093):
+/// a Label's binding wins over the Run's while preserving sibling Run
+/// bindings, and a Session's binding wins over the Label's.
+#[test]
+fn secret_placeholder_bindings_resolve_nearest_scope_session_over_label_over_run() {
+    use goodfetch_protocol::secrets::placeholders::SECRETS_PLACEHOLDERS;
+
+    let run_map = json!({
+        "secrets": {
+            "placeholders": {
+                "api_token": { "reference": "env:RUN_TOKEN", "domains": ["example.com"] },
+                "run_only": { "reference": "env:RUN_ONLY", "domains": ["example.com"] },
+            }
+        }
+    })
+    .as_object()
+    .cloned()
+    .unwrap();
+    let run_resolved = resolve(
+        &Layers {
+            run: Values::read(SettingsLayer::Run, &run_map, Product::Foxhound).unwrap(),
+            ..Layers::default()
+        },
+        Product::Foxhound,
+        Product::Foxhound,
+    )
+    .unwrap();
+
+    let labels = LabelSettings::of(&declared(&[
+        (
+            "account",
+            json!({
+                "secrets": {
+                    "placeholders": {
+                        "api_token": { "reference": "env:LABEL_TOKEN", "domains": ["example.com"] },
+                    }
+                }
+            }),
+        ),
+        ("anonymous", json!({})),
+    ]))
+    .unwrap();
+
+    // Anonymous Label inherits the Run's bindings unchanged.
+    let anon_resolved = run_resolved
+        .beneath(&labels.session_values("anonymous"))
+        .unwrap();
+    assert_eq!(
+        anon_resolved.value(&SECRETS_PLACEHOLDERS)["api_token"]["reference"],
+        json!("env:RUN_TOKEN")
+    );
+    assert_eq!(
+        anon_resolved.value(&SECRETS_PLACEHOLDERS)["run_only"]["reference"],
+        json!("env:RUN_ONLY")
+    );
+
+    // Account Label overrides `api_token` while keeping the Run's `run_only`.
+    let label_resolved = run_resolved
+        .beneath(&labels.session_values("account"))
+        .unwrap();
+    assert_eq!(
+        label_resolved.value(&SECRETS_PLACEHOLDERS)["api_token"]["reference"],
+        json!("env:LABEL_TOKEN")
+    );
+    assert_eq!(
+        label_resolved.value(&SECRETS_PLACEHOLDERS)["run_only"]["reference"],
+        json!("env:RUN_ONLY")
+    );
+
+    // Session scope overrides the Label's `api_token` while keeping `run_only`.
+    let session_map = json!({
+        "secrets": {
+            "placeholders": {
+                "api_token": { "reference": "env:SESSION_TOKEN", "domains": ["example.com"] },
+            }
+        }
+    })
+    .as_object()
+    .cloned()
+    .unwrap();
+    let session_values = Values::read(SettingsLayer::Run, &session_map, Product::Foxhound).unwrap();
+    let session_resolved = label_resolved.beneath(&session_values).unwrap();
+    assert_eq!(
+        session_resolved.value(&SECRETS_PLACEHOLDERS)["api_token"]["reference"],
+        json!("env:SESSION_TOKEN")
+    );
+    assert_eq!(
+        session_resolved.value(&SECRETS_PLACEHOLDERS)["run_only"]["reference"],
+        json!("env:RUN_ONLY")
+    );
+}

@@ -258,6 +258,7 @@ mod kept_responses;
 mod kept_tree;
 mod key_value_batches;
 mod label_pools;
+mod label_secrets;
 mod learned_rules;
 // Lightpanda pins no Windows build, so Windows cannot take the tier.
 #[cfg(not(windows))]

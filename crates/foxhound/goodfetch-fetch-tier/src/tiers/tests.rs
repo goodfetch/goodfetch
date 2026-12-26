@@ -3931,6 +3931,66 @@ async fn keeping_cookies_of_with_response_cache_reuses_cached_with_jar_per_sessi
     fx.live.finish().await;
 }
 
+/// [`super::http_tier::PageRequestTransport::Secret`] routes `page.request`
+/// through the engine's uncached transport so plaintext Secrets never read
+/// from or store into the Response cache (ADRs 0033 and 0092; ticket #689).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives async send_page_request over ServeFixture's cached HttpTier"
+)]
+#[tokio::test]
+async fn secret_page_request_transport_bypasses_response_cache() {
+    use super::http_tier::PageRequestTransport;
+    use crate::driver::Hop;
+
+    let fx = ServeFixture::start(false).await;
+    let clock = fx.live.browser.identity.clock();
+    let url = url::Url::parse("http://shop.test/ok").unwrap();
+
+    // Two Secret requests to the same cacheable URL both hit the upstream
+    // transport directly (never reading or populating the Response cache).
+    let first = fx
+        .http
+        .send_page_request(&Hop::get(url.clone()), &clock, PageRequestTransport::Secret)
+        .await
+        .expect("first secret page.request succeeds");
+    let second = fx
+        .http
+        .send_page_request(&Hop::get(url.clone()), &clock, PageRequestTransport::Secret)
+        .await
+        .expect("second secret page.request succeeds");
+    assert_eq!(first.status, 200);
+    assert_eq!(second.status, 200);
+    assert_eq!(
+        fx.hits.lock().len(),
+        2,
+        "Secret transport must bypass the Response cache on every hop"
+    );
+
+    // By contrast, Standard transport populates and replays the Response cache.
+    let _ = fx
+        .http
+        .send_page_request(
+            &Hop::get(url.clone()),
+            &clock,
+            PageRequestTransport::Standard,
+        )
+        .await
+        .expect("first standard page.request populates cache");
+    let _ = fx
+        .http
+        .send_page_request(&Hop::get(url), &clock, PageRequestTransport::Standard)
+        .await
+        .expect("second standard page.request replays cache");
+    assert_eq!(
+        fx.hits.lock().len(),
+        3,
+        "Standard transport hits upstream once and serves the repeat from cache"
+    );
+
+    fx.live.finish().await;
+}
+
 fn warc_run_tier() -> (super::HttpTier, crate::driver::FetchBounds) {
     use bytes::Bytes;
     use goodfetch_engine::settings::{Layers, resolve};

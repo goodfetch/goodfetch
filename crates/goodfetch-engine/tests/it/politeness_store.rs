@@ -102,6 +102,187 @@ async fn delete_remote_state(valkey: &Valkey, namespace: &str, key: &str) {
     assert_eq!(deleted, 1, "expected remote state hash key {state_key}");
 }
 
+/// Polls Valkey until `{namespace}:politeness:{LAYOUT_MAJOR}:{{{key}}}:delegation`
+/// has expired (`PTTL <= 0`).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test checks key PTTL directly against its Valkey container instead of sleeping blindly (ADR 0060)"
+)]
+async fn wait_for_delegation_expired(
+    valkey_url: &str,
+    namespace: &str,
+    key: &str,
+    timeout: Duration,
+) {
+    let client = redis::Client::open(valkey_url).unwrap();
+    let mut connection = client.get_multiplexed_async_connection().await.unwrap();
+    let del_key = format!("{namespace}:politeness:{LAYOUT_MAJOR}:{{{key}}}:delegation");
+    tokio::time::timeout(timeout, async {
+        loop {
+            let pttl: i64 = redis::cmd("PTTL")
+                .arg(&del_key)
+                .query_async(&mut connection)
+                .await
+                .unwrap();
+            if pttl <= 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for delegation key {del_key} to expire"));
+}
+
+/// Polls Valkey's `{namespace}:politeness:{LAYOUT_MAJOR}:{{{key}}}:engines`
+/// hash (`heartbeat.lua` 8-field CSV: fields 5=granted, 6=acked, 0-indexed)
+/// until every listed `(engine_id, share)` has converged to `granted == share`
+/// and `acked == share`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test reads the `:engines` hash directly from its Valkey container to synchronize share convergence without blind sleep (ADR 0060)"
+)]
+async fn wait_for_converged_shares(
+    valkey_url: &str,
+    namespace: &str,
+    key: &str,
+    expected: &[(&str, u64)],
+    timeout: Duration,
+) {
+    let client = redis::Client::open(valkey_url).unwrap();
+    let mut connection = client.get_multiplexed_async_connection().await.unwrap();
+    let engines_key = format!("{namespace}:politeness:{LAYOUT_MAJOR}:{{{key}}}:engines");
+    tokio::time::timeout(timeout, async {
+        loop {
+            let entries: HashMap<String, String> = redis::cmd("HGETALL")
+                .arg(&engines_key)
+                .query_async(&mut connection)
+                .await
+                .unwrap();
+            let converged = expected.iter().all(|(engine_id, want)| {
+                entries.get(*engine_id).is_some_and(|raw| {
+                    let parts: Vec<u64> = raw
+                        .split(',')
+                        .filter_map(|part| part.parse::<u64>().ok())
+                        .collect();
+                    parts.len() == 8 && parts[5] == *want && parts[6] == *want
+                })
+            });
+            if converged {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("timed out waiting for {engines_key} shares to converge to {expected:?}")
+    });
+}
+
+/// Polls Valkey's server `TIME` and `:engines` hash until `engine_id`'s
+/// `stale_at` (field 1, 0-indexed) has been reached (`now >= stale_at`).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test reads Valkey TIME and `:engines` directly to synchronize stale-engine reservation without blind sleep (ADR 0060)"
+)]
+async fn wait_for_engine_stale(
+    valkey_url: &str,
+    namespace: &str,
+    key: &str,
+    engine_id: &str,
+    timeout: Duration,
+) {
+    let client = redis::Client::open(valkey_url).unwrap();
+    let mut connection = client.get_multiplexed_async_connection().await.unwrap();
+    let engines_key = format!("{namespace}:politeness:{LAYOUT_MAJOR}:{{{key}}}:engines");
+    tokio::time::timeout(timeout, async {
+        loop {
+            let (secs, micros): (u64, u64) = redis::cmd("TIME")
+                .query_async(&mut connection)
+                .await
+                .unwrap();
+            let now_ms = secs * 1_000 + micros / 1_000;
+            let raw: Option<String> = redis::cmd("HGET")
+                .arg(&engines_key)
+                .arg(engine_id)
+                .query_async(&mut connection)
+                .await
+                .unwrap();
+            if let Some(raw) = raw {
+                let parts: Vec<u64> = raw
+                    .split(',')
+                    .filter_map(|part| part.parse::<u64>().ok())
+                    .collect();
+                if parts.len() == 8 && now_ms >= parts[1] {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("timed out waiting for {engine_id} in {engines_key} to become stale")
+    });
+}
+
+/// Creates one Toxiproxy listener on `ip` with an ephemeral port, retrying
+/// across `free_loopback_port_for_proxy()` TOCTOU races.
+fn proxy_on_retrying(
+    toxiproxy: &Toxiproxy,
+    base_name: &str,
+    upstream: SocketAddr,
+    ip: IpAddr,
+) -> (u16, String) {
+    for attempt in 0..8 {
+        let port = free_loopback_port_for_proxy();
+        let name = if attempt == 0 {
+            base_name.to_owned()
+        } else {
+            format!("{base_name}-{attempt}")
+        };
+        let listen = SocketAddr::new(ip, port);
+        if toxiproxy.proxy_on(&name, upstream, listen).is_ok() {
+            return (port, name);
+        }
+    }
+    panic!("failed to bind Toxiproxy proxy `{base_name}` on {ip} after 8 attempts");
+}
+
+/// Creates two Toxiproxy listeners sharing one port on distinct loopback IPs,
+/// retrying across `free_loopback_port_for_proxy()` TOCTOU races.
+fn proxy_pair_on_shared_port(
+    toxiproxy: &Toxiproxy,
+    upstream: SocketAddr,
+    base_a: &str,
+    ip_a: IpAddr,
+    base_b: &str,
+    ip_b: IpAddr,
+) -> (u16, String, String) {
+    for attempt in 0..8 {
+        let port = free_loopback_port_for_proxy();
+        let name_a = if attempt == 0 {
+            base_a.to_owned()
+        } else {
+            format!("{base_a}-{attempt}")
+        };
+        let name_b = if attempt == 0 {
+            base_b.to_owned()
+        } else {
+            format!("{base_b}-{attempt}")
+        };
+        let addr_a = SocketAddr::new(ip_a, port);
+        let addr_b = SocketAddr::new(ip_b, port);
+        if toxiproxy.proxy_on(&name_a, upstream, addr_a).is_ok()
+            && toxiproxy.proxy_on(&name_b, upstream, addr_b).is_ok()
+        {
+            return (port, name_a, name_b);
+        }
+    }
+    panic!("failed to bind Toxiproxy pair `{base_a}`/`{base_b}` on a shared port after 8 attempts");
+}
+
 /// A store that asks for a password is reached with the password its
 /// Secret reference resolves to; without it, or with another, the store
 /// refuses the engine, which is told apart from a store out of reach.
@@ -210,17 +391,26 @@ fn a_lease_holds_while_renewed_and_frees_its_room_when_it_expires() {
         let store = PolitenessStore::connect(&server(&valkey, "test"), None)
             .await
             .unwrap();
-        let lease = Duration::from_millis(400);
+        let lease = Duration::from_millis(1_000);
 
         store.take("example.com", "a", 1, lease).await.unwrap();
         let mut renewed = Vec::new();
         for _ in 0..3 {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
             renewed.push(store.renew("example.com", "a", lease).await.unwrap());
         }
         let while_renewed = store.take("example.com", "b", 1, lease).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        let once_expired = store.take("example.com", "b", 1, lease).await.unwrap();
+        let once_expired = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let taken = store.take("example.com", "b", 1, lease).await.unwrap();
+                if matches!(taken, Lease::Granted { .. }) {
+                    return taken;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("lease expired and freed room within 5s");
         let renewed_late = store.renew("example.com", "a", lease).await.unwrap();
 
         assert_eq!(renewed, [true, true, true]);
@@ -242,14 +432,14 @@ fn a_paced_key_admits_one_start_per_interval_and_names_the_wait() {
         let store = PolitenessStore::connect(&server(&valkey, "test"), None)
             .await
             .unwrap();
-        let interval = Duration::from_millis(500);
+        let interval = Duration::from_millis(1_500);
 
         let first = store.pace("example.com", interval, 0).await.unwrap();
         let second = store.pace("example.com", interval, 0).await.unwrap();
         let Pace::Wait(wait) = second else {
             panic!("a second start within the interval waits, got {second:?}");
         };
-        tokio::time::sleep(wait).await;
+        tokio::time::sleep(wait + Duration::from_millis(25)).await;
         let after_the_wait = store.pace("example.com", interval, 0).await.unwrap();
         let burst = [
             store.pace("example.org", interval, 1).await.unwrap(),
@@ -768,9 +958,10 @@ fn delegation_expires_without_heartbeat_and_another_engine_takes_over() {
     let valkey = Valkey::start(&env);
     goodfetch_test_support::real_time_runtime().block_on(async {
         let owner = TaskOwner::root(BlockingPolicy::Inline);
-        let short_ttl = Duration::from_millis(450);
+        let dead_ttl = Duration::from_millis(300);
+        let live_ttl = Duration::from_millis(1_200);
         let options = PolitenessOptions {
-            store_delegation_ttl: short_ttl,
+            store_delegation_ttl: live_ttl,
             store_permit_lease: Duration::from_secs(5),
             ..PolitenessOptions::default()
         };
@@ -782,7 +973,7 @@ fn delegation_expires_without_heartbeat_and_another_engine_takes_over() {
             .unwrap();
 
         let acquired = store_a
-            .delegate("example.com", "dead-engine", short_ttl)
+            .delegate("example.com", "dead-engine", dead_ttl)
             .await
             .unwrap();
         assert!(matches!(
@@ -791,7 +982,7 @@ fn delegation_expires_without_heartbeat_and_another_engine_takes_over() {
         ));
 
         let blocked = store_b
-            .delegate("example.com", "engine-b", short_ttl)
+            .delegate("example.com", "engine-b", dead_ttl)
             .await
             .unwrap();
         assert!(matches!(
@@ -799,7 +990,13 @@ fn delegation_expires_without_heartbeat_and_another_engine_takes_over() {
             goodfetch_engine::politeness::store::DelegationAcquire::HeldByOther { .. }
         ));
 
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        wait_for_delegation_expired(
+            &valkey.url(),
+            "expiry",
+            "example.com",
+            Duration::from_secs(5),
+        )
+        .await;
         let b = Politeness::open_store(
             store_b.clone(),
             &options,
@@ -820,9 +1017,9 @@ fn delegation_expires_without_heartbeat_and_another_engine_takes_over() {
             panic!("engine B should take over after expiry");
         };
 
-        tokio::time::sleep(Duration::from_millis(950)).await;
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
         let still_held = store_a
-            .delegate("example.com", "other-engine", short_ttl)
+            .delegate("example.com", "other-engine", live_ttl)
             .await
             .unwrap();
         assert!(
@@ -1473,7 +1670,7 @@ async fn settle_granted_shares(
     }
 }
 
-async fn verify_stale_reservation_expiry(store: &PolitenessStore) {
+async fn verify_stale_reservation_expiry(store: &PolitenessStore, valkey_url: &str) {
     let key = "stale-reservation.example";
     let hb = |engine_id: &'static str, ttl_ms: u64, deg_ms: u64, acked: u64| HeartbeatParams {
         key,
@@ -1486,7 +1683,10 @@ async fn verify_stale_reservation_expiry(store: &PolitenessStore) {
         permit_lease: Duration::from_secs(5),
         in_flight_tokens: &[],
     };
-    let a1 = store.heartbeat(&hb("stale-a", 250, 900, 0)).await.unwrap();
+    let a1 = store
+        .heartbeat(&hb("stale-a", 400, 2_000, 0))
+        .await
+        .unwrap();
     assert_eq!(a1.granted_share, 4);
 
     let b1 = store
@@ -1496,7 +1696,7 @@ async fn verify_stale_reservation_expiry(store: &PolitenessStore) {
     assert_eq!(b1.granted_share, 1, "B waits for A's shrink ack");
 
     let a2 = store
-        .heartbeat(&hb("stale-a", 250, 900, a1.granted_share))
+        .heartbeat(&hb("stale-a", 400, 2_000, a1.granted_share))
         .await
         .unwrap();
     assert_eq!(a2.granted_share, 2);
@@ -1508,7 +1708,7 @@ async fn verify_stale_reservation_expiry(store: &PolitenessStore) {
     assert_eq!(b_before_ack.granted_share, 1);
 
     let a3 = store
-        .heartbeat(&hb("stale-a", 250, 900, a2.granted_share))
+        .heartbeat(&hb("stale-a", 400, 2_000, a2.granted_share))
         .await
         .unwrap();
     assert_eq!(a3.granted_share, 2);
@@ -1519,7 +1719,7 @@ async fn verify_stale_reservation_expiry(store: &PolitenessStore) {
         .unwrap();
     assert_eq!(b2.granted_share, 2);
 
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    wait_for_engine_stale(valkey_url, "prop", key, "stale-a", Duration::from_secs(5)).await;
     let take_one = |tok: &'static str| {
         store.take_shared(
             key,
@@ -1543,8 +1743,17 @@ async fn verify_stale_reservation_expiry(store: &PolitenessStore) {
         "stale A's share of 2 must stay reserved, got {t3:?}"
     );
 
-    tokio::time::sleep(Duration::from_millis(900)).await;
-    let t3_after = take_one("live-b:3").await.unwrap();
+    let t3_after = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let attempt = take_one("live-b:3").await.unwrap();
+            if matches!(attempt, TakeShared::Granted { .. }) {
+                return attempt;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("stale reservation did not expire within 10s");
     assert!(
         matches!(t3_after, TakeShared::Granted { in_flight: 3 }),
         "once degraded_max + timeout elapses, reservation frees: {t3_after:?}"
@@ -1600,7 +1809,7 @@ fn granted_shares_property_tested_against_valkey_lua() {
         )
         .unwrap();
 
-    runtime.block_on(verify_stale_reservation_expiry(&store));
+    runtime.block_on(verify_stale_reservation_expiry(&store, &valkey.url()));
 }
 
 /// Stopping the Valkey container mid-run and starting it again exercises
@@ -1823,43 +2032,45 @@ fn toxiproxy_cut_off_one_engine_respects_shares_delegation_expiry_and_reconnect(
     let valkey_addr = valkey.addr().unwrap();
     let toxiproxy = Toxiproxy::start(&env).unwrap();
 
-    let port = free_loopback_port_for_proxy();
-    let addr_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), port);
-    let addr_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3)), port);
-    toxiproxy
-        .proxy_on("politeness-a", valkey_addr, addr_a)
-        .unwrap();
-    toxiproxy
-        .proxy_on("politeness-b", valkey_addr, addr_b)
-        .unwrap();
+    let ip_a = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+    let ip_b = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3));
+    let (port, proxy_a, _proxy_b) = proxy_pair_on_shared_port(
+        &toxiproxy,
+        valkey_addr,
+        "politeness-a",
+        ip_a,
+        "politeness-b",
+        ip_b,
+    );
 
+    let namespace = format!("toxi-{}", if delegation { "on" } else { "off" });
     let shared_config = PolitenessStoreConfiguration::read(&json!({
-        "namespace": format!("toxi-{}", if delegation { "on" } else { "off" }),
+        "namespace": namespace,
         "addressing": { "kind": "server", "url": format!("redis://localhost:{port}") },
     }))
     .unwrap();
-    let resolve_a = HostMapping::new([("localhost", vec![addr_a.ip()])]);
-    let resolve_b = HostMapping::new([("localhost", vec![addr_b.ip()])]);
+    let resolve_a = HostMapping::new([("localhost", vec![ip_a])]);
+    let resolve_b = HostMapping::new([("localhost", vec![ip_b])]);
 
     goodfetch_test_support::real_time_runtime().block_on(async {
         let owner = TaskOwner::root(BlockingPolicy::Inline);
         let options = PolitenessOptions {
-            store_delegation_ttl: Duration::from_millis(500),
-            store_permit_lease: Duration::from_millis(450),
-            store_heartbeat_ttl: Duration::from_millis(350),
-            store_request_timeout: Duration::from_millis(150),
-            store_degraded_max: Duration::from_millis(1800),
-            store_reconnect_initial: Duration::from_millis(50),
+            store_delegation_ttl: Duration::from_millis(1_200),
+            store_permit_lease: Duration::from_millis(1_200),
+            store_heartbeat_ttl: Duration::from_millis(900),
+            store_request_timeout: Duration::from_millis(250),
+            store_degraded_max: Duration::from_millis(4_500),
+            store_reconnect_initial: Duration::from_millis(100),
             ..PolitenessOptions::default()
         };
         let store_a = PolitenessStore::connect_with_resolve(&shared_config, None, &resolve_a)
             .await
             .unwrap()
-            .with_command_timeout(Duration::from_millis(200));
+            .with_command_timeout(Duration::from_millis(800));
         let store_b = PolitenessStore::connect_with_resolve(&shared_config, None, &resolve_b)
             .await
             .unwrap()
-            .with_command_timeout(Duration::from_millis(200));
+            .with_command_timeout(Duration::from_millis(800));
 
         let a = Politeness::open_store(
             store_a,
@@ -1913,7 +2124,14 @@ fn toxiproxy_cut_off_one_engine_respects_shares_delegation_expiry_and_reconnect(
             .await
             .unwrap();
 
-        tokio::time::sleep(Duration::from_millis(550)).await;
+        wait_for_converged_shares(
+            &valkey.url(),
+            &namespace,
+            "shared.example",
+            &[("engine-a", 2), ("engine-b", 2)],
+            Duration::from_secs(10),
+        )
+        .await;
 
         let rule2 = ceiling_rule(2);
         if delegation {
@@ -1929,8 +2147,8 @@ fn toxiproxy_cut_off_one_engine_respects_shares_delegation_expiry_and_reconnect(
                 .unwrap();
         }
 
-        toxiproxy.cut("politeness-a").unwrap();
-        tokio::time::timeout(Duration::from_secs(3), async {
+        toxiproxy.cut(&proxy_a).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if degraded_a.borrow().degraded {
                     break;
@@ -1940,6 +2158,7 @@ fn toxiproxy_cut_off_one_engine_respects_shares_delegation_expiry_and_reconnect(
         })
         .await
         .expect("engine A detects Toxiproxy cut-off");
+        let degraded_at = tokio::time::Instant::now();
         assert!(!b.store_degraded().borrow().degraded);
 
         if delegation {
@@ -1955,13 +2174,23 @@ fn toxiproxy_cut_off_one_engine_respects_shares_delegation_expiry_and_reconnect(
                 .unwrap();
         }
 
-        tokio::time::sleep(Duration::from_millis(700)).await;
-
         let mut delegated_permits_a = Vec::new();
         if delegation {
-            // Delegation on `delegated.example` has now expired and A's
-            // degraded_admit_at window has elapsed: A admits within its
-            // granted share (2) and connected B respects stale A's reservation.
+            // Wait past Delegation expiry both on engine A's local clock and in
+            // Valkey, then poll past the drain window (`Taken::Wait(Some(_))`)
+            // so A admits within its granted share (2) and connected B respects
+            // stale A's reservation.
+            let expiry_deadline =
+                degraded_at + options.store_delegation_ttl + Duration::from_millis(100);
+            tokio::time::sleep_until(expiry_deadline).await;
+            wait_for_delegation_expired(
+                &valkey.url(),
+                &namespace,
+                "delegated.example",
+                Duration::from_secs(10),
+            )
+            .await;
+
             assert_eq!(
                 b.take("delegated.example", &holder_b, rule2.clone(), now)
                     .await
@@ -1969,13 +2198,29 @@ fn toxiproxy_cut_off_one_engine_respects_shares_delegation_expiry_and_reconnect(
                 Taken::Wait(None),
                 "connected B must respect stale A's reserved share on expired delegated.example"
             );
-            let Taken::Granted(da1) = a
-                .take("delegated.example", &holder_a, rule2.clone(), now)
-                .await
-                .unwrap()
-            else {
-                panic!("cut-off A takes 1st degraded permit on delegated.example after expiry");
-            };
+            let da1 = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    match a
+                        .take("delegated.example", &holder_a, rule2.clone(), now)
+                        .await
+                        .unwrap()
+                    {
+                        Taken::Granted(p) => return p,
+                        Taken::Wait(Some(_)) => {
+                            assert!(
+                                !degraded_a.borrow().admission_stopped,
+                                "degraded_max elapsed before degraded admission opened on delegated.example"
+                            );
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                        other => panic!(
+                            "cut-off A takes 1st degraded permit on delegated.example after expiry, got {other:?}"
+                        ),
+                    }
+                }
+            })
+            .await
+            .expect("cut-off A opens degraded admission on delegated.example");
             let Taken::Granted(da2) = a
                 .take("delegated.example", &holder_a, rule2.clone(), now)
                 .await
@@ -1993,6 +2238,17 @@ fn toxiproxy_cut_off_one_engine_respects_shares_delegation_expiry_and_reconnect(
             delegated_permits_a.push(da1);
             delegated_permits_a.push(da2);
         }
+
+        // Wait until Valkey's server clock passes engine-a's `stale_at` so
+        // `take_shared.lua` reserves stale A's share of 2 for connected B.
+        wait_for_engine_stale(
+            &valkey.url(),
+            &namespace,
+            "shared.example",
+            "engine-a",
+            Duration::from_secs(10),
+        )
+        .await;
 
         let Taken::Granted(b1) = b
             .take("shared.example", &holder_b, rule4.clone(), now)
@@ -2016,13 +2272,27 @@ fn toxiproxy_cut_off_one_engine_respects_shares_delegation_expiry_and_reconnect(
             "connected B must respect stale A's reserved share of 2"
         );
 
-        let Taken::Granted(a1) = a
-            .take("shared.example", &holder_a, rule4.clone(), now)
-            .await
-            .unwrap()
-        else {
-            panic!("cut-off A takes 1st degraded permit");
-        };
+        let a1 = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match a
+                    .take("shared.example", &holder_a, rule4.clone(), now)
+                    .await
+                    .unwrap()
+                {
+                    Taken::Granted(p) => return p,
+                    Taken::Wait(Some(_)) => {
+                        assert!(
+                            !degraded_a.borrow().admission_stopped,
+                            "degraded_max elapsed before degraded admission opened on shared.example"
+                        );
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    other => panic!("cut-off A takes 1st degraded permit, got {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("cut-off A opens degraded admission on shared.example");
         let Taken::Granted(a2) = a
             .take("shared.example", &holder_a, rule4.clone(), now)
             .await
@@ -2038,8 +2308,8 @@ fn toxiproxy_cut_off_one_engine_respects_shares_delegation_expiry_and_reconnect(
             "cut-off A must not exceed its granted share of 2"
         );
 
-        toxiproxy.heal("politeness-a").unwrap();
-        tokio::time::timeout(Duration::from_secs(3), async {
+        toxiproxy.heal(&proxy_a).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if !degraded_a.borrow().degraded {
                     break;
@@ -2076,9 +2346,8 @@ fn toxiproxy_cut_off_one_engine_respects_shares_delegation_expiry_and_reconnect(
             .await
             .unwrap();
 
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        toxiproxy.cut("politeness-a").unwrap();
-        tokio::time::timeout(Duration::from_secs(4), async {
+        toxiproxy.cut(&proxy_a).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if degraded_a.borrow().admission_stopped {
                     break;
@@ -2095,18 +2364,25 @@ fn toxiproxy_cut_off_one_engine_respects_shares_delegation_expiry_and_reconnect(
             Taken::Wait(None)
         );
 
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        let mut full_b = Vec::new();
-        for _ in 0..4 {
-            let Taken::Granted(p) = b
-                .take("shared.example", &holder_b, rule4.clone(), now)
-                .await
-                .unwrap()
-            else {
-                panic!("connected B should reach full cap=4 once A's reservation frees");
-            };
-            full_b.push(p);
-        }
+        let full_b = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut held = Vec::new();
+            while held.len() < 4 {
+                match b
+                    .take("shared.example", &holder_b, rule4.clone(), now)
+                    .await
+                    .unwrap()
+                {
+                    Taken::Granted(p) => held.push(p),
+                    Taken::Wait(_) => tokio::time::sleep(Duration::from_millis(25)).await,
+                    other @ Taken::Refused(_) => {
+                        panic!("unexpected refusal while waiting for cap=4: {other:?}")
+                    }
+                }
+            }
+            held
+        })
+        .await
+        .expect("connected B should reach full cap=4 once A's reservation frees");
         for p in full_b {
             b.give_back(p, rule4.clone(), Ending::Done, now)
                 .await
@@ -2129,11 +2405,12 @@ fn politeness_degraded_max_is_machine_scoped_and_read_by_shared_politeness() {
     let valkey = Valkey::start_tcp(&env);
     let valkey_addr = valkey.addr().unwrap();
     let toxiproxy = Toxiproxy::start(&env).unwrap();
-    let port = free_loopback_port_for_proxy();
-    let proxy_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), port);
-    toxiproxy
-        .proxy_on("settings-proxy", valkey_addr, proxy_addr)
-        .unwrap();
+    let (port, _proxy_name) = proxy_on_retrying(
+        &toxiproxy,
+        "settings-proxy",
+        valkey_addr,
+        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+    );
 
     assert!(
         goodfetch_protocol::setting_scopes::of(
@@ -2210,7 +2487,12 @@ fn politeness_degraded_max_is_machine_scoped_and_read_by_shared_politeness() {
 /// cut-off, Delegation expiry, degraded-share admission, reconnect registering
 /// in-flight permits first, and stop at `politeness.degraded_max` (ADRs 0053,
 /// 0060 and 0142).
-async fn drive_degraded_shares_trace(env: &TestEnv, toxiproxy: &Toxiproxy, proxy: SocketAddr) {
+async fn drive_degraded_shares_trace(
+    env: &TestEnv,
+    toxiproxy: &Toxiproxy,
+    proxy: SocketAddr,
+    captured: &CapturedLog,
+) {
     let owner = TaskOwner::root(BlockingPolicy::Inline);
     let config = PolitenessStoreConfiguration::read(&json!({
         "namespace": "trace-ds",
@@ -2218,18 +2500,18 @@ async fn drive_degraded_shares_trace(env: &TestEnv, toxiproxy: &Toxiproxy, proxy
     }))
     .unwrap();
     let options = PolitenessOptions {
-        store_delegation_ttl: Duration::from_millis(450),
-        store_permit_lease: Duration::from_millis(450),
-        store_heartbeat_ttl: Duration::from_millis(350),
-        store_request_timeout: Duration::from_millis(150),
-        store_degraded_max: Duration::from_millis(1400),
-        store_reconnect_initial: Duration::from_millis(50),
+        store_delegation_ttl: Duration::from_millis(1_200),
+        store_permit_lease: Duration::from_millis(1_200),
+        store_heartbeat_ttl: Duration::from_millis(900),
+        store_request_timeout: Duration::from_millis(250),
+        store_degraded_max: Duration::from_millis(4_500),
+        store_reconnect_initial: Duration::from_millis(100),
         ..PolitenessOptions::default()
     };
     let store = PolitenessStore::connect(&config, None)
         .await
         .unwrap()
-        .with_command_timeout(Duration::from_millis(200));
+        .with_command_timeout(Duration::from_millis(800));
     let politeness = Politeness::open_store(
         store,
         &options,
@@ -2257,21 +2539,44 @@ async fn drive_degraded_shares_trace(env: &TestEnv, toxiproxy: &Toxiproxy, proxy
         .unwrap();
 
     toxiproxy.cut("trace-proxy").unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         while !degraded.borrow().degraded {
             degraded.changed().await.unwrap();
         }
     })
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(650)).await;
-    let Taken::Granted(d1) = politeness
-        .take("trace.example", &holder, rule.clone(), now)
-        .await
-        .unwrap()
-    else {
-        panic!("degraded take 1");
-    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if String::from_utf8_lossy(&captured.written()).contains("\"expire_delegation\"") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for expire_delegation trace event");
+    let d1 = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match politeness
+                .take("trace.example", &holder, rule.clone(), now)
+                .await
+                .unwrap()
+            {
+                Taken::Granted(p) => return p,
+                Taken::Wait(Some(_)) => {
+                    assert!(
+                        !degraded.borrow().admission_stopped,
+                        "degraded_max elapsed before degraded take 1 opened"
+                    );
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                other => panic!("degraded take 1 expected Granted or Wait(Some), got {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("degraded take 1 granted after expire_delegation");
     politeness
         .give_back(d1, rule.clone(), Ending::Done, now)
         .await
@@ -2285,7 +2590,7 @@ async fn drive_degraded_shares_trace(env: &TestEnv, toxiproxy: &Toxiproxy, proxy
     };
 
     toxiproxy.heal("trace-proxy").unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         while degraded.borrow().degraded {
             degraded.changed().await.unwrap();
         }
@@ -2298,7 +2603,7 @@ async fn drive_degraded_shares_trace(env: &TestEnv, toxiproxy: &Toxiproxy, proxy
         .unwrap();
 
     toxiproxy.cut("trace-proxy").unwrap();
-    tokio::time::timeout(Duration::from_secs(4), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         while !degraded.borrow().admission_stopped {
             degraded.changed().await.unwrap();
         }
@@ -2334,8 +2639,9 @@ fn politeness_store_traces_degraded_shares_transitions() {
         }));
     let _traced = tracing::subscriber::set_default(subscriber);
 
-    goodfetch_test_support::real_time_runtime()
-        .block_on(drive_degraded_shares_trace(&env, &toxiproxy, proxy));
+    goodfetch_test_support::real_time_runtime().block_on(drive_degraded_shares_trace(
+        &env, &toxiproxy, proxy, &captured,
+    ));
 
     let actual = String::from_utf8(captured.written()).unwrap();
     let actual_transitions: Vec<String> = actual
@@ -2430,7 +2736,7 @@ fn build_degraded_e2e_engine(
             concat!(
                 "version = \"0.1\"\n\n",
                 "[settings.politeness]\n",
-                "degraded_max = 1000\n\n",
+                "degraded_max = 3000\n\n",
                 "[settings.politeness.store]\n",
                 "namespace = \"e2e-degraded\"\n\n",
                 "[settings.politeness.store.addressing]\n",
@@ -2474,12 +2780,12 @@ fn build_degraded_e2e_engine(
         run_state_location: RunStateLocation::PerMajor,
         run_state: RunStateOptions::default(),
         politeness: PolitenessOptions {
-            store_delegation_ttl: Duration::from_millis(450),
-            store_permit_lease: Duration::from_millis(450),
-            store_heartbeat_ttl: Duration::from_millis(350),
-            store_request_timeout: Duration::from_millis(150),
-            store_degraded_max: Duration::from_millis(1000),
-            store_reconnect_initial: Duration::from_millis(50),
+            store_delegation_ttl: Duration::from_millis(1_200),
+            store_permit_lease: Duration::from_millis(1_200),
+            store_heartbeat_ttl: Duration::from_millis(900),
+            store_request_timeout: Duration::from_millis(250),
+            store_degraded_max: Duration::from_millis(3_000),
+            store_reconnect_initial: Duration::from_millis(100),
             ..PolitenessOptions::default()
         },
     };
@@ -2499,7 +2805,7 @@ async fn e2e_next_reply(
     events: &mut Vec<Value>,
 ) -> Value {
     loop {
-        let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+        let line = tokio::time::timeout(Duration::from_secs(15), lines.next_line())
             .await
             .expect("engine answers")
             .unwrap()
@@ -2524,7 +2830,7 @@ async fn e2e_wait_for_event(
     events: &mut Vec<Value>,
     pred: fn(&Value) -> bool,
 ) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if events.iter().any(pred) {
                 return;
@@ -2558,11 +2864,12 @@ fn degraded_period_emits_run_event_metric_and_result_warning() {
     let env = TestEnv::new();
     let valkey = Valkey::start_tcp(&env);
     let toxiproxy = Toxiproxy::start(&env).unwrap();
-    let port = free_loopback_port_for_proxy();
-    let proxy_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), port);
-    toxiproxy
-        .proxy_on("engine-e2e", valkey.addr().unwrap(), proxy_addr)
-        .unwrap();
+    let (port, proxy_name) = proxy_on_retrying(
+        &toxiproxy,
+        "engine-e2e",
+        valkey.addr().unwrap(),
+        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+    );
 
     let (engine, deps, registry, _provider) = build_degraded_e2e_engine(&env, port);
 
@@ -2621,7 +2928,7 @@ fn degraded_period_emits_run_event_metric_and_result_warning() {
             let taken = e2e_next_reply(&mut lines, 4, &mut degraded_events).await;
             assert_eq!(taken["result"]["ok"], json!(true), "{taken}");
 
-            toxiproxy.cut("engine-e2e").unwrap();
+            toxiproxy.cut(&proxy_name).unwrap();
             e2e_wait_for_event(&mut lines, &mut degraded_events, |e| {
                 e["degraded"] == json!(true) && e["admission_stopped"] == json!(false)
             })
@@ -2633,7 +2940,7 @@ fn degraded_period_emits_run_event_metric_and_result_warning() {
             })
             .await;
 
-            toxiproxy.heal("engine-e2e").unwrap();
+            toxiproxy.heal(&proxy_name).unwrap();
             e2e_wait_for_event(&mut lines, &mut degraded_events, |e| {
                 e["degraded"] == json!(false) && e["admission_stopped"] == json!(false)
             })
@@ -2844,14 +3151,23 @@ fn shared_delay_uses_server_time_and_script_flush_counts_script_sends() {
                 .unwrap();
         }
         assert_eq!(work_a.read(Row::PolitenessScriptSends), 0);
-        tokio::time::sleep(Duration::from_millis(450)).await;
-        let Taken::Granted(p_a2) = a
-            .take("delay.example", &holder_a, rule.clone(), clock_a)
-            .await
-            .unwrap()
-        else {
-            panic!("take after SCRIPT FLUSH must reload and grant");
-        };
+        let p_a2 = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match a
+                    .take("delay.example", &holder_a, rule.clone(), clock_a)
+                    .await
+                    .unwrap()
+                {
+                    Taken::Granted(p) => return p,
+                    Taken::Wait(_) => tokio::time::sleep(Duration::from_millis(25)).await,
+                    other @ Taken::Refused(_) => {
+                        panic!("take after SCRIPT FLUSH unexpectedly refused: {other:?}")
+                    }
+                }
+            }
+        })
+        .await
+        .expect("take after SCRIPT FLUSH must reload and grant");
         assert!(
             work_a.read(Row::PolitenessScriptSends) >= 1,
             "NOSCRIPT reload must increment Row::PolitenessScriptSends"
@@ -3034,25 +3350,34 @@ fn shared_politeness_cache_hit_raises_reported_timeout() {
 
         let run2 = run_politeness_for(&env, Arc::clone(&shared), "r-long");
         let (_p2, _holder2) = run2.open(&long_resolved).await.unwrap();
-        // Wait for one periodic heartbeat to report the raised 90s timeout.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Poll until a periodic heartbeat reports the raised 90s timeout.
         let check_store = PolitenessStore::connect(&server(&valkey, "p23-timeout"), None)
             .await
             .unwrap();
-        let observer_hb = check_store
-            .heartbeat(&HeartbeatParams {
-                key: "timeout.example",
-                engine_id: "observer",
-                heartbeat_ttl: Duration::from_secs(5),
-                degraded_max: Duration::from_secs(10),
-                timeout: Duration::from_secs(1),
-                cap: Some(4),
-                acked_share: 0,
-                permit_lease: Duration::from_secs(5),
-                in_flight_tokens: &[],
-            })
-            .await
-            .unwrap();
+        let observer_hb = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let hb = check_store
+                    .heartbeat(&HeartbeatParams {
+                        key: "timeout.example",
+                        engine_id: "observer",
+                        heartbeat_ttl: Duration::from_secs(5),
+                        degraded_max: Duration::from_secs(10),
+                        timeout: Duration::from_secs(1),
+                        cap: Some(4),
+                        acked_share: 0,
+                        permit_lease: Duration::from_secs(5),
+                        in_flight_tokens: &[],
+                    })
+                    .await
+                    .unwrap();
+                if hb.max_timeout_ms == 90_000 {
+                    return hb;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("cache-hit Run with 90s timeout must raise StoreActor's reported timeout");
         assert_eq!(
             observer_hb.max_timeout_ms, 90_000,
             "cache-hit Run with 90s timeout must raise StoreActor's reported timeout"

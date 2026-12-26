@@ -229,19 +229,63 @@ class StopRunOutcome:
     continuity_failed: bool = False
 
 
-def _is_authorization_refusal(error: BaseException) -> bool:
-    return isinstance(error, GoodfetchError) and error.code in _AUTHORIZATION_CODES
+def _inspection_failure(
+    run_id: str,
+    error: BaseException,
+    *,
+    cancelled: bool,
+    row: RunIndexRow | None = None,
+) -> InspectRunOutcome:
+    if cancelled:
+        return InspectRunOutcome(kind="cancelled", run_id=run_id, error=error)
+    if isinstance(error, GoodfetchError) and error.code in _AUTHORIZATION_CODES:
+        return InspectRunOutcome(kind="denied", run_id=run_id, error=error)
+    if row is None:
+        return InspectRunOutcome(kind="failed", run_id=run_id, error=error)
+    return InspectRunOutcome(kind="inspected", run_id=run_id, row=row, error=error)
 
 
-def _is_stop_uncertain(error: BaseException) -> bool:
-    return isinstance(
+def _list_failure(
+    run_ids: Sequence[str], error: BaseException, *, cancelled: bool
+) -> list[InspectRunOutcome]:
+    return [
+        _inspection_failure(run_id, error, cancelled=cancelled) for run_id in run_ids
+    ]
+
+
+def _before_report(
+    run_id: str,
+    rows_by_id: Mapping[str, RunIndexRow],
+    *,
+    include_report: bool,
+    cancelled: bool,
+) -> InspectRunOutcome | RunIndexRow:
+    from goodfetch_collie_client.generated.models import Lifecycle
+
+    if cancelled:
+        return InspectRunOutcome(kind="cancelled", run_id=run_id)
+    row = rows_by_id.get(run_id)
+    if row is None:
+        return InspectRunOutcome(kind="not_found", run_id=run_id)
+    if not include_report or row.lifecycle == Lifecycle.running:
+        return InspectRunOutcome(kind="inspected", run_id=run_id, row=row)
+    return row
+
+
+def _stop_failure(run_id: str, error: BaseException) -> StopRunOutcome:
+    if isinstance(
         error,
         (ConnectionLostError, DeadlineExceededError, CallCancelledError),
-    )
-
-
-def _is_stop_refusal(error: BaseException) -> bool:
-    return isinstance(error, GoodfetchError) and error.code in _REFUSAL_CODES
+    ):
+        return StopRunOutcome(kind="uncertain", run_id=run_id, error=error)
+    if isinstance(error, GoodfetchError) and error.code in _REFUSAL_CODES:
+        return StopRunOutcome(
+            kind="refused",
+            run_id=run_id,
+            error=error,
+            continuity_failed=error.code == "run_conflict",
+        )
+    return StopRunOutcome(kind="failed", run_id=run_id, error=error)
 
 
 def _target_of(entry: str | StopRunTarget) -> StopRunTarget:
@@ -270,7 +314,7 @@ async def async_inspect_runs(
             InspectRunOutcome(kind="cancelled", run_id=run_id) for run_id in run_ids
         ]
 
-    from goodfetch_collie_client.generated.models import Lifecycle, RunList
+    from goodfetch_collie_client.generated.models import RunList
 
     rows_by_id: dict[str, RunIndexRow] | None = None
     list_error: Exception | None = None
@@ -283,40 +327,26 @@ async def async_inspect_runs(
             list_error = error
     if rows_by_id is None:
         if list_scope.cancelled_caught:
-            err: BaseException = _client_cancelled_error(
-                "run.list was cancelled before completion"
+            return _list_failure(
+                run_ids,
+                _client_cancelled_error("run.list was cancelled before completion"),
+                cancelled=True,
             )
-            return [
-                InspectRunOutcome(kind="cancelled", run_id=run_id, error=err)
-                for run_id in run_ids
-            ]
         assert list_error is not None
-        if _is_cancelled(handle, cancelled):
-            return [
-                InspectRunOutcome(kind="cancelled", run_id=run_id, error=list_error)
-                for run_id in run_ids
-            ]
-        if _is_authorization_refusal(list_error):
-            return [
-                InspectRunOutcome(kind="denied", run_id=run_id, error=list_error)
-                for run_id in run_ids
-            ]
-        return [
-            InspectRunOutcome(kind="failed", run_id=run_id, error=list_error)
-            for run_id in run_ids
-        ]
+        return _list_failure(
+            run_ids, list_error, cancelled=_is_cancelled(handle, cancelled)
+        )
 
     outcomes: list[InspectRunOutcome] = []
     for run_id in run_ids:
-        if _is_cancelled(handle, cancelled):
-            outcomes.append(InspectRunOutcome(kind="cancelled", run_id=run_id))
-            continue
-        row = rows_by_id.get(run_id)
-        if row is None:
-            outcomes.append(InspectRunOutcome(kind="not_found", run_id=run_id))
-            continue
-        if not include_report or row.lifecycle == Lifecycle.running:
-            outcomes.append(InspectRunOutcome(kind="inspected", run_id=run_id, row=row))
+        row = _before_report(
+            run_id,
+            rows_by_id,
+            include_report=include_report,
+            cancelled=_is_cancelled(handle, cancelled),
+        )
+        if isinstance(row, InspectRunOutcome):
+            outcomes.append(row)
             continue
         view = await connection.open_run(run_id)
         try:
@@ -329,35 +359,22 @@ async def async_inspect_runs(
                         )
                     )
                 except Exception as report_error:
-                    if _is_cancelled(handle, cancelled):
-                        outcomes.append(
-                            InspectRunOutcome(
-                                kind="cancelled", run_id=run_id, error=report_error
-                            )
+                    outcomes.append(
+                        _inspection_failure(
+                            run_id,
+                            report_error,
+                            cancelled=_is_cancelled(handle, cancelled),
+                            row=row,
                         )
-                    elif _is_authorization_refusal(report_error):
-                        outcomes.append(
-                            InspectRunOutcome(
-                                kind="denied", run_id=run_id, error=report_error
-                            )
-                        )
-                    else:
-                        outcomes.append(
-                            InspectRunOutcome(
-                                kind="inspected",
-                                run_id=run_id,
-                                row=row,
-                                error=report_error,
-                            )
-                        )
+                    )
             if report_scope.cancelled_caught:
                 outcomes.append(
-                    InspectRunOutcome(
-                        kind="cancelled",
-                        run_id=run_id,
-                        error=_client_cancelled_error(
+                    _inspection_failure(
+                        run_id,
+                        _client_cancelled_error(
                             "run.report was cancelled before completion"
                         ),
+                        cancelled=True,
                     )
                 )
         finally:
@@ -382,39 +399,25 @@ def inspect_runs(
             InspectRunOutcome(kind="cancelled", run_id=run_id) for run_id in run_ids
         ]
 
-    from goodfetch_collie_client.generated.models import Lifecycle, RunList
+    from goodfetch_collie_client.generated.models import RunList
 
     try:
         raw = connection.call("run.list", {"run_ids": list(run_ids)})
         listed = result_of(RunList, raw)
         rows_by_id = {row.run_id.root: row for row in listed.runs}
     except Exception as error:
-        if _is_cancelled(handle, cancelled):
-            return [
-                InspectRunOutcome(kind="cancelled", run_id=run_id, error=error)
-                for run_id in run_ids
-            ]
-        if _is_authorization_refusal(error):
-            return [
-                InspectRunOutcome(kind="denied", run_id=run_id, error=error)
-                for run_id in run_ids
-            ]
-        return [
-            InspectRunOutcome(kind="failed", run_id=run_id, error=error)
-            for run_id in run_ids
-        ]
+        return _list_failure(run_ids, error, cancelled=_is_cancelled(handle, cancelled))
 
     outcomes: list[InspectRunOutcome] = []
     for run_id in run_ids:
-        if _is_cancelled(handle, cancelled):
-            outcomes.append(InspectRunOutcome(kind="cancelled", run_id=run_id))
-            continue
-        row = rows_by_id.get(run_id)
-        if row is None:
-            outcomes.append(InspectRunOutcome(kind="not_found", run_id=run_id))
-            continue
-        if not include_report or row.lifecycle == Lifecycle.running:
-            outcomes.append(InspectRunOutcome(kind="inspected", run_id=run_id, row=row))
+        row = _before_report(
+            run_id,
+            rows_by_id,
+            include_report=include_report,
+            cancelled=_is_cancelled(handle, cancelled),
+        )
+        if isinstance(row, InspectRunOutcome):
+            outcomes.append(row)
             continue
         view = connection.open_run(run_id)
         try:
@@ -425,25 +428,14 @@ def inspect_runs(
                 )
             )
         except Exception as report_error:
-            if _is_cancelled(handle, cancelled):
-                outcomes.append(
-                    InspectRunOutcome(
-                        kind="cancelled", run_id=run_id, error=report_error
-                    )
+            outcomes.append(
+                _inspection_failure(
+                    run_id,
+                    report_error,
+                    cancelled=_is_cancelled(handle, cancelled),
+                    row=row,
                 )
-            elif _is_authorization_refusal(report_error):
-                outcomes.append(
-                    InspectRunOutcome(kind="denied", run_id=run_id, error=report_error)
-                )
-            else:
-                outcomes.append(
-                    InspectRunOutcome(
-                        kind="inspected",
-                        run_id=run_id,
-                        row=row,
-                        error=report_error,
-                    )
-                )
+            )
         finally:
             view.close()
     return outcomes
@@ -486,36 +478,12 @@ async def async_stop_runs(
                         )
                     )
                 except Exception as error:
-                    if _is_stop_uncertain(error):
-                        outcomes.append(
-                            StopRunOutcome(
-                                kind="uncertain", run_id=target.run_id, error=error
-                            )
-                        )
-                    elif _is_stop_refusal(error):
-                        outcomes.append(
-                            StopRunOutcome(
-                                kind="refused",
-                                run_id=target.run_id,
-                                error=error,
-                                continuity_failed=(
-                                    isinstance(error, GoodfetchError)
-                                    and error.code == "run_conflict"
-                                ),
-                            )
-                        )
-                    else:
-                        outcomes.append(
-                            StopRunOutcome(
-                                kind="failed", run_id=target.run_id, error=error
-                            )
-                        )
+                    outcomes.append(_stop_failure(target.run_id, error))
             if stop_scope.cancelled_caught:
                 outcomes.append(
-                    StopRunOutcome(
-                        kind="uncertain",
-                        run_id=target.run_id,
-                        error=_client_cancelled_error(
+                    _stop_failure(
+                        target.run_id,
+                        _client_cancelled_error(
                             "run.stop was cancelled before completion"
                         ),
                     )
@@ -553,26 +521,7 @@ def stop_runs(
                 StopRunOutcome(kind="stopped", run_id=target.run_id, report=report)
             )
         except Exception as error:
-            if _is_stop_uncertain(error):
-                outcomes.append(
-                    StopRunOutcome(kind="uncertain", run_id=target.run_id, error=error)
-                )
-            elif _is_stop_refusal(error):
-                outcomes.append(
-                    StopRunOutcome(
-                        kind="refused",
-                        run_id=target.run_id,
-                        error=error,
-                        continuity_failed=(
-                            isinstance(error, GoodfetchError)
-                            and error.code == "run_conflict"
-                        ),
-                    )
-                )
-            else:
-                outcomes.append(
-                    StopRunOutcome(kind="failed", run_id=target.run_id, error=error)
-                )
+            outcomes.append(_stop_failure(target.run_id, error))
         finally:
             view.close()
     return outcomes

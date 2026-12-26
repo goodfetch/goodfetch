@@ -1154,11 +1154,11 @@ impl ToolsListCap {
         ResolvedProfile::for_product(self.product, self.profile)
     }
 
-    fn assert_plain(&self) {
-        self.assert_within(&self.resolve().list_tools());
+    fn check_plain(&self) -> Result<(), String> {
+        self.check(&self.resolve().list_tools())
     }
 
-    pub(super) fn assert_within(&self, tools: &[rmcp::model::Tool]) {
+    pub(super) fn check(&self, tools: &[rmcp::model::Tool]) -> Result<(), String> {
         // Verify tools_list_wire_bytes matches rmcp's ListToolsResult serialization exactly.
         let rmcp_bytes = serde_json::to_vec(&rmcp::model::ListToolsResult::with_all_items(
             tools.to_vec(),
@@ -1172,9 +1172,10 @@ impl ToolsListCap {
         );
 
         let (bytes, tokens) = check_tools_list_caps(tools, self.bytes, self.tokens)
-            .unwrap_or_else(|err| panic!("{:?}/{}: {err}", self.product, self.profile.as_str()));
+            .map_err(|err| format!("{:?}/{}: {err}", self.product, self.profile.as_str()))?;
         assert!(bytes > 0 && tokens > 0);
         assert_eq!(bytes, rmcp_bytes);
+        Ok(())
     }
 }
 
@@ -1200,35 +1201,68 @@ fn check_tools_list_caps(
     Ok((wire_bytes, tokens))
 }
 
+fn refuses_oversized_browser_tools(bytes: usize, tokens: usize) -> bool {
+    let mut tools = BROWSER_CAP.resolve().list_tools().to_vec();
+    let filler = "oversized tool description filler token ".repeat(2_000);
+    tools[0].description = Some(std::borrow::Cow::Owned(filler));
+    check_tools_list_caps(&tools, bytes, tokens).is_err()
+}
+
 #[test]
 fn browser_tools_list_stays_within_ceilings() {
-    BROWSER_CAP.assert_plain();
+    BROWSER_CAP.check_plain().expect("Browser fits its budget");
 }
 
 #[test]
 fn crawl_tools_list_stays_within_ceilings() {
-    CRAWL_CAP.assert_plain();
+    CRAWL_CAP.check_plain().expect("Crawl fits its budget");
 }
 
+#[test]
+fn full_tools_list_stays_within_ceilings() {
+    FULL_CAP.check_plain().expect("Full fits its budget");
+}
+
+// Keep the exact Quality register witness in addition to the individual cases.
 #[test]
 fn per_profile_tools_list_byte_and_o200k_token_caps_enforce_and_fail_closed() {
-    FULL_CAP.assert_plain();
+    let profiles = [
+        BROWSER_CAP.check_plain(),
+        CRAWL_CAP.check_plain(),
+        FULL_CAP.check_plain(),
+    ];
+    let refused = [
+        refuses_oversized_browser_tools(BROWSER_CAP.bytes, BROWSER_CAP.tokens),
+        refuses_oversized_browser_tools(BROWSER_CAP.bytes, usize::MAX),
+        refuses_oversized_browser_tools(usize::MAX, BROWSER_CAP.tokens),
+    ];
+    assert_eq!(
+        (profiles, refused),
+        ([Ok(()), Ok(()), Ok(())], [true, true, true]),
+        "ordinary profiles (browser, crawl, full) and oversized input (both, bytes, tokens)"
+    );
 }
 
 #[test]
-fn oversized_descriptions_breach_each_tools_list_cap_independently() {
-    // Negative control: injecting an oversized tool description must fail closed
-    // on both byte and pinned o200k_base token caps.
-    let browser = BROWSER_CAP.resolve();
-    let mut poisoned = browser.list_tools().to_vec();
-    let filler = "oversized tool description filler token ".repeat(2_000);
-    poisoned[0].description = Some(std::borrow::Cow::Owned(filler));
+fn oversized_descriptions_fail_with_both_browser_caps_enabled() {
+    assert!(refuses_oversized_browser_tools(
+        BROWSER_CAP.bytes,
+        BROWSER_CAP.tokens
+    ));
+}
+
+#[test]
+fn oversized_descriptions_breach_the_browser_byte_cap_alone() {
     assert!(
-        check_tools_list_caps(&poisoned, BROWSER_CAP.bytes, usize::MAX).is_err(),
+        refuses_oversized_browser_tools(BROWSER_CAP.bytes, usize::MAX),
         "oversized tool description must breach tools/list byte cap"
     );
+}
+
+#[test]
+fn oversized_descriptions_breach_the_browser_token_cap_alone() {
     assert!(
-        check_tools_list_caps(&poisoned, usize::MAX, BROWSER_CAP.tokens).is_err(),
+        refuses_oversized_browser_tools(usize::MAX, BROWSER_CAP.tokens),
         "oversized tool description must breach tools/list o200k_base token cap"
     );
 }

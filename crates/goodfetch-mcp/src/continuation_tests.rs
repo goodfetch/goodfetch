@@ -190,7 +190,8 @@ fn crawl_tools_list_with_continuation_stays_within_ceilings() {
 
 fn assert_profile_within_caps(cap: &ToolsListCap) {
     let tools = cap.resolve().with_continuation().list_tools();
-    cap.assert_within(&tools);
+    cap.check(&tools)
+        .expect("continuation fits the profile budget");
     assert!(
         tools
             .iter()

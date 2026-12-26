@@ -288,7 +288,7 @@ fn headings_in_cells_stay_in_their_table_across_nested_tables(
         &default_work(),
     )
     .expect("parse nested tables");
-    assert!(parsed.headings.is_empty());
+    assert_eq!(parsed.headings, []);
     assert_eq!(parsed.tables.len(), 2);
     assert_eq!(parsed.tables[0].body_rows, vec![vec!["Before After break"]]);
     assert_eq!(parsed.tables[1].body_rows, vec![vec!["Inner"]]);

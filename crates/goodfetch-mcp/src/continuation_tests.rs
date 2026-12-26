@@ -180,15 +180,15 @@ where
 
 #[test]
 fn browser_tools_list_with_continuation_stays_within_ceilings() {
-    assert_profile_within_caps(BROWSER_CAP);
+    assert_profile_within_caps(&BROWSER_CAP);
 }
 
 #[test]
 fn crawl_tools_list_with_continuation_stays_within_ceilings() {
-    assert_profile_within_caps(CRAWL_CAP);
+    assert_profile_within_caps(&CRAWL_CAP);
 }
 
-fn assert_profile_within_caps(cap: ToolsListCap) {
+fn assert_profile_within_caps(cap: &ToolsListCap) {
     let tools = cap.resolve().with_continuation().list_tools();
     cap.assert_within(&tools);
     assert!(
@@ -345,7 +345,7 @@ fn disabled_by_default_adds_zero_tools_and_refuses_before_engine() {
 #[test]
 fn enabled_discovery_schemas_and_tools_list_caps_stay_within_ceilings() {
     // 1. Enforced wire-byte and o200k_base token ceilings stay respected even with continuation enabled (AV 6).
-    assert_profile_within_caps(FULL_CAP);
+    assert_profile_within_caps(&FULL_CAP);
 
     // 2. Profiles with zero eligible operations (`run`, `data`) remain untouched.
     let run_plain = ResolvedProfile::for_product(Product::Collie, ProfileName::Run);

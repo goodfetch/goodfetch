@@ -31,10 +31,15 @@ enum State {
 /// Once any job owned by `cell` ran in the dispatch, every owned job's latest
 /// attempt is kept — including `Ended::NotRun` jobs — and the cell is
 /// [`State::Green`] only if its primary test job ran and succeeded AND every
-/// owned job succeeded. A skipped/cancelled test, `ASan`, docs-site, perf, or
-/// build job never turns a partial run green.
+/// owned job succeeded. A skipped/cancelled test, `ASan`, docs-site, python,
+/// rss, features-audit, or build job never turns a partial run green. Counted
+/// `perf` jobs moved to `.github/workflows/release-perf.yml` (ADRs 0071 and
+/// 0108) and are decoupled from the Release suite verdict.
 fn run_state(cell: Cell, jobs: &[Job]) -> Option<State> {
-    let owned: Vec<&Job> = jobs.iter().filter(|job| cell.owns_job(&job.name)).collect();
+    let owned: Vec<&Job> = jobs
+        .iter()
+        .filter(|job| cell.owns_job(&job.name) && !cell.is_perf_job(&job.name))
+        .collect();
     if owned.iter().any(|job| job.failed_test_step) {
         return Some(State::Red);
     }
@@ -182,21 +187,6 @@ mod tests {
             job("linux-x64-gnu docs-site 2/8", 1, Ended::NotRun),
         ],
     )]
-    #[case::cancelled_before_start_perf_shard_of_seven(
-        Cell::LinuxX64Gnu,
-        vec![
-            job("linux-x64-gnu build", 1, Ended::Success),
-            job("linux-x64-gnu", 1, Ended::Success),
-            job("linux-x64-gnu asan", 1, Ended::Success),
-            job("linux-x64-gnu perf 1/7", 1, Ended::Success),
-            job("linux-x64-gnu perf 2/7", 1, Ended::Success),
-            job("linux-x64-gnu perf 3/7", 1, Ended::Success),
-            job("linux-x64-gnu perf 4/7", 1, Ended::NotRun),
-            job("linux-x64-gnu perf 5/7", 1, Ended::Success),
-            job("linux-x64-gnu perf 6/7", 1, Ended::Success),
-            job("linux-x64-gnu perf 7/7", 1, Ended::Success),
-        ],
-    )]
     fn skipped_or_cancelled_owned_job_never_produces_green(
         #[case] cell: Cell,
         #[case] jobs: Vec<Job>,
@@ -205,20 +195,19 @@ mod tests {
     }
 
     #[test]
-    fn all_seven_perf_shards_passing_produces_green() {
-        let mut jobs = vec![
-            job("linux-arm64-gnu build", 1, Ended::Success),
-            job("linux-arm64-gnu", 1, Ended::Success),
+    fn perf_jobs_are_decoupled_from_release_suite_verdict() {
+        let mut failed_perf = job("linux-x64-gnu perf 4/7", 1, Ended::Failure);
+        failed_perf.failed_test_step = true;
+        let jobs = vec![
+            job("linux-x64-gnu build tests", 1, Ended::Success),
+            job("linux-x64-gnu build bins", 1, Ended::Success),
+            job("linux-x64-gnu", 1, Ended::Success),
+            job("linux-x64-gnu asan", 1, Ended::Success),
+            job("linux-x64-gnu perf 1/7", 1, Ended::NotRun),
+            failed_perf,
         ];
-        for shard in 1..=7 {
-            jobs.push(job(
-                &format!("linux-arm64-gnu perf {shard}/7"),
-                1,
-                Ended::Success,
-            ));
-        }
 
-        assert_eq!(run_state(Cell::LinuxArm64Gnu, &jobs), Some(State::Green));
+        assert_eq!(run_state(Cell::LinuxX64Gnu, &jobs), Some(State::Green));
     }
 
     #[test]

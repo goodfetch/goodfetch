@@ -141,10 +141,19 @@ impl Cell {
                 .is_some_and(|rest| rest.starts_with(' '))
     }
 
+    /// Whether `name` is a perf shard job (`<cell> perf ...`) from before
+    /// counted performance gates moved to `.github/workflows/release-perf.yml`
+    /// (ADRs 0071 and 0108).
+    pub(crate) fn is_perf_job(self, name: &str) -> bool {
+        name.strip_prefix(self.key())
+            .is_some_and(|rest| rest == " perf" || rest.starts_with(" perf "))
+    }
+
     /// Whether `name` is the cell's primary test job (the unsharded cell job
     /// named `self.key()`, or one of its `<cell> shard <k>/<n>` test shards),
     /// as opposed to a build handoff or auxiliary job (`build`, `asan`,
-    /// `docs-site`, `perf`, `skew`, `ubuntu-22.04`, `deploy smoke`, `visual`).
+    /// `docs-site`, `perf`, `skew`, `ubuntu-22.04`, `deploy smoke`, `visual`,
+    /// `python`, `rss`, `features-audit`).
     pub(crate) fn is_primary_test_job(self, name: &str) -> bool {
         name == self.key()
             || name

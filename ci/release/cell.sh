@@ -26,10 +26,27 @@
 #               quarantine exclusions, executables, and trybuild cache into
 #               `target/release-suite/${CELL}-handoff.tar` for a split test
 #               stage;
+#   pack-tests-handoff
+#               packs the cell's built test archive, `test-tools.json`,
+#               quarantine exclusions, `ci-test` executables, and trybuild
+#               cache into `target/release-suite/${CELL}-tests-handoff.tar`
+#               for split `build-tests` jobs;
+#   pack-bins-handoff
+#               packs `rss-tools.json` and the `ci` executables it names into
+#               `target/release-suite/${CELL}-bins-handoff.tar` for split
+#               `build-bins` jobs;
 #   unpack-handoff
 #               unpacks `target/${CELL}-handoff/${CELL}-handoff.tar`, rewrites
 #               manifest tool paths to the current workspace, and verifies
 #               every manifest executable and `xtask` are executable;
+#   unpack-tests-handoff
+#               unpacks `target/${CELL}-tests-handoff/${CELL}-tests-handoff.tar`,
+#               rewrites `test-tools.json` paths, and verifies every tool and
+#               `xtask` are present;
+#   unpack-bins-handoff
+#               unpacks `target/${CELL}-bins-handoff/${CELL}-bins-handoff.tar`,
+#               rewrites `rss-tools.json` paths, and verifies every tool is
+#               present;
 #   rust        one shard of the archive (`--partition hash:<k>/<n>`, never
 #               by timings), then the doctests (unless `GOODFETCH_SKIP_DOCTESTS=1`),
 #               of every crate but those GOODFETCH_RELEASE_REUSED names;
@@ -165,7 +182,7 @@ export_musl_trybuild_env() {
   export "AR_${target_snake}=$musl_wrappers/zig-ar"
 }
 
-part=${1:?usage: ci/release/cell.sh build|build-tests|build-bins|tools|size|pack-handoff|unpack-handoff|rust|doctests|lazyfs|typescript|docs-site|python|adapters-fetch|adapters|rss}
+part=${1:?usage: ci/release/cell.sh build|build-tests|build-bins|tools|size|pack-handoff|pack-tests-handoff|pack-bins-handoff|unpack-handoff|unpack-tests-handoff|unpack-bins-handoff|rust|doctests|lazyfs|typescript|docs-site|python|adapters-fetch|adapters|rss}
 cell=${CELL:?the job sets CELL}
 target=${TARGET:?the job sets TARGET}
 shard=${SHARD:-1/1}
@@ -736,6 +753,80 @@ build_ci_binaries() {
     --tool collie --tool foxhound --tool proving_ground --out "$rss_tools"
 }
 
+pack_manifest_rel_path() {
+  local abs_path=$1 pwd_logical=$2 pwd_physical=$3
+  local norm rel_path
+  abs_path=${abs_path%$'\r'}
+  if [[ "$target" == *-windows-* ]]; then
+    norm="${abs_path//\\//}"
+    if [[ "$norm" != */target/* ]]; then
+      echo "error: manifest path $abs_path has no /target/ segment" >&2
+      return 1
+    fi
+    rel_path="target/${norm#*/target/}"
+  else
+    rel_path="${abs_path#"$pwd_logical/"}"
+    if [[ "$rel_path" == "$abs_path" ]]; then
+      rel_path="${abs_path#"$pwd_physical/"}"
+    fi
+    if [[ "$rel_path" == "$abs_path" ]]; then
+      echo "error: manifest path $abs_path is outside workspace $pwd_physical" >&2
+      return 1
+    fi
+  fi
+  if [[ ! -f "$rel_path" ]]; then
+    echo "error: manifest executable missing: $rel_path" >&2
+    return 1
+  fi
+  printf '%s\n' "$rel_path"
+}
+
+rewrite_and_verify_manifest() {
+  local manifest=$1
+  if [[ ! -f "$manifest" ]]; then
+    echo "error: missing $manifest after unpack" >&2
+    return 1
+  fi
+  local tmp="$manifest.tmp"
+  if [[ "$target" == *-windows-* ]]; then
+    local win_root
+    win_root=$(cygpath -w "$(pwd -P)")
+    jq --arg root "$win_root" \
+      'with_entries(.value |= (gsub("\\\\"; "/") | sub("^.*/target/"; ($root | gsub("\\\\"; "/")) + "/target/") | gsub("/"; "\\")))' \
+      "$manifest" >"$tmp"
+    mv "$tmp" "$manifest"
+    while IFS= read -r exe; do
+      exe=${exe%$'\r'}
+      if [[ ! -f "$exe" ]]; then
+        echo "error: missing tool from $manifest: $exe" >&2
+        return 1
+      fi
+    done < <(jq -r '.[]' "$manifest")
+  else
+    local physical_root
+    physical_root=$(pwd -P)
+    jq --arg root "$physical_root" 'with_entries(.value |= sub("^.*/target/"; $root + "/target/"))' "$manifest" >"$tmp"
+    mv "$tmp" "$manifest"
+    while IFS= read -r exe; do
+      if [[ ! -x "$exe" ]]; then
+        echo "error: missing or non-executable tool from $manifest: $exe" >&2
+        return 1
+      fi
+    done < <(jq -r '.[]' "$manifest")
+  fi
+}
+
+create_handoff_tar() {
+  local out_tar=$1
+  shift
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    COPYFILE_DISABLE=1 tar -cf "$out_tar" "$@"
+  else
+    tar -cf "$out_tar" "$@"
+  fi
+  ls -lh "$out_tar"
+}
+
 case "$part" in
   build)
     build_test_archive
@@ -1187,28 +1278,25 @@ case "$part" in
     )
     handoff_bins=()
     while IFS= read -r abs_path; do
+      abs_path=${abs_path%$'\r'}
       [[ -n "$abs_path" ]] || continue
-      rel_path="${abs_path#"$pwd_logical/"}"
-      if [[ "$rel_path" == "$abs_path" ]]; then
-        rel_path="${abs_path#"$pwd_physical/"}"
-      fi
-      if [[ "$rel_path" == "$abs_path" ]]; then
-        echo "error: manifest path $abs_path is outside workspace $pwd_physical" >&2
-        exit 1
-      fi
-      if [[ ! -f "$rel_path" ]]; then
-        echo "error: manifest executable missing: $rel_path" >&2
-        exit 1
-      fi
+      rel_path=$(pack_manifest_rel_path "$abs_path" "$pwd_logical" "$pwd_physical")
       handoff_bins+=("$rel_path")
     done < <(
-      jq -r '.[]' target/release-suite/test-tools.json target/release-suite/rss-tools.json |
-        sort -u
+      jq -r '.[]' target/release-suite/test-tools.json target/release-suite/rss-tools.json \
+        | tr -d '\r' | sort -u
     )
-    for bin_path in "target/$target/ci-test/"*; do
-      [[ -f "$bin_path" && ! -L "$bin_path" && -x "$bin_path" ]] || continue
-      handoff_bins+=("$bin_path")
-    done
+    if [[ "$target" == *-windows-* ]]; then
+      for bin_path in "target/$target/ci-test/"*.exe; do
+        [[ -f "$bin_path" ]] || continue
+        handoff_bins+=("$bin_path")
+      done
+    else
+      for bin_path in "target/$target/ci-test/"*; do
+        [[ -f "$bin_path" && ! -L "$bin_path" && -x "$bin_path" ]] || continue
+        handoff_bins+=("$bin_path")
+      done
+    fi
     packed_bins=0
     while IFS= read -r rel_path; do
       [[ -n "$rel_path" ]] || continue
@@ -1220,34 +1308,108 @@ case "$part" in
       rm -rf target/tests/trybuild/target/debug/incremental
       entries+=(target/tests/trybuild)
     fi
-    tar -cf "target/release-suite/${cell}-handoff.tar" "${entries[@]}"
-    ls -lh "target/release-suite/${cell}-handoff.tar"
+    create_handoff_tar "target/release-suite/${cell}-handoff.tar" "${entries[@]}"
+    ;;
+  pack-tests-handoff)
+    pwd_logical=$(pwd)
+    pwd_physical=$(pwd -P)
+    entries=(
+      target/release-suite/tests.tar.zst
+      target/release-suite/test-tools.json
+      target/release-suite/quarantine.json
+    )
+    handoff_bins=()
+    while IFS= read -r abs_path; do
+      abs_path=${abs_path%$'\r'}
+      [[ -n "$abs_path" ]] || continue
+      rel_path=$(pack_manifest_rel_path "$abs_path" "$pwd_logical" "$pwd_physical")
+      handoff_bins+=("$rel_path")
+    done < <(jq -r '.[]' target/release-suite/test-tools.json | tr -d '\r' | sort -u)
+    if [[ "$target" == *-windows-* ]]; then
+      for bin_path in "target/$target/ci-test/"*.exe; do
+        [[ -f "$bin_path" ]] || continue
+        handoff_bins+=("$bin_path")
+      done
+    else
+      for bin_path in "target/$target/ci-test/"*; do
+        [[ -f "$bin_path" && ! -L "$bin_path" && -x "$bin_path" ]] || continue
+        handoff_bins+=("$bin_path")
+      done
+    fi
+    packed_bins=0
+    while IFS= read -r rel_path; do
+      [[ -n "$rel_path" ]] || continue
+      entries+=("$rel_path")
+      packed_bins=$((packed_bins + 1))
+    done < <(printf '%s\n' ${handoff_bins[@]+"${handoff_bins[@]}"} | LC_ALL=C sort -u)
+    echo "Packing $packed_bins unique binary artifact(s) into $cell tests handoff"
+    if [[ -d target/tests/trybuild ]]; then
+      rm -rf target/tests/trybuild/target/debug/incremental
+      entries+=(target/tests/trybuild)
+    fi
+    create_handoff_tar "target/release-suite/${cell}-tests-handoff.tar" "${entries[@]}"
+    ;;
+  pack-bins-handoff)
+    pwd_logical=$(pwd)
+    pwd_physical=$(pwd -P)
+    entries=(
+      target/release-suite/rss-tools.json
+    )
+    handoff_bins=()
+    while IFS= read -r abs_path; do
+      abs_path=${abs_path%$'\r'}
+      [[ -n "$abs_path" ]] || continue
+      rel_path=$(pack_manifest_rel_path "$abs_path" "$pwd_logical" "$pwd_physical")
+      handoff_bins+=("$rel_path")
+    done < <(jq -r '.[]' target/release-suite/rss-tools.json | tr -d '\r' | sort -u)
+    packed_bins=0
+    while IFS= read -r rel_path; do
+      [[ -n "$rel_path" ]] || continue
+      entries+=("$rel_path")
+      packed_bins=$((packed_bins + 1))
+    done < <(printf '%s\n' ${handoff_bins[@]+"${handoff_bins[@]}"} | LC_ALL=C sort -u)
+    echo "Packing $packed_bins unique binary artifact(s) into $cell bins handoff"
+    create_handoff_tar "target/release-suite/${cell}-bins-handoff.tar" "${entries[@]}"
     ;;
   unpack-handoff)
     rm -f target/release-suite/*.inputs.json
     tar -xf "target/${cell}-handoff/${cell}-handoff.tar"
     rm -rf "target/${cell}-handoff"
     rm -f target/release-suite/*.inputs.json
-    if [[ ! -x "target/$target/ci-test/xtask" ]]; then
+    if [[ "$target" == *-windows-* ]]; then
+      if [[ ! -f "target/$target/ci-test/xtask.exe" ]]; then
+        echo "error: missing target/$target/ci-test/xtask.exe after unpack" >&2
+        exit 1
+      fi
+    elif [[ ! -x "target/$target/ci-test/xtask" ]]; then
       echo "error: missing or non-executable target/$target/ci-test/xtask after unpack" >&2
       exit 1
     fi
-    physical_root=$(pwd -P)
-    for manifest in target/release-suite/test-tools.json target/release-suite/rss-tools.json; do
-      if [[ ! -f "$manifest" ]]; then
-        echo "error: missing $manifest after unpack" >&2
+    rewrite_and_verify_manifest target/release-suite/test-tools.json
+    rewrite_and_verify_manifest target/release-suite/rss-tools.json
+    ;;
+  unpack-tests-handoff)
+    rm -f target/release-suite/*.inputs.json
+    tar -xf "target/${cell}-tests-handoff/${cell}-tests-handoff.tar"
+    rm -rf "target/${cell}-tests-handoff"
+    rm -f target/release-suite/*.inputs.json
+    if [[ "$target" == *-windows-* ]]; then
+      if [[ ! -f "target/$target/ci-test/xtask.exe" ]]; then
+        echo "error: missing target/$target/ci-test/xtask.exe after unpack" >&2
         exit 1
       fi
-      tmp="$manifest.tmp"
-      jq --arg root "$physical_root" 'with_entries(.value |= sub("^.*/target/"; $root + "/target/"))' "$manifest" >"$tmp"
-      mv "$tmp" "$manifest"
-      while IFS= read -r exe; do
-        if [[ ! -x "$exe" ]]; then
-          echo "error: missing or non-executable tool from $manifest: $exe" >&2
-          exit 1
-        fi
-      done < <(jq -r '.[]' "$manifest")
-    done
+    elif [[ ! -x "target/$target/ci-test/xtask" ]]; then
+      echo "error: missing or non-executable target/$target/ci-test/xtask after unpack" >&2
+      exit 1
+    fi
+    rewrite_and_verify_manifest target/release-suite/test-tools.json
+    ;;
+  unpack-bins-handoff)
+    rm -f target/release-suite/*.inputs.json
+    tar -xf "target/${cell}-bins-handoff/${cell}-bins-handoff.tar"
+    rm -rf "target/${cell}-bins-handoff"
+    rm -f target/release-suite/*.inputs.json
+    rewrite_and_verify_manifest target/release-suite/rss-tools.json
     ;;
   rss)
     rm -f "$rss_peaks"
@@ -1272,7 +1434,7 @@ case "$part" in
     exec "$xtask_bin" rss check --peaks "$rss_peaks" ${summary[@]+"${summary[@]}"}
     ;;
   *)
-    echo "error: the part is build, build-tests, build-bins, tools, size, pack-handoff, unpack-handoff, rust, doctests, lazyfs, typescript, docs-site, python, adapters-fetch, adapters or rss, not $part" >&2
+    echo "error: the part is build, build-tests, build-bins, tools, size, pack-handoff, pack-tests-handoff, pack-bins-handoff, unpack-handoff, unpack-tests-handoff, unpack-bins-handoff, rust, doctests, lazyfs, typescript, docs-site, python, adapters-fetch, adapters or rss, not $part" >&2
     exit 2
     ;;
 esac

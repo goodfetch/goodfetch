@@ -842,21 +842,6 @@ fn cell_not_run_or_failed_without_a_failed_test_step_is_not_green_yet() {
         ran("linux-x64-gnu docs-site 2/8", "ubuntu-24.04", "2026-10-18", 0, "cancelled"),
     ],
 )]
-#[case::cancelled_before_start_perf_shard(
-    "linux-x64-gnu",
-    vec![
-        ran("linux-x64-gnu build", "ubuntu-24.04", "2026-10-18", 20, "success"),
-        ran("linux-x64-gnu", "ubuntu-24.04", "2026-10-18", 30, "success"),
-        ran("linux-x64-gnu asan", "ubuntu-24.04", "2026-10-18", 25, "success"),
-        ran("linux-x64-gnu perf 1/7", "ubuntu-24.04", "2026-10-18", 15, "success"),
-        ran("linux-x64-gnu perf 2/7", "ubuntu-24.04", "2026-10-18", 15, "success"),
-        ran("linux-x64-gnu perf 3/7", "ubuntu-24.04", "2026-10-18", 15, "success"),
-        ran("linux-x64-gnu perf 4/7", "ubuntu-24.04", "2026-10-18", 0, "cancelled"),
-        ran("linux-x64-gnu perf 5/7", "ubuntu-24.04", "2026-10-18", 15, "success"),
-        ran("linux-x64-gnu perf 6/7", "ubuntu-24.04", "2026-10-18", 15, "success"),
-        ran("linux-x64-gnu perf 7/7", "ubuntu-24.04", "2026-10-18", 15, "success"),
-    ],
-)]
 fn skipped_or_cancelled_split_job_fails_verdict(
     #[case] expected_failed_cell: &str,
     #[case] replacement_jobs: Vec<Job>,
@@ -919,4 +904,54 @@ fn partial_rerun_merges_latest_attempt_per_job(
 
     assert_eq!(outcome.findings(), expected_findings);
     assert_eq!(outcome.code, expected_code);
+}
+
+/// Counted `perf` jobs moved to `.github/workflows/release-perf.yml` (ADRs 0071
+/// and 0108) and no longer block `xtask release-suite verdict`.
+#[test]
+fn decoupled_perf_jobs_do_not_block_release_suite_verdict() {
+    let workspace = Workspace::from_fixture("empty");
+    let mut jobs: Vec<Job> = hosted_cells("2026-10-18", "success")
+        .into_iter()
+        .filter(|job| job.name != "linux-x64-gnu" && job.name != "macos-arm64")
+        .collect();
+    jobs.extend([
+        ran(
+            "linux-x64-gnu build tests",
+            "ubuntu-24.04",
+            "2026-10-18",
+            20,
+            "success",
+        ),
+        ran(
+            "linux-x64-gnu build bins",
+            "ubuntu-24.04",
+            "2026-10-18",
+            20,
+            "success",
+        ),
+        ran("linux-x64-gnu", "ubuntu-24.04", "2026-10-18", 30, "success"),
+        ran(
+            "linux-x64-gnu perf 4/7",
+            "ubuntu-24.04",
+            "2026-10-18",
+            0,
+            "cancelled",
+        ),
+        ran(
+            "linux-x64-gnu perf 7/7",
+            "ubuntu-24.04",
+            "2026-10-18",
+            15,
+            "failure",
+        )
+        .with_failed_test_step(),
+    ]);
+    jobs.extend(macos_cells("2026-10-18"));
+    let github = serve_commit(&[run(8, "2026-10-18T00:00:00Z", "main", jobs)]);
+
+    let outcome = verdict(&workspace, &github);
+
+    assert_eq!(outcome.findings(), vec![]);
+    assert_eq!(outcome.code, 0);
 }

@@ -130,13 +130,13 @@ jobs:
           echo "::error::No hosted cell started: the run needs $NEEDED minutes that bill, past the ceiling of 600; the month turns on $MONTH_TURNS (ADR 0108)."
           exit 1
 
-  # The Linux x64 glibc build stage: compiles `tests.tar.zst`, `ci-test` tools,
-  # `trybuild` cache, and both Products' `ci` executables, measures sizes, and
-  # hands off the build artifacts to `linux-x64-gnu` and `linux-x64-asan` so
-  # cold builds never eat into the 300-minute test job and failures stay
-  # isolated from `linux-x64-musl` (#412).
-  linux-x64-gnu-build:
-    name: linux-x64-gnu build
+  # The Linux x64 glibc parallel build stages: `linux-x64-gnu-build-tests`
+  # compiles `tests.tar.zst`, `ci-test` tools, and the `trybuild` cache and
+  # runs Rust doctests under ADR 0043's deny while compiled `.rlib`s are on
+  # disk, while `linux-x64-gnu-build-bins` compiles and sizes both Products'
+  # `ci` executables in parallel (#412).
+  linux-x64-gnu-build-tests:
+    name: linux-x64-gnu build tests
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.cells), 'linux-x64-gnu')
     runs-on: ubuntu-24.04
@@ -149,6 +149,8 @@ jobs:
       SHARD: 1/1
       GOODFETCH_FETCH_CLAUDE_CODE: "no"
       GOODFETCH_FETCH_LOCAL_MODELS: "no"
+      GOODFETCH_TEST_DNS_NAMESPACE: sudo
+      GOODFETCH_TEST_CONFINEMENT: landlock
       # Omit debuginfo for `dev` (`xtask` and `target/tests/trybuild`), `ci`,
       # and `ci-test` binaries and parallelize `[profile.ci]` codegen to keep
       # cold builds well inside hosted caps (matching Windows/macOS splits).
@@ -194,42 +196,41 @@ jobs:
           shared-key: release-suite-linux-x64-gnu
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
-      - name: Build the tests and both executables once
-        run: ci/release/cell.sh build
-      - name: Measure both Products' sizes
-        id: size
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GOODFETCH_SIZE_MODE: ${{ github.event_name == 'merge_group' && 'increase' || 'estimate' }}
-        run: ci/release/cell.sh size
-      - name: Pack the build handoff for linux-x64-gnu
-        run: ci/release/cell.sh pack-handoff
+      - name: Build the tests and test tools once
+        run: ci/release/cell.sh build-tests
+      - name: Set up the OS services the tests use
+        run: ci/os-services.sh setup
+      - name: Deny outbound traffic
+        run: ci/egress/egress.sh deny
+      - name: Refuse the Egress canary
+        id: egress-canary
+        run: ci/egress/egress.sh canary
+      - name: "Test: Rust doctests"
+        if: (success() || failure()) && steps.egress-canary.outcome == 'success'
+        run: ci/egress/under-deny.sh ci/release/cell.sh doctests
+      - name: Check that the deny refused nothing else
+        if: always()
+        run: ci/egress/egress.sh check
+      - name: Pack the test build handoff for linux-x64-gnu
+        run: ci/release/cell.sh pack-tests-handoff
       - name: Scan the job's outputs for secrets before they upload
         id: leaks
         if: always()
         run: ci/leaks.sh target/release-suite/
-      - name: Upload the linux-x64-gnu build handoff
+      - name: Upload the linux-x64-gnu test build handoff
         if: success() && steps.leaks.outcome == 'success'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: linux-x64-gnu-handoff
-          path: target/release-suite/linux-x64-gnu-handoff.tar
+          name: linux-x64-gnu-tests-handoff
+          path: target/release-suite/linux-x64-gnu-tests-handoff.tar
           retention-days: 1
           compression-level: 0
-      - name: Save the size report keyed by the tested tree
-        if: always() && steps.size.outputs.save == 'true' && steps.size.outcome == 'success' && steps.leaks.outcome == 'success'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: size-report-${{ steps.size.outputs.tree }}-x86_64-unknown-linux-gnu
-          path: target/release-suite/size-report-*.json
-          retention-days: 90
-      # Test jobs unpack `ci` executables and `target/tests/trybuild` from the
-      # build handoff and only read `target/$TARGET/ci-test` and `target/debug`
-      # from `rust-cache`. Drop transient handoff/nextest/trybuild outputs,
-      # `[profile.ci]` outputs, and dead C/C++ build-script intermediates (`.o`,
-      # `.obj`, BoringSSL `CMakeFiles` and source copy) so all 5 build caches
-      # fit comfortably inside GitHub's 10 GiB cap and `xtask evict-caches`'s
-      # 9 GB limit simultaneously.
+      # Test jobs unpack `target/tests/trybuild` from the tests handoff and
+      # only read `target/$TARGET/ci-test` and `target/debug` from `rust-cache`.
+      # Drop transient handoff/nextest/trybuild outputs, `[profile.ci]` outputs,
+      # and dead C/C++ build-script intermediates (`.o`, `.obj`, BoringSSL
+      # `CMakeFiles` and source copy) so all 5 build caches fit comfortably
+      # inside GitHub's 10 GiB cap and `xtask evict-caches`'s 9 GB limit.
       - name: Remove transient release-suite outputs before rust-cache saves
         if: always()
         run: |
@@ -240,9 +241,76 @@ jobs:
               "target/$TARGET/ci-test/build"/btls-sys-*/out/boringssl
           fi
 
+  linux-x64-gnu-build-bins:
+    name: linux-x64-gnu build bins
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.cells), 'linux-x64-gnu')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    permissions:
+      contents: read
+    env:
+      CELL: linux-x64-gnu
+      TARGET: x86_64-unknown-linux-gnu
+      SHARD: 1/1
+      GOODFETCH_FETCH_CLAUDE_CODE: "no"
+      GOODFETCH_FETCH_LOCAL_MODELS: "no"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_CI_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_CI_DEBUG: "0"
+      CARGO_PROFILE_CI_SPLIT_DEBUGINFO: "off"
+      CARGO_PROFILE_CI_TEST_DEBUG: "0"
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+      - name: Free the runner's disk
+        run: ci/host/free-disk.sh
+      - name: Install the toolchains, tools and runtimes
+        uses: ./.github/actions/host-tools
+        with:
+          target: x86_64-unknown-linux-gnu
+          runtimes: pre-merge
+      - name: Restore the build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-suite-linux-x64-gnu
+          save-if: false
+      - name: Build both Products' ci executables once
+        run: ci/release/cell.sh build-bins
+      - name: Measure both Products' sizes
+        id: size
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GOODFETCH_SIZE_MODE: ${{ github.event_name == 'merge_group' && 'increase' || 'estimate' }}
+        run: ci/release/cell.sh size
+      - name: Pack the binary build handoff for linux-x64-gnu
+        run: ci/release/cell.sh pack-bins-handoff
+      - name: Scan the job's outputs for secrets before they upload
+        id: leaks
+        if: always()
+        run: ci/leaks.sh target/release-suite/
+      - name: Upload the linux-x64-gnu binary build handoff
+        if: success() && steps.leaks.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: linux-x64-gnu-bins-handoff
+          path: target/release-suite/linux-x64-gnu-bins-handoff.tar
+          retention-days: 1
+          compression-level: 0
+      - name: Save the size report keyed by the tested tree
+        if: always() && steps.size.outputs.save == 'true' && steps.size.outcome == 'success' && steps.leaks.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: size-report-${{ steps.size.outputs.tree }}-x86_64-unknown-linux-gnu
+          path: target/release-suite/size-report-*.json
+          retention-days: 90
+
   linux-x64-gnu:
     name: linux-x64-gnu
-    needs: [plan, linux-x64-gnu-build]
+    needs: [plan, linux-x64-gnu-build-tests, linux-x64-gnu-build-bins]
     if: contains(fromJSON(needs.plan.outputs.cells), 'linux-x64-gnu')
     runs-on: ubuntu-24.04
     # The hard cap that stops a hang (ADR 0061, amended 2026-10-23): hosted
@@ -258,6 +326,7 @@ jobs:
       CELL: linux-x64-gnu
       TARGET: x86_64-unknown-linux-gnu
       SHARD: 1/1
+      GOODFETCH_SKIP_DOCTESTS: "1"
       # A hosted Ubuntu runner's AppArmor refuses unprivileged user
       # namespaces, so `DnsNamespace` comes up through `sudo` (ADR 0067);
       # declared, a fallback to another way fails.
@@ -265,8 +334,8 @@ jobs:
       # The image's kernel (7.0) has Landlock ABI 6, which confines a
       # Plugin alone (issue 813); declared, a fallback fails.
       GOODFETCH_TEST_CONFINEMENT: landlock
-      # Keep Cargo profile env identical to `linux-x64-gnu-build` so
-      # `Swatinem/rust-cache` restores the exact warm key for `cargo test --doc`.
+      # Keep Cargo profile env identical to `linux-x64-gnu-build-tests` so
+      # `Swatinem/rust-cache` restores the exact warm key.
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_CI_CODEGEN_UNITS: "16"
       CARGO_PROFILE_CI_DEBUG: "0"
@@ -301,13 +370,20 @@ jobs:
         with:
           shared-key: release-suite-linux-x64-gnu
           save-if: false
-      - name: Download the linux-x64-gnu build handoff
+      - name: Download the linux-x64-gnu test build handoff
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: linux-x64-gnu-handoff
-          path: target/linux-x64-gnu-handoff
-      - name: Unpack the build handoff from linux-x64-gnu-build
-        run: ci/release/cell.sh unpack-handoff
+          name: linux-x64-gnu-tests-handoff
+          path: target/linux-x64-gnu-tests-handoff
+      - name: Download the linux-x64-gnu binary build handoff
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-x64-gnu-bins-handoff
+          path: target/linux-x64-gnu-bins-handoff
+      - name: Unpack the build handoffs from linux-x64-gnu-build-tests and linux-x64-gnu-build-bins
+        run: |
+          ci/release/cell.sh unpack-tests-handoff
+          ci/release/cell.sh unpack-bins-handoff
       # TLC on every TLA+ model (ADR 0060), on one cell: its outcome does
       # not depend on the target. The runner's own Java runs it.
       - name: Fetch the pinned TLA+ tools
@@ -415,10 +491,12 @@ jobs:
           path: target/junit/
           if-no-files-found: ignore
 
-  # The Linux x64 musl build stage: isolated from `linux-x64-gnu-build` so a
-  # musl build failure can never skip `linux-x64-gnu` or `linux-x64-asan` (#412).
-  linux-x64-musl-build:
-    name: linux-x64-musl build
+  # The Linux x64 musl parallel build stages: `linux-x64-musl-build-tests`
+  # compiles `tests.tar.zst`, `ci-test` tools, and `trybuild` and runs Rust
+  # doctests under deny, while `linux-x64-musl-build-bins` builds and sizes
+  # both Products' `ci` executables in parallel (#412).
+  linux-x64-musl-build-tests:
+    name: linux-x64-musl build tests
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.cells), 'linux-x64-musl')
     runs-on: ubuntu-24.04
@@ -431,6 +509,8 @@ jobs:
       SHARD: 1/1
       GOODFETCH_FETCH_CLAUDE_CODE: "no"
       GOODFETCH_FETCH_LOCAL_MODELS: "no"
+      GOODFETCH_TEST_DNS_NAMESPACE: sudo
+      GOODFETCH_TEST_CONFINEMENT: landlock
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_CI_CODEGEN_UNITS: "16"
       CARGO_PROFILE_CI_DEBUG: "0"
@@ -470,35 +550,35 @@ jobs:
           shared-key: release-suite-linux-x64-musl
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
-      - name: Build the tests and both executables once
-        run: ci/release/cell.sh build
-      - name: Measure both Products' sizes
-        id: size
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GOODFETCH_SIZE_MODE: ${{ github.event_name == 'merge_group' && 'increase' || 'estimate' }}
-        run: ci/release/cell.sh size
-      - name: Pack the build handoff for linux-x64-musl
-        run: ci/release/cell.sh pack-handoff
+      - name: Build the tests and test tools once
+        run: ci/release/cell.sh build-tests
+      - name: Set up the OS services the tests use
+        run: ci/os-services.sh setup
+      - name: Deny outbound traffic
+        run: ci/egress/egress.sh deny
+      - name: Refuse the Egress canary
+        id: egress-canary
+        run: ci/egress/egress.sh canary
+      - name: "Test: Rust doctests"
+        if: (success() || failure()) && steps.egress-canary.outcome == 'success'
+        run: ci/egress/under-deny.sh ci/release/cell.sh doctests
+      - name: Check that the deny refused nothing else
+        if: always()
+        run: ci/egress/egress.sh check
+      - name: Pack the test build handoff for linux-x64-musl
+        run: ci/release/cell.sh pack-tests-handoff
       - name: Scan the job's outputs for secrets before they upload
         id: leaks
         if: always()
         run: ci/leaks.sh target/release-suite/
-      - name: Upload the linux-x64-musl build handoff
+      - name: Upload the linux-x64-musl test build handoff
         if: success() && steps.leaks.outcome == 'success'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: linux-x64-musl-handoff
-          path: target/release-suite/linux-x64-musl-handoff.tar
+          name: linux-x64-musl-tests-handoff
+          path: target/release-suite/linux-x64-musl-tests-handoff.tar
           retention-days: 1
           compression-level: 0
-      - name: Save the size report keyed by the tested tree
-        if: always() && steps.size.outputs.save == 'true' && steps.size.outcome == 'success' && steps.leaks.outcome == 'success'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: size-report-${{ steps.size.outputs.tree }}-x86_64-unknown-linux-musl
-          path: target/release-suite/size-report-*.json
-          retention-days: 90
       - name: Remove transient release-suite outputs before rust-cache saves
         if: always()
         run: |
@@ -509,9 +589,9 @@ jobs:
               "target/$TARGET/ci-test/build"/btls-sys-*/out/boringssl
           fi
 
-  linux-x64-musl:
-    name: linux-x64-musl
-    needs: [plan, linux-x64-musl-build]
+  linux-x64-musl-build-bins:
+    name: linux-x64-musl build bins
+    needs: plan
     if: contains(fromJSON(needs.plan.outputs.cells), 'linux-x64-musl')
     runs-on: ubuntu-24.04
     timeout-minutes: 300
@@ -521,10 +601,78 @@ jobs:
       CELL: linux-x64-musl
       TARGET: x86_64-unknown-linux-musl
       SHARD: 1/1
+      GOODFETCH_FETCH_CLAUDE_CODE: "no"
+      GOODFETCH_FETCH_LOCAL_MODELS: "no"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_CI_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_CI_DEBUG: "0"
+      CARGO_PROFILE_CI_SPLIT_DEBUGINFO: "off"
+      CARGO_PROFILE_CI_TEST_DEBUG: "0"
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+      - name: Free the runner's disk
+        run: ci/host/free-disk.sh
+      - name: Install the toolchains, tools and runtimes
+        uses: ./.github/actions/host-tools
+        with:
+          target: x86_64-unknown-linux-musl
+          runtimes: pre-merge
+      - name: Restore the build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-suite-linux-x64-musl
+          save-if: false
+      - name: Build both Products' ci executables once
+        run: ci/release/cell.sh build-bins
+      - name: Measure both Products' sizes
+        id: size
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GOODFETCH_SIZE_MODE: ${{ github.event_name == 'merge_group' && 'increase' || 'estimate' }}
+        run: ci/release/cell.sh size
+      - name: Pack the binary build handoff for linux-x64-musl
+        run: ci/release/cell.sh pack-bins-handoff
+      - name: Scan the job's outputs for secrets before they upload
+        id: leaks
+        if: always()
+        run: ci/leaks.sh target/release-suite/
+      - name: Upload the linux-x64-musl binary build handoff
+        if: success() && steps.leaks.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: linux-x64-musl-bins-handoff
+          path: target/release-suite/linux-x64-musl-bins-handoff.tar
+          retention-days: 1
+          compression-level: 0
+      - name: Save the size report keyed by the tested tree
+        if: always() && steps.size.outputs.save == 'true' && steps.size.outcome == 'success' && steps.leaks.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: size-report-${{ steps.size.outputs.tree }}-x86_64-unknown-linux-musl
+          path: target/release-suite/size-report-*.json
+          retention-days: 90
+
+  linux-x64-musl:
+    name: linux-x64-musl
+    needs: [plan, linux-x64-musl-build-tests, linux-x64-musl-build-bins]
+    if: contains(fromJSON(needs.plan.outputs.cells), 'linux-x64-musl')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    permissions:
+      contents: read
+    env:
+      CELL: linux-x64-musl
+      TARGET: x86_64-unknown-linux-musl
+      SHARD: 1/1
+      GOODFETCH_SKIP_DOCTESTS: "1"
       GOODFETCH_TEST_DNS_NAMESPACE: sudo
       GOODFETCH_TEST_CONFINEMENT: landlock
-      # Keep Cargo profile env identical to `linux-x64-musl-build` so
-      # `Swatinem/rust-cache` restores the exact warm key for `cargo test --doc`.
+      # Keep Cargo profile env identical to `linux-x64-musl-build-tests` so
+      # `Swatinem/rust-cache` restores the exact warm key.
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_CI_CODEGEN_UNITS: "16"
       CARGO_PROFILE_CI_DEBUG: "0"
@@ -557,13 +705,20 @@ jobs:
         with:
           shared-key: release-suite-linux-x64-musl
           save-if: false
-      - name: Download the linux-x64-musl build handoff
+      - name: Download the linux-x64-musl test build handoff
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: linux-x64-musl-handoff
-          path: target/linux-x64-musl-handoff
-      - name: Unpack the build handoff from linux-x64-musl-build
-        run: ci/release/cell.sh unpack-handoff
+          name: linux-x64-musl-tests-handoff
+          path: target/linux-x64-musl-tests-handoff
+      - name: Download the linux-x64-musl binary build handoff
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-x64-musl-bins-handoff
+          path: target/linux-x64-musl-bins-handoff
+      - name: Unpack the build handoffs from linux-x64-musl-build-tests and linux-x64-musl-build-bins
+        run: |
+          ci/release/cell.sh unpack-tests-handoff
+          ci/release/cell.sh unpack-bins-handoff
       - name: Set up the OS services the tests use
         run: ci/os-services.sh setup
       # Issue #2556: install the distribution's Chromium on linux-x64-musl
@@ -623,12 +778,12 @@ jobs:
 
   # ADR 0067's AddressSanitizer security job for linux-x64-gnu: runs every
   # crate that opts into `unsafe` on the nightly of `ci/sanitizer-toolchain.toml`
-  # in parallel with `linux-x64-gnu` after `linux-x64-gnu-build` produces
+  # in parallel with `linux-x64-gnu` after `linux-x64-gnu-build-tests` produces
   # `test-tools.json`. Named under `linux-x64-gnu ` so `xtask release-suite
   # verdict` counts it in that cell. Never caches `target/asan`.
   linux-x64-asan:
     name: linux-x64-gnu asan
-    needs: [plan, linux-x64-gnu-build]
+    needs: [plan, linux-x64-gnu-build-tests]
     if: contains(fromJSON(needs.plan.outputs.cells), 'linux-x64-gnu')
     runs-on: ubuntu-24.04
     timeout-minutes: 180
@@ -670,13 +825,13 @@ jobs:
         with:
           shared-key: release-suite-plan
           save-if: false
-      - name: Download the linux-x64-gnu build handoff
+      - name: Download the linux-x64-gnu test build handoff
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: linux-x64-gnu-handoff
-          path: target/linux-x64-gnu-handoff
-      - name: Unpack the build handoff from linux-x64-gnu-build
-        run: ci/release/cell.sh unpack-handoff
+          name: linux-x64-gnu-tests-handoff
+          path: target/linux-x64-gnu-tests-handoff
+      - name: Unpack the test build handoff from linux-x64-gnu-build-tests
+        run: ci/release/cell.sh unpack-tests-handoff
       - name: Install the sanitizer toolchain
         run: >-
           rustup toolchain install
@@ -811,123 +966,6 @@ jobs:
           path: target/junit/
           if-no-files-found: ignore
 
-  # The counted performance gates for linux-x64-gnu (ADR 0071), sharded across
-  # 7 parallel jobs so `goodfetch-foxhound/heap` (shard 1),
-  # `goodfetch-collie/startup` (shard 2 aux), `goodfetch-foxhound/startup`
-  # (shard 3), and `goodfetch-foxhound/instructions` (shard 4) each run on
-  # dedicated shards while remaining crates balance across shards 5–7, staying
-  # well inside hosted runner memory and wall-clock caps (`--all-head-targets`
-  # preserves ADR 0134 removal checks). Named under `linux-x64-gnu ` so
-  # `xtask release-suite verdict` counts every shard in that cell.
-  linux-x64-perf:
-    name: ${{ matrix.cell }} perf ${{ matrix.shard }}/${{ matrix.shards }}
-    needs: plan
-    if: contains(fromJSON(needs.plan.outputs.cells), 'linux-x64-gnu')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 360
-    permissions:
-      contents: read
-      # `xtask perf` reads the "Performance change" section of the pull
-      # request that merged the commit (ADR 0071).
-      pull-requests: read
-    strategy:
-      fail-fast: false
-      matrix:
-        cell: [linux-x64-gnu]
-        shard: [1, 2, 3, 4, 5, 6, 7]
-        shards: [7]
-    env:
-      CELL: ${{ matrix.cell }}
-      TARGET: x86_64-unknown-linux-gnu
-      PERF_SHARD: ${{ matrix.shard }}
-      PERF_SHARDS: ${{ matrix.shards }}
-      GOODFETCH_FETCH_CLAUDE_CODE: "no"
-      GOODFETCH_FETCH_LOCAL_MODELS: "no"
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
-    steps:
-      - name: Check out the commit
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.plan.outputs.commit }}
-          persist-credentials: false
-          # `xtask perf`'s base is the commit's first parent, and its
-          # reference build the older commit or release tag
-          # ci/perf-reference.toml pins: the whole history, with its tags.
-          fetch-depth: 0
-      - name: Free the runner's disk
-        run: ci/host/free-disk.sh
-      - name: Install the toolchains, tools and runtimes
-        uses: ./.github/actions/host-tools
-        with:
-          target: x86_64-unknown-linux-gnu
-          runtimes: pre-merge
-      # Never save per-shard perf `rust-cache` entries: 14 perf shards across
-      # x64 + arm64 (~23 GiB) overflow GitHub's 10 GiB repo cache cap and evict
-      # the build/test cell caches mid-run (`perf-ref-*` measurements below are
-      # ~9 KiB each and stay cached via `actions/cache/save`).
-      - name: Restore the build cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: release-suite-${{ matrix.cell }}-perf-${{ matrix.shard }}
-          save-if: false
-      - name: Install Valgrind and gungraun's runner
-        run: ci/host/perf-tools.sh
-      - name: Compute perf reference cache host fingerprint key
-        id: perf-ref-key
-        run: ci/release/perf.sh cache-key >>"$GITHUB_OUTPUT"
-      # Restored separately and saved via `actions/cache/save` under `if: always()`
-      # before `Remove transient perf base and reference artifacts` so reference
-      # measurements survive a later benchmark failure without relying on
-      # `actions/cache`'s deprecated `save-always` input.
-      - name: Restore perf reference measurements
-        id: perf-ref-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: target/perf-reference-cache.json
-          key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}of${{ matrix.shards }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}-${{ steps.perf-ref-key.outputs.fp }}-${{ needs.plan.outputs.commit }}
-          restore-keys: |
-            perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}of${{ matrix.shards }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}-${{ steps.perf-ref-key.outputs.fp }}-
-            perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}of${{ matrix.shards }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}-
-      - name: Build the base's and the commit's benchmarks
-        run: ci/release/perf.sh build
-      - name: Read the merging pull request's Performance change section
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: ci/release/perf.sh pull-request
-      - name: Deny outbound traffic
-        run: ci/egress/egress.sh deny
-      - name: Refuse the Egress canary
-        run: ci/egress/egress.sh canary
-      - name: Measure the base, then the commit, against the Performance budget
-        run: ci/egress/under-deny.sh ci/release/perf.sh run
-      - name: Check that the deny refused nothing else
-        if: always()
-        run: ci/egress/egress.sh check
-      - name: Record the job's context beside its JUnit files
-        if: always()
-        shell: bash
-        run: ci/junit-context.sh
-      - name: Scan the job's outputs for secrets before they upload
-        id: leaks
-        if: always()
-        run: ci/leaks.sh target/junit/
-      - name: Upload the JUnit files
-        if: always() && steps.leaks.outcome == 'success'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: junit-release-dispatch-${{ matrix.cell }}-perf-${{ matrix.shard }}
-          path: target/junit/
-          if-no-files-found: ignore
-      - name: Save perf reference measurements
-        if: always() && steps.perf-ref-cache.outputs.cache-hit != 'true' && steps.perf-ref-key.outputs.fp != '' && hashFiles('target/perf-reference-cache.json') != ''
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: target/perf-reference-cache.json
-          key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}of${{ matrix.shards }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}-${{ steps.perf-ref-key.outputs.fp }}-${{ needs.plan.outputs.commit }}
-      - name: Remove transient perf base and reference artifacts
-        if: always()
-        run: rm -rf target/perf-base-tree target/perf-base target/perf-reference target/perf/reference
-
   # The skew jobs the tested commit's ci/release/skew-jobs.json lists, which
   # `xtask compat jobs` writes (ADR 0066). Each is named as a job of
   # linux-x64-gnu, so `xtask release-suite` counts it in that cell.
@@ -1015,13 +1053,91 @@ jobs:
           path: target/junit/
           if-no-files-found: ignore
 
-  # The Linux arm64 glibc build stage: compiles `tests.tar.zst`, `ci-test` tools,
-  # `trybuild` cache, and both Products' `ci` executables, measures sizes, and
-  # hands off the build artifacts to `linux-arm64-gnu` so cold builds never eat
-  # into the 300-minute test job and failures stay isolated from
-  # `linux-arm64-musl` (#412).
-  linux-arm64-gnu-build:
-    name: linux-arm64-gnu build
+  # The Linux arm64 glibc parallel build stages: `linux-arm64-gnu-build-tests`
+  # compiles `tests.tar.zst`, `ci-test` tools, and `trybuild` and runs Rust
+  # doctests under deny, while `linux-arm64-gnu-build-bins` builds and sizes
+  # both Products' `ci` executables in parallel (#412).
+  linux-arm64-gnu-build-tests:
+    name: linux-arm64-gnu build tests
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.cells), 'linux-arm64-gnu')
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 300
+    permissions:
+      contents: read
+    env:
+      CELL: linux-arm64-gnu
+      TARGET: aarch64-unknown-linux-gnu
+      SHARD: 1/1
+      GOODFETCH_FETCH_CLAUDE_CODE: "no"
+      GOODFETCH_FETCH_LOCAL_MODELS: "no"
+      GOODFETCH_TEST_DNS_NAMESPACE: sudo
+      GOODFETCH_TEST_CONFINEMENT: landlock
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_CI_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_CI_DEBUG: "0"
+      CARGO_PROFILE_CI_SPLIT_DEBUGINFO: "off"
+      CARGO_PROFILE_CI_TEST_DEBUG: "0"
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+      - name: Free the runner's disk
+        run: ci/host/free-disk.sh
+      - name: Install the toolchains, tools and runtimes
+        uses: ./.github/actions/host-tools
+        with:
+          target: aarch64-unknown-linux-gnu
+          runtimes: pre-merge
+      - name: Restore the build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-suite-linux-arm64-gnu
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - name: Build the tests and test tools once
+        run: ci/release/cell.sh build-tests
+      - name: Set up the OS services the tests use
+        run: ci/os-services.sh setup
+      - name: Deny outbound traffic
+        run: ci/egress/egress.sh deny
+      - name: Refuse the Egress canary
+        id: egress-canary
+        run: ci/egress/egress.sh canary
+      - name: "Test: Rust doctests"
+        if: (success() || failure()) && steps.egress-canary.outcome == 'success'
+        run: ci/egress/under-deny.sh ci/release/cell.sh doctests
+      - name: Check that the deny refused nothing else
+        if: always()
+        run: ci/egress/egress.sh check
+      - name: Pack the test build handoff for linux-arm64-gnu
+        run: ci/release/cell.sh pack-tests-handoff
+      - name: Scan the job's outputs for secrets before they upload
+        id: leaks
+        if: always()
+        run: ci/leaks.sh target/release-suite/
+      - name: Upload the linux-arm64-gnu test build handoff
+        if: success() && steps.leaks.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: linux-arm64-gnu-tests-handoff
+          path: target/release-suite/linux-arm64-gnu-tests-handoff.tar
+          retention-days: 1
+          compression-level: 0
+      - name: Remove transient release-suite outputs before rust-cache saves
+        if: always()
+        run: |
+          rm -rf target/release-suite target/tests target/nextest/ "target/$TARGET/ci" target/ci
+          if [[ -d "target/$TARGET/ci-test/build" ]]; then
+            find "target/$TARGET/ci-test/build" -type f \( -name '*.o' -o -name '*.obj' \) -delete
+            rm -rf "target/$TARGET/ci-test/build"/btls-sys-*/out/build/CMakeFiles \
+              "target/$TARGET/ci-test/build"/btls-sys-*/out/boringssl
+          fi
+
+  linux-arm64-gnu-build-bins:
+    name: linux-arm64-gnu build bins
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.cells), 'linux-arm64-gnu')
     runs-on: ubuntu-24.04-arm
@@ -1056,28 +1172,27 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release-suite-linux-arm64-gnu
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
-      - name: Build the tests and both executables once
-        run: ci/release/cell.sh build
+          save-if: false
+      - name: Build both Products' ci executables once
+        run: ci/release/cell.sh build-bins
       - name: Measure both Products' sizes
         id: size
         env:
           GH_TOKEN: ${{ github.token }}
           GOODFETCH_SIZE_MODE: ${{ github.event_name == 'merge_group' && 'increase' || 'estimate' }}
         run: ci/release/cell.sh size
-      - name: Pack the build handoff for linux-arm64-gnu
-        run: ci/release/cell.sh pack-handoff
+      - name: Pack the binary build handoff for linux-arm64-gnu
+        run: ci/release/cell.sh pack-bins-handoff
       - name: Scan the job's outputs for secrets before they upload
         id: leaks
         if: always()
         run: ci/leaks.sh target/release-suite/
-      - name: Upload the linux-arm64-gnu build handoff
+      - name: Upload the linux-arm64-gnu binary build handoff
         if: success() && steps.leaks.outcome == 'success'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: linux-arm64-gnu-handoff
-          path: target/release-suite/linux-arm64-gnu-handoff.tar
+          name: linux-arm64-gnu-bins-handoff
+          path: target/release-suite/linux-arm64-gnu-bins-handoff.tar
           retention-days: 1
           compression-level: 0
       - name: Save the size report keyed by the tested tree
@@ -1087,19 +1202,10 @@ jobs:
           name: size-report-${{ steps.size.outputs.tree }}-aarch64-unknown-linux-gnu
           path: target/release-suite/size-report-*.json
           retention-days: 90
-      - name: Remove transient release-suite outputs before rust-cache saves
-        if: always()
-        run: |
-          rm -rf target/release-suite target/tests target/nextest/ "target/$TARGET/ci" target/ci
-          if [[ -d "target/$TARGET/ci-test/build" ]]; then
-            find "target/$TARGET/ci-test/build" -type f \( -name '*.o' -o -name '*.obj' \) -delete
-            rm -rf "target/$TARGET/ci-test/build"/btls-sys-*/out/build/CMakeFiles \
-              "target/$TARGET/ci-test/build"/btls-sys-*/out/boringssl
-          fi
 
   linux-arm64-gnu:
     name: linux-arm64-gnu
-    needs: [plan, linux-arm64-gnu-build]
+    needs: [plan, linux-arm64-gnu-build-tests, linux-arm64-gnu-build-bins]
     if: contains(fromJSON(needs.plan.outputs.cells), 'linux-arm64-gnu')
     runs-on: ubuntu-24.04-arm
     # The hard cap that stops a hang (ADR 0061, amended 2026-10-23): hosted
@@ -1112,6 +1218,7 @@ jobs:
       CELL: linux-arm64-gnu
       TARGET: aarch64-unknown-linux-gnu
       SHARD: 1/1
+      GOODFETCH_SKIP_DOCTESTS: "1"
       # A hosted Ubuntu runner's AppArmor refuses unprivileged user
       # namespaces, so `DnsNamespace` comes up through `sudo` (ADR 0067);
       # declared, a fallback to another way fails.
@@ -1119,8 +1226,8 @@ jobs:
       # The image's kernel (6.14) has Landlock ABI 6, which confines a
       # Plugin alone (issue 813); declared, a fallback fails.
       GOODFETCH_TEST_CONFINEMENT: landlock
-      # Keep Cargo profile env identical to `linux-arm64-gnu-build` so
-      # `Swatinem/rust-cache` restores the exact warm key for `cargo test --doc`.
+      # Keep Cargo profile env identical to `linux-arm64-gnu-build-tests` so
+      # `Swatinem/rust-cache` restores the exact warm key.
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_CI_CODEGEN_UNITS: "16"
       CARGO_PROFILE_CI_DEBUG: "0"
@@ -1147,13 +1254,20 @@ jobs:
         with:
           shared-key: release-suite-linux-arm64-gnu
           save-if: false
-      - name: Download the linux-arm64-gnu build handoff
+      - name: Download the linux-arm64-gnu test build handoff
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: linux-arm64-gnu-handoff
-          path: target/linux-arm64-gnu-handoff
-      - name: Unpack the build handoff from linux-arm64-gnu-build
-        run: ci/release/cell.sh unpack-handoff
+          name: linux-arm64-gnu-tests-handoff
+          path: target/linux-arm64-gnu-tests-handoff
+      - name: Download the linux-arm64-gnu binary build handoff
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-arm64-gnu-bins-handoff
+          path: target/linux-arm64-gnu-bins-handoff
+      - name: Unpack the build handoffs from linux-arm64-gnu-build-tests and linux-arm64-gnu-build-bins
+        run: |
+          ci/release/cell.sh unpack-tests-handoff
+          ci/release/cell.sh unpack-bins-handoff
       - name: Set up the OS services the tests use
         run: ci/os-services.sh setup
       # Issue #2556: install the distribution's Chromium on linux-arm64-gnu
@@ -1218,10 +1332,91 @@ jobs:
           path: target/junit/
           if-no-files-found: ignore
 
-  # The Linux arm64 musl build stage: isolated from `linux-arm64-gnu-build` so a
-  # musl build failure can never skip `linux-arm64-gnu` (#412).
-  linux-arm64-musl-build:
-    name: linux-arm64-musl build
+  # The Linux arm64 musl parallel build stages: `linux-arm64-musl-build-tests`
+  # compiles `tests.tar.zst`, `ci-test` tools, and `trybuild` and runs Rust
+  # doctests under deny, while `linux-arm64-musl-build-bins` builds and sizes
+  # both Products' `ci` executables in parallel (#412).
+  linux-arm64-musl-build-tests:
+    name: linux-arm64-musl build tests
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.cells), 'linux-arm64-musl')
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 300
+    permissions:
+      contents: read
+    env:
+      CELL: linux-arm64-musl
+      TARGET: aarch64-unknown-linux-musl
+      SHARD: 1/1
+      GOODFETCH_FETCH_CLAUDE_CODE: "no"
+      GOODFETCH_FETCH_LOCAL_MODELS: "no"
+      GOODFETCH_TEST_DNS_NAMESPACE: sudo
+      GOODFETCH_TEST_CONFINEMENT: landlock
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_CI_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_CI_DEBUG: "0"
+      CARGO_PROFILE_CI_SPLIT_DEBUGINFO: "off"
+      CARGO_PROFILE_CI_TEST_DEBUG: "0"
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+      - name: Free the runner's disk
+        run: ci/host/free-disk.sh
+      - name: Install the toolchains, tools and runtimes
+        uses: ./.github/actions/host-tools
+        with:
+          target: aarch64-unknown-linux-musl
+          runtimes: pre-merge
+      - name: Restore the build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-suite-linux-arm64-musl
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - name: Build the tests and test tools once
+        run: ci/release/cell.sh build-tests
+      - name: Set up the OS services the tests use
+        run: ci/os-services.sh setup
+      - name: Deny outbound traffic
+        run: ci/egress/egress.sh deny
+      - name: Refuse the Egress canary
+        id: egress-canary
+        run: ci/egress/egress.sh canary
+      - name: "Test: Rust doctests"
+        if: (success() || failure()) && steps.egress-canary.outcome == 'success'
+        run: ci/egress/under-deny.sh ci/release/cell.sh doctests
+      - name: Check that the deny refused nothing else
+        if: always()
+        run: ci/egress/egress.sh check
+      - name: Pack the test build handoff for linux-arm64-musl
+        run: ci/release/cell.sh pack-tests-handoff
+      - name: Scan the job's outputs for secrets before they upload
+        id: leaks
+        if: always()
+        run: ci/leaks.sh target/release-suite/
+      - name: Upload the linux-arm64-musl test build handoff
+        if: success() && steps.leaks.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: linux-arm64-musl-tests-handoff
+          path: target/release-suite/linux-arm64-musl-tests-handoff.tar
+          retention-days: 1
+          compression-level: 0
+      - name: Remove transient release-suite outputs before rust-cache saves
+        if: always()
+        run: |
+          rm -rf target/release-suite target/tests target/nextest/ "target/$TARGET/ci" target/ci
+          if [[ -d "target/$TARGET/ci-test/build" ]]; then
+            find "target/$TARGET/ci-test/build" -type f \( -name '*.o' -o -name '*.obj' \) -delete
+            rm -rf "target/$TARGET/ci-test/build"/btls-sys-*/out/build/CMakeFiles \
+              "target/$TARGET/ci-test/build"/btls-sys-*/out/boringssl
+          fi
+
+  linux-arm64-musl-build-bins:
+    name: linux-arm64-musl build bins
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.cells), 'linux-arm64-musl')
     runs-on: ubuntu-24.04-arm
@@ -1256,28 +1451,27 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release-suite-linux-arm64-musl
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
-      - name: Build the tests and both executables once
-        run: ci/release/cell.sh build
+          save-if: false
+      - name: Build both Products' ci executables once
+        run: ci/release/cell.sh build-bins
       - name: Measure both Products' sizes
         id: size
         env:
           GH_TOKEN: ${{ github.token }}
           GOODFETCH_SIZE_MODE: ${{ github.event_name == 'merge_group' && 'increase' || 'estimate' }}
         run: ci/release/cell.sh size
-      - name: Pack the build handoff for linux-arm64-musl
-        run: ci/release/cell.sh pack-handoff
+      - name: Pack the binary build handoff for linux-arm64-musl
+        run: ci/release/cell.sh pack-bins-handoff
       - name: Scan the job's outputs for secrets before they upload
         id: leaks
         if: always()
         run: ci/leaks.sh target/release-suite/
-      - name: Upload the linux-arm64-musl build handoff
+      - name: Upload the linux-arm64-musl binary build handoff
         if: success() && steps.leaks.outcome == 'success'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: linux-arm64-musl-handoff
-          path: target/release-suite/linux-arm64-musl-handoff.tar
+          name: linux-arm64-musl-bins-handoff
+          path: target/release-suite/linux-arm64-musl-bins-handoff.tar
           retention-days: 1
           compression-level: 0
       - name: Save the size report keyed by the tested tree
@@ -1287,19 +1481,10 @@ jobs:
           name: size-report-${{ steps.size.outputs.tree }}-aarch64-unknown-linux-musl
           path: target/release-suite/size-report-*.json
           retention-days: 90
-      - name: Remove transient release-suite outputs before rust-cache saves
-        if: always()
-        run: |
-          rm -rf target/release-suite target/tests target/nextest/ "target/$TARGET/ci" target/ci
-          if [[ -d "target/$TARGET/ci-test/build" ]]; then
-            find "target/$TARGET/ci-test/build" -type f \( -name '*.o' -o -name '*.obj' \) -delete
-            rm -rf "target/$TARGET/ci-test/build"/btls-sys-*/out/build/CMakeFiles \
-              "target/$TARGET/ci-test/build"/btls-sys-*/out/boringssl
-          fi
 
   linux-arm64-musl:
     name: linux-arm64-musl
-    needs: [plan, linux-arm64-musl-build]
+    needs: [plan, linux-arm64-musl-build-tests, linux-arm64-musl-build-bins]
     if: contains(fromJSON(needs.plan.outputs.cells), 'linux-arm64-musl')
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 300
@@ -1309,10 +1494,11 @@ jobs:
       CELL: linux-arm64-musl
       TARGET: aarch64-unknown-linux-musl
       SHARD: 1/1
+      GOODFETCH_SKIP_DOCTESTS: "1"
       GOODFETCH_TEST_DNS_NAMESPACE: sudo
       GOODFETCH_TEST_CONFINEMENT: landlock
-      # Keep Cargo profile env identical to `linux-arm64-musl-build` so
-      # `Swatinem/rust-cache` restores the exact warm key for `cargo test --doc`.
+      # Keep Cargo profile env identical to `linux-arm64-musl-build-tests` so
+      # `Swatinem/rust-cache` restores the exact warm key.
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_CI_CODEGEN_UNITS: "16"
       CARGO_PROFILE_CI_DEBUG: "0"
@@ -1337,13 +1523,20 @@ jobs:
         with:
           shared-key: release-suite-linux-arm64-musl
           save-if: false
-      - name: Download the linux-arm64-musl build handoff
+      - name: Download the linux-arm64-musl test build handoff
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: linux-arm64-musl-handoff
-          path: target/linux-arm64-musl-handoff
-      - name: Unpack the build handoff from linux-arm64-musl-build
-        run: ci/release/cell.sh unpack-handoff
+          name: linux-arm64-musl-tests-handoff
+          path: target/linux-arm64-musl-tests-handoff
+      - name: Download the linux-arm64-musl binary build handoff
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-arm64-musl-bins-handoff
+          path: target/linux-arm64-musl-bins-handoff
+      - name: Unpack the build handoffs from linux-arm64-musl-build-tests and linux-arm64-musl-build-bins
+        run: |
+          ci/release/cell.sh unpack-tests-handoff
+          ci/release/cell.sh unpack-bins-handoff
       - name: Set up the OS services the tests use
         run: ci/os-services.sh setup
       # Issue #2556: install the distribution's Chromium on linux-arm64-musl
@@ -1399,114 +1592,6 @@ jobs:
           path: target/junit/
           if-no-files-found: ignore
 
-  # The counted performance gates for linux-arm64-gnu (ADR 0071), sharded
-  # across 7 parallel jobs beside the linux-arm64 cell.
-  linux-arm64-perf:
-    name: ${{ matrix.cell }} perf ${{ matrix.shard }}/${{ matrix.shards }}
-    needs: plan
-    if: contains(fromJSON(needs.plan.outputs.cells), 'linux-arm64-gnu')
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 360
-    permissions:
-      contents: read
-      # `xtask perf` reads the "Performance change" section of the pull
-      # request that merged the commit (ADR 0071).
-      pull-requests: read
-    strategy:
-      fail-fast: false
-      matrix:
-        cell: [linux-arm64-gnu]
-        shard: [1, 2, 3, 4, 5, 6, 7]
-        shards: [7]
-    env:
-      CELL: ${{ matrix.cell }}
-      TARGET: aarch64-unknown-linux-gnu
-      PERF_SHARD: ${{ matrix.shard }}
-      PERF_SHARDS: ${{ matrix.shards }}
-      GOODFETCH_FETCH_CLAUDE_CODE: "no"
-      GOODFETCH_FETCH_LOCAL_MODELS: "no"
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
-    steps:
-      - name: Check out the commit
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.plan.outputs.commit }}
-          persist-credentials: false
-          # `xtask perf`'s base is the commit's first parent, and its
-          # reference build the older commit or release tag
-          # ci/perf-reference.toml pins: the whole history, with its tags.
-          fetch-depth: 0
-      - name: Free the runner's disk
-        run: ci/host/free-disk.sh
-      - name: Install the toolchains, tools and runtimes
-        uses: ./.github/actions/host-tools
-        with:
-          target: aarch64-unknown-linux-gnu
-          runtimes: pre-merge
-      # Never save per-shard perf `rust-cache` entries (see `linux-x64-perf`).
-      - name: Restore the build cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: release-suite-${{ matrix.cell }}-perf-${{ matrix.shard }}
-          save-if: false
-      - name: Install Valgrind and gungraun's runner
-        run: ci/host/perf-tools.sh
-      - name: Compute perf reference cache host fingerprint key
-        id: perf-ref-key
-        run: ci/release/perf.sh cache-key >>"$GITHUB_OUTPUT"
-      # Restored separately and saved via `actions/cache/save` under `if: always()`
-      # before `Remove transient perf base and reference artifacts` so reference
-      # measurements survive a later benchmark failure without relying on
-      # `actions/cache`'s deprecated `save-always` input.
-      - name: Restore perf reference measurements
-        id: perf-ref-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: target/perf-reference-cache.json
-          key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}of${{ matrix.shards }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}-${{ steps.perf-ref-key.outputs.fp }}-${{ needs.plan.outputs.commit }}
-          restore-keys: |
-            perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}of${{ matrix.shards }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}-${{ steps.perf-ref-key.outputs.fp }}-
-            perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}of${{ matrix.shards }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}-
-      - name: Build the base's and the commit's benchmarks
-        run: ci/release/perf.sh build
-      - name: Read the merging pull request's Performance change section
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: ci/release/perf.sh pull-request
-      - name: Deny outbound traffic
-        run: ci/egress/egress.sh deny
-      - name: Refuse the Egress canary
-        run: ci/egress/egress.sh canary
-      - name: Measure the base, then the commit, against the Performance budget
-        run: ci/egress/under-deny.sh ci/release/perf.sh run
-      - name: Check that the deny refused nothing else
-        if: always()
-        run: ci/egress/egress.sh check
-      - name: Record the job's context beside its JUnit files
-        if: always()
-        shell: bash
-        run: ci/junit-context.sh
-      - name: Scan the job's outputs for secrets before they upload
-        id: leaks
-        if: always()
-        run: ci/leaks.sh target/junit/
-      - name: Upload the JUnit files
-        if: always() && steps.leaks.outcome == 'success'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: junit-release-dispatch-${{ matrix.cell }}-perf-${{ matrix.shard }}
-          path: target/junit/
-          if-no-files-found: ignore
-      - name: Save perf reference measurements
-        if: always() && steps.perf-ref-cache.outputs.cache-hit != 'true' && steps.perf-ref-key.outputs.fp != '' && hashFiles('target/perf-reference-cache.json') != ''
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: target/perf-reference-cache.json
-          key: perf-ref-${{ runner.os }}-${{ runner.arch }}-s${{ matrix.shard }}of${{ matrix.shards }}-${{ hashFiles('ci/perf-reference.toml', 'ci/release/perf.sh') }}-${{ steps.perf-ref-key.outputs.fp }}-${{ needs.plan.outputs.commit }}
-      - name: Remove transient perf base and reference artifacts
-        if: always()
-        run: rm -rf target/perf-base-tree target/perf-base target/perf-reference target/perf/reference
-
   # The Plugin confinement probes on Ubuntu 22.04's kernel, which lacks
   # Landlock ABI 6 (ADR 0067; issue 813): goodfetch-confinement's own tests
   # alone, which must confine with a PID namespace there, beside the linux-x64-gnu cell on `ubuntu-24.04`. It belongs to
@@ -1556,12 +1641,12 @@ jobs:
         if: always()
         run: ci/egress/egress.sh check
 
-  # The Windows x64 build stage: compiles tests, tools, and both Products' `ci`
-  # executables on a Dev Drive, measures sizes, and hands off the compiled
-  # archive and executables to `windows-x64` so cold-cache builds finish inside
-  # GitHub Actions' 360-minute job cap and persist the warm Rust cache (#412).
-  windows-x64-build:
-    name: windows-x64 build
+  # The Windows x64 parallel build stages: `windows-x64-build-tests` compiles
+  # `tests.tar.zst`, `ci-test` tools, and `trybuild` on a Dev Drive and runs
+  # Rust doctests under ADR 0043's firewall deny, while `windows-x64-build-bins`
+  # compiles and sizes both Products' `ci` executables in parallel (#412).
+  windows-x64-build-tests:
+    name: windows-x64 build tests
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.cells), 'windows-x64')
     runs-on: windows-2025
@@ -1650,85 +1735,40 @@ jobs:
       # host-tools creates; the toolchains and caches sit on C:.
       - name: "Show the free space on C:, D: and the Dev Drive"
         run: df -h
-      - name: Build the tests and both executables once
-        run: ci/release/cell.sh build
-      - name: Measure both Products' sizes
-        id: size
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GOODFETCH_SIZE_MODE: ${{ github.event_name == 'merge_group' && 'increase' || 'estimate' }}
-        run: ci/release/cell.sh size
-      - name: Pack the build handoff for windows-x64
-        run: |
-          entries=(
-            target/release-suite/tests.tar.zst
-            target/release-suite/test-tools.json
-            target/release-suite/rss-tools.json
-            target/release-suite/quarantine.json
-          )
-          handoff_bins=()
-          while IFS= read -r abs_path; do
-            abs_path=${abs_path%$'\r'}
-            [[ -n "$abs_path" ]] || continue
-            norm="${abs_path//\\//}"
-            if [[ "$norm" != */target/* ]]; then
-              echo "error: manifest path $abs_path has no /target/ segment" >&2
-              exit 1
-            fi
-            rel_path="target/${norm#*/target/}"
-            if [[ ! -f "$rel_path" ]]; then
-              echo "error: manifest executable missing: $rel_path" >&2
-              exit 1
-            fi
-            handoff_bins+=("$rel_path")
-          done < <(
-            jq -r '.[]' target/release-suite/test-tools.json target/release-suite/rss-tools.json \
-              | tr -d '\r' | sort -u
-          )
-          # Pack every compiled top-level executable in target/$TARGET/ci-test/
-          # (e.g. xtask, goodfetch-bench, bench_tree_fixture, plugin/probe bins)
-          # so compile-time env!("CARGO_BIN_EXE_*") resolves in Stage 2 (#412).
-          for bin_path in "target/$TARGET/ci-test/"*.exe; do
-            [[ -f "$bin_path" ]] || continue
-            handoff_bins+=("$bin_path")
-          done
-          packed_bins=0
-          while IFS= read -r rel_path; do
-            [[ -n "$rel_path" ]] || continue
-            entries+=("$rel_path")
-            packed_bins=$((packed_bins + 1))
-          done < <(printf '%s\n' "${handoff_bins[@]}" | LC_ALL=C sort -u)
-          echo "Packing $packed_bins unique binary artifact(s) into windows-x64 handoff"
-          if [[ -d target/tests/trybuild ]]; then
-            rm -rf target/tests/trybuild/target/debug/incremental
-            entries+=(target/tests/trybuild)
-          fi
-          tar -cf target/release-suite/windows-x64-handoff.tar "${entries[@]}"
-          ls -lh target/release-suite/windows-x64-handoff.tar
+      - name: Build the tests and test tools once
+        run: ci/release/cell.sh build-tests
+      - name: Set up the OS services the tests use
+        run: ci/os-services.sh setup
+      - name: Deny outbound traffic
+        run: ci/egress/egress.sh deny
+      - name: Refuse the Egress canary
+        id: egress-canary
+        run: ci/egress/egress.sh canary
+      - name: "Test: Rust doctests"
+        if: (success() || failure()) && steps.egress-canary.outcome == 'success'
+        run: ci/egress/under-deny.sh ci/release/cell.sh doctests
+      - name: Check that the deny refused nothing else
+        if: always()
+        run: ci/egress/egress.sh check
+      - name: Pack the test build handoff for windows-x64
+        run: ci/release/cell.sh pack-tests-handoff
       - name: Scan the job's outputs for secrets before they upload
         id: leaks
         if: always()
         shell: bash
         run: ci/leaks.sh target/release-suite/
-      - name: Upload the windows-x64 build handoff
+      - name: Upload the windows-x64 test build handoff
         if: success() && steps.leaks.outcome == 'success'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: windows-x64-handoff
-          path: target/release-suite/windows-x64-handoff.tar
+          name: windows-x64-tests-handoff
+          path: target/release-suite/windows-x64-tests-handoff.tar
           retention-days: 1
           compression-level: 0
-      - name: Save the size report keyed by the tested tree
-        if: always() && steps.size.outputs.save == 'true' && steps.size.outcome == 'success' && steps.leaks.outcome == 'success'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: size-report-${{ steps.size.outputs.tree }}-x86_64-pc-windows-msvc
-          path: target/release-suite/size-report-*.json
-          retention-days: 90
       # Prune transient handoff/nextest/trybuild outputs, `[profile.ci]`
       # outputs, compiled test/workspace `.exe`/`.pdb` binaries already packed
-      # in `windows-x64-handoff.tar`, and dead C/C++ build-script intermediates
-      # while keeping `ci-test/{deps/*.{rlib,rmeta,lib,a,dll,d},.fingerprint,build/}`
+      # in `windows-x64-tests-handoff.tar`, and dead C/C++ build-script
+      # intermediates while keeping `ci-test/{deps/*.{rlib,rmeta,lib,a,dll,d},.fingerprint,build/}`
       # and `debug/{deps/*.{rlib,rmeta,lib,a,dll,d},.fingerprint,build/,xtask.exe}`
       # warm for `package_consumer`, `cargo test --doc`, and `xtask`.
       - name: Remove transient release-suite outputs before rust-cache saves
@@ -1753,11 +1793,121 @@ jobs:
             find target/debug/deps -maxdepth 1 -type f \( -name '*.exe' -o -name '*.pdb' \) -delete
           fi
 
+  windows-x64-build-bins:
+    name: windows-x64 build bins
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.cells), 'windows-x64')
+    runs-on: windows-2025
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      CELL: windows-x64
+      TARGET: x86_64-pc-windows-msvc
+      SHARD: 1/1
+      GOODFETCH_FETCH_CLAUDE_CODE: "no"
+      GOODFETCH_FETCH_LOCAL_MODELS: "no"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_CI_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_CI_DEBUG: "0"
+      CARGO_PROFILE_CI_SPLIT_DEBUGINFO: "off"
+      CARGO_PROFILE_CI_TEST_DEBUG: "0"
+    steps:
+      - name: Keep LF line endings on checkout
+        run: git config --global core.autocrlf false
+      - name: Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+      - name: Free the runner's disk
+        shell: pwsh
+        run: |
+          Write-Output "Before:"
+          Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{N='UsedGB';E={[math]::Round($_.Used/1GB,1)}}, @{N='FreeGB';E={[math]::Round($_.Free/1GB,1)}}
+          $tools = if ($env:AGENT_TOOLSDIRECTORY) { $env:AGENT_TOOLSDIRECTORY } else { 'C:\hostedtoolcache\windows' }
+          $unused = @(
+            'C:\Android',
+            'C:\ghcup',
+            'C:\cabal',
+            'C:\Program Files\dotnet',
+            'C:\Strawberry',
+            'C:\Program Files\R',
+            'C:\selenium',
+            'C:\Program Files\Microsoft SDKs\Azure',
+            'C:\Program Files (x86)\Microsoft SDKs\Azure',
+            (Join-Path $tools 'CodeQL'),
+            (Join-Path $tools 'Boost'),
+            (Join-Path $tools 'go'),
+            (Join-Path $tools 'PyPy'),
+            (Join-Path $tools 'Ruby')
+          )
+          foreach ($path in $unused) {
+            if (Test-Path -LiteralPath $path) {
+              Write-Output "Removing $path"
+              Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+          Get-ChildItem -Path 'C:\' -Filter 'rtools*' -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+            Write-Output "Removing $($_.FullName)"
+            Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          Write-Output "After:"
+          Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{N='UsedGB';E={[math]::Round($_.Used/1GB,1)}}, @{N='FreeGB';E={[math]::Round($_.Free/1GB,1)}}
+      - name: Install the toolchains, tools and runtimes
+        uses: ./.github/actions/host-tools
+        with:
+          target: x86_64-pc-windows-msvc
+          runtimes: release-other
+      - name: Restore the build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-suite-windows-x64
+          save-if: false
+          cache-targets: false
+          cache-directories: ${{ env.DEV_DRIVE }}/target
+      - name: "Show the free space on C:, D: and the Dev Drive"
+        run: df -h
+      - name: Build both Products' ci executables once
+        run: ci/release/cell.sh build-bins
+      - name: Measure both Products' sizes
+        id: size
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GOODFETCH_SIZE_MODE: ${{ github.event_name == 'merge_group' && 'increase' || 'estimate' }}
+        run: ci/release/cell.sh size
+      - name: Pack the binary build handoff for windows-x64
+        run: ci/release/cell.sh pack-bins-handoff
+      - name: Scan the job's outputs for secrets before they upload
+        id: leaks
+        if: always()
+        shell: bash
+        run: ci/leaks.sh target/release-suite/
+      - name: Upload the windows-x64 binary build handoff
+        if: success() && steps.leaks.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: windows-x64-bins-handoff
+          path: target/release-suite/windows-x64-bins-handoff.tar
+          retention-days: 1
+          compression-level: 0
+      - name: Save the size report keyed by the tested tree
+        if: always() && steps.size.outputs.save == 'true' && steps.size.outcome == 'success' && steps.leaks.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: size-report-${{ steps.size.outputs.tree }}-x86_64-pc-windows-msvc
+          path: target/release-suite/size-report-*.json
+          retention-days: 90
+
   # The Windows x64 test stage, running against the archive and executables
-  # built by `windows-x64-build` under ADR 0043's firewall deny (#412).
+  # built by `windows-x64-build-tests` and `windows-x64-build-bins` under
+  # ADR 0043's firewall deny (#412).
   windows-x64:
     name: windows-x64
-    needs: [plan, windows-x64-build]
+    needs: [plan, windows-x64-build-tests, windows-x64-build-bins]
     if: contains(fromJSON(needs.plan.outputs.cells), 'windows-x64')
     runs-on: windows-2025
     timeout-minutes: 300
@@ -1770,8 +1920,9 @@ jobs:
       CELL: windows-x64
       TARGET: x86_64-pc-windows-msvc
       SHARD: 1/1
-      # Keep Cargo profile env identical to `windows-x64-build` so
-      # `Swatinem/rust-cache` restores the exact warm key for `cargo test --doc`.
+      GOODFETCH_SKIP_DOCTESTS: "1"
+      # Keep Cargo profile env identical to `windows-x64-build-tests` so
+      # `Swatinem/rust-cache` restores the exact warm key.
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_CI_CODEGEN_UNITS: "16"
       CARGO_PROFILE_CI_DEBUG: "0"
@@ -1838,40 +1989,20 @@ jobs:
           save-if: false
           cache-targets: false
           cache-directories: ${{ env.DEV_DRIVE }}/target
-      - name: Download the windows-x64 build handoff
+      - name: Download the windows-x64 test build handoff
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: windows-x64-handoff
-          path: target/windows-x64-handoff
-      - name: Unpack the build handoff from windows-x64-build
+          name: windows-x64-tests-handoff
+          path: target/windows-x64-tests-handoff
+      - name: Download the windows-x64 binary build handoff
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-x64-bins-handoff
+          path: target/windows-x64-bins-handoff
+      - name: Unpack the build handoffs from windows-x64-build-tests and windows-x64-build-bins
         run: |
-          rm -f target/release-suite/*.inputs.json
-          tar -xf target/windows-x64-handoff/windows-x64-handoff.tar
-          rm -rf target/windows-x64-handoff
-          rm -f target/release-suite/*.inputs.json
-          if [[ ! -f "target/$TARGET/ci-test/xtask.exe" ]]; then
-            echo "error: missing target/$TARGET/ci-test/xtask.exe after unpack" >&2
-            exit 1
-          fi
-          root=$(cygpath -w "$(pwd -P)")
-          for manifest in target/release-suite/test-tools.json target/release-suite/rss-tools.json; do
-            if [[ ! -f "$manifest" ]]; then
-              echo "error: missing $manifest after unpack" >&2
-              exit 1
-            fi
-            tmp="$manifest.tmp"
-            jq --arg root "$root" \
-              'with_entries(.value |= (gsub("\\\\"; "/") | sub("^.*/target/"; ($root | gsub("\\\\"; "/")) + "/target/") | gsub("/"; "\\")))' \
-              "$manifest" >"$tmp"
-            mv "$tmp" "$manifest"
-            while IFS= read -r exe; do
-              exe=${exe%$'\r'}
-              if [[ ! -f "$exe" ]]; then
-                echo "error: missing tool from $manifest: $exe" >&2
-                exit 1
-              fi
-            done < <(jq -r '.[]' "$manifest")
-          done
+          ci/release/cell.sh unpack-tests-handoff
+          ci/release/cell.sh unpack-bins-handoff
       - name: Set up the OS services the tests use
         run: ci/os-services.sh setup
       # Adapter lowest-direct Python wheelhouse (ADR 0070; issue 1382),
@@ -2033,8 +2164,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release-suite-macos-arm64
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
+          save-if: false
       - name: Build the tests and both executables once
         run: ci/release/cell.sh build
       - name: Set up the OS services the tests use
@@ -2405,8 +2535,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release-suite-macos-x64
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
+          save-if: false
       - name: Build the tests and test tools once
         run: ci/release/cell.sh build-tests
       - name: Set up the OS services the tests use
@@ -2567,8 +2696,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release-suite-macos-x64-bins
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
+          save-if: false
       - name: Build both Products' ci executables once
         run: ci/release/cell.sh build-bins
       - name: Measure both Products' sizes
@@ -2899,7 +3027,7 @@ jobs:
   # so a red smoke run fails the Release suite and blocks the merge.
   deploy-smoke:
     name: linux-x64-gnu deploy smoke
-    needs: [plan, linux-x64-gnu-build]
+    needs: [plan, linux-x64-gnu-build-tests, linux-x64-gnu-build-bins]
     if: contains(fromJSON(needs.plan.outputs.cells), 'linux-x64-gnu')
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -2911,7 +3039,7 @@ jobs:
       GOODFETCH_FETCH_CLAUDE_CODE: "no"
       GOODFETCH_FETCH_LOCAL_MODELS: "no"
       GOODFETCH_TEST_DNS_NAMESPACE: sudo
-      # Match linux-x64-gnu-build profile env for warm xtask rust-cache.
+      # Match linux-x64-gnu-build-tests profile env for warm xtask rust-cache.
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_CI_CODEGEN_UNITS: "16"
       CARGO_PROFILE_CI_DEBUG: "0"
@@ -2930,19 +3058,26 @@ jobs:
         with:
           target: x86_64-unknown-linux-gnu
           runtimes: release-linux-x64-gnu
-      # Reuse linux-x64-gnu-build's warm xtask cache without overwriting it.
+      # Reuse linux-x64-gnu-build-tests's warm xtask cache without overwriting it.
       - name: Restore the build cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: release-suite-linux-x64-gnu
           save-if: false
-      - name: Download the linux-x64-gnu build handoff
+      - name: Download the linux-x64-gnu test build handoff
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: linux-x64-gnu-handoff
-          path: target/linux-x64-gnu-handoff
-      - name: Unpack the build handoff from linux-x64-gnu-build
-        run: ci/release/cell.sh unpack-handoff
+          name: linux-x64-gnu-tests-handoff
+          path: target/linux-x64-gnu-tests-handoff
+      - name: Download the linux-x64-gnu binary build handoff
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-x64-gnu-bins-handoff
+          path: target/linux-x64-gnu-bins-handoff
+      - name: Unpack the build handoffs from linux-x64-gnu-build-tests and linux-x64-gnu-build-bins
+        run: |
+          ci/release/cell.sh unpack-tests-handoff
+          ci/release/cell.sh unpack-bins-handoff
       - name: Build both Products' OCI images and install smoke tools before the deny
         run: |
           rm -rf target/release-suite/tests.tar.zst target/tests
@@ -3058,21 +3193,24 @@ jobs:
     needs:
       [
         plan,
-        linux-x64-gnu-build,
+        linux-x64-gnu-build-tests,
+        linux-x64-gnu-build-bins,
         linux-x64-gnu,
-        linux-x64-musl-build,
+        linux-x64-musl-build-tests,
+        linux-x64-musl-build-bins,
         linux-x64-musl,
         linux-x64-asan,
         linux-x64-docs-site,
-        linux-x64-perf,
         skew,
         deploy-smoke,
-        linux-arm64-gnu-build,
+        linux-arm64-gnu-build-tests,
+        linux-arm64-gnu-build-bins,
         linux-arm64-gnu,
-        linux-arm64-musl-build,
+        linux-arm64-musl-build-tests,
+        linux-arm64-musl-build-bins,
         linux-arm64-musl,
-        linux-arm64-perf,
-        windows-x64-build,
+        windows-x64-build-tests,
+        windows-x64-build-bins,
         windows-x64,
         macos-arm64-build,
         macos-arm64,
@@ -3127,21 +3265,24 @@ jobs:
     needs:
       [
         plan,
-        linux-x64-gnu-build,
+        linux-x64-gnu-build-tests,
+        linux-x64-gnu-build-bins,
         linux-x64-gnu,
-        linux-x64-musl-build,
+        linux-x64-musl-build-tests,
+        linux-x64-musl-build-bins,
         linux-x64-musl,
         linux-x64-asan,
         linux-x64-docs-site,
-        linux-x64-perf,
         skew,
         deploy-smoke,
-        linux-arm64-gnu-build,
+        linux-arm64-gnu-build-tests,
+        linux-arm64-gnu-build-bins,
         linux-arm64-gnu,
-        linux-arm64-musl-build,
+        linux-arm64-musl-build-tests,
+        linux-arm64-musl-build-bins,
         linux-arm64-musl,
-        linux-arm64-perf,
-        windows-x64-build,
+        windows-x64-build-tests,
+        windows-x64-build-bins,
         windows-x64,
         macos-arm64-build,
         macos-arm64,

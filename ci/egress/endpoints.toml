@@ -65,16 +65,22 @@ reason = "It builds both Products' ci executables on Linux x64 to estimate sizes
 # namespace the pinned Playwright image's container shares (ci/egress/egress.sh,
 # ci/hosted/visual.sh). The macOS cells run outside the deny (ADR 0043's
 # amendment of 2026-11-22).
+[[deny]]
+job = "release-suite.yml#linux-x64-gnu-build-tests"
+
 [[outside]]
-job = "release-suite.yml#linux-x64-gnu-build"
-reason = "Builds and sizes the linux-x64-gnu test archive and executables on ubuntu-24.04 without running product tests, splitting cold builds from the 300m linux-x64-gnu test job (#412)."
+job = "release-suite.yml#linux-x64-gnu-build-bins"
+reason = "Builds and sizes both Products' linux-x64-gnu ci executables on ubuntu-24.04 without running product tests, parallelizing cold builds with linux-x64-gnu-build-tests (#412)."
 
 [[deny]]
 job = "release-suite.yml#linux-x64-gnu"
 
+[[deny]]
+job = "release-suite.yml#linux-x64-musl-build-tests"
+
 [[outside]]
-job = "release-suite.yml#linux-x64-musl-build"
-reason = "Builds and sizes the linux-x64-musl test archive and executables on ubuntu-24.04 without running product tests, splitting cold builds from the 300m linux-x64-musl test job (#412)."
+job = "release-suite.yml#linux-x64-musl-build-bins"
+reason = "Builds and sizes both Products' linux-x64-musl ci executables on ubuntu-24.04 without running product tests, parallelizing cold builds with linux-x64-musl-build-tests (#412)."
 
 [[deny]]
 job = "release-suite.yml#linux-x64-musl"
@@ -86,40 +92,50 @@ job = "release-suite.yml#linux-x64-asan"
 job = "release-suite.yml#linux-x64-docs-site"
 
 [[deny]]
-job = "release-suite.yml#linux-x64-perf"
-
-[[deny]]
 job = "release-suite.yml#skew"
 
 [[deny]]
 job = "release-suite.yml#deploy-smoke"
 
+[[deny]]
+job = "release-suite.yml#linux-arm64-gnu-build-tests"
+
 [[outside]]
-job = "release-suite.yml#linux-arm64-gnu-build"
-reason = "Builds and sizes the linux-arm64-gnu test archive and executables on ubuntu-24.04-arm without running product tests, splitting cold builds from the 300m linux-arm64-gnu test job (#412)."
+job = "release-suite.yml#linux-arm64-gnu-build-bins"
+reason = "Builds and sizes both Products' linux-arm64-gnu ci executables on ubuntu-24.04-arm without running product tests, parallelizing cold builds with linux-arm64-gnu-build-tests (#412)."
 
 [[deny]]
 job = "release-suite.yml#linux-arm64-gnu"
 
+[[deny]]
+job = "release-suite.yml#linux-arm64-musl-build-tests"
+
 [[outside]]
-job = "release-suite.yml#linux-arm64-musl-build"
-reason = "Builds and sizes the linux-arm64-musl test archive and executables on ubuntu-24.04-arm without running product tests, splitting cold builds from the 300m linux-arm64-musl test job (#412)."
+job = "release-suite.yml#linux-arm64-musl-build-bins"
+reason = "Builds and sizes both Products' linux-arm64-musl ci executables on ubuntu-24.04-arm without running product tests, parallelizing cold builds with linux-arm64-musl-build-tests (#412)."
 
 [[deny]]
 job = "release-suite.yml#linux-arm64-musl"
 
 [[deny]]
-job = "release-suite.yml#linux-arm64-perf"
-
-[[deny]]
 job = "release-suite.yml#confinement-22-04"
 
+[[deny]]
+job = "release-suite.yml#windows-x64-build-tests"
+
 [[outside]]
-job = "release-suite.yml#windows-x64-build"
-reason = "Builds and sizes the windows-x64 test archive and executables on windows-2025 without running product tests, splitting cold builds from the 300m windows-x64 test job (#412)."
+job = "release-suite.yml#windows-x64-build-bins"
+reason = "Builds and sizes both Products' windows-x64 ci executables on windows-2025 without running product tests, parallelizing cold builds with windows-x64-build-tests (#412)."
 
 [[deny]]
 job = "release-suite.yml#windows-x64"
+
+# On-demand counted performance gates (ADR 0071), decoupled from release-suite.yml.
+[[deny]]
+job = "release-perf.yml#linux-x64-perf"
+
+[[deny]]
+job = "release-perf.yml#linux-arm64-perf"
 
 [[outside]]
 job = "release-suite.yml#macos-arm64-build"

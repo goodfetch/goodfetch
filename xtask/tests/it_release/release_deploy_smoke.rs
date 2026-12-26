@@ -188,7 +188,25 @@ fn release_suite_wires_deploy_smoke_under_deny_and_covers_cloud_run_and_browser_
     let job_start = release_suite
         .find("\n  deploy-smoke:")
         .expect("deploy-smoke job in release-suite.yml");
-    let job_block = &release_suite[job_start..release_suite.len().min(job_start + 5000)];
+    let rest = &release_suite[job_start + 1..];
+    let job_end = rest[1..]
+        .find("\n  ")
+        .and_then(|offset| {
+            // Find the next top-level job declaration (2-space indent + identifier + ':').
+            rest[1..]
+                .match_indices("\n  ")
+                .find(|&(idx, _)| {
+                    let line = rest[1 + idx + 3..].lines().next().unwrap_or("");
+                    !line.is_empty()
+                        && !line.starts_with('#')
+                        && !line.starts_with(' ')
+                        && line.ends_with(':')
+                })
+                .map(|(idx, _)| 1 + idx)
+                .or(Some(offset))
+        })
+        .unwrap_or(rest.len());
+    let job_block = &rest[..job_end];
     assert!(
         job_block.contains("name: linux-x64-gnu deploy smoke"),
         "job name must belong to linux-x64-gnu cell for Release suite verdict"

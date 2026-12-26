@@ -852,6 +852,9 @@ pub(super) struct PageState {
     /// `clear_on_close`) so any in-flight `route.fetch` ends promptly with
     /// `closed`.
     pub(super) closed: tokio_util::sync::CancellationToken,
+    /// How many of this page's requests (its out-of-process frames' included)
+    /// currently wait on a route handler (ADR 0085).
+    pub(super) routed: Arc<watch::Sender<usize>>,
 }
 
 /// Maximum main-frame navigation observation entries kept on [`PageState`]
@@ -988,6 +991,7 @@ fn worker_page_state(
         ),
         suppress_favicon: false,
         closed: tokio_util::sync::CancellationToken::new(),
+        routed: Arc::new(watch::Sender::new(0)),
     })
 }
 
@@ -1999,8 +2003,7 @@ impl Interception {
         };
         self.configure_workers(resolved, own, session, driver, run, rules.clone())
             .await?;
-        let routed = Arc::new(watch::Sender::new(0));
-        let answers = self.shared.counting_answers(Arc::clone(&routed));
+        let answers = self.shared.counting_answers(Arc::clone(&state.routed));
         let run = &run.of_page(page_tasks);
         let wiring = ChildWiring {
             state: &state,
@@ -2040,7 +2043,7 @@ impl Interception {
             page,
             clean_up,
             children,
-            routed: routed.subscribe(),
+            routed: state.routed.subscribe(),
         })
     }
 
@@ -2169,6 +2172,7 @@ impl Interception {
             ),
             suppress_favicon: session.suppress_favicon,
             closed: tokio_util::sync::CancellationToken::new(),
+            routed: Arc::new(watch::Sender::new(0)),
         });
         (state, session.lookups.clone())
     }
@@ -2514,6 +2518,12 @@ impl PageInterception {
     /// Its page's side of the interception, until it closed.
     fn held(&self) -> Option<&Arc<PageState>> {
         (!self.state.routes.is_closed()).then_some(&self.state)
+    }
+
+    /// How many of this page's requests (its out-of-process frames' included)
+    /// currently wait on a route handler (ADR 0085).
+    pub(crate) fn routed(&self) -> watch::Receiver<usize> {
+        self.state.routed.subscribe()
     }
 
     /// Enables CDP `Fetch` on this page if it was deferred for a clean relayed

@@ -11,9 +11,10 @@ use goodfetch_protocol::page::Locator;
 use super::check::{self, CheckExtras, DRAG_SOURCE_EVENTS, Seen, Step, Target};
 use super::{
     Acted, ActionBudget, Asked, CheckOutcome, CheckTiming, DisarmOutcome, DispatchTracker,
-    HeldPointer, PendingDisarm, PendingSettle, Request, ResolvedOutcome, SLICE, asked_of,
-    at_deadline, check_once, deadline_error, landed, lift_hiding, lift_hiding_for, mismatched,
-    post_dispatch_error, resolve_landed, settled, uncertain_at, uncertain_error,
+    HeldPointer, PendingDisarm, PendingSettle, Request, ResolvedOutcome, RoutedYield, SLICE,
+    asked_of, at_deadline, check_once, check_slice, deadline_error, landed, lift_hiding,
+    lift_hiding_for, mismatched, post_dispatch_error, resolve_landed, settled, uncertain_at,
+    uncertain_error, yield_if_routed,
 };
 use crate::cdp::CdpPage;
 use crate::cdp::driver::PageDriver;
@@ -49,9 +50,27 @@ pub(super) async fn run(
     let cdp = CdpPage::of(page);
 
     // Phase 1: wait for source to be ready and press left button down on it.
+    let mut routed = request.owner.interception().routed();
+    let mut should_yield = false;
     let mut last_source = Seen::waiting(Step::Attached, "the drag source was not checked yet");
     let mut answered_source = false;
     let (sx, sy, mut held) = loop {
+        if should_yield {
+            turn = match yield_if_routed(
+                page,
+                request,
+                turn,
+                &mut routed,
+                budget,
+                &mut last_source,
+                tracker,
+            )
+            .await?
+            {
+                RoutedYield::Kept(turn) | RoutedYield::Yielded(turn) => turn,
+            };
+        }
+        should_yield = true;
         if budget
             .run_before_deadline(turn.lend_pointer())
             .await
@@ -63,7 +82,7 @@ pub(super) async fn run(
         if remaining.is_zero() {
             return Err(deadline_error(request, last_source, budget.spent()));
         }
-        let slice = remaining.min(SLICE);
+        let slice = remaining.min(check_slice(&routed));
         let argument = check::argument(
             Target::Locator(
                 request.locator.selector,

@@ -3774,6 +3774,17 @@ async fn with_warc_capture_and_deferred_transport_avoid_double_wrapping() {
     replaced_tier.fetch_hop(&hop, &clock).await.unwrap();
     assert_eq!(all_capture.take().len(), 0);
     assert_eq!(replacement.take().len(), 1);
+
+    // Narrowing All to Documents removes the previous tap on ordinary hops.
+    // A secret-bearing document bypasses that transport and is captured once.
+    let narrowed = all_tier.with_warc_capture(docs_capture.clone());
+    narrowed.fetch_hop(&hop, &clock).await.unwrap();
+    assert_eq!(all_capture.take().len(), 0);
+    assert_eq!(docs_capture.take().len(), 0);
+    let secret = narrowed.secret_hop_transport(&narrowed.engine_transport());
+    fetch(secret.as_ref(), &hop, &bounds, &clock).await.unwrap();
+    assert_eq!(all_capture.take().len(), 0);
+    assert_eq!(docs_capture.take().len(), 1);
 }
 
 /// Answers TCP DNS `A` queries over `listener` with `127.0.0.1` and empty

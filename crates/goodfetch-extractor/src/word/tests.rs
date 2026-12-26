@@ -204,6 +204,97 @@ fn word_docx_parses_headings_tables_metadata_footnotes_and_ignores_external_rels
     );
 }
 
+#[rstest::rstest]
+#[case::docx(
+    WordFormat::Docx,
+    "word/document.xml",
+    "document",
+    "<tbl><tr><tc>",
+    "</tc></tr></tbl>"
+)]
+#[case::odt(
+    WordFormat::Odt,
+    "content.xml",
+    "text",
+    "<table><table-row><table-cell>",
+    "</table-cell></table-row></table>"
+)]
+fn accepts_32_nested_word_tables_and_rejects_the_next(
+    #[case] format: WordFormat,
+    #[case] member: &str,
+    #[case] outer: &str,
+    #[case] row: &str,
+    #[case] end: &str,
+) {
+    let parse = |depth| {
+        let xml = format!(
+            "<{outer}>{}{}</{outer}>",
+            row.repeat(depth),
+            end.repeat(depth)
+        );
+        parse_word_document(
+            &build_zip(&[(member, xml.as_bytes())]),
+            format,
+            ExpansionLimits::default(),
+            None,
+            None,
+            &default_work(),
+        )
+    };
+    parse(32).expect("the last permitted table");
+    assert!(matches!(
+        parse(33),
+        Err(ConvertError::Invalid {
+            reason: ConvertInvalidReason::LimitExceeded,
+            ..
+        })
+    ));
+}
+
+const DOCX_NESTED: &[u8] =
+    br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body><w:tbl><w:tr><w:tc>
+        <w:p><w:pPr><w:outlineLvl w:val="1"/></w:pPr><w:r><w:t> Before </w:t></w:r></w:p>
+        <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Inner</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+        <w:p><w:r><w:t>  </w:t></w:r></w:p>
+        <w:p><w:r><w:t>After</w:t><w:br/><w:t>break</w:t></w:r></w:p>
+      </w:tc></w:tr></w:tbl>
+      <w:p><w:r><w:t>Outside</w:t></w:r></w:p></w:body></w:document>"#;
+const ODT_NESTED: &[u8] = br#"<office:text xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+      xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+      xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0">
+      <table:table><table:table-row><table:table-cell>
+        <text:h text:outline-level="2"> Before </text:h>
+        <table:table><table:table-row><table:table-cell><text:p>Inner</text:p></table:table-cell></table:table-row></table:table>
+        <text:p>  </text:p>
+        <text:p>After<text:line-break/>break</text:p>
+      </table:table-cell></table:table-row></table:table>
+      <text:p>Outside</text:p></office:text>"#;
+
+#[rstest::rstest]
+#[case::docx(WordFormat::Docx, "word/document.xml", DOCX_NESTED)]
+#[case::odt(WordFormat::Odt, "content.xml", ODT_NESTED)]
+fn headings_in_cells_stay_in_their_table_across_nested_tables(
+    #[case] format: WordFormat,
+    #[case] member: &str,
+    #[case] xml: &[u8],
+) {
+    let parsed = parse_word_document(
+        &build_zip(&[(member, xml)]),
+        format,
+        ExpansionLimits::default(),
+        None,
+        None,
+        &default_work(),
+    )
+    .expect("parse nested tables");
+    assert!(parsed.headings.is_empty());
+    assert_eq!(parsed.tables.len(), 2);
+    assert_eq!(parsed.tables[0].body_rows, vec![vec!["Before After break"]]);
+    assert_eq!(parsed.tables[1].body_rows, vec![vec!["Inner"]]);
+    assert!(parsed.text.ends_with("Outside"));
+}
+
 #[test]
 fn word_docx_decodes_windows1252_xml_declaration() {
     let xml = b"<?xml version=\"1.0\" encoding=\"windows-1252\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>Caf\xe9</w:t></w:r></w:p></w:body></w:document>";

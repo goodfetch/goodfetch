@@ -22,6 +22,9 @@ use super::{ParsedWordDocument, WordHeading};
 /// Maximum XML element nesting depth accepted inside `.docx` and `.odt` parts.
 pub(super) const MAX_XML_DEPTH: usize = 256;
 
+/// Maximum number of open tables inside a DOCX or ODT part.
+pub(super) const MAX_TABLE_NESTING: usize = 32;
+
 /// Maximum extracted text+Markdown output budget per word-processing document (16 MiB).
 const MAX_WORD_OUTPUT_BYTES: usize = DEFAULT_MAX_MEMBER_BYTES;
 
@@ -115,7 +118,7 @@ impl WordDocumentBuilder {
         }
     }
 
-    pub(super) fn push_heading(&mut self, level: u8, raw_text: &str) -> Result<(), ConvertError> {
+    fn push_heading(&mut self, level: u8, raw_text: &str) -> Result<(), ConvertError> {
         let clean = collapsed(raw_text);
         if clean.is_empty() {
             return Ok(());
@@ -129,7 +132,14 @@ impl WordDocumentBuilder {
         Ok(())
     }
 
-    pub(super) fn push_paragraph(&mut self, raw_text: &str) -> Result<(), ConvertError> {
+    pub(super) fn push_paragraph(
+        &mut self,
+        raw_text: &str,
+        heading: Option<u8>,
+    ) -> Result<(), ConvertError> {
+        if let Some(level) = heading {
+            return self.push_heading(level, raw_text);
+        }
         let clean = normalize_paragraph_text(raw_text);
         if clean.is_empty() {
             return Ok(());
@@ -499,31 +509,83 @@ pub(super) fn enter_xml_depth(depth: &mut usize) -> Result<(), ConvertError> {
     Ok(())
 }
 
-/// Finalizes a closed table and its collected nested tables: appends them into
-/// `parent_nested` while inside an enclosing table, or flushes them into
-/// `builder` at top level.
-pub(super) fn finish_nested_table(
+/// Paragraph text and optional outline level collected from a DOCX or ODT part.
+#[derive(Default)]
+pub(super) struct XmlParagraph {
+    pub(super) text: String,
+    pub(super) heading: Option<u8>,
+}
+
+impl XmlParagraph {
+    /// A heading in a table cell contributes text to that cell only. Join
+    /// non-empty paragraphs with the same single space as a line break.
+    pub(super) fn finish(
+        &mut self,
+        builder: &mut WordDocumentBuilder,
+        cell: Option<&mut String>,
+    ) -> Result<(), ConvertError> {
+        let Self { text, heading } = std::mem::take(self);
+        let Some(cell) = cell else {
+            return builder.push_paragraph(&text, heading);
+        };
+        let clean = collapsed(&text);
+        if cell.is_empty() {
+            *cell = clean;
+        } else if !clean.is_empty() {
+            cell.push(' ');
+            cell.push_str(&clean);
+        }
+        Ok(())
+    }
+}
+
+/// Completed rows and descendant tables in one XML table. Each format
+/// decides which rows are headers and how to expand its cells.
+#[derive(Default)]
+pub(super) struct XmlTable {
     header_rows: Vec<Vec<String>>,
     body_rows: Vec<Vec<String>>,
-    nested_tables: Vec<Table>,
-    parent_nested: Option<&mut Vec<Table>>,
-    builder: &mut WordDocumentBuilder,
-) -> Result<(), ConvertError> {
-    let table = Table {
-        caption: None,
-        header_rows,
-        body_rows,
-    };
-    if let Some(parent) = parent_nested {
-        parent.push(table);
-        parent.extend(nested_tables);
-    } else {
-        builder.push_table(table)?;
-        for nested in nested_tables {
-            builder.push_table(nested)?;
+    nested: Vec<Table>,
+}
+
+impl XmlTable {
+    pub(super) fn push_row(&mut self, row: Vec<String>, header: bool) {
+        if row.is_empty() {
+            return;
+        }
+        if header {
+            self.header_rows.push(row);
+        } else {
+            self.body_rows.push(row);
         }
     }
-    Ok(())
+
+    pub(super) fn has_body(&self) -> bool {
+        !self.body_rows.is_empty()
+    }
+
+    /// Keep a table before its descendants, even when they close first.
+    pub(super) fn finish(
+        self,
+        parent: Option<&mut Self>,
+        builder: &mut WordDocumentBuilder,
+    ) -> Result<(), ConvertError> {
+        let table = Table {
+            caption: None,
+            header_rows: self.header_rows,
+            body_rows: self.body_rows,
+        };
+        if let Some(parent) = parent {
+            parent.nested.push(table);
+            parent.nested.extend(self.nested);
+        } else {
+            builder.push_table(table)?;
+            for nested in self.nested {
+                builder.push_table(nested)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Parses Dublin Core / Office metadata XML (`docProps/core.xml` for DOCX or

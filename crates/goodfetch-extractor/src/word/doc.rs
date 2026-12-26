@@ -557,12 +557,10 @@ impl<'a> DocTextAssembler<'a> {
 
         let text = std::mem::take(&mut self.para_buf);
         let istd = lookup_papx(self.papx_runs, fc).map_or(0, |run| run.istd);
-        if (1..=9).contains(&istd) {
-            let level = u8::try_from(istd).unwrap_or(6).min(6);
-            self.builder.push_heading(level, &text)
-        } else {
-            self.builder.push_paragraph(&text)
-        }
+        let heading = (1..=9)
+            .contains(&istd)
+            .then(|| u8::try_from(istd).unwrap_or(6));
+        self.builder.push_paragraph(&text, heading)
     }
 
     fn flush_active_table(&mut self) -> Result<(), ConvertError> {
@@ -587,7 +585,7 @@ impl<'a> DocTextAssembler<'a> {
             if self.current_row.is_empty() {
                 self.flush_active_table()?;
                 let text = std::mem::take(&mut self.para_buf);
-                self.builder.push_paragraph(&text)?;
+                self.builder.push_paragraph(&text, None)?;
             } else {
                 let cell = collapsed(&self.para_buf);
                 self.para_buf.clear();

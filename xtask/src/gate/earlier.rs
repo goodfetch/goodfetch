@@ -36,6 +36,9 @@ struct AncestorChain {
 /// ordered same-host-fingerprint chain (`R3`, owner decision `P19`):
 /// - Logs and skips records belonging to other host fingerprints (recording
 ///   those nearer than the first same-host record in `other_hosts`);
+/// - Logs and skips valid pre-HMAC unsigned legacy `<head>.tsv` records
+///   (`host_tag: None`, no trailing 64-hex MAC fields, parseable by
+///   [`runs::parse_unsigned`]) without reusing them or blocking older records;
 /// - Stops immediately (fail closed) and appends a [`LocalAncestor::Unreadable`]
 ///   barrier upon encountering any unreadable, malformed, or invalidly signed
 ///   record belonging to this host's tag or a legacy single-head slot;
@@ -70,6 +73,9 @@ fn ancestor_chain(
                         "Gate: ignoring the record of {}: {error:#}",
                         candidate.stem()
                     ));
+                    if is_unsigned_legacy_record(records, candidate) {
+                        continue;
+                    }
                     let could_be_this_host = candidate
                         .host_tag
                         .as_deref()
@@ -140,6 +146,33 @@ fn ancestor_chain(
         nearest_key,
         other_hosts,
     })
+}
+
+/// Returns whether `candidate` is a valid pre-HMAC unsigned legacy
+/// `<head>.tsv` record (`host_tag: None`): readable UTF-8, non-empty, no line
+/// carries a trailing 64-hex MAC field (distinguishing `host\t<64-hex>`
+/// fingerprints from signed 3/7/8-column lines), and [`runs::parse_unsigned`]
+/// succeeds. Signed records with bad or tampered MACs, malformed files, and
+/// keyed `<head>--<tag>.tsv` slots all return `false` so callers fail closed.
+fn is_unsigned_legacy_record(records: &Path, candidate: &RecordKey) -> bool {
+    if candidate.host_tag.is_some() {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string(runs::file_for(records, candidate)) else {
+        return false;
+    };
+    let mut has_lines = false;
+    for line in text.lines().filter(|line| !line.is_empty()) {
+        has_lines = true;
+        if let Some((rest, tail)) = line.rsplit_once('\t')
+            && tail.len() == 64
+            && tail.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && matches!(rest.split('\t').count(), 2 | 6 | 7)
+        {
+            return false;
+        }
+    }
+    has_lines && runs::parse_unsigned(&candidate.head, &text).is_ok()
 }
 
 /// Layers recorded by a run belonging to another host fingerprint, preferring

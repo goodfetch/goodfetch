@@ -31,6 +31,33 @@ impl LinuxJob {
     }
 }
 
+/// How a job of a cell relates to the cell's primary test execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrimaryTestJob {
+    /// Legacy unsharded primary job named `<cell>`.
+    Unsharded,
+    /// Sharded primary job named `<cell> shard <index>/<total>` (`1 <= index <= total`).
+    Shard { index: u32, total: u32 },
+    /// Malformed `<cell> shard ...` job name that must fail closed.
+    InvalidShard,
+}
+
+/// Parses `<k>/<n>` strictly where `1 <= k <= n`, with ASCII digits only and
+/// no leading zeros.
+fn parse_shard_spec(text: &str) -> Option<(u32, u32)> {
+    let (index_raw, total_raw) = text.split_once('/')?;
+    let index = parse_positive_decimal(index_raw)?;
+    let total = parse_positive_decimal(total_raw)?;
+    (index <= total).then_some((index, total))
+}
+
+fn parse_positive_decimal(text: &str) -> Option<u32> {
+    if text.is_empty() || text.starts_with('0') || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u32>().ok().filter(|&n| n >= 1)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Cell {
     LinuxX64Gnu,
@@ -149,16 +176,20 @@ impl Cell {
             .is_some_and(|rest| rest == " perf" || rest.starts_with(" perf "))
     }
 
-    /// Whether `name` is the cell's primary test job (the unsharded cell job
-    /// named `self.key()`, or one of its `<cell> shard <k>/<n>` test shards),
-    /// as opposed to a build handoff or auxiliary job (`build`, `asan`,
-    /// `docs-site`, `perf`, `skew`, `ubuntu-22.04`, `deploy smoke`, `visual`,
-    /// `python`, `rss`, `features-audit`).
-    pub(crate) fn is_primary_test_job(self, name: &str) -> bool {
-        name == self.key()
-            || name
-                .strip_prefix(self.key())
-                .is_some_and(|rest| rest.starts_with(" shard "))
+    /// Classifies `name` if it is the cell's primary test job (the unsharded
+    /// cell job named `self.key()`, or one of its `<cell> shard <k>/<n>` test
+    /// shards), returning `None` for build handoff or auxiliary jobs (`build`,
+    /// `asan`, `docs-site`, `perf`, `skew`, `ubuntu-22.04`, `deploy smoke`,
+    /// `visual`, `python`, `rss`, `features-audit`).
+    pub(crate) fn primary_test_job(self, name: &str) -> Option<PrimaryTestJob> {
+        if name == self.key() {
+            return Some(PrimaryTestJob::Unsharded);
+        }
+        let rest = name.strip_prefix(self.key())?.strip_prefix(" shard ")?;
+        Some(match parse_shard_spec(rest) {
+            Some((index, total)) => PrimaryTestJob::Shard { index, total },
+            None => PrimaryTestJob::InvalidShard,
+        })
     }
 
     /// The name of the JUnit artifact the cell's job uploads (TESTING.md,
@@ -202,43 +233,44 @@ pub(crate) fn parse_selection(text: &str) -> Result<Vec<Cell>> {
 mod tests {
     use super::*;
 
-    /// The workflow uploads each cell's JUnit files under the artifact name
-    /// the results store reads the cell's configuration from.
+    /// The workflow uploads each sharded cell's JUnit files under
+    /// `junit-release-dispatch-<cell>-${{ matrix.shard }}` with
+    /// `shard: [1, 2, 3, 4]`, whose shard 1 matches `Cell::junit_artifact()`.
     #[rstest::rstest]
     #[case::linux_x64_gnu(
         Cell::LinuxX64Gnu,
         "junit-release-dispatch-linux-x64-gnu-1",
-        "name: junit-release-dispatch-linux-x64-gnu-1"
+        "name: junit-release-dispatch-linux-x64-gnu-${{ matrix.shard }}"
     )]
     #[case::linux_x64_musl(
         Cell::LinuxX64Musl,
         "junit-release-dispatch-linux-x64-musl-1",
-        "name: junit-release-dispatch-linux-x64-musl-1"
+        "name: junit-release-dispatch-linux-x64-musl-${{ matrix.shard }}"
     )]
     #[case::linux_arm64_gnu(
         Cell::LinuxArm64Gnu,
         "junit-release-dispatch-linux-arm64-gnu-1",
-        "name: junit-release-dispatch-linux-arm64-gnu-1"
+        "name: junit-release-dispatch-linux-arm64-gnu-${{ matrix.shard }}"
     )]
     #[case::linux_arm64_musl(
         Cell::LinuxArm64Musl,
         "junit-release-dispatch-linux-arm64-musl-1",
-        "name: junit-release-dispatch-linux-arm64-musl-1"
+        "name: junit-release-dispatch-linux-arm64-musl-${{ matrix.shard }}"
     )]
     #[case::windows_x64(
         Cell::WindowsX64,
         "junit-release-dispatch-windows-x64-1",
-        "name: junit-release-dispatch-windows-x64-1"
+        "name: junit-release-dispatch-windows-x64-${{ matrix.shard }}"
     )]
     #[case::macos_arm64(
         Cell::MacosArm64,
         "junit-release-dispatch-macos-arm64-1",
-        "name: junit-release-dispatch-macos-arm64-1"
+        "name: junit-release-dispatch-macos-arm64-${{ matrix.shard }}"
     )]
     #[case::macos_x64(
         Cell::MacosX64,
         "junit-release-dispatch-macos-x64-1",
-        "name: junit-release-dispatch-macos-x64-1"
+        "name: junit-release-dispatch-macos-x64-${{ matrix.shard }}"
     )]
     fn each_cells_junit_artifact_is_the_one_its_job_uploads(
         #[case] cell: Cell,
@@ -255,9 +287,34 @@ mod tests {
         )
         .unwrap();
 
+        let job_header = format!("\n  {}:\n", cell.key());
+        let start = workflow
+            .find(&job_header)
+            .unwrap_or_else(|| panic!("missing job `{}` in release-suite.yml", cell.key()));
+        let rest = &workflow[start + 1..];
+        let end = rest[1..]
+            .match_indices("\n  ")
+            .find(|&(idx, _)| {
+                let line = rest[1 + idx + 3..].lines().next().unwrap_or("");
+                !line.is_empty()
+                    && !line.starts_with('#')
+                    && !line.starts_with(' ')
+                    && line.ends_with(':')
+            })
+            .map_or(rest.len(), |(idx, _)| 1 + idx);
+        let job_block = &rest[..end];
+
         assert_eq!(
-            (cell.junit_artifact(), workflow.contains(uploaded_as)),
-            (artifact.to_owned(), true)
+            (
+                cell.junit_artifact(),
+                job_block.contains(uploaded_as),
+                job_block.contains("shard: [1, 2, 3, 4]"),
+                job_block.contains(&format!(
+                    "name: {} shard ${{{{ matrix.shard }}}}/4",
+                    cell.key()
+                )),
+            ),
+            (artifact.to_owned(), true, true, true)
         );
     }
 

@@ -75,6 +75,16 @@ reason = "Builds and sizes both Products' linux-x64-gnu ci executables on ubuntu
 [[deny]]
 job = "release-suite.yml#linux-x64-gnu"
 
+[[outside]]
+job = "release-suite.yml#linux-x64-gnu-features-audit"
+reason = "Aggregates the four linux-x64-gnu shard JUnit files and exercise records on ubuntu-24.04 and runs `xtask features audit` without executing product code (#412)."
+
+[[deny]]
+job = "release-suite.yml#linux-x64-gnu-python"
+
+[[deny]]
+job = "release-suite.yml#linux-x64-gnu-rss"
+
 [[deny]]
 job = "release-suite.yml#linux-x64-musl-build-tests"
 
@@ -84,6 +94,16 @@ reason = "Builds and sizes both Products' linux-x64-musl ci executables on ubunt
 
 [[deny]]
 job = "release-suite.yml#linux-x64-musl"
+
+[[outside]]
+job = "release-suite.yml#linux-x64-musl-features-audit"
+reason = "Aggregates the four linux-x64-musl shard JUnit files and exercise records on ubuntu-24.04 and runs `xtask features audit` without executing product code (#412)."
+
+[[deny]]
+job = "release-suite.yml#linux-x64-musl-python"
+
+[[deny]]
+job = "release-suite.yml#linux-x64-musl-rss"
 
 [[deny]]
 job = "release-suite.yml#linux-x64-asan"
@@ -107,6 +127,16 @@ reason = "Builds and sizes both Products' linux-arm64-gnu ci executables on ubun
 [[deny]]
 job = "release-suite.yml#linux-arm64-gnu"
 
+[[outside]]
+job = "release-suite.yml#linux-arm64-gnu-features-audit"
+reason = "Aggregates the four linux-arm64-gnu shard JUnit files and exercise records on ubuntu-24.04 and runs `xtask features audit` without executing product code (#412)."
+
+[[deny]]
+job = "release-suite.yml#linux-arm64-gnu-python"
+
+[[deny]]
+job = "release-suite.yml#linux-arm64-gnu-rss"
+
 [[deny]]
 job = "release-suite.yml#linux-arm64-musl-build-tests"
 
@@ -116,6 +146,16 @@ reason = "Builds and sizes both Products' linux-arm64-musl ci executables on ubu
 
 [[deny]]
 job = "release-suite.yml#linux-arm64-musl"
+
+[[outside]]
+job = "release-suite.yml#linux-arm64-musl-features-audit"
+reason = "Aggregates the four linux-arm64-musl shard JUnit files and exercise records on ubuntu-24.04 and runs `xtask features audit` without executing product code (#412)."
+
+[[deny]]
+job = "release-suite.yml#linux-arm64-musl-python"
+
+[[deny]]
+job = "release-suite.yml#linux-arm64-musl-rss"
 
 [[deny]]
 job = "release-suite.yml#confinement-22-04"
@@ -129,6 +169,16 @@ reason = "Builds and sizes both Products' windows-x64 ci executables on windows-
 
 [[deny]]
 job = "release-suite.yml#windows-x64"
+
+[[outside]]
+job = "release-suite.yml#windows-x64-features-audit"
+reason = "Aggregates the four windows-x64 shard JUnit files and exercise records on ubuntu-24.04 and runs `xtask features audit` without executing product code (#412)."
+
+[[deny]]
+job = "release-suite.yml#windows-x64-python"
+
+[[deny]]
+job = "release-suite.yml#windows-x64-rss"
 
 # On-demand counted performance gates (ADR 0071), decoupled from release-suite.yml.
 [[deny]]
@@ -146,6 +196,18 @@ job = "release-suite.yml#macos-arm64"
 reason = "On macOS itself, the runner's standard user has no deny but a sandbox profile, under which the browser's and Plugins' own Seatbelt sandboxes cannot start; the Linux cells run the same tests under the deny (ADR 0043's amendment of 2026-11-22)."
 
 [[outside]]
+job = "release-suite.yml#macos-arm64-features-audit"
+reason = "Aggregates the four macos-arm64 shard JUnit files and exercise records on ubuntu-24.04 and runs `xtask features audit` without executing product code (#412)."
+
+[[outside]]
+job = "release-suite.yml#macos-arm64-python"
+reason = "As the macos-arm64 cell, running each CPython line outside the deny on macos-15 (ADR 0043's amendment of 2026-11-22; #412)."
+
+[[outside]]
+job = "release-suite.yml#macos-arm64-rss"
+reason = "As the macos-arm64 cell, running resident-memory checks outside the deny on macos-15 (ADR 0043's amendment of 2026-11-22; #412)."
+
+[[outside]]
 job = "release-suite.yml#macos-x64-build-tests"
 reason = "Builds the macos-x64 test archive, ci-test tools and trybuild cache and runs Rust doctests on macos-15-intel outside the deny, as the macos-x64 cell does (ADR 0043's amendment of 2026-11-22; #412)."
 
@@ -156,6 +218,18 @@ reason = "Builds and sizes both Products' macos-x64 ci executables on macos-15-i
 [[outside]]
 job = "release-suite.yml#macos-x64"
 reason = "As the macos-arm64 cell, on an Intel runner (ADR 0043's amendment of 2026-11-22)."
+
+[[outside]]
+job = "release-suite.yml#macos-x64-features-audit"
+reason = "Aggregates the four macos-x64 shard JUnit files and exercise records on ubuntu-24.04 and runs `xtask features audit` without executing product code (#412)."
+
+[[outside]]
+job = "release-suite.yml#macos-x64-python"
+reason = "As the macos-x64 cell, running each CPython line outside the deny on macos-15-intel (ADR 0043's amendment of 2026-11-22; #412)."
+
+[[outside]]
+job = "release-suite.yml#macos-x64-rss"
+reason = "As the macos-x64 cell, running resident-memory checks outside the deny on macos-15-intel (ADR 0043's amendment of 2026-11-22; #412)."
 
 [[deny]]
 job = "release-suite.yml#visual"

@@ -364,6 +364,23 @@ adapter_wheelhouse_native() {
   to_native_path "$root/target/release-suite/adapter-wheelhouse"
 }
 
+# Matches a full CPython version from GOODFETCH_PYTHONS (e.g. `3.14.2` or
+# `3.14.2t`) against an optional GOODFETCH_PYTHON_FILTER (e.g. `3.14`, `3.14t`,
+# or an exact version):
+# - empty filter matches every version;
+# - `<line>t` matches exact `<line>t` or `<line>.*t`;
+# - non-`t` `<line>` matches exact `<line>` or `<line>.*` that does not end in `t`.
+python_matches_filter() {
+  local python=$1 filter=${2:-}
+  [[ -z "$filter" ]] && return 0
+  if [[ "$filter" == *t ]]; then
+    local base=${filter%t}
+    [[ "$python" == "$filter" || "$python" == "${base}."*t ]]
+  else
+    [[ "$python" != *t && ("$python" == "$filter" || "$python" == "${filter}."*) ]]
+  fi
+}
+
 fetch_adapter_wheels() {
   local wheelhouse=$1 wheelhouse_native=$2 local_wheels_native=$3 python=${4:-}
   local locked="$wheelhouse/locked.txt"
@@ -982,18 +999,27 @@ case "$part" in
     while IFS= read -r argument; do skipped+=("$argument"); done < <(skip nextest)
     # The crates whose Pre-merge unit a hosted run passed on this tree
     # (ci/release/reuse.sh, #3384) run neither their tests nor their
-    # doctests again.
-    reused=()
+    # doctests again. On cells other than `linux-x64-gnu`, skip `xtask`'s
+    # self-tests (covered on `linux-x64-gnu`; the `xtask` binary itself stays
+    # built and packed for CI steps).
+    nextest_exclusions=()
     filter=()
     excluded=()
     for krate in ${GOODFETCH_RELEASE_REUSED:-}; do
-      reused+=("package($krate)")
+      nextest_exclusions+=("package($krate)")
       excluded+=(--exclude "$krate")
     done
-    if [[ ${#reused[@]} -gt 0 ]]; then
-      joined=$(printf ' | %s' "${reused[@]}")
-      filter=(-E "not (${joined:3})")
+    if [[ -n "${GOODFETCH_RELEASE_REUSED:-}" ]]; then
       echo "Release: skipping the tests of the crates a hosted run passed on this tree: ${GOODFETCH_RELEASE_REUSED}"
+    fi
+    if [[ "$cell" != "linux-x64-gnu" ]]; then
+      nextest_exclusions+=("package(xtask)")
+      excluded+=(--exclude xtask)
+      echo "Release: skipping xtask self-tests on $cell (covered on linux-x64-gnu; xtask binary stays built)"
+    fi
+    if [[ ${#nextest_exclusions[@]} -gt 0 ]]; then
+      joined=$(printf ' | %s' "${nextest_exclusions[@]}")
+      filter=(-E "not (${joined:3})")
     fi
     rm -rf "target/$target/ci/deps" "target/$target/ci/build" \
       "target/$target/ci/examples" "target/$target/ci/incremental" \
@@ -1053,7 +1079,7 @@ case "$part" in
     # `tests.tar.zst` while keeping `target/$target/ci-test` intact for
     # `cargo test --doc`.
     rm -rf target/tests
-    if [[ "$cell" != "linux-x64-gnu" ]]; then
+    if [[ "$cell" != "linux-x64-gnu" || "$shard" != 1/* ]]; then
       rm -f "$archive"
     fi
     # nextest's archive holds no doctests; the first shard runs them unless
@@ -1069,6 +1095,9 @@ case "$part" in
     for krate in ${GOODFETCH_RELEASE_REUSED:-}; do
       excluded+=(--exclude "$krate")
     done
+    if [[ "$cell" != "linux-x64-gnu" ]]; then
+      excluded+=(--exclude xtask)
+    fi
     if [[ "$target" == *-linux-musl ]]; then
       export_musl_trybuild_env
       export GOODFETCH_REAL_CARGO="${GOODFETCH_REAL_CARGO:-$(rustup which cargo 2>/dev/null || command -v cargo)}"
@@ -1173,8 +1202,15 @@ case "$part" in
     while IFS= read -r argument; do skip_pytest+=("$argument"); done < <(skip pytest)
     pytest_order=()
     while IFS= read -r argument; do pytest_order+=("$argument"); done < <(ci/order-arguments.sh pytest)
+    python_filter=${GOODFETCH_PYTHON_FILTER:-}
+    python_filter=${python_filter%$'\r'}
+    matched_pythons=0
     for python in ${GOODFETCH_PYTHONS:?host-tools sets GOODFETCH_PYTHONS}; do
       python=${python%$'\r'}
+      if ! python_matches_filter "$python" "$python_filter"; then
+        continue
+      fi
+      matched_pythons=$((matched_pythons + 1))
       echo "CPython $python"
       # pytest exits 5 when it collects no test, as before any Python test exists.
       code=0
@@ -1196,14 +1232,54 @@ case "$part" in
         --junitxml="target/junit/pytest-$python.xml" ${skip_pytest[@]+"${skip_pytest[@]}"} || code=$?
       [[ $code -eq 0 || $code -eq 5 ]] || status=$code
     done
+    if [[ $matched_pythons -eq 0 ]]; then
+      echo "error: GOODFETCH_PYTHON_FILTER=${python_filter:-<empty>} matched 0 CPython builds in GOODFETCH_PYTHONS (${GOODFETCH_PYTHONS})" >&2
+      exit 2
+    fi
     exit "$status"
     ;;
   adapters-fetch)
     # Prepare the offline wheelhouse for `goodfetch-collie-langchain`'s
     # lowest-direct peer-range check before ADR 0043's deny (ADR 0070;
     # issue 1382). Download wheels for every non-free-threaded CPython line in
-    # GOODFETCH_PYTHONS so ABI-specific wheels (cp311, cp314, etc.) are present
-    # for every line tested in `python` and `adapters`.
+    # GOODFETCH_PYTHONS (filtered by GOODFETCH_PYTHON_FILTER when set) so
+    # ABI-specific wheels (cp311, cp314, etc.) are present for every line
+    # tested in `python` and `adapters`.
+    python_filter=${GOODFETCH_PYTHON_FILTER:-}
+    python_filter=${python_filter%$'\r'}
+    if [[ "$python_filter" == *t ]]; then
+      echo "Skipping adapters-fetch for free-threaded CPython filter $python_filter"
+      exit 0
+    fi
+    adapter_pythons=()
+    uv_python_clean=${UV_PYTHON:-}
+    uv_python_clean=${uv_python_clean%$'\r'}
+    uv_python_deferred=""
+    for python in ${GOODFETCH_PYTHONS:-}; do
+      python=${python%$'\r'}
+      case "$python" in
+        "" | *t) continue ;;
+      esac
+      if ! python_matches_filter "$python" "$python_filter"; then
+        continue
+      fi
+      # Run UV_PYTHON last so the workspace `.venv` stays synced to UV_PYTHON.
+      if [[ -n "$uv_python_clean" && "$python" == "$uv_python_clean" ]]; then
+        uv_python_deferred=$python
+      else
+        adapter_pythons+=("$python")
+      fi
+    done
+    if [[ -n "$uv_python_deferred" ]]; then
+      adapter_pythons+=("$uv_python_deferred")
+    fi
+    if [[ -n "$python_filter" && ${#adapter_pythons[@]} -eq 0 ]]; then
+      echo "error: GOODFETCH_PYTHON_FILTER=$python_filter matched 0 non-free-threaded CPython builds in GOODFETCH_PYTHONS (${GOODFETCH_PYTHONS:-})" >&2
+      exit 2
+    fi
+    if [[ ${#adapter_pythons[@]} -eq 0 && -n "$uv_python_clean" && "$uv_python_clean" != *t ]]; then
+      adapter_pythons+=("$uv_python_clean")
+    fi
     wheelhouse="$root/target/release-suite/adapter-wheelhouse"
     wheelhouse_native=$(adapter_wheelhouse_native)
     rm -rf "$wheelhouse"
@@ -1215,28 +1291,6 @@ case "$part" in
       uv build --wheel --no-build-isolation --out-dir "$local_wheels_native" "$pkg"
     done
     cp "$local_wheels/"*.whl "$wheelhouse/"
-    adapter_pythons=()
-    uv_python_clean=${UV_PYTHON:-}
-    uv_python_clean=${uv_python_clean%$'\r'}
-    uv_python_deferred=""
-    for python in ${GOODFETCH_PYTHONS:-}; do
-      python=${python%$'\r'}
-      case "$python" in
-        "" | *t) continue ;;
-      esac
-      # Run UV_PYTHON last so the workspace `.venv` stays synced to UV_PYTHON.
-      if [[ -n "$uv_python_clean" && "$python" == "$uv_python_clean" ]]; then
-        uv_python_deferred=$python
-      else
-        adapter_pythons+=("$python")
-      fi
-    done
-    if [[ -n "$uv_python_deferred" ]]; then
-      adapter_pythons+=("$uv_python_deferred")
-    fi
-    if [[ ${#adapter_pythons[@]} -eq 0 && -n "$uv_python_clean" && "$uv_python_clean" != *t ]]; then
-      adapter_pythons+=("$uv_python_clean")
-    fi
     if [[ ${#adapter_pythons[@]} -gt 0 ]]; then
       for python in "${adapter_pythons[@]}"; do
         fetch_adapter_wheels "$wheelhouse" "$wheelhouse_native" "$local_wheels_native" "$python"

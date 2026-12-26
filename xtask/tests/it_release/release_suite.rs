@@ -955,3 +955,254 @@ fn decoupled_perf_jobs_do_not_block_release_suite_verdict() {
     assert_eq!(outcome.findings(), vec![]);
     assert_eq!(outcome.code, 0);
 }
+
+/// Sharded cells (`<cell> shard k/n`) must fail closed if any shard `1..=n` is
+/// missing, skipped, or failed, and pass only when every shard `1..=n` plus
+/// split `features-audit`, `python`, and `rss` jobs succeeded.
+#[rstest]
+#[case::all_four_shards_and_split_jobs_green(
+    vec![
+        ran("linux-x64-gnu build tests", "ubuntu-24.04", "2026-10-18", 15, "success"),
+        ran("linux-x64-gnu build bins", "ubuntu-24.04", "2026-10-18", 12, "success"),
+        ran("linux-x64-gnu shard 1/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
+        ran("linux-x64-gnu shard 2/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
+        ran("linux-x64-gnu shard 3/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
+        ran("linux-x64-gnu shard 4/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
+        ran("linux-x64-gnu features-audit", "ubuntu-24.04", "2026-10-18", 2, "success"),
+        ran("linux-x64-gnu python 3.11", "ubuntu-24.04", "2026-10-18", 5, "success"),
+        ran("linux-x64-gnu python 3.14t", "ubuntu-24.04", "2026-10-18", 5, "success"),
+        ran("linux-x64-gnu rss", "ubuntu-24.04", "2026-10-18", 3, "success"),
+    ],
+    0,
+    vec![],
+)]
+#[case::missing_shard_4_fails_closed(
+    vec![
+        ran("linux-x64-gnu build tests", "ubuntu-24.04", "2026-10-18", 15, "success"),
+        ran("linux-x64-gnu build bins", "ubuntu-24.04", "2026-10-18", 12, "success"),
+        ran("linux-x64-gnu shard 1/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
+        ran("linux-x64-gnu shard 2/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
+        ran("linux-x64-gnu shard 3/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
+        ran("linux-x64-gnu features-audit", "ubuntu-24.04", "2026-10-18", 2, "success"),
+        ran("linux-x64-gnu python 3.11", "ubuntu-24.04", "2026-10-18", 5, "success"),
+        ran("linux-x64-gnu rss", "ubuntu-24.04", "2026-10-18", 3, "success"),
+    ],
+    1,
+    vec![finding("cell-failed", "linux-x64-gnu")],
+)]
+#[case::skipped_shard_3_fails_closed(
+    vec![
+        ran("linux-x64-gnu shard 1/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
+        ran("linux-x64-gnu shard 2/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
+        ran("linux-x64-gnu shard 3/4", "ubuntu-24.04", "2026-10-18", 0, "skipped"),
+        ran("linux-x64-gnu shard 4/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
+    ],
+    1,
+    vec![finding("cell-failed", "linux-x64-gnu")],
+)]
+#[case::failed_test_step_in_shard_2_is_red(
+    vec![
+        ran("linux-x64-gnu shard 1/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
+        ran("linux-x64-gnu shard 2/4", "ubuntu-24.04", "2026-10-18", 10, "failure").with_failed_test_step(),
+        ran("linux-x64-gnu shard 3/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
+        ran("linux-x64-gnu shard 4/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
+    ],
+    1,
+    vec![finding("cell-red", "linux-x64-gnu")],
+)]
+fn sharded_cell_verdict_enforces_complete_shard_coverage(
+    #[case] gnu_jobs: Vec<Job>,
+    #[case] expected_code: i32,
+    #[case] expected_findings: Vec<crate::common::workspace::Finding>,
+) {
+    let workspace = Workspace::from_fixture("empty");
+    let mut jobs: Vec<Job> = hosted_cells("2026-10-18", "success")
+        .into_iter()
+        .filter(|job| job.name != "linux-x64-gnu" && job.name != "macos-arm64")
+        .collect();
+    jobs.extend(gnu_jobs);
+    jobs.extend(macos_cells("2026-10-18"));
+    let github = serve_commit(&[run(8, "2026-10-18T00:00:00Z", "main", jobs)]);
+
+    let outcome = verdict(&workspace, &github);
+
+    assert_eq!(outcome.findings(), expected_findings);
+    assert_eq!(outcome.code, expected_code);
+}
+
+#[cfg(unix)]
+fn setup_cell_sh_workspace() -> Workspace {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let workspace = Workspace::from_fixture("empty");
+    let root = crate::common::workspace::repo_root();
+    let script = std::fs::read(root.join("ci/release/cell.sh")).unwrap();
+    workspace.write("ci/release/cell.sh", &script);
+    workspace.write("ci/order-seed.sh", b"#!/usr/bin/env bash\necho 424242\n");
+    workspace.write("ci/order-arguments.sh", b"#!/usr/bin/env bash\nexit 0\n");
+    workspace.write(
+        "target/release-suite/quarantine.json",
+        br#"{"nextest":[],"vitest":[],"playwright":[],"pytest":[]}"#,
+    );
+    workspace.write("target/release-suite/tests.tar.zst", b"");
+    for rel in [
+        "ci/release/cell.sh",
+        "ci/order-seed.sh",
+        "ci/order-arguments.sh",
+    ] {
+        let path = workspace.path().join(rel);
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+    }
+    workspace
+}
+
+#[cfg(unix)]
+fn write_stub_bin(workspace: &Workspace, name: &str, body: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let rel = format!("stubs/{name}");
+    workspace.write(&rel, body.as_bytes());
+    let path = workspace.path().join(&rel);
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&path, perms).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn cell_sh_python_filter_matches_full_versions_and_skips_free_threaded_adapters_fetch() {
+    let workspace = setup_cell_sh_workspace();
+    write_stub_bin(
+        &workspace,
+        "uv",
+        "#!/usr/bin/env bash\nprintf 'GIL=%s ARGS=%s\\n' \"${PYTHON_GIL:-unset}\" \"$*\" >>\"$STUB_LOG\"\nexit 0\n",
+    );
+    let stub_dir = workspace.path().join("stubs");
+    let path_env = format!(
+        "{}:{}",
+        stub_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let log_path = workspace.path().join("uv.log");
+
+    let run = |part: &str, filter: &str| {
+        let _ = std::fs::remove_file(&log_path);
+        let out = workspace
+            .command("bash")
+            .arg(workspace.path().join("ci/release/cell.sh"))
+            .arg(part)
+            .env("PATH", &path_env)
+            .env("CELL", "linux-x64-gnu")
+            .env("TARGET", "x86_64-unknown-linux-gnu")
+            .env(
+                "GOODFETCH_PYTHONS",
+                "3.11.14 3.12.12 3.13.11 3.14.2 3.14.2t",
+            )
+            .env("GOODFETCH_PYTHON_FILTER", filter)
+            .env("GOODFETCH_BROWSERS_PATH", workspace.path().join("browsers"))
+            .env("STUB_LOG", &log_path)
+            .output()
+            .unwrap();
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        (out, log)
+    };
+
+    // `3.14` matches `3.14.2` only, never `3.14.2t` or `3.11.14`.
+    let (out, log) = run("python", "3.14");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(log.lines().count(), 1, "expected 1 python run, got:\n{log}");
+    assert!(log.contains("--python 3.14.2 "));
+    assert!(!log.contains("3.14.2t"));
+    assert!(log.contains("GIL=unset"));
+
+    // `3.14t` matches `3.14.2t` only, with `PYTHON_GIL=0` and langchain skipped.
+    let (out, log) = run("python", "3.14t");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(log.lines().count(), 1, "expected 1 python run, got:\n{log}");
+    assert!(log.contains("--python 3.14.2t "));
+    assert!(log.contains("GIL=0"));
+    assert!(log.contains("--no-group langchain"));
+    assert!(log.contains("--ignore=adapters/collie/langchain"));
+
+    // Unmatched filter fails closed.
+    let (out, log) = run("python", "3.15");
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(log, "");
+
+    // `adapters-fetch` skips cleanly on `*t` filter.
+    let (out, log) = run("adapters-fetch", "3.14t");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(log, "");
+
+    // `adapters-fetch` fails closed on unmatched non-`*t` filter.
+    let (out, _) = run("adapters-fetch", "3.15");
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[cfg(unix)]
+#[test]
+fn cell_sh_excludes_xtask_self_tests_on_cells_other_than_linux_x64_gnu() {
+    let workspace = setup_cell_sh_workspace();
+    write_stub_bin(
+        &workspace,
+        "cargo",
+        "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >>\"$STUB_LOG\"\nexit 0\n",
+    );
+    let stub_dir = workspace.path().join("stubs");
+    let path_env = format!(
+        "{}:{}",
+        stub_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let log_path = workspace.path().join("cargo.log");
+
+    let run = |part: &str, cell: &str, target: &str| {
+        let _ = std::fs::remove_file(&log_path);
+        workspace.write("target/release-suite/tests.tar.zst", b"");
+        let out = workspace
+            .command("bash")
+            .arg(workspace.path().join("ci/release/cell.sh"))
+            .arg(part)
+            .env("PATH", &path_env)
+            .env("CELL", cell)
+            .env("TARGET", target)
+            .env("SHARD", "1/4")
+            .env("GOODFETCH_SKIP_DOCTESTS", "1")
+            .env("STUB_LOG", &log_path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "part={part} cell={cell} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::fs::read_to_string(&log_path).unwrap_or_default()
+    };
+
+    let gnu_rust = run("rust", "linux-x64-gnu", "x86_64-unknown-linux-gnu");
+    assert!(!gnu_rust.contains("package(xtask)"), "got:\n{gnu_rust}");
+    let arm_rust = run("rust", "linux-arm64-gnu", "aarch64-unknown-linux-gnu");
+    assert!(
+        arm_rust.contains("not (package(xtask))"),
+        "got:\n{arm_rust}"
+    );
+
+    let gnu_doc = run("doctests", "linux-x64-gnu", "x86_64-unknown-linux-gnu");
+    assert!(!gnu_doc.contains("--exclude xtask"), "got:\n{gnu_doc}");
+    let mac_doc = run("doctests", "macos-arm64", "aarch64-apple-darwin");
+    assert!(mac_doc.contains("--exclude xtask"), "got:\n{mac_doc}");
+}

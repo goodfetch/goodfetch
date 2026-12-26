@@ -4,11 +4,11 @@
 //! latest attempt that ran it passed; a failed test step in any attempt
 //! leaves it red for good, since a test is never retried.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
 
-use super::cells::Cell;
+use super::cells::{Cell, PrimaryTestJob};
 use super::history::{Ended, History, Job};
 use crate::check::Finding;
 
@@ -67,16 +67,61 @@ fn run_state(cell: Cell, jobs: &[Job]) -> Option<State> {
             (ran, job.attempt) == latest_attempt[job.name.as_str()]
         })
         .collect();
-    let has_primary = latest
-        .iter()
-        .any(|job| cell.is_primary_test_job(&job.name) && job.ended == Ended::Success);
+    let primary_complete = primary_coverage_complete(cell, &latest);
     Some(if latest.iter().any(|job| job.ended == Ended::Pending) {
         State::Pending
-    } else if has_primary && latest.iter().all(|job| job.ended == Ended::Success) {
+    } else if primary_complete && latest.iter().all(|job| job.ended == Ended::Success) {
         State::Green
     } else {
         State::Failed
     })
+}
+
+/// Checks that the cell's primary test coverage is complete and green:
+/// - When any `<cell> shard ...` job is present, every shard name must parse to
+///   a valid `1 <= index <= total` with a single consistent `total >= 1`, and
+///   every shard `1..=total` must be present and `Ended::Success`. Missing,
+///   skipped, failed, inconsistent, or malformed shards fail closed.
+/// - Otherwise (unsharded historical dispatch), the unsharded `<cell>` job must
+///   be present and `Ended::Success`.
+fn primary_coverage_complete(cell: Cell, latest: &[&Job]) -> bool {
+    let mut unsharded_success = false;
+    let mut shard_total: Option<u32> = None;
+    let mut succeeded_shards = BTreeSet::new();
+    let mut saw_shard = false;
+
+    for job in latest {
+        let Some(kind) = cell.primary_test_job(&job.name) else {
+            continue;
+        };
+        match kind {
+            PrimaryTestJob::Unsharded => {
+                if job.ended == Ended::Success {
+                    unsharded_success = true;
+                }
+            }
+            PrimaryTestJob::InvalidShard => return false,
+            PrimaryTestJob::Shard { index, total } => {
+                saw_shard = true;
+                match shard_total {
+                    None => shard_total = Some(total),
+                    Some(existing) if existing != total => return false,
+                    Some(_) => {}
+                }
+                if job.ended == Ended::Success {
+                    succeeded_shards.insert(index);
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+
+    if saw_shard {
+        shard_total.is_some_and(|total| (1..=total).all(|index| succeeded_shards.contains(&index)))
+    } else {
+        unsharded_success
+    }
 }
 
 pub(crate) fn verdict(history: &mut History<'_>, commit: &str) -> Result<Vec<Finding>> {
@@ -244,5 +289,84 @@ mod tests {
             run_state(Cell::LinuxX64Gnu, &still_missing_asan),
             Some(State::Failed)
         );
+    }
+
+    #[test]
+    fn sharded_cell_is_green_only_when_every_shard_and_split_job_succeeded() {
+        let complete = vec![
+            job("linux-x64-gnu build tests", 1, Ended::Success),
+            job("linux-x64-gnu build bins", 1, Ended::Success),
+            job("linux-x64-gnu shard 1/4", 1, Ended::Success),
+            job("linux-x64-gnu shard 2/4", 1, Ended::Success),
+            job("linux-x64-gnu shard 3/4", 1, Ended::Success),
+            job("linux-x64-gnu shard 4/4", 1, Ended::Success),
+            job("linux-x64-gnu features-audit", 1, Ended::Success),
+            job("linux-x64-gnu python 3.11", 1, Ended::Success),
+            job("linux-x64-gnu python 3.14t", 1, Ended::Success),
+            job("linux-x64-gnu rss", 1, Ended::Success),
+        ];
+
+        assert_eq!(run_state(Cell::LinuxX64Gnu, &complete), Some(State::Green));
+    }
+
+    #[rstest]
+    #[case::missing_shard_4_of_4(vec![
+        job("linux-x64-gnu build tests", 1, Ended::Success),
+        job("linux-x64-gnu shard 1/4", 1, Ended::Success),
+        job("linux-x64-gnu shard 2/4", 1, Ended::Success),
+        job("linux-x64-gnu shard 3/4", 1, Ended::Success),
+        job("linux-x64-gnu features-audit", 1, Ended::Success),
+    ])]
+    #[case::skipped_shard_2_of_4(vec![
+        job("linux-x64-gnu build tests", 1, Ended::Success),
+        job("linux-x64-gnu shard 1/4", 1, Ended::Success),
+        job("linux-x64-gnu shard 2/4", 1, Ended::NotRun),
+        job("linux-x64-gnu shard 3/4", 1, Ended::Success),
+        job("linux-x64-gnu shard 4/4", 1, Ended::Success),
+    ])]
+    #[case::failed_shard_without_failed_test_step(vec![
+        job("linux-x64-gnu build tests", 1, Ended::Success),
+        job("linux-x64-gnu shard 1/4", 1, Ended::Success),
+        job("linux-x64-gnu shard 2/4", 1, Ended::Success),
+        job("linux-x64-gnu shard 3/4", 1, Ended::Failure),
+        job("linux-x64-gnu shard 4/4", 1, Ended::Success),
+    ])]
+    #[case::inconsistent_shard_totals(vec![
+        job("linux-x64-gnu shard 1/4", 1, Ended::Success),
+        job("linux-x64-gnu shard 2/2", 1, Ended::Success),
+    ])]
+    #[case::malformed_shard_spec(vec![
+        job("linux-x64-gnu shard 0/4", 1, Ended::Success),
+        job("linux-x64-gnu shard 1/4", 1, Ended::Success),
+    ])]
+    #[case::skipped_features_audit_or_python_or_rss(vec![
+        job("linux-x64-gnu build tests", 1, Ended::Success),
+        job("linux-x64-gnu build bins", 1, Ended::Success),
+        job("linux-x64-gnu shard 1/4", 1, Ended::Success),
+        job("linux-x64-gnu shard 2/4", 1, Ended::Success),
+        job("linux-x64-gnu shard 3/4", 1, Ended::Success),
+        job("linux-x64-gnu shard 4/4", 1, Ended::Success),
+        job("linux-x64-gnu features-audit", 1, Ended::NotRun),
+        job("linux-x64-gnu python 3.11", 1, Ended::Success),
+        job("linux-x64-gnu rss", 1, Ended::Success),
+    ])]
+    fn sharded_cell_fails_closed_when_any_shard_or_split_job_is_missing_skipped_or_failed(
+        #[case] jobs: Vec<Job>,
+    ) {
+        assert_eq!(run_state(Cell::LinuxX64Gnu, &jobs), Some(State::Failed));
+    }
+
+    #[test]
+    fn sharded_cell_turns_red_when_any_shard_has_a_failed_test_step() {
+        let mut failed_shard = job("linux-x64-gnu shard 3/4", 1, Ended::Failure);
+        failed_shard.failed_test_step = true;
+        let jobs = vec![
+            job("linux-x64-gnu shard 1/4", 1, Ended::Success),
+            job("linux-x64-gnu shard 2/4", 1, Ended::Success),
+            failed_shard,
+            job("linux-x64-gnu shard 4/4", 1, Ended::Success),
+        ];
+
+        assert_eq!(run_state(Cell::LinuxX64Gnu, &jobs), Some(State::Red));
     }
 }

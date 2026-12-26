@@ -112,7 +112,7 @@ pub(super) fn parse_opf_document(
 
     let mut state = OpfParserState {
         format: EbookFormat::Epub2,
-        metadata: empty_metadata(),
+        metadata: Metadata::default(),
         manifest: BTreeMap::new(),
         spine: Vec::with_capacity(checked_capacity(32, max_entries)),
         in_metadata: false,
@@ -312,19 +312,5 @@ fn record_metadata_value(metadata: &mut Metadata, key: &str, raw_value: &str) {
         other => {
             metadata.meta.entry(other.to_owned()).or_insert(cleaned);
         }
-    }
-}
-
-fn empty_metadata() -> Metadata {
-    Metadata {
-        title: None,
-        description: None,
-        canonical: None,
-        lang: None,
-        open_graph: Vec::new(),
-        twitter: Vec::new(),
-        json_ld: Vec::new(),
-        microdata: Vec::new(),
-        meta: BTreeMap::new(),
     }
 }

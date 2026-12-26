@@ -408,13 +408,9 @@ impl Fb2Walker {
             metadata: Metadata {
                 title: self.title,
                 description: self.description,
-                canonical: None,
                 lang: self.lang,
-                open_graph: Vec::new(),
-                twitter: Vec::new(),
-                json_ld: Vec::new(),
-                microdata: Vec::new(),
                 meta: self.meta,
+                ..Metadata::default()
             },
         }
     }

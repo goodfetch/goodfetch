@@ -479,14 +479,8 @@ impl DispatchedContainer for DispatchedArchive<NestedDispatchOutcome> {
         );
         Metadata {
             title: Some(self.archive.origin.clone()),
-            description: None,
-            canonical: None,
-            lang: None,
-            open_graph: Vec::new(),
-            twitter: Vec::new(),
-            json_ld: Vec::new(),
-            microdata: Vec::new(),
             meta,
+            ..Metadata::default()
         }
     }
 

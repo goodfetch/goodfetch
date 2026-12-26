@@ -397,13 +397,8 @@ impl FeedDocument {
         Metadata {
             title: self.title.clone(),
             description: self.description.clone(),
-            canonical: None,
             lang: self.lang.clone(),
-            open_graph: Vec::new(),
-            twitter: Vec::new(),
-            json_ld: Vec::new(),
-            microdata: Vec::new(),
-            meta: BTreeMap::new(),
+            ..Metadata::default()
         }
     }
 }

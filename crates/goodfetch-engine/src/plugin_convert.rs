@@ -565,14 +565,8 @@ fn build_convert_result(
 ) -> ConvertResult {
     let metadata = (formats.metadata == Some(true)).then(|| Metadata {
         title: result.title,
-        description: None,
-        canonical: None,
-        lang: None,
-        open_graph: Vec::new(),
-        twitter: Vec::new(),
-        json_ld: Vec::new(),
-        microdata: Vec::new(),
         meta: result.metadata,
+        ..Metadata::default()
     });
     ConvertResult {
         content_type: essence.to_owned(),

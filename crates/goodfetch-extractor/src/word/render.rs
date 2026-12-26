@@ -68,7 +68,7 @@ impl WordDocumentBuilder {
             content_type,
             blocks: Vec::new(),
             omissions: Vec::new(),
-            metadata: empty_metadata(),
+            metadata: Metadata::default(),
             encoding: None,
             encoding_source: None,
             output_limit,
@@ -282,20 +282,6 @@ impl WordDocumentBuilder {
             text_status,
             omissions: self.omissions,
         }
-    }
-}
-
-pub(super) fn empty_metadata() -> Metadata {
-    Metadata {
-        title: None,
-        description: None,
-        canonical: None,
-        lang: None,
-        open_graph: Vec::new(),
-        twitter: Vec::new(),
-        json_ld: Vec::new(),
-        microdata: Vec::new(),
-        meta: BTreeMap::new(),
     }
 }
 

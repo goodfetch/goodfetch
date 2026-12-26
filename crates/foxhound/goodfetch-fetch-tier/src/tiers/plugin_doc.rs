@@ -295,14 +295,8 @@ fn project_page_formats(
     });
     let metadata = request.metadata.map(|_| Metadata {
         title: result.title.clone(),
-        description: None,
-        canonical: None,
-        lang: None,
-        open_graph: Vec::new(),
-        twitter: Vec::new(),
-        json_ld: Vec::new(),
-        microdata: Vec::new(),
         meta: result.metadata.clone(),
+        ..Metadata::default()
     });
     let text_status = if result.text.trim().is_empty() && result.markdown.trim().is_empty() {
         DocumentTextStatus::InsufficientText

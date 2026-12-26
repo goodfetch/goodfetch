@@ -486,21 +486,6 @@ pub(super) fn reject_opendocument_encryption(
     Ok(())
 }
 
-/// Returns an empty protocol [`Metadata`] value.
-pub(super) fn empty_metadata() -> Metadata {
-    Metadata {
-        title: None,
-        description: None,
-        canonical: None,
-        lang: None,
-        open_graph: Vec::new(),
-        twitter: Vec::new(),
-        json_ld: Vec::new(),
-        microdata: Vec::new(),
-        meta: BTreeMap::new(),
-    }
-}
-
 /// Extracts optional Dublin Core metadata from OOXML `docProps/core.xml` or
 /// `OpenDocument` `meta.xml` under `budget`.
 pub(super) fn read_package_metadata(
@@ -511,7 +496,7 @@ pub(super) fn read_package_metadata(
     max_depth: usize,
 ) -> Result<Metadata, ConvertError> {
     let Some(xml) = package.read_xml_part(path, budget)? else {
-        return Ok(empty_metadata());
+        return Ok(Metadata::default());
     };
     parse_dc_metadata_xml(&xml, max_events, max_depth)
 }
@@ -521,7 +506,7 @@ fn parse_dc_metadata_xml(
     max_events: usize,
     max_depth: usize,
 ) -> Result<Metadata, ConvertError> {
-    let mut metadata = empty_metadata();
+    let mut metadata = Metadata::default();
     let mut reader = xml_reader(xml);
     let mut guard = XmlGuard::new(max_events, max_depth);
     let mut active_tag: Option<String> = None;

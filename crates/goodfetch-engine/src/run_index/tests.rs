@@ -379,3 +379,290 @@ fn rows_written_survive_a_power_cut_while_the_engine_holds_the_index() {
         .unwrap();
     assert_eq!(runs, ["first", "second"]);
 }
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tests run on the test Clock (ADR 0059)"
+)]
+fn paused_clock(at: std::time::SystemTime) -> crate::clock::Clock {
+    crate::clock::Clock::paused(at)
+}
+
+fn test_run_identity(
+    id: &RunId,
+    clock: crate::clock::Clock,
+    owner: std::sync::Arc<TaskOwner>,
+) -> crate::run_identity::RunIdentity {
+    crate::run_identity::RunIdentity::new(crate::run_identity::Parts {
+        id: id.clone(),
+        folder: PathBuf::from(format!("runs/{}", id.as_str())),
+        clock,
+        settings: None,
+        recipe_run: false,
+        recipe: None,
+        strict_replay: false,
+        metrics: crate::metrics::Metrics::none(),
+        span: tracing::Span::none(),
+        owner,
+    })
+    .0
+}
+
+/// Recording main-frame consent walls across Run A -> Run B -> Run A preserves
+/// the earliest `first_seen` and identifies Run A as `last_run` (including
+/// under a paused clock with equal timestamps), separates unrelated domains,
+/// survives restart and `runs::reindex`, and rebuilds or removes the group
+/// when each Run is independently erased without resurrecting erased sightings
+/// (#4927, ADR 0048).
+///
+/// Covers: `format:run-index`
+#[test]
+fn consent_walls_preserves_first_seen_and_updates_last_run_across_a_b_a_and_erasure() {
+    use std::time::Duration;
+
+    let first_run = RunId::parse("run-a").unwrap();
+    let second_run = RunId::parse("run-b").unwrap();
+    let t1 = point_in_time::from_rfc3339("2026-10-21T08:00:00Z").unwrap();
+    let t2 = t1 + Duration::from_secs(10);
+    let t3 = t1 + Duration::from_secs(20);
+    let t_other = t1 + Duration::from_secs(5);
+
+    // Case 1: Run A (t1) -> Run B (t2) -> Run A (t3), then erase Run A, then erase Run B.
+    let (_folder_a, path_a) = index();
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = paused_clock(t1);
+        let owner = std::sync::Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let run_a = test_run_identity(&first_run, clock, std::sync::Arc::clone(&owner));
+        let run_b = test_run_identity(&second_run, clock, std::sync::Arc::clone(&owner));
+        let idx = RunIndex::of(
+            path_a.clone(),
+            &goodfetch_protocol::connection::ProductVersion::parse("1.0.0").unwrap(),
+            None,
+            std::sync::Arc::clone(&owner),
+        );
+        idx.write(row("run-a")).await.unwrap();
+        idx.write(row("run-b")).await.unwrap();
+
+        idx.record_consent_wall(&run_a, "shared.test".to_owned())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        idx.record_consent_wall(&run_b, "other.test".to_owned())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        idx.record_consent_wall(&run_b, "shared.test".to_owned())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        idx.record_consent_wall(&run_a, "shared.test".to_owned())
+            .await
+            .unwrap();
+
+        let expected_before = vec![
+            super::ConsentWallSeen {
+                domain: "other.test".to_owned(),
+                first_seen: t_other,
+                last_run: second_run.clone(),
+            },
+            super::ConsentWallSeen {
+                domain: "shared.test".to_owned(),
+                first_seen: t1,
+                last_run: first_run.clone(),
+            },
+        ];
+        assert_eq!(idx.consent_walls().await.unwrap(), expected_before);
+
+        // Restart: open a fresh RunIndex on the same SQLite file.
+        let reopened = RunIndex::of(
+            path_a.clone(),
+            &goodfetch_protocol::connection::ProductVersion::parse("1.0.0").unwrap(),
+            None,
+            std::sync::Arc::clone(&owner),
+        );
+        assert_eq!(reopened.consent_walls().await.unwrap(), expected_before);
+
+        // Erase Run A -> `shared.test` rebuilds to surviving Run B (first_seen = t2, last_run = B).
+        assert!(reopened.erase(first_run.clone()).await.unwrap());
+        let expected_after_a = vec![
+            super::ConsentWallSeen {
+                domain: "other.test".to_owned(),
+                first_seen: t_other,
+                last_run: second_run.clone(),
+            },
+            super::ConsentWallSeen {
+                domain: "shared.test".to_owned(),
+                first_seen: t2,
+                last_run: second_run.clone(),
+            },
+        ];
+        assert_eq!(reopened.consent_walls().await.unwrap(), expected_after_a);
+
+        // Late recording for erased Run A must not resurrect its sighting.
+        reopened
+            .record_consent_wall(&run_a, "shared.test".to_owned())
+            .await
+            .unwrap();
+        assert_eq!(reopened.consent_walls().await.unwrap(), expected_after_a);
+
+        // Re-replacing rows (as `runs reindex` does) preserves erased state and surviving rows.
+        let file = IndexFile::of(
+            path_a.clone(),
+            &goodfetch_protocol::connection::ProductVersion::parse("1.0.0").unwrap(),
+        );
+        let conn = file.open().unwrap();
+        let current_rows = file.rows(&conn).unwrap();
+        file.replace(&conn, &current_rows).unwrap();
+        file.replace(&conn, &current_rows).unwrap();
+        assert_eq!(reopened.consent_walls().await.unwrap(), expected_after_a);
+
+        // Erase Run B -> no surviving observations, group removed completely.
+        assert!(reopened.erase(second_run.clone()).await.unwrap());
+        assert_eq!(reopened.consent_walls().await.unwrap(), Vec::new());
+
+        // Repeated replace/reindex cannot resurrect any erased sighting.
+        let after_all = file.rows(&conn).unwrap();
+        file.replace(&conn, &after_all).unwrap();
+        assert_eq!(reopened.consent_walls().await.unwrap(), Vec::new());
+
+        let _ = t3;
+        drop((idx, reopened, conn));
+        owner.stop().await;
+    });
+
+    // Case 2: Independently erase Run B first -> surviving Run A keeps earliest first_seen (t1) and last_run (A).
+    let (_folder_b, path_b) = index();
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = paused_clock(t1);
+        let owner = std::sync::Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let run_a = test_run_identity(&first_run, clock, std::sync::Arc::clone(&owner));
+        let run_b = test_run_identity(&second_run, clock, std::sync::Arc::clone(&owner));
+        let idx = RunIndex::of(
+            path_b.clone(),
+            &goodfetch_protocol::connection::ProductVersion::parse("1.0.0").unwrap(),
+            None,
+            std::sync::Arc::clone(&owner),
+        );
+        idx.write(row("run-a")).await.unwrap();
+        idx.write(row("run-b")).await.unwrap();
+
+        // Even with equal timestamps (no sleep between calls), A -> B -> A must identify A as latest.
+        idx.record_consent_wall(&run_a, "shared.test".to_owned())
+            .await
+            .unwrap();
+        idx.record_consent_wall(&run_b, "shared.test".to_owned())
+            .await
+            .unwrap();
+        idx.record_consent_wall(&run_b, "only-b.test".to_owned())
+            .await
+            .unwrap();
+        idx.record_consent_wall(&run_a, "shared.test".to_owned())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            idx.consent_walls().await.unwrap(),
+            vec![
+                super::ConsentWallSeen {
+                    domain: "only-b.test".to_owned(),
+                    first_seen: t1,
+                    last_run: second_run.clone(),
+                },
+                super::ConsentWallSeen {
+                    domain: "shared.test".to_owned(),
+                    first_seen: t1,
+                    last_run: first_run.clone(),
+                },
+            ]
+        );
+
+        assert!(idx.erase(second_run.clone()).await.unwrap());
+        assert_eq!(
+            idx.consent_walls().await.unwrap(),
+            vec![super::ConsentWallSeen {
+                domain: "shared.test".to_owned(),
+                first_seen: t1,
+                last_run: first_run.clone(),
+            }]
+        );
+
+        drop(idx);
+        owner.stop().await;
+    });
+}
+
+/// An older pre-release `run-index.sqlite` whose `consent_walls` table only
+/// has `(domain, run_id, seen_at)` opens cleanly, preserves existing rows,
+/// and tracks repeated sightings after migration (#4927).
+#[test]
+fn legacy_three_column_consent_walls_table_migrates_and_tracks_latest_run() {
+    use std::time::Duration;
+
+    let (_folder, path) = index();
+    let t1 = point_in_time::from_rfc3339("2026-01-05T09:00:00Z").unwrap();
+    let t2 = t1 + Duration::from_secs(30);
+    let t3 = t1 + Duration::from_secs(60);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test seeds a legacy 3-column consent_walls SQLite schema directly"
+    )]
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE format (
+                name TEXT NOT NULL PRIMARY KEY,
+                version TEXT NOT NULL,
+                lowest_minor INTEGER NOT NULL DEFAULT 0
+             ) STRICT;
+             INSERT INTO format VALUES ('run-index', '0.1', 0);
+             CREATE TABLE consent_walls (
+                domain TEXT NOT NULL,
+                run_id TEXT NOT NULL,
+                seen_at TEXT NOT NULL,
+                PRIMARY KEY (domain, run_id)
+             ) STRICT;
+             INSERT INTO consent_walls VALUES ('legacy.test', 'run-a', '2026-01-05T09:00:00Z');",
+        )
+        .unwrap();
+    }
+
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = paused_clock(t2);
+        let owner = std::sync::Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let run_a = test_run_identity(
+            &RunId::parse("run-a").unwrap(),
+            clock,
+            std::sync::Arc::clone(&owner),
+        );
+        let run_b = test_run_identity(
+            &RunId::parse("run-b").unwrap(),
+            clock,
+            std::sync::Arc::clone(&owner),
+        );
+        let idx = RunIndex::of(
+            path.clone(),
+            &goodfetch_protocol::connection::ProductVersion::parse("1.0.0").unwrap(),
+            None,
+            std::sync::Arc::clone(&owner),
+        );
+        idx.record_consent_wall(&run_b, "legacy.test".to_owned())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        idx.record_consent_wall(&run_a, "legacy.test".to_owned())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            idx.consent_walls().await.unwrap(),
+            vec![super::ConsentWallSeen {
+                domain: "legacy.test".to_owned(),
+                first_seen: t1,
+                last_run: RunId::parse("run-a").unwrap(),
+            }]
+        );
+        let _ = t3;
+        drop(idx);
+        owner.stop().await;
+    });
+}

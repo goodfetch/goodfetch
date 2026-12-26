@@ -1981,22 +1981,27 @@ impl Sessions {
         DocumentRequest::of_browser(&self.pins, run).await
     }
 
+    fn browser_pins(&self, context: &CallContext) -> Pins {
+        Pins {
+            pinned_by: PinnedBy {
+                product: context.identity().product,
+                product_version: context.identity().product_version.clone(),
+            },
+            artifacts: self.pins.clone(),
+        }
+    }
+
     /// Whether a browser can be started for `run` without downloading a
     /// missing build into the Browser cache (ADR 0048; issue 1638).
     pub(crate) async fn browser_available(&self, run: &BrowserRun, context: &CallContext) -> bool {
         if run.identity.is_strict_http() {
             return false;
         }
-        let pins = Pins {
-            pinned_by: PinnedBy {
-                product: context.identity().product,
-                product_version: context.identity().product_version.clone(),
-            },
-            artifacts: self.pins.clone(),
-        };
         crate::cdp::launch::is_installed(
             &run.identity,
-            (&self.launcher, context.engine().home(), &pins),
+            &self.launcher,
+            context.engine().home(),
+            &self.browser_pins(context),
         )
         .await
     }
@@ -5556,13 +5561,7 @@ impl Sessions {
             Arc::clone(run),
             self.launcher.clone(),
             context.engine().home().clone(),
-            Pins {
-                pinned_by: PinnedBy {
-                    product: context.identity().product,
-                    product_version: context.identity().product_version.clone(),
-                },
-                artifacts: self.pins.clone(),
-            },
+            self.browser_pins(context),
         )
     }
 

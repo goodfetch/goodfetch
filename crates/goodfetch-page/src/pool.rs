@@ -73,10 +73,10 @@ use crate::browser_run::BrowserRun;
 use crate::cdp::borrowed::CdpUrl;
 use crate::cdp::carried::Carried;
 use crate::cdp::driver::{
-    Behind, BorrowedBrowser, BorrowedSource, CookieOp, LocalBrowser, LocalBrowserConfig, Lost,
-    Origins, PageDriver, SessionDriver, SessionEgress, Visibility,
+    Behind, BorrowedBrowser, BorrowedSource, CookieOp, LocalBrowser, Lost, Origins, PageDriver,
+    SessionDriver, SessionEgress, Visibility,
 };
-use crate::cdp::launch::{LaunchMode, Launcher, Window};
+use crate::cdp::launch::{LaunchMode, Launcher, LocalBrowserConfig, Window};
 use crate::egress_relay::application_settings::ApplicationSettings;
 use crate::egress_relay::authority::Authority;
 use crate::egress_relay::{Local, RelayTls};
@@ -182,7 +182,7 @@ struct Shared {
     /// How its browsers start.
     launcher: Launcher,
     home: Home,
-    pins: Pins,
+    pins: Arc<Pins>,
     limits: Limits,
     /// The egress relay's certificate authority, when the Run lists an
     /// invalid-certificate exception: every browser of the Run trusts it,
@@ -359,7 +359,7 @@ impl Pool {
                 run,
                 launcher,
                 home,
-                pins,
+                pins: Arc::new(pins),
                 limits,
                 authority,
                 exceptions,
@@ -725,7 +725,7 @@ impl Pool {
                         run: Arc::clone(&self.shared.run),
                         launcher: self.shared.launcher.clone(),
                         home: self.shared.home.clone(),
-                        pins: self.shared.pins.clone(),
+                        pins: Arc::clone(&self.shared.pins),
                         number,
                         window,
                         mode,

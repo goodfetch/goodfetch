@@ -21,7 +21,7 @@ use serde_json::{Map, Value};
 
 /// The settings flags of a command whose operation takes `settings`.
 #[derive(Args, Clone, Debug, Default, PartialEq)]
-pub(super) struct SettingsFlags {
+pub struct SettingsFlags {
     /// Sets a setting for this run, as `key=value`, the value read as JSON
     /// when it parses as JSON and as text otherwise, a duration as
     /// milliseconds or as `45s`, `2m` or `1h`; repeatable
@@ -53,7 +53,8 @@ impl SettingsFlags {
     /// `--settings`' values, each `--set` over them, a later one over an
     /// earlier one, one below a setting that maps names to values setting
     /// only its own field.
-    pub(super) fn run_layer(&self) -> Map<String, Value> {
+    #[must_use]
+    pub fn run_layer(&self) -> Map<String, Value> {
         let mut run_layer = self
             .settings
             .as_ref()

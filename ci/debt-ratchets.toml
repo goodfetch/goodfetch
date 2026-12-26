@@ -29,7 +29,7 @@ goodfetch-sync = 2
 
 [size_header_files]
 goodfetch-cdp = 1
-goodfetch-collie = 5
+goodfetch-collie = 4
 goodfetch-collie-client = 2
 goodfetch-confinement = 1
 goodfetch-crawl = 9

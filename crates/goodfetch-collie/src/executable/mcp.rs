@@ -6,9 +6,8 @@
 //! Over stdio, stdout carries only JSON-RPC lines; over `--http`, stdout
 //! carries only the single `{ address, token }` startup record printed by the
 //! CLI's writer; logs always go to stderr through `tracing`.
-//!
-//! Size: one concern, the `mcp` CLI subcommand wiring (profile resolution,
-//! embedded docs/skills loading, and stdio/Streamable HTTP startup).
+
+mod docs;
 
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -34,7 +33,7 @@ use goodfetch_mcp::oauth::{
     EpochSecondsClock, OAuthConfig, OAuthResourceServer, SharedOAuthMetadataFetcher,
 };
 use goodfetch_mcp::profiles::{ProfileName, ResolvedProfile, code_mode_declarations};
-use goodfetch_mcp::resources::{EmbeddedDoc, EmbeddedSkillFile, ResourceStore};
+use goodfetch_mcp::resources::{EmbeddedSkillFile, ResourceStore};
 use goodfetch_mcp::server::{McpServer, ServerOptions};
 use goodfetch_mcp::transports::{
     self, BoundHttpServer, DEFAULT_HTTP_BIND, HttpAuth, HttpOAuthFetcher, HttpRefusalRecorder,
@@ -59,144 +58,6 @@ use super::engine_choice::{Choice, EngineFlags};
 use super::output;
 use super::skills::Skills;
 use crate::runtime::{self, Threads};
-
-/// Product documentation pages embedded into the executable and served as
-/// `goodfetch://docs/<page>` resources (ADRs 0070, 0097; issue 1371).
-/// Filtered at runtime by YAML `products:` frontmatter and `{/* products: */}`
-/// blocks so each Product serves every page that applies to it and none that
-/// belongs exclusively to the other Product.
-const EMBEDDED_DOC_PAGES: &[(&str, &str)] = &[
-    ("cache.md", include_str!("../../../../docs/cache.md")),
-    ("effects.md", include_str!("../../../../docs/effects.md")),
-    ("index.md", include_str!("../../../../docs/index.md")),
-    ("install.md", include_str!("../../../../docs/install.md")),
-    (
-        "lent-page-commands.md",
-        include_str!("../../../../docs/lent-page-commands.md"),
-    ),
-    (
-        "mcp-frameworks.md",
-        include_str!("../../../../docs/mcp-frameworks.md"),
-    ),
-    (
-        "operations.md",
-        include_str!("../../../../docs/operations.md"),
-    ),
-    ("recipes.md", include_str!("../../../../docs/recipes.md")),
-    (
-        "release-notes-template.md",
-        include_str!("../../../../docs/release-notes-template.md"),
-    ),
-    ("runs.md", include_str!("../../../../docs/runs.md")),
-    (
-        "start-a-project.md",
-        include_str!("../../../../docs/start-a-project.md"),
-    ),
-    ("testing.md", include_str!("../../../../docs/testing.md")),
-    (
-        "throughput.md",
-        include_str!("../../../../docs/throughput.md"),
-    ),
-];
-
-/// Renders a source doc page for `product`: returns `None` when the YAML
-/// frontmatter `products:` list excludes `product`, and strips `{/* products: ... */}`
-/// blocks meant for another Product (matching `xtask/src/docs_samples/render.rs`).
-fn render_doc_for_product(raw: &str, product: Product) -> Option<String> {
-    let slug = match product {
-        Product::Collie => "collie",
-        Product::Foxhound => "foxhound",
-    };
-    let mut lines = raw.lines();
-    let mut out = Vec::new();
-    if lines.next() == Some("---") {
-        out.push("---");
-        let mut frontmatter = Vec::new();
-        for line in lines.by_ref() {
-            if line == "---" {
-                break;
-            }
-            if let Some(rest) = line.strip_prefix("products:") {
-                let trimmed = rest.trim().trim_start_matches('[').trim_end_matches(']');
-                let listed: Vec<&str> = trimmed
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if !listed.is_empty() && !listed.contains(&slug) {
-                    return None;
-                }
-            }
-            frontmatter.push(line);
-        }
-        out.extend(frontmatter);
-        out.push("---");
-    } else {
-        lines = raw.lines();
-    }
-
-    let mut include_block = true;
-    for line in lines {
-        let trimmed = line.trim();
-        if let Some(inner) = trimmed
-            .strip_prefix("{/*")
-            .and_then(|s| s.strip_suffix("*/}"))
-            .map(str::trim)
-        {
-            if let Some(products_spec) = inner.strip_prefix("products:") {
-                let listed: Vec<&str> = products_spec
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                include_block = listed.contains(&slug);
-                continue;
-            }
-            if inner == "end products" {
-                include_block = true;
-                continue;
-            }
-        }
-        if include_block {
-            out.push(line);
-        }
-    }
-
-    let executable = product.executable_name();
-    let product_name = product.name();
-    let product_full = format!("Goodfetch {product_name}");
-    let mut rendered = out.join("\n");
-    if raw.ends_with('\n') {
-        rendered.push('\n');
-    }
-    Some(
-        rendered
-            .replace("{{executable}}", executable)
-            .replace("{{product_full}}", &product_full)
-            .replace("{{product}}", product_name),
-    )
-}
-
-fn embedded_docs(product: Product) -> Vec<EmbeddedDoc> {
-    EMBEDDED_DOC_PAGES
-        .iter()
-        .filter_map(|&(page, raw)| {
-            let markdown = render_doc_for_product(raw, product)?;
-            let title = markdown
-                .lines()
-                .find_map(|line| line.strip_prefix("# "))
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .unwrap_or(page)
-                .to_owned();
-            Some(EmbeddedDoc {
-                page: page.to_owned(),
-                title,
-                markdown,
-            })
-        })
-        .collect()
-}
 
 /// Arguments for the `mcp` command.
 #[derive(Clone, Debug, clap::Args)]
@@ -289,7 +150,7 @@ fn build_resources(product: Product, version: &str, skills: Skills) -> ResourceS
             contents: file.contents.to_vec(),
         })
         .collect();
-    ResourceStore::from_embedded(product, version, embedded_docs(product), skill_files)
+    ResourceStore::from_embedded(product, version, docs::embedded_docs(product), skill_files)
 }
 
 fn build_continuation_config(
@@ -638,55 +499,43 @@ fn run_stdio(
 
     let served = rt.block_on(async {
         if let Some((target, token)) = daemon {
-            let config = EngineLinkConfig {
-                product,
-                product_version: product_version.clone(),
-                token: Some(token.expose().to_owned()),
-                live_view_base_url: None,
+            let connector = DaemonConnector {
+                target: target.clone(),
+                config: EngineLinkConfig {
+                    product,
+                    product_version: product_version.clone(),
+                    token: Some(token.expose().to_owned()),
+                    live_view_base_url: None,
+                },
             };
-            match super::daemon::connect_target(&target).await {
-                Ok(connection) => {
-                    let (read, write) = connection.split();
-                    match EngineLink::connect_split(read, write, config).await {
-                        Ok((link, _hello)) => {
-                            let server = McpServer::new(server_options, link);
-                            return transports::serve_stdio(server)
-                                .await
-                                .map_err(|err| err.to_string());
-                        }
-                        Err(error) if choice == Choice::Daemon => {
-                            return Err(format!("the Daemon refused MCP hello: {error}"));
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, "Daemon refused MCP hello; running engine in-process");
-                        }
-                    }
+            match connector.connect().await {
+                Ok(link) => {
+                    let server = McpServer::new(server_options, link);
+                    return transports::serve_stdio(server)
+                        .await
+                        .map_err(|err| err.to_string());
                 }
                 Err(error) if choice == Choice::Daemon => {
-                    return Err(format!("the Daemon at {target} does not answer: {error}"));
+                    return Err(error.to_string());
                 }
                 Err(error) => {
-                    tracing::warn!(%error, %target, "Daemon unreachable; running engine in-process");
+                    tracing::warn!(%error, %target, "Daemon connection failed; running engine in-process");
                 }
             }
         }
 
         let (network, dialer) = transport::in_memory();
-        let config = EngineLinkConfig {
-            product,
-            product_version,
-            token: None,
-            live_view_base_url: None,
+        let connector = InMemoryConnector {
+            dialer,
+            config: EngineLinkConfig {
+                product,
+                product_version,
+                token: None,
+                live_view_base_url: None,
+            },
         };
         let serve_task = async {
-            let connection = dialer
-                .connect()
-                .await
-                .map_err(|err| format!("in-process engine took no connection: {err}"))?;
-            let (read, write) = connection.split();
-            let (link, _hello) = EngineLink::connect_split(read, write, config)
-                .await
-                .map_err(|err| format!("in-process engine refused MCP hello: {err}"))?;
+            let link = connector.connect().await.map_err(|err| err.to_string())?;
             let server = McpServer::new(server_options, link);
             transports::serve_stdio(server)
                 .await

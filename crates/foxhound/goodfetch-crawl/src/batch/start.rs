@@ -4,7 +4,7 @@
 //! envelopes), constructs a [`CrawlStartParams`] for `start.rs`'s shared
 //! validation/Run opening pipeline, and produces [`BatchStartInit`] so the
 //! Run's opening transaction records `batch_meta` and admits every
-//! [`BatchInput`] with an immutable [`InputPosition`](goodfetch_protocol::foxhound::batch::InputPosition).
+//! [`BatchInput`] with an immutable [`InputPosition`].
 
 use std::sync::{Arc, OnceLock};
 
@@ -13,6 +13,8 @@ use goodfetch_engine::run::run_error;
 use goodfetch_engine::run_state::run_row;
 use goodfetch_engine::runs::RunError;
 use goodfetch_engine::{CallContext, CallError};
+#[cfg(doc)]
+use goodfetch_protocol::foxhound::batch::InputPosition;
 use goodfetch_protocol::foxhound::batch::{BatchInput, BatchStartParams, BatchStarted};
 use goodfetch_protocol::foxhound::crawl::{
     CODE_FREE_LABEL, CrawlExtraction, CrawlStartParams, CrawlStarted, ExtractionFollow,

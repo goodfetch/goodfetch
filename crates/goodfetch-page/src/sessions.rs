@@ -558,6 +558,172 @@ impl Session {
     fn ever_lent(&self) -> bool {
         self.saved_was_lent || self.was_lent.get().is_some()
     }
+
+    /// Constructs a newly opened [`Session`] shared by `new_session` and
+    /// `open_held_with_settings`, seeding `saved_state`, `recorded_source_base`,
+    /// and login-held state from `resolved`.
+    fn open_fresh(
+        init: OpenSessionInit,
+        resolved: &ResolvedSource,
+        context: &CallContext,
+    ) -> Arc<Self> {
+        let opened = &resolved.opened;
+        let borrowed = opened.borrowed();
+        let carried = opened.carried();
+        let saved_state = carried.map_or_else(Arc::default, |carried| {
+            Arc::new(Mutex::new(SavedState::seeded(carried.clone())))
+        });
+        let recorded_source_base = RecordedSourceBase::from_resolved(resolved);
+        let defer_state_writes = is_sync_off(&init.run);
+        let open = Arc::new(Self {
+            pages: HeldPages::owned(init.owner.state_owner()),
+            spares: spare_store::SessionSpares::owned(init.owner.state_owner()),
+            hop_pages: hop::SessionHopPages::owned(init.owner.state_owner()),
+            evicting_spares: init.evicting_spares,
+            owner: init.owner,
+            run: init.run,
+            position: init.position,
+            seat: init.seat,
+            settings: init.settings,
+            page_check: init.page_check,
+            own_source: init.own_source,
+            life: init.life,
+            proxy: init.egress.proxy,
+            egress_marked: OnceCell::new(),
+            relay: init.egress.relay,
+            http_credentials: init.egress.http_credentials,
+            reopen_failed: std::sync::OnceLock::new(),
+            held_frames: borrowed.map(|_| HeldFrames::default()),
+            injections: Injections::default(),
+            fingerprint: init.fingerprint,
+            human_input: init.human_input,
+            hiding: Arc::default(),
+            interception: init.interception,
+            page_listeners: session_pages::PageListeners::default(),
+            run_index: context.engine().run_index().clone(),
+            is_profile_directory: opened.profile().is_some(),
+            borrowed_source: borrowed.map(|target| target.source_kind),
+            borrowed_browser_verified: std::sync::OnceLock::new(),
+            borrowed_claim_lock: crate::sync::AsyncMutex::new(()),
+            borrowed_browser_key: crate::sync::Mutex::new(init.borrowed_browser_key),
+            browser_family: init.identity.browser_family,
+            access_mode: init.identity.access_mode,
+            identity_seed: init.identity.seed,
+            effective_user_agent: init.identity.effective_user_agent,
+            effective_locale: init.identity.effective_locale,
+            effective_timezone: init.identity.effective_timezone,
+            machine_binding: init.identity.machine_binding,
+            was_lent: std::sync::OnceLock::new(),
+            saved_was_lent: init.identity.saved_was_lent,
+            identity_narrowing: init.identity.narrowing,
+            pool_id: init.pool_id,
+            close_lend: crate::sync::Mutex::new(None),
+            external_driver: tokio::sync::OnceCell::new(),
+            accepted_consent: Arc::new(Mutex::new(
+                crate::consent_walls::ConsentAcceptedState::default(),
+            )),
+            window: init.window,
+            reimport_source: resolved.reimport_source.clone(),
+            recorded_source_base,
+            saved_state,
+            lend_teardown: LendTeardownGate::new(),
+            lend_quarantine: Arc::new(crate::sync::Mutex::new(None)),
+            defer_state_writes,
+            unconfirmed_recovery: Arc::new(crate::sync::Mutex::new(None)),
+        });
+        if carried.is_some() || open.is_profile_directory || open.borrowed_source.is_some() {
+            open.pages.mark_login_held();
+        }
+        open
+    }
+}
+
+/// Inputs for resolving open-time identity metadata shared across
+/// `new_session` and `open_held_with_settings`.
+#[derive(Clone, Copy)]
+struct SessionIdentityContext<'a> {
+    browser_family: BrowserFamily,
+    identity: &'a SessionIdentityPlan,
+    seed: IdentitySeed,
+    fingerprint: Option<&'a FingerprintPlan>,
+    emulation: &'a SessionEmulation,
+    has_proxy: bool,
+    opened: &'a OpenedSource,
+    host_zone: &'a str,
+}
+
+/// Resolved identity metadata carried into a newly opened [`Session`].
+struct SessionIdentityInit {
+    browser_family: BrowserFamily,
+    access_mode: crate::access_mode::AccessMode,
+    seed: IdentitySeed,
+    effective_user_agent: Option<String>,
+    effective_locale: Option<String>,
+    effective_timezone: Option<String>,
+    machine_binding: Option<String>,
+    saved_was_lent: bool,
+    narrowing: Option<goodfetch_engine::saved_identities::SavedIdentityNarrowing>,
+}
+
+impl SessionIdentityInit {
+    fn resolve(ctx: SessionIdentityContext<'_>) -> Self {
+        let saved = ctx.opened.saved_identity();
+        let saved_narrowing = saved.and_then(|s| s.narrowing.as_ref());
+        let narrowing = crate::identity_binding::effective_narrowing(ctx.identity, saved_narrowing);
+        let saved_was_lent = saved.is_some_and(|s| s.was_lent);
+        let effective_locale = ctx.emulation.locale.clone();
+        let effective_timezone = ctx
+            .emulation
+            .timezone_id
+            .clone()
+            .or_else(|| Some(ctx.host_zone.to_owned()));
+        let effective_user_agent = ctx
+            .fingerprint
+            .and_then(FingerprintPlan::user_agent)
+            .map(str::to_owned)
+            .or_else(|| saved.and_then(|s| s.user_agent.clone()));
+        let machine_binding = if ctx.has_proxy {
+            None
+        } else {
+            ctx.opened.machine_binding().map(str::to_owned)
+        };
+        Self {
+            browser_family: ctx.browser_family,
+            access_mode: ctx.identity.mode,
+            seed: ctx.seed,
+            effective_user_agent,
+            effective_locale,
+            effective_timezone,
+            machine_binding,
+            saved_was_lent,
+            narrowing,
+        }
+    }
+}
+
+/// Owned fields handed into [`Session::open_fresh`].
+struct OpenSessionInit {
+    owner: TaskOwner,
+    evicting_spares: EvictingSpares,
+    run: Arc<BrowserRun>,
+    position: u32,
+    seat: Seat,
+    settings: Values,
+    page_check: Option<Arc<Declared>>,
+    #[expect(
+        clippy::option_option,
+        reason = "a setting's three states (ADR 0083): left out inherits, `null` clears, a value sets"
+    )]
+    own_source: Option<Option<SessionSource>>,
+    life: SessionLife,
+    egress: SessionEgress,
+    fingerprint: Option<FingerprintPlan>,
+    human_input: Option<human_input::Plan>,
+    interception: Arc<SessionInterception>,
+    borrowed_browser_key: Option<String>,
+    identity: SessionIdentityInit,
+    pool_id: Option<SessionId>,
+    window: Window,
 }
 
 /// Reason a Session or Page is quarantined after incomplete lend restoration
@@ -2095,9 +2261,6 @@ impl Sessions {
             .and_then(|saved| saved.narrowing.as_ref());
         let fingerprint =
             fingerprint_of(&run, &settings, &identity, seed, saved_narrowing, context).await?;
-        let identity_narrowing =
-            crate::identity_binding::effective_narrowing(&identity, saved_narrowing);
-        let saved_was_lent = opened.saved_identity().is_some_and(|saved| saved.was_lent);
         let runtime_already_allowed = identity
             .profile
             .as_ref()
@@ -2176,22 +2339,17 @@ impl Sessions {
         } else {
             FRESH
         };
-        let effective_locale = emulation.locale.clone();
-        let effective_timezone = emulation
-            .timezone_id
-            .clone()
-            .or_else(|| Some(context.engine().host_zone().to_owned()));
-        let effective_user_agent = fingerprint
-            .as_ref()
-            .and_then(FingerprintPlan::user_agent)
-            .map(str::to_owned)
-            .or_else(|| opened.saved_identity().and_then(|s| s.user_agent.clone()));
-        let saved_identity_name = opened.saved_identity().map(|s| s.name.clone());
-        let machine_binding = if proxy.is_none() {
-            opened.machine_binding().map(str::to_owned)
-        } else {
-            None
-        };
+        let saved_identity_name = opened.saved_identity().map(|s| s.name.as_str());
+        let session_identity = SessionIdentityInit::resolve(SessionIdentityContext {
+            browser_family,
+            identity: &identity,
+            seed,
+            fingerprint: fingerprint.as_ref(),
+            emulation: &emulation,
+            has_proxy: proxy.is_some(),
+            opened,
+            host_zone: context.engine().host_zone(),
+        });
         // It goes into the table under the lock, while its Run is there:
         // once the Run stops, its clean-up has taken the Run out, and a
         // Session put in after it would hold the Run forever (#1763).
@@ -2227,75 +2385,39 @@ impl Sessions {
                 identified: identity.mode == crate::access_mode::AccessMode::Identified,
                 own_settings: settings.clone(),
                 source_domains: resolved_source.source_domains.clone(),
-                saved_identity_name: saved_identity_name.as_deref(),
+                saved_identity_name,
                 approvals: Some((&self.approvals, context)),
                 proxy: proxy.as_deref(),
                 fingerprint: fingerprint.as_ref(),
                 emulation: &emulation,
             }));
-            let saved_state = carried.map_or_else(Arc::default, |carried| {
-                Arc::new(Mutex::new(SavedState::seeded(carried.clone())))
-            });
-            let recorded_source_base = RecordedSourceBase::from_resolved(&resolved_source);
-            let open = Arc::new(Session {
-                pages: HeldPages::owned(owner.state_owner()),
-                spares: spare_store::SessionSpares::owned(owner.state_owner()),
-                hop_pages: hop::SessionHopPages::owned(owner.state_owner()),
-                evicting_spares: runs.evicting_spares.clone(),
-                owner,
-                run: Arc::clone(&run),
-                position,
-                seat,
-                settings: settings.clone(),
-                page_check,
-                own_source,
-                life: life.clone(),
-                proxy,
-                egress_marked: OnceCell::new(),
-                relay,
-                http_credentials,
-                reopen_failed: std::sync::OnceLock::new(),
-                held_frames: borrowed.map(|_| HeldFrames::default()),
-                injections: Injections::default(),
-                fingerprint,
-                human_input,
-                hiding: Arc::default(),
-                interception,
-                page_listeners: session_pages::PageListeners::default(),
-                run_index: context.engine().run_index().clone(),
-                is_profile_directory: opened.profile().is_some(),
-                borrowed_source: borrowed.map(|target| target.source_kind),
-                borrowed_browser_verified: std::sync::OnceLock::new(),
-                borrowed_claim_lock: crate::sync::AsyncMutex::new(()),
-                borrowed_browser_key: crate::sync::Mutex::new(borrowed_browser_key),
-                browser_family,
-                access_mode: identity.mode,
-                identity_seed: seed,
-                effective_user_agent,
-                effective_locale,
-                effective_timezone,
-                machine_binding,
-                was_lent: std::sync::OnceLock::new(),
-                saved_was_lent,
-                identity_narrowing,
-                pool_id: None,
-                close_lend: crate::sync::Mutex::new(None),
-                external_driver: tokio::sync::OnceCell::new(),
-                accepted_consent: Arc::new(Mutex::new(
-                    crate::consent_walls::ConsentAcceptedState::default(),
-                )),
-                window,
-                reimport_source: resolved_source.reimport_source.clone(),
-                recorded_source_base,
-                saved_state,
-                lend_teardown: LendTeardownGate::new(),
-                lend_quarantine: Arc::new(crate::sync::Mutex::new(None)),
-                defer_state_writes: is_sync_off(&run),
-                unconfirmed_recovery: Arc::new(crate::sync::Mutex::new(None)),
-            });
-            if carried.is_some() || open.is_profile_directory || open.borrowed_source.is_some() {
-                open.pages.mark_login_held();
-            }
+            let open = Session::open_fresh(
+                OpenSessionInit {
+                    owner,
+                    evicting_spares: runs.evicting_spares.clone(),
+                    run: Arc::clone(&run),
+                    position,
+                    seat,
+                    settings: settings.clone(),
+                    page_check,
+                    own_source,
+                    life: life.clone(),
+                    egress: SessionEgress {
+                        proxy,
+                        relay,
+                        http_credentials,
+                    },
+                    fingerprint,
+                    human_input,
+                    interception,
+                    borrowed_browser_key,
+                    identity: session_identity,
+                    pool_id: None,
+                    window,
+                },
+                &resolved_source,
+                context,
+            );
             self.index.opened(&session, Arc::clone(&open));
             self.watch_session(session.clone(), &open);
             (session, life, open)
@@ -2681,9 +2803,6 @@ impl Sessions {
             .and_then(|saved| saved.narrowing.as_ref());
         let fingerprint =
             fingerprint_of(run, own, identity, seed, saved_narrowing, context).await?;
-        let identity_narrowing =
-            crate::identity_binding::effective_narrowing(identity, saved_narrowing);
-        let saved_was_lent = source.saved_identity().is_some_and(|saved| saved.was_lent);
         let runtime_already_allowed = identity
             .profile
             .as_ref()
@@ -2751,22 +2870,17 @@ impl Sessions {
             }
         };
         let http_credentials = http_credentials_of(run, own);
-        let effective_locale = emulation.locale.clone();
-        let effective_timezone = emulation
-            .timezone_id
-            .clone()
-            .or_else(|| Some(context.engine().host_zone().to_owned()));
-        let effective_user_agent = fingerprint
-            .as_ref()
-            .and_then(FingerprintPlan::user_agent)
-            .map(str::to_owned)
-            .or_else(|| source.saved_identity().and_then(|s| s.user_agent.clone()));
-        let saved_identity_name = source.saved_identity().map(|s| s.name.clone());
-        let machine_binding = if proxy.is_none() {
-            source.machine_binding().map(str::to_owned)
-        } else {
-            None
-        };
+        let saved_identity_name = source.saved_identity().map(|s| s.name.as_str());
+        let session_identity = SessionIdentityInit::resolve(SessionIdentityContext {
+            browser_family,
+            identity,
+            seed,
+            fingerprint: fingerprint.as_ref(),
+            emulation: &emulation,
+            has_proxy: proxy.is_some(),
+            opened: source,
+            host_zone: context.engine().host_zone(),
+        });
         let seat_placement = placement(run, own, fingerprint.as_ref(), gpc, source.profile());
         let window = seat_placement.window;
         let seat = match (borrowed, local_cdp) {
@@ -2790,7 +2904,7 @@ impl Sessions {
                     own_source: own_source.as_ref(),
                 },
                 resolved,
-                machine_binding.as_deref(),
+                session_identity.machine_binding.as_deref(),
                 context,
             )
             .await?;
@@ -2819,7 +2933,7 @@ impl Sessions {
                 identified: identity.mode == crate::access_mode::AccessMode::Identified,
                 own_settings: own.clone(),
                 source_domains: resolved.source_domains.clone(),
-                saved_identity_name: saved_identity_name.as_deref(),
+                saved_identity_name,
                 approvals: Some((&self.approvals, context)),
                 proxy: proxy.as_deref(),
                 fingerprint: fingerprint.as_ref(),
@@ -2827,10 +2941,6 @@ impl Sessions {
             })
             .with_suppress_favicon(suppress_favicon),
         );
-        let saved_state = carried.map_or_else(Arc::default, |carried| {
-            Arc::new(Mutex::new(SavedState::seeded(carried.clone())))
-        });
-        let recorded_source_base = RecordedSourceBase::from_resolved(resolved);
         let held = {
             let mut state = self.state.lock().await;
             let evicting_spares = reached(&mut state, &run.identity)?.evicting_spares.clone();
@@ -2838,68 +2948,36 @@ impl Sessions {
                 Some(target) => state.claim_borrowed_browser(run.identity.id(), target)?,
                 None => None,
             };
-            let held = Arc::new(Session {
-                pages: HeldPages::owned(owner.state_owner()),
-                spares: spare_store::SessionSpares::owned(owner.state_owner()),
-                hop_pages: hop::SessionHopPages::owned(owner.state_owner()),
-                evicting_spares,
-                owner,
-                run: Arc::clone(run),
-                position,
-                seat,
-                settings: own.clone(),
-                page_check,
-                own_source,
-                life: SessionLife::new(session.clone(), attributes, SessionState::Open),
-                proxy,
-                egress_marked: OnceCell::new(),
-                relay,
-                http_credentials,
-                reopen_failed: std::sync::OnceLock::new(),
-                held_frames: borrowed.map(|_| HeldFrames::default()),
-                injections: Injections::default(),
-                fingerprint,
-                human_input,
-                hiding: Arc::default(),
-                interception,
-                page_listeners: session_pages::PageListeners::default(),
-                run_index: context.engine().run_index().clone(),
-                is_profile_directory: source.profile().is_some(),
-                borrowed_source: borrowed.map(|target| target.source_kind),
-                borrowed_browser_verified: std::sync::OnceLock::new(),
-                borrowed_claim_lock: crate::sync::AsyncMutex::new(()),
-                borrowed_browser_key: crate::sync::Mutex::new(borrowed_browser_key),
-                browser_family,
-                access_mode: identity.mode,
-                identity_seed: seed,
-                effective_user_agent,
-                effective_locale,
-                effective_timezone,
-                machine_binding,
-                was_lent: std::sync::OnceLock::new(),
-                saved_was_lent,
-                identity_narrowing,
-                pool_id: match opener {
-                    Opener::Pool { id, .. } => Some(id),
-                    Opener::Default => None,
+            let held = Session::open_fresh(
+                OpenSessionInit {
+                    owner,
+                    evicting_spares,
+                    run: Arc::clone(run),
+                    position,
+                    seat,
+                    settings: own.clone(),
+                    page_check,
+                    own_source,
+                    life: SessionLife::new(session.clone(), attributes, SessionState::Open),
+                    egress: SessionEgress {
+                        proxy,
+                        relay,
+                        http_credentials,
+                    },
+                    fingerprint,
+                    human_input,
+                    interception,
+                    borrowed_browser_key,
+                    identity: session_identity,
+                    pool_id: match opener {
+                        Opener::Pool { id, .. } => Some(id),
+                        Opener::Default => None,
+                    },
+                    window,
                 },
-                close_lend: crate::sync::Mutex::new(None),
-                external_driver: tokio::sync::OnceCell::new(),
-                accepted_consent: Arc::new(Mutex::new(
-                    crate::consent_walls::ConsentAcceptedState::default(),
-                )),
-                window,
-                reimport_source: resolved.reimport_source.clone(),
-                recorded_source_base,
-                saved_state,
-                lend_teardown: LendTeardownGate::new(),
-                lend_quarantine: Arc::new(crate::sync::Mutex::new(None)),
-                defer_state_writes: is_sync_off(run),
-                unconfirmed_recovery: Arc::new(crate::sync::Mutex::new(None)),
-            });
-            if carried.is_some() || held.is_profile_directory || held.borrowed_source.is_some() {
-                held.pages.mark_login_held();
-            }
+                resolved,
+                context,
+            );
             self.index.opened(&session, Arc::clone(&held));
             self.watch_session(session.clone(), &held);
             held
@@ -7012,12 +7090,15 @@ async fn reopened_session(
         )
     } else {
         reopened_egress(
-            (run, &owner),
-            &settings,
-            pool,
-            borrowed.as_ref().map(|target| target.source_kind),
-            position,
-            reopened_source.saved_proxy_sticky_session.as_deref(),
+            ReopenedEgressParams {
+                run,
+                tasks: &owner,
+                settings: &settings,
+                pool,
+                borrowed_source: borrowed.as_ref().map(|target| target.source_kind),
+                position,
+                saved_proxy_sticky_session: reopened_source.saved_proxy_sticky_session.as_deref(),
+            },
             context,
         )
         .await
@@ -7102,12 +7183,15 @@ async fn reopened_session(
         (ReopenedIdentity::default(), reopen_failed)
     } else {
         match reopened_identity(
-            (run, human_cell),
-            &settings,
-            borrowed.is_some(),
-            reopened_named.as_ref(),
-            seed,
-            reopened_source.identity_narrowing.as_ref(),
+            ReopenedIdentityParams {
+                run,
+                human_cell,
+                settings: &settings,
+                borrowed: borrowed.is_some(),
+                named: reopened_named.as_ref(),
+                seed,
+                saved_narrowing: reopened_source.identity_narrowing.as_ref(),
+            },
             context,
         )
         .await
@@ -8366,19 +8450,33 @@ async fn mark_egress(open: &Session, session: &SessionId) {
 /// Borrowed browser, `borrowed`, has neither (ADR 0056). One whose proxy
 /// or relay does not open raises why from each page it is asked for. Its
 /// relay's tasks are `tasks`', the Session's owner's.
-async fn reopened_egress(
-    (run, tasks): (&Arc<BrowserRun>, &TaskStarter),
-    settings: &Values,
-    pool: &Pool,
-    borrowed_source: Option<&str>,
+struct ReopenedEgressParams<'a> {
+    run: &'a Arc<BrowserRun>,
+    tasks: &'a TaskStarter,
+    settings: &'a Values,
+    pool: &'a Pool,
+    borrowed_source: Option<&'a str>,
     position: u32,
-    saved_proxy_sticky_session: Option<&str>,
+    saved_proxy_sticky_session: Option<&'a str>,
+}
+
+async fn reopened_egress(
+    params: ReopenedEgressParams<'_>,
     context: &CallContext,
 ) -> (
     Option<Arc<SessionProxy>>,
     Option<Arc<EgressRelay>>,
     Option<CallError>,
 ) {
+    let ReopenedEgressParams {
+        run,
+        tasks,
+        settings,
+        pool,
+        borrowed_source,
+        position,
+        saved_proxy_sticky_session,
+    } = params;
     if let Some(source_kind) = borrowed_source {
         let failed = no_local_address_on(run, settings, Source::Borrowed)
             .and_then(|()| {
@@ -8477,15 +8575,29 @@ struct ReopenedIdentity {
     identity_narrowing: Option<goodfetch_engine::saved_identities::SavedIdentityNarrowing>,
 }
 
-async fn reopened_identity(
-    (run, human_cell): (&Arc<BrowserRun>, &OnceCell<human_input::Plan>),
-    settings: &Values,
+struct ReopenedIdentityParams<'a> {
+    run: &'a Arc<BrowserRun>,
+    human_cell: &'a OnceCell<human_input::Plan>,
+    settings: &'a Values,
     borrowed: bool,
-    named: Option<&NamedSource>,
+    named: Option<&'a NamedSource>,
     seed: IdentitySeed,
-    saved_narrowing: Option<&goodfetch_engine::saved_identities::SavedIdentityNarrowing>,
+    saved_narrowing: Option<&'a goodfetch_engine::saved_identities::SavedIdentityNarrowing>,
+}
+
+async fn reopened_identity(
+    params: ReopenedIdentityParams<'_>,
     context: &CallContext,
 ) -> Result<ReopenedIdentity, CallError> {
+    let ReopenedIdentityParams {
+        run,
+        human_cell,
+        settings,
+        borrowed,
+        named,
+        seed,
+        saved_narrowing,
+    } = params;
     if borrowed {
         return Ok(ReopenedIdentity {
             emulation: SessionEmulation::borrowed(),

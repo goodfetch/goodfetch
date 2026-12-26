@@ -45,7 +45,6 @@ use goodfetch_test_support::{
 use rusqlite::Connection;
 use secrecy::SecretString;
 use serde_json::{Map, Value, json};
-use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
@@ -546,7 +545,7 @@ fn cdp_ok_reply(cmd: &RecordedCdpCommand, result: &Value) -> Value {
 fn start_scripted_cdp(product: &str) -> CertifiedFakeCdpWs {
     CertifiedFakeCdpWs::start_with_hook(
         CertifiedFakeCdp::new().with_product(product),
-        Box::new(|cmd, _fake| match cmd.method.as_str() {
+        Box::new(|cmd, fake| match cmd.method.as_str() {
             "Storage.getCookies" => CdpPipeAction::Respond {
                 messages: vec![cdp_ok_reply(cmd, &json!({ "cookies": [] }))],
                 close_transport: false,
@@ -576,7 +575,7 @@ fn start_scripted_cdp(product: &str) -> CertifiedFakeCdpWs {
                 let frame_id = cmd
                     .session_id
                     .as_deref()
-                    .and_then(|sid| _fake.frame_id_for_session(sid))
+                    .and_then(|sid| fake.frame_id_for_session(sid))
                     .unwrap_or("TARGET-1");
                 CdpPipeAction::Respond {
                     messages: vec![cdp_ok_reply(cmd, &json!({ "frameId": frame_id }))],
@@ -685,11 +684,11 @@ fn last_cdp_params(received: &[RecordedCdpCommand], method: &str) -> Value {
 async fn ws_connect_lend(
     url: &str,
     auth_header: &str,
-) -> tokio_tungstenite::WebSocketStream<TcpStream> {
+) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
     let parsed = url::Url::parse(url).expect("valid lending ws URL");
     let host = parsed.host_str().unwrap_or("127.0.0.1");
     let port = parsed.port().unwrap_or(80);
-    let stream = TcpStream::connect((host, port))
+    let stream = tokio::net::TcpStream::connect((host, port))
         .await
         .expect("connect to loopback lending endpoint");
     let mut request = url.into_client_request().expect("valid ws client request");
@@ -708,7 +707,7 @@ async fn ws_connect_lend(
     reason = "ADR 0060: integration test speaks CDP over a lending WebSocket client"
 )]
 async fn ws_cdp_call(
-    ws: &mut tokio_tungstenite::WebSocketStream<TcpStream>,
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
     id: u64,
     method: &str,
     params: Value,
@@ -765,7 +764,7 @@ fn stealth_saved_identity_reuses_hosted_sticky_proxy_profile_and_redacts_seed() 
     let captured_logs = Arc::new(Mutex::new(Vec::<u8>::new()));
     let log_sink = LogWriter(Arc::clone(&captured_logs));
     let clock = Clock::system();
-    let log_clock = clock.clone();
+    let log_clock = clock;
     let _subscriber =
         tracing::subscriber::set_default(goodfetch_test_support::subscriber_writing_to(
             move || log_clock.wall(),
@@ -872,7 +871,7 @@ fn stealth_saved_identity_reuses_hosted_sticky_proxy_profile_and_redacts_seed() 
             client.close().await;
             (fp1, report)
         };
-        let mut deps = dependencies(env.home(), &cache, clock.clone());
+        let mut deps = dependencies(env.home(), &cache, clock);
         deps.environment
             .insert("PROXY_PASS_852".into(), proxy_password.clone().into());
         deps.environment
@@ -955,7 +954,7 @@ fn stealth_saved_identity_reuses_hosted_sticky_proxy_profile_and_redacts_seed() 
             client.close().await;
             (fp2, report)
         };
-        let mut deps = dependencies(env.home(), &cache, clock.clone());
+        let mut deps = dependencies(env.home(), &cache, clock);
         deps.environment
             .insert("PROXY_PASS_852".into(), proxy_password.clone().into());
         deps.environment
@@ -1998,7 +1997,7 @@ fn lent_saved_identity_records_provenance_audit_stealth_warning_and_persists_on_
                     }),
                 )
                 .await;
-            let s3a_id = s3a["session_id"].as_str().unwrap().to_owned();
+            let detached_reused_id = s3a["session_id"].as_str().unwrap().to_owned();
             let s3b = client
                 .call(
                     "run.new_session",
@@ -2008,7 +2007,7 @@ fn lent_saved_identity_records_provenance_audit_stealth_warning_and_persists_on_
                     }),
                 )
                 .await;
-            let s3b_id = s3b["session_id"].as_str().unwrap().to_owned();
+            let resaved_reused_id = s3b["session_id"].as_str().unwrap().to_owned();
             let run3_report = client
                 .call("run.finish", &json!({ "run_id": "reuse-resaved-857" }))
                 .await;
@@ -2019,7 +2018,7 @@ fn lent_saved_identity_records_provenance_audit_stealth_warning_and_persists_on_
                     w["code"] == json!("stealth_runtime_allowed")
                         && w["sessions"]
                             .as_array()
-                            .is_some_and(|s| s.iter().any(|id| id == &json!(s3a_id)))
+                            .is_some_and(|s| s.iter().any(|id| id == &json!(detached_reused_id)))
                 }),
                 "expected stealth_runtime_allowed for lent-detached-857: {run3_report}"
             );
@@ -2028,7 +2027,7 @@ fn lent_saved_identity_records_provenance_audit_stealth_warning_and_persists_on_
                     w["code"] == json!("stealth_runtime_allowed")
                         && w["sessions"]
                             .as_array()
-                            .is_some_and(|s| s.iter().any(|id| id == &json!(s3b_id)))
+                            .is_some_and(|s| s.iter().any(|id| id == &json!(resaved_reused_id)))
                 }),
                 "expected stealth_runtime_allowed for lent-resaved-857: {run3_report}"
             );

@@ -1,8 +1,8 @@
 //! Canonical Saved identity binding rules (ADRs 0035, 0056 and 0089; ticket
 //! #1042): deterministic Identity profile regeneration from a saved seed and
-//! narrowing, browser major version-field refresh, Access mode and proxy
-//! binding consistency checks, hosted sticky-session reuse selection, and
-//! reuse Provenance + `stealth_runtime_allowed` warning emission.
+//! narrowing, Access mode and proxy binding consistency checks, hosted
+//! sticky-session reuse selection, and reuse Provenance +
+//! `stealth_runtime_allowed` warning emission.
 
 #[cfg(test)]
 mod tests;
@@ -10,8 +10,7 @@ mod tests;
 use goodfetch_engine::CallError;
 use goodfetch_engine::saved_identities::SavedIdentityNarrowing;
 use goodfetch_identity_profile::{
-    BrowserVersion, Constraints, EngineFamily, ExitFacts, IdentityProfile, IdentitySeed,
-    NarrowingError, generate, refresh_version_fields,
+    Constraints, EngineFamily, ExitFacts, IdentityProfile, IdentitySeed, NarrowingError, generate,
 };
 use goodfetch_protocol::page::SessionId;
 use goodfetch_protocol::page::identity::{SAVED_IDENTITY_MISMATCH, SavedIdentityMismatchDetails};
@@ -70,13 +69,6 @@ pub(crate) fn regenerate_from_saved(
     let host = [HOST_OS.to_owned()];
     let constraints = Constraints::narrowed(family, &host, &saved.device, &saved.brand)?;
     Ok(generate(seed, &constraints, ExitFacts::default()))
-}
-
-/// Refreshes only `profile`'s browser-version fields (user agent, client hints,
-/// `navigator.appVersion`, and `user-agent`/`sec-ch-ua` HTTP headers) to
-/// `version`, leaving every other field untouched (ADR 0035, story 8-53).
-pub(crate) fn refresh_for_browser_version(profile: &mut IdentityProfile, version: BrowserVersion) {
-    refresh_version_fields(profile, version);
 }
 
 /// Refuses reusing Saved identity `name` under an Access mode different from

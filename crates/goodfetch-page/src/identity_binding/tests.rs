@@ -3,14 +3,15 @@
 //! proxy binding consistency checks, and sticky-session reuse selection.
 
 use goodfetch_engine::saved_identities::SavedIdentityNarrowing;
-use goodfetch_identity_profile::{BrowserVersion, EngineFamily, IdentitySeed};
+use goodfetch_identity_profile::{
+    BrowserVersion, EngineFamily, IdentitySeed, refresh_version_fields,
+};
 use goodfetch_protocol::page::proxy::ProxyKind;
 use goodfetch_protocol::session_export::SavedProxyBinding;
 use rstest::rstest;
 
 use super::{
-    check_access_mode, check_proxy_binding, refresh_for_browser_version, regenerate_from_saved,
-    sticky_session_for_reuse,
+    check_access_mode, check_proxy_binding, regenerate_from_saved, sticky_session_for_reuse,
 };
 use crate::access_mode::{AccessMode, HOST_OS};
 
@@ -47,7 +48,7 @@ fn regenerating_from_seed_and_saved_narrowing_reproduces_identical_profile() {
 }
 
 #[test]
-fn refresh_for_browser_version_updates_only_version_fields_on_new_major() {
+fn refresh_version_fields_updates_only_version_fields_on_new_major() {
     let saved = SavedIdentityNarrowing {
         os: vec![HOST_OS.to_owned()],
         device: vec!["desktop".to_owned()],
@@ -57,7 +58,7 @@ fn refresh_for_browser_version_updates_only_version_fields_on_new_major() {
     let mut refreshed = original.clone();
     let target = BrowserVersion::parse("145.0.7500.12").unwrap();
 
-    refresh_for_browser_version(&mut refreshed, target.clone());
+    refresh_version_fields(&mut refreshed, target.clone());
 
     assert_eq!(refreshed.version, target);
     assert!(refreshed.user_agent.contains("Chrome/145.0.0.0"));

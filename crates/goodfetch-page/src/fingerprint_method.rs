@@ -45,7 +45,7 @@ use goodfetch_engine::CallError;
 use goodfetch_engine::audit::Origin;
 use goodfetch_identity_profile::{
     Architecture, BrowserVersion, Constraints, EngineFamily, ExitFacts, IdentityProfile,
-    IdentitySeed, generate,
+    IdentitySeed, generate, refresh_version_fields,
 };
 use goodfetch_protocol::audit::{Actor, FINGERPRINT_METHOD_CHOSEN};
 use goodfetch_protocol::page::{PageId, SessionId};
@@ -647,7 +647,7 @@ fn shown_at(identity: &IdentityProfile, product: Option<&str>) -> Emulated {
         .and_then(|product| product.split_once('/'))
         .and_then(|(_, version)| BrowserVersion::parse(version))
     {
-        crate::identity_binding::refresh_for_browser_version(&mut identity, version);
+        refresh_version_fields(&mut identity, version);
     }
     shown(&identity)
 }

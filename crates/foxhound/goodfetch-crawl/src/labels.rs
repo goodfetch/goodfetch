@@ -14,16 +14,18 @@
 //! client; an explicit `transport` where such a pool's Sessions open is
 //! refused at the start with `setting_locked` (ADR 0083, #2418).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use goodfetch_engine::CallError;
 use goodfetch_engine::run_state::RunStateTables;
 use goodfetch_engine::runs::FixedSettingChanged;
-use goodfetch_engine::settings::Resolved;
+use goodfetch_engine::settings::{Resolved, RunSettings};
+use goodfetch_engine::settings_error::settings_error;
+use goodfetch_engine::{CallContext, CallError};
 use goodfetch_fetch_tier::{
     Choosing, ContentTypes, HttpFrom, KeptResponsesConfig, LabelSettings, PooledSourceOrigin,
     RunTier,
 };
+use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::foxhound::continuous::{
     LastmodHint, RevisitChangeCheck, RevisitOnUnchanged, RevisitPolicy,
 };
@@ -35,7 +37,7 @@ use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::settings::page_check::PageCheck;
 use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{
-    SESSION_SOURCE, SETTING_LOCKED, SettingLimit, SettingLockedDetails, SettingsLayer,
+    RunOrigin, SESSION_SOURCE, SETTING_LOCKED, SettingLimit, SettingLockedDetails, SettingsLayer,
 };
 use goodfetch_session_pool::{LabelPools, PoolKey};
 use rusqlite::{Connection, params};
@@ -649,6 +651,78 @@ pub(crate) fn read(
         }
     }
     Ok(labels)
+}
+
+/// Validates each declared Label's session-scoped settings (`secrets.placeholders`,
+/// `session.source`, `session.pool.sources`) beneath the Run's resolved settings
+/// and returns the validated Label names and per-Label resolved views.
+///
+/// # Errors
+///
+/// Maps any settings read, lock, or model-authority failure through
+/// [`settings_error`].
+pub(crate) fn check_label_session_settings(
+    settings: &RunSettings,
+    label_settings: &LabelSettings,
+    label_pools: &LabelPools,
+    context: &CallContext,
+) -> Result<(Vec<String>, Vec<Resolved>), CallError> {
+    let session_map: BTreeMap<&str, goodfetch_engine::settings::Values> =
+        label_settings.labels_with_session_values().collect();
+    let source_map: BTreeMap<&str, goodfetch_session_pool::OwnSourceEntry<'_>> = label_pools
+        .own_source_entries()
+        .map(|entry| (entry.label, entry))
+        .collect();
+    let label_union: BTreeSet<&str> = session_map
+        .keys()
+        .copied()
+        .chain(source_map.keys().copied())
+        .collect();
+    let mut names = Vec::with_capacity(label_union.len());
+    let mut resolved = Vec::with_capacity(label_union.len());
+    for name in label_union {
+        let mut table = serde_json::Map::new();
+        if let Some(session_values) = session_map.get(name) {
+            for (key, value) in session_values.applied() {
+                table.insert(key.to_owned(), value.clone());
+            }
+        }
+        if let Some(entry) = source_map.get(name) {
+            if entry.source_set {
+                let value = match entry.source {
+                    Some(source) => serde_json::to_value(source)
+                        .expect("invariant: Label SessionSource serializes to JSON"),
+                    None => serde_json::Value::Null,
+                };
+                table.insert(SESSION_SOURCE.name.to_owned(), value);
+            }
+            if entry.sources_set {
+                let value = if entry.sources.is_empty() {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::to_value(entry.sources)
+                        .expect("invariant: Label session.pool.sources serializes to JSON")
+                };
+                table.insert(SESSION_POOL_SOURCES.name.to_owned(), value);
+            }
+        }
+        let own =
+            goodfetch_engine::settings::Values::read(SettingsLayer::Run, &table, Product::Foxhound)
+                .map_err(|error| settings_error(&error, context))?
+                .from_origin(RunOrigin::Settings);
+        let own = if context.surface().acts_for_model() {
+            own.from_model()
+        } else {
+            own
+        };
+        let label_view = settings
+            .resolved()
+            .beneath(&own)
+            .map_err(|error| settings_error(&error, context))?;
+        names.push(name.to_owned());
+        resolved.push(label_view);
+    }
+    Ok((names, resolved))
 }
 
 #[cfg(test)]

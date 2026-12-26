@@ -4026,7 +4026,7 @@ async fn secret_page_request_transport_bypasses_response_cache() {
 
 /// [`HttpTier::secret_hop_access`] flags `https:` and `wss:` hosts covered by
 /// `tls.accept_invalid_certs` (`null` or `"any"`) on the very first hop, while
-/// leaving plain `http:` and unexcepted hosts clear (ADR 0042).
+/// leaving plain `http:` and non-exception hosts clear (ADR 0042).
 #[expect(
     clippy::disallowed_methods,
     reason = "tokio::test drives async HttpTier::build with LiveRun"

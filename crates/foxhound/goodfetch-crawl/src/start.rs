@@ -1259,7 +1259,7 @@ async fn validate_crawl_config(
     let label_settings = goodfetch_fetch_tier::LabelSettings::of(&params.labels)?;
     let label_pools = goodfetch_session_pool::LabelPools::of(&params.labels)?;
     let (label_names, label_resolved) =
-        check_label_session_settings(settings, &label_settings, &label_pools, context)?;
+        labels::check_label_session_settings(settings, &label_settings, &label_pools, context)?;
     if params.detached {
         check_detached_resolved(settings.resolved(), &label_resolved, context)?;
     }
@@ -1883,78 +1883,6 @@ fn software_label(context: &CallContext) -> String {
         context.identity().product.name(),
         context.identity().product_version
     )
-}
-
-pub(crate) fn check_label_session_settings(
-    settings: &RunSettings,
-    label_settings: &goodfetch_fetch_tier::LabelSettings,
-    label_pools: &goodfetch_session_pool::LabelPools,
-    context: &CallContext,
-) -> Result<(Vec<String>, Vec<Resolved>), CallError> {
-    let session_map: BTreeMap<&str, goodfetch_engine::settings::Values> =
-        label_settings.labels_with_session_values().collect();
-    let source_map: BTreeMap<&str, goodfetch_session_pool::OwnSourceEntry<'_>> = label_pools
-        .own_source_entries()
-        .map(|entry| (entry.label, entry))
-        .collect();
-    let label_union: BTreeSet<&str> = session_map
-        .keys()
-        .copied()
-        .chain(source_map.keys().copied())
-        .collect();
-    let mut names = Vec::with_capacity(label_union.len());
-    let mut resolved = Vec::with_capacity(label_union.len());
-    for name in label_union {
-        let mut table = serde_json::Map::new();
-        if let Some(session_values) = session_map.get(name) {
-            for (key, value) in session_values.applied() {
-                table.insert(key.to_owned(), value.clone());
-            }
-        }
-        if let Some(entry) = source_map.get(name) {
-            if entry.source_set {
-                let value = match entry.source {
-                    Some(source) => serde_json::to_value(source)
-                        .expect("invariant: Label SessionSource serializes to JSON"),
-                    None => serde_json::Value::Null,
-                };
-                table.insert(
-                    goodfetch_protocol::settings::SESSION_SOURCE.name.to_owned(),
-                    value,
-                );
-            }
-            if entry.sources_set {
-                let value = if entry.sources.is_empty() {
-                    serde_json::Value::Null
-                } else {
-                    serde_json::to_value(entry.sources)
-                        .expect("invariant: Label session.pool.sources serializes to JSON")
-                };
-                table.insert(
-                    goodfetch_protocol::foxhound::session_pool::SESSION_POOL_SOURCES
-                        .name
-                        .to_owned(),
-                    value,
-                );
-            }
-        }
-        let own =
-            goodfetch_engine::settings::Values::read(SettingsLayer::Run, &table, Product::Foxhound)
-                .map_err(|error| settings_error(&error, context))?
-                .from_origin(RunOrigin::Settings);
-        let own = if context.surface().acts_for_model() {
-            own.from_model()
-        } else {
-            own
-        };
-        let label_view = settings
-            .resolved()
-            .beneath(&own)
-            .map_err(|error| settings_error(&error, context))?;
-        names.push(name.to_owned());
-        resolved.push(label_view);
-    }
-    Ok((names, resolved))
 }
 
 /// Opens a replay Response recording from `recording_bytes` (Base64) or

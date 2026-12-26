@@ -91,19 +91,29 @@ async fn validate_settings(
     allow_remote_transfer: bool,
     checkpoint: Option<&str>,
 ) -> Result<String, CallError> {
-    let dir = tempfile::tempdir().unwrap();
     let resolved = resolved_with(layer, settings);
+    validate_replay(&resolved, exposed, allow_remote_transfer, checkpoint, None).await
+}
+
+async fn validate_replay(
+    resolved: &Resolved,
+    exposed: bool,
+    allow_remote_transfer: bool,
+    checkpoint: Option<&str>,
+    sdk_handlers: Option<&BTreeMap<String, BTreeSet<String>>>,
+) -> Result<String, CallError> {
+    let dir = tempfile::tempdir().unwrap();
     let owner = TaskOwner::root(BlockingPolicy::Inline);
     let store = PluginStore::new(dir.path().join("plugins"));
     let probe = SandboxProbe::of(confined_host, BTreeMap::new());
     validate_strict_replay(&StrictReplayContext {
-        resolved: &resolved,
+        resolved,
         exposed,
         allow_remote_transfer,
         checkpoint,
         plugin_store: &store,
         sandbox_probe: &probe,
-        sdk_handlers: None,
+        sdk_handlers,
         owner: &owner,
     })
     .await
@@ -547,50 +557,62 @@ async fn refuses_network_and_embedding_sinks_while_allowing_local_sqlite_sink() 
     assert_eq!(ext_details.service.as_deref(), Some("secret_provider"));
 }
 
-#[test]
-fn refuses_every_forbidden_sdk_callback_kind_and_allows_non_outbound_hooks() {
-    for (service, kinds) in [
-        ("model_provider", &["model", "decision"][..]),
-        ("secret_provider", &["secret"]),
-        ("notification_channel", &["notification"]),
-        ("proxy", &["proxy"]),
-        ("sink", &["sink"]),
-        ("callback", &["search", "challenge", "browser", "code"]),
-    ] {
-        for &kind in kinds {
-            let declared = BTreeMap::from([(
+#[rstest]
+#[case::model(&["model"], "model_provider")]
+#[case::decision(&["decision"], "model_provider")]
+#[case::secret(&["secret"], "secret_provider")]
+#[case::notification(&["notification"], "notification_channel")]
+#[case::proxy(&["proxy"], "proxy")]
+#[case::sink(&["sink"], "sink")]
+#[case::search(&["search"], "callback")]
+#[case::challenge(&["challenge"], "callback")]
+#[case::browser(&["browser"], "callback")]
+#[case::code(&["code"], "callback")]
+#[case::secret_before_decision(&["decision", "secret"], "secret_provider")]
+#[tokio::test]
+async fn refuses_the_first_outbound_sdk_service(#[case] kinds: &[&str], #[case] service: &str) {
+    let declared = kinds
+        .iter()
+        .map(|&kind| {
+            (
                 kind.to_owned(),
                 BTreeSet::from(["custom-handler".to_owned()]),
-            )]);
-            let err =
-                check_declared_callbacks(&declared).expect_err("outbound SDK callback must refuse");
-            let details = parse_details(&err);
-            assert_eq!(details.reason.as_deref(), Some("incompatible_callback"));
-            assert_eq!(details.service.as_deref(), Some(service), "{kind}");
-        }
-    }
+            )
+        })
+        .collect();
+    let err = validate_replay(&default_resolved(), false, false, None, Some(&declared))
+        .await
+        .expect_err("outbound SDK callback must refuse");
+    let details = parse_details(&err);
+    assert_eq!(details.reason.as_deref(), Some("incompatible_callback"));
+    assert_eq!(details.service.as_deref(), Some(service));
+}
 
-    let mut declared = BTreeMap::from([
+#[tokio::test]
+async fn refuses_every_forbidden_sdk_callback_kind_and_allows_non_outbound_hooks() {
+    // One Connection can advertise both local hooks and outbound handlers.
+    // The first refusal follows service priority, not the order of the map.
+    let declared = ["hook", "decision", "model", "secret"]
+        .into_iter()
+        .map(|kind| (kind.to_owned(), BTreeSet::from(["handler".to_owned()])))
+        .collect();
+    let err = validate_replay(&default_resolved(), false, false, None, Some(&declared))
+        .await
+        .expect_err("model takes precedence");
+    let details = parse_details(&err);
+    assert_eq!(details.reason.as_deref(), Some("incompatible_callback"));
+    assert_eq!(details.service.as_deref(), Some("model_provider"));
+}
+
+#[tokio::test]
+async fn allows_local_hooks_and_empty_outbound_registrations() {
+    let declared = BTreeMap::from([
         ("hook".to_owned(), BTreeSet::from(["local-hook".to_owned()])),
         ("model".to_owned(), BTreeSet::new()),
     ]);
-    check_declared_callbacks(&declared).expect("a hook and an empty registration are allowed");
-
-    // Prefer the model over the secret provider, even though decision sorts first.
-    for kind in ["decision", "model", "secret"] {
-        declared.insert(kind.to_owned(), BTreeSet::from(["handler".to_owned()]));
-    }
-    let first = check_declared_callbacks(&declared).expect_err("model takes precedence");
-    assert_eq!(
-        parse_details(&first).service.as_deref(),
-        Some("model_provider")
-    );
-    declared.remove("model");
-    let next = check_declared_callbacks(&declared).expect_err("secret precedes decision");
-    assert_eq!(
-        parse_details(&next).service.as_deref(),
-        Some("secret_provider")
-    );
+    validate_replay(&default_resolved(), false, false, None, Some(&declared))
+        .await
+        .expect("a hook and an empty registration are allowed");
 }
 
 #[tokio::test]

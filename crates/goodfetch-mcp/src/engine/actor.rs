@@ -7,13 +7,9 @@ use std::collections::{BTreeMap, VecDeque, btree_map::Entry};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use goodfetch_protocol::connection::{
-    CANCEL, CancelParams, Form, HELLO, HelloParams, HelloResult, Surface, WaitedFor,
-};
-use goodfetch_protocol::events::{
-    CREDIT, CreditParams, EVENTS, EVENTS_SUBSCRIBE, EventBatch, EventsSubscribeParams,
-};
-use goodfetch_protocol::jsonrpc::{Message, Notification, Request, RequestId, Version};
+use goodfetch_protocol::connection::{Form, HELLO, HelloParams, HelloResult, Surface, WaitedFor};
+use goodfetch_protocol::events::{EVENTS, EVENTS_SUBSCRIBE, EventBatch, EventsSubscribeParams};
+use goodfetch_protocol::jsonrpc::{Message, Notification, RequestId};
 use goodfetch_protocol::log::{LOG, LogEvent, LogLevel};
 use goodfetch_protocol::needs_you::NEEDS_YOU_CHANGED;
 use goodfetch_protocol::run::{RUN_PROGRESS, RunProgress};
@@ -29,7 +25,7 @@ use super::admission::{
     ActiveDeadline, ActorEvent, Admission, CancelReply, InFlightCap, PendingCall, Permit,
     connection_closed_error, deadline_exceeded_error, now,
 };
-use super::write_queue::{self, WriteQueue};
+use super::write_queue::{self, WriteQueue, encode_request};
 use super::{
     CHUNK_NOTIFICATION, CallOutcome, EVENT_CREDITS, EngineLinkConfig, EngineLinkError,
     ProgressUpdate, RECORD_NOTIFICATION, SEQUENCE_CREDITS, build_clean_link, format_human_pause,
@@ -273,13 +269,7 @@ impl Actor {
         let active = entry.get_mut();
         if active.cancellable && !active.cancel_sent {
             active.cancel_sent = true;
-            let cancel_params = serde_json::to_value(CancelParams {
-                id: RequestId::Number(id),
-            })
-            .expect("invariant: CancelParams serializes");
-            if let Ok(line) = encode_notification(CANCEL, cancel_params) {
-                let _ = writes.send_control(line);
-            }
+            writes.send_cancel(id);
         }
         // Both policies retain the in-flight slot until the engine replies or
         // the connection ends. Only an abandoned wait releases its Permit now.
@@ -379,14 +369,7 @@ impl Actor {
         }
         self.in_flight.occupy(id);
         let sequence_state = if let Some(spec) = call.sequence {
-            let credit = serde_json::to_value(CreditParams {
-                id: RequestId::Number(id),
-                credits: SEQUENCE_CREDITS,
-            })
-            .expect("invariant: CreditParams serializes");
-            if let Ok(line) = encode_notification(CREDIT, credit) {
-                let _ = writes.send_control(line);
-            }
+            writes.grant_credit(id, SEQUENCE_CREDITS);
             Some(SequenceState {
                 item_method: spec.item_method,
                 max_items: spec.max_items,
@@ -427,14 +410,7 @@ impl Actor {
         }
         self.in_flight.occupy(sub_id);
         self.subscription_id = Some(sub_id);
-        let credit = serde_json::to_value(CreditParams {
-            id: RequestId::Number(sub_id),
-            credits: EVENT_CREDITS,
-        })
-        .expect("invariant: CreditParams serializes");
-        if let Ok(credit_line) = encode_notification(CREDIT, credit) {
-            let _ = writes.send_control(credit_line);
-        }
+        writes.grant_credit(sub_id, EVENT_CREDITS);
         true
     }
 
@@ -525,23 +501,10 @@ impl Actor {
             {
                 if sequence.items.len() < sequence.max_items {
                     sequence.items.push(params);
-                    let credit = serde_json::to_value(CreditParams {
-                        id: RequestId::Number(id),
-                        credits: 1,
-                    })
-                    .expect("invariant: CreditParams serializes");
-                    if let Ok(line) = encode_notification(CREDIT, credit) {
-                        let _ = writes.send_control(line);
-                    }
+                    writes.grant_credit(id, 1);
                 } else if !sequence.truncated {
                     sequence.truncated = true;
-                    let cancel = serde_json::to_value(CancelParams {
-                        id: RequestId::Number(id),
-                    })
-                    .expect("invariant: CancelParams serializes");
-                    if let Ok(line) = encode_notification(CANCEL, cancel) {
-                        let _ = writes.send_control(line);
-                    }
+                    writes.send_cancel(id);
                 }
             }
             return;
@@ -552,14 +515,7 @@ impl Actor {
                     && self.subscription_id == Some(id)
                 {
                     let count = u32::try_from(batch.events.len()).unwrap_or(1).max(1);
-                    let credit = serde_json::to_value(CreditParams {
-                        id: RequestId::Number(id),
-                        credits: count,
-                    })
-                    .expect("invariant: CreditParams serializes");
-                    if let Ok(line) = encode_notification(CREDIT, credit) {
-                        let _ = writes.send_control(line);
-                    }
+                    writes.grant_credit(id, count);
                 }
                 for envelope in batch.events {
                     self.dispatch_event(&envelope.event, &envelope.data);
@@ -721,31 +677,6 @@ async fn await_hello<R: AsyncRead + Unpin>(
     Err(EngineLinkError::Transport(
         "engine closed connection during hello".to_owned(),
     ))
-}
-
-fn encode_request(id: i64, method: &str, params: Value) -> Result<Vec<u8>, String> {
-    let request = Request {
-        jsonrpc: Version,
-        id: RequestId::Number(id),
-        method: method.to_owned(),
-        params: Some(params),
-    };
-    encode_json_line(&request)
-}
-
-fn encode_notification(method: &str, params: Value) -> Result<Vec<u8>, String> {
-    let notification = Notification {
-        jsonrpc: Version,
-        method: method.to_owned(),
-        params: Some(params),
-    };
-    encode_json_line(&notification)
-}
-
-fn encode_json_line<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, String> {
-    let mut bytes = serde_json::to_vec(value).map_err(|err| err.to_string())?;
-    bytes.push(b'\n');
-    Ok(bytes)
 }
 
 async fn write_request_direct<W: AsyncWrite + Unpin>(

@@ -11,11 +11,31 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
+use goodfetch_protocol::connection::{CANCEL, CancelParams};
+use goodfetch_protocol::events::{CREDIT, CreditParams};
+use goodfetch_protocol::jsonrpc::{Notification, Request, RequestId, Version};
+use serde_json::Value;
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::sync::{AtomicUsize, Ordering};
+
+pub(super) fn encode_request(id: i64, method: &str, params: Value) -> Result<Vec<u8>, String> {
+    let request = Request {
+        jsonrpc: Version,
+        id: RequestId::Number(id),
+        method: method.to_owned(),
+        params: Some(params),
+    };
+    encode_json_line(&request)
+}
+
+fn encode_json_line<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, String> {
+    let mut bytes = serde_json::to_vec(value).map_err(|err| err.to_string())?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
 
 /// Shared counter of queued/unwritten bytes for admitted user tool calls.
 #[derive(Clone, Debug)]
@@ -57,10 +77,18 @@ impl Frame {
         &self.line
     }
 
-    /// Replaces the wire line (for example after subtracting queued wait from
-    /// an explicit `timeout`), updating [`Unwritten`] by the exact signed byte
-    /// delta.
-    pub(super) fn replace_line(&mut self, new_line: Vec<u8>) {
+    /// Deduct queued time from the wire timeout and adjust the charged byte count.
+    pub(super) fn rewrite_timeout(&mut self, left_ms: u64) {
+        let Ok(mut value) = serde_json::from_slice::<Value>(self.as_bytes()) else {
+            return;
+        };
+        let Some(params) = value.get_mut("params").and_then(Value::as_object_mut) else {
+            return;
+        };
+        params.insert("timeout".to_owned(), Value::from(left_ms));
+        let Ok(new_line) = encode_json_line(&value) else {
+            return;
+        };
         let old_len = self.line.len();
         let new_len = new_line.len();
         if new_len >= old_len {
@@ -131,6 +159,34 @@ impl WriteQueue {
     /// Queues a control line (`$/cancel`, `$/credit`, `events.subscribe`).
     pub(super) fn send_control(&self, line: Vec<u8>) -> bool {
         self.sender.send(WriteItem::Control(line)).is_ok()
+    }
+
+    pub(super) fn send_cancel(&self, id: i64) {
+        let params = serde_json::to_value(CancelParams {
+            id: RequestId::Number(id),
+        })
+        .expect("invariant: CancelParams serializes");
+        self.notify(CANCEL, params);
+    }
+
+    pub(super) fn grant_credit(&self, id: i64, credits: u32) {
+        let params = serde_json::to_value(CreditParams {
+            id: RequestId::Number(id),
+            credits,
+        })
+        .expect("invariant: CreditParams serializes");
+        self.notify(CREDIT, params);
+    }
+
+    fn notify(&self, method: &str, params: Value) {
+        let notification = Notification {
+            jsonrpc: Version,
+            method: method.to_owned(),
+            params: Some(params),
+        };
+        if let Ok(line) = encode_json_line(&notification) {
+            let _ = self.send_control(line);
+        }
     }
 
     /// Resolves once the writer task has stopped and dropped its receiver.

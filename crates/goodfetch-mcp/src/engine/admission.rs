@@ -13,9 +13,7 @@ use goodfetch_protocol::connection::{
     CONNECTION_OVERLOADED, CancelledBy, ConnectionOverloadedDetails, DEADLINE_EXCEEDED,
     DeadlineExceededDetails, OverloadedBound, WaitedFor, cancelled_call,
 };
-use goodfetch_protocol::jsonrpc::{
-    ErrorObject, META, Request, RequestId, RequestMeta, TraceContext, Version,
-};
+use goodfetch_protocol::jsonrpc::{ErrorObject, META, RequestMeta, TraceContext};
 use goodfetch_protocol::settings::{
     RunOrigin, SETTING_INVALID, SettingInvalidDetails, SettingLimit, SettingsLayer,
 };
@@ -23,7 +21,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
-use super::write_queue::{Frame, Unwritten};
+use super::write_queue::{Frame, Unwritten, encode_request};
 use super::{CallOutcome, ProgressUpdate, SequenceSpec};
 use crate::sync::{AtomicUsize, Mutex, Ordering};
 
@@ -291,26 +289,10 @@ impl ActiveDeadline {
         let remaining = self.expires_at.saturating_duration_since(at);
         let left_ms = wire_millis(remaining).max(1);
         if left_ms < self.orig_ms {
-            rewrite_frame_timeout(frame, left_ms);
+            frame.rewrite_timeout(left_ms);
             return Ok(Some(left_ms));
         }
         Ok(None)
-    }
-}
-
-/// Rewrites `params.timeout` on an encoded JSON-RPC request [`Frame`] and
-/// updates its [`Unwritten`] byte accounting atomically.
-fn rewrite_frame_timeout(frame: &mut Frame, left_ms: u64) {
-    let Ok(mut value) = serde_json::from_slice::<Value>(frame.as_bytes()) else {
-        return;
-    };
-    let Some(params) = value.get_mut("params").and_then(Value::as_object_mut) else {
-        return;
-    };
-    params.insert("timeout".to_owned(), Value::from(left_ms));
-    if let Ok(mut rewritten) = serde_json::to_vec(&value) {
-        rewritten.push(b'\n');
-        frame.replace_line(rewritten);
     }
 }
 
@@ -538,15 +520,8 @@ impl Admission {
             return Err(refused);
         }
         let id = state.next_id;
-        let request = Request {
-            jsonrpc: Version,
-            id: RequestId::Number(id),
-            method: method.to_owned(),
-            params: Some(params),
-        };
-        let mut encoded = serde_json::to_vec(&request)
+        let encoded = encode_request(id, method, params)
             .map_err(|err| connection_closed_error(&format!("failed to encode request: {err}")))?;
-        encoded.push(b'\n');
 
         let waiting = self.unwritten.bytes();
         if let Some(refused) = self.bounds.check_bytes(waiting, encoded.len()) {

@@ -894,9 +894,12 @@ fn restrictions_fingerprint_detects_confinement_and_policy_drift() {
 
 #[tokio::test]
 async fn replay_refuses_a_directory_without_warc_parts() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("notes.txt"), b"not an archive").unwrap();
-    let path = dir.path().to_str().unwrap();
+    let env = goodfetch_test_support::TestEnv::new();
+    let dir = env.home().join("recordings");
+    std::fs::create_dir(&dir).unwrap();
+    let notes = dir.join("notes.txt");
+    std::fs::write(&notes, record(&[("WARC-Type", "warcinfo")], b"")).unwrap();
+    let path = dir.to_str().unwrap();
     let owner = TaskOwner::root(BlockingPolicy::Inline);
     let error = Recordings::default()
         .open_replay(path, Masks::new(), DEFAULT_MAX_DECOMPRESSION_RATIO, &owner)
@@ -904,14 +907,20 @@ async fn replay_refuses_a_directory_without_warc_parts() {
         .unwrap_err();
     assert_eq!(error.code(), "recording_invalid");
     assert_eq!(error.details().unwrap()["recording"], path);
+
+    std::fs::rename(notes, dir.join("notes.warc")).unwrap();
+    Recordings::default()
+        .open_replay(path, Masks::new(), DEFAULT_MAX_DECOMPRESSION_RATIO, &owner)
+        .await
+        .expect("the same bytes are a valid WARC part");
 }
 
 #[tokio::test]
 async fn malformed_replay_reports_the_same_recording_and_reason_from_disk_or_the_sdk() {
-    let dir = tempfile::tempdir().unwrap();
+    let env = goodfetch_test_support::TestEnv::new();
     let owner = TaskOwner::root(BlockingPolicy::Inline);
     let recordings = Recordings::default();
-    let file = dir.path().join("broken.warc");
+    let file = env.home().join("broken.warc");
     let display = file.to_str().unwrap();
     let bytes = Bytes::from_static(b"not a WARC");
     std::fs::write(&file, &bytes).unwrap();
@@ -945,7 +954,7 @@ async fn malformed_replay_reports_the_same_recording_and_reason_from_disk_or_the
 
 #[tokio::test]
 async fn open_replay_computes_single_pass_archive_sha256_for_file_and_directory_and_strict_mode() {
-    let dir = tempfile::tempdir().unwrap();
+    let env = goodfetch_test_support::TestEnv::new();
     let owner = TaskOwner::root(BlockingPolicy::Inline);
     let recordings = Recordings::default();
 
@@ -968,8 +977,8 @@ async fn open_replay_computes_single_pass_archive_sha256_for_file_and_directory_
         b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 3\r\n\r\ntwo",
     );
 
-    // 1. Single file hash matches sha256_hex(bytes) and changes when bytes mutate (same length!).
-    let file_path = dir.path().join("single.warc");
+    // The fingerprint changes when file contents change at the same length.
+    let file_path = env.home().join("single.warc");
     std::fs::write(&file_path, &warc_one).unwrap();
     let opened = recordings
         .open_replay(
@@ -984,7 +993,7 @@ async fn open_replay_computes_single_pass_archive_sha256_for_file_and_directory_
     let first_digest = "fc656fa603783334e62daa71a4aeacb8d55f00d043c558f0ba4e54b880ce6533";
     assert_eq!(opened.path(), file_path.to_str().unwrap());
     assert_eq!(opened.archive_sha256(), first_digest);
-    assert_eq!(opened.archive_sha256(), sha256_hex(&warc_one));
+    assert_eq!(warc_one.len(), warc_two.len());
     assert_eq!(opened.report().mode, "replay");
     assert_eq!(opened.with_strict(true).report().mode, "strict_replay");
 
@@ -998,11 +1007,14 @@ async fn open_replay_computes_single_pass_archive_sha256_for_file_and_directory_
         )
         .await
         .expect("mutated file opens");
-    assert_ne!(mutated.archive_sha256(), sha256_hex(&warc_one));
-    assert_eq!(mutated.archive_sha256(), sha256_hex(&warc_two));
+    assert_ne!(mutated.archive_sha256(), first_digest);
+    assert_eq!(
+        mutated.archive_sha256(),
+        "c879bf17adf5cbcbe17573bc5c235ea352b13a01532b56502807dbaca517825d"
+    );
 
-    // 2. Directory hash hashes sorted parts in one pass and detects part mutation.
-    let multi = dir.path().join("multi");
+    // The directory fingerprint covers the sorted parts and changes on mutation.
+    let multi = env.home().join("multi");
     std::fs::create_dir(&multi).unwrap();
     std::fs::write(multi.join("0001.warc"), &warc_one).unwrap();
     std::fs::write(multi.join("0002.warc"), &warc_two).unwrap();

@@ -1687,6 +1687,18 @@ endcmap\n"
 }
 
 #[test]
+fn inline_image_ends_after_its_payload_even_with_delimiters_in_dictionary_strings() {
+    let ops = concat!(
+        r"q BI /W 1 /H 1 /CS /G /BPC 8 /Tag (nested (escaped \) ID EI BT (hidden) Tj ET)) ",
+        r"/Params << /Name /ID /Hex <4944> /Nested << /Literal ( >> ID EI ) >> >> ",
+        "ID X EI Q\nBT /F1 12 Tf 72 700 Td (After image) Tj ET",
+    );
+    let pdf = build_pdf(&[TestPage::Text(ops)], None, None);
+    let parsed = parse_pdf_document(&pdf, &CountedWork::default()).expect("parse inline image");
+    assert_eq!(parsed.combined_text.trim(), "After image");
+}
+
+#[test]
 fn f5_and_f6_streaming_operands_inline_image_multi_filter_and_contents_order() {
     let work = CountedWork::default();
 

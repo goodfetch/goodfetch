@@ -3,7 +3,8 @@
 
 use super::ParseBudget;
 use super::raw_lex::{
-    decode_pdf_name, is_pdf_delim, is_pdf_ws, scan_regular_token_end, skip_ws_and_comments,
+    decode_pdf_name, is_pdf_delim, is_pdf_ws, scan_regular_token_end, skip_hex_string,
+    skip_literal_string, skip_ws_and_comments,
 };
 use super::stream::limit_exceeded_error;
 use crate::convert_error::ConvertError;
@@ -130,6 +131,18 @@ pub(super) fn parse_array(
     Ok((items, pos))
 }
 
+// Dictionary entries and inline image parameters need only the next offset.
+// A truncated string consumes the rest of the content stream.
+fn skip_dictionary_token(bytes: &[u8], pos: usize) -> usize {
+    match bytes[pos] {
+        b'(' => skip_literal_string(bytes, pos).unwrap_or(bytes.len()),
+        b'<' => skip_hex_string(bytes, pos).unwrap_or(bytes.len()),
+        b'/' => scan_regular_token_end(bytes, pos + 1),
+        byte if is_pdf_delim(byte) => pos + 1,
+        _ => scan_regular_token_end(bytes, pos),
+    }
+}
+
 pub(super) fn skip_inline_dict(
     bytes: &[u8],
     start: usize,
@@ -160,28 +173,7 @@ pub(super) fn skip_inline_dict(
                 depth -= 1;
                 pos += 2;
             }
-            b'(' => {
-                let (_, next) = parse_literal_string(bytes, pos);
-                pos = next;
-            }
-            b'<' => {
-                pos += 1;
-                while pos < len && bytes[pos] != b'>' {
-                    pos += 1;
-                }
-                if pos < len {
-                    pos += 1;
-                }
-            }
-            b'/' => {
-                pos = scan_regular_token_end(bytes, pos + 1);
-            }
-            b'[' | b']' | b'>' | b')' | b'{' | b'}' => {
-                pos += 1;
-            }
-            _ => {
-                pos = scan_regular_token_end(bytes, pos);
-            }
+            _ => pos = skip_dictionary_token(bytes, pos),
         }
     }
     Ok(pos)
@@ -203,35 +195,13 @@ pub(super) fn skip_inline_image_without_decompression(
             return Ok(len);
         }
         budget.charge_tokens(1)?;
-        match bytes[pos] {
-            b'(' => {
-                let (_, next) = parse_literal_string(bytes, pos);
-                pos = next;
-            }
-            b'<' if pos + 1 < len && bytes[pos + 1] == b'<' => {
-                pos = skip_inline_dict(bytes, pos, budget)?;
-            }
-            b'<' => {
-                pos += 1;
-                while pos < len && bytes[pos] != b'>' {
-                    pos += 1;
-                }
-                if pos < len {
-                    pos += 1;
-                }
-            }
-            b'/' => {
-                pos = scan_regular_token_end(bytes, pos + 1);
-            }
-            b'[' | b']' | b'>' | b')' | b'{' | b'}' => {
-                pos += 1;
-            }
-            _ => {
-                let start = pos;
-                pos = scan_regular_token_end(bytes, pos);
-                if &bytes[start..pos] == b"ID" {
-                    break;
-                }
+        if bytes[pos..].starts_with(b"<<") {
+            pos = skip_inline_dict(bytes, pos, budget)?;
+        } else {
+            let start = pos;
+            pos = skip_dictionary_token(bytes, pos);
+            if &bytes[start..pos] == b"ID" {
+                break;
             }
         }
     }

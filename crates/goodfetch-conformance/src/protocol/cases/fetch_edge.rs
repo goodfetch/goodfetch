@@ -274,7 +274,7 @@ fn cut_http2_stream(
     site: &Site,
     checks: &mut Checks,
 ) -> Result<(), Gone> {
-    let url = site.named_secure_url(HTTP2_HOST, "/cut/reset");
+    let url = site.named_secure_url(HTTP2_HOST, "/cut/late/reset");
     walls::with_trusted_authority(
         connection,
         target,
@@ -306,7 +306,7 @@ fn cut_http2_stream(
                     requests
                         .of_the_case()
                         .filter(|request| {
-                            request.host == HTTP2_HOST && request.target == "/cut/reset"
+                            request.host == HTTP2_HOST && request.target == "/cut/late/reset"
                         })
                         .map(|request| request.protocol.clone())
                         .collect::<Vec<_>>()

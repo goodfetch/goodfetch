@@ -222,12 +222,21 @@ pub(crate) fn raw_tls(
         stream.read_to_end(&mut response).map(|_| response)
     });
     match outcome {
-        Ok(response) => Ok(Exchange {
-            response,
-            written: stream.sock.written,
-            read: stream.sock.read,
-            source: stream.sock.source(),
-        }),
+        Ok(response) => {
+            // `rustls` returns EOF from `read_to_end` on TLS `close_notify`,
+            // before the server's `Wire::poll_write` has necessarily finished
+            // recording those bytes and closed TCP via `poll_shutdown`. Drain
+            // the underlying socket to TCP EOF so every byte counted by `Wire`
+            // is visible to a subsequent `GET /observations`.
+            let mut trailing = [0_u8; 64];
+            while matches!(stream.sock.read(&mut trailing), Ok(read) if read > 0) {}
+            Ok(Exchange {
+                response,
+                written: stream.sock.written,
+                read: stream.sock.read,
+                source: stream.sock.source(),
+            })
+        }
         Err(error) => Err(*error
             .into_inner()
             .and_then(|inner| inner.downcast::<rustls::Error>().ok())
@@ -337,7 +346,7 @@ pub(crate) fn http2(
             .handshake::<_, hyper::body::Bytes>(tls)
             .await
             .expect("the HTTP/2 handshake succeeds");
-        let work = async {
+        let work = async move {
             let mut answers = Vec::new();
             for path in paths {
                 let mut request = hyper::Request::get(format!("https://{host}{path}"));
@@ -362,13 +371,18 @@ pub(crate) fn http2(
                     body: bytes,
                 });
             }
+            drop(client);
             answers
         };
         tokio::pin!(connection);
-        tokio::select! {
+        let answers = tokio::select! {
             answers = work => answers,
             result = &mut connection => panic!("the connection ended early: {result:?}"),
-        }
+        };
+        // Wait for HTTP/2 GOAWAY and TLS shutdown so the server's `Tap` and
+        // `Wire` wrappers finish recording every byte before observations are read.
+        let _ = connection.await;
+        answers
     })
 }
 
@@ -503,6 +517,8 @@ pub(crate) fn tunnel_tls(
     let mut response = Vec::new();
     tls.read_to_end(&mut response)
         .expect("the response is read");
+    let mut trailing = [0_u8; 64];
+    while matches!(tls.sock.read(&mut trailing), Ok(read) if read > 0) {}
     Tunnel {
         status,
         exchange: Some(Exchange {

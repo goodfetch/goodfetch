@@ -108,6 +108,54 @@ fn an_http2_stream_is_reset_after_its_headers_or_ended_by_its_connection() {
 }
 
 #[test]
+fn a_late_http2_stream_reset_waits_for_a_commit_probe_or_falls_back_cleanly() {
+    let proving_ground = ProvingGround::start(SEED);
+
+    // 1. When a follow-up stream arrives on the same HTTP/2 connection (as a
+    //    committing browser's preload scanner requests `/cut/late/reset-commit`),
+    //    the cut stream resets immediately and the probe still answers 200 with
+    //    `Cache-Control: no-store`.
+    let synced = raw_clients::http2(
+        &proving_ground,
+        HTTP2,
+        &["/cut/late/reset", "/cut/late/reset-commit"],
+    );
+    assert!(
+        matches!(
+            synced[..],
+            [
+                Http2Outcome::BodyCut { status: 200, .. },
+                Http2Outcome::Answered { status: 200, .. }
+            ]
+        ),
+        "{synced:?}"
+    );
+    let probe = raw_clients::get(&proving_ground, HTTP1, "/cut/late/reset-commit", &[]);
+    assert_eq!(probe.status(), Some(200));
+    assert_eq!(probe.header("cache-control").as_deref(), Some("no-store"));
+
+    // 2. Without any follow-up stream (e.g. a non-browser HTTP/2 client), the
+    //    cut stream still resets cleanly after its fallback wait.
+    let standalone = raw_clients::http2(&proving_ground, HTTP2, &["/cut/late/reset"]);
+    assert!(
+        matches!(standalone[..], [Http2Outcome::BodyCut { status: 200, .. }]),
+        "{standalone:?}"
+    );
+
+    let observations = proving_ground.observations();
+    let resets = requests_for(&observations, HTTP2, "/cut/late/reset");
+    assert_eq!(resets.len(), 2, "{observations}");
+    for reset in &resets {
+        let delivery = &reset["delivery"];
+        assert_eq!(
+            delivery["end"],
+            json!({ "kind": "stream_reset", "error_code": "INTERNAL_ERROR" })
+        );
+        assert!(delivery["body_sent"].as_u64() < delivery["declared_length"].as_u64());
+    }
+}
+
+#[test]
 fn a_gzip_body_stops_before_its_stream_ends() {
     let proving_ground = ProvingGround::start(SEED);
 

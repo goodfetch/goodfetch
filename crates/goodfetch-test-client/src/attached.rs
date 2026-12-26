@@ -244,17 +244,17 @@ impl Attached {
         Some(message)
     }
 
-    /// Sends the call `id` of `method` with `params` and answers the next
-    /// message, whatever it is.
+    /// Sends the call `id` of `method` with `params` and answers its reply,
+    /// skipping any intervening notifications or requests.
     ///
     /// # Panics
     ///
-    /// When the engine closes first.
+    /// When the engine closes before replying to `id`.
     pub fn ask(&mut self, id: impl Into<Value>, method: &str, params: &Value) -> Value {
-        self.send(
-            &json!({ "jsonrpc": "2.0", "id": id.into(), "method": method, "params": params }),
-        );
-        self.next().expect("the engine answers the call")
+        let id = id.into();
+        self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+        reply_to(&id, || self.next())
+            .unwrap_or_else(|| panic!("the engine closed before replying to `{method}` (id {id})"))
     }
 
     /// Sends each of `calls`, its id, its method's name and its params,
@@ -501,3 +501,48 @@ impl Drop for Attached {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod ask_reply_tests {
+    use goodfetch_test_support::{MESSAGE_DEADLINE, TestEnv};
+    use serde_json::json;
+
+    use super::Attached;
+
+    /// `Attached::ask` must match the JSON-RPC reply for its own `id`,
+    /// skipping intervening notifications (`$/log`, `$/events`) and incoming
+    /// engine requests that reuse the same `id`.
+    #[test]
+    fn ask_skips_intervening_notifications_and_same_id_engine_requests() {
+        let env = TestEnv::new();
+        let mut command = env.process_command("sh");
+        command.args([
+            "-ec",
+            r#"
+read -r call
+echo '{"jsonrpc":"2.0","method":"$/log","params":{"level":"debug","target":"goodfetch::rpc::dispatch","message":"async notification"}}'
+echo '{"jsonrpc":"2.0","id":7,"method":"route.handle","params":{"id":"route","route_id":"r1","page_id":"p1","request":{"url":"https://shop.test/","method":"GET","headers":{},"resource_type":"document","is_navigation_request":true}}}'
+echo '{"jsonrpc":"2.0","id":7,"result":{"product":"collie","product_version":"0.0.0","protocol_version":"0.1","product_major":0}}'
+cat > /dev/null
+"#,
+        ]);
+        let mut engine = Attached::spawned(&env, MESSAGE_DEADLINE, &mut command);
+
+        let reply = engine.ask(7, "engine.info", &json!({}));
+
+        assert_eq!(
+            reply,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "result": {
+                    "product": "collie",
+                    "product_version": "0.0.0",
+                    "protocol_version": "0.1",
+                    "product_major": 0,
+                }
+            })
+        );
+        assert_eq!(engine.finish(), (vec![], true));
+    }
+}

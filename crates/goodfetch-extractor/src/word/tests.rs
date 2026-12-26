@@ -204,46 +204,52 @@ fn word_docx_parses_headings_tables_metadata_footnotes_and_ignores_external_rels
     );
 }
 
-#[rstest::rstest]
-#[case::docx(
-    WordFormat::Docx,
-    "word/document.xml",
-    "document",
-    "<tbl><tr><tc>",
-    "</tc></tr></tbl>"
-)]
-#[case::odt(
-    WordFormat::Odt,
-    "content.xml",
-    "text",
-    "<table><table-row><table-cell>",
-    "</table-cell></table-row></table>"
-)]
-fn accepts_32_nested_word_tables_and_rejects_the_next(
-    #[case] format: WordFormat,
-    #[case] member: &str,
-    #[case] outer: &str,
-    #[case] row: &str,
-    #[case] end: &str,
-) {
-    let parse = |depth| {
-        let xml = format!(
-            "<{outer}>{}{}</{outer}>",
-            row.repeat(depth),
-            end.repeat(depth)
-        );
-        parse_word_document(
-            &build_zip(&[(member, xml.as_bytes())]),
-            format,
-            ExpansionLimits::default(),
-            None,
-            None,
-            &default_work(),
-        )
+fn nested_word_tables(
+    format: WordFormat,
+    depth: usize,
+) -> Result<ParsedWordDocument, ConvertError> {
+    let (member, xml) = match format {
+        WordFormat::Docx => (
+            "word/document.xml",
+            format!(
+                "<document>{}{}</document>",
+                "<tbl><tr><tc>".repeat(depth),
+                "</tc></tr></tbl>".repeat(depth)
+            ),
+        ),
+        WordFormat::Odt => (
+            "content.xml",
+            format!(
+                "<text>{}{}</text>",
+                "<table><table-row><table-cell>".repeat(depth),
+                "</table-cell></table-row></table>".repeat(depth)
+            ),
+        ),
+        WordFormat::Doc | WordFormat::Rtf => unreachable!("only the XML readers use this fixture"),
     };
-    parse(32).expect("the last permitted table");
+    parse_word_document(
+        &build_zip(&[(member, xml.as_bytes())]),
+        format,
+        ExpansionLimits::default(),
+        None,
+        None,
+        &default_work(),
+    )
+}
+
+#[rstest::rstest]
+#[case::docx(WordFormat::Docx)]
+#[case::odt(WordFormat::Odt)]
+fn accepts_32_nested_word_tables(#[case] format: WordFormat) {
+    nested_word_tables(format, 32).expect("the last permitted table");
+}
+
+#[rstest::rstest]
+#[case::docx(WordFormat::Docx)]
+#[case::odt(WordFormat::Odt)]
+fn rejects_33_nested_word_tables(#[case] format: WordFormat) {
     assert!(matches!(
-        parse(33),
+        nested_word_tables(format, 33),
         Err(ConvertError::Invalid {
             reason: ConvertInvalidReason::LimitExceeded,
             ..

@@ -522,15 +522,43 @@ fn workspace_pkg_name<'a>(pkg_id: &str, workspace_crates: &'a BTreeSet<String>) 
     workspace_crates.get(candidate).map(String::as_str)
 }
 
-/// Computes candidate `<workspace-crate>/<feature>` flags when every divergent
-/// unit belongs to a workspace crate whose `--workspace` feature set is a
-/// strict superset of the scoped feature set.
+/// Returns whether a unit-graph divergence is a sound strict-subset feature
+/// difference on an external crates.io registry dependency (`registry+...`):
+/// the exact same `(pkg_id, target_kind, target_name, mode, platform)` unit
+/// exists in `--workspace`, and `div.scoped_features` is a strict subset of at
+/// least one `--workspace` feature set for that unit.
+///
+/// Never matches `path+` (workspace crates or vendored crates such as
+/// `vendor/reqwest`), `git+`, missing workspace units, equal feature sets, or
+/// superset/disjoint scoped features, keeping all of those fail-closed.
+fn is_sound_registry_subset_divergence(div: &FeatureDivergence) -> bool {
+    if !div.pkg_id.starts_with("registry+") || div.workspace_features.is_empty() {
+        return false;
+    }
+    let scoped: BTreeSet<&str> = div.scoped_features.iter().map(String::as_str).collect();
+    div.workspace_features.iter().any(|ws_features| {
+        let ws: BTreeSet<&str> = ws_features.iter().map(String::as_str).collect();
+        scoped.len() < ws.len() && scoped.is_subset(&ws)
+    })
+}
+
+/// Computes candidate `<workspace-crate>/<feature>` flags when every non-sound
+/// divergent unit belongs to a workspace crate whose `--workspace` feature set
+/// is a strict superset of the scoped feature set.
+///
+/// Sound `registry+` strict-subset divergences (such as `windows-sys` under
+/// cross-target `cargo check`) are skipped while collecting workspace features;
+/// any `path+` non-workspace dependency (such as `vendor/reqwest`) or
+/// non-subset divergence returns `None` so callers fail closed.
 fn candidate_unified_features(
     divergences: &[FeatureDivergence],
     workspace_crates: &BTreeSet<String>,
 ) -> Option<Vec<String>> {
     let mut features = BTreeSet::new();
     for div in divergences {
+        if is_sound_registry_subset_divergence(div) {
+            continue;
+        }
         let pkg_name = workspace_pkg_name(&div.pkg_id, workspace_crates)?;
         let scoped: BTreeSet<&str> = div.scoped_features.iter().map(String::as_str).collect();
         let ws_union: BTreeSet<&str> = div
@@ -554,12 +582,14 @@ fn candidate_unified_features(
 }
 
 /// Verifies via `cargo -Z unstable-options --unit-graph` that invoking `cargo`
-/// with `base_args` scoped to `-p <crates>` produces zero feature-hash
+/// with `base_args` scoped to `-p <crates>` produces zero unsound feature-hash
 /// divergences relative to `--workspace`.
 ///
-/// When divergences stem solely from omitted workspace crates with optional
-/// features (such as `goodfetch-collie/test-util`), attempts unification via
-/// `--features <crate/feature,...>` and re-verifies 100% zero-diff parity
+/// Strict-subset divergences on `registry+` dependencies (such as
+/// `windows-sys` under `--target x86_64-pc-windows-msvc`) are accepted as
+/// sound. When remaining divergences stem solely from omitted workspace crates
+/// with optional features (such as `goodfetch-collie/opentelemetry`), attempts
+/// unification via `--features <crate/feature,...>` and re-verifies parity
 /// before accepting; otherwise returns [`UnitGraphParity::Diverged`] so callers
 /// fail closed to `--workspace`.
 pub(crate) fn verify_unit_graph_parity(
@@ -609,7 +639,7 @@ pub(crate) fn verify_unit_graph_parity(
     let ws_units = read_unit_graph(cargo, root, &ws_args)?;
     let scoped_units = read_unit_graph(cargo, root, &scoped_args)?;
     let divergences = diff_unit_graphs(&ws_units, &scoped_units);
-    if divergences.is_empty() {
+    if divergences.iter().all(is_sound_registry_subset_divergence) {
         return Ok(UnitGraphParity::Matched {
             extra_features: Vec::new(),
         });
@@ -620,7 +650,9 @@ pub(crate) fn verify_unit_graph_parity(
         unified_args.push("--features".to_owned());
         unified_args.push(candidate.join(","));
         if let Ok(unified_units) = read_unit_graph(cargo, root, &unified_args)
-            && diff_unit_graphs(&ws_units, &unified_units).is_empty()
+            && diff_unit_graphs(&ws_units, &unified_units)
+                .iter()
+                .all(is_sound_registry_subset_divergence)
         {
             return Ok(UnitGraphParity::Matched {
                 extra_features: candidate,
@@ -637,7 +669,10 @@ mod tests {
 
     use rstest::rstest;
 
-    use super::{CompileScope, ScopeEvidence, classify};
+    use super::{
+        CompileScope, FeatureDivergence, ScopeEvidence, candidate_unified_features, classify,
+        is_sound_registry_subset_divergence,
+    };
     use crate::affected::RepoPath;
     use crate::affected::workspace::{Crate, Ecosystem, Kennel, Package, Workspace};
 
@@ -1053,5 +1088,122 @@ mod tests {
                 run_compat: false,
             }
         );
+    }
+
+    #[test]
+    fn candidate_unified_features_skips_registry_subset_and_fails_closed_on_path_or_non_subset() {
+        let ws_crates = names(&["goodfetch-collie", "goodfetch-crawl", "xtask"]);
+        let collie_div = FeatureDivergence {
+            pkg_id: "path+file:///repo/crates/goodfetch-collie#0.0.0".to_owned(),
+            target_name: "goodfetch-collie".to_owned(),
+            scoped_features: vec!["default".to_owned()],
+            workspace_features: vec![vec!["default".to_owned(), "opentelemetry".to_owned()]],
+        };
+        let windows_sys_subset = FeatureDivergence {
+            pkg_id: "registry+https://github.com/rust-lang/crates.io-index#windows-sys@0.61.2"
+                .to_owned(),
+            target_name: "windows-sys".to_owned(),
+            scoped_features: vec!["Win32".to_owned(), "Win32_Foundation".to_owned()],
+            workspace_features: vec![vec![
+                "Win32".to_owned(),
+                "Win32_Foundation".to_owned(),
+                "Win32_Networking".to_owned(),
+            ]],
+        };
+        let vendor_reqwest_subset = FeatureDivergence {
+            pkg_id: "path+file:///repo/vendor/reqwest#0.13.5+goodfetch.1".to_owned(),
+            target_name: "reqwest".to_owned(),
+            scoped_features: vec!["default".to_owned()],
+            workspace_features: vec![vec!["default".to_owned(), "socks".to_owned()]],
+        };
+        let windows_sys_disjoint = FeatureDivergence {
+            pkg_id: "registry+https://github.com/rust-lang/crates.io-index#windows-sys@0.61.2"
+                .to_owned(),
+            target_name: "windows-sys".to_owned(),
+            scoped_features: vec!["Win32".to_owned(), "Win32_Extra".to_owned()],
+            workspace_features: vec![vec!["Win32".to_owned(), "Win32_Foundation".to_owned()]],
+        };
+
+        assert_eq!(
+            candidate_unified_features(&[collie_div.clone(), windows_sys_subset], &ws_crates),
+            Some(vec!["goodfetch-collie/opentelemetry".to_owned()])
+        );
+        assert_eq!(
+            candidate_unified_features(&[collie_div.clone(), vendor_reqwest_subset], &ws_crates),
+            None,
+            "path+ non-workspace dependency (vendor/reqwest) must fail closed"
+        );
+        assert_eq!(
+            candidate_unified_features(&[collie_div, windows_sys_disjoint], &ws_crates),
+            None,
+            "registry+ non-subset feature divergence must fail closed"
+        );
+    }
+
+    #[rstest]
+    #[case::registry_strict_subset(
+        "registry+https://github.com/rust-lang/crates.io-index#windows-sys@0.61.2",
+        &["Win32", "Win32_Foundation"],
+        &[&["Win32", "Win32_Foundation", "Win32_Networking"][..]],
+        true
+    )]
+    #[case::registry_empty_scoped_subset_of_non_empty_workspace(
+        "registry+https://github.com/rust-lang/crates.io-index#windows-sys@0.61.2",
+        &[],
+        &[&["Win32"][..]],
+        true
+    )]
+    #[case::registry_equal_features_not_strict_subset(
+        "registry+https://github.com/rust-lang/crates.io-index#windows-sys@0.61.2",
+        &["Win32"],
+        &[&["Win32"][..]],
+        false
+    )]
+    #[case::registry_superset_rejected(
+        "registry+https://github.com/rust-lang/crates.io-index#windows-sys@0.61.2",
+        &["Win32", "Win32_Extra"],
+        &[&["Win32"][..]],
+        false
+    )]
+    #[case::registry_missing_from_workspace_rejected(
+        "registry+https://github.com/rust-lang/crates.io-index#windows-sys@0.61.2",
+        &["Win32"],
+        &[],
+        false
+    )]
+    #[case::path_vendor_reqwest_strict_subset_rejected(
+        "path+file:///repo/vendor/reqwest#0.13.5+goodfetch.1",
+        &["default"],
+        &[&["default", "socks"][..]],
+        false
+    )]
+    #[case::path_workspace_crate_strict_subset_rejected(
+        "path+file:///repo/crates/goodfetch-collie#0.0.0",
+        &["default"],
+        &[&["default", "opentelemetry"][..]],
+        false
+    )]
+    #[case::git_dependency_strict_subset_rejected(
+        "git+https://github.com/example/crate#example@0.1.0",
+        &["a"],
+        &[&["a", "b"][..]],
+        false
+    )]
+    fn is_sound_registry_subset_divergence_cases(
+        #[case] pkg_id: &str,
+        #[case] scoped: &[&str],
+        #[case] workspace: &[&[&str]],
+        #[case] expected: bool,
+    ) {
+        let div = FeatureDivergence {
+            pkg_id: pkg_id.to_owned(),
+            target_name: "dep".to_owned(),
+            scoped_features: scoped.iter().map(|s| (*s).to_owned()).collect(),
+            workspace_features: workspace
+                .iter()
+                .map(|feats| feats.iter().map(|s| (*s).to_owned()).collect())
+                .collect(),
+        };
+        assert_eq!(is_sound_registry_subset_divergence(&div), expected);
     }
 }

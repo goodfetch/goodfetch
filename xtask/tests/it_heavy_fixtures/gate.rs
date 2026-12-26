@@ -4752,10 +4752,10 @@ fn unit_graph_parity_resolves_leaf_crate_cross_compile_and_lint() {
     );
 }
 
-/// SC1 (`#4360`): touching `goodfetch-crawl` narrows Clippy to the affected
-/// crates and Foxhound's build helper, with dynamic workspace-member feature
-/// unification (`goodfetch-collie/*`), and verifies all four `cross-compile`
-/// probes (narrowing or failing closed cleanly with a `Gate (SC1)` diagnostic).
+/// SC1 (`#4360`): touching `goodfetch-crawl` narrows both Clippy and all four
+/// `cross-compile` probes to the affected crates and Foxhound's build helper,
+/// with dynamic workspace-member feature unification (`goodfetch-collie/*`)
+/// while accepting sound `registry+` strict-subset divergences (`windows-sys`).
 #[cfg(unix)]
 #[test]
 fn unit_graph_parity_narrows_goodfetch_crawl_closure_with_workspace_features() {
@@ -4785,17 +4785,13 @@ fn unit_graph_parity_narrows_goodfetch_crawl_closure_with_workspace_features() {
             "expected only workspace-member extra features, got `{features}`"
         );
     }
-    if let Some(&packages) = kv.get("cross-compile.scope.packages") {
-        assert_eq!(packages, CRAWL_CLOSURE);
-    } else {
-        assert!(
-            outcome
-                .stderr
-                .contains("Gate (SC1): cross-compile fails closed to --workspace"),
-            "expected SC1 fail-closed diagnostic when cross-compile does not narrow:\n{}",
-            outcome.stderr
-        );
-    }
+    assert_eq!(
+        kv.get("cross-compile.scope.packages").copied(),
+        Some(CRAWL_CLOSURE),
+        "expected cross-compile to narrow on goodfetch-crawl closure:\nstdout:\n{}\nstderr:\n{}",
+        outcome.stdout,
+        outcome.stderr
+    );
 }
 
 /// SC1 (`#4360`): touching `xtask` fails closed to `--workspace` in both

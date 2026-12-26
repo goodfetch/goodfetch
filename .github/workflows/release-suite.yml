@@ -4871,6 +4871,96 @@ jobs:
           path: ~/.cache/goodfetch/ci-image
           key: pull-request-ci-image-Linux-${{ hashFiles('ci/image/Containerfile') }}
 
+  # Post-cell flake recorder (ADR 0064): downloads every cell's uploaded JUnit
+  # artifact (`junit-release-dispatch-*`) into per-artifact subdirectories and
+  # runs `xtask release-suite record-flakes` to open, update, or reopen one
+  # `flaky-test` issue per `(runner, test_id)` that flipped `FAIL -> PASS` on
+  # an audited 1x targeted retry. Skips cleanly on missing token or HTTP 403.
+  record-flakes:
+    name: record-flakes
+    needs:
+      [
+        plan,
+        linux-x64-gnu-build-tests,
+        linux-x64-gnu-build-bins,
+        linux-x64-gnu,
+        linux-x64-gnu-features-audit,
+        linux-x64-gnu-python,
+        linux-x64-gnu-rss,
+        linux-x64-musl-build-tests,
+        linux-x64-musl-build-bins,
+        linux-x64-musl,
+        linux-x64-musl-features-audit,
+        linux-x64-musl-python,
+        linux-x64-musl-rss,
+        linux-x64-asan,
+        linux-x64-docs-site,
+        skew,
+        deploy-smoke,
+        confinement-22-04,
+        linux-arm64-gnu-build-tests,
+        linux-arm64-gnu-build-bins,
+        linux-arm64-gnu,
+        linux-arm64-gnu-features-audit,
+        linux-arm64-gnu-python,
+        linux-arm64-gnu-rss,
+        linux-arm64-musl-build-tests,
+        linux-arm64-musl-build-bins,
+        linux-arm64-musl,
+        linux-arm64-musl-features-audit,
+        linux-arm64-musl-python,
+        linux-arm64-musl-rss,
+        windows-x64-build-tests,
+        windows-x64-build-bins,
+        windows-x64,
+        windows-x64-features-audit,
+        windows-x64-python,
+        windows-x64-rss,
+        macos-arm64-build,
+        macos-arm64,
+        macos-arm64-features-audit,
+        macos-arm64-python,
+        macos-arm64-rss,
+        macos-x64-build-tests,
+        macos-x64-build-bins,
+        macos-x64,
+        macos-x64-features-audit,
+        macos-x64-python,
+        macos-x64-rss,
+        visual,
+      ]
+    if: "!cancelled()"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Restore the build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-suite-plan
+          save-if: false
+      - name: Download JUnit and flake audit artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: junit-release-dispatch-*
+          path: target/release-flakes
+      - name: Record Release suite flakes
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: >-
+          cargo run --quiet --locked -p xtask --bin xtask -- release-suite record-flakes
+          --audit-dir target/release-flakes
+          --repository "$GITHUB_REPOSITORY"
+
   # Cache priority within GitHub's 10 GB (ADR 0061): once the repository's
   # caches pass 9 GB, the least recently used ones that are not the
   # pull-request tier's Linux caches are deleted until they fit. While the
@@ -4930,6 +5020,7 @@ jobs:
         macos-x64-rss,
         visual,
         ci-image,
+        record-flakes,
       ]
     if: "!cancelled() && github.ref == 'refs/heads/main'"
     runs-on: ubuntu-24.04
@@ -5022,6 +5113,7 @@ jobs:
         macos-x64-python,
         macos-x64-rss,
         visual,
+        record-flakes,
         caches,
       ]
     if: "!cancelled()"

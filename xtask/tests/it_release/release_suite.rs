@@ -1206,3 +1206,875 @@ fn cell_sh_excludes_xtask_self_tests_on_cells_other_than_linux_x64_gnu() {
     let mac_doc = run("doctests", "macos-arm64", "aarch64-apple-darwin");
     assert!(mac_doc.contains("--exclude xtask"), "got:\n{mac_doc}");
 }
+
+#[rstest]
+#[case::nextest_two_failures(
+    "nextest",
+    r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="3" failures="2" errors="0" time="0.9">
+  <testsuite name="goodfetch-engine::it" tests="2" failures="1" time="0.5">
+    <testcase classname="goodfetch-engine::it" name="nav::ok" time="0.2"/>
+    <testcase classname="goodfetch-engine::it" name="nav::flaky_a" time="0.3"><failure message="race">lost</failure></testcase>
+  </testsuite>
+  <testsuite name="xtask::bin/xtask" tests="1" failures="1" time="0.4">
+    <testcase classname="xtask::bin/xtask" name="suite::flaky_b" time="0.4"><failure message="err">boom</failure></testcase>
+  </testsuite>
+</testsuites>"#,
+    vec!["goodfetch-engine::it nav::flaky_a", "xtask::bin/xtask suite::flaky_b"],
+    vec!["-E", "(binary_id(=goodfetch-engine::it) & test(=nav::flaky_a)) | (binary_id(=xtask::bin\\/xtask) & test(=suite::flaky_b))"]
+)]
+#[case::vitest_one_failure(
+    "vitest",
+    r#"<testsuites tests="2" failures="1"><testsuite name="a.test.ts" tests="2" failures="1">
+  <testcase classname="a.test.ts" name="suite > ok" time="0.1"/>
+  <testcase classname="a.test.ts" name="suite > flaky (case 1)" time="0.2"><failure>boom</failure></testcase>
+</testsuite></testsuites>"#,
+    vec!["suite > flaky (case 1)"],
+    vec![r"--testNamePattern=^(?:suite > flaky \(case 1\))$"]
+)]
+#[case::playwright_one_failure(
+    "playwright",
+    r#"<testsuites tests="2" failures="1"><testsuite name="e2e/nav.spec.ts" tests="2" failures="1">
+  <testcase classname="e2e/nav.spec.ts" name="Nav › ok" time="0.1"/>
+  <testcase classname="e2e/nav.spec.ts" name="Nav › flaky" time="0.2"><failure>boom</failure></testcase>
+</testsuite></testsuites>"#,
+    vec!["e2e/nav.spec.ts › Nav › flaky"],
+    vec![r"--grep=(?:^| )(?:e2e[/\\]nav\.spec\.ts Nav flaky)(?: |$)"]
+)]
+#[case::pytest_one_failure(
+    "pytest",
+    r#"<testsuites><testsuite name="pytest" tests="2" failures="1">
+  <testcase classname="sdks.python.collie.tests.test_nav" name="test_ok" time="0.1"/>
+  <testcase classname="sdks.python.collie.tests.test_nav" name="test_flaky[a]@grp" time="0.2"><failure>boom</failure></testcase>
+</testsuite></testsuites>"#,
+    vec!["sdks/python/collie/tests/test_nav.py::test_flaky[a]"],
+    vec!["sdks/python/collie/tests/test_nav.py::test_flaky[a]"]
+)]
+fn inspect_failures_cli_emits_canonical_ids_and_runner_filters(
+    #[case] runner: &str,
+    #[case] xml: &str,
+    #[case] expected_ids: Vec<&str>,
+    #[case] expected_args: Vec<&str>,
+) {
+    let workspace = Workspace::from_fixture("empty");
+    workspace.write("attempt1.xml", xml.as_bytes());
+
+    let outcome = workspace.xtask(&[
+        "release-suite",
+        "inspect-failures",
+        "--runner",
+        runner,
+        "--junit",
+        "attempt1.xml",
+    ]);
+
+    assert_eq!(outcome.code, 0, "stderr: {}", outcome.stderr);
+    let parsed = json(&outcome.stdout);
+    assert_eq!(parsed["runner"], runner);
+    assert_eq!(parsed["ids"], serde_json::json!(expected_ids));
+    assert_eq!(parsed["args"], serde_json::json!(expected_args));
+}
+
+#[rstest]
+#[case::zero_failures(
+    "nextest",
+    r#"<testsuites tests="1" failures="0"><testsuite name="pkg::it" tests="1"><testcase classname="pkg::it" name="ok" time="0.1"/></testsuite></testsuites>"#
+)]
+#[case::three_failures(
+    "nextest",
+    r#"<testsuites tests="3" failures="3"><testsuite name="pkg::it" tests="3" failures="3">
+      <testcase classname="pkg::it" name="f1" time="0.1"><failure>1</failure></testcase>
+      <testcase classname="pkg::it" name="f2" time="0.1"><failure>2</failure></testcase>
+      <testcase classname="pkg::it" name="f3" time="0.1"><failure>3</failure></testcase>
+    </testsuite></testsuites>"#
+)]
+#[case::malformed_truncated(
+    "nextest",
+    r#"<testsuites tests="1" failures="1"><testsuite name="pkg::it"><testcase name="f1"><failure>cut"#
+)]
+#[case::suite_level_crash_without_testcase(
+    "pytest",
+    r#"<testsuites tests="0" failures="0" errors="1"><testsuite name="pytest" tests="0" failures="0" errors="1"/></testsuites>"#
+)]
+fn inspect_failures_cli_fails_closed_on_ineligible_junit(#[case] runner: &str, #[case] xml: &str) {
+    let workspace = Workspace::from_fixture("empty");
+    workspace.write("bad.xml", xml.as_bytes());
+
+    let outcome = workspace.xtask(&[
+        "release-suite",
+        "inspect-failures",
+        "--runner",
+        runner,
+        "--junit",
+        "bad.xml",
+    ]);
+
+    assert_ne!(
+        outcome.code, 0,
+        "expected fail-closed non-zero exit, stdout: {}",
+        outcome.stdout
+    );
+}
+
+#[test]
+fn merge_retry_junit_cli_preserves_full_shard_and_satisfies_junit_summary() {
+    use std::fmt::Write as _;
+    let workspace = Workspace::from_fixture("empty");
+    let mut passing_cases = String::new();
+    for idx in 0..25 {
+        let _ = writeln!(
+            passing_cases,
+            r#"    <testcase classname="goodfetch-engine::it" name="shard::pass_{idx:02}" time="0.050"/>"#
+        );
+    }
+    let attempt1 = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="28" failures="2" errors="0" time="2.000">
+  <testsuite name="goodfetch-engine::it" tests="27" failures="2" time="1.800">
+{passing_cases}    <testcase classname="goodfetch-engine::it" name="shard::flaky_1" time="0.300"><failure message="race 1">err 1</failure></testcase>
+    <testcase classname="goodfetch-engine::it" name="shard::flaky_2" time="0.250"><failure message="race 2">err 2</failure></testcase>
+  </testsuite>
+  <testsuite name="goodfetch-page::it" tests="1" failures="0" time="0.200">
+    <testcase classname="goodfetch-page::it" name="dom::skipped" time="0.200"><skipped/></testcase>
+  </testsuite>
+</testsuites>"#
+    );
+    let attempt2 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="2" failures="0" errors="0" time="0.400">
+  <testsuite name="goodfetch-engine::it" tests="2" failures="0" time="0.400">
+    <testcase classname="goodfetch-engine::it" name="shard::flaky_1" time="0.200"/>
+    <testcase classname="goodfetch-engine::it" name="shard::flaky_2" time="0.200"/>
+  </testsuite>
+</testsuites>"#;
+    workspace.write("attempt1.xml", attempt1.as_bytes());
+    workspace.write("attempt2.xml", attempt2.as_bytes());
+
+    let merge = workspace.xtask(&[
+        "release-suite",
+        "merge-retry-junit",
+        "--runner",
+        "nextest",
+        "--attempt1",
+        "attempt1.xml",
+        "--attempt2",
+        "attempt2.xml",
+        "--out",
+        "target/junit/nextest-linux-x64-gnu.xml",
+    ]);
+    assert_eq!(merge.code, 0, "stderr: {}", merge.stderr);
+
+    let merged = workspace.read_text("target/junit/nextest-linux-x64-gnu.xml");
+    assert!(merged.contains(r#"tests="28""#), "{merged}");
+    assert!(merged.contains(r#"failures="0""#), "{merged}");
+    assert!(merged.contains(r#"errors="0""#), "{merged}");
+    assert!(merged.contains("shard::pass_00"), "{merged}");
+    assert!(merged.contains("shard::pass_24"), "{merged}");
+    assert!(merged.contains("dom::skipped"), "{merged}");
+    assert!(merged.contains("shard::flaky_1"), "{merged}");
+    assert!(merged.contains("shard::flaky_2"), "{merged}");
+    assert!(!merged.contains("<failure"), "{merged}");
+
+    // `xtask junit-summary` reads the merged XML cleanly with 0 failures.
+    let summary = workspace.xtask(&[
+        "junit-summary",
+        "--junit",
+        "target/junit",
+        "--summary",
+        "summary.md",
+    ]);
+    assert_eq!(summary.code, 0, "stderr: {}", summary.stderr);
+    let summary_md = workspace.read_text("summary.md");
+    assert!(
+        summary_md.contains("No test failed in 1 JUnit file."),
+        "{summary_md}"
+    );
+}
+
+#[test]
+fn record_flakes_opens_sub_issue_via_owners_and_deduplicates_cells() {
+    let workspace = Workspace::from_fixture("empty");
+    workspace.write("crates/demo/tests/nav.rs", b"#[test]\nfn flaky_case() {}\n");
+    let commit = workspace.commit_all();
+
+    let audit_dir = "target/release-flakes";
+    workspace.write(
+        &format!("{audit_dir}/junit-release-dispatch-linux-x64-gnu-1/release-flake-audit.json"),
+        format!(
+            r#"[{{"cell":"linux-x64-gnu","runner":"nextest","test_id":"demo::nav flaky_case","commit":"{commit}","run_url":"https://github.com/goodfetch/goodfetch/actions/runs/101"}}]"#
+        )
+        .as_bytes(),
+    );
+    // Duplicate TSV in the same artifact directory must not double-count.
+    workspace.write(
+        &format!("{audit_dir}/junit-release-dispatch-linux-x64-gnu-1/release-flake-audit.tsv"),
+        format!(
+            "cell\trunner\ttest_id\tcommit\trun_url\nlinux-x64-gnu\tnextest\tdemo::nav flaky_case\t{commit}\thttps://github.com/goodfetch/goodfetch/actions/runs/101\n"
+        )
+        .as_bytes(),
+    );
+    // Second cell using TSV-only format merges into the same GitHub issue.
+    workspace.write(
+        &format!("{audit_dir}/junit-release-dispatch-windows-x64-2/release-flake-audit.tsv"),
+        format!(
+            "cell\trunner\ttest_id\tcommit\trun_url\nwindows-x64\tnextest\tdemo::nav flaky_case\t{commit}\thttps://github.com/goodfetch/goodfetch/actions/runs/101\n"
+        )
+        .as_bytes(),
+    );
+
+    let flaky_list =
+        "/repos/goodfetch/goodfetch/issues?labels=flaky-test&state=all&per_page=100&page=1";
+    let commit_pulls = format!("/repos/goodfetch/goodfetch/commits/{commit}/pulls");
+    let github = GitHub::serving(&[
+        (flaky_list, "[]"),
+        (
+            commit_pulls.as_str(),
+            r#"[{"merged_at":"2026-12-20T00:00:00Z","body":"Closes #535"}]"#,
+        ),
+        (
+            CEILING_TICKET,
+            r#"{"number": 535, "milestone": {"number": 1}, "parent_issue_url": "https://api.github.com/repos/goodfetch/goodfetch/issues/130"}"#,
+        ),
+        (ISSUES, r#"{"number": 91, "id": 901}"#),
+        (SPEC_SUB_ISSUES, r#"{"number": 130}"#),
+    ]);
+
+    let outcome = workspace.xtask_with_env(
+        &[
+            "release-suite",
+            "record-flakes",
+            "--audit-dir",
+            audit_dir,
+            "--repository",
+            "goodfetch/goodfetch",
+            "--api-url",
+            github.url(),
+        ],
+        &[("GITHUB_TOKEN", std::ffi::OsStr::new("test-token"))],
+    );
+
+    assert_eq!(
+        outcome.code, 0,
+        "stdout: {}\nstderr: {}",
+        outcome.stdout, outcome.stderr
+    );
+    let writes = github.writes();
+    assert_eq!(
+        writes
+            .iter()
+            .map(|r| (r.method.as_str(), r.path.as_str()))
+            .collect::<Vec<_>>(),
+        vec![("POST", ISSUES), ("POST", SPEC_SUB_ISSUES)]
+    );
+    let created = json(&writes[0].body);
+    assert_eq!(
+        created["title"],
+        "Flaky test: demo::nav flaky_case (nextest)"
+    );
+    assert_eq!(created["labels"], serde_json::json!(["flaky-test"]));
+    assert_eq!(created["milestone"], 1);
+    let body = created["body"].as_str().unwrap();
+    assert_eq!(
+        body.lines().next(),
+        Some("<!-- goodfetch-results: flaky-test nextest demo::nav flaky_case -->")
+    );
+    assert!(body.contains("linux-x64-gnu"), "{body}");
+    assert!(body.contains("windows-x64"), "{body}");
+    assert_eq!(
+        json(&writes[1].body),
+        serde_json::json!({"sub_issue_id": 901})
+    );
+}
+
+#[test]
+fn record_flakes_skips_cleanly_on_missing_token_and_github_403() {
+    let workspace = Workspace::from_fixture("empty");
+    let commit = workspace.commit_all();
+    let audit_dir = "target/release-flakes";
+    workspace.write(
+        &format!("{audit_dir}/junit-release-dispatch-linux-x64-gnu-1/release-flake-audit.json"),
+        format!(
+            r#"[{{"cell":"linux-x64-gnu","runner":"pytest","test_id":"tests/test_a.py::test_flaky","commit":"{commit}","run_url":""}}]"#
+        )
+        .as_bytes(),
+    );
+
+    // 1. Missing token -> exit 0 + ::notice::, zero API calls.
+    let github = GitHub::serving(&[]);
+    let missing_token = workspace.xtask(&[
+        "release-suite",
+        "record-flakes",
+        "--audit-dir",
+        audit_dir,
+        "--repository",
+        "goodfetch/goodfetch",
+        "--api-url",
+        github.url(),
+    ]);
+    assert_eq!(missing_token.code, 0, "stderr: {}", missing_token.stderr);
+    assert!(
+        missing_token.stdout.contains("::notice::"),
+        "stdout: {}",
+        missing_token.stdout
+    );
+    assert_eq!(github.requests(), vec![]);
+
+    // 2. GitHub HTTP 403 -> exit 0 + ::notice::.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "test stand-in binds a local loopback listener returning HTTP 403"
+    )]
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test stand-in serves one HTTP 403 response on a background thread"
+    )]
+    let server = std::thread::spawn(move || {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).unwrap_or(0);
+                if n == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let body = r#"{"message":"Resource not accessible by integration"}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+
+    let forbidden = workspace.xtask_with_env(
+        &[
+            "release-suite",
+            "record-flakes",
+            "--audit-dir",
+            audit_dir,
+            "--repository",
+            "goodfetch/goodfetch",
+            "--api-url",
+            &format!("http://{addr}"),
+        ],
+        &[("GITHUB_TOKEN", std::ffi::OsStr::new("readonly-token"))],
+    );
+    server.join().unwrap();
+    assert_eq!(
+        forbidden.code, 0,
+        "stdout: {}\nstderr: {}",
+        forbidden.stdout, forbidden.stderr
+    );
+    assert!(
+        forbidden.stdout.contains("::notice::") && forbidden.stdout.contains("403"),
+        "stdout: {}",
+        forbidden.stdout
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cell_sh_rust_retry_handles_pass_fail_and_over_cap_paths() {
+    let workspace = setup_cell_sh_workspace();
+    let _ = workspace.commit_all();
+    write_stub_bin(
+        &workspace,
+        "cargo",
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+count=0
+[[ -f "$ATTEMPT_COUNT_FILE" ]] && count=$(cat "$ATTEMPT_COUNT_FILE")
+count=$((count + 1))
+printf '%s\n' "$count" >"$ATTEMPT_COUNT_FILE"
+printf 'ATTEMPT=%s NO_TESTS=%s ARGS=%s\n' "$count" "${NEXTEST_NO_TESTS:-}" "$*" >>"$STUB_LOG"
+mkdir -p target/nextest/ci
+case "${STUB_MODE}:${count}" in
+  pass_on_retry:1)
+    cat >target/nextest/ci/junit.xml <<'XML'
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="3" failures="1" errors="0" time="0.6">
+  <testsuite name="goodfetch-engine::it" tests="3" failures="1" time="0.6">
+    <testcase classname="goodfetch-engine::it" name="nav::stable_1" time="0.1"/>
+    <testcase classname="goodfetch-engine::it" name="nav::flaky_1" time="0.3"><failure message="race">boom</failure></testcase>
+    <testcase classname="goodfetch-engine::it" name="nav::stable_2" time="0.2"/>
+  </testsuite>
+</testsuites>
+XML
+    exit 100
+    ;;
+  pass_on_retry:2)
+    cat >target/nextest/ci/junit.xml <<'XML'
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="1" failures="0" errors="0" time="0.2">
+  <testsuite name="goodfetch-engine::it" tests="1" failures="0" time="0.2">
+    <testcase classname="goodfetch-engine::it" name="nav::flaky_1" time="0.2"/>
+  </testsuite>
+</testsuites>
+XML
+    exit 0
+    ;;
+  fail_on_retry:1)
+    cat >target/nextest/ci/junit.xml <<'XML'
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="2" failures="1" errors="0" time="0.4">
+  <testsuite name="goodfetch-engine::it" tests="2" failures="1" time="0.4">
+    <testcase classname="goodfetch-engine::it" name="nav::stable_1" time="0.1"/>
+    <testcase classname="goodfetch-engine::it" name="nav::real_bug" time="0.3"><failure message="bug">broken</failure></testcase>
+  </testsuite>
+</testsuites>
+XML
+    exit 100
+    ;;
+  fail_on_retry:2)
+    cat >target/nextest/ci/junit.xml <<'XML'
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="1" failures="1" errors="0" time="0.3">
+  <testsuite name="goodfetch-engine::it" tests="1" failures="1" time="0.3">
+    <testcase classname="goodfetch-engine::it" name="nav::real_bug" time="0.3"><failure message="bug">still broken</failure></testcase>
+  </testsuite>
+</testsuites>
+XML
+    exit 100
+    ;;
+  over_cap:1)
+    cat >target/nextest/ci/junit.xml <<'XML'
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="3" failures="3" errors="0" time="0.6">
+  <testsuite name="goodfetch-engine::it" tests="3" failures="3" time="0.6">
+    <testcase classname="goodfetch-engine::it" name="nav::f1" time="0.2"><failure>1</failure></testcase>
+    <testcase classname="goodfetch-engine::it" name="nav::f2" time="0.2"><failure>2</failure></testcase>
+    <testcase classname="goodfetch-engine::it" name="nav::f3" time="0.2"><failure>3</failure></testcase>
+  </testsuite>
+</testsuites>
+XML
+    exit 100
+    ;;
+  *)
+    echo "unexpected invocation ${STUB_MODE}:${count}" >&2
+    exit 99
+    ;;
+esac
+"#,
+    );
+    let stub_dir = workspace.path().join("stubs");
+    let path_env = format!(
+        "{}:{}",
+        stub_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let log_path = workspace.path().join("cargo-retry.log");
+    let count_path = workspace.path().join("attempt.count");
+
+    let run_mode = |mode: &str| {
+        let _ = std::fs::remove_file(&log_path);
+        let _ = std::fs::remove_file(&count_path);
+        let _ = std::fs::remove_dir_all(workspace.path().join("target/junit"));
+        workspace.write("target/release-suite/tests.tar.zst", b"");
+        let out = workspace
+            .command("bash")
+            .arg(workspace.path().join("ci/release/cell.sh"))
+            .arg("rust")
+            .env("PATH", &path_env)
+            .env("CELL", "linux-x64-gnu")
+            .env("TARGET", "x86_64-unknown-linux-gnu")
+            .env("SHARD", "2/4")
+            .env("GOODFETCH_SKIP_DOCTESTS", "1")
+            .env("GOODFETCH_XTASK_BIN", env!("CARGO_BIN_EXE_xtask"))
+            .env("GITHUB_REPOSITORY", "goodfetch/goodfetch")
+            .env("GITHUB_RUN_ID", "55555")
+            .env("STUB_MODE", mode)
+            .env("STUB_LOG", &log_path)
+            .env("ATTEMPT_COUNT_FILE", &count_path)
+            .output()
+            .unwrap();
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        (out, log)
+    };
+
+    // 1. Isolated 1-failure FAIL -> PASS merges full shard + archives raw attempts + writes audit.
+    let (out, log) = run_mode("pass_on_retry");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(log.lines().count(), 2, "expected 2 attempts:\n{log}");
+    let attempt2_line = log.lines().nth(1).unwrap();
+    assert!(attempt2_line.contains("NO_TESTS=fail"), "{attempt2_line}");
+    assert!(
+        attempt2_line.contains("(binary_id(=goodfetch-engine::it) & test(=nav::flaky_1))"),
+        "{attempt2_line}"
+    );
+    assert!(
+        !attempt2_line.contains("--partition"),
+        "attempt 2 must not re-partition filtered IDs: {attempt2_line}"
+    );
+    assert!(
+        workspace
+            .read("target/junit/raw-attempts/nextest-linux-x64-gnu-attempt-1.xml")
+            .is_some()
+    );
+    assert!(
+        workspace
+            .read("target/junit/raw-attempts/nextest-linux-x64-gnu-attempt-2.xml")
+            .is_some()
+    );
+    let merged_xml = workspace.read_text("target/junit/nextest-linux-x64-gnu.xml");
+    assert!(merged_xml.contains(r#"tests="3""#), "{merged_xml}");
+    assert!(merged_xml.contains(r#"failures="0""#), "{merged_xml}");
+    assert!(merged_xml.contains("nav::stable_1"), "{merged_xml}");
+    assert!(merged_xml.contains("nav::stable_2"), "{merged_xml}");
+    assert!(merged_xml.contains("nav::flaky_1"), "{merged_xml}");
+    let audit_json = json(&workspace.read_text("target/junit/release-flake-audit.json"));
+    assert_eq!(audit_json.as_array().unwrap().len(), 1);
+    assert_eq!(audit_json[0]["cell"], "linux-x64-gnu");
+    assert_eq!(audit_json[0]["runner"], "nextest");
+    assert_eq!(
+        audit_json[0]["test_id"],
+        "goodfetch-engine::it nav::flaky_1"
+    );
+    assert_eq!(
+        audit_json[0]["run_url"],
+        "https://github.com/goodfetch/goodfetch/actions/runs/55555"
+    );
+    let audit_tsv = workspace.read_text("target/junit/release-flake-audit.tsv");
+    assert!(
+        audit_tsv.contains("linux-x64-gnu\tnextest\tgoodfetch-engine::it nav::flaky_1\t"),
+        "{audit_tsv}"
+    );
+
+    // 2. Attempt-2 failure stays red, keeps raw attempts + restores attempt-1 full XML, writes NO flake audit.
+    let (out, log) = run_mode("fail_on_retry");
+    assert_eq!(out.status.code(), Some(100));
+    assert_eq!(log.lines().count(), 2, "expected 2 attempts:\n{log}");
+    assert!(
+        workspace
+            .read("target/junit/raw-attempts/nextest-linux-x64-gnu-attempt-1.xml")
+            .is_some()
+    );
+    assert!(
+        workspace
+            .read("target/junit/raw-attempts/nextest-linux-x64-gnu-attempt-2.xml")
+            .is_some()
+    );
+    assert!(
+        workspace
+            .read("target/junit/release-flake-audit.json")
+            .is_none()
+    );
+    let restored = workspace.read_text("target/junit/nextest-linux-x64-gnu.xml");
+    assert!(restored.contains("nav::stable_1"), "{restored}");
+    assert!(restored.contains("<failure"), "{restored}");
+
+    // 3. >2 failures fails immediately with NO retry and NO raw-attempts or audit.
+    let (out, log) = run_mode("over_cap");
+    assert_eq!(out.status.code(), Some(100));
+    assert_eq!(
+        log.lines().count(),
+        1,
+        "expected exactly 1 attempt (no retry on >2 failures):\n{log}"
+    );
+    assert!(
+        workspace
+            .read("target/junit/raw-attempts/nextest-linux-x64-gnu-attempt-1.xml")
+            .is_none()
+    );
+    assert!(
+        workspace
+            .read("target/junit/release-flake-audit.json")
+            .is_none()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cell_sh_typescript_docs_site_and_python_retry_pass_paths_merge_junit_and_write_audit() {
+    let workspace = setup_cell_sh_workspace();
+    let _ = workspace.commit_all();
+    write_stub_bin(
+        &workspace,
+        "pnpm",
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+# exec <runner> ...
+runner=$2
+count_file="${STUB_DIR}/${runner}.count"
+count=0
+[[ -f "$count_file" ]] && count=$(cat "$count_file")
+count=$((count + 1))
+printf '%s\n' "$count" >"$count_file"
+printf 'RUNNER=%s ATTEMPT=%s ARGS=%s\n' "$runner" "$count" "$*" >>"$STUB_LOG"
+if [[ "$runner" == "vitest" ]]; then
+  junit=""
+  for a in "$@"; do
+    case "$a" in --outputFile.junit=*) junit=${a#--outputFile.junit=} ;; esac
+  done
+  mkdir -p "$(dirname "$junit")"
+  if [[ $count -eq 1 ]]; then
+    cat >"$junit" <<'XML'
+<testsuites tests="2" failures="1"><testsuite name="a.test.ts" tests="2" failures="1">
+  <testcase classname="a.test.ts" name="suite > stable" time="0.1"/>
+  <testcase classname="a.test.ts" name="suite > flaky_ts" time="0.2"><failure>race</failure></testcase>
+</testsuite></testsuites>
+XML
+    exit 1
+  fi
+  cat >"$junit" <<'XML'
+<testsuites tests="1" failures="0"><testsuite name="a.test.ts" tests="1" failures="0">
+  <testcase classname="a.test.ts" name="suite > flaky_ts" time="0.1"/>
+</testsuite></testsuites>
+XML
+  exit 0
+elif [[ "$runner" == "playwright" ]]; then
+  junit="${PLAYWRIGHT_JUNIT_OUTPUT_FILE:?missing PLAYWRIGHT_JUNIT_OUTPUT_FILE}"
+  mkdir -p "$(dirname "$junit")"
+  if [[ $count -eq 1 ]]; then
+    cat >"$junit" <<'XML'
+<testsuites tests="2" failures="1"><testsuite name="docs.spec.ts" tests="2" failures="1">
+  <testcase classname="docs.spec.ts" name="Docs › stable" time="0.1"/>
+  <testcase classname="docs.spec.ts" name="Docs › flaky_pw" time="0.2"><failure>race</failure></testcase>
+</testsuite></testsuites>
+XML
+    exit 1
+  fi
+  cat >"$junit" <<'XML'
+<testsuites tests="1" failures="0"><testsuite name="docs.spec.ts" tests="1" failures="0">
+  <testcase classname="docs.spec.ts" name="Docs › flaky_pw" time="0.1"/>
+</testsuite></testsuites>
+XML
+  exit 0
+fi
+exit 99
+"#,
+    );
+    write_stub_bin(
+        &workspace,
+        "uv",
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+count_file="${STUB_DIR}/pytest.count"
+count=0
+[[ -f "$count_file" ]] && count=$(cat "$count_file")
+count=$((count + 1))
+printf '%s\n' "$count" >"$count_file"
+printf 'RUNNER=pytest ATTEMPT=%s ARGS=%s\n' "$count" "$*" >>"$STUB_LOG"
+junit=""
+for a in "$@"; do
+  case "$a" in --junitxml=*) junit=${a#--junitxml=} ;; esac
+done
+mkdir -p "$(dirname "$junit")"
+if [[ $count -eq 1 ]]; then
+  cat >"$junit" <<'XML'
+<testsuites><testsuite name="pytest" tests="2" failures="1">
+  <testcase classname="sdks.python.collie.tests.test_a" name="test_stable" time="0.1"/>
+  <testcase classname="sdks.python.collie.tests.test_a" name="test_flaky_py" time="0.2"><failure>race</failure></testcase>
+</testsuite></testsuites>
+XML
+  exit 1
+fi
+cat >"$junit" <<'XML'
+<testsuites><testsuite name="pytest" tests="1" failures="0">
+  <testcase classname="sdks.python.collie.tests.test_a" name="test_flaky_py" time="0.1"/>
+</testsuite></testsuites>
+XML
+exit 0
+"#,
+    );
+
+    let stub_dir = workspace.path().join("stubs");
+    let path_env = format!(
+        "{}:{}",
+        stub_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let log_path = workspace.path().join("non-rust-retry.log");
+
+    // 1. docs-site (Playwright) retry passes, omits --shard and --pass-with-no-tests on attempt 2.
+    let out = workspace
+        .command("bash")
+        .arg(workspace.path().join("ci/release/cell.sh"))
+        .arg("docs-site")
+        .env("PATH", &path_env)
+        .env("CELL", "linux-x64-gnu")
+        .env("TARGET", "x86_64-unknown-linux-gnu")
+        .env("SHARD", "3/8")
+        .env("GOODFETCH_XTASK_BIN", env!("CARGO_BIN_EXE_xtask"))
+        .env("STUB_DIR", &stub_dir)
+        .env("STUB_LOG", &log_path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "docs-site stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let playwright_merged = workspace.read_text("target/junit/playwright.xml");
+    assert!(
+        playwright_merged.contains("Docs › stable"),
+        "{playwright_merged}"
+    );
+    assert!(
+        playwright_merged.contains("Docs › flaky_pw"),
+        "{playwright_merged}"
+    );
+    assert!(
+        playwright_merged.contains(r#"failures="0""#),
+        "{playwright_merged}"
+    );
+    let playwright_log = std::fs::read_to_string(&log_path).unwrap();
+    let playwright_attempt2 = playwright_log.lines().nth(1).unwrap();
+    assert!(
+        playwright_attempt2.contains(r"--grep=(?:^| )(?:docs\.spec\.ts Docs flaky_pw)(?: |$)"),
+        "{playwright_attempt2}"
+    );
+    assert!(
+        !playwright_attempt2.contains("--shard="),
+        "{playwright_attempt2}"
+    );
+    assert!(
+        !playwright_attempt2.contains("--pass-with-no-tests"),
+        "{playwright_attempt2}"
+    );
+
+    // 2. typescript (Vitest + Playwright) passes on Vitest retry (Playwright resets count cleanly).
+    let _ = std::fs::remove_file(stub_dir.join("playwright.count"));
+    let _ = std::fs::remove_file(&log_path);
+    let out = workspace
+        .command("bash")
+        .arg(workspace.path().join("ci/release/cell.sh"))
+        .arg("typescript")
+        .env("PATH", &path_env)
+        .env("CELL", "linux-x64-gnu")
+        .env("TARGET", "x86_64-unknown-linux-gnu")
+        .env("SHARD", "2/4")
+        .env("GOODFETCH_NODE_LINES", format!("24={}", stub_dir.display()))
+        .env("GOODFETCH_BROWSERS_PATH", workspace.path().join("browsers"))
+        .env("GOODFETCH_XTASK_BIN", env!("CARGO_BIN_EXE_xtask"))
+        .env("STUB_DIR", &stub_dir)
+        .env("STUB_LOG", &log_path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "typescript stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let vitest_merged = workspace.read_text("target/junit/vitest-node24.xml");
+    assert!(vitest_merged.contains("suite > stable"), "{vitest_merged}");
+    assert!(
+        vitest_merged.contains("suite > flaky_ts"),
+        "{vitest_merged}"
+    );
+    assert!(vitest_merged.contains(r#"failures="0""#), "{vitest_merged}");
+    let ts_log = std::fs::read_to_string(&log_path).unwrap();
+    let vitest_attempt2 = ts_log
+        .lines()
+        .find(|line| line.starts_with("RUNNER=vitest ATTEMPT=2"))
+        .unwrap();
+    assert!(
+        vitest_attempt2.contains("--testNamePattern=^(?:suite > flaky_ts)$"),
+        "{vitest_attempt2}"
+    );
+    assert!(!vitest_attempt2.contains("--shard="), "{vitest_attempt2}");
+
+    // 3. python (pytest) passes on retry, runs exact node ID without `-n auto`.
+    let _ = std::fs::remove_file(&log_path);
+    let out = workspace
+        .command("bash")
+        .arg(workspace.path().join("ci/release/cell.sh"))
+        .arg("python")
+        .env("PATH", &path_env)
+        .env("CELL", "linux-x64-gnu")
+        .env("TARGET", "x86_64-unknown-linux-gnu")
+        .env("GOODFETCH_PYTHONS", "3.14.2")
+        .env("GOODFETCH_PYTHON_FILTER", "3.14")
+        .env("GOODFETCH_BROWSERS_PATH", workspace.path().join("browsers"))
+        .env("GOODFETCH_XTASK_BIN", env!("CARGO_BIN_EXE_xtask"))
+        .env("STUB_DIR", &stub_dir)
+        .env("STUB_LOG", &log_path)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "python stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pytest_merged = workspace.read_text("target/junit/pytest-3.14.2.xml");
+    assert!(pytest_merged.contains("test_stable"), "{pytest_merged}");
+    assert!(pytest_merged.contains("test_flaky_py"), "{pytest_merged}");
+    assert!(pytest_merged.contains(r#"failures="0""#), "{pytest_merged}");
+    let pytest_log = std::fs::read_to_string(&log_path).unwrap();
+    let pytest_attempt2 = pytest_log.lines().nth(1).unwrap();
+    assert!(
+        pytest_attempt2.contains("sdks/python/collie/tests/test_a.py::test_flaky_py"),
+        "{pytest_attempt2}"
+    );
+    assert!(!pytest_attempt2.contains("-n auto"), "{pytest_attempt2}");
+
+    // Audit JSON accumulated all 4 FAIL -> PASS retries cleanly (docs-site + vitest + playwright + pytest).
+    let audit = json(&workspace.read_text("target/junit/release-flake-audit.json"));
+    assert_eq!(audit.as_array().unwrap().len(), 4, "{audit}");
+}
+
+#[test]
+fn release_suite_workflow_wires_record_flakes_after_cells_and_before_caches_and_budgets() {
+    let root = crate::common::workspace::repo_root();
+    let text = std::fs::read_to_string(root.join(".github/workflows/release-suite.yml")).unwrap();
+    let doc: serde_json::Value = serde_saphyr::from_str(&text).unwrap();
+    let jobs = doc["jobs"].as_object().unwrap();
+
+    let record_flakes = jobs
+        .get("record-flakes")
+        .expect("missing record-flakes job");
+    assert_eq!(record_flakes["if"], "!cancelled()");
+    assert_eq!(record_flakes["permissions"]["actions"], "read");
+    assert_eq!(record_flakes["permissions"]["contents"], "read");
+    assert_eq!(record_flakes["permissions"]["issues"], "write");
+
+    let needs: Vec<&str> = record_flakes["needs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(needs.contains(&"linux-x64-gnu"));
+    assert!(needs.contains(&"linux-x64-gnu-python"));
+    assert!(needs.contains(&"linux-x64-docs-site"));
+    assert!(needs.contains(&"windows-x64"));
+    assert!(needs.contains(&"macos-arm64"));
+    assert!(needs.contains(&"macos-x64"));
+
+    let steps = record_flakes["steps"].as_array().unwrap();
+    let download = steps
+        .iter()
+        .find(|s| {
+            s.get("uses")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|u| u.starts_with("actions/download-artifact@"))
+        })
+        .expect("missing download-artifact step in record-flakes");
+    assert_eq!(download["with"]["pattern"], "junit-release-dispatch-*");
+    assert!(
+        download["with"].get("merge-multiple").is_none()
+            || download["with"]["merge-multiple"] == false,
+        "download-artifact must keep per-artifact subdirectories so shard audit files do not overwrite each other"
+    );
+
+    let caches_needs: Vec<&str> = jobs["caches"]["needs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let budgets_needs: Vec<&str> = jobs["budgets"]["needs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(caches_needs.contains(&"record-flakes"));
+    assert!(budgets_needs.contains(&"record-flakes"));
+}

@@ -5,6 +5,7 @@
 //! join once the repository is public.
 
 mod cells;
+mod flakes;
 mod history;
 mod plan;
 mod skew;
@@ -75,6 +76,44 @@ pub(crate) enum Command {
         #[arg(long)]
         commit: String,
     },
+    /// Validates an attempt-1 JUnit XML report for `1..=2` isolated failures
+    /// eligible for an ADR 0064 audited 1x targeted retry and prints JSON with
+    /// exact canonical `ids` and runner filter `args`.
+    InspectFailures {
+        /// Test runner that emitted `--junit`.
+        #[arg(long, value_enum)]
+        runner: flakes::FlakeRunner,
+        /// Path to the attempt-1 JUnit XML report.
+        #[arg(long)]
+        junit: PathBuf,
+    },
+    /// Merges an attempt-1 JUnit XML report with a passing attempt-2 targeted
+    /// retry JUnit XML report, replacing only the retried failing `<testcase>`
+    /// entries while preserving every other passing/skipped test case intact.
+    MergeRetryJunit {
+        /// Test runner that emitted both JUnit XML reports.
+        #[arg(long, value_enum)]
+        runner: flakes::FlakeRunner,
+        /// Path to the raw attempt-1 JUnit XML report.
+        #[arg(long)]
+        attempt1: PathBuf,
+        /// Path to the raw attempt-2 JUnit XML report.
+        #[arg(long)]
+        attempt2: PathBuf,
+        /// Destination path for the merged JUnit XML report.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Reads all `**/release-flake-audit.{json,tsv}` files under `--audit-dir`
+    /// and opens, updates, or reopens one `flaky-test` issue per flaky test
+    /// (skipping cleanly on missing token or GitHub HTTP 403).
+    RecordFlakes {
+        #[command(flatten)]
+        github: github::Arguments,
+        /// Directory containing downloaded cell JUnit/audit artifacts.
+        #[arg(long)]
+        audit_dir: PathBuf,
+    },
 }
 
 pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCode> {
@@ -107,5 +146,25 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             &github.repository,
             &commit,
         )?)),
+        Command::InspectFailures { runner, junit } => {
+            flakes::inspect_failures(runner, &environment.path(&junit))
+        }
+        Command::MergeRetryJunit {
+            runner,
+            attempt1,
+            attempt2,
+            out,
+        } => flakes::merge_retry_junit(
+            runner,
+            &environment.path(&attempt1),
+            &environment.path(&attempt2),
+            &environment.path(&out),
+        ),
+        Command::RecordFlakes { github, audit_dir } => flakes::record_flakes(
+            &environment.root,
+            github.api(environment.token()),
+            &github.repository,
+            &environment.path(&audit_dir),
+        ),
     }
 }

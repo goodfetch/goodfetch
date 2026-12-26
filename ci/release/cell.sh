@@ -844,6 +844,205 @@ create_handoff_tar() {
   ls -lh "$out_tar"
 }
 
+# Runs `xtask` preferring `GOODFETCH_XTASK_BIN`, the unpacked cell
+# `target/$target/ci-test/xtask`, or an already-built `debug/xtask` before
+# falling back to `cargo run --quiet --locked --bin xtask --`.
+run_xtask() {
+  local xtask_suffix=""
+  [[ "$target" == *-windows-* ]] && xtask_suffix=.exe
+  if [[ -n "${GOODFETCH_XTASK_BIN:-}" && -x "$GOODFETCH_XTASK_BIN" ]]; then
+    "$GOODFETCH_XTASK_BIN" "$@"
+    return
+  fi
+  local candidate="target/$target/ci-test/xtask${xtask_suffix}"
+  if [[ -x "$candidate" || (-n "$xtask_suffix" && -f "$candidate") ]]; then
+    "$candidate" "$@"
+    return
+  fi
+  local target_dir="${CARGO_TARGET_DIR:-$root/target}"
+  if command -v cygpath >/dev/null 2>&1; then
+    target_dir=$(cygpath -u "$target_dir")
+  fi
+  candidate="${target_dir%/}/debug/xtask${xtask_suffix}"
+  if [[ -x "$candidate" || (-n "$xtask_suffix" && -f "$candidate") ]]; then
+    "$candidate" "$@"
+    return
+  fi
+  cargo run --quiet --locked --bin xtask -- "$@"
+}
+
+# Appends `(cell, runner, test_id, commit, run_url)` rows to
+# `target/junit/release-flake-audit.{tsv,json}` after an ADR 0064 audited 1x
+# targeted retry turns a failing test green (`FAIL -> PASS`).
+record_release_flake_audit() {
+  local runner=$1 inspect_json=$2
+  local commit run_url audit_tsv audit_json new_entries tmp_json id_summary
+  commit=$(git rev-parse HEAD 2>/dev/null || printf 'unknown')
+  run_url=""
+  if [[ -n "${GITHUB_RUN_ID:-}" && -n "${GITHUB_REPOSITORY:-}" ]]; then
+    run_url="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+  fi
+  audit_tsv="target/junit/release-flake-audit.tsv"
+  audit_json="target/junit/release-flake-audit.json"
+  mkdir -p target/junit
+  if [[ ! -f "$audit_tsv" ]]; then
+    printf 'cell\trunner\ttest_id\tcommit\trun_url\n' >"$audit_tsv"
+  fi
+  jq -r --arg cell "$cell" --arg runner "$runner" --arg commit "$commit" --arg run_url "$run_url" \
+    '.ids[] | [$cell, $runner, ., $commit, $run_url] | map(gsub("[\t\r\n]"; " ")) | @tsv' \
+    <<<"$inspect_json" >>"$audit_tsv"
+  new_entries=$(jq --arg cell "$cell" --arg runner "$runner" --arg commit "$commit" --arg run_url "$run_url" \
+    '[.ids[] | {cell: $cell, runner: $runner, test_id: ., commit: $commit, run_url: $run_url}]' \
+    <<<"$inspect_json")
+  tmp_json="${audit_json}.tmp.$$"
+  if [[ -f "$audit_json" ]]; then
+    jq --argjson added "$new_entries" '. + $added' "$audit_json" >"$tmp_json"
+  else
+    printf '%s\n' "$new_entries" >"$tmp_json"
+  fi
+  mv "$tmp_json" "$audit_json"
+  id_summary=$(jq -r '.ids | join(", ")' <<<"$inspect_json")
+  echo "warning[adr-0064-release-retry-fail-to-pass] cell=$cell runner=$runner tests=[$id_summary] (merged into final JUnit; raw attempts in target/junit/raw-attempts/; recorded in $audit_json)" >&2
+}
+
+# Finalizes an ADR 0064 1x targeted retry: archives attempt 2, merges attempt 1
+# + attempt 2 into `final_junit` via `xtask release-suite merge-retry-junit` so
+# all other passing tests remain intact, records `release-flake-audit.{tsv,json}`,
+# and returns 0. On attempt-2 or merge failure, archives attempt 2 if present,
+# restores attempt 1 into `final_junit`, and returns 1.
+finalize_release_retry() {
+  local runner=$1 stem=$2 final_junit=$3 attempt1_xml=$4 retry_status=$5 inspect_json=$6
+  local attempt2_xml="target/junit/raw-attempts/${stem}-attempt-2.xml"
+  local merge_tmp="${final_junit}.merged.$$"
+  local id_summary
+  id_summary=$(jq -r '.ids | join(", ")' <<<"$inspect_json")
+  if [[ -f "$final_junit" ]]; then
+    cp "$final_junit" "$attempt2_xml"
+  fi
+  if [[ $retry_status -eq 0 && -f "$attempt2_xml" ]]; then
+    if run_xtask release-suite merge-retry-junit --runner "$runner" \
+      --attempt1 "$attempt1_xml" --attempt2 "$attempt2_xml" --out "$merge_tmp"; then
+      mv "$merge_tmp" "$final_junit"
+      record_release_flake_audit "$runner" "$inspect_json"
+      return 0
+    fi
+    rm -f "$merge_tmp"
+    echo "Release retry merge failed for $runner ($stem) [$id_summary]; restoring attempt-1 JUnit and failing" >&2
+  else
+    echo "Release 1x targeted retry FAILED for $runner ($stem) [$id_summary]; failing normally" >&2
+  fi
+  cp "$attempt1_xml" "$final_junit"
+  return 1
+}
+
+# ADR 0064 audited 1x targeted retry for Vitest (`1..=2` isolated failures).
+# Runs without `--shard` or quarantine `--testNamePattern` (attempt 1 already
+# applied both, and the retry passes an anchored inclusion `--testNamePattern`).
+retry_vitest_once() {
+  local folder=$1 primary_node=$2 final_junit=$3 stem=$4
+  shift 4
+  [[ -f "$final_junit" ]] || return 1
+  local inspect_json
+  if ! inspect_json=$(run_xtask release-suite inspect-failures --runner vitest --junit "$final_junit"); then
+    return 1
+  fi
+  mkdir -p target/junit/raw-attempts
+  local attempt1_xml="target/junit/raw-attempts/${stem}-attempt-1.xml"
+  cp "$final_junit" "$attempt1_xml"
+  rm -f "$final_junit"
+  local retry_args=() arg
+  while IFS= read -r arg; do
+    retry_args+=("$arg")
+  done < <(jq -r '.args[]' <<<"$inspect_json" | tr -d '\r')
+  local id_summary
+  id_summary=$(jq -r '.ids | join(", ")' <<<"$inspect_json")
+  echo "Release: isolated failure(s) in vitest ($stem) [$id_summary]; running ADR 0064 audited 1x targeted retry" >&2
+  local retry_status=0
+  PATH="$folder:$PATH" GOODFETCH_SMOKE_PRIMARY_NODE="$primary_node" \
+    pnpm exec vitest run "$@" \
+    --outputFile.junit="$final_junit" \
+    ${retry_args[@]+"${retry_args[@]}"} || retry_status=$?
+  finalize_release_retry vitest "$stem" "$final_junit" "$attempt1_xml" "$retry_status" "$inspect_json"
+}
+
+# ADR 0064 audited 1x targeted retry for Playwright (`1..=2` isolated failures).
+# Runs without `--shard` or `--pass-with-no-tests` so a broken filter fails closed.
+retry_playwright_once() {
+  local folder=$1 exclude_docs_site=$2 docs_site_prebuilt=$3 final_junit=$4 stem=$5
+  shift 5
+  [[ -f "$final_junit" ]] || return 1
+  local inspect_json
+  if ! inspect_json=$(run_xtask release-suite inspect-failures --runner playwright --junit "$final_junit"); then
+    return 1
+  fi
+  mkdir -p target/junit/raw-attempts
+  local attempt1_xml="target/junit/raw-attempts/${stem}-attempt-1.xml"
+  cp "$final_junit" "$attempt1_xml"
+  rm -f "$final_junit"
+  local retry_args=() arg
+  while IFS= read -r arg; do
+    retry_args+=("$arg")
+  done < <(jq -r '.args[]' <<<"$inspect_json" | tr -d '\r')
+  local id_summary
+  id_summary=$(jq -r '.ids | join(", ")' <<<"$inspect_json")
+  echo "Release: isolated failure(s) in playwright ($stem) [$id_summary]; running ADR 0064 audited 1x targeted retry" >&2
+  local retry_status=0
+  if [[ "$docs_site_prebuilt" == "1" ]]; then
+    GOODFETCH_DOCS_SITE_PREBUILT=1 \
+      PLAYWRIGHT_JUNIT_OUTPUT_FILE="$final_junit" \
+      pnpm exec playwright test \
+      --project=docs-site --project=docs-site-firefox --project=docs-site-webkit \
+      "$@" ${retry_args[@]+"${retry_args[@]}"} || retry_status=$?
+  else
+    PATH="$folder:$PATH" GOODFETCH_EXCLUDE_DOCS_SITE="$exclude_docs_site" \
+      PLAYWRIGHT_JUNIT_OUTPUT_FILE="$final_junit" \
+      pnpm exec playwright test \
+      "$@" ${retry_args[@]+"${retry_args[@]}"} || retry_status=$?
+  fi
+  finalize_release_retry playwright "$stem" "$final_junit" "$attempt1_xml" "$retry_status" "$inspect_json"
+}
+
+# ADR 0064 audited 1x targeted retry for pytest (`1..=2` isolated failures).
+# Runs directly on the exact failing node IDs (omitting `-n auto`), treating
+# only exit code 0 (never exit 5 / no tests collected) as pass.
+retry_pytest_once() {
+  local python=$1 final_junit=$2 stem=$3
+  shift 3
+  [[ -f "$final_junit" ]] || return 1
+  local inspect_json
+  if ! inspect_json=$(run_xtask release-suite inspect-failures --runner pytest --junit "$final_junit"); then
+    return 1
+  fi
+  mkdir -p target/junit/raw-attempts
+  local attempt1_xml="target/junit/raw-attempts/${stem}-attempt-1.xml"
+  cp "$final_junit" "$attempt1_xml"
+  rm -f "$final_junit"
+  local retry_args=() arg
+  while IFS= read -r arg; do
+    retry_args+=("$arg")
+  done < <(jq -r '.args[]' <<<"$inspect_json" | tr -d '\r')
+  local id_summary
+  id_summary=$(jq -r '.ids | join(", ")' <<<"$inspect_json")
+  echo "Release: isolated failure(s) in pytest ($stem) [$id_summary]; running ADR 0064 audited 1x targeted retry" >&2
+  local retry_cmd=(uv run --frozen --python "$python")
+  local extra_args=()
+  case "$python" in
+    *t)
+      retry_cmd=(env PYTHON_GIL=0 "${retry_cmd[@]}" --no-group langchain)
+      extra_args=(
+        --ignore=adapters/collie/langchain
+        --ignore=adapters/foxhound/langchain
+      )
+      ;;
+  esac
+  local retry_status=0
+  "${retry_cmd[@]}" pytest "$@" \
+    ${extra_args[@]+"${extra_args[@]}"} \
+    --junitxml="$final_junit" \
+    ${retry_args[@]+"${retry_args[@]}"} || retry_status=$?
+  finalize_release_retry pytest "$stem" "$final_junit" "$attempt1_xml" "$retry_status" "$inspect_json"
+}
+
 case "$part" in
   build)
     build_test_archive
@@ -1066,13 +1265,46 @@ case "$part" in
     if command -v cygpath >/dev/null 2>&1; then
       extract_dir_native=$(cygpath -m "$extract_dir")
     fi
+    nextest_status=0
     GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA="$extract_dir_native/target/nextest/binaries-metadata.json" \
       GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA="$extract_dir_native/target/nextest/cargo-metadata.json" \
       GOODFETCH_GATE_RUNTIME_NEXTEST_TARGET_DIR_REMAP="$extract_dir_native/target" \
       "${nextest[@]}" run --archive-file "$archive" --extract-to "$extract_dir_native" --workspace-remap . \
-      --profile ci --partition "hash:$shard" ${filter[@]+"${filter[@]}"} ${skipped[@]+"${skipped[@]}"} || status=$?
+      --profile ci --partition "hash:$shard" ${filter[@]+"${filter[@]}"} ${skipped[@]+"${skipped[@]}"} || nextest_status=$?
     rm -rf "$extract_dir"
     extract_dir=""
+    if [[ $nextest_status -ne 0 && -f target/nextest/ci/junit.xml ]]; then
+      if inspect_json=$(run_xtask release-suite inspect-failures --runner nextest --junit target/nextest/ci/junit.xml); then
+        mkdir -p target/junit/raw-attempts
+        attempt1_xml="target/junit/raw-attempts/nextest-$cell-attempt-1.xml"
+        cp target/nextest/ci/junit.xml "$attempt1_xml"
+        rm -f target/nextest/ci/junit.xml
+        retry_args=()
+        while IFS= read -r arg; do
+          retry_args+=("$arg")
+        done < <(jq -r '.args[]' <<<"$inspect_json" | tr -d '\r')
+        id_summary=$(jq -r '.ids | join(", ")' <<<"$inspect_json")
+        echo "Release: isolated failure(s) in nextest (nextest-$cell) [$id_summary]; running ADR 0064 audited 1x targeted retry" >&2
+        extract_dir=$(mktemp -d)
+        extract_dir_native=$extract_dir
+        if command -v cygpath >/dev/null 2>&1; then
+          extract_dir_native=$(cygpath -m "$extract_dir")
+        fi
+        retry_status=0
+        NEXTEST_NO_TESTS=fail \
+          GOODFETCH_GATE_RUNTIME_NEXTEST_BINARIES_METADATA="$extract_dir_native/target/nextest/binaries-metadata.json" \
+          GOODFETCH_GATE_RUNTIME_NEXTEST_CARGO_METADATA="$extract_dir_native/target/nextest/cargo-metadata.json" \
+          GOODFETCH_GATE_RUNTIME_NEXTEST_TARGET_DIR_REMAP="$extract_dir_native/target" \
+          "${nextest[@]}" run --archive-file "$archive" --extract-to "$extract_dir_native" --workspace-remap . \
+          --profile ci ${retry_args[@]+"${retry_args[@]}"} || retry_status=$?
+        rm -rf "$extract_dir"
+        extract_dir=""
+        if finalize_release_retry nextest "nextest-$cell" "target/nextest/ci/junit.xml" "$attempt1_xml" "$retry_status" "$inspect_json"; then
+          nextest_status=0
+        fi
+      fi
+    fi
+    [[ $nextest_status -ne 0 ]] && status=$nextest_status
     [[ -f target/nextest/ci/junit.xml ]] && cp target/nextest/ci/junit.xml "target/junit/nextest-$cell.xml"
     # Reclaim transient `target/tests` build trees (incl. `trybuild`) and
     # (except on `linux-x64-gnu`, where `lazyfs` still reads the archive)
@@ -1128,7 +1360,10 @@ case "$part" in
     while IFS= read -r argument; do skip_playwright+=("$argument"); done < <(skip playwright)
     vitest_order=()
     while IFS= read -r argument; do vitest_order+=("$argument"); done < <(ci/order-arguments.sh vitest)
-    vitest_seed="${vitest_order[2]#--sequence.seed=}"
+    vitest_seed=""
+    if [[ ${#vitest_order[@]} -ge 3 ]]; then
+      vitest_seed="${vitest_order[2]#--sequence.seed=}"
+    fi
     echo "Test order seed: $GOODFETCH_ORDER_SEED (Vitest seed: $vitest_seed)"
     playwright_order=()
     while IFS= read -r argument; do playwright_order+=("$argument"); done < <(ci/order-arguments.sh playwright)
@@ -1139,14 +1374,37 @@ case "$part" in
       echo "Node $line ($folder)"
       # Run Bun and Deno smoke scripts on the primary Node line only so each
       # Release cell executes them once instead of once per Node line (ADR 0069).
+      vitest_junit="target/junit/vitest-node$line.xml"
+      rm -f "$vitest_junit"
+      vitest_status=0
       PATH="$folder:$PATH" GOODFETCH_SMOKE_PRIMARY_NODE="$primary_node" \
-        pnpm exec vitest run --shard="$shard" "${vitest_order[@]}" \
-        --outputFile.junit="target/junit/vitest-node$line.xml" \
-        ${skip_vitest[@]+"${skip_vitest[@]}"} || status=$?
+        pnpm exec vitest run --shard="$shard" ${vitest_order[@]+"${vitest_order[@]}"} \
+        --outputFile.junit="$vitest_junit" \
+        ${skip_vitest[@]+"${skip_vitest[@]}"} || vitest_status=$?
+      if [[ $vitest_status -ne 0 ]]; then
+        if retry_vitest_once "$folder" "$primary_node" "$vitest_junit" "vitest-node$line" \
+          ${vitest_order[@]+"${vitest_order[@]}"}; then
+          vitest_status=0
+        fi
+      fi
+      [[ $vitest_status -ne 0 ]] && status=$vitest_status
+
+      pw_junit="target/junit/playwright-node$line.xml"
+      rm -f "$pw_junit"
+      pw_status=0
       PATH="$folder:$PATH" GOODFETCH_EXCLUDE_DOCS_SITE=1 \
-        PLAYWRIGHT_JUNIT_OUTPUT_FILE="target/junit/playwright-node$line.xml" \
-        pnpm exec playwright test --shard="$shard" --pass-with-no-tests "${playwright_order[@]}" \
-        ${skip_playwright[@]+"${skip_playwright[@]}"} || status=$?
+        PLAYWRIGHT_JUNIT_OUTPUT_FILE="$pw_junit" \
+        pnpm exec playwright test --shard="$shard" --pass-with-no-tests \
+        ${playwright_order[@]+"${playwright_order[@]}"} \
+        ${skip_playwright[@]+"${skip_playwright[@]}"} || pw_status=$?
+      if [[ $pw_status -ne 0 ]]; then
+        if retry_playwright_once "$folder" "1" "0" "$pw_junit" "playwright-node$line" \
+          ${playwright_order[@]+"${playwright_order[@]}"} \
+          ${skip_playwright[@]+"${skip_playwright[@]}"}; then
+          pw_status=0
+        fi
+      fi
+      [[ $pw_status -ne 0 ]] && status=$pw_status
       primary_node=0
     done
     exit "$status"
@@ -1157,12 +1415,21 @@ case "$part" in
     while IFS= read -r argument; do skip_playwright+=("$argument"); done < <(skip playwright)
     playwright_order=()
     while IFS= read -r argument; do playwright_order+=("$argument"); done < <(ci/order-arguments.sh playwright)
+    pw_junit="target/junit/playwright.xml"
+    rm -f "$pw_junit"
     GOODFETCH_DOCS_SITE_PREBUILT=1 \
-      PLAYWRIGHT_JUNIT_OUTPUT_FILE="target/junit/playwright.xml" \
+      PLAYWRIGHT_JUNIT_OUTPUT_FILE="$pw_junit" \
       pnpm exec playwright test \
       --project=docs-site --project=docs-site-firefox --project=docs-site-webkit \
-      --shard="$shard" --pass-with-no-tests "${playwright_order[@]}" \
+      --shard="$shard" --pass-with-no-tests ${playwright_order[@]+"${playwright_order[@]}"} \
       ${skip_playwright[@]+"${skip_playwright[@]}"} || status=$?
+    if [[ $status -ne 0 ]]; then
+      if retry_playwright_once "" "0" "1" "$pw_junit" "playwright" \
+        ${playwright_order[@]+"${playwright_order[@]}"} \
+        ${skip_playwright[@]+"${skip_playwright[@]}"}; then
+        status=0
+      fi
+    fi
     exit "$status"
     ;;
   python)
@@ -1227,9 +1494,18 @@ case "$part" in
           )
           ;;
       esac
-      "${run_cmd[@]}" pytest -n auto "${pytest_order[@]}" \
+      pytest_junit="target/junit/pytest-$python.xml"
+      rm -f "$pytest_junit"
+      "${run_cmd[@]}" pytest -n auto ${pytest_order[@]+"${pytest_order[@]}"} \
         ${pytest_extra[@]+"${pytest_extra[@]}"} \
-        --junitxml="target/junit/pytest-$python.xml" ${skip_pytest[@]+"${skip_pytest[@]}"} || code=$?
+        --junitxml="$pytest_junit" ${skip_pytest[@]+"${skip_pytest[@]}"} || code=$?
+      if [[ $code -ne 0 && $code -ne 5 ]]; then
+        if retry_pytest_once "$python" "$pytest_junit" "pytest-$python" \
+          ${pytest_order[@]+"${pytest_order[@]}"} \
+          ${skip_pytest[@]+"${skip_pytest[@]}"}; then
+          code=0
+        fi
+      fi
       [[ $code -eq 0 || $code -eq 5 ]] || status=$code
     done
     if [[ $matched_pythons -eq 0 ]]; then

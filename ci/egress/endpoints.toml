@@ -255,6 +255,10 @@ job = "release-suite.yml#plan"
 reason = "It reads and writes the Release runs' records through GitHub's API to choose the cells, and runs none of the product."
 
 [[outside]]
+job = "release-suite.yml#record-flakes"
+reason = "It downloads the cells' JUnit flake-audit artifacts and opens or updates flaky-test issues through GitHub's API (ADR 0064), and runs none of the product."
+
+[[outside]]
 job = "release-suite.yml#budgets"
 reason = "It reads the results store and opens budget issues through GitHub's API (ADR 0061), and runs none of the product."
 

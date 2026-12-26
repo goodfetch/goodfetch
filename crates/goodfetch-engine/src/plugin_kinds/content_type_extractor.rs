@@ -460,11 +460,47 @@ mod tests {
         });
     }
 
+    fn select_builtin_html_with_claimant(
+        settings: Option<&Resolved>,
+    ) -> Result<Option<Installed>, CallError> {
+        goodfetch_test_support::runtime().block_on(async {
+            let owner = TaskOwner::root(BlockingPolicy::Inline);
+            let dir = tempfile::tempdir().unwrap();
+            // An installed claimant makes an unintended store scan visible as a conflict.
+            install_extractor(dir.path(), "explicit-html", &[HTML_CONTENT_TYPE]);
+            let store = PluginStore::new(dir.path().to_path_buf());
+            let result = ContentTypeExtractors {
+                owner: &owner,
+                store: &store,
+                sdk_handlers: None,
+                settings,
+            }
+            .select(HTML_CONTENT_TYPE, None, true)
+            .await;
+            owner.stop().await;
+            result
+        })
+    }
+
+    #[test]
+    fn builtin_html_skips_installed_claims_without_configured_plugins() {
+        let skipped = select_builtin_html_with_claimant(None)
+            .expect("built-in HTML skips installed claims without configured Plugins");
+        assert!(skipped.is_none());
+    }
+
+    #[test]
+    fn builtin_html_conflicts_with_a_configured_extractor_claim() {
+        let conflict = select_builtin_html_with_claimant(Some(&configured()))
+            .expect_err("configured Plugins enable checking installed claims");
+        assert_eq!(conflict.code(), "convert_format_unsupported");
+        assert_eq!(reason_of(&conflict).as_deref(), Some("extractor_conflict"));
+    }
+
     #[test]
     fn zero_file_opens_fast_path_and_html_manifest_filter() {
         goodfetch_test_support::runtime().block_on(async {
             let owner = TaskOwner::root(BlockingPolicy::Inline);
-            let settings = configured();
             let missing_dir =
                 std::path::PathBuf::from("/nonexistent/goodfetch-test-store-fast-path");
             let store = PluginStore::new(missing_dir);
@@ -485,24 +521,6 @@ mod tests {
             install_extractor(dir.path(), "explicit-html", &[HTML_CONTENT_TYPE]);
             install_extractor(dir.path(), "custom-only", &["application/x-custom"]);
             let real_store = PluginStore::new(dir.path().to_path_buf());
-            let extractors = ContentTypeExtractors {
-                store: &real_store,
-                ..extractors
-            };
-            // A real HTML claimant makes an unintended scan observable as a conflict.
-            let skipped = extractors
-                .select(HTML_CONTENT_TYPE, None, true)
-                .await
-                .expect("built-in HTML skips installed claims without configured Plugins");
-            assert!(skipped.is_none());
-            let conflict = ContentTypeExtractors {
-                settings: Some(&settings),
-                ..extractors
-            }
-            .select(HTML_CONTENT_TYPE, None, true)
-            .await
-            .expect_err("configured Plugins enable checking installed claims");
-            assert_eq!(reason_of(&conflict).as_deref(), Some("extractor_conflict"));
             assert!(manifest_handles_html(
                 &real_store
                     .resolve("legacy-html", &PluginKindName::EXTRACT)

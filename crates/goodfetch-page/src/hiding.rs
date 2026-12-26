@@ -1068,8 +1068,9 @@ mod tests {
                 );
 
                 // Release the sheet (as Consent's first pass settling does).
+                let (main_session, main_frame) = driver.main_document_key();
                 sheets
-                    .release_in_page(driver.main_frame(), None)
+                    .release(&main_session, &main_frame, None)
                     .await
                     .expect("sheet release");
 
@@ -1262,9 +1263,10 @@ mod tests {
 
                 // 5. Document 2's DOMContentLoaded with identical (url, classes, ids)
                 //    must still create & write its stylesheet and report `[".ad", ".banner"]`.
+                let (main_session, main_frame) = driver.main_document_key();
                 tokio::time::timeout(
                     limit,
-                    sheets.release_in_page(driver.main_frame(), Some("loader-2")),
+                    sheets.release(&main_session, &main_frame, Some("loader-2")),
                 )
                 .await
                 .expect("step 5a: release doc 2 timed out")
@@ -1358,8 +1360,9 @@ mod tests {
                 //    hiding now writes its stylesheet once.
                 clock.sleep(std::time::Duration::from_secs(2)).await;
                 {
+                    let (main_session, main_frame) = driver.main_document_key();
                     let release_fut =
-                        sheets.release_in_page(driver.main_frame(), Some("loader-pending"));
+                        sheets.release(&main_session, &main_frame, Some("loader-pending"));
                     tokio::pin!(release_fut);
                     let mut released = false;
                     while !released {

@@ -1016,11 +1016,23 @@ async fn wall_answer(shared: &Shared, frame: &Frame, selector: Option<&str>) -> 
     };
     eval_wall_decision(
         shared,
-        (&frame.session, &frame.id, frame.context),
+        TopDocument {
+            session: &frame.session,
+            frame: &frame.id,
+            context: frame.context,
+        },
         &url,
         selector,
     )
     .await
+}
+
+/// Top-document session, frame, and isolated guard-world context in which a
+/// Consent wall decision runs (#4925).
+struct TopDocument<'a> {
+    session: &'a TargetSession,
+    frame: &'a FrameId,
+    context: ExecutionContextId,
 }
 
 /// Evaluates ADR 0048 & ADR 0052's precedence for a top-document Consent wall:
@@ -1035,14 +1047,14 @@ async fn wall_answer(shared: &Shared, frame: &Frame, selector: Option<&str>) -> 
 /// 3. Otherwise returns `"block"`.
 async fn eval_wall_decision(
     shared: &Shared,
-    (top_session, top_frame, top_context): (&TargetSession, &FrameId, ExecutionContextId),
+    top: TopDocument<'_>,
     top_url: &str,
     overlay_selector: Option<&str>,
 ) -> &'static str {
     if let (Some(policy), Some(domain)) = (&shared.wall_policy, domain_key(top_url))
         && policy.is_allowed(&domain)
         && let Some(served) =
-            read_served_content(shared, top_session, top_context, overlay_selector).await
+            read_served_content(shared, top.session, top.context, overlay_selector).await
         && !goodfetch_clean_up_rules::walls::withholds_content(
             true,
             served.paid_section_empty,
@@ -1056,7 +1068,7 @@ async fn eval_wall_decision(
             );
             if shared
                 .sheets
-                .append_consent((top_session, top_frame), css)
+                .append_consent((top.session, top.frame), css)
                 .await
                 .is_ok()
             {
@@ -1065,7 +1077,7 @@ async fn eval_wall_decision(
         }
         let _ = shared
             .driver
-            .call_in(top_session, top_context, UNLOCK_WALL, Value::Null)
+            .call_in(top.session, top.context, UNLOCK_WALL, Value::Null)
             .await;
         if let Some(tag) = &shared.on_wall_cache_tag {
             tag(&domain);
@@ -1186,7 +1198,11 @@ async fn frame_prompt_answer(shared: &Shared, frame: &Frame, pays: bool) -> &'st
         Some(url) => {
             eval_wall_decision(
                 shared,
-                (&main_session, &main_frame, main_context),
+                TopDocument {
+                    session: &main_session,
+                    frame: &main_frame,
+                    context: main_context,
+                },
                 url,
                 obstruction.selector.as_deref(),
             )

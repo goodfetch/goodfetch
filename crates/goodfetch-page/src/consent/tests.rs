@@ -760,8 +760,9 @@ fn sheets_release_ignores_stale_loader_and_releases_current_loader_over_cdp() {
 
         // Neither a direct stale `Sheets::release("loader-1")` nor a stale
         // `settled` binding from context 51 may release `loader-2`'s sheet.
+        let (main_session, main_frame) = h.driver.main_document_key();
         h.sheets
-            .release_in_page(&FRAME.to_owned(), Some("loader-1"))
+            .release(&main_session, &main_frame, Some("loader-1"))
             .await
             .expect("stale release is a no-op");
         h.played

@@ -301,21 +301,6 @@ impl Sheets {
     }
 
     /// Starts live hiding in the sheet of `frame`'s document on the page's own
-    /// target; with `loader`, only in the document of that load.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::set`].
-    #[cfg(test)]
-    pub(crate) async fn release_in_page(
-        &self,
-        frame: &FrameId,
-        loader: Option<&str>,
-    ) -> Result<(), NotTaken> {
-        self.release(&self.page.0, frame, loader).await
-    }
-
-    /// Starts live hiding in the sheet of `frame`'s document on the page's own
     /// target after the 5 s cosmetic fallback timer expires, skipping release
     /// if a Consent prompt was detected on `loader` (#4924).
     ///

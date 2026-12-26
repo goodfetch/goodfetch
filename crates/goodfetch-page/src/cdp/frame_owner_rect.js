@@ -3,8 +3,7 @@
 // according to CSS containing-block rules and checking top-viewport center
 // obstruction (ADR 0048; #4925). Called via `Runtime.callFunctionOn` on the
 // resolved `<iframe>` element in the owning document's isolated guard world.
-/* eslint-disable unicorn/consistent-function-scoping -- `Runtime.callFunctionOn` runs one standalone function */
-// eslint-disable-next-line no-unused-vars -- `Runtime.callFunctionOn` calls it
+// oxlint-disable-next-line no-unused-vars -- `Runtime.callFunctionOn` calls it
 function frameOwnerRect(innerRect) {
   const empty = (vw, vh) => ({
     visible: false,
@@ -75,28 +74,28 @@ function frameOwnerRect(innerRect) {
 
     let mode =
       style.position === "fixed" ? "fixed" : style.position === "absolute" ? "absolute" : "flow";
-    for (let anc = element.parentElement; anc; anc = anc.parentElement) {
-      const ancStyle = win.getComputedStyle(anc);
+    for (let ancestor = element.parentElement; ancestor; ancestor = ancestor.parentElement) {
+      const ancestorStyle = win.getComputedStyle(ancestor);
       if (
-        ancStyle.display === "none" ||
-        ancStyle.visibility === "hidden" ||
-        Number.parseFloat(ancStyle.opacity) === 0
+        ancestorStyle.display === "none" ||
+        ancestorStyle.visibility === "hidden" ||
+        Number.parseFloat(ancestorStyle.opacity) === 0
       ) {
         return { ...empty(vw, vh), rootEl: element };
       }
-      const fixedCB = createsFixedContainingBlock(ancStyle);
+      const fixedCB = createsFixedContainingBlock(ancestorStyle);
       if (mode === "fixed" && fixedCB) {
         mode = "flow";
-      } else if (mode === "absolute" && (ancStyle.position !== "static" || fixedCB)) {
+      } else if (mode === "absolute" && (ancestorStyle.position !== "static" || fixedCB)) {
         mode = "flow";
       }
-      if (mode === "flow" && anc !== doc.documentElement && anc !== doc.body) {
-        const ox = ancStyle.overflowX;
-        const oy = ancStyle.overflowY;
+      if (mode === "flow" && ancestor !== doc.documentElement && ancestor !== doc.body) {
+        const ox = ancestorStyle.overflowX;
+        const oy = ancestorStyle.overflowY;
         const clipsX = ox === "hidden" || ox === "clip" || ox === "scroll" || ox === "auto";
         const clipsY = oy === "hidden" || oy === "clip" || oy === "scroll" || oy === "auto";
         if (clipsX || clipsY) {
-          const ar = anc.getBoundingClientRect();
+          const ar = ancestor.getBoundingClientRect();
           if (clipsX) {
             left = Math.max(left, ar.left);
             right = Math.min(right, ar.right);
@@ -107,9 +106,9 @@ function frameOwnerRect(innerRect) {
           }
         }
       }
-      if (ancStyle.position === "fixed") {
+      if (ancestorStyle.position === "fixed") {
         mode = "fixed";
-      } else if (ancStyle.position === "absolute" && mode === "flow") {
+      } else if (ancestorStyle.position === "absolute" && mode === "flow") {
         mode = "absolute";
       }
     }

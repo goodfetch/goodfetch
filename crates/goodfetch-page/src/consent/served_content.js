@@ -3,8 +3,7 @@
 // article content) and checks JSON-LD `isAccessibleForFree: false` sections
 // for ADR 0052's `withholds_content` test before accepting a consent wall
 // (#4925). Runs in the top document's isolated guard world.
-/* eslint-disable unicorn/consistent-function-scoping -- `Runtime.callFunctionOn` runs one standalone function */
-// eslint-disable-next-line no-unused-vars -- `Runtime.callFunctionOn` calls it
+// oxlint-disable-next-line no-unused-vars -- `Runtime.callFunctionOn` calls it
 function servedContent(selector) {
   let overlay = null;
   if (typeof selector === "string" && selector.length > 0) {

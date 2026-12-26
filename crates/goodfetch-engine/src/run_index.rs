@@ -199,11 +199,7 @@ impl RunIndex {
     /// `timeout.hello` (ADR 0059).
     #[must_use]
     pub(crate) fn with_settings(mut self, settings: crate::settings::Settings) -> Self {
-        if let Some(store) = Arc::get_mut(&mut self.store)
-            && let Some(file) = store.file_mut()
-        {
-            file.settings = Some(settings);
-        }
+        KeptStore::configure_file(&mut self.store, |file| file.settings = Some(settings));
         self
     }
 

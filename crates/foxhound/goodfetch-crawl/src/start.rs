@@ -228,20 +228,15 @@ impl CrawlRuntime {
     ) -> Result<RunStarted, CallError> {
         let future: std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<CrawlStarted, CallError>> + Send>,
-        > = Box::pin(start_with_options(StartArgs {
+        > = Box::pin(start_with_options(
+            self.clone(),
             params,
-            override_seeds: Some(initial_seeds),
-            partition_options: Some(options),
             context,
-            crawls: self.crawls.clone(),
-            tiers: self.tiers.clone(),
-            sinks: self.sinks,
-            redeclared: self.redeclared.clone(),
-            pages: self.pages.clone(),
-            require_records: false,
-            batch_start: None,
-            feed_row_source: Arc::clone(&self.feed_row_source),
-        }));
+            StartMode::Partition {
+                initial_seeds,
+                options,
+            },
+        ));
         future.await.map(|started| started.started)
     }
 
@@ -935,16 +930,14 @@ pub fn contribution(tiers: FetchTiers, sinks: Sinks) -> Contribution {
 pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
     let crawls = runtime.crawls.clone();
     let tiers = runtime.tiers.clone();
-    let sinks = runtime.sinks;
-    let (starting, serving) = (tiers.clone(), crawls.clone());
-    let redeclared = runtime.redeclared.clone();
-    let (redeclared_retry, redeclared_batch) = (redeclared.clone(), redeclared.clone());
-    let pages = runtime.pages.clone();
-    let feed_row_source = Arc::clone(&runtime.feed_row_source);
+    let starting = runtime.clone();
+    let reading = runtime.clone();
+    let batching = runtime.clone();
+    let serving = crawls.clone();
     let [read_outcomes, read_failed_requests] = outcomes::handlers();
     let [add_seed, add_seeds] = seeding::handlers(&crawls);
     let [batch_append, batch_deliver, batch_snapshot, batch_retry] =
-        batch::handlers(&crawls, redeclared_batch);
+        batch::handlers(&crawls, runtime.redeclared.clone());
     let [read_links, enqueue_links, enqueue_links_by_clicking] =
         enqueue::links::handlers(&crawls, &tiers);
     let [kept_response, kept_responses] = crate::kept_responses::handlers(&crawls, &tiers);
@@ -957,35 +950,25 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
         },
     );
     let contribution = contribution
-        .with_handler(start_handler(
-            &crawls,
-            &starting,
-            sinks,
-            &redeclared,
-            &pages,
-            &feed_row_source,
-        ))
-        .with_handler(read_handler(
-            &crawls,
-            &starting,
-            sinks,
-            &redeclared,
-            &pages,
-            &feed_row_source,
-        ))
-        .with_handler(batch_start_handler(
-            &crawls,
-            &starting,
-            sinks,
-            &redeclared,
-            &pages,
-            &feed_row_source,
-        ))
+        .with_handler(Handler::new(&CRAWL_START, move |params, context| {
+            Box::pin(start_with_options(
+                starting.clone(),
+                params,
+                context,
+                StartMode::Crawl,
+            ))
+        }))
+        .with_handler(Handler::new(&CRAWL_READ, move |params, context| {
+            read_direct(reading.clone(), params, context)
+        }))
+        .with_handler(Handler::new(&BATCH_START, move |params, context| {
+            start_batch(batching.clone(), params, context)
+        }))
         .with_handler(batch_append)
         .with_handler(batch_deliver)
         .with_handler(batch_snapshot)
         .with_handler(batch_retry)
-        .with_handler(crate::map::handler(&starting))
+        .with_handler(crate::map::handler(&tiers))
         .with_handler(Handler::new(&CRAWL_SERVE, move |params, context| {
             serve(params, context, serving.clone())
         }))
@@ -1002,7 +985,7 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
         .with_handler(add_seeds)
         .with_handler(read_outcomes)
         .with_handler(read_failed_requests)
-        .with_handler(retry::handler(crawls.clone(), redeclared_retry))
+        .with_handler(retry::handler(crawls.clone(), runtime.redeclared.clone()))
         .with_handler(crate::dataset_list::handler())
         .with_handler(crate::report::handler())
         .with_handler(crate::quality_compare::handler())
@@ -1070,93 +1053,6 @@ fn attach_tables_and_driver(contribution: Contribution, runtime: &CrawlRuntime) 
             }),
             DRIVING,
         )
-}
-
-fn start_handler(
-    crawls: &Crawls,
-    tiers: &FetchTiers,
-    sinks: Sinks,
-    redeclared: &Redeclared,
-    pages: &code_free::Pages,
-    feed_row_source: &crate::feed_staging::FeedRowSource,
-) -> Handler {
-    let (crawls, tiers, redeclared, pages, feed_row_source) = (
-        crawls.clone(),
-        tiers.clone(),
-        redeclared.clone(),
-        pages.clone(),
-        Arc::clone(feed_row_source),
-    );
-    Handler::new(&CRAWL_START, move |params, context| {
-        start(
-            params,
-            context,
-            crawls.clone(),
-            tiers.clone(),
-            sinks,
-            redeclared.clone(),
-            pages.clone(),
-            Arc::clone(&feed_row_source),
-        )
-    })
-}
-
-fn read_handler(
-    crawls: &Crawls,
-    tiers: &FetchTiers,
-    sinks: Sinks,
-    redeclared: &Redeclared,
-    pages: &code_free::Pages,
-    feed_row_source: &crate::feed_staging::FeedRowSource,
-) -> Handler {
-    let (crawls, tiers, redeclared, pages, feed_row_source) = (
-        crawls.clone(),
-        tiers.clone(),
-        redeclared.clone(),
-        pages.clone(),
-        Arc::clone(feed_row_source),
-    );
-    Handler::new(&CRAWL_READ, move |params, context| {
-        read_direct(
-            params,
-            context,
-            crawls.clone(),
-            tiers.clone(),
-            sinks,
-            redeclared.clone(),
-            pages.clone(),
-            Arc::clone(&feed_row_source),
-        )
-    })
-}
-
-fn batch_start_handler(
-    crawls: &Crawls,
-    tiers: &FetchTiers,
-    sinks: Sinks,
-    redeclared: &Redeclared,
-    pages: &code_free::Pages,
-    feed_row_source: &crate::feed_staging::FeedRowSource,
-) -> Handler {
-    let (crawls, tiers, redeclared, pages, feed_row_source) = (
-        crawls.clone(),
-        tiers.clone(),
-        redeclared.clone(),
-        pages.clone(),
-        Arc::clone(feed_row_source),
-    );
-    Handler::new(&BATCH_START, move |params, context| {
-        start_batch(
-            params,
-            context,
-            crawls.clone(),
-            tiers.clone(),
-            sinks,
-            redeclared.clone(),
-            pages.clone(),
-            Arc::clone(&feed_row_source),
-        )
-    })
 }
 
 /// How a crawl goes, which the engine learns with its driver (ADR 0099):
@@ -1271,100 +1167,35 @@ fn seed_inputs(
     inputs
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal handler forwarding shared crawl runtime dependencies into StartArgs"
-)]
-async fn start(
-    params: CrawlStartParams,
-    context: CallContext,
-    crawls: Crawls,
-    tiers: FetchTiers,
-    sinks: Sinks,
-    redeclared: Redeclared,
-    pages: code_free::Pages,
-    feed_row_source: crate::feed_staging::FeedRowSource,
-) -> Result<CrawlStarted, CallError> {
-    Box::pin(start_with_options(StartArgs {
-        params,
-        override_seeds: None,
-        partition_options: None,
-        context,
-        crawls,
-        tiers,
-        sinks,
-        redeclared,
-        pages,
-        require_records: false,
-        batch_start: None,
-        feed_row_source,
-    }))
-    .await
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal handler forwarding shared crawl runtime dependencies into StartArgs"
-)]
 async fn read_direct(
+    runtime: CrawlRuntime,
     params: CrawlReadParams,
     context: CallContext,
-    crawls: Crawls,
-    tiers: FetchTiers,
-    sinks: Sinks,
-    redeclared: Redeclared,
-    pages: code_free::Pages,
-    feed_row_source: crate::feed_staging::FeedRowSource,
 ) -> Result<CrawlReadResult, CallError> {
     let (start_params, prepared) = direct_read::prepare(params);
-    let started = Box::pin(start_with_options(StartArgs {
-        params: start_params,
-        override_seeds: None,
-        partition_options: None,
-        context: context.clone(),
-        crawls,
-        tiers,
-        sinks,
-        redeclared,
-        pages,
-        require_records: true,
-        batch_start: None,
-        feed_row_source,
-    }))
+    let started = Box::pin(start_with_options(
+        runtime,
+        start_params,
+        context.clone(),
+        StartMode::Read,
+    ))
     .await?;
     direct_read::finish(prepared, started, &context).await
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal handler forwarding shared crawl runtime dependencies into StartArgs"
-)]
 async fn start_batch(
+    runtime: CrawlRuntime,
     params: BatchStartParams,
     context: CallContext,
-    crawls: Crawls,
-    tiers: FetchTiers,
-    sinks: Sinks,
-    redeclared: Redeclared,
-    pages: code_free::Pages,
-    feed_row_source: crate::feed_staging::FeedRowSource,
 ) -> Result<BatchStarted, CallError> {
     let (start_params, batch_init) = batch::prepare_start(params, &context)?;
     let result_cell = Arc::clone(&batch_init.result);
-    let started = Box::pin(start_with_options(StartArgs {
-        params: start_params,
-        override_seeds: None,
-        partition_options: None,
-        context: context.clone(),
-        crawls,
-        tiers,
-        sinks,
-        redeclared,
-        pages,
-        require_records: false,
-        batch_start: Some(batch_init),
-        feed_row_source,
-    }))
+    let started = Box::pin(start_with_options(
+        runtime,
+        start_params,
+        context.clone(),
+        StartMode::Batch(batch_init),
+    ))
     .await?;
     batch::finish_start(started, result_cell, &context).await
 }
@@ -1474,19 +1305,14 @@ async fn validate_crawl_config(
     })
 }
 
-struct StartArgs {
-    params: CrawlStartParams,
-    override_seeds: Option<Vec<Seed>>,
-    partition_options: Option<PartitionStartOptions>,
-    context: CallContext,
-    crawls: Crawls,
-    tiers: FetchTiers,
-    sinks: Sinks,
-    redeclared: Redeclared,
-    pages: code_free::Pages,
-    require_records: bool,
-    batch_start: Option<batch::BatchStartInit>,
-    feed_row_source: crate::feed_staging::FeedRowSource,
+enum StartMode {
+    Crawl,
+    Read,
+    Batch(batch::BatchStartInit),
+    Partition {
+        initial_seeds: Vec<Seed>,
+        options: PartitionStartOptions,
+    },
 }
 
 struct StartSetup {
@@ -1578,27 +1404,39 @@ async fn build_start_setup(
     })
 }
 
-async fn start_with_options(args: StartArgs) -> Result<CrawlStarted, CallError> {
-    let mut params = args.params;
-    let work = args.context.runs().counted_work();
+async fn start_with_options(
+    runtime: CrawlRuntime,
+    mut params: CrawlStartParams,
+    context: CallContext,
+    mode: StartMode,
+) -> Result<CrawlStarted, CallError> {
+    let work = context.runs().counted_work();
     let mut prep = prepare_start_budget(
         &mut params,
-        &args.pages,
+        &runtime.pages,
         &work,
-        args.require_records,
-        &args.context,
+        matches!(mode, StartMode::Read),
+        &context,
     )
     .await?;
+    let (override_seeds, partition_options, batch_start) = match mode {
+        StartMode::Crawl | StartMode::Read => (None, None, None),
+        StartMode::Batch(init) => (None, None, Some(init)),
+        StartMode::Partition {
+            initial_seeds,
+            options,
+        } => (Some(initial_seeds), Some(options), None),
+    };
     let rec_param = params.recording.clone();
     let setup = build_start_setup(
         params,
         &mut prep,
-        args.sinks,
-        args.partition_options,
-        &args.context,
+        runtime.sinks,
+        partition_options,
+        &context,
     )
     .await?;
-    let seeds = args.override_seeds.unwrap_or(setup.param_seeds);
+    let seeds = override_seeds.unwrap_or(setup.param_seeds);
     let inputs = seed_inputs(
         &seeds,
         rec_param.as_ref(),
@@ -1609,25 +1447,25 @@ async fn start_with_options(args: StartArgs) -> Result<CrawlStarted, CallError> 
             .run_id
             .expect("invariant: checkpoint requires run_id, checked above");
         verify_strict_replay_checkpoint(
-            &args.context,
+            &context,
             &run_id,
             &checkpoint,
             setup.recording.strict_input.as_ref(),
         )
         .await?;
-        let target = ResumeTarget::new(&args.context, run_id, Some(checkpoint), setup.detached);
+        let target = ResumeTarget::new(&context, run_id, Some(checkpoint), setup.detached);
         return resume_from_checkpoint(
             target,
             setup.recording,
             prep.budget,
-            args.redeclared,
-            &args.crawls,
+            runtime.redeclared,
+            &runtime.crawls,
             setup.declarations,
             setup.existing_seeds,
         )
         .await;
     }
-    let admitted = match args.batch_start {
+    let admitted = match batch_start {
         Some(_) => Vec::new(),
         None => admitted_seeds(
             setup.existing_seeds.is_some(),
@@ -1648,18 +1486,14 @@ async fn start_with_options(args: StartArgs) -> Result<CrawlStarted, CallError> 
         admitted,
         unpacked: setup.unpacked,
         recording: setup.recording,
-        context: args.context,
-        crawls: args.crawls,
-        tiers: args.tiers,
-        sinks: args.sinks,
+        context,
+        runtime,
         own_sinks: prep.own_sinks,
-        redeclared: args.redeclared,
         budget: prep.budget,
         egress: setup.egress,
         declarations: setup.declarations,
         existing_seeds: setup.existing_seeds,
-        batch_start: args.batch_start,
-        feed_row_source: args.feed_row_source,
+        batch_start,
     })
     .await
 }
@@ -1791,17 +1625,13 @@ struct OpenAndFinishStartArgs {
     unpacked: UnpackedPartitionOptions,
     recording: RecordingSetup,
     context: CallContext,
-    crawls: Crawls,
-    tiers: FetchTiers,
-    sinks: Sinks,
+    runtime: CrawlRuntime,
     own_sinks: BTreeSet<String>,
-    redeclared: Redeclared,
     budget: StartBudget,
     egress: Policy,
     declarations: StartDeclarations,
     existing_seeds: Option<Vec<Enqueued>>,
     batch_start: Option<batch::BatchStartInit>,
-    feed_row_source: crate::feed_staging::FeedRowSource,
 }
 
 async fn open_and_finish_start(args: OpenAndFinishStartArgs) -> Result<CrawlStarted, CallError> {
@@ -1842,17 +1672,13 @@ async fn open_and_finish_start(args: OpenAndFinishStartArgs) -> Result<CrawlStar
             initial_held_domains: args.unpacked.initial_held_domains,
         },
         context: args.context,
-        crawls: args.crawls,
-        tiers: args.tiers,
-        sinks: args.sinks,
+        runtime: args.runtime,
         own_sinks: args.own_sinks,
-        redeclared: args.redeclared,
         budget: args.budget,
         egress: args.egress,
         declarations: args.declarations,
         new_answers,
         existing_seeds: args.existing_seeds,
-        feed_row_source: args.feed_row_source,
     }))
     .await
 }
@@ -2273,17 +2099,13 @@ struct FinishStartedArgs {
     recording: RecordingSetup,
     partition: PartitionTarget,
     context: CallContext,
-    crawls: Crawls,
-    tiers: FetchTiers,
-    sinks: Sinks,
+    runtime: CrawlRuntime,
     own_sinks: BTreeSet<String>,
-    redeclared: Redeclared,
     budget: StartBudget,
     egress: Policy,
     declarations: StartDeclarations,
     new_answers: Arc<OnceLock<Vec<Enqueued>>>,
     existing_seeds: Option<Vec<Enqueued>>,
-    feed_row_source: crate::feed_staging::FeedRowSource,
 }
 
 fn attach_start_recording(
@@ -2320,17 +2142,21 @@ async fn finish_started(args: FinishStartedArgs) -> Result<CrawlStarted, CallErr
         recording,
         partition,
         context,
-        crawls,
-        tiers,
-        sinks,
+        runtime:
+            CrawlRuntime {
+                crawls,
+                tiers,
+                sinks,
+                redeclared,
+                feed_row_source,
+                ..
+            },
         own_sinks,
-        redeclared,
         budget,
         egress,
         declarations,
         new_answers,
         existing_seeds,
-        feed_row_source,
     } = args;
     let software = software_label(&context);
     match started {

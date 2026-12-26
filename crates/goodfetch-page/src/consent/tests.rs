@@ -3768,10 +3768,10 @@ fn wall_allowance_reads_served_content_before_consent_domains_accept() {
             .await;
         let ss2 = h.next_command().await;
         h.played.send(&[replay::answer(&ss2, json!({}))]).await;
-        let ul2 = h.next_command().await;
+        let unlock2 = h.next_command().await;
         h.played
             .send(&[replay::answer(
-                &ul2,
+                &unlock2,
                 json!({ "result": { "type": "boolean", "value": true } }),
             )])
             .await;
@@ -3840,6 +3840,10 @@ async fn needs_you_consent_wall_domains(env: &TestEnv) -> Vec<String> {
         &Composition::default().with(goodfetch_engine::contribution()),
     )
     .unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test builds an in-process Engine on the test Clock and Entropy (ADR 0059)"
+    )]
     let deps = Dependencies {
         environment: BTreeMap::new(),
         keychain: goodfetch_engine::secrets::Keychain::absent(),
@@ -4097,6 +4101,37 @@ fn wall_allowance_withheld_accepts_only_in_answer_mode_and_respects_denied_domai
 /// - a visible paying child frame becomes a top-document wall pinned to the
 ///   top document's loader and domain in `Walls` and `RunIndex`;
 /// - an unverified subframe `Outcome(Wall)` without `FramePrompt` stays
+async fn answer_frame_rect(h: &mut Harness, rect_value: Value) {
+    let owner = h.next_command().await;
+    assert_eq!(owner["method"], "DOM.getFrameOwner");
+    h.played
+        .send(&[replay::answer(&owner, json!({ "backendNodeId": 77 }))])
+        .await;
+    let resolve = h.next_command().await;
+    assert_eq!(resolve["method"], "DOM.resolveNode");
+    assert_eq!(resolve["params"]["executionContextId"], 330);
+    h.played
+        .send(&[replay::answer(
+            &resolve,
+            json!({ "object": { "type": "object", "objectId": "obj-iframe-1" } }),
+        )])
+        .await;
+    let measure = h.next_command().await;
+    assert_eq!(measure["method"], "Runtime.callFunctionOn");
+    assert_eq!(measure["params"]["objectId"], "obj-iframe-1");
+    h.played
+        .send(&[replay::answer(
+            &measure,
+            json!({ "result": { "type": "object", "value": rect_value } }),
+        )])
+        .await;
+    let release = h.next_command().await;
+    assert_eq!(release["method"], "Runtime.releaseObject");
+    h.played.send(&[replay::answer(&release, json!({}))]).await;
+}
+
+/// Child-frame prompts with no refusal are judged against the top document's
+/// clipped viewport geometry and payment rule, and unverified subframes stay
 ///   ignored in `Walls` and `RunIndex` (#4925, #4927).
 #[test]
 fn child_frame_prompt_tests_top_document_obstruction_and_payment_alternatives() {
@@ -4113,35 +4148,6 @@ fn child_frame_prompt_tests_top_document_obstruction_and_payment_alternatives() 
             331,
         )
         .await;
-
-        async fn answer_frame_rect(h: &mut Harness, rect_value: Value) {
-            let owner = h.next_command().await;
-            assert_eq!(owner["method"], "DOM.getFrameOwner");
-            h.played
-                .send(&[replay::answer(&owner, json!({ "backendNodeId": 77 }))])
-                .await;
-            let resolve = h.next_command().await;
-            assert_eq!(resolve["method"], "DOM.resolveNode");
-            assert_eq!(resolve["params"]["executionContextId"], 330);
-            h.played
-                .send(&[replay::answer(
-                    &resolve,
-                    json!({ "object": { "type": "object", "objectId": "obj-iframe-1" } }),
-                )])
-                .await;
-            let measure = h.next_command().await;
-            assert_eq!(measure["method"], "Runtime.callFunctionOn");
-            assert_eq!(measure["params"]["objectId"], "obj-iframe-1");
-            h.played
-                .send(&[replay::answer(
-                    &measure,
-                    json!({ "result": { "type": "object", "value": rect_value } }),
-                )])
-                .await;
-            let release = h.next_command().await;
-            assert_eq!(release["method"], "Runtime.releaseObject");
-            h.played.send(&[replay::answer(&release, json!({}))]).await;
-        }
 
         // 1. Large child frame clipped to small 240x120 corner region, pays=false => "hide".
         h.played

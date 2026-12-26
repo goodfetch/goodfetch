@@ -5095,18 +5095,20 @@ mod consent_pause_tests {
         }
     }
 
-    async fn read_provenance(env: &TestEnv, run_id: &RunId) -> Vec<Value> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test reads provenance.jsonl after the engine stops"
+    )]
+    fn read_provenance(env: &TestEnv, run_id: &RunId) -> Vec<Value> {
         let version = ProductVersion::parse(env!("CARGO_PKG_VERSION"))
             .expect("invariant: package version parses");
         let prov_path = goodfetch_engine::home::Home::new(env.home().to_owned())
             .runs(&version)
             .join(run_id.as_str())
             .join(goodfetch_protocol::home::RUN_TRACE_PROVENANCE);
-        let text = tokio::fs::read_to_string(&prov_path)
-            .await
-            .unwrap_or_else(|err| {
-                panic!("provenance.jsonl missing at {}: {err}", prov_path.display())
-            });
+        let text = std::fs::read_to_string(&prov_path).unwrap_or_else(|err| {
+            panic!("provenance.jsonl missing at {}: {err}", prov_path.display())
+        });
         text.lines()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
             .collect()
@@ -5292,7 +5294,7 @@ mod consent_pause_tests {
             drop((driver, played));
             tokio::join!(engine, connection);
 
-            let prov = read_provenance(&env, &run_id).await;
+            let prov = read_provenance(&env, &run_id);
             let consent_entries: Vec<&Value> = prov
                 .iter()
                 .filter(|e| e.get("action") == Some(&json!("consent")))
@@ -5391,7 +5393,7 @@ mod consent_pause_tests {
             drop((driver, played));
             tokio::join!(engine, connection);
 
-            let prov = read_provenance(&env, &run_id).await;
+            let prov = read_provenance(&env, &run_id);
             let parsed = parse_provenance_entries(&prov);
             assert_eq!(parsed.total_c4_entries, 0);
             assert_eq!(parsed.total_non_runner_entries, 1);
@@ -5413,7 +5415,7 @@ mod consent_pause_tests {
     fn assert_consent_pause_ended_unknown(
         case_name: &str,
         has_before: bool,
-        post_behavior: SnapshotBehavior,
+        post_behavior: &SnapshotBehavior,
     ) {
         let env = TestEnv::new();
         runtime().block_on(async {
@@ -5458,7 +5460,7 @@ mod consent_pause_tests {
                 &mut played,
                 &mut engine,
                 &mut connection,
-                &post_behavior,
+                post_behavior,
                 &loader,
                 record_consent_pause_outcome(&target, before.as_ref()),
             )
@@ -5504,7 +5506,7 @@ mod consent_pause_tests {
             drop((driver, played));
             tokio::join!(engine, connection);
 
-            let prov = read_provenance(&env, &run_id).await;
+            let prov = read_provenance(&env, &run_id);
             let consent = prov
                 .iter()
                 .find(|e| e.get("action") == Some(&json!("consent")))
@@ -5527,13 +5529,13 @@ mod consent_pause_tests {
         assert_consent_pause_ended_unknown(
             "both_snapshots_unavailable",
             false,
-            SnapshotBehavior::Error,
+            &SnapshotBehavior::Error,
         );
     }
 
     #[test]
     fn consent_pause_ended_unknown_when_post_snapshot_errors_keeps_fail_closed_save_check() {
-        assert_consent_pause_ended_unknown("post_snapshot_error", true, SnapshotBehavior::Error);
+        assert_consent_pause_ended_unknown("post_snapshot_error", true, &SnapshotBehavior::Error);
     }
 
     #[test]
@@ -5541,7 +5543,7 @@ mod consent_pause_tests {
         assert_consent_pause_ended_unknown(
             "post_snapshot_timeout",
             true,
-            SnapshotBehavior::Timeout,
+            &SnapshotBehavior::Timeout,
         );
     }
 
@@ -5664,7 +5666,7 @@ mod consent_pause_tests {
 
             let nav_person = NavigationKey::new(page_id.clone(), "loader-person-no-change");
             assert!(!snap[&nav_person].consent_acted());
-            assert!(snap[&nav_person].outcomes.is_empty());
+            assert_eq!(snap[&nav_person].outcomes, []);
             assert_eq!(
                 snap[&nav_person].non_runner_events,
                 vec![NonRunnerEvent {
@@ -5673,7 +5675,7 @@ mod consent_pause_tests {
                     detail: Some(WALL_DOMAIN.to_owned()),
                 }]
             );
-            assert!(consent_audit_entries(&live).is_empty());
+            assert_eq!(consent_audit_entries(&live), []);
 
             drop(live);
             drop((driver, played));

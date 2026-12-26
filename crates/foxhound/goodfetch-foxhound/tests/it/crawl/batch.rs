@@ -443,7 +443,7 @@ fn batch_five_input_delivery_order_duplicate_proof_cursor_resume_and_snapshot() 
     assert_eq!(origin.count("/fast-b"), 1);
 }
 
-// Invalid inputs settle at admission. A third position keeps both views
+// Invalid and refused inputs settle at admission. A third position keeps both views
 // resumable even when the first two serialized rows fit exactly.
 fn settled_batch(env: &TestEnv) -> Attached {
     let mut engine = attached(env);
@@ -452,7 +452,11 @@ fn settled_batch(env: &TestEnv) -> Attached {
         "batch.start",
         &json!({
             "run_id": "batch-bytes",
-            "inputs": [{"url": "bad-1"}, {"url": "bad-2"}, {"url": "bad-3"}],
+            "inputs": [
+                { "url": "not a valid url" },
+                { "url": "ftp://denied.example.test/blocked" },
+                { "url": "bad-3" },
+            ],
         }),
         &mut |handle| panic!("unexpected handler: {handle}"),
     );
@@ -492,8 +496,13 @@ fn a_byte_bounded_batch_page_resumes_after_the_last_returned_position(
         .as_array()
         .expect("unbounded batch page");
     assert_eq!(rows.len(), 3, "{full}");
-    let pair_bytes =
-        serde_json::to_vec(&rows[0]).unwrap().len() + serde_json::to_vec(&rows[1]).unwrap().len();
+    let first_bytes = serde_json::to_vec(&rows[0]).unwrap().len();
+    let second_bytes = serde_json::to_vec(&rows[1]).unwrap().len();
+    assert!(
+        first_bytes < second_bytes,
+        "{method} fixture needs a larger second row, got {first_bytes} and {second_bytes} bytes"
+    );
+    let pair_bytes = first_bytes + second_bytes;
 
     let page = engine.call(
         "byte-bounded",

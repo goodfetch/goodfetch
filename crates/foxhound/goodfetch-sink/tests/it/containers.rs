@@ -315,10 +315,7 @@ pub(crate) fn allocate_ephemeral_port() -> u16 {
 #[cfg(target_os = "linux")]
 fn is_container_port_conflict(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
-    is_bind_conflict_text(stderr)
-        || lower.contains("port is already in use")
-        || lower.contains("failed to expose port")
-        || lower.contains("cannot listen")
+    is_bind_conflict_text(stderr) || lower.contains("port is already in use")
 }
 
 /// Detached container handle that removes the container on drop, constructed

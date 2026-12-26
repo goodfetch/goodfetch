@@ -211,17 +211,19 @@ const MAX_OPS_BIND_ATTEMPTS: usize = 8;
 
 fn is_ops_bind_conflict(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
-    is_bind_conflict_text(stderr)
-        || lower.contains("only one usage of each socket address")
-        || lower.contains("already in use")
+    lower.contains("ops.attached_address")
+        && (is_bind_conflict_text(stderr)
+            || lower.contains("only one usage of each socket address")
+            || lower.contains("already in use"))
 }
 
 /// Starts Foxhound's Attached engine on `site` with an `ops.attached_address`
 /// listener, retrying ephemeral port selection when a concurrent process grabs
 /// the candidate port between probe and bind (TOCTOU).
 fn start_engine_with_ops(env: &TestEnv, site: &Site) -> (Attached, SocketAddr) {
-    let mut last_stderr = String::new();
-    for attempt in 1..=MAX_OPS_BIND_ATTEMPTS {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
         let port = TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -233,15 +235,24 @@ fn start_engine_with_ops(env: &TestEnv, site: &Site) -> (Attached, SocketAddr) {
         ));
         let mut engine = Attached::start(env, crate::FOXHOUND);
         let hello = Hello::needing(Product::Foxhound).id("hello").message();
-        engine.send(&hello);
-        let reply = loop {
-            match engine.next() {
-                Some(message) if message["id"] == "hello" && message.get("method").is_none() => {
-                    break Some(message);
+        let reply = if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            engine.send(&hello);
+        }))
+        .is_ok()
+        {
+            loop {
+                match engine.next() {
+                    Some(message)
+                        if message["id"] == "hello" && message.get("method").is_none() =>
+                    {
+                        break Some(message);
+                    }
+                    Some(_) => {}
+                    None => break None,
                 }
-                Some(_) => {}
-                None => break None,
             }
+        } else {
+            None
         };
         if let Some(opened) = reply {
             assert_eq!(opened["result"]["product"], "foxhound", "{opened}");
@@ -256,9 +267,7 @@ fn start_engine_with_ops(env: &TestEnv, site: &Site) -> (Attached, SocketAddr) {
             "Attached engine failed to start with ops.attached_address={ops_addr} \
              (attempt {attempt}/{MAX_OPS_BIND_ATTEMPTS}): {stderr}"
         );
-        last_stderr = stderr;
     }
-    panic!("exhausted ops.attached_address bind attempts: {last_stderr}");
 }
 
 fn ops_token(env: &TestEnv) -> String {

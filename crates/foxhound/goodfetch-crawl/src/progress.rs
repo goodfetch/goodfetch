@@ -1124,14 +1124,13 @@ mod tests {
         let conn = Connection::open_in_memory().expect("in-memory sqlite");
         conn.execute_batch("CREATE TABLE run (kind TEXT NOT NULL);")
             .expect("create run table");
-        for tables in [
+        let schema_tables = [
             work_items::TABLES,
             goodfetch_frontier::sitemap::TABLES,
             goodfetch_frontier::syndication::TABLES,
-        ] {
-            for stmt in tables.statements {
-                conn.execute_batch(stmt).expect("create table");
-            }
+        ];
+        for stmt in schema_tables.iter().flat_map(|tables| tables.statements) {
+            conn.execute_batch(stmt).expect("create table");
         }
         conn.execute("INSERT INTO run (kind) VALUES ('crawl')", [])
             .expect("insert run row");

@@ -4862,18 +4862,32 @@ mod blocking_sample_tests {
     /// still return `Err`.
     #[test]
     fn exempt_sample_fallback_continues_to_browser_on_retiring_blocks() {
-        for retiring in ["rate_limit", "challenge", "captcha", "ip_block"] {
-            assert!(
-                super::On::sample_http_failure_fallback(wall_failure(retiring), true).is_ok(),
-                "exempt sample must fall through to browser on {retiring}"
-            );
-        }
-        for non_retiring in ["payment_required", "consent_required"] {
-            assert!(
-                super::On::sample_http_failure_fallback(wall_failure(non_retiring), true).is_err(),
-                "exempt sample must not fall through on non-retiring {non_retiring}"
-            );
-        }
+        assert!(
+            super::On::sample_http_failure_fallback(wall_failure("rate_limit"), true).is_ok(),
+            "exempt sample must fall through to browser on rate_limit"
+        );
+        assert!(
+            super::On::sample_http_failure_fallback(wall_failure("challenge"), true).is_ok(),
+            "exempt sample must fall through to browser on challenge"
+        );
+        assert!(
+            super::On::sample_http_failure_fallback(wall_failure("captcha"), true).is_ok(),
+            "exempt sample must fall through to browser on captcha"
+        );
+        assert!(
+            super::On::sample_http_failure_fallback(wall_failure("ip_block"), true).is_ok(),
+            "exempt sample must fall through to browser on ip_block"
+        );
+        assert!(
+            super::On::sample_http_failure_fallback(wall_failure("payment_required"), true)
+                .is_err(),
+            "exempt sample must not fall through on non-retiring payment_required"
+        );
+        assert!(
+            super::On::sample_http_failure_fallback(wall_failure("consent_required"), true)
+                .is_err(),
+            "exempt sample must not fall through on non-retiring consent_required"
+        );
         assert!(super::On::sample_http_failure_fallback(Answer::LeaseEnded, true).is_err());
     }
 }

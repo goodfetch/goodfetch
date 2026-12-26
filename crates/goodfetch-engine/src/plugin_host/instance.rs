@@ -866,7 +866,7 @@ impl PluginInstance {
         }
         let id = RequestId::Number(self.next.fetch_add(1, Ordering::Relaxed));
         let line = wire::request_line(&id, method, params).map_err(|error| {
-            CallFailure::Unavailable(internal(&format!(
+            CallFailure::Unavailable(internal(format!(
                 "the params of `{method}` encode: {error}"
             )))
         })?;
@@ -1421,8 +1421,8 @@ impl Running {
                 Some(self.take_stop_reason())
             }
             Ok(InstanceEffect::Nothing) => None,
-            Ok(other) => Some(internal(&format!("crash event led to {other:?}"))),
-            Err(refused) => Some(internal(&refused.to_string())),
+            Ok(other) => Some(internal(format!("crash event led to {other:?}"))),
+            Err(refused) => Some(internal(refused.to_string())),
         }
     }
 
@@ -1457,14 +1457,14 @@ impl Running {
                 ping_missed: false,
                 reason: code(
                     &PLUGIN_CRASHED,
-                    &format!("the Plugin exited with the status {status:?}"),
+                    format!("the Plugin exited with the status {status:?}"),
                 ),
             },
             Err(error) => Exit::Crashed {
                 ping_missed: false,
                 reason: code(
                     &PLUGIN_CRASHED,
-                    &format!("the Plugin's end cannot be told: {error}"),
+                    format!("the Plugin's end cannot be told: {error}"),
                 ),
             },
         }
@@ -1786,7 +1786,7 @@ impl Running {
                 {
                     return Exit::Failed(refusal);
                 }
-                return Exit::Failed(internal(&format!(
+                return Exit::Failed(internal(format!(
                     "the Plugin's launcher did not start: {error}"
                 )));
             }
@@ -1881,7 +1881,7 @@ impl Running {
                         Ok(effect) => answer_internal(call, effect),
                         Err(refused) => {
                             let _ = call.answer.send(Err(CallFailure::Unavailable(internal(
-                                &refused.to_string(),
+                                refused.to_string(),
                             ))));
                         }
                     }
@@ -1993,7 +1993,7 @@ impl Running {
             network_level: self.config.manifest.network_level,
         };
         wire::request_line(&RequestId::Number(HELLO_ID), HELLO, &params)
-            .map_err(|error| internal(&format!("`hello` encodes: {error}")))
+            .map_err(|error| internal(format!("`hello` encodes: {error}")))
     }
 
     /// Serves one generation of the instance until it stops, crashes, misses
@@ -2299,7 +2299,7 @@ impl Running {
                     Ok(line) => line,
                     Err(error) => wire::failure_line(
                         Some(id),
-                        internal(&format!("a `{USAGE_REPORT}` result encodes: {error}"))
+                        internal(format!("a `{USAGE_REPORT}` result encodes: {error}"))
                             .to_error_object(),
                     ),
                 },
@@ -2318,7 +2318,7 @@ impl Running {
         {
             let error = code(
                 &PLUGIN_CALL_BACK_REFUSED,
-                &format!(
+                format!(
                     "a Hook Plugin may only call `net.fetch` and its stage's `page.*` operations, never `{}`",
                     call.method()
                 ),
@@ -2356,7 +2356,7 @@ impl Running {
         if self.config.fetch.is_network_forbidden() || active.forbid_network_callbacks {
             return Err(code(
                 &PLUGIN_CALL_BACK_REFUSED,
-                &format!(
+                format!(
                     "`{method}` is refused during offline conversion or content-type extraction"
                 ),
             ));
@@ -2468,7 +2468,7 @@ impl Running {
                                 Ok(line) => line,
                                 Err(error) => wire::failure_line(
                                     Some(reply_id),
-                                    internal(&format!("a `{NET_CONNECT}` result encodes: {error}"))
+                                    internal(format!("a `{NET_CONNECT}` result encodes: {error}"))
                                         .to_error_object(),
                                 ),
                             }
@@ -2513,7 +2513,7 @@ impl Running {
             let callback = active.page_callback.clone().ok_or_else(|| {
                 code(
                     &PLUGIN_CALL_BACK_REFUSED,
-                    &format!("`{method}` is not served outside a page-stage Hook call"),
+                    format!("`{method}` is not served outside a page-stage Hook call"),
                 )
             })?;
             Ok((call_id, params, callback))
@@ -2550,7 +2550,7 @@ impl Running {
         let Some(active) = self.waiting.get(&params.call_id) else {
             return Err(code(
                 &PLUGIN_CALL_BACK_REFUSED,
-                &format!(
+                format!(
                     "`{USAGE_REPORT}` named call `{:?}`, which this instance does not await",
                     params.call_id
                 ),
@@ -2559,7 +2559,7 @@ impl Running {
         if !self.config.manifest.spend.contains_key(&params.unit) {
             return Err(code(
                 &PLUGIN_CALL_BACK_REFUSED,
-                &format!(
+                format!(
                     "`{USAGE_REPORT}` named unit `{}`, which `{}`'s manifest does not declare",
                     params.unit, self.config.manifest.name
                 ),
@@ -2590,7 +2590,7 @@ impl Running {
                         &PLUGIN_QUARANTINED,
                         "the Plugin is quarantined for the rest of its run",
                     ),
-                    Refusal::Internal => internal(&refused.to_string()),
+                    Refusal::Internal => internal(refused.to_string()),
                 };
                 let _ = call.answer.send(Err(CallFailure::Unavailable(reason)));
             }
@@ -2707,9 +2707,9 @@ impl Running {
             }
             Ok(effect) => answer_internal(call, effect),
             Err(refused) => {
-                let _ = call.answer.send(Err(CallFailure::Unavailable(internal(
-                    &refused.to_string(),
-                ))));
+                let _ = call
+                    .answer
+                    .send(Err(CallFailure::Unavailable(internal(refused.to_string()))));
             }
         }
         self.drain_queued(stdin).await;
@@ -2738,7 +2738,7 @@ impl Running {
                 InstanceEvent::HelloRefused,
                 Some(code(
                     &PLUGIN_MANIFEST_MISMATCH,
-                    &format!("the Plugin's `hello` is not its approved manifest's: {detail}"),
+                    format!("the Plugin's `hello` is not its approved manifest's: {detail}"),
                 )),
             ),
         };
@@ -2752,10 +2752,10 @@ impl Running {
                     internal("a `hello` refused with no reason")
                 })))
             }
-            Ok(effect) => Some(Exit::Failed(internal(&format!(
+            Ok(effect) => Some(Exit::Failed(internal(format!(
                 "{event:?} led to {effect:?}"
             )))),
-            Err(refused) => Some(Exit::Failed(internal(&refused.to_string()))),
+            Err(refused) => Some(Exit::Failed(internal(refused.to_string()))),
         }
     }
 
@@ -2895,12 +2895,12 @@ fn page_call_back_line(
     let failure = match outcome {
         Some(Ok(result)) => match wire::success_line(&id, &result) {
             Ok(line) => return line,
-            Err(error) => internal(&format!("a `{method}` result encodes: {error}")),
+            Err(error) => internal(format!("a `{method}` result encodes: {error}")),
         },
         Some(Err(error)) => error,
         None => code(
             &CALL_CANCELLED,
-            &format!(
+            format!(
                 "the call the Plugin's `{method}` served was answered, or the instance stopped"
             ),
         ),
@@ -2938,7 +2938,7 @@ fn call_back_line(id: RequestId, outcome: Option<Result<NetFetchResult, CallErro
     let failure = match outcome {
         Some(Ok(result)) => match wire::success_line(&id, &result) {
             Ok(line) => return line,
-            Err(error) => internal(&format!("a `net.fetch` result encodes: {error}")),
+            Err(error) => internal(format!("a `net.fetch` result encodes: {error}")),
         },
         Some(Err(error)) => error,
         None => code(
@@ -2959,7 +2959,7 @@ fn stray(detail: &str) {
 
 /// Fails `call` when its event led to an effect the table never gives it.
 fn answer_internal(call: Call, effect: InstanceEffect) {
-    let reason = internal(&format!("a call led to {effect:?}"));
+    let reason = internal(format!("a call led to {effect:?}"));
     let _ = call.answer.send(Err(CallFailure::Unavailable(reason)));
 }
 
@@ -2970,11 +2970,11 @@ fn refused(refusal: &HelloRefusal) -> CallError {
     } else {
         &PLUGIN_MANIFEST_MISMATCH
     };
-    code(definition, &refusal.to_string())
+    code(definition, refusal.to_string())
 }
 
 /// A failure with `definition`'s code and `message`.
-fn code(definition: &'static ErrorCodeDefinition, message: &str) -> CallError {
+fn code(definition: &'static ErrorCodeDefinition, message: impl Into<String>) -> CallError {
     CallError::new(definition, message, &())
 }
 
@@ -2982,7 +2982,7 @@ fn code(definition: &'static ErrorCodeDefinition, message: &str) -> CallError {
 fn quarantined_error(plugin: &str) -> CallError {
     code(
         &PLUGIN_QUARANTINED,
-        &format!("the Plugin `{plugin}` is quarantined for the rest of its run"),
+        format!("the Plugin `{plugin}` is quarantined for the rest of its run"),
     )
 }
 
@@ -3013,7 +3013,7 @@ fn limit_exceeded_error(plugin: &str, resource: PluginResourceLimit, limit: u64)
 }
 
 /// A failure only a bug in Goodfetch can cause.
-fn internal(message: &str) -> CallError {
+fn internal(message: impl Into<String>) -> CallError {
     code(&INTERNAL, message)
 }
 

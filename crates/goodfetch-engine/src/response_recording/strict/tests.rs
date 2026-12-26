@@ -892,13 +892,17 @@ fn restrictions_fingerprint_detects_confinement_and_policy_drift() {
     );
 }
 
+fn directory_with_warc(home: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let dir = home.join("recordings");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join(name), record(&[("WARC-Type", "warcinfo")], b"")).unwrap();
+    dir
+}
+
 #[tokio::test]
 async fn replay_refuses_a_directory_without_warc_parts() {
     let env = goodfetch_test_support::TestEnv::new();
-    let dir = env.home().join("recordings");
-    std::fs::create_dir(&dir).unwrap();
-    let notes = dir.join("notes.txt");
-    std::fs::write(&notes, record(&[("WARC-Type", "warcinfo")], b"")).unwrap();
+    let dir = directory_with_warc(env.home(), "notes.txt");
     let path = dir.to_str().unwrap();
     let owner = TaskOwner::root(BlockingPolicy::Inline);
     let error = Recordings::default()
@@ -907,12 +911,19 @@ async fn replay_refuses_a_directory_without_warc_parts() {
         .unwrap_err();
     assert_eq!(error.code(), "recording_invalid");
     assert_eq!(error.details().unwrap()["recording"], path);
+}
 
-    std::fs::rename(notes, dir.join("notes.warc")).unwrap();
-    Recordings::default()
+#[tokio::test]
+async fn replay_opens_a_directory_with_a_warc_part() {
+    let env = goodfetch_test_support::TestEnv::new();
+    let dir = directory_with_warc(env.home(), "notes.warc");
+    let path = dir.to_str().unwrap();
+    let owner = TaskOwner::root(BlockingPolicy::Inline);
+    let opened = Recordings::default()
         .open_replay(path, Masks::new(), DEFAULT_MAX_DECOMPRESSION_RATIO, &owner)
         .await
         .expect("the same bytes are a valid WARC part");
+    assert_eq!(opened.path(), path);
 }
 
 #[tokio::test]

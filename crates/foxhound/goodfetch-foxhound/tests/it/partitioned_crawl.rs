@@ -466,3 +466,38 @@ fn partitioned_crawl_checkpoint_abort_and_binding_limit() {
         "binding partitioned_crawl Limit must stop the Partitioned crawl: {report}"
     );
 }
+
+#[test]
+fn partitioned_crawl_controls_preserve_the_stop_timeout() {
+    let lead = TestEnv::new();
+    let worker = TestEnv::new();
+    let _stop_lead = StopsDaemon(&lead);
+    let _stop_worker = StopsDaemon(&worker);
+
+    let ground = ProvingGround::start(&lead, lead.seed()).expect("Proving ground starts");
+    let mut settings = resolving_settings(&ground, 20);
+    let mut client = setup_two_member_group(&lead, &worker, &settings);
+    settings["crawl"]["keep_alive"] = json!(true);
+    let seed = json!({ "url": ground.start_url("catalog/1").unwrap(), "label": "page" });
+    let crawl = "part-stop";
+    let started = client.call(
+        20,
+        "crawl.start",
+        &code_free_start_params(crawl, &json!(2), &[seed], &settings, &[]),
+    );
+    assert_eq!(
+        started["result"]["partitions"].as_array().map(Vec::len),
+        Some(2),
+        "{started}"
+    );
+
+    let refused = client.call(21, "run.stop", &json!({ "run_id": crawl, "timeout": 0 }));
+    assert_eq!(
+        refused["error"]["data"]["code"], "setting_invalid",
+        "{refused}"
+    );
+
+    let stopped = client.call(22, "run.stop", &json!({ "run_id": crawl, "timeout": null }));
+    assert_eq!(stopped["result"]["run_id"], crawl, "{stopped}");
+    assert_eq!(stopped["result"]["lifecycle"], "stopped", "{stopped}");
+}

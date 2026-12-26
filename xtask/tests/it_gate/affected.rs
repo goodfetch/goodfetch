@@ -749,17 +749,17 @@ fn a_shared_sink_change_selects_every_sink_suite() {
     );
 }
 
-/// A negated `"tests"` directory-exclusion guard (`name != "tests"` /
-/// `"tests" != name`) in a crate's own source does not widen a change under
-/// that crate's `tests/` folder to dependants, whereas a positive equality
-/// check (`name == "tests"`) still widens.
+/// A negated `"tests"` directory-exclusion guard (`if name != "tests" ... { ... }`)
+/// in a crate's own source does not widen a change under that crate's `tests/`
+/// folder to dependants, whereas a positive equality check (`name == "tests"`)
+/// still widens.
 #[test]
 fn negated_tests_literal_comparison_does_not_widen_crate_tests_change() {
     let workspace = repository();
     workspace.git(&["switch", "--quiet", "main"]);
     workspace.write(
         "crates/goodfetch-engine/src/lib.rs",
-        b"pub fn skip(name: &str) -> bool { name != \"tests\" && \"tests\" != name }\n",
+        b"pub fn walk(name: &str) { if name != \"tests\" && \"tests\" != name { visit(name); } }\n",
     );
     commit_all(&workspace, "Add negated tests guard in engine");
     workspace.git(&["switch", "--quiet", "change"]);

@@ -9643,6 +9643,10 @@ enum FailClosedRecordCase {
     UnsignedLegacyPostHmacClosed,
     UnsignedLegacyPostHmacNotRun,
     UnsignedLegacyTruncated63HexMac,
+    UnsignedLegacyOverwrittenNotRun,
+    UnsignedLegacyUppercaseSameHost,
+    UnsignedLegacyNonHexHost,
+    UnsignedLegacyNonStressSevenColumn,
 }
 
 #[rstest]
@@ -9654,6 +9658,12 @@ enum FailClosedRecordCase {
 #[case::unsigned_legacy_post_hmac_closed(FailClosedRecordCase::UnsignedLegacyPostHmacClosed)]
 #[case::unsigned_legacy_post_hmac_not_run(FailClosedRecordCase::UnsignedLegacyPostHmacNotRun)]
 #[case::unsigned_legacy_truncated_63_hex_mac(FailClosedRecordCase::UnsignedLegacyTruncated63HexMac)]
+#[case::unsigned_legacy_overwritten_not_run(FailClosedRecordCase::UnsignedLegacyOverwrittenNotRun)]
+#[case::unsigned_legacy_uppercase_same_host(FailClosedRecordCase::UnsignedLegacyUppercaseSameHost)]
+#[case::unsigned_legacy_non_hex_host(FailClosedRecordCase::UnsignedLegacyNonHexHost)]
+#[case::unsigned_legacy_non_stress_seven_column(
+    FailClosedRecordCase::UnsignedLegacyNonStressSevenColumn
+)]
 fn earlier_fails_closed_on_invalid_or_non_legacy_record(#[case] case: FailClosedRecordCase) {
     let fixture = init_three_commit_gate_fixture();
     let wrong_key = runs::Key::new(vec![0x99; 32]);
@@ -9722,6 +9732,40 @@ fn earlier_fails_closed_on_invalid_or_non_legacy_record(#[case] case: FailClosed
                 fixture.h2,
                 fixture.h2_tree,
                 "a".repeat(63)
+            ),
+        ),
+        FailClosedRecordCase::UnsignedLegacyOverwrittenNotRun => (
+            legacy_h2,
+            format!(
+                "base\t{}\nhost\t{legacy_host}\nlint\tnot-run\t{}\t{}\t{NOW}\tmerge\nlint\tpass\t{}\t{}\t{NOW}\tmerge\n",
+                fixture.h1, fixture.h2, fixture.h2_tree, fixture.h2, fixture.h2_tree
+            ),
+        ),
+        FailClosedRecordCase::UnsignedLegacyUppercaseSameHost => (
+            legacy_h2,
+            format!(
+                "base\t{}\nhost\t{}\nlint\tpass\t{}\t{}\t{NOW}\tmerge\n",
+                fixture.h1,
+                this_host.to_ascii_uppercase(),
+                fixture.h2,
+                fixture.h2_tree
+            ),
+        ),
+        FailClosedRecordCase::UnsignedLegacyNonHexHost => (
+            legacy_h2,
+            format!(
+                "base\t{}\nhost\tnot-a-valid-host\nlint\tpass\t{}\t{}\t{NOW}\tmerge\n",
+                fixture.h1, fixture.h2, fixture.h2_tree
+            ),
+        ),
+        FailClosedRecordCase::UnsignedLegacyNonStressSevenColumn => (
+            legacy_h2,
+            format!(
+                "base\t{}\nhost\t{legacy_host}\nlint\tpass\t{}\t{}\t{NOW}\tmerge\t{}\n",
+                fixture.h1,
+                fixture.h2,
+                fixture.h2_tree,
+                "b".repeat(40)
             ),
         ),
     };

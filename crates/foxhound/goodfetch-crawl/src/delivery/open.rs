@@ -50,7 +50,7 @@ use crate::invariants::Invariants;
 use crate::labels;
 use crate::lease::Leases;
 use crate::policy::{CrawlPolicy, resumed_domain_policy};
-use crate::progress::InFlight;
+use crate::progress::{InFlight, PausedRequests};
 use crate::run_state::{Opening, RunState, Stored, Unkeyed, Within};
 use crate::serving::{self, Crawls, Opened, OpeningGuard};
 use crate::tier_choice::{self, Sampling, TierChoices};
@@ -164,6 +164,8 @@ pub(crate) async fn drive(mut args: DriveArgs) {
     let (run_kept_responses, label_kept_responses) = kept_responses_for_run(resolved, &args.labels);
     let feed_staging = serving::keeps_records(args.run.identity())
         .then(|| (args.crawls.clone(), args.feed_row_source));
+    let state_owner = args.run.identity().owner().state_owner();
+    let paused = PausedRequests::owned(state_owner.clone());
     let fetching = Fetching {
         tiers: &args.tiers,
         http: Some(&http),
@@ -181,9 +183,10 @@ pub(crate) async fn drive(mut args: DriveArgs) {
         races: resolved.get(&FETCH_TIER_RACE),
         light: FetchTiers::light_allowed(resolved),
         in_flight: std::sync::Arc::new(crate::sync::AsyncMutex::owned(
-            InFlight::default(),
-            args.run.identity().owner().state_owner(),
+            InFlight::with_paused(paused.clone()),
+            state_owner,
         )),
+        paused,
         untouched,
         code_free: args.code_free.map(std::sync::Arc::new),
         hooks,

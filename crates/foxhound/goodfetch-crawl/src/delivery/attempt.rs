@@ -2231,14 +2231,19 @@ impl On<'_> {
     /// Converts an `IpBlock` or `response_not_ok` failure from a sample's
     /// initial HTTP run into an unhandled `HttpRun` so the sample falls through
     /// to `browser_sample()` and `aside()` without running the handler on the
-    /// rejected response. If the browser also receives a rejected status,
-    /// `browser_sample()` ends with that failure and no tier is learned.
-    fn sample_http_failure_fallback(answer: Answer) -> Result<HttpRun, Answer> {
+    /// rejected response. For an exempt Session (`exempt == true`, ADR 0056),
+    /// any retiring Block cause (`challenge`, `captcha`, `rate_limit`,
+    /// `ip_block`) also falls through to `browser_sample()` so the browser can
+    /// raise a Human pause on the first request. If the browser also receives a
+    /// rejected status, `browser_sample()` ends with that failure and no tier
+    /// is learned.
+    fn sample_http_failure_fallback(answer: Answer, exempt: bool) -> Result<HttpRun, Answer> {
         if matches!(
             &answer,
             Answer::Failed(f)
                 if f.block_cause() == Some(&BlockCause::IpBlock)
                     || f.code == RESPONSE_NOT_OK.name
+                    || (exempt && f.block_cause().is_some_and(BlockCause::retires_session))
         ) {
             Ok(HttpRun {
                 answer,
@@ -2272,7 +2277,7 @@ impl On<'_> {
                 Chosen::Sample(None),
             )
             .await
-            .or_else(Self::sample_http_failure_fallback)
+            .or_else(|answer| Self::sample_http_failure_fallback(answer, self.exempt))
         {
             Ok(ran) => ran,
             Err(answer) => return (answer, None),
@@ -4828,10 +4833,10 @@ mod blocking_sample_tests {
             "http://rungs.localhost/identity/1 answered 403.".to_owned(),
             not_ok_details,
         ));
-        assert!(super::On::sample_http_failure_fallback(not_ok).is_ok());
+        assert!(super::On::sample_http_failure_fallback(not_ok, false).is_ok());
 
         let ip_block = wall_failure("ip_block");
-        assert!(super::On::sample_http_failure_fallback(ip_block).is_ok());
+        assert!(super::On::sample_http_failure_fallback(ip_block, false).is_ok());
 
         let mut unavailable_details = Map::new();
         unavailable_details.insert("status".to_owned(), json!(503));
@@ -4843,10 +4848,32 @@ mod blocking_sample_tests {
             "http://rungs.localhost/busy answered 503.".to_owned(),
             unavailable_details,
         ));
-        assert!(super::On::sample_http_failure_fallback(unavailable).is_err());
+        assert!(super::On::sample_http_failure_fallback(unavailable, false).is_err());
 
         let rate_limited = wall_failure("rate_limit");
-        assert!(super::On::sample_http_failure_fallback(rate_limited).is_err());
-        assert!(super::On::sample_http_failure_fallback(Answer::LeaseEnded).is_err());
+        assert!(super::On::sample_http_failure_fallback(rate_limited, false).is_err());
+        assert!(super::On::sample_http_failure_fallback(Answer::LeaseEnded, false).is_err());
+    }
+
+    /// On an exempt Session (ADR 0056), `sample_http_failure_fallback` falls
+    /// through to the browser on every retiring Block cause (including `429`
+    /// `rate_limit`, `challenge`, `captcha`, and `ip_block`), while non-retiring
+    /// causes (`payment_required`, `consent_required`) and non-block failures
+    /// still return `Err`.
+    #[test]
+    fn exempt_sample_fallback_continues_to_browser_on_retiring_blocks() {
+        for retiring in ["rate_limit", "challenge", "captcha", "ip_block"] {
+            assert!(
+                super::On::sample_http_failure_fallback(wall_failure(retiring), true).is_ok(),
+                "exempt sample must fall through to browser on {retiring}"
+            );
+        }
+        for non_retiring in ["payment_required", "consent_required"] {
+            assert!(
+                super::On::sample_http_failure_fallback(wall_failure(non_retiring), true).is_err(),
+                "exempt sample must not fall through on non-retiring {non_retiring}"
+            );
+        }
+        assert!(super::On::sample_http_failure_fallback(Answer::LeaseEnded, true).is_err());
     }
 }

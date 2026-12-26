@@ -447,3 +447,69 @@ fn pre_handler_work_longer_than_the_lease_renews_the_lease_and_respects_release(
         assert!(!polled);
     });
 }
+
+/// Synchronously starting and ending an excluded wait (for a Human pause,
+/// ADR 0092) freezes the enclosing handler clock immediately before any await,
+/// `renew_until` keeps the lease alive across multiple lengths, and ending the
+/// wait renews once more so the handler gets a fresh `timeout.handler`.
+#[test]
+fn sync_excluded_wait_pauses_enclosing_clock_renews_and_resumes_on_end() {
+    on_paused_clock(async |leases, clock| {
+        let leases =
+            leases.handled_under(Deadline::given(&TIMEOUT_HANDLER, 1_000, SettingsLayer::Run));
+        let start = clock.now();
+        let lease = leases.grant(request("1"), 1, Duration::from_secs(11));
+        lease.handler_sent(RequestId::Number(7));
+        let handler = lease.enclosing().expect("a handler call was sent");
+
+        // Enter synchronously before any await.
+        lease.begin_excluded_wait();
+        let (stop, stopped) = oneshot::channel::<()>();
+
+        let wait_driver = async {
+            clock.sleep(Duration::from_secs(15)).await;
+            lease.end_excluded_wait();
+            drop(stop);
+        };
+        let answered = async {
+            clock.sleep(Duration::from_millis(15_500)).await;
+            Ok("resumed")
+        };
+        let never_answered = async {
+            let ended = handler
+                .bound(&clock, std::future::pending::<Result<(), _>>(), || None)
+                .await;
+            (
+                ended.map_err(|error| error.code()),
+                clock.now().duration_since(start),
+            )
+        };
+
+        let ((), (), answer, never) = tokio::join!(
+            lease.renew_until(stopped),
+            wait_driver,
+            handler.bound(&clock, answered, || None),
+            never_answered,
+        );
+
+        assert_eq!(
+            (answer.ok(), never),
+            (
+                Some("resumed"),
+                (Err("deadline_exceeded"), Duration::from_secs(16))
+            )
+        );
+
+        // `renew_until` exits promptly when the lease is released.
+        let release_lease = leases.grant(request("2"), 1, Duration::from_secs(11));
+        let releaser = release_lease.clone();
+        let ((), ()) = tokio::join!(
+            release_lease.renew_until(std::future::pending::<()>()),
+            async move {
+                clock.sleep(Duration::from_secs(2)).await;
+                releaser.release();
+            }
+        );
+        assert_eq!(release_lease.check(), Err(LeaseEnded::Released));
+    });
+}

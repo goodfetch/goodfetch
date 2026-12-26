@@ -13,18 +13,20 @@ use tokio::sync::oneshot;
 use super::super::watch::Watch;
 use crate::crawl_run::CrawlRun;
 use crate::lease::WorkItemLease;
-use crate::progress::SharedInFlight;
+use crate::progress::{PausedRequests, SharedInFlight};
 use crate::work_items::Leased;
 
 /// The lease check of the handler pages of the attempt of `leased`,
 /// holding `lease` and watched by `watch` ([`HandlerLease`]), in the
-/// crawl's live Run `run`; `in_flight` names its waits.
+/// crawl's live Run `run`; `in_flight` names its waits and `paused` tracks
+/// active Human pauses.
 pub(in crate::delivery) fn handler_lease(
     run: &Arc<CrawlRun>,
     leased: &Leased,
     lease: &WorkItemLease,
     watch: &Watch,
     in_flight: &SharedInFlight,
+    paused: &PausedRequests,
 ) -> Arc<dyn LeaseCheck> {
     Arc::new(HandlerLease {
         lease: lease.clone(),
@@ -32,6 +34,7 @@ pub(in crate::delivery) fn handler_lease(
         run: Arc::clone(run),
         request_id: leased.crawl_request.id.clone(),
         in_flight: Arc::clone(in_flight),
+        paused: paused.clone(),
     })
 }
 
@@ -50,6 +53,7 @@ struct HandlerLease {
     run: Arc<CrawlRun>,
     request_id: String,
     in_flight: SharedInFlight,
+    paused: PausedRequests,
 }
 
 impl std::fmt::Debug for HandlerLease {
@@ -61,7 +65,44 @@ impl std::fmt::Debug for HandlerLease {
             .field("run", self.run.identity().id())
             .field("request_id", &self.request_id)
             .field("in_flight", &self.in_flight)
+            .field("paused", &self.paused)
             .finish()
+    }
+}
+
+/// Synchronous RAII guard returned by [`HandlerLease::pause_wait`]: enters the
+/// excluded wait and [`PausedRequests`] synchronously on creation, and on drop
+/// clears [`PausedRequests`], ends the excluded wait (renewing the lease once
+/// more), and signals the background renewal task to stop.
+struct PauseWaitGuard {
+    lease: WorkItemLease,
+    paused: PausedRequests,
+    request_id: String,
+    _stop: oneshot::Sender<()>,
+}
+
+impl PauseWaitGuard {
+    fn enter(
+        lease: WorkItemLease,
+        paused: PausedRequests,
+        request_id: String,
+        stop: oneshot::Sender<()>,
+    ) -> Self {
+        lease.begin_excluded_wait();
+        paused.enter(&request_id);
+        Self {
+            lease,
+            paused,
+            request_id,
+            _stop: stop,
+        }
+    }
+}
+
+impl Drop for PauseWaitGuard {
+    fn drop(&mut self) {
+        self.paused.leave(&self.request_id);
+        self.lease.end_excluded_wait();
     }
 }
 
@@ -117,6 +158,21 @@ impl LeaseCheck for HandlerLease {
         }))
     }
 
+    fn pause_wait(&self) -> PermitWait {
+        let (stop, stopped) = oneshot::channel::<()>();
+        let guard = PauseWaitGuard::enter(
+            self.lease.clone(),
+            self.paused.clone(),
+            self.request_id.clone(),
+            stop,
+        );
+        let lease = self.lease.clone();
+        self.run.identity().spawn(self.watch.over(async move {
+            lease.renew_until(stopped).await;
+        }));
+        PermitWait::holding(guard)
+    }
+
     fn admission_wait(&self, kind: goodfetch_protocol::governor::WorkKind) -> PermitWait {
         let (stop, stopped) = oneshot::channel::<()>();
         let waiting = self.clone();
@@ -145,5 +201,86 @@ impl LeaseCheck for HandlerLease {
 
     fn effect_attempt(&self) -> Option<EffectAttempt> {
         self.lease.effect_attempt()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, SystemTime};
+
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::deadline::Deadline;
+    use goodfetch_protocol::foxhound::crawl::TIMEOUT_HANDLER;
+    use goodfetch_protocol::foxhound::progress::{InFlightPhase, InFlightRequest};
+    use goodfetch_protocol::jsonrpc::RequestId;
+    use goodfetch_protocol::run::CrawlRequestRef;
+    use goodfetch_protocol::settings::SettingsLayer;
+    use tokio::sync::oneshot;
+
+    use super::PauseWaitGuard;
+    use crate::lease::Leases;
+    use crate::progress::PausedRequests;
+
+    #[test]
+    fn pause_wait_guard_enters_and_leaves_paused_requests_and_excluded_wait_synchronously() {
+        goodfetch_test_support::runtime().block_on(async {
+            let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+            let leases = Leases::new(clock, "pause-wait-guard", 1).handled_under(Deadline::given(
+                &TIMEOUT_HANDLER,
+                1_000,
+                SettingsLayer::Run,
+            ));
+            let lease = leases.grant(
+                CrawlRequestRef {
+                    id: "req-1".to_owned(),
+                    url: "https://example.test/1".to_owned(),
+                    label: "page".to_owned(),
+                },
+                1,
+                Duration::from_secs(11),
+            );
+            lease.handler_sent(RequestId::Number(1));
+            let handler = lease.enclosing().expect("handler sent");
+            let paused = PausedRequests::default();
+            let req = InFlightRequest {
+                request_id: "req-1".to_owned(),
+                url: "https://example.test/1".to_owned(),
+                attempt: 1,
+                phase: InFlightPhase::Fetching,
+                tier: None,
+                started_at: SystemTime::UNIX_EPOCH,
+                waiting: None,
+            };
+
+            assert_eq!(paused.split_in_flight(&[&req]), (1, 0, 0));
+
+            let (stop, mut stopped) = oneshot::channel::<()>();
+            let guard =
+                PauseWaitGuard::enter(lease.clone(), paused.clone(), "req-1".to_owned(), stop);
+            assert_eq!(paused.split_in_flight(&[&req]), (0, 0, 1));
+            assert!(stopped.try_recv().is_err());
+
+            // While the guard is held, the renewal loop keeps the lease alive
+            // and the enclosing handler timeout does not fire past `timeout.handler`.
+            let start = clock.now();
+            let drive_guard = async move {
+                clock.sleep(Duration::from_secs(15)).await;
+                drop(guard);
+            };
+            let never_answered = async {
+                let ended = handler
+                    .bound(&clock, std::future::pending::<Result<(), _>>(), || None)
+                    .await;
+                (
+                    ended.map_err(|error| error.code()),
+                    clock.now().duration_since(start),
+                )
+            };
+            let ((), (), never) =
+                tokio::join!(lease.renew_until(&mut stopped), drive_guard, never_answered);
+
+            assert_eq!(paused.split_in_flight(&[&req]), (1, 0, 0));
+            assert_eq!(never, (Err("deadline_exceeded"), Duration::from_secs(16)));
+        });
     }
 }

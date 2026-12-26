@@ -1781,44 +1781,25 @@ impl Session<'_> {
             self.refused(RefusalReason::TokenMissing).await;
             return false;
         };
-        match &self.access {
-            Access::Daemon(daemon) => match daemon.authenticates(token, false).await {
-                TokenAcceptance::Program => true,
-                TokenAcceptance::NamedToken(grant) => {
-                    self.named_token = Some(grant);
-                    true
-                }
-                TokenAcceptance::SetupOnly => {
-                    self.setup_only = true;
-                    true
-                }
-                TokenAcceptance::Rejected => {
-                    self.refused(RefusalReason::TokenWrong).await;
-                    false
-                }
-            },
-            Access::Exposed(daemon, _) => match daemon.authenticates(token, true).await {
-                TokenAcceptance::Program => true,
-                TokenAcceptance::NamedToken(grant) => {
-                    self.named_token = Some(grant);
-                    true
-                }
-                TokenAcceptance::SetupOnly => {
-                    self.setup_only = true;
-                    true
-                }
-                TokenAcceptance::Rejected => {
-                    self.refused(RefusalReason::TokenWrong).await;
-                    false
-                }
-            },
-            _ => {
-                if same_token(token, expected) {
-                    true
-                } else {
-                    self.refused(RefusalReason::TokenWrong).await;
-                    false
-                }
+        let acceptance = match &self.access {
+            Access::Daemon(daemon) => daemon.authenticates(token, false).await,
+            Access::Exposed(daemon, _) => daemon.authenticates(token, true).await,
+            _ if same_token(token, expected) => return true,
+            _ => TokenAcceptance::Rejected,
+        };
+        match acceptance {
+            TokenAcceptance::Program => true,
+            TokenAcceptance::NamedToken(grant) => {
+                self.named_token = Some(grant);
+                true
+            }
+            TokenAcceptance::SetupOnly => {
+                self.setup_only = true;
+                true
+            }
+            TokenAcceptance::Rejected => {
+                self.refused(RefusalReason::TokenWrong).await;
+                false
             }
         }
     }

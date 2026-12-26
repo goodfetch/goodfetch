@@ -323,7 +323,9 @@ impl CdpPage {
     /// Reads the clipped visible rectangle of `frame`'s owner `<iframe>`
     /// element inside `owner_session` using the owning document's isolated
     /// guard world `owner_context`, optionally projecting `inner_rect` from
-    /// a nested child frame (ADR 0048; #4925).
+    /// a nested child frame. `is_top` enables top-viewport center hit-testing
+    /// and light-DOM selector computation on the outermost hop (ADR 0048;
+    /// #4925).
     ///
     /// # Errors
     ///
@@ -333,6 +335,7 @@ impl CdpPage {
         (owner_session, frame): (&TargetSession, &str),
         owner_context: i64,
         inner_rect: Option<&FrameRect>,
+        is_top: bool,
     ) -> Result<FrameOwnerRect, NotTaken> {
         let owner = self
             .page
@@ -366,11 +369,18 @@ impl CdpPage {
                 &runtime::CallFunctionOnParams {
                     function_declaration: FRAME_OWNER_RECT.to_owned(),
                     object_id: Some(object_id.clone()),
-                    arguments: Some(vec![runtime::CallArgument {
-                        value: Some(arg),
-                        unserializable_value: None,
-                        object_id: None,
-                    }]),
+                    arguments: Some(vec![
+                        runtime::CallArgument {
+                            value: Some(arg),
+                            unserializable_value: None,
+                            object_id: None,
+                        },
+                        runtime::CallArgument {
+                            value: Some(Value::Bool(is_top)),
+                            unserializable_value: None,
+                            object_id: None,
+                        },
+                    ]),
                     silent: Some(true),
                     return_by_value: Some(true),
                     generate_preview: None,

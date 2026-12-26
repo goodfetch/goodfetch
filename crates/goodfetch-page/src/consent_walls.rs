@@ -231,6 +231,12 @@ impl Walls {
         self.lock().wall.take()
     }
 
+    /// The browser `loaderId` of the page's current main-frame document, if
+    /// known.
+    pub(crate) fn current_loader(&self) -> Option<String> {
+        self.lock().loader.clone()
+    }
+
     /// Clears per-document wall and first-pass state (e.g. when releasing a
     /// reused page into the spare pool) while keeping runner attachment so the
     /// next request still orders its detection read after `START`. Moves any
@@ -397,35 +403,42 @@ impl Walls {
         self.lock().pass == Some(FirstPass::Detected)
     }
 
-    /// Waits, at most `limit` on `clock`, while the runner's first pass on
-    /// the page's main document found a prompt and has not ended.
-    ///
-    /// # Cancel safety
-    ///
-    /// Cancel safe: it only waits.
-    pub(crate) async fn verdict(&self, limit: Duration, clock: Clock) -> VerdictWait {
-        self.verdict_until(clock.now() + limit, clock).await
-    }
-
     /// Waits until `end` on `clock` while the runner's first pass on the
     /// page's main document found a prompt and has not ended, distinguishing
     /// settlement, document retirement (replacement, spare release, closure),
-    /// and deadline expiry (#4924). Incurs zero wait when no check is pending.
+    /// and deadline expiry (#4924). When `expected_loader` is `Some`, if that
+    /// loader was already superseded (`past_loaders`), differs from the
+    /// current document's loader, or the page is parked in the spare pool,
+    /// returns [`VerdictWait::Retired`] immediately without waiting on a
+    /// replacement document. Incurs zero wait when no check is pending.
     ///
     /// # Cancel safety
     ///
     /// Cancel safe: it only waits.
     pub(crate) async fn verdict_until(
         &self,
+        expected_loader: Option<&str>,
         end: tokio::time::Instant,
         clock: Clock,
     ) -> VerdictWait {
         let waited_loader = {
             let page = self.lock();
+            if let Some(expected) = expected_loader
+                && (page.parked_spare
+                    || page.is_past(expected)
+                    || page
+                        .loader
+                        .as_deref()
+                        .is_some_and(|current| current != expected))
+            {
+                return VerdictWait::Retired;
+            }
             if page.pass != Some(FirstPass::Detected) {
                 return VerdictWait::Settled;
             }
-            page.loader.clone()
+            expected_loader
+                .map(str::to_owned)
+                .or_else(|| page.loader.clone())
         };
         loop {
             let changed = self.0.changed.notified();

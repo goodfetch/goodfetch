@@ -85,8 +85,8 @@ use self::frames::{Frame, Frames, TopDocObstruction, evaluate_top_doc_rect};
 use self::messages::{ANSWER, Action, BINDING, Message, Outcome, RESTART, START};
 use crate::cdp::driver::{GUARD_MARKER, GUARD_WORLD, PageDriver};
 use crate::cdp::{
-    CdpPage, ConsentEvent, ConsentEvents, ExecutionContextId, FrameId, FrameRect, NotTaken,
-    TargetSession,
+    CdpPage, ConsentEvent, ConsentEvents, ExecutionContextId, FrameId, FrameNavigated, FrameRect,
+    NotTaken, TargetSession,
 };
 use crate::consent_walls::{Approval, Wall, Walls};
 use crate::gesture_order::PointerAsks;
@@ -492,74 +492,7 @@ async fn listen(
 async fn react(shared: &Arc<Shared>, session: &TargetSession, event: ConsentEvent) {
     match event {
         ConsentEvent::Detached(detached) => react_detached(shared, &detached).await,
-        ConsentEvent::Navigated(navigated) => {
-            shared
-                .sheets
-                .navigated(session, &navigated.frame, &navigated.loader);
-            let current_page_id = shared.page_id.borrow().clone();
-            let is_main = shared.driver.is_main_frame(session, &navigated.frame) && navigated.main;
-            let (is_new_load, flushed_failed) = {
-                let mut frames = shared.frames.lock().await;
-                frames.set_parent(session, &navigated.frame, navigated.parent.as_deref());
-                let prev_nav = frames.navigation_of(session, &navigated.frame);
-                let is_new = frames.navigated(
-                    session,
-                    &navigated.frame,
-                    &navigated.loader,
-                    &current_page_id,
-                );
-                let flushed = if !is_new {
-                    None
-                } else if is_main {
-                    prev_nav
-                        .filter(|prev| {
-                            prev.loader_id != navigated.loader || prev.page_id != current_page_id
-                        })
-                        .and_then(|prev| {
-                            shared
-                                .navigation_provenance
-                                .flush_pending_failed(&prev)
-                                .map(|flushed| (prev, flushed))
-                        })
-                } else {
-                    prev_nav.and_then(|prev| {
-                        shared
-                            .navigation_provenance
-                            .flush_pending_failed_for_frame(&prev, &navigated.frame)
-                            .map(|flushed| (prev, flushed))
-                    })
-                };
-                (is_new, flushed)
-            };
-            if !is_new_load {
-                return;
-            }
-            // A new document in the page's main frame leaves the last one's
-            // wall behind, guarded by loader ID so a late `Navigated` for the
-            // same document cannot wipe a detected first pass (#4553). Any
-            // pending witnessed `Failed` outcome from the replaced document
-            // (main or child frame) was flushed above before moving on.
-            if let Some((prev_nav, flushed)) = flushed_failed {
-                emit_flushed_failed(shared, &prev_nav, &flushed).await;
-            }
-            if is_main {
-                shared.top_frame_walls.lock().await.clear();
-                shared.walls.navigated(&navigated.loader);
-            }
-            let started =
-                is_main.then(|| StartedGuard::new(shared.walls.clone(), navigated.loader.clone()));
-            let shared = Arc::clone(shared);
-            let session = session.clone();
-            let stopping = shared.identity.owner().child_token();
-            shared.identity.clone().spawn(async move {
-                let _started = started;
-                tokio::select! {
-                    biased;
-                    () = stopping.cancelled() => {}
-                    () = begin(&shared, &session, &navigated.frame, &navigated.loader) => {}
-                }
-            });
-        }
+        ConsentEvent::Navigated(navigated) => react_navigated(shared, session, navigated).await,
         ConsentEvent::WithinDocument { frame } => {
             let context = shared.frames.lock().await.context(session, &frame);
             if let Some(context) = context {
@@ -587,6 +520,84 @@ async fn react(shared: &Arc<Shared>, session: &TargetSession, event: ConsentEven
         } if name == BINDING => called(shared, session, context, &payload).await,
         ConsentEvent::BindingCalled { .. } => {}
     }
+}
+
+/// Handles a committed frame navigation, flushing any pending witnessed
+/// `Failed` outcome for the replaced document before starting the new runner.
+async fn react_navigated(shared: &Arc<Shared>, session: &TargetSession, navigated: FrameNavigated) {
+    shared
+        .sheets
+        .navigated(session, &navigated.frame, &navigated.loader);
+    let current_page_id = shared.page_id.borrow().clone();
+    let is_main = shared.driver.is_main_frame(session, &navigated.frame) && navigated.main;
+    let (is_new_load, flushed_failed) = {
+        let mut frames = shared.frames.lock().await;
+        frames.set_parent(session, &navigated.frame, navigated.parent.as_deref());
+        let prev_nav = frames.navigation_of(session, &navigated.frame);
+        let is_new = frames.navigated(
+            session,
+            &navigated.frame,
+            &navigated.loader,
+            &current_page_id,
+        );
+        let flushed = if !is_new {
+            None
+        } else if is_main {
+            prev_nav
+                .filter(|prev| {
+                    prev.loader_id != navigated.loader || prev.page_id != current_page_id
+                })
+                .and_then(|prev| {
+                    shared
+                        .navigation_provenance
+                        .flush_pending_failed(&prev)
+                        .map(|flushed| (prev, flushed))
+                })
+        } else {
+            prev_nav.and_then(|prev| {
+                shared
+                    .navigation_provenance
+                    .flush_pending_failed_for_frame(&prev, &navigated.frame)
+                    .map(|flushed| (prev, flushed))
+            })
+        };
+        (is_new, flushed)
+    };
+    if !is_new_load {
+        return;
+    }
+    // A new document in the page's main frame leaves the last one's
+    // wall behind, guarded by loader ID so a late `Navigated` for the
+    // same document cannot wipe a detected first pass (#4553). Any
+    // pending witnessed `Failed` outcome from the replaced document
+    // (main or child frame) was flushed above before moving on.
+    if let Some((prev_nav, flushed)) = flushed_failed {
+        emit_flushed_failed(shared, &prev_nav, &flushed).await;
+    }
+    if is_main {
+        shared.top_frame_walls.lock().await.clear();
+        *shared.pending_accept_snapshot.lock().await = None;
+        shared.walls.navigated(&navigated.loader);
+    } else {
+        shared
+            .top_frame_walls
+            .lock()
+            .await
+            .retain(|(owner, id, _), _| !(owner == session && id == &navigated.frame));
+    }
+    let started =
+        is_main.then(|| StartedGuard::new(shared.walls.clone(), navigated.loader.clone()));
+    let shared = Arc::clone(shared);
+    let session = session.clone();
+    let stopping = shared.identity.owner().child_token();
+    shared.identity.clone().spawn(async move {
+        let _started = started;
+        tokio::select! {
+            biased;
+            () = stopping.cancelled() => {}
+            () = begin(&shared, &session, &navigated.frame, &navigated.loader) => {}
+        }
+    });
 }
 
 /// Flushes pending witnessed `Failed` consent outcomes for every frame of
@@ -1176,45 +1187,49 @@ async fn frame_prompt_answer(shared: &Shared, frame: &Frame, pays: bool) -> &'st
             "left"
         };
     }
-    let Some((main_session, main_frame, main_ctx, main_loader)) =
-        shared.frames.lock().await.main_frame_document()
-    else {
-        return "block";
-    };
-    let main_context = match main_ctx {
-        Some(ctx) => ctx,
-        None => match shared
-            .cdp
-            .guard_world_on((&main_session, &main_frame))
-            .await
-        {
-            Ok(ctx) => ctx,
-            Err(_) => return "block",
-        },
-    };
-    let top_url = document_url_in(shared, &main_session, main_context).await;
-    let top_domain = top_url.as_deref().and_then(domain_key);
-    let reply = match top_url.as_deref() {
-        Some(url) => {
-            eval_wall_decision(
-                shared,
-                TopDocument {
-                    session: &main_session,
-                    frame: &main_frame,
-                    context: main_context,
-                },
-                url,
-                obstruction.selector.as_deref(),
-            )
-            .await
+    let main_doc = shared.frames.lock().await.main_frame_document();
+    let (top_url, top_domain, main_loader, reply) = match main_doc {
+        Some((main_session, main_frame, main_ctx, main_loader)) => {
+            let main_context = match main_ctx {
+                Some(ctx) => Some(ctx),
+                None => shared
+                    .cdp
+                    .guard_world_on((&main_session, &main_frame))
+                    .await
+                    .ok(),
+            };
+            let top_url = match main_context {
+                Some(ctx) => document_url_in(shared, &main_session, ctx).await,
+                None => None,
+            };
+            let top_domain = top_url.as_deref().and_then(domain_key);
+            let reply = match (main_context, top_url.as_deref()) {
+                (Some(ctx), Some(url)) => {
+                    eval_wall_decision(
+                        shared,
+                        TopDocument {
+                            session: &main_session,
+                            frame: &main_frame,
+                            context: ctx,
+                        },
+                        url,
+                        obstruction.selector.as_deref(),
+                    )
+                    .await
+                }
+                _ => "block",
+            };
+            (top_url, top_domain, Some(main_loader), reply)
         }
-        None => "block",
+        None => (None, None, shared.walls.current_loader(), "block"),
     };
-    if reply != "read" {
+    if reply != "read"
+        && let Some(loader) = main_loader
+    {
         shared.top_frame_walls.lock().await.insert(
             (frame.session.clone(), frame.id.clone(), frame.context),
             TopFrameWall {
-                loader: main_loader,
+                loader,
                 url: top_url,
                 domain: top_domain,
             },
@@ -1231,9 +1246,11 @@ async fn measure_frame_obstruction(shared: &Shared, frame: &Frame) -> Option<Top
     if chain.is_empty() {
         return None;
     }
+    let total_hops = chain.len();
     let mut inner_rect: Option<FrameRect> = None;
     let mut last = None;
-    for (owner_session, owner_frame, child_frame) in chain {
+    for (hop, (owner_session, owner_frame, child_frame)) in chain.into_iter().enumerate() {
+        let is_top = hop + 1 == total_hops;
         let owner_context = match shared
             .frames
             .lock()
@@ -1253,6 +1270,7 @@ async fn measure_frame_obstruction(shared: &Shared, frame: &Frame) -> Option<Top
                 (&owner_session, &child_frame),
                 owner_context,
                 inner_rect.as_ref(),
+                is_top,
             )
             .await
             .ok()?;
@@ -1285,7 +1303,8 @@ async fn take_top_frame_wall(shared: &Shared, frame: &Frame) -> Option<TopFrameW
         .lock()
         .await
         .main_frame_document()
-        .map(|(_, _, _, loader)| loader);
+        .map(|(_, _, _, loader)| loader)
+        .or_else(|| shared.walls.current_loader());
     (current_main_loader.as_deref() == Some(entry.loader.as_str())).then_some(entry)
 }
 
@@ -1441,6 +1460,9 @@ async fn recorded(
             accepted_meta = record_accepted_wall(shared, frame, effective_url).await;
         }
         Action::Wall => {
+            if main(shared, frame) || top_wall.is_some() {
+                *shared.pending_accept_snapshot.lock().await = None;
+            }
             let rule = outcome
                 .reason
                 .unwrap_or(messages::WallReason::Covers)

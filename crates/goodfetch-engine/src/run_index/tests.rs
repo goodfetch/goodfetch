@@ -424,7 +424,6 @@ fn consent_walls_preserves_first_seen_and_updates_last_run_across_a_b_a_and_eras
     let second_run = RunId::parse("run-b").unwrap();
     let t1 = point_in_time::from_rfc3339("2026-10-21T08:00:00Z").unwrap();
     let t2 = t1 + Duration::from_secs(10);
-    let t3 = t1 + Duration::from_secs(20);
     let t_other = t1 + Duration::from_secs(5);
 
     // Case 1: Run A (t1) -> Run B (t2) -> Run A (t3), then erase Run A, then erase Run B.
@@ -525,7 +524,6 @@ fn consent_walls_preserves_first_seen_and_updates_last_run_across_a_b_a_and_eras
         file.replace(&conn, &after_all).unwrap();
         assert_eq!(reopened.consent_walls().await.unwrap(), Vec::new());
 
-        let _ = t3;
         drop((idx, reopened, conn));
         owner.stop().await;
     });
@@ -601,7 +599,6 @@ fn legacy_three_column_consent_walls_table_migrates_and_tracks_latest_run() {
     let (_folder, path) = index();
     let t1 = point_in_time::from_rfc3339("2026-01-05T09:00:00Z").unwrap();
     let t2 = t1 + Duration::from_secs(30);
-    let t3 = t1 + Duration::from_secs(60);
     #[expect(
         clippy::disallowed_methods,
         reason = "test seeds a legacy 3-column consent_walls SQLite schema directly"
@@ -661,7 +658,6 @@ fn legacy_three_column_consent_walls_table_migrates_and_tracks_latest_run() {
                 last_run: RunId::parse("run-a").unwrap(),
             }]
         );
-        let _ = t3;
         drop(idx);
         owner.stop().await;
     });

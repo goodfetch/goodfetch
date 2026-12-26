@@ -1276,35 +1276,56 @@ struct NavigateTarget<'a> {
 struct ConsentDeadline {
     deadline: Deadline,
     started: tokio::time::Instant,
+    spent_before_start: Duration,
     end: tokio::time::Instant,
 }
 
 impl ConsentDeadline {
     fn start_action(page: &OpenPage) -> Self {
-        let deadline = page.driver.action_deadline().clone();
-        let started = page.clock.now();
-        let end = started + deadline.duration();
+        Self::from_action_deadline(page.driver.action_deadline(), page.clock.now())
+    }
+
+    fn from_action_deadline(action: &Deadline, now: tokio::time::Instant) -> Self {
         Self {
-            deadline,
-            started,
-            end,
+            deadline: action.clone(),
+            started: now,
+            spent_before_start: Duration::ZERO,
+            end: now + action.duration(),
         }
     }
 
     fn start_navigation(
         page: &OpenPage,
-        explicit_nav_deadline: Option<&Deadline>,
+        nav_deadline: Option<&Deadline>,
         nav_started: tokio::time::Instant,
+        spent_before_nav: Duration,
     ) -> Self {
-        let action = Self::start_action(page);
-        let Some(nav) = explicit_nav_deadline else {
+        Self::from_navigation_deadlines(
+            page.driver.action_deadline(),
+            nav_deadline,
+            nav_started,
+            spent_before_nav,
+            page.clock.now(),
+        )
+    }
+
+    fn from_navigation_deadlines(
+        action_deadline: &Deadline,
+        nav_deadline: Option<&Deadline>,
+        nav_started: tokio::time::Instant,
+        spent_before_nav: Duration,
+        now: tokio::time::Instant,
+    ) -> Self {
+        let action = Self::from_action_deadline(action_deadline, now);
+        let Some(nav) = nav_deadline else {
             return action;
         };
-        let nav_end = nav_started + nav.duration();
-        if nav_end < action.end {
+        let nav_end = nav_started + nav.duration().saturating_sub(spent_before_nav);
+        if nav_end <= action.end {
             Self {
                 deadline: nav.clone(),
                 started: nav_started,
+                spent_before_start: spent_before_nav,
                 end: nav_end,
             }
         } else {
@@ -1321,7 +1342,7 @@ impl ConsentDeadline {
     }
 
     fn exceeded(&self, clock: goodfetch_engine::clock::Clock) -> CallError {
-        let elapsed = clock.now().saturating_duration_since(self.started);
+        let elapsed = clock.now().saturating_duration_since(self.started) + self.spent_before_start;
         self.deadline
             .exceeded_seeing(
                 WaitedFor::named("consent_verdict"),
@@ -2515,9 +2536,7 @@ impl Pages {
                 return Err(error);
             }
         };
-        let explicit_nav_deadline = matches!(timeout, Some(Some(_)))
-            .then(|| deadline.clone())
-            .flatten();
+        let nav_deadline = deadline.clone();
         let nav_started = page.clock.now();
         let navigated = run_navigation(
             &page,
@@ -2549,7 +2568,7 @@ impl Pages {
         };
         record_arrived_observation(&page, &arrived);
         let consent_deadline =
-            ConsentDeadline::start_navigation(&page, explicit_nav_deadline.as_ref(), nav_started);
+            ConsentDeadline::start_navigation(&page, nav_deadline.as_ref(), nav_started, spent);
         Box::pin(self.finish_navigation(
             page_id,
             &page,
@@ -2967,31 +2986,32 @@ impl Pages {
         let destination = first.destination;
         let wait_until = first.wait_until;
         let timeout = first.timeout;
-        let (navigated, consent_observed, consent_deadline) =
-            match Box::pin(self.unless_blocking_broke_it(page_id, page, first, events)).await {
-                Ok((navigated, consent_observed)) => {
-                    (navigated, consent_observed, consent_deadline)
-                }
-                Err(error) => {
-                    page.owner.interception().discard_cached_navigation();
-                    let recovered = Box::pin(self.recover_logged_out(
-                        page_id,
-                        page,
-                        destination,
-                        wait_until,
-                        page.driver.navigation_deadline(timeout)?,
-                        error,
-                        Some(events),
-                        Some(context),
-                    ))
-                    .await?;
-                    (
-                        recovered,
-                        ConsentObserved::None,
-                        ConsentDeadline::start_action(page),
-                    )
-                }
-            };
+        let (navigated, consent_observed, consent_deadline) = match Box::pin(
+            self.unless_blocking_broke_it(page_id, page, first, &consent_deadline, events),
+        )
+        .await
+        {
+            Ok((navigated, consent_observed)) => (navigated, consent_observed, consent_deadline),
+            Err(error) => {
+                page.owner.interception().discard_cached_navigation();
+                let recovered = Box::pin(self.recover_logged_out(
+                    page_id,
+                    page,
+                    destination,
+                    wait_until,
+                    page.driver.navigation_deadline(timeout)?,
+                    error,
+                    Some(events),
+                    Some(context),
+                ))
+                .await?;
+                (
+                    recovered,
+                    ConsentObserved::None,
+                    ConsentDeadline::start_action(page),
+                )
+            }
+        };
         self.complete_settled_navigation(
             page_id,
             page,
@@ -3747,7 +3767,11 @@ impl Pages {
         };
         let waited = tokio::select! {
             biased;
-            waited = walls.verdict_until(deadline.end(), page.clock) => waited,
+            waited = walls.verdict_until(
+                detected_loader.as_deref(),
+                deadline.end(),
+                page.clock,
+            ) => waited,
             () = page.life.terminal() => VerdictWait::Retired,
         };
         match waited {
@@ -3762,7 +3786,7 @@ impl Pages {
                 page.life.call(PageEvent::Read, async { Ok(()) }).await?;
                 recovery::flush_deferred_provenance(&page.run, page_id, detected_loader.as_deref())
                     .await;
-                return self.consent_wall(page_id);
+                return Ok(());
             }
             VerdictWait::Settled => {}
         }
@@ -3811,15 +3835,17 @@ impl Pages {
                 person: paused.person.as_deref(),
                 surface: context.map(CallContext::surface),
             };
-            record_consent_pause_outcome(&target, before.as_ref()).await;
-            self.sessions
-                .persist_recorded_source(
-                    &page.session,
-                    crate::sessions::PersistContext::after_input(
-                        context.map_or("consent.on_wall", |c| c.operation().name),
-                    ),
-                )
-                .await?;
+            let state_changed = record_consent_pause_outcome(&target, before.as_ref()).await;
+            if state_changed {
+                self.sessions
+                    .persist_recorded_source(
+                        &page.session,
+                        crate::sessions::PersistContext::after_input(
+                            context.map_or("consent.on_wall", |c| c.operation().name),
+                        ),
+                    )
+                    .await?;
+            }
             return Ok(());
         }
         self.consent_wall(page_id)
@@ -4605,7 +4631,7 @@ struct ConsentPauseTarget<'a> {
 async fn record_consent_pause_outcome(
     target: &ConsentPauseTarget<'_>,
     before: Option<&crate::cdp::carried::Carried>,
-) {
+) -> bool {
     let after = match before {
         Some(_) => tokio::time::timeout(
             crate::consent::SNAPSHOT_TIMEOUT,
@@ -4620,23 +4646,23 @@ async fn record_consent_pause_outcome(
     let answer = outcome.answer();
     let verification = outcome.verification();
     let site_response = outcome.site_response();
-    let confirmed_accepted = match outcome {
+    let (confirmed_accepted, state_changed) = match outcome {
         ConsentPauseOutcome::ConfirmedAccepted(diff) => {
             target
                 .accepted_consent
                 .lock()
                 .await
                 .record(target.domain, diff);
-            true
+            (true, true)
         }
-        ConsentPauseOutcome::EndedNoChange => false,
+        ConsentPauseOutcome::EndedNoChange => (false, false),
         ConsentPauseOutcome::EndedUnknown => {
             target
                 .accepted_consent
                 .lock()
                 .await
                 .mark_scope_unconfirmed(target.domain);
-            false
+            (false, true)
         }
     };
     let url = CdpPage::of(target.driver)
@@ -4679,6 +4705,7 @@ async fn record_consent_pause_outcome(
     if confirmed_accepted {
         record_confirmed_consent_pause_audit(target, &url).await;
     }
+    state_changed
 }
 
 /// Writes the `CONSENT_WALL_ACCEPTED` Audit log entry once pre- and post-pause
@@ -4927,6 +4954,7 @@ mod force_tests {
             let deadline = super::ConsentDeadline {
                 deadline: Deadline::given(&TIMEOUT_ACTION, 4_000, SettingsLayer::Run),
                 started,
+                spent_before_start: Duration::ZERO,
                 end: started + Duration::from_secs(4),
             };
             clock.sleep(Duration::from_secs(4)).await;
@@ -4946,6 +4974,104 @@ mod force_tests {
                 details["observed"].as_str().is_some_and(|s| !s.is_empty()),
                 "observed must describe pending consent verdict: {details:?}"
             );
+        });
+    }
+
+    /// `ConsentDeadline::from_navigation_deadlines` enforces Run-configured
+    /// `timeout.navigation` when per-call `timeout` is omitted (`None`),
+    /// accounts for time already `spent` in `open(...)`, enforces per-call
+    /// `timeout`, picks shorter `timeout.action` when it expires first, and
+    /// falls back to `timeout.action` when `timeout: null` (`None` deadline)
+    /// (#4924, ADR 0080).
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the deadline test uses the Clock's test version (ADR 0059)"
+    )]
+    fn consent_deadline_navigation_enforces_run_navigation_timeout_and_action_fallback() {
+        use std::time::{Duration, SystemTime};
+
+        use goodfetch_engine::clock::Clock;
+        use goodfetch_engine::deadline::Deadline;
+        use goodfetch_protocol::settings::{TIMEOUT_ACTION, TIMEOUT_NAVIGATION};
+
+        goodfetch_test_support::runtime().block_on(async {
+            let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+            let action_30s = Deadline::given(&TIMEOUT_ACTION, 30_000, SettingsLayer::Default);
+
+            // 1. Run-configured shorter `timeout.navigation` (4 s) with omitted per-call
+            //    `timeout` (`None`), 500 ms already spent in `open(...)`, 1 s navigation.
+            let nav_4s = Deadline::given(&TIMEOUT_NAVIGATION, 4_000, SettingsLayer::Run);
+            let nav_started = clock.now();
+            clock.sleep(Duration::from_secs(1)).await;
+            let resolved_run_nav = super::ConsentDeadline::from_navigation_deadlines(
+                &action_30s,
+                Some(&nav_4s),
+                nav_started,
+                Duration::from_millis(500),
+                clock.now(),
+            );
+            assert_eq!(
+                resolved_run_nav.remaining(clock),
+                Duration::from_millis(2_500),
+                "4 s navigation timeout minus 500 ms open-wait and 1 s nav leaves 2.5 s"
+            );
+            clock.sleep(Duration::from_millis(2_500)).await;
+            let err = resolved_run_nav.exceeded(clock);
+            let details = err.details().expect("details");
+            assert_eq!(details["limit"]["key"], json!("timeout.navigation"));
+            assert_eq!(details["limit"]["value"], json!(4_000));
+            assert_eq!(details["limit"]["layer"], json!("run"));
+            assert_eq!(details["elapsed"], json!(4_000));
+            assert!(!err.retryable());
+
+            // 2. Per-call `timeout: Some(Some(2000))` enforces argument origin.
+            let nav_arg = Deadline::argument(&TIMEOUT_NAVIGATION, 2_000).expect("valid");
+            let arg_started = clock.now();
+            let resolved_arg = super::ConsentDeadline::from_navigation_deadlines(
+                &action_30s,
+                Some(&nav_arg),
+                arg_started,
+                Duration::ZERO,
+                clock.now(),
+            );
+            assert_eq!(resolved_arg.remaining(clock), Duration::from_secs(2));
+            clock.sleep(Duration::from_secs(2)).await;
+            let arg_err = resolved_arg.exceeded(clock);
+            let arg_details = arg_err.details().expect("details");
+            assert_eq!(arg_details["limit"]["key"], json!("timeout.navigation"));
+            assert_eq!(arg_details["limit"]["value"], json!(2_000));
+            assert_eq!(arg_details["limit"]["origin"], json!("argument"));
+
+            // 3. Shorter `timeout.action` (3 s) beats longer `timeout.navigation` (30 s).
+            let short_action = Deadline::given(&TIMEOUT_ACTION, 3_000, SettingsLayer::Run);
+            let nav_30s = Deadline::given(&TIMEOUT_NAVIGATION, 30_000, SettingsLayer::Default);
+            let act_started = clock.now();
+            let resolved_action = super::ConsentDeadline::from_navigation_deadlines(
+                &short_action,
+                Some(&nav_30s),
+                act_started,
+                Duration::ZERO,
+                clock.now(),
+            );
+            assert_eq!(resolved_action.remaining(clock), Duration::from_secs(3));
+            let act_err = resolved_action.exceeded(clock);
+            let act_details = act_err.details().expect("details");
+            assert_eq!(act_details["limit"]["key"], json!("timeout.action"));
+            assert_eq!(act_details["limit"]["value"], json!(3_000));
+
+            // 4. `timeout: null` (`None` navigation deadline) falls back to `timeout.action`.
+            let fallback = super::ConsentDeadline::from_navigation_deadlines(
+                &short_action,
+                None,
+                clock.now(),
+                Duration::from_secs(1),
+                clock.now(),
+            );
+            assert_eq!(fallback.remaining(clock), Duration::from_secs(3));
+            let fb_err = fallback.exceeded(clock);
+            let fb_details = fb_err.details().expect("details");
+            assert_eq!(fb_details["limit"]["key"], json!("timeout.action"));
         });
     }
 }
@@ -5190,7 +5316,7 @@ mod consent_pause_tests {
                 person: Some("alice"),
                 surface: Some(Surface::Cli),
             };
-            let ((), cookie_reads) = drive_cdp(
+            let (state_changed, cookie_reads) = drive_cdp(
                 &mut played,
                 &mut engine,
                 &mut connection,
@@ -5199,6 +5325,7 @@ mod consent_pause_tests {
                 record_consent_pause_outcome(&target, before.as_ref()),
             )
             .await;
+            assert!(state_changed);
             assert_eq!(cookie_reads, 1);
 
             // Confirmed acceptance records only the consent diff and marks domain verified.
@@ -5349,7 +5476,7 @@ mod consent_pause_tests {
                 person: Some("alice"),
                 surface: Some(Surface::Cli),
             };
-            drive_cdp(
+            let (state_changed, _) = drive_cdp(
                 &mut played,
                 &mut engine,
                 &mut connection,
@@ -5358,6 +5485,10 @@ mod consent_pause_tests {
                 record_consent_pause_outcome(&target, before.as_ref()),
             )
             .await;
+            assert!(
+                !state_changed,
+                "EndedNoChange must not trigger persist_recorded_source"
+            );
 
             // Neither `record` nor `mark_scope_unconfirmed` was called: no persistent consent,
             // no Saved identity change, and no spurious unconfirmed-scope block.
@@ -5456,7 +5587,7 @@ mod consent_pause_tests {
                 person: Some("bob"),
                 surface: Some(Surface::Cli),
             };
-            let ((), cookie_reads) = drive_cdp(
+            let (state_changed, cookie_reads) = drive_cdp(
                 &mut played,
                 &mut engine,
                 &mut connection,
@@ -5465,6 +5596,10 @@ mod consent_pause_tests {
                 record_consent_pause_outcome(&target, before.as_ref()),
             )
             .await;
+            assert!(
+                state_changed,
+                "{case_name}: EndedUnknown marks scope unconfirmed and requires persisting source"
+            );
             if !has_before {
                 assert_eq!(
                     cookie_reads, 0,

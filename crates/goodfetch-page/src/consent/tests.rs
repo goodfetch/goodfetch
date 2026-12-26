@@ -291,9 +291,10 @@ impl Harness {
     }
 
     async fn await_verdict_after_wall(&mut self, ctx: i64, expected_loader: &str) {
-        let verdict_fut = self
-            .walls
-            .verdict(Duration::from_secs(30), self.live.run.identity.clock());
+        let clock = self.live.run.identity.clock();
+        let verdict_fut =
+            self.walls
+                .verdict_until(None, clock.now() + Duration::from_secs(30), clock);
         tokio::pin!(verdict_fut);
         self.played
             .send(&[
@@ -485,9 +486,10 @@ fn late_frame_navigated_for_same_loader_does_not_cancel_pending_verdict_over_cdp
         let mut h = Harness::start(&env).await;
         h.walls.detected_for("loader-1");
         {
-            let verdict_fut = h
-                .walls
-                .verdict(Duration::from_secs(30), h.live.run.identity.clock());
+            let clock = h.live.run.identity.clock();
+            let verdict_fut =
+                h.walls
+                    .verdict_until(None, clock.now() + Duration::from_secs(30), clock);
             tokio::pin!(verdict_fut);
 
             let (played, engine, connection) = (&mut h.played, &mut h.engine, &mut h.connection);
@@ -891,7 +893,7 @@ fn settled_waits_for_accepted_outcome_audit_and_consent_items_before_verdict_res
         // Runner clicks accept and emits `outcome` (`accepted`) immediately followed by `settled`.
         {
             let clock = h.live.run.identity.clock();
-            let verdict_fut = h.walls.verdict(Duration::from_secs(30), clock);
+            let verdict_fut = h.walls.verdict_until(None, clock.now() + Duration::from_secs(30), clock);
             tokio::pin!(verdict_fut);
             h.played
                 .send(&[
@@ -1007,7 +1009,7 @@ fn settled_resolves_and_records_audit_when_accepted_outcome_snapshot_stalls() {
         {
             let clock = h.live.run.identity.clock();
             let started = clock.now();
-            let verdict_fut = h.walls.verdict(Duration::from_secs(30), clock);
+            let verdict_fut = h.walls.verdict_until(None, clock.now() + Duration::from_secs(30), clock);
             tokio::pin!(verdict_fut);
             h.played
                 .send(&[
@@ -1125,7 +1127,7 @@ fn fire_and_forget_sheet_immediately_followed_by_outcome_waits_for_effective_fin
         let clock = h.live.run.identity.clock();
         h.walls.detected_for("loader-race");
         {
-            let verdict_fut = h.walls.verdict(Duration::from_secs(10), clock);
+            let verdict_fut = h.walls.verdict_until(None, clock.now() + Duration::from_secs(10), clock);
             tokio::pin!(verdict_fut);
 
             // Send fire-and-forget Sheet + Outcome + Settled back-to-back with no
@@ -1242,7 +1244,7 @@ fn fire_and_forget_click_immediately_followed_by_outcome_waits_for_delivered_inp
         let clock = h.live.run.identity.clock();
         h.walls.detected_for("loader-click-race");
         {
-            let verdict_fut = h.walls.verdict(Duration::from_secs(10), clock);
+            let verdict_fut = h.walls.verdict_until(None, clock.now() + Duration::from_secs(10), clock);
             tokio::pin!(verdict_fut);
 
             h.played
@@ -1357,7 +1359,9 @@ async fn drive_sheet_verdict(
 ) {
     let clock = h.live.run.identity.clock();
     h.walls.detected_for(loader);
-    let verdict_fut = h.walls.verdict(Duration::from_secs(10), clock);
+    let verdict_fut = h
+        .walls
+        .verdict_until(None, clock.now() + Duration::from_secs(10), clock);
     tokio::pin!(verdict_fut);
     h.played.send(events).await;
     loop {
@@ -2193,7 +2197,7 @@ fn deferred_sheet_while_lifted_witnesses_hidden_outcome_without_burning_ordinary
         h.walls.detected_for("loader-lift-hidden");
         let clock = h.live.run.identity.clock();
         {
-            let verdict_fut = h.walls.verdict(Duration::from_secs(10), clock);
+            let verdict_fut = h.walls.verdict_until(None, clock.now() + Duration::from_secs(10), clock);
             tokio::pin!(verdict_fut);
             h.played
                 .send(&[binding_called(211, &json!({ "kind": "settled" }))])
@@ -2300,7 +2304,9 @@ async fn await_probe_sheet_answer(h: &mut Harness, id: i64) {
 async fn settle_and_await_verdict(h: &mut Harness, loader: &str, events: &[Value]) {
     h.walls.detected_for(loader);
     let clock = h.live.run.identity.clock();
-    let verdict_fut = h.walls.verdict(Duration::from_secs(10), clock);
+    let verdict_fut = h
+        .walls
+        .verdict_until(None, clock.now() + Duration::from_secs(10), clock);
     tokio::pin!(verdict_fut);
     h.played.send(events).await;
     let ended = tokio::select! {
@@ -3539,7 +3545,7 @@ fn detected_binding_blocks_cosmetic_fallback_and_preserves_late_wall_after_timeo
         let start = clock.now();
         let short = h
             .walls
-            .verdict_until(start + Duration::from_secs(4), clock)
+            .verdict_until(None, start + Duration::from_secs(4), clock)
             .await;
         assert_eq!(short, VerdictWait::TimedOut);
         assert_eq!(clock.now() - start, Duration::from_secs(4));
@@ -3551,7 +3557,7 @@ fn detected_binding_blocks_cosmetic_fallback_and_preserves_late_wall_after_timeo
         {
             let verdict_fut = h
                 .walls
-                .verdict_until(clock.now() + Duration::from_secs(10), clock);
+                .verdict_until(None, clock.now() + Duration::from_secs(10), clock);
             tokio::pin!(verdict_fut);
             h.played
                 .send(&[
@@ -4095,13 +4101,15 @@ fn wall_allowance_withheld_accepts_only_in_answer_mode_and_respects_denied_domai
     }
 }
 
-/// Child-frame prompts with no refusal are judged against the top document:
-/// - a large child frame clipped to a small non-central region is hidden in
-///   `answer` mode (not a wall);
-/// - a visible paying child frame becomes a top-document wall pinned to the
-///   top document's loader and domain in `Walls` and `RunIndex`;
-/// - an unverified subframe `Outcome(Wall)` without `FramePrompt` stays
-async fn answer_frame_rect(h: &mut Harness, rect_value: Value) {
+/// Replies to a single `frame_owner_rect` hop (`DOM.getFrameOwner`,
+/// `DOM.resolveNode`, `Runtime.callFunctionOn`, `Runtime.releaseObject`) on
+/// `expected_context`, returning the `(inner_rect, is_top)` arguments sent to
+/// `frameOwnerRect` so multi-hop tests can assert hop-by-hop projection.
+async fn answer_frame_rect_on(
+    h: &mut Harness,
+    expected_context: i64,
+    rect_value: Value,
+) -> (Value, Value) {
     let owner = h.next_command().await;
     assert_eq!(owner["method"], "DOM.getFrameOwner");
     h.played
@@ -4109,7 +4117,7 @@ async fn answer_frame_rect(h: &mut Harness, rect_value: Value) {
         .await;
     let resolve = h.next_command().await;
     assert_eq!(resolve["method"], "DOM.resolveNode");
-    assert_eq!(resolve["params"]["executionContextId"], 330);
+    assert_eq!(resolve["params"]["executionContextId"], expected_context);
     h.played
         .send(&[replay::answer(
             &resolve,
@@ -4119,6 +4127,8 @@ async fn answer_frame_rect(h: &mut Harness, rect_value: Value) {
     let measure = h.next_command().await;
     assert_eq!(measure["method"], "Runtime.callFunctionOn");
     assert_eq!(measure["params"]["objectId"], "obj-iframe-1");
+    let inner_arg = measure["params"]["arguments"][0]["value"].clone();
+    let is_top_arg = measure["params"]["arguments"][1]["value"].clone();
     h.played
         .send(&[replay::answer(
             &measure,
@@ -4128,11 +4138,18 @@ async fn answer_frame_rect(h: &mut Harness, rect_value: Value) {
     let release = h.next_command().await;
     assert_eq!(release["method"], "Runtime.releaseObject");
     h.played.send(&[replay::answer(&release, json!({}))]).await;
+    (inner_arg, is_top_arg)
+}
+
+async fn answer_frame_rect(h: &mut Harness, rect_value: Value) {
+    let (inner_arg, is_top_arg) = answer_frame_rect_on(h, 330, rect_value).await;
+    assert_eq!(inner_arg, Value::Null);
+    assert_eq!(is_top_arg, json!(true));
 }
 
 /// Child-frame prompts with no refusal are judged against the top document's
 /// clipped viewport geometry and payment rule, and unverified subframes stay
-///   ignored in `Walls` and `RunIndex` (#4925, #4927).
+/// ignored in `Walls` and `RunIndex` (#4925, #4927).
 #[test]
 fn child_frame_prompt_tests_top_document_obstruction_and_payment_alternatives() {
     let env = TestEnv::new();
@@ -4490,5 +4507,181 @@ fn obstructing_child_frame_uses_wall_allowance_on_top_document_before_blocking()
             needs_you_consent_wall_domains(&env).await.is_empty(),
             "reading past an obstructing child frame must not add to RunIndex consent_walls"
         );
+    });
+}
+
+/// Nested same-origin child frames (`main -> outer -> inner`) project
+/// hop-by-hop: Hop 1 runs in `outer`'s guard world with `inner_rect = null`
+/// and `is_top = false`, and Hop 2 runs in `main`'s guard world passing Hop
+/// 1's rect as `inner_rect` with `is_top = true`, classifying a centered wall
+/// cleanly as `"block"` pinned to the top document (#4925).
+#[test]
+fn nested_same_origin_child_frames_project_hop_by_hop_to_top_document() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let mut h = Harness::start(&env).await;
+        start_main_frame(&mut h, "loader-nested-main", WALL_URL, 350).await;
+
+        // Same-origin outer frame under main.
+        h.played
+            .send(&[replay::event(
+                "Page.frameNavigated",
+                json!({
+                    "frame": {
+                        "id": "outer-frame",
+                        "parentId": FRAME,
+                        "loaderId": "loader-outer",
+                        "url": "https://consent.test/outer",
+                        "domainAndRegistry": "consent.test",
+                        "securityOrigin": "https://consent.test",
+                        "mimeType": "text/html",
+                        "secureContextType": "Secure",
+                        "crossOriginIsolatedContextType": "NotIsolated",
+                        "gatedAPIFeatures": [],
+                    },
+                    "type": "Navigation",
+                }),
+            )])
+            .await;
+        let world = h.next_command().await;
+        assert_eq!(world["method"], "Page.createIsolatedWorld");
+        assert_eq!(world["params"]["frameId"], "outer-frame");
+        h.played
+            .send(&[replay::answer(&world, json!({ "executionContextId": 351 }))])
+            .await;
+        let bind = h.next_command().await;
+        assert_eq!(bind["method"], "Runtime.addBinding");
+        h.played.send(&[replay::answer(&bind, json!({}))]).await;
+        let start = h.next_command().await;
+        assert_eq!(start["method"], "Runtime.callFunctionOn");
+        h.played
+            .send(&[replay::answer(
+                &start,
+                json!({ "result": { "type": "string", "value": "started" } }),
+            )])
+            .await;
+
+        // Same-origin inner frame under outer-frame.
+        h.played
+            .send(&[replay::event(
+                "Page.frameNavigated",
+                json!({
+                    "frame": {
+                        "id": "inner-frame",
+                        "parentId": "outer-frame",
+                        "loaderId": "loader-inner",
+                        "url": "https://consent.test/inner",
+                        "domainAndRegistry": "consent.test",
+                        "securityOrigin": "https://consent.test",
+                        "mimeType": "text/html",
+                        "secureContextType": "Secure",
+                        "crossOriginIsolatedContextType": "NotIsolated",
+                        "gatedAPIFeatures": [],
+                    },
+                    "type": "Navigation",
+                }),
+            )])
+            .await;
+        let world = h.next_command().await;
+        assert_eq!(world["method"], "Page.createIsolatedWorld");
+        assert_eq!(world["params"]["frameId"], "inner-frame");
+        h.played
+            .send(&[replay::answer(&world, json!({ "executionContextId": 352 }))])
+            .await;
+        let bind = h.next_command().await;
+        assert_eq!(bind["method"], "Runtime.addBinding");
+        h.played.send(&[replay::answer(&bind, json!({}))]).await;
+        let start = h.next_command().await;
+        assert_eq!(start["method"], "Runtime.callFunctionOn");
+        h.played
+            .send(&[replay::answer(
+                &start,
+                json!({ "result": { "type": "string", "value": "started" } }),
+            )])
+            .await;
+
+        // Inner frame reports a prompt with no refusal.
+        h.played
+            .send(&[replay::event(
+                "Runtime.bindingCalled",
+                json!({
+                    "name": BINDING,
+                    "payload": json!({
+                        "kind": "frame_prompt",
+                        "id": 20,
+                        "pays": false,
+                        "selector": "html > body:nth-of-type(1)",
+                    })
+                    .to_string(),
+                    "executionContextId": 352,
+                }),
+            )])
+            .await;
+
+        // Hop 1: outer-frame (ctx 351) measures inner-frame with inner_rect=null, is_top=false.
+        let (hop1_inner, hop1_top) = answer_frame_rect_on(
+            &mut h,
+            351,
+            json!({
+                "visible": true,
+                "left": 0.0,
+                "top": 0.0,
+                "right": 280.0,
+                "bottom": 280.0,
+                "viewport_w": 280.0,
+                "viewport_h": 280.0,
+                "center_hit": false,
+                "selector": null,
+            }),
+        )
+        .await;
+        assert_eq!(hop1_inner, Value::Null);
+        assert_eq!(hop1_top, json!(false));
+
+        // Hop 2: main frame (ctx 350) projects Hop 1's rect with is_top=true.
+        let (hop2_inner, hop2_top) = answer_frame_rect_on(
+            &mut h,
+            350,
+            json!({
+                "visible": true,
+                "left": 360.0,
+                "top": 260.0,
+                "right": 640.0,
+                "bottom": 540.0,
+                "viewport_w": 1000.0,
+                "viewport_h": 800.0,
+                "center_hit": true,
+                "selector": "#outer",
+            }),
+        )
+        .await;
+        assert_eq!(
+            hop2_inner,
+            json!({ "left": 0.0, "top": 0.0, "right": 280.0, "bottom": 280.0 })
+        );
+        assert_eq!(hop2_top, json!(true));
+
+        let top_url = h.next_command().await;
+        assert_eq!(top_url["params"]["executionContextId"], 350);
+        h.played
+            .send(&[replay::answer(
+                &top_url,
+                json!({ "result": { "type": "string", "value": WALL_URL } }),
+            )])
+            .await;
+
+        let block_ans = h.next_command().await;
+        assert_eq!(
+            block_ans["params"]["arguments"][0]["value"]["value"],
+            "block"
+        );
+        h.played
+            .send(&[replay::answer(
+                &block_ans,
+                json!({ "result": { "type": "boolean", "value": true } }),
+            )])
+            .await;
+
+        h.finish().await;
     });
 }

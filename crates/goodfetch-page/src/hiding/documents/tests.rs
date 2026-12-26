@@ -337,3 +337,127 @@ fn detected_consent_prompt_blocks_cosmetic_fallback_until_settled() {
         .expect("fallback releases document with no detected prompt");
     assert_eq!(fallback.text, ".ad { display: none }");
 }
+
+/// Engine-owned Wall-allowance hide rules added via `append_consent` live
+/// outside `runner.js`'s `Part::Consent` snapshot so later `set(Part::Consent,
+/// "")` (`undoPrehide` / `sync`) cannot erase them, while `lift_consent`
+/// removes them from live CSS (keeping extraction `consent_selectors`) and a
+/// new navigation resets them (#4925, ADR 0052).
+#[test]
+fn wall_allowance_append_consent_survives_runner_sheet_sync_respects_lift_and_resets_on_nav() {
+    let mut documents = Documents::default();
+    let main = key("page", "main");
+    documents.navigated(&main.0, &main.1, "loader-1");
+    let wall_rule = "#cmp-wall { display: none !important; }";
+    let appended = documents
+        .append_consent(&main, wall_rule.to_owned())
+        .expect("wall allowance appends a write");
+    assert_eq!(appended.text, wall_rule);
+    documents.written(&appended, "s1".to_owned());
+
+    // Subsequent runner `undoPrehide` / `sync()` clears `Part::Consent` to `""`.
+    assert_eq!(
+        documents.set(&main, Part::Consent, String::new()),
+        None,
+        "clearing runner consent text must keep wall_consent intact with no erase write"
+    );
+    assert_eq!(documents.effective_consent_text(&main), wall_rule);
+    assert_eq!(documents.consent_selectors(&main), vec!["#cmp-wall"]);
+
+    // Subsequent runner `hide()` merges alongside `wall_consent`.
+    let merged = documents
+        .set(
+            &main,
+            Part::Consent,
+            "#small-notice { display: none !important; }".to_owned(),
+        )
+        .expect("runner rule merges alongside wall_consent");
+    assert_eq!(
+        merged.text,
+        "#small-notice { display: none !important; }\n#cmp-wall { display: none !important; }"
+    );
+    documents.written(&merged, "s1".to_owned());
+    assert_eq!(
+        documents.consent_selectors(&main),
+        vec!["#small-notice", "#cmp-wall"]
+    );
+
+    // Guard lift removes `#cmp-wall` from live CSS while retaining extraction exclusion.
+    let lifted = documents
+        .lift_consent(&main, &["#cmp-wall".to_owned()])
+        .expect("lifting wall_consent selector rewrites live sheet");
+    assert_eq!(lifted.text, "#small-notice { display: none !important; }");
+    documents.written(&lifted, "s1".to_owned());
+    assert_eq!(
+        documents.consent_applied(&main),
+        vec!["#small-notice".to_owned()]
+    );
+    assert_eq!(
+        documents.consent_selectors(&main),
+        vec!["#small-notice", "#cmp-wall"]
+    );
+
+    // Next navigation clears `wall_consent` cleanly.
+    documents.navigated(&main.0, &main.1, "loader-2");
+    assert_eq!(documents.effective_consent_text(&main), "");
+    assert_eq!(documents.consent_selectors(&main), Vec::<String>::new());
+}
+
+/// Out-of-order CDP delivery (`hiding::follow` advancing to `loader-2` before
+/// `consent::listen` / `pages::consent_verdict` delivers `loader-1`) must
+/// never rewind `Documents` back to `loader-1` or wipe `loader-2`'s hiding
+/// rules (#4924).
+#[test]
+fn late_navigated_or_consent_detected_for_past_loader_cannot_rewind_newer_document() {
+    let mut documents = Documents::default();
+    let main = key("page", "main");
+    documents.navigated(&main.0, &main.1, "loader-1");
+    documents.navigated(&main.0, &main.1, "loader-2");
+    let _ = documents.release(&main, Some("loader-2"));
+    let written = set(
+        &mut documents,
+        &main,
+        Part::Hiding,
+        ".ad-2 { display: none }",
+        "s2",
+    );
+    assert_eq!(written.loader.as_deref(), Some("loader-2"));
+
+    // Late `navigated` and `consent_detected` for superseded `loader-1` must be no-ops.
+    documents.navigated(&main.0, &main.1, "loader-1");
+    documents.consent_detected(&main, Some("loader-1"));
+
+    // `loader-2`'s sheet and rules remain intact (no rewrite needed, same loader).
+    assert_eq!(
+        documents.set(&main, Part::Hiding, ".ad-2 { display: none }".to_owned()),
+        None
+    );
+    let updated = documents
+        .set(&main, Part::Consent, "#notice-2 { opacity: 0 }".to_owned())
+        .expect("loader-2 sheet accepts consent update alongside intact hiding rules");
+    assert_eq!(updated.loader.as_deref(), Some("loader-2"));
+    assert_eq!(updated.sheet.as_deref(), Some("s2"));
+    assert_eq!(
+        updated.text,
+        ".ad-2 { display: none }\n#notice-2 { opacity: 0 }"
+    );
+
+    // Forward race: `consent_detected` arriving for unseen `loader-3` ahead of
+    // `navigated("loader-3")` holds `loader-3` across fallback and ignores
+    // subsequent duplicate `navigated("loader-3")`.
+    documents.consent_detected(&main, Some("loader-3"));
+    documents.navigated(&main.0, &main.1, "loader-3");
+    assert_eq!(
+        documents.set(&main, Part::Hiding, ".ad-3 { display: none }".to_owned()),
+        None
+    );
+    assert_eq!(
+        documents.release_fallback(&main, "loader-3"),
+        None,
+        "forward-raced consent_detected must block 5 s fallback for loader-3"
+    );
+    let released = documents
+        .release(&main, Some("loader-3"))
+        .expect("settlement releases loader-3");
+    assert_eq!(released.text, ".ad-3 { display: none }");
+}

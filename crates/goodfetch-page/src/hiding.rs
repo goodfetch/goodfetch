@@ -280,13 +280,11 @@ impl Hiding {
         self.sheets.runner_hidden()
     }
 
-    /// Records a detected Consent prompt on `frame`'s document (advancing to
-    /// `loader` if not yet seen) so the 5 s cosmetic fallback keeps the prompt
-    /// visible until its Wall test settles (ADR 0048, 2026-12-12; #4924).
+    /// Records a detected Consent prompt on `frame`'s document (without
+    /// rewinding past a newer loader) so the 5 s cosmetic fallback keeps the
+    /// prompt visible until its Wall test settles (ADR 0048, 2026-12-12;
+    /// #4924).
     pub(crate) fn consent_detected(&self, frame: &FrameId, loader: Option<&str>) {
-        if let Some(loader) = loader {
-            self.sheets.navigated_in_page(frame, loader);
-        }
         self.sheets.consent_detected_in_page(frame, loader);
     }
 

@@ -58,22 +58,68 @@ function servedContent(selector) {
     return trimmed.length === 0 ? 0 : trimmed.split(/\s+/).length;
   };
 
-  const mainEl = document.querySelector("main, article") || document.body;
+  const NON_RENDERED_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE"]);
+  const win = document.defaultView;
+  const styleCache = new Map();
+  const getStyle = (el) => {
+    if (styleCache.has(el)) return styleCache.get(el);
+    const style =
+      win && typeof win.getComputedStyle === "function" ? win.getComputedStyle(el) : null;
+    styleCache.set(el, style);
+    return style;
+  };
+  const isHiddenFrom = (startEl) => {
+    let explicitVisible = false;
+    for (let el = startEl; el; el = el.parentElement) {
+      if (typeof el.tagName === "string" && NON_RENDERED_TAGS.has(el.tagName.toUpperCase())) {
+        return true;
+      }
+      if (
+        el.hidden === true ||
+        (typeof el.hasAttribute === "function" && el.hasAttribute("hidden"))
+      ) {
+        return true;
+      }
+      if (el.style && el.style.visibility === "visible") {
+        explicitVisible = true;
+      }
+      const style = getStyle(el);
+      if (style) {
+        if (style.display === "none") return true;
+        if (
+          !explicitVisible &&
+          (style.visibility === "hidden" || style.visibility === "collapse")
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  let mainEl = null;
+  for (const candidate of document.querySelectorAll("main, article")) {
+    if (overlay && overlay.contains(candidate)) continue;
+    mainEl = candidate;
+    break;
+  }
+  if (!mainEl) {
+    mainEl = document.body;
+  }
   let mainWords = 0;
   if (mainEl) {
-    if (overlay && overlay === mainEl) {
+    if (overlay && overlay.contains(mainEl)) {
       mainWords = 0;
     } else if (overlay && mainEl.contains(overlay)) {
       const walker = document.createTreeWalker(mainEl, NodeFilter.SHOW_TEXT, {
         acceptNode(node) {
-          if (overlay.contains(node)) return NodeFilter.FILTER_REJECT;
-          const parent = node.parentElement;
           if (
-            parent &&
-            (parent.tagName === "SCRIPT" ||
-              parent.tagName === "STYLE" ||
-              parent.tagName === "NOSCRIPT")
+            overlay.contains(node) ||
+            (node.parentElement && overlay.contains(node.parentElement))
           ) {
+            return NodeFilter.FILTER_REJECT;
+          }
+          if (isHiddenFrom(node.parentElement)) {
             return NodeFilter.FILTER_REJECT;
           }
           return NodeFilter.FILTER_ACCEPT;
@@ -84,8 +130,10 @@ function servedContent(selector) {
         text += ` ${walker.currentNode.nodeValue || ""}`;
       }
       mainWords = wordCount(text);
-    } else {
-      mainWords = wordCount(mainEl.innerText || mainEl.textContent || "");
+    } else if (!isHiddenFrom(mainEl)) {
+      mainWords = wordCount(
+        typeof mainEl.innerText === "string" ? mainEl.innerText : mainEl.textContent || "",
+      );
     }
   }
 

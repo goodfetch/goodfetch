@@ -542,9 +542,17 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
         path.unshift(`#${CSS.escape(node.id)}`);
         break;
       }
-      const index = [...(node.parentElement?.children ?? [])]
+      if (node.parentElement === null) {
+        path.unshift(node.localName);
+        break;
+      }
+      const index = [...node.parentElement.children]
         .filter((sibling) => sibling.localName === node.localName)
         .indexOf(node);
+      if (index < 0) {
+        path.unshift(node.localName);
+        break;
+      }
       path.unshift(`${node.localName}:nth-of-type(${index + 1})`);
     }
     return path.join(" > ");

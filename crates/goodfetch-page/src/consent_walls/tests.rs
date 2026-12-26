@@ -54,7 +54,9 @@ fn waited(detected: bool, steps: fn(&Walls)) -> (VerdictWait, Duration) {
         let started = clock.now();
         let (seen, ()) = tokio::join!(
             async {
-                let ended = walls.verdict(Duration::from_secs(30), clock).await;
+                let ended = walls
+                    .verdict_until(None, clock.now() + Duration::from_secs(30), clock)
+                    .await;
                 (ended, clock.now() - started)
             },
             async {
@@ -114,7 +116,9 @@ fn late_navigated_for_same_loader_keeps_detected_pass_pending() {
         let started = clock.now();
         let ((ended, elapsed), ()) = tokio::join!(
             async {
-                let ended = walls.verdict(Duration::from_secs(30), clock).await;
+                let ended = walls
+                    .verdict_until(None, clock.now() + Duration::from_secs(30), clock)
+                    .await;
                 (ended, clock.now() - started)
             },
             async {
@@ -535,7 +539,7 @@ fn eight_second_verdict_settles_under_longer_deadline_and_times_out_under_shorte
         let ((outcome, elapsed), ()) = tokio::join!(
             async {
                 let outcome = walls
-                    .verdict_until(start + Duration::from_secs(15), clock)
+                    .verdict_until(None, start + Duration::from_secs(15), clock)
                     .await;
                 (outcome, clock.now() - start)
             },
@@ -571,7 +575,7 @@ fn eight_second_verdict_settles_under_longer_deadline_and_times_out_under_shorte
         walls.detected_for("loader-short");
         let start = clock.now();
         let first = walls
-            .verdict_until(start + Duration::from_secs(4), clock)
+            .verdict_until(None, start + Duration::from_secs(4), clock)
             .await;
         assert_eq!(first, VerdictWait::TimedOut);
         assert_eq!(clock.now() - start, Duration::from_secs(4));
@@ -591,7 +595,7 @@ fn eight_second_verdict_settles_under_longer_deadline_and_times_out_under_shorte
 
         let next_start = clock.now();
         let next = walls
-            .verdict_until(next_start + Duration::from_secs(10), clock)
+            .verdict_until(None, next_start + Duration::from_secs(10), clock)
             .await;
         assert_eq!(next, VerdictWait::Settled);
         assert_eq!(clock.now() - next_start, Duration::ZERO);
@@ -620,7 +624,7 @@ fn verdict_cancellation_and_replacement_keep_late_signals_tied_to_their_document
 
         // Cancel (drop) a waiter mid-flight.
         {
-            let fut = walls.verdict_until(clock.now() + Duration::from_secs(30), clock);
+            let fut = walls.verdict_until(None, clock.now() + Duration::from_secs(30), clock);
             tokio::pin!(fut);
             tokio::select! {
                 biased;
@@ -636,7 +640,7 @@ fn verdict_cancellation_and_replacement_keep_late_signals_tied_to_their_document
         let ((outcome, elapsed), ()) = tokio::join!(
             async {
                 let outcome = walls
-                    .verdict_until(start + Duration::from_secs(30), clock)
+                    .verdict_until(None, start + Duration::from_secs(30), clock)
                     .await;
                 (outcome, clock.now() - start)
             },
@@ -656,5 +660,56 @@ fn verdict_cancellation_and_replacement_keep_late_signals_tied_to_their_document
         walls.settled_for("loader-1");
         assert!(walls.pending(), "loader-2 must remain pending");
         assert_eq!(walls.take(), None, "loader-1 wall must not transfer");
+    });
+}
+
+/// Binding `verdict_for_until` to the caller's loader returns `Retired`
+/// immediately when `loader-1` was already superseded by a pending `loader-2`,
+/// never blocking on `loader-2` and leaving `loader-2`'s `ask` wall (`domain`
+/// + `wall`) intact (#4924).
+#[test]
+fn verdict_for_until_returns_retired_immediately_for_superseded_loader_and_preserves_replacement_ask()
+ {
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let walls = Walls::default();
+        walls.navigated("loader-1");
+        walls.detected_for("loader-1");
+
+        // Replacement document supersedes `loader-1` and records its own pending
+        // check and `ask` wall before `loader-1`'s caller enters `verdict_for_until`.
+        walls.navigated("loader-2");
+        walls.detected_for("loader-2");
+        walls.put_ask(
+            Wall {
+                loader: "loader-2".to_owned(),
+                rule: "consent-wall-covers",
+            },
+            "replacement.test".to_owned(),
+        );
+
+        let start = clock.now();
+        let outcome = walls
+            .verdict_until(Some("loader-1"), start + Duration::from_secs(30), clock)
+            .await;
+        assert_eq!(
+            outcome,
+            VerdictWait::Retired,
+            "superseded loader-1 must retire immediately instead of blocking on loader-2"
+        );
+        assert_eq!(clock.now() - start, Duration::ZERO);
+
+        // `loader-2`'s pending check and `ask` wall remain completely intact.
+        assert!(walls.pending());
+        assert_eq!(
+            walls.take_ask(),
+            Some((
+                "replacement.test".to_owned(),
+                Some(Wall {
+                    loader: "loader-2".to_owned(),
+                    rule: "consent-wall-covers",
+                }),
+            ))
+        );
     });
 }

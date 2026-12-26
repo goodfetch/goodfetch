@@ -2158,7 +2158,7 @@ fn toxiproxy_cut_off_one_engine_respects_shares_delegation_expiry_and_reconnect(
         })
         .await
         .expect("engine A detects Toxiproxy cut-off");
-        let degraded_at = tokio::time::Instant::now();
+        let degraded_at = Clock::system().now();
         assert!(!b.store_degraded().borrow().degraded);
 
         if delegation {
@@ -2182,7 +2182,7 @@ fn toxiproxy_cut_off_one_engine_respects_shares_delegation_expiry_and_reconnect(
             // stale A's reservation.
             let expiry_deadline =
                 degraded_at + options.store_delegation_ttl + Duration::from_millis(100);
-            tokio::time::sleep_until(expiry_deadline).await;
+            Clock::system().sleep_until(expiry_deadline).await;
             wait_for_delegation_expired(
                 &valkey.url(),
                 &namespace,

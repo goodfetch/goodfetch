@@ -23,4 +23,4 @@ pub use bundle::{
 pub use failure::{blames_path, os_code, reason_for_path, reason_of, unix_code};
 pub use folder::{FolderError, PartialFolder, StagedFile};
 pub use partial::{PartialSave, persist, sync_folder};
-pub use path::{PathIssue, PathShape, check_path};
+pub use path::{PathIssue, PathShape, check_path, is_windows_device_name};

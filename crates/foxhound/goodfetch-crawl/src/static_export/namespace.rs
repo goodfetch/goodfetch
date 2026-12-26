@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use goodfetch_saved_file::{PathShape, check_path};
+use goodfetch_saved_file::{PathShape, check_path, is_windows_device_name};
 use icu_normalizer::ComposingNormalizerBorrowed;
 use sha2::{Digest as _, Sha256};
 use url::Url;
@@ -18,42 +18,6 @@ const MAX_SEGMENT_BYTES: usize = 96;
 
 /// Maximum redirect hops followed when resolving a captured redirect chain.
 const MAX_REDIRECT_HOPS: usize = 20;
-
-/// Windows device names reserved regardless of case or extension.
-const RESERVED_NAMES: [&str; 32] = [
-    "CON",
-    "PRN",
-    "AUX",
-    "NUL",
-    "COM0",
-    "COM1",
-    "COM2",
-    "COM3",
-    "COM4",
-    "COM5",
-    "COM6",
-    "COM7",
-    "COM8",
-    "COM9",
-    "COM\u{b9}",
-    "COM\u{b2}",
-    "COM\u{b3}",
-    "LPT0",
-    "LPT1",
-    "LPT2",
-    "LPT3",
-    "LPT4",
-    "LPT5",
-    "LPT6",
-    "LPT7",
-    "LPT8",
-    "LPT9",
-    "LPT\u{b9}",
-    "LPT\u{b2}",
-    "LPT\u{b3}",
-    "CONIN$",
-    "CONOUT$",
-];
 
 /// Input item for namespace allocation.
 #[derive(Clone, Debug)]
@@ -439,7 +403,7 @@ fn hex_val(byte: u8) -> Option<u8> {
 
 /// Sanitizes one path segment to be valid under `PathShape::RelativePath` on
 /// Linux, macOS, and Windows.
-pub(super) fn sanitize_segment(raw: &str) -> String {
+fn sanitize_segment(raw: &str) -> String {
     let nfc = ComposingNormalizerBorrowed::new_nfc().normalize(raw);
     let mut cleaned = String::with_capacity(nfc.len());
     for ch in nfc.chars() {
@@ -464,14 +428,7 @@ pub(super) fn sanitize_segment(raw: &str) -> String {
         trimmed.to_owned()
     };
 
-    // Guard Windows reserved device names (with or without extension).
-    let stem_upper = seg
-        .split('.')
-        .next()
-        .unwrap_or(&seg)
-        .trim_end_matches(' ')
-        .to_uppercase();
-    if RESERVED_NAMES.contains(&stem_upper.as_str()) {
+    if is_windows_device_name(seg.as_bytes()) {
         seg.insert(0, '_');
     }
 
@@ -502,6 +459,28 @@ mod tests {
             content_type: "text/html".to_owned(),
             is_html: true,
         }
+    }
+
+    #[rstest::rstest]
+    #[case::space_before_extension("cOn%20.txt", "_cOn .txt")]
+    #[case::superscript_port("lpt%C2%B2.bin", "_lpt².bin")]
+    #[case::console_output("CONOUT$.x", "_CONOUT$.x")]
+    #[case::ordinary_number("com10", "com10")]
+    #[case::ordinary_prefix("conifer", "conifer")]
+    #[case::before_shortening(&format!("Aux.{}", "0".repeat(120)), &format!("_Aux.{}-fa3cf1de", "0".repeat(82)))]
+    fn export_paths_escape_device_names_before_shortening(
+        #[case] raw: &str,
+        #[case] expected: &str,
+    ) {
+        let url = format!("https://example.test/{raw}/");
+        let ns = Namespace::build(
+            &[html("https://example.test/"), html(&url)],
+            BTreeMap::new(),
+            BTreeSet::new(),
+        );
+        let path = ns.local_path_for(&url).expect("exported document");
+        assert_eq!(path, format!("pages/example.test/{expected}/index.html"));
+        assert_eq!(check_path(Path::new(path), PathShape::RelativePath), Ok(()));
     }
 
     #[test]

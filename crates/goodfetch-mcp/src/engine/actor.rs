@@ -3,12 +3,12 @@
 //! queued deadline timers, in-flight cap, `events.subscribe` stream, and
 //! progress/warning notification dispatch.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque, btree_map::Entry};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
 use goodfetch_protocol::connection::{
-    CANCEL, CancelParams, CancelledBy, Form, HELLO, HelloParams, HelloResult, Surface, WaitedFor,
+    CANCEL, CancelParams, Form, HELLO, HelloParams, HelloResult, Surface, WaitedFor,
 };
 use goodfetch_protocol::events::{
     CREDIT, CreditParams, EVENTS, EVENTS_SUBSCRIBE, EventBatch, EventsSubscribeParams,
@@ -26,14 +26,13 @@ use tokio_util::task::TaskTracker;
 use tokio_util::time::{DelayQueue, delay_queue};
 
 use super::admission::{
-    ActiveDeadline, ActorEvent, Admission, InFlightCap, Permit, cancelled_call_error,
+    ActiveDeadline, ActorEvent, Admission, CancelReply, InFlightCap, PendingCall, Permit,
     connection_closed_error, deadline_exceeded_error, now,
 };
-use super::write_queue::{self, Frame, WriteQueue};
+use super::write_queue::{self, WriteQueue};
 use super::{
     CHUNK_NOTIFICATION, CallOutcome, EVENT_CREDITS, EngineLinkConfig, EngineLinkError,
-    ProgressUpdate, RECORD_NOTIFICATION, SEQUENCE_CREDITS, SequenceSpec, build_clean_link,
-    format_human_pause,
+    ProgressUpdate, RECORD_NOTIFICATION, SEQUENCE_CREDITS, build_clean_link, format_human_pause,
 };
 
 struct SequenceState {
@@ -44,15 +43,18 @@ struct SequenceState {
 }
 
 struct QueuedCall {
-    frame: Frame,
-    reply: oneshot::Sender<Result<CallOutcome, goodfetch_protocol::jsonrpc::ErrorObject>>,
-    run_id: Option<String>,
-    progress: Option<mpsc::Sender<ProgressUpdate>>,
-    sequence: Option<SequenceSpec>,
+    call: PendingCall,
     cancellable: bool,
     deadline: Option<ActiveDeadline>,
     delay_key: Option<delay_queue::Key>,
-    permit: Permit,
+}
+
+impl QueuedCall {
+    fn disarm_timer(&mut self, deadlines: &mut DelayQueue<i64>) {
+        if let Some(key) = self.delay_key.take() {
+            let _ = deadlines.try_remove(&key);
+        }
+    }
 }
 
 struct ActiveCall {
@@ -231,15 +233,10 @@ impl Actor {
                     self.queued.insert(
                         id,
                         QueuedCall {
-                            frame: submit.frame,
-                            reply: submit.reply,
-                            run_id: submit.run_id,
-                            progress: submit.progress,
-                            sequence: submit.sequence,
+                            call: submit.call,
                             cancellable: submit.meta.cancellable,
                             deadline,
                             delay_key: None,
-                            permit: submit.permit,
                         },
                     );
                     if !self.drain_queue(writes) {
@@ -257,62 +254,24 @@ impl Actor {
                         queued.delay_key = Some(key);
                     }
                 }
-                ActorEvent::Cancel { id } => {
-                    self.handle_cancel(id, writes);
-                }
-                ActorEvent::RequestCancel { id } => {
-                    self.handle_request_cancel(id, writes);
-                }
+                ActorEvent::Cancel { id, reply } => self.handle_cancel(id, reply, writes),
                 ActorEvent::Close => return false,
             }
         }
         true
     }
 
-    fn handle_cancel(&mut self, id: i64, writes: &WriteQueue) {
+    fn handle_cancel(&mut self, id: i64, reply: CancelReply, writes: &WriteQueue) {
         if let Some(mut queued) = self.queued.remove(&id) {
-            if let Some(key) = queued.delay_key.take() {
-                let _ = self.deadlines.try_remove(&key);
-            }
-            // Withdraw unsent: drop Frame + Permit + progress, send NO $/cancel.
-            drop(queued);
+            queued.disarm_timer(&mut self.deadlines);
+            queued.call.cancel(reply);
             return;
         }
-        if let Some(active) = self.active.remove(&id) {
-            // Send $/cancel only if the catalog marks the operation cancellable;
-            // retain the in_flight slot until the engine replies or link ends.
-            if active.cancellable && !active.cancel_sent {
-                let cancel_params = serde_json::to_value(CancelParams {
-                    id: RequestId::Number(id),
-                })
-                .expect("invariant: CancelParams serializes");
-                if let Ok(line) = encode_notification(CANCEL, cancel_params) {
-                    let _ = writes.send_control(line);
-                }
-            }
-            drop(active);
-        }
-    }
-
-    fn handle_request_cancel(&mut self, id: i64, writes: &WriteQueue) {
-        if let Some(mut queued) = self.queued.remove(&id) {
-            if let Some(key) = queued.delay_key.take() {
-                let _ = self.deadlines.try_remove(&key);
-            }
-            let reply = queued.reply;
-            drop(queued.frame);
-            drop(queued.permit);
-            drop(queued.progress);
-            let _ = reply.send(Err(cancelled_call_error(
-                CancelledBy::Client,
-                "The continued call was cancelled before dispatch.",
-            )));
+        let Entry::Occupied(mut entry) = self.active.entry(id) else {
             return;
-        }
-        if let Some(active) = self.active.get_mut(&id)
-            && active.cancellable
-            && !active.cancel_sent
-        {
+        };
+        let active = entry.get_mut();
+        if active.cancellable && !active.cancel_sent {
             active.cancel_sent = true;
             let cancel_params = serde_json::to_value(CancelParams {
                 id: RequestId::Number(id),
@@ -321,6 +280,11 @@ impl Actor {
             if let Ok(line) = encode_notification(CANCEL, cancel_params) {
                 let _ = writes.send_control(line);
             }
+        }
+        // Both policies retain the in-flight slot until the engine replies or
+        // the connection ends. Only an abandoned wait releases its Permit now.
+        if reply == CancelReply::Discard {
+            entry.remove();
         }
     }
 
@@ -333,12 +297,7 @@ impl Actor {
         };
         let elapsed = deadline.elapsed_ms(now());
         let err = deadline_exceeded_error(deadline.limit, elapsed, WaitedFor::CALLS_IN_FLIGHT);
-        let reply = queued.reply;
-        // Release Frame bytes and Permit before waking the caller.
-        drop(queued.frame);
-        drop(queued.permit);
-        drop(queued.progress);
-        let _ = reply.send(Err(err));
+        queued.call.fail(err);
     }
 
     fn drain_queue(&mut self, writes: &WriteQueue) -> bool {
@@ -346,11 +305,9 @@ impl Actor {
             let Some((&id, front)) = self.queued.first_key_value() else {
                 return true;
             };
-            if front.reply.is_closed() {
+            if front.call.reply.is_closed() {
                 if let Some((_, mut cancelled)) = self.queued.pop_first() {
-                    if let Some(key) = cancelled.delay_key.take() {
-                        let _ = self.deadlines.try_remove(&key);
-                    }
+                    cancelled.disarm_timer(&mut self.deadlines);
                     // Withdraw unsent: drop Frame + Permit + progress, send NO $/cancel.
                     drop(cancelled);
                 }
@@ -364,25 +321,19 @@ impl Actor {
                 .map(|deadline| (deadline.limit.clone(), deadline.elapsed_ms(current)));
             if let Some((limit, elapsed)) = expired_limit {
                 if let Some(mut expired) = self.queued.remove(&id) {
-                    if let Some(key) = expired.delay_key.take() {
-                        let _ = self.deadlines.try_remove(&key);
-                    }
-                    let reply = expired.reply;
-                    drop(expired.frame);
-                    drop(expired.permit);
-                    drop(expired.progress);
-                    let _ = reply.send(Err(deadline_exceeded_error(
+                    expired.disarm_timer(&mut self.deadlines);
+                    expired.call.fail(deadline_exceeded_error(
                         limit,
                         elapsed,
                         WaitedFor::CALLS_IN_FLIGHT,
-                    )));
+                    ));
                 }
                 continue;
             }
             if !self.in_flight.has_place() {
                 return true;
             }
-            if front.progress.is_some() && !self.subscription_attempted {
+            if front.call.progress.is_some() && !self.subscription_attempted {
                 self.subscription_attempted = true;
                 if self.in_flight.is_single_slot() {
                     tracing::debug!(
@@ -398,9 +349,7 @@ impl Actor {
             let Some((_, mut queued)) = self.queued.pop_first() else {
                 return true;
             };
-            if let Some(key) = queued.delay_key.take() {
-                let _ = self.deadlines.try_remove(&key);
-            }
+            queued.disarm_timer(&mut self.deadlines);
             if !self.dispatch_queued(id, queued, current, writes) {
                 return false;
             }
@@ -410,31 +359,26 @@ impl Actor {
     fn dispatch_queued(
         &mut self,
         id: i64,
-        mut queued: QueuedCall,
+        queued: QueuedCall,
         current: tokio::time::Instant,
         writes: &WriteQueue,
     ) -> bool {
+        let mut call = queued.call;
         if let Some(deadline) = queued.deadline.as_ref()
-            && let Err(err) = deadline.prepare_first_dispatch(&mut queued.frame, current)
+            && let Err(err) = deadline.prepare_first_dispatch(&mut call.frame, current)
         {
-            let reply = queued.reply;
-            drop(queued.frame);
-            drop(queued.permit);
-            drop(queued.progress);
-            let _ = reply.send(Err(err));
+            call.fail(err);
             return true;
         }
-        if writes.send_frame(queued.frame).is_err() {
-            let reply = queued.reply;
-            drop(queued.permit);
-            drop(queued.progress);
-            let _ = reply.send(Err(connection_closed_error(
+        if let Err(frame) = writes.send_frame(call.frame) {
+            call.frame = frame;
+            call.fail(connection_closed_error(
                 "The engine connection closed before dispatching the call.",
-            )));
+            ));
             return false;
         }
         self.in_flight.occupy(id);
-        let sequence_state = if let Some(spec) = queued.sequence {
+        let sequence_state = if let Some(spec) = call.sequence {
             let credit = serde_json::to_value(CreditParams {
                 id: RequestId::Number(id),
                 credits: SEQUENCE_CREDITS,
@@ -455,14 +399,14 @@ impl Actor {
         self.active.insert(
             id,
             ActiveCall {
-                reply: queued.reply,
-                run_id: queued.run_id,
-                progress: queued.progress,
+                reply: call.reply,
+                run_id: call.run_id,
+                progress: call.progress,
                 sequence: sequence_state,
                 seq: 0,
                 cancellable: queued.cancellable,
                 cancel_sent: false,
-                permit: queued.permit,
+                permit: call.permit,
             },
         );
         true
@@ -503,18 +447,10 @@ impl Actor {
             let _ = reply.send(Err(connection_closed_error(message)));
         }
         for (_, queued) in std::mem::take(&mut self.queued) {
-            let reply = queued.reply;
-            drop(queued.frame);
-            drop(queued.permit);
-            drop(queued.progress);
-            let _ = reply.send(Err(connection_closed_error(message)));
+            queued.call.fail(connection_closed_error(message));
         }
-        for submit in self.admission.mark_closed_and_drain() {
-            let reply = submit.reply;
-            drop(submit.frame);
-            drop(submit.permit);
-            drop(submit.progress);
-            let _ = reply.send(Err(connection_closed_error(message)));
+        for call in self.admission.mark_closed_and_drain() {
+            call.fail(connection_closed_error(message));
         }
     }
 

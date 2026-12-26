@@ -15,7 +15,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use actor::Actor;
-use admission::{Admission, ValidatedBounds, cancelled_call_error, connection_closed_error};
+use admission::{
+    Admission, CancelReply, ValidatedBounds, cancelled_call_error, connection_closed_error,
+};
 pub use admission::{CallMeta, EngineLinkBounds};
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::{CancelledBy, HelloResult, ProductVersion};
@@ -157,7 +159,8 @@ impl SupervisedCancelHandle {
     /// engine reply channel (preserving `#4870` place-holding and resolving
     /// cancel-vs-delivery races accurately).
     pub fn request_cancel(&self) {
-        self.admission.request_cancel(self.req_id);
+        self.admission
+            .cancel(self.req_id, CancelReply::AwaitTerminal);
     }
 }
 
@@ -235,7 +238,7 @@ impl CancelOnDrop {
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         if let Some(id) = self.id.take() {
-            self.admission.cancel(id);
+            self.admission.cancel(id, CancelReply::Discard);
         }
     }
 }
@@ -637,7 +640,7 @@ impl EngineLink {
             () = cancel.cancelled() => {
                 drop_guard.disarm();
                 drop(reply_rx);
-                self.admission.cancel(req_id);
+                self.admission.cancel(req_id, CancelReply::Discard);
                 Err(cancelled_call_error(
                     CancelledBy::Client,
                     "The tool call was cancelled.",

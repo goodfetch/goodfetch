@@ -383,12 +383,9 @@ impl Drop for Permit {
     }
 }
 
-/// One admitted call handed from [`Admission`] to the engine actor.
-pub(super) struct SubmittedCall {
-    pub(super) id: i64,
+/// Resources owned by an admitted call until its first dispatch.
+pub(super) struct PendingCall {
     pub(super) frame: Frame,
-    pub(super) meta: CallMeta,
-    pub(super) explicit_timeout: ExplicitTimeout,
     pub(super) run_id: Option<String>,
     pub(super) progress: Option<mpsc::Sender<ProgressUpdate>>,
     pub(super) sequence: Option<SequenceSpec>,
@@ -396,18 +393,47 @@ pub(super) struct SubmittedCall {
     pub(super) permit: Permit,
 }
 
+impl PendingCall {
+    pub(super) fn cancel(self, reply: CancelReply) {
+        if reply == CancelReply::AwaitTerminal {
+            self.fail(cancelled_call_error(
+                CancelledBy::Client,
+                "The continued call was cancelled before dispatch.",
+            ));
+        }
+    }
+
+    pub(super) fn fail(self, error: ErrorObject) {
+        // Release frame bytes, admission and progress before waking the caller.
+        drop(self.frame);
+        drop(self.permit);
+        drop(self.progress);
+        let _ = self.reply.send(Err(error));
+    }
+}
+
+/// One admitted call handed from [`Admission`] to the engine actor.
+pub(super) struct SubmittedCall {
+    pub(super) id: i64,
+    pub(super) meta: CallMeta,
+    pub(super) explicit_timeout: ExplicitTimeout,
+    pub(super) call: PendingCall,
+}
+
+/// A supervised caller can request cancellation and later abandon its wait.
+/// Each cancellation carries its own reply policy.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CancelReply {
+    Discard,
+    /// Preserve the reply channel so the engine's actual terminal outcome
+    /// (normal response vs. confirmed `call_cancelled`) resolves the race.
+    AwaitTerminal,
+}
+
 /// Events delivered from callers to the engine actor via [`Admission`].
 pub(super) enum ActorEvent {
     Submit(Box<SubmittedCall>),
-    Cancel {
-        id: i64,
-    },
-    /// Requests cancellation of a supervised call without discarding its reply
-    /// channel so the engine's actual terminal outcome (normal response vs.
-    /// confirmed `call_cancelled`) resolves any cancel-vs-delivery race.
-    RequestCancel {
-        id: i64,
-    },
+    Cancel { id: i64, reply: CancelReply },
     Close,
 }
 
@@ -538,14 +564,16 @@ impl Admission {
             .inbox
             .push_back(ActorEvent::Submit(Box::new(SubmittedCall {
                 id,
-                frame,
                 meta,
                 explicit_timeout,
-                run_id,
-                progress,
-                sequence,
-                reply: reply_tx,
-                permit,
+                call: PendingCall {
+                    frame,
+                    run_id,
+                    progress,
+                    sequence,
+                    reply: reply_tx,
+                    permit,
+                },
             })));
         drop(state);
 
@@ -553,68 +581,24 @@ impl Admission {
         Ok((id, reply_rx))
     }
 
-    /// Requests cancellation of call `id`. If `id` has not yet been pulled by
-    /// the actor, removes it synchronously from the inbox without waking the
-    /// actor or sending `$/cancel`.
-    pub(super) fn cancel(&self, id: i64) {
-        let mut removed_unsent: Option<Box<SubmittedCall>> = None;
-        let mut should_wake = false;
+    /// Withdraw a submission still in the inbox without waking the actor or
+    /// sending `$/cancel`. Once the actor has picked it up, queue the request.
+    pub(super) fn cancel(&self, id: i64, reply: CancelReply) {
+        let mut state = self.state.lock();
+        if let Some(pos) = state
+            .inbox
+            .iter()
+            .position(|event| matches!(event, ActorEvent::Submit(call) if call.id == id))
         {
-            let mut state = self.state.lock();
-            if let Some(pos) = state
-                .inbox
-                .iter()
-                .position(|event| matches!(event, ActorEvent::Submit(call) if call.id == id))
-            {
-                if let Some(ActorEvent::Submit(call)) = state.inbox.remove(pos) {
-                    removed_unsent = Some(call);
-                }
-            } else if !state.closed {
-                state.inbox.push_back(ActorEvent::Cancel { id });
-                should_wake = true;
+            let removed = state.inbox.remove(pos);
+            // Dropping a Permit reacquires this mutex.
+            drop(state);
+            if let Some(ActorEvent::Submit(submit)) = removed {
+                submit.call.cancel(reply);
             }
-        }
-        // Drop any removed call (and its Permit/Frame) strictly outside the mutex.
-        drop(removed_unsent);
-        if should_wake {
-            let _ = self.wake.try_send(());
-        }
-    }
-
-    /// Requests cancellation of a supervised call `id` while preserving its
-    /// reply channel so either the engine's normal response or confirmed
-    /// `call_cancelled` wins atomically. If `id` has not yet been pulled by
-    /// the actor, withdraws it unsent and answers its reply channel with
-    /// `call_cancelled` directly.
-    pub(super) fn request_cancel(&self, id: i64) {
-        let mut removed_unsent: Option<Box<SubmittedCall>> = None;
-        let mut should_wake = false;
-        {
-            let mut state = self.state.lock();
-            if let Some(pos) = state
-                .inbox
-                .iter()
-                .position(|event| matches!(event, ActorEvent::Submit(call) if call.id == id))
-            {
-                if let Some(ActorEvent::Submit(call)) = state.inbox.remove(pos) {
-                    removed_unsent = Some(call);
-                }
-            } else if !state.closed {
-                state.inbox.push_back(ActorEvent::RequestCancel { id });
-                should_wake = true;
-            }
-        }
-        if let Some(call) = removed_unsent {
-            let reply = call.reply;
-            drop(call.frame);
-            drop(call.permit);
-            drop(call.progress);
-            let _ = reply.send(Err(cancelled_call_error(
-                CancelledBy::Client,
-                "The continued call was cancelled before dispatch.",
-            )));
-        }
-        if should_wake {
+        } else if !state.closed {
+            state.inbox.push_back(ActorEvent::Cancel { id, reply });
+            drop(state);
             let _ = self.wake.try_send(());
         }
     }
@@ -644,13 +628,13 @@ impl Admission {
 
     /// Marks the admission gate closed and returns any unconsumed submissions
     /// so the actor can fail them with `connection_lost`.
-    pub(super) fn mark_closed_and_drain(&self) -> Vec<SubmittedCall> {
+    pub(super) fn mark_closed_and_drain(&self) -> Vec<PendingCall> {
         let mut drained = Vec::new();
         let mut state = self.state.lock();
         state.closed = true;
         while let Some(event) = state.inbox.pop_front() {
-            if let ActorEvent::Submit(call) = event {
-                drained.push(*call);
+            if let ActorEvent::Submit(submit) = event {
+                drained.push(submit.call);
             }
         }
         drained

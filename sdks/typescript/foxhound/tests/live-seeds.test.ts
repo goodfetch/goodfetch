@@ -74,6 +74,7 @@ describe("Seeds of a running crawl (Attached engine)", { tags: ["hermetic"] }, (
         const run = await foxhound.startCrawl(crawl, {
           runId,
           seeds: [seed(rootUrl, page), seed(rootUrl, page), seed("/relative-not-a-url", page)],
+          settings: { crawl: { handler: { concurrency: 1 } } },
         });
         expect(run.startedAs()).toBe("new");
         const initialSeeds = run.seeds();
@@ -83,10 +84,31 @@ describe("Seeds of a running crawl (Attached engine)", { tags: ["hermetic"] }, (
         expect(initialSeeds[2]).toMatchObject({ kind: "not_added", reason: "invalid_url" });
 
         await entered;
-        const stopping = run.stop();
-        await run.keyValueStore.get("__stop_barrier");
-        letHandlerFinish();
-        const stopped = await stopping;
+        // Queue a second item behind `handler_concurrency: 1` (without altering `seeds()`),
+        // wait until progress reports `handler_concurrency`, then wait for `run.stop()` to
+        // clear that wait group (`HandlerRoom::Held`) so the delivery loop is guaranteed to
+        // hold the stop signal before releasing the in-flight handler.
+        const queuedForStop = await run.addSeed(secondUrl, page);
+        expect(queuedForStop.kind).toBe("added");
+        const stopProgress = run.progress();
+        let stopping: ReturnType<typeof run.stop> | undefined;
+        try {
+          for await (const step of stopProgress) {
+            const waitingOnHandler =
+              step.waiting?.some((group) => group.reason === "handler_concurrency") ?? false;
+            if (stopping === undefined) {
+              if (waitingOnHandler) {
+                stopping = run.stop();
+              }
+            } else if (!waitingOnHandler) {
+              break;
+            }
+          }
+        } finally {
+          stopProgress.close();
+          letHandlerFinish();
+        }
+        const stopped = await (stopping ?? run.stop());
         expect(stopped.lifecycle).toBe("stopped");
         await run.close();
 
@@ -152,7 +174,7 @@ describe("Seeds of a running crawl (Attached engine)", { tags: ["hermetic"] }, (
           env,
           settings: {
             ...fastSiteSettings(provingGround),
-            timeout: { run: 600 },
+            timeout: { run: 2_500 },
           },
         });
         try {

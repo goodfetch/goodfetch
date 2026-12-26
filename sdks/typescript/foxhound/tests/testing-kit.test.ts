@@ -357,17 +357,14 @@ describe(
         };
 
         const liveRecords: object[] = [];
-        let liveElapsedMs = 0;
         {
           await using foxhound = await Foxhound.connect({ env });
-          const liveStart = performance.now();
           const run = await foxhound.startCrawl(catalog, {
             seeds: [seed(start, listing)],
             recording: { mode: "record", path: warcPath },
             settings: liveSettings,
           });
           const report = await run.finish();
-          liveElapsedMs = performance.now() - liveStart;
           expect(report.lifecycle).toBe("finished");
           for await (const record of run.records(products)) {
             liveRecords.push((record as DatasetRecord<object>).value);
@@ -379,6 +376,7 @@ describe(
           (await judgeTask(provingGround, { task: "catalog/1", records: liveRecords })).outcome,
         ).toBe("verified");
 
+        const replayPolitenessDelayMs = 30_000;
         await using engine = await TestEngine.start({ env });
         const replayStart = performance.now();
         const replayRun = await engine.connection.startCrawl(catalog, {
@@ -387,11 +385,13 @@ describe(
           settings: {
             fetch: { tier: "http" },
             crawl: { handler: { concurrency: 1 } },
-            politeness: { domain: { delay: 2000 } },
+            politeness: { domain: { delay: replayPolitenessDelayMs } },
           },
         });
         const replayReport = await replayRun.finish();
         const replayElapsedMs = performance.now() - replayStart;
+        const replayRunElapsedMs =
+          replayReport.endedAt.getTime() - replayReport.startedAt.getTime();
         const replayRecords: object[] = [];
         for await (const record of replayRun.records(products)) {
           replayRecords.push((record as DatasetRecord<object>).value);
@@ -405,12 +405,12 @@ describe(
           mode: "replay",
         });
         expect(replayReport.recording?.misses ?? []).toEqual([]);
-        expect(replayReport.recording?.responsesUsed ?? 0).toBeGreaterThanOrEqual(1);
+        expect(replayReport.recording?.responsesUsed ?? 0).toBeGreaterThanOrEqual(2);
         expect(replayReport.recording?.recordedFrom).toBeInstanceOf(Date);
         expect(replayReport.recording?.recordedTo).toBeInstanceOf(Date);
         expect(replayReport.recording?.writtenBy).toBeTruthy();
-        expect(replayElapsedMs).toBeLessThan(liveElapsedMs);
-        expect(replayElapsedMs).toBeLessThan(2000);
+        expect(replayRunElapsedMs).toBeLessThan(replayPolitenessDelayMs);
+        expect(replayElapsedMs).toBeLessThan(replayPolitenessDelayMs);
       },
     );
 

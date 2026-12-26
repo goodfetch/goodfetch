@@ -56,10 +56,13 @@ describe(
         try {
           const crawl = new Crawl();
           const page = crawl.label("page");
+          const { promise: firstGate, resolve: releaseFirst } = Promise.withResolvers<void>();
+          let firstHeld = false;
           crawl.handle(page, async () => {
-            await new Promise<void>((resolve) => {
-              setTimeout(resolve, 120);
-            });
+            if (!firstHeld) {
+              firstHeld = true;
+              await firstGate;
+            }
           });
 
           const run = await foxhound.startCrawl(crawl, {
@@ -76,31 +79,38 @@ describe(
           let sawSettingLayer: string | undefined;
           let sawConcurrency = false;
 
-          for await (const step of run.progress()) {
-            for (const group of step.waiting ?? []) {
-              if (group.reason === "domain_concurrency" || group.reason === "domain_delay") {
-                if (group.domains.some((d) => d.domain === accessHost)) {
-                  sawPolitenessWait = true;
-                }
-                if (group.domains.some((d) => d.nextAdmittedAt instanceof Date)) {
-                  sawNextAdmittedAt = true;
-                }
-                if (group.setting !== undefined && group.setting !== null) {
-                  sawSettingKey = group.setting.key;
-                  sawSettingLayer = group.setting.layer;
+          try {
+            for await (const step of run.progress()) {
+              for (const group of step.waiting ?? []) {
+                if (group.reason === "domain_concurrency" || group.reason === "domain_delay") {
+                  if (group.domains.some((d) => d.domain === accessHost)) {
+                    sawPolitenessWait = true;
+                  }
+                  if (group.domains.some((d) => d.nextAdmittedAt instanceof Date)) {
+                    sawNextAdmittedAt = true;
+                  }
+                  if (group.setting !== undefined && group.setting !== null) {
+                    sawSettingKey = group.setting.key;
+                    sawSettingLayer = group.setting.layer;
+                  }
                 }
               }
+              if (
+                step.concurrency?.handlerConcurrency === 16 &&
+                step.concurrency.handlerConcurrencyLayer === "default" &&
+                step.concurrency.governor !== undefined &&
+                step.concurrency.governor !== null &&
+                step.concurrency.allowanceSetBy !== undefined &&
+                step.concurrency.allowanceSetBy !== null
+              ) {
+                sawConcurrency = true;
+              }
+              if (sawPolitenessWait && sawConcurrency) {
+                releaseFirst();
+              }
             }
-            if (
-              step.concurrency?.handlerConcurrency === 16 &&
-              step.concurrency.handlerConcurrencyLayer === "default" &&
-              step.concurrency.governor !== undefined &&
-              step.concurrency.governor !== null &&
-              step.concurrency.allowanceSetBy !== undefined &&
-              step.concurrency.allowanceSetBy !== null
-            ) {
-              sawConcurrency = true;
-            }
+          } finally {
+            releaseFirst();
           }
           await run.close();
           expect(sawPolitenessWait).toBe(true);

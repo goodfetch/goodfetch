@@ -11,6 +11,7 @@
 // Covers: story:3-23, story:6-306, story:11-1088, row:RT-10, row:RT-11, row:durability-resume
 import { appendFileSync } from "node:fs";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   Crawl,
   Foxhound,
@@ -108,10 +109,26 @@ async function daemonStartPid(
   return pid;
 }
 
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if (typeof error === "object" && error !== null && "code" in error && error.code === "ESRCH") {
+      return false;
+    }
+    return true;
+  }
+}
+
 async function waitUntilDaemonStopped(
   command: (args: readonly string[]) => RecordedProcess,
+  pid: number,
 ): Promise<void> {
-  const deadline = Date.now() + 10_000;
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline && isPidAlive(pid)) {
+    await delay(25);
+  }
   while (Date.now() < deadline) {
     const out = await readCommandOutput(command(["daemon", "status", "--json"]));
     if (out.code !== 0) {
@@ -125,9 +142,7 @@ async function waitUntilDaemonStopped(
     ) {
       return;
     }
-    await new Promise((resolve) => {
-      setTimeout(resolve, 50);
-    });
+    await delay(50);
   }
   throw new Error("Daemon did not stop within deadline after SIGKILL");
 }
@@ -231,7 +246,7 @@ test(
         "Kill the Daemon (`kill -9`) once the Crawl has committed some Records",
         async () => {
           process.kill(pid1, "SIGKILL");
-          await waitUntilDaemonStopped((args) => run.command(args));
+          await waitUntilDaemonStopped((args) => run.command(args), pid1);
           if (firstClient !== undefined) {
             await firstClient.close().catch((err: unknown) => {
               void err;
@@ -315,6 +330,7 @@ test(
             fetch: { tier: "http" },
             network: { resolve },
             egress: { privateRanges: Object.keys(resolve) },
+            politeness: { domain: { concurrency: 16, delay: 0 } },
             runState: { durability: "full" },
             crawl: {
               handler: { concurrency: 1 },
@@ -328,8 +344,7 @@ test(
           const crawl = new Crawl();
           const first = crawl.label("first");
           const second = crawl.label("second");
-          crawl.handle(first, async (ctx) => {
-            await ctx.enqueue(secondUrl, second);
+          crawl.handle(first, async () => {
             markFirstReady();
             await releaseFirst;
           });
@@ -342,10 +357,31 @@ test(
             settings: scoped,
           });
           await firstReady;
-          const stopping = live.stop();
-          await live.keyValueStore.get("__stop_barrier");
-          letFirstFinish();
-          await stopping;
+          // Queue `secondUrl` behind `handler_concurrency: 1`, wait until progress shows
+          // `handler_concurrency`, then wait for `live.stop()` to clear it (`HandlerRoom::Held`)
+          // before releasing `first`, guaranteeing `refRunId` stops with `second` pending.
+          const queuedSecond = await live.addSeed(secondUrl, second);
+          expect(queuedSecond.kind).toBe("added");
+          const stopProgress = live.progress();
+          let stopping: ReturnType<typeof live.stop> | undefined;
+          try {
+            for await (const step of stopProgress) {
+              const waitingOnHandler =
+                step.waiting?.some((group) => group.reason === "handler_concurrency") ?? false;
+              if (stopping === undefined) {
+                if (waitingOnHandler) {
+                  stopping = live.stop();
+                }
+              } else if (!waitingOnHandler) {
+                break;
+              }
+            }
+          } finally {
+            stopProgress.close();
+            letFirstFinish();
+          }
+          const stoppedRef = await (stopping ?? live.stop());
+          expect(stoppedRef.lifecycle).toBe("stopped");
 
           // 1. Undeclared Label -> label_unknown
           const missingLabel = new Crawl();

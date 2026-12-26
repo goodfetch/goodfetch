@@ -1372,17 +1372,32 @@ describe("a Crawl's wiring mistakes", () => {
             { timeout: null, signal: firstController.signal },
           )
           .catch(() => undefined);
-        queuedError = await goodfetchFailure(
-          ctx.keptResponse({ kind: "glob", pattern: "**/api/queued" }, { timeout: 25 }),
-        );
-        firstController.abort();
-        await first;
+        try {
+          await engine.firstKeptHeld;
+          queuedError = await goodfetchFailure(
+            ctx.keptResponse({ kind: "glob", pattern: "**/api/queued" }, { timeout: 50 }),
+          );
+        } finally {
+          firstController.abort();
+          await first;
+        }
       });
 
-      const run = await foxhound.startCrawl(c, { seeds: [seed("https://shop.test/", page)] });
-      await run.finish();
-      await foxhound.close();
+      try {
+        const run = await foxhound.startCrawl(c, { seeds: [seed("https://shop.test/", page)] });
+        await engine.handleAnswered;
+        expect(engine.handleError).toBeUndefined();
+        await run.finish();
+      } finally {
+        engine.releaseHeld();
+        await foxhound.close();
+      }
 
+      expect(engine.keptCalls).toHaveLength(1);
+      expect(engine.keptCalls[0]?.params["url"]).toEqual({
+        kind: "glob",
+        pattern: "**/api/first",
+      });
       expect(queuedError).toBeInstanceOf(DeadlineExceededError);
       expect(queuedError).toMatchObject({
         code: "deadline_exceeded",
@@ -1415,14 +1430,34 @@ function keptResponseEngine(options: {
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
   const keptCalls: { readonly method: string; readonly params: Record<string, unknown> }[] = [];
+  const { promise: firstKeptHeld, resolve: markFirstKeptHeld } = Promise.withResolvers<void>();
+  const { promise: handleAnsweredPromise, resolve: markHandleAnswered } =
+    Promise.withResolvers<void>();
   let buffered = "";
   let engineController: ReadableStreamDefaultController<Uint8Array> | undefined;
+  let heldOnce = false;
   let heldId: unknown;
   let pendingFinishId: unknown;
   let handleAnswered = false;
+  let handleError: unknown;
 
   const emit = (message: Record<string, unknown>): void => {
-    engineController?.enqueue(encoder.encode(`${JSON.stringify(message)}\n`));
+    try {
+      engineController?.enqueue(encoder.encode(`${JSON.stringify(message)}\n`));
+    } catch {
+      // Stream already closed during teardown.
+    }
+  };
+
+  const releaseHeld = (): void => {
+    if (heldId === undefined) return;
+    const pending = heldId;
+    heldId = undefined;
+    emit({
+      jsonrpc: "2.0",
+      id: pending,
+      result: sampleKeptResponse("req-1", "https://shop.test/api/items"),
+    });
   };
 
   const finishResult = {
@@ -1458,7 +1493,9 @@ function keptResponseEngine(options: {
     const params = isObjectRecord(rawParams) ? rawParams : {};
 
     if (typeof method !== "string" && id === "h-1") {
+      handleError = parsed["error"];
       handleAnswered = true;
+      markHandleAnswered();
       maybeFinish();
       return;
     }
@@ -1524,8 +1561,10 @@ function keptResponseEngine(options: {
     }
     if (method === "crawl_request.kept_response") {
       keptCalls.push({ method, params });
-      if (options.holdFirstKept && heldId === undefined) {
+      if (options.holdFirstKept && !heldOnce) {
+        heldOnce = true;
         heldId = id;
+        markFirstKeptHeld();
         return;
       }
       emit({
@@ -1552,6 +1591,11 @@ function keptResponseEngine(options: {
     if (method === "run.finish") {
       pendingFinishId = id;
       maybeFinish();
+      return;
+    }
+    if (method === "run.abort") {
+      releaseHeld();
+      emit({ jsonrpc: "2.0", id, result: {} });
       return;
     }
     if (method === "shutdown" || method === "close") {
@@ -1592,5 +1636,11 @@ function keptResponseEngine(options: {
       },
     },
     keptCalls,
+    firstKeptHeld,
+    handleAnswered: handleAnsweredPromise,
+    get handleError(): unknown {
+      return handleError;
+    },
+    releaseHeld,
   };
 }

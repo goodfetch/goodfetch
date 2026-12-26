@@ -14,7 +14,7 @@ use crate::selection::{
     SelectedRunKind, SelectionCancel, SelectionReview, StartOutcome, StartSelectionOptions,
     StopRunOutcome, StopRunTarget, StopRunsOptions, UnsentReason, classify_inspect_report,
     classify_stop_outcome, configure_handlerless, configure_start, index_rows_by_id,
-    inspect_list_failure, inspect_step_before_report, is_cancelled,
+    inspect_list_failure, inspect_step_before_report, is_cancelled, race_cancel,
 };
 
 /// Blocking twin of [`crate::StartRunOutcome`].
@@ -25,17 +25,8 @@ fn wait_future(
     fut: impl std::future::Future<Output = Result<crate::Run, Error>> + Send + 'static,
     cancel: Option<SelectionCancel>,
 ) -> Result<Run, Error> {
-    core.wait(async move {
-        match cancel {
-            Some(cancel) => tokio::select! {
-                biased;
-                () = cancel.wait() => Err(Error::cancelled_by_program()),
-                outcome = fut => outcome,
-            },
-            None => fut.await,
-        }
-    })
-    .map(Run::from)
+    core.wait(async move { race_cancel(cancel.as_ref(), fut).await })
+        .map(Run::from)
 }
 
 fn send_blocking_start(
@@ -235,29 +226,14 @@ pub fn stop_runs<T: Into<StopRunTarget>>(
         };
         let async_view = view.into_inner();
         let runtime = async_view.runtime();
-        let mut call = async_view.stop().no_resend();
-        if let Some(expected_instance) = target.expected_instance {
-            call = call.expected_instance(expected_instance);
-        }
-        match target.timeout {
-            Some(Some(timeout)) => call = call.timeout(timeout),
-            Some(None) => call = call.no_timeout(),
-            None => {}
-        }
+        let (run_id, call) = target.into_stop_call(&async_view);
         let cancel_cloned = options.cancel.clone();
         let outcome = runtime.wait(async move {
-            let result = match cancel_cloned {
-                Some(cancel) => tokio::select! {
-                    biased;
-                    () = cancel.wait() => Err(Error::cancelled_by_program()),
-                    answer = call => answer,
-                },
-                None => call.await,
-            };
+            let result = race_cancel(cancel_cloned.as_ref(), call).await;
             async_view.close();
             result
         });
-        outcomes.push(classify_stop_outcome(target.run_id, outcome));
+        outcomes.push(classify_stop_outcome(run_id, outcome));
     }
     outcomes
 }

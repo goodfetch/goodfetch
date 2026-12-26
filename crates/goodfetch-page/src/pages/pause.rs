@@ -879,7 +879,7 @@ impl Pages {
 /// Holds the page's lease wait and progress entry together for an active Human
 /// pause so `lease` always drops before `progress` (ADRs 0092 and 0102): on
 /// entry `lease` is acquired before `progress` is published, and on every exit
-/// path (Done, HandBack, Decline, Timeout, page/browser close, or `$/cancel`)
+/// path (Done, `HandBack`, Decline, Timeout, page/browser close, or `$/cancel`)
 /// `lease` clears `in_human_pause` and renews the lease before `progress`
 /// removes the pause and wakes `run.progress` readers.
 struct ActivePauseHold<P = PauseHeld> {

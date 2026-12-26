@@ -21,6 +21,7 @@ use serde_json::json;
 
 use crate::access_mode::{AccessMode, HOST_OS, SessionIdentityPlan};
 use crate::browser_run::BrowserRun;
+pub(crate) use crate::proxy_provider::is_valid_sticky_session;
 use crate::trace;
 
 /// The Provenance action recorded when a Session reuses a Saved identity.
@@ -166,7 +167,8 @@ pub(crate) fn check_proxy_binding(
 }
 
 /// Returns the Saved identity's sticky session token only when both `saved`
-/// and the opening Session name the same Proxy provider (ADR 0035, story 8-52).
+/// and the opening Session name the same Proxy provider and the token
+/// satisfies the hosted provider syntax (ADR 0035, story 8-52).
 pub(crate) fn sticky_session_for_reuse<'a>(
     saved: Option<&'a SavedProxyBinding>,
     requested_provider: Option<&str>,
@@ -176,6 +178,7 @@ pub(crate) fn sticky_session_for_reuse<'a>(
     (saved.provider.as_deref() == Some(provider))
         .then_some(saved.sticky_session.as_deref())
         .flatten()
+        .filter(|token| is_valid_sticky_session(token))
 }
 
 /// Records Provenance for a Session reusing a Saved identity (never naming
@@ -255,6 +258,28 @@ fn opt_eq_ascii_ignore_case(left: Option<&str>, right: Option<&str>) -> bool {
 }
 
 fn proxy_bindings_consistent(expected: &SavedProxyBinding, actual: &SavedProxyBinding) -> bool {
+    if expected.provider.is_none() && expected.server.is_none() {
+        if expected.sticky_session.is_some()
+            || (expected.kind.is_none() && expected.country.is_none())
+            || actual.provider.is_none()
+        {
+            return false;
+        }
+        if let Some(kind) = expected.kind
+            && actual.kind != Some(kind)
+        {
+            return false;
+        }
+        if let Some(country) = expected.country.as_deref()
+            && !actual
+                .country
+                .as_deref()
+                .is_some_and(|actual_country| actual_country.eq_ignore_ascii_case(country))
+        {
+            return false;
+        }
+        return true;
+    }
     if expected.provider.is_some() || actual.provider.is_some() {
         if expected.provider != actual.provider {
             return false;
@@ -265,8 +290,9 @@ fn proxy_bindings_consistent(expected: &SavedProxyBinding, actual: &SavedProxyBi
         if !opt_eq_ascii_ignore_case(expected.country.as_deref(), actual.country.as_deref()) {
             return false;
         }
-        if expected.sticky_session.is_some() {
-            return actual.sticky_session == expected.sticky_session;
+        if let Some(expected_sticky) = expected.sticky_session.as_deref() {
+            return is_valid_sticky_session(expected_sticky)
+                && actual.sticky_session.as_deref() == Some(expected_sticky);
         }
         return true;
     }

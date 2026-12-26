@@ -775,3 +775,61 @@ fn list_provider_always_leaves_chosen_sticky_session_none() {
     assert_eq!(chosen.sticky_session, None);
     assert_eq!(chosen.username.as_deref(), Some("me"));
 }
+
+/// Every hosted provider rejects malformed sticky session tokens (delimiters
+/// `-`, `,`, `:`, control characters/whitespace, empty, or over 50 bytes)
+/// before building the proxy username, preventing parameter injection and
+/// HTTP Basic Auth splitting (ADR 0035).
+#[rstest]
+#[case::bright_data_hyphen_injection("bright_data", "abc-zone-mobile-country-ru")]
+#[case::bright_data_comma_injection("bright_data", "abc,groups-RESIDENTIAL")]
+#[case::bright_data_colon_basic_auth("bright_data", "abc:injectedpass")]
+#[case::bright_data_crlf("bright_data", "abc\r\ndef")]
+#[case::bright_data_empty("bright_data", "")]
+#[case::bright_data_too_long("bright_data", &"a".repeat(51))]
+#[case::oxylabs_hyphen_injection("oxylabs", "abc-cc-RU-sesstime-1440")]
+#[case::oxylabs_comma_injection("oxylabs", "abc,country-RU")]
+#[case::oxylabs_colon_basic_auth("oxylabs", "abc:pass")]
+#[case::oxylabs_crlf("oxylabs", "abc\r\n")]
+#[case::oxylabs_empty("oxylabs", "")]
+#[case::oxylabs_too_long("oxylabs", &"b".repeat(51))]
+#[case::apify_comma_injection("apify", "abc,groups-RESIDENTIAL,country-RU")]
+#[case::apify_hyphen_injection("apify", "abc-def")]
+#[case::apify_colon_basic_auth("apify", "abc:pass")]
+#[case::apify_crlf("apify", "abc\r\n")]
+#[case::apify_empty("apify", "")]
+#[case::apify_too_long("apify", &"c".repeat(51))]
+fn hosted_adapters_reject_invalid_sticky_session_tokens(#[case] name: &str, #[case] token: &str) {
+    let ask = Wanted {
+        sticky_session: Some(token.to_owned()),
+        ..wanted(None, None)
+    };
+    let refusal = adapter(name, &json!({}))
+        .choose(&ask, "run.session-1", 1)
+        .expect_err("invalid sticky session token must be refused");
+
+    assert_eq!(
+        refusal,
+        Refusal::InvalidStickySession {
+            provider: name.to_owned(),
+        }
+    );
+}
+
+#[rstest]
+#[case::single_char("bright_data", "a")]
+#[case::max_50_alnum("apify", &"A1b2C3d4E5".repeat(5))]
+fn hosted_adapters_accept_valid_alnum_sticky_session_boundaries(
+    #[case] name: &str,
+    #[case] token: &str,
+) {
+    let ask = Wanted {
+        sticky_session: Some(token.to_owned()),
+        ..wanted(None, None)
+    };
+    let chosen = adapter(name, &json!({}))
+        .choose(&ask, "run.session-1", 1)
+        .expect("valid sticky token must be accepted");
+
+    assert_eq!(chosen.sticky_session.as_deref(), Some(token));
+}

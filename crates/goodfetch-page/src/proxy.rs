@@ -183,6 +183,10 @@ struct Provided {
     /// failure translation.
     driver: ProxyDriver,
     chosen: Chosen,
+    /// Configured account username (`proxy.providers.<name>.username`), kept
+    /// separately from the formatted sticky wire username so `Debug` and
+    /// `proxy_auth_failed` never expose hosted sticky session tokens.
+    account_username: Option<String>,
     /// What its bytes are charged to.
     usage: Arc<ProxyUsage>,
     /// When the Session opened, on its Run's clock.
@@ -247,7 +251,7 @@ impl std::fmt::Debug for SessionProxy {
         formatter
             .debug_struct("SessionProxy")
             .field("server", &self.server.to_string())
-            .field("username", &self.username)
+            .field("username", &self.reported_username())
             .finish_non_exhaustive()
     }
 }
@@ -321,6 +325,13 @@ fn refused(settings: &Resolved, refusal: &Refusal) -> CallError {
             &PROXY_PROVIDERS,
             format!(
                 "a currency Limit on `proxy_bytes` in {currency} holds the Run, and the Proxy provider `{provider}` has no price in {currency}: set `proxy.providers.{provider}.price`, such as `5 {currency}` per GB, in configuration"
+            ),
+        ),
+        Refusal::InvalidStickySession { provider } => invalid(
+            settings,
+            &PROXY_PROVIDER,
+            format!(
+                "the sticky session token for Proxy provider `{provider}` must be 1 to 50 ASCII letters or digits"
             ),
         ),
     }
@@ -733,6 +744,7 @@ impl SessionProxy {
             provided: Some(Provided {
                 driver,
                 chosen,
+                account_username: configuration.username,
                 usage,
                 opened: run.identity.clock().now(),
                 clock: run.identity.clock(),
@@ -1018,14 +1030,27 @@ impl SessionProxy {
         unavailable(&self.server, Some(url), error)
     }
 
+    /// Username safe to emit in `Debug` output and `proxy_auth_failed` error
+    /// messages/details: hosted Proxy providers embed the sticky session token
+    /// inside `self.username`, so report only the configured account username
+    /// (or `None` when the provider uses no account username, such as `apify`).
+    fn reported_username(&self) -> Option<&str> {
+        match &self.provided {
+            Some(provided) if provided.driver.is_hosted() => provided.account_username.as_deref(),
+            _ => self.username.as_deref(),
+        }
+    }
+
     /// `proxy_auth_failed` for a request to `url` the proxy answered with
     /// a 407: its fix names the keys the Session's credentials come from, a
     /// Proxy provider's own beside `proxy.provider`, where `proxy.username`
     /// and `proxy.password` are refused (the deep review's 599-6).
     pub(crate) fn auth_failed(&self, url: &str) -> CallError {
-        let given = match &self.username {
-            Some(username) => format!("refused the credentials of `{username}`"),
-            None => "asked for credentials the Session does not have".to_owned(),
+        let reported_username = self.reported_username();
+        let given = match (&self.username, reported_username) {
+            (_, Some(username)) => format!("refused the credentials of `{username}`"),
+            (Some(_), None) => "refused the provider account credentials".to_owned(),
+            (None, None) => "asked for credentials the Session does not have".to_owned(),
         };
         let fix = match &self.provided {
             Some(provided) if provided.driver.supports_zones() => format!(
@@ -1044,7 +1069,7 @@ impl SessionProxy {
             &ProxyAuthFailedDetails {
                 proxy: self.server.to_string(),
                 url: url.to_owned(),
-                username: self.username.clone(),
+                username: reported_username.map(str::to_owned),
             },
         )
     }

@@ -34,7 +34,7 @@ use secrecy::zeroize::Zeroizing;
 use tokio::sync::watch;
 
 use crate::hostile_input::read_file_capped_blocking;
-use crate::lowest_minor::{self, Opener, SqliteOpener, Transaction, TransactionError};
+use crate::lowest_minor::{self, Opener, Refusal, SqliteOpener, Transaction};
 use crate::response_cache::{ResponseCache, ResponseCacheError};
 use crate::run_key::KeyError;
 use crate::run_key::sealing::{
@@ -154,15 +154,25 @@ pub struct SavedIdentityNarrowing {
 /// Encrypted binding payload sealed per Saved identity under its data key
 /// (`sealed_binding`), keeping `identity_seed`, `proxy_binding` (including
 /// `sticky_session`), and `narrowing` out of plaintext SQLite columns and
-/// binding plaintext metadata (`access_mode`, `was_lent`, `proxy_bound`)
-/// against row tampering (ADRs 0015, 0035, 0089).
+/// binding plaintext metadata (`access_mode`, `browser_family`, `user_agent`,
+/// `locale`, `timezone_id`, `machine_binding`, `was_lent`, `proxy_bound`)
+/// against row tampering (ADRs 0015, 0035, 0056, 0089).
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SealedBinding {
     identity_seed: u64,
     access_mode: String,
+    browser_family: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    locale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timezone_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     proxy_binding: Option<SavedProxyBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    machine_binding: Option<String>,
     #[serde(default)]
     was_lent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -323,6 +333,11 @@ impl SealedSavedIdentity {
         let binding: SealedBinding =
             serde_json::from_slice(&binding_bytes).map_err(|_| KeyError::DoesNotOpen)?;
         if binding.access_mode != self.info.access_mode
+            || binding.browser_family != self.info.browser_family
+            || binding.user_agent != self.user_agent
+            || binding.locale != self.info.locale
+            || binding.timezone_id != self.info.timezone_id
+            || binding.machine_binding != self.machine_binding
             || binding.was_lent != self.info.was_lent
             || binding.proxy_binding.is_some() != self.info.proxy_bound
         {
@@ -500,22 +515,6 @@ impl SavedIdentityStore {
             &new_identity.payload_plaintext,
         )?;
         let proxy_bound = new_identity.proxy_binding.is_some();
-        let binding = SealedBinding {
-            identity_seed: new_identity.identity_seed,
-            access_mode: new_identity.access_mode.clone(),
-            proxy_binding: new_identity.proxy_binding.take(),
-            was_lent: new_identity.was_lent,
-            narrowing: new_identity.narrowing.take(),
-        };
-        let binding_plaintext =
-            Zeroizing::new(
-                serde_json::to_vec(&binding).map_err(|error| StoreError::Corrupt {
-                    name: new_identity.name.clone(),
-                    message: error.to_string(),
-                })?,
-            );
-        let sealed_binding =
-            seal_identity_binding(&data_key, &new_identity.name, &binding_plaintext)?;
         let domains: Vec<String> = std::mem::take(&mut new_identity.domains)
             .into_iter()
             .collect();
@@ -536,9 +535,9 @@ impl SavedIdentityStore {
         let prepared = PreparedSave {
             new_identity,
             key_reference,
+            data_key,
             wrapped_key,
             sealed_payload,
-            sealed_binding,
             domains,
             domains_json,
             domain_expiries,
@@ -553,9 +552,10 @@ impl SavedIdentityStore {
             .store
             .write(None, move |file, connection| {
                 let _lock = file.lock_exclusive()?;
-                let result = file.in_transaction(connection, Transaction::Write, |connection| {
-                    upsert_row(connection, prepared)
-                });
+                let result =
+                    file.in_fallible_transaction(connection, Transaction::Write, |connection| {
+                        upsert_row(connection, prepared)
+                    });
                 file.restrict_permissions();
                 result
             })
@@ -1093,6 +1093,29 @@ struct IdentityStoreFile {
     settings: Option<crate::settings::Settings>,
 }
 
+enum Failure {
+    Sqlite(rusqlite::Error),
+    Refused(Refusal),
+    Store(StoreError),
+}
+
+impl From<rusqlite::Error> for Failure {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sqlite(error)
+    }
+}
+
+impl From<Refusal> for Failure {
+    fn from(refusal: Refusal) -> Self {
+        Self::Refused(refusal)
+    }
+}
+
+impl From<StoreError> for Failure {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
 impl IdentityStoreFile {
     fn busy_timeout(&self) -> Duration {
         self.settings.as_ref().map_or_else(
@@ -1160,11 +1183,23 @@ impl IdentityStoreFile {
         mode: Transaction,
         work: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> Result<T, StoreError> {
+        self.in_fallible_transaction(connection, mode, |connection| {
+            work(connection).map_err(Failure::Sqlite)
+        })
+    }
+
+    fn in_fallible_transaction<T>(
+        &self,
+        connection: &Connection,
+        mode: Transaction,
+        work: impl FnOnce(&Connection) -> Result<T, Failure>,
+    ) -> Result<T, StoreError> {
         self.opener
-            .transaction(connection, mode, work)
-            .map_err(|error| match error {
-                TransactionError::Sqlite(error) => self.failed(&error),
-                TransactionError::Refused(refusal) => RunStateError::refused(refusal).into(),
+            .try_transaction(connection, mode, work)
+            .map_err(|failure| match failure {
+                Failure::Sqlite(error) => self.failed(&error),
+                Failure::Refused(refusal) => RunStateError::refused(refusal).into(),
+                Failure::Store(error) => error,
             })
     }
 }
@@ -1250,9 +1285,9 @@ impl StoreFile for IdentityStoreFile {
 struct PreparedSave {
     new_identity: NewSavedIdentity,
     key_reference: String,
+    data_key: Zeroizing<[u8; KEY_LENGTH]>,
     wrapped_key: Vec<u8>,
     sealed_payload: Vec<u8>,
-    sealed_binding: Vec<u8>,
     domains: Vec<String>,
     domains_json: String,
     domain_expiries: Vec<DomainCookieExpiry>,
@@ -1283,7 +1318,7 @@ ON CONFLICT (name) DO UPDATE SET
     key_reference=excluded.key_reference, sealed_payload=excluded.sealed_payload,
     sealed_binding=excluded.sealed_binding";
 
-fn upsert_row(connection: &Connection, p: PreparedSave) -> rusqlite::Result<SavedIdentityInfo> {
+fn upsert_row(connection: &Connection, mut p: PreparedSave) -> Result<SavedIdentityInfo, Failure> {
     let existing: Option<(StoredTime, Option<String>)> = connection
         .prepare_cached("SELECT created_at, machine_binding FROM saved_identities WHERE name = ?1")?
         .query_row([p.new_identity.name.as_str()], |row| {
@@ -1296,6 +1331,28 @@ fn upsert_row(connection: &Connection, p: PreparedSave) -> rusqlite::Result<Save
         None if p.new_identity.preserve_existing_machine_binding => existing_machine,
         None => None,
     };
+    let binding = SealedBinding {
+        identity_seed: p.new_identity.identity_seed,
+        access_mode: p.new_identity.access_mode.clone(),
+        browser_family: p.new_identity.browser_family.clone(),
+        user_agent: p.new_identity.user_agent.clone(),
+        locale: p.new_identity.locale.clone(),
+        timezone_id: p.new_identity.timezone_id.clone(),
+        proxy_binding: p.new_identity.proxy_binding.take(),
+        machine_binding: effective_machine.clone(),
+        was_lent: p.new_identity.was_lent,
+        narrowing: p.new_identity.narrowing.take(),
+    };
+    let binding_plaintext =
+        Zeroizing::new(
+            serde_json::to_vec(&binding).map_err(|error| StoreError::Corrupt {
+                name: p.new_identity.name.clone(),
+                message: error.to_string(),
+            })?,
+        );
+    let sealed_binding =
+        seal_identity_binding(&p.data_key, &p.new_identity.name, &binding_plaintext)
+            .map_err(StoreError::Crypto)?;
     connection.prepare_cached(UPSERT_SQL)?.execute(params![
         p.new_identity.name.as_str(),
         p.new_identity.access_mode.as_str(),
@@ -1317,7 +1374,7 @@ fn upsert_row(connection: &Connection, p: PreparedSave) -> rusqlite::Result<Save
         p.wrapped_key.as_slice(),
         p.key_reference.as_str(),
         p.sealed_payload.as_slice(),
-        p.sealed_binding.as_slice(),
+        sealed_binding.as_slice(),
     ])?;
     match earliest_domain_expiry(&p.domain_expiries) {
         Some(earliest) => {

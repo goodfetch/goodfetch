@@ -620,6 +620,18 @@ struct ReadImportSource {
     warnings: Vec<String>,
 }
 
+fn validate_imported_sticky_session(binding: Option<&SavedProxyBinding>) -> Result<(), CallError> {
+    if let Some(sticky) = binding.and_then(|binding| binding.sticky_session.as_deref())
+        && !crate::identity_binding::is_valid_sticky_session(sticky)
+    {
+        return Err(CallError::protocol(
+            ProtocolFailure::InvalidParams,
+            "imported `session_export` `identity.proxy_binding.sticky_session` must be 1 to 50 ASCII letters or digits",
+        ));
+    }
+    Ok(())
+}
+
 async fn resolve_import_meta(
     requested_mode: &str,
     bundle_identity: Option<ExportedIdentity>,
@@ -627,6 +639,7 @@ async fn resolve_import_meta(
     context: &CallContext,
 ) -> Result<ImportMeta, CallError> {
     if let Some(bundle_id) = bundle_identity {
+        validate_imported_sticky_session(bundle_id.proxy_binding.as_ref())?;
         return Ok(ImportMeta {
             access_mode: bundle_id.access_mode,
             identity_seed: bundle_id.identity_seed,
@@ -1071,4 +1084,35 @@ async fn read_file_capped(path: &str, context: &CallContext) -> Result<Vec<u8>, 
         )
         .await
         .map_err(|message| CallError::protocol(ProtocolFailure::InvalidParams, message))
+}
+
+#[cfg(test)]
+mod tests {
+    use goodfetch_protocol::session_export::SavedProxyBinding;
+    use rstest::rstest;
+
+    use super::validate_imported_sticky_session;
+
+    #[rstest]
+    #[case::valid_hex("a1b2c3d4e5f60708", true)]
+    #[case::hyphen("abc-zone-mobile", false)]
+    #[case::comma("abc,groups-RESIDENTIAL", false)]
+    #[case::colon("abc:pass", false)]
+    #[case::crlf("abc\r\n", false)]
+    #[case::empty("", false)]
+    #[case::too_long(&"x".repeat(51), false)]
+    fn imported_session_export_sticky_session_is_strictly_validated(
+        #[case] token: &str,
+        #[case] accepted: bool,
+    ) {
+        let binding = SavedProxyBinding {
+            server: Some("http://brd.superproxy.io:33335".to_owned()),
+            provider: Some("bright_data".to_owned()),
+            country: Some("US".to_owned()),
+            kind: None,
+            sticky_session: Some(token.to_owned()),
+        };
+        let result = validate_imported_sticky_session(Some(&binding));
+        assert_eq!(result.is_ok(), accepted, "{result:?}");
+    }
 }

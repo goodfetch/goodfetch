@@ -85,6 +85,15 @@ fn refresh_version_fields_updates_only_version_fields_on_new_major() {
         .find(|(name, _)| name == "user-agent")
         .map(|(_, value)| value.as_str());
     assert_eq!(ua_header, Some(refreshed.user_agent.as_str()));
+    let sec_ch_ua = refreshed
+        .http
+        .headers
+        .iter()
+        .find(|(name, _)| name == "sec-ch-ua")
+        .map(|(_, value)| value.as_str());
+    if let Some(value) = sec_ch_ua {
+        assert!(value.contains("145"), "sec-ch-ua should update: {value}");
+    }
 
     // Non-version fields stay identical to the originally drawn profile.
     assert_eq!(refreshed.family, original.family);
@@ -354,6 +363,110 @@ fn access_mode_binding_check_enforces_exact_match(
     Some(binding(Some("http://127.0.0.1:9090"), None, None, None, None)),
     false
 )]
+#[case::import_country_and_kind_only_matches_hosted_provider(
+    Some(binding(None, None, Some("US"), Some(ProxyKind::Residential), None)),
+    Some(binding(
+        Some("http://brd:33335"),
+        Some("bright_data"),
+        Some("us"),
+        Some(ProxyKind::Residential),
+        Some("tok1")
+    )),
+    true
+)]
+#[case::import_country_only_matches_list_provider(
+    Some(binding(None, None, Some("DE"), None, None)),
+    Some(binding(
+        Some("http://127.0.0.1:3001"),
+        Some("list"),
+        Some("de"),
+        Some(ProxyKind::Datacenter),
+        None
+    )),
+    true
+)]
+#[case::import_kind_only_matches_provider(
+    Some(binding(None, None, None, Some(ProxyKind::Residential), None)),
+    Some(binding(
+        Some("http://oxy:7777"),
+        Some("oxylabs"),
+        Some("US"),
+        Some(ProxyKind::Residential),
+        Some("tok1")
+    )),
+    true
+)]
+#[case::import_country_and_kind_only_refuses_wrong_kind(
+    Some(binding(None, None, Some("US"), Some(ProxyKind::Residential), None)),
+    Some(binding(
+        Some("http://brd:33335"),
+        Some("bright_data"),
+        Some("US"),
+        Some(ProxyKind::Datacenter),
+        Some("tok1")
+    )),
+    false
+)]
+#[case::import_country_and_kind_only_refuses_wrong_country(
+    Some(binding(None, None, Some("US"), Some(ProxyKind::Residential), None)),
+    Some(binding(
+        Some("http://brd:33335"),
+        Some("bright_data"),
+        Some("DE"),
+        Some(ProxyKind::Residential),
+        Some("tok1")
+    )),
+    false
+)]
+#[case::import_country_and_kind_only_refuses_missing_country(
+    Some(binding(None, None, Some("US"), Some(ProxyKind::Residential), None)),
+    Some(binding(
+        Some("http://brd:33335"),
+        Some("bright_data"),
+        None,
+        Some(ProxyKind::Residential),
+        Some("tok1")
+    )),
+    false
+)]
+#[case::import_country_and_kind_only_refuses_raw_proxy_server(
+    Some(binding(None, None, Some("US"), Some(ProxyKind::Residential), None)),
+    Some(binding(Some("http://127.0.0.1:8080"), None, None, None, None)),
+    false
+)]
+#[case::import_country_and_kind_only_refuses_direct(
+    Some(binding(None, None, Some("US"), Some(ProxyKind::Residential), None)),
+    None,
+    false
+)]
+#[case::import_empty_binding_refuses_provider(
+    Some(binding(None, None, None, None, None)),
+    Some(binding(
+        Some("http://brd:33335"),
+        Some("bright_data"),
+        Some("US"),
+        Some(ProxyKind::Residential),
+        Some("tok1")
+    )),
+    false
+)]
+#[case::hosted_refuses_invalid_expected_sticky_token(
+    Some(binding(
+        Some("http://brd:33335"),
+        Some("bright_data"),
+        Some("US"),
+        Some(ProxyKind::Residential),
+        Some("bad-token")
+    )),
+    Some(binding(
+        Some("http://brd:33335"),
+        Some("bright_data"),
+        Some("US"),
+        Some(ProxyKind::Residential),
+        Some("bad-token")
+    )),
+    false
+)]
 fn proxy_binding_check_enforces_consistency_matrix(
     #[case] saved: Option<SavedProxyBinding>,
     #[case] actual: Option<SavedProxyBinding>,
@@ -419,6 +532,72 @@ fn proxy_binding_check_enforces_consistency_matrix(
     None
 )]
 #[case::no_saved_binding(None, Some("bright_data"), None)]
+#[case::rejects_hyphen_injection(
+    Some(binding(
+        Some("http://brd:33335"),
+        Some("bright_data"),
+        Some("US"),
+        Some(ProxyKind::Residential),
+        Some("abc-zone-mobile")
+    )),
+    Some("bright_data"),
+    None
+)]
+#[case::rejects_comma_injection(
+    Some(binding(
+        Some("http://proxy.apify.com:8000"),
+        Some("apify"),
+        Some("US"),
+        Some(ProxyKind::Datacenter),
+        Some("abc,groups-RESIDENTIAL")
+    )),
+    Some("apify"),
+    None
+)]
+#[case::rejects_colon_basic_auth(
+    Some(binding(
+        Some("http://pr.oxylabs.io:7777"),
+        Some("oxylabs"),
+        Some("US"),
+        Some(ProxyKind::Residential),
+        Some("abc:pass")
+    )),
+    Some("oxylabs"),
+    None
+)]
+#[case::rejects_crlf(
+    Some(binding(
+        Some("http://brd:33335"),
+        Some("bright_data"),
+        Some("US"),
+        Some(ProxyKind::Residential),
+        Some("abc\r\n")
+    )),
+    Some("bright_data"),
+    None
+)]
+#[case::rejects_empty_token(
+    Some(binding(
+        Some("http://brd:33335"),
+        Some("bright_data"),
+        Some("US"),
+        Some(ProxyKind::Residential),
+        Some("")
+    )),
+    Some("bright_data"),
+    None
+)]
+#[case::rejects_over_50_bytes(
+    Some(binding(
+        Some("http://brd:33335"),
+        Some("bright_data"),
+        Some("US"),
+        Some(ProxyKind::Residential),
+        Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    )),
+    Some("bright_data"),
+    None
+)]
 fn sticky_session_for_reuse_selects_only_for_matching_provider(
     #[case] saved: Option<SavedProxyBinding>,
     #[case] requested_provider: Option<&str>,

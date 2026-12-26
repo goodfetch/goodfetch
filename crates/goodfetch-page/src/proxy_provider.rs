@@ -83,6 +83,19 @@ struct Offer {
     endpoints: Vec<Endpoint>,
 }
 
+/// Maximum byte length of a hosted provider's sticky session token.
+const MAX_STICKY_SESSION_LEN: usize = 50;
+
+/// Whether `token` satisfies every hosted Proxy provider's sticky session
+/// syntax (non-empty ASCII alphanumeric, at most 50 bytes) so interpolating
+/// it into Bright Data (`-`), Oxylabs (`-`), Apify (`,`), or HTTP Basic Auth
+/// (`:`) usernames can never inject provider directives or split credentials.
+pub(crate) fn is_valid_sticky_session(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= MAX_STICKY_SESSION_LEN
+        && token.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
 /// The name a provider's sticky session takes for the Session `session`:
 /// the first 16 hex digits of its SHA-256, which every provider's session
 /// syntax takes (letters and digits, no `-`, at most 50 characters) and
@@ -152,11 +165,12 @@ struct Sticky<'a> {
 }
 
 impl Sticky<'_> {
-    /// The sticky session token for hosted provider usernames: the explicit
+    /// The sticky session token for hosted provider usernames: the validated
     /// reused token when set, else [`sticky_session`] derived from
     /// `self.session`.
     fn token(&self) -> String {
         self.reused_token
+            .filter(|token| is_valid_sticky_session(token))
             .map_or_else(|| sticky_session(self.session), str::to_owned)
     }
 }
@@ -225,6 +239,9 @@ pub(crate) enum Refusal {
     /// A currency Limit on `proxy_bytes` holds the Run, and the provider
     /// has no price in its currency.
     Unpriced { provider: String, currency: String },
+    /// A reused sticky session token violates the hosted provider syntax
+    /// (non-empty ASCII alphanumeric, at most 50 bytes).
+    InvalidStickySession { provider: String },
 }
 
 /// A hosted provider adapter's translation point (ADR 0127): its reading of
@@ -376,6 +393,13 @@ impl ProxyDriver {
     ) -> Result<Chosen, Refusal> {
         let offer = self.provider.offer();
         let provider = || self.name.clone();
+        if let Some(token) = wanted.sticky_session.as_deref()
+            && !is_valid_sticky_session(token)
+        {
+            return Err(Refusal::InvalidStickySession {
+                provider: provider(),
+            });
+        }
         let Some(default) = offer
             .endpoints
             .first()

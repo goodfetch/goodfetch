@@ -201,6 +201,12 @@ const SOURCE_IDENTITY_AND_BORROWED_EGRESS_REOPEN: Operation = Operation {
     ..STOPPED_OPEN
 };
 
+const SAVED_IDENTITY_REOPEN_BINDINGS: Operation = Operation {
+    name: "test.saved_identity_reopen_bindings",
+    description: "Verifies run.resume enforces Saved identity access_mode and proxy_binding, scopes sticky tokens to matching providers, and preserves browser_family.",
+    ..STOPPED_OPEN
+};
+
 const BORROWED_BROWSER_REOPEN_CONFLICT: Operation = Operation {
     name: "test.borrowed_browser_reopen_conflict",
     description: "Verifies reopened Borrowed Sessions enforce borrowed_browsers ownership and acquire/release external_driver.",
@@ -776,6 +782,10 @@ fn engine() -> Engine {
                 .with_handler(Handler::new(
                     &SOURCE_IDENTITY_AND_BORROWED_EGRESS_REOPEN,
                     source_identity_and_borrowed_egress_reopen,
+                ))
+                .with_handler(Handler::new(
+                    &SAVED_IDENTITY_REOPEN_BINDINGS,
+                    saved_identity_reopen_bindings,
                 ))
                 .with_handler(Handler::new(
                     &BORROWED_BROWSER_REOPEN_CONFLICT,
@@ -4069,7 +4079,7 @@ async fn source_identity_and_borrowed_egress_reopen(
         access_mode: "standard".to_owned(),
         browser_family: "chromium".to_owned(),
         user_agent: Some("SavedCustomUA/2.0".to_owned()),
-        identity_seed: super::IdentitySeed(7),
+        identity_seed: super::IdentitySeed(777_888_999),
         locale: Some("ja-JP".to_owned()),
         timezone_id: Some("Asia/Tokyo".to_owned()),
         proxy_binding: Some(goodfetch_protocol::session_export::SavedProxyBinding {
@@ -4088,9 +4098,18 @@ async fn source_identity_and_borrowed_egress_reopen(
         was_lent: true,
         carried: crate::cdp::carried::Carried::default(),
     };
+    let saved_debug = format!("{saved_loaded:?}");
     assert!(
-        !format!("{saved_loaded:?}").contains("IdentitySeed(7)"),
-        "LoadedForSession Debug must redact identity_seed"
+        saved_debug.contains("identity_seed: \"[redacted]\""),
+        "LoadedForSession Debug must redact identity_seed: {saved_debug}"
+    );
+    assert!(
+        !saved_debug.contains("777888999"),
+        "LoadedForSession Debug leaked numeric identity_seed: {saved_debug}"
+    );
+    assert!(
+        !saved_debug.contains("sticky0123456789"),
+        "LoadedForSession Debug leaked sticky_session: {saved_debug}"
     );
     let saved_resolved = ResolvedSource {
         opened: super::OpenedSource::SavedIdentity(Box::new(saved_loaded)),
@@ -4161,6 +4180,7 @@ async fn source_identity_and_borrowed_egress_reopen(
     let s1_saved_was_lent = open1.saved_was_lent;
     let s1_direct_was_lent = open1.was_lent.get().is_some();
     let s1_ever_lent = open1.ever_lent();
+    let s1_reopen_err = open1.reopen_failed.get().map(|e| e.code().to_owned());
     let s2_locale = open2.effective_locale.clone();
     let s2_tz = open2.effective_timezone.clone();
     super::update_recorded_source_open(&open1)
@@ -4246,11 +4266,18 @@ async fn source_identity_and_borrowed_egress_reopen(
         "s1_saved_was_lent": s1_saved_was_lent,
         "s1_direct_was_lent": s1_direct_was_lent,
         "s1_ever_lent": s1_ever_lent,
+        "s1_reopen_err": s1_reopen_err,
         "s1_json_locale": s1_json.get("source_locale").cloned().unwrap_or(Value::Null),
         "s1_json_tz": s1_json.get("source_timezone_id").cloned().unwrap_or(Value::Null),
         "s1_json_ua": s1_json.get("source_user_agent").cloned().unwrap_or(Value::Null),
         "s1_json_saved_was_lent": s1_json.get("saved_was_lent").cloned().unwrap_or(Value::Null),
-        "s1_json_sticky": s1_json.get("saved_proxy_sticky_session").cloned().unwrap_or(Value::Null),
+        "s1_json_access_mode": s1_json.get("saved_access_mode").cloned().unwrap_or(Value::Null),
+        "s1_json_browser_family": s1_json.get("saved_browser_family").cloned().unwrap_or(Value::Null),
+        "s1_json_sticky": s1_json
+            .get("saved_proxy_binding")
+            .and_then(|v| v.get("sticky_session"))
+            .cloned()
+            .unwrap_or(Value::Null),
         "s1_json_narrowing_brand": s1_json
             .get("identity_narrowing")
             .and_then(|v| v.get("brand"))
@@ -4278,10 +4305,17 @@ fn source_identity_metadata_and_borrowed_local_address_survive_reopen() {
     assert_eq!(r["s1_saved_was_lent"], json!(true), "{reply}");
     assert_eq!(r["s1_direct_was_lent"], json!(false), "{reply}");
     assert_eq!(r["s1_ever_lent"], json!(true), "{reply}");
+    assert_eq!(
+        r["s1_reopen_err"],
+        json!("saved_identity_mismatch"),
+        "{reply}"
+    );
     assert_eq!(r["s1_json_locale"], json!("ja-JP"), "{reply}");
     assert_eq!(r["s1_json_tz"], json!("Asia/Tokyo"), "{reply}");
     assert_eq!(r["s1_json_ua"], json!("SavedCustomUA/2.0"), "{reply}");
     assert_eq!(r["s1_json_saved_was_lent"], json!(true), "{reply}");
+    assert_eq!(r["s1_json_access_mode"], json!("standard"), "{reply}");
+    assert_eq!(r["s1_json_browser_family"], json!("chromium"), "{reply}");
     assert_eq!(r["s1_json_sticky"], json!("sticky0123456789"), "{reply}");
     assert_eq!(r["s1_json_narrowing_brand"], json!(["chrome"]), "{reply}");
     assert_eq!(r["s2_locale"], json!("es-ES"), "{reply}");
@@ -4296,6 +4330,293 @@ fn source_identity_metadata_and_borrowed_local_address_survive_reopen() {
         json!("local_address_unavailable"),
         "{reply}"
     );
+}
+
+struct ReopenSavedOutcome {
+    err_code: Option<String>,
+    err_field: Option<String>,
+    browser_family: &'static str,
+    access_mode: &'static str,
+    sticky_session: Option<String>,
+    has_proxy: bool,
+    get_cookies_err: Option<String>,
+}
+
+async fn reopen_saved_case(
+    run_id_str: &str,
+    run_settings_json: Value,
+    saved_resolved: &ResolvedSource,
+    seed: u64,
+    context: &CallContext,
+) -> Result<ReopenSavedOutcome, CallError> {
+    let run_id = RunId::parse(run_id_str).unwrap();
+    let (settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(run_settings_json).unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run = started_under(&run_id, context, Some(settings)).await?;
+    let browser = browser_run(&run, context);
+    let recorder = table();
+    recorder
+        .record(
+            &browser,
+            super::SessionRow::opened(1, super::IdentitySeed(seed)),
+            super::RecordedSettings {
+                settings: &super::Values::default(),
+                own_source: None,
+            },
+            saved_resolved,
+            None,
+            context,
+        )
+        .await?;
+    drop(recorder);
+    let resumed = table();
+    resumed.reach(&browser, context).await?;
+    let sid = super::session_id(&run_id, 1);
+    let open = resumed.index.session(&sid).expect("session reopened");
+    let err_code = open.reopen_failed.get().map(|e| e.code().to_owned());
+    let err_field = open
+        .reopen_failed
+        .get()
+        .and_then(|e| e.details())
+        .and_then(|d| d.get("field").and_then(Value::as_str).map(str::to_owned));
+    let browser_family = open.browser_family.as_str();
+    let access_mode = open.access_mode.as_str();
+    let sticky_session = open
+        .proxy
+        .as_deref()
+        .and_then(|p| p.binding().sticky_session);
+    let has_proxy = open.proxy.is_some();
+    drop(open);
+    let get_cookies_err = if err_code.is_some() {
+        resumed
+            .get_cookies(&sid, context)
+            .await
+            .err()
+            .map(|e| e.code().to_owned())
+    } else {
+        None
+    };
+    drop(resumed);
+    let_go(&run).await;
+    Ok(ReopenSavedOutcome {
+        err_code,
+        err_field,
+        browser_family,
+        access_mode,
+        sticky_session,
+        has_proxy,
+        get_cookies_err,
+    })
+}
+
+async fn saved_identity_reopen_bindings(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    use goodfetch_protocol::page::proxy::ProxyKind;
+    use goodfetch_protocol::session_export::SavedProxyBinding;
+
+    let base_id = params["run_id"].as_str().unwrap();
+    let stealth_saved = ResolvedSource {
+        opened: super::OpenedSource::SavedIdentity(Box::new(
+            crate::saved_identity::LoadedForSession {
+                name: "stealth-ff".to_owned(),
+                access_mode: "stealth".to_owned(),
+                browser_family: "firefox".to_owned(),
+                user_agent: None,
+                identity_seed: super::IdentitySeed(111_222_333),
+                locale: Some("en-US".to_owned()),
+                timezone_id: Some("America/New_York".to_owned()),
+                proxy_binding: Some(SavedProxyBinding {
+                    server: Some("http://127.0.0.1:33335".to_owned()),
+                    provider: Some("bright_data".to_owned()),
+                    country: Some("US".to_owned()),
+                    kind: Some(ProxyKind::Residential),
+                    sticky_session: Some("stickytoken12345".to_owned()),
+                }),
+                narrowing: Some(goodfetch_engine::saved_identities::SavedIdentityNarrowing {
+                    os: vec![crate::access_mode::HOST_OS.to_owned()],
+                    device: vec!["desktop".to_owned()],
+                    brand: vec!["chrome".to_owned()],
+                }),
+                machine_binding: None,
+                was_lent: false,
+                carried: crate::cdp::carried::Carried::default(),
+            },
+        )),
+        source_domains: None,
+        login_audit: None,
+        presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
+        reimport_source: Some((
+            SessionSource::SavedIdentity {
+                name: "stealth-ff".to_owned(),
+            },
+            SettingsLayer::Run,
+        )),
+        source_layer: Some(SettingsLayer::Run),
+    };
+    let direct_saved = ResolvedSource {
+        opened: super::OpenedSource::SavedIdentity(Box::new(
+            crate::saved_identity::LoadedForSession {
+                name: "direct-wk".to_owned(),
+                access_mode: "standard".to_owned(),
+                browser_family: "webkit".to_owned(),
+                user_agent: None,
+                identity_seed: super::IdentitySeed(444_555_666),
+                locale: None,
+                timezone_id: None,
+                proxy_binding: None,
+                narrowing: None,
+                machine_binding: None,
+                was_lent: false,
+                carried: crate::cdp::carried::Carried::default(),
+            },
+        )),
+        source_domains: None,
+        login_audit: None,
+        presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
+        reimport_source: Some((
+            SessionSource::SavedIdentity {
+                name: "direct-wk".to_owned(),
+            },
+            SettingsLayer::Run,
+        )),
+        source_layer: Some(SettingsLayer::Run),
+    };
+
+    let matched = reopen_saved_case(
+        &format!("{base_id}-match"),
+        json!({
+            "browser": { "access_mode": "stealth", "headless": true },
+            "stealth": { "fingerprint_method": "basic", "human_input": false },
+            "proxy": { "provider": "bright_data", "kind": "residential", "country": "US" }
+        }),
+        &stealth_saved,
+        111_222_333,
+        &context,
+    )
+    .await?;
+    let mode_override = reopen_saved_case(
+        &format!("{base_id}-mode-override"),
+        json!({
+            "browser": { "access_mode": "standard", "headless": true },
+            "proxy": { "provider": "bright_data", "kind": "residential", "country": "US" }
+        }),
+        &stealth_saved,
+        111_222_333,
+        &context,
+    )
+    .await?;
+    let provider_override = reopen_saved_case(
+        &format!("{base_id}-provider-override"),
+        json!({
+            "browser": { "access_mode": "stealth", "headless": true },
+            "stealth": { "fingerprint_method": "basic", "human_input": false },
+            "proxy": { "provider": "oxylabs", "kind": "residential", "country": "US" }
+        }),
+        &stealth_saved,
+        111_222_333,
+        &context,
+    )
+    .await?;
+    let direct_ok = reopen_saved_case(
+        &format!("{base_id}-direct-ok"),
+        json!({ "browser": { "access_mode": "standard", "headless": true } }),
+        &direct_saved,
+        444_555_666,
+        &context,
+    )
+    .await?;
+    let direct_add_proxy = reopen_saved_case(
+        &format!("{base_id}-direct-add-proxy"),
+        json!({
+            "browser": { "access_mode": "standard", "headless": true },
+            "proxy": { "provider": "bright_data", "kind": "residential", "country": "US" }
+        }),
+        &direct_saved,
+        444_555_666,
+        &context,
+    )
+    .await?;
+
+    Ok(json!({
+        "match_err": matched.err_code,
+        "match_family": matched.browser_family,
+        "match_mode": matched.access_mode,
+        "match_sticky": matched.sticky_session,
+        "mode_err": mode_override.err_code,
+        "mode_field": mode_override.err_field,
+        "mode_has_proxy": mode_override.has_proxy,
+        "mode_get_err": mode_override.get_cookies_err,
+        "provider_err": provider_override.err_code,
+        "provider_field": provider_override.err_field,
+        "provider_has_proxy": provider_override.has_proxy,
+        "direct_ok_err": direct_ok.err_code,
+        "direct_ok_family": direct_ok.browser_family,
+        "direct_add_proxy_err": direct_add_proxy.err_code,
+        "direct_add_proxy_has_proxy": direct_add_proxy.has_proxy,
+    }))
+}
+
+#[test]
+fn saved_identity_reopen_enforces_bindings_sticky_scope_and_browser_family() {
+    let env = TestEnv::new();
+    let version = ProductVersion::parse("1.4.0").unwrap();
+    let files =
+        goodfetch_engine::settings::SettingsFiles::of(&Home::new(env.home().to_owned()), &version);
+    std::fs::create_dir_all(files.user_configuration().parent().unwrap()).unwrap();
+    std::fs::write(
+        files.user_configuration(),
+        "version = \"0.1\"\n\n\
+         [settings.proxy.providers.bright_data]\n\
+         username = \"brduser\"\n\
+         endpoint = \"http://127.0.0.1:33335\"\n\
+         [settings.proxy.providers.oxylabs]\n\
+         username = \"oxyuser\"\n\
+         endpoint = \"http://127.0.0.1:7777\"\n",
+    )
+    .unwrap();
+    let reply = call(
+        &env,
+        "test.saved_identity_reopen_bindings",
+        json!({ "run_id": "saved-reopen-bindings" }),
+    );
+    let r = &reply["result"];
+    assert_eq!(r["match_err"], Value::Null, "{reply}");
+    assert_eq!(r["match_family"], json!("firefox"), "{reply}");
+    assert_eq!(r["match_mode"], json!("stealth"), "{reply}");
+    assert_eq!(r["match_sticky"], json!("stickytoken12345"), "{reply}");
+    assert_eq!(r["mode_err"], json!("saved_identity_mismatch"), "{reply}");
+    assert_eq!(r["mode_field"], json!("access_mode"), "{reply}");
+    assert_eq!(r["mode_has_proxy"], json!(false), "{reply}");
+    assert_eq!(
+        r["mode_get_err"],
+        json!("saved_identity_mismatch"),
+        "{reply}"
+    );
+    assert_eq!(
+        r["provider_err"],
+        json!("saved_identity_mismatch"),
+        "{reply}"
+    );
+    assert_eq!(r["provider_field"], json!("proxy"), "{reply}");
+    assert_eq!(r["provider_has_proxy"], json!(false), "{reply}");
+    assert_eq!(r["direct_ok_err"], Value::Null, "{reply}");
+    assert_eq!(r["direct_ok_family"], json!("webkit"), "{reply}");
+    assert_eq!(
+        r["direct_add_proxy_err"],
+        json!("saved_identity_mismatch"),
+        "{reply}"
+    );
+    assert_eq!(r["direct_add_proxy_has_proxy"], json!(false), "{reply}");
 }
 
 fn borrowed_resolved_for(url: &str, exclusive: bool) -> ResolvedSource {

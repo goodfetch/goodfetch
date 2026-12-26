@@ -5,22 +5,21 @@
 //! XML DTD/XXE declarations, path traversal, and zip bombs, and never
 //! executes scripts/embedded objects or follows `xlink:href` links.
 
-use std::io::Cursor;
-
+use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
-use quick_xml::{Reader, XmlVersion};
-use zip::ZipArchive;
 
+use crate::bounded_io::zip_xml::{
+    BoundedZipPackage, attr_local, push_xml_ref, read_package_metadata,
+    reject_opendocument_encryption,
+};
 use crate::bounded_io::{
-    ExpansionBudget, decode_xml_bounded, limit_exceeded_error, unreadable_document_error,
-    xml_local_name,
+    ExpansionBudget, limit_exceeded_error, unreadable_document_error, xml_local_name,
 };
 use crate::convert_error::ConvertError;
 
 use super::render::{
-    MAX_TABLE_NESTING, MAX_TOTAL_TABLE_CELLS, WordDocumentBuilder, XmlParagraph, XmlTable,
-    enter_xml_depth, index_zip_entries, parse_dc_metadata_xml, push_xml_general_ref,
-    read_zip_member_bounded,
+    MAX_TABLE_NESTING, MAX_TOTAL_TABLE_CELLS, MAX_WORD_XML_EVENTS, MAX_XML_DEPTH,
+    WordDocumentBuilder, XmlParagraph, XmlTable, enter_xml_depth,
 };
 use super::{ODT_CONTENT_TYPE, ParsedWordDocument};
 
@@ -32,19 +31,10 @@ pub(super) fn parse_odt(
     bytes: &[u8],
     budget: &mut ExpansionBudget,
 ) -> Result<ParsedWordDocument, ConvertError> {
-    let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|err| {
-        unreadable_document_error(format!("ODT archive could not be opened: {err}"))
-    })?;
-    let entries = index_zip_entries(&mut archive, budget, "ODT")?;
+    let mut package = BoundedZipPackage::open(bytes, budget)?;
+    reject_opendocument_encryption(&mut package, budget, MAX_WORD_XML_EVENTS, MAX_XML_DEPTH)?;
 
-    if let Some(&manifest_idx) = entries.get("META-INF/manifest.xml") {
-        let manifest_bytes = read_zip_member_bounded(&mut archive, manifest_idx, budget, "ODT")?;
-        let manifest_xml = decode_xml_bounded(&manifest_bytes)?;
-        reject_encrypted_manifest(&manifest_xml.text)?;
-    }
-
-    if let Some(&mime_idx) = entries.get("mimetype") {
-        let mime_bytes = read_zip_member_bounded(&mut archive, mime_idx, budget, "ODT")?;
+    if let Some(mime_bytes) = package.read_part_bytes("mimetype", budget)? {
         let mime_str = std::str::from_utf8(&mime_bytes).map_err(|_| {
             unreadable_document_error("ODT `mimetype` member is not valid UTF-8".to_owned())
         })?;
@@ -56,22 +46,28 @@ pub(super) fn parse_odt(
         }
     }
 
-    let Some(&content_idx) = entries.get("content.xml") else {
+    if !package.contains("content.xml")? {
         return Err(unreadable_document_error(
             "ODT archive is missing required `content.xml`".to_owned(),
         ));
-    };
+    }
 
     let mut builder = WordDocumentBuilder::new(ODT_CONTENT_TYPE, budget);
 
-    if let Some(&meta_idx) = entries.get("meta.xml") {
-        let meta_bytes = read_zip_member_bounded(&mut archive, meta_idx, budget, "ODT")?;
-        let meta_xml = decode_xml_bounded(&meta_bytes)?;
-        parse_odt_meta(&meta_xml.text, &mut builder)?;
-    }
+    let metadata = read_package_metadata(
+        &mut package,
+        "meta.xml",
+        budget,
+        MAX_WORD_XML_EVENTS,
+        MAX_XML_DEPTH,
+    )?;
+    builder.apply_metadata(metadata);
 
-    let content_bytes = read_zip_member_bounded(&mut archive, content_idx, budget, "ODT")?;
-    let content_xml = decode_xml_bounded(&content_bytes)?;
+    let content_xml = package
+        .read_xml_decoded("content.xml", budget)?
+        .ok_or_else(|| {
+            unreadable_document_error("ODT archive is missing required `content.xml`".to_owned())
+        })?;
     builder.set_encoding(
         content_xml.resolved.encoding.name(),
         content_xml.encoding_source(),
@@ -79,55 +75,6 @@ pub(super) fn parse_odt(
     parse_odt_content(&content_xml.text, &mut builder)?;
 
     Ok(builder.finish())
-}
-
-fn reject_encrypted_manifest(xml: &str) -> Result<(), ConvertError> {
-    let mut reader = Reader::from_str(xml);
-    let mut depth = 0usize;
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(ref e)) => {
-                enter_xml_depth(&mut depth)?;
-                if xml_local_name(e.name().as_ref()) == b"encryption-data" {
-                    return Err(unreadable_document_error(
-                        "ODT document is encrypted and cannot be read without a key".to_owned(),
-                    ));
-                }
-            }
-            Ok(Event::Empty(ref e)) => {
-                if xml_local_name(e.name().as_ref()) == b"encryption-data" {
-                    return Err(unreadable_document_error(
-                        "ODT document is encrypted and cannot be read without a key".to_owned(),
-                    ));
-                }
-            }
-            Ok(Event::End(_)) => depth = depth.saturating_sub(1),
-            Ok(Event::Eof) => break,
-            Ok(_) => {}
-            Err(err) => {
-                return Err(unreadable_document_error(format!(
-                    "ODT `META-INF/manifest.xml` is malformed XML: {err}"
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn parse_odt_meta(xml: &str, builder: &mut WordDocumentBuilder) -> Result<(), ConvertError> {
-    parse_dc_metadata_xml(
-        xml,
-        "ODT `meta.xml`",
-        |local| match local {
-            b"title" => Some("title"),
-            b"description" => Some("description"),
-            b"creator" | b"initial-creator" => Some("author"),
-            b"subject" => Some("subject"),
-            b"language" => Some("language"),
-            _ => None,
-        },
-        builder,
-    )
 }
 
 #[derive(Default)]
@@ -396,7 +343,7 @@ fn parse_odt_content(xml: &str, builder: &mut WordDocumentBuilder) -> Result<(),
             }
             Ok(Event::GeneralRef(ref r)) => {
                 if state.skip_depth.is_none() && state.paragraph_depth.is_some() {
-                    push_xml_general_ref(&mut state.paragraph.text, r)?;
+                    push_xml_ref(&mut state.paragraph.text, r)?;
                 }
             }
             Ok(Event::End(ref e)) => state.handle_end(e.name().as_ref())?,
@@ -441,19 +388,5 @@ fn parse_usize_attr(
     elem: &BytesStart<'_>,
     expected_local: &[u8],
 ) -> Result<Option<usize>, ConvertError> {
-    for attr in elem.attributes() {
-        let attr = attr
-            .map_err(|err| unreadable_document_error(format!("ODT XML attribute error: {err}")))?;
-        if xml_local_name(attr.key.as_ref()) == expected_local {
-            let val = attr
-                .normalized_value(XmlVersion::Implicit1_0)
-                .map_err(|err| {
-                    unreadable_document_error(format!("ODT XML attribute value error: {err}"))
-                })?;
-            if let Ok(parsed) = val.trim().parse::<usize>() {
-                return Ok(Some(parsed));
-            }
-        }
-    }
-    Ok(None)
+    Ok(attr_local(elem, expected_local)?.and_then(|val| val.trim().parse::<usize>().ok()))
 }

@@ -8,11 +8,11 @@ use cfb::{CompoundFile, OpenOptions};
 use encoding_rs::Encoding;
 use goodfetch_encoding::sniff;
 
-use super::cfb_preflight::preflight_cfb;
 use super::{
     AttachmentDisposition, AttachmentOutcome, AttachmentRefusalReason, MailAttachment,
     MessageHeaders, ParsedMessage, format_attachment_origin,
 };
+use crate::bounded_io::cfb::{CfbPreflightPolicy, preflight_cfb};
 use crate::bounded_io::{
     ExpansionBudget, decode_text_bytes, decode_text_bytes_for, limit_exceeded_error, read_bounded,
     sanitize_archive_path, unreadable_document_error,
@@ -43,7 +43,10 @@ pub(super) fn parse_msg_message(
     forced_encoding: Option<&'static Encoding>,
     budget: &mut ExpansionBudget,
 ) -> Result<ParsedMessage, ConvertError> {
-    preflight_cfb(bytes, budget.limits().max_entries)?;
+    preflight_cfb(
+        bytes,
+        CfbPreflightPolicy::strict(budget.limits().max_entries),
+    )?;
 
     let mut comp = OpenOptions::new()
         .max_buffer_size(CFB_STREAM_BUFFER_CAP)

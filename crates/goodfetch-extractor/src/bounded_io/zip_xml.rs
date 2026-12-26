@@ -1,10 +1,13 @@
-//! Shared bounded ZIP container and strict XML helpers for OOXML (`.xlsx`,
-//! `.pptx`) and `OpenDocument` (`.ods`, `.odp`) parsers (spec #4755, #4855).
+//! Shared bounded ZIP container, strict XML event/depth/entity guards, OOXML
+//! relationship resolution, `OpenDocument` encryption refusal, and Dublin Core
+//! metadata extraction for `.xlsx`, `.pptx`, `.ods`, `.odp`, `.docx`, `.odt`,
+//! and `.epub` parsers (spec #4755, #4854, #4855, #4859).
 //!
-//! Enforces a single [`ExpansionBudget`] across every required package part,
-//! sanitizes every archive path via [`sanitize_archive_path`], rejects
-//! `<!DOCTYPE` / `<!ENTITY` via [`reject_xml_dtd_or_entity`], and refuses
-//! encrypted containers and external relationships without network or disk I/O.
+//! Enforces a single [`ExpansionBudget`] across every inspected entry and
+//! decompressed part, sanitizes every archive path via [`sanitize_archive_path`],
+//! rejects encrypted ZIP entries upfront, rejects `<!DOCTYPE` / `<!ENTITY` via
+//! [`reject_xml_dtd_or_entity`], and refuses external relationships without
+//! network or disk I/O.
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
@@ -20,8 +23,8 @@ use crate::bounded_io::cfb::CFB_MAGIC;
 #[cfg(doc)]
 use crate::bounded_io::reject_xml_dtd_or_entity;
 use crate::bounded_io::{
-    ExpansionBudget, decode_xml_bounded, limit_exceeded_error, read_bounded, sanitize_archive_path,
-    unreadable_document_error,
+    DecodedText, ExpansionBudget, decode_xml_bounded, limit_exceeded_error, read_bounded,
+    sanitize_archive_path, unreadable_document_error,
 };
 use crate::convert_error::ConvertError;
 use crate::whitespace::collapsed;
@@ -30,23 +33,27 @@ use crate::whitespace::collapsed;
 const MAX_OPENDOCUMENT_SPACE_REPEAT: usize = 1_024;
 
 /// Bounded, read-only ZIP package over caller-supplied bytes.
-pub(super) struct BoundedZipPackage<'a> {
+pub(crate) struct BoundedZipPackage<'a> {
     archive: ZipArchive<Cursor<&'a [u8]>>,
     exact_index: BTreeMap<String, usize>,
     lower_index: BTreeMap<String, usize>,
 }
 
 impl<'a> BoundedZipPackage<'a> {
-    /// Opens a ZIP-based Office/OpenDocument package and validates every entry
-    /// path against path traversal and `budget.limits().max_entries`.
-    pub(super) fn open(bytes: &'a [u8], budget: &ExpansionBudget) -> Result<Self, ConvertError> {
+    /// Opens a ZIP-based container, charging every central-directory entry
+    /// against `budget`, rejecting ZIP-encrypted entries upfront, and
+    /// sanitizing every entry path against traversal.
+    pub(crate) fn open(
+        bytes: &'a [u8],
+        budget: &mut ExpansionBudget,
+    ) -> Result<Self, ConvertError> {
         if bytes.starts_with(CFB_MAGIC) {
             return Err(unreadable_document_error(
                 "document is wrapped in an encrypted or legacy OLE2 container and cannot be read without a password".to_owned(),
             ));
         }
 
-        let archive = ZipArchive::new(Cursor::new(bytes)).map_err(map_zip_error)?;
+        let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(map_zip_error)?;
         let count = archive.len();
         if count > budget.limits().max_entries {
             return Err(limit_exceeded_error(format!(
@@ -59,23 +66,29 @@ impl<'a> BoundedZipPackage<'a> {
         let mut lower_index = BTreeMap::new();
 
         for idx in 0..count {
-            let raw_name = match archive.name_for_index(idx) {
-                Some(Ok(name)) => name,
-                Some(Err(err)) => return Err(map_zip_error(err)),
-                None => {
-                    return Err(unreadable_document_error(format!(
-                        "ZIP package entry at index {idx} has no readable name"
-                    )));
-                }
-            };
+            budget.reserve_entry()?;
+            let entry = archive.by_index_raw(idx).map_err(map_zip_error)?;
+            let raw_name = entry.name().map_err(map_zip_error)?.into_owned();
+            if entry.encrypted() {
+                return Err(unreadable_document_error(format!(
+                    "ZIP package member `{raw_name}` is encrypted and cannot be read without a password"
+                )));
+            }
+            let is_dir = entry.is_dir() || raw_name.ends_with('/') || raw_name.ends_with('\\');
+            drop(entry);
 
-            let is_dir = raw_name.ends_with('/') || raw_name.ends_with('\\');
-            let trimmed = raw_name.trim_end_matches(['/', '\\']);
-            let normalized = sanitize_archive_path(trimmed)?;
             if is_dir {
+                if raw_name.starts_with(['/', '\\']) {
+                    let _ = sanitize_archive_path(&raw_name)?;
+                }
+                let trimmed = raw_name.trim_end_matches(['/', '\\']);
+                if !trimmed.is_empty() {
+                    let _ = sanitize_archive_path(trimmed)?;
+                }
                 continue;
             }
 
+            let normalized = sanitize_archive_path(&raw_name)?;
             let lower = normalized.to_ascii_lowercase();
             exact_index.entry(normalized).or_insert(idx);
             lower_index.entry(lower).or_insert(idx);
@@ -88,22 +101,31 @@ impl<'a> BoundedZipPackage<'a> {
         })
     }
 
+    fn lookup_index(&self, normalized: &str) -> Option<usize> {
+        self.exact_index
+            .get(normalized)
+            .or_else(|| self.lower_index.get(&normalized.to_ascii_lowercase()))
+            .copied()
+    }
+
+    /// Returns whether the package holds a member at `path` (matching exact
+    /// normalized path first, then ASCII case-insensitively).
+    pub(crate) fn contains(&self, path: &str) -> Result<bool, ConvertError> {
+        let normalized = sanitize_archive_path(path)?;
+        Ok(self.lookup_index(&normalized).is_some())
+    }
+
     /// Reads raw bytes for `path` (if present in the package) under `budget`.
-    pub(super) fn read_part_bytes(
+    pub(crate) fn read_part_bytes(
         &mut self,
         path: &str,
         budget: &mut ExpansionBudget,
     ) -> Result<Option<Vec<u8>>, ConvertError> {
         let normalized = sanitize_archive_path(path)?;
-        let Some(&idx) = self
-            .exact_index
-            .get(&normalized)
-            .or_else(|| self.lower_index.get(&normalized.to_ascii_lowercase()))
-        else {
+        let Some(idx) = self.lookup_index(&normalized) else {
             return Ok(None);
         };
 
-        budget.reserve_entry()?;
         let entry = self.archive.by_index(idx).map_err(map_zip_error)?;
         if entry.encrypted() {
             return Err(unreadable_document_error(format!(
@@ -116,22 +138,37 @@ impl<'a> BoundedZipPackage<'a> {
     }
 
     /// Reads an XML member under `budget`, rejecting any `<!DOCTYPE` or
-    /// `<!ENTITY` declaration before decoding text strictly per ADR 0119.
-    pub(super) fn read_xml_part(
+    /// `<!ENTITY` declaration before decoding text strictly per ADR 0119 and
+    /// preserving resolved encoding metadata.
+    pub(crate) fn read_xml_decoded(
+        &mut self,
+        path: &str,
+        budget: &mut ExpansionBudget,
+    ) -> Result<Option<DecodedText>, ConvertError> {
+        let Some(raw) = self.read_part_bytes(path, budget)? else {
+            return Ok(None);
+        };
+        Ok(Some(decode_xml_bounded(&raw)?))
+    }
+
+    /// Reads an XML member's decoded UTF-8 text under `budget`.
+    pub(crate) fn read_xml_part(
         &mut self,
         path: &str,
         budget: &mut ExpansionBudget,
     ) -> Result<Option<String>, ConvertError> {
-        let Some(raw) = self.read_part_bytes(path, budget)? else {
-            return Ok(None);
-        };
-        Ok(Some(decode_xml_bounded(&raw)?.text))
+        Ok(self
+            .read_xml_decoded(path, budget)?
+            .map(|decoded| decoded.text))
     }
 }
 
 fn map_zip_error(err: ZipError) -> ConvertError {
     match err {
-        ZipError::UnsupportedArchive(msg) if msg.to_ascii_lowercase().contains("password") => {
+        ZipError::UnsupportedArchive(msg)
+            if msg.to_ascii_lowercase().contains("password")
+                || msg.to_ascii_lowercase().contains("encrypt") =>
+        {
             unreadable_document_error(
                 "ZIP package contains an encrypted member that cannot be read without a password"
                     .to_owned(),
@@ -142,7 +179,7 @@ fn map_zip_error(err: ZipError) -> ConvertError {
 }
 
 /// Strict XML event and nesting-depth guard enforcing `O(N)` scanning bounds.
-pub(super) struct XmlGuard {
+pub(crate) struct XmlGuard {
     events_seen: usize,
     max_events: usize,
     depth: usize,
@@ -151,7 +188,7 @@ pub(super) struct XmlGuard {
 
 impl XmlGuard {
     /// Creates a new guard with the configured event and nesting-depth ceilings.
-    pub(super) const fn new(max_events: usize, max_depth: usize) -> Self {
+    pub(crate) const fn new(max_events: usize, max_depth: usize) -> Self {
         Self {
             events_seen: 0,
             max_events,
@@ -161,7 +198,7 @@ impl XmlGuard {
     }
 
     /// Charges one XML event against `max_events`.
-    pub(super) fn tick(&mut self) -> Result<(), ConvertError> {
+    pub(crate) fn tick(&mut self) -> Result<(), ConvertError> {
         self.events_seen = self.events_seen.saturating_add(1);
         if self.events_seen > self.max_events {
             return Err(limit_exceeded_error(format!(
@@ -173,7 +210,7 @@ impl XmlGuard {
     }
 
     /// Enters one XML element nesting level.
-    pub(super) fn enter(&mut self) -> Result<(), ConvertError> {
+    pub(crate) fn enter(&mut self) -> Result<(), ConvertError> {
         self.depth = self.depth.saturating_add(1);
         if self.depth > self.max_depth {
             return Err(limit_exceeded_error(format!(
@@ -185,13 +222,13 @@ impl XmlGuard {
     }
 
     /// Leaves one XML element nesting level.
-    pub(super) fn leave(&mut self) {
+    pub(crate) fn leave(&mut self) {
         self.depth = self.depth.saturating_sub(1);
     }
 }
 
 /// Builds a strict `quick_xml::Reader` over decoded XML text.
-pub(super) fn xml_reader(xml: &str) -> Reader<&[u8]> {
+pub(crate) fn xml_reader(xml: &str) -> Reader<&[u8]> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().check_end_names = true;
     reader
@@ -199,7 +236,7 @@ pub(super) fn xml_reader(xml: &str) -> Reader<&[u8]> {
 
 /// Reads the next XML event while charging `guard` and mapping malformed XML
 /// to [`ConvertError::Invalid`] (`UnreadableDocument`).
-pub(super) fn next_xml_event<'a>(
+pub(crate) fn next_xml_event<'a>(
     reader: &mut Reader<&'a [u8]>,
     guard: &mut XmlGuard,
 ) -> Result<Event<'a>, ConvertError> {
@@ -221,13 +258,14 @@ pub(super) fn next_xml_event<'a>(
 }
 
 /// Resolves an XML general or character reference (`&amp;`, `&#10;`, etc.)
-/// without permitting custom/external entities.
-pub(super) fn decode_xml_ref(reference: &BytesRef<'_>) -> Result<String, ConvertError> {
+/// directly into `out` without permitting custom/external entities.
+pub(crate) fn push_xml_ref(out: &mut String, reference: &BytesRef<'_>) -> Result<(), ConvertError> {
     if let Some(ch) = reference
         .resolve_char_ref()
         .map_err(|err| unreadable_document_error(format!("invalid XML character ref: {err}")))?
     {
-        return Ok(ch.to_string());
+        out.push(ch);
+        return Ok(());
     }
     let name = reference
         .decode()
@@ -237,11 +275,12 @@ pub(super) fn decode_xml_ref(reference: &BytesRef<'_>) -> Result<String, Convert
             "XML document uses disallowed or undeclared entity `&{name};`"
         ))
     })?;
-    Ok(resolved.to_owned())
+    out.push_str(resolved);
+    Ok(())
 }
 
 /// Appends decoded XML text, CDATA, or predefined/character entity reference to `out`.
-pub(super) fn append_xml_text_event(
+pub(crate) fn append_xml_text_event(
     event: &Event<'_>,
     out: &mut String,
 ) -> Result<bool, ConvertError> {
@@ -261,7 +300,7 @@ pub(super) fn append_xml_text_event(
             Ok(true)
         }
         Event::GeneralRef(reference) => {
-            out.push_str(&decode_xml_ref(reference)?);
+            push_xml_ref(out, reference)?;
             Ok(true)
         }
         _ => Ok(false),
@@ -288,7 +327,7 @@ fn attr_matching(
 }
 
 /// Returns the first attribute whose local name equals `local`.
-pub(super) fn attr_local(
+pub(crate) fn attr_local(
     element: &BytesStart<'_>,
     local: &[u8],
 ) -> Result<Option<String>, ConvertError> {
@@ -297,7 +336,7 @@ pub(super) fn attr_local(
 
 /// Resolves an OOXML relationship identifier attribute (`r:id`, or any
 /// namespace-prefixed `*:id`, lazily falling back to unprefixed `id`).
-pub(super) fn attr_rel_id(element: &BytesStart<'_>) -> Result<Option<String>, ConvertError> {
+pub(crate) fn attr_rel_id(element: &BytesStart<'_>) -> Result<Option<String>, ConvertError> {
     attr_matching(element, |key| key.as_ref() == b"r:id")?
         .map_or_else(
             || {
@@ -312,7 +351,7 @@ pub(super) fn attr_rel_id(element: &BytesStart<'_>) -> Result<Option<String>, Co
 
 /// Expands an `OpenDocument` `<text:s text:c="N"/>` element into `out` under a
 /// strict space-repeat cap.
-pub(super) fn append_opendocument_spaces(
+pub(crate) fn append_opendocument_spaces(
     e: &BytesStart<'_>,
     out: &mut String,
 ) -> Result<(), ConvertError> {
@@ -335,18 +374,18 @@ pub(super) fn append_opendocument_spaces(
 
 /// A sanitized internal OOXML relationship entry from a `.rels` part.
 #[derive(Clone, Debug)]
-pub(super) struct OoxmlRel {
+pub(crate) struct OoxmlRel {
     /// Relationship identifier (`r:id`, e.g., `rId1`).
-    pub(super) id: String,
+    pub(crate) id: String,
     /// Relationship type URI.
-    pub(super) rel_type: String,
+    pub(crate) rel_type: String,
     /// Sanitized package-relative target path (never external).
-    pub(super) target: String,
+    pub(crate) target: String,
 }
 
 /// Parses an OOXML `.rels` XML document, resolving internal targets relative to
 /// `owner_part` and dropping any `TargetMode="External"` relationships.
-pub(super) fn parse_ooxml_relationships(
+pub(crate) fn parse_ooxml_relationships(
     xml: &str,
     owner_part: &str,
     max_events: usize,
@@ -411,7 +450,7 @@ fn looks_like_external_uri(target: &str) -> bool {
 /// example `owner_part = "ppt/slides/slide1.xml"`, `raw_target =
 /// "../notesSlides/notesSlide1.xml"` -> `"ppt/notesSlides/notesSlide1.xml"`),
 /// rejecting package-root escapes, drive prefixes, and NUL bytes.
-pub(super) fn resolve_ooxml_target(
+pub(crate) fn resolve_ooxml_target(
     owner_part: &str,
     raw_target: &str,
 ) -> Result<String, ConvertError> {
@@ -458,7 +497,7 @@ pub(super) fn resolve_ooxml_target(
 
 /// Checks `OpenDocument` `META-INF/manifest.xml` (when present) and refuses
 /// encrypted `OpenDocument` archives cleanly.
-pub(super) fn reject_opendocument_encryption(
+pub(crate) fn reject_opendocument_encryption(
     package: &mut BoundedZipPackage<'_>,
     budget: &mut ExpansionBudget,
     max_events: usize,
@@ -488,7 +527,7 @@ pub(super) fn reject_opendocument_encryption(
 
 /// Extracts optional Dublin Core metadata from OOXML `docProps/core.xml` or
 /// `OpenDocument` `meta.xml` under `budget`.
-pub(super) fn read_package_metadata(
+pub(crate) fn read_package_metadata(
     package: &mut BoundedZipPackage<'_>,
     path: &str,
     budget: &mut ExpansionBudget,
@@ -501,7 +540,8 @@ pub(super) fn read_package_metadata(
     parse_dc_metadata_xml(&xml, max_events, max_depth)
 }
 
-fn parse_dc_metadata_xml(
+/// Parses Dublin Core / Office metadata XML (`docProps/core.xml` or `meta.xml`).
+pub(crate) fn parse_dc_metadata_xml(
     xml: &str,
     max_events: usize,
     max_depth: usize,

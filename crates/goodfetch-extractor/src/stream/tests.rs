@@ -11,7 +11,8 @@ use goodfetch_counted_work::{CountedWork, Row};
 use proptest::prelude::*;
 use rstest::rstest;
 
-use super::{DIFF_SELECTORS as SELECTORS, Query, StreamSelector, Streamed, Streaming, on_the_tree};
+use super::differential::{DIFF_SELECTORS as SELECTORS, on_the_tree};
+use super::{Query, StreamSelector, Streamed, Streaming};
 
 /// What a pass reads of `html` for `selector` alone.
 fn streamed(html: &str, selector: &str) -> Option<Vec<Streamed>> {

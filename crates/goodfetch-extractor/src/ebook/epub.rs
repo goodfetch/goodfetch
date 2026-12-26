@@ -2,30 +2,25 @@
 //! DRM/encryption refusal, and strict spine-order chapter extraction
 //! (spec #4755, #4859).
 
-use std::collections::BTreeMap;
-use std::io::Cursor;
-
 use goodfetch_protocol::convert::{
     DocumentOmission, DocumentOmissionReason, DocumentPageStatus, DocumentTextStatus,
 };
-use zip::ZipArchive;
-use zip::result::ZipError;
 
 use super::opf::{ParsedOpf, parse_container_rootfile, parse_opf_document};
 use super::path::{archive_parent_dir, preflight_xhtml_chapter, resolve_container_rootfile_path};
 use super::xhtml::extract_xhtml_chapter;
 use super::{EPUB_CONTENT_TYPE, MAX_EBOOK_OUTPUT_BYTES, ParsedEbook, ParsedEbookChapter};
+use crate::bounded_io::zip_xml::BoundedZipPackage;
 use crate::bounded_io::{
     ExpansionBudget, decode_text_bytes_for, decode_xml_bounded, decode_xml_bounded_for,
-    limit_exceeded_error, read_bounded, reject_xml_dtd_or_entity, sanitize_archive_path,
-    unreadable_document_error,
+    limit_exceeded_error, reject_xml_dtd_or_entity, unreadable_document_error,
 };
 use crate::convert_error::ConvertError;
 
 const CONTAINER_PATH: &str = "META-INF/container.xml";
-const ENCRYPTION_PATH_LOWER: &str = "meta-inf/encryption.xml";
-const RIGHTS_PATH_LOWER: &str = "meta-inf/rights.xml";
-const MIMETYPE_PATH_LOWER: &str = "mimetype";
+const ENCRYPTION_PATH: &str = "META-INF/encryption.xml";
+const RIGHTS_PATH: &str = "META-INF/rights.xml";
+const MIMETYPE_PATH: &str = "mimetype";
 
 /// Parses an EPUB 2 or EPUB 3 archive using a caller-supplied shared
 /// [`ExpansionBudget`] across `mimetype`, `META-INF/container.xml`, the OPF
@@ -36,43 +31,34 @@ pub(super) fn parse_epub_with_budget(
 ) -> Result<ParsedEbook, ConvertError> {
     let mut depth_guard = budget.enter_depth()?;
     let limits = depth_guard.limits();
-    let mut archive =
-        ZipArchive::new(Cursor::new(bytes)).map_err(|err| map_zip_open_error(&err))?;
-
-    if archive.len() > limits.max_entries {
-        return Err(limit_exceeded_error(format!(
-            "EPUB archive entry count ({}) exceeded limit ({})",
-            archive.len(),
-            limits.max_entries
-        )));
-    }
-
-    let index = build_archive_index(&mut archive, &mut depth_guard)?;
+    let mut package = BoundedZipPackage::open(bytes, &mut depth_guard)?;
 
     // Refuse DRM-protected or encrypted/obfuscated EPUB packages explicitly.
-    reject_drm_or_encryption(&mut archive, &index, &mut depth_guard)?;
+    reject_drm_or_encryption(&mut package, &mut depth_guard)?;
 
     // Validate optional `mimetype` member when present.
-    validate_optional_mimetype(&mut archive, &index, &mut depth_guard)?;
+    validate_optional_mimetype(&mut package, &mut depth_guard)?;
 
     // Locate and parse `META-INF/container.xml`.
-    let container_idx = find_entry_ci(&index, CONTAINER_PATH).ok_or_else(|| {
-        unreadable_document_error(
-            "EPUB archive is missing required `META-INF/container.xml`".to_owned(),
-        )
-    })?;
-    let container_bytes = read_zip_member(&mut archive, container_idx, &mut depth_guard)?;
+    let container_bytes = package
+        .read_part_bytes(CONTAINER_PATH, &mut depth_guard)?
+        .ok_or_else(|| {
+            unreadable_document_error(
+                "EPUB archive is missing required `META-INF/container.xml`".to_owned(),
+            )
+        })?;
     let container_decoded = decode_xml_bounded(&container_bytes)?;
     let raw_rootfile = parse_container_rootfile(&container_decoded.text)?;
     let opf_path = resolve_container_rootfile_path(&raw_rootfile)?;
 
     // Read and parse OPF package document.
-    let opf_idx = find_entry_exact_or_ci(&index, &opf_path).ok_or_else(|| {
-        unreadable_document_error(format!(
-            "EPUB OPF package `{opf_path}` referenced by container.xml is missing from archive"
-        ))
-    })?;
-    let opf_bytes = read_zip_member(&mut archive, opf_idx, &mut depth_guard)?;
+    let opf_bytes = package
+        .read_part_bytes(&opf_path, &mut depth_guard)?
+        .ok_or_else(|| {
+            unreadable_document_error(format!(
+                "EPUB OPF package `{opf_path}` referenced by container.xml is missing from archive"
+            ))
+        })?;
     let opf_decoded = decode_xml_bounded_for(&opf_bytes, "application/oebps-package+xml")?;
     let opf_dir = archive_parent_dir(&opf_path);
     let opf = parse_opf_document(&opf_decoded.text, opf_dir, limits.max_entries)?;
@@ -83,46 +69,19 @@ pub(super) fn parse_epub_with_budget(
         ));
     }
 
-    extract_spine_chapters(&mut archive, &index, opf, &mut depth_guard)
-}
-
-fn build_archive_index(
-    archive: &mut ZipArchive<Cursor<&[u8]>>,
-    budget: &mut ExpansionBudget,
-) -> Result<BTreeMap<String, usize>, ConvertError> {
-    let mut index = BTreeMap::new();
-    for i in 0..archive.len() {
-        budget.reserve_entry()?;
-        let entry = archive.by_index_raw(i).map_err(map_zip_member_error)?;
-        let raw_name = entry.name().map_err(map_zip_member_error)?.into_owned();
-        let is_dir = entry.is_dir();
-        drop(entry);
-
-        if is_dir {
-            let trimmed = raw_name.trim_end_matches(['/', '\\']);
-            if !trimmed.is_empty() {
-                let _ = sanitize_archive_path(trimmed)?;
-            }
-            continue;
-        }
-        let clean = sanitize_archive_path(&raw_name)?;
-        index.entry(clean).or_insert(i);
-    }
-    Ok(index)
+    extract_spine_chapters(&mut package, opf, &mut depth_guard)
 }
 
 fn reject_drm_or_encryption(
-    archive: &mut ZipArchive<Cursor<&[u8]>>,
-    index: &BTreeMap<String, usize>,
+    package: &mut BoundedZipPackage<'_>,
     budget: &mut ExpansionBudget,
 ) -> Result<(), ConvertError> {
-    if find_entry_ci(index, RIGHTS_PATH_LOWER).is_some() {
+    if package.contains(RIGHTS_PATH)? {
         return Err(unreadable_document_error(
             "EPUB is DRM-protected (`META-INF/rights.xml` present) and cannot be read".to_owned(),
         ));
     }
-    if let Some(enc_idx) = find_entry_ci(index, ENCRYPTION_PATH_LOWER) {
-        let enc_bytes = read_zip_member(archive, enc_idx, budget)?;
+    if let Some(enc_bytes) = package.read_part_bytes(ENCRYPTION_PATH, budget)? {
         reject_xml_dtd_or_entity(&enc_bytes)?;
         return Err(unreadable_document_error(
             "EPUB contains encrypted or obfuscated content (`META-INF/encryption.xml` present) and cannot be read without decryption".to_owned(),
@@ -132,14 +91,12 @@ fn reject_drm_or_encryption(
 }
 
 fn validate_optional_mimetype(
-    archive: &mut ZipArchive<Cursor<&[u8]>>,
-    index: &BTreeMap<String, usize>,
+    package: &mut BoundedZipPackage<'_>,
     budget: &mut ExpansionBudget,
 ) -> Result<(), ConvertError> {
-    let Some(idx) = find_entry_ci(index, MIMETYPE_PATH_LOWER) else {
+    let Some(bytes) = package.read_part_bytes(MIMETYPE_PATH, budget)? else {
         return Ok(());
     };
-    let bytes = read_zip_member(archive, idx, budget)?;
     let text = std::str::from_utf8(&bytes).map_err(|_| {
         unreadable_document_error("EPUB `mimetype` entry is not valid UTF-8".to_owned())
     })?;
@@ -152,33 +109,8 @@ fn validate_optional_mimetype(
     Ok(())
 }
 
-fn read_zip_member(
-    archive: &mut ZipArchive<Cursor<&[u8]>>,
-    index: usize,
-    budget: &mut ExpansionBudget,
-) -> Result<Vec<u8>, ConvertError> {
-    let entry = archive.by_index(index).map_err(map_zip_member_error)?;
-    let max_member = budget.limits().max_member_bytes;
-    read_bounded(entry, max_member, budget)
-}
-
-fn find_entry_exact_or_ci(index: &BTreeMap<String, usize>, path: &str) -> Option<usize> {
-    index
-        .get(path)
-        .copied()
-        .or_else(|| find_entry_ci(index, path))
-}
-
-fn find_entry_ci(index: &BTreeMap<String, usize>, target: &str) -> Option<usize> {
-    index
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(target))
-        .map(|(_, &idx)| idx)
-}
-
 fn extract_spine_chapters(
-    archive: &mut ZipArchive<Cursor<&[u8]>>,
-    index: &BTreeMap<String, usize>,
+    package: &mut BoundedZipPackage<'_>,
     opf: ParsedOpf,
     budget: &mut ExpansionBudget,
 ) -> Result<ParsedEbook, ConvertError> {
@@ -209,7 +141,7 @@ fn extract_spine_chapters(
             continue;
         };
 
-        let Some(member_idx) = find_entry_exact_or_ci(index, &manifest_item.href) else {
+        if !package.contains(&manifest_item.href)? {
             let detail = format!(
                 "EPUB spine chapter `{}` (`{}`) is missing from archive",
                 manifest_item.href, itemref.idref
@@ -224,7 +156,7 @@ fn extract_spine_chapters(
                 detail,
             );
             continue;
-        };
+        }
 
         if !is_readable_spine_media_type(&manifest_item.media_type) {
             let detail = format!(
@@ -243,7 +175,9 @@ fn extract_spine_chapters(
             continue;
         }
 
-        let chapter_bytes = read_zip_member(archive, member_idx, budget)?;
+        let Some(chapter_bytes) = package.read_part_bytes(&manifest_item.href, budget)? else {
+            continue;
+        };
         let remaining_output = MAX_EBOOK_OUTPUT_BYTES.saturating_sub(output_bytes_used);
         let outcome =
             extract_chapter_content(&chapter_bytes, &manifest_item.media_type, remaining_output)?;
@@ -432,19 +366,4 @@ fn is_readable_spine_media_type(media_type: &str) -> bool {
             | "text/plain"
             | "application/x-dtbook+xml"
     )
-}
-
-fn map_zip_open_error(err: &ZipError) -> ConvertError {
-    unreadable_document_error(format!("EPUB ZIP archive could not be opened: {err}"))
-}
-
-fn map_zip_member_error(err: ZipError) -> ConvertError {
-    match err {
-        ZipError::UnsupportedArchive(msg) => unreadable_document_error(format!(
-            "EPUB archive member uses unsupported or encrypted compression ({msg})"
-        )),
-        other => {
-            unreadable_document_error(format!("EPUB archive member could not be read: {other}"))
-        }
-    }
 }

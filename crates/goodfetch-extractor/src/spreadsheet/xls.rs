@@ -16,7 +16,6 @@ use std::io::Cursor;
 use cfb::CompoundFile;
 use goodfetch_protocol::page::Metadata;
 
-use super::cfb_preflight::preflight_cfb;
 use super::table_render::{
     OutputBudget, SheetLimits, SparseGrid, format_excel_number, materialize_sheet_section,
 };
@@ -25,6 +24,7 @@ use super::xls_codec::{
     parse_sst, read_f64_le, read_u16_le, read_u32_le,
 };
 use super::{RawDocument, RawSection};
+use crate::bounded_io::cfb::{CfbPreflightPolicy, preflight_cfb};
 use crate::bounded_io::{
     ExpansionBudget, limit_exceeded_error, read_bounded, unreadable_document_error,
 };
@@ -132,6 +132,9 @@ impl<'a> RecordCursor<'a> {
     }
 }
 
+/// Maximum directory entries permitted in a `.xls` CFB container.
+const MAX_XLS_DIR_ENTRIES: usize = 65_536;
+
 /// Parses a BIFF8 `.xls` workbook inside an OLE2/CFB container under one shared
 /// [`ExpansionBudget`].
 pub(super) fn parse_xls(
@@ -140,7 +143,10 @@ pub(super) fn parse_xls(
     limits: SheetLimits,
     output: &mut OutputBudget,
 ) -> Result<RawDocument, ConvertError> {
-    preflight_cfb(bytes)?;
+    preflight_cfb(
+        bytes,
+        CfbPreflightPolicy::cfb_permissive(MAX_XLS_DIR_ENTRIES),
+    )?;
     let mut comp = CompoundFile::open(Cursor::new(bytes)).map_err(|err| {
         unreadable_document_error(format!("invalid or unreadable OLE2/CFB `.xls` file: {err}"))
     })?;

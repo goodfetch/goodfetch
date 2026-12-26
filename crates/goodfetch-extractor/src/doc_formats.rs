@@ -12,6 +12,126 @@ use goodfetch_protocol::page::{FormatsRequest, Metadata, PageFormats, Table};
 use serde_json::Map;
 
 use crate::convert_error::ConvertError;
+use crate::whitespace::collapsed;
+
+/// Whether [`render_table_markdown`] and [`render_table_text`] prepend
+/// [`Table::caption`] ahead of the rendered rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TableCaption {
+    /// Emit a non-empty collapsed caption before the table rows.
+    Include,
+    /// Omit the caption (used when the surrounding section already emits it).
+    Omit,
+}
+
+/// Renders one [`Table`] as a GFM Markdown pipe table, escaping pipes and
+/// keeping empty cells intact.
+pub(crate) fn render_table_markdown(table: &Table, caption: TableCaption) -> String {
+    let col_count = table
+        .header_rows
+        .iter()
+        .chain(&table.body_rows)
+        .map(Vec::len)
+        .max()
+        .unwrap_or(0);
+    if col_count == 0 {
+        return String::new();
+    }
+
+    let mut all_rows: Vec<&[String]> =
+        Vec::with_capacity(table.header_rows.len() + table.body_rows.len());
+    for row in &table.header_rows {
+        all_rows.push(row.as_slice());
+    }
+    for row in &table.body_rows {
+        all_rows.push(row.as_slice());
+    }
+    let Some((first_row, rest_rows)) = all_rows.split_first() else {
+        return String::new();
+    };
+
+    let mut out = String::new();
+    if caption == TableCaption::Include
+        && let Some(raw_caption) = &table.caption
+    {
+        let clean = collapsed(raw_caption);
+        if !clean.is_empty() {
+            out.push_str(&clean);
+            out.push_str("\n\n");
+        }
+    }
+    write_markdown_row(&mut out, first_row, col_count);
+    out.push('\n');
+    out.push('|');
+    for _ in 0..col_count {
+        out.push_str(" --- |");
+    }
+    for row in rest_rows {
+        out.push('\n');
+        write_markdown_row(&mut out, row, col_count);
+    }
+    out
+}
+
+fn write_markdown_row(out: &mut String, row: &[String], col_count: usize) {
+    out.push('|');
+    for col in 0..col_count {
+        out.push(' ');
+        if let Some(cell) = row.get(col) {
+            write_escaped_md_cell(out, cell);
+        }
+        out.push_str(" |");
+    }
+}
+
+fn write_escaped_md_cell(out: &mut String, cell: &str) {
+    let mut prev_space = false;
+    let trimmed = cell.trim();
+    for ch in trimmed.chars() {
+        match ch {
+            '|' => {
+                out.push_str("\\|");
+                prev_space = false;
+            }
+            '\r' | '\n' | '\t' => {
+                if !prev_space {
+                    out.push(' ');
+                    prev_space = true;
+                }
+            }
+            c => {
+                out.push(c);
+                prev_space = c == ' ';
+            }
+        }
+    }
+}
+
+/// Renders one [`Table`] as plain text with `\t`-separated cells so empty
+/// cells remain distinguishable from adjacent populated values.
+pub(crate) fn render_table_text(table: &Table, caption: TableCaption) -> String {
+    let mut lines = Vec::with_capacity(
+        table.header_rows.len()
+            + table.body_rows.len()
+            + usize::from(caption == TableCaption::Include && table.caption.is_some()),
+    );
+    if caption == TableCaption::Include
+        && let Some(raw_caption) = &table.caption
+    {
+        let clean = collapsed(raw_caption);
+        if !clean.is_empty() {
+            lines.push(clean);
+        }
+    }
+    for row in table.header_rows.iter().chain(&table.body_rows) {
+        let formatted: Vec<String> = row
+            .iter()
+            .map(|cell| cell.replace(['\r', '\n', '\t'], " ").trim().to_owned())
+            .collect();
+        lines.push(formatted.join("\t"));
+    }
+    lines.join("\n")
+}
 
 /// Extracted content produced by dispatching one admitted archive member or
 /// email attachment through Goodfetch's offline document parsers.

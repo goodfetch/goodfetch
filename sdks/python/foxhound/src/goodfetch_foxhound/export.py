@@ -9,15 +9,14 @@ yields its bytes in order.
 
 from __future__ import annotations
 
-import base64
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, cast, final
+from typing import TYPE_CHECKING, final
 
 from goodfetch_collie_client._file_saving import save_file, save_folder
 from goodfetch_collie_client.caller import result_of
 from goodfetch_collie_client.connection import closed_error
 from goodfetch_collie_client.markers import warn_entry
 from goodfetch_collie_client.portal import LoopStopped
+from goodfetch_collie_client.run_copies import chunk_of
 from goodfetch_collie_client.sequence import Sequence
 
 from goodfetch_foxhound.generated.models import (
@@ -42,25 +41,13 @@ from goodfetch_foxhound.generated.operations import (
 
 if TYPE_CHECKING:
     import os
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     from goodfetch_collie_client.connection import ClientConnection
     from goodfetch_collie_client.portal import PrivateLoop
     from goodfetch_collie_client.sequence import AsyncSequence
 
 __all__ = ["AsyncExport", "AsyncStaticExport", "Export", "StaticExport"]
-
-CHUNK = "$/chunk"
-"""The notification each byte chunk `export.stream` sends comes in."""
-
-
-def _chunk_of(method: str, params: object) -> bytes | None:
-    """One `$/chunk` notification's bytes, or None for any other notification."""
-    if method != CHUNK or not isinstance(params, Mapping):
-        return None
-    members = cast("Mapping[str, object]", params)
-    data = members.get("data")
-    return base64.b64decode(data) if isinstance(data, str) else None
 
 
 @final
@@ -183,7 +170,7 @@ class AsyncExport:
         return self._open_stream(
             "export.stream",
             {"export_id": self._descriptor.export_id.root},
-            _chunk_of,
+            chunk_of,
         )
 
 

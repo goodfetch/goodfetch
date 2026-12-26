@@ -19,7 +19,7 @@ import { performance } from "node:perf_hooks";
 import { createTwoslasher, type TS, type TwoslashInstance, type TwoslashReturn } from "twoslash";
 import ts6, { type CompilerOptions as Ts6CompilerOptions } from "typescript-6";
 import { visit, where, type MarkdownNode, type RemarkPlugin } from "./language-check.ts";
-import { parseTwoslashHovers, type TwoslashHover } from "./twoslash-hovers.ts";
+import { isRecord, parseTwoslashHovers, type TwoslashHover } from "./twoslash-hovers.ts";
 
 export { parseTwoslashHovers, type TwoslashHover };
 export type ProductRendering = "collie" | "foxhound";
@@ -477,10 +477,6 @@ export function productPaths(
 
 function isTsModule(value: unknown): value is TS {
   return typeof value === "object" && value !== null && "createProgram" in value;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function buildCompilerOptions(

@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import copy
-import inspect
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
 
 from goodfetch_collie_client.handle import NotGiven, not_given
 from goodfetch_collie_client.selection import (
@@ -166,6 +165,41 @@ class StartCrawlSelectionOptions:
     ) = None
 
 
+class _CommonCrawlStartKwargs(TypedDict):
+    seeds: tuple[RequestSeed | SitemapSeed | SyndicationSeed, ...]
+    run_id: str
+    checkpoint: str | os.PathLike[str] | None
+    tags: tuple[str, ...] | None
+    limits: Limits | None
+    timeout: timedelta | NotGiven | None
+    settings: CrawlSettings | None
+    recording: Recording | None
+    resend: bool
+    dispatch_timeout: timedelta | None
+    on_dispatch: Callable[[], None]
+
+
+def _start_call_spec(
+    entry: PlannedCrawl,
+    opts: StartCrawlSelectionOptions,
+    on_dispatch: Callable[[], None],
+) -> _CommonCrawlStartKwargs:
+    spec = entry.spec
+    return {
+        "seeds": spec.seeds,
+        "run_id": entry.run_id,
+        "checkpoint": spec.checkpoint,
+        "tags": spec.tags,
+        "limits": spec.limits,
+        "timeout": spec.timeout,
+        "settings": spec.settings,
+        "recording": spec.recording,
+        "resend": False,
+        "dispatch_timeout": opts.dispatch_timeout,
+        "on_dispatch": on_dispatch,
+    }
+
+
 class AsyncCrawlSelection(BaseSelection[SelectedCrawlSpec]):
     """Async editable selection of independent Foxhound crawl Runs (ADR 0081)."""
 
@@ -187,21 +221,10 @@ class AsyncCrawlSelection(BaseSelection[SelectedCrawlSpec]):
             entry: PlannedCrawl, on_dispatch: Callable[[], None]
         ) -> AsyncCrawlRun:
             spec = entry.spec
+            common = _start_call_spec(entry, opts, on_dispatch)
             if isinstance(spec.crawl, CrawlDeclaration | CrawlExtraction):
                 return await foxhound.start_crawl(
-                    spec.crawl,
-                    seeds=spec.seeds,
-                    run_id=entry.run_id,
-                    checkpoint=spec.checkpoint,
-                    tags=spec.tags,
-                    limits=spec.limits,
-                    timeout=spec.timeout,
-                    settings=spec.settings,
-                    recording=spec.recording,
-                    detached=spec.detached,
-                    resend=False,
-                    dispatch_timeout=opts.dispatch_timeout,
-                    on_dispatch=on_dispatch,
+                    spec.crawl, detached=spec.detached, **common
                 )
             if not isinstance(spec.crawl, AsyncCrawl):
                 raise invalid_selection_params(
@@ -211,19 +234,7 @@ class AsyncCrawlSelection(BaseSelection[SelectedCrawlSpec]):
                     "Pass an `AsyncCrawl` or use `CrawlSelection` for a sync `Crawl`.",
                 )
             return await foxhound.start_crawl(
-                spec.crawl,
-                seeds=spec.seeds,
-                run_id=entry.run_id,
-                checkpoint=spec.checkpoint,
-                tags=spec.tags,
-                limits=spec.limits,
-                timeout=spec.timeout,
-                settings=spec.settings,
-                recording=spec.recording,
-                workers=spec.workers,
-                resend=False,
-                dispatch_timeout=opts.dispatch_timeout,
-                on_dispatch=on_dispatch,
+                spec.crawl, workers=spec.workers, **common
             )
 
         return await dispatch_async_selection(
@@ -253,35 +264,12 @@ class CrawlSelection(BaseSelection[SelectedCrawlSpec]):
         self.verify_review(review)
         opts = StartCrawlSelectionOptions() if options is None else options
 
-        def sync_authorize(entry: PlannedCrawl) -> DispatchDecision:
-            if opts.authorize is None:
-                return DispatchDecision.allow()
-            decision = opts.authorize(entry)
-            if inspect.isawaitable(decision):
-                raise invalid_selection_params(
-                    "selection.start",
-                    "sync `CrawlSelection.start` received an async `authorize`",
-                    "Return a `DispatchDecision` sync, or use `AsyncCrawlSelection`.",
-                )
-            return decision
-
         def send_one(entry: PlannedCrawl, on_dispatch: Callable[[], None]) -> CrawlRun:
             spec = entry.spec
+            common = _start_call_spec(entry, opts, on_dispatch)
             if isinstance(spec.crawl, CrawlDeclaration | CrawlExtraction):
                 return foxhound.start_crawl(
-                    spec.crawl,
-                    seeds=spec.seeds,
-                    run_id=entry.run_id,
-                    checkpoint=spec.checkpoint,
-                    tags=spec.tags,
-                    limits=spec.limits,
-                    timeout=spec.timeout,
-                    settings=spec.settings,
-                    recording=spec.recording,
-                    detached=spec.detached,
-                    resend=False,
-                    dispatch_timeout=opts.dispatch_timeout,
-                    on_dispatch=on_dispatch,
+                    spec.crawl, detached=spec.detached, **common
                 )
             if not isinstance(spec.crawl, Crawl):
                 raise invalid_selection_params(
@@ -290,27 +278,15 @@ class CrawlSelection(BaseSelection[SelectedCrawlSpec]):
                     "Pass a sync `Crawl` or use `AsyncCrawlSelection`"
                     " for an `AsyncCrawl`.",
                 )
-            return foxhound.start_crawl(
-                spec.crawl,
-                seeds=spec.seeds,
-                run_id=entry.run_id,
-                checkpoint=spec.checkpoint,
-                tags=spec.tags,
-                limits=spec.limits,
-                timeout=spec.timeout,
-                settings=spec.settings,
-                recording=spec.recording,
-                workers=spec.workers,
-                resend=False,
-                dispatch_timeout=opts.dispatch_timeout,
-                on_dispatch=on_dispatch,
-            )
+            return foxhound.start_crawl(spec.crawl, workers=spec.workers, **common)
 
         return dispatch_sync_selection(
             review.planned,
             max_concurrency=opts.max_concurrency,
             cancel=opts.cancel,
             cancelled=opts.cancelled,
-            authorize=None if opts.authorize is None else sync_authorize,
+            authorize=opts.authorize,
             send=send_one,
+            sync_caller="CrawlSelection.start",
+            async_caller="AsyncCrawlSelection",
         )

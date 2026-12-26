@@ -43,7 +43,7 @@ from goodfetch_collie_client.generated.errors import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterable, Iterator, Mapping
+    from collections.abc import AsyncIterable, Callable, Iterator, Mapping
 
     from goodfetch_collie_client.connection import ClientConnection
 
@@ -417,6 +417,69 @@ def _remove(path: Path) -> None:
         return
 
 
+def _prepare_staging_path(kind: _SaveKind, given: str, call: str) -> tuple[Path, Path]:
+    _assert_save_path(kind, given, call)
+    target = Path(given).absolute()
+    if not target.name or given.endswith(("/", os.sep)):
+        _raise(
+            kind,
+            _Failure("invalid_filename", None, f"`{given}` names no {kind}", None),
+            given,
+            call,
+        )
+    if kind == "folder":
+        _reject_non_directory_target(target, given, call)
+    elif target.is_dir():
+        _raise(
+            "file",
+            _Failure(
+                "is_a_directory",
+                _unix_code("EISDIR"),
+                f"`{given}` is a folder",
+                None,
+            ),
+            given,
+            call,
+        )
+    folder = target.parent
+    folder_label = "the parent folder" if kind == "folder" else "the folder"
+    mkdir_action = "make the parent folder" if kind == "folder" else "make its folder"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+    except FileExistsError as error:
+        _raise(
+            kind,
+            _Failure(
+                "not_a_directory",
+                _unix_code("ENOTDIR"),
+                f"a file is where {folder_label} `{folder}` should be",
+                error,
+            ),
+            given,
+            call,
+        )
+    except OSError as error:
+        _raise(kind, _failure_of(error, mkdir_action), given, call)
+    return target, folder / f".{target.name}.{secrets.token_hex(6)}.partial"
+
+
+def _hide_staging(
+    kind: _SaveKind,
+    partial: Path,
+    abort: Callable[[], None],
+    given: str,
+    call: str,
+) -> None:
+    action = (
+        "hide the staging folder" if kind == "folder" else "hide the temporary file"
+    )
+    try:
+        _set_hidden(partial, hidden=True)
+    except OSError as error:
+        abort()
+        _raise(kind, _failure_of(error, action), given, call)
+
+
 class FileSaving:
     """A file being written to its path under ADR 0116's rule, from parts.
 
@@ -451,55 +514,13 @@ class FileSaving:
 
     @classmethod
     def _create(cls, given: str, call: str) -> FileSaving:
-        _assert_save_path("file", given, call)
-        target = Path(given).absolute()
-        if not target.name or given.endswith(("/", os.sep)):
-            _raise(
-                "file",
-                _Failure("invalid_filename", None, f"`{given}` names no file", None),
-                given,
-                call,
-            )
-        if target.is_dir():
-            _raise(
-                "file",
-                _Failure(
-                    "is_a_directory",
-                    _unix_code("EISDIR"),
-                    f"`{given}` is a folder",
-                    None,
-                ),
-                given,
-                call,
-            )
-        folder = target.parent
-        try:
-            folder.mkdir(parents=True, exist_ok=True)
-        except FileExistsError as error:
-            _raise(
-                "file",
-                _Failure(
-                    "not_a_directory",
-                    _unix_code("ENOTDIR"),
-                    f"a file is where the folder `{folder}` should be",
-                    error,
-                ),
-                given,
-                call,
-            )
-        except OSError as error:
-            _raise("file", _failure_of(error, "make its folder"), given, call)
-        partial = folder / f".{target.name}.{secrets.token_hex(6)}.partial"
+        target, partial = _prepare_staging_path("file", given, call)
         try:
             file = partial.open("xb")
         except OSError as error:
             _raise("file", _failure_of(error, "create the temporary file"), given, call)
         saving = cls(given, target, partial, file, call)
-        try:
-            _set_hidden(partial, hidden=True)
-        except OSError as error:
-            saving._abort()
-            _raise("file", _failure_of(error, "hide the temporary file"), given, call)
+        _hide_staging("file", partial, saving._abort, given, call)
         return saving
 
     async def write(self, data: bytes) -> None:
@@ -683,34 +704,7 @@ class FolderSaving:
 
     @classmethod
     def _create(cls, given: str, call: str) -> FolderSaving:
-        _assert_save_path("folder", given, call)
-        target = Path(given).absolute()
-        if not target.name or given.endswith(("/", os.sep)):
-            _raise(
-                "folder",
-                _Failure("invalid_filename", None, f"`{given}` names no folder", None),
-                given,
-                call,
-            )
-        _reject_non_directory_target(target, given, call)
-        folder = target.parent
-        try:
-            folder.mkdir(parents=True, exist_ok=True)
-        except FileExistsError as error:
-            _raise(
-                "folder",
-                _Failure(
-                    "not_a_directory",
-                    _unix_code("ENOTDIR"),
-                    f"a file is where the parent folder `{folder}` should be",
-                    error,
-                ),
-                given,
-                call,
-            )
-        except OSError as error:
-            _raise("folder", _failure_of(error, "make the parent folder"), given, call)
-        partial = folder / f".{target.name}.{secrets.token_hex(6)}.partial"
+        target, partial = _prepare_staging_path("folder", given, call)
         try:
             partial.mkdir()
         except OSError as error:
@@ -718,11 +712,7 @@ class FolderSaving:
                 "folder", _failure_of(error, "create the staging folder"), given, call
             )
         saving = cls(given, target, partial, call)
-        try:
-            _set_hidden(partial, hidden=True)
-        except OSError as error:
-            saving._abort()
-            _raise("folder", _failure_of(error, "hide the staging folder"), given, call)
+        _hide_staging("folder", partial, saving._abort, given, call)
         return saving
 
     async def write(self, data: bytes) -> None:

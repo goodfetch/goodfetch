@@ -287,21 +287,32 @@ export function readRecord<I extends object, O>(
   return parsedRecord(dataset, schema, record);
 }
 
+async function decodeDatasetRecord(
+  dataset: Dataset<object, unknown>,
+  schema: RecordSchema,
+  raw: unknown,
+  onIssues: (issues: readonly SchemaIssue[]) => unknown,
+): Promise<unknown> {
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- committed and staged Records are JSON objects.
+  const parsed = await parse(schema, raw as JSONObject);
+  if ("issues" in parsed) return onIssues(parsed.issues);
+  // A top-level field the schema does not declare, which its parse may
+  // strip, is kept (G3); one it declares is left as its parse gave it, even
+  // dropped or renamed. A deeper field is its parse's: the schema's nested
+  // objects say how they treat theirs.
+  return isPlainObject(parsed.value) && isPlainObject(raw)
+    ? { ...undeclaredFields(dataset, schema, raw), ...parsed.value }
+    : parsed.value;
+}
+
 async function parsedRecord<O>(
   dataset: Dataset<object, unknown>,
   schema: RecordSchema,
   record: WireDatasetRecord,
 ): Promise<DatasetRecord<O>> {
-  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- a committed Record is a JSON object: the engine stages nothing else.
-  const parsed = await parse(schema, record.value as JSONObject);
-  if ("issues" in parsed) throw recordUnreadable(dataset.name, record.number, parsed.issues);
-  // A top-level field the schema does not declare, which its parse may
-  // strip, is kept (G3); one it declares is left as its parse gave it, even
-  // dropped or renamed. A deeper field is its parse's: the schema's nested
-  // objects say how they treat theirs.
-  const value = isPlainObject(parsed.value)
-    ? { ...undeclaredFields(dataset, schema, record.value), ...parsed.value }
-    : parsed.value;
+  const value = await decodeDatasetRecord(dataset, schema, record.value, (issues) => {
+    throw recordUnreadable(dataset.name, record.number, issues);
+  });
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the Dataset's schema's own parse gave `value`, of its output type `O`.
   return { ...record, value: value as O };
 }
@@ -316,7 +327,7 @@ const declaredFields = new WeakMap<Dataset<object, unknown>, ReadonlySet<string>
 function undeclaredFields(
   dataset: Dataset<object, unknown>,
   schema: RecordSchema,
-  value: WireDatasetRecord["value"],
+  value: Readonly<Record<string, unknown>>,
 ): Readonly<Record<string, unknown>> {
   let declared = declaredFields.get(dataset);
   if (declared === undefined) {
@@ -1408,14 +1419,8 @@ export async function readHookRecord(
   const dataset = datasetNamed(crawl, datasetName);
   if (dataset === undefined) return value;
   const schema = recordSchemas.get(dataset);
-  if (schema === undefined) return value;
-  if (!isPlainObject(value)) return value;
-  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- staged Record is a JSON object.
-  const parsed = await parse(schema, value as JSONObject);
-  if ("issues" in parsed) return value;
-  return isPlainObject(parsed.value)
-    ? { ...undeclaredFields(dataset, schema, value), ...parsed.value }
-    : parsed.value;
+  if (schema === undefined || !isPlainObject(value)) return value;
+  return decodeDatasetRecord(dataset, schema, value, () => value);
 }
 
 /**
@@ -1614,13 +1619,9 @@ export async function parseStagedRecord<I extends object, O>(
   const schema = recordSchemas.get(dataset);
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- a Dataset with no schema returns Records as pushed JSON.
   if (schema === undefined) return raw as O;
-  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- staged Records are JSON objects.
-  const parsed = await parse(schema, raw as JSONObject);
-  if ("issues" in parsed) throw recordUnreadable(dataset.name, index + 1, parsed.issues);
-  const value =
-    isPlainObject(parsed.value) && isPlainObject(raw)
-      ? { ...undeclaredFields(dataset, schema, raw), ...parsed.value }
-      : parsed.value;
+  const value = await decodeDatasetRecord(dataset, schema, raw, (issues) => {
+    throw recordUnreadable(dataset.name, index + 1, issues);
+  });
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- parsed by the Dataset's own schema into `O`.
   return value as O;
 }

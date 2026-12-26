@@ -16,7 +16,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Generic, Literal, Protocol, Self, TypeVar
+from typing import TYPE_CHECKING, Generic, Literal, Protocol, Self, TypedDict, TypeVar
 
 import anyio
 import anyio.from_thread
@@ -1277,8 +1277,13 @@ def dispatch_sync_selection(
     max_concurrency: int,
     cancel: SelectionCancel | None = None,
     cancelled: Callable[[], bool] | None,
-    authorize: Callable[[PlannedEntry[_TSpec]], DispatchDecision] | None,
+    authorize: (
+        Callable[[PlannedEntry[_TSpec]], DispatchDecision | Awaitable[DispatchDecision]]
+        | None
+    ),
     send: Callable[[PlannedEntry[_TSpec], Callable[[], None]], _TRun],
+    sync_caller: str = "RunSelection.start",
+    async_caller: str = "AsyncRunSelection",
 ) -> list[StartRunOutcome[_TRun]]:
     """Dispatches reviewed selection entries synchronously with bounded concurrency."""
     if not planned:
@@ -1295,6 +1300,12 @@ def dispatch_sync_selection(
             )
         if authorize is not None:
             decision = authorize(entry)
+            if inspect.isawaitable(decision):
+                raise invalid_selection_params(
+                    "selection.start",
+                    f"sync `{sync_caller}` received an async `authorize` callback",
+                    f"Return a `DispatchDecision` sync, or use `{async_caller}`.",
+                )
             if not decision.allowed:
                 return StartRunOutcome(
                     kind="unsent",
@@ -1339,6 +1350,85 @@ def dispatch_sync_selection(
         return list(pool.map(start_one, planned))
 
 
+class _CommonStartKwargs(TypedDict):
+    run_id: str
+    tags: tuple[str, ...] | None
+    limits: Limits | None
+    settings: RunSettings | None
+    recording: Recording | None
+    timeout: timedelta | NotGiven | None
+    group_member: str | None
+    resend: bool
+    dispatch_timeout: timedelta | None
+    on_dispatch: Callable[[], None]
+
+
+@dataclass(frozen=True, slots=True)
+class _RecipeStartSpec:
+    recipe: str
+    detached: bool
+    common: _CommonStartKwargs
+
+
+@dataclass(frozen=True, slots=True)
+class _CatalogStartSpec:
+    target: CatalogTarget
+    detached: bool
+    common: _CommonStartKwargs
+
+
+@dataclass(frozen=True, slots=True)
+class _DriverStartSpec:
+    plan: str | None
+    accept_plugin_change: tuple[str, ...] | None
+    common: _CommonStartKwargs
+
+
+def _start_call_spec(
+    entry: PlannedRun,
+    opts: StartSelectionOptions,
+    on_dispatch: Callable[[], None],
+) -> _RecipeStartSpec | _CatalogStartSpec | _DriverStartSpec:
+    spec = entry.spec
+    common: _CommonStartKwargs = {
+        "run_id": entry.run_id,
+        "tags": spec.tags,
+        "limits": spec.limits,
+        "settings": spec.settings,
+        "recording": spec.recording,
+        "timeout": spec.timeout,
+        "group_member": spec.group_member,
+        "resend": False,
+        "dispatch_timeout": opts.dispatch_timeout,
+        "on_dispatch": on_dispatch,
+    }
+    if spec.kind == "recipe":
+        if spec.recipe is None:
+            raise invalid_selection_params(
+                "selection.start",
+                "recipe entry is missing its recipe name or path",
+                "Use `SelectedRunSpec.recipe_run(recipe)` for recipes.",
+            )
+        return _RecipeStartSpec(
+            recipe=spec.recipe, detached=spec.detached, common=common
+        )
+    if spec.kind == "catalog_run":
+        if spec.target is None:
+            raise invalid_selection_params(
+                "selection.start",
+                "catalog Run entry is missing its target",
+                "Use `SelectedRunSpec.catalog_run(target)` for catalog Runs.",
+            )
+        return _CatalogStartSpec(
+            target=spec.target, detached=spec.detached, common=common
+        )
+    return _DriverStartSpec(
+        plan=spec.plan,
+        accept_plugin_change=spec.accept_plugin_change or None,
+        common=common,
+    )
+
+
 class AsyncRunSelection(BaseSelection[SelectedRunSpec]):
     """Async editable selection of independent Runs reviewed before dispatch."""
 
@@ -1359,62 +1449,19 @@ class AsyncRunSelection(BaseSelection[SelectedRunSpec]):
         async def send_one(
             entry: PlannedRun, on_dispatch: Callable[[], None]
         ) -> AsyncRun:
-            spec = entry.spec
-            if spec.kind == "recipe":
-                if spec.recipe is None:
-                    raise invalid_selection_params(
-                        "selection.start",
-                        "recipe entry is missing its recipe name or path",
-                        "Use `SelectedRunSpec.recipe_run(recipe)` for recipes.",
-                    )
+            call = _start_call_spec(entry, opts, on_dispatch)
+            if isinstance(call, _RecipeStartSpec):
                 return await connection.start_recipe(
-                    spec.recipe,
-                    run_id=entry.run_id,
-                    tags=spec.tags,
-                    limits=spec.limits,
-                    settings=spec.settings,
-                    recording=spec.recording,
-                    timeout=spec.timeout,
-                    detached=spec.detached,
-                    group_member=spec.group_member,
-                    resend=False,
-                    dispatch_timeout=opts.dispatch_timeout,
-                    on_dispatch=on_dispatch,
+                    call.recipe, detached=call.detached, **call.common
                 )
-            if spec.kind == "catalog_run":
-                if spec.target is None:
-                    raise invalid_selection_params(
-                        "selection.start",
-                        "catalog Run entry is missing its target",
-                        "Use `SelectedRunSpec.catalog_run(target)` for catalog Runs.",
-                    )
+            if isinstance(call, _CatalogStartSpec):
                 return await connection.start_catalog_run(
-                    spec.target,
-                    run_id=entry.run_id,
-                    tags=spec.tags,
-                    limits=spec.limits,
-                    settings=spec.settings,
-                    recording=spec.recording,
-                    timeout=spec.timeout,
-                    detached=spec.detached,
-                    group_member=spec.group_member,
-                    resend=False,
-                    dispatch_timeout=opts.dispatch_timeout,
-                    on_dispatch=on_dispatch,
+                    call.target, detached=call.detached, **call.common
                 )
             return await connection.start(
-                run_id=entry.run_id,
-                tags=spec.tags,
-                limits=spec.limits,
-                settings=spec.settings,
-                timeout=spec.timeout,
-                plan=spec.plan,
-                recording=spec.recording,
-                accept_plugin_change=spec.accept_plugin_change or None,
-                group_member=spec.group_member,
-                resend=False,
-                dispatch_timeout=opts.dispatch_timeout,
-                on_dispatch=on_dispatch,
+                plan=call.plan,
+                accept_plugin_change=call.accept_plugin_change,
+                **call.common,
             )
 
         return await dispatch_async_selection(
@@ -1444,75 +1491,20 @@ class RunSelection(BaseSelection[SelectedRunSpec]):
         self.verify_review(review)
         opts = StartSelectionOptions() if options is None else options
 
-        def sync_authorize(entry: PlannedRun) -> DispatchDecision:
-            if opts.authorize is None:
-                return DispatchDecision.allow()
-            decision = opts.authorize(entry)
-            if inspect.isawaitable(decision):
-                raise invalid_selection_params(
-                    "selection.start",
-                    "sync `RunSelection.start` received an async `authorize` callback",
-                    "Return a `DispatchDecision` sync, or use `AsyncRunSelection`.",
-                )
-            return decision
-
         def send_one(entry: PlannedRun, on_dispatch: Callable[[], None]) -> Run:
-            spec = entry.spec
-            if spec.kind == "recipe":
-                if spec.recipe is None:
-                    raise invalid_selection_params(
-                        "selection.start",
-                        "recipe entry is missing its recipe name or path",
-                        "Use `SelectedRunSpec.recipe_run(recipe)` for recipes.",
-                    )
+            call = _start_call_spec(entry, opts, on_dispatch)
+            if isinstance(call, _RecipeStartSpec):
                 return connection.start_recipe(
-                    spec.recipe,
-                    run_id=entry.run_id,
-                    tags=spec.tags,
-                    limits=spec.limits,
-                    settings=spec.settings,
-                    recording=spec.recording,
-                    timeout=spec.timeout,
-                    detached=spec.detached,
-                    group_member=spec.group_member,
-                    resend=False,
-                    dispatch_timeout=opts.dispatch_timeout,
-                    on_dispatch=on_dispatch,
+                    call.recipe, detached=call.detached, **call.common
                 )
-            if spec.kind == "catalog_run":
-                if spec.target is None:
-                    raise invalid_selection_params(
-                        "selection.start",
-                        "catalog Run entry is missing its target",
-                        "Use `SelectedRunSpec.catalog_run(target)` for catalog Runs.",
-                    )
+            if isinstance(call, _CatalogStartSpec):
                 return connection.start_catalog_run(
-                    spec.target,
-                    run_id=entry.run_id,
-                    tags=spec.tags,
-                    limits=spec.limits,
-                    settings=spec.settings,
-                    recording=spec.recording,
-                    timeout=spec.timeout,
-                    detached=spec.detached,
-                    group_member=spec.group_member,
-                    resend=False,
-                    dispatch_timeout=opts.dispatch_timeout,
-                    on_dispatch=on_dispatch,
+                    call.target, detached=call.detached, **call.common
                 )
             return connection.start(
-                run_id=entry.run_id,
-                tags=spec.tags,
-                limits=spec.limits,
-                settings=spec.settings,
-                timeout=spec.timeout,
-                plan=spec.plan,
-                recording=spec.recording,
-                accept_plugin_change=spec.accept_plugin_change or None,
-                group_member=spec.group_member,
-                resend=False,
-                dispatch_timeout=opts.dispatch_timeout,
-                on_dispatch=on_dispatch,
+                plan=call.plan,
+                accept_plugin_change=call.accept_plugin_change,
+                **call.common,
             )
 
         return dispatch_sync_selection(
@@ -1520,6 +1512,6 @@ class RunSelection(BaseSelection[SelectedRunSpec]):
             max_concurrency=opts.max_concurrency,
             cancel=opts.cancel,
             cancelled=opts.cancelled,
-            authorize=None if opts.authorize is None else sync_authorize,
+            authorize=opts.authorize,
             send=send_one,
         )

@@ -116,6 +116,7 @@ use crate::browser_run::BrowserRun;
 use crate::cdp::launch::Launcher;
 use crate::cdp::{CdpPage, SerializedDocument};
 use crate::code_sources::CodeSources;
+use crate::consent_walls::VerdictWait;
 use crate::dialogs::{self, Dialogs};
 use crate::document_request::{DocumentRequest, Unread};
 use crate::extractor;
@@ -1268,6 +1269,69 @@ struct NavigateTarget<'a> {
     navigating: Navigating,
 }
 
+/// Original action deadline anchored when a navigation's consent check begins
+/// (ADR 0048, 2026-12-12; #4924), preserved across `wait_started`, Page
+/// recovery, cosmetic fallback, and duplicate detection notifications.
+#[derive(Clone, Debug)]
+struct ConsentDeadline {
+    deadline: Deadline,
+    started: tokio::time::Instant,
+    end: tokio::time::Instant,
+}
+
+impl ConsentDeadline {
+    fn start_action(page: &OpenPage) -> Self {
+        let deadline = page.driver.action_deadline().clone();
+        let started = page.clock.now();
+        let end = started + deadline.duration();
+        Self {
+            deadline,
+            started,
+            end,
+        }
+    }
+
+    fn start_navigation(
+        page: &OpenPage,
+        explicit_nav_deadline: Option<&Deadline>,
+        nav_started: tokio::time::Instant,
+    ) -> Self {
+        let action = Self::start_action(page);
+        let Some(nav) = explicit_nav_deadline else {
+            return action;
+        };
+        let nav_end = nav_started + nav.duration();
+        if nav_end < action.end {
+            Self {
+                deadline: nav.clone(),
+                started: nav_started,
+                end: nav_end,
+            }
+        } else {
+            action
+        }
+    }
+
+    fn remaining(&self, clock: goodfetch_engine::clock::Clock) -> Duration {
+        self.end.saturating_duration_since(clock.now())
+    }
+
+    fn end(&self) -> tokio::time::Instant {
+        self.end
+    }
+
+    fn exceeded(&self, clock: goodfetch_engine::clock::Clock) -> CallError {
+        let elapsed = clock.now().saturating_duration_since(self.started);
+        self.deadline
+            .exceeded_seeing(
+                WaitedFor::named("consent_verdict"),
+                elapsed,
+                Some("consent prompt detected; wall verdict still pending".to_owned()),
+            )
+            .non_retryable()
+    }
+}
+
 /// Destination, wait condition, and timeout passed to [`Pages::finish_navigation`].
 struct FinishNavTarget<'a> {
     destination: Destination<'a>,
@@ -1277,6 +1341,10 @@ struct FinishNavTarget<'a> {
         reason = "the param's three states as the protocol carries them (ADR 0080): absent, `null` or a duration"
     )]
     timeout: Option<Option<u64>>,
+    /// Original action deadline (tightened by any explicit per-call
+    /// `timeout` argument on `page.goto`/`reload`/`go_back`/`go_forward`,
+    /// ADR 0080) preserved across detection, recovery, and consent verdict.
+    consent_deadline: ConsentDeadline,
 }
 
 /// Arrived document and navigation state passed to [`Pages::finish_navigation`].
@@ -1315,6 +1383,7 @@ struct SettledNav {
     operation: &'static str,
     navigated: Navigated,
     consent_observed: ConsentObserved,
+    consent_deadline: ConsentDeadline,
     wait_until: WaitUntil,
 }
 
@@ -2446,6 +2515,10 @@ impl Pages {
                 return Err(error);
             }
         };
+        let explicit_nav_deadline = matches!(timeout, Some(Some(_)))
+            .then(|| deadline.clone())
+            .flatten();
+        let nav_started = page.clock.now();
         let navigated = run_navigation(
             &page,
             spent,
@@ -2475,6 +2548,8 @@ impl Pages {
             return Ok(Navigated { response: None });
         };
         record_arrived_observation(&page, &arrived);
+        let consent_deadline =
+            ConsentDeadline::start_navigation(&page, explicit_nav_deadline.as_ref(), nav_started);
         Box::pin(self.finish_navigation(
             page_id,
             &page,
@@ -2482,6 +2557,7 @@ impl Pages {
                 destination,
                 wait_until,
                 timeout,
+                consent_deadline,
             },
             FinishNavOutcome {
                 arrived,
@@ -2496,6 +2572,19 @@ impl Pages {
         .await
     }
 
+    async fn dispatch_nav_hook(
+        run_hooks: bool,
+        page_id: &PageId,
+        page: &OpenPage,
+        stage: goodfetch_protocol::plugin::HookStageName,
+        url: Option<&str>,
+    ) -> Result<(), CallError> {
+        if run_hooks {
+            hooks::dispatch(page_id, page, stage, url).await?;
+        }
+        Ok(())
+    }
+
     async fn finish_navigation(
         &self,
         page_id: &PageId,
@@ -2505,16 +2594,17 @@ impl Pages {
         events: &goodfetch_engine::events::Events,
         context: &CallContext,
     ) -> Result<Navigated, CallError> {
+        use goodfetch_protocol::plugin::HookStageName;
+
         let mut response = outcome.arrived.response;
-        if outcome.run_hooks {
-            hooks::dispatch(
-                page_id,
-                page,
-                goodfetch_protocol::plugin::HookStageName::AFTER_NAVIGATION,
-                Some(response.url.as_str()),
-            )
-            .await?;
-        }
+        Self::dispatch_nav_hook(
+            outcome.run_hooks,
+            page_id,
+            page,
+            HookStageName::AFTER_NAVIGATION,
+            Some(response.url.as_str()),
+        )
+        .await?;
         // Every document a Session's navigation reached is judged in one
         // composed detection read (ADR 0140's C4, #3239): Block markers,
         // Page check / built-in detector / Wall detection, Consent prompt
@@ -2534,12 +2624,13 @@ impl Pages {
             mut consent_observed,
             mut read,
         } = self
-            .detect_navigation(
+            .detect_navigation_with_deadline(
                 page,
                 &judging,
                 &mut response,
                 outcome.arrived.loader.as_deref(),
                 outcome.read_encoding,
+                &target.consent_deadline,
             )
             .await?;
         if block.is_none() {
@@ -2560,24 +2651,20 @@ impl Pages {
             applied_scriptlets: outcome.applied_scriptlets,
         };
         let navigated = if let Some(block) = block {
-            self.finish_blocked_navigation(
-                page_id,
-                page,
-                BlockedNavContext {
-                    destination: target.destination,
-                    wait_until: target.wait_until,
-                    events,
-                    context,
-                },
-                BlockedNavDocument {
-                    response,
-                    block,
-                    touched,
-                    received,
-                },
-                provenance,
-            )
-            .await?
+            let nav = BlockedNavContext {
+                destination: target.destination,
+                wait_until: target.wait_until,
+                events,
+                context,
+            };
+            let doc = BlockedNavDocument {
+                response,
+                block,
+                touched,
+                received,
+            };
+            self.finish_blocked_navigation(page_id, page, nav, doc, provenance)
+                .await?
         } else {
             let judged = recovery::judge_with_read(&judging, &response, read).await;
             let first = blocking_off::FirstLoad {
@@ -2590,18 +2677,25 @@ impl Pages {
                 touched,
                 consent_observed,
             };
-            Box::pin(self.settle_navigation(page_id, page, first, provenance, events, context))
-                .await?
-        };
-        if outcome.run_hooks {
-            hooks::dispatch(
+            Box::pin(self.settle_navigation(
                 page_id,
                 page,
-                goodfetch_protocol::plugin::HookStageName::PAGE_READY,
-                navigated.response.as_ref().map(|resp| resp.url.as_str()),
-            )
-            .await?;
-        }
+                first,
+                target.consent_deadline,
+                provenance,
+                events,
+                context,
+            ))
+            .await?
+        };
+        Self::dispatch_nav_hook(
+            outcome.run_hooks,
+            page_id,
+            page,
+            HookStageName::PAGE_READY,
+            navigated.response.as_ref().map(|resp| resp.url.as_str()),
+        )
+        .await?;
         Ok(navigated)
     }
 
@@ -2652,6 +2746,7 @@ impl Pages {
                 operation: destination.operation(),
                 navigated,
                 consent_observed,
+                consent_deadline: ConsentDeadline::start_action(page),
                 wait_until,
             },
             provenance,
@@ -2746,6 +2841,7 @@ impl Pages {
             operation,
             navigated,
             consent_observed,
+            consent_deadline,
             wait_until,
         } = settled;
         let NavProvenance {
@@ -2755,7 +2851,13 @@ impl Pages {
         // A consent wall the runner found on the navigation's document is
         // the navigation's, once the runner judged it (ADR 0048).
         if let Err(error) = self
-            .consent_verdict(page_id, page, consent_observed, Some(context))
+            .consent_verdict(
+                page_id,
+                page,
+                consent_observed,
+                consent_deadline,
+                Some(context),
+            )
             .await
         {
             page.owner.interception().discard_cached_navigation();
@@ -2848,11 +2950,16 @@ impl Pages {
     /// Page check, consent wall verdict and wall ask verdict), committing or
     /// discarding any held main-frame Response cache entry accordingly
     /// (ADR 0046).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "navigation settlement threads the original action deadline alongside provenance and call context"
+    )]
     async fn settle_navigation(
         &self,
         page_id: &PageId,
         page: &OpenPage,
         first: blocking_off::FirstLoad<'_>,
+        consent_deadline: ConsentDeadline,
         provenance: NavProvenance,
         events: &goodfetch_engine::events::Events,
         context: &CallContext,
@@ -2860,9 +2967,11 @@ impl Pages {
         let destination = first.destination;
         let wait_until = first.wait_until;
         let timeout = first.timeout;
-        let (navigated, consent_observed) =
+        let (navigated, consent_observed, consent_deadline) =
             match Box::pin(self.unless_blocking_broke_it(page_id, page, first, events)).await {
-                Ok(outcome) => outcome,
+                Ok((navigated, consent_observed)) => {
+                    (navigated, consent_observed, consent_deadline)
+                }
                 Err(error) => {
                     page.owner.interception().discard_cached_navigation();
                     let recovered = Box::pin(self.recover_logged_out(
@@ -2876,7 +2985,11 @@ impl Pages {
                         Some(context),
                     ))
                     .await?;
-                    (recovered, ConsentObserved::None)
+                    (
+                        recovered,
+                        ConsentObserved::None,
+                        ConsentDeadline::start_action(page),
+                    )
                 }
             };
         self.complete_settled_navigation(
@@ -2886,6 +2999,7 @@ impl Pages {
                 operation: destination.operation(),
                 navigated,
                 consent_observed,
+                consent_deadline,
                 wait_until,
             },
             provenance,
@@ -3444,8 +3558,14 @@ impl Pages {
                 })
                 .await?;
         }
-        self.consent_verdict(page_id, &page, ConsentObserved::None, context)
-            .await?;
+        self.consent_verdict(
+            page_id,
+            &page,
+            ConsentObserved::None,
+            ConsentDeadline::start_action(&page),
+            context,
+        )
+        .await?;
         self.judge_unjudged(&page, page_id, None, context).await?;
         self.wall_ask_verdict(page_id, &page, context).await?;
         page.owner.interception().ensure_fetch_if_wanted().await?;
@@ -3519,12 +3639,33 @@ impl Pages {
         loader: Option<&str>,
         read_encoding: bool,
     ) -> Result<DetectedNavigation, CallError> {
+        let deadline = ConsentDeadline::start_action(page);
+        self.detect_navigation_with_deadline(
+            page,
+            judging,
+            response,
+            loader,
+            read_encoding,
+            &deadline,
+        )
+        .await
+    }
+
+    async fn detect_navigation_with_deadline(
+        &self,
+        page: &OpenPage,
+        judging: &recovery::Judging<'_>,
+        response: &mut PageResponse,
+        loader: Option<&str>,
+        read_encoding: bool,
+        consent_deadline: &ConsentDeadline,
+    ) -> Result<DetectedNavigation, CallError> {
         let block_plan = BlockPlan::new(&page.run, &page.driver, self.blocks.as_ref(), response);
         let resolved_loader = loader.or_else(|| Some(PageEvents::loader_of(&response.request_id)));
         let consent = if ConsentHandling::of(&page.run.identity) == ConsentHandling::Off {
             recovery::ConsentCheck::Off
         } else {
-            let (_, wait_limit) = page.action_timeout;
+            let wait_limit = consent_deadline.remaining(page.clock);
             recovery::ConsentCheck::On {
                 loader: resolved_loader,
                 wait_limit,
@@ -3578,30 +3719,52 @@ impl Pages {
 
     /// Raises the consent wall the Consent prompt runner left in the main
     /// document of `page`, the page `page_id`, once, after waiting, within
-    /// the page's action deadline, for the verdict on a prompt the runner's
-    /// first pass there found (ADR 0048): `consent_observed` is what
-    /// `recovery`'s composed detection read saw on this navigation.
+    /// `deadline` (the original action deadline), for the verdict on a prompt
+    /// the runner's first pass there found (ADR 0048, 2026-12-12; #4924):
+    /// `consent_observed` is what `recovery`'s composed detection read saw on
+    /// this navigation. On deadline expiry returns non-retryable
+    /// `deadline_exceeded`, inferring neither clearance nor a Wall and leaving
+    /// the pending check alive for a late verdict on the same document.
     async fn consent_verdict(
         &self,
         page_id: &PageId,
         page: &OpenPage,
         consent_observed: ConsentObserved,
+        deadline: ConsentDeadline,
         context: Option<&CallContext>,
     ) -> Result<(), CallError> {
         let form = context.map_or(Form::Catalog, CallContext::form);
         let walls = page.owner.consent_walls();
         let detected_loader = if let ConsentObserved::Detected { loader } = consent_observed {
-            match loader.as_deref() {
-                Some(loader) => walls.detected_for(loader),
-                None => walls.detected(),
+            if walls.mark_detected(loader.as_deref()) {
+                page.owner
+                    .hiding()
+                    .consent_detected(page.driver.main_frame(), loader.as_deref());
             }
             loader
         } else {
             None
         };
-        let (_, limit) = &page.action_timeout;
-        if !walls.verdict(*limit, page.clock).await {
-            tracing::debug!(page_id = %page_id.0, "the Consent prompt runner gave no verdict on a prompt it found within the action deadline");
+        let waited = tokio::select! {
+            biased;
+            waited = walls.verdict_until(deadline.end(), page.clock) => waited,
+            () = page.life.terminal() => VerdictWait::Retired,
+        };
+        match waited {
+            VerdictWait::TimedOut => {
+                tracing::debug!(
+                    page_id = %page_id.0,
+                    "the Consent prompt runner gave no verdict on a prompt it found within the action deadline"
+                );
+                return Err(deadline.exceeded(page.clock));
+            }
+            VerdictWait::Retired => {
+                page.life.call(PageEvent::Read, async { Ok(()) }).await?;
+                recovery::flush_deferred_provenance(&page.run, page_id, detected_loader.as_deref())
+                    .await;
+                return self.consent_wall(page_id);
+            }
+            VerdictWait::Settled => {}
         }
         recovery::flush_deferred_provenance(&page.run, page_id, detected_loader.as_deref()).await;
         if let Some((domain, wall)) = walls.take_ask() {
@@ -3776,7 +3939,13 @@ impl Pages {
                     ))
                     .await?;
                     if let Err(error) = self
-                        .consent_verdict(page_id, page, consent_observed, context)
+                        .consent_verdict(
+                            page_id,
+                            page,
+                            consent_observed,
+                            ConsentDeadline::start_action(page),
+                            context,
+                        )
                         .await
                     {
                         page.owner.interception().discard_cached_navigation();
@@ -3800,7 +3969,13 @@ impl Pages {
                     ))
                     .await?;
                     if let Err(error) = self
-                        .consent_verdict(page_id, page, ConsentObserved::None, context)
+                        .consent_verdict(
+                            page_id,
+                            page,
+                            ConsentObserved::None,
+                            ConsentDeadline::start_action(page),
+                            context,
+                        )
                         .await
                     {
                         page.owner.interception().discard_cached_navigation();
@@ -4614,5 +4789,50 @@ mod force_tests {
         assert_eq!(layout_err.code(), "convert_format_unsupported");
         let layout_details = layout_err.details().expect("details present");
         assert_eq!(layout_details["reason"], "incompatible_formats");
+    }
+
+    /// `ConsentDeadline::exceeded` returns a non-retryable `deadline_exceeded`
+    /// carrying `waited_for: "consent_verdict"`, the governing timeout setting
+    /// (`limit`), elapsed milliseconds, and a pending-verdict `observed` note
+    /// so callers infer neither clearance nor a Wall and never resend input
+    /// (#4924, ADR 0048, ADR 0080).
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the deadline test uses the Clock's test version (ADR 0059)"
+    )]
+    fn consent_deadline_exceeded_is_non_retryable_with_consent_verdict_details() {
+        use std::time::{Duration, SystemTime};
+
+        use goodfetch_engine::clock::Clock;
+        use goodfetch_engine::deadline::Deadline;
+        use goodfetch_protocol::settings::TIMEOUT_ACTION;
+
+        goodfetch_test_support::runtime().block_on(async {
+            let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+            let started = clock.now();
+            let deadline = super::ConsentDeadline {
+                deadline: Deadline::given(&TIMEOUT_ACTION, 4_000, SettingsLayer::Run),
+                started,
+                end: started + Duration::from_secs(4),
+            };
+            clock.sleep(Duration::from_secs(4)).await;
+            let err = deadline.exceeded(clock);
+            assert_eq!(err.code(), "deadline_exceeded");
+            assert!(
+                !err.retryable(),
+                "unresolved consent verdict timeout must be non-retryable (#4747/#4924)"
+            );
+            let details = err.details().expect("deadline_exceeded details");
+            assert_eq!(details["waited_for"], json!("consent_verdict"));
+            assert_eq!(details["elapsed"], json!(4_000));
+            assert_eq!(details["limit"]["key"], json!("timeout.action"));
+            assert_eq!(details["limit"]["value"], json!(4_000));
+            assert_eq!(details["limit"]["layer"], json!("run"));
+            assert!(
+                details["observed"].as_str().is_some_and(|s| !s.is_empty()),
+                "observed must describe pending consent verdict: {details:?}"
+            );
+        });
     }
 }

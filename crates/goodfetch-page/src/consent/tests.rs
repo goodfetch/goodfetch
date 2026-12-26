@@ -21,7 +21,7 @@ use super::{Consent, RunPowers};
 use crate::blocks::NoBlocks;
 use crate::cdp::driver::PageDriver;
 use crate::cdp::driver::replay::{self, FRAME, Played};
-use crate::consent_walls::{ConsentAcceptedState, Wall, Walls};
+use crate::consent_walls::{ConsentAcceptedState, VerdictWait, Wall, Walls};
 use crate::dialogs::Dialogs;
 use crate::gesture_order::GestureOrder;
 use crate::hiding::{Part, Sheets};
@@ -299,7 +299,7 @@ impl Harness {
             () = &mut self.engine => panic!("engine ended unexpectedly"),
             () = &mut self.connection => panic!("CDP connection ended unexpectedly"),
         };
-        assert!(ended);
+        assert_eq!(ended, VerdictWait::Settled);
         assert_eq!(
             self.walls.take(),
             Some(Wall {
@@ -895,7 +895,7 @@ fn settled_waits_for_accepted_outcome_audit_and_consent_items_before_verdict_res
             let post_cookies = tokio::select! {
                 biased;
                 command = h.played.command() => command,
-                ended = &mut verdict_fut => panic!("verdict resolved ({ended}) before accepted outcome finished recording"),
+                ended = &mut verdict_fut => panic!("verdict resolved ({ended:?}) before accepted outcome finished recording"),
                 () = &mut h.engine => panic!("engine ended unexpectedly"),
                 () = &mut h.connection => panic!("CDP connection ended unexpectedly"),
             };
@@ -918,7 +918,7 @@ fn settled_waits_for_accepted_outcome_audit_and_consent_items_before_verdict_res
             let post_storage = tokio::select! {
                 biased;
                 command = h.played.command() => command,
-                ended = &mut verdict_fut => panic!("verdict resolved ({ended}) before localStorage snapshot finished"),
+                ended = &mut verdict_fut => panic!("verdict resolved ({ended:?}) before localStorage snapshot finished"),
                 () = &mut h.engine => panic!("engine ended unexpectedly"),
                 () = &mut h.connection => panic!("CDP connection ended unexpectedly"),
             };
@@ -936,7 +936,7 @@ fn settled_waits_for_accepted_outcome_audit_and_consent_items_before_verdict_res
                 () = &mut h.engine => panic!("engine ended unexpectedly"),
                 () = &mut h.connection => panic!("CDP connection ended unexpectedly"),
             };
-            assert!(ended);
+            assert_eq!(ended, VerdictWait::Settled);
         }
 
         // Immediately on verdict completion, both the Audit log entry and the
@@ -1012,7 +1012,7 @@ fn settled_resolves_and_records_audit_when_accepted_outcome_snapshot_stalls() {
             let post_cookies = tokio::select! {
                 biased;
                 command = h.played.command() => command,
-                ended = &mut verdict_fut => panic!("verdict resolved ({ended}) before post-accept snapshot started"),
+                ended = &mut verdict_fut => panic!("verdict resolved ({ended:?}) before post-accept snapshot started"),
                 () = &mut h.engine => panic!("engine ended unexpectedly"),
                 () = &mut h.connection => panic!("CDP connection ended unexpectedly"),
             };
@@ -1027,7 +1027,7 @@ fn settled_resolves_and_records_audit_when_accepted_outcome_snapshot_stalls() {
             let post_storage = tokio::select! {
                 biased;
                 command = h.played.command() => command,
-                ended = &mut verdict_fut => panic!("verdict resolved ({ended}) before READ_PAGE_STORAGE was sent"),
+                ended = &mut verdict_fut => panic!("verdict resolved ({ended:?}) before READ_PAGE_STORAGE was sent"),
                 () = &mut h.engine => panic!("engine ended unexpectedly"),
                 () = &mut h.connection => panic!("CDP connection ended unexpectedly"),
             };
@@ -1042,8 +1042,9 @@ fn settled_resolves_and_records_audit_when_accepted_outcome_snapshot_stalls() {
                 () = &mut h.engine => panic!("engine ended unexpectedly"),
                 () = &mut h.connection => panic!("CDP connection ended unexpectedly"),
             };
-            assert!(
+            assert_eq!(
                 ended,
+                VerdictWait::Settled,
                 "verdict must resolve as settled when post-accept snapshot times out"
             );
             assert!(
@@ -1147,7 +1148,11 @@ fn fire_and_forget_sheet_immediately_followed_by_outcome_waits_for_effective_fin
                 tokio::select! {
                     biased;
                     ended = &mut verdict_fut => {
-                        assert!(ended, "verdict must settle once Sheet and Outcome complete");
+                        assert_eq!(
+                            ended,
+                            VerdictWait::Settled,
+                            "verdict must settle once Sheet and Outcome complete"
+                        );
                         break;
                     }
                     command = h.played.command() => {
@@ -1252,7 +1257,11 @@ fn fire_and_forget_click_immediately_followed_by_outcome_waits_for_delivered_inp
                 tokio::select! {
                     biased;
                     ended = &mut verdict_fut => {
-                        assert!(ended, "verdict must settle once Click and Outcome complete");
+                        assert_eq!(
+                            ended,
+                            VerdictWait::Settled,
+                            "verdict must settle once Click and Outcome complete"
+                        );
                         break;
                     }
                     command = h.played.command() => {
@@ -1346,7 +1355,7 @@ async fn drive_sheet_verdict(
         tokio::select! {
             biased;
             ended = &mut verdict_fut => {
-                assert!(ended, "verdict must settle on {loader}");
+                assert_eq!(ended, VerdictWait::Settled, "verdict must settle on {loader}");
                 break;
             }
             command = h.played.command() => {
@@ -2186,7 +2195,7 @@ fn deferred_sheet_while_lifted_witnesses_hidden_outcome_without_burning_ordinary
                 () = &mut h.engine => panic!("engine ended unexpectedly"),
                 () = &mut h.connection => panic!("CDP connection ended unexpectedly"),
             };
-            assert!(ended);
+            assert_eq!(ended, VerdictWait::Settled);
         }
 
         let snap = h.live.run.navigation_provenance.snapshot();
@@ -2291,7 +2300,7 @@ async fn settle_and_await_verdict(h: &mut Harness, loader: &str, events: &[Value
         () = &mut h.engine => panic!("engine ended unexpectedly"),
         () = &mut h.connection => panic!("CDP connection ended unexpectedly"),
     };
-    assert!(ended);
+    assert_eq!(ended, VerdictWait::Settled);
 }
 
 #[expect(
@@ -3452,5 +3461,153 @@ fn oopif_in_flight_failed_after_frame_detached_remove_flushes_immediately() {
 
         h.finish().await;
         assert_single_failed_consent_extra(&env, &run_id, "loader-oopif-r5-remove", None);
+    });
+}
+
+/// End-to-end CDP proof for #4924: `Message::Detected` marks both `Walls` and
+/// `Sheets`, so the 5 s cosmetic fallback (`release_fallback_in_page`) leaves
+/// live hiding held even after a duplicate `Message::Detected`, while a
+/// shorter deadline returns `VerdictWait::TimedOut` without losing the pending
+/// check and `Message::Outcome(Wall)` + `Message::Settled` at 8 s both
+/// releases live hiding and surfaces the Wall once on the same loader.
+#[test]
+fn detected_binding_blocks_cosmetic_fallback_and_preserves_late_wall_after_timeout() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let mut h = Harness::start(&env).await;
+        h.sheets.styled_main();
+        h.played
+            .send(&[frame_navigated("loader-4924", WALL_URL)])
+            .await;
+        let create = h.next_command().await;
+        assert_eq!(create["method"], "Page.createIsolatedWorld");
+        h.answer_bind_and_start(&create, 290).await;
+
+        // Queue a live-hiding rule; it must remain held until first pass settles.
+        h.sheets
+            .set_in_page(
+                &FRAME.to_owned(),
+                Part::Hiding,
+                ".consent-banner { display: none; }".to_owned(),
+                None,
+            )
+            .await
+            .expect("held hiding rule queues cleanly");
+
+        // Runner reports detection twice (duplicate notification). Poll engine
+        // and CDP connection futures so `consent::listen` processes both events.
+        h.played
+            .send(&[
+                binding_called(290, &json!({ "kind": "detected" })),
+                binding_called(290, &json!({ "kind": "detected" })),
+            ])
+            .await;
+        for _ in 0..32 {
+            tokio::select! {
+                biased;
+                () = &mut h.engine => panic!("engine ended unexpectedly"),
+                () = &mut h.connection => panic!("CDP connection ended unexpectedly"),
+                () = tokio::task::yield_now() => {}
+            }
+            if h.walls.pending() {
+                break;
+            }
+        }
+        assert!(h.walls.pending());
+        // Let the second (duplicate) `detected` binding drain as well.
+        h.assert_no_command().await;
+        assert!(h.walls.pending());
+
+        // 5 s cosmetic fallback fires while prompt is still pending: MUST NOT write CSS.
+        h.sheets
+            .release_fallback_in_page(&FRAME.to_owned(), "loader-4924")
+            .await
+            .expect("fallback check completes");
+        h.assert_no_command().await;
+
+        // Shorter 4 s deadline times out without clearing pending or inventing a Wall.
+        let clock = h.live.run.identity.clock();
+        let start = clock.now();
+        let short = h
+            .walls
+            .verdict_until(start + Duration::from_secs(4), clock)
+            .await;
+        assert_eq!(short, VerdictWait::TimedOut);
+        assert_eq!(clock.now() - start, Duration::from_secs(4));
+        assert!(h.walls.pending());
+        assert_eq!(h.walls.take(), None);
+
+        // Late Wall + Settled arrives at 8 s: releases held live hiding and settles verdict.
+        let mut saw_hiding_write = false;
+        {
+            let verdict_fut = h
+                .walls
+                .verdict_until(clock.now() + Duration::from_secs(10), clock);
+            tokio::pin!(verdict_fut);
+            h.played
+                .send(&[
+                    binding_called(290, &wall_outcome(WALL_URL)),
+                    binding_called(290, &json!({ "kind": "settled" })),
+                ])
+                .await;
+
+            loop {
+                tokio::select! {
+                    biased;
+                    ended = &mut verdict_fut => {
+                        assert_eq!(ended, VerdictWait::Settled);
+                        break;
+                    }
+                    cmd = h.played.command() => {
+                        match cmd["method"].as_str() {
+                            Some("CSS.createStyleSheet") => {
+                                h.played
+                                    .send(&[replay::answer(&cmd, json!({ "styleSheetId": "s-4924" }))])
+                                    .await;
+                            }
+                            Some("CSS.setStyleSheetText") => {
+                                assert_eq!(cmd["params"]["text"], ".consent-banner { display: none; }");
+                                saw_hiding_write = true;
+                                h.played.send(&[replay::answer(&cmd, json!({}))]).await;
+                            }
+                            other => panic!("unexpected CDP command: {other:?} ({cmd})"),
+                        }
+                    }
+                    () = &mut h.engine => panic!("engine ended unexpectedly"),
+                    () = &mut h.connection => panic!("CDP connection ended unexpectedly"),
+                }
+            }
+        }
+        if !saw_hiding_write {
+            let create_sheet = h.next_command().await;
+            assert_eq!(create_sheet["method"], "CSS.createStyleSheet");
+            h.played
+                .send(&[replay::answer(
+                    &create_sheet,
+                    json!({ "styleSheetId": "s-4924" }),
+                )])
+                .await;
+            let set_sheet = h.next_command().await;
+            assert_eq!(set_sheet["method"], "CSS.setStyleSheetText");
+            assert_eq!(
+                set_sheet["params"]["text"],
+                ".consent-banner { display: none; }"
+            );
+            h.played
+                .send(&[replay::answer(&set_sheet, json!({}))])
+                .await;
+            saw_hiding_write = true;
+        }
+        assert!(saw_hiding_write, "settlement must release held live hiding");
+        assert_eq!(
+            h.walls.take(),
+            Some(Wall {
+                loader: "loader-4924".to_owned(),
+                rule: "consent-wall-covers",
+            })
+        );
+        assert_eq!(h.walls.take(), None, "late wall must surface only once");
+
+        h.finish().await;
     });
 }

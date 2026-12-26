@@ -42,6 +42,12 @@ struct Document {
     consent_lifted: BTreeSet<String>,
     /// Whether live hiding's part waits for the runner's first pass.
     held: bool,
+    /// Whether the Consent prompt runner detected a prompt on this document
+    /// and its first pass has not settled yet (ADR 0048, 2026-12-12; #4924):
+    /// blocks the 5 s cosmetic fallback from releasing live hiding prematurely.
+    consent_detected: bool,
+    /// Whether the runner's first pass already settled on this document.
+    settled: bool,
     /// What the browser's sheet holds now.
     written: String,
 }
@@ -179,13 +185,68 @@ impl Documents {
         self.write(key)
     }
 
+    /// Records that the Consent prompt runner detected a prompt on `key`'s
+    /// document (optionally pinned to `loader`), keeping live hiding held past
+    /// the 5 s cosmetic fallback timer until [`Self::release`] settles the
+    /// pass (ADR 0048, 2026-12-12; #4924). Duplicate notifications preserve
+    /// the hold; notifications for a settled or superseded load are ignored.
+    pub(super) fn consent_detected(&mut self, key: &Key, loader: Option<&str>) {
+        match loader {
+            Some(loader) => {
+                let document = self.by_key.entry(key.clone()).or_default();
+                match document.loader.as_deref() {
+                    Some(current) if current == loader => {
+                        if !document.settled {
+                            document.consent_detected = true;
+                        }
+                    }
+                    None => {
+                        *document = Document {
+                            loader: Some(loader.to_owned()),
+                            held: true,
+                            consent_detected: true,
+                            ..Document::default()
+                        };
+                    }
+                    Some(_) => {}
+                }
+            }
+            None => {
+                if let Some(document) = self.by_key.get_mut(key)
+                    && !document.settled
+                {
+                    document.consent_detected = true;
+                }
+            }
+        }
+    }
+
     /// Live hiding's part of `key`'s document no longer waits, the
-    /// runner's first pass there having ended, or, with `loader`, the
-    /// document of that load having waited long enough; the write it needs,
-    /// as [`Self::set`] answers it.
+    /// runner's first pass there having ended; with `loader`, only in the
+    /// document of that load; the write it needs, as [`Self::set`] answers it.
     pub(super) fn release(&mut self, key: &Key, loader: Option<&str>) -> Option<Write> {
         let document = self.by_key.get_mut(key)?;
-        if !document.held || loader.is_some_and(|loader| document.loader.as_deref() != Some(loader))
+        if loader.is_some_and(|loader| document.loader.as_deref() != Some(loader)) {
+            return None;
+        }
+        document.settled = true;
+        document.consent_detected = false;
+        if !document.held {
+            return None;
+        }
+        document.held = false;
+        if self.lifted.as_ref().is_some_and(|lifted| lifted != key) {
+            return None;
+        }
+        self.write(key)
+    }
+
+    /// The 5 s cosmetic fallback timer expired for `key`'s document of
+    /// `loader`: releases live hiding only when no Consent prompt is pending
+    /// its Wall test on that document (ADR 0048, 2026-12-12; #4924).
+    pub(super) fn release_fallback(&mut self, key: &Key, loader: &str) -> Option<Write> {
+        let document = self.by_key.get_mut(key)?;
+        if !document.held || document.consent_detected || document.loader.as_deref() != Some(loader)
         {
             return None;
         }

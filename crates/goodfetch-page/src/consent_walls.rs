@@ -67,6 +67,22 @@ enum FirstPass {
     Settled,
 }
 
+/// Outcome of waiting for the Consent prompt runner's first pass verdict on
+/// the current main document (ADR 0048, 2026-12-12; #4924).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VerdictWait {
+    /// No prompt was pending, or the pending pass settled before the deadline.
+    Settled,
+    /// The pending document was retired (replaced by a newer navigation,
+    /// released into the spare pool, or the page/runner closed) before its
+    /// verdict arrived.
+    Retired,
+    /// The deadline expired while a prompt's verdict was still pending on the
+    /// current document; the pending state stays alive for a late verdict on
+    /// that same document.
+    TimedOut,
+}
+
 /// How many superseded main-frame loaders [`Page`] remembers so late events
 /// or `wait_started` calls for a document that already navigated away never
 /// stall or clobber a newer document.
@@ -289,10 +305,26 @@ impl Walls {
     ///
     /// Cancel safe: it only waits.
     pub(crate) async fn wait_started(&self, loader: &str, limit: Duration, clock: Clock) -> bool {
+        self.wait_started_until(loader, clock.now() + limit, clock)
+            .await
+    }
+
+    /// Waits until `end` on `clock` for `consent::begin` to complete `START`
+    /// for `loader`, `loader` to be superseded, or no runner to be active
+    /// (#4553, #4924).
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel safe: it only waits.
+    pub(crate) async fn wait_started_until(
+        &self,
+        loader: &str,
+        end: tokio::time::Instant,
+        clock: Clock,
+    ) -> bool {
         if self.lock().is_start_settled(loader) {
             return true;
         }
-        let end = clock.now() + limit;
         loop {
             let changed = self.0.changed.notified();
             tokio::pin!(changed);
@@ -307,11 +339,35 @@ impl Walls {
         }
     }
 
+    /// Records that the runner's first pass found a prompt (optionally pinned
+    /// to `loader`), returning `true` when that document is now pending its
+    /// verdict (not already settled and not superseded). Duplicate
+    /// notifications preserve the outstanding check (#4553, #4924).
+    pub(crate) fn mark_detected(&self, loader: Option<&str>) -> bool {
+        let Some(loader) = loader else {
+            let mut page = self.lock();
+            page.pass.get_or_insert(FirstPass::Detected);
+            return page.pass == Some(FirstPass::Detected);
+        };
+        let mut page = self.lock();
+        if page.loader.as_deref() == Some(loader) {
+            page.pass.get_or_insert(FirstPass::Detected);
+            return page.pass == Some(FirstPass::Detected);
+        }
+        if page.is_past(loader) {
+            return false;
+        }
+        page.advance_to(loader, Some(FirstPass::Detected));
+        drop(page);
+        self.0.changed.notify_waiters();
+        true
+    }
+
     /// The runner's first pass on the page's main document found a prompt,
     /// unless it ended already (used only when no committed loader ID is
     /// known).
     pub(crate) fn detected(&self) {
-        self.lock().pass.get_or_insert(FirstPass::Detected);
+        let _ = self.mark_detected(None);
     }
 
     /// The runner's first pass on `loader` found a prompt, unless that loader
@@ -320,17 +376,7 @@ impl Walls {
     /// current state to `loader` so a late [`Self::navigated`] for the same
     /// document does not wipe `pass` (#4553).
     pub(crate) fn detected_for(&self, loader: &str) {
-        let mut page = self.lock();
-        if page.loader.as_deref() == Some(loader) {
-            page.pass.get_or_insert(FirstPass::Detected);
-            return;
-        }
-        if page.is_past(loader) {
-            return;
-        }
-        page.advance_to(loader, Some(FirstPass::Detected));
-        drop(page);
-        self.0.changed.notify_waiters();
+        let _ = self.mark_detected(Some(loader));
     }
 
     /// The runner's first pass on `loader` ended; ignored if `loader` is no
@@ -352,25 +398,65 @@ impl Walls {
     }
 
     /// Waits, at most `limit` on `clock`, while the runner's first pass on
-    /// the page's main document found a prompt and has not ended; whether
-    /// it ended in time, or none was pending.
+    /// the page's main document found a prompt and has not ended.
     ///
     /// # Cancel safety
     ///
     /// Cancel safe: it only waits.
-    pub(crate) async fn verdict(&self, limit: Duration, clock: Clock) -> bool {
-        let end = clock.now() + limit;
+    pub(crate) async fn verdict(&self, limit: Duration, clock: Clock) -> VerdictWait {
+        self.verdict_until(clock.now() + limit, clock).await
+    }
+
+    /// Waits until `end` on `clock` while the runner's first pass on the
+    /// page's main document found a prompt and has not ended, distinguishing
+    /// settlement, document retirement (replacement, spare release, closure),
+    /// and deadline expiry (#4924). Incurs zero wait when no check is pending.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel safe: it only waits.
+    pub(crate) async fn verdict_until(
+        &self,
+        end: tokio::time::Instant,
+        clock: Clock,
+    ) -> VerdictWait {
+        let waited_loader = {
+            let page = self.lock();
+            if page.pass != Some(FirstPass::Detected) {
+                return VerdictWait::Settled;
+            }
+            page.loader.clone()
+        };
         loop {
             let changed = self.0.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            if !self.pending() {
-                return true;
+            if let Some(outcome) = self.verdict_state(waited_loader.as_deref()) {
+                return outcome;
             }
             tokio::select! {
                 () = changed => {}
-                () = clock.sleep_until(end) => return !self.pending(),
+                () = clock.sleep_until(end) => {
+                    return self
+                        .verdict_state(waited_loader.as_deref())
+                        .unwrap_or(VerdictWait::TimedOut);
+                }
             }
+        }
+    }
+
+    fn verdict_state(&self, waited_loader: Option<&str>) -> Option<VerdictWait> {
+        let page = self.lock();
+        if page.parked_spare {
+            return Some(VerdictWait::Retired);
+        }
+        if waited_loader.is_some() && page.loader.as_deref() != waited_loader {
+            return Some(VerdictWait::Retired);
+        }
+        match page.pass {
+            Some(FirstPass::Detected) => None,
+            Some(FirstPass::Settled) => Some(VerdictWait::Settled),
+            None => Some(VerdictWait::Retired),
         }
     }
 

@@ -90,9 +90,12 @@ enum Change {
         text: String,
         order: Option<u64>,
     },
-    /// Starts live hiding in a document; with a loader, only in that load's
-    /// document.
+    /// Starts live hiding in a document once the runner's first pass settled;
+    /// with a loader, only in that load's document.
     Release { key: Key, loader: Option<String> },
+    /// Starts live hiding in a document when the 5 s cosmetic fallback timer
+    /// expires, unless a Consent prompt was detected on that load (#4924).
+    ReleaseFallback { key: Key, loader: String },
     /// Empties every document's sheet but those of the frame a click goes
     /// in and of the page itself.
     Lift { key: Key },
@@ -168,6 +171,26 @@ impl Sheets {
     /// with an empty sheet.
     pub(crate) fn navigated(&self, session: &TargetSession, frame: &FrameId, loader: &str) {
         self.documents().navigated(session, frame, loader);
+    }
+
+    /// Records that the Consent prompt runner detected a prompt on `frame` of
+    /// `session` (optionally pinned to `loader`), blocking the 5 s cosmetic
+    /// fallback timer from hiding the prompt before its Wall test settles
+    /// (ADR 0048, 2026-12-12; #4924).
+    pub(crate) fn consent_detected(
+        &self,
+        session: &TargetSession,
+        frame: &FrameId,
+        loader: Option<&str>,
+    ) {
+        self.documents()
+            .consent_detected(&(session.clone(), frame.clone()), loader);
+    }
+
+    /// Records a detected Consent prompt on `frame` of the page's own target
+    /// (#4924).
+    pub(crate) fn consent_detected_in_page(&self, frame: &FrameId, loader: Option<&str>) {
+        self.consent_detected(&self.page.0, frame, loader);
     }
 
     /// The iframe target `session` detached.
@@ -260,12 +283,33 @@ impl Sheets {
     /// # Errors
     ///
     /// As [`Self::set`].
+    #[cfg(test)]
     pub(crate) async fn release_in_page(
         &self,
         frame: &FrameId,
         loader: Option<&str>,
     ) -> Result<(), NotTaken> {
         self.release(&self.page.0, frame, loader).await
+    }
+
+    /// Starts live hiding in the sheet of `frame`'s document on the page's own
+    /// target after the 5 s cosmetic fallback timer expires, skipping release
+    /// if a Consent prompt was detected on `loader` (#4924).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::set`].
+    pub(crate) async fn release_fallback_in_page(
+        &self,
+        frame: &FrameId,
+        loader: &str,
+    ) -> Result<(), NotTaken> {
+        self.queue(Change::ReleaseFallback {
+            key: (self.page.0.clone(), frame.clone()),
+            loader: loader.to_owned(),
+        })
+        .await
+        .map(|_| ())
     }
 
     /// Starts live hiding in the sheet of `frame`'s document on `session`,
@@ -403,6 +447,13 @@ impl Sender {
             }
             Change::Release { key, loader } => {
                 let write = self.documents().release(&key, loader.as_deref());
+                if let Some(write) = write {
+                    self.send(write).await?;
+                }
+                Ok(Outcome::Unit)
+            }
+            Change::ReleaseFallback { key, loader } => {
+                let write = self.documents().release_fallback(&key, &loader);
                 if let Some(write) = write {
                     self.send(write).await?;
                 }

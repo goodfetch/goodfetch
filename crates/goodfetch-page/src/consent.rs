@@ -1253,9 +1253,14 @@ async fn first_pass(shared: &Shared, frame: &Frame, message: &Message) {
     }
     let main = main(shared, frame);
     match message {
-        Message::Detected if main => {
+        Message::Detected => {
             if let Some(loader) = loader {
-                shared.walls.detected_for(&loader);
+                shared
+                    .sheets
+                    .consent_detected(&frame.session, &frame.id, Some(&loader));
+                if main {
+                    shared.walls.detected_for(&loader);
+                }
             }
         }
         Message::Settled => {

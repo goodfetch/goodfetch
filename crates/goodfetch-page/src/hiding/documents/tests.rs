@@ -285,3 +285,55 @@ fn a_detached_documents_refresh_order_goes_with_it() {
         (true, false, vec![&(main.clone(), Part::Hiding)])
     );
 }
+
+/// A detected Consent prompt keeps live hiding held across the 5 s cosmetic
+/// fallback timer (`release_fallback`), even across duplicate detection
+/// notifications, until `release` (first pass settled) arrives; a page with no
+/// detected prompt still releases on the 5 s fallback, and a duplicate
+/// detection after settlement never re-holds the document (#4924, ADR 0048).
+#[test]
+fn detected_consent_prompt_blocks_cosmetic_fallback_until_settled() {
+    let mut documents = Documents::default();
+    let main = key("page", "main");
+    documents.navigated(&main.0, &main.1, "loader-1");
+    assert_eq!(
+        documents.set(
+            &main,
+            Part::Hiding,
+            ".cmp-banner { display: none }".to_owned()
+        ),
+        None
+    );
+
+    // Runner detects a prompt (twice, simulating duplicate notification).
+    documents.consent_detected(&main, Some("loader-1"));
+    documents.consent_detected(&main, Some("loader-1"));
+
+    // 5 s cosmetic fallback MUST skip releasing while prompt is pending.
+    assert_eq!(documents.release_fallback(&main, "loader-1"), None);
+
+    // Settling at 8 s releases live hiding once.
+    let released = documents
+        .release(&main, Some("loader-1"))
+        .expect("settlement releases held live hiding");
+    assert_eq!(released.text, ".cmp-banner { display: none }");
+    documents.written(&released, "s1".to_owned());
+
+    // Duplicate detection after settlement cannot re-hold the document.
+    documents.consent_detected(&main, Some("loader-1"));
+    let updated = documents
+        .set(&main, Part::Hiding, ".ad { display: none }".to_owned())
+        .expect("settled document remains unheld");
+    assert_eq!(updated.text, ".ad { display: none }");
+
+    // A document with NO prompt detected still releases on the 5 s fallback.
+    documents.navigated(&main.0, &main.1, "loader-2");
+    assert_eq!(
+        documents.set(&main, Part::Hiding, ".ad { display: none }".to_owned()),
+        None
+    );
+    let fallback = documents
+        .release_fallback(&main, "loader-2")
+        .expect("fallback releases document with no detected prompt");
+    assert_eq!(fallback.text, ".ad { display: none }");
+}

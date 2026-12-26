@@ -378,6 +378,7 @@ fn wanted(settings: &Resolved) -> Wanted {
             .transpose()
             .expect("invariant: `proxy.country`'s value was checked against its kind"),
         sticky_lifetime: settings.get(&PROXY_STICKY_LIFETIME),
+        sticky_session: None,
     }
 }
 
@@ -525,6 +526,18 @@ impl SessionProxy {
         run: &RunPowers,
         opening: &Opening<'_>,
     ) -> Result<Option<Self>, CallError> {
+        Self::open_with_sticky(settings, run, opening, None).await
+    }
+
+    /// Like [`Self::open`], optionally pinning a hosted Proxy provider's sticky
+    /// session token to `sticky_session` when reusing a Saved identity
+    /// (ADR 0035).
+    pub(crate) async fn open_with_sticky(
+        settings: &Resolved,
+        run: &RunPowers,
+        opening: &Opening<'_>,
+        sticky_session: Option<&str>,
+    ) -> Result<Option<Self>, CallError> {
         let text = |setting: &Setting| settings.get::<Option<&str>>(setting).map(str::to_owned);
         let username = text(&PROXY_USERNAME);
         let reference = settings.get::<Option<SecretReference>>(&PROXY_PASSWORD);
@@ -542,7 +555,7 @@ impl SessionProxy {
                     ),
                 ));
             }
-            return Self::provided(settings, run, opening, &provider)
+            return Self::provided(settings, run, opening, &provider, sticky_session)
                 .await
                 .map(Some);
         }
@@ -629,6 +642,7 @@ impl SessionProxy {
         run: &RunPowers,
         opening: &Opening<'_>,
         name: &str,
+        sticky_session: Option<&str>,
     ) -> Result<Self, CallError> {
         if let Some((client, clock)) = run.plugins.sdk_handler("proxy", name).await {
             return Self::provided_by_sdk(settings, run, opening, name, client, clock).await;
@@ -639,6 +653,7 @@ impl SessionProxy {
         if let Some(kind) = opening.proxy_kind {
             ask.kind = Some(kind);
         }
+        ask.sticky_session = sticky_session.map(str::to_owned);
         let chosen = driver
             .choose(&ask, &opening.session.0, opening.ordinal)
             .map_err(|refusal| refused(settings, &refusal))?;
@@ -869,7 +884,7 @@ impl SessionProxy {
                     .as_ref()
                     .map(|code| code.as_str().to_owned()),
                 kind: Some(provided.chosen.kind),
-                sticky_session: None,
+                sticky_session: provided.chosen.sticky_session.clone(),
             },
             None => goodfetch_protocol::session_export::SavedProxyBinding {
                 server: Some(self.server.to_string()),

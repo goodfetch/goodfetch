@@ -4064,21 +4064,36 @@ async fn source_identity_and_borrowed_egress_reopen(
     let run = started_under(&run_id, &context, Some(run_settings)).await?;
     let browser = browser_run(&run, &context);
 
+    let saved_loaded = crate::saved_identity::LoadedForSession {
+        name: "tokyo-user".to_owned(),
+        access_mode: "standard".to_owned(),
+        browser_family: "chromium".to_owned(),
+        user_agent: Some("SavedCustomUA/2.0".to_owned()),
+        identity_seed: super::IdentitySeed(7),
+        locale: Some("ja-JP".to_owned()),
+        timezone_id: Some("Asia/Tokyo".to_owned()),
+        proxy_binding: Some(goodfetch_protocol::session_export::SavedProxyBinding {
+            server: Some("http://brd.superproxy.io:33335".to_owned()),
+            provider: Some("bright_data".to_owned()),
+            country: Some("JP".to_owned()),
+            kind: Some(goodfetch_protocol::page::proxy::ProxyKind::Residential),
+            sticky_session: Some("sticky0123456789".to_owned()),
+        }),
+        narrowing: Some(goodfetch_engine::saved_identities::SavedIdentityNarrowing {
+            os: vec![crate::access_mode::HOST_OS.to_owned()],
+            device: vec!["desktop".to_owned()],
+            brand: vec!["chrome".to_owned()],
+        }),
+        machine_binding: None,
+        was_lent: true,
+        carried: crate::cdp::carried::Carried::default(),
+    };
+    assert!(
+        !format!("{saved_loaded:?}").contains("IdentitySeed(7)"),
+        "LoadedForSession Debug must redact identity_seed"
+    );
     let saved_resolved = ResolvedSource {
-        opened: super::OpenedSource::SavedIdentity(Box::new(
-            crate::saved_identity::LoadedForSession {
-                name: "tokyo-user".to_owned(),
-                access_mode: "standard".to_owned(),
-                browser_family: "chromium".to_owned(),
-                user_agent: Some("SavedCustomUA/2.0".to_owned()),
-                identity_seed: super::IdentitySeed(7),
-                locale: Some("ja-JP".to_owned()),
-                timezone_id: Some("Asia/Tokyo".to_owned()),
-                proxy_binding: None,
-                machine_binding: None,
-                carried: crate::cdp::carried::Carried::default(),
-            },
-        )),
+        opened: super::OpenedSource::SavedIdentity(Box::new(saved_loaded)),
         source_domains: None,
         login_audit: None,
         presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
@@ -4143,6 +4158,9 @@ async fn source_identity_and_borrowed_egress_reopen(
     let s1_locale = open1.effective_locale.clone();
     let s1_tz = open1.effective_timezone.clone();
     let s1_ua = open1.effective_user_agent.clone();
+    let s1_saved_was_lent = open1.saved_was_lent;
+    let s1_direct_was_lent = open1.was_lent.get().is_some();
+    let s1_ever_lent = open1.ever_lent();
     let s2_locale = open2.effective_locale.clone();
     let s2_tz = open2.effective_timezone.clone();
     super::update_recorded_source_open(&open1)
@@ -4225,9 +4243,19 @@ async fn source_identity_and_borrowed_egress_reopen(
         "s1_locale": s1_locale,
         "s1_tz": s1_tz,
         "s1_ua": s1_ua,
+        "s1_saved_was_lent": s1_saved_was_lent,
+        "s1_direct_was_lent": s1_direct_was_lent,
+        "s1_ever_lent": s1_ever_lent,
         "s1_json_locale": s1_json.get("source_locale").cloned().unwrap_or(Value::Null),
         "s1_json_tz": s1_json.get("source_timezone_id").cloned().unwrap_or(Value::Null),
         "s1_json_ua": s1_json.get("source_user_agent").cloned().unwrap_or(Value::Null),
+        "s1_json_saved_was_lent": s1_json.get("saved_was_lent").cloned().unwrap_or(Value::Null),
+        "s1_json_sticky": s1_json.get("saved_proxy_sticky_session").cloned().unwrap_or(Value::Null),
+        "s1_json_narrowing_brand": s1_json
+            .get("identity_narrowing")
+            .and_then(|v| v.get("brand"))
+            .cloned()
+            .unwrap_or(Value::Null),
         "s2_locale": s2_locale,
         "s2_tz": s2_tz,
         "borrowed_reopen_err": borrowed_reopen_err,
@@ -4247,9 +4275,15 @@ fn source_identity_metadata_and_borrowed_local_address_survive_reopen() {
     assert_eq!(r["s1_locale"], json!("ja-JP"), "{reply}");
     assert_eq!(r["s1_tz"], json!("Asia/Tokyo"), "{reply}");
     assert_eq!(r["s1_ua"], json!("SavedCustomUA/2.0"), "{reply}");
+    assert_eq!(r["s1_saved_was_lent"], json!(true), "{reply}");
+    assert_eq!(r["s1_direct_was_lent"], json!(false), "{reply}");
+    assert_eq!(r["s1_ever_lent"], json!(true), "{reply}");
     assert_eq!(r["s1_json_locale"], json!("ja-JP"), "{reply}");
     assert_eq!(r["s1_json_tz"], json!("Asia/Tokyo"), "{reply}");
     assert_eq!(r["s1_json_ua"], json!("SavedCustomUA/2.0"), "{reply}");
+    assert_eq!(r["s1_json_saved_was_lent"], json!(true), "{reply}");
+    assert_eq!(r["s1_json_sticky"], json!("sticky0123456789"), "{reply}");
+    assert_eq!(r["s1_json_narrowing_brand"], json!(["chrome"]), "{reply}");
     assert_eq!(r["s2_locale"], json!("es-ES"), "{reply}");
     assert_eq!(r["s2_tz"], json!("Europe/Madrid"), "{reply}");
     assert_eq!(

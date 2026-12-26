@@ -139,6 +139,9 @@ fn account(
 struct Sticky<'a> {
     /// The Session's ID, which names its sticky session.
     session: &'a str,
+    /// An explicit sticky session token reused from a Saved identity, or `None`
+    /// to derive one from `session`.
+    reused_token: Option<&'a str>,
     /// Its proxy kind.
     kind: ProxyKind,
     /// Its exit's country, if one was asked for.
@@ -146,6 +149,16 @@ struct Sticky<'a> {
     /// Its sticky lifetime in the provider's spelling, if the exit can
     /// change.
     lifetime: Option<String>,
+}
+
+impl Sticky<'_> {
+    /// The sticky session token for hosted provider usernames: the explicit
+    /// reused token when set, else [`sticky_session`] derived from
+    /// `self.session`.
+    fn token(&self) -> String {
+        self.reused_token
+            .map_or_else(|| sticky_session(self.session), str::to_owned)
+    }
 }
 
 /// A Proxy provider's two primitives (ADR 0129), beside its offer.
@@ -169,6 +182,8 @@ pub(crate) struct Wanted {
     pub(crate) country: Option<CountryCode>,
     /// `proxy.sticky_lifetime`.
     pub(crate) sticky_lifetime: Option<Duration>,
+    /// An explicit sticky session token reused from a Saved identity.
+    pub(crate) sticky_session: Option<String>,
 }
 
 /// The one proxy a Session got, for its life.
@@ -184,6 +199,8 @@ pub(crate) struct Chosen {
     pub(crate) username: Option<String>,
     /// How long its exit stays the same; none when it never changes.
     pub(crate) lifetime: Option<Duration>,
+    /// The sticky session token used for hosted providers; none for `list`.
+    pub(crate) sticky_session: Option<String>,
 }
 
 /// Why a Session gets no proxy from its provider.
@@ -418,8 +435,15 @@ impl ProxyDriver {
                 .sticky_lifetime
                 .map_or(longest, |asked| asked.min(longest))
         });
+        let resolved_sticky = self.is_hosted().then(|| {
+            wanted
+                .sticky_session
+                .clone()
+                .unwrap_or_else(|| sticky_session(session))
+        });
         let username = self.provider.username(&Sticky {
             session,
+            reused_token: resolved_sticky.as_deref(),
             kind,
             country: wanted.country.as_ref(),
             lifetime: lifetime.map(|lifetime| self.provider.format_lifetime(lifetime)),
@@ -437,6 +461,7 @@ impl ProxyDriver {
             country,
             username,
             lifetime,
+            sticky_session: resolved_sticky,
         })
     }
 

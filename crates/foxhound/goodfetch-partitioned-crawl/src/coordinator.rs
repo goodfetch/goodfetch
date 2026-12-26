@@ -3466,6 +3466,7 @@ impl PartitionControl {
                 &reports,
                 member_report_unavailable,
             );
+            drop(reports);
             Answered::encode(&context, &report)
         })
     }

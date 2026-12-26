@@ -893,6 +893,43 @@ fn restrictions_fingerprint_detects_confinement_and_policy_drift() {
 }
 
 #[tokio::test]
+async fn malformed_replay_reports_the_same_recording_and_reason_from_disk_or_the_sdk() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = TaskOwner::root(BlockingPolicy::Inline);
+    let recordings = Recordings::default();
+    let file = dir.path().join("broken.warc");
+    let display = file.to_str().unwrap();
+    let bytes = Bytes::from_static(b"not a WARC");
+    std::fs::write(&file, &bytes).unwrap();
+
+    let disk = recordings
+        .open_replay(
+            display,
+            Masks::new(),
+            DEFAULT_MAX_DECOMPRESSION_RATIO,
+            &owner,
+        )
+        .await
+        .unwrap_err();
+    let sdk = recordings
+        .open_replay_bytes(
+            display,
+            bytes,
+            Masks::new(),
+            DEFAULT_MAX_DECOMPRESSION_RATIO,
+            &owner,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(disk.code(), "recording_invalid");
+    assert_eq!(sdk.code(), disk.code());
+    let details = disk.details().unwrap();
+    assert_eq!(details["recording"], display);
+    assert!(!details["reason"].as_str().unwrap().is_empty());
+    assert_eq!(sdk.details(), Some(details));
+}
+
+#[tokio::test]
 async fn open_replay_computes_single_pass_archive_sha256_for_file_and_directory_and_strict_mode() {
     let dir = tempfile::tempdir().unwrap();
     let owner = TaskOwner::root(BlockingPolicy::Inline);
@@ -929,6 +966,10 @@ async fn open_replay_computes_single_pass_archive_sha256_for_file_and_directory_
         )
         .await
         .expect("single file opens");
+    // The fingerprint covers the unmodified WARC, including its line endings.
+    let first_digest = "fc656fa603783334e62daa71a4aeacb8d55f00d043c558f0ba4e54b880ce6533";
+    assert_eq!(opened.path(), file_path.to_str().unwrap());
+    assert_eq!(opened.archive_sha256(), first_digest);
     assert_eq!(opened.archive_sha256(), sha256_hex(&warc_one));
     assert_eq!(opened.report().mode, "replay");
     assert_eq!(opened.with_strict(true).report().mode, "strict_replay");
@@ -969,6 +1010,11 @@ async fn open_replay_computes_single_pass_archive_sha256_for_file_and_directory_
         )
         .await
         .expect("dir opens deterministically");
+    // Each sorted filename and payload starts with its length as little-endian u64.
+    assert_eq!(
+        dir_a.archive_sha256(),
+        "82d387d576aafcc52aba45bee3d43e20739907406a390c5f2bca029ad040199f"
+    );
     assert_eq!(dir_a.archive_sha256(), dir_a_again.archive_sha256());
 
     std::fs::write(multi.join("0002.warc"), &warc_one).unwrap();
@@ -999,6 +1045,9 @@ async fn open_replay_computes_single_pass_archive_sha256_for_file_and_directory_
         )
         .await
         .unwrap();
+    assert_eq!(rec.path(), "mem.warc");
+    assert_eq!(rec.archive_sha256(), first_digest);
+    assert_eq!(rec.report().mode, "replay");
     let ordinary = ResponseSource::default()
         .recording(Arc::new(rec.clone()))
         .resolve(Arc::clone(&resolve))

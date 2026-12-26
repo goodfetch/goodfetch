@@ -10,7 +10,6 @@
 //! fingerprint pinned alongside `archive_sha256` in `StartInput::Recording`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 
 use goodfetch_protocol::audit::AUDIT_OTLP;
 use goodfetch_protocol::browser_cache::BROWSER_MIRROR;
@@ -59,8 +58,8 @@ use goodfetch_protocol::settings::{
 use goodfetch_protocol::tls::TLS_CLIENT_CERTIFICATES;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 
+use super::sha256_hex;
 use crate::call_error::CallError;
 use crate::plugin_store::PluginStore;
 use crate::sandbox_probe::SandboxProbe;
@@ -641,17 +640,6 @@ pub fn restrictions_fingerprint(
     let payload = serde_json::to_string(&entries)
         .expect("invariant: restrictions fingerprint map encodes as JSON");
     sha256_hex(payload.as_bytes())
-}
-
-/// Computes the lowercase hex SHA-256 digest of `bytes`.
-#[must_use]
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex
 }
 
 fn is_remote_checkpoint_uri(raw: &str) -> bool {

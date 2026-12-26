@@ -896,12 +896,14 @@ fn replayed_cut_emits_typed_truncated_details_for_original_revisits_empty_and_or
         "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\ncomplete",
     ));
 
-    let replayed = super::Replayed {
-        path: "cut-test.warc".to_owned(),
-        strict: false,
-        archive_sha256: super::strict::sha256_hex(&file),
-        replay: Arc::new(replay(file)),
-    };
+    let replayed = super::Replayed::from_bytes(
+        "cut-test.warc".to_owned(),
+        &Bytes::from(file),
+        Masks::new(),
+        DEFAULT_MAX_DECOMPRESSION_RATIO,
+        None,
+    )
+    .expect("a Response recording with truncated responses");
 
     let parse_truncated = |err: crate::CallError| -> ResponseTruncatedDetails {
         assert_eq!(err.code(), "response_truncated");

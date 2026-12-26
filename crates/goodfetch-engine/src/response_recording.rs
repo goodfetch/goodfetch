@@ -25,7 +25,7 @@
 //! internal index and usage state.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -34,6 +34,7 @@ use goodfetch_protocol::run::{
     RECORDING_INVALID, RESPONSE_NOT_RECORDED, RecordingInvalidDetails, RecordingReport,
     ResponseNotRecordedDetails, RunId,
 };
+use sha2::{Digest as _, Sha256};
 
 use crate::call_error::CallError;
 use crate::dns::HostMapping;
@@ -42,7 +43,7 @@ use crate::response_cache::freshness::{CREDENTIALS, first, joined};
 use crate::response_cache::{
     CacheRequest, NotRecorded, Recorded, Recording, Replaying, ResponseHead, Served, body_sha256,
 };
-use crate::sync::Mutex;
+use crate::sync::{Mutex, StateOwner};
 use crate::tasks::TaskOwner;
 use crate::warc::{self, HttpRequest, HttpResponse, Record, RecordType};
 
@@ -204,21 +205,12 @@ impl Replay {
         Self::open_with_owner(contents, masks, max_decompression_ratio, None)
     }
 
-    /// As [`Self::open`], binding its usage state to `owner` (ADR 0148).
-    pub(crate) fn open_owned(
-        contents: &Bytes,
-        masks: Masks,
-        max_decompression_ratio: u64,
-        owner: crate::sync::StateOwner,
-    ) -> Result<Self, RecordingInvalid> {
-        Self::open_with_owner(contents, masks, max_decompression_ratio, Some(owner))
-    }
-
+    /// Disk recordings bind usage state to the supplied task owner (ADR 0148).
     fn open_with_owner(
         contents: &Bytes,
         masks: Masks,
         max_decompression_ratio: u64,
-        owner: Option<crate::sync::StateOwner>,
+        owner: Option<StateOwner>,
     ) -> Result<Self, RecordingInvalid> {
         let records = warc::read(contents, max_decompression_ratio)?;
         Self::from_records(&records, masks, owner)
@@ -229,7 +221,7 @@ impl Replay {
     fn from_records(
         records: &[Record],
         masks: Masks,
-        owner: Option<crate::sync::StateOwner>,
+        owner: Option<StateOwner>,
     ) -> Result<Self, RecordingInvalid> {
         let index = Index::of(records);
         let warcinfo = records
@@ -492,24 +484,119 @@ pub struct Replayed {
     replay: Arc<Replay>,
 }
 
+#[derive(Debug, thiserror::Error)]
+enum OpenRecordingError {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error("directory contains no .warc or .warc.gz files")]
+    EmptyDirectory,
+    #[error(transparent)]
+    Invalid(#[from] RecordingInvalid),
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
 impl Replayed {
+    fn new(path: String, archive_sha256: String, replay: Replay) -> Self {
+        Self {
+            path,
+            strict: false,
+            archive_sha256,
+            replay: Arc::new(replay),
+        }
+    }
+
+    fn from_bytes(
+        path: String,
+        bytes: &Bytes,
+        masks: Masks,
+        max_decompression_ratio: u64,
+        owner: Option<StateOwner>,
+    ) -> Result<Self, RecordingInvalid> {
+        let archive_sha256 = sha256_hex(bytes);
+        let replay = Replay::open_with_owner(bytes, masks, max_decompression_ratio, owner)?;
+        Ok(Self::new(path, archive_sha256, replay))
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "runs inside the TaskOwner's blocking policy (STYLE.md)"
+    )]
+    fn from_path(
+        path: String,
+        masks: Masks,
+        max_decompression_ratio: u64,
+        owner: StateOwner,
+    ) -> Result<Self, OpenRecordingError> {
+        let file = Path::new(&path);
+        if !file.is_dir() {
+            let bytes = std::fs::read(file)?;
+            return Self::from_bytes(
+                path,
+                &Bytes::from(bytes),
+                masks,
+                max_decompression_ratio,
+                Some(owner),
+            )
+            .map_err(OpenRecordingError::from);
+        }
+
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for entry in std::fs::read_dir(file)? {
+            let part = entry?.path();
+            if part
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| warc::strip_warc_extension(name).is_some())
+            {
+                paths.push(part);
+            }
+        }
+        paths.sort();
+        if paths.is_empty() {
+            return Err(OpenRecordingError::EmptyDirectory);
+        }
+
+        let mut records = Vec::new();
+        let mut hasher = Sha256::new();
+        for part in paths {
+            let name = part
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            let bytes = std::fs::read(&part)?;
+            // Strict replay pins both the part names and their contents, in replay order.
+            for field in [name.as_bytes(), bytes.as_slice()] {
+                hasher.update(u64::try_from(field.len()).unwrap_or(u64::MAX).to_le_bytes());
+                hasher.update(field);
+            }
+            records.extend(
+                warc::read(&Bytes::from(bytes), max_decompression_ratio)
+                    .map_err(RecordingInvalid::from)?,
+            );
+        }
+        let replay = Replay::from_records(&records, masks, Some(owner))?;
+        Ok(Self::new(path, format!("{:x}", hasher.finalize()), replay))
+    }
+
     /// An empty replay recording that refuses every request with
     /// `response_not_recorded` (ADR 0105).
     #[must_use]
     pub fn empty(masks: Masks) -> Self {
-        Self {
-            path: String::new(),
-            strict: false,
-            archive_sha256: strict::sha256_hex(b""),
-            replay: Arc::new(Replay {
+        Self::new(
+            String::new(),
+            sha256_hex(b""),
+            Replay {
                 masks,
                 entries: HashMap::new(),
                 places: HashMap::new(),
                 warcinfo_id: String::new(),
                 written_by: None,
                 used: Mutex::new(Used::default()),
-            }),
-        }
+            },
+        )
     }
 
     /// Marks whether this replay recording runs in `strict_replay` mode
@@ -762,85 +849,13 @@ impl Recordings {
         owner: &TaskOwner,
     ) -> Result<Replayed, CallError> {
         let display = path.to_owned();
-        let file = PathBuf::from(path);
         let state_owner = owner.state_owner();
-        let parsed = owner
+        owner
             .blocking(move || {
-                #[expect(
-                    clippy::disallowed_methods,
-                    reason = "runs inside the TaskOwner's blocking policy (STYLE.md)"
-                )]
-                if file.is_dir() {
-                    let mut paths: Vec<PathBuf> = std::fs::read_dir(&file)
-                        .map_err(|error| error.to_string())?
-                        .map(|entry| entry.map(|e| e.path()))
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(|error| error.to_string())?
-                        .into_iter()
-                        .filter(|path| {
-                            path.file_name()
-                                .and_then(|name| name.to_str())
-                                .is_some_and(|name| warc::strip_warc_extension(name).is_some())
-                        })
-                        .collect();
-                    paths.sort();
-                    if paths.is_empty() {
-                        return Err("directory contains no .warc or .warc.gz files".to_owned());
-                    }
-                    let mut records = Vec::new();
-                    let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
-                    for part in paths {
-                        let name = part
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .unwrap_or_default();
-                        let bytes = std::fs::read(&part).map_err(|error| error.to_string())?;
-                        sha2::Digest::update(
-                            &mut hasher,
-                            u64::try_from(name.len()).unwrap_or(u64::MAX).to_le_bytes(),
-                        );
-                        sha2::Digest::update(&mut hasher, name.as_bytes());
-                        sha2::Digest::update(
-                            &mut hasher,
-                            u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes(),
-                        );
-                        sha2::Digest::update(&mut hasher, &bytes);
-                        let part_records = warc::read(&Bytes::from(bytes), max_decompression_ratio)
-                            .map_err(|error| error.to_string())?;
-                        records.extend(part_records);
-                    }
-                    let digest = sha2::Digest::finalize(hasher);
-                    let mut archive_sha256 = String::with_capacity(64);
-                    for byte in digest {
-                        use std::fmt::Write as _;
-                        let _ = write!(archive_sha256, "{byte:02x}");
-                    }
-                    Replay::from_records(&records, masks, Some(state_owner))
-                        .map(|replay| (replay, archive_sha256))
-                        .map_err(|error| error.to_string())
-                } else {
-                    let bytes = std::fs::read(&file).map_err(|error| error.to_string())?;
-                    let archive_sha256 = strict::sha256_hex(&bytes);
-                    Replay::open_owned(
-                        &Bytes::from(bytes),
-                        masks,
-                        max_decompression_ratio,
-                        state_owner,
-                    )
-                    .map(|replay| (replay, archive_sha256))
-                    .map_err(|error| error.to_string())
-                }
+                Replayed::from_path(display, masks, max_decompression_ratio, state_owner)
             })
-            .await;
-        match parsed {
-            Ok((replay, archive_sha256)) => Ok(Replayed {
-                path: display,
-                strict: false,
-                archive_sha256,
-                replay: Arc::new(replay),
-            }),
-            Err(reason) => Err(recording_invalid_error(&display, reason)),
-        }
+            .await
+            .map_err(|error| recording_invalid_error(path, error.to_string()))
     }
 
     /// Parses and indexes the WARC bytes `bytes` (sent by the SDK over the
@@ -864,24 +879,13 @@ impl Recordings {
         max_decompression_ratio: u64,
         owner: &TaskOwner,
     ) -> Result<Replayed, CallError> {
-        let display = display.to_owned();
-        let parsed = owner
+        let path = display.to_owned();
+        owner
             .blocking(move || {
-                let archive_sha256 = strict::sha256_hex(&bytes);
-                Replay::open(&bytes, masks, max_decompression_ratio)
-                    .map(|replay| (replay, archive_sha256))
-                    .map_err(|error| error.to_string())
+                Replayed::from_bytes(path, &bytes, masks, max_decompression_ratio, None)
             })
-            .await;
-        match parsed {
-            Ok((replay, archive_sha256)) => Ok(Replayed {
-                path: display,
-                strict: false,
-                archive_sha256,
-                replay: Arc::new(replay),
-            }),
-            Err(reason) => Err(recording_invalid_error(&display, reason)),
-        }
+            .await
+            .map_err(|error| recording_invalid_error(display, error.to_string()))
     }
 
     /// Attaches a replaying recording to the live Run `run_id`.

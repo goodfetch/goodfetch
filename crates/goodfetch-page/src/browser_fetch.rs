@@ -710,7 +710,7 @@ struct NetworkLoad {
     /// Where the Session's egress relay's refusals stood as the load
     /// began, if it has a relay.
     relay_mark: Option<u64>,
-    /// The response, once it arrived and was continued onto the page.
+    /// The response head, including while body processing is paused.
     answered: Option<PageResponse>,
     /// Whether the page was handed the response from the network, not
     /// from the cache: so until the browser says otherwise.

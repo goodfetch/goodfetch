@@ -26,7 +26,7 @@
 
 [suite]
 name = "clients"
-version = "81"
+version = "82"
 
 [[capability]]
 name = "lifecycle"
@@ -404,6 +404,34 @@ covers = [
   "setting:browser.block_resources",
   "setting:browser.service_workers",
   "setting:network.throttle",
+]
+surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
+modes = { sdk-rust = ["daemon"] }
+
+# Human pause and its endings (ADRs 0080, 0092 and 0113; issue 1313):
+# `page.pause` takes optional `reason`, `until` (URL glob/regex or visible
+# locator selector) and `timeout` (`null` for no limit; zero refused locally
+# with `setting_invalid` naming `timeout.human_pause`), stops enclosing clocks
+# so a pause longer than `timeout.action` leaves following reads and clicks
+# succeeding, returns `HumanPauseResult` (`resolved_by`: `person` with
+# `person`, or `condition` without `person`, and `waited` ms), and surfaces
+# `human_pause_declined` (`person` and `note`), `deadline_exceeded` naming
+# `timeout.human_pause` in `limit`, and `call_cancelled` (`by: "browser"`,
+# `closed: "page"` or `"browser"`) when the browser closes the page or quits,
+# never `human_pause_declined`. Played by the Scripted engine: attached and
+# daemon in TypeScript and Python (asyncio, Trio and the sync API), and as
+# the Daemon Rust's client crate reaches.
+[[capability.case]]
+id = "human-pause-and-endings"
+covers = [
+  "story:11-49",
+  "story:11-94",
+  "story:11-96",
+  "operation:page.pause",
+  "error:human_pause_declined",
+  "error:call_cancelled",
+  "error:deadline_exceeded",
+  "setting:timeout.human_pause",
 ]
 surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
 modes = { sdk-rust = ["daemon"] }

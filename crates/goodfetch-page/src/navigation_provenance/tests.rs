@@ -1222,3 +1222,118 @@ fn late_outcome_after_prune_page_cannot_emit_second_ordinary_entry() {
         None
     );
 }
+
+#[test]
+fn parse_provenance_entries_classifies_consent_pause_outcomes_as_person_non_runner() {
+    let entries = vec![
+        // Explicit actor + all three observed consent-pause answers (#4926).
+        json!({
+            "action": "consent",
+            "page_id": "p1",
+            "loader_id": "l1",
+            "actor": "person",
+            "person": "alice",
+            "answer": "accepted_by_person",
+            "verification": "verified",
+            "site_response": "confirmed",
+            "domain": "consent.test",
+        }),
+        json!({
+            "action": "consent",
+            "page_id": "p1",
+            "loader_id": "l1",
+            "actor": "person",
+            "person": "alice",
+            "answer": "pause_ended_no_change",
+            "verification": "unverified",
+            "site_response": "none_observed",
+            "domain": "consent.test",
+        }),
+        json!({
+            "action": "consent",
+            "page_id": "p1",
+            "loader_id": "l1",
+            "actor": "person",
+            "person": "alice",
+            "answer": "pause_ended_unknown",
+            "verification": "unknown",
+            "site_response": "unknown",
+            "domain": "consent.test",
+        }),
+        // Fallback classification when `actor` is absent.
+        json!({
+            "action": "consent",
+            "page_id": "p1",
+            "loader_id": "l1",
+            "answer": "accepted_by_person",
+            "domain": "consent.test",
+        }),
+        json!({
+            "action": "consent",
+            "page_id": "p1",
+            "loader_id": "l1",
+            "answer": "pause_ended_no_change",
+            "domain": "consent.test",
+        }),
+        json!({
+            "action": "consent",
+            "page_id": "p1",
+            "loader_id": "l1",
+            "answer": "pause_ended_unknown",
+            "domain": "consent.test",
+        }),
+        // Contrast: runner outcomes on a separate navigation count toward C4.
+        json!({
+            "action": "consent",
+            "page_id": "p1",
+            "loader_id": "l2",
+            "actor": "runner",
+            "answer": "failed",
+            "slot": "ordinary",
+        }),
+        json!({
+            "action": "consent",
+            "page_id": "p1",
+            "loader_id": "l2",
+            "actor": "runner",
+            "answer": "accepted",
+            "slot": "consent_extra",
+        }),
+    ];
+
+    let parsed = parse_provenance_entries(&entries);
+    let pause_nav = &parsed.by_navigation[&key("p1", "l1")];
+    assert_eq!(pause_nav.ordinary_entries, 0);
+    assert_eq!(pause_nav.consent_extra_entries, 0);
+    assert_eq!(pause_nav.non_runner_events.len(), 6);
+    assert!(
+        pause_nav
+            .non_runner_events
+            .iter()
+            .all(|e| e.actor == ProvenanceActor::Person),
+        "all pause outcomes must classify as Person non-runner events: {:?}",
+        pause_nav.non_runner_events
+    );
+    let kinds: Vec<&str> = pause_nav
+        .non_runner_events
+        .iter()
+        .map(|e| e.kind.as_str())
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "accepted_by_person",
+            "pause_ended_no_change",
+            "pause_ended_unknown",
+            "accepted_by_person",
+            "pause_ended_no_change",
+            "pause_ended_unknown",
+        ]
+    );
+    assert_eq!(parsed.total_non_runner_entries, 6);
+
+    let runner_nav = &parsed.by_navigation[&key("p1", "l2")];
+    assert_eq!(runner_nav.ordinary_entries, 1);
+    assert_eq!(runner_nav.consent_extra_entries, 1);
+    assert_eq!(parsed.total_c4_entries, 2);
+}

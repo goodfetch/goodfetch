@@ -136,13 +136,13 @@ pub(crate) fn admit_inputs(
     };
 
     for (pos_num, input) in (first_raw..).zip(inputs.iter()) {
-        let position = InputPosition(pos_num);
-        let correlation = admit_one_input(&mut ctx, position, input)?;
-        receipts.push(BatchInputReceipt {
-            position,
+        let receipt = BatchInputReceipt {
+            position: InputPosition(pos_num),
+            correlation: admit_one_input(&mut ctx, input)?,
             input_url: input.url.clone(),
-            correlation,
-        });
+        };
+        insert_position(connection, &receipt)?;
+        receipts.push(receipt);
     }
 
     let upper_bound_delivery = max_delivery_seq(connection)?;
@@ -162,136 +162,36 @@ struct AdmitBatchContext<'a> {
     default_label: &'a str,
 }
 
-fn record_invalid_input(
+fn duplicate_correlation(
     connection: &Connection,
-    position: InputPosition,
-    input_url: &str,
-    reason: &str,
-) -> rusqlite::Result<PositionCorrelation> {
-    let correlation = PositionCorrelation::InvalidInput {
-        reason: reason.to_owned(),
-    };
-    insert_position(
-        connection,
-        position,
-        input_url,
-        &correlation,
-        &PositionFields {
-            invalid_reason: Some(reason),
-            ..PositionFields::default()
-        },
-    )?;
-    append_delivery(
-        connection,
-        &DeliveryInsert {
-            position,
-            crawl_request_id: None,
-            outcome_position: None,
-            kind: BatchDeliveryKind::InvalidInput,
-            attempt_superseded: false,
-            correlation: &correlation,
-            record_refs: &[],
-        },
-    )?;
-    Ok(correlation)
-}
-
-fn record_refused_input(
-    connection: &Connection,
-    position: InputPosition,
-    input_url: &str,
-    reason: NotAddedReason,
-) -> rusqlite::Result<PositionCorrelation> {
-    let reason_text = reason_str(&reason);
-    let correlation = PositionCorrelation::Refused { reason };
-    insert_position(
-        connection,
-        position,
-        input_url,
-        &correlation,
-        &PositionFields {
-            refusal_reason: Some(&reason_text),
-            ..PositionFields::default()
-        },
-    )?;
-    append_delivery(
-        connection,
-        &DeliveryInsert {
-            position,
-            crawl_request_id: None,
-            outcome_position: None,
-            kind: BatchDeliveryKind::Refused,
-            attempt_superseded: false,
-            correlation: &correlation,
-            record_refs: &[],
-        },
-    )?;
-    Ok(correlation)
-}
-
-fn record_duplicate_input(
-    connection: &Connection,
-    position: InputPosition,
-    input_url: &str,
     proof: Option<goodfetch_frontier::DuplicateProof>,
 ) -> rusqlite::Result<PositionCorrelation> {
-    let Some(proof) = proof else {
-        return record_refused_input(connection, position, input_url, NotAddedReason::Duplicate);
-    };
-    if !work_item_exists(connection, &proof.original_crawl_request_id)? {
-        return record_refused_input(connection, position, input_url, NotAddedReason::Duplicate);
-    }
-    let original_position =
-        position_of_crawl_request(connection, &proof.original_crawl_request_id)?;
-    let correlation = PositionCorrelation::DuplicateOf {
-        original_crawl_request_id: CrawlRequestId(proof.original_crawl_request_id.clone()),
-        original_position,
-        proof: AdmissionIdentityProof {
-            matched_identity: proof.matched_identity.clone(),
-        },
-    };
-    insert_position(
-        connection,
-        position,
-        input_url,
-        &correlation,
-        &PositionFields {
-            duplicate_of_request_id: Some(&proof.original_crawl_request_id),
-            duplicate_proof_identity: Some(&proof.matched_identity),
-            ..PositionFields::default()
-        },
-    )?;
-    // If the original already reached a terminal outcome, deliver this duplicate
-    // position immediately in the same transaction.
-    if let Some(outcome_position) =
-        latest_outcome_position(connection, &proof.original_crawl_request_id)?
+    if let Some(proof) = proof
+        && work_item_exists(connection, &proof.original_crawl_request_id)?
     {
-        let record_refs = record_refs_of(connection, &proof.original_crawl_request_id)?;
-        append_delivery(
-            connection,
-            &DeliveryInsert {
-                position,
-                crawl_request_id: Some(&proof.original_crawl_request_id),
-                outcome_position: Some(outcome_position),
-                kind: BatchDeliveryKind::Outcome,
-                attempt_superseded: false,
-                correlation: &correlation,
-                record_refs: &record_refs,
+        let original_position =
+            position_of_crawl_request(connection, &proof.original_crawl_request_id)?;
+        return Ok(PositionCorrelation::DuplicateOf {
+            original_crawl_request_id: CrawlRequestId(proof.original_crawl_request_id),
+            original_position,
+            proof: AdmissionIdentityProof {
+                matched_identity: proof.matched_identity,
             },
-        )?;
+        });
     }
-    Ok(correlation)
+    Ok(PositionCorrelation::Refused {
+        reason: NotAddedReason::Duplicate,
+    })
 }
 
 fn admit_one_input(
     ctx: &mut AdmitBatchContext<'_>,
-    position: InputPosition,
     input: &BatchInput,
 ) -> rusqlite::Result<PositionCorrelation> {
     let label = input.label.as_deref().unwrap_or(ctx.default_label);
     let checked_payload = match check_batch_input(ctx.invariants, ctx.work, label, input) {
         Ok(payload) => payload,
-        Err(reason) => return record_invalid_input(ctx.connection, position, &input.url, &reason),
+        Err(reason) => return Ok(PositionCorrelation::InvalidInput { reason }),
     };
     let declared = Declared {
         method: &input.method,
@@ -325,38 +225,20 @@ fn admit_one_input(
     )?;
 
     match admitted.enqueued {
-        Enqueued::Added { id, .. } => {
-            let correlation = PositionCorrelation::Admitted {
-                crawl_request_id: CrawlRequestId(id.clone()),
-            };
-            insert_position(
-                ctx.connection,
-                position,
-                &input.url,
-                &correlation,
-                &PositionFields {
-                    crawl_request_id: Some(&id),
-                    ..PositionFields::default()
-                },
-            )?;
-            Ok(correlation)
-        }
+        Enqueued::Added { id, .. } => Ok(PositionCorrelation::Admitted {
+            crawl_request_id: CrawlRequestId(id),
+        }),
         Enqueued::NotAdded {
             reason: NotAddedReason::InvalidUrl,
             ..
-        } => record_invalid_input(ctx.connection, position, &input.url, "invalid URL"),
+        } => Ok(PositionCorrelation::InvalidInput {
+            reason: "invalid URL".to_owned(),
+        }),
         Enqueued::NotAdded {
             reason: NotAddedReason::Duplicate,
             ..
-        } => record_duplicate_input(
-            ctx.connection,
-            position,
-            &input.url,
-            admitted.duplicate_proof,
-        ),
-        Enqueued::NotAdded { reason, .. } => {
-            record_refused_input(ctx.connection, position, &input.url, reason)
-        }
+        } => duplicate_correlation(ctx.connection, admitted.duplicate_proof),
+        Enqueued::NotAdded { reason, .. } => Ok(PositionCorrelation::Refused { reason }),
     }
 }
 
@@ -425,51 +307,18 @@ fn record_work_item_outcome_inner(
     if correlated.is_empty() {
         return Ok(());
     }
-    let record_refs = record_refs_of(connection, crawl_request_id)?;
-    let record_refs_json =
-        serde_json::to_string(&record_refs).expect("invariant: DatasetRecordRef encodes as JSON");
-
-    let (mut last_seq, mut prev_digest) = latest_chain_head(connection)?;
+    let record_refs_json = encode_record_refs(&record_refs_of(connection, crawl_request_id)?);
+    let mut chain = DeliveryChain::load(connection)?;
     for (position, correlation_json, prev_delivery) in correlated {
-        let next_seq = last_seq + 1;
-        let attempt_superseded = prev_delivery.is_some();
-        let kind_str = kind_as_str(&BatchDeliveryKind::Outcome);
-        let digest = compute_chain_digest(
-            &prev_digest,
-            next_seq,
-            position,
-            Some(crawl_request_id),
-            Some(outcome_position),
-            kind_str,
-            attempt_superseded,
-            &correlation_json,
-            &record_refs_json,
-        );
-        connection
-            .prepare_cached(
-                "INSERT INTO batch_deliveries (
-                     delivery_seq, position, crawl_request_id, outcome_position,
-                     kind, attempt_superseded, correlation_json, record_refs_json, chain_digest
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            )?
-            .execute((
-                to_i64(next_seq),
-                to_i64(position),
-                Some(crawl_request_id),
-                Some(to_i64(outcome_position)),
-                kind_str,
-                i64::from(attempt_superseded),
-                &correlation_json,
-                &record_refs_json,
-                digest.as_slice(),
-            ))?;
-        connection
-            .prepare_cached(
-                "UPDATE batch_positions SET latest_delivery_seq = ?1 WHERE position = ?2",
-            )?
-            .execute((to_i64(next_seq), to_i64(position)))?;
-        last_seq = next_seq;
-        prev_digest = digest;
+        chain.append(&DeliveryInsert {
+            position: InputPosition(position),
+            crawl_request_id: Some(crawl_request_id),
+            outcome_position: Some(outcome_position),
+            kind: BatchDeliveryKind::Outcome,
+            attempt_superseded: prev_delivery.is_some(),
+            correlation_json: &correlation_json,
+            record_refs_json: &record_refs_json,
+        })?;
     }
     Ok(())
 }
@@ -583,9 +432,9 @@ pub(crate) fn read_snapshot_head(
     connection: &Connection,
 ) -> rusqlite::Result<(u64, Option<String>, u64)> {
     let total_positions = count_positions(connection)?;
-    let (through_delivery, digest) = latest_chain_head(connection)?;
-    let through_digest = (through_delivery > 0).then(|| encode_digest_hex(&digest));
-    Ok((through_delivery, through_digest, total_positions))
+    let chain = DeliveryChain::load(connection)?;
+    let through_digest = (chain.sequence > 0).then(|| encode_digest_hex(&chain.digest));
+    Ok((chain.sequence, through_digest, total_positions))
 }
 
 /// Reads up to `limit` position-ordered snapshot rows with
@@ -743,34 +592,37 @@ pub(crate) fn count_positions(connection: &Connection) -> rusqlite::Result<u64> 
         .query_row([], |row| Ok(parse_u64(row.get::<_, i64>(0)?)))
 }
 
-#[derive(Default)]
-struct PositionFields<'a> {
-    crawl_request_id: Option<&'a str>,
-    duplicate_of_request_id: Option<&'a str>,
-    duplicate_proof_identity: Option<&'a str>,
-    refusal_reason: Option<&'a str>,
-    invalid_reason: Option<&'a str>,
-}
-
-struct DeliveryInsert<'a> {
-    position: InputPosition,
-    crawl_request_id: Option<&'a str>,
-    outcome_position: Option<u64>,
-    kind: BatchDeliveryKind,
-    attempt_superseded: bool,
-    correlation: &'a PositionCorrelation,
-    record_refs: &'a [DatasetRecordRef],
-}
-
-fn insert_position(
-    connection: &Connection,
-    position: InputPosition,
-    input_url: &str,
-    correlation: &PositionCorrelation,
-    fields: &PositionFields<'_>,
-) -> rusqlite::Result<()> {
-    let correlation_json =
-        serde_json::to_string(correlation).expect("invariant: PositionCorrelation encodes as JSON");
+fn insert_position(connection: &Connection, receipt: &BatchInputReceipt) -> rusqlite::Result<()> {
+    let mut request_id = None;
+    let mut duplicate_of_request_id = None;
+    let mut duplicate_proof_identity = None;
+    let mut refusal_reason = None;
+    let mut invalid_reason = None;
+    let initial_kind = match &receipt.correlation {
+        PositionCorrelation::Admitted { crawl_request_id } => {
+            request_id = Some(crawl_request_id.as_str());
+            None
+        }
+        PositionCorrelation::DuplicateOf {
+            original_crawl_request_id,
+            proof,
+            ..
+        } => {
+            duplicate_of_request_id = Some(original_crawl_request_id.as_str());
+            duplicate_proof_identity = Some(proof.matched_identity.as_str());
+            Some(BatchDeliveryKind::Outcome)
+        }
+        PositionCorrelation::Refused { reason } => {
+            refusal_reason = Some(reason_str(reason));
+            Some(BatchDeliveryKind::Refused)
+        }
+        PositionCorrelation::InvalidInput { reason } => {
+            invalid_reason = Some(reason.as_str());
+            Some(BatchDeliveryKind::InvalidInput)
+        }
+    };
+    let correlation_json = serde_json::to_string(&receipt.correlation)
+        .expect("invariant: PositionCorrelation encodes as JSON");
     connection
         .prepare_cached(
             "INSERT INTO batch_positions (
@@ -780,77 +632,125 @@ fn insert_position(
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)",
         )?
         .execute((
-            to_i64(position.get()),
-            input_url,
+            to_i64(receipt.position.get()),
+            &receipt.input_url,
             &correlation_json,
-            fields.crawl_request_id,
-            fields.duplicate_of_request_id,
-            fields.duplicate_proof_identity,
-            fields.refusal_reason,
-            fields.invalid_reason,
+            request_id,
+            duplicate_of_request_id,
+            duplicate_proof_identity,
+            refusal_reason,
+            invalid_reason,
         ))?;
-    Ok(())
-}
 
-fn append_delivery(connection: &Connection, insert: &DeliveryInsert<'_>) -> rusqlite::Result<u64> {
-    let (last_seq, prev_digest) = latest_chain_head(connection)?;
-    let next_seq = last_seq + 1;
-    let correlation_json = serde_json::to_string(insert.correlation)
-        .expect("invariant: PositionCorrelation encodes as JSON");
-    let record_refs_json = serde_json::to_string(insert.record_refs)
-        .expect("invariant: DatasetRecordRef encodes as JSON");
-    let kind_str = kind_as_str(&insert.kind);
-    let digest = compute_chain_digest(
-        &prev_digest,
-        next_seq,
-        insert.position.get(),
-        insert.crawl_request_id,
-        insert.outcome_position,
-        kind_str,
-        insert.attempt_superseded,
-        &correlation_json,
-        &record_refs_json,
-    );
-    connection
-        .prepare_cached(
-            "INSERT INTO batch_deliveries (
-                 delivery_seq, position, crawl_request_id, outcome_position,
-                 kind, attempt_superseded, correlation_json, record_refs_json, chain_digest
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        )?
-        .execute((
-            to_i64(next_seq),
-            to_i64(insert.position.get()),
-            insert.crawl_request_id,
-            insert.outcome_position.map(to_i64),
-            kind_str,
-            i64::from(insert.attempt_superseded),
-            &correlation_json,
-            &record_refs_json,
-            digest.as_slice(),
-        ))?;
-    connection
-        .prepare_cached("UPDATE batch_positions SET latest_delivery_seq = ?1 WHERE position = ?2")?
-        .execute((to_i64(next_seq), to_i64(insert.position.get())))?;
-    Ok(next_seq)
-}
-
-fn latest_chain_head(connection: &Connection) -> rusqlite::Result<(u64, [u8; DIGEST_LEN])> {
-    let row: Option<(i64, Vec<u8>)> = connection
-        .prepare_cached(
-            "SELECT delivery_seq, chain_digest FROM batch_deliveries
-             ORDER BY delivery_seq DESC LIMIT 1",
-        )?
-        .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))
-        .optional()?;
-    let Some((seq, bytes)) = row else {
-        return Ok((0, ZERO_DIGEST));
+    let Some(kind) = initial_kind else {
+        return Ok(());
     };
-    let mut digest = ZERO_DIGEST;
-    if bytes.len() == DIGEST_LEN {
-        digest.copy_from_slice(&bytes);
+    // If the original already reached a terminal outcome, deliver this duplicate
+    // position immediately in the same transaction.
+    let (outcome_position, record_refs) = if let Some(original) = duplicate_of_request_id {
+        let Some(outcome) = latest_outcome_position(connection, original)? else {
+            return Ok(());
+        };
+        (Some(outcome), record_refs_of(connection, original)?)
+    } else {
+        (None, Vec::new())
+    };
+    DeliveryChain::load(connection)?.append(&DeliveryInsert {
+        position: receipt.position,
+        crawl_request_id: duplicate_of_request_id,
+        outcome_position,
+        kind,
+        attempt_superseded: false,
+        correlation_json: &correlation_json,
+        record_refs_json: &encode_record_refs(&record_refs),
+    })
+}
+
+fn encode_record_refs(record_refs: &[DatasetRecordRef]) -> String {
+    serde_json::to_string(record_refs).expect("invariant: DatasetRecordRef encodes as JSON")
+}
+
+struct DeliveryInsert<'a> {
+    position: InputPosition,
+    crawl_request_id: Option<&'a str>,
+    outcome_position: Option<u64>,
+    kind: BatchDeliveryKind,
+    attempt_superseded: bool,
+    correlation_json: &'a str,
+    record_refs_json: &'a str,
+}
+
+/// One head read per outcome, even when it also delivers duplicate positions.
+struct DeliveryChain<'a> {
+    connection: &'a Connection,
+    sequence: u64,
+    digest: [u8; DIGEST_LEN],
+}
+
+impl<'a> DeliveryChain<'a> {
+    fn load(connection: &'a Connection) -> rusqlite::Result<Self> {
+        let row: Option<(i64, Vec<u8>)> = connection
+            .prepare_cached(
+                "SELECT delivery_seq, chain_digest FROM batch_deliveries
+                 ORDER BY delivery_seq DESC LIMIT 1",
+            )?
+            .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        let mut chain = Self {
+            connection,
+            sequence: 0,
+            digest: ZERO_DIGEST,
+        };
+        if let Some((seq, bytes)) = row {
+            chain.sequence = parse_u64(seq);
+            if bytes.len() == DIGEST_LEN {
+                chain.digest.copy_from_slice(&bytes);
+            }
+        }
+        Ok(chain)
     }
-    Ok((parse_u64(seq), digest))
+
+    fn append(&mut self, insert: &DeliveryInsert<'_>) -> rusqlite::Result<()> {
+        let next_seq = self.sequence + 1;
+        let kind_str = kind_as_str(&insert.kind);
+        let digest = compute_chain_digest(
+            &self.digest,
+            next_seq,
+            insert.position.get(),
+            insert.crawl_request_id,
+            insert.outcome_position,
+            kind_str,
+            insert.attempt_superseded,
+            insert.correlation_json,
+            insert.record_refs_json,
+        );
+        self.connection
+            .prepare_cached(
+                "INSERT INTO batch_deliveries (
+                     delivery_seq, position, crawl_request_id, outcome_position,
+                     kind, attempt_superseded, correlation_json, record_refs_json, chain_digest
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )?
+            .execute((
+                to_i64(next_seq),
+                to_i64(insert.position.get()),
+                insert.crawl_request_id,
+                insert.outcome_position.map(to_i64),
+                kind_str,
+                i64::from(insert.attempt_superseded),
+                insert.correlation_json,
+                insert.record_refs_json,
+                digest.as_slice(),
+            ))?;
+        self.connection
+            .prepare_cached(
+                "UPDATE batch_positions SET latest_delivery_seq = ?1 WHERE position = ?2",
+            )?
+            .execute((to_i64(next_seq), to_i64(insert.position.get())))?;
+        self.sequence = next_seq;
+        self.digest = digest;
+        Ok(())
+    }
 }
 
 fn max_delivery_seq(connection: &Connection) -> rusqlite::Result<u64> {

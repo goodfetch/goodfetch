@@ -243,6 +243,24 @@ fn five_input_batch_correlates_proven_duplicates_and_delivers_fast_before_slow()
     );
     assert_eq!(admitted.upper_bound_delivery, 2);
 
+    // The indexed columns must agree with the receipt even for fields the
+    // reader takes directly from correlation_json.
+    let mismatches: i64 = conn
+        .prepare_cached(
+            "SELECT count(*) FROM batch_positions
+             WHERE crawl_request_id IS NOT json_extract(correlation_json, '$.crawl_request_id')
+                OR duplicate_of_request_id IS NOT json_extract(correlation_json, '$.original_crawl_request_id')
+                OR duplicate_proof_identity IS NOT json_extract(correlation_json, '$.proof.matched_identity')
+                OR refusal_reason IS NOT CASE json_extract(correlation_json, '$.kind')
+                     WHEN 'refused' THEN json_extract(correlation_json, '$.reason') END
+                OR invalid_reason IS NOT CASE json_extract(correlation_json, '$.kind')
+                     WHEN 'invalid_input' THEN json_extract(correlation_json, '$.reason') END",
+        )
+        .unwrap()
+        .query_row([], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mismatches, 0);
+
     // Same URL with a distinct explicit key is NOT falsely joined by URL.
     let mut keyed_b = input_url("https://allowed.example/fast-b");
     keyed_b.key = Some("distinct-key".to_owned());
@@ -485,6 +503,28 @@ fn delivery_records_zero_one_and_multiple_record_refs() {
             },
         ]
     );
+
+    // A duplicate appended after settlement receives the original outcome
+    // and its ordered Record references in the admission transaction.
+    let late = admit_inputs(
+        &conn,
+        &mut positions,
+        &invariants,
+        &policy,
+        &work,
+        &[input_url("https://allowed.example/many#late")],
+        "page",
+    )
+    .unwrap();
+    assert_eq!(late.upper_bound_delivery, 4);
+    let appended = read_deliveries_after(&conn, rows[2].delivery_seq, 10).unwrap();
+    assert_eq!(appended.len(), 1);
+    assert_eq!(appended[0].position, InputPosition(3));
+    assert_eq!(appended[0].kind, BatchDeliveryKind::Outcome);
+    assert_eq!(appended[0].correlation, late.receipts[0].correlation);
+    assert_eq!(appended[0].outcome, rows[2].outcome);
+    assert_eq!(appended[0].record_refs, rows[2].record_refs);
+    assert!(!appended[0].attempt_superseded);
 }
 
 #[test]
@@ -684,6 +724,9 @@ fn cursor_survives_clean_epoch_migration_but_breaks_on_checkpoint_rollback() {
     let rows = read_deliveries_after(&conn, 0, 10).unwrap();
     assert_eq!(rows.len(), 7);
     let cursor7 = encode_cursor(&run_id, rows[6].delivery_seq, &rows[6].chain_digest);
+    // A snapshot pinned before the writer was consolidated must still resume.
+    let pinned = "21f74b0fd518e46bf44e89ab2a26f3cd5cc527b13cd92f3821d82597e26e2cca";
+    assert_eq!(verify_snapshot_pin(&conn, 7, Some(pinned)).unwrap(), Ok(()));
 
     // Clean writer-epoch migration (epoch 1 -> 2) with identical history preserves cursor!
     conn.prepare_cached("UPDATE run SET epoch = 2 WHERE id = 1")

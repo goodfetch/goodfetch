@@ -127,6 +127,8 @@ windows-sys = { workspace = true, optional = true, features = [
 mimalloc = { workspace = true, optional = true, features = ["override"] }
 
 [build-dependencies]
+# Shared Product build-info JSON, PGO SHA-256 hashing, and docs-samples helpers.
+goodfetch-build-info.workspace = true
 # Parses `GOODFETCH_PROVING_GROUND_DIGESTS` during release builds (#141).
 serde_json.workspace = true
 

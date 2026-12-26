@@ -1,5 +1,5 @@
-//! Shared build-script helpers for Goodfetch Product crates (`goodfetch-foxhound`,
-//! and `goodfetch-collie` in a follow-up once concurrent manifest work lands):
+//! Shared build-script helpers for Goodfetch Product crates (`goodfetch-collie`
+//! and `goodfetch-foxhound`):
 //! - Extracts compile-time `BuildInfo` JSON into `OUT_DIR/build_info.json` for
 //!   the hidden `--build-info-json` startup fast path (spec #4660, ticket #4716).
 //! - Hashes active PGO profile inputs with the workspace `sha2` crate.

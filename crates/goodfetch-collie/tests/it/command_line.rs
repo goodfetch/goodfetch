@@ -16,16 +16,8 @@ use std::process::Command;
 
 use goodfetch_test_support::{TestEnv, cli};
 use serde_json::Value;
-use sha2::{Digest as _, Sha256};
 
 const COLLIE: &str = env!("CARGO_BIN_EXE_goodfetch-collie");
-
-#[path = "../../build.rs"]
-#[expect(
-    dead_code,
-    reason = "integration test exercises build.rs PGO, symbol-ordering, and SHA-256 helpers directly"
-)]
-mod build_script;
 
 /// Both executables' command lines, which `xtask codegen` commits.
 const COMMAND_LINES: &str =
@@ -169,101 +161,4 @@ fn collie_build_info_json_with_extra_arguments_falls_through_to_cli_parser() {
         .unwrap();
 
     assert_eq!(output.status.code(), Some(2), "{output:?}");
-}
-
-#[test]
-fn build_script_detects_both_pgo_flag_spellings_and_musl_symbol_ordering() {
-    let hyphen = build_script::effective_rustflags(
-        Some("-Copt-level=3\x1f-Cprofile-use=/cache/merged.profdata"),
-        None,
-    );
-    assert_eq!(
-        build_script::detect_pgo_profile_path(&hyphen).as_deref(),
-        Some("/cache/merged.profdata")
-    );
-
-    // `ci/musl/cargo` passes `-Cprofile_use=<path>` (underscore) as an sccache workaround.
-    let underscore = build_script::effective_rustflags(
-        Some(
-            "-Cmetadata=goodfetch-stable-metadata\x1f-Cprofile_use=/cache/pgo/merged.profdata\x1f-Cllvm-args=-no-pgo-warn-mismatch",
-        ),
-        None,
-    );
-    assert_eq!(
-        build_script::detect_pgo_profile_path(&underscore).as_deref(),
-        Some("/cache/pgo/merged.profdata")
-    );
-
-    let two_token =
-        build_script::effective_rustflags(None, Some("-C profile_use=/tmp/two-token.profdata"));
-    assert_eq!(
-        build_script::detect_pgo_profile_path(&two_token).as_deref(),
-        Some("/tmp/two-token.profdata")
-    );
-
-    let generate_only =
-        build_script::effective_rustflags(Some("-Cprofile-generate=/tmp/pgo-raw"), None);
-    assert_eq!(build_script::detect_pgo_profile_path(&generate_only), None);
-
-    // Symbol ordering from GOODFETCH_MUSL_ORDER_FILE (outside RUSTFLAGS) or linker flag.
-    assert!(build_script::detect_symbol_ordering(&underscore, true));
-    assert!(!build_script::detect_symbol_ordering(&underscore, false));
-    let linker_flag = build_script::effective_rustflags(
-        Some("-Clink-arg=-Wl,--symbol-ordering-file=/cache/order.txt"),
-        None,
-    );
-    assert!(build_script::detect_symbol_ordering(&linker_flag, false));
-}
-
-#[test]
-fn build_script_sha256_matches_independent_sha2_crate_across_block_boundaries() {
-    let cases: [Vec<u8>; 7] = [
-        Vec::new(),
-        b"abc".to_vec(),
-        vec![b'a'; 55],
-        vec![b'b'; 56],
-        vec![b'c'; 63],
-        vec![b'd'; 64],
-        (0..100_000u32)
-            .map(|i| u8::try_from(i % 251).unwrap())
-            .collect(),
-    ];
-    for bytes in &cases {
-        let expected = data_encoding::HEXLOWER.encode(&Sha256::digest(bytes));
-        assert_eq!(
-            build_script::sha256_reader(std::io::Cursor::new(bytes)).unwrap(),
-            expected
-        );
-    }
-
-    let dir = tempfile::tempdir().unwrap();
-    let profdata = dir.path().join("merged.profdata");
-    std::fs::write(&profdata, &cases[6]).unwrap();
-    let expected = data_encoding::HEXLOWER.encode(&Sha256::digest(&cases[6]));
-    assert_eq!(build_script::sha256_file(&profdata).unwrap(), expected);
-}
-
-#[test]
-fn build_script_formats_valid_escaped_build_info_json() {
-    let digest = "a".repeat(64);
-    let json = build_script::format_build_info_json(&build_script::RawBuildInfo {
-        allocator: "mimalloc".to_owned(),
-        profile: "release".to_owned(),
-        pgo_corpus_sha256: Some(digest.clone()),
-        symbol_ordering: true,
-        target_triple: "x86_64-unknown-linux-musl".to_owned(),
-        commit_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
-        tree_dirty: false,
-    });
-    let parsed: Value = serde_json::from_str(&json).unwrap();
-    assert_eq!(parsed["allocator"], "mimalloc");
-    assert_eq!(parsed["profile"], "release");
-    assert_eq!(parsed["pgo_corpus_sha256"], digest);
-    assert_eq!(parsed["symbol_ordering"], true);
-    assert_eq!(parsed["target_triple"], "x86_64-unknown-linux-musl");
-    assert_eq!(
-        parsed["commit_sha"],
-        "0123456789abcdef0123456789abcdef01234567"
-    );
-    assert_eq!(parsed["tree_dirty"], false);
 }

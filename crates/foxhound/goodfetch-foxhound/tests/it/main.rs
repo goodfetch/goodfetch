@@ -301,6 +301,7 @@ mod saved_identities;
 mod scope;
 mod sdk;
 mod search;
+mod secret_isolation;
 mod seeds;
 mod served_calls;
 mod service_manager;

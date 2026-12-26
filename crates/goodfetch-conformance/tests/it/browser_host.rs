@@ -1668,6 +1668,8 @@ fn browser_host_syncs_cert_pins_and_reports_first_pin_back_to_engine() {
 /// Covers: `story:5-111`, `command:browser-host`, `setting:browser.host`
 #[test]
 fn personal_browser_host_connects_out_pauses_offline_reconnects_and_wipes_nothing() {
+    const MAX_BIND_ATTEMPTS: usize = 16;
+
     let engine_env = TestEnv::new();
     let person_env = TestEnv::new();
     let copy = LocalCopy::start(&engine_env, engine_env.seed()).unwrap();
@@ -1725,7 +1727,6 @@ fn personal_browser_host_connects_out_pauses_offline_reconnects_and_wipes_nothin
 
     // Guard the ephemeral-port TOCTOU window: retry with a fresh loopback port
     // ONLY when `PersonalHostRegistry` reports an OS bind collision (`AddrInUse`).
-    const MAX_BIND_ATTEMPTS: usize = 16;
     let mut attempt = 0;
     let (run_id, listen_addr, mut engine, mut stdin, mut reader, mut host1, sid) = loop {
         attempt += 1;

@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use loona_hpack::{Decoder, Encoder};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
-use tokio::time::Instant;
 
 use super::{
     Answer, Context, Cut, ErrorCode, LATE, Page, Pages, READ_LIMIT, Refusal, Request, settle,
@@ -268,57 +267,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                 let sent = sent.min(page.body.len());
                 self.page(stream, &page, sent).await?;
                 self.last_processed = stream;
-                match cut {
+                let (end, close) = match cut {
                     Cut::Stream => {
-                        if request.path().starts_with("/cut/late/") {
-                            match self.wait_for_commit_before_reset(stream, open).await? {
-                                LateStreamWait::ResetNow => {}
-                                LateStreamWait::ClientReset => {
-                                    context.delivered(
-                                        request.recorded,
-                                        Some(page.body.len()),
-                                        sent,
-                                        End::ConnectionClosed,
-                                    );
-                                    return Ok(false);
-                                }
-                                LateStreamWait::ConnectionClosed => {
-                                    context.delivered(
-                                        request.recorded,
-                                        Some(page.body.len()),
-                                        sent,
-                                        End::ConnectionClosed,
-                                    );
-                                    return Ok(true);
-                                }
-                            }
-                        }
-                        let code = ErrorCode::InternalError;
-                        self.frame(RST_STREAM, 0, stream, &code.value().to_be_bytes())
-                            .await?;
-                        context.delivered(
-                            request.recorded,
-                            Some(page.body.len()),
-                            sent,
-                            End::StreamReset {
-                                error_code: code.name(),
-                            },
-                        );
-                        Ok(false)
+                        self.reset_cut_stream(
+                            open,
+                            stream,
+                            request.path().starts_with("/cut/late/"),
+                        )
+                        .await?
                     }
                     Cut::Connection | Cut::Late => {
                         if cut == Cut::Late {
                             tokio::time::sleep(LATE).await;
                         }
-                        context.delivered(
-                            request.recorded,
-                            Some(page.body.len()),
-                            sent,
-                            End::ConnectionClosed,
-                        );
-                        Ok(true)
+                        (End::ConnectionClosed, true)
                     }
-                }
+                };
+                context.delivered(request.recorded, Some(page.body.len()), sent, end);
+                Ok(close)
             }
             Answer::Refuse(Refusal::Reset(code)) => {
                 self.frame(RST_STREAM, 0, stream, &code.value().to_be_bytes())
@@ -398,6 +364,33 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         Ok(())
     }
 
+    /// Waits for a `/cut/late/*` commit probe when applicable and sends
+    /// `RST_STREAM(INTERNAL_ERROR)` unless the peer already ended the stream
+    /// or connection; returns the recorded [`End`] and whether to close.
+    async fn reset_cut_stream(
+        &mut self,
+        open: &mut BTreeMap<u32, Open>,
+        stream: u32,
+        late: bool,
+    ) -> std::io::Result<(End, bool)> {
+        if late {
+            match self.wait_for_commit_before_reset(stream, open).await? {
+                LateStreamWait::ResetNow => {}
+                LateStreamWait::ClientReset => return Ok((End::ConnectionClosed, false)),
+                LateStreamWait::ConnectionClosed => return Ok((End::ConnectionClosed, true)),
+            }
+        }
+        let code = ErrorCode::InternalError;
+        self.frame(RST_STREAM, 0, stream, &code.value().to_be_bytes())
+            .await?;
+        Ok((
+            End::StreamReset {
+                error_code: code.name(),
+            },
+            false,
+        ))
+    }
+
     /// Waits before sending `RST_STREAM(INTERNAL_ERROR)` on a `/cut/late/*`
     /// stream so a browser commits `200 OK` without racing the reset: returns
     /// immediately once the peer opens a follow-up stream (e.g. the page's
@@ -412,7 +405,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         let mut ping = [0_u8; 8];
         ping[..4].copy_from_slice(&stream.to_be_bytes());
         self.frame(PING, 0, 0, &ping).await?;
-        let deadline = Instant::now() + LATE_STREAM_TIMEOUT;
+        let timeout = tokio::time::sleep(LATE_STREAM_TIMEOUT);
+        tokio::pin!(timeout);
         loop {
             let frame = tokio::select! {
                 biased;
@@ -420,7 +414,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                     Ok(frame) => frame,
                     Err(_) => return Ok(LateStreamWait::ConnectionClosed),
                 },
-                () = tokio::time::sleep_until(deadline) => return Ok(LateStreamWait::ResetNow),
+                () = &mut timeout => return Ok(LateStreamWait::ResetNow),
             };
             match frame.kind {
                 SETTINGS if frame.flags & ACK == 0 => {

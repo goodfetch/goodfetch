@@ -103,6 +103,8 @@ async fn wait_for_unreachable_probes(hits: &AtomicUsize, notify: &tokio::sync::N
     tokio::time::timeout(Duration::from_secs(10), async {
         while hits.load(Ordering::SeqCst) < min {
             let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if hits.load(Ordering::SeqCst) >= min {
                 break;
             }

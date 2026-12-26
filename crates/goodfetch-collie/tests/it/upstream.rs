@@ -21,7 +21,7 @@ use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::Surface;
 use goodfetch_test_support::{DaemonEndpoint, MESSAGE_DEADLINE, TestEnv};
 use rstest::rstest;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 use serde_json::{Value, json};
 use tungstenite::handshake::client::generate_key;
 use tungstenite::{HandshakeError, Message, WebSocket};
@@ -106,33 +106,61 @@ fn hello(socket: &mut WebSocket<TcpStream>, token: Option<&str>) -> Option<Value
     }
 }
 
+#[derive(Clone, Copy)]
+enum AuditReadMode {
+    /// While the Daemon is starting or writing concurrently: tolerate missing
+    /// file/table startup errors in addition to SQLite lock contention.
+    Startup,
+    /// After the Daemon has terminated: the database and schema must exist,
+    /// tolerating only transient SQLite lock contention.
+    AfterShutdown,
+}
+
 /// Reads every Audit log entry of `env`'s home, opening read-only with a
-/// busy timeout and returning empty on transient SQLite lock or schema-setup
-/// errors while the Daemon is still initializing or writing concurrently.
-fn read_audit_entries(env: &TestEnv) -> Vec<Value> {
+/// busy timeout and returning empty only on expected transient SQLite errors.
+fn read_audit_entries(env: &TestEnv, mode: AuditReadMode) -> Vec<Value> {
     let home = Home::new(env.home().to_path_buf());
-    let Ok(connection) = Connection::open_with_flags(
-        home.audit_log(),
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) else {
-        return Vec::new();
+    let is_busy = |err: &rusqlite::Error| {
+        matches!(
+            err,
+            rusqlite::Error::SqliteFailure(inner, _)
+                if matches!(inner.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+        )
     };
-    let _ = connection.busy_timeout(Duration::from_secs(5));
-    let Ok(mut statement) = connection.prepare("SELECT entry FROM entries ORDER BY sequence")
-    else {
-        return Vec::new();
+    let is_startup_transient = |err: &rusqlite::Error| {
+        matches!(
+            err,
+            rusqlite::Error::SqliteFailure(inner, _) if inner.code == ErrorCode::CannotOpen
+        ) || matches!(
+            err,
+            rusqlite::Error::SqliteFailure(_, Some(message))
+                if message.contains("no such table")
+        )
     };
-    let Ok(rows) = statement.query_map([], |row| row.get::<_, String>(0)) else {
-        return Vec::new();
-    };
-    let mut entries = Vec::new();
-    for row in rows {
-        let Ok(raw) = row else {
-            return Vec::new();
-        };
-        entries.push(serde_json::from_str(&raw).unwrap());
+    let attempt = (|| -> rusqlite::Result<Vec<Value>> {
+        let connection = Connection::open_with_flags(
+            home.audit_log(),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        let mut statement = connection.prepare("SELECT entry FROM entries ORDER BY sequence")?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        let mut entries = Vec::new();
+        for row in rows {
+            entries.push(serde_json::from_str(&row?).unwrap());
+        }
+        Ok(entries)
+    })();
+    match attempt {
+        Ok(entries) => entries,
+        Err(err)
+            if is_busy(&err)
+                || (matches!(mode, AuditReadMode::Startup) && is_startup_transient(&err)) =>
+        {
+            Vec::new()
+        }
+        Err(err) => panic!("failed to read audit log: {err}"),
     }
-    entries
 }
 
 /// The reasons of the Audit log's refusals of the Daemon's WebSocket, in
@@ -140,7 +168,7 @@ fn read_audit_entries(env: &TestEnv) -> Vec<Value> {
 fn refusals(env: &TestEnv, count: usize) -> Vec<Value> {
     let deadline = Instant::now() + MESSAGE_DEADLINE;
     loop {
-        let reasons: Vec<Value> = read_audit_entries(env)
+        let reasons: Vec<Value> = read_audit_entries(env, AuditReadMode::Startup)
             .into_iter()
             .filter(|entry| {
                 entry["kind"] == json!("endpoint_authentication_failed")
@@ -187,7 +215,7 @@ fn behind_tls_terminated_upstream_the_daemon_still_requires_its_token_host_and_o
     );
     let refused = refusals(&env, 3);
     let exited = daemon.terminate();
-    let recorded: Vec<Value> = read_audit_entries(&env)
+    let recorded: Vec<Value> = read_audit_entries(&env, AuditReadMode::AfterShutdown)
         .into_iter()
         .filter(|entry| entry["kind"] == json!("tls_terminated_upstream"))
         .map(|entry| entry["details"].clone())

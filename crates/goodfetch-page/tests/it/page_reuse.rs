@@ -1647,6 +1647,7 @@ fn idle_timeout_closes_at_30s_on_paused_clock_and_never_when_unset() {
             None,
             spy,
             |mut client, spy| async move {
+                let mut clock_hold = goodfetch_test_support::HeldClock::acquire();
                 client.start_run(base_settings()).await;
 
                 // Release with 30 s idle timeout on paused clock.
@@ -1669,14 +1670,14 @@ fn idle_timeout_closes_at_30s_on_paused_clock_and_never_when_unset() {
                     tokio::task::yield_now().await;
                 }
                 // Advance 29 s: Spare page must still be open.
-                tokio::time::advance(Duration::from_secs(29)).await;
+                clock_hold.advance(Duration::from_secs(29)).await;
                 for _ in 0..8 {
                     tokio::task::yield_now().await;
                 }
                 assert_eq!(spy.closed(), 0, "must not close before idle_ms");
 
                 // Advance past 30 s: Spare page closes with `idle_timeout`.
-                tokio::time::advance(Duration::from_secs(2)).await;
+                clock_hold.advance(Duration::from_secs(2)).await;
                 spy.wait_for_closes(1).await;
 
                 // Release with idle timeout unset (`null`): must stay open.
@@ -1699,7 +1700,7 @@ fn idle_timeout_closes_at_30s_on_paused_clock_and_never_when_unset() {
                 for _ in 0..8 {
                     tokio::task::yield_now().await;
                 }
-                tokio::time::advance(Duration::from_secs(3_600)).await;
+                clock_hold.advance(Duration::from_secs(3_600)).await;
                 for _ in 0..8 {
                     tokio::task::yield_now().await;
                 }
@@ -1714,6 +1715,7 @@ fn idle_timeout_closes_at_30s_on_paused_clock_and_never_when_unset() {
                 assert_eq!(spy.created(), 2, "unset-idle Spare page was reused");
 
                 client.close().await;
+                clock_hold.finish().await;
             },
         )
         .await;

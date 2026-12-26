@@ -1437,6 +1437,54 @@ fn mcp_http_in_process_announces_readiness_only_after_group_resume_completes() {
 /// Covers: `story:11-222`, `story:11-229`
 #[test]
 fn mcp_stdio_forwards_progress_warnings_and_cancel_against_scripted_engine_binary() {
+    struct ChildThreadGuard {
+        scripted_proc: goodfetch_test_support::Process,
+        mcp_proc: goodfetch_test_support::Process,
+        scripted_stderr: Option<std::thread::JoinHandle<String>>,
+        mcp_stderr: Option<std::thread::JoinHandle<String>>,
+        line_thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl ChildThreadGuard {
+        fn stop_running(&mut self) {
+            for proc in [&self.mcp_proc, &self.scripted_proc] {
+                let mut child = proc.child();
+                if child.try_wait().ok().flatten().is_none() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+
+        fn take_stderr(&mut self) -> (String, String) {
+            let s_err = self
+                .scripted_stderr
+                .take()
+                .map(|handle| handle.join().unwrap_or_default())
+                .unwrap_or_default();
+            let m_err = self
+                .mcp_stderr
+                .take()
+                .map(|handle| handle.join().unwrap_or_default())
+                .unwrap_or_default();
+            (s_err, m_err)
+        }
+
+        fn join_line_thread(&mut self) {
+            if let Some(handle) = self.line_thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    impl Drop for ChildThreadGuard {
+        fn drop(&mut self) {
+            self.stop_running();
+            let _ = self.take_stderr();
+            self.join_line_thread();
+        }
+    }
+
     let env = TestEnv::new();
     let script_path = env.folder().join("mcp-cancel-progress.json");
     let record_path = env.folder().join("mcp-cancel-progress.record.jsonl");
@@ -1626,27 +1674,26 @@ fn mcp_stdio_forwards_progress_warnings_and_cancel_against_scripted_engine_binar
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mcp_proc = env.spawn(&mut mcp_cmd).unwrap();
-    let mut stdin = mcp_proc.child().stdin.take().unwrap();
     let mcp_stdout_pipe = mcp_proc.child().stdout.take().unwrap();
     let mcp_stderr_pipe = mcp_proc.child().stderr.take().unwrap();
     let scripted_stderr_pipe = scripted_proc.child().stderr.take().unwrap();
 
     // Drain both child stderr pipes from spawn so verbose logs cannot fill the
     // OS pipe buffer and deadlock either process while the test drives stdio.
-    let mut mcp_stderr_drain = Some(std::thread::spawn(move || {
+    let mcp_stderr_drain = std::thread::spawn(move || {
         use std::io::Read as _;
         let mut pipe = mcp_stderr_pipe;
         let mut output = String::new();
         let _ = pipe.read_to_string(&mut output);
         output
-    }));
-    let mut scripted_stderr_drain = Some(std::thread::spawn(move || {
+    });
+    let scripted_stderr_drain = std::thread::spawn(move || {
         use std::io::Read as _;
         let mut pipe = scripted_stderr_pipe;
         let mut output = String::new();
         let _ = pipe.read_to_string(&mut output);
         output
-    }));
+    });
 
     let (line_tx, line_rx) = std::sync::mpsc::channel::<Result<String, String>>();
     let line_thread = std::thread::spawn(move || {
@@ -1671,6 +1718,18 @@ fn mcp_stdio_forwards_progress_warnings_and_cancel_against_scripted_engine_binar
         }
     });
 
+    // Declared before `stdin` so `stdin` drops first on unwinding, then this
+    // guard stops any still-running children (letting pipes hit EOF) and joins
+    // all remaining reader threads cleanly on both normal exit and panic.
+    let mut cleanup = ChildThreadGuard {
+        scripted_proc: scripted_proc.clone(),
+        mcp_proc: mcp_proc.clone(),
+        scripted_stderr: Some(scripted_stderr_drain),
+        mcp_stderr: Some(mcp_stderr_drain),
+        line_thread: Some(line_thread),
+    };
+    let mut stdin = mcp_proc.child().stdin.take().unwrap();
+
     let write_msg = |stdin: &mut std::process::ChildStdin, value: &Value| {
         let mut bytes = serde_json::to_vec(value).unwrap();
         bytes.push(b'\n');
@@ -1678,24 +1737,13 @@ fn mcp_stdio_forwards_progress_warnings_and_cancel_against_scripted_engine_binar
         stdin.flush().unwrap();
     };
     let read_msg = |rx: &std::sync::mpsc::Receiver<Result<String, String>>,
-                    scripted_stderr: &mut Option<std::thread::JoinHandle<String>>,
-                    mcp_stderr: &mut Option<std::thread::JoinHandle<String>>|
+                    cleanup: &mut ChildThreadGuard|
      -> Value {
         match rx.recv_timeout(MESSAGE_DEADLINE) {
             Ok(Ok(line)) => serde_json::from_str(line.trim()).unwrap(),
             other => {
-                let _ = scripted_proc.child().kill();
-                let _ = mcp_proc.child().kill();
-                let _ = scripted_proc.child().wait();
-                let _ = mcp_proc.child().wait();
-                let s_err = scripted_stderr
-                    .take()
-                    .map(|handle| handle.join().unwrap_or_default())
-                    .unwrap_or_default();
-                let m_err = mcp_stderr
-                    .take()
-                    .map(|handle| handle.join().unwrap_or_default())
-                    .unwrap_or_default();
+                cleanup.stop_running();
+                let (s_err, m_err) = cleanup.take_stderr();
                 let rec = std::fs::read_to_string(&record_path).unwrap_or_default();
                 panic!(
                     "MCP stdout read failed ({other:?})\nscripted stderr:\n{s_err}\nmcp stderr:\n{m_err}\nrecord:\n{rec}"
@@ -1717,7 +1765,7 @@ fn mcp_stdio_forwards_progress_warnings_and_cancel_against_scripted_engine_binar
             }
         }),
     );
-    let init = read_msg(&line_rx, &mut scripted_stderr_drain, &mut mcp_stderr_drain);
+    let init = read_msg(&line_rx, &mut cleanup);
     assert!(init.get("result").is_some());
     write_msg(
         &mut stdin,
@@ -1742,7 +1790,7 @@ fn mcp_stdio_forwards_progress_warnings_and_cancel_against_scripted_engine_binar
     let mut saw_progress = false;
     let mut saw_warning = false;
     for _ in 0..8 {
-        let msg = read_msg(&line_rx, &mut scripted_stderr_drain, &mut mcp_stderr_drain);
+        let msg = read_msg(&line_rx, &mut cleanup);
         if msg.get("method").and_then(Value::as_str) == Some("notifications/progress") {
             let text = msg["params"]["message"].as_str().unwrap_or_default();
             if text.contains("halfway there") {
@@ -1793,7 +1841,7 @@ fn mcp_stdio_forwards_progress_warnings_and_cancel_against_scripted_engine_binar
     );
     let mut after_cancel = None;
     for _ in 0..8 {
-        let msg = read_msg(&line_rx, &mut scripted_stderr_drain, &mut mcp_stderr_drain);
+        let msg = read_msg(&line_rx, &mut cleanup);
         if msg.get("id") == Some(&json!(3)) {
             after_cancel = Some(msg);
             break;
@@ -1814,15 +1862,8 @@ fn mcp_stdio_forwards_progress_warnings_and_cancel_against_scripted_engine_binar
     drop(stdin);
     let mcp_status = mcp_proc.child().wait().unwrap();
     let scripted_status = scripted_proc.child().wait().unwrap();
-    let s_err = scripted_stderr_drain
-        .take()
-        .map(|handle| handle.join().unwrap_or_default())
-        .unwrap_or_default();
-    let m_err = mcp_stderr_drain
-        .take()
-        .map(|handle| handle.join().unwrap_or_default())
-        .unwrap_or_default();
-    let _ = line_thread.join();
+    let (s_err, m_err) = cleanup.take_stderr();
+    cleanup.join_line_thread();
     if !mcp_status.success() || !scripted_status.success() {
         let rec = std::fs::read_to_string(&record_path).unwrap_or_default();
         panic!(

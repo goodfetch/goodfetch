@@ -565,8 +565,11 @@ fn an_attached_engine_serves_its_counted_work_at_ops_attached_address() {
                 Attached::start_with(&env, COLLIE, crate::page::BROWSER_DEADLINE, |command| {
                     command.env(BROWSERS_PATH_VARIABLE, &cache);
                 });
-            engine.send(&Hello::needing(Product::Collie).message());
-            if let Some(reply) = engine.next() {
+            let sent = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                engine.send(&Hello::needing(Product::Collie).message());
+            }));
+            let reply = if sent.is_ok() { engine.next() } else { None };
+            if let Some(reply) = reply {
                 assert!(reply.get("result").is_some(), "{reply}");
                 let resolve: serde_json::Map<String, Value> = proving_ground
                     .description()
@@ -592,8 +595,11 @@ fn an_attached_engine_serves_its_counted_work_at_ops_attached_address() {
             }
             let (_, stderr) = engine.finish_with_stderr();
             attempt += 1;
+            let stderr_lower = stderr.to_ascii_lowercase();
             let bind_conflict = stderr.contains("ops.attached_address")
-                && (stderr.contains("cannot listen") || stderr.contains("in use"));
+                && (stderr_lower.contains("in use")
+                    || stderr_lower.contains("eaddrinuse")
+                    || stderr_lower.contains("10048"));
             assert!(
                 bind_conflict && attempt < MAX_ATTACHED_OPS_BIND_ATTEMPTS,
                 "attached engine failed to start ops listener on {address} (attempt {attempt}):\n{stderr}"

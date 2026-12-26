@@ -103,7 +103,7 @@ async fn delete_remote_state(valkey: &Valkey, namespace: &str, key: &str) {
 }
 
 /// Polls Valkey until `{namespace}:politeness:{LAYOUT_MAJOR}:{{{key}}}:delegation`
-/// has expired (`PTTL <= 0`).
+/// has expired (`PTTL == -2` or `0`), asserting the key has an expiration (`PTTL != -1`).
 #[expect(
     clippy::disallowed_methods,
     reason = "the test checks key PTTL directly against its Valkey container instead of sleeping blindly (ADR 0060)"
@@ -124,7 +124,8 @@ async fn wait_for_delegation_expired(
                 .query_async(&mut connection)
                 .await
                 .unwrap();
-            if pttl <= 0 {
+            assert_ne!(pttl, -1, "delegation key has no expiration");
+            if pttl == -2 || pttl == 0 {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -958,7 +959,7 @@ fn delegation_expires_without_heartbeat_and_another_engine_takes_over() {
     let valkey = Valkey::start(&env);
     goodfetch_test_support::real_time_runtime().block_on(async {
         let owner = TaskOwner::root(BlockingPolicy::Inline);
-        let dead_ttl = Duration::from_millis(300);
+        let dead_ttl = Duration::from_millis(600);
         let live_ttl = Duration::from_millis(1_200);
         let options = PolitenessOptions {
             store_delegation_ttl: live_ttl,

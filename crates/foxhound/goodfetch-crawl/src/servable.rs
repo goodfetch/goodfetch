@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 
+use goodfetch_engine::run::{StrictHttpConflict, source_requires_browser};
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::{CallContext, CallError};
 use goodfetch_fetch_tier::{FetchTiers, KeptResponsesConfig, LabelSettings, RunTier, SetTier};
@@ -208,46 +209,26 @@ pub(crate) fn check_strict_http_label_sources(
     settings: &Resolved,
     label_pools: &goodfetch_session_pool::LabelPools,
 ) -> Result<(), CallError> {
-    if !FetchTiers::strict_http(settings) {
+    if !settings.is_strict_http() {
         return Ok(());
     }
     for entry in label_pools.own_source_entries() {
-        if entry
-            .source
-            .is_some_and(goodfetch_fetch_tier::source_requires_browser)
-        {
-            return Err(CallError::new(
-                &SETTING_NOT_APPLICABLE,
-                format!(
-                    "`fetch.strict_http` prohibits browser work, which conflicts with Label `{}` setting a browser-backed `session.source`: remove the browser source or disable `fetch.strict_http`.",
+        if entry.source.is_some_and(source_requires_browser) {
+            return Err(StrictHttpConflict::SOURCE.at(
+                SettingsLayer::Run,
+                format_args!(
+                    "Label `{}` setting a browser-backed `session.source`: remove the browser source or disable `fetch.strict_http`.",
                     entry.label
                 ),
-                &SettingNotApplicableDetails {
-                    key: goodfetch_protocol::settings::SESSION_SOURCE.name.to_owned(),
-                    layer: SettingsLayer::Run,
-                    fix: "`fetch.strict_http: false` or remove the browser `session.source`"
-                        .to_owned(),
-                },
             ));
         }
-        if entry
-            .sources
-            .iter()
-            .any(goodfetch_fetch_tier::source_requires_browser)
-        {
-            return Err(CallError::new(
-                &SETTING_NOT_APPLICABLE,
-                format!(
-                    "`fetch.strict_http` prohibits browser work, which conflicts with Label `{}` setting a browser-backed entry in `session.pool.sources`: remove browser sources or disable `fetch.strict_http`.",
+        if entry.sources.iter().any(source_requires_browser) {
+            return Err(StrictHttpConflict::POOL_SOURCES.at(
+                SettingsLayer::Run,
+                format_args!(
+                    "Label `{}` setting a browser-backed entry in `session.pool.sources`: remove browser sources or disable `fetch.strict_http`.",
                     entry.label
                 ),
-                &SettingNotApplicableDetails {
-                    key: goodfetch_protocol::foxhound::session_pool::SESSION_POOL_SOURCES
-                        .name
-                        .to_owned(),
-                    layer: SettingsLayer::Run,
-                    fix: "`fetch.strict_http: false` or remove the browser `session.pool.sources` entry".to_owned(),
-                },
             ));
         }
     }

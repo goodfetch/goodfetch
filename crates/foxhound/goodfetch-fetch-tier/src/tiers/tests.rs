@@ -4647,56 +4647,56 @@ fn resolve_foxhound_run(run_json: &serde_json::Value) -> goodfetch_engine::setti
 #[rstest::rstest]
 #[case::default_consent_answer(
     &serde_json::json!({ "fetch": { "strict_http": true } }),
-    "consent.handling"
+    "consent.handling", "default"
 )]
 #[case::consent_detect(
     &serde_json::json!({
         "fetch": { "strict_http": true },
         "consent": { "handling": "detect" }
     }),
-    "consent.handling"
+    "consent.handling", "run"
 )]
 #[case::consent_on_wall_ask(
     &serde_json::json!({
         "fetch": { "strict_http": true },
         "consent": { "handling": "off", "on_wall": "ask" }
     }),
-    "consent.on_wall"
+    "consent.on_wall", "run"
 )]
 #[case::tier_race(
     &serde_json::json!({
         "fetch": { "strict_http": true, "tier_race": true },
         "consent": { "handling": "off" }
     }),
-    "fetch.tier_race"
+    "fetch.tier_race", "run"
 )]
 #[case::light_browser(
     &serde_json::json!({
         "fetch": { "strict_http": true, "light_browser": true },
         "consent": { "handling": "off" }
     }),
-    "fetch.light_browser"
+    "fetch.light_browser", "run"
 )]
 #[case::run_tier_browser(
     &serde_json::json!({
         "fetch": { "strict_http": true, "tier": "browser" },
         "consent": { "handling": "off" }
     }),
-    "fetch.tier"
+    "fetch.tier", "run"
 )]
 #[case::run_tier_discovered_api(
     &serde_json::json!({
         "fetch": { "strict_http": true, "tier": "discovered_api" },
         "consent": { "handling": "off" }
     }),
-    "fetch.tier"
+    "fetch.tier", "run"
 )]
 #[case::run_http_from_browser(
     &serde_json::json!({
         "fetch": { "strict_http": true, "http_from": "browser" },
         "consent": { "handling": "off" }
     }),
-    "fetch.http_from"
+    "fetch.http_from", "run"
 )]
 #[case::run_session_source_cdp(
     &serde_json::json!({
@@ -4709,7 +4709,7 @@ fn resolve_foxhound_run(run_json: &serde_json::Value) -> goodfetch_engine::setti
             }
         }
     }),
-    "session.source"
+    "session.source", "run"
 )]
 #[case::run_pool_sources_installed(
     &serde_json::json!({
@@ -4725,11 +4725,12 @@ fn resolve_foxhound_run(run_json: &serde_json::Value) -> goodfetch_engine::setti
             }
         }
     }),
-    "session.pool.sources"
+    "session.pool.sources", "run"
 )]
 fn strict_http_rejects_early_run_conflicts(
     #[case] run_json: &serde_json::Value,
     #[case] expected_key: &str,
+    #[case] expected_layer: &str,
 ) {
     use std::collections::BTreeMap;
 
@@ -4744,6 +4745,10 @@ fn strict_http_rejects_early_run_conflicts(
             .and_then(|v| v.as_str()),
         Some(expected_key),
         "{err}"
+    );
+    assert_eq!(
+        err.details().expect("conflict details")["layer"],
+        expected_layer
     );
 }
 
@@ -4779,6 +4784,15 @@ fn strict_http_rejects_label_conflicts_and_accepts_cookie_header_source() {
         let err = super::FetchTiers::check(&valid_strict, &bad_tier_labels, &live.context)
             .expect_err("label forcing browser must be refused");
         assert_eq!(err.code(), "setting_not_applicable");
+        assert_eq!(
+            err.details(),
+            json!({
+                "key": "fetch.tier",
+                "layer": "run",
+                "fix": "`fetch.tier: http` or `fetch.strict_http: false`"
+            })
+            .as_object()
+        );
 
         let bad_from_labels = crate::choice::LabelSettings::of(&BTreeMap::from([(
             "from_browser".to_owned(),
@@ -4794,6 +4808,15 @@ fn strict_http_rejects_label_conflicts_and_accepts_cookie_header_source() {
         let err = super::FetchTiers::check(&valid_strict, &bad_from_labels, &live.context)
             .expect_err("label setting fetch.http_from: browser must be refused");
         assert_eq!(err.code(), "setting_not_applicable");
+        assert_eq!(
+            err.details(),
+            json!({
+                "key": "fetch.http_from",
+                "layer": "run",
+                "fix": "`fetch.http_from: learned` or `fetch.strict_http: false`"
+            })
+            .as_object()
+        );
 
         let with_cookies = resolve_foxhound_run(&json!({
             "fetch": { "strict_http": true, "tier": "http" },

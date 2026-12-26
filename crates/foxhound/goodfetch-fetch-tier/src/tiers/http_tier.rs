@@ -27,9 +27,7 @@ use goodfetch_page::BrowserRun;
 use goodfetch_page::document_request::{DocumentRequest, Unread};
 use goodfetch_page::page_value::{BrowserPages, PageValue, PooledSession, ReleaseOptions};
 use goodfetch_protocol::catalog::{Product, Setting};
-use goodfetch_protocol::foxhound::fetch::{
-    FETCH_BACKEND, FETCH_STRICT_HTTP, FetchTier, IDENTIFIED_CONTACT,
-};
+use goodfetch_protocol::foxhound::fetch::{FETCH_BACKEND, FetchTier, IDENTIFIED_CONTACT};
 use goodfetch_protocol::foxhound::report::BROWSER_VERSION_UNREAD;
 use goodfetch_protocol::page::emulation::BROWSER_LOCALE;
 use goodfetch_protocol::page::proxy::{PROXY_COUNTRY, PROXY_KIND, PROXY_PROVIDER, PROXY_SERVER};
@@ -455,7 +453,7 @@ async fn transport_identity(
     }
     // Strict HTTP prohibits every browser executable discovery, `--version`
     // call, download and probe (Spec #4754 / #4850).
-    if settings.get::<bool>(&FETCH_STRICT_HTTP) {
+    if settings.is_strict_http() {
         return Ok(None);
     }
     let request = match browser {

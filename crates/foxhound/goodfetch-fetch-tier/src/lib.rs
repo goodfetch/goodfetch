@@ -121,7 +121,7 @@ pub use tiers::{
     AttemptPages, BuiltError, Chosen, FetchTiers, FieldsFound, HandOverScope, HttpTier, Judged,
     Lesson, LinksUnread, PAGE_CHECK_CALL, PageFacts, Race, RaceEnd, ServeRequest, ServedLinks,
     Signed, SourceHeaders, SyndicationFetched, TableCounts, WebSubSubscribeError, record_race,
-    record_tier, source_requires_browser, tier_provenance,
+    record_tier, tier_provenance,
 };
 pub use transports::{
     AddressCheck, LocalSource, Reqwest, TransportConfig, TransportUnavailable, Wreq,

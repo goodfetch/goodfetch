@@ -4,8 +4,9 @@
 // Playwright on import (ADR 0071).
 import { isGoodfetchError, type Connection } from "@goodfetch/collie";
 import {
+  executeToolCall,
   toRawParams,
-  toToolError,
+  toolMetadataOf,
   type ToolError as CollieToolError,
   type ToolOutput as CollieToolOutput,
 } from "../../../shared/index.ts";
@@ -31,35 +32,20 @@ function createCollieTool(
 ): DynamicStructuredTool {
   return tool(
     async (input: unknown, config): Promise<string> => {
-      try {
-        const result = await connection.call(spec.operation, toRawParams(input), {
-          signal: config.signal,
-          form: "tool",
-        });
-        const payload: CollieToolOutput = { ok: true, result };
-        return JSON.stringify(payload);
-      } catch (error) {
-        if (isGoodfetchError(error)) {
-          const payload: CollieToolOutput = {
-            ok: false,
-            error: toToolError(error, spec.operation),
-          };
-          return JSON.stringify(payload);
-        }
-        throw error;
-      }
+      const payload = await executeToolCall(
+        (operation, params, callOptions) => connection.call(operation, params, callOptions),
+        spec.operation,
+        toRawParams(input),
+        isGoodfetchError,
+        { signal: config.signal },
+      );
+      return JSON.stringify(payload);
     },
     {
       name: spec.name,
       description: spec.description,
       schema: spec.inputSchema,
-      metadata: {
-        readOnly: spec.readOnly,
-        operationClass: spec.class,
-        destructive: spec.destructive,
-        idempotent: spec.idempotent,
-        openWorld: spec.openWorld,
-      },
+      metadata: toolMetadataOf(spec),
     },
   );
 }

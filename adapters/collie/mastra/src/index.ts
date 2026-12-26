@@ -3,8 +3,10 @@
 // Loads no AI provider or Playwright on import (ADR 0071).
 import { isGoodfetchError, type Connection, type RawParams } from "@goodfetch/collie";
 import {
+  executeToolCall,
+  mcpAnnotationsOf,
+  standardJsonSchema,
   toRawParams,
-  toToolError,
   type ToolError as CollieToolError,
   type ToolOutput as CollieToolOutput,
 } from "../../../shared/index.ts";
@@ -27,21 +29,6 @@ export interface CollieToolsOptions {
 /** Map of MCP tool names to executable Mastra tools. */
 export type CollieToolSet = Record<string, Tool<RawParams>>;
 
-function standardJsonSchema(schema: Readonly<Record<string, unknown>>) {
-  const copy = (): Record<string, unknown> => ({ ...schema });
-  return {
-    "~standard": {
-      version: 1 as const,
-      vendor: "goodfetch",
-      validate: (value: unknown) => ({ value: toRawParams(value) }),
-      jsonSchema: {
-        input: copy,
-        output: copy,
-      },
-    },
-  };
-}
-
 function createCollieTool(
   connection: Pick<Connection, "call">,
   spec: McpToolSpec,
@@ -51,27 +38,16 @@ function createCollieTool(
     description: spec.description,
     inputSchema: standardJsonSchema(spec.inputSchema),
     mcp: {
-      annotations: {
-        readOnlyHint: spec.readOnly,
-        destructiveHint: spec.destructive,
-        idempotentHint: spec.idempotent,
-        openWorldHint: spec.openWorld,
-      },
+      annotations: mcpAnnotationsOf(spec),
     },
-    execute: async (input, context): Promise<CollieToolOutput> => {
-      try {
-        const result = await connection.call(spec.operation, toRawParams(input), {
-          signal: context.abortSignal,
-          form: "tool",
-        });
-        return { ok: true, result };
-      } catch (error) {
-        if (isGoodfetchError(error)) {
-          return { ok: false, error: toToolError(error, spec.operation) };
-        }
-        throw error;
-      }
-    },
+    execute: (input, context): Promise<CollieToolOutput> =>
+      executeToolCall(
+        (operation, params, callOptions) => connection.call(operation, params, callOptions),
+        spec.operation,
+        toRawParams(input),
+        isGoodfetchError,
+        { signal: context.abortSignal },
+      ),
   });
 }
 

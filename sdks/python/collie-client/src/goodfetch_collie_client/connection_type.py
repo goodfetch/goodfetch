@@ -1,18 +1,32 @@
 """The Connection both Products' Connection types extend (ADRs 0095 and 0099).
 
 A helper a library serving both Products writes takes `AsyncConnection` or
-`Connection`, so it accepts either Product's Connection: `AsyncCollie` and
-`Collie` extend them, as Foxhound's twins will. Each declares the members
-both Products share, and gives the scoped form, which closes the Connection.
+`Connection`, so it accepts either Product's Connection: `AsyncCollie`,
+`Collie`, `AsyncFoxhound`, and `Foxhound` extend them. Each implements the
+members both Products share, plus the scoped form, which closes the Connection.
 TypeScript's `connection.ts` is its twin.
 """
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
+import functools
+import threading
 from typing import TYPE_CHECKING
 
+from goodfetch_collie_client.connection import ClientConnection, closed_error
+from goodfetch_collie_client.generated.operations import (
+    DEPRECATED_OPERATIONS,
+    EXPERIMENTAL_OPERATIONS,
+)
+from goodfetch_collie_client.generated.settings import DEPRECATED_SETTINGS
 from goodfetch_collie_client.handle import NotGiven, not_given
+from goodfetch_collie_client.identities import AsyncIdentities, Identities
+from goodfetch_collie_client.markers import warn_deprecated_settings, warn_entry
+from goodfetch_collie_client.portal import LoopStopped, PrivateLoop
+from goodfetch_collie_client.raw_call import raw_params
+from goodfetch_collie_client.run import AsyncRun, Run
+from goodfetch_collie_client.run_view import AsyncRunView, RunView
+from goodfetch_collie_client.schedules import AsyncSchedules, Schedules
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
@@ -25,35 +39,37 @@ if TYPE_CHECKING:
     from goodfetch_collie_client.generated.models import (
         ConvertParams,
         ConvertResult,
+        Form,
         Recording,
         SettingsExplanation,
     )
     from goodfetch_collie_client.generated.settings import RunSettings
     from goodfetch_collie_client.handlerless import CatalogTarget
-    from goodfetch_collie_client.identities import AsyncIdentities, Identities
     from goodfetch_collie_client.limits import Limits
-    from goodfetch_collie_client.run import AsyncRun, Run
-    from goodfetch_collie_client.run_view import AsyncRunView, RunView
-    from goodfetch_collie_client.schedules import AsyncSchedules, Schedules
 
 __all__ = ["AsyncConnection", "Connection"]
 
 
-class AsyncConnection(ABC):
+class AsyncConnection:
     """A Client's open link to one engine, through which a program reaches its Runs.
 
-    The async API's: `AsyncCollie` extends it.
+    The async API's: `AsyncCollie` and `AsyncFoxhound` extend it.
     """
 
+    def __init__(self, connection: ClientConnection) -> None:
+        """Wraps an open `ClientConnection`."""
+        self._connection = connection
+        self._schedules = AsyncSchedules(connection)
+        self._identities = AsyncIdentities(connection)
+
     @property
-    @abstractmethod
     def engine(self) -> EngineInfo:
         """The engine reached, fixed when the Connection opened.
 
         Read without a round trip.
         """
+        return self._connection.engine
 
-    @abstractmethod
     async def start(
         self,
         *,
@@ -99,8 +115,23 @@ class AsyncConnection(ABC):
         change a resume accepts (ADR 0033). Raises `closed` once the
         Connection is closed.
         """
+        warn_entry("run.start", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
+        warn_deprecated_settings(settings, DEPRECATED_SETTINGS)
+        return await self._connection.start(
+            run_id=run_id,
+            tags=tags,
+            limits=limits,
+            settings=settings,
+            timeout=timeout,
+            plan=plan,
+            recording=recording,
+            accept_plugin_change=accept_plugin_change,
+            group_member=group_member,
+            resend=resend,
+            dispatch_timeout=dispatch_timeout,
+            on_dispatch=on_dispatch,
+        )
 
-    @abstractmethod
     async def start_recipe(
         self,
         recipe: str,
@@ -131,8 +162,23 @@ class AsyncConnection(ABC):
         for `None`, and `detached`. Raises `closed` once the Connection is
         closed.
         """
+        warn_entry("recipe.start", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
+        warn_deprecated_settings(settings, DEPRECATED_SETTINGS)
+        return await self._connection.start_recipe(
+            recipe,
+            run_id=run_id,
+            tags=tags,
+            limits=limits,
+            settings=settings,
+            recording=recording,
+            timeout=timeout,
+            detached=detached,
+            group_member=group_member,
+            resend=resend,
+            dispatch_timeout=dispatch_timeout,
+            on_dispatch=on_dispatch,
+        )
 
-    @abstractmethod
     async def start_catalog_run(
         self,
         target: CatalogTarget,
@@ -164,8 +210,23 @@ class AsyncConnection(ABC):
         `target` is an `ExtractTarget`, an `AgentTarget` or a
         `PlanReplayTarget`; its options are `start_recipe`'s.
         """
+        warn_entry("catalog_run.start", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
+        warn_deprecated_settings(settings, DEPRECATED_SETTINGS)
+        return await self._connection.start_catalog_run(
+            target,
+            run_id=run_id,
+            tags=tags,
+            limits=limits,
+            settings=settings,
+            recording=recording,
+            timeout=timeout,
+            detached=detached,
+            group_member=group_member,
+            resend=resend,
+            dispatch_timeout=dispatch_timeout,
+            on_dispatch=on_dispatch,
+        )
 
-    @abstractmethod
     async def open_run(self, run_id: str) -> AsyncRunView:
         """Opens a view of the Run `run_id` names, with no round trip (ADR 0102).
 
@@ -173,25 +234,29 @@ class AsyncConnection(ABC):
         view takes no writer role, and closing it frees only the view.
         Raises `closed` once the Connection is closed.
         """
+        return await self._connection.open_run(run_id)
 
-    @abstractmethod
     async def call(
         self,
         operation: str,
         params: Mapping[str, JsonValue] | None = None,
         *,
         timeout: timedelta | NotGiven | None = not_given,
+        form: Form | str | None = None,
     ) -> JsonValue:
         """Sends `operation`, one acting on no value, as the wire's JSON (ADR 0099).
 
         The way down to an operation the SDK does not generate. `params`
         are sent and the result answered as on the wire, in snake_case.
         `timeout` is sent as the operation's own; cancelling the task
-        cancels the call. It is never retried, and raises `closed` once the
-        Connection is closed.
+        cancels the call. `form` optionally overrides the naming form the
+        engine renders error messages and `fix` hints in (e.g. `"tool"` for
+        Framework adapters). It is never retried, and raises `closed` once
+        the Connection is closed.
         """
+        sent = raw_params(operation, params, timeout, form=form)
+        return await self._connection.raw(operation, sent)
 
-    @abstractmethod
     async def explain_settings(
         self, keys: Iterable[str] | None = None
     ) -> SettingsExplanation:
@@ -210,8 +275,8 @@ class AsyncConnection(ABC):
         it too. The Connection's own `settings` are what each Run it starts
         inherits. Raises `closed` once the Connection is closed.
         """
+        return await self._connection.explain_settings(keys)
 
-    @abstractmethod
     async def convert(self, params: ConvertParams) -> ConvertResult:
         """Converts caller-supplied Base64 bytes (HTML or PDF) offline.
 
@@ -221,24 +286,24 @@ class AsyncConnection(ABC):
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
+        return await self._connection.convert(params)
 
     @property
-    @abstractmethod
     def schedules(self) -> AsyncSchedules:
         """The Schedules of the engine's major: create, list and get each one.
 
         Spec 589. Reached without a round trip.
         """
+        return self._schedules
 
     @property
-    @abstractmethod
     def identities(self) -> AsyncIdentities:
         """The Saved identities of the engine's major: list, import, delete and export.
 
         ADRs 0035 and 0056. Reached without a round trip.
         """
+        return self._identities
 
-    @abstractmethod
     async def close(self) -> None:
         """Closes the Connection; idempotent.
 
@@ -246,6 +311,7 @@ class AsyncConnection(ABC):
         the calls in flight, and stops an Attached engine, waiting for it.
         Any later call fails with `closed`.
         """
+        await self._connection.close()
 
     async def __aenter__(self) -> Self:
         """Holds the Connection for an `async with` block, which closes it."""
@@ -256,21 +322,30 @@ class AsyncConnection(ABC):
         await self.close()
 
 
-class Connection(ABC):
+class Connection:
     """A Client's open link to one engine, through which a program reaches its Runs.
 
-    The sync API's: `Collie` extends it.
+    The sync API's: `Collie` and `Foxhound` extend it.
     """
 
+    def __init__(self, loop: PrivateLoop, connection: ClientConnection) -> None:
+        """Takes the private loop and the open `ClientConnection` it drives there."""
+        self._loop = loop
+        self._connection = connection
+        self._schedules = Schedules(loop, connection)
+        self._identities = Identities(loop, connection)
+        self._close_lock = threading.Lock()
+        self._closed = False
+        self._close_failure: Exception | None = None
+
     @property
-    @abstractmethod
     def engine(self) -> EngineInfo:
         """The engine reached, fixed when the Connection opened.
 
         Read without a round trip.
         """
+        return self._connection.engine
 
-    @abstractmethod
     def start(
         self,
         *,
@@ -316,8 +391,31 @@ class Connection(ABC):
         change a resume accepts (ADR 0033). Raises `closed` once the
         Connection is closed.
         """
+        warn_entry("run.start", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
+        warn_deprecated_settings(settings, DEPRECATED_SETTINGS)
+        starting = functools.partial(
+            self._connection.start,
+            run_id=run_id,
+            tags=None if tags is None else list(tags),
+            limits=limits,
+            settings=settings,
+            timeout=timeout,
+            plan=plan,
+            recording=recording,
+            accept_plugin_change=(
+                None if accept_plugin_change is None else list(accept_plugin_change)
+            ),
+            group_member=group_member,
+            resend=resend,
+            dispatch_timeout=dispatch_timeout,
+            on_dispatch=on_dispatch,
+        )
+        try:
+            run = self._loop.call(starting)
+        except LoopStopped:
+            raise closed_error("run.start") from None
+        return Run(self._loop, run)
 
-    @abstractmethod
     def start_recipe(
         self,
         recipe: str,
@@ -348,8 +446,29 @@ class Connection(ABC):
         for `None`, and `detached`. Raises `closed` once the Connection is
         closed.
         """
+        warn_entry("recipe.start", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
+        warn_deprecated_settings(settings, DEPRECATED_SETTINGS)
+        starting = functools.partial(
+            self._connection.start_recipe,
+            recipe,
+            run_id=run_id,
+            tags=None if tags is None else list(tags),
+            limits=limits,
+            settings=settings,
+            recording=recording,
+            timeout=timeout,
+            detached=detached,
+            group_member=group_member,
+            resend=resend,
+            dispatch_timeout=dispatch_timeout,
+            on_dispatch=on_dispatch,
+        )
+        try:
+            run = self._loop.call(starting)
+        except LoopStopped:
+            raise closed_error("recipe.start") from None
+        return Run(self._loop, run)
 
-    @abstractmethod
     def start_catalog_run(
         self,
         target: CatalogTarget,
@@ -381,8 +500,29 @@ class Connection(ABC):
         `target` is an `ExtractTarget`, an `AgentTarget` or a
         `PlanReplayTarget`; its options are `start_recipe`'s.
         """
+        warn_entry("catalog_run.start", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
+        warn_deprecated_settings(settings, DEPRECATED_SETTINGS)
+        starting = functools.partial(
+            self._connection.start_catalog_run,
+            target,
+            run_id=run_id,
+            tags=None if tags is None else list(tags),
+            limits=limits,
+            settings=settings,
+            recording=recording,
+            timeout=timeout,
+            detached=detached,
+            group_member=group_member,
+            resend=resend,
+            dispatch_timeout=dispatch_timeout,
+            on_dispatch=on_dispatch,
+        )
+        try:
+            run = self._loop.call(starting)
+        except LoopStopped:
+            raise closed_error("catalog_run.start") from None
+        return Run(self._loop, run)
 
-    @abstractmethod
     def open_run(self, run_id: str) -> RunView:
         """Opens a view of the Run `run_id` names, with no round trip (ADR 0102).
 
@@ -390,25 +530,39 @@ class Connection(ABC):
         view takes no writer role, and closing it frees only the view.
         Raises `closed` once the Connection is closed.
         """
+        opening = functools.partial(self._connection.open_run, run_id)
+        try:
+            view = self._loop.call(opening)
+        except LoopStopped:
+            raise closed_error("open_run") from None
+        return RunView(self._loop, view)
 
-    @abstractmethod
     def call(
         self,
         operation: str,
         params: Mapping[str, JsonValue] | None = None,
         *,
         timeout: timedelta | NotGiven | None = not_given,
+        form: Form | str | None = None,
     ) -> JsonValue:
         """Sends `operation`, one acting on no value, as the wire's JSON (ADR 0099).
 
         The way down to an operation the SDK does not generate. `params`
         are sent and the result answered as on the wire, in snake_case.
         `timeout` is sent as the operation's own; interrupting the call
-        cancels it. It is never retried, and raises `closed` once the
-        Connection is closed.
+        cancels it. `form` optionally overrides the naming form the engine
+        renders error messages and `fix` hints in (e.g. `"tool"` for
+        Framework adapters). It is never retried, and raises `closed` once
+        the Connection is closed.
         """
+        sent = raw_params(operation, params, timeout, form=form)
+        try:
+            return self._loop.call(
+                functools.partial(self._connection.raw, operation, sent)
+            )
+        except LoopStopped:
+            raise closed_error(operation) from None
 
-    @abstractmethod
     def explain_settings(
         self, keys: Iterable[str] | None = None
     ) -> SettingsExplanation:
@@ -427,8 +581,14 @@ class Connection(ABC):
         it too. The Connection's own `settings` are what each Run it starts
         inherits. Raises `closed` once the Connection is closed.
         """
+        explaining = functools.partial(
+            self._connection.explain_settings, None if keys is None else list(keys)
+        )
+        try:
+            return self._loop.call(explaining)
+        except LoopStopped:
+            raise closed_error("config.explain") from None
 
-    @abstractmethod
     def convert(self, params: ConvertParams) -> ConvertResult:
         """Converts caller-supplied Base64 bytes (HTML or PDF) offline.
 
@@ -438,31 +598,49 @@ class Connection(ABC):
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
+        try:
+            return self._loop.call(functools.partial(self._connection.convert, params))
+        except LoopStopped:
+            raise closed_error("document.convert") from None
 
     @property
-    @abstractmethod
     def schedules(self) -> Schedules:
         """The Schedules of the engine's major: create, list and get each one.
 
         Spec 589. Reached without a round trip.
         """
+        return self._schedules
 
     @property
-    @abstractmethod
     def identities(self) -> Identities:
         """The Saved identities of the engine's major: list, import, delete and export.
 
         ADRs 0035 and 0056. Reached without a round trip.
         """
+        return self._identities
 
-    @abstractmethod
     def close(self) -> None:
         """Closes the Connection; idempotent, from any thread.
 
         Closes every Run it opened first, stopping one still running, cancels
         the calls in flight, and stops an Attached engine, waiting for it.
-        Any later call fails with `closed`.
+        Any later call fails with `closed`; a later close raises the first
+        one's failure.
         """
+        with self._close_lock:
+            if not self._closed:
+                try:
+                    self._loop.call(self._connection.close)
+                except LoopStopped:
+                    # An interrupted close stopped the loop after the close ended.
+                    pass
+                except Exception as failure:
+                    self._close_failure = failure
+                finally:
+                    self._closed = True
+                    self._loop.stop()
+        if self._close_failure is not None:
+            raise self._close_failure
 
     def __enter__(self) -> Self:
         """Holds the Connection for a `with` block, which closes it."""

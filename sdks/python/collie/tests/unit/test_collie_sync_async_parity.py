@@ -25,15 +25,7 @@ ALLOWED_RETURN_ANNOTATION_PAIRS: frozenset[tuple[str, str]] = frozenset(
 # Exact deferred sync docstring stubs in P6a-owned files (`collie.py`, `testing.py`).
 DEFERRED_P6A_DOCSTRING_STUBS: frozenset[tuple[str, str, str]] = frozenset(
     {
-        ("collie.py", "Collie", "call"),
         ("collie.py", "Collie", "connect"),
-        ("collie.py", "Collie", "explain_settings"),
-        ("collie.py", "Collie", "identities"),
-        ("collie.py", "Collie", "open_run"),
-        ("collie.py", "Collie", "schedules"),
-        ("collie.py", "Collie", "start"),
-        ("collie.py", "Collie", "start_catalog_run"),
-        ("collie.py", "Collie", "start_recipe"),
         ("testing.py", "TestEngine", "start"),
     }
 )

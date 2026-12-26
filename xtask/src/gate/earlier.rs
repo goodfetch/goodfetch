@@ -10,7 +10,7 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result};
 
-use super::plan::{GateRun, Head, Layer, LocalAncestor, unit};
+use super::plan::{GateRun, Head, Layer, LocalAncestor, Status, unit};
 use super::runs::{self, Key, RecordKey};
 use super::steps::Step;
 use crate::{git, output};
@@ -37,8 +37,10 @@ struct AncestorChain {
 /// - Logs and skips records belonging to other host fingerprints (recording
 ///   those nearer than the first same-host record in `other_hosts`);
 /// - Logs and skips valid pre-HMAC unsigned legacy `<head>.tsv` records
-///   (`host_tag: None`, no trailing 64-hex MAC fields, parseable by
-///   [`runs::parse_unsigned`]) without reusing them or blocking older records;
+///   (`host_tag: None`, distinct host `!= host`, unclosed pre-HMAC schema with
+///   only `pass`/`fail` units and no `content:`/`scoped:` fields, no trailing
+///   MACs or non-40-hex 7th columns, parseable by [`runs::parse_unsigned`])
+///   without reusing them or blocking older records;
 /// - Stops immediately (fail closed) and appends a [`LocalAncestor::Unreadable`]
 ///   barrier upon encountering any unreadable, malformed, or invalidly signed
 ///   record belonging to this host's tag or a legacy single-head slot;
@@ -73,7 +75,7 @@ fn ancestor_chain(
                         "Gate: ignoring the record of {}: {error:#}",
                         candidate.stem()
                     ));
-                    if is_unsigned_legacy_record(records, candidate) {
+                    if is_unsigned_legacy_record(records, candidate, host) {
                         continue;
                     }
                     let could_be_this_host = candidate
@@ -148,13 +150,21 @@ fn ancestor_chain(
     })
 }
 
-/// Returns whether `candidate` is a valid pre-HMAC unsigned legacy
-/// `<head>.tsv` record (`host_tag: None`): readable UTF-8, non-empty, no line
-/// carries a trailing 64-hex MAC field (distinguishing `host\t<64-hex>`
-/// fingerprints from signed 3/7/8-column lines), and [`runs::parse_unsigned`]
-/// succeeds. Signed records with bad or tampered MACs, malformed files, and
-/// keyed `<head>--<tag>.tsv` slots all return `false` so callers fail closed.
-fn is_unsigned_legacy_record(records: &Path, candidate: &RecordKey) -> bool {
+/// Returns whether `candidate` is a genuine pre-HMAC unsigned legacy
+/// `<head>.tsv` record (`host_tag: None`) from another host fingerprint:
+/// - readable UTF-8 and non-empty;
+/// - no `host\t<host>` line matching the current host and `parsed.host != host`;
+/// - no line carries a trailing 64-hex MAC field (distinguishing `host\t<64-hex>`
+///   fingerprints from signed 3/7/8-column lines);
+/// - any 7-column unit line carries a strict 40-char lowercase hex commit SHA in
+///   column 7 (pre-HMAC `earned_on`), rejecting truncated/corrupted MACs;
+/// - [`runs::parse_unsigned`] succeeds with `!parsed.closed`, every unit status
+///   in `Pass | Fail`, and zero `content:` / `scoped:` metadata.
+///
+/// Signed records with bad, tampered, or truncated MACs, malformed files,
+/// post-HMAC unsigned files, same-host unsigned files, and keyed
+/// `<head>--<tag>.tsv` slots all return `false` so callers fail closed.
+fn is_unsigned_legacy_record(records: &Path, candidate: &RecordKey, host: &str) -> bool {
     if candidate.host_tag.is_some() {
         return false;
     }
@@ -164,15 +174,40 @@ fn is_unsigned_legacy_record(records: &Path, candidate: &RecordKey) -> bool {
     let mut has_lines = false;
     for line in text.lines().filter(|line| !line.is_empty()) {
         has_lines = true;
-        if let Some((rest, tail)) = line.rsplit_once('\t')
-            && tail.len() == 64
-            && tail.bytes().all(|byte| byte.is_ascii_hexdigit())
-            && matches!(rest.split('\t').count(), 2 | 6 | 7)
-        {
+        if line.strip_prefix("host\t") == Some(host) {
             return false;
         }
+        if let Some((rest, tail)) = line.rsplit_once('\t') {
+            let prefix_cols = rest.split('\t').count();
+            if tail.len() == 64
+                && tail.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && matches!(prefix_cols, 2 | 6 | 7)
+            {
+                return false;
+            }
+            if prefix_cols == 6
+                && !(tail.len() == 40
+                    && tail
+                        .bytes()
+                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+            {
+                return false;
+            }
+        }
     }
-    has_lines && runs::parse_unsigned(&candidate.head, &text).is_ok()
+    if !has_lines {
+        return false;
+    }
+    let Ok(parsed) = runs::parse_unsigned(&candidate.head, &text) else {
+        return false;
+    };
+    parsed.host != host
+        && !parsed.closed
+        && parsed.units.values().all(|outcome| {
+            matches!(outcome.status, Status::Pass | Status::Fail)
+                && outcome.content_key.is_none()
+                && outcome.scoped_from.is_none()
+        })
 }
 
 /// Layers recorded by a run belonging to another host fingerprint, preferring

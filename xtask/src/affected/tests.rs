@@ -1134,8 +1134,111 @@ fn a_change_to_a_crates_tests_folder_reaches_its_tests_alone() {
     "crates/goodfetch-collie/tests/it/log.rs",
     false
 )]
-// Positive comparisons, path joins, and `tests/...` paths inside negated
-// expressions still widen to the crate's reach.
+#[case::nested_dir_guard_with_outer_continue_stays_narrow(
+    "crates/goodfetch-collie/src/walk.rs",
+    "if file_type.is_dir() {\n    if name != \"tests\" {\n        walk_dir(root, &path)?;\n    }\n    continue;\n}\n",
+    "crates/goodfetch-collie/tests/it/log.rs",
+    false
+)]
+#[case::nested_dir_guard_with_outer_else_stays_narrow(
+    "crates/goodfetch-collie/src/walk.rs",
+    "if entry.is_dir() {\n    if name != \"tests\" && name != \"generated\" {\n        sources(&entry, into);\n    }\n} else if name != \"tests.rs\" {\n    into.push(entry);\n}\n",
+    "crates/goodfetch-collie/tests/it/log.rs",
+    false
+)]
+// Positive comparisons, path joins, `tests/...` paths, adjacent string-literal
+// concatenation, guard-clause early exits, `else` branches, disjunctions,
+// double-negations, ternaries, and `skip_while` still widen to the crate's reach.
+#[case::negated_guard_with_early_continue_widens(
+    "crates/goodfetch-collie/src/walk.rs",
+    r#"if name != "tests" { continue; } read(entry);"#,
+    "crates/goodfetch-collie/tests/it/log.rs",
+    true
+)]
+#[case::negated_guard_with_early_return_widens(
+    "crates/goodfetch-collie/src/walk.rs",
+    r#"if name != "tests" { return; } read(entry);"#,
+    "crates/goodfetch-collie/tests/it/log.rs",
+    true
+)]
+#[case::negated_guard_with_early_break_widens(
+    "crates/goodfetch-collie/src/walk.rs",
+    r#"if name != "tests" { break; }"#,
+    "crates/goodfetch-collie/tests/it/log.rs",
+    true
+)]
+#[case::negated_guard_with_else_branch_widens(
+    "crates/goodfetch-collie/src/walk.rs",
+    r#"if name != "tests" { walk_src(); } else { read_tests(); }"#,
+    "crates/goodfetch-collie/tests/it/log.rs",
+    true
+)]
+#[case::ts_braceless_negated_guard_with_continue_widens(
+    "crates/goodfetch-conformance/web/walk.ts",
+    r#"if (krate === "goodfetch-collie" && name !== "tests") continue; readTests();"#,
+    "crates/goodfetch-collie/tests/it/log.rs",
+    true
+)]
+#[case::python_negated_guard_with_single_line_continue_widens(
+    "test-support/python/src/goodfetch_test_support/walk.py",
+    "if krate == \"goodfetch-collie\" and name != \"tests\": continue\nread(entry)\n",
+    "crates/goodfetch-collie/tests/it/log.rs",
+    true
+)]
+#[case::python_negated_guard_with_indented_else_widens(
+    "test-support/python/src/goodfetch_test_support/walk.py",
+    "if krate == \"goodfetch-collie\" and name != \"tests\":\n    walk_src()\nelse:\n    read_tests()\n",
+    "crates/goodfetch-collie/tests/it/log.rs",
+    true
+)]
+#[case::negated_guard_with_disjunction_widens(
+    "crates/goodfetch-collie/src/walk.rs",
+    r#"if name != "tests" || include_tests { walk(); }"#,
+    "crates/goodfetch-collie/tests/it/log.rs",
+    true
+)]
+#[case::python_negated_guard_with_or_widens(
+    "test-support/python/src/goodfetch_test_support/walk.py",
+    "if krate == \"goodfetch-collie\" and name != \"tests\" or include_tests:\n    walk()\n",
+    "crates/goodfetch-collie/tests/it/log.rs",
+    true
+)]
+#[case::negated_guard_with_double_negation_widens(
+    "crates/goodfetch-collie/src/walk.rs",
+    r#"if !(name != "tests") { read_tests(); }"#,
+    "crates/goodfetch-collie/tests/it/log.rs",
+    true
+)]
+#[case::python_negated_guard_with_not_paren_widens(
+    "test-support/python/src/goodfetch_test_support/walk.py",
+    "if krate == \"goodfetch-collie\" and not (name != \"tests\"):\n    read_tests()\n",
+    "crates/goodfetch-collie/tests/it/log.rs",
+    true
+)]
+#[case::ts_negated_ternary_widens(
+    "crates/goodfetch-conformance/web/walk.ts",
+    r#"const dir = krate === "goodfetch-collie" && name !== "tests" ? a : b;"#,
+    "crates/goodfetch-collie/tests/it/log.rs",
+    true
+)]
+#[case::skip_while_negated_predicate_widens(
+    "crates/goodfetch-collie/src/walk.rs",
+    r#"entries.skip_while(|name| name != "tests");"#,
+    "crates/goodfetch-collie/tests/it/log.rs",
+    true
+)]
+#[case::python_adjacent_string_concat_before_inequality_widens(
+    "test-support/python/src/goodfetch_test_support/walk.py",
+    "if \"crates/goodfetch-collie/\" \"tests\" != other:\n    pass\n",
+    "crates/goodfetch-collie/tests/it/log.rs",
+    true
+)]
+#[case::python_adjacent_string_concat_after_inequality_widens(
+    "test-support/python/src/goodfetch_test_support/walk.py",
+    "if krate == \"goodfetch-collie\" and other != \"tests\" \"/it/log.rs\":\n    pass\n",
+    "crates/goodfetch-collie/tests/it/log.rs",
+    true
+)]
 #[case::the_crates_own_code_matching_tests_by_equality(
     "crates/goodfetch-collie/src/walk.rs",
     r#"if name == "tests" { read_tests(); }"#,

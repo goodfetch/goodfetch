@@ -538,10 +538,12 @@ fn relative_to_worktree(line: &str, worktree: &Path) -> String {
     }
 }
 
-/// System, runtime, compiler, and linker probes hashed into [`host_fingerprint`].
-/// Includes `mold --version` (`H1`, spec #4334, #4338) so installing, removing,
-/// or upgrading `mold` invalidates reused gate verdicts.
-const HOST_PROBES: [&[&str]; 11] = [
+/// System, runtime, compiler, linter, tracer, and linker probes hashed into
+/// [`host_fingerprint`]. Includes `mold --version` (`H1`, spec #4334, #4338)
+/// and direct `shellcheck`, `strace`, and `cc` probes (replacing OS package
+/// manager queries) so installing, removing, or upgrading any gated tool
+/// invalidates reused verdicts while unrelated OS package updates do not.
+const HOST_PROBES: [&[&str]; 14] = [
     &["uname", "-srvm"],
     &["node", "--version"],
     &["pnpm", "--version"],
@@ -553,6 +555,9 @@ const HOST_PROBES: [&[&str]; 11] = [
     &["java", "-XX:-UsePerfData", "-version"],
     &["rustc", "-Vv"],
     &["mold", "--version"],
+    &["shellcheck", "--version"],
+    &["strace", "--version"],
+    &["cc", "--version"],
 ];
 
 /// One hashed input that contributes to a host fingerprint (`M3`, #4319):
@@ -1060,12 +1065,12 @@ mod tests {
             !names.contains(&"probe:dpkg-query"),
             "probe:dpkg-query must not be hashed into host fingerprint: {names:?}"
         );
-        for required in ["probe:uname", "probe:rustc", "probe:mold"] {
-            assert!(
-                names.contains(&required),
-                "expected direct tool probe `{required}` to stay hashed: {names:?}"
-            );
-        }
+        assert!(names.contains(&"probe:uname"), "{names:?}");
+        assert!(names.contains(&"probe:rustc"), "{names:?}");
+        assert!(names.contains(&"probe:mold"), "{names:?}");
+        assert!(names.contains(&"probe:shellcheck"), "{names:?}");
+        assert!(names.contains(&"probe:strace"), "{names:?}");
+        assert!(names.contains(&"probe:cc"), "{names:?}");
     }
 
     #[test]
@@ -1087,6 +1092,9 @@ mod tests {
         );
         assert!(explained.contains("mold --version"), "{explained}");
         assert!(explained.contains("rustc -Vv"), "{explained}");
+        assert!(explained.contains("shellcheck --version"), "{explained}");
+        assert!(explained.contains("strace --version"), "{explained}");
+        assert!(explained.contains("cc --version"), "{explained}");
     }
 
     #[cfg(unix)]

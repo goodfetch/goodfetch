@@ -398,9 +398,321 @@ fn parse_tests_segments(code: &str, prose: bool) -> Vec<TestsSegment<'_>> {
     segments
 }
 
+const DISALLOWED_NEGATED_NEIGHBORS: [char; 6] = ['/', '+', '.', '"', '\'', '`'];
+
+fn is_ident_char(character: char) -> bool {
+    character.is_ascii_alphanumeric() || character == '_'
+}
+
+fn contains_ident(haystack: &str, word: &str) -> bool {
+    haystack.match_indices(word).any(|(idx, _)| {
+        let prev_ok = haystack[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_ident_char(c));
+        let next_ok = haystack[idx + word.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_ident_char(c));
+        prev_ok && next_ok
+    })
+}
+
+fn starts_with_ident(text: &str, word: &str) -> bool {
+    text.strip_prefix(word)
+        .is_some_and(|rest| rest.chars().next().is_none_or(|c| !is_ident_char(c)))
+}
+
+fn starts_with_python_prefixed_string(text: &str) -> bool {
+    let prefix_len = text
+        .bytes()
+        .take_while(|b| matches!(b, b'r' | b'R' | b'b' | b'B' | b'f' | b'F' | b'u' | b'U'))
+        .count();
+    (1..=2).contains(&prefix_len) && text[prefix_len..].starts_with(['"', '\''])
+}
+
+/// Advances past a quoted literal starting at `bytes[idx]`, returning the next
+/// byte index if a literal was skipped. Avoids confusing Rust lifetimes (`'a`)
+/// with single-quoted strings.
+fn skip_quoted_literal(s: &str, idx: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let quote = *bytes.get(idx)?;
+    if quote == b'\'' {
+        let prev = s[..idx].chars().next_back();
+        if matches!(prev, Some('&' | '<')) {
+            return None;
+        }
+        let mut cursor = idx + 1;
+        while let Some(&b) = bytes.get(cursor) {
+            if b == b'\n' {
+                return None;
+            }
+            if b == b'\\' {
+                cursor += 2;
+                continue;
+            }
+            if b == b'\'' {
+                return Some(cursor + 1);
+            }
+            cursor += 1;
+        }
+        return None;
+    }
+    if quote != b'"' && quote != b'`' {
+        return None;
+    }
+    let mut cursor = idx + 1;
+    while let Some(&b) = bytes.get(cursor) {
+        if b == b'\\' {
+            cursor += 2;
+            continue;
+        }
+        if b == quote {
+            return Some(cursor + 1);
+        }
+        cursor += 1;
+    }
+    Some(bytes.len())
+}
+
+/// Extracts the condition slice preceding the comparison and the indentation of
+/// the line starting that condition (walking up only over explicit multi-line
+/// continuations).
+fn extract_condition_before<'a>(before_open: &'a str, after_close: &str) -> (&'a str, usize) {
+    let line_start = before_open.rfind('\n').map_or(0, |pos| pos + 1);
+    let current_line = &before_open[line_start..];
+    if let Some(delim) = current_line.rfind(['{', '}', ';']) {
+        let indent = current_line
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
+        return (&current_line[delim + 1..], indent);
+    }
+    let mut start = line_start;
+    let mut steps = 0;
+    while start > 0 && steps < 8 {
+        let cur_trimmed = before_open[start..].trim_start();
+        if starts_with_ident(cur_trimmed, "if")
+            || starts_with_ident(cur_trimmed, "elif")
+            || starts_with_ident(cur_trimmed, "while")
+        {
+            break;
+        }
+        let prev_end = start - 1;
+        let prev_start = before_open[..prev_end].rfind('\n').map_or(0, |pos| pos + 1);
+        let prev_line = &before_open[prev_start..prev_end];
+        let prev_trimmed = prev_line.trim();
+        if prev_trimmed.is_empty()
+            || prev_trimmed.ends_with(['{', '}', ';'])
+            || (prev_trimmed.ends_with(':') && !prev_trimmed.ends_with("::"))
+        {
+            break;
+        }
+        let continuation = cur_trimmed.starts_with("&&")
+            || cur_trimmed.starts_with("||")
+            || starts_with_ident(cur_trimmed, "and")
+            || starts_with_ident(cur_trimmed, "or")
+            || prev_trimmed.ends_with(['(', '\\'])
+            || prev_trimmed.ends_with("&&")
+            || prev_trimmed.ends_with("||")
+            || prev_trimmed
+                .strip_suffix("and")
+                .is_some_and(|r| r.chars().next_back().is_none_or(|c| !is_ident_char(c)))
+            || prev_trimmed
+                .strip_suffix("or")
+                .is_some_and(|r| r.chars().next_back().is_none_or(|c| !is_ident_char(c)))
+            || (steps == 0 && after_close.starts_with(')'));
+        if !continuation {
+            break;
+        }
+        start = prev_start;
+        steps += 1;
+    }
+    let slice = &before_open[start..];
+    let first_line = slice.lines().next().unwrap_or(slice);
+    let indent = first_line
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    (slice, indent)
+}
+
+fn has_double_negation(cond_before: &str) -> bool {
+    let bytes = cond_before.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'!' && cond_before[idx + 1..].trim_start().starts_with('(') {
+            return true;
+        }
+    }
+    for (idx, _) in cond_before.match_indices("not") {
+        let prev_ok = cond_before[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_ident_char(c));
+        let rest = &cond_before[idx + 3..];
+        let next_ok = rest.chars().next().is_none_or(|c| !is_ident_char(c));
+        if prev_ok && next_ok && rest.trim_start().starts_with('(') {
+            return true;
+        }
+    }
+    let last_clause = cond_before
+        .rsplit("&&")
+        .next()
+        .unwrap_or(cond_before)
+        .rsplit(" and ")
+        .next()
+        .unwrap_or(cond_before);
+    contains_ident(last_clause, "not")
+}
+
+fn condition_has_disallowed_logic(cond_before: &str, cond_after: &str) -> bool {
+    has_double_negation(cond_before)
+        || cond_before.contains("||")
+        || cond_after.contains("||")
+        || contains_ident(cond_before, "or")
+        || contains_ident(cond_after, "or")
+        || cond_before.contains('?')
+        || cond_after.contains('?')
+        || contains_ident(cond_before, "skip_while")
+        || contains_ident(cond_before, "dropwhile")
+}
+
+fn body_has_early_exit(body: &str) -> bool {
+    contains_ident(body, "continue")
+        || contains_ident(body, "return")
+        || contains_ident(body, "break")
+}
+
+fn extract_balanced_brace_body(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if let Some(next) = skip_quoted_literal(s, idx) {
+            idx = next;
+            continue;
+        }
+        match bytes[idx] {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((&s[1..idx], &s[idx + 1..]));
+                }
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn extract_python_suite(after_colon: &str, stmt_indent: usize) -> (&str, Option<&str>) {
+    let (same_line, rest_lines) = after_colon.split_once('\n').unwrap_or((after_colon, ""));
+    if !same_line.trim().is_empty() {
+        let next_at_same_or_less = rest_lines
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .filter(|line| {
+                let indent = line
+                    .bytes()
+                    .take_while(|&b| b == b' ' || b == b'\t')
+                    .count();
+                indent <= stmt_indent
+            })
+            .map(str::trim_start);
+        return (same_line, next_at_same_or_less);
+    }
+    let mut offset = 0;
+    for line in rest_lines.split_inclusive('\n') {
+        if !line.trim().is_empty() {
+            let indent = line
+                .bytes()
+                .take_while(|&b| b == b' ' || b == b'\t')
+                .count();
+            if indent <= stmt_indent {
+                return (&rest_lines[..offset], Some(line.trim_start()));
+            }
+        }
+        offset += line.len();
+    }
+    (rest_lines, None)
+}
+
+fn initial_paren_depth(cond_before: &str) -> usize {
+    let bytes = cond_before.as_bytes();
+    let mut depth = 0usize;
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if let Some(next) = skip_quoted_literal(cond_before, idx) {
+            idx = next;
+            continue;
+        }
+        match bytes[idx] {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        idx += 1;
+    }
+    depth
+}
+
+fn check_braceless_if_clause(
+    cond_before: &str,
+    cond_after: &str,
+    rest_after_paren: &str,
+) -> Option<bool> {
+    if !contains_ident(cond_before, "if") {
+        return None;
+    }
+    let rest = rest_after_paren.trim_start();
+    if rest.is_empty()
+        || rest.starts_with([
+            '{', ':', ';', '}', ',', ')', '&', '|', '?', '.', '!', '=', '+', '-', '*', '/', '%',
+            '<', '>',
+        ])
+        || starts_with_ident(rest, "and")
+        || starts_with_ident(rest, "or")
+    {
+        return None;
+    }
+    if condition_has_disallowed_logic(cond_before, cond_after) {
+        return Some(false);
+    }
+    let stmt_end = rest.find([';', '\n']).unwrap_or(rest.len());
+    let stmt = &rest[..stmt_end];
+    let after_stmt = rest[stmt_end..]
+        .trim_start_matches([';', '\n'])
+        .trim_start();
+    Some(!body_has_early_exit(stmt) && !starts_with_ident(after_stmt, "else"))
+}
+
+fn check_match_arm_guard(cond_before: &str, cond_after: &str, after_arrow: &str) -> bool {
+    if condition_has_disallowed_logic(cond_before, cond_after) {
+        return false;
+    }
+    let arm = after_arrow.trim_start();
+    let arm_body = if arm.starts_with('{') {
+        let Some((body, _)) = extract_balanced_brace_body(arm) else {
+            return false;
+        };
+        body
+    } else {
+        let end = arm.find([',', '}', '\n']).unwrap_or(arm.len());
+        &arm[..end]
+    };
+    !body_has_early_exit(arm_body)
+}
+
 /// Returns whether a bare quoted `"tests"` literal is an operand of a negated
-/// equality check (`name != "tests"`, `name !== "tests"`, `"tests" != name`),
-/// which excludes a directory named `tests` rather than reading from one.
+/// equality check (`name != "tests"`, `name !== "tests"`, `"tests" != name`)
+/// that genuinely excludes a directory named `tests` rather than filtering it
+/// in via an early-exit guard clause, `else` branch, double-negation,
+/// disjunction, ternary, or adjacent-quote string concatenation.
 fn is_negated_literal_comparison(before: &str, after: &str, quote: char) -> bool {
     let Some(before_open) = before.strip_suffix(quote).map(str::trim_end) else {
         return false;
@@ -409,9 +721,77 @@ fn is_negated_literal_comparison(before: &str, after: &str, quote: char) -> bool
         return false;
     };
     let lhs_negated = (before_open.ends_with("!=") || before_open.ends_with("!=="))
-        && !after_close.starts_with(['/', '+', '.']);
-    let rhs_negated = after_close.starts_with("!=") && !before_open.ends_with(['/', '+', '.']);
-    lhs_negated || rhs_negated
+        && !after_close.starts_with(DISALLOWED_NEGATED_NEIGHBORS)
+        && !starts_with_python_prefixed_string(after_close);
+    let rhs_negated =
+        after_close.starts_with("!=") && !before_open.ends_with(DISALLOWED_NEGATED_NEIGHBORS);
+    if !lhs_negated && !rhs_negated {
+        return false;
+    }
+
+    let (cond_before, stmt_indent) = extract_condition_before(before_open, after_close);
+    let bytes = after_close.as_bytes();
+    let mut paren_depth = initial_paren_depth(cond_before);
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if let Some(next) = skip_quoted_literal(after_close, idx) {
+            idx = next;
+            continue;
+        }
+        match bytes[idx] {
+            b'(' => paren_depth += 1,
+            b')' => {
+                let was_one = paren_depth == 1;
+                paren_depth = paren_depth.saturating_sub(1);
+                if was_one
+                    && let Some(allowed) = check_braceless_if_clause(
+                        cond_before,
+                        &after_close[..=idx],
+                        &after_close[idx + 1..],
+                    )
+                {
+                    return allowed;
+                }
+            }
+            b'{' if paren_depth == 0 => {
+                if condition_has_disallowed_logic(cond_before, &after_close[..idx]) {
+                    return false;
+                }
+                let Some((body, after_body)) = extract_balanced_brace_body(&after_close[idx..])
+                else {
+                    return false;
+                };
+                return !body_has_early_exit(body)
+                    && !starts_with_ident(after_body.trim_start(), "else");
+            }
+            b':' if paren_depth == 0
+                && bytes.get(idx.wrapping_sub(1)) != Some(&b':')
+                && bytes.get(idx + 1) != Some(&b':') =>
+            {
+                if condition_has_disallowed_logic(cond_before, &after_close[..idx]) {
+                    return false;
+                }
+                let (body, next_line) = extract_python_suite(&after_close[idx + 1..], stmt_indent);
+                return !body_has_early_exit(body)
+                    && !next_line.is_some_and(|line| {
+                        starts_with_ident(line, "else") || starts_with_ident(line, "elif")
+                    });
+            }
+            b'=' if paren_depth == 0 && bytes.get(idx + 1) == Some(&b'>') => {
+                return check_match_arm_guard(
+                    cond_before,
+                    &after_close[..idx],
+                    &after_close[idx + 2..],
+                );
+            }
+            b';' | b'}' if paren_depth == 0 => {
+                return !condition_has_disallowed_logic(cond_before, &after_close[..idx]);
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    !condition_has_disallowed_logic(cond_before, after_close)
 }
 
 /// Extracts quoted glob literals around `tests` at `start` along with their

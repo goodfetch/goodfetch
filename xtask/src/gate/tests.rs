@@ -9459,15 +9459,25 @@ fn host_mismatch_reason_includes_differing_host_input_keys() {
     );
 }
 
-#[test]
-fn earlier_skips_valid_unsigned_pre_hmac_legacy_record_and_preserves_other_host_and_same_host_walk()
-{
+struct ThreeCommitGateFixture {
+    _dir: tempfile::TempDir,
+    root: std::path::PathBuf,
+    records: std::path::PathBuf,
+    h1: String,
+    h1_tree: String,
+    h2: String,
+    h2_tree: String,
+    h3: String,
+    h3_tree: String,
+    key: runs::Key,
+}
+
+fn init_three_commit_gate_fixture() -> ThreeCommitGateFixture {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("repo");
     let records = dir.path().join("records");
     std::fs::create_dir_all(&records).unwrap();
     let ((h1, h1_tree), (h2, h2_tree)) = init_two_commit_demo_repo(&root);
-    // Add a third commit h3 on top of h2 so h1 and h2 are strictly ordered ancestors.
     std::fs::write(root.join("README.md"), "third commit\n").unwrap();
     let run_git = |args: &[&str]| -> String {
         let out = std::process::Command::new("git")
@@ -9486,22 +9496,55 @@ fn earlier_skips_valid_unsigned_pre_hmac_legacy_record_and_preserves_other_host_
     run_git(&["commit", "--quiet", "--no-verify", "-m", "grandchild"]);
     let h3 = run_git(&["rev-parse", "HEAD"]);
     let h3_tree = run_git(&["rev-parse", "HEAD^{tree}"]);
-
     let key = runs::Key::load_or_create(&records.join("gate.key")).unwrap();
-    let this_host = "a".repeat(64);
-    let other_host = "b".repeat(64);
-    let legacy_host = "c".repeat(64);
+    ThreeCommitGateFixture {
+        _dir: dir,
+        root,
+        records,
+        h1,
+        h1_tree,
+        h2,
+        h2_tree,
+        h3,
+        h3_tree,
+        key,
+    }
+}
 
+fn signed_lint_run(base: &str, head: &str, tree: &str, host: &str) -> GateRun {
+    GateRun {
+        head: head.to_owned(),
+        base: base.to_owned(),
+        host: host.to_owned(),
+        units: BTreeMap::from([(
+            unit(Step::Lint, None),
+            Outcome {
+                status: Status::Pass,
+                origin: head.to_owned(),
+                tree: tree.to_owned(),
+                at: NOW,
+                by: Layer::Merge,
+                earned_on: None,
+                content_key: None,
+                scoped_from: None,
+            },
+        )]),
+        earned: BTreeMap::new(),
+        closed: true,
+    }
+}
+
+fn previous_for_h3(fixture: &ThreeCommitGateFixture, this_host: &str) -> super::earlier::Previous {
     let demo_members = BTreeSet::from(["demo".to_owned()]);
     let empty_shuffled = BTreeSet::new();
     let empty_release = BTreeMap::new();
     let lint_holds = || Ok(());
     let gated = Head {
-        base: &h1,
+        base: &fixture.h1,
         members: &demo_members,
         shuffled: &empty_shuffled,
-        tree: &h3_tree,
-        host: &this_host,
+        tree: &fixture.h3_tree,
+        host: this_host,
         now: NOW,
         lint: LintReads::new(&lint_holds),
         form: Form::T2,
@@ -9510,209 +9553,187 @@ fn earlier_skips_valid_unsigned_pre_hmac_legacy_record_and_preserves_other_host_
         release_differs: &empty_release,
         change_selects_docs: false,
     };
+    super::earlier::previous(
+        &fixture.root,
+        &fixture.records,
+        &fixture.h3,
+        &gated,
+        &fixture.key,
+        false,
+        None,
+    )
+    .unwrap()
+}
 
-    let write_signed = |rk: &runs::RecordKey, head: &str, tree: &str, host: &str| {
-        let run = GateRun {
-            head: head.to_owned(),
-            base: h1.clone(),
-            host: host.to_owned(),
-            units: BTreeMap::from([(
-                unit(Step::Lint, None),
-                Outcome {
-                    status: Status::Pass,
-                    origin: head.to_owned(),
-                    tree: tree.to_owned(),
-                    at: NOW,
-                    by: Layer::Merge,
-                    earned_on: None,
-                    content_key: None,
-                    scoped_from: None,
-                },
-            )]),
-            earned: BTreeMap::new(),
-            closed: true,
-        };
-        std::fs::write(
-            runs::file_for(&records, rk),
-            runs::render_keyed(rk, &run, &key),
-        )
-        .unwrap();
-    };
+#[test]
+fn earlier_skips_valid_unsigned_pre_hmac_legacy_record_and_preserves_nearer_other_host() {
+    let fixture = init_three_commit_gate_fixture();
+    let this_host = "a".repeat(64);
+    let other_host = "b".repeat(64);
+    let legacy_host = "c".repeat(64);
 
-    // Case A: nearer signed record of another host at h2 + older valid
-    // pre-HMAC unsigned legacy `<h1_sha>.tsv` (with a 64-hex host fingerprint
-    // and no trailing MACs). Skipping h1 must preserve `nearest_of_any` (h2)
-    // instead of pushing `LocalAncestor::Unreadable`.
-    let keyed_h2_other = runs::RecordKey::for_host(&h2, &other_host);
-    write_signed(&keyed_h2_other, &h2, &h2_tree, &other_host);
-    let legacy_h1 = runs::RecordKey::legacy(&h1);
-    let unsigned_h1 =
-        format!("base\t{h1}\nhost\t{legacy_host}\nlint\tpass\t{h1}\t{h1_tree}\t{NOW}\tmerge\n");
-    std::fs::write(runs::file_for(&records, &legacy_h1), &unsigned_h1).unwrap();
+    let keyed_h2_other = runs::RecordKey::for_host(&fixture.h2, &other_host);
+    let h2_run = signed_lint_run(&fixture.h1, &fixture.h2, &fixture.h2_tree, &other_host);
+    std::fs::write(
+        runs::file_for(&fixture.records, &keyed_h2_other),
+        runs::render_keyed(&keyed_h2_other, &h2_run, &fixture.key),
+    )
+    .unwrap();
 
-    let prev_a = super::earlier::previous(&root, &records, &h3, &gated, &key, false, None).unwrap();
-    assert_eq!(prev_a.nearest_key.as_ref(), Some(&keyed_h2_other));
+    let legacy_h1 = runs::RecordKey::legacy(&fixture.h1);
+    let unsigned_h1 = format!(
+        "base\t{}\nhost\t{legacy_host}\nlint\tpass\t{}\t{}\t{NOW}\tmerge\n",
+        fixture.h1, fixture.h1, fixture.h1_tree
+    );
+    std::fs::write(runs::file_for(&fixture.records, &legacy_h1), &unsigned_h1).unwrap();
+
+    let prev = previous_for_h3(&fixture, &this_host);
+    assert_eq!(prev.nearest_key.as_ref(), Some(&keyed_h2_other));
     assert_eq!(
-        prev_a.nearest_record().map(|r| r.host.as_str()),
+        prev.nearest_record().map(|r| r.host.as_str()),
         Some(other_host.as_str()),
         "unsigned legacy ancestor must not hide nearer other-host record"
     );
     assert!(
-        !prev_a
+        !prev
             .chain
             .iter()
             .any(|entry| matches!(entry, LocalAncestor::Unreadable { .. })),
         "unsigned legacy record must not push an Unreadable barrier"
     );
+}
 
-    // Case B: valid pre-HMAC unsigned legacy `<h2_sha>.tsv` between HEAD and
-    // an older signed same-host `<h1_sha>--<this_tag>.tsv` must be skipped
-    // (never reused) while allowing the walk to reach h1.
-    std::fs::remove_file(runs::file_for(&records, &keyed_h2_other)).unwrap();
-    std::fs::remove_file(runs::file_for(&records, &legacy_h1)).unwrap();
-    let keyed_h1_this = runs::RecordKey::for_host(&h1, &this_host);
-    write_signed(&keyed_h1_this, &h1, &h1_tree, &this_host);
-    let legacy_h2 = runs::RecordKey::legacy(&h2);
-    let unsigned_h2 =
-        format!("base\t{h1}\nhost\t{legacy_host}\nlint\tpass\t{h2}\t{h2_tree}\t{NOW}\tmerge\n");
-    std::fs::write(runs::file_for(&records, &legacy_h2), &unsigned_h2).unwrap();
+#[test]
+fn earlier_skips_valid_unsigned_pre_hmac_legacy_record_and_reaches_older_same_host() {
+    let fixture = init_three_commit_gate_fixture();
+    let this_host = "a".repeat(64);
+    let legacy_host = "c".repeat(64);
 
-    let prev_b = super::earlier::previous(&root, &records, &h3, &gated, &key, false, None).unwrap();
-    assert_eq!(prev_b.nearest_key.as_ref(), Some(&keyed_h1_this));
+    let keyed_h1_this = runs::RecordKey::for_host(&fixture.h1, &this_host);
+    let h1_run = signed_lint_run(&fixture.h1, &fixture.h1, &fixture.h1_tree, &this_host);
+    std::fs::write(
+        runs::file_for(&fixture.records, &keyed_h1_this),
+        runs::render_keyed(&keyed_h1_this, &h1_run, &fixture.key),
+    )
+    .unwrap();
+
+    let legacy_h2 = runs::RecordKey::legacy(&fixture.h2);
+    let unsigned_h2 = format!(
+        "base\t{}\nhost\t{legacy_host}\nlint\tpass\t{}\t{}\t{NOW}\tmerge\n",
+        fixture.h1, fixture.h2, fixture.h2_tree
+    );
+    std::fs::write(runs::file_for(&fixture.records, &legacy_h2), &unsigned_h2).unwrap();
+
+    let prev = previous_for_h3(&fixture, &this_host);
+    assert_eq!(prev.nearest_key.as_ref(), Some(&keyed_h1_this));
     assert_eq!(
-        prev_b.nearest_record().map(|r| r.head.as_str()),
-        Some(h1.as_str()),
+        prev.nearest_record().map(|r| r.head.as_str()),
+        Some(fixture.h1.as_str()),
         "unsigned legacy record at h2 must be skipped cleanly to reach signed same-host h1"
     );
 }
 
-#[test]
-fn earlier_fails_closed_on_bad_mac_tampered_malformed_and_keyed_unsigned_records() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("repo");
-    let records = dir.path().join("records");
-    std::fs::create_dir_all(&records).unwrap();
-    let ((h1, h1_tree), (h2, h2_tree)) = init_two_commit_demo_repo(&root);
-    std::fs::write(root.join("README.md"), "third commit\n").unwrap();
-    let run_git = |args: &[&str]| -> String {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(&root)
-            .env("GIT_AUTHOR_NAME", "Tester")
-            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
-            .env("GIT_COMMITTER_NAME", "Tester")
-            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-        String::from_utf8(out.stdout).unwrap().trim().to_owned()
-    };
-    run_git(&["add", "README.md"]);
-    run_git(&["commit", "--quiet", "--no-verify", "-m", "grandchild"]);
-    let h3 = run_git(&["rev-parse", "HEAD"]);
-    let h3_tree = run_git(&["rev-parse", "HEAD^{tree}"]);
+#[derive(Clone, Copy, Debug)]
+enum FailClosedRecordCase {
+    BadMacLegacy,
+    TamperedLegacy,
+    MalformedLegacy,
+    UnsignedKeyed,
+    UnsignedLegacySameHost,
+    UnsignedLegacyPostHmacClosed,
+    UnsignedLegacyPostHmacNotRun,
+    UnsignedLegacyTruncated63HexMac,
+}
 
-    let key = runs::Key::load_or_create(&records.join("gate.key")).unwrap();
+#[rstest]
+#[case::bad_mac_legacy(FailClosedRecordCase::BadMacLegacy)]
+#[case::tampered_legacy(FailClosedRecordCase::TamperedLegacy)]
+#[case::malformed_legacy(FailClosedRecordCase::MalformedLegacy)]
+#[case::unsigned_keyed(FailClosedRecordCase::UnsignedKeyed)]
+#[case::unsigned_legacy_same_host(FailClosedRecordCase::UnsignedLegacySameHost)]
+#[case::unsigned_legacy_post_hmac_closed(FailClosedRecordCase::UnsignedLegacyPostHmacClosed)]
+#[case::unsigned_legacy_post_hmac_not_run(FailClosedRecordCase::UnsignedLegacyPostHmacNotRun)]
+#[case::unsigned_legacy_truncated_63_hex_mac(FailClosedRecordCase::UnsignedLegacyTruncated63HexMac)]
+fn earlier_fails_closed_on_invalid_or_non_legacy_record(#[case] case: FailClosedRecordCase) {
+    let fixture = init_three_commit_gate_fixture();
     let wrong_key = runs::Key::new(vec![0x99; 32]);
     let this_host = "a".repeat(64);
+    let legacy_host = "c".repeat(64);
 
-    let demo_members = BTreeSet::from(["demo".to_owned()]);
-    let empty_shuffled = BTreeSet::new();
-    let empty_release = BTreeMap::new();
-    let lint_holds = || Ok(());
-    let gated = Head {
-        base: &h1,
-        members: &demo_members,
-        shuffled: &empty_shuffled,
-        tree: &h3_tree,
-        host: &this_host,
-        now: NOW,
-        lint: LintReads::new(&lint_holds),
-        form: Form::T2,
-        layer: Layer::Merge,
-        pin: PIN,
-        release_differs: &empty_release,
-        change_selects_docs: false,
-    };
-
-    let h1_run = GateRun {
-        head: h1.clone(),
-        base: h1.clone(),
-        host: this_host.clone(),
-        units: BTreeMap::from([(
-            unit(Step::Lint, None),
-            Outcome {
-                status: Status::Pass,
-                origin: h1.clone(),
-                tree: h1_tree.clone(),
-                at: NOW,
-                by: Layer::Merge,
-                earned_on: None,
-                content_key: None,
-                scoped_from: None,
-            },
-        )]),
-        earned: BTreeMap::new(),
-        closed: true,
-    };
-    let keyed_h1 = runs::RecordKey::for_host(&h1, &this_host);
+    let keyed_h1 = runs::RecordKey::for_host(&fixture.h1, &this_host);
+    let h1_run = signed_lint_run(&fixture.h1, &fixture.h1, &fixture.h1_tree, &this_host);
     std::fs::write(
-        runs::file_for(&records, &keyed_h1),
-        runs::render_keyed(&keyed_h1, &h1_run, &key),
+        runs::file_for(&fixture.records, &keyed_h1),
+        runs::render_keyed(&keyed_h1, &h1_run, &fixture.key),
     )
     .unwrap();
 
-    let h2_run = GateRun {
-        head: h2.clone(),
-        base: h1.clone(),
-        host: this_host.clone(),
-        units: BTreeMap::from([(
-            unit(Step::Lint, None),
-            Outcome {
-                status: Status::Pass,
-                origin: h2.clone(),
-                tree: h2_tree.clone(),
-                at: NOW,
-                by: Layer::Merge,
-                earned_on: None,
-                content_key: None,
-                scoped_from: None,
-            },
-        )]),
-        earned: BTreeMap::new(),
-        closed: true,
+    let h2_run = signed_lint_run(&fixture.h1, &fixture.h2, &fixture.h2_tree, &this_host);
+    let legacy_h2 = runs::RecordKey::legacy(&fixture.h2);
+    let keyed_h2 = runs::RecordKey::for_host(&fixture.h2, &this_host);
+
+    let (rk, contents) = match case {
+        FailClosedRecordCase::BadMacLegacy => (
+            legacy_h2,
+            runs::render_keyed(&runs::RecordKey::legacy(&fixture.h2), &h2_run, &wrong_key),
+        ),
+        FailClosedRecordCase::TamperedLegacy => (
+            legacy_h2,
+            runs::render_keyed(&runs::RecordKey::legacy(&fixture.h2), &h2_run, &fixture.key)
+                .replacen("\tpass\t", "\tfail\t", 1),
+        ),
+        FailClosedRecordCase::MalformedLegacy => (
+            legacy_h2,
+            format!("base\t{}\nnot-a-valid-line\n", fixture.h1),
+        ),
+        FailClosedRecordCase::UnsignedKeyed => (
+            keyed_h2,
+            format!(
+                "base\t{}\nhost\t{this_host}\nlint\tpass\t{}\t{}\t{NOW}\tmerge\n",
+                fixture.h1, fixture.h2, fixture.h2_tree
+            ),
+        ),
+        FailClosedRecordCase::UnsignedLegacySameHost => (
+            legacy_h2,
+            format!(
+                "base\t{}\nhost\t{this_host}\nlint\tfail\t{}\t{}\t{NOW}\tmerge\n",
+                fixture.h1, fixture.h2, fixture.h2_tree
+            ),
+        ),
+        FailClosedRecordCase::UnsignedLegacyPostHmacClosed => (
+            legacy_h2,
+            format!(
+                "base\t{}\nhost\t{legacy_host}\nlint\tpass\t{}\t{}\t{NOW}\tmerge\nclosed\tcomplete\n",
+                fixture.h1, fixture.h2, fixture.h2_tree
+            ),
+        ),
+        FailClosedRecordCase::UnsignedLegacyPostHmacNotRun => (
+            legacy_h2,
+            format!(
+                "base\t{}\nhost\t{legacy_host}\nlint\tnot-run\t{}\t{}\t{NOW}\tmerge\n",
+                fixture.h1, fixture.h2, fixture.h2_tree
+            ),
+        ),
+        FailClosedRecordCase::UnsignedLegacyTruncated63HexMac => (
+            legacy_h2,
+            format!(
+                "base\t{}\nhost\t{legacy_host}\nlint\tpass\t{}\t{}\t{NOW}\tmerge\t{}\n",
+                fixture.h1,
+                fixture.h2,
+                fixture.h2_tree,
+                "a".repeat(63)
+            ),
+        ),
     };
 
-    let legacy_h2 = runs::RecordKey::legacy(&h2);
-    let keyed_h2 = runs::RecordKey::for_host(&h2, &this_host);
-
-    let bad_mac_legacy = runs::render_keyed(&legacy_h2, &h2_run, &wrong_key);
-    let tampered_legacy =
-        runs::render_keyed(&legacy_h2, &h2_run, &key).replacen("\tpass\t", "\tfail\t", 1);
-    let malformed_legacy = format!("base\t{h1}\nnot-a-valid-line\n");
-    let unsigned_keyed =
-        format!("base\t{h1}\nhost\t{this_host}\nlint\tpass\t{h2}\t{h2_tree}\t{NOW}\tmerge\n");
-
-    let cases: [(&str, &runs::RecordKey, String); 4] = [
-        ("bad-mac legacy", &legacy_h2, bad_mac_legacy),
-        ("tampered legacy", &legacy_h2, tampered_legacy),
-        ("malformed legacy", &legacy_h2, malformed_legacy),
-        ("unsigned keyed", &keyed_h2, unsigned_keyed),
-    ];
-
-    for (label, rk, contents) in cases {
-        let path = runs::file_for(&records, rk);
-        std::fs::write(&path, contents).unwrap();
-        let prev =
-            super::earlier::previous(&root, &records, &h3, &gated, &key, false, None).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        assert!(
-            matches!(
-                prev.chain.first(),
-                Some(LocalAncestor::Unreadable { head, .. }) if head == &h2
-            ),
-            "{label} record must fail closed with LocalAncestor::Unreadable on h2, got: {:?}",
-            prev.chain
-        );
-    }
+    std::fs::write(runs::file_for(&fixture.records, &rk), contents).unwrap();
+    let prev = previous_for_h3(&fixture, &this_host);
+    assert!(
+        matches!(
+            prev.chain.first(),
+            Some(LocalAncestor::Unreadable { head, .. }) if head == &fixture.h2
+        ),
+        "{case:?} record must fail closed with LocalAncestor::Unreadable on h2, got: {:?}",
+        prev.chain
+    );
 }

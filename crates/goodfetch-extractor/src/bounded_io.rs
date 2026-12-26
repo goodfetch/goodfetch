@@ -6,6 +6,8 @@
 //! zero filesystem I/O, zero external entity resolution, and zero encoding
 //! guessing (ADR 0119).
 
+pub(crate) mod cfb;
+
 use std::io::Read;
 use std::ops::{Deref, DerefMut};
 

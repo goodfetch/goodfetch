@@ -3,16 +3,12 @@
 //! (including rho/lasso-shaped cycles) before opening `.xls` streams
 //! (spec #4755, #4855).
 
+use crate::bounded_io::cfb::{
+    CFB_MAGIC, END_OF_CHAIN, FREE_SECTOR, MAX_REGULAR_SECTOR, NO_STREAM, sector_cycle,
+};
 use crate::bounded_io::{limit_exceeded_error, unreadable_document_error};
 use crate::convert_error::ConvertError;
 
-const CFB_MAGIC: &[u8; 8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1";
-const MAX_REG_SECT: u32 = 0xFFFF_FFFA;
-const DIFSECT: u32 = 0xFFFF_FFFC;
-const FATSECT: u32 = 0xFFFF_FFFD;
-const ENDOFCHAIN: u32 = 0xFFFF_FFFE;
-const FREESECT: u32 = 0xFFFF_FFFF;
-const NOSTREAM: u32 = 0xFFFF_FFFF;
 const MAX_DIR_ENTRIES: usize = 65_536;
 
 /// Validates an MS-CFB container in `O(N)` time, rejecting malformed headers,
@@ -106,15 +102,15 @@ fn collect_fat_sectors(
 ) -> Result<Vec<usize>, ConvertError> {
     const HEADER_DIFAT_ENTRIES: usize = 109;
 
-    // Mirror cfb 0.17.0 header parsing: stop at the first FREESECT and reject
-    // any special sector id (> MAX_REG_SECT) in the initial 109-entry array.
-    let mut difat = vec![FREESECT; HEADER_DIFAT_ENTRIES];
+    // Mirror cfb 0.17.0 header parsing: stop at the first FREE_SECTOR and reject
+    // any special sector id (> MAX_REGULAR_SECTOR) in the initial 109-entry array.
+    let mut difat = vec![FREE_SECTOR; HEADER_DIFAT_ENTRIES];
     for (i, slot) in difat.iter_mut().enumerate() {
         let sid = read_u32(bytes, 76 + i * 4)?;
-        if sid == FREESECT {
+        if sid == FREE_SECTOR {
             break;
         }
-        if sid > MAX_REG_SECT {
+        if sid > MAX_REGULAR_SECTOR {
             return Err(unreadable_document_error(format!(
                 "OLE2/CFB header DIFAT has invalid sector id 0x{sid:08X}"
             )));
@@ -127,7 +123,7 @@ fn collect_fat_sectors(
     let mut cur = first_difat_sector;
     let mut visited_difat = 0_usize;
 
-    while cur != ENDOFCHAIN && cur != FREESECT {
+    while cur != END_OF_CHAIN && cur != FREE_SECTOR {
         visited_difat += 1;
         if visited_difat > total_sectors {
             return Err(unreadable_document_error(
@@ -145,7 +141,7 @@ fn collect_fat_sectors(
         let sector = sector_slice(bytes, sector_size, idx)?;
         for i in 0..entries_per_difat {
             let sid = read_u32(sector, i * 4)?;
-            if sid != FREESECT && sid > MAX_REG_SECT {
+            if sid != FREE_SECTOR && sid > MAX_REGULAR_SECTOR {
                 return Err(unreadable_document_error(format!(
                     "OLE2/CFB DIFAT sector has invalid sector id 0x{sid:08X}"
                 )));
@@ -156,14 +152,14 @@ fn collect_fat_sectors(
     }
 
     // Mirror cfb 0.17.0 Permissive trimming: strip trailing 0s only from DIFAT
-    // sectors beyond num_fat_sectors, then strip trailing FREESECT padding.
+    // sectors beyond num_fat_sectors, then strip trailing FREE_SECTOR padding.
     while difat.len() > HEADER_DIFAT_ENTRIES
         && difat.len() > num_fat_sectors
         && difat.last() == Some(&0)
     {
         difat.pop();
     }
-    while difat.last() == Some(&FREESECT) {
+    while difat.last() == Some(&FREE_SECTOR) {
         difat.pop();
     }
 
@@ -209,7 +205,7 @@ fn read_chain_u32_table(
     let mut cur = start;
     let mut steps = 0_usize;
 
-    while cur != ENDOFCHAIN && cur != FREESECT {
+    while cur != END_OF_CHAIN && cur != FREE_SECTOR {
         steps += 1;
         if steps > total_sectors {
             return Err(unreadable_document_error(format!(
@@ -221,53 +217,18 @@ fn read_chain_u32_table(
         for chunk in sector.as_chunks::<4>().0 {
             table.push(u32::from_le_bytes(*chunk));
         }
-        cur = fat.get(idx).copied().unwrap_or(ENDOFCHAIN);
+        cur = fat.get(idx).copied().unwrap_or(END_OF_CHAIN);
     }
 
     Ok(table)
 }
 
-/// Three-color (`0 = unvisited`, `1 = active path`, `2 = verified acyclic`)
-/// `O(N)` cycle detector over a FAT or `MiniFAT` next-sector array.
 fn check_table_acyclic(table: &[u32], label: &str) -> Result<(), ConvertError> {
-    let mut color = vec![0_u8; table.len()];
-    let mut path = Vec::new();
-
-    for start in 0..table.len() {
-        if color[start] != 0 {
-            continue;
-        }
-        let mut cur = start;
-        loop {
-            match color[cur] {
-                1 => {
-                    return Err(unreadable_document_error(format!(
-                        "OLE2/CFB {label} contains a sector chain cycle"
-                    )));
-                }
-                2 => break,
-                _ => {
-                    color[cur] = 1;
-                    path.push(cur);
-                }
-            }
-            let next = table[cur];
-            if matches!(next, ENDOFCHAIN | FREESECT | FATSECT | DIFSECT) || next > MAX_REG_SECT {
-                break;
-            }
-            let Ok(next_idx) = usize::try_from(next) else {
-                break;
-            };
-            if next_idx >= table.len() {
-                break;
-            }
-            cur = next_idx;
-        }
-        for node in path.drain(..) {
-            color[node] = 2;
-        }
+    if sector_cycle(table).is_some() {
+        return Err(unreadable_document_error(format!(
+            "OLE2/CFB {label} contains a sector chain cycle"
+        )));
     }
-
     Ok(())
 }
 
@@ -282,7 +243,7 @@ fn validate_directory_tree(
     let mut cur = first_dir_sector;
     let mut steps = 0_usize;
 
-    while cur != ENDOFCHAIN && cur != FREESECT {
+    while cur != END_OF_CHAIN && cur != FREE_SECTOR {
         steps += 1;
         if steps > total_sectors {
             return Err(unreadable_document_error(
@@ -297,7 +258,7 @@ fn validate_directory_tree(
             )));
         }
         dir_bytes.extend_from_slice(sector);
-        cur = fat.get(idx).copied().unwrap_or(ENDOFCHAIN);
+        cur = fat.get(idx).copied().unwrap_or(END_OF_CHAIN);
     }
 
     let entry_count = dir_bytes.len() / 128;
@@ -319,7 +280,7 @@ fn validate_directory_tree(
         let base = idx * 128;
         for field_off in [68_usize, 72, 76] {
             let link = read_u32(&dir_bytes, base + field_off)?;
-            if link == NOSTREAM {
+            if link == NO_STREAM {
                 continue;
             }
             let child_idx = usize::try_from(link).map_err(|_| {
@@ -360,7 +321,7 @@ fn checked_sector_index(
     total_sectors: usize,
     label: &str,
 ) -> Result<usize, ConvertError> {
-    if sid > MAX_REG_SECT {
+    if sid > MAX_REGULAR_SECTOR {
         return Err(unreadable_document_error(format!(
             "OLE2/CFB {label} has invalid sector id 0x{sid:08X}"
         )));

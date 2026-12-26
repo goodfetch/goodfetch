@@ -14,6 +14,7 @@ use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use zip::ZipArchive;
 
+use crate::bounded_io::cfb::CFB_MAGIC;
 use crate::bounded_io::{
     ExpansionBudget, decode_xml_bounded, limit_exceeded_error, unreadable_document_error,
     xml_local_name,
@@ -32,7 +33,6 @@ use super::render::{
 };
 use super::{DOCX_CONTENT_TYPE, ParsedWordDocument};
 
-const CFB_MAGIC: &[u8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1";
 const MAX_TABLE_NESTING: usize = 32;
 const MAX_OPTIONAL_PARTS: usize = 64;
 

@@ -16,6 +16,7 @@ use quick_xml::{Reader, XmlVersion};
 use zip::ZipArchive;
 use zip::result::ZipError;
 
+use crate::bounded_io::cfb::CFB_MAGIC;
 #[cfg(doc)]
 use crate::bounded_io::reject_xml_dtd_or_entity;
 use crate::bounded_io::{
@@ -27,10 +28,6 @@ use crate::whitespace::collapsed;
 
 /// Maximum spaces expanded for a single `OpenDocument` `<text:s text:c="N"/>` element.
 const MAX_OPENDOCUMENT_SPACE_REPEAT: usize = 1_024;
-
-/// Compound File Binary (OLE2) magic bytes — also used by password-encrypted
-/// OOXML packages wrapped in an OLE2 `EncryptedPackage` container.
-const CFB_MAGIC: &[u8; 8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1";
 
 /// Bounded, read-only ZIP package over caller-supplied bytes.
 pub(super) struct BoundedZipPackage<'a> {

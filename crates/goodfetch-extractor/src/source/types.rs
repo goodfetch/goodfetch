@@ -3,6 +3,7 @@
 
 use encoding_rs::Encoding;
 
+use crate::bounded_io::cfb::CFB_MAGIC;
 use crate::bounded_io::unreadable_document_error;
 use crate::convert_error::ConvertError;
 
@@ -169,22 +170,22 @@ pub(crate) const SUPPORTED_SOURCE_TYPES: &[SourceTypeSpec] = &[
 
 /// Binary magic signatures refused even if accompanied by a text MIME type.
 const BINARY_MAGIC_PREFIXES: &[&[u8]] = &[
-    b"\x7FELF",                          // ELF executable
-    b"\x89PNG\r\n\x1A\n",                // PNG image
-    b"\xFF\xD8\xFF",                     // JPEG image
-    b"GIF87a",                           // GIF87a
-    b"GIF89a",                           // GIF89a
-    b"%PDF-",                            // PDF document
-    b"PK\x03\x04",                       // ZIP / OOXML / EPUB / JAR
-    b"\x1F\x8B\x08",                     // GZIP stream
-    b"\x28\xB5\x2F\xFD",                 // Zstandard frame
-    b"\x00asm",                          // WebAssembly binary
-    b"\xFE\xED\xFA\xCE",                 // Mach-O 32-bit
-    b"\xFE\xED\xFA\xCF",                 // Mach-O 64-bit
-    b"\xCF\xFA\xED\xFE",                 // Mach-O 64-bit LE
-    b"\xCA\xFE\xBA\xBE",                 // Java class / Mach-O fat
-    b"SQLite format 3\x00",              // SQLite database
-    b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1", // OLE2 / CFB
+    b"\x7FELF",             // ELF executable
+    b"\x89PNG\r\n\x1A\n",   // PNG image
+    b"\xFF\xD8\xFF",        // JPEG image
+    b"GIF87a",              // GIF87a
+    b"GIF89a",              // GIF89a
+    b"%PDF-",               // PDF document
+    b"PK\x03\x04",          // ZIP / OOXML / EPUB / JAR
+    b"\x1F\x8B\x08",        // GZIP stream
+    b"\x28\xB5\x2F\xFD",    // Zstandard frame
+    b"\x00asm",             // WebAssembly binary
+    b"\xFE\xED\xFA\xCE",    // Mach-O 32-bit
+    b"\xFE\xED\xFA\xCF",    // Mach-O 64-bit
+    b"\xCF\xFA\xED\xFE",    // Mach-O 64-bit LE
+    b"\xCA\xFE\xBA\xBE",    // Java class / Mach-O fat
+    b"SQLite format 3\x00", // SQLite database
+    CFB_MAGIC,              // OLE2 / CFB
 ];
 
 /// Returns the matching [`SourceTypeSpec`] for a MIME type essence (case-insensitive).

@@ -1121,23 +1121,64 @@ fn resolved_profile_list_tools_serves_cached_shared_slice() {
     );
 }
 
-const BROWSER_MAX_BYTES: usize = 143_000;
-const BROWSER_MAX_TOKENS: usize = 36_000;
-
 // The same wire-byte and pinned o200k_base token ceilings apply with and
 // without continuation. The original snapshots left ~5% headroom (#4708).
-pub(super) const TOOLS_LIST_CAPS: [(Product, ProfileName, usize, usize); 3] = [
-    (
-        Product::Collie,
-        ProfileName::Browser,
-        BROWSER_MAX_BYTES,
-        BROWSER_MAX_TOKENS,
-    ),
-    (Product::Foxhound, ProfileName::Crawl, 172_000, 44_000),
-    (Product::Foxhound, ProfileName::Full, 253_000, 64_000),
-];
+pub(super) struct ToolsListCap {
+    product: Product,
+    profile: ProfileName,
+    bytes: usize,
+    tokens: usize,
+}
 
-pub(super) fn check_tools_list_caps(
+pub(super) const BROWSER_CAP: ToolsListCap = ToolsListCap {
+    product: Product::Collie,
+    profile: ProfileName::Browser,
+    bytes: 143_000,
+    tokens: 36_000,
+};
+pub(super) const CRAWL_CAP: ToolsListCap = ToolsListCap {
+    product: Product::Foxhound,
+    profile: ProfileName::Crawl,
+    bytes: 172_000,
+    tokens: 44_000,
+};
+pub(super) const FULL_CAP: ToolsListCap = ToolsListCap {
+    product: Product::Foxhound,
+    profile: ProfileName::Full,
+    bytes: 253_000,
+    tokens: 64_000,
+};
+
+impl ToolsListCap {
+    pub(super) fn resolve(&self) -> ResolvedProfile {
+        ResolvedProfile::for_product(self.product, self.profile)
+    }
+
+    fn assert_plain(&self) {
+        self.assert_within(&self.resolve().list_tools());
+    }
+
+    pub(super) fn assert_within(&self, tools: &[rmcp::model::Tool]) {
+        // Verify tools_list_wire_bytes matches rmcp's ListToolsResult serialization exactly.
+        let rmcp_bytes = serde_json::to_vec(&rmcp::model::ListToolsResult::with_all_items(
+            tools.to_vec(),
+        ))
+        .expect("rmcp ListToolsResult serializes")
+        .len();
+        assert_eq!(
+            crate::projection::tools_list_wire_bytes(tools),
+            rmcp_bytes,
+            "tools_list_wire_bytes must match rmcp ListToolsResult wire bytes"
+        );
+
+        let (bytes, tokens) = check_tools_list_caps(tools, self.bytes, self.tokens)
+            .unwrap_or_else(|err| panic!("{:?}/{}: {err}", self.product, self.profile.as_str()));
+        assert!(bytes > 0 && tokens > 0);
+        assert_eq!(bytes, rmcp_bytes);
+    }
+}
+
+fn check_tools_list_caps(
     tools: &[rmcp::model::Tool],
     max_bytes: usize,
     max_o200k_tokens: usize,
@@ -1160,39 +1201,34 @@ pub(super) fn check_tools_list_caps(
 }
 
 #[test]
+fn browser_tools_list_stays_within_ceilings() {
+    BROWSER_CAP.assert_plain();
+}
+
+#[test]
+fn crawl_tools_list_stays_within_ceilings() {
+    CRAWL_CAP.assert_plain();
+}
+
+#[test]
 fn per_profile_tools_list_byte_and_o200k_token_caps_enforce_and_fail_closed() {
-    for (product, profile_name, max_bytes, max_tokens) in TOOLS_LIST_CAPS {
-        let resolved = ResolvedProfile::for_product(product, profile_name);
-        let tools = resolved.list_tools();
-        // Verify tools_list_wire_bytes matches rmcp's ListToolsResult serialization exactly.
-        let rmcp_bytes = serde_json::to_vec(&rmcp::model::ListToolsResult::with_all_items(
-            tools.to_vec(),
-        ))
-        .expect("rmcp ListToolsResult serializes")
-        .len();
-        assert_eq!(
-            crate::projection::tools_list_wire_bytes(&tools),
-            rmcp_bytes,
-            "tools_list_wire_bytes must match rmcp ListToolsResult wire bytes"
-        );
+    FULL_CAP.assert_plain();
+}
 
-        let (bytes, tokens) = check_tools_list_caps(&tools, max_bytes, max_tokens)
-            .unwrap_or_else(|err| panic!("{product:?}/{}: {err}", profile_name.as_str()));
-        assert!(bytes > 0 && tokens > 0);
-    }
-
+#[test]
+fn oversized_descriptions_breach_each_tools_list_cap_independently() {
     // Negative control: injecting an oversized tool description must fail closed
     // on both byte and pinned o200k_base token caps.
-    let browser = ResolvedProfile::for_product(Product::Collie, ProfileName::Browser);
+    let browser = BROWSER_CAP.resolve();
     let mut poisoned = browser.list_tools().to_vec();
     let filler = "oversized tool description filler token ".repeat(2_000);
     poisoned[0].description = Some(std::borrow::Cow::Owned(filler));
     assert!(
-        check_tools_list_caps(&poisoned, BROWSER_MAX_BYTES, usize::MAX).is_err(),
+        check_tools_list_caps(&poisoned, BROWSER_CAP.bytes, usize::MAX).is_err(),
         "oversized tool description must breach tools/list byte cap"
     );
     assert!(
-        check_tools_list_caps(&poisoned, usize::MAX, BROWSER_MAX_TOKENS).is_err(),
+        check_tools_list_caps(&poisoned, usize::MAX, BROWSER_CAP.tokens).is_err(),
         "oversized tool description must breach tools/list o200k_base token cap"
     );
 }

@@ -48,7 +48,7 @@ use crate::projection::{tools_list_wire_bytes, verify_zero_inline_base64_in_json
 use crate::resources::ResourceStore;
 use crate::server::{McpServer, ServerOptions};
 use crate::sync::{AtomicUsize, Mutex, Ordering};
-use crate::tests::{TOOLS_LIST_CAPS, check_tools_list_caps};
+use crate::tests::{BROWSER_CAP, CRAWL_CAP, FULL_CAP, ToolsListCap};
 use crate::transports;
 
 fn test_runtime() -> tokio::runtime::Runtime {
@@ -178,22 +178,19 @@ where
     (client, tasks)
 }
 
-fn assert_profile_within_caps(
-    product: Product,
-    profile_name: ProfileName,
-    max_bytes: usize,
-    max_tokens: usize,
-) {
-    let resolved = ResolvedProfile::for_product(product, profile_name).with_continuation();
-    let tools = resolved.list_tools();
-    let (wire_bytes, _) =
-        check_tools_list_caps(&tools, max_bytes, max_tokens).unwrap_or_else(|err| {
-            panic!(
-                "{product:?}/{} with continuation: {err}",
-                profile_name.as_str()
-            )
-        });
-    assert_eq!(tools_list_wire_bytes(&tools), wire_bytes);
+#[test]
+fn browser_tools_list_with_continuation_stays_within_ceilings() {
+    assert_profile_within_caps(BROWSER_CAP);
+}
+
+#[test]
+fn crawl_tools_list_with_continuation_stays_within_ceilings() {
+    assert_profile_within_caps(CRAWL_CAP);
+}
+
+fn assert_profile_within_caps(cap: ToolsListCap) {
+    let tools = cap.resolve().with_continuation().list_tools();
+    cap.assert_within(&tools);
     assert!(
         tools
             .iter()
@@ -348,9 +345,7 @@ fn disabled_by_default_adds_zero_tools_and_refuses_before_engine() {
 #[test]
 fn enabled_discovery_schemas_and_tools_list_caps_stay_within_ceilings() {
     // 1. Enforced wire-byte and o200k_base token ceilings stay respected even with continuation enabled (AV 6).
-    for (product, profile, max_bytes, max_tokens) in TOOLS_LIST_CAPS {
-        assert_profile_within_caps(product, profile, max_bytes, max_tokens);
-    }
+    assert_profile_within_caps(FULL_CAP);
 
     // 2. Profiles with zero eligible operations (`run`, `data`) remain untouched.
     let run_plain = ResolvedProfile::for_product(Product::Collie, ProfileName::Run);

@@ -1,5 +1,5 @@
 {
-  "description": "A Rust Collie Client connected to a Daemon (which substitutes this crate's `hello` for this one) starts a Run with `timeout.action: 1000` and `timeout.human_pause: 5000`, opens a page, pauses with `reason`, a URL glob `until` and `timeout: 30000` resolved by `person` (`alice`) after 5000 ms (> `timeout.action`) followed by `page.evaluate` and `locator.click` succeeding (enclosing clocks stopped), pauses with a visible-selector `until` and `timeout: null` resolved by `condition` without `person`, receives `human_pause_declined` with `person` and `note`, receives `deadline_exceeded` naming `timeout.human_pause`, and receives `call_cancelled` with `by: \"browser\"` and `closed: \"page\"` or `\"browser\"` (never `human_pause_declined`), then finishes the Run (ADRs 0080, 0092 and 0113; issue 1313). The `human-pause-and-endings` client conformance case.",
+  "description": "A Rust Collie Client connected to a Daemon (which substitutes this crate's `hello` for this one) starts a Run with `timeout.action: 1000` and `timeout.human_pause: 5000`, opens a page, forwards `timeout: 0` for the engine to refuse with `setting_invalid` naming `timeout.human_pause` (ADR 0080), pauses with `reason`, a URL glob `until` and `timeout: 30000` resolved by `person` (`alice`) after 5000 ms (> `timeout.action`) followed by `page.evaluate` and `locator.click` succeeding (enclosing clocks stopped), pauses with a visible-selector `until` and `timeout: null` resolved by `condition` without `person`, receives `human_pause_declined` with `person` and `note`, receives `deadline_exceeded` naming `timeout.human_pause`, cancels an in-flight `page.pause` via `$/cancel` when its future is dropped (answered with `call_cancelled`, `by: \"client\"`, never surfaced to the caller), and receives `call_cancelled` with `by: \"browser\"` and `closed: \"page\"` or `\"browser\"` (never `human_pause_declined`), then finishes the Run (ADRs 0080, 0092 and 0113; issue 1313). The `human-pause-and-endings` client conformance case.",
   "steps": [
     {
       "expect": {
@@ -60,6 +60,37 @@
         "result": {
           "page_id": "p-pause",
           "session_id": "s-default"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "page.pause",
+        "params": {
+          "page_id": "p-pause",
+          "timeout": 0
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32001,
+          "message": "The call's `timeout`, its `timeout.human_pause`: a timeout of 0 ms would end the call at once; give at least 1 ms, or `timeout: null` for no timeout.",
+          "data": {
+            "code": "setting_invalid",
+            "retryable": false,
+            "key": "timeout.human_pause",
+            "layer": "run",
+            "reason": "a timeout of 0 ms would end the call at once",
+            "limit": {
+              "key": "timeout.human_pause",
+              "value": 0,
+              "layer": "run",
+              "origin": "argument"
+            },
+            "fix": "give at least 1 ms, or `timeout: null` for no timeout"
+          }
         }
       }
     },
@@ -189,6 +220,36 @@
             },
             "elapsed": 5000,
             "waited_for": "answer"
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "page.pause",
+        "params": {
+          "page_id": "p-pause",
+          "reason": "Wait for check the program cancels"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "$/cancel",
+        "params": {
+          "id": 11
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32006,
+          "message": "The call was cancelled by its Client.",
+          "data": {
+            "code": "call_cancelled",
+            "retryable": false,
+            "by": "client"
           }
         }
       }

@@ -255,7 +255,7 @@ impl From<Locator> for LocatorQuery {
     }
 }
 
-pub(crate) fn pause_until_from_wire(wire: &WireLocator) -> Result<PauseUntil, Error> {
+fn pause_until_from_wire(wire: &WireLocator) -> Result<PauseUntil, Error> {
     if wire.by.is_some() || !wire.steps.is_empty() {
         return Err(Error::refused(
             "page.pause",
@@ -263,7 +263,7 @@ pub(crate) fn pause_until_from_wire(wire: &WireLocator) -> Result<PauseUntil, Er
             "Use `page.locator(selector)` with a plain CSS or XPath selector, or construct `PauseUntil::Visible { selector }` directly.",
         ));
     }
-    if wire.selector.is_empty() {
+    if wire.selector.trim().is_empty() {
         return Err(Error::refused(
             "page.pause",
             "a Human pause `until` condition requires a non-empty selector",
@@ -278,6 +278,14 @@ pub(crate) fn pause_until_from_wire(wire: &WireLocator) -> Result<PauseUntil, Er
 impl TryFrom<&Locator> for PauseUntil {
     type Error = Error;
 
+    /// Converts a plain CSS or XPath selector [`Locator`] into a
+    /// [`PauseUntil::Visible`] condition (ADR 0092).
+    ///
+    /// # Errors
+    ///
+    /// Returns `invalid_params` when `locator` is semantic (`get_by_*`),
+    /// chained (`first`, `filter`, `and`, `or`, `nth`, nested `locator`), or
+    /// carries an empty or whitespace-only selector.
     fn try_from(locator: &Locator) -> Result<Self, Self::Error> {
         pause_until_from_wire(locator.id())
     }
@@ -286,6 +294,14 @@ impl TryFrom<&Locator> for PauseUntil {
 impl TryFrom<Locator> for PauseUntil {
     type Error = Error;
 
+    /// Converts a plain CSS or XPath selector [`Locator`] into a
+    /// [`PauseUntil::Visible`] condition (ADR 0092).
+    ///
+    /// # Errors
+    ///
+    /// Returns `invalid_params` when `locator` is semantic (`get_by_*`),
+    /// chained (`first`, `filter`, `and`, `or`, `nth`, nested `locator`), or
+    /// carries an empty or whitespace-only selector.
     fn try_from(locator: Locator) -> Result<Self, Self::Error> {
         pause_until_from_wire(locator.id())
     }
@@ -582,6 +598,12 @@ mod tests {
 
         let empty = WireLocator::new(PageId("p-1".to_owned()), "");
         assert_pause_until_refused(&empty);
+
+        let spaces = WireLocator::new(PageId("p-1".to_owned()), "   ");
+        assert_pause_until_refused(&spaces);
+
+        let tabs_and_newlines = WireLocator::new(PageId("p-1".to_owned()), "\t\n");
+        assert_pause_until_refused(&tabs_and_newlines);
     }
 
     #[test]

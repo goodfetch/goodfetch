@@ -1,5 +1,5 @@
 {
-  "description": "A Python Collie Client starts a Run with `timeout.action: 1000` and `timeout.human_pause: 5000`, opens a page, pauses with `reason`, a URL glob `until` and `timeout: 30000` resolved by `person` (`alice`) after 5000 ms (> `timeout.action`) followed by `page.evaluate` and `locator.click` succeeding (enclosing clocks stopped), pauses with a visible-selector `until` and `timeout: null` resolved by `condition` without `person`, receives `human_pause_declined` with `person` and `note`, receives `deadline_exceeded` naming `timeout.human_pause`, and receives `call_cancelled` with `by: \"browser\"` and `closed: \"page\"` or `\"browser\"` (never `human_pause_declined`), then finishes the Run (ADRs 0080, 0092 and 0113; issue 1313). The `human-pause-and-endings` client conformance case.",
+  "description": "A Python Collie Client starts a Run with `timeout.action: 1000` and `timeout.human_pause: 5000`, opens a page, pauses with `reason`, a URL glob `until` and `timeout: 30000` resolved by `person` (`alice`) after 5000 ms (> `timeout.action`) followed by `page.evaluate` and `locator.click` succeeding (enclosing clocks stopped), pauses with a visible-selector `until` and `timeout: null` resolved by `condition` without `person`, receives `human_pause_declined` with `person` and `note`, receives `deadline_exceeded` naming `timeout.human_pause`, cancels an in-flight `page.pause` via `$/cancel` (answered with `call_cancelled`, `by: \"client\"`, never surfaced to the caller), and receives `call_cancelled` with `by: \"browser\"` and `closed: \"page\"` or `\"browser\"` (never `human_pause_declined`), then finishes the Run (ADRs 0080, 0092 and 0113; issue 1313). The `human-pause-and-endings` client conformance case.",
   "steps": [
     {
       "expect": {
@@ -189,6 +189,36 @@
             },
             "elapsed": 5000,
             "waited_for": "answer"
+          }
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "page.pause",
+        "params": {
+          "page_id": "p-pause",
+          "reason": "Wait for check the program cancels"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "$/cancel",
+        "params": {
+          "id": 9
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32006,
+          "message": "The call was cancelled by its Client.",
+          "data": {
+            "code": "call_cancelled",
+            "retryable": false,
+            "by": "client"
           }
         }
       }

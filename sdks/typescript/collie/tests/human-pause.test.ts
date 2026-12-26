@@ -4,11 +4,12 @@
 // `timeout` (`null` for no limit; zero refused locally with
 // `SettingInvalidError` naming `timeout.human_pause`), stops enclosing clocks
 // so a pause longer than `timeout.action` leaves following reads and clicks
-// succeeding, returns `HumanPauseResult`, and surfaces `HumanPauseDeclinedError`
+// succeeding, returns `HumanPauseResult`, surfaces `HumanPauseDeclinedError`
 // (`person` and `note`), `DeadlineExceededError` naming `timeout.human_pause`
-// in `limit`, and `CallCancelledError` (`by: "browser"`, `closed: "page"` or
-// `"browser"`) when the browser closes the page or quits — never
-// `HumanPauseDeclinedError`.
+// in `limit`, sends `$/cancel` when aborted via `AbortSignal` without raising
+// `CallCancelledError`, and surfaces `CallCancelledError` (`by: "browser"`,
+// `closed: "page"` or `"browser"`) when the browser closes the page or quits
+// — never `HumanPauseDeclinedError`.
 import {
   CallCancelledError,
   Collie,
@@ -33,11 +34,12 @@ import {
   type ClientCaseRecord,
   failure,
   recordingLogger,
+  scriptedEngineClientMethods,
   scriptedEngineEnv,
   startScriptedDaemon,
   test,
 } from "@goodfetch/test-support";
-import { describe, expect } from "vitest";
+import { describe, expect, vi } from "vitest";
 
 const COVERS_TAGS = [
   "story:11-49",
@@ -71,8 +73,28 @@ type ExportedPauseTypes = {
   readonly waitedFor: WaitedFor;
 };
 
+/** How long the test waits for the Scripted engine to read a message. */
+const READ_DEADLINE_MS = 10_000;
+
+/**
+ * Waits until the Scripted engine under `home` has read `count` calls of
+ * `method`; it signals nothing, so the wait polls its record.
+ */
+async function untilRead(home: string, method: string, count: number): Promise<void> {
+  // oxlint-disable-next-line vitest/no-restricted-vi-methods -- the Scripted engine is another process writing record.jsonl, with no in-process event.
+  await vi.waitFor(
+    () => {
+      expect(scriptedEngineClientMethods(home).filter((read) => read === method)).toHaveLength(
+        count,
+      );
+    },
+    { timeout: READ_DEADLINE_MS, interval: 10 },
+  );
+}
+
 async function playHumanPause(
   open: (logger: ReturnType<typeof recordingLogger>["logger"]) => Promise<Collie>,
+  home: string,
   clientCase: ClientCaseRecord,
 ): Promise<void> {
   const { logger, warned } = recordingLogger();
@@ -115,7 +137,21 @@ async function playHumanPause(
   // (d) Pause times out against `timeout.human_pause`.
   const timedOut = await failure(page.pause({ reason: "Wait for operator review" }));
 
-  // (e) Browser closes the page, then browser quits on a second page — both raise `call_cancelled`, never `human_pause_declined`.
+  // (e) Program cancels an in-flight pause via AbortSignal -> sends `$/cancel`
+  // for its call id and rejects with `signal.reason`, never `CallCancelledError`.
+  const pauseStop = new AbortController();
+  const pauseStopped = new Error("the program ended the pause");
+  const cancellingPause = failure(
+    page.pause({
+      reason: "Wait for check the program cancels",
+      signal: pauseStop.signal,
+    }),
+  );
+  await untilRead(home, "page.pause", 5);
+  pauseStop.abort(pauseStopped);
+  const programCancelled = await cancellingPause;
+
+  // (f) Browser closes the page, then browser quits on a second page — both raise `call_cancelled`, never `human_pause_declined`.
   const pageClosed = await failure(page.pause({ reason: "Complete login" }));
   const page2 = await run.newPage();
   const browserQuit = await failure(page2.pause({ reason: "Complete verification" }));
@@ -192,6 +228,31 @@ async function playHumanPause(
   );
 
   await clientCase.check(
+    "cancelling an in-flight pause via AbortSignal sends $/cancel and rejects with signal.reason, never CallCancelledError",
+    () => {
+      expect(programCancelled).toBe(pauseStopped);
+      expect(programCancelled).not.toBeInstanceOf(CallCancelledError);
+      expect(scriptedEngineClientMethods(home)).toEqual([
+        "hello",
+        "run.start",
+        "run.new_page",
+        "page.pause",
+        "page.evaluate",
+        "locator.click",
+        "page.pause",
+        "page.pause",
+        "page.pause",
+        "page.pause",
+        "$/cancel",
+        "page.pause",
+        "run.new_page",
+        "page.pause",
+        "run.finish",
+      ]);
+    },
+  );
+
+  await clientCase.check(
     "closing the page or quitting the browser raises CallCancelledError with by: browser and closed: page|browser, never HumanPauseDeclinedError",
     () => {
       expect(pageClosed).toBeInstanceOf(CallCancelledError);
@@ -238,7 +299,7 @@ describe("Human pause and its endings", { tags: ["hermetic"] }, () => {
     { tags: ["client_case/human-pause-and-endings", "attached", ...COVERS_TAGS] },
     async ({ testEnv, clientCase }) => {
       const env = scriptedEngineEnv(testEnv, "collie", "run/human-pause-and-endings.json");
-      await playHumanPause((logger) => Collie.connect({ env, logger }), clientCase);
+      await playHumanPause((logger) => Collie.connect({ env, logger }), testEnv.home, clientCase);
     },
   );
 
@@ -251,9 +312,13 @@ describe("Human pause and its endings", { tags: ["hermetic"] }, () => {
         processes,
         "run/human-pause-and-endings-from-a-daemon.json",
         "socket",
+        testEnv.home,
+        undefined,
+        true,
       );
       await playHumanPause(
         (logger) => Collie.connect({ engine: "daemon", env: testEnv.env, logger }),
+        testEnv.home,
         clientCase,
       );
       const exit = await daemon.exit;

@@ -81,6 +81,8 @@
 # `redirect` follows a `run_moved` redirect once over a temporary WebSocket to
 # a Group member's `advertise_url` (ADR 0055), owned by `connection` through
 # `RedirectSlot` and shared with `call`, `raw_call`, and `event_stream`.
+# `locator` holds the hand-written semantic locator constructors, combinators,
+# and `PauseUntil` conversions on `Page` and `Locator` (ADRs 0085 and 0092).
 [modules]
 ai_work = ["error"]
 answer = []

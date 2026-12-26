@@ -2,6 +2,8 @@
 // It exits 0 only when the Client sent exactly what the script expected.
 // In WebSocket mode, an Exposed Daemon requires its own Origin and answers
 // the generated `goodfetch.v<major>` subprotocol when offered.
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { WEBSOCKET_SUBPROTOCOL } from "@goodfetch/collie-client/generated";
 import { TestSupportError } from "./errors.ts";
@@ -27,7 +29,10 @@ export interface ScriptedDaemon {
  * `mode`, recorded in `processes`, and resolves once a Client can reach it:
  * in `socket` mode its runtime file is in `home`'s per-major folder, and in
  * `websocket` mode it answers `subprotocol`, another major's playing a
- * Daemon of another protocol major.
+ * Daemon of another protocol major. When `recorded` is true, it writes its
+ * record to `scripted-engine/record.jsonl` under `home` so
+ * `scriptedEngineClientMethods(home)` can observe messages as they are read
+ * (no Attached engine may then start under `home`).
  * `tool_missing` when the manifest lists no Scripted engine, and
  * `scripted_daemon_failed`, once it is killed, when it exits or prints
  * anything else before saying where it listens.
@@ -39,8 +44,9 @@ export function startScriptedDaemon(
   mode: ScriptedDaemonMode,
   home: string = description.home,
   subprotocol: string = WEBSOCKET_SUBPROTOCOL,
+  recorded = false,
 ): Promise<ScriptedDaemon> {
-  return listen(description, processes, script, { mode, home, subprotocol });
+  return listen(description, processes, script, { mode, home, subprotocol, recorded });
 }
 
 /** Run one Integration scenario behind the Scripted engine's bearer token (ADR 0070). */
@@ -64,6 +70,7 @@ type Listener =
       readonly mode: ScriptedDaemonMode;
       readonly home: string;
       readonly subprotocol: string;
+      readonly recorded: boolean;
     }
   | { readonly mode: "http"; readonly token: string };
 
@@ -75,6 +82,12 @@ async function listen(
 ): Promise<ScriptedDaemon> {
   const { mode } = listener;
   const engine = toolPath(description.tools, "scripted_engine");
+  const recordArgs: string[] = [];
+  if (listener.mode !== "http" && listener.recorded) {
+    const dir = join(listener.home, "scripted-engine");
+    mkdirSync(dir, { recursive: true });
+    recordArgs.push("--record", join(dir, "record.jsonl"));
+  }
   const started = processes.spawn(
     engine,
     [
@@ -84,6 +97,7 @@ async function listen(
       mode,
       ...(mode === "websocket" ? ["--subprotocol", listener.subprotocol] : []),
       ...(mode === "http" ? ["--token", listener.token] : []),
+      ...recordArgs,
     ],
     {
       env:

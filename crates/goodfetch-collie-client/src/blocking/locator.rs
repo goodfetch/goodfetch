@@ -23,6 +23,14 @@ impl From<Locator> for LocatorQuery {
 impl TryFrom<&Locator> for PauseUntil {
     type Error = Error;
 
+    /// Converts a plain CSS or XPath selector blocking [`Locator`] into a
+    /// [`PauseUntil::Visible`] condition (ADR 0092).
+    ///
+    /// # Errors
+    ///
+    /// Returns `invalid_params` when `locator` is semantic (`get_by_*`),
+    /// chained (`first`, `filter`, `and`, `or`, `nth`, nested `locator`), or
+    /// carries an empty or whitespace-only selector.
     fn try_from(locator: &Locator) -> Result<Self, Self::Error> {
         Self::try_from(&locator.inner)
     }
@@ -31,6 +39,14 @@ impl TryFrom<&Locator> for PauseUntil {
 impl TryFrom<Locator> for PauseUntil {
     type Error = Error;
 
+    /// Converts a plain CSS or XPath selector blocking [`Locator`] into a
+    /// [`PauseUntil::Visible`] condition (ADR 0092).
+    ///
+    /// # Errors
+    ///
+    /// Returns `invalid_params` when `locator` is semantic (`get_by_*`),
+    /// chained (`first`, `filter`, `and`, `or`, `nth`, nested `locator`), or
+    /// carries an empty or whitespace-only selector.
     fn try_from(locator: Locator) -> Result<Self, Self::Error> {
         Self::try_from(&locator.inner)
     }

@@ -104,7 +104,7 @@ pub use goodfetch_protocol::page::pause::{
 };
 pub use goodfetch_protocol::page::route::UrlMatcher;
 pub use goodfetch_protocol::page::{AriaRole, LocatorQuery, LocatorRegex, ResponseRedirect};
-pub use goodfetch_protocol::run::RecordingSaved;
+pub use goodfetch_protocol::run::{HumanPause, RecordingSaved};
 pub use goodfetch_protocol::run_trace::TraceSaved;
 pub use handler::{HandlerCall, HandlerRequests};
 pub use handlerless::HandlerlessStart;

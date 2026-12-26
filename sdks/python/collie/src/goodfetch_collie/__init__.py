@@ -397,8 +397,6 @@ if TYPE_CHECKING:
         NotificationSendResult,
         PauseResolvedBy,
         PauseUntil,
-        PauseUntil1,
-        PauseUntil2,
         Product,
         ProxyAcquireParams,
         ProxyAcquireResult,
@@ -428,8 +426,6 @@ if TYPE_CHECKING:
         StartedAs,
         TraceSaved,
         UrlMatcher,
-        UrlMatcher1,
-        UrlMatcher2,
         WaitedFor,
     )
     from goodfetch_collie_client.generated.open_values import (
@@ -494,8 +490,6 @@ _LAZY_MODELS = frozenset(
         "NotificationSendResult",
         "PauseResolvedBy",
         "PauseUntil",
-        "PauseUntil1",
-        "PauseUntil2",
         "Product",
         "ProxyAcquireParams",
         "ProxyAcquireResult",
@@ -525,8 +519,6 @@ _LAZY_MODELS = frozenset(
         "StartedAs",
         "TraceSaved",
         "UrlMatcher",
-        "UrlMatcher1",
-        "UrlMatcher2",
         "WaitedFor",
     }
 )
@@ -807,8 +799,6 @@ __all__ = [
     "PatternUnsupportedError",
     "PauseResolvedBy",
     "PauseUntil",
-    "PauseUntil1",
-    "PauseUntil2",
     "PersonRequiredError",
     "PlanReplayTarget",
     "PlannedRun",
@@ -968,8 +958,6 @@ __all__ = [
     "UnsentReason",
     "UpgradeSourceUnsupportedError",
     "UrlMatcher",
-    "UrlMatcher1",
-    "UrlMatcher2",
     "ValueInvalidError",
     "WaitedFor",
     "WebhookInvalidError",

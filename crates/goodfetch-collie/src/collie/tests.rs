@@ -19,7 +19,7 @@ use goodfetch_test_support::case_logs;
 use tempfile::TempDir;
 use tokio::runtime::Handle;
 
-use super::Collie;
+use super::{Collie, Composed, ProductConnection};
 use crate::ErrorCode;
 
 /// What the linked engine runs on, its clock paused at the epoch, on a
@@ -45,9 +45,19 @@ fn dependencies(home: &TempDir) -> Dependencies {
 
 /// A Collie whose linked engine runs on the current runtime.
 async fn open(home: &TempDir) -> Collie {
-    Collie::open(Handle::current(), dependencies(home))
-        .await
-        .unwrap()
+    let handle = Handle::current();
+    let linked = ProductConnection::open(
+        goodfetch_collie_client::ConnectionRuntime::driven(handle.clone()),
+        handle,
+        Composed::COLLIE,
+        crate::linked::hello_params(Composed::COLLIE.product),
+        dependencies(home),
+        crate::linked::Asked::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    Collie { linked }
 }
 
 /// Covers: story:11-3

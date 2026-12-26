@@ -13,7 +13,6 @@ use goodfetch_protocol::jsonrpc::{Message, Notification, RequestId};
 use goodfetch_protocol::log::{LOG, LogEvent, LogLevel};
 use goodfetch_protocol::needs_you::NEEDS_YOU_CHANGED;
 use goodfetch_protocol::run::{RUN_PROGRESS, RunProgress};
-use goodfetch_protocol::settings::SettingLimit;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
 use tokio::sync::{mpsc, oneshot};
@@ -28,7 +27,8 @@ use super::admission::{
 use super::write_queue::{self, WriteQueue, encode_request};
 use super::{
     CHUNK_NOTIFICATION, CallOutcome, EVENT_CREDITS, EngineLinkConfig, EngineLinkError,
-    ProgressUpdate, RECORD_NOTIFICATION, SEQUENCE_CREDITS, build_clean_link, format_human_pause,
+    HelloOutcome, ProgressUpdate, RECORD_NOTIFICATION, SEQUENCE_CREDITS, TimeoutMap,
+    build_clean_link, format_human_pause,
 };
 
 struct SequenceState {
@@ -71,7 +71,7 @@ pub(super) struct Actor {
     tasks: TaskTracker,
     shutdown: CancellationToken,
     in_flight: InFlightCap,
-    timeouts: BTreeMap<String, SettingLimit>,
+    timeouts: TimeoutMap,
     queued: BTreeMap<i64, QueuedCall>,
     deadlines: DelayQueue<i64>,
     active: BTreeMap<i64, ActiveCall>,
@@ -95,7 +95,7 @@ impl Actor {
             tasks,
             shutdown,
             in_flight: InFlightCap::Uncapped,
-            timeouts: BTreeMap::new(),
+            timeouts: Arc::default(),
             queued: BTreeMap::new(),
             deadlines: DelayQueue::new(),
             active: BTreeMap::new(),
@@ -109,7 +109,7 @@ impl Actor {
         mut self,
         read_half: R,
         mut write_half: W,
-        hello_tx: oneshot::Sender<Result<HelloResult, EngineLinkError>>,
+        hello_tx: oneshot::Sender<HelloOutcome>,
     ) where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
@@ -145,11 +145,14 @@ impl Actor {
         };
 
         self.in_flight = InFlightCap::from_hello(hello.max_calls_in_flight);
-        self.timeouts = hello
-            .timeouts
-            .iter()
-            .map(|limit| (limit.key.clone(), limit.clone()))
-            .collect();
+        let timeouts: TimeoutMap = Arc::new(
+            hello
+                .timeouts
+                .iter()
+                .map(|limit| (limit.key.clone(), limit.clone()))
+                .collect(),
+        );
+        self.timeouts = Arc::clone(&timeouts);
 
         let (writes, writer_rx) = write_queue::channel();
         self.tasks.spawn(write_queue::run_writer(
@@ -158,7 +161,7 @@ impl Actor {
             self.shutdown.clone(),
         ));
 
-        let _ = hello_tx.send(Ok(hello));
+        let _ = hello_tx.send(Ok((hello, timeouts)));
 
         let mut inbox_batch = VecDeque::new();
         loop {
@@ -531,16 +534,7 @@ impl Actor {
         } else if notification.method == RUN_PROGRESS.name {
             self.dispatch_event(RUN_PROGRESS.name, &params);
         } else if notification.method == "warning" || notification.method == "$/warning" {
-            let text = params
-                .get("message")
-                .and_then(Value::as_str)
-                .map_or_else(|| params.to_string(), str::to_owned);
-            let run_id = params.get("run_id").and_then(Value::as_str);
-            let call_id = params
-                .get("call_id")
-                .or_else(|| params.get("id"))
-                .and_then(Value::as_i64);
-            self.broadcast_progress(run_id, call_id, None, &format!("warning: {text}"));
+            self.dispatch_warning(&params);
         } else if notification.method == "$/progress" || notification.method == "progress" {
             let text = params
                 .get("message")
@@ -585,17 +579,21 @@ impl Actor {
             );
             self.broadcast_progress(run_id, None, None, &message);
         } else if event_name == "warning" {
-            let run_id = data.get("run_id").and_then(Value::as_str);
-            let call_id = data
-                .get("call_id")
-                .or_else(|| data.get("id"))
-                .and_then(Value::as_i64);
-            let text = data
-                .get("message")
-                .and_then(Value::as_str)
-                .map_or_else(|| data.to_string(), str::to_owned);
-            self.broadcast_progress(run_id, call_id, None, &format!("warning: {text}"));
+            self.dispatch_warning(data);
         }
+    }
+
+    fn dispatch_warning(&mut self, data: &Value) {
+        let run_id = data.get("run_id").and_then(Value::as_str);
+        let call_id = data
+            .get("call_id")
+            .or_else(|| data.get("id"))
+            .and_then(Value::as_i64);
+        let text = data
+            .get("message")
+            .and_then(Value::as_str)
+            .map_or_else(|| data.to_string(), str::to_owned);
+        self.broadcast_progress(run_id, call_id, None, &format!("warning: {text}"));
     }
 
     fn broadcast_progress(

@@ -38,17 +38,8 @@ const SCAN_ROOTS: [&str; 2] = ["crates", "proving-ground"];
 ///
 /// Removing a waiver from one of these files requires removing its path here in
 /// the same change; adding a new file here is forbidden without explicit review.
-const ALLOWED_PROD_FILES: [&str; 44] = [
+const ALLOWED_PROD_FILES: [&str; 35] = [
     "crates/goodfetch-collie-client/src/file_saving.rs",
-    "crates/goodfetch-collie/src/executable/daemon.rs",
-    "crates/goodfetch-collie/src/executable/daemon/launched.rs",
-    "crates/goodfetch-collie/src/executable/daemon/reaper.rs",
-    "crates/goodfetch-collie/src/executable/doctor.rs",
-    "crates/goodfetch-collie/src/executable/doctor/bug_report.rs",
-    "crates/goodfetch-collie/src/executable/init.rs",
-    "crates/goodfetch-collie/src/executable/log_file.rs",
-    "crates/goodfetch-collie/src/executable/service.rs",
-    "crates/goodfetch-collie/src/executable/skills.rs",
     "crates/goodfetch-confinement/src/bin/goodfetch-confinement-probe.rs",
     "crates/goodfetch-confinement/src/linux/mounts.rs",
     "crates/goodfetch-engine/src/age_notice.rs",

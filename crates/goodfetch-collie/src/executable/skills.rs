@@ -16,10 +16,6 @@
 //! in the order of their `/`-separated paths from the skill's folder, the
 //! path, a NUL, the SHA-256 of the file's bytes in lowercase hexadecimal
 //! and a newline, written `sha256:<hex>`.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the command writes the skills folder from the executable's own thread, before and outside any runtime"
-)]
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -308,6 +304,10 @@ pub(crate) fn install_into(skills: Skills, folder: &Path) -> Result<Vec<Installe
 
 /// The digest of the skill folder `target`'s files and the digest its
 /// [`MARKER`] holds, if any; none when there is no such folder.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "walks and reads an existing skill folder synchronously on the CLI thread outside any async runtime (ADR 0060)"
+)]
 fn on_disk(target: &Path) -> Result<Option<(String, Option<String>)>, Refused> {
     let io = |path: &Path| {
         let path = path.to_path_buf();
@@ -346,6 +346,10 @@ fn on_disk(target: &Path) -> Result<Option<(String, Option<String>)>, Refused> {
 
 /// Writes the skill `name`'s `files` and its [`MARKER`] beside `target`,
 /// then moves them in its place.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "stages and atomically moves a skill folder synchronously on the CLI thread outside any async runtime (ADR 0060)"
+)]
 fn write_skill(
     folder: &Path,
     name: &str,

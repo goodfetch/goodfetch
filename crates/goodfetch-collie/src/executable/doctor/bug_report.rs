@@ -7,10 +7,6 @@
 //! host, unless `--include-urls` keeps it whole; its credentials go either
 //! way. The file is JSON, which no Goodfetch reader opens, at
 //! `bug-report.json` in Goodfetch home, replaced by each `doctor`.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the CLI reads the log folder and writes the file before and outside any async worker (ADR 0060)"
-)]
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::Path;
@@ -220,6 +216,10 @@ fn url(candidate: &str, scheme: &str, urls: Urls) -> String {
 
 /// The Error codes the log lines in `folder` carry, from every file, oldest
 /// first by their time, the newest [`RECENT_ERRORS`] kept.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reads log files synchronously on the CLI thread during `doctor` outside any async worker (ADR 0060)"
+)]
 pub(super) fn recent_errors(folder: &Path) -> Vec<RecentError> {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return Vec::new();
@@ -253,6 +253,10 @@ fn error_of(line: &Value) -> Option<RecentError> {
 
 /// The names of the newest [`CRASH_REPORTS`] crash reports in `folder`,
 /// oldest first.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "lists crash report filenames synchronously on the CLI thread during `doctor` outside any async worker (ADR 0060)"
+)]
 fn crash_reports(folder: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return Vec::new();

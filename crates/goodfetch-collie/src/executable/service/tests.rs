@@ -1,6 +1,10 @@
 //! What `daemon rotate-token` says when a Daemon is slow to stop, and how
 //! Task Scheduler service removal drains an in-flight logon task before
 //! unregistering it.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "unit tests drive synchronous filesystem, clock, and thread setup"
+)]
 
 use std::collections::BTreeMap;
 use std::sync::mpsc;

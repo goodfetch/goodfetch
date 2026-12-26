@@ -15,13 +15,14 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use actor::Actor;
+pub(crate) use admission::invalid_params_error;
 use admission::{
     Admission, CancelReply, ValidatedBounds, cancelled_call_error, connection_closed_error,
 };
 pub use admission::{CallMeta, EngineLinkBounds};
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::{CancelledBy, HelloResult, ProductVersion};
-use goodfetch_protocol::jsonrpc::{ErrorData, ErrorObject, TraceContext};
+use goodfetch_protocol::jsonrpc::{ErrorObject, TraceContext};
 use goodfetch_protocol::run::HumanPause;
 use goodfetch_protocol::settings::SettingLimit;
 use serde_json::{Map, Value, json};
@@ -130,10 +131,8 @@ impl SharedEngineConnector {
     }
 }
 
-#[derive(Debug)]
-struct HelloMetadata {
-    timeouts: BTreeMap<String, SettingLimit>,
-}
+pub(super) type TimeoutMap = Arc<BTreeMap<String, SettingLimit>>;
+pub(super) type HelloOutcome = Result<(HelloResult, TimeoutMap), EngineLinkError>;
 
 /// An active handle to a Goodfetch engine JSON-RPC Connection.
 ///
@@ -144,7 +143,7 @@ struct HelloMetadata {
 pub struct EngineLink {
     admission: Arc<Admission>,
     tasks: TaskTracker,
-    hello: Arc<HelloMetadata>,
+    hello_timeouts: TimeoutMap,
 }
 
 /// Cloneable cancellation trigger for a [`SupervisedEngineCall`].
@@ -360,22 +359,15 @@ impl EngineLink {
         );
         tasks.spawn(actor.run(read_half, write_half, hello_tx));
 
-        let hello_result = hello_rx.await.map_err(|_| {
+        let (hello_result, hello_timeouts) = hello_rx.await.map_err(|_| {
             EngineLinkError::Transport("engine link stopped before hello".to_owned())
         })??;
-
-        let timeouts = hello_result
-            .timeouts
-            .iter()
-            .map(|limit| (limit.key.clone(), limit.clone()))
-            .collect();
-        let hello = Arc::new(HelloMetadata { timeouts });
 
         Ok((
             Self {
                 admission,
                 tasks,
-                hello,
+                hello_timeouts,
             },
             hello_result,
         ))
@@ -385,8 +377,7 @@ impl EngineLink {
     /// `setting_key` during `hello`, if finite and `>= 1`.
     #[must_use]
     pub fn resolved_timeout_ms(&self, setting_key: &str) -> Option<u64> {
-        self.hello
-            .timeouts
+        self.hello_timeouts
             .get(setting_key)
             .and_then(|limit| limit.value.as_u64())
             .filter(|&ms| ms >= 1)
@@ -580,28 +571,18 @@ impl EngineLink {
             let next_len =
                 u64::try_from(bytes.len().saturating_add(decoded.len())).unwrap_or(u64::MAX);
             if next_len > max_bytes {
-                return Err(ErrorObject {
-                    code: -32001,
-                    message: format!("Export exceeds MCP resource size cap ({max_bytes} bytes)."),
-                    data: ErrorData {
-                        code: "invalid_params".to_owned(),
-                        retryable: false,
-                        details: Map::new(),
-                    },
-                });
+                return Err(invalid_params_error(
+                    format!("Export exceeds MCP resource size cap ({max_bytes} bytes)."),
+                    None,
+                ));
             }
             bytes.extend_from_slice(&decoded);
         }
         if outcome.truncated {
-            return Err(ErrorObject {
-                code: -32001,
-                message: format!("Export exceeds MCP resource size cap ({max_bytes} bytes)."),
-                data: ErrorData {
-                    code: "invalid_params".to_owned(),
-                    retryable: false,
-                    details: Map::new(),
-                },
-            });
+            return Err(invalid_params_error(
+                format!("Export exceeds MCP resource size cap ({max_bytes} bytes)."),
+                None,
+            ));
         }
         Ok(bytes)
     }

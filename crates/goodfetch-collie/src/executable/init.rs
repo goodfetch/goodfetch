@@ -13,10 +13,6 @@
 //! joined by `-`, and `{{version}}` the executable's Product version, so
 //! that the project takes the SDK of the executable's own version (ADR
 //! 0090).
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the command writes the project folder from the executable's own thread, before and outside any runtime"
-)]
 
 use std::collections::BTreeSet;
 use std::io;
@@ -293,6 +289,10 @@ fn filled(contents: &[u8], name: &str, version: &str) -> Vec<u8> {
 
 /// Writes `contents` to `target`, creating its folders, unless a file,
 /// folder or link is already there: answers whether it wrote it.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "writes starter files synchronously on the CLI thread before and outside any async runtime (ADR 0060)"
+)]
 fn write_new(target: &Path, contents: &[u8]) -> Result<bool, Refused> {
     let refused = |path: &Path| {
         let path = path.to_path_buf();

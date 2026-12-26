@@ -40,10 +40,6 @@
 //! Size: one concern, the executables' side of the Daemon: the `daemon`
 //! commands and the start every Client shares, kept whole so finding,
 //! starting and handing over a Daemon follow one start lock.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the CLI reads the machine's files, starts the Daemon's process and builds its runtime before and outside any async worker (ADR 0060)"
-)]
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -411,6 +407,10 @@ impl Machine<'_> {
     /// The Browser cache the Daemon's copies go in: the one this executable
     /// uses, or `browsers` in Goodfetch home when that one cannot be
     /// written (ADR 0098's note under #259).
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "checks Browser cache writability synchronously on the CLI thread before any async worker (ADR 0060)"
+    )]
     pub(super) fn cache(&self) -> PathBuf {
         let root = self.cache_location().root().to_owned();
         if std::fs::create_dir_all(&root).is_ok()
@@ -812,6 +812,10 @@ impl Machine<'_> {
     /// listened at `endpoint` and went away has stopped: a stopping Daemon
     /// drops its listener first, then stops its Runs, and only then lets
     /// its runtime file and serving lock go (608-4).
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "polls a stopping Daemon synchronously on the CLI thread with bounded wall-clock patience outside any async worker (ADR 0060)"
+    )]
     pub(super) fn stopped(&self, endpoint: &DaemonEndpoint) -> Result<(), Failure> {
         let deadline = std::time::Instant::now() + STOPPING;
         let mut logged = false;
@@ -1385,6 +1389,10 @@ fn is_transient_read_error(error: &std::io::Error) -> bool {
 /// Retries `read` up to [`TRANSIENT_READ_RETRIES`] times (sleeping
 /// [`TRANSIENT_READ_DELAY`] between tries) when Windows reports a transient
 /// atomic-replace/unlink sharing error (`os error 5` or `32`).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "retries synchronous CLI file reads with a short sleep outside any async worker (ADR 0060)"
+)]
 pub(super) fn read_with_transient_retry<T>(
     mut read: impl FnMut() -> std::io::Result<T>,
 ) -> std::io::Result<T> {

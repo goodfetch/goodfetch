@@ -19,10 +19,6 @@
 //! the command with the tokens already replaced, which its `fix` says.
 //! `daemon http-listener-token` prints the HTTP listener's token on stdout,
 //! the one command that prints a credential, and logs nothing of it.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the CLI writes the service's files and runs its service manager before and outside any async worker (ADR 0060)"
-)]
 
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
@@ -142,6 +138,10 @@ pub(super) fn http_listener_token(machine: &Machine<'_>, json: bool, human: &Hum
     ExitCode::SUCCESS
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "writes per-user service definition files synchronously on the CLI thread outside any async worker (ADR 0060)"
+)]
 fn installed(machine: &Machine<'_>) -> Result<(InstalledService, Option<DaemonStopping>), Failure> {
     // The service's Daemon starts only on settings it can read.
     machine.settings()?;
@@ -310,6 +310,10 @@ fn remove(
     })
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "removes an empty socket directory synchronously on the CLI thread during service uninstall outside any async worker (ADR 0060)"
+)]
 fn remove_with(
     machine: &Machine<'_>,
     service: &InstalledService,
@@ -403,6 +407,10 @@ fn record_copy(
 /// The launchd domain of the user's agents: `gui/<uid>` in a login
 /// session, else `user/<uid>`; `None` under another service manager.
 #[cfg(unix)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reads Goodfetch home ownership and queries launchctl synchronously on the CLI thread outside any async worker (ADR 0060)"
+)]
 fn launchd_domain(
     machine: &Machine<'_>,
     manager: ServiceManager,
@@ -443,6 +451,10 @@ fn launchd_domain(
 }
 
 /// Runs each command in turn; one whose failure is expected never fails.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runs per-user service manager commands synchronously on the CLI thread outside any async worker (ADR 0060)"
+)]
 fn run(machine: &Machine<'_>, commands: &[ManagerCommand]) -> Result<(), Failure> {
     for command in commands {
         let program = program(machine, command.program);
@@ -517,6 +529,10 @@ fn program(machine: &Machine<'_>, name: &str) -> PathBuf {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "removes service definition and socket files synchronously on the CLI thread outside any async worker (ADR 0060)"
+)]
 fn remove_file(path: &Path) -> Result<(), Failure> {
     match std::fs::remove_file(path) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(Failure::Unavailable(

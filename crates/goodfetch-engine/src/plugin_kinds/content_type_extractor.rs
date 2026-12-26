@@ -276,6 +276,7 @@ mod tests {
 
     use goodfetch_protocol::catalog::Product;
     use goodfetch_protocol::settings::SettingsLayer;
+    use goodfetch_test_support::TestEnv;
     use serde_json::json;
 
     use super::*;
@@ -297,8 +298,8 @@ mod tests {
         resolve(&layers, product, product).unwrap()
     }
 
-    fn install_extractor(store_root: &std::path::Path, name: &str, content_types: &[&str]) {
-        let bundle = store_root.join(name).join("1.0.0");
+    fn install_extractor(store: &PluginStore, name: &str, content_types: &[&str]) {
+        let bundle = store.folder().join(name).join("1.0.0");
         std::fs::create_dir_all(&bundle).unwrap();
         let mut manifest = json!({
             "manifest_version": "0.1",
@@ -328,11 +329,11 @@ mod tests {
         goodfetch_test_support::runtime().block_on(async {
             let owner = TaskOwner::root(BlockingPolicy::Inline);
             let settings = configured();
-            let dir = tempfile::tempdir().unwrap();
-            let store = PluginStore::new(dir.path().to_path_buf());
-            install_extractor(dir.path(), "no-types", &[]);
-            install_extractor(dir.path(), "custom-a", &["application/x-custom"]);
-            install_extractor(dir.path(), "other-only", &["application/x-other"]);
+            let env = TestEnv::new();
+            let store = PluginStore::new(env.home().join("plugins"));
+            install_extractor(&store, "no-types", &[]);
+            install_extractor(&store, "custom-a", &["application/x-custom"]);
+            install_extractor(&store, "other-only", &["application/x-other"]);
             let extractors = ContentTypeExtractors {
                 owner: &owner,
                 store: &store,
@@ -378,7 +379,7 @@ mod tests {
             );
 
             // Conflicting (2 plugins claiming the same type): refused implicitly, resolved explicitly.
-            install_extractor(dir.path(), "custom-b", &["application/x-custom"]);
+            install_extractor(&store, "custom-b", &["application/x-custom"]);
             let conflict = extractors
                 .select("application/x-custom", None, false)
                 .await
@@ -395,7 +396,7 @@ mod tests {
             ));
 
             // Conflicting with built-in PDF converter when selected implicitly.
-            install_extractor(dir.path(), "pdf-plugin", &[PDF_CONTENT_TYPE]);
+            install_extractor(&store, "pdf-plugin", &[PDF_CONTENT_TYPE]);
             let builtin_conflict = extractors
                 .select(PDF_CONTENT_TYPE, None, true)
                 .await
@@ -408,7 +409,7 @@ mod tests {
 
             // Conflicting with any other built-in document family (e.g. DOCX) when selected implicitly.
             let docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
-            install_extractor(dir.path(), "docx-plugin", &[docx]);
+            install_extractor(&store, "docx-plugin", &[docx]);
             let docx_conflict = extractors
                 .select(docx, None, true)
                 .await
@@ -426,13 +427,13 @@ mod tests {
     fn same_name_sdk_handler_is_never_substituted() {
         goodfetch_test_support::runtime().block_on(async {
             let owner = TaskOwner::root(BlockingPolicy::Inline);
-            let dir = tempfile::tempdir().unwrap();
-            let store = PluginStore::new(dir.path().to_path_buf());
+            let env = TestEnv::new();
+            let store = PluginStore::new(env.home().join("plugins"));
             let sdk = BTreeMap::from([(
                 EXTRACTOR.name.to_owned(),
                 BTreeSet::from(["my-sdk-ext".to_owned(), "both-ext".to_owned()]),
             )]);
-            install_extractor(dir.path(), "both-ext", &["application/x-custom"]);
+            install_extractor(&store, "both-ext", &["application/x-custom"]);
             let extractors = ContentTypeExtractors {
                 owner: &owner,
                 store: &store,
@@ -465,10 +466,10 @@ mod tests {
     ) -> Result<Option<Installed>, CallError> {
         goodfetch_test_support::runtime().block_on(async {
             let owner = TaskOwner::root(BlockingPolicy::Inline);
-            let dir = tempfile::tempdir().unwrap();
+            let env = TestEnv::new();
+            let store = PluginStore::new(env.home().join("plugins"));
             // An installed claimant makes an unintended store scan visible as a conflict.
-            install_extractor(dir.path(), "explicit-html", &[HTML_CONTENT_TYPE]);
-            let store = PluginStore::new(dir.path().to_path_buf());
+            install_extractor(&store, "explicit-html", &[HTML_CONTENT_TYPE]);
             let result = ContentTypeExtractors {
                 owner: &owner,
                 store: &store,
@@ -501,9 +502,8 @@ mod tests {
     fn zero_file_opens_fast_path_and_html_manifest_filter() {
         goodfetch_test_support::runtime().block_on(async {
             let owner = TaskOwner::root(BlockingPolicy::Inline);
-            let missing_dir =
-                std::path::PathBuf::from("/nonexistent/goodfetch-test-store-fast-path");
-            let store = PluginStore::new(missing_dir);
+            let env = TestEnv::new();
+            let store = PluginStore::new(env.home().join("missing"));
             let extractors = ContentTypeExtractors {
                 owner: &owner,
                 store: &store,
@@ -516,11 +516,10 @@ mod tests {
                 .expect("fast path skips store scan");
             assert!(skipped.is_none());
 
-            let dir = tempfile::tempdir().unwrap();
-            install_extractor(dir.path(), "legacy-html", &[]);
-            install_extractor(dir.path(), "explicit-html", &[HTML_CONTENT_TYPE]);
-            install_extractor(dir.path(), "custom-only", &["application/x-custom"]);
-            let real_store = PluginStore::new(dir.path().to_path_buf());
+            let real_store = PluginStore::new(env.home().join("plugins"));
+            install_extractor(&real_store, "legacy-html", &[]);
+            install_extractor(&real_store, "explicit-html", &[HTML_CONTENT_TYPE]);
+            install_extractor(&real_store, "custom-only", &["application/x-custom"]);
             assert!(manifest_handles_html(
                 &real_store
                     .resolve("legacy-html", &PluginKindName::EXTRACT)

@@ -370,7 +370,7 @@ mod tests {
 
     fn begin_path(length: u32) -> Result<(), FolderError> {
         let root = tempfile::tempdir().unwrap();
-        let mut folder = PartialFolder::create(&root.path().join("unpacked")).unwrap();
+        let mut folder = PartialFolder::create(&root.path().join("unpacked café")).unwrap();
         let mut decoder = FolderBundleDecoder::new();
         decoder.push(FOLDER_BUNDLE_MAGIC, &mut folder).unwrap();
         decoder.push(&length.to_be_bytes(), &mut folder)

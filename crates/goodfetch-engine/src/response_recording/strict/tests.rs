@@ -102,9 +102,9 @@ async fn validate_replay(
     checkpoint: Option<&str>,
     sdk_handlers: Option<&BTreeMap<String, BTreeSet<String>>>,
 ) -> Result<String, CallError> {
-    let dir = tempfile::tempdir().unwrap();
+    let env = goodfetch_test_support::TestEnv::new();
     let owner = TaskOwner::root(BlockingPolicy::Inline);
-    let store = PluginStore::new(dir.path().join("plugins"));
+    let store = PluginStore::new(env.home().join("plugins"));
     let probe = SandboxProbe::of(confined_host, BTreeMap::new());
     validate_strict_replay(&StrictReplayContext {
         resolved,

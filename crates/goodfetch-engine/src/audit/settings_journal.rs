@@ -13,7 +13,6 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use goodfetch_protocol::audit::Actor;
 use goodfetch_protocol::connection::Surface;
 use goodfetch_protocol::settings::SettingsLayer;
 use goodfetch_protocol::settings::edit::{OPERATOR_POLICY_WRITTEN, SettingDiff};
@@ -22,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
-use super::{AuditLog, Origin};
+use super::AuditLog;
 use crate::durable;
 use crate::settings::{Settings, policy_version};
 use crate::sync::{Ordering, StaticAtomicU64};
@@ -369,28 +368,11 @@ pub(crate) async fn recover_pending(
         .await;
 
     for intent in pending {
-        let origin = Origin {
-            actor: Actor::Person {
-                name: intent.person.clone(),
-            },
-            surface: Some(intent.surface),
-            layer: Some(intent.layer),
-            run_id: None,
-        };
         let Ok(time) = intent.time.parse::<Timestamp>() else {
             continue;
         };
-        match audit
-            .record_idempotent(
-                intent.idempotency_key.clone(),
-                origin,
-                intent.kind.clone(),
-                intent.details.clone(),
-                time,
-            )
-            .await
-        {
-            Ok(_) => {
+        match audit.record_settings_edit(&intent, time).await {
+            Ok(()) => {
                 clear_confirmed(settings, blocking, intent).await;
             }
             Err(error) => {

@@ -21,7 +21,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use goodfetch_protocol::audit::Actor;
 use goodfetch_protocol::catalog::{ProtocolVersion, SharedTypeValue};
 use goodfetch_protocol::connection::{ProductVersion, Surface};
 use goodfetch_protocol::formats::{Format, OPERATOR_POLICY, USER_CONFIGURATION};
@@ -32,7 +31,7 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) use crate::audit::settings_journal::PolicyPublicationStatus;
 use crate::audit::settings_journal::{self, DraftIntent, PendingIntent};
-use crate::audit::{AuditError, AuditLog, Origin};
+use crate::audit::{AuditError, AuditLog};
 use crate::composition::CallContext;
 use crate::durable;
 use crate::settings::{
@@ -452,22 +451,8 @@ impl SettingsEditor {
         if honor_cancel && self.cancellation.is_cancelled() {
             return Err(RecordIntentError::Cancelled);
         }
-        let origin = Origin {
-            actor: Actor::Person {
-                name: intent.person.clone(),
-            },
-            surface: Some(intent.surface),
-            layer: Some(intent.layer),
-            run_id: None,
-        };
         let time = intent.time.parse::<jiff::Timestamp>().unwrap_or(self.now);
-        let record_fut = self.audit.record_idempotent(
-            intent.idempotency_key.clone(),
-            origin,
-            intent.kind.clone(),
-            intent.details.clone(),
-            time,
-        );
+        let record_fut = self.audit.record_settings_edit(&intent, time);
         let outcome = if honor_cancel {
             tokio::select! {
                 biased;

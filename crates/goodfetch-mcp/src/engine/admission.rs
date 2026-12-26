@@ -13,7 +13,9 @@ use goodfetch_protocol::connection::{
     CONNECTION_OVERLOADED, CancelledBy, ConnectionOverloadedDetails, DEADLINE_EXCEEDED,
     DeadlineExceededDetails, OverloadedBound, WaitedFor, cancelled_call,
 };
-use goodfetch_protocol::jsonrpc::{ErrorObject, Request, RequestId, Version};
+use goodfetch_protocol::jsonrpc::{
+    ErrorObject, META, Request, RequestId, RequestMeta, TraceContext, Version,
+};
 use goodfetch_protocol::settings::{
     RunOrigin, SETTING_INVALID, SettingInvalidDetails, SettingLimit, SettingsLayer,
 };
@@ -169,7 +171,7 @@ pub(super) enum ExplicitTimeout {
 
 impl ExplicitTimeout {
     /// Inspects `"timeout"` inside raw tool `arguments`.
-    pub(super) fn parse(arguments: &Map<String, Value>) -> Self {
+    fn parse(arguments: &Map<String, Value>) -> Self {
         match arguments.get("timeout") {
             None => Self::Missing,
             Some(value) => match value.as_u64().filter(|&ms| ms >= 1) {
@@ -487,20 +489,21 @@ impl Admission {
     ///
     /// Never awaits; returns `connection_overloaded` immediately when past
     /// either bound or `connection_lost` once closed.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "synchronous admission entry point receives the unpacked call fields once"
-    )]
     pub(super) fn submit(
         self: &Arc<Self>,
         method: &str,
-        params: Value,
-        explicit_timeout: ExplicitTimeout,
+        arguments: Map<String, Value>,
+        trace: TraceContext,
         meta: CallMeta,
-        run_id: Option<String>,
         progress: Option<mpsc::Sender<ProgressUpdate>>,
         sequence: Option<SequenceSpec>,
     ) -> Result<(i64, oneshot::Receiver<Result<CallOutcome, ErrorObject>>), ErrorObject> {
+        let explicit_timeout = ExplicitTimeout::parse(&arguments);
+        let run_id = arguments
+            .get("run_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let params = attach_trace_meta(arguments, trace);
         let mut state = self.state.lock();
         if state.closed {
             return Err(connection_closed_error("The engine connection is closed."));
@@ -652,6 +655,23 @@ impl Admission {
         }
         drained
     }
+}
+
+/// Attaches `_meta` carrying `traceparent` and `tracestate` (never `baggage`)
+/// when either is present (ADR 0132).
+fn attach_trace_meta(mut arguments: Map<String, Value>, trace: TraceContext) -> Value {
+    if trace.traceparent.is_some() || trace.tracestate.is_some() {
+        let meta = RequestMeta {
+            traceparent: trace.traceparent,
+            tracestate: trace.tracestate,
+            raw: false,
+            form: None,
+        };
+        if let Ok(value) = serde_json::to_value(meta) {
+            arguments.insert(META.to_owned(), value);
+        }
+    }
+    Value::Object(arguments)
 }
 
 /// Builds a JSON-RPC [`ErrorObject`] from a canonical [`ErrorCodeDefinition`].

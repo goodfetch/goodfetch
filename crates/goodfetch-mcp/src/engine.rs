@@ -15,13 +15,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use actor::Actor;
-use admission::{
-    Admission, ExplicitTimeout, ValidatedBounds, cancelled_call_error, connection_closed_error,
-};
+use admission::{Admission, ValidatedBounds, cancelled_call_error, connection_closed_error};
 pub use admission::{CallMeta, EngineLinkBounds};
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::{CancelledBy, HelloResult, ProductVersion};
-use goodfetch_protocol::jsonrpc::{ErrorData, ErrorObject, META, RequestMeta, TraceContext};
+use goodfetch_protocol::jsonrpc::{ErrorData, ErrorObject, TraceContext};
 use goodfetch_protocol::run::HumanPause;
 use goodfetch_protocol::settings::SettingLimit;
 use serde_json::{Map, Value, json};
@@ -416,21 +414,9 @@ impl EngineLink {
         progress: Option<mpsc::Sender<ProgressUpdate>>,
         meta: CallMeta,
     ) -> Result<SupervisedEngineCall, ErrorObject> {
-        let explicit_timeout = ExplicitTimeout::parse(&arguments);
-        let run_id = arguments
-            .get("run_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let params = attach_trace_meta(arguments, trace);
-        let (req_id, reply_rx) = self.admission.submit(
-            method,
-            params,
-            explicit_timeout,
-            meta,
-            run_id,
-            progress,
-            None,
-        )?;
+        let (req_id, reply_rx) = self
+            .admission
+            .submit(method, arguments, trace, meta, progress, None)?;
         Ok(SupervisedEngineCall {
             req_id,
             admission: Arc::clone(&self.admission),
@@ -637,21 +623,9 @@ impl EngineLink {
                 "The tool call was cancelled.",
             ));
         }
-        let explicit_timeout = ExplicitTimeout::parse(&arguments);
-        let run_id = arguments
-            .get("run_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let params = attach_trace_meta(arguments, trace);
-        let (req_id, mut reply_rx) = self.admission.submit(
-            method,
-            params,
-            explicit_timeout,
-            meta,
-            run_id,
-            progress,
-            sequence,
-        )?;
+        let (req_id, mut reply_rx) = self
+            .admission
+            .submit(method, arguments, trace, meta, progress, sequence)?;
         let mut drop_guard = CancelOnDrop::new(Arc::clone(&self.admission), req_id);
 
         tokio::select! {
@@ -690,23 +664,6 @@ impl EngineLink {
         self.admission.close();
         self.tasks.close();
     }
-}
-
-/// Attaches `_meta` carrying `traceparent` and `tracestate` (never `baggage`)
-/// when either is present (ADR 0132).
-fn attach_trace_meta(mut arguments: Map<String, Value>, trace: TraceContext) -> Value {
-    if trace.traceparent.is_some() || trace.tracestate.is_some() {
-        let meta = RequestMeta {
-            traceparent: trace.traceparent,
-            tracestate: trace.tracestate,
-            raw: false,
-            form: None,
-        };
-        if let Ok(value) = serde_json::to_value(meta) {
-            arguments.insert(META.to_owned(), value);
-        }
-    }
-    Value::Object(arguments)
 }
 
 /// Formats a [`HumanPause`] notification message with a credential-free link

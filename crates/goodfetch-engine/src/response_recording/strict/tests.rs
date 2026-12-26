@@ -893,6 +893,20 @@ fn restrictions_fingerprint_detects_confinement_and_policy_drift() {
 }
 
 #[tokio::test]
+async fn replay_refuses_a_directory_without_warc_parts() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("notes.txt"), b"not an archive").unwrap();
+    let path = dir.path().to_str().unwrap();
+    let owner = TaskOwner::root(BlockingPolicy::Inline);
+    let error = Recordings::default()
+        .open_replay(path, Masks::new(), DEFAULT_MAX_DECOMPRESSION_RATIO, &owner)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "recording_invalid");
+    assert_eq!(error.details().unwrap()["recording"], path);
+}
+
+#[tokio::test]
 async fn malformed_replay_reports_the_same_recording_and_reason_from_disk_or_the_sdk() {
     let dir = tempfile::tempdir().unwrap();
     let owner = TaskOwner::root(BlockingPolicy::Inline);
@@ -925,7 +939,7 @@ async fn malformed_replay_reports_the_same_recording_and_reason_from_disk_or_the
     assert_eq!(sdk.code(), disk.code());
     let details = disk.details().unwrap();
     assert_eq!(details["recording"], display);
-    assert!(!details["reason"].as_str().unwrap().is_empty());
+    assert_ne!(details["reason"].as_str().unwrap(), "");
     assert_eq!(sdk.details(), Some(details));
 }
 

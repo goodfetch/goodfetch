@@ -11,6 +11,8 @@
 //! moves. Human-like input applies only to the engine's own actions; a
 //! library attached to a Lent page keeps its own input (ADR 0089).
 
+#[cfg(test)]
+mod bogazici_tests;
 mod ghost_cursor;
 mod recordings;
 #[cfg(test)]
@@ -34,7 +36,10 @@ use serde_json::json;
 use crate::browser_run::BrowserRun;
 use crate::trace;
 
-pub(crate) use self::recordings::Recordings;
+pub(crate) use self::recordings::{
+    BOGAZICI_NAME, BOGAZICI_VERSION, Recordings, bogazici_pin, bogazici_pin_with_digest,
+    bogazici_replacement_path,
+};
 pub use self::recordings::{CURSORY_NAME, cursory_pin};
 pub(crate) use self::typing::{KeyKind, Keystroke};
 

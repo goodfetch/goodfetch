@@ -1,12 +1,25 @@
 set = "human-input"
 
-# Human-like input's third-party sources (ADRs 0018 and 0035; spec #599, #1018).
+# Human-like input's third-party sources (ADRs 0018 and 0035; spec #599, #1018, #4614).
+# Boğaziçi University Mouse Dynamics Dataset (Mendeley Data v2, CC-BY-4.0, 24
+# users; Arjen Aykan Kılıç, Metehan Yıldırım, and Emin Anarım, 2021) is
+# runtime-downloaded into the Browser cache under the owner-approved
+# `downloaded-mouse-trajectories` allowlist scope (#4624, #5008), never
+# embedded or compiled into any Product executable, and kept replaceable
+# (`download-only`).
 # Cursory's recorded mouse movements are LGPL-3.0-or-later data downloaded at
 # runtime into the Browser cache, never embedded or compiled into any
 # executable, and kept replaceable (`download-only`). Goodfetch's reshaping step
 # is written from Cursory's published outline, not from its code.
 # ghost-cursor (MIT) is ported to Rust in `ghost_cursor.rs` as the offline
 # fallback when the recordings are absent (`modified`).
+
+[[input]]
+name = "Boğaziçi University Mouse Dynamics Dataset"
+version = "v2"
+license = "CC-BY-4.0"
+source = "https://doi.org/10.17632/w6cxr8yc7p.2"
+use = "download-only"
 
 [[input]]
 name = "Cursory's mouse movements"

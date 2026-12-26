@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use flate2::read::GzDecoder;
 use goodfetch_engine::browser_cache::{
     BrowserCache, CacheLocation, CacheMode, HeldArtifact, PinnedArtifact, VerifyMode,
+    single_file_tree_digest,
 };
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::Home;
@@ -27,6 +28,29 @@ use super::{Move, Point, below, between, millis};
 
 /// The artifact name of Cursory's recordings in the Browser cache.
 pub const CURSORY_NAME: &str = "cursory";
+
+/// The artifact name of the Boğaziçi University Mouse Dynamics Dataset in the
+/// Browser cache (`DOI: 10.17632/w6cxr8yc7p.2`, `CC-BY-4.0`, 24 users; #4624,
+/// #5008).
+pub(crate) const BOGAZICI_NAME: &str = "bogazici";
+
+/// The pinned release version of the Boğaziçi University Mouse Dynamics Dataset
+/// (Mendeley Data v2, `DOI: 10.17632/w6cxr8yc7p.2`).
+pub(crate) const BOGAZICI_VERSION: &str = "v2";
+
+/// The file name of the gzip-compressed Boğaziçi trajectory CSV inside its
+/// Browser cache entry and for a user-supplied replacement.
+pub(crate) const BOGAZICI_FILE: &str = "trajectories.csv.gz";
+
+/// The pinned HTTPS URL for the bounded single-file Boğaziçi trajectory bundle
+/// (ADRs 0035 and 0043). Upstream Mendeley Data v2 distributes the raw
+/// 2,550-hour capture as a 4.64 GiB ten-part split ZIP archive
+/// (`boun-mouse-dynamics-dataset.z01`–`.z09` and `.zip`), which exceeds
+/// bounded runtime download limits and is not a standalone single-file
+/// archive; release builds supply the verified curated bundle's SHA-256 via
+/// `GOODFETCH_BOGAZICI_ARCHIVE_DIGEST`.
+const BOGAZICI_URL: &str =
+    "https://releases.goodfetch.dev/mouse-movements/bogazici/v2/trajectories.csv.gz";
 
 /// The pinned commit of Cursory's recordings.
 pub(crate) const CURSORY_COMMIT: &str = "51a40db323fec9c294af099112e2df08d8cf5086";
@@ -84,6 +108,47 @@ pub fn cursory_pin() -> PinnedArtifact {
     }
 }
 
+/// The pinned Browser cache artifact for the Boğaziçi University Mouse
+/// Dynamics Dataset (Mendeley Data v2, `DOI: 10.17632/w6cxr8yc7p.2`,
+/// `CC-BY-4.0`, 24 users; ADRs 0018, 0035, 0043, and 0098; #4624, #5008).
+///
+/// Outside a release build that sets `GOODFETCH_BOGAZICI_ARCHIVE_DIGEST`,
+/// `archive_digest` is `None` so an unpinned artifact is never downloaded
+/// without verification, while a prepared Browser cache entry or a
+/// user-supplied replacement at [`bogazici_replacement_path`] is still loaded
+/// and verified at runtime.
+pub(crate) fn bogazici_pin() -> PinnedArtifact {
+    let parsed = option_env!("GOODFETCH_BOGAZICI_ARCHIVE_DIGEST")
+        .filter(|text| !text.is_empty())
+        .map(|text| {
+            text.parse::<Digest>()
+                .expect("invariant: GOODFETCH_BOGAZICI_ARCHIVE_DIGEST is a valid sha256 digest")
+        });
+    bogazici_pin_with_digest(parsed)
+}
+
+/// Builds the Boğaziçi [`PinnedArtifact`] descriptor for a given optional
+/// compressed-archive SHA-256 digest, deriving the matching Browser cache tree
+/// digest via [`single_file_tree_digest`] when pinned.
+pub(crate) fn bogazici_pin_with_digest(archive_digest: Option<Digest>) -> PinnedArtifact {
+    let digest = archive_digest.map_or_else(
+        || Digest::of(&[]),
+        |file_digest| single_file_tree_digest(BOGAZICI_FILE, file_digest),
+    );
+    PinnedArtifact {
+        id: ArtifactId {
+            kind: ArtifactKind::MouseMovements,
+            name: BOGAZICI_NAME.to_owned(),
+            build: BOGAZICI_VERSION.to_owned(),
+        },
+        platform: None,
+        url: BOGAZICI_URL.to_owned(),
+        archive_digest,
+        digest,
+        application_settings: BTreeMap::new(),
+    }
+}
+
 /// Where a user places a replaceable LGPL recordings file in the Browser
 /// cache: `<cache_root>/mouse_movements/cursory/trajectories.json.gz`.
 pub(crate) fn replacement_path(cache_root: &Path) -> PathBuf {
@@ -91,6 +156,15 @@ pub(crate) fn replacement_path(cache_root: &Path) -> PathBuf {
         .join(ArtifactKind::MouseMovements.as_str())
         .join(CURSORY_NAME)
         .join(CURSORY_FILE)
+}
+
+/// Where a user places a replaceable Boğaziçi (`CC-BY-4.0`) recordings file in
+/// the Browser cache: `<cache_root>/mouse_movements/bogazici/trajectories.csv.gz`.
+pub(crate) fn bogazici_replacement_path(cache_root: &Path) -> PathBuf {
+    cache_root
+        .join(ArtifactKind::MouseMovements.as_str())
+        .join(BOGAZICI_NAME)
+        .join(BOGAZICI_FILE)
 }
 
 /// Cursory's recordings loaded from the Browser cache, together with the

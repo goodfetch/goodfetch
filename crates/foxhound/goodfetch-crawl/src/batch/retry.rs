@@ -3,10 +3,8 @@
 //! positions (or all batch positions when empty) without creating new
 //! [`InputPosition`] rows.
 
-use goodfetch_engine::run::{run_error, through_owner};
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_state::RunState;
-use goodfetch_engine::runs::RunError;
 use goodfetch_engine::{CallContext, CallError, Handler};
 use goodfetch_frontier::payload::PayloadRules;
 use goodfetch_protocol::foxhound::batch::{
@@ -19,9 +17,9 @@ use crate::batch_ledger::{
     work_item_ids_for_positions,
 };
 use crate::redeclare::Redeclared;
-use crate::retry::{reopen_with_readmit, unwritten};
-use crate::run_state::StateError;
-use crate::serving::{Crawls, LiveCrawl};
+use crate::retry::{RetryContext, RetrySteps, retry_or_reopen, unwritten};
+use crate::run_state::Asking;
+use crate::serving::Crawls;
 use crate::work_items::{self, Changed};
 
 /// Returns the RPC handler for `batch.retry`.
@@ -38,70 +36,68 @@ async fn retry_batch(
     redeclared: Redeclared,
 ) -> Result<BatchRetried, CallError> {
     let caller = CallerAuthority::from_context(&context);
+    let run_id = params.run_id.clone();
+    let live_run_id = run_id.clone();
+    let auth_run_id = run_id.clone();
+    let reopened_run_id = run_id.clone();
+    let empty_run_id = run_id.clone();
+    let live_positions = params.positions.clone();
+    let check_positions = params.positions.clone();
+    let blocked = params.blocked;
+    let live_caller = caller.clone();
 
-    if let Some(LiveCrawl { run, asking, .. }) = crawls.live(&params.run_id).await {
-        match asking
-            .batch_retry(
-                params.run_id.clone(),
-                params.positions.clone(),
-                params.blocked,
-                caller.clone(),
-            )
-            .await
-        {
-            Ok(Some(result)) => {
-                let (retried_requests, retried_positions) = result?;
-                return Ok(BatchRetried {
-                    run_id: params.run_id,
+    retry_or_reopen(
+        RetryContext {
+            operation: &BATCH_RETRY,
+            run_id,
+            context,
+            crawls: &crawls,
+            redeclared: &redeclared,
+        },
+        params,
+        |p| (p.settings, p.project),
+        RetrySteps {
+            ask_live: move |asking: Asking| async move {
+                asking
+                    .batch_retry(live_run_id.clone(), live_positions, blocked, live_caller)
+                    .await
+                    .map(|opt| {
+                        opt.map(|res| {
+                            res.map(|(retried_requests, retried_positions)| BatchRetried {
+                                run_id: live_run_id,
+                                retried_requests,
+                                retried_positions,
+                            })
+                        })
+                    })
+            },
+            authorize_ended: move |connection: &Connection| {
+                let meta = read_meta(connection)?;
+                Ok(authorize_batch(&auth_run_id, meta.as_ref(), &caller))
+            },
+            check_ended: move |connection: &Connection| {
+                Ok(
+                    readmittable_batch_ids(connection, &check_positions, blocked)?
+                        .map(|ids| (!ids.is_empty()).then_some(ids)),
+                )
+            },
+            readmit_reopened: move |identity, state, target_ids| async move {
+                let (retried_requests, retried_positions) =
+                    readmit_batch(&identity, &state, target_ids, blocked).await?;
+                Ok(BatchRetried {
+                    run_id: reopened_run_id,
                     retried_requests,
                     retried_positions,
-                });
-            }
-            Ok(None) | Err(StateError::Closed) => {}
-            Err(error) => return Err(unwritten(run.identity(), &error)),
-        }
-        if let Err(error) = context.runs().ended(params.run_id.clone()).await {
-            tracing::debug!(
-                %error,
-                run_id = %params.run_id,
-                "ending batch crawl report could not be read before retry reopen"
-            );
-        }
-    }
-
-    if let Some(answer) = through_owner(&context, &BATCH_RETRY, &params.run_id, &params).await? {
-        return Ok(answer);
-    }
-
-    let failed = |error: RunError| run_error(error, &context);
-    let run_id_check = params.run_id.clone();
-    let positions_check = params.positions.clone();
-    let blocked = params.blocked;
-    let caller_check = caller.clone();
-    let target_ids: Vec<String> = context
-        .runs()
-        .reader(params.run_id.clone())
-        .await
-        .map_err(failed)?
-        .read(move |connection| {
-            let meta = read_meta(connection)?;
-            if let Err(err) = authorize_batch(&run_id_check, meta.as_ref(), &caller_check) {
-                return Ok(Err(err));
-            }
-            readmittable_batch_ids(connection, &positions_check, blocked)
-        })
-        .await
-        .map_err(failed)??;
-
-    if target_ids.is_empty() {
-        return Ok(BatchRetried {
-            run_id: params.run_id,
-            retried_requests: 0,
-            retried_positions: Vec::new(),
-        });
-    }
-
-    reopened(params, target_ids, context, &redeclared).await
+                })
+            },
+            empty: move || BatchRetried {
+                run_id: empty_run_id,
+                retried_requests: 0,
+                retried_positions: Vec::new(),
+            },
+        },
+    )
+    .await
 }
 
 fn readmittable_batch_ids(
@@ -121,38 +117,6 @@ fn readmittable_batch_ids(
     Ok(PayloadRules::read(connection)?
         .readmits(&labels)
         .map(|()| eligible))
-}
-
-async fn reopened(
-    params: BatchRetryParams,
-    target_ids: Vec<String>,
-    context: CallContext,
-    redeclared: &Redeclared,
-) -> Result<BatchRetried, CallError> {
-    let BatchRetryParams {
-        run_id,
-        blocked,
-        settings,
-        project,
-        ..
-    } = params;
-    let (retried_requests, retried_positions) = reopen_with_readmit(
-        run_id.clone(),
-        settings,
-        project,
-        context,
-        redeclared,
-        |identity, state| async move {
-            readmit_batch(&identity, &state, target_ids, blocked).await
-        },
-    )
-    .await?
-    .unwrap_or_else(|| (0, Vec::new()));
-    Ok(BatchRetried {
-        run_id,
-        retried_requests,
-        retried_positions,
-    })
 }
 
 async fn readmit_batch(

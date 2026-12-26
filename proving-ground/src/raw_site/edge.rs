@@ -342,46 +342,17 @@ fn retry_after(rest: &str, first: bool, path: &str) -> Answer {
 /// `/cut/<rest>`: a body broken off halfway; under `/cut/late/`, by a
 /// connection closed a while after that half, once a client reading the
 /// body as it arrives read it (#1732), or for `/cut/late/reset` an HTTP/2
-/// stream reset synchronized to the document's commit via its embedded
-/// `/cut/late/reset-commit` image; under `/cut/cached/`, carrying fresh
-/// `Cache-Control` and `ETag` headers so a Response cache that wrongly stored
-/// a cut body would serve it fresh on the next fetch (#2382); under
-/// `/cut/charset/` (and `/cut/late/charset/`), serving unlabelled UTF-8 HTML
-/// with no `charset` header or `<meta charset>` (#1783).
+/// stream reset synchronized with a peer `PING(ACK)` plus a delivery margin
+/// before `RST_STREAM`; under `/cut/cached/`, carrying fresh `Cache-Control`
+/// and `ETag` headers so a Response cache that wrongly stored a cut body would
+/// serve it fresh on the next fetch (#2382); under `/cut/charset/` (and
+/// `/cut/late/charset/`), serving unlabelled UTF-8 HTML with no `charset`
+/// header or `<meta charset>` (#1783).
 fn cut(rest: &str, path: &str) -> Answer {
     cut_with(rest, path, false)
 }
 
-/// The non-cacheable subresource `/cut/late/reset` embeds in its first half so
-/// a browser requests it strictly after `DidCommitNavigation`, signalling the
-/// raw HTTP/2 server that it is safe to send `RST_STREAM(INTERNAL_ERROR)`.
-const LATE_RESET_COMMIT_PATH: &str = "/cut/late/reset-commit";
-
-/// An HTML page for `/cut/late/reset`: places a same-origin image probe in the
-/// first half so a committing browser fetches [`LATE_RESET_COMMIT_PATH`] before
-/// waiting for the rest of the body.
-fn late_reset_page(path: &str) -> Page {
-    let mut html = format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><title>{path}</title></head><body><main><h1 id=\"path\">{path}</h1><img src=\"{LATE_RESET_COMMIT_PATH}\" alt=\"\">"
-    );
-    for line in 1..=40 {
-        let _ = write!(html, "<p>Line {line} of the fetch edge page at {path}.</p>");
-    }
-    html.push_str("</main></body></html>");
-    Page::html(200, html)
-}
-
 fn cut_with(rest: &str, path: &str, charset_sniffed: bool) -> Answer {
-    if rest == "late/reset-commit" {
-        return Answer::Page(
-            Page::new(
-                200,
-                "image/svg+xml",
-                "<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
-            )
-            .with("cache-control", "no-store"),
-        );
-    }
     if let Some(cached) = rest.strip_prefix("cached/") {
         let with_cache = |page: Page| {
             page.with("cache-control", "public, max-age=60")
@@ -398,15 +369,6 @@ fn cut_with(rest: &str, path: &str, charset_sniffed: bool) -> Answer {
         };
     }
     if let Some(late) = rest.strip_prefix("late/") {
-        if late == "reset" && !charset_sniffed {
-            let whole = late_reset_page(path);
-            let half = whole.body.len() / 2;
-            return Answer::Cut {
-                page: whole,
-                sent: half,
-                cut: Cut::Stream,
-            };
-        }
         return match cut_with(late, path, charset_sniffed) {
             Answer::Cut {
                 page,
@@ -416,6 +378,15 @@ fn cut_with(rest: &str, path: &str, charset_sniffed: bool) -> Answer {
                 page,
                 sent,
                 cut: Cut::Late,
+            },
+            Answer::Cut {
+                page,
+                sent,
+                cut: Cut::Stream,
+            } => Answer::Cut {
+                page,
+                sent,
+                cut: Cut::LateStream,
             },
             _ => not_found(),
         };

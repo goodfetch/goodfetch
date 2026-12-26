@@ -2,7 +2,7 @@
 //! one at a time, each request answered once its stream's last frame
 //! arrives, in turn. Header blocks are coded with HPACK (RFC 7541).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,7 +13,7 @@ use super::{
     Answer, Context, Cut, ErrorCode, LATE, Page, Pages, READ_LIMIT, Refusal, Request, settle,
 };
 use crate::linger::linger;
-use crate::observation::{End, Protocol};
+use crate::observation::{End, Protocol, RequestId};
 
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
@@ -35,15 +35,21 @@ const PRIORITY: u8 = 0x20;
 /// The largest frame payload either side sends by default.
 const FRAME_SIZE: usize = 16_384;
 
-/// Fallback wait before resetting a `/cut/late/*` HTTP/2 stream when the peer
-/// does not send a follow-up stream (e.g. a non-browser HTTP/2 client that does
-/// not parse HTML or request subresources).
-const LATE_STREAM_TIMEOUT: Duration = Duration::from_secs(1);
+/// Maximum wait for a peer's `PING(ACK)` on [`Cut::LateStream`] before
+/// resetting the stream anyway (fallback for peers that ignore `PING`).
+const LATE_STREAM_PING_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// How waiting before resetting a `/cut/late/*` HTTP/2 stream ended.
-enum LateStreamWait {
-    /// Safe to send `RST_STREAM(INTERNAL_ERROR)` on the cut stream now.
-    ResetNow,
+/// Delivery margin after `PING(ACK)` on [`Cut::LateStream`] so Chromium's
+/// `NetworkService` -> Browser Mojo IPC delivers `Fetch.requestPaused` and
+/// `Fetch.getResponseBody` before `RST_STREAM` arrives (even on slow ARM64).
+const LATE_STREAM_DELIVERY_MARGIN: Duration = Duration::from_millis(150);
+
+/// How one wait phase of [`Cut::LateStream`] ended.
+enum LateStreamPhase {
+    /// The peer answered our `PING` cookie with `PING(ACK)`.
+    PingAcked,
+    /// The phase duration elapsed.
+    TimedOut,
     /// The client already reset the cut stream while the connection stays open.
     ClientReset,
     /// The client closed or sent `GOAWAY` on the connection.
@@ -105,9 +111,9 @@ struct Connection<S> {
     requests: usize,
     /// Bytes already read from `stream` for cancel-safe frame decoding.
     read_buf: Vec<u8>,
-    /// A frame already read while awaiting commit on a late stream cut, to be
-    /// processed by the main loop next.
-    pending_frame: Option<Frame>,
+    /// Frames already read while waiting during [`Cut::LateStream`], replayed
+    /// in FIFO order by the main loop so interleaved streams are never dropped.
+    pending_frames: VecDeque<Frame>,
 }
 
 /// Serves the connection's streams until the client or an answer ends it.
@@ -123,7 +129,7 @@ where
         last_processed: 0,
         requests: 0,
         read_buf: Vec::new(),
-        pending_frame: None,
+        pending_frames: VecDeque::new(),
     };
     let _ = connection.run(context, pages).await;
 }
@@ -267,59 +273,48 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                 let sent = sent.min(page.body.len());
                 self.page(stream, &page, sent).await?;
                 self.last_processed = stream;
-                let (end, close) = match cut {
+                match cut {
                     Cut::Stream => {
-                        self.reset_cut_stream(
-                            open,
+                        let code = ErrorCode::InternalError;
+                        context.delivered(
+                            request.recorded,
+                            Some(page.body.len()),
+                            sent,
+                            End::StreamReset {
+                                error_code: code.name(),
+                            },
+                        );
+                        self.frame(RST_STREAM, 0, stream, &code.value().to_be_bytes())
+                            .await?;
+                        Ok(false)
+                    }
+                    Cut::LateStream => {
+                        self.finish_late_stream_cut(
                             stream,
-                            request.path().starts_with("/cut/late/"),
+                            request.recorded,
+                            page.body.len(),
+                            sent,
+                            context,
                         )
-                        .await?
+                        .await
                     }
                     Cut::Connection | Cut::Late => {
                         if cut == Cut::Late {
                             tokio::time::sleep(LATE).await;
                         }
-                        (End::ConnectionClosed, true)
+                        context.delivered(
+                            request.recorded,
+                            Some(page.body.len()),
+                            sent,
+                            End::ConnectionClosed,
+                        );
+                        Ok(true)
                     }
-                };
-                context.delivered(request.recorded, Some(page.body.len()), sent, end);
-                Ok(close)
+                }
             }
-            Answer::Refuse(Refusal::Reset(code)) => {
-                self.frame(RST_STREAM, 0, stream, &code.value().to_be_bytes())
-                    .await?;
-                self.last_processed = stream;
-                context.delivered(
-                    request.recorded,
-                    None,
-                    0,
-                    End::StreamReset {
-                        error_code: code.name(),
-                    },
-                );
-                Ok(false)
-            }
-            Answer::Refuse(Refusal::GoAway) => {
-                let code = ErrorCode::NoError;
-                let mut payload = self.last_processed.to_be_bytes().to_vec();
-                payload.extend_from_slice(&code.value().to_be_bytes());
-                self.frame(GOAWAY, 0, 0, &payload).await?;
-                context.delivered(
-                    request.recorded,
-                    None,
-                    0,
-                    End::GoAway {
-                        last_stream: self.last_processed,
-                        error_code: code.name(),
-                    },
-                );
-                linger(&mut self.stream).await;
-                Ok(true)
-            }
-            Answer::Refuse(Refusal::Close) => {
-                context.delivered(request.recorded, None, 0, End::ConnectionClosed);
-                Ok(true)
+            Answer::Refuse(refusal) => {
+                self.refuse(stream, request.recorded, refusal, context)
+                    .await
             }
             Answer::Filler { .. }
             | Answer::Stalled { .. }
@@ -328,6 +323,54 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                 unreachable!(
                     "invariant: HTTP/1.1-only answers are reset above and `settle` resolves waits"
                 )
+            }
+        }
+    }
+
+    /// Sends a refusal frame (`RST_STREAM`, `GOAWAY`, or close) and records its
+    /// delivery; returns whether the connection ends.
+    async fn refuse(
+        &mut self,
+        stream: u32,
+        recorded: Option<RequestId>,
+        refusal: Refusal,
+        context: &Context,
+    ) -> std::io::Result<bool> {
+        match refusal {
+            Refusal::Reset(code) => {
+                self.last_processed = stream;
+                context.delivered(
+                    recorded,
+                    None,
+                    0,
+                    End::StreamReset {
+                        error_code: code.name(),
+                    },
+                );
+                self.frame(RST_STREAM, 0, stream, &code.value().to_be_bytes())
+                    .await?;
+                Ok(false)
+            }
+            Refusal::GoAway => {
+                let code = ErrorCode::NoError;
+                let mut payload = self.last_processed.to_be_bytes().to_vec();
+                payload.extend_from_slice(&code.value().to_be_bytes());
+                context.delivered(
+                    recorded,
+                    None,
+                    0,
+                    End::GoAway {
+                        last_stream: self.last_processed,
+                        error_code: code.name(),
+                    },
+                );
+                self.frame(GOAWAY, 0, 0, &payload).await?;
+                linger(&mut self.stream).await;
+                Ok(true)
+            }
+            Refusal::Close => {
+                context.delivered(recorded, None, 0, End::ConnectionClosed);
+                Ok(true)
             }
         }
     }
@@ -364,81 +407,112 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         Ok(())
     }
 
-    /// Waits for a `/cut/late/*` commit probe when applicable and sends
-    /// `RST_STREAM(INTERNAL_ERROR)` unless the peer already ended the stream
-    /// or connection; returns the recorded [`End`] and whether to close.
-    async fn reset_cut_stream(
+    /// Synchronizes a [`Cut::LateStream`] reset via a `PING(ACK)` round-trip
+    /// plus a delivery margin, records delivery before sending
+    /// `RST_STREAM(INTERNAL_ERROR)`, and buffers all interleaved frames on
+    /// other streams into `self.pending_frames`.
+    async fn finish_late_stream_cut(
         &mut self,
-        open: &mut BTreeMap<u32, Open>,
         stream: u32,
-        late: bool,
-    ) -> std::io::Result<(End, bool)> {
-        if late {
-            match self.wait_for_commit_before_reset(stream, open).await? {
-                LateStreamWait::ResetNow => {}
-                LateStreamWait::ClientReset => return Ok((End::ConnectionClosed, false)),
-                LateStreamWait::ConnectionClosed => return Ok((End::ConnectionClosed, true)),
+        recorded: Option<RequestId>,
+        declared_len: usize,
+        sent: usize,
+        context: &Context,
+    ) -> std::io::Result<bool> {
+        let mut cookie = [0_u8; 8];
+        cookie[..4].copy_from_slice(&stream.to_be_bytes());
+        cookie[4..].copy_from_slice(
+            &u32::try_from(self.requests)
+                .unwrap_or(u32::MAX)
+                .to_be_bytes(),
+        );
+        if self.frame(PING, 0, 0, &cookie).await.is_err() {
+            context.delivered(recorded, Some(declared_len), sent, End::ConnectionClosed);
+            return Ok(true);
+        }
+        let phase = match self
+            .wait_late_stream_phase(stream, LATE_STREAM_PING_TIMEOUT, Some(cookie))
+            .await
+        {
+            LateStreamPhase::PingAcked => {
+                self.wait_late_stream_phase(stream, LATE_STREAM_DELIVERY_MARGIN, None)
+                    .await
+            }
+            other => other,
+        };
+        match phase {
+            LateStreamPhase::PingAcked | LateStreamPhase::TimedOut => {
+                let code = ErrorCode::InternalError;
+                context.delivered(
+                    recorded,
+                    Some(declared_len),
+                    sent,
+                    End::StreamReset {
+                        error_code: code.name(),
+                    },
+                );
+                self.frame(RST_STREAM, 0, stream, &code.value().to_be_bytes())
+                    .await?;
+                Ok(false)
+            }
+            LateStreamPhase::ClientReset => {
+                context.delivered(recorded, Some(declared_len), sent, End::ConnectionClosed);
+                Ok(false)
+            }
+            LateStreamPhase::ConnectionClosed => {
+                context.delivered(recorded, Some(declared_len), sent, End::ConnectionClosed);
+                Ok(true)
             }
         }
-        let code = ErrorCode::InternalError;
-        self.frame(RST_STREAM, 0, stream, &code.value().to_be_bytes())
-            .await?;
-        Ok((
-            End::StreamReset {
-                error_code: code.name(),
-            },
-            false,
-        ))
     }
 
-    /// Waits before sending `RST_STREAM(INTERNAL_ERROR)` on a `/cut/late/*`
-    /// stream so a browser commits `200 OK` without racing the reset: returns
-    /// immediately once the peer opens a follow-up stream (e.g. the page's
-    /// `/cut/late/reset-commit` subresource), exits cleanly if the client
-    /// resets or closes first, or falls back after [`LATE_STREAM_TIMEOUT`] for
-    /// non-browser HTTP/2 clients.
-    async fn wait_for_commit_before_reset(
+    /// Waits for `duration`, or until a `PING(ACK)` matching `expect_ping`
+    /// arrives when `Some`, replying to incoming non-ACK `PING`/`SETTINGS` and
+    /// queuing every other frame in `self.pending_frames` in arrival order.
+    async fn wait_late_stream_phase(
         &mut self,
         stream: u32,
-        open: &mut BTreeMap<u32, Open>,
-    ) -> std::io::Result<LateStreamWait> {
-        let mut ping = [0_u8; 8];
-        ping[..4].copy_from_slice(&stream.to_be_bytes());
-        self.frame(PING, 0, 0, &ping).await?;
-        let timeout = tokio::time::sleep(LATE_STREAM_TIMEOUT);
+        duration: Duration,
+        expect_ping: Option<[u8; 8]>,
+    ) -> LateStreamPhase {
+        let timeout = tokio::time::sleep(duration);
         tokio::pin!(timeout);
         loop {
             let frame = tokio::select! {
                 biased;
                 frame = self.read_frame() => match frame {
                     Ok(frame) => frame,
-                    Err(_) => return Ok(LateStreamWait::ConnectionClosed),
+                    Err(_) => return LateStreamPhase::ConnectionClosed,
                 },
-                () = &mut timeout => return Ok(LateStreamWait::ResetNow),
+                () = &mut timeout => return LateStreamPhase::TimedOut,
             };
             match frame.kind {
                 SETTINGS if frame.flags & ACK == 0 => {
-                    self.frame(SETTINGS, ACK, 0, &[]).await?;
+                    if self.frame(SETTINGS, ACK, 0, &[]).await.is_err() {
+                        return LateStreamPhase::ConnectionClosed;
+                    }
                 }
                 PING if frame.flags & ACK == 0 => {
-                    self.frame(PING, ACK, 0, &frame.payload).await?;
+                    if self.frame(PING, ACK, 0, &frame.payload).await.is_err() {
+                        return LateStreamPhase::ConnectionClosed;
+                    }
                 }
-                GOAWAY => return Ok(LateStreamWait::ConnectionClosed),
-                RST_STREAM if frame.stream == stream => return Ok(LateStreamWait::ClientReset),
-                RST_STREAM => {
-                    open.remove(&frame.stream);
+                PING if frame.flags & ACK != 0
+                    && expect_ping.is_some_and(|cookie| frame.payload.as_slice() == cookie) =>
+                {
+                    return LateStreamPhase::PingAcked;
                 }
-                HEADERS if frame.stream != stream => {
-                    self.pending_frame = Some(frame);
-                    return Ok(LateStreamWait::ResetNow);
+                GOAWAY => return LateStreamPhase::ConnectionClosed,
+                RST_STREAM if frame.stream == stream => return LateStreamPhase::ClientReset,
+                _ => {
+                    self.pending_frames.push_back(frame);
                 }
-                _ => {}
             }
         }
     }
 
     async fn next_frame(&mut self) -> std::io::Result<Frame> {
-        if let Some(frame) = self.pending_frame.take() {
+        if let Some(frame) = self.pending_frames.pop_front() {
             return Ok(frame);
         }
         self.read_frame().await

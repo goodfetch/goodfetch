@@ -183,6 +183,11 @@ pub(crate) enum Cut {
     /// Over HTTP/2, the stream is reset with `RST_STREAM` (`INTERNAL_ERROR`);
     /// over HTTP/1.1, the connection is closed.
     Stream,
+    /// Over HTTP/2, sends `HEADERS` and partial `DATA`, synchronizes with a
+    /// peer `PING(ACK)` round-trip (bounded) plus a short delivery margin so a
+    /// browser receives `200 OK` before `RST_STREAM` (`INTERNAL_ERROR`); over
+    /// HTTP/1.1, waits [`LATE`] before closing like [`Cut::Late`].
+    LateStream,
 }
 
 /// How a request is refused without an answer.

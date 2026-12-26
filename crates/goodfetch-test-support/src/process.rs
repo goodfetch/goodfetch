@@ -3,8 +3,11 @@
 //! and the address a child reports on its first line of output.
 
 use std::cell::{RefCell, RefMut};
+#[cfg(target_os = "linux")]
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{self, Read as _};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::process::{Child, ChildStdout, ExitStatus};
 use std::rc::Rc;
@@ -272,11 +275,178 @@ impl Process {
         self.signal("TERM")
     }
 
+    /// Whether this process (or one of its descendants) owns a TCP listening
+    /// socket bound to `address`.
+    ///
+    /// Returns `Some(true)` when verified owned by this process tree,
+    /// `Some(false)` when verified not owned (unbound or owned by another
+    /// process), and `None` on platforms or environments where socket
+    /// ownership cannot be inspected.
+    #[must_use]
+    pub fn owns_tcp_listener(&self, address: SocketAddr) -> Option<bool> {
+        let pid = self.child().id();
+        pid_tree_owns_tcp_listener(pid, address)
+    }
+
     #[cfg(unix)]
     fn signal(&self, name: &str) -> io::Result<()> {
         let pid = self.child().id();
         signal_process(pid, name)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn pid_tree_owns_tcp_listener(root_pid: u32, address: SocketAddr) -> Option<bool> {
+    let inodes = listening_socket_inodes(address)?;
+    if inodes.is_empty() {
+        return Some(false);
+    }
+    if pid_holds_socket_inode(root_pid, &inodes) {
+        return Some(true);
+    }
+    Some(
+        descendant_pids(root_pid)
+            .into_iter()
+            .any(|pid| pid_holds_socket_inode(pid, &inodes)),
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pid_tree_owns_tcp_listener(_root_pid: u32, _address: SocketAddr) -> Option<bool> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn listening_socket_inodes(address: SocketAddr) -> Option<BTreeSet<String>> {
+    let port_hex = format!("{:04X}", address.port());
+    let mut inodes = BTreeSet::new();
+    match address {
+        SocketAddr::V4(v4) => {
+            let tcp4 = std::fs::read_to_string("/proc/net/tcp").ok()?;
+            let exact = format!("{}:{port_hex}", format_proc_ipv4(*v4.ip()));
+            let any = format!(
+                "{}:{port_hex}",
+                format_proc_ipv4(std::net::Ipv4Addr::UNSPECIFIED)
+            );
+            collect_listening_inodes(&tcp4, &[exact.as_str(), any.as_str()], &mut inodes);
+            if let Ok(tcp6) = std::fs::read_to_string("/proc/net/tcp6") {
+                let mapped = format!("{}:{port_hex}", format_proc_ipv6(v4.ip().to_ipv6_mapped()));
+                let any6 = format!(
+                    "{}:{port_hex}",
+                    format_proc_ipv6(std::net::Ipv6Addr::UNSPECIFIED)
+                );
+                collect_listening_inodes(&tcp6, &[mapped.as_str(), any6.as_str()], &mut inodes);
+            }
+        }
+        SocketAddr::V6(v6) => {
+            let tcp6 = std::fs::read_to_string("/proc/net/tcp6").ok()?;
+            let exact = format!("{}:{port_hex}", format_proc_ipv6(*v6.ip()));
+            let any6 = format!(
+                "{}:{port_hex}",
+                format_proc_ipv6(std::net::Ipv6Addr::UNSPECIFIED)
+            );
+            collect_listening_inodes(&tcp6, &[exact.as_str(), any6.as_str()], &mut inodes);
+        }
+    }
+    Some(inodes)
+}
+
+#[cfg(target_os = "linux")]
+fn collect_listening_inodes(table: &str, locals: &[&str], inodes: &mut BTreeSet<String>) {
+    for line in table.lines().skip(1) {
+        let mut columns = line.split_whitespace();
+        let Some(local) = columns.nth(1) else {
+            continue;
+        };
+        let Some(state) = columns.nth(1) else {
+            continue;
+        };
+        if state != "0A" || !locals.contains(&local) {
+            continue;
+        }
+        if let Some(inode) = columns.nth(5)
+            && inode != "0"
+        {
+            inodes.insert(inode.to_owned());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn format_proc_ipv4(ip: std::net::Ipv4Addr) -> String {
+    format!("{:08X}", u32::from_ne_bytes(ip.octets()))
+}
+
+#[cfg(target_os = "linux")]
+fn format_proc_ipv6(ip: std::net::Ipv6Addr) -> String {
+    let octets = ip.octets();
+    let w0 = u32::from_ne_bytes([octets[0], octets[1], octets[2], octets[3]]);
+    let w1 = u32::from_ne_bytes([octets[4], octets[5], octets[6], octets[7]]);
+    let w2 = u32::from_ne_bytes([octets[8], octets[9], octets[10], octets[11]]);
+    let w3 = u32::from_ne_bytes([octets[12], octets[13], octets[14], octets[15]]);
+    format!("{w0:08X}{w1:08X}{w2:08X}{w3:08X}")
+}
+
+#[cfg(target_os = "linux")]
+fn pid_holds_socket_inode(pid: u32, inodes: &BTreeSet<String>) -> bool {
+    let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Ok(target) = std::fs::read_link(entry.path()) else {
+            continue;
+        };
+        if let Some(inode) = target
+            .to_str()
+            .and_then(|link| link.strip_prefix("socket:["))
+            .and_then(|link| link.strip_suffix(']'))
+            && inodes.contains(inode)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn descendant_pids(root_pid: u32) -> Vec<u32> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        if let Some(ppid) = rest
+            .split_whitespace()
+            .nth(1)
+            .and_then(|value| value.parse::<u32>().ok())
+        {
+            children.entry(ppid).or_default().push(pid);
+        }
+    }
+    let mut descendants = Vec::new();
+    let mut stack = vec![root_pid];
+    while let Some(current) = stack.pop() {
+        if let Some(next) = children.get(&current) {
+            for &child in next {
+                descendants.push(child);
+                stack.push(child);
+            }
+        }
+    }
+    descendants
 }
 
 /// The processes a test left alive after its teardown, which fail it: the
@@ -404,4 +574,50 @@ pub enum ReportedAddressError {
     /// The line has no `address` string.
     #[error("the child's first line has no `address` field: {0}")]
     NoAddress(String),
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::net::Ipv4Addr;
+    use std::process::{Command, Stdio};
+
+    use super::*;
+
+    #[test]
+    #[expect(
+        clippy::disallowed_types,
+        reason = "unit test binds a loopback listener to verify /proc socket ownership detection"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test spawns /bin/sleep to verify non-owning PID returns Some(false)"
+    )]
+    fn pid_tree_owns_tcp_listener_distinguishes_owner_from_foreign_process() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        assert_eq!(
+            pid_tree_owns_tcp_listener(std::process::id(), addr),
+            Some(true)
+        );
+
+        let mut child = Command::new("/bin/sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let child_pid = child.id();
+        let child_owns = pid_tree_owns_tcp_listener(child_pid, addr);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(child_owns, Some(false));
+
+        drop(listener);
+        assert_eq!(
+            pid_tree_owns_tcp_listener(std::process::id(), addr),
+            Some(false)
+        );
+    }
 }

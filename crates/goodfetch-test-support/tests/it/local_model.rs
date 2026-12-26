@@ -8,6 +8,8 @@
 use std::fs;
 #[cfg(unix)]
 use std::path::PathBuf;
+#[cfg(unix)]
+use std::time::Duration;
 
 #[cfg(unix)]
 use goodfetch_test_support::LocalModelConfig;
@@ -97,6 +99,14 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
 }
 
 #[cfg(unix)]
+fn loopback_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .proxy(None)
+        .build()
+        .new_agent()
+}
+
+#[cfg(unix)]
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     data_encoding::HEXLOWER.encode(&digest)
@@ -156,18 +166,21 @@ fn start_with_starts_on_free_port_reports_version_and_digest_and_stops_on_drop(
         assert!(reg_text.contains("tiny.gguf"));
     }
 
-    let resp = ureq::get(&format!("{}/v1/chat/completions", server.base_url()))
+    let agent = loopback_agent();
+    let resp = agent
+        .get(&format!("{}/v1/chat/completions", server.base_url()))
         .call()
         .unwrap();
     assert_eq!(resp.status(), 200);
 
-    let base_url = server.base_url();
+    let process = server.process().clone();
     drop(server);
 
-    // Server is stopped on drop so requests to its address fail.
+    // Server process is killed and reaped on drop (proving shutdown directly
+    // without racing another parallel test that may rebind the released port).
     assert!(
-        ureq::get(&format!("{base_url}/health")).call().is_err(),
-        "server still accepting connections after drop on {base_url}"
+        process.wait_within(Duration::ZERO).unwrap().is_some(),
+        "server process still alive after drop"
     );
 }
 
@@ -206,6 +219,142 @@ fn start_with_fails_on_mismatched_model_digest_without_starting_server() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn start_with_ignores_404_health_responses_until_200_ready() {
+    let env = TestEnv::new();
+    let model_path = env.folder().join("tiny.gguf");
+    let model_bytes = b"GGUF-fixture-404-gate";
+    fs::write(&model_path, model_bytes).unwrap();
+    let expected_hex = sha256_hex(model_bytes);
+
+    let ready_flag = env.folder().join("ready-200.flag");
+    let ready_json = serde_json::to_string(&ready_flag.display().to_string()).unwrap();
+    let script = env.folder().join("server-404-then-200.mjs");
+    let body = format!(
+        r#"#!/usr/bin/env node
+import {{ writeFileSync }} from "node:fs";
+import {{ createServer }} from "node:http";
+
+const args = process.argv.slice(2);
+if (args[0] === "create") {{
+  process.exit(0);
+}}
+
+const [host, portText] = (process.env.OLLAMA_HOST ?? "127.0.0.1:0").split(":");
+let probes = 0;
+const server = createServer((req, res) => {{
+  if (req.url === "/api/version") {{
+    probes += 1;
+    if (probes < 3) {{
+      res.writeHead(404);
+      res.end("not ready");
+      return;
+    }}
+    writeFileSync({ready_json}, "ready\n");
+    res.writeHead(200, {{ "content-type": "application/json" }});
+    res.end(JSON.stringify({{ version: "fixture-1.0" }}));
+    return;
+  }}
+  res.writeHead(404);
+  res.end();
+}});
+
+server.listen(Number(portText), host);
+process.on("SIGTERM", () => server.close(() => process.exit(0)));
+"#
+    );
+    fs::write(&script, body).unwrap();
+    crate::make_executable(&script);
+
+    let server = LocalModel::start_with(
+        &env,
+        LocalModelConfig {
+            kind: LocalModelKind::Ollama,
+            executable: script,
+            version: "v0.40.18".to_owned(),
+            model_name: "tiny-gguf".to_owned(),
+            model_path,
+            expected_model_sha256: expected_hex,
+            extra_args: Vec::new(),
+            health_path: None,
+        },
+    )
+    .unwrap();
+
+    assert!(
+        ready_flag.is_file(),
+        "start_with returned ready before health endpoint returned 2xx"
+    );
+    drop(server);
+}
+
+#[cfg(unix)]
+#[test]
+fn start_with_retries_when_ollama_model_registration_fails_once() {
+    let env = TestEnv::new();
+    let model_path = env.folder().join("tiny.gguf");
+    let model_bytes = b"GGUF-fixture-create-retry";
+    fs::write(&model_path, model_bytes).unwrap();
+    let expected_hex = sha256_hex(model_bytes);
+
+    let attempts_file = env.folder().join("create-attempts.txt");
+    let attempts_json = serde_json::to_string(&attempts_file.display().to_string()).unwrap();
+    let script = env.folder().join("server-create-flaky.mjs");
+    let body = format!(
+        r#"#!/usr/bin/env node
+import {{ existsSync, readFileSync, writeFileSync }} from "node:fs";
+import {{ createServer }} from "node:http";
+
+const args = process.argv.slice(2);
+if (args[0] === "create") {{
+  const prev = existsSync({attempts_json}) ? Number(readFileSync({attempts_json}, "utf8")) : 0;
+  const next = prev + 1;
+  writeFileSync({attempts_json}, String(next));
+  if (next === 1) {{
+    process.stderr.write("transient create failure\n");
+    process.exit(1);
+  }}
+  process.exit(0);
+}}
+
+const [host, portText] = (process.env.OLLAMA_HOST ?? "127.0.0.1:0").split(":");
+const server = createServer((req, res) => {{
+  if (req.url === "/api/version") {{
+    res.writeHead(200, {{ "content-type": "application/json" }});
+    res.end(JSON.stringify({{ version: "fixture-1.0" }}));
+    return;
+  }}
+  res.writeHead(404);
+  res.end();
+}});
+
+server.listen(Number(portText), host);
+process.on("SIGTERM", () => server.close(() => process.exit(0)));
+"#
+    );
+    fs::write(&script, body).unwrap();
+    crate::make_executable(&script);
+
+    let server = LocalModel::start_with(
+        &env,
+        LocalModelConfig {
+            kind: LocalModelKind::Ollama,
+            executable: script,
+            version: "v0.40.18".to_owned(),
+            model_name: "tiny-gguf".to_owned(),
+            model_path,
+            expected_model_sha256: expected_hex,
+            extra_args: Vec::new(),
+            health_path: None,
+        },
+    )
+    .unwrap();
+
+    assert_eq!(fs::read_to_string(&attempts_file).unwrap().trim(), "2");
+    drop(server);
+}
+
 #[test]
 fn start_fails_with_not_fetched_when_local_model_cache_is_empty() {
     let env = TestEnv::new();
@@ -238,7 +387,8 @@ fn release_suite_local_model_start_runs_when_fetched() {
             Ok(server) => {
                 assert_ne!(server.version(), "");
                 assert!(server.model_digest().starts_with("sha256:"));
-                let resp = ureq::get(&format!("{}/v1/models", server.base_url()))
+                let resp = loopback_agent()
+                    .get(&format!("{}/v1/models", server.base_url()))
                     .call()
                     .unwrap();
                 assert_eq!(resp.status(), 200);

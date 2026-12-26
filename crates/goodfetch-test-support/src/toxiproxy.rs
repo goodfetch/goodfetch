@@ -48,7 +48,7 @@ const POLL: Duration = Duration::from_millis(10);
 /// How many times a start is tried again when Toxiproxy exits before it
 /// answers, as it does when another program took the free port between the
 /// test's look and Toxiproxy's bind.
-const STARTS: usize = 3;
+const STARTS: usize = 5;
 
 /// The toxics a partition adds: data dropped both ways, and the connection
 /// held open until they go.
@@ -336,14 +336,6 @@ impl Toxiproxy {
         let started = Instant::now();
         let url = format!("http://{}/version", self.api);
         loop {
-            if self
-                .agent
-                .get(&url)
-                .call()
-                .is_ok_and(|answer| answer.status().is_success())
-            {
-                return Ok(());
-            }
             if let Some(status) = self
                 .process
                 .child()
@@ -354,6 +346,21 @@ impl Toxiproxy {
                     status,
                     output: self.output_text(),
                 });
+            }
+            if self.process.owns_tcp_listener(self.api) != Some(false)
+                && self
+                    .agent
+                    .get(&url)
+                    .call()
+                    .is_ok_and(|answer| answer.status().is_success())
+                && self
+                    .process
+                    .child()
+                    .try_wait()
+                    .map_err(ToxiproxyError::Wait)?
+                    .is_none()
+            {
+                return Ok(());
             }
             if started.elapsed() >= TOXIPROXY_DEADLINE {
                 return Err(ToxiproxyError::NoAnswer {

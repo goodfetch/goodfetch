@@ -9,7 +9,7 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use goodfetch_test_support::{TestEnv, Toxiproxy};
 
-use crate::toxiproxy::{ANSWER_DEADLINE, Reach, SILENCE, echo, reach};
+use crate::toxiproxy::{ANSWER_DEADLINE, Reach, SILENCE, echo, reach, wait_until_reach};
 
 const FIRST: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
 const SECOND: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3));
@@ -23,14 +23,23 @@ fn two_proxies_on_two_loopback_addresses_act_independently() {
     assert_eq!((first.ip(), second.ip()), (FIRST, SECOND));
 
     toxiproxy.cut("first").unwrap();
-    assert_eq!(reach(first, ANSWER_DEADLINE), Reach::Refused);
+    assert_eq!(
+        wait_until_reach(first, Reach::Refused, ANSWER_DEADLINE),
+        Reach::Refused
+    );
     assert_eq!(reach(second, ANSWER_DEADLINE), Reach::Answered);
 
     toxiproxy.heal("first").unwrap();
     toxiproxy.partition("second").unwrap();
-    assert_eq!(reach(first, ANSWER_DEADLINE), Reach::Answered);
+    assert_eq!(
+        wait_until_reach(first, Reach::Answered, ANSWER_DEADLINE),
+        Reach::Answered
+    );
     assert_eq!(reach(second, SILENCE), Reach::Silent);
 
     toxiproxy.heal("second").unwrap();
-    assert_eq!(reach(second, ANSWER_DEADLINE), Reach::Answered);
+    assert_eq!(
+        wait_until_reach(second, Reach::Answered, ANSWER_DEADLINE),
+        Reach::Answered
+    );
 }

@@ -42,7 +42,7 @@ pub const LOCAL_MODEL_DEADLINE: Duration = Duration::from_secs(30);
 
 const PINS: &str = include_str!("../../../test-support/local-models/pins.toml");
 const POLL: Duration = Duration::from_millis(25);
-const STARTS: usize = 3;
+const STARTS: usize = 5;
 
 /// Local model server supported by [`LocalModel::start`] (ADR 0065).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,7 +277,8 @@ impl LocalModel {
                         && let Err(error) = register_ollama_model(env, &config, address)
                     {
                         let _ = process.stop();
-                        return Err(error);
+                        last_error = Some(error);
+                        continue;
                     }
                     return Ok(Self {
                         kind: config.kind,
@@ -331,6 +332,12 @@ impl LocalModel {
     #[must_use]
     pub fn model_digest(&self) -> &str {
         &self.model_digest
+    }
+
+    /// Its server process, which the test's record holds too.
+    #[must_use]
+    pub fn process(&self) -> &Process {
+        &self.process
     }
 }
 
@@ -488,6 +495,7 @@ fn wait_ready(
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(2)))
         .http_status_as_error(false)
+        .proxy(None)
         .build()
         .new_agent();
     let deadline = Instant::now() + LOCAL_MODEL_DEADLINE;
@@ -499,8 +507,10 @@ fn wait_ready(
                 detail: format!("exited before ready with {status}"),
             });
         }
-        if let Ok(resp) = agent.get(&url).call()
-            && resp.status().as_u16() < 500
+        if process.owns_tcp_listener(address) != Some(false)
+            && let Ok(resp) = agent.get(&url).call()
+            && resp.status().is_success()
+            && process.child().try_wait()?.is_none()
         {
             return Ok(());
         }

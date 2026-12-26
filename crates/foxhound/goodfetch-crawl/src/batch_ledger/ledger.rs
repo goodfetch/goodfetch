@@ -376,6 +376,28 @@ fn check_batch_input(
     Ok(payload)
 }
 
+/// Reads the committed delivery bound and ordered receipts for an existing batch Run.
+pub(crate) fn read_existing_batch(
+    connection: &Connection,
+) -> rusqlite::Result<(u64, Vec<BatchInputReceipt>)> {
+    let upper_bound = max_delivery_seq(connection)?;
+    let mut statement = connection.prepare_cached(
+        "SELECT position, input_url, correlation_json
+         FROM batch_positions
+         ORDER BY position ASC",
+    )?;
+    let receipts = statement
+        .query_map([], |row| {
+            Ok(BatchInputReceipt {
+                position: InputPosition(parse_u64(row.get(0)?)),
+                input_url: row.get(1)?,
+                correlation: decode_json(2, &row.get::<_, String>(2)?)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok((upper_bound, receipts))
+}
+
 /// Reads up to `limit` delivery rows with `delivery_seq > after_seq` in strict
 /// ascending `delivery_seq` order.
 pub(crate) fn read_deliveries_after(

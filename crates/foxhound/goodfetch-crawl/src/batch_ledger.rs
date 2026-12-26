@@ -14,7 +14,7 @@ pub(crate) use auth::{CallerAuthority, authorize_batch, batch_not_found};
 pub(crate) use cursor::{CursorRejection, encode_cursor, verify_cursor, verify_snapshot_pin};
 pub(crate) use ledger::{
     BatchAdmitResult, BatchMeta, StoredDeliveryRow, admit_inputs, count_positions, init_meta,
-    is_batch_run, positions_for_work_items, read_deliveries_after, read_meta,
+    is_batch_run, positions_for_work_items, read_deliveries_after, read_existing_batch, read_meta,
     read_snapshot_entries, read_snapshot_head, record_missing_outcomes, record_work_item_outcome,
     snapshot_is_complete, work_item_ids_for_positions,
 };

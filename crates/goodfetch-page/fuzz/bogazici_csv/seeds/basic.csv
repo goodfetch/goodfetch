@@ -1,0 +1,8 @@
+Action Type,Timestamp,X,Y,Button,State,Window Name
+Move,1700000000.000,10,20,None,Move,"Sample, ""Browser"" Window"
+Move,1700000000.016,60,35,None,Move,"Sample, ""Browser"" Window"
+Move,1700000000.032,120,25,None,Move,"Sample, ""Browser"" Window"
+Click,1700000000.048,120,25,Left,Pressed,"Sample, ""Browser"" Window"
+Scroll,1700000000.064,120,25,None,ScrollDown,"Sample, ""Browser"" Window"
+Move,1700000000.080,120,25,None,Move,Editor
+Move,1700000000.100,200,90,None,Move,Editor

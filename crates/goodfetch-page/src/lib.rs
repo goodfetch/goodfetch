@@ -114,10 +114,12 @@ pub use proxy::accepting as relay_accepting;
 /// (ADR 0042), for `pin-chrome-for-testing alps`.
 pub use egress_relay::capture::capture_application_settings;
 
-/// The egress relay's and state-file parsers' fuzz targets (ADR 0067), whose
-/// seeds and past crashers `fuzz_replay!` replays on every OS.
+/// The egress relay's, state-file parsers', and human-input trajectory
+/// parser's fuzz targets (ADR 0067), whose seeds and past crashers
+/// `fuzz_replay!` replays on every OS.
 pub use egress_relay::{
     fuzz_client_hello as fuzz_relay_client_hello, fuzz_request_head as fuzz_relay_request_head,
 };
+pub use human_input::fuzz_bogazici_csv;
 pub use lending::fuzz_lent_cdp_frame;
 pub use state_import::{fuzz_cookies_txt, fuzz_storage_state};

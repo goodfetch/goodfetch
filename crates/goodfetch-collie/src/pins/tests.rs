@@ -5,17 +5,18 @@ use goodfetch_engine::pinned_download::Digest;
 use goodfetch_protocol::browser_cache::ArtifactKind;
 use goodfetch_protocol::connection::ProductVersion;
 
-use super::{pinned_artifacts, proving_ground_pins_with_digest};
+use super::{pinned_artifact_ids, pinned_artifacts, proving_ground_pins_with_digest};
 
 /// Each platform Chrome for Testing builds for pins both its builds of the
 /// one release, the full browser and `chrome-headless-shell`, each with
-/// its own archive and digests (#3224), and the product also pins Cursory's
-/// mouse-movement recordings (#1018).
+/// its own archive and digests (#3224), and the product also pins both
+/// Cursory's (#1018) and Boğaziçi's (#5008) mouse-movement recordings.
 ///
 /// Covers: `setting:browser.headless_shell`
 #[test]
 fn each_platform_pins_the_full_build_and_the_headless_shell_of_one_release() {
     let pins = pinned_artifacts();
+    let ids = pinned_artifact_ids();
 
     let linux = |name: &str| {
         pins.iter()
@@ -32,9 +33,18 @@ fn each_platform_pins_the_full_build_and_the_headless_shell_of_one_release() {
         .map(|pin| pin.id.build.as_str())
         .collect();
     let build = builds[0];
-    let cursory = pins
+    let mouse_pins_count = pins
         .iter()
-        .find(|pin| pin.id.kind == ArtifactKind::MouseMovements);
+        .filter(|pin| pin.id.kind == ArtifactKind::MouseMovements)
+        .count();
+    let cursory = pins.iter().find(|pin| {
+        pin.id.kind == ArtifactKind::MouseMovements && pin.id.name == goodfetch_page::CURSORY_NAME
+    });
+    let bogazici = pins.iter().find(|pin| {
+        pin.id.kind == ArtifactKind::MouseMovements && pin.id.name == goodfetch_page::BOGAZICI_NAME
+    });
+    let expected_bogazici_pinned =
+        option_env!("GOODFETCH_BOGAZICI_ARCHIVE_DIGEST").is_some_and(|text| !text.is_empty());
     assert_eq!(
         (
             linux(CHROME_FOR_TESTING),
@@ -44,11 +54,24 @@ fn each_platform_pins_the_full_build_and_the_headless_shell_of_one_release() {
             pins.iter()
                 .filter(|pin| pin.id.name == CHROME_HEADLESS_SHELL)
                 .all(|pin| pin.archive_digest.is_some()),
+            mouse_pins_count,
             cursory.map(|pin| (
                 pin.id.name.as_str(),
                 pin.platform,
                 pin.archive_digest.is_some()
             )),
+            bogazici.map(|pin| (
+                pin.id.name.as_str(),
+                pin.platform,
+                pin.url.ends_with("trajectories.csv.gz"),
+                pin.archive_digest.is_some()
+            )),
+            ids.iter().any(|id| {
+                id.kind == ArtifactKind::MouseMovements && id.name == goodfetch_page::CURSORY_NAME
+            }),
+            ids.iter().any(|id| {
+                id.kind == ArtifactKind::MouseMovements && id.name == goodfetch_page::BOGAZICI_NAME
+            }),
         ),
         (
             Some(format!(
@@ -60,7 +83,16 @@ fn each_platform_pins_the_full_build_and_the_headless_shell_of_one_release() {
             BuildPlatform::CHROME_FOR_TESTING.len(),
             true,
             true,
+            2,
             Some((goodfetch_page::CURSORY_NAME, None, true)),
+            Some((
+                goodfetch_page::BOGAZICI_NAME,
+                None,
+                true,
+                expected_bogazici_pinned
+            )),
+            true,
+            true,
         )
     );
 }

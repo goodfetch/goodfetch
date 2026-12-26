@@ -41,7 +41,9 @@ use crate::browser_run::BrowserRun;
 use crate::trace;
 
 pub(crate) use self::recordings::Recordings;
-pub use self::recordings::{BOGAZICI_NAME, CURSORY_NAME, bogazici_pin, cursory_pin};
+pub use self::recordings::{
+    BOGAZICI_NAME, CURSORY_NAME, bogazici_pin, cursory_pin, fuzz_bogazici_csv,
+};
 pub(crate) use self::typing::{KeyKind, Keystroke};
 
 /// The Provenance action of a `stealth` Session's human-like input choice.
@@ -162,9 +164,27 @@ pub(crate) struct Viewport {
 
 impl Viewport {
     fn clamp(self, point: Point) -> Point {
+        let max_x = if self.width.is_finite() {
+            (self.width - 1.0).max(0.0)
+        } else {
+            0.0
+        };
+        let max_y = if self.height.is_finite() {
+            (self.height - 1.0).max(0.0)
+        } else {
+            0.0
+        };
         Point {
-            x: point.x.clamp(0.0, (self.width - 1.0).max(0.0)),
-            y: point.y.clamp(0.0, (self.height - 1.0).max(0.0)),
+            x: if point.x.is_nan() {
+                0.0
+            } else {
+                point.x.clamp(0.0, max_x)
+            },
+            y: if point.y.is_nan() {
+                0.0
+            } else {
+                point.y.clamp(0.0, max_y)
+            },
         }
     }
 }
@@ -816,7 +836,7 @@ fn fitted(
         let mut pending = Duration::ZERO;
         let count = moves.len();
         for (index, step) in moves.into_iter().enumerate() {
-            pending += step.after;
+            pending = pending.saturating_add(step.after);
             let slot = (index + 1) * cap / count;
             if slot > kept.len() {
                 kept.push(Move {

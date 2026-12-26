@@ -16,12 +16,14 @@ use goodfetch_engine::browser_cache::content_digest;
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::pinned_download::Digest;
 use goodfetch_protocol::browser_cache::ArtifactKind;
+use proptest::prelude::*;
 use rstest::rstest;
 use serde_json::json;
 
+use super::bogazici::{MAX_BOGAZICI_SEGMENT_SAMPLES, parse_bogazici_csv};
 use super::recordings::{
     BOGAZICI_FILE, BOGAZICI_VERSION, RecordingSource, RecordingsError, bogazici_pin_with_digest,
-    bogazici_replacement_path,
+    bogazici_replacement_path, is_valid_optional_digest_env, is_valid_sha256_digest,
 };
 use super::{
     BOGAZICI_NAME, EVENTS_PER_GESTURE, HumanInput, InputStyle, Point, Recordings, Shapes, Viewport,
@@ -133,29 +135,35 @@ fn max_bow(from: Point, points: &[Point]) -> f64 {
 }
 
 /// Boğaziçi's pinned artifact is a runtime Browser cache download of kind
-/// `mouse_movements` targeting `v2`, carrying `None` archive digest until a
-/// curated subset release digest is fixed, computing the matching Browser cache
-/// tree digest when a digest is pinned, and resolving its replacement path
-/// inside the cache.
+/// `mouse_movements` targeting `v2`, carrying `None` archive digest when
+/// unpinned, matching `GOODFETCH_BOGAZICI_ARCHIVE_DIGEST` when set at build
+/// time, computing the matching Browser cache tree digest when pinned, and
+/// resolving its replacement path inside the cache.
 #[test]
 fn bogazici_pin_targets_mouse_movements_cache_entry_and_computes_tree_digest() {
+    let unpinned = bogazici_pin_with_digest(None);
+    assert_eq!(unpinned.id.kind, ArtifactKind::MouseMovements);
+    assert_eq!(unpinned.id.name, BOGAZICI_NAME);
+    assert_eq!(unpinned.id.build, BOGAZICI_VERSION);
+    assert_eq!(unpinned.platform, None);
+    assert!(unpinned.url.starts_with("https://"));
+    assert!(!unpinned.url.contains('?'));
+    assert!(unpinned.url.ends_with(BOGAZICI_FILE));
+    assert_eq!(unpinned.archive_digest, None);
+    assert_eq!(unpinned.digest, Digest::of(&[]));
+    assert!(unpinned.application_settings.is_empty());
+
+    let expected_env_digest = option_env!("GOODFETCH_BOGAZICI_ARCHIVE_DIGEST")
+        .filter(|text| !text.is_empty())
+        .map(|text| text.parse::<Digest>().expect("validated env digest"));
     let default_pin = bogazici_pin();
-    assert_eq!(default_pin.id.kind, ArtifactKind::MouseMovements);
-    assert_eq!(default_pin.id.name, BOGAZICI_NAME);
-    assert_eq!(default_pin.id.build, BOGAZICI_VERSION);
-    assert_eq!(default_pin.platform, None);
-    assert!(default_pin.url.starts_with("https://"));
-    assert!(!default_pin.url.contains('?'));
-    assert!(default_pin.url.ends_with(BOGAZICI_FILE));
-    assert_eq!(default_pin.archive_digest, None);
-    assert_eq!(default_pin.digest, Digest::of(&[]));
-    assert!(default_pin.application_settings.is_empty());
+    assert_eq!(default_pin, bogazici_pin_with_digest(expected_env_digest));
 
     let sample_bytes = b"bogazici-curated-gzip-sample";
     let raw_digest = Digest::of(sample_bytes);
     let pinned = bogazici_pin_with_digest(Some(raw_digest));
-    assert_eq!(pinned.id, default_pin.id);
-    assert_eq!(pinned.url, default_pin.url);
+    assert_eq!(pinned.id, unpinned.id);
+    assert_eq!(pinned.url, unpinned.url);
     assert_eq!(pinned.archive_digest, Some(raw_digest));
 
     let placed_dir = tempfile::tempdir().expect("tempdir");
@@ -169,6 +177,55 @@ fn bogazici_pin_targets_mouse_movements_cache_entry_and_computes_tree_digest() {
         bogazici_replacement_path(Path::new("/cache"))
             .ends_with("mouse_movements/bogazici/trajectories.csv.gz")
     );
+}
+
+/// Compile-time digest env validator accepts unset, empty, or exact
+/// `sha256:<64 lowercase ASCII hex digits>`, and rejects every malformed form
+/// so invalid `GOODFETCH_BOGAZICI_ARCHIVE_DIGEST` values fail compilation.
+#[rstest]
+#[case::unset(None, true)]
+#[case::empty(Some(""), true)]
+#[case::valid_hex(
+    Some("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+    true
+)]
+#[case::missing_prefix(
+    Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+    false
+)]
+#[case::uppercase_hex(
+    Some("sha256:0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"),
+    false
+)]
+#[case::too_short(
+    Some("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde"),
+    false
+)]
+#[case::too_long(
+    Some("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0"),
+    false
+)]
+#[case::non_hex_char(
+    Some("sha256:0123456789abcdeg0123456789abcdef0123456789abcdef0123456789abcdef"),
+    false
+)]
+#[case::trailing_whitespace(
+    Some("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef "),
+    false
+)]
+#[case::leading_whitespace(
+    Some(" sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+    false
+)]
+fn compile_time_digest_validator_matches_digest_grammar(
+    #[case] raw: Option<&str>,
+    #[case] expected: bool,
+) {
+    assert_eq!(is_valid_optional_digest_env(raw), expected);
+    if let Some(text) = raw.filter(|s| !s.is_empty()) {
+        assert_eq!(is_valid_sha256_digest(text), expected);
+        assert_eq!(text.parse::<Digest>().is_ok(), expected);
+    }
 }
 
 /// `Recordings::parse_bogazici` parses both headered (with UTF-8 BOM, CRLF,
@@ -465,4 +522,315 @@ fn bogazici_dataset_is_never_checked_into_source_tree() {
             .exists(),
         "Boğaziçi trajectories must never be committed into source"
     );
+}
+
+/// Regression (B1): a segment with finite endpoints (`length >= SHORTEST`) and
+/// a huge interior coordinate (`1e307`) must not survive into `reshaped` /
+/// `Viewport::clamp` to produce `NaN` move coordinates, while valid negative
+/// multi-monitor coordinates continue to parse and reshape cleanly.
+#[test]
+fn huge_interior_coordinate_delta_is_rejected_and_negative_multi_monitor_coords_work() {
+    let huge_interior = concat!(
+        "Action Type,Timestamp,X,Y,Button,State,Window Name\n",
+        "Move,1700000000.000,0,0,None,Move,Win\n",
+        "Move,1700000000.016,1e307,1e307,None,Move,Win\n",
+        "Move,1700000000.032,2,0,None,Move,Win\n",
+    );
+    assert!(
+        matches!(
+            Recordings::parse_bogazici(&gzip_bytes(huge_interior.as_bytes())),
+            Err(RecordingsError::Empty)
+        ),
+        "segment with huge interior offset must be filtered out"
+    );
+
+    let multi_monitor = concat!(
+        "Action Type,Timestamp,X,Y,Button,State,Window Name\n",
+        "Move,1700000000.000,-3840,-1080,None,Move,LeftMonitor\n",
+        "Move,1700000000.016,-2500,-600,None,Move,LeftMonitor\n",
+        "Move,1700000000.032,-1200,-120,None,Move,LeftMonitor\n",
+    );
+    let parsed = Recordings::parse_bogazici(&gzip_bytes(multi_monitor.as_bytes()))
+        .expect("negative multi-monitor coordinates must parse");
+    let mut input = HumanInput::with_style(
+        Entropy::seeded(7),
+        Arc::new(Shapes::Recorded(parsed)),
+        InputStyle::default(),
+    );
+    let plan = input.click_plan(
+        Point { x: 400.0, y: 300.0 },
+        VIEWPORT,
+        Duration::from_secs(1),
+    );
+    assert!(plan.approach.iter().all(|step| {
+        step.to.x.is_finite()
+            && step.to.y.is_finite()
+            && (0.0..VIEWPORT.width).contains(&step.to.x)
+            && (0.0..VIEWPORT.height).contains(&step.to.y)
+    }));
+}
+
+/// Regression (B1 + N5): `Viewport::clamp` never returns `NaN`, and `fitted()`
+/// saturates extreme Cursory timing deltas rather than panicking on `Duration`
+/// overflow.
+#[test]
+fn viewport_clamp_sanitizes_non_finite_and_fitted_saturates_extreme_timings() {
+    let clamped = VIEWPORT.clamp(Point {
+        x: f64::NAN,
+        y: f64::INFINITY,
+    });
+    assert!(clamped.x.is_finite() && clamped.y.is_finite());
+    assert!((0.0..VIEWPORT.width).contains(&clamped.x));
+    assert!((0.0..VIEWPORT.height).contains(&clamped.y));
+
+    let samples = 150_u32;
+    let points: Vec<[f64; 2]> = (0..=samples)
+        .map(|i| [f64::from(i) * 2.0, f64::from(i)])
+        .collect();
+    let timing: Vec<f64> = (0..=samples).map(|i| f64::from(i) * 1e22).collect();
+    let payload = json!([{
+        "points": points,
+        "timing": timing,
+    }])
+    .to_string();
+    let parsed = Recordings::parse(&gzip_bytes(payload.as_bytes())).unwrap();
+    let mut input = HumanInput::with_style(
+        Entropy::seeded(3),
+        Arc::new(Shapes::Recorded(parsed)),
+        InputStyle::default(),
+    );
+    let plan = input.click_plan(
+        Point { x: 500.0, y: 300.0 },
+        VIEWPORT,
+        Duration::from_millis(500),
+    );
+    assert!(!plan.approach.is_empty() && plan.approach.len() <= EVENTS_PER_GESTURE);
+    assert!(
+        plan.approach
+            .iter()
+            .all(|s| s.to.x.is_finite() && s.to.y.is_finite())
+    );
+}
+
+/// Regression (N3 spec + N3 disp): scroll rows with empty or directional `State`
+/// flush cleanly before state validation, while negative timestamps fail closed
+/// with `RecordingsError::Format`.
+#[test]
+fn scroll_rows_flush_before_state_check_and_negative_timestamps_fail_closed() {
+    let with_scroll = concat!(
+        "Action Type,Timestamp,X,Y,Button,State,Window Name\n",
+        "Move,1700000000.000,10,10,None,Move,Browser\n",
+        "Move,1700000000.020,80,30,None,Move,Browser\n",
+        "Scroll,1700000000.040,80,30,None,ScrollDown,Browser\n",
+        "Scroll,1700000000.050,80,30,Scroll,,Browser\n",
+        "Move,1700000000.060,80,30,None,Move,Browser\n",
+        "Move,1700000000.080,160,90,None,Move,Browser\n",
+    );
+    let parsed = Recordings::parse_bogazici(&gzip_bytes(with_scroll.as_bytes()))
+        .expect("scroll rows with empty or directional state must break segments cleanly");
+    assert_eq!(parsed.len(), 2);
+
+    let negative_ts = concat!(
+        "Action Type,Timestamp,X,Y,Button,State,Window Name\n",
+        "Move,-100.000,10,10,None,Move,Browser\n",
+        "Move,-99.900,80,30,None,Move,Browser\n",
+    );
+    assert!(matches!(
+        Recordings::parse_bogazici(&gzip_bytes(negative_ts.as_bytes())),
+        Err(RecordingsError::Format(_))
+    ));
+}
+
+/// Regression (N4 disp): concatenated multi-member `.csv.gz` archives decode
+/// trajectories from every gzip member instead of stopping after member 1.
+#[test]
+fn multi_member_gzip_archive_parses_all_members() {
+    let member_one = concat!(
+        "Action Type,Timestamp,X,Y,Button,State,Window Name\n",
+        "Move,1700000000.000,0,0,None,Move,User1\n",
+        "Move,1700000000.020,100,20,None,Move,User1\n",
+    );
+    let member_two = concat!(
+        "Move,1700000010.000,0,0,None,Move,User2\n",
+        "Move,1700000010.020,150,40,None,Move,User2\n",
+    );
+    let mut combined = gzip_bytes(member_one.as_bytes());
+    combined.extend_from_slice(&gzip_bytes(member_two.as_bytes()));
+    let parsed = Recordings::parse_bogazici(&combined)
+        .expect("concatenated multi-member gzip archive must parse");
+    assert_eq!(parsed.len(), 2);
+}
+
+/// Regression (N2 disp): excessively long Boğaziçi segments are thinned at
+/// parse time so per-click reshaping stays O(1) bounded while preserving start,
+/// end, and total duration.
+#[test]
+fn long_bogazici_segment_is_thinned_at_parse_time() {
+    let mut csv = String::from("Action Type,Timestamp,X,Y,Button,State,Window Name\n");
+    push_bogazici_arc(
+        &mut csv,
+        (0.0, 0.0),
+        (500.0, 60.0),
+        1_200,
+        (1_700_000_000.0, 0.005),
+        "Win",
+    );
+    let segments = parse_bogazici_csv(csv.as_bytes()).unwrap();
+    assert_eq!(segments.len(), 1);
+    let seg = &segments[0];
+    assert!(
+        seg.points.len() <= MAX_BOGAZICI_SEGMENT_SAMPLES,
+        "expected segment thinned to <= {MAX_BOGAZICI_SEGMENT_SAMPLES} samples, got {}",
+        seg.points.len()
+    );
+    assert_eq!(seg.points[0], Point { x: 0.0, y: 0.0 });
+    assert_eq!(seg.points[seg.points.len() - 1], Point { x: 500.0, y: 0.0 });
+    assert!(seg.timing_ms[0].abs() <= f64::EPSILON);
+    let total_ms = seg.timing_ms[seg.timing_ms.len() - 1];
+    assert!(
+        (total_ms - 6_000.0).abs() < 1.0,
+        "expected preserved duration ~6000 ms, got {total_ms}"
+    );
+}
+
+fn rfc4180_quote(raw: &str) -> String {
+    if raw.contains([',', '"', '\r', '\n']) {
+        format!("\"{}\"", raw.replace('"', "\"\""))
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn bogazici_segment_strategy() -> impl Strategy<Value = (Vec<(f64, f64, f64)>, String)> {
+    let sample = (
+        -5_000.0_f64..5_000.0,
+        -5_000.0_f64..5_000.0,
+        0.001_f64..0.45,
+    );
+    let window = prop_oneof![
+        Just("Browser".to_owned()),
+        Just("App, \"Tab\" 1".to_owned()),
+        Just("Line1\nLine2".to_owned()),
+        Just(String::new()),
+    ];
+    (prop::collection::vec(sample, 2..=32), window)
+}
+
+proptest! {
+    #![proptest_config(goodfetch_test_support::proptest_config())]
+
+    /// Arbitrary byte slices (plain CSV, malformed UTF-8, or truncated gzip)
+    /// must never panic in the Boğaziçi fuzz entry point or decoders.
+    #[test]
+    fn bogazici_decoders_never_panic_on_arbitrary_bytes(
+        raw in prop::collection::vec(any::<u8>(), 0..512),
+    ) {
+        crate::fuzz_bogazici_csv(&raw);
+    }
+
+    /// Generated valid 7-column RFC-4180 Boğaziçi CSVs parse without panicking,
+    /// preserve finite coordinates, monotonic relative timings, and bounded
+    /// segment lengths, filter segments shorter than `SHORTEST` (1.0 px), and
+    /// reshape deterministically into finite in-viewport `ClickPlan` moves.
+    #[test]
+    fn generated_valid_bogazici_csv_preserves_invariants(
+        with_header: bool,
+        seed: u64,
+        segments in prop::collection::vec(bogazici_segment_strategy(), 1..=3),
+        target_x in 0.0_f64..1280.0,
+        target_y in 0.0_f64..720.0,
+    ) {
+        let mut csv = String::new();
+        if with_header {
+            csv.push_str("Action Type,Timestamp,X,Y,Button,State,Window Name\n");
+        }
+        let mut ts = 1_700_000_000.0_f64;
+        let mut expected_usable = 0usize;
+
+        for (seg_idx, (samples, window)) in segments.iter().enumerate() {
+            if seg_idx > 0 {
+                // Break previous segment with a scroll row carrying a directional state.
+                ts += 0.05;
+                writeln!(
+                    csv,
+                    "Scroll,{ts:.6},0,0,None,ScrollDown,{}",
+                    rfc4180_quote(window)
+                )
+                .unwrap();
+                ts += 0.05;
+            }
+            let first = Point {
+                x: samples[0].0,
+                y: samples[0].1,
+            };
+            let last_sample = samples[samples.len() - 1];
+            let last = Point {
+                x: last_sample.0,
+                y: last_sample.1,
+            };
+            let first_rounded = Point {
+                x: format!("{:.3}", first.x).parse().unwrap(),
+                y: format!("{:.3}", first.y).parse().unwrap(),
+            };
+            let last_rounded = Point {
+                x: format!("{:.3}", last.x).parse().unwrap(),
+                y: format!("{:.3}", last.y).parse().unwrap(),
+            };
+            if first_rounded.distance(last_rounded) >= 1.0 {
+                expected_usable += 1;
+            }
+            let quoted_window = rfc4180_quote(window);
+            for &(x, y, dt) in samples {
+                ts += dt;
+                writeln!(csv, "Move,{ts:.6},{x:.3},{y:.3},None,Move,{quoted_window}").unwrap();
+            }
+        }
+
+        let raw_segments = parse_bogazici_csv(csv.as_bytes()).expect("valid CSV must parse");
+        prop_assert_eq!(raw_segments.len(), segments.len());
+        for seg in &raw_segments {
+            prop_assert!(seg.points.len() >= 2 && seg.points.len() <= MAX_BOGAZICI_SEGMENT_SAMPLES);
+            prop_assert_eq!(seg.points.len(), seg.timing_ms.len());
+            prop_assert!(seg.points.iter().all(|p| p.x.is_finite() && p.y.is_finite()));
+            prop_assert!(seg.timing_ms.iter().all(|t| t.is_finite() && *t >= 0.0));
+            prop_assert!(seg.timing_ms[0].abs() <= f64::EPSILON);
+            prop_assert!(seg.timing_ms.windows(2).all(|pair| pair[1] >= pair[0]));
+        }
+
+        let parsed = Recordings::parse_bogazici(&gzip_bytes(csv.as_bytes()));
+        if expected_usable == 0 {
+            prop_assert!(matches!(parsed, Err(RecordingsError::Empty)));
+        } else {
+            let recordings = parsed.expect("segments >= SHORTEST must yield Recordings");
+            prop_assert_eq!(recordings.len(), expected_usable);
+            let mut input = HumanInput::with_style(
+                Entropy::seeded(seed),
+                Arc::new(Shapes::Recorded(recordings)),
+                InputStyle::default(),
+            );
+            let target = Point {
+                x: target_x,
+                y: target_y,
+            };
+            let budget = Duration::from_millis(800);
+            let plan = input.click_plan(target, VIEWPORT, budget);
+            prop_assert!(!plan.approach.is_empty() && plan.approach.len() <= EVENTS_PER_GESTURE);
+            prop_assert_eq!(plan.approach[plan.approach.len() - 1].to, target);
+            let all_in_viewport = plan.approach.iter().all(|step| {
+                step.to.x.is_finite()
+                    && step.to.y.is_finite()
+                    && (0.0..VIEWPORT.width).contains(&step.to.x)
+                    && (0.0..VIEWPORT.height).contains(&step.to.y)
+            });
+            prop_assert!(all_in_viewport);
+            let total: Duration = plan.approach.iter().map(|s| s.after).sum::<Duration>()
+                + plan.hover_settle
+                + plan.press_dwell;
+            prop_assert!(total <= budget);
+        }
+    }
+}
+
+mod fuzz_bogazici_csv {
+    goodfetch_test_support::fuzz_replay!(crate::fuzz_bogazici_csv, "fuzz/bogazici_csv");
 }

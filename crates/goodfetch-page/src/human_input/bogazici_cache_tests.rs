@@ -96,14 +96,16 @@ impl LoopbackHttps {
         let files = Arc::new(files);
         let task_hits = Arc::clone(&hits);
         let task = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
             loop {
                 let Ok((tcp, _)) = listener.accept().await else {
                     break;
                 };
+                while connections.try_join_next().is_some() {}
                 let acceptor = acceptor.clone();
                 let files = Arc::clone(&files);
                 let hits = Arc::clone(&task_hits);
-                tokio::spawn(async move {
+                connections.spawn(async move {
                     let Ok(mut tls) = acceptor.accept(tcp).await else {
                         return;
                     };
@@ -382,7 +384,8 @@ async fn load_downloads_pinned_bogazici_over_loopback_tls_verifies_digest_and_re
     assert!(cached_file.is_file());
     std::fs::write(&cached_file, b"tampered-on-disk").unwrap();
 
-    let (live_tamper, served_tamper) = LiveRun::start_strict_replay(&env).await;
+    let env_tamper = TestEnv::new();
+    let (live_tamper, served_tamper) = LiveRun::start_strict_replay(&env_tamper).await;
     let rejected_tamper = tokio::select! {
         loaded = load_with_pins(
             &home,
@@ -404,18 +407,20 @@ async fn load_downloads_pinned_bogazici_over_loopback_tls_verifies_digest_and_re
     );
 }
 
-/// With the default unpinned `bogazici_pin()` (`archive_digest: None`),
-/// `load_with_pins` reads a self-consistent prepared Browser cache entry via
-/// `find_prepared`, merges it with locally cached/replaced Cursory into
-/// `bogazici+cursory`, and rejects a tampered prepared entry.
+/// With an unpinned Boğaziçi descriptor (`archive_digest: None` and empty
+/// sentinel tree digest), `load_with_pins` reads a self-consistent prepared
+/// Browser cache entry via `find_prepared`, merges it with locally
+/// cached/replaced Cursory into `bogazici+cursory`, and rejects a tampered
+/// prepared entry.
 #[tokio::test]
 async fn load_reads_prepared_unpinned_bogazici_via_find_prepared_and_merges_with_cursory() {
     let env = TestEnv::new();
     let (live, served) = LiveRun::start_strict_replay(&env).await;
     let home = Home::new(env.home().to_path_buf());
     let cache_root = CacheLocation::new(home.root(), None).root().to_path_buf();
-    let pin = bogazici_pin();
+    let pin = bogazici_pin_with_digest(None);
     assert_eq!(pin.archive_digest, None);
+    assert_eq!(pin.digest, Digest::of(&[]));
 
     let folder = lay_out_prepared_entry(
         &cache_root,
@@ -513,7 +518,7 @@ async fn open_and_record_strict_replay(
     env: &TestEnv,
     session: &SessionId,
 ) -> (&'static str, bool, Vec<String>, Value) {
-    let (live, served) = LiveRun::start_strict_replay(env).await;
+    let (live, mut served) = LiveRun::start_strict_replay(env).await;
     let home = Home::new(env.home().to_path_buf());
     let run_id = live.run.identity.id().to_string();
     let pinned_by = test_pinned_by();
@@ -533,9 +538,10 @@ async fn open_and_record_strict_replay(
                 .expect("read warnings");
             (plan.shapes.source_name(), plan.shapes.is_fallback(), warnings)
         } => res,
-        () = served => panic!("engine exited early"),
+        () = &mut served => panic!("engine exited early"),
     };
     drop(live);
+    served.await;
     let prov = std::fs::read_to_string(
         HomeLayout::of(env.home()).run_trace(&run_id, RUN_TRACE_PROVENANCE),
     )
@@ -593,14 +599,126 @@ async fn plan_open_and_chosen_records_provenance_and_fallback_warning_offline() 
     assert_eq!(bogazici_entry["fell_back"], json!(false));
 
     // 3. Boğaziçi + Cursory replacements present -> source="bogazici+cursory".
-    let cursory_path = replacement_path(&dataset_cache);
+    let combined_env = TestEnv::new();
+    let combined_cache = CacheLocation::new(combined_env.home(), None)
+        .root()
+        .to_path_buf();
+    let combined_bogazici_path = bogazici_replacement_path(&combined_cache);
+    std::fs::create_dir_all(combined_bogazici_path.parent().unwrap()).unwrap();
+    std::fs::write(&combined_bogazici_path, bogazici_sample_gzip()).unwrap();
+    let cursory_path = replacement_path(&combined_cache);
     std::fs::create_dir_all(cursory_path.parent().unwrap()).unwrap();
     std::fs::write(&cursory_path, cursory_vertical_gzip()).unwrap();
     let (combined_source, combined_fallback, combined_warnings, combined_entry) =
-        open_and_record_strict_replay(&dataset_env, &session).await;
+        open_and_record_strict_replay(&combined_env, &session).await;
     assert_eq!(combined_source, "bogazici+cursory");
     assert!(!combined_fallback);
     assert_eq!(combined_warnings, Vec::<String>::new());
     assert_eq!(combined_entry["source"], json!("bogazici+cursory"));
     assert_eq!(combined_entry["fell_back"], json!(false));
+}
+
+/// Regression (B3): when a pin carries `archive_digest: None` together with a
+/// non-empty pinned tree `digest` (`!= Digest::of(&[])`), `load_with_pins` must
+/// still enforce `pin.digest` via `BrowserCache::prepare` (evicting a
+/// self-consistent mismatched cache entry on a writable cache and refusing
+/// network downloads with `NoArchiveDigest`), while accepting a matching
+/// prepared entry without touching the network.
+#[tokio::test]
+async fn load_enforces_pinned_tree_digest_when_archive_digest_is_none() {
+    let actual_bytes = bogazici_sample_gzip();
+    let expected_different_bytes = gzip_bytes(
+        b"Action Type,Timestamp,X,Y,Button,State,Window Name\nMove,1.0,0,0,None,Move,W\nMove,1.1,90,45,None,Move,W\n",
+    );
+    let stand_in = LoopbackHttps::start(BTreeMap::from([(
+        format!("/{BOGAZICI_FILE}"),
+        expected_different_bytes.clone(),
+    )]))
+    .await;
+
+    let env = TestEnv::new();
+    let (live, served) = LiveRun::start(&env).await;
+    let home = Home::new(env.home().to_path_buf());
+    let cache_root = CacheLocation::new(home.root(), None).root().to_path_buf();
+
+    let mut mismatched_pin = bogazici_pin_with_digest(None);
+    mismatched_pin.url = stand_in.url(&format!("/{BOGAZICI_FILE}"));
+    mismatched_pin.digest =
+        single_file_tree_digest(BOGAZICI_FILE, Digest::of(&expected_different_bytes));
+
+    let folder = lay_out_prepared_entry(
+        &cache_root,
+        &mismatched_pin,
+        BOGAZICI_FILE,
+        &actual_bytes,
+        live.run.identity.clock().timestamp(),
+    );
+    let mut offline_cursory = cursory_pin();
+    offline_cursory.archive_digest = None;
+    let pinned_by = test_pinned_by();
+
+    let (rejected_is_none, hits_after_reject, evicted_after_reject, matched_summary, final_hits) = tokio::select! {
+        res = async {
+            let fetching = stand_in.fetching(live.run.identity.clock());
+            let rejected = load_with_pins(
+                &home,
+                &live.run.identity,
+                &pinned_by,
+                &mismatched_pin,
+                &offline_cursory,
+                fetching.clone(),
+            )
+            .await;
+            let hits_after_reject = stand_in.hits();
+            let evicted_after_reject = !folder.join("files").join(BOGAZICI_FILE).exists();
+
+            // Re-populate with matching tree digest and archive_digest: None -> accepted offline.
+            let mut matching_pin = bogazici_pin_with_digest(None);
+            matching_pin.url = stand_in.url(&format!("/{BOGAZICI_FILE}"));
+            matching_pin.digest =
+                single_file_tree_digest(BOGAZICI_FILE, Digest::of(&actual_bytes));
+            lay_out_prepared_entry(
+                &cache_root,
+                &matching_pin,
+                BOGAZICI_FILE,
+                &actual_bytes,
+                live.run.identity.clock().timestamp(),
+            );
+            let matched = load_with_pins(
+                &home,
+                &live.run.identity,
+                &pinned_by,
+                &matching_pin,
+                &offline_cursory,
+                fetching,
+            )
+            .await
+            .expect("matching cache-only pinned tree digest must load");
+            let summary = (matched.recordings.source(), matched.held.len());
+            drop(matched);
+            (
+                rejected.is_none(),
+                hits_after_reject,
+                evicted_after_reject,
+                summary,
+                stand_in.hits(),
+            )
+        } => res,
+        () = served => panic!("engine exited early"),
+    };
+
+    assert!(
+        rejected_is_none,
+        "self-consistent cache entry with wrong digest must be rejected"
+    );
+    assert_eq!(
+        hits_after_reject, 0,
+        "archive_digest: None must refuse network downloads"
+    );
+    assert!(
+        evicted_after_reject,
+        "mismatched entry must be evicted on a writable cache"
+    );
+    assert_eq!(matched_summary, (RecordingSource::Bogazici, 1));
+    assert_eq!(final_hits, 0);
 }

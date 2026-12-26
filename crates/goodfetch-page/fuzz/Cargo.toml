@@ -56,3 +56,10 @@ path = "fuzz_targets/lent_cdp_frame.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "bogazici_csv"
+path = "fuzz_targets/bogazici_csv.rs"
+test = false
+doc = false
+bench = false

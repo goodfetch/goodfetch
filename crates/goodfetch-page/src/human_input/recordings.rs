@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use goodfetch_engine::browser_cache::{
     BrowserCache, CacheLocation, CacheMode, HeldArtifact, PinnedArtifact, VerifyMode,
     single_file_tree_digest,
@@ -41,11 +41,11 @@ pub const BOGAZICI_NAME: &str = "bogazici";
 
 /// The pinned release version of the Boğaziçi University Mouse Dynamics Dataset
 /// (Mendeley Data v2, `DOI: 10.17632/w6cxr8yc7p.2`).
-pub(crate) const BOGAZICI_VERSION: &str = "v2";
+pub(super) const BOGAZICI_VERSION: &str = "v2";
 
 /// The file name of the gzip-compressed Boğaziçi trajectory CSV inside its
 /// Browser cache entry and for a user-supplied replacement.
-pub(crate) const BOGAZICI_FILE: &str = "trajectories.csv.gz";
+pub(super) const BOGAZICI_FILE: &str = "trajectories.csv.gz";
 
 /// The pinned HTTPS URL for the bounded single-file Boğaziçi trajectory bundle
 /// (ADRs 0035 and 0043). Upstream Mendeley Data v2 distributes the raw
@@ -81,8 +81,62 @@ const CLOSEST: usize = 5;
 /// The fewest pixels between a recording's ends for it to give a shape.
 const SHORTEST: f64 = 1.0;
 
+/// Maximum coordinate offset (in pixels) of any point in a recording from its
+/// starting point. Generous enough for multi-monitor setups (including
+/// negative coordinates) while preventing `(point - origin) * scale` in
+/// [`Recording::reshaped`] from overflowing `f64` into `Inf`/`NaN`.
+const MAX_RECORDING_SPAN_PX: f64 = 1_000_000.0;
+
 /// How far an inner point of a reshaped recording may shift, in pixels.
 const JITTER: f64 = 1.0;
+
+/// Returns `true` when `text` matches `Digest::from_str`'s grammar:
+/// `sha256:` followed by 64 lowercase ASCII hexadecimal digits.
+pub(super) const fn is_valid_sha256_digest(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let prefix = b"sha256:";
+    if bytes.len() != prefix.len() + 64 {
+        return false;
+    }
+    let mut index = 0;
+    while index < prefix.len() {
+        if bytes[index] != prefix[index] {
+            return false;
+        }
+        index += 1;
+    }
+    while index < bytes.len() {
+        if !matches!(bytes[index], b'0'..=b'9' | b'a'..=b'f') {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+/// Returns `true` when an optional compile-time digest environment variable is
+/// unset/empty (unpinned) or a valid `sha256:<64 lowercase hex digits>` digest.
+pub(super) const fn is_valid_optional_digest_env(value: Option<&str>) -> bool {
+    match value {
+        None => true,
+        Some(text) => text.is_empty() || is_valid_sha256_digest(text),
+    }
+}
+
+const _: () = {
+    assert!(
+        is_valid_optional_digest_env(option_env!("GOODFETCH_BOGAZICI_ARCHIVE_DIGEST")),
+        "GOODFETCH_BOGAZICI_ARCHIVE_DIGEST must be empty or `sha256:<64 lowercase hex digits>`",
+    );
+    assert!(
+        is_valid_sha256_digest(CURSORY_ARCHIVE_DIGEST),
+        "CURSORY_ARCHIVE_DIGEST must be `sha256:<64 lowercase hex digits>`",
+    );
+    assert!(
+        is_valid_sha256_digest(CURSORY_TREE_DIGEST),
+        "CURSORY_TREE_DIGEST must be `sha256:<64 lowercase hex digits>`",
+    );
+};
 
 /// The most compressed bytes read from a recordings file in the Browser cache.
 pub(super) const MAX_RECORDINGS_BYTES: u64 = 32 * 1024 * 1024;
@@ -125,8 +179,9 @@ pub fn bogazici_pin() -> PinnedArtifact {
     let parsed = option_env!("GOODFETCH_BOGAZICI_ARCHIVE_DIGEST")
         .filter(|text| !text.is_empty())
         .map(|text| {
-            text.parse::<Digest>()
-                .expect("invariant: GOODFETCH_BOGAZICI_ARCHIVE_DIGEST is a valid sha256 digest")
+            text.parse::<Digest>().expect(
+                "invariant: compile-time const assertion validated GOODFETCH_BOGAZICI_ARCHIVE_DIGEST",
+            )
         });
     bogazici_pin_with_digest(parsed)
 }
@@ -134,7 +189,7 @@ pub fn bogazici_pin() -> PinnedArtifact {
 /// Builds the Boğaziçi [`PinnedArtifact`] descriptor for a given optional
 /// compressed-archive SHA-256 digest, deriving the matching Browser cache tree
 /// digest via [`single_file_tree_digest`] when pinned.
-pub(crate) fn bogazici_pin_with_digest(archive_digest: Option<Digest>) -> PinnedArtifact {
+pub(super) fn bogazici_pin_with_digest(archive_digest: Option<Digest>) -> PinnedArtifact {
     let digest = archive_digest.map_or_else(
         || Digest::of(&[]),
         |file_digest| single_file_tree_digest(BOGAZICI_FILE, file_digest),
@@ -164,7 +219,7 @@ pub(crate) fn replacement_path(cache_root: &Path) -> PathBuf {
 
 /// Where a user places a replaceable Boğaziçi (`CC-BY-4.0`) recordings file in
 /// the Browser cache: `<cache_root>/mouse_movements/bogazici/trajectories.csv.gz`.
-pub(crate) fn bogazici_replacement_path(cache_root: &Path) -> PathBuf {
+pub(super) fn bogazici_replacement_path(cache_root: &Path) -> PathBuf {
     cache_root
         .join(ArtifactKind::MouseMovements.as_str())
         .join(BOGAZICI_NAME)
@@ -173,7 +228,7 @@ pub(crate) fn bogazici_replacement_path(cache_root: &Path) -> PathBuf {
 
 /// Which mouse-movement dataset(s) supplied a [`Recordings`] pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RecordingSource {
+pub(super) enum RecordingSource {
     /// Cursory's `LGPL-3.0-or-later` recordings alone.
     Cursory,
     /// Boğaziçi University's `CC-BY-4.0` recordings alone.
@@ -184,7 +239,7 @@ pub(crate) enum RecordingSource {
 
 impl RecordingSource {
     /// The source name recorded in Provenance.
-    pub(crate) const fn as_str(self) -> &'static str {
+    pub(super) const fn as_str(self) -> &'static str {
         match self {
             Self::Cursory => "cursory",
             Self::Bogazici => "bogazici",
@@ -228,7 +283,7 @@ pub(crate) async fn load(home: &Home, run: &RunIdentity, pinned_by: &PinnedBy) -
 
 /// Loads mouse-movement recordings using explicit dataset pins and `fetching`
 /// policy (used by [`load`] and by loopback-TLS / offline tests).
-pub(crate) async fn load_with_pins(
+pub(super) async fn load_with_pins(
     home: &Home,
     run: &RunIdentity,
     pinned_by: &PinnedBy,
@@ -326,7 +381,27 @@ async fn load_one(
     if let Some(recordings) = read_file(blocking, spec.replacement, spec.format).await {
         return Some((recordings, None));
     }
-    let held = if spec.pin.archive_digest.is_some() {
+    let unpinned = spec.pin.archive_digest.is_none() && spec.pin.digest == Digest::of(&[]);
+    let held = if unpinned {
+        match cache.find_prepared(&spec.pin.id, now).await {
+            Ok(Some(held)) => held,
+            Ok(None) => {
+                tracing::debug!(
+                    artifact = %spec.pin.id.name,
+                    "unpinned mouse-movement recordings are not prepared in the Browser cache"
+                );
+                return None;
+            }
+            Err(error) => {
+                tracing::debug!(
+                    artifact = %spec.pin.id.name,
+                    %error,
+                    "prepared mouse-movement recordings could not be verified in the Browser cache"
+                );
+                return None;
+            }
+        }
+    } else {
         match cache
             .prepare(spec.pin, pinned_by, fetching, now, &mut |_| {})
             .await
@@ -337,19 +412,6 @@ async fn load_one(
                     artifact = %spec.pin.id.name,
                     %error,
                     "mouse-movement recordings are not available in the Browser cache"
-                );
-                return None;
-            }
-        }
-    } else {
-        match cache.find_prepared(&spec.pin.id, now).await {
-            Ok(Some(held)) => held,
-            Ok(None) => return None,
-            Err(error) => {
-                tracing::debug!(
-                    artifact = %spec.pin.id.name,
-                    %error,
-                    "prepared mouse-movement recordings could not be verified in the Browser cache"
                 );
                 return None;
             }
@@ -456,17 +518,25 @@ struct Recorded {
     timing: Vec<f64>,
 }
 
-/// Decompresses a gzip-compressed recordings archive up to
-/// [`MAX_DECOMPRESSED_BYTES`], refusing gzip bombs before exhausting memory.
+/// Decompresses a (single- or multi-member) gzip-compressed recordings archive
+/// up to [`MAX_DECOMPRESSED_BYTES`], refusing gzip bombs before exhausting
+/// memory.
 fn decompress(compressed: &[u8]) -> Result<Vec<u8>, RecordingsError> {
     let mut text = Vec::new();
-    GzDecoder::new(compressed)
+    MultiGzDecoder::new(compressed)
         .take(MAX_DECOMPRESSED_BYTES + 1)
         .read_to_end(&mut text)?;
     if text.len() as u64 > MAX_DECOMPRESSED_BYTES {
         return Err(RecordingsError::TooLarge);
     }
     Ok(text)
+}
+
+/// Fuzz target entry point for the Boğaziçi mouse trajectory CSV and gzip
+/// decoder (ADR 0067; #5008).
+pub fn fuzz_bogazici_csv(data: &[u8]) {
+    let _ = Recordings::parse_bogazici_csv(data);
+    let _ = Recordings::parse_bogazici(data);
 }
 
 impl Recordings {
@@ -486,13 +556,11 @@ impl Recordings {
         })
     }
 
-    /// Parses gzip-compressed Boğaziçi University Mouse Dynamics Dataset CSV
-    /// trajectories (PMC8141654 Table 1, 7 columns: `Action Type, Timestamp,
-    /// X, Y, Button, State, Window Name`, headered or headerless) into
-    /// segmented [`Recordings`].
-    pub(crate) fn parse_bogazici(compressed: &[u8]) -> Result<Self, RecordingsError> {
-        let raw = decompress(compressed)?;
-        let segments = super::bogazici::parse_bogazici_csv(&raw)?;
+    /// Parses raw UTF-8 Boğaziçi University Mouse Dynamics Dataset CSV
+    /// trajectories (PMC8141654 Table 1, 7 columns, headered or headerless)
+    /// into segmented [`Recordings`].
+    pub(super) fn parse_bogazici_csv(raw: &[u8]) -> Result<Self, RecordingsError> {
+        let segments = super::bogazici::parse_bogazici_csv(raw)?;
         let recordings: Vec<Recording> = segments
             .into_iter()
             .filter_map(|segment| Recording::from_samples(segment.points, &segment.timing_ms))
@@ -506,8 +574,17 @@ impl Recordings {
         })
     }
 
+    /// Parses gzip-compressed Boğaziçi University Mouse Dynamics Dataset CSV
+    /// trajectories (PMC8141654 Table 1, 7 columns: `Action Type, Timestamp,
+    /// X, Y, Button, State, Window Name`, headered or headerless) into
+    /// segmented [`Recordings`].
+    pub(super) fn parse_bogazici(compressed: &[u8]) -> Result<Self, RecordingsError> {
+        let raw = decompress(compressed)?;
+        Self::parse_bogazici_csv(&raw)
+    }
+
     /// Merges two [`Recordings`] pools into one selection pool.
-    pub(crate) fn merge(mut self, other: Self) -> Self {
+    pub(super) fn merge(mut self, other: Self) -> Self {
         let source = if self.source == other.source {
             self.source
         } else {
@@ -521,7 +598,7 @@ impl Recordings {
     }
 
     /// Which dataset(s) supplied this pool.
-    pub(crate) const fn source(&self) -> RecordingSource {
+    pub(super) const fn source(&self) -> RecordingSource {
         self.source
     }
 
@@ -574,15 +651,20 @@ impl Recording {
         }
         let (first, last) = (points[0], points[points.len() - 1]);
         let length = first.distance(last);
-        let finite_offsets = points
-            .iter()
-            .all(|point| (point.x - first.x).is_finite() && (point.y - first.y).is_finite());
+        let bounded_offsets = points.iter().all(|point| {
+            let dx = point.x - first.x;
+            let dy = point.y - first.y;
+            dx.is_finite()
+                && dy.is_finite()
+                && dx.abs() <= MAX_RECORDING_SPAN_PX
+                && dy.abs() <= MAX_RECORDING_SPAN_PX
+        });
         let start = raw_timing[0];
         let timing: Vec<f64> = raw_timing.iter().map(|at| at - start).collect();
         let ordered = timing.windows(2).all(|pair| pair[1] >= pair[0]);
         (length.is_finite()
             && length >= SHORTEST
-            && finite_offsets
+            && bounded_offsets
             && ordered
             && timing.iter().all(|at| at.is_finite()))
         .then(|| Self {
@@ -630,11 +712,22 @@ impl Recording {
                     )
                 };
                 let before = self.timing[index - 1];
+                let (x, y) = (
+                    from.x + dx * cos - dy * sin + jx,
+                    from.y + dx * sin + dy * cos + jy,
+                );
+                let to = if x.is_finite() && y.is_finite() {
+                    Point { x, y }
+                } else {
+                    let progress = f64::from(u32::try_from(index).unwrap_or(u32::MAX))
+                        / f64::from(u32::try_from(last).unwrap_or(u32::MAX).max(1));
+                    Point {
+                        x: from.x + angle.cos() * length * progress,
+                        y: from.y + angle.sin() * length * progress,
+                    }
+                };
                 Move {
-                    to: Point {
-                        x: from.x + dx * cos - dy * sin + jx,
-                        y: from.y + dx * sin + dy * cos + jy,
-                    },
+                    to,
                     after: millis((at - before) * stretch),
                 }
             })

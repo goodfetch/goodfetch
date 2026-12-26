@@ -619,16 +619,24 @@ The dated collection of Filter lists, the rules that recognise and answer Consen
 _Avoid_: rule set, list bundle
 
 **Live view**:
-A Session's browser shown to a person while it works, through a channel of the protocol that the published viewer component or another Client shows, or in the real window on the person's own desktop; that person can take control of it during a Human pause.
+A **Session**'s browser shown to a person while it works, through a channel of the protocol that the published viewer component or another **Client** shows, or in the real window on the person's own desktop, which that person can take control of during a **Human pause**, or at any time in an **Attended Session**.
 _Avoid_: screencast, stream, remote desktop
 
 **Control lock**:
-The hold one person takes on a Session in the Live view during a Human pause, so that only that person sends input to it while any number of others watch.
+The hold one person takes on a **Session** during a **Human pause** or at any time in an **Attended Session**, so that only that person sends input to it while any number of others watch.
 _Avoid_: takeover (for the lock), mutex, driver seat
 
 **Live view grant**:
 A short-lived token by which a page of a developer's own opens one Session's Live view, to watch or to act, from the origins it names; its holder is not a person.
 _Avoid_: share link, embed token, live URL
+
+**Attended Session**:
+A **Session** in which a person may take control at any time while **Automation calls** run only while nobody holds the **Control lock**, stopping cleanly if a person takes control.
+_Avoid_: interactive session, shared session, co-browsing session
+
+**Automation call**:
+A **Gesture**, an AI verb or an **Agent**'s task sent to a **Session**'s **Page** by a **Client** or by the **Engine** on a Client's behalf.
+_Avoid_: agent call, bot action, automated step
 
 **Run trace**:
 The recording of what a run's Sessions did, such as their screens, page snapshots and network traffic, kept so a person can replay it.

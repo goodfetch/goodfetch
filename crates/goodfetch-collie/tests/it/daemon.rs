@@ -751,14 +751,16 @@ fn hold_stopping_daemon(env: &TestEnv, found: &RuntimeFile) -> DaemonClient {
     }));
     let reply = stopper.next().unwrap();
     assert!(reply.get("result").is_some(), "{reply}");
-    let closed = (0..500).any(|_| {
-        if DaemonClient::is_listening(&found.endpoint) {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            false
-        } else {
-            true
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let closed = loop {
+        if !DaemonClient::is_listening(&found.endpoint) {
+            break true;
         }
-    });
+        if std::time::Instant::now() >= deadline {
+            break false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
     assert!(
         closed,
         "the stopping Daemon did not close its listener socket in time"

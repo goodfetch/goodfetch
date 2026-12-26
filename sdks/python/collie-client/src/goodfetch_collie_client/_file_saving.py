@@ -30,7 +30,7 @@ import sys
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, BinaryIO, NoReturn, Protocol, cast
+from typing import TYPE_CHECKING, BinaryIO, Literal, NoReturn, cast
 
 import anyio
 import anyio.to_thread
@@ -43,10 +43,9 @@ from goodfetch_collie_client.generated.errors import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterable, Awaitable, Callable, Iterator, Mapping
+    from collections.abc import AsyncIterable, Iterator, Mapping
 
     from goodfetch_collie_client.connection import ClientConnection
-    from goodfetch_collie_client.goodfetch_error import GoodfetchError
 
 CHUNKS_AHEAD = 16
 """How many `$/chunk` notifications the engine may send ahead of those written."""
@@ -55,6 +54,8 @@ BASE64_DECODE_SLICE_CHARS = 64 * 1024
 """Maximum base64 characters decoded per incremental write slice (48 KiB raw)."""
 
 _NON_BASE64 = re.compile(r"[^A-Za-z0-9+/=]+")
+
+_SaveKind = Literal["file", "folder"]
 
 _PATH_REASONS = frozenset(
     {
@@ -221,10 +222,10 @@ def _check_save_path(text: str) -> str | None:
     return None
 
 
-def _assert_save_path(given: str, call: str) -> None:
+def _assert_save_path(kind: _SaveKind, given: str, call: str) -> None:
     issue = _check_save_path(given)
     if issue is not None:
-        _raise(_Failure("invalid_filename", None, issue, None), given, call)
+        _raise(kind, _Failure("invalid_filename", None, issue, None), given, call)
 
 
 def _check_relative_path(rel_path: str) -> str | None:
@@ -276,34 +277,39 @@ def _failure_of(error: OSError, doing: str) -> _Failure:
     return _Failure(reason, os_code, f"could not {doing}: {error}", error)
 
 
-def _path_fix(call: str, reason: str) -> str:
-    fixes = {
-        "is_a_directory": f"Give `{call}` a file name, not a folder.",
-        "not_a_directory": (
-            f"Give `{call}` a path whose parent folders are folders, not files."
-        ),
-        "invalid_filename": f"Give `{call}` a file name this filesystem accepts.",
-        "file_too_large": (
-            f"Give `{call}` a path on a filesystem that holds a file this size."
-        ),
-    }
-    return fixes.get(reason, f"Give `{call}` a path in a folder this user can write.")
+def _path_fix(kind: _SaveKind, call: str, reason: str) -> str:
+    if reason == "invalid_filename":
+        return f"Give `{call}` a {kind} name this filesystem accepts."
+    if reason == "file_too_large":
+        return f"Give `{call}` a path on a filesystem that holds a {kind} this size."
+    if kind == "folder":
+        if reason == "not_a_directory":
+            return (
+                f"Give `{call}` a folder path whose target and parent folders are "
+                "folders, not files or links."
+            )
+        return f"Give `{call}` a folder path in a parent folder this user can write."
+    if reason == "is_a_directory":
+        return f"Give `{call}` a file name, not a folder."
+    if reason == "not_a_directory":
+        return f"Give `{call}` a path whose parent folders are folders, not files."
+    return f"Give `{call}` a path in a folder this user can write."
 
 
-def _error_of(failure: _Failure, path: str, call: str) -> GoodfetchError:
+def _raise(kind: _SaveKind, failure: _Failure, path: str, call: str) -> NoReturn:
     if failure.reason in _PATH_REASONS:
-        return PathNotWritableError(
+        raise PathNotWritableError(
             f"The path `{path}` cannot be written ({failure.message}); "
             "nothing was written there.",
-            fix=_path_fix(call, failure.reason),
+            fix=_path_fix(kind, call, failure.reason),
             details={
                 "reason": failure.reason,
                 "os_code": failure.os_code,
                 "path": path,
             },
-        )
-    return FileWriteFailedError(
-        f"The file could not be written at `{path}` ({failure.message}); "
+        ) from failure.cause
+    raise FileWriteFailedError(
+        f"The {kind} could not be written at `{path}` ({failure.message}); "
         "the path holds what it held before.",
         fix=f"Free space where `{path}` is, then call `{call}` again.",
         details={
@@ -312,18 +318,21 @@ def _error_of(failure: _Failure, path: str, call: str) -> GoodfetchError:
             "path": path,
             "side": "program",
         },
-    )
+    ) from failure.cause
 
 
-def _replaced_error_of(failure: _Failure, path: str, call: str) -> FileWriteFailedError:
+def _replaced_error_of(
+    kind: _SaveKind, failure: _Failure, path: str, call: str
+) -> FileWriteFailedError:
     """Error for a folder-sync failure after rename already replaced `path` (ADR 0116).
 
     Always raises nonretryable `file_write_failed` with `side: "program"`,
     `replaced: True`, and `durability: "uncertain"`, bypassing `_PATH_REASONS`
     even on `EACCES`.
     """
+    parent = "parent folder" if kind == "folder" else "folder"
     return FileWriteFailedError(
-        f"The file replaced `{path}`, but synchronizing its folder failed "
+        f"The {kind} replaced `{path}`, but synchronizing its {parent} failed "
         f"({failure.message}); survival of a power cut is not confirmed, and "
         "a later writer may have changed that path since.",
         fix=f"Inspect `{path}` or issue an explicit new `{call}` call.",
@@ -351,70 +360,6 @@ def is_unsupported_dir_sync_errno(errnum: int | None) -> bool:
     return errnum is not None and errnum in _UNSUPPORTED_DIR_SYNC_ERRNOS
 
 
-def _raise(failure: _Failure, path: str, call: str) -> NoReturn:
-    raise _error_of(failure, path, call) from failure.cause
-
-
-def _folder_path_fix(call: str, reason: str) -> str:
-    fixes = {
-        "not_a_directory": (
-            f"Give `{call}` a folder path whose target and parent folders are "
-            "folders, not files or links."
-        ),
-        "invalid_filename": f"Give `{call}` a folder name this filesystem accepts.",
-        "file_too_large": (
-            f"Give `{call}` a path on a filesystem that holds a folder this size."
-        ),
-    }
-    return fixes.get(
-        reason, f"Give `{call}` a folder path in a parent folder this user can write."
-    )
-
-
-def _folder_error_of(failure: _Failure, path: str, call: str) -> GoodfetchError:
-    if failure.reason in _PATH_REASONS:
-        return PathNotWritableError(
-            f"The path `{path}` cannot be written ({failure.message}); "
-            "nothing was written there.",
-            fix=_folder_path_fix(call, failure.reason),
-            details={
-                "reason": failure.reason,
-                "os_code": failure.os_code,
-                "path": path,
-            },
-        )
-    return FileWriteFailedError(
-        f"The folder could not be written at `{path}` ({failure.message}); "
-        "the path holds what it held before.",
-        fix=f"Free space where `{path}` is, then call `{call}` again.",
-        details={
-            "reason": failure.reason,
-            "os_code": failure.os_code,
-            "path": path,
-            "side": "program",
-        },
-    )
-
-
-def _folder_replaced_error_of(
-    failure: _Failure, path: str, call: str
-) -> FileWriteFailedError:
-    return FileWriteFailedError(
-        f"The folder replaced `{path}`, but synchronizing its parent folder failed "
-        f"({failure.message}); survival of a power cut is not confirmed, and "
-        "a later writer may have changed that path since.",
-        fix=f"Inspect `{path}` or issue an explicit new `{call}` call.",
-        details={
-            "reason": failure.reason,
-            "os_code": failure.os_code,
-            "path": path,
-            "side": "program",
-            "replaced": True,
-            "durability": "uncertain",
-        },
-    )
-
-
 def _invalid_bundle_error(message: str, path: str, call: str) -> FileWriteFailedError:
     return FileWriteFailedError(
         f"The static folder bundle could not be read ({message}); "
@@ -427,16 +372,6 @@ def _invalid_bundle_error(message: str, path: str, call: str) -> FileWriteFailed
             "side": "engine",
         },
     )
-
-
-def _raise_folder(failure: _Failure, path: str, call: str) -> NoReturn:
-    raise _folder_error_of(failure, path, call) from failure.cause
-
-
-def _assert_folder_save_path(given: str, call: str) -> None:
-    issue = _check_save_path(given)
-    if issue is not None:
-        _raise_folder(_Failure("invalid_filename", None, issue, None), given, call)
 
 
 def _unix_code(name: str) -> str | None:
@@ -516,16 +451,18 @@ class FileSaving:
 
     @classmethod
     def _create(cls, given: str, call: str) -> FileSaving:
-        _assert_save_path(given, call)
+        _assert_save_path("file", given, call)
         target = Path(given).absolute()
         if not target.name or given.endswith(("/", os.sep)):
             _raise(
+                "file",
                 _Failure("invalid_filename", None, f"`{given}` names no file", None),
                 given,
                 call,
             )
         if target.is_dir():
             _raise(
+                "file",
                 _Failure(
                     "is_a_directory",
                     _unix_code("EISDIR"),
@@ -540,6 +477,7 @@ class FileSaving:
             folder.mkdir(parents=True, exist_ok=True)
         except FileExistsError as error:
             _raise(
+                "file",
                 _Failure(
                     "not_a_directory",
                     _unix_code("ENOTDIR"),
@@ -550,18 +488,18 @@ class FileSaving:
                 call,
             )
         except OSError as error:
-            _raise(_failure_of(error, "make its folder"), given, call)
+            _raise("file", _failure_of(error, "make its folder"), given, call)
         partial = folder / f".{target.name}.{secrets.token_hex(6)}.partial"
         try:
             file = partial.open("xb")
         except OSError as error:
-            _raise(_failure_of(error, "create the temporary file"), given, call)
+            _raise("file", _failure_of(error, "create the temporary file"), given, call)
         saving = cls(given, target, partial, file, call)
         try:
             _set_hidden(partial, hidden=True)
         except OSError as error:
             saving._abort()
-            _raise(_failure_of(error, "hide the temporary file"), given, call)
+            _raise("file", _failure_of(error, "hide the temporary file"), given, call)
         return saving
 
     async def write(self, data: bytes) -> None:
@@ -585,7 +523,9 @@ class FileSaving:
             # Flushed per part, so a full storage fails this write, not the finish.
             self._file.flush()
         except OSError as error:
-            _raise(_failure_of(error, "write the file"), self._given, self._call)
+            _raise(
+                "file", _failure_of(error, "write the file"), self._given, self._call
+            )
 
     async def write_base64(self, encoded: str) -> None:
         """Decodes `encoded` in bounded slices on a worker thread and writes them.
@@ -612,7 +552,9 @@ class FileSaving:
             # Flushed per part, so a full storage fails this write, not the finish.
             self._file.flush()
         except OSError as error:
-            _raise(_failure_of(error, "write the file"), self._given, self._call)
+            _raise(
+                "file", _failure_of(error, "write the file"), self._given, self._call
+            )
 
     async def finish(self) -> None:
         """Syncs the file, then renames it over the path and syncs its folder.
@@ -643,13 +585,13 @@ class FileSaving:
             doing = "rename it over the path"
             self._partial.replace(self._target)
         except OSError as error:
-            _raise(_failure_of(error, doing), self._given, self._call)
+            _raise("file", _failure_of(error, doing), self._given, self._call)
         self._installed = True
         try:
             sync_folder(self._target.parent)
         except OSError as error:
             raise _replaced_error_of(
-                _failure_of(error, "sync the folder"), self._given, self._call
+                "file", _failure_of(error, "sync the folder"), self._given, self._call
             ) from error
 
     async def abort(self) -> None:
@@ -683,9 +625,10 @@ def _reject_non_directory_target(target: Path, given: str, call: str) -> bool:
     except FileNotFoundError:
         return False
     except OSError as error:
-        _raise_folder(_failure_of(error, "inspect the target folder"), given, call)
+        _raise("folder", _failure_of(error, "inspect the target folder"), given, call)
     if stat.S_ISLNK(info.st_mode):
-        _raise_folder(
+        _raise(
+            "folder",
             _Failure(
                 "not_a_directory",
                 _unix_code("ENOTDIR"),
@@ -696,7 +639,8 @@ def _reject_non_directory_target(target: Path, given: str, call: str) -> bool:
             call,
         )
     if not stat.S_ISDIR(info.st_mode):
-        _raise_folder(
+        _raise(
+            "folder",
             _Failure(
                 "not_a_directory",
                 _unix_code("ENOTDIR"),
@@ -739,10 +683,11 @@ class FolderSaving:
 
     @classmethod
     def _create(cls, given: str, call: str) -> FolderSaving:
-        _assert_folder_save_path(given, call)
+        _assert_save_path("folder", given, call)
         target = Path(given).absolute()
         if not target.name or given.endswith(("/", os.sep)):
-            _raise_folder(
+            _raise(
+                "folder",
                 _Failure("invalid_filename", None, f"`{given}` names no folder", None),
                 given,
                 call,
@@ -752,7 +697,8 @@ class FolderSaving:
         try:
             folder.mkdir(parents=True, exist_ok=True)
         except FileExistsError as error:
-            _raise_folder(
+            _raise(
+                "folder",
                 _Failure(
                     "not_a_directory",
                     _unix_code("ENOTDIR"),
@@ -763,18 +709,20 @@ class FolderSaving:
                 call,
             )
         except OSError as error:
-            _raise_folder(_failure_of(error, "make the parent folder"), given, call)
+            _raise("folder", _failure_of(error, "make the parent folder"), given, call)
         partial = folder / f".{target.name}.{secrets.token_hex(6)}.partial"
         try:
             partial.mkdir()
         except OSError as error:
-            _raise_folder(_failure_of(error, "create the staging folder"), given, call)
+            _raise(
+                "folder", _failure_of(error, "create the staging folder"), given, call
+            )
         saving = cls(given, target, partial, call)
         try:
             _set_hidden(partial, hidden=True)
         except OSError as error:
             saving._abort()
-            _raise_folder(_failure_of(error, "hide the staging folder"), given, call)
+            _raise("folder", _failure_of(error, "hide the staging folder"), given, call)
         return saving
 
     async def write(self, data: bytes) -> None:
@@ -814,7 +762,8 @@ class FolderSaving:
                     entry.write(view[offset : offset + take])
                     entry.flush()
                 except OSError as error:
-                    _raise_folder(
+                    _raise(
+                        "folder",
                         _failure_of(error, "write a staged file"),
                         self._given,
                         self._call,
@@ -876,7 +825,8 @@ class FolderSaving:
                 ) from error
             issue = _check_relative_path(rel_path)
             if issue is not None:
-                _raise_folder(
+                _raise(
+                    "folder",
                     _Failure(
                         "invalid_filename",
                         None,
@@ -911,7 +861,8 @@ class FolderSaving:
             try:
                 (self._partial / parent).mkdir(parents=True, exist_ok=True)
             except OSError as error:
-                _raise_folder(
+                _raise(
+                    "folder",
                     _failure_of(error, "create a staged subfolder"),
                     self._given,
                     self._call,
@@ -919,8 +870,11 @@ class FolderSaving:
         try:
             self._entry_file = (self._partial / rel).open("xb")
         except OSError as error:
-            _raise_folder(
-                _failure_of(error, "create a staged file"), self._given, self._call
+            _raise(
+                "folder",
+                _failure_of(error, "create a staged file"),
+                self._given,
+                self._call,
             )
 
     def _close_entry_file(self) -> None:
@@ -935,14 +889,20 @@ class FolderSaving:
             # Staged file sync already failed; the outer sync error is raised next.
             with contextlib.suppress(OSError):
                 entry.close()
-            _raise_folder(
-                _failure_of(error, "sync a staged file"), self._given, self._call
+            _raise(
+                "folder",
+                _failure_of(error, "sync a staged file"),
+                self._given,
+                self._call,
             )
         try:
             entry.close()
         except OSError as error:
-            _raise_folder(
-                _failure_of(error, "close a staged file"), self._given, self._call
+            _raise(
+                "folder",
+                _failure_of(error, "close a staged file"),
+                self._given,
+                self._call,
             )
 
     async def finish(self) -> None:
@@ -969,7 +929,8 @@ class FolderSaving:
             sync_folder(self._partial)
             _set_hidden(self._partial, hidden=False)
         except OSError as error:
-            _raise_folder(
+            _raise(
+                "folder",
                 _failure_of(error, "sync the staging folder"),
                 self._given,
                 self._call,
@@ -981,7 +942,8 @@ class FolderSaving:
         try:
             sync_folder(self._target.parent)
         except OSError as error:
-            raise _folder_replaced_error_of(
+            raise _replaced_error_of(
+                "folder",
                 _failure_of(error, "sync the parent folder"),
                 self._given,
                 self._call,
@@ -995,7 +957,8 @@ class FolderSaving:
                 return
             except OSError as error:
                 if error.errno not in {errno.ENOTEMPTY, errno.EEXIST}:
-                    _raise_folder(
+                    _raise(
+                        "folder",
                         _failure_of(error, "switch the staged folder into place"),
                         self._given,
                         self._call,
@@ -1010,7 +973,8 @@ class FolderSaving:
         except FileNotFoundError:
             moved_old = False
         except OSError as error:
-            _raise_folder(
+            _raise(
+                "folder",
                 _failure_of(error, "move the previous folder aside"),
                 self._given,
                 self._call,
@@ -1022,7 +986,8 @@ class FolderSaving:
                 # Best-effort rollback on switch failure; switch error is raised next.
                 with contextlib.suppress(OSError):
                     os.rename(old_path, self._target)
-            _raise_folder(
+            _raise(
+                "folder",
                 _failure_of(error, "switch the staged folder into place"),
                 self._given,
                 self._call,
@@ -1049,12 +1014,6 @@ class FolderSaving:
             with contextlib.suppress(OSError):
                 entry.close()
         shutil.rmtree(self._partial, ignore_errors=True)
-
-
-class _SaveSink(Protocol):
-    async def write_base64(self, encoded: str) -> None: ...
-    async def finish(self) -> None: ...
-    async def abort(self) -> None: ...
 
 
 async def write_file_whole(
@@ -1172,16 +1131,7 @@ async def save_file(
         FileWriteFailedError: From the engine's write or this one's.
         EngineOutputInvalidError: The engine sent more chunks than credited.
     """
-    given = os.fspath(path)
-    _assert_save_path(given, call)
-    return await _save_stream(
-        connection,
-        method,
-        params,
-        given,
-        call=call,
-        create_sink=lambda: FileSaving.create(path, call=call),
-    )
+    return await _save_stream(connection, method, params, path, call=call, kind="file")
 
 
 async def save_folder(
@@ -1199,15 +1149,8 @@ async def save_folder(
     bundle in `$/chunk` notifications under `$/credit` for `FolderSaving` to
     unpack and switch atomically.
     """
-    given = os.fspath(path)
-    _assert_folder_save_path(given, call)
     return await _save_stream(
-        connection,
-        method,
-        params,
-        given,
-        call=call,
-        create_sink=lambda: FolderSaving.create(path, call=call),
+        connection, method, params, path, call=call, kind="folder"
     )
 
 
@@ -1215,11 +1158,14 @@ async def _save_stream(
     connection: ClientConnection,
     method: str,
     params: Mapping[str, object],
-    given: str,
+    path: str | os.PathLike[str],
     *,
     call: str,
-    create_sink: Callable[[], Awaitable[_SaveSink]],
+    kind: _SaveKind,
 ) -> object:
+    given = os.fspath(path)
+    _assert_save_path(kind, given, call)
+    sink = FileSaving if kind == "file" else FolderSaving
     local = connection.engine.kind == "attached"
     sent_params: dict[str, object] = dict(params)
     if local:
@@ -1228,7 +1174,7 @@ async def _save_stream(
     send, receive = anyio.create_memory_object_stream[str](max_buffer_size=CHUNKS_AHEAD)
     call_id: list[int] = []
     call_sent = anyio.Event()
-    saving: _SaveSink | None = None
+    saving: FileSaving | FolderSaving | None = None
     overflow_error: EngineOutputInvalidError | None = None
 
     def notified(notification: str, chunk: object) -> None:
@@ -1265,7 +1211,7 @@ async def _save_stream(
             async for encoded in receive:
                 if overflow_error is not None:
                     raise overflow_error
-                saving = saving or await create_sink()
+                saving = saving or await sink.create(path, call=call)
                 await saving.write_base64(encoded)
                 await grant(1)
         if overflow_error is not None:
@@ -1293,7 +1239,7 @@ async def _save_stream(
             if saving is not None:
                 await saving.abort()
             return result
-        saving = saving or await create_sink()
+        saving = saving or await sink.create(path, call=call)
     except BaseException:
         if saving is not None:
             await saving.abort()

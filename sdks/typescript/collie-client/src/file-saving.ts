@@ -28,6 +28,8 @@ export interface FileWriteOptions {
   readonly signal?: AbortSignal | undefined;
 }
 
+type SaveKind = "file" | "folder";
+
 /** The reasons ADR 0116 gives `path_not_writable`; every other one is the storage's. */
 const PATH_REASONS: ReadonlySet<string> = new Set([
   "permission_denied",
@@ -83,35 +85,42 @@ function failureOf(error: unknown, doing: string): Failure {
 }
 
 /** What to change in the path argument of `call`, for `reason`. */
-function pathFix(call: string, reason: string): string {
-  switch (reason) {
-    case "is_a_directory":
-      return `Give \`${call}\` a file name, not a folder.`;
-    case "not_a_directory":
-      return `Give \`${call}\` a path whose parent folders are folders, not files.`;
-    case "invalid_filename":
-      return `Give \`${call}\` a file name this filesystem accepts.`;
-    case "file_too_large":
-      return `Give \`${call}\` a path on a filesystem that holds a file this size.`;
-    default:
-      return `Give \`${call}\` a path in a folder this user can write.`;
+function pathFix(kind: SaveKind, call: string, reason: string): string {
+  if (reason === "invalid_filename") {
+    return `Give \`${call}\` a ${kind} name this filesystem accepts.`;
   }
+  if (reason === "file_too_large") {
+    return `Give \`${call}\` a path on a filesystem that holds a ${kind} this size.`;
+  }
+  if (kind === "folder") {
+    if (reason === "not_a_directory") {
+      return `Give \`${call}\` a folder path whose target and parent folders are folders, not files or links.`;
+    }
+    return `Give \`${call}\` a folder path in a parent folder this user can write.`;
+  }
+  if (reason === "is_a_directory") {
+    return `Give \`${call}\` a file name, not a folder.`;
+  }
+  if (reason === "not_a_directory") {
+    return `Give \`${call}\` a path whose parent folders are folders, not files.`;
+  }
+  return `Give \`${call}\` a path in a folder this user can write.`;
 }
 
 /** The error the program sees for `failure` at `path`, the path as given. */
-function errorOf(failure: Failure, path: string, call: string): Error {
+function errorOf(kind: SaveKind, failure: Failure, path: string, call: string): Error {
   if (PATH_REASONS.has(failure.reason)) {
     return new PathNotWritableError(
       `The path \`${path}\` cannot be written (${failure.message}); nothing was written there.`,
       {
-        fix: pathFix(call, failure.reason),
+        fix: pathFix(kind, call, failure.reason),
         details: { reason: failure.reason, os_code: failure.osCode, path },
         cause: failure.cause,
       },
     );
   }
   return new FileWriteFailedError(
-    `The file could not be written at \`${path}\` (${failure.message}); the path holds what it held before.`,
+    `The ${kind} could not be written at \`${path}\` (${failure.message}); the path holds what it held before.`,
     {
       fix: `Free space where \`${path}\` is, then call \`${call}\` again.`,
       details: { reason: failure.reason, os_code: failure.osCode, path, side: "program" },
@@ -126,64 +135,15 @@ function errorOf(failure: Failure, path: string, call: string): Error {
  * `replaced: true`, and `durability: "uncertain"`, bypassing `PATH_REASONS`
  * even on `EACCES`.
  */
-function replacedErrorOf(failure: Failure, path: string, call: string): FileWriteFailedError {
+function replacedErrorOf(
+  kind: SaveKind,
+  failure: Failure,
+  path: string,
+  call: string,
+): FileWriteFailedError {
+  const parent = kind === "folder" ? "parent folder" : "folder";
   return new FileWriteFailedError(
-    `The file replaced \`${path}\`, but synchronizing its folder failed (${failure.message}); survival of a power cut is not confirmed, and a later writer may have changed that path since.`,
-    {
-      fix: `Inspect \`${path}\` or issue an explicit new \`${call}\` call.`,
-      details: {
-        reason: failure.reason,
-        os_code: failure.osCode,
-        path,
-        side: "program",
-        replaced: true,
-        durability: "uncertain",
-      },
-      cause: failure.cause,
-    },
-  );
-}
-
-/** What to change in a folder path argument of `call`, for `reason`. */
-function folderPathFix(call: string, reason: string): string {
-  switch (reason) {
-    case "not_a_directory":
-      return `Give \`${call}\` a folder path whose target and parent folders are folders, not files or links.`;
-    case "invalid_filename":
-      return `Give \`${call}\` a folder name this filesystem accepts.`;
-    case "file_too_large":
-      return `Give \`${call}\` a path on a filesystem that holds a folder this size.`;
-    default:
-      return `Give \`${call}\` a folder path in a parent folder this user can write.`;
-  }
-}
-
-/** The error the program sees for a folder write `failure` at `path`, as given. */
-function folderErrorOf(failure: Failure, path: string, call: string): Error {
-  if (PATH_REASONS.has(failure.reason)) {
-    return new PathNotWritableError(
-      `The path \`${path}\` cannot be written (${failure.message}); nothing was written there.`,
-      {
-        fix: folderPathFix(call, failure.reason),
-        details: { reason: failure.reason, os_code: failure.osCode, path },
-        cause: failure.cause,
-      },
-    );
-  }
-  return new FileWriteFailedError(
-    `The folder could not be written at \`${path}\` (${failure.message}); the path holds what it held before.`,
-    {
-      fix: `Free space where \`${path}\` is, then call \`${call}\` again.`,
-      details: { reason: failure.reason, os_code: failure.osCode, path, side: "program" },
-      cause: failure.cause,
-    },
-  );
-}
-
-/** Post-switch parent-folder sync failure for a folder save (ADR 0116). */
-function folderReplacedErrorOf(failure: Failure, path: string, call: string): FileWriteFailedError {
-  return new FileWriteFailedError(
-    `The folder replaced \`${path}\`, but synchronizing its parent folder failed (${failure.message}); survival of a power cut is not confirmed, and a later writer may have changed that path since.`,
+    `The ${kind} replaced \`${path}\`, but synchronizing its ${parent} failed (${failure.message}); survival of a power cut is not confirmed, and a later writer may have changed that path since.`,
     {
       fix: `Inspect \`${path}\` or issue an explicit new \`${call}\` call.`,
       details: {
@@ -386,18 +346,10 @@ function checkSavePath(path: string): string | undefined {
 }
 
 /** Throws `PathNotWritableError` when `path` fails portable save-path validation. */
-function assertSavePath(path: string, call: string): void {
+function assertSavePath(kind: SaveKind, path: string, call: string): void {
   const issue = checkSavePath(path);
   if (issue !== undefined) {
-    throw errorOf(found("invalid_filename", null, issue), path, call);
-  }
-}
-
-/** Throws folder-worded `PathNotWritableError` when `path` fails portable save-path validation. */
-function assertFolderSavePath(path: string, call: string): void {
-  const issue = checkSavePath(path);
-  if (issue !== undefined) {
-    throw folderErrorOf(found("invalid_filename", null, issue), path, call);
+    throw errorOf(kind, found("invalid_filename", null, issue), path, call);
   }
 }
 
@@ -472,7 +424,8 @@ async function rejectNonDirectoryTarget(
   try {
     const info = await lstat(target);
     if (info.isSymbolicLink()) {
-      throw folderErrorOf(
+      throw errorOf(
+        "folder",
         found(
           "not_a_directory",
           unixCode("ENOTDIR"),
@@ -483,7 +436,8 @@ async function rejectNonDirectoryTarget(
       );
     }
     if (!info.isDirectory()) {
-      throw folderErrorOf(
+      throw errorOf(
+        "folder",
         found("not_a_directory", unixCode("ENOTDIR"), `\`${given}\` is a file, not a folder`),
         given,
         call,
@@ -497,7 +451,7 @@ async function rejectNonDirectoryTarget(
     if (codeOf(error) === "ENOENT") {
       return false;
     }
-    throw folderErrorOf(failureOf(error, "inspect the target folder"), given, call);
+    throw errorOf("folder", failureOf(error, "inspect the target folder"), given, call);
   }
 }
 
@@ -528,12 +482,13 @@ export class FolderSaving {
    * or modifying anything there.
    */
   static async create(path: string, options: FileWriteOptions): Promise<FolderSaving> {
-    assertFolderSavePath(path, options.call);
+    assertSavePath("folder", path, options.call);
     const target = resolve(path);
     const name = basename(target);
     const folder = dirname(target);
     if (name === "" || /[\\/]$/u.test(path)) {
-      throw folderErrorOf(
+      throw errorOf(
+        "folder",
         found("invalid_filename", null, `\`${path}\` names no folder`),
         path,
         options.call,
@@ -544,7 +499,8 @@ export class FolderSaving {
       await mkdir(folder, { recursive: true });
     } catch (error) {
       if (codeOf(error) === "EEXIST") {
-        throw folderErrorOf(
+        throw errorOf(
+          "folder",
           {
             ...found(
               "not_a_directory",
@@ -557,20 +513,20 @@ export class FolderSaving {
           options.call,
         );
       }
-      throw folderErrorOf(failureOf(error, "make the parent folder"), path, options.call);
+      throw errorOf("folder", failureOf(error, "make the parent folder"), path, options.call);
     }
     const partial = join(folder, `.${name}.${randomBytes(6).toString("hex")}.partial`);
     try {
       await mkdir(partial);
     } catch (error) {
-      throw folderErrorOf(failureOf(error, "create the staging folder"), path, options.call);
+      throw errorOf("folder", failureOf(error, "create the staging folder"), path, options.call);
     }
     const saving = new FolderSaving(path, target, partial, options.call);
     try {
       await setHidden(partial, true);
     } catch (error) {
       await saving.abort();
-      throw folderErrorOf(failureOf(error, "hide the staging folder"), path, options.call);
+      throw errorOf("folder", failureOf(error, "hide the staging folder"), path, options.call);
     }
     return saving;
   }
@@ -678,7 +634,8 @@ export class FolderSaving {
       }
       const issue = checkRelativePath(relPath);
       if (issue !== undefined) {
-        throw folderErrorOf(
+        throw errorOf(
+          "folder",
           found("invalid_filename", null, `\`${relPath}\` is not a safe relative path: ${issue}`),
           this.#given,
           this.#call,
@@ -722,7 +679,7 @@ export class FolderSaving {
         written += bytesWritten;
       }
     } catch (error) {
-      throw folderErrorOf(failureOf(error, "write a staged file"), this.#given, this.#call);
+      throw errorOf("folder", failureOf(error, "write a staged file"), this.#given, this.#call);
     }
     state.remaining -= BigInt(maxTake);
     if (state.remaining === 0n) {
@@ -747,13 +704,18 @@ export class FolderSaving {
       try {
         await mkdir(join(this.#partial, prefix), { recursive: true });
       } catch (error) {
-        throw folderErrorOf(failureOf(error, "create a staged subfolder"), this.#given, this.#call);
+        throw errorOf(
+          "folder",
+          failureOf(error, "create a staged subfolder"),
+          this.#given,
+          this.#call,
+        );
       }
     }
     try {
       return await open(join(this.#partial, relPath), "wx");
     } catch (error) {
-      throw folderErrorOf(failureOf(error, "create a staged file"), this.#given, this.#call);
+      throw errorOf("folder", failureOf(error, "create a staged file"), this.#given, this.#call);
     }
   }
 
@@ -762,12 +724,12 @@ export class FolderSaving {
       await handle.sync();
     } catch (error) {
       await handle.close().catch(() => undefined);
-      throw folderErrorOf(failureOf(error, "sync a staged file"), this.#given, this.#call);
+      throw errorOf("folder", failureOf(error, "sync a staged file"), this.#given, this.#call);
     }
     try {
       await handle.close();
     } catch (error) {
-      throw folderErrorOf(failureOf(error, "close a staged file"), this.#given, this.#call);
+      throw errorOf("folder", failureOf(error, "close a staged file"), this.#given, this.#call);
     }
   }
 
@@ -795,7 +757,7 @@ export class FolderSaving {
       await setHidden(this.#partial, false);
     } catch (error) {
       await this.abort();
-      throw folderErrorOf(failureOf(error, "sync the staging folder"), this.#given, this.#call);
+      throw errorOf("folder", failureOf(error, "sync the staging folder"), this.#given, this.#call);
     }
     if (signal?.aborted === true) {
       await this.abort();
@@ -811,7 +773,8 @@ export class FolderSaving {
     try {
       await syncFolder(dirname(this.#path));
     } catch (error) {
-      throw folderReplacedErrorOf(
+      throw replacedErrorOf(
+        "folder",
         failureOf(error, "sync the parent folder"),
         this.#given,
         this.#call,
@@ -829,7 +792,8 @@ export class FolderSaving {
         const code = codeOf(error);
         if (code !== "ENOTEMPTY" && code !== "EEXIST") {
           await this.abort();
-          throw folderErrorOf(
+          throw errorOf(
+            "folder",
             failureOf(error, "switch the staged folder into place"),
             this.#given,
             this.#call,
@@ -851,7 +815,8 @@ export class FolderSaving {
     } catch (error) {
       if (codeOf(error) !== "ENOENT") {
         await this.abort();
-        throw folderErrorOf(
+        throw errorOf(
+          "folder",
           failureOf(error, "move the previous folder aside"),
           this.#given,
           this.#call,
@@ -865,7 +830,8 @@ export class FolderSaving {
         await rename(oldPath, this.#path).catch(() => undefined);
       }
       await this.abort();
-      throw folderErrorOf(
+      throw errorOf(
+        "folder",
         failureOf(error, "switch the staged folder into place"),
         this.#given,
         this.#call,
@@ -974,11 +940,11 @@ export class FileSaving {
    * @throws {FileWriteFailedError} when its storage fails.
    */
   static async create(path: string, options: FileWriteOptions): Promise<FileSaving> {
-    assertSavePath(path, options.call);
+    assertSavePath("file", path, options.call);
     const target = resolve(path);
     const name = basename(target);
     const folder = dirname(target);
-    const fail = (failure: Failure): Error => errorOf(failure, path, options.call);
+    const fail = (failure: Failure): Error => errorOf("file", failure, path, options.call);
     if (name === "" || /[\\/]$/u.test(path)) {
       throw fail(found("invalid_filename", null, `\`${path}\` names no file`));
     }
@@ -1033,7 +999,7 @@ export class FileSaving {
       }
     } catch (error) {
       await this.abort();
-      throw errorOf(failureOf(error, "write the file"), this.#given, this.#call);
+      throw errorOf("file", failureOf(error, "write the file"), this.#given, this.#call);
     }
   }
 
@@ -1053,7 +1019,7 @@ export class FileSaving {
       await setHidden(this.#partial, false);
     } catch (error) {
       await this.abort();
-      throw errorOf(failureOf(error, doing), this.#given, this.#call);
+      throw errorOf("file", failureOf(error, doing), this.#given, this.#call);
     }
     if (signal?.aborted === true) {
       await this.abort();
@@ -1063,13 +1029,13 @@ export class FileSaving {
       await rename(this.#partial, this.#path);
     } catch (error) {
       await this.abort();
-      throw errorOf(failureOf(error, "rename it over the path"), this.#given, this.#call);
+      throw errorOf("file", failureOf(error, "rename it over the path"), this.#given, this.#call);
     }
     this.#installed = true;
     try {
       await syncFolder(dirname(this.#path));
     } catch (error) {
-      throw replacedErrorOf(failureOf(error, "sync the folder"), this.#given, this.#call);
+      throw replacedErrorOf("file", failureOf(error, "sync the folder"), this.#given, this.#call);
     }
   }
 
@@ -1192,15 +1158,7 @@ export async function saveFolder<Result extends Saved>(
   path: string,
   options: FileWriteOptions,
 ): Promise<Result> {
-  return saveStreamOver(
-    connection,
-    method,
-    params,
-    path,
-    options,
-    assertFolderSavePath,
-    (target, opts) => FolderSaving.create(target, opts),
-  );
+  return saveStreamOver(connection, method, params, path, options, "folder");
 }
 
 /**
@@ -1251,12 +1209,6 @@ export class ChunkQueue {
   }
 }
 
-interface StreamingSaveSink {
-  write(bytes: Uint8Array): Promise<void>;
-  finish(signal?: AbortSignal): Promise<void>;
-  abort(): Promise<void>;
-}
-
 /** Internal file-saving helper accepting the narrow `RunCopyConnection` interface. */
 export async function saveFileOver<Result extends Saved>(
   connection: RunCopyConnection,
@@ -1265,9 +1217,7 @@ export async function saveFileOver<Result extends Saved>(
   path: string,
   options: FileWriteOptions,
 ): Promise<Result> {
-  return saveStreamOver(connection, method, params, path, options, assertSavePath, (target, opts) =>
-    FileSaving.create(target, opts),
-  );
+  return saveStreamOver(connection, method, params, path, options, "file");
 }
 
 /** Shared `$/chunk` + `$/credit` save driver for both file and folder saves. */
@@ -1277,15 +1227,15 @@ async function saveStreamOver<Result extends Saved>(
   params: Readonly<Record<string, unknown>>,
   path: string,
   options: FileWriteOptions,
-  assertTargetPath: (path: string, call: string) => void,
-  createSink: (path: string, options: FileWriteOptions) => Promise<StreamingSaveSink>,
+  kind: SaveKind,
 ): Promise<Result> {
   throwIfAborted(options.signal);
-  assertTargetPath(path, options.call);
+  assertSavePath(kind, path, options.call);
+  const Sink = kind === "file" ? FileSaving : FolderSaving;
   const local = connection.engine().kind === "attached";
   const parts = new ChunkQueue(CHUNKS_AHEAD);
   let failed: unknown;
-  let saving: StreamingSaveSink | undefined;
+  let saving: FileSaving | FolderSaving | undefined;
   let draining: Promise<void> | undefined;
   // A failed write stops the call, which the engine would otherwise wait on for credits.
   const stop = new AbortController();
@@ -1296,7 +1246,7 @@ async function saveStreamOver<Result extends Saved>(
         continue;
       }
       try {
-        saving ??= await createSink(path, options);
+        saving ??= await Sink.create(path, options);
         await saving.write(next);
         stream.grant(1);
       } catch (error) {
@@ -1332,7 +1282,7 @@ async function saveStreamOver<Result extends Saved>(
       return result;
     }
     throwIfAborted(options.signal);
-    saving ??= await createSink(path, options);
+    saving ??= await Sink.create(path, options);
   } catch (error) {
     await draining;
     await saving?.abort();

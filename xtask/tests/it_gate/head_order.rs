@@ -75,13 +75,16 @@ fn an_order_dependent_test_fails_the_head_order_rerun_of_a_reused_member() {
     let fixture = fixture();
     let mut passed_in_its_order = false;
     let mut failed_in_its_order = false;
+    // Pin xdist to 1 worker (`-n 1 --dist=loadgroup`) so iterating up to 40
+    // trees does not spawn 16-32 worker processes per iteration under load.
+    let pytest_env = [("GOODFETCH_PYTEST_WORKERS", "1")];
     for n in 0..40 {
         fixture
             .workspace
             .write("tree.txt", format!("{n}\n").as_bytes());
         fixture.workspace.commit_all();
 
-        let rerun = fixture.test(&["pre-merge", "--shuffled-all", "other"]);
+        let rerun = fixture.test_with_env(&["pre-merge", "--shuffled-all", "other"], &pytest_env);
 
         if rerun.code == Some(0) {
             passed_in_its_order = true;
@@ -91,7 +94,7 @@ fn an_order_dependent_test_fails_the_head_order_rerun_of_a_reused_member() {
                 "{}",
                 rerun.output
             );
-            let without = fixture.test(&["pre-merge", "other"]);
+            let without = fixture.test_with_env(&["pre-merge", "other"], &pytest_env);
             assert_eq!(without.code, Some(0), "{}", without.output);
             failed_in_its_order = true;
         }

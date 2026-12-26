@@ -349,6 +349,14 @@ fn parse_tests_segments(code: &str, prose: bool) -> Vec<TestsSegment<'_>> {
         if !a_segment {
             continue;
         }
+        if !prose
+            && let Some(quote) = previous
+            && next == Some(quote)
+            && QUOTES.contains(&quote)
+            && is_negated_literal_comparison(before, after, quote)
+        {
+            continue;
+        }
         let line = before.rsplit('\n').next().unwrap_or_default();
         let line_start = start - line.len();
         let line_end = after
@@ -388,6 +396,22 @@ fn parse_tests_segments(code: &str, prose: bool) -> Vec<TestsSegment<'_>> {
         });
     }
     segments
+}
+
+/// Returns whether a bare quoted `"tests"` literal is an operand of a negated
+/// equality check (`name != "tests"`, `name !== "tests"`, `"tests" != name`),
+/// which excludes a directory named `tests` rather than reading from one.
+fn is_negated_literal_comparison(before: &str, after: &str, quote: char) -> bool {
+    let Some(before_open) = before.strip_suffix(quote).map(str::trim_end) else {
+        return false;
+    };
+    let Some(after_close) = after.strip_prefix(quote).map(str::trim_start) else {
+        return false;
+    };
+    let lhs_negated = (before_open.ends_with("!=") || before_open.ends_with("!=="))
+        && !after_close.starts_with(['/', '+', '.']);
+    let rhs_negated = after_close.starts_with("!=") && !before_open.ends_with(['/', '+', '.']);
+    lhs_negated || rhs_negated
 }
 
 /// Extracts quoted glob literals around `tests` at `start` along with their

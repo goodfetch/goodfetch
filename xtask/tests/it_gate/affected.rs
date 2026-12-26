@@ -748,3 +748,53 @@ fn a_shared_sink_change_selects_every_sink_suite() {
         outcome.stdout
     );
 }
+
+/// A negated `"tests"` directory-exclusion guard (`name != "tests"` /
+/// `"tests" != name`) in a crate's own source does not widen a change under
+/// that crate's `tests/` folder to dependants, whereas a positive equality
+/// check (`name == "tests"`) still widens.
+#[test]
+fn negated_tests_literal_comparison_does_not_widen_crate_tests_change() {
+    let workspace = repository();
+    workspace.git(&["switch", "--quiet", "main"]);
+    workspace.write(
+        "crates/goodfetch-engine/src/lib.rs",
+        b"pub fn skip(name: &str) -> bool { name != \"tests\" && \"tests\" != name }\n",
+    );
+    commit_all(&workspace, "Add negated tests guard in engine");
+    workspace.git(&["switch", "--quiet", "change"]);
+    workspace.git(&["merge", "--no-edit", "main"]);
+    workspace.write(
+        "crates/goodfetch-engine/tests/it/local.rs",
+        b"#[test] fn local_only() {}\n",
+    );
+    commit_all(&workspace, "Change engine integration test");
+
+    let narrowed = workspace.xtask(&["affected", "--base", "main", "--head", "change"]);
+    assert_eq!(narrowed.code, 0, "{}", narrowed.stderr);
+    assert_eq!(
+        value(&narrowed, "crates"),
+        "goodfetch-engine",
+        "negated comparison must not widen to goodfetch-frontier:\n{}",
+        narrowed.stdout
+    );
+
+    // Changing `!=` to `==` on `main` must still widen to dependants.
+    workspace.git(&["switch", "--quiet", "main"]);
+    workspace.write(
+        "crates/goodfetch-engine/src/lib.rs",
+        b"pub fn is_tests(name: &str) -> bool { name == \"tests\" }\n",
+    );
+    commit_all(&workspace, "Switch guard to positive equality");
+    workspace.git(&["switch", "--quiet", "change"]);
+    workspace.git(&["merge", "--no-edit", "main"]);
+
+    let widened = workspace.xtask(&["affected", "--base", "main", "--head", "change"]);
+    assert_eq!(widened.code, 0, "{}", widened.stderr);
+    assert_eq!(
+        value(&widened, "crates"),
+        "goodfetch-engine goodfetch-frontier",
+        "positive equality comparison must still widen to dependants:\n{}",
+        widened.stdout
+    );
+}

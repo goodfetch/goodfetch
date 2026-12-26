@@ -1114,6 +1114,58 @@ fn a_change_to_a_crates_tests_folder_reaches_its_tests_alone() {
     "crates/goodfetch-collie/tests/it/navigation_egress.rs",
     true
 )]
+// Negated string-literal comparisons (`name != "tests"`, `"tests" != name`,
+// `name !== "tests"`) exclude `tests` directories rather than reading them.
+#[case::the_crates_own_code_excluding_tests_by_inequality(
+    "crates/goodfetch-collie/src/walk.rs",
+    r#"if name != "tests" && name != "generated" { walk(name); }"#,
+    "crates/goodfetch-collie/tests/it/log.rs",
+    false
+)]
+#[case::the_crates_own_code_excluding_tests_by_reversed_inequality(
+    "crates/goodfetch-collie/src/walk.rs",
+    r#"if "tests" != name { walk(name); }"#,
+    "crates/goodfetch-collie/tests/it/log.rs",
+    false
+)]
+#[case::another_crate_excluding_tests_by_strict_inequality(
+    "crates/goodfetch-conformance/web/walk.ts",
+    r#"if (krate === "goodfetch-collie" && name !== "tests") { walk(name); }"#,
+    "crates/goodfetch-collie/tests/it/log.rs",
+    false
+)]
+// Positive comparisons, path joins, and `tests/...` paths inside negated
+// expressions still widen to the crate's reach.
+#[case::the_crates_own_code_matching_tests_by_equality(
+    "crates/goodfetch-collie/src/walk.rs",
+    r#"if name == "tests" { read_tests(); }"#,
+    "crates/goodfetch-collie/tests/it/log.rs",
+    true
+)]
+#[case::another_crate_matching_tests_by_strict_equality(
+    "crates/goodfetch-conformance/web/walk.ts",
+    r#"if (krate === "goodfetch-collie" && name === "tests") { readTests(); }"#,
+    "crates/goodfetch-collie/tests/it/log.rs",
+    true
+)]
+#[case::the_crates_own_code_joining_tests_inside_inequality(
+    "crates/goodfetch-collie/src/walk.rs",
+    r#"if path != root.join("tests") { walk(path); }"#,
+    "crates/goodfetch-collie/tests/it/log.rs",
+    true
+)]
+#[case::python_path_division_with_tests_inside_inequality(
+    "test-support/python/src/goodfetch_test_support/cases.py",
+    "CRATE = ROOT / \"crates\" / \"goodfetch-collie\"\nif CRATE / \"tests\" != other:\n    pass\n",
+    "crates/goodfetch-collie/tests/it/log.rs",
+    true
+)]
+#[case::the_crates_own_code_comparing_a_tests_subpath_by_inequality(
+    "crates/goodfetch-collie/src/walk.rs",
+    r#"if path != "tests/it/log.rs" { read(path); }"#,
+    "crates/goodfetch-collie/tests/it/log.rs",
+    true
+)]
 fn a_tests_file_named_outside_its_folder_keeps_its_crates_reach(
     #[case] reader: &str,
     #[case] text: &str,

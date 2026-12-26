@@ -444,6 +444,28 @@ fn numbered_links_preserve_images_inline_code_and_fenced_code() {
     assert!(out.ends_with("\n\n[1]: https://a.test/s\n"), "{out}");
 }
 
+#[test]
+fn numbered_links_preserve_fenced_examples_at_sixteen_container_layers() {
+    let quote = "> ".repeat(16);
+    let example = format!("{quote}~~~\n{quote}[inside](example)\n{quote}~~~");
+    let markdown = format!("{example}\n[outside](target)");
+    assert_eq!(
+        number_markdown_links(&markdown),
+        format!("{example}\n[outside][1]\n\n[1]: target\n")
+    );
+}
+
+#[test]
+fn numbered_links_keep_only_the_first_sixteen_layers_when_cleaning_titles() {
+    let quote = "> ".repeat(17);
+    let markdown =
+        format!("{quote}~~~\n{quote}[inside](target \"first\n{quote}next\")\n{quote}~~~");
+    assert_eq!(
+        number_markdown_links(&markdown),
+        format!("{quote}~~~\n{quote}[inside][1]\n{quote}~~~\n\n[1]: target \"first\n> next\"\n")
+    );
+}
+
 /// Spec #4757 / ticket #4866 — exact final-unit boundary fit vs 1 token
 /// too large including repeated headings, numbered link references, and
 /// distinct `truncated` vs `oversized_units` reporting.

@@ -1132,15 +1132,18 @@ mod tests {
         for stmt in schema_tables.iter().flat_map(|tables| tables.statements) {
             conn.execute_batch(stmt).expect("create table");
         }
-        conn.execute("INSERT INTO run (kind) VALUES ('crawl')", [])
+        conn.prepare_cached("INSERT INTO run (kind) VALUES ('crawl')")
+            .expect("prepare insert run row")
+            .execute([])
             .expect("insert run row");
-        conn.execute(
+        conn.prepare_cached(
             "INSERT INTO work_items
                  (id, position, url, method, label, depth, status, attempts, retried_from, lease_epoch, domain_key, priority)
              VALUES
                  ('req-1', 1, 'https://example.test/1', 'GET', 'page', 0, 'leased', 1, 0, 1, 'example.test', 0)",
-            [],
         )
+        .expect("prepare insert leased work item")
+        .execute([])
         .expect("insert leased work item");
 
         let paused = PausedRequests::default();

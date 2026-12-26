@@ -224,6 +224,10 @@ mod tests {
     #[test]
     fn pause_wait_guard_enters_and_leaves_paused_requests_and_excluded_wait_synchronously() {
         goodfetch_test_support::runtime().block_on(async {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "unit test uses deterministic Clock::paused (ADR 0059)"
+            )]
             let clock = Clock::paused(SystemTime::UNIX_EPOCH);
             let leases = Leases::new(clock, "pause-wait-guard", 1).handled_under(Deadline::given(
                 &TIMEOUT_HANDLER,

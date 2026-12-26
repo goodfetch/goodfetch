@@ -591,8 +591,8 @@ async fn refuses_the_first_outbound_sdk_service(#[case] kinds: &[&str], #[case] 
 #[tokio::test]
 async fn refuses_every_forbidden_sdk_callback_kind_and_allows_non_outbound_hooks() {
     // One Connection can advertise both local hooks and outbound handlers.
-    // The first refusal follows service priority, not the order of the map.
-    let declared = ["hook", "decision", "model", "secret"]
+    // Browser sorts before model, but the model service has first refusal.
+    let declared = ["hook", "browser", "decision", "model", "secret"]
         .into_iter()
         .map(|kind| (kind.to_owned(), BTreeSet::from(["handler".to_owned()])))
         .collect();
@@ -602,6 +602,14 @@ async fn refuses_every_forbidden_sdk_callback_kind_and_allows_non_outbound_hooks
     let details = parse_details(&err);
     assert_eq!(details.reason.as_deref(), Some("incompatible_callback"));
     assert_eq!(details.service.as_deref(), Some("model_provider"));
+}
+
+#[tokio::test]
+async fn allows_a_local_hook_on_its_own() {
+    let declared = BTreeMap::from([("hook".to_owned(), BTreeSet::from(["local-hook".to_owned()]))]);
+    validate_replay(&default_resolved(), false, false, None, Some(&declared))
+        .await
+        .expect("non-outbound hook is allowed");
 }
 
 #[tokio::test]

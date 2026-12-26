@@ -78,6 +78,7 @@ struct PauseWaitGuard {
     lease: WorkItemLease,
     paused: PausedRequests,
     request_id: String,
+    token: u64,
     _stop: oneshot::Sender<()>,
 }
 
@@ -88,12 +89,13 @@ impl PauseWaitGuard {
         request_id: String,
         stop: oneshot::Sender<()>,
     ) -> Self {
+        let token = paused.enter(&request_id);
         lease.begin_excluded_wait();
-        paused.enter(&request_id);
         Self {
             lease,
             paused,
             request_id,
+            token,
             _stop: stop,
         }
     }
@@ -101,7 +103,7 @@ impl PauseWaitGuard {
 
 impl Drop for PauseWaitGuard {
     fn drop(&mut self) {
-        self.paused.leave(&self.request_id);
+        self.paused.leave(&self.request_id, self.token);
         self.lease.end_excluded_wait();
     }
 }

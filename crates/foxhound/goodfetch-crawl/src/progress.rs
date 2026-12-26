@@ -363,10 +363,16 @@ pub(crate) struct PausedRequests {
     inner: Arc<PausedRequestsInner>,
 }
 
+#[derive(Debug, Default)]
+struct PausedState {
+    next_token: u64,
+    by_request: BTreeMap<String, BTreeSet<u64>>,
+}
+
 #[derive(Debug)]
 struct PausedRequestsInner {
     total: crate::sync::AtomicUsize,
-    by_request: crate::sync::Mutex<BTreeMap<String, usize>>,
+    state: crate::sync::Mutex<PausedState>,
 }
 
 impl Default for PausedRequests {
@@ -374,7 +380,7 @@ impl Default for PausedRequests {
         Self {
             inner: Arc::new(PausedRequestsInner {
                 total: crate::sync::AtomicUsize::new(0),
-                by_request: crate::sync::Mutex::new(BTreeMap::new()),
+                state: crate::sync::Mutex::new(PausedState::default()),
             }),
         }
     }
@@ -387,47 +393,64 @@ impl PausedRequests {
         Self {
             inner: Arc::new(PausedRequestsInner {
                 total: crate::sync::AtomicUsize::new(0),
-                by_request: crate::sync::Mutex::owned(BTreeMap::new(), owner),
+                state: crate::sync::Mutex::owned(PausedState::default(), owner),
             }),
         }
     }
 
-    /// Records one active Human pause on `request_id`.
-    pub(crate) fn enter(&self, request_id: &str) {
-        let mut map = self.inner.by_request.lock();
-        *map.entry(request_id.to_owned()).or_insert(0) += 1;
+    /// Records one active Human pause on `request_id` and returns a monotonic
+    /// token identifying this hold for [`Self::leave`].
+    #[must_use]
+    pub(crate) fn enter(&self, request_id: &str) -> u64 {
+        let mut state = self.inner.state.lock();
+        let token = state.next_token;
+        state.next_token = state.next_token.wrapping_add(1);
+        state
+            .by_request
+            .entry(request_id.to_owned())
+            .or_default()
+            .insert(token);
         self.inner
             .total
             .fetch_add(1, crate::sync::Ordering::Release);
+        token
     }
 
-    /// Releases one active Human pause on `request_id`; safe during unwind and
-    /// if [`Self::clear`] already removed `request_id`.
-    pub(crate) fn leave(&self, request_id: &str) {
-        let Some(mut map) = self.inner.by_request.lock_on_drop() else {
+    /// Releases the Human pause hold identified by `token` on `request_id`;
+    /// safe during unwind, idempotent on duplicate calls, and ignores stale
+    /// tokens from earlier attempts after [`Self::clear`].
+    pub(crate) fn leave(&self, request_id: &str, token: u64) {
+        let Some(mut state) = self.inner.state.lock_on_drop() else {
             return;
         };
-        if let Some(count) = map.get_mut(request_id) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                map.remove(request_id);
-            }
-            self.inner
-                .total
-                .fetch_sub(1, crate::sync::Ordering::Release);
+        let Some(tokens) = state.by_request.get_mut(request_id) else {
+            return;
+        };
+        if !tokens.remove(&token) {
+            return;
         }
+        if tokens.is_empty() {
+            state.by_request.remove(request_id);
+        }
+        self.inner
+            .total
+            .fetch_sub(1, crate::sync::Ordering::Release);
     }
 
-    /// Removes all pause counts for a settled `request_id`.
+    /// Removes all pause tokens for a settled `request_id`.
+    ///
+    /// The `total.load(Acquire) == 0` fast path avoids mutex acquisition on
+    /// unpaused crawls: any concurrent [`Self::enter`] that has not yet
+    /// published its `fetch_add(1, Release)` linearizes after this `clear`.
     pub(crate) fn clear(&self, request_id: &str) {
         if self.inner.total.load(crate::sync::Ordering::Acquire) == 0 {
             return;
         }
-        let mut map = self.inner.by_request.lock();
-        if let Some(removed) = map.remove(request_id) {
+        let mut state = self.inner.state.lock();
+        if let Some(removed) = state.by_request.remove(request_id) {
             self.inner
                 .total
-                .fetch_sub(removed, crate::sync::Ordering::Release);
+                .fetch_sub(removed.len(), crate::sync::Ordering::Release);
         }
     }
 
@@ -446,11 +469,15 @@ impl PausedRequests {
                 .count();
             return (fetching, handlers - fetching, 0);
         }
-        let map = self.inner.by_request.lock();
+        let state = self.inner.state.lock();
         let mut fetching = 0_usize;
         let mut in_human_pause = 0_usize;
         for request in in_flight {
-            if map.get(&request.request_id).copied().unwrap_or(0) > 0 {
+            if state
+                .by_request
+                .get(&request.request_id)
+                .is_some_and(|tokens| !tokens.is_empty())
+            {
                 in_human_pause += 1;
             } else if request.phase == InFlightPhase::Fetching {
                 fetching += 1;
@@ -1084,32 +1111,61 @@ mod tests {
         assert_eq!(eval(false), (2, 1, 0));
 
         // Paused Fetching item leaves `fetching` and moves to `in_human_pause`.
-        paused.enter("req-1");
+        let r1_a = paused.enter("req-1");
         assert_eq!(eval(false), (1, 1, 1));
 
         // Multiple pauses on the same request ID count once.
-        paused.enter("req-1");
+        let r1_b = paused.enter("req-1");
         assert_eq!(eval(false), (1, 1, 1));
 
         // Paused Handling item leaves `handling` and moves to `in_human_pause`.
-        paused.enter("req-3");
+        let r3_a = paused.enter("req-3");
         assert_eq!(eval(false), (1, 0, 2));
 
         // Leaving one of req-1's two pauses keeps it paused until the second leaves.
-        paused.leave("req-1");
+        paused.leave("req-1", r1_a);
         assert_eq!(eval(false), (1, 0, 2));
-        paused.leave("req-1");
+        paused.leave("req-1", r1_b);
         assert_eq!(eval(false), (2, 0, 1));
 
         // `clear` removes req-3; a later stale `leave` must not underflow.
         paused.clear("req-3");
         assert_eq!(eval(false), (2, 1, 0));
-        paused.leave("req-3");
-        paused.enter("req-2");
+        paused.leave("req-3", r3_a);
+        let _r2_a = paused.enter("req-2");
         assert_eq!(eval(false), (1, 1, 1));
 
         // Final progress snapshots always report `in_human_pause: 0`.
         assert_eq!(eval(true), (2, 1, 0));
+    }
+
+    /// A late `PauseWaitGuard::drop` from an earlier settled attempt (`t1`)
+    /// must not clobber a retry's live Human pause (`t2`) on the same
+    /// `request_id`, and dropping `t2` twice must not underflow.
+    #[test]
+    fn stale_attempt_leave_after_clear_does_not_clobber_retry_pause() {
+        let paused = PausedRequests::default();
+        let req = sample_in_flight("req-1", InFlightPhase::Handling);
+
+        let t1 = paused.enter("req-1");
+        assert_eq!(paused.split_in_flight(&[&req]), (0, 0, 1));
+
+        paused.clear("req-1");
+        assert_eq!(paused.split_in_flight(&[&req]), (0, 1, 0));
+
+        let t2 = paused.enter("req-1");
+        assert_ne!(t1, t2);
+        assert_eq!(paused.split_in_flight(&[&req]), (0, 0, 1));
+
+        // Stale Attempt 1 drop must leave Attempt 2's live pause intact.
+        paused.leave("req-1", t1);
+        assert_eq!(paused.split_in_flight(&[&req]), (0, 0, 1));
+
+        // Attempt 2's own leave clears the pause; duplicate leave is a no-op.
+        paused.leave("req-1", t2);
+        assert_eq!(paused.split_in_flight(&[&req]), (0, 1, 0));
+        paused.leave("req-1", t2);
+        assert_eq!(paused.split_in_flight(&[&req]), (0, 1, 0));
     }
 
     /// The committed fallback in `CrawlProgress::fill` counts `in_human_pause`
@@ -1147,7 +1203,7 @@ mod tests {
         .expect("insert leased work item");
 
         let paused = PausedRequests::default();
-        paused.enter("req-1");
+        let _token = paused.enter("req-1");
         let part = InFlightPart {
             requests: vec![Arc::new(sample_in_flight("req-1", InFlightPhase::Fetching))],
             paused,

@@ -890,7 +890,7 @@ struct ActivePauseHold<P = PauseHeld> {
 impl<P> Drop for ActivePauseHold<P> {
     fn drop(&mut self) {
         // Explicit drop order: clear `in_human_pause` and end the lease hold
-        // before `self.progress` drops and wakes `run.progress` readers.
+        // before `self._progress` drops and wakes `run.progress` readers.
         drop(self.lease.take());
     }
 }

@@ -270,8 +270,8 @@ struct Held {
     released: bool,
     /// Whether its end was traced.
     expired: bool,
-    /// How many of its handler's waits for a navigation-gate permit are
-    /// under way, which its handler's time does not count (ADR 0093).
+    /// How many excluded waits (navigation-gate permit waits and Human pauses)
+    /// are under way, which its handler's time does not count (ADRs 0092, 0093).
     permit_waits: u32,
 }
 

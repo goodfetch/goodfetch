@@ -1101,6 +1101,7 @@ fn profile_directory_on_proxy_ladder_pauses_on_auto_429_and_decline_without_esca
     let mut cleared_after_answer: Vec<(String, Value)> = Vec::new();
     let mut answered_pages = std::collections::BTreeSet::new();
     let mut awaiting_clear: Option<String> = None;
+    let mut pending_handles: Vec<Value> = Vec::new();
     let mut progress_seq = 0_u64;
     let mut pause_calls = 0_u64;
 
@@ -1128,7 +1129,11 @@ fn profile_directory_on_proxy_ladder_pauses_on_auto_429_and_decline_without_esca
             let url = handle["crawl_request"]["url"].as_str().unwrap().to_owned();
             let session = handle["session"]["id"].as_str().unwrap().to_owned();
             handled.push((label, url, session, handle["session"].clone()));
-            engine.send(&json!({ "jsonrpc": "2.0", "id": message["id"], "result": {} }));
+            if awaiting_clear.is_some() {
+                pending_handles.push(message["id"].clone());
+            } else {
+                engine.send(&json!({ "jsonrpc": "2.0", "id": message["id"], "result": {} }));
+            }
         } else if message["id"]
             .as_str()
             .is_some_and(|id| id.starts_with("answer-"))
@@ -1151,6 +1156,9 @@ fn profile_directory_on_proxy_ladder_pauses_on_auto_429_and_decline_without_esca
                 && let Some(answer_kind) = awaiting_clear.take()
             {
                 cleared_after_answer.push((answer_kind, message["result"]["requests"].clone()));
+                for req_id in pending_handles.drain(..) {
+                    engine.send(&json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }));
+                }
             }
             for pause in pauses {
                 if let Some(page_id) = pause.get("page").and_then(Value::as_str)

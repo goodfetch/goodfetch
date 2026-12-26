@@ -483,11 +483,6 @@ fn cut_body(response: &PageResponse, bytes: &[u8]) -> Body {
     cut_body_bytes(response, u64::try_from(bytes.len()).unwrap_or(u64::MAX))
 }
 
-/// `response`, whose body broke off after `bytes`, decoded.
-fn cut(response: PageResponse, bytes: &[u8]) -> Fetched {
-    cut_with_observation(response, bytes, FetchObservation::Live)
-}
-
 /// `response`, whose body broke off after `bytes`, decoded, preserving
 /// `observation` (ADR 0123).
 fn cut_with_observation(
@@ -500,16 +495,6 @@ fn cut_with_observation(
         response,
         body,
         observation,
-    }
-}
-
-/// `response`, whose body broke off after `received` decoded bytes.
-fn cut_count(response: PageResponse, received: u64) -> Fetched {
-    let body = cut_body_bytes(&response, received);
-    Fetched {
-        response,
-        body,
-        observation: FetchObservation::Live,
     }
 }
 
@@ -596,32 +581,18 @@ pub(crate) enum Opened {
 /// whole or aborts it unread (issue 1632).
 pub(crate) struct PendingBody {
     events: HopEvents,
-    paused: Option<PausedRequest>,
-    response: PageResponse,
-    raw_headers: Vec<(String, String)>,
-    network_id: Option<NetworkId>,
-    chain: Vec<String>,
+    paused: PausedRequest,
+    network: NetworkLoad,
     request_url: String,
     method: Option<String>,
     limits: Limits,
-    relay_mark: Option<u64>,
-    from_the_network: bool,
-    header_encoded: Option<u64>,
-    received_decoded: u64,
-    recording_request: Option<CacheRequest>,
     caching: Option<Arc<Caching>>,
-    proxy_permit: Option<ProxyPermit>,
 }
 
 impl PendingBody {
-    /// Whether `network_id` names this load.
-    fn ours(&self, network_id: &str) -> bool {
-        self.network_id.as_ref().map(NetworkId::as_str) == Some(network_id)
-    }
-
     /// The paused request's ID, while the response is still paused unread.
-    pub(crate) fn paused_id(&self) -> Option<&PausedId> {
-        self.paused.as_ref().map(PausedRequest::id)
+    pub(crate) fn paused_id(&self) -> &PausedId {
+        self.paused.id()
     }
 
     /// Continues the paused response without draining its `Fetch` body pipe
@@ -632,22 +603,10 @@ impl PendingBody {
         driver: &PageDriver,
         document_continued: &mut bool,
     ) -> Result<Body, CallError> {
-        let Some(paused) = self.paused.take() else {
-            return Err(network_error(
-                &self.request_url,
-                "the browser closed the request's page",
-            ));
-        };
         let page = CdpPage::of(driver);
-        let headers = inline_text_headers(&paused);
-        match page.continue_response_with(&paused, headers).await {
-            Ok(()) => {
-                *document_continued = true;
-            }
-            Err(failure) => {
-                tracing::debug!(%failure, "the response went before it was sent on");
-            }
-        }
+        self.network
+            .continue_response(&page, &self.paused, document_continued)
+            .await;
         self.wait_for_finish(driver, &page, document_continued)
             .await
     }
@@ -691,7 +650,7 @@ impl PendingBody {
         match event {
             HopEvent::Paused(other) => {
                 driver.work().count(Row::HopPauses);
-                if other.network_id() == self.network_id.as_ref()
+                if other.network_id() == self.network.id.as_ref()
                     && other.at_response()
                     && !other.responded()
                 {
@@ -711,182 +670,270 @@ impl PendingBody {
                 }
                 None
             }
+            HopEvent::AuthRequired(_) => None,
+            event => BodyReader {
+                network: &mut self.network,
+                driver,
+                page,
+                request_url: &self.request_url,
+                method: self.method.as_deref(),
+                limits: &self.limits,
+                caching: self.caching.as_ref(),
+                observer: None,
+            }
+            .event(event)
+            .await
+            .map(|result| result.map(|fetched| fetched.body)),
+        }
+    }
+
+    /// Fails the paused response unread on `driver`.
+    pub(crate) async fn abort(mut self, driver: &PageDriver) {
+        self.network.proxy_permit = None;
+        went(
+            CdpPage::of(driver)
+                .fail(self.paused.id(), AbortReason::Aborted)
+                .await,
+        );
+    }
+}
+
+/// Network state that must survive a handoff at the response head.
+/// The navigation permit is released at the head. The proxy permit travels
+/// with the body until it ends or is aborted unread.
+#[derive(Default)]
+struct NetworkLoad {
+    /// The browser's ID of the load, once its first hop paused.
+    id: Option<NetworkId>,
+    /// The URL of each hop, the first included.
+    chain: Vec<String>,
+    /// Where the Session's egress relay's refusals stood as the load
+    /// began, if it has a relay.
+    relay_mark: Option<u64>,
+    /// The response, once it arrived and was continued onto the page.
+    answered: Option<PageResponse>,
+    /// Whether the page was handed the response from the network, not
+    /// from the cache: so until the browser says otherwise.
+    from_the_network: bool,
+    /// Wire header bytes for the active hop, preferring
+    /// `Network.responseReceivedExtraInfo.headersText` over
+    /// `Network.responseReceived.response.encodedDataLength`, subtracted from
+    /// `Network.loadingFinished.encodedDataLength`.
+    header_encoded: Option<u64>,
+    /// Decoded bytes observed via `Network.dataReceived` for the active response.
+    received_decoded: u64,
+    /// The mandatory Permit of the Session's proxy for the hop under way,
+    /// held until the hop's response ends, redirects, or fails.
+    proxy_permit: Option<ProxyPermit>,
+    /// The outgoing hop request being sent, kept for `mode: "record"` capture.
+    recording_request: Option<CacheRequest>,
+    /// Raw response header list of `answered`, for `mode: "record"` capture.
+    recording_headers: Vec<(String, String)>,
+}
+
+impl NetworkLoad {
+    fn ours(&self, network_id: &str) -> bool {
+        self.id.as_ref().map(NetworkId::as_str) == Some(network_id)
+    }
+
+    /// Hand a whole response to Blink without draining the Fetch body pipe.
+    async fn continue_response(
+        &mut self,
+        page: &CdpPage,
+        paused: &PausedRequest,
+        document_continued: &mut bool,
+    ) {
+        self.received_decoded = 0;
+        let headers = inline_text_headers(paused);
+        match page.continue_response_with(paused, headers).await {
+            Ok(()) => *document_continued = true,
+            Err(failure) => {
+                tracing::debug!(%failure, "the response went before it was sent on");
+            }
+        }
+    }
+}
+
+/// Reads a whole response on either side of the optional pause. Only an
+/// eager page request borrows an observer from the caller.
+struct BodyReader<'a> {
+    network: &'a mut NetworkLoad,
+    driver: &'a PageDriver,
+    page: &'a CdpPage,
+    request_url: &'a str,
+    method: Option<&'a str>,
+    limits: &'a Limits,
+    caching: Option<&'a Arc<Caching>>,
+    observer: Option<&'a crate::page_value::Observer>,
+}
+
+impl BodyReader<'_> {
+    /// Header measurements can precede the response head. Body events
+    /// belong only to an answered request on this network ID.
+    async fn event(&mut self, event: HopEvent) -> Option<Result<Fetched, CallError>> {
+        match event {
             HopEvent::ResponseHeaderBytes {
                 network_id,
                 header_encoded,
             } => {
-                if self.ours(&network_id) {
-                    self.header_encoded = Some(header_encoded);
+                if self.network.ours(&network_id) {
+                    self.network.header_encoded = Some(header_encoded);
                 }
-                None
             }
             HopEvent::ResponseReceived {
                 network_id,
                 from_the_network,
                 header_encoded,
             } => {
-                if self.ours(&network_id) {
-                    self.from_the_network = from_the_network;
-                    self.header_encoded.get_or_insert(header_encoded);
+                if self.network.ours(&network_id) {
+                    self.network.from_the_network = from_the_network;
+                    self.network.header_encoded.get_or_insert(header_encoded);
                 }
-                None
             }
             HopEvent::DataReceived {
                 network_id,
                 data_length,
             } => {
-                if self.ours(&network_id) {
-                    self.received_decoded = self.received_decoded.saturating_add(data_length);
-                    if self.received_decoded > self.limits.max_body_size {
-                        went(page.stop_loading().await);
-                        return Some(Err(self.limits.past_the_size(&self.response.url).error()));
+                if self.network.ours(&network_id)
+                    && let Some(response) = self.network.answered.as_ref()
+                {
+                    let received = &mut self.network.received_decoded;
+                    *received = received.saturating_add(data_length);
+                    if *received > self.limits.max_body_size {
+                        went(self.page.stop_loading().await);
+                        return Some(Err(self.limits.past_the_size(&response.url).error()));
                     }
                 }
-                None
             }
             HopEvent::LoadingFinished {
                 network_id,
                 encoded,
-            } if self.ours(&network_id) => {
-                Some(self.finish_loading(page, &network_id, encoded).await)
+            } if self.network.ours(&network_id) => {
+                let response = self.network.answered.take()?;
+                return Some(self.finish(&network_id, response, Ok(encoded)).await);
             }
-            HopEvent::LoadingFailed(failed) if self.ours(failed.network_id()) => {
-                let network_id = failed.network_id().to_owned();
-                let error = failed.error();
-                Some(self.finish_failed(driver, page, &network_id, &error).await)
+            HopEvent::LoadingFailed(failed) if self.network.ours(failed.network_id()) => {
+                let response = self.network.answered.take()?;
+                return Some(
+                    self.finish(failed.network_id(), response, Err(failed.error()))
+                        .await,
+                );
             }
-            HopEvent::AuthRequired(_)
+            HopEvent::Paused(_)
+            | HopEvent::AuthRequired(_)
             | HopEvent::LoadingFinished { .. }
-            | HopEvent::LoadingFailed(_) => None,
+            | HopEvent::LoadingFailed(_) => {}
         }
+        None
     }
 
-    /// Reads and verifies the completed body after `Network.loadingFinished`.
-    async fn finish_loading(
+    /// A bodiless response (204, 304, HEAD, 1xx) aborted by Chromium is
+    /// complete. Other interruptions after the head can yield partial bytes.
+    /// Record what arrived before applying the final decoded-size and ratio limits.
+    async fn finish(
         &mut self,
-        page: &CdpPage,
         network_id: &str,
-        encoded: f64,
-    ) -> Result<Body, CallError> {
-        self.proxy_permit = None;
-        let raw_headers = std::mem::take(&mut self.raw_headers);
-        let is_cut = cut_though_finished(
-            self.method.as_deref(),
-            self.response.status,
-            self.from_the_network,
-            encoded,
-        );
-        if is_cut {
-            let (partial, received) = read_cut_body(
-                page,
-                network_id,
-                &self.response,
-                &self.limits,
-                self.received_decoded,
-                false,
-            )
-            .await?;
-            record_hop(
-                self.caching.as_ref(),
-                None,
-                &mut self.recording_request,
-                self.response.status,
-                raw_headers,
-                &partial,
-                true,
-            )
-            .await;
-            return Ok(cut_body_bytes(&self.response, received));
-        }
-        let bytes = read_finished_body(
-            page,
-            network_id,
-            self.method.as_deref(),
-            &self.response,
-            &self.limits,
-            FinishedBytes {
-                received_decoded: self.received_decoded,
-                encoded,
-                header_encoded: self.header_encoded.unwrap_or(0),
-            },
-        )
-        .await?;
-        record_hop(
-            self.caching.as_ref(),
-            None,
-            &mut self.recording_request,
-            self.response.status,
-            raw_headers,
-            &bytes,
-            false,
-        )
-        .await;
-        within_limits(&self.limits, &self.response, &bytes, encoded).map(|()| Body::Whole(bytes))
+        response: PageResponse,
+        outcome: Result<f64, NetError>,
+    ) -> Result<Fetched, CallError> {
+        self.network.proxy_permit = None;
+        let headers = std::mem::take(&mut self.network.recording_headers);
+        let body = match outcome {
+            Ok(encoded)
+                if !cut_though_finished(
+                    self.method,
+                    response.status,
+                    self.network.from_the_network,
+                    encoded,
+                ) =>
+            {
+                let bytes = read_finished_body(
+                    self.page,
+                    network_id,
+                    self.method,
+                    &response,
+                    self.limits,
+                    FinishedBytes {
+                        received_decoded: self.network.received_decoded,
+                        encoded,
+                        header_encoded: self.network.header_encoded.unwrap_or(0),
+                    },
+                )
+                .await?;
+                self.record_hop(response.status, headers, &bytes, false)
+                    .await;
+                within_limits(self.limits, &response, &bytes, encoded)?;
+                Body::Whole(bytes)
+            }
+            Err(NetError::Aborted) if bodiless(self.method, response.status) => {
+                self.record_hop(response.status, headers, &[], false).await;
+                Body::Whole(Vec::new())
+            }
+            Err(error) if !cut_after_sent_on(&error) => {
+                return Err(translate_network_failure(
+                    self.driver,
+                    &self.network.chain,
+                    self.request_url,
+                    self.network.relay_mark,
+                    &error,
+                ));
+            }
+            end => {
+                let (partial, received) = read_cut_body(
+                    self.page,
+                    network_id,
+                    &response,
+                    self.limits,
+                    self.network.received_decoded,
+                    matches!(end, Err(NetError::Aborted)),
+                )
+                .await?;
+                self.record_hop(response.status, headers, &partial, true)
+                    .await;
+                cut_body_bytes(&response, received)
+            }
+        };
+        Ok(Fetched {
+            response,
+            body,
+            observation: FetchObservation::Live,
+        })
     }
 
-    /// Classifies `Network.loadingFailed` after `Fetch.continueResponse`.
-    async fn finish_failed(
+    /// Capture a completed hop for recording or the page request observer.
+    async fn record_hop(
         &mut self,
-        driver: &PageDriver,
-        page: &CdpPage,
-        network_id: &str,
-        error: &NetError,
-    ) -> Result<Body, CallError> {
-        self.proxy_permit = None;
-        let raw_headers = std::mem::take(&mut self.raw_headers);
-        if *error == NetError::Aborted && bodiless(self.method.as_deref(), self.response.status) {
-            record_hop(
-                self.caching.as_ref(),
-                None,
-                &mut self.recording_request,
-                self.response.status,
-                raw_headers,
-                &[],
-                false,
-            )
-            .await;
-            return Ok(Body::Whole(Vec::new()));
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: &[u8],
+        truncated: bool,
+    ) {
+        let Some(request) = self.network.recording_request.take() else {
+            return;
+        };
+        let caching_records = self.caching.filter(|c| c.recording());
+        if caching_records.is_none() && self.observer.is_none() {
+            return;
         }
-        if cut_after_sent_on(error) {
-            let (partial, received) = read_cut_body(
-                page,
-                network_id,
-                &self.response,
-                &self.limits,
-                self.received_decoded,
-                *error == NetError::Aborted,
-            )
-            .await?;
-            record_hop(
-                self.caching.as_ref(),
-                None,
-                &mut self.recording_request,
-                self.response.status,
-                raw_headers,
-                &partial,
-                true,
-            )
-            .await;
-            return Ok(cut_body_bytes(&self.response, received));
+        let headers = if truncated {
+            headers
+        } else {
+            headers
+                .into_iter()
+                .filter(|(name, _)| {
+                    !name.eq_ignore_ascii_case("content-encoding")
+                        && !name.eq_ignore_ascii_case("content-length")
+                })
+                .collect()
+        };
+        let head = ResponseHead { status, headers };
+        if let Some(observer) = self.observer {
+            observer.on_page_request(&request, &head, body, truncated);
         }
-        Err(translate_network_failure(
-            driver,
-            &self.chain,
-            &self.request_url,
-            self.relay_mark,
-            error,
-        ))
-    }
-
-    /// Fails the paused response unread on `driver`.
-    pub(crate) async fn abort(mut self, driver: &PageDriver) {
-        self.proxy_permit = None;
-        if let Some(paused) = self.paused.take() {
-            went(
-                CdpPage::of(driver)
-                    .fail(paused.id(), AbortReason::Aborted)
-                    .await,
-            );
+        if let Some(caching) = caching_records {
+            caching
+                .record(request, head, Bytes::copy_from_slice(body), truncated)
+                .await;
         }
     }
 }
@@ -917,7 +964,7 @@ pub(crate) async fn open(
         },
         sender,
         request,
-        true,
+        HeadStop::AtHead,
     )
     .follow(&mut events)
     .await?;
@@ -930,33 +977,18 @@ pub(crate) async fn open(
             let PausedHead {
                 paused,
                 response,
-                raw_headers,
-                network_id,
-                chain,
-                relay_mark,
-                from_the_network,
-                header_encoded,
-                recording_request,
-                proxy_permit,
+                mut network,
             } = *head;
             let forwarded = is_forwarded(driver, &response);
+            network.answered = Some(response.clone());
             let pending = Box::new(PendingBody {
                 events,
-                paused: Some(paused),
-                response: response.clone(),
-                raw_headers,
-                network_id,
-                chain,
+                paused,
+                network,
                 request_url: request.url.to_owned(),
                 method: request.method.map(str::to_owned),
                 limits: request.limits,
-                relay_mark,
-                from_the_network,
-                header_encoded,
-                received_decoded: 0,
-                recording_request,
                 caching: sender.caching().cloned(),
-                proxy_permit,
             });
             Ok(Opened::Paused {
                 response,
@@ -1057,7 +1089,7 @@ async fn send_inner(
             },
             sender,
             request,
-            false,
+            HeadStop::Whole,
         )
         .follow(&mut events)
         .await
@@ -1076,14 +1108,7 @@ async fn send_inner(
 struct PausedHead {
     paused: PausedRequest,
     response: PageResponse,
-    raw_headers: Vec<(String, String)>,
-    network_id: Option<NetworkId>,
-    chain: Vec<String>,
-    relay_mark: Option<u64>,
-    from_the_network: bool,
-    header_encoded: Option<u64>,
-    recording_request: Option<CacheRequest>,
-    proxy_permit: Option<ProxyPermit>,
+    network: NetworkLoad,
 }
 
 /// What [`Load::follow`] yields when it ends.
@@ -1113,38 +1138,13 @@ struct Load<'a> {
     /// Whether to return once the response head arrives, before reading the
     /// body (`open`; issue 1632).
     head_stop: HeadStop,
-    /// The browser's ID of the load, once its first hop paused.
-    network_id: Option<NetworkId>,
-    /// The URL of each hop, the first included.
-    chain: Vec<String>,
+    network: NetworkLoad,
     /// Whether the Session's proxy was asked for its credentials already.
     authenticated_proxy: bool,
     authenticated_server: bool,
-    /// Where the Session's egress relay's refusals stood as the load
-    /// began, if it has a relay.
-    relay_mark: Option<u64>,
-    /// The response, once it arrived and was continued onto the page.
-    answered: Option<PageResponse>,
-    /// Whether the page was handed the response from the network, not
-    /// from the cache: so until the browser says otherwise.
-    from_the_network: bool,
-    /// Wire header bytes for the active hop, preferring
-    /// `Network.responseReceivedExtraInfo.headersText` over
-    /// `Network.responseReceived.response.encodedDataLength`, subtracted from
-    /// `Network.loadingFinished.encodedDataLength`.
-    header_encoded: Option<u64>,
-    /// Decoded bytes observed via `Network.dataReceived` for the active response.
-    received_decoded: u64,
     /// The permit the page's navigation gate gave the hop under way, held
     /// until its response arrives.
     permit: Option<Permit>,
-    /// The mandatory Permit of the Session's proxy for the hop under way,
-    /// held until the hop's response ends, redirects, or fails.
-    proxy_permit: Option<ProxyPermit>,
-    /// The outgoing hop request being sent, kept for `mode: "record"` capture.
-    recording_request: Option<CacheRequest>,
-    /// Raw response header list of `answered`, for `mode: "record"` capture.
-    recording_headers: Vec<(String, String)>,
     /// Monotonic send instant of the active hop for `NavigationGate::answered`
     /// (#1621).
     sent_at: Option<tokio::time::Instant>,
@@ -1173,7 +1173,7 @@ impl<'a> Load<'a> {
         target: LoadTarget<'a>,
         sender: &'a EngineRequests,
         request: &'a Request<'a>,
-        pause_at_head: bool,
+        head_stop: HeadStop,
     ) -> Self {
         let LoadTarget {
             driver,
@@ -1187,31 +1187,22 @@ impl<'a> Load<'a> {
             document_continued,
             sender,
             request,
-            head_stop: if pause_at_head {
-                HeadStop::AtHead
-            } else {
-                HeadStop::Whole
+            head_stop,
+            network: NetworkLoad {
+                from_the_network: true,
+                relay_mark: driver.relay().map(crate::egress_relay::EgressRelay::mark),
+                ..NetworkLoad::default()
             },
-            network_id: None,
-            chain: Vec::new(),
             authenticated_proxy: false,
             authenticated_server: false,
-            relay_mark: driver.relay().map(crate::egress_relay::EgressRelay::mark),
-            answered: None,
-            from_the_network: true,
-            header_encoded: None,
-            received_decoded: 0,
             permit: None,
-            proxy_permit: None,
-            recording_request: None,
-            recording_headers: Vec::new(),
             sent_at: None,
             sent_any_hop,
         }
     }
 
     /// Starts the load and follows it through `events` until its body ended
-    /// (or its response head arrived when `pause_at_head` is set).
+    /// (or its response head arrived for `HeadStop::AtHead`).
     async fn follow(mut self, events: &mut HopEvents) -> Result<FollowOutcome, CallError> {
         let page = self.page;
         let navigate = page.load_document(self.request.url);
@@ -1235,12 +1226,12 @@ impl<'a> Load<'a> {
                         // still consult the relay so a malformed head rejected
                         // before bytes reached Chromium surfaces
                         // `net::ERR_INVALID_HTTP_RESPONSE`.
-                        Ok(Some(error)) if self.network_id.is_none() => {
+                        Ok(Some(error)) if self.network.id.is_none() => {
                             return Err(translate_network_failure(
                                 self.driver,
-                                &self.chain,
+                                &self.network.chain,
                                 self.request.url,
-                                self.relay_mark,
+                                self.network.relay_mark,
                                 &error,
                             ));
                         }
@@ -1267,124 +1258,54 @@ impl<'a> Load<'a> {
         match event {
             HopEvent::Paused(paused) => self.paused(paused).await,
             HopEvent::AuthRequired(challenge) => self.authenticate(challenge).await.map(Err),
-            HopEvent::ResponseHeaderBytes {
-                network_id,
-                header_encoded,
-            } => {
-                if self.ours(&network_id) {
-                    self.header_encoded = Some(header_encoded);
-                }
-                None
+            HopEvent::LoadingFailed(failed)
+                if self.network.answered.is_none() && self.network.ours(failed.network_id()) =>
+            {
+                Some(Err(self.failed_before_response(&failed.error()).await))
             }
-            HopEvent::ResponseReceived {
-                network_id,
-                from_the_network,
-                header_encoded,
-            } => {
-                if self.ours(&network_id) {
-                    self.from_the_network = from_the_network;
-                    self.header_encoded.get_or_insert(header_encoded);
-                }
-                None
-            }
-            HopEvent::DataReceived {
-                network_id,
-                data_length,
-            } => {
-                if self.ours(&network_id)
-                    && let Some(response) = self.answered.as_ref()
-                {
-                    self.received_decoded = self.received_decoded.saturating_add(data_length);
-                    if self.received_decoded > self.request.limits.max_body_size {
-                        went(self.page.stop_loading().await);
-                        return Some(Err(self
-                            .request
-                            .limits
-                            .past_the_size(&response.url)
-                            .error()));
-                    }
-                }
-                None
-            }
-            HopEvent::LoadingFinished {
-                network_id,
-                encoded,
-            } => {
-                if !self.ours(&network_id) {
-                    return None;
-                }
-                let response = self.answered.take()?;
-                Some(self.loading_finished(&network_id, response, encoded).await)
-            }
-            HopEvent::LoadingFailed(failed) if self.ours(failed.network_id()) => {
-                let network_id = failed.network_id().to_owned();
-                let error = failed.error();
-                Some(
-                    self.failed(&network_id, &error)
-                        .await
-                        .map(FollowOutcome::Ready),
-                )
-            }
-            HopEvent::LoadingFailed(_) => None,
+            event => self
+                .body_reader()
+                .event(event)
+                .await
+                .map(|result| result.map(FollowOutcome::Ready)),
         }
     }
 
-    /// Whether `network_id` names the load.
-    fn ours(&self, network_id: &str) -> bool {
-        self.network_id.as_ref().map(NetworkId::as_str) == Some(network_id)
+    fn body_reader(&mut self) -> BodyReader<'_> {
+        BodyReader {
+            network: &mut self.network,
+            driver: self.driver,
+            page: self.page,
+            request_url: self.request.url,
+            method: self.request.method,
+            limits: &self.request.limits,
+            caching: self.sender.caching(),
+            observer: self.request.observer,
+        }
     }
 
-    /// Reads and verifies the completed body after `Network.loadingFinished`.
-    async fn loading_finished(
-        &mut self,
-        network_id: &str,
-        response: PageResponse,
-        encoded: f64,
-    ) -> Result<FollowOutcome, CallError> {
-        self.proxy_permit = None;
-        let raw_headers = std::mem::take(&mut self.recording_headers);
-        let is_cut = cut_though_finished(
-            self.request.method,
-            response.status,
-            self.from_the_network,
-            encoded,
-        );
-        if is_cut {
-            let (partial, received) = read_cut_body(
-                self.page,
-                network_id,
-                &response,
-                &self.request.limits,
-                self.received_decoded,
-                false,
-            )
-            .await?;
-            self.record_hop(response.status, raw_headers, &partial, true)
-                .await;
-            return Ok(FollowOutcome::Ready(cut_count(response, received)));
+    /// Only a failure before a response can count as a proxy refusal here.
+    /// Once the head arrives, `responded` has already checked the proxy status.
+    async fn failed_before_response(&mut self, error: &NetError) -> CallError {
+        if let Some(permit) = self.network.proxy_permit.take()
+            && let Some(proxy) = self.driver.proxy()
+        {
+            let url = self
+                .network
+                .chain
+                .last()
+                .map_or(self.request.url, String::as_str);
+            if proxy.refusal(url, proxy::Answer::Failure { error }, None) {
+                permit.refused().await;
+            }
         }
-        let bytes = read_finished_body(
-            self.page,
-            network_id,
-            self.request.method,
-            &response,
-            &self.request.limits,
-            FinishedBytes {
-                received_decoded: self.received_decoded,
-                encoded,
-                header_encoded: self.header_encoded.unwrap_or(0),
-            },
+        translate_network_failure(
+            self.driver,
+            &self.network.chain,
+            self.request.url,
+            self.network.relay_mark,
+            error,
         )
-        .await?;
-        self.record_hop(response.status, raw_headers, &bytes, false)
-            .await;
-        within_limits(&self.request.limits, &response, &bytes, encoded).map(|()| {
-            FollowOutcome::Ready(Fetched {
-                response,
-                body: Body::Whole(bytes),
-                observation: FetchObservation::Live,
-            })
-        })
     }
 
     /// Acts on a paused request or response; answers the outcome once the
@@ -1393,7 +1314,7 @@ impl<'a> Load<'a> {
         self.driver.work().count(Row::HopPauses);
         let load = paused.loads_document()
             && paused.frame() == self.driver.main_frame()
-            && (self.network_id.is_none() || paused.network_id() == self.network_id.as_ref());
+            && (self.network.id.is_none() || paused.network_id() == self.network.id.as_ref());
         if !load {
             // No other request of the page goes out, its icon's included.
             self.fail(paused.id(), AbortReason::BlockedByClient).await;
@@ -1404,10 +1325,10 @@ impl<'a> Load<'a> {
             self.permit = None;
             return self.responded(paused).await;
         }
-        let first = self.network_id.is_none();
-        self.header_encoded = None;
+        let first = self.network.id.is_none();
+        self.network.header_encoded = None;
         let overrides = if first {
-            self.network_id = paused.network_id().cloned();
+            self.network.id = paused.network_id().cloned();
             self.overrides(&paused)
         } else {
             Overrides::default()
@@ -1416,7 +1337,7 @@ impl<'a> Load<'a> {
             .url
             .clone()
             .unwrap_or_else(|| paused.url().to_owned());
-        self.chain.push(url.clone());
+        self.network.chain.push(url.clone());
         let carries_body = if first {
             self.request.post_data.is_some()
         } else {
@@ -1491,7 +1412,7 @@ impl<'a> Load<'a> {
     ) -> Option<Result<FollowOutcome, CallError>> {
         if let Err(failure) = self.page.continue_request(command).await {
             self.permit = None;
-            self.proxy_permit = None;
+            self.network.proxy_permit = None;
             if failure.is_withheld() {
                 let error = self.page.raised(&Call::Navigation { url }, &failure).await;
                 return Some(Err(error));
@@ -1512,7 +1433,7 @@ impl<'a> Load<'a> {
     async fn check_lease(&mut self, paused: &PausedRequest) -> Result<(), CallError> {
         if let Err(error) = self.driver.check_lease("Fetch.continueRequest") {
             self.permit = None;
-            self.proxy_permit = None;
+            self.network.proxy_permit = None;
             self.fail(paused.id(), AbortReason::Aborted).await;
             return Err(error);
         }
@@ -1538,9 +1459,9 @@ impl<'a> Load<'a> {
             }
         }
         self.check_lease(paused).await?;
-        self.proxy_permit = None;
+        self.network.proxy_permit = None;
         match self.driver.proxy_permit(&navigation.url).await {
-            Ok(permit) => self.proxy_permit = permit,
+            Ok(permit) => self.network.proxy_permit = permit,
             Err(error) => {
                 self.permit = None;
                 self.fail(paused.id(), AbortReason::Failed).await;
@@ -1555,7 +1476,7 @@ impl<'a> Load<'a> {
                 .await
             {
                 self.permit = None;
-                self.proxy_permit = None;
+                self.network.proxy_permit = None;
                 self.fail(paused.id(), AbortReason::BlockedByClient).await;
                 return Err(refused);
             }
@@ -1714,7 +1635,8 @@ impl<'a> Load<'a> {
         else {
             return Ok(None);
         };
-        let followed = u32::try_from(self.chain.len().saturating_sub(1)).unwrap_or(u32::MAX);
+        let followed =
+            u32::try_from(self.network.chain.len().saturating_sub(1)).unwrap_or(u32::MAX);
         if self.request.max_redirects == 0 {
             self.fail(id, AbortReason::Aborted).await;
             return Ok(Some(ReplayStep::Stop(Fetched {
@@ -1742,7 +1664,7 @@ impl<'a> Load<'a> {
                     && !name.eq_ignore_ascii_case("content-length")
             });
         }
-        self.chain.push(next_url.as_str().to_owned());
+        self.network.chain.push(next_url.as_str().to_owned());
         if let Some(placeholders) = self.request.placeholders
             && let Err(refused) = placeholders.admit(next_url.as_str(), !body.is_empty())
         {
@@ -1805,7 +1727,8 @@ impl<'a> Load<'a> {
             headers,
             encoding: None,
             request_id: self
-                .network_id
+                .network
+                .id
                 .as_ref()
                 .map(|id| id.as_str().to_owned())
                 .unwrap_or_default(),
@@ -1875,10 +1798,12 @@ impl<'a> Load<'a> {
         response: PageResponse,
         raw_headers: Vec<(String, String)>,
     ) -> Option<Result<FollowOutcome, CallError>> {
-        self.proxy_permit = None;
-        self.record_hop(response.status, raw_headers, &[], false)
+        self.network.proxy_permit = None;
+        self.body_reader()
+            .record_hop(response.status, raw_headers, &[], false)
             .await;
-        let followed = u32::try_from(self.chain.len().saturating_sub(1)).unwrap_or(u32::MAX);
+        let followed =
+            u32::try_from(self.network.chain.len().saturating_sub(1)).unwrap_or(u32::MAX);
         if self.request.max_redirects == 0 {
             self.fail(paused.id(), AbortReason::Aborted).await;
             return Some(Ok(FollowOutcome::Ready(Fetched {
@@ -1900,21 +1825,21 @@ impl<'a> Load<'a> {
             self.fail(paused.id(), AbortReason::Aborted).await;
             return Some(Err(refused.error()));
         }
-        self.header_encoded = None;
+        self.network.header_encoded = None;
         self.continue_as_it_came(paused.id()).await;
         None
     }
 
     /// Acts on the load's response at `paused`: a redirect is followed or
     /// counted, a failure left to the browser to report, and any other either
-    /// paused for its caller (`pause_at_head`) or read and sent on as text.
+    /// paused for its caller (`HeadStop::AtHead`) or read and sent on as text.
     async fn responded(
         &mut self,
         paused: PausedRequest,
     ) -> Option<Result<FollowOutcome, CallError>> {
         if !paused.responded() {
             self.sent_at = None;
-            self.header_encoded = None;
+            self.network.header_encoded = None;
             // The browser reports how it failed as the load fails.
             self.continue_as_it_came(paused.id()).await;
             return None;
@@ -1924,7 +1849,7 @@ impl<'a> Load<'a> {
             let proxy_status = paused.response_header(PROXY_STATUS);
             let answer = proxy.response(&response.url, proxy_status);
             if proxy.refusal(&response.url, answer, Some(response.status))
-                && let Some(permit) = self.proxy_permit.take()
+                && let Some(permit) = self.network.proxy_permit.take()
             {
                 permit.refused().await;
             }
@@ -1946,17 +1871,11 @@ impl<'a> Load<'a> {
             return Some(Err(exceeded));
         }
         if self.head_stop == HeadStop::AtHead {
+            self.network.recording_headers = raw_headers;
             return Some(Ok(FollowOutcome::PausedHead(Box::new(PausedHead {
                 paused,
                 response,
-                raw_headers,
-                network_id: self.network_id.take(),
-                chain: std::mem::take(&mut self.chain),
-                relay_mark: self.relay_mark,
-                from_the_network: self.from_the_network,
-                header_encoded: self.header_encoded,
-                recording_request: self.recording_request.take(),
-                proxy_permit: self.proxy_permit.take(),
+                network: std::mem::take(&mut self.network),
             }))));
         }
         if self.request.read == BodyRead::Streamed {
@@ -1970,31 +1889,34 @@ impl<'a> Load<'a> {
             .await;
             // Its body taken, the request cannot go on to the page: the
             // load ends here.
-            self.proxy_permit = None;
+            self.network.proxy_permit = None;
             self.fail(paused.id(), AbortReason::Aborted).await;
             let fetched = match read {
                 Ok(bytes) => {
                     let is_cut = short_of_its_length(self.request.method, &response, bytes.len());
-                    self.record_hop(response.status, raw_headers, &bytes, is_cut)
+                    self.body_reader()
+                        .record_hop(response.status, raw_headers, &bytes, is_cut)
                         .await;
-                    Ok(FollowOutcome::Ready(self.streamed_fetched(response, bytes)))
+                    let body = if is_cut {
+                        cut_body(&response, &bytes)
+                    } else {
+                        Body::Whole(bytes)
+                    };
+                    Ok(FollowOutcome::Ready(Fetched {
+                        response,
+                        body,
+                        observation: FetchObservation::Live,
+                    }))
                 }
                 Err(error) => Err(error),
             };
             return Some(fetched);
         }
-        let headers = inline_text_headers(&paused);
-        self.recording_headers = raw_headers;
-        self.received_decoded = 0;
-        self.answered = Some(response);
-        match self.page.continue_response_with(&paused, headers).await {
-            Ok(()) => {
-                *self.document_continued = true;
-            }
-            Err(failure) => {
-                tracing::debug!(%failure, "the response went before it was sent on");
-            }
-        }
+        self.network.recording_headers = raw_headers;
+        self.network.answered = Some(response);
+        self.network
+            .continue_response(self.page, &paused, self.document_continued)
+            .await;
         None
     }
 
@@ -2004,6 +1926,7 @@ impl<'a> Load<'a> {
     fn response_of(&self, paused: &PausedRequest) -> PageResponse {
         PageResponse {
             url: self
+                .network
                 .chain
                 .last()
                 .cloned()
@@ -2013,79 +1936,13 @@ impl<'a> Load<'a> {
             headers: paused.response_headers(),
             encoding: None,
             request_id: self
-                .network_id
+                .network
+                .id
                 .as_ref()
                 .map(|id| id.as_str().to_owned())
                 .unwrap_or_default(),
             from_service_worker: false,
             redirect_chain: Vec::new(),
-        }
-    }
-
-    /// The outcome of a load the browser failed with `error`: a bodiless
-    /// response (`204`, `304`, `HEAD`, `1xx`) whose non-committing navigation
-    /// Chromium aborted with `NetError::Aborted` is whole and empty; any other
-    /// body that broke off after its response arrived is cut; one whose content
-    /// coding failed to decode, or a request with no response, fails.
-    async fn failed(&mut self, network_id: &str, error: &NetError) -> Result<Fetched, CallError> {
-        if let Some(permit) = self.proxy_permit.take()
-            && self.answered.is_none()
-            && let Some(proxy) = self.driver.proxy()
-        {
-            let url = self.chain.last().map_or(self.request.url, String::as_str);
-            if proxy.refusal(url, proxy::Answer::Failure { error }, None) {
-                permit.refused().await;
-            }
-        }
-        let raw_headers = std::mem::take(&mut self.recording_headers);
-        match self.answered.take() {
-            Some(response)
-                if *error == NetError::Aborted
-                    && bodiless(self.request.method, response.status) =>
-            {
-                self.record_hop(response.status, raw_headers, &[], false)
-                    .await;
-                Ok(Fetched {
-                    response,
-                    body: Body::Whole(Vec::new()),
-                    observation: FetchObservation::Live,
-                })
-            }
-            Some(response) if cut_after_sent_on(error) => {
-                let (partial, received) = read_cut_body(
-                    self.page,
-                    network_id,
-                    &response,
-                    &self.request.limits,
-                    self.received_decoded,
-                    *error == NetError::Aborted,
-                )
-                .await?;
-                self.record_hop(response.status, raw_headers, &partial, true)
-                    .await;
-                Ok(cut_count(response, received))
-            }
-            _ => Err(translate_network_failure(
-                self.driver,
-                &self.chain,
-                self.request.url,
-                self.relay_mark,
-                error,
-            )),
-        }
-    }
-
-    /// `response` with `bytes`, its body read from the browser's stream,
-    /// which the limits judged already: cut when shorter than its
-    /// `Content-Length` with no content coding, else whole.
-    fn streamed_fetched(&self, response: PageResponse, bytes: Vec<u8>) -> Fetched {
-        if short_of_its_length(self.request.method, &response, bytes.len()) {
-            return cut(response, &bytes);
-        }
-        Fetched {
-            response,
-            body: Body::Whole(bytes),
-            observation: FetchObservation::Live,
         }
     }
 
@@ -2102,7 +1959,7 @@ impl<'a> Load<'a> {
         {
             let headers = replay_headers(paused, command);
             let body = replay_body(paused, command, &navigation.url).unwrap_or_default();
-            self.recording_request = Some(CacheRequest::new(
+            self.network.recording_request = Some(CacheRequest::new(
                 &navigation.method,
                 &parsed_url,
                 &headers,
@@ -2111,35 +1968,15 @@ impl<'a> Load<'a> {
         }
     }
 
-    /// Records one completed or cut hop when the Run runs in `mode: "record"`
-    /// or when a page response observer is attached.
-    async fn record_hop(
-        &mut self,
-        status: u16,
-        headers: Vec<(String, String)>,
-        body: &[u8],
-        truncated: bool,
-    ) {
-        record_hop(
-            self.sender.caching(),
-            self.request.observer,
-            &mut self.recording_request,
-            status,
-            headers,
-            body,
-            truncated,
-        )
-        .await;
-    }
-
     /// `too_many_redirects` for the load's chain, past its count.
     fn too_many_redirects(&self) -> CallError {
         let first = self
+            .network
             .chain
             .first()
             .cloned()
             .unwrap_or_else(|| self.request.url.to_owned());
-        let hops = self.chain.iter().skip(1).cloned().collect();
+        let hops = self.network.chain.iter().skip(1).cloned().collect();
         let count = self.request.max_redirects;
         CallError::new(
             &TOO_MANY_REDIRECTS,
@@ -2178,7 +2015,7 @@ impl<'a> Load<'a> {
         // The load's hop leaves only now, with the credentials: its gate
         // hears that send too (ADR 0086).
         if challenged.credentials_given {
-            self.header_encoded = None;
+            self.network.header_encoded = None;
             self.sent_at = self
                 .driver
                 .value()
@@ -2251,46 +2088,6 @@ fn within_limits(
     limits
         .judge_decoded(&response.url, decoded, received)
         .map_err(|exceeded| exceeded.error())
-}
-
-/// Records one completed or cut hop when `caching` is in `mode: "record"` or
-/// when `observer` is attached.
-async fn record_hop(
-    caching: Option<&Arc<Caching>>,
-    observer: Option<&crate::page_value::Observer>,
-    recording_request: &mut Option<CacheRequest>,
-    status: u16,
-    headers: Vec<(String, String)>,
-    body: &[u8],
-    truncated: bool,
-) {
-    let Some(request) = recording_request.take() else {
-        return;
-    };
-    let caching_records = caching.filter(|c| c.recording());
-    if caching_records.is_none() && observer.is_none() {
-        return;
-    }
-    let headers = if truncated {
-        headers
-    } else {
-        headers
-            .into_iter()
-            .filter(|(name, _)| {
-                !name.eq_ignore_ascii_case("content-encoding")
-                    && !name.eq_ignore_ascii_case("content-length")
-            })
-            .collect()
-    };
-    let head = ResponseHead { status, headers };
-    if let Some(observer) = observer {
-        observer.on_page_request(&request, &head, body, truncated);
-    }
-    if let Some(caching) = caching_records {
-        caching
-            .record(request, head, Bytes::copy_from_slice(body), truncated)
-            .await;
-    }
 }
 
 /// Logs a command for a paused request that went before it reached it.
@@ -2793,15 +2590,19 @@ mod tests {
         })
     }
 
-    async fn play_scripted_fetch(played: &mut Played, script: &ScriptedFetch) {
-        let network_id = "req-1";
+    async fn play_to_response(
+        played: &mut Played,
+        network_id: &str,
+        hops: &[ScriptedHop],
+        before_head: &[Value],
+    ) -> Value {
         let mut hop_index = 0usize;
         loop {
             let command = played.command().await;
             let method = command["method"].as_str().unwrap_or_default();
             match method {
                 "Page.navigate" => {
-                    let first = &script.hops[0];
+                    let first = &hops[0];
                     played
                         .send(&[
                             replay::answer(
@@ -2815,8 +2616,9 @@ mod tests {
                 "Fetch.continueRequest" => {
                     let pause_id = command["params"]["requestId"].as_str().unwrap_or_default();
                     if pause_id.starts_with("pause-req-") {
-                        let hop = &script.hops[hop_index];
+                        let hop = &hops[hop_index];
                         let mut messages = vec![replay::answer(&command, json!({}))];
+                        messages.extend_from_slice(before_head);
                         match &hop.extra_info {
                             ExtraInfo::Absent => {}
                             ExtraInfo::NoHeadersText => {
@@ -2839,7 +2641,7 @@ mod tests {
                         played.send(&messages).await;
                     } else {
                         hop_index += 1;
-                        let next_hop = &script.hops[hop_index];
+                        let next_hop = &hops[hop_index];
                         played
                             .send(&[
                                 replay::answer(&command, json!({})),
@@ -2853,37 +2655,43 @@ mod tests {
                     }
                 }
                 "Fetch.continueResponse" => {
-                    let final_hop = &script.hops[hop_index];
-                    let end = match script.loading_failed {
-                        Some(error_text) => loading_failed_event(network_id, error_text),
-                        None => loading_finished_event(network_id, script.loading_finished_encoded),
-                    };
-                    played
-                        .send(&[
-                            replay::answer(&command, json!({})),
-                            response_received_event(
-                                network_id,
-                                final_hop,
-                                script.response_received_encoded,
-                            ),
-                            end,
-                        ])
-                        .await;
-                    if script.loading_failed.is_some_and(|error| {
-                        goodfetch_engine::net_error::NetError::of(error).fails_to_decode()
-                    }) {
-                        return;
-                    }
+                    assert_eq!(hop_index + 1, hops.len());
+                    return command;
                 }
-                "Network.getResponseBody" => {
-                    played.send(&[not_found_error(&command)]).await;
-                    return;
+                "Network.getResponseBody" | "Page.stopLoading" => {
+                    panic!("unexpected command before the response head: {command}");
                 }
                 _ => {
                     played.send(&[replay::answer(&command, json!({}))]).await;
                 }
             }
         }
+    }
+
+    async fn play_scripted_fetch(played: &mut Played, script: &ScriptedFetch) {
+        let network_id = "req-1";
+        let command = play_to_response(played, network_id, &script.hops, &[]).await;
+        let final_hop = script.hops.last().expect("at least one hop");
+        let end = match script.loading_failed {
+            Some(error_text) => loading_failed_event(network_id, error_text),
+            None => loading_finished_event(network_id, script.loading_finished_encoded),
+        };
+        played
+            .send(&[
+                replay::answer(&command, json!({})),
+                response_received_event(network_id, final_hop, script.response_received_encoded),
+                end,
+            ])
+            .await;
+        if script
+            .loading_failed
+            .is_some_and(|error| goodfetch_engine::net_error::NetError::of(error).fails_to_decode())
+        {
+            return;
+        }
+        let command = played.command().await;
+        assert_eq!(command["method"], "Network.getResponseBody");
+        played.send(&[not_found_error(&command)]).await;
     }
 
     #[derive(Clone, Copy)]
@@ -2980,6 +2788,112 @@ mod tests {
                 played.hold().await;
             },
         )
+    }
+
+    fn data_received_event(network_id: &str, bytes: i32) -> Value {
+        replay::event(
+            "Network.dataReceived",
+            json!({
+                "requestId": network_id, "timestamp": 1.5, "dataLength": bytes, "encodedDataLength": bytes
+            }),
+        )
+    }
+
+    fn read_two_chunks(
+        entry: ScriptedEntry,
+        last: i32,
+        expected_command: &str,
+    ) -> Result<Body, goodfetch_engine::CallError> {
+        let url = "http://chunks.test/";
+        let limits = Limits {
+            max_body_size: 64,
+            ..Limits::default()
+        };
+        run_played(entry, url, limits, 5, |mut played| async move {
+            let hop = ScriptedHop {
+                url: url.to_owned(),
+                status: 200,
+                status_text: "OK",
+                response_headers: Vec::new(),
+                extra_info: ExtraInfo::Absent,
+            };
+            let id = "document";
+            let command = play_to_response(
+                &mut played,
+                id,
+                std::slice::from_ref(&hop),
+                &[
+                    data_received_event(id, 100),
+                    loading_finished_event(id, 100.0),
+                ],
+            )
+            .await;
+            played
+                .send(&[
+                    replay::answer(&command, json!({})),
+                    response_received_event(id, &hop, 100.0),
+                    data_received_event("other", 100),
+                    loading_failed_event("other", "net::ERR_ABORTED"),
+                    loading_finished_event("other", 100.0),
+                    data_received_event(id, 32),
+                    data_received_event(id, last),
+                    loading_finished_event(id, 164.0),
+                ])
+                .await;
+            let command = played.command().await;
+            assert_eq!(command["method"], expected_command);
+            let reply = if expected_command == "Network.getResponseBody" {
+                assert_eq!(command["params"]["requestId"], id);
+                json!({"body": "a".repeat(64), "base64Encoded": false})
+            } else {
+                json!({})
+            };
+            played.send(&[replay::answer(&command, reply)]).await;
+            played.hold().await;
+        })
+    }
+
+    #[rstest::rstest]
+    #[case::send(ScriptedEntry::Send)]
+    #[case::open(ScriptedEntry::OpenAndRead)]
+    fn only_the_active_response_counts_toward_the_decoded_limit(#[case] entry: ScriptedEntry) {
+        let result = read_two_chunks(entry, 32, "Network.getResponseBody");
+        assert!(matches!(result, Ok(Body::Whole(bytes)) if bytes == [b'a'; 64]));
+    }
+
+    #[rstest::rstest]
+    #[case::send(ScriptedEntry::Send)]
+    #[case::open(ScriptedEntry::OpenAndRead)]
+    fn stops_at_the_first_decoded_byte_over_the_limit(#[case] entry: ScriptedEntry) {
+        let result = read_two_chunks(entry, 33, "Page.stopLoading");
+        let error = result.err().expect("stop on the first byte over the cap");
+        assert_eq!(error.code(), RESPONSE_LIMIT_EXCEEDED.name);
+    }
+
+    #[rstest::rstest]
+    #[case::send(ScriptedEntry::Send)]
+    #[case::open(ScriptedEntry::OpenAndRead)]
+    fn aborted_no_content_is_a_complete_empty_body(#[case] entry: ScriptedEntry) {
+        let url = "http://empty.test/";
+        let body = run_played(entry, url, Limits::default(), 5, |mut played| async move {
+            let hop = ScriptedHop {
+                url: url.to_owned(),
+                status: 204,
+                status_text: "No Content",
+                response_headers: Vec::new(),
+                extra_info: ExtraInfo::Absent,
+            };
+            let command = play_to_response(&mut played, "req", &[hop], &[]).await;
+            played
+                .send(&[
+                    replay::answer(&command, json!({})),
+                    loading_failed_event("req", "net::ERR_ABORTED"),
+                ])
+                .await;
+            played.hold().await;
+        })
+        .expect("204 does not require reading a body");
+        assert!(matches!(body, Body::Whole(bytes) if bytes.is_empty()));
     }
 
     #[test]

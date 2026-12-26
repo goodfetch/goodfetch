@@ -1052,6 +1052,10 @@ impl LeaseCheck for Lease {
         self.0.lease.permit_wait_for(url, reason, setting_key)
     }
 
+    fn pause_wait(&self) -> PermitWait {
+        self.0.lease.pause_wait()
+    }
+
     fn admission_wait(&self, kind: goodfetch_protocol::governor::WorkKind) -> PermitWait {
         self.0.lease.admission_wait(kind)
     }
@@ -1924,5 +1928,332 @@ impl HopGate for ChainGate {
                 .release_lead_permit(&self.hand_over.crawl_request, &self.hand_over.domain_key)
                 .await;
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::egress::Policy;
+    use goodfetch_engine::entropy::Entropy;
+    use goodfetch_engine::home::{Home, RunStateLocation};
+    use goodfetch_engine::lease::{LeaseCheck, LeaseEnded, PermitWait};
+    use goodfetch_engine::politeness::PolitenessOptions;
+    use goodfetch_engine::run_state::RunStateOptions;
+    use goodfetch_engine::secrets::Keychain;
+    use goodfetch_engine::settings::{Layers, Values, resolve};
+    use goodfetch_engine::tasks::BlockingPolicy;
+    use goodfetch_engine::transport::{self, ConnectionReader, ConnectionWriter, Network};
+    use goodfetch_engine::{
+        CallContext, CallError, Channel, Composition, Contribution, Dependencies, Engine, Handler,
+        Identity,
+    };
+    use goodfetch_frontier::{DomainKeys, Pace};
+    use goodfetch_page::BrowserRun;
+    use goodfetch_protocol::catalog::{
+        Operation, OperationClass, OperationKind, PROTOCOL_VERSION, Product, Reach, Stability,
+        schema_of,
+    };
+    use goodfetch_protocol::connection::{CALL_CANCELLED, ProductVersion};
+    use goodfetch_protocol::run::RunId;
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines};
+
+    use super::{
+        BrowserChain, BrowserStop, ChainHop, FetchAdmission, HandOver, HopAnswer, HopChecks, Lease,
+        ReservedSend, RunHandOver,
+    };
+    use crate::chain::Following;
+    use crate::content_types::ContentTypes;
+    use crate::site_preferences::{RobotsTxtCopies, SitePreferences};
+    use crate::sync::{AtomicBool, AtomicU64, Ordering};
+    use crate::untouched::{UntouchedDemand, UntouchedReaders};
+
+    static VERIFY_GATE_LEASE: Operation = Operation {
+        name: "test.verify_gate_lease",
+        description: "Test-only gate::Lease::pause_wait delegation check",
+        class: OperationClass::Read,
+        kind: OperationKind::RoundTrip,
+        reach: Reach::AllSurfaces,
+        params: schema_of::<Value>,
+        result: schema_of::<Value>,
+        events: &[],
+        cancellable: true,
+        input: None,
+        bound: None,
+        stability: Stability::Experimental,
+        deprecated: None,
+        arrived_in: PROTOCOL_VERSION,
+    };
+
+    struct PauseHold(Arc<AtomicBool>);
+
+    impl Drop for PauseHold {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Debug)]
+    struct RecordingLease {
+        pause_calls: Arc<AtomicU64>,
+        pause_active: Arc<AtomicBool>,
+    }
+
+    impl LeaseCheck for RecordingLease {
+        fn check(&self) -> Result<(), LeaseEnded> {
+            Ok(())
+        }
+
+        fn withheld(&self, ended: LeaseEnded, method: &str) -> CallError {
+            CallError::new(&CALL_CANCELLED, format!("lease {ended}: `{method}`"), &())
+        }
+
+        fn pause_wait(&self) -> PermitWait {
+            self.pause_calls.fetch_add(1, Ordering::SeqCst);
+            self.pause_active.store(true, Ordering::SeqCst);
+            PermitWait::holding(PauseHold(Arc::clone(&self.pause_active)))
+        }
+    }
+
+    struct AllowHops;
+
+    impl HopChecks for AllowHops {
+        fn check(&self, _hop: ChainHop) -> HopAnswer<'_> {
+            Box::pin(std::future::ready(Ok(goodfetch_frontier::Hop::Follow)))
+        }
+
+        fn rewrite(&self, _hop: ChainHop) -> HopAnswer<'_> {
+            Box::pin(std::future::ready(Ok(goodfetch_frontier::Hop::Follow)))
+        }
+
+        fn reached(&self, _hop: ChainHop) -> HopAnswer<'_> {
+            Box::pin(std::future::ready(Ok(goodfetch_frontier::Hop::Follow)))
+        }
+    }
+
+    async fn send_rpc(
+        writer: &mut ConnectionWriter,
+        lines: &mut Lines<BufReader<ConnectionReader>>,
+        msg: &Value,
+    ) {
+        let mut bytes = serde_json::to_vec(msg).unwrap();
+        bytes.push(b'\n');
+        writer.write_all(&bytes).await.unwrap();
+        writer.flush().await.unwrap();
+        let line = lines.next_line().await.unwrap().unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert!(reply.get("result").is_some(), "{reply}");
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture uses deterministic Entropy::seeded (ADR 0059)"
+    )]
+    fn test_dependencies(env: &goodfetch_test_support::TestEnv) -> Dependencies {
+        Dependencies {
+            environment: BTreeMap::new(),
+            keychain: Keychain::absent(),
+            home: Home::new(env.home().to_path_buf()),
+            clock: Clock::system(),
+            entropy: Entropy::seeded(1),
+            blocking: BlockingPolicy::Inline,
+            run_state_location: RunStateLocation::PerMajor,
+            run_state: RunStateOptions::default(),
+            politeness: PolitenessOptions::default(),
+        }
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tokio::test and tokio::spawn run an in-memory engine for the gate::Lease delegation test"
+    )]
+    #[tokio::test]
+    async fn lease_pause_wait_delegates_to_inner_lease_and_holds_until_drop() {
+        let pause_calls = Arc::new(AtomicU64::new(0));
+        let pause_active = Arc::new(AtomicBool::new(false));
+        let inner = Arc::new(RecordingLease {
+            pause_calls: Arc::clone(&pause_calls),
+            pause_active: Arc::clone(&pause_active),
+        });
+
+        let check_inner = Arc::clone(&inner);
+        let check_calls = Arc::clone(&pause_calls);
+        let check_active = Arc::clone(&pause_active);
+        let verify = Contribution::new("test").with_handler(Handler::new(
+            &VERIFY_GATE_LEASE,
+            move |_params: Value, context: CallContext| {
+                let inner = Arc::clone(&check_inner);
+                let calls = Arc::clone(&check_calls);
+                let active = Arc::clone(&check_active);
+                async move {
+                    let run_id = RunId::parse("gate-lease-pause-wait").unwrap();
+                    let parts = context.runs().live(run_id).await.expect("live run");
+                    let resolved =
+                        resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
+                    let admission = context
+                        .runs()
+                        .open_admission(
+                            (&parts.state, Clock::system()),
+                            &parts.entropy,
+                            &parts.politeness,
+                            &resolved,
+                            false,
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let browser = BrowserRun::of(&parts, context.engine());
+                    let of_run = Arc::new(RunHandOver {
+                        run: browser,
+                        keys: DomainKeys::default(),
+                        politeness: None,
+                        crawl_delays: None,
+                        domain_delay: Duration::ZERO,
+                        adaptive_delay: false,
+                        domain_concurrency: None,
+                        pace: Pace::default(),
+                        site_preferences: SitePreferences::of(&resolved),
+                        robots_txt: RobotsTxtCopies::of(&parts.identity, &parts.own_robots_txt),
+                        egress: Arc::new(Policy::new(&["*"], &[] as &[&str]).unwrap()),
+                        hops: Arc::new(AllowHops),
+                        addresses: None,
+                        following: Following::of(&resolved),
+                        pending_bytes: crate::PendingBytes::for_run(parts.identity.metrics()),
+                    });
+                    let work = parts.identity.metrics().counted_work();
+                    let hand_over = Arc::new(HandOver {
+                        of_run: Arc::clone(&of_run),
+                        crawl_request: "req-pause".to_owned(),
+                        lease_epoch: 1,
+                        domain_key: "access.test".to_owned(),
+                        second_copies: admission.second_copies(),
+                        lease: inner,
+                        fetch_admission: FetchAdmission::default(),
+                        reserved_send: ReservedSend::default(),
+                        page_check: None,
+                        extractor: None,
+                        encoding: None,
+                        content_types: ContentTypes::default(),
+                        handle_statuses: of_run.following.handled.clone(),
+                        untouched: Arc::new(UntouchedReaders::of(UntouchedDemand::default(), work)),
+                        capture: None,
+                        kept_config: None,
+                        kept_responses: None,
+                        warc: None,
+                        site_files: None,
+                        conditional_revisit: None,
+                        label_settings: Values::default(),
+                        secret_headers: BTreeMap::new(),
+                        browser_stop: BrowserStop::default(),
+                        browser_chain: BrowserChain::default(),
+                        attempt_bytes: of_run.pending_bytes.attempt(),
+                        navigation_cancelled: None,
+                    });
+
+                    let wrapped = Lease::new(hand_over);
+                    let hold = wrapped.pause_wait();
+                    assert_eq!(
+                        calls.load(Ordering::SeqCst),
+                        1,
+                        "gate::Lease::pause_wait must delegate to inner LeaseCheck::pause_wait"
+                    );
+                    assert!(
+                        active.load(Ordering::SeqCst),
+                        "inner PermitWait guard must remain active while wrapped PermitWait is held"
+                    );
+                    drop(hold);
+                    assert!(
+                        !active.load(Ordering::SeqCst),
+                        "dropping wrapped PermitWait must release inner pause hold"
+                    );
+                    Ok::<Value, CallError>(json!({ "ok": true }))
+                }
+            },
+        ));
+
+        let engine = Engine::new(
+            Identity {
+                product: Product::Foxhound,
+                product_version: ProductVersion::parse("1.4.0").unwrap(),
+                channel: Channel::CratesIo,
+            },
+            &Composition::default()
+                .with(goodfetch_engine::contribution())
+                .with(goodfetch_frontier::contribution())
+                .with(verify),
+        )
+        .unwrap();
+        let env = goodfetch_test_support::TestEnv::new();
+        let dependencies = test_dependencies(&env);
+        let (network, dialer) = transport::in_memory();
+        let server = tokio::spawn(async move {
+            engine
+                .run_attached(Network::InMemory(network), dependencies)
+                .await
+                .unwrap();
+        });
+
+        let (reader, mut writer) = dialer.connect().await.unwrap().split();
+        let mut lines = BufReader::new(reader).lines();
+        send_rpc(
+            &mut writer,
+            &mut lines,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "hello",
+                "params": {
+                    "protocol_version": "0.1",
+                    "surface": "rust",
+                    "needs": "foxhound",
+                    "product_version": "1.4.0",
+                },
+            }),
+        )
+        .await;
+        send_rpc(
+            &mut writer,
+            &mut lines,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "run.start",
+                "params": { "run_id": "gate-lease-pause-wait" },
+            }),
+        )
+        .await;
+        send_rpc(
+            &mut writer,
+            &mut lines,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": VERIFY_GATE_LEASE.name,
+                "params": {},
+            }),
+        )
+        .await;
+        send_rpc(
+            &mut writer,
+            &mut lines,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "run.finish",
+                "params": { "run_id": "gate-lease-pause-wait" },
+            }),
+        )
+        .await;
+        drop(writer);
+        drop(lines);
+        server.await.unwrap();
+
+        assert_eq!(pause_calls.load(Ordering::SeqCst), 1);
+        assert!(!pause_active.load(Ordering::SeqCst));
     }
 }

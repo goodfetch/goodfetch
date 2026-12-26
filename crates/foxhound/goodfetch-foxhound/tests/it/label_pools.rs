@@ -957,3 +957,745 @@ fn exempt_profile_directory_on_browser_fetch_escalates_retiring_block_to_human_p
     );
     assert_eq!(finished["result"]["lifecycle"], json!("finished"));
 }
+
+/// The environment variable carrying the Proving ground forward proxies'
+/// password for the `list` proxy provider.
+#[cfg(unix)]
+const PASSWORD_VARIABLE: &str = "PROVING_GROUND_PROXY_PASSWORD";
+
+/// An Attached Foxhound engine connected as the CLI surface with `prepare`
+/// adjusting its environment (such as proxy credentials alongside the browser
+/// cache).
+#[cfg(unix)]
+fn cli_engine_with(env: &TestEnv, prepare: impl FnOnce(&mut std::process::Command)) -> Attached {
+    let cache = browser_cache(env).expect("Playwright's Chrome for Testing is installed");
+    crate::opened_by(
+        Attached::start_with(env, crate::FOXHOUND, Duration::from_secs(60), |command| {
+            command.env(BROWSERS_PATH_VARIABLE, &cache);
+            prepare(command);
+        }),
+        goodfetch_test_client::Hello::needing(goodfetch_protocol::catalog::Product::Foxhound)
+            .surface(goodfetch_protocol::connection::Surface::Cli),
+    )
+}
+
+/// The proxies the Proving ground's relays carried requests for targets
+/// holding `marker` through.
+#[cfg(unix)]
+fn proxies_to(proving_ground: &ProvingGround, marker: &str) -> std::collections::BTreeSet<String> {
+    proving_ground.observations().unwrap()["relays"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|relay| {
+            relay["outcome"] == json!("relayed")
+                && relay["target"]
+                    .as_str()
+                    .is_some_and(|target| target.contains(marker))
+        })
+        .map(|relay| relay["proxy"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// A `profile_directory` Label running under `fetch.tier: "auto"` with a
+/// `list` proxy ladder (`["datacenter", "isp"]`):
+/// - First-request sample hitting `/corpus/rate-limit` (429) falls through to
+///   the browser and raises a `challenge_ladder` Human pause with
+///   `requests.in_human_pause == 1` (`fetching == 0`, `handling == 0`), and
+///   answering `done` clears both `pauses` and `requests.in_human_pause` to `0`.
+/// - A subsequent 403 `/corpus/ip-block` raises another `challenge_ladder`
+///   Human pause with `in_human_pause == 1`; answering `decline` clears
+///   `pauses` and `in_human_pause == 0` and fails the request with
+///   `human_pause_declined` without retiring or escalating `"mine.session-1"`.
+/// - A later `/corpus/article?n=2` for `"mine"` stays on `"mine.session-1"`
+///   at `proxy_tier` `"datacenter"` (never escalating to `"isp"`), while
+///   non-exempt Label `"public"` retires its `datacenter` Session on
+///   `/corpus/ip-block?n=2` and escalates over the wire to `"isp"` for
+///   `/corpus/article?n=3` (ADRs 0056, 0092, 0102; #2395).
+///
+/// Covers: `story:6-254`
+#[cfg(unix)]
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test prepares a temporary Profile directory from outside any async worker"
+)]
+fn profile_directory_on_proxy_ladder_pauses_on_auto_429_and_decline_without_escalating_while_other_label_escalates()
+ {
+    let env = TestEnv::new();
+    prepare_macos_profile_keychain(&env);
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let fixtures = proving_ground.description().fixtures;
+    let server = |name: &str, kind: &str| {
+        format!(
+            "{{ server = \"http://{}\", kind = \"{kind}\" }}",
+            fixtures.proxies[name]
+        )
+    };
+    env.user_configuration(&format!(
+        "[settings.proxy.providers.list]\nusername = \"{}\"\npassword = \"env:{PASSWORD_VARIABLE}\"\nservers = [{}, {}]\n",
+        fixtures.proxy_credentials.username,
+        server("datacenter", "datacenter"),
+        server("isp", "isp"),
+    ));
+    let password = fixtures.proxy_credentials.password.clone();
+    let mut engine = cli_engine_with(&env, |command| {
+        command.env(PASSWORD_VARIABLE, &password);
+    });
+
+    let profile = tempfile::tempdir().unwrap();
+    let marker = profile.path().join("Default").join("Preferences");
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    std::fs::write(&marker, r#"{"intl":{"accept_languages":"en-US"}}"#).unwrap();
+    std::fs::write(profile.path().join("Last Version"), "135.0.0.0").unwrap();
+
+    let mut run_settings = settings(&proving_ground, "auto");
+    run_settings["proxy"] = json!({ "provider": "list" });
+    run_settings["escalation"] = json!({ "proxy_kinds": ["datacenter", "isp"] });
+    run_settings["politeness"] = json!({
+        "domain": { "concurrency": 1, "delay": 0 },
+        "backoff": { "enabled": false },
+    });
+    run_settings["crawl"] = json!({
+        "handler": { "concurrency": 1 },
+        "retry": { "max": 0 },
+        "handle_statuses": [403, 429],
+    });
+
+    let run_id = "exempt-profile-ladder-auto-429";
+    let seeds = [
+        seed(&proving_ground, "/corpus/rate-limit", "mine"),
+        seed(&proving_ground, "/corpus/ip-block", "mine"),
+        seed(&proving_ground, "/corpus/article?n=2", "mine"),
+        seed(&proving_ground, "/corpus/ip-block?n=2", "public"),
+        seed(&proving_ground, "/corpus/article?n=3", "public"),
+    ];
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "start",
+        "method": "crawl.start",
+        "params": {
+            "run_id": run_id,
+            "seeds": seeds,
+            "labels": {
+                "mine": {
+                    "settings": {
+                        "session": {
+                            "source": {
+                                "kind": "profile_directory",
+                                "path": profile.path(),
+                                "browser": "chromium",
+                                "domains": [HOST],
+                            }
+                        }
+                    }
+                },
+                "public": {},
+            },
+            "settings": run_settings,
+        },
+    }));
+
+    let mut handled: Vec<(String, String, String, Value)> = Vec::new();
+    let mut pauses_seen: Vec<(Value, Value)> = Vec::new();
+    let mut cleared_after_answer: Vec<(String, Value)> = Vec::new();
+    let mut answered_pages = std::collections::BTreeSet::new();
+    let mut awaiting_clear: Option<String> = None;
+    let mut progress_seq = 0_u64;
+    let mut pause_calls = 0_u64;
+
+    let finished = loop {
+        let message = engine
+            .next()
+            .expect("the engine closed before the Run ended");
+        if message["id"] == "start" {
+            assert_eq!(message["result"]["run_id"], json!(run_id), "{message}");
+            engine.send(&json!({
+                "jsonrpc": "2.0",
+                "id": "finish",
+                "method": "run.finish",
+                "params": { "run_id": run_id },
+            }));
+            send_progress_poll(&mut engine, run_id, &mut progress_seq, None);
+        } else if message["id"] == "finish" {
+            break message;
+        } else if message["method"] == "crawl_request.handle" {
+            let handle = &message["params"];
+            let label = handle["crawl_request"]["label"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let url = handle["crawl_request"]["url"].as_str().unwrap().to_owned();
+            let session = handle["session"]["id"].as_str().unwrap().to_owned();
+            handled.push((label, url, session, handle["session"].clone()));
+            engine.send(&json!({ "jsonrpc": "2.0", "id": message["id"], "result": {} }));
+        } else if message["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("answer-"))
+        {
+            assert_eq!(
+                message["result"]["accepted"],
+                json!(true),
+                "page.pause_answer failed: {message}"
+            );
+        } else if message["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("progress-"))
+            && let Some(result) = message.get("result")
+        {
+            let pauses = result
+                .get("pauses")
+                .and_then(Value::as_array)
+                .map_or(&[][..], Vec::as_slice);
+            if pauses.is_empty()
+                && let Some(answer_kind) = awaiting_clear.take()
+            {
+                cleared_after_answer.push((answer_kind, message["result"]["requests"].clone()));
+            }
+            for pause in pauses {
+                if let Some(page_id) = pause.get("page").and_then(Value::as_str)
+                    && answered_pages.insert(page_id.to_owned())
+                {
+                    pauses_seen.push((pause.clone(), message["result"]["requests"].clone()));
+                    let answer = if pauses_seen.len() == 1 {
+                        "done"
+                    } else {
+                        "decline"
+                    };
+                    awaiting_clear = Some(answer.to_owned());
+                    pause_calls += 1;
+                    engine.send(&json!({
+                        "jsonrpc": "2.0",
+                        "id": format!("answer-{pause_calls}"),
+                        "method": "page.pause_answer",
+                        "params": { "page_id": page_id, "answer": answer },
+                    }));
+                }
+            }
+            if result.get("last") != Some(&json!(true))
+                && let Some(position) = result.get("position").and_then(Value::as_u64)
+            {
+                send_progress_poll(&mut engine, run_id, &mut progress_seq, Some(position));
+            }
+        }
+    };
+
+    let outcomes = engine.call(
+        "outcomes",
+        "run.outcomes",
+        &json!({ "run_id": run_id }),
+        &mut |_| None,
+    );
+    assert!(engine.finished());
+
+    assert_eq!(finished["result"]["lifecycle"], json!("finished"));
+    assert_eq!(
+        pauses_seen.len(),
+        2,
+        "expected exactly 2 challenge_ladder pauses (429 Done + 403 Decline): {pauses_seen:?}"
+    );
+    assert_eq!(
+        pauses_seen[0].0["raised_by"],
+        json!({ "by": "engine", "step": "challenge_ladder" }),
+        "pause 1: {:?}",
+        pauses_seen[0]
+    );
+    assert_eq!(
+        pauses_seen[0].0["session"],
+        json!(format!("{run_id}.session-1")),
+        "pause 1: {:?}",
+        pauses_seen[0]
+    );
+    assert_eq!(
+        (
+            &pauses_seen[0].1["in_human_pause"],
+            &pauses_seen[0].1["fetching"],
+            &pauses_seen[0].1["handling"],
+        ),
+        (&json!(1), &json!(0), &json!(0)),
+        "pause 1 progress: {:?}",
+        pauses_seen[0].1
+    );
+    assert_eq!(
+        pauses_seen[1].0["raised_by"],
+        json!({ "by": "engine", "step": "challenge_ladder" }),
+        "pause 2: {:?}",
+        pauses_seen[1]
+    );
+    assert_eq!(
+        pauses_seen[1].0["session"], pauses_seen[0].0["session"],
+        "pause 2 must stay on the same exempt browser Session: {:?}",
+        pauses_seen[1]
+    );
+    assert_eq!(
+        (
+            &pauses_seen[1].1["in_human_pause"],
+            &pauses_seen[1].1["fetching"],
+            &pauses_seen[1].1["handling"],
+        ),
+        (&json!(1), &json!(0), &json!(0)),
+        "pause 2 progress: {:?}",
+        pauses_seen[1].1
+    );
+
+    assert_eq!(
+        cleared_after_answer.len(),
+        2,
+        "expected cleared progress after both Done and Decline: {cleared_after_answer:?}"
+    );
+    assert_eq!(cleared_after_answer[0].0, "done");
+    assert_eq!(
+        cleared_after_answer[0].1["in_human_pause"],
+        json!(0),
+        "after Done clear: {:?}",
+        cleared_after_answer[0].1
+    );
+    assert_eq!(cleared_after_answer[1].0, "decline");
+    assert_eq!(
+        cleared_after_answer[1].1["in_human_pause"],
+        json!(0),
+        "after Decline clear: {:?}",
+        cleared_after_answer[1].1
+    );
+
+    let mine_handled: Vec<&(String, String, String, Value)> = handled
+        .iter()
+        .filter(|(label, _, _, _)| label == "mine")
+        .collect();
+    let mine_sessions: std::collections::BTreeSet<&str> = mine_handled
+        .iter()
+        .map(|(_, _, session, _)| session.as_str())
+        .collect();
+    assert_eq!(
+        mine_sessions,
+        ["mine.session-1"].into(),
+        "exempt Label must stay on mine.session-1: {handled:?}"
+    );
+    let mine_proxy_tiers: std::collections::BTreeSet<&str> = mine_handled
+        .iter()
+        .map(|(_, _, _, session)| session["proxy_tier"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        mine_proxy_tiers,
+        ["datacenter"].into(),
+        "exempt Label must keep its initial datacenter proxy_tier and never escalate: {handled:?}"
+    );
+    assert!(
+        mine_handled
+            .iter()
+            .any(|(_, url, _, _)| url.contains("/corpus/rate-limit")),
+        "expected /corpus/rate-limit to be handled after Done: {handled:?}"
+    );
+    assert!(
+        mine_handled
+            .iter()
+            .any(|(_, url, _, _)| url.contains("/corpus/article?n=2")),
+        "expected /corpus/article?n=2 to be handled on mine.session-1: {handled:?}"
+    );
+    assert!(
+        !mine_handled
+            .iter()
+            .any(|(_, url, _, _)| url.contains("/corpus/ip-block")),
+        "declined /corpus/ip-block must not reach handler: {handled:?}"
+    );
+
+    let public_article = handled
+        .iter()
+        .find(|(label, url, _, _)| label == "public" && url.contains("/corpus/article?n=3"))
+        .unwrap_or_else(|| panic!("expected public /corpus/article?n=3 handled: {handled:?}"));
+    assert_eq!(
+        public_article.3["proxy_tier"],
+        json!("isp"),
+        "non-exempt Label must escalate to isp: {public_article:?}"
+    );
+
+    let outcome_list = outcomes["result"]["outcomes"]
+        .as_array()
+        .unwrap_or_else(|| panic!("missing outcomes: {outcomes}"));
+    let declined_mine = outcome_list
+        .iter()
+        .find(|outcome| {
+            outcome["request"]["label"] == json!("mine")
+                && outcome["request"]["url"]
+                    .as_str()
+                    .is_some_and(|url| url.contains("/corpus/ip-block"))
+        })
+        .unwrap_or_else(|| panic!("missing declined mine /corpus/ip-block outcome: {outcomes}"));
+    assert_eq!(
+        (&declined_mine["kind"], &declined_mine["error"]["code"]),
+        (&json!("failed"), &json!("human_pause_declined")),
+        "{declined_mine}"
+    );
+
+    let isp = std::collections::BTreeSet::from(["isp".to_owned()]);
+    assert!(
+        !proxies_to(&proving_ground, "/corpus/rate-limit").contains("isp"),
+        "exempt /corpus/rate-limit must never relay through isp"
+    );
+    assert!(
+        !proxies_to(&proving_ground, "/corpus/article?n=2").contains("isp"),
+        "exempt /corpus/article?n=2 must never relay through isp"
+    );
+    assert_eq!(
+        proxies_to(&proving_ground, "/corpus/ip-block?n=2"),
+        std::collections::BTreeSet::from(["datacenter".to_owned(), "isp".to_owned()]),
+        "non-exempt /corpus/ip-block?n=2 must relay through datacenter then escalate to isp"
+    );
+    assert_eq!(
+        proxies_to(&proving_ground, "/corpus/article?n=3"),
+        isp,
+        "non-exempt /corpus/article?n=3 must relay through isp after 403 escalation"
+    );
+}
+
+/// A Borrowed browser (`cdp_url`) Label updates `requests.in_human_pause`
+/// `1 -> 0` on both an engine-raised `challenge_ladder` pause and a
+/// program-raised `page.pause` inside a handler, and a `page.pause` that
+/// outlasts a short `timeout.handler` completes cleanly without
+/// `deadline_exceeded` or `lease_lost` on `borrowed.session-1` with its cookie
+/// preserved (ADRs 0056, 0092, 0102; #2395).
+///
+/// Covers: `story:6-254`
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous integration test prepares a temporary profile and sleeps past timeout.handler outside any async worker"
+)]
+fn borrowed_browser_human_pause_updates_progress_and_outlasts_short_handler_timeout() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).expect("Playwright's Chrome for Testing is installed");
+    let debugged_profile = env.home().join("debugged-borrowed-pause-timeout");
+    std::fs::create_dir_all(&debugged_profile).expect("debugged profile directory");
+    let host_ip = &proving_ground.description().resolve[HOST];
+    let host_rule = format!("--host-resolver-rules=MAP {HOST} {host_ip}");
+    let debugged =
+        chrome_for_testing_debugged(&env, &cache, &debugged_profile, &[host_rule.as_str()])
+            .expect("debugged Chrome for Testing starts");
+    let mut engine = cli_engine(&env);
+
+    let handler_timeout_ms = 1_500_u64;
+    let pause_hold = Duration::from_millis(2_500);
+
+    let mut run_settings = settings(&proving_ground, "browser");
+    run_settings["crawl"] = json!({
+        "handler": { "concurrency": 1 },
+        "retry": { "max": 0 },
+        "handle_statuses": [403],
+    });
+    run_settings["timeout"] = json!({ "handler": handler_timeout_ms });
+
+    let run_id = "borrowed-pause-outlasts-handler-timeout";
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "start",
+        "method": "crawl.start",
+        "params": {
+            "run_id": run_id,
+            "seeds": [
+                seed(&proving_ground, "/corpus/article?n=1", "borrowed"),
+                seed(&proving_ground, "/corpus/ip-block", "borrowed"),
+                seed(&proving_ground, "/corpus/article?n=2", "borrowed"),
+            ],
+            "labels": {
+                "borrowed": {
+                    "settings": {
+                        "session": {
+                            "source": {
+                                "kind": "cdp_url",
+                                "url": debugged.url,
+                                "domains": [HOST],
+                            }
+                        }
+                    }
+                }
+            },
+            "settings": run_settings,
+        },
+    }));
+
+    let mut seen: Vec<Served> = Vec::new();
+    let mut pauses_seen: Vec<(Value, Value)> = Vec::new();
+    let mut cleared_requests: Vec<Value> = Vec::new();
+    let mut post_timeout_progress: Option<Value> = None;
+    let mut program_pause_reply: Option<Value> = None;
+    let mut answered_pages = std::collections::BTreeSet::new();
+    let mut awaiting_clear = false;
+    let mut progress_seq = 0_u64;
+    let mut eval_calls = 0_u64;
+    let mut pause_calls = 0_u64;
+    let mut pending_eval: Option<(String, Value, String, String, Value)> = None;
+    let mut pending_program_pause: Option<(Value, String, String, Value, Value)> = None;
+    let mut pending_finish_handle: Option<Value> = None;
+    let mut program_pause_page: Option<String> = None;
+
+    let finished = loop {
+        let message = engine
+            .next()
+            .expect("the engine closed before the Run ended");
+        if message["id"] == "start" {
+            assert_eq!(message["result"]["run_id"], json!(run_id), "{message}");
+            engine.send(&json!({
+                "jsonrpc": "2.0",
+                "id": "finish",
+                "method": "run.finish",
+                "params": { "run_id": run_id },
+            }));
+            send_progress_poll(&mut engine, run_id, &mut progress_seq, None);
+        } else if message["id"] == "finish" {
+            break message;
+        } else if message["method"] == "crawl_request.handle" {
+            let handle = &message["params"];
+            let label = handle["crawl_request"]["label"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let url = handle["crawl_request"]["url"].as_str().unwrap();
+            let session = handle["session"]["id"].as_str().unwrap().to_owned();
+            let tier = handle["tier"].clone();
+            let page_id = handle["page_id"].clone();
+            if url.contains("/corpus/article?n=2") {
+                engine.send(&json!({
+                    "jsonrpc": "2.0",
+                    "id": "handler-pause",
+                    "method": "page.pause",
+                    "params": {
+                        "page_id": page_id,
+                        "reason": "Pause outlasting timeout.handler",
+                        "timeout": null,
+                    },
+                }));
+                pending_program_pause =
+                    Some((message["id"].clone(), label, session, tier, page_id));
+            } else {
+                let cookie = url
+                    .contains("/corpus/article?n=1")
+                    .then(|| "who=borrowed".to_owned());
+                eval_calls += 1;
+                let eval_id = format!("eval-{eval_calls}");
+                engine.send(&json!({
+                    "jsonrpc": "2.0",
+                    "id": eval_id,
+                    "method": "page.evaluate",
+                    "params": {
+                        "page_id": page_id,
+                        "function": "(set) => { if (set) document.cookie = set; return document.cookie; }",
+                        "arg": cookie,
+                    },
+                }));
+                pending_eval = Some((eval_id, message["id"].clone(), label, session, tier));
+            }
+        } else if message["id"] == "handler-pause" {
+            assert!(
+                message.get("error").is_none(),
+                "page.pause failed inside handler: {message}"
+            );
+            program_pause_reply = Some(message["result"].clone());
+            let (req_id, label, session, tier, page_id) = pending_program_pause
+                .take()
+                .expect("handler-pause has pending crawl_request.handle");
+            eval_calls += 1;
+            let eval_id = format!("eval-{eval_calls}");
+            engine.send(&json!({
+                "jsonrpc": "2.0",
+                "id": eval_id,
+                "method": "page.evaluate",
+                "params": {
+                    "page_id": page_id,
+                    "function": "() => document.cookie",
+                },
+            }));
+            pending_eval = Some((eval_id, req_id, label, session, tier));
+        } else if let Some((eval_id, _, _, _, _)) = &pending_eval
+            && message["id"] == *eval_id
+        {
+            assert!(
+                message.get("error").is_none(),
+                "page.evaluate failed: {message}"
+            );
+            let (_, req_id, label, session, tier) = pending_eval.take().unwrap();
+            seen.push(Served {
+                label,
+                session,
+                tier,
+                cookies: message["result"]["value"].clone(),
+            });
+            if awaiting_clear {
+                pending_finish_handle = Some(req_id);
+            } else {
+                engine.send(&json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }));
+            }
+        } else if message["id"] == "progress-after-timeout" {
+            let result = message
+                .get("result")
+                .unwrap_or_else(|| panic!("progress-after-timeout error: {message}"));
+            post_timeout_progress = Some(result.clone());
+            let page_id = program_pause_page
+                .take()
+                .expect("program pause page recorded");
+            awaiting_clear = true;
+            pause_calls += 1;
+            engine.send(&json!({
+                "jsonrpc": "2.0",
+                "id": format!("answer-{pause_calls}"),
+                "method": "page.pause_answer",
+                "params": { "page_id": page_id, "answer": "done" },
+            }));
+            if let Some(position) = result.get("position").and_then(Value::as_u64) {
+                send_progress_poll(&mut engine, run_id, &mut progress_seq, Some(position));
+            }
+        } else if message["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("answer-"))
+        {
+            assert_eq!(
+                message["result"]["accepted"],
+                json!(true),
+                "page.pause_answer failed: {message}"
+            );
+        } else if message["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("progress-"))
+            && let Some(result) = message.get("result")
+        {
+            let pauses = result
+                .get("pauses")
+                .and_then(Value::as_array)
+                .map_or(&[][..], Vec::as_slice);
+            if pauses.is_empty() && awaiting_clear {
+                awaiting_clear = false;
+                cleared_requests.push(message["result"]["requests"].clone());
+                if let Some(req_id) = pending_finish_handle.take() {
+                    engine.send(&json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }));
+                }
+            }
+            let mut hold_for_timeout_check = false;
+            for pause in pauses {
+                if let Some(page_id) = pause.get("page").and_then(Value::as_str)
+                    && answered_pages.insert(page_id.to_owned())
+                {
+                    pauses_seen.push((pause.clone(), message["result"]["requests"].clone()));
+                    if pause["raised_by"] == json!({ "by": "program" }) {
+                        // Hold the pause longer than `timeout.handler` before
+                        // re-checking progress and answering Done.
+                        std::thread::sleep(pause_hold);
+                        program_pause_page = Some(page_id.to_owned());
+                        engine.send(&json!({
+                            "jsonrpc": "2.0",
+                            "id": "progress-after-timeout",
+                            "method": "run.progress",
+                            "params": { "run_id": run_id },
+                        }));
+                        hold_for_timeout_check = true;
+                    } else {
+                        awaiting_clear = true;
+                        pause_calls += 1;
+                        engine.send(&json!({
+                            "jsonrpc": "2.0",
+                            "id": format!("answer-{pause_calls}"),
+                            "method": "page.pause_answer",
+                            "params": { "page_id": page_id, "answer": "done" },
+                        }));
+                    }
+                }
+            }
+            if !hold_for_timeout_check
+                && result.get("last") != Some(&json!(true))
+                && let Some(position) = result.get("position").and_then(Value::as_u64)
+            {
+                send_progress_poll(&mut engine, run_id, &mut progress_seq, Some(position));
+            }
+        }
+    };
+
+    let outcomes = engine.call(
+        "outcomes",
+        "run.outcomes",
+        &json!({ "run_id": run_id }),
+        &mut |_| None,
+    );
+    assert!(engine.finished());
+    let _ = debugged.process.stop();
+
+    assert_eq!(finished["result"]["lifecycle"], json!("finished"));
+    assert_eq!(
+        pauses_seen.len(),
+        2,
+        "expected 1 challenge_ladder pause and 1 program page.pause: {pauses_seen:?}"
+    );
+    assert_eq!(
+        pauses_seen[0].0["raised_by"],
+        json!({ "by": "engine", "step": "challenge_ladder" })
+    );
+    assert_eq!(
+        (
+            &pauses_seen[0].1["in_human_pause"],
+            &pauses_seen[0].1["fetching"],
+            &pauses_seen[0].1["handling"],
+        ),
+        (&json!(1), &json!(0), &json!(0)),
+        "challenge_ladder pause progress: {:?}",
+        pauses_seen[0].1
+    );
+    assert_eq!(pauses_seen[1].0["raised_by"], json!({ "by": "program" }));
+    assert_eq!(
+        (
+            &pauses_seen[1].1["in_human_pause"],
+            &pauses_seen[1].1["fetching"],
+            &pauses_seen[1].1["handling"],
+        ),
+        (&json!(1), &json!(0), &json!(0)),
+        "program page.pause progress: {:?}",
+        pauses_seen[1].1
+    );
+
+    let after_timeout = post_timeout_progress.expect("checked progress after > timeout.handler");
+    assert_eq!(
+        after_timeout["pauses"].as_array().map(Vec::len),
+        Some(1),
+        "pause must remain active after exceeding timeout.handler: {after_timeout}"
+    );
+    assert_eq!(
+        after_timeout["requests"]["in_human_pause"],
+        json!(1),
+        "in_human_pause must remain 1 after exceeding timeout.handler: {after_timeout}"
+    );
+
+    let pause_result = program_pause_reply.expect("page.pause returned a result");
+    assert_eq!(pause_result["resolved_by"], json!("person"));
+    assert!(
+        pause_result["waited"]
+            .as_u64()
+            .is_some_and(|waited| waited >= handler_timeout_ms),
+        "expected page.pause to wait longer than timeout.handler ({handler_timeout_ms} ms): {pause_result}"
+    );
+
+    assert_eq!(
+        cleared_requests.len(),
+        2,
+        "expected in_human_pause to clear to 0 after both pauses: {cleared_requests:?}"
+    );
+    assert_eq!(cleared_requests[0]["in_human_pause"], json!(0));
+    assert_eq!(cleared_requests[1]["in_human_pause"], json!(0));
+
+    let outcome_kinds: Vec<&str> = outcomes["result"]["outcomes"]
+        .as_array()
+        .unwrap_or_else(|| panic!("missing outcomes: {outcomes}"))
+        .iter()
+        .map(|outcome| outcome["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        outcome_kinds,
+        vec!["succeeded", "succeeded", "succeeded"],
+        "every request must succeed with no deadline_exceeded/lease_lost: {outcomes}"
+    );
+
+    assert_eq!(
+        seen,
+        vec![
+            served("borrowed", "borrowed.session-1", "browser", "who=borrowed"),
+            served("borrowed", "borrowed.session-1", "browser", "who=borrowed"),
+            served("borrowed", "borrowed.session-1", "browser", "who=borrowed"),
+        ]
+    );
+}

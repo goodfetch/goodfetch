@@ -91,7 +91,7 @@ pub(crate) mod markup;
 mod navigation;
 pub(super) mod replayed;
 mod request;
-mod secrets;
+pub(in crate::tiers) mod secrets;
 
 /// The answer to the call `operation`, its params `params`, on the served
 /// page `page_id`; `None` for a page no tier serves, a call the page crate

@@ -40,6 +40,7 @@ use goodfetch_protocol::page::access_mode::BROWSER_ACCESS_MODE;
 use goodfetch_protocol::plugin::net::{NetFetchBody, NetFetchHeader};
 use goodfetch_protocol::result_document::Outcome;
 use goodfetch_protocol::run::PluginConfinement;
+use goodfetch_protocol::secrets::placeholders::SECRETS_PLACEHOLDERS;
 use goodfetch_protocol::settings::{
     CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SESSION_HTTP_CREDENTIALS, SESSION_SOURCE,
     SettingsLayer,
@@ -930,9 +931,9 @@ fn resolved_carries_session_credentials(resolved: &Resolved) -> bool {
             .is_some_and(|entries| !entries.is_empty())
 }
 
-/// Whether a Label's `session.*` overrides set `session.source`, non-empty
-/// `session.pool.sources`, or non-empty `session.http_credentials`
-/// (story 7-205, story 6-252).
+/// Whether a Label's `session.*` or `secrets.placeholders` overrides make its
+/// Session pool carry account credentials, which must never cross into a Fetch
+/// backend (ADRs 0033 and 0104; stories 4-110, 4-112, 6-252 and 7-205).
 fn values_carry_session_credentials(values: &Values) -> bool {
     values
         .get(SESSION_SOURCE.name)
@@ -944,6 +945,10 @@ fn values_carry_session_credentials(values: &Values) -> bool {
         || values
             .get(SESSION_HTTP_CREDENTIALS.name)
             .and_then(serde_json::Value::as_array)
+            .is_some_and(|entries| !entries.is_empty())
+        || values
+            .get(SECRETS_PLACEHOLDERS.name)
+            .and_then(serde_json::Value::as_object)
             .is_some_and(|entries| !entries.is_empty())
 }
 
@@ -1971,6 +1976,53 @@ mod tests {
         )
         .unwrap();
         assert!(super::resolved_carries_session_credentials(&with_creds));
+    }
+
+    #[test]
+    fn label_secrets_placeholders_flag_session_credentials_while_run_level_does_not() {
+        use goodfetch_engine::settings::{Layers, Values, resolve};
+        use goodfetch_protocol::catalog::Product;
+        use serde_json::{Map, json};
+
+        let mut secrets_map = Map::new();
+        secrets_map.insert(
+            "secrets".to_owned(),
+            json!({
+                "placeholders": {
+                    "api_token": {
+                        "reference": "env:TEST_API_TOKEN",
+                        "domains": ["canaries.test"],
+                    }
+                }
+            }),
+        );
+        let label_values =
+            Values::read(SettingsLayer::Run, &secrets_map, Product::Foxhound).unwrap();
+        assert!(
+            super::values_carry_session_credentials(&label_values),
+            "Label declaring non-empty secrets.placeholders must bypass fetch.backend"
+        );
+        let run_resolved = resolve(
+            &Layers {
+                run: label_values,
+                ..Default::default()
+            },
+            Product::Foxhound,
+            Product::Foxhound,
+        )
+        .unwrap();
+        assert!(
+            !super::resolved_carries_session_credentials(&run_resolved),
+            "Run-level secrets.placeholders alone must not force bypass so anonymous Labels can use a Fetch backend Plugin's own net.fetch secrets"
+        );
+
+        let mut empty_map = Map::new();
+        empty_map.insert("secrets".to_owned(), json!({ "placeholders": {} }));
+        let empty_values = Values::read(SettingsLayer::Run, &empty_map, Product::Foxhound).unwrap();
+        assert!(
+            !super::values_carry_session_credentials(&empty_values),
+            "empty secrets.placeholders must not flag session credentials"
+        );
     }
 
     #[test]

@@ -1885,7 +1885,7 @@ fn software_label(context: &CallContext) -> String {
     )
 }
 
-fn check_label_session_settings(
+pub(crate) fn check_label_session_settings(
     settings: &RunSettings,
     label_settings: &goodfetch_fetch_tier::LabelSettings,
     label_pools: &goodfetch_session_pool::LabelPools,

@@ -352,9 +352,9 @@ async fn send_rpc(
 /// A live in-memory engine Run whose [`RunParts`] can be passed to public
 /// interfaces that take `&RunIdentity` or `&RunTrace`, and cleanly shut down
 /// via [`LiveRun::finish`].
-struct LiveRun {
+pub(in crate::tiers) struct LiveRun {
     parts: goodfetch_engine::runs::RunParts,
-    browser: Arc<goodfetch_page::BrowserRun>,
+    pub(in crate::tiers) browser: Arc<goodfetch_page::BrowserRun>,
     engine: goodfetch_engine::EngineContext,
     context: goodfetch_engine::CallContext,
     second_copies: goodfetch_engine::admission::SecondCopies,
@@ -438,9 +438,12 @@ fn build_live_engine(slot: CapturedRunSlot) -> goodfetch_engine::Engine {
     clippy::disallowed_methods,
     reason = "test fixture uses deterministic Entropy::seeded (ADR 0059)"
 )]
-fn test_live_dependencies(env: &goodfetch_test_support::TestEnv) -> goodfetch_engine::Dependencies {
+fn test_live_dependencies(
+    env: &goodfetch_test_support::TestEnv,
+    environment: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+) -> goodfetch_engine::Dependencies {
     goodfetch_engine::Dependencies {
-        environment: std::collections::BTreeMap::new(),
+        environment,
         keychain: goodfetch_engine::secrets::Keychain::absent(),
         home: goodfetch_engine::home::Home::new(env.home().to_path_buf()),
         clock: Clock::system(),
@@ -454,38 +457,68 @@ fn test_live_dependencies(env: &goodfetch_test_support::TestEnv) -> goodfetch_en
 
 impl LiveRun {
     async fn start() -> Self {
-        Self::start_with_run_start(None, None).await
+        Self::start_with_options(None, None, std::collections::BTreeMap::new(), None).await
     }
 
-    async fn start_with(crawl_settings: Option<serde_json::Value>) -> Self {
-        Self::start_with_run_start(crawl_settings, None).await
+    pub(in crate::tiers) async fn start_with(crawl_settings: Option<serde_json::Value>) -> Self {
+        Self::start_with_options(
+            crawl_settings,
+            None,
+            std::collections::BTreeMap::new(),
+            None,
+        )
+        .await
+    }
+
+    pub(in crate::tiers) async fn start_with_env_and_policy(
+        crawl_settings: Option<serde_json::Value>,
+        environment: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+        operator_policy: Option<&str>,
+    ) -> Self {
+        Self::start_with_options(crawl_settings, None, environment, operator_policy).await
     }
 
     async fn start_with_recording(recording: serde_json::Value) -> Self {
-        Self::start_with_run_start(None, Some(recording)).await
+        Self::start_with_options(
+            None,
+            Some(recording),
+            std::collections::BTreeMap::new(),
+            None,
+        )
+        .await
     }
 
     #[expect(
         clippy::disallowed_methods,
-        reason = "test fixture runs an in-memory engine task on the test runtime"
+        reason = "test fixture runs an in-memory engine task on the test runtime and writes its temporary operator policy"
     )]
     #[expect(
         clippy::disallowed_types,
         reason = "test fixture captures RunParts once across a oneshot channel"
     )]
-    async fn start_with_run_start(
+    async fn start_with_options(
         crawl_settings: Option<serde_json::Value>,
         recording: Option<serde_json::Value>,
+        environment: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+        operator_policy: Option<&str>,
     ) -> Self {
         use goodfetch_engine::transport::{self, Network};
         use serde_json::json;
         use tokio::io::AsyncBufReadExt as _;
 
         let env = goodfetch_test_support::TestEnv::new();
+        if let Some(policy) = operator_policy {
+            let path = env
+                .home()
+                .join("1")
+                .join(goodfetch_protocol::home::OPERATOR_POLICY_FILE);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, policy).unwrap();
+        }
         let (tx, rx) = tokio::sync::oneshot::channel();
         let slot = Arc::new(std::sync::Mutex::new(Some(tx)));
         let engine = build_live_engine(slot);
-        let dependencies = test_live_dependencies(&env);
+        let dependencies = test_live_dependencies(&env, environment);
         let (network, dialer) = transport::in_memory();
         let server = tokio::spawn(async move {
             engine
@@ -548,7 +581,7 @@ impl LiveRun {
         }
     }
 
-    async fn finish(mut self) {
+    pub(in crate::tiers) async fn finish(mut self) {
         // Drop our clones of RunParts before finishing so the run's actors can
         // drain and exit once `run.finish` completes.
         drop(self.browser);
@@ -3991,6 +4024,258 @@ async fn secret_page_request_transport_bypasses_response_cache() {
     fx.live.finish().await;
 }
 
+/// [`HttpTier::secret_hop_access`] flags `https:` and `wss:` hosts covered by
+/// `tls.accept_invalid_certs` (`null` or `"any"`) on the very first hop, while
+/// leaving plain `http:` and unexcepted hosts clear (ADR 0042).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives async HttpTier::build with LiveRun"
+)]
+#[tokio::test]
+async fn http_tier_secret_hop_access_flags_https_and_wss_certificate_exceptions_only() {
+    use serde_json::json;
+    use url::Url;
+
+    let live = LiveRun::start_with(Some(json!({
+        "tls": { "accept_invalid_certs": { "certificates.test": null } }
+    })))
+    .await;
+    let resolved = live.browser.identity.settings().unwrap().resolved();
+    let tier =
+        super::http_tier::HttpTier::build(None, None, &live.browser, &live.context, resolved, None)
+            .await
+            .expect("HttpTier::build succeeds");
+
+    let https_expired = Url::parse("https://expired.certificates.test/api").unwrap();
+    let wss_expired = Url::parse("wss://expired.certificates.test/ws").unwrap();
+    let http_expired = Url::parse("http://expired.certificates.test/api").unwrap();
+    let https_other = Url::parse("https://canaries.test/api").unwrap();
+
+    assert!(tier.secret_hop_access(&https_expired).tls_exception);
+    assert!(tier.secret_hop_access(&wss_expired).tls_exception);
+    assert!(!tier.secret_hop_access(&http_expired).tls_exception);
+    assert!(!tier.secret_hop_access(&https_other).tls_exception);
+    assert!(!tier.secret_hop_access(&https_expired).other_code_may_read);
+
+    drop(tier);
+    live.finish().await;
+}
+
+/// [`HttpTier::in_browser`] sets `other_code_may_read` whenever the Session's
+/// effective `SessionSource` (`pooled.source` falling back to Run
+/// `session.source`) is a Borrowed browser other code may read
+/// (`RunningBrowser` or non-exclusive `CdpUrl`), and clears it for exclusive
+/// `CdpUrl`, `SavedIdentity`, or fresh Sessions (ADR 0092).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives async HttpTier::build with LiveRun"
+)]
+#[rstest::rstest]
+#[case::pooled_running_browser(
+    None,
+    Some(Some(goodfetch_protocol::settings::session_source::SessionSource::RunningBrowser {
+        browser: goodfetch_protocol::settings::session_source::BrowserName::Chrome,
+        domains: vec!["canaries.test".to_owned()],
+        path: None,
+    })),
+    true,
+)]
+#[case::pooled_shared_cdp_url_default(
+    None,
+    Some(Some(goodfetch_protocol::settings::session_source::SessionSource::CdpUrl {
+        url: "ws://127.0.0.1:9222/devtools/browser/abc".to_owned(),
+        headers: None,
+        domains: Some(vec!["canaries.test".to_owned()]),
+        exclusive: None,
+    })),
+    true,
+)]
+#[case::pooled_shared_cdp_url_false(
+    None,
+    Some(Some(goodfetch_protocol::settings::session_source::SessionSource::CdpUrl {
+        url: "ws://127.0.0.1:9222/devtools/browser/abc".to_owned(),
+        headers: None,
+        domains: Some(vec!["canaries.test".to_owned()]),
+        exclusive: Some(false),
+    })),
+    true,
+)]
+#[case::pooled_exclusive_cdp_url(
+    None,
+    Some(Some(goodfetch_protocol::settings::session_source::SessionSource::CdpUrl {
+        url: "ws://127.0.0.1:9222/devtools/browser/abc".to_owned(),
+        headers: None,
+        domains: Some(vec!["canaries.test".to_owned()]),
+        exclusive: Some(true),
+    })),
+    false,
+)]
+#[case::pooled_saved_identity(
+    None,
+    Some(Some(goodfetch_protocol::settings::session_source::SessionSource::SavedIdentity {
+        name: "account".to_owned(),
+    })),
+    false,
+)]
+#[case::run_running_browser_inherited(
+    Some(serde_json::json!({
+        "session": {
+            "source": {
+                "kind": "running_browser",
+                "browser": "chrome",
+                "domains": ["canaries.test"],
+            }
+        }
+    })),
+    None,
+    true,
+)]
+#[case::pooled_fresh_overrides_run_running_browser(
+    Some(serde_json::json!({
+        "session": {
+            "source": {
+                "kind": "running_browser",
+                "browser": "chrome",
+                "domains": ["canaries.test"],
+            }
+        }
+    })),
+    Some(None),
+    false,
+)]
+#[tokio::test]
+async fn http_tier_in_browser_flags_borrowed_browser_other_code_may_read(
+    #[case] run_settings: Option<serde_json::Value>,
+    #[case] pooled_source: Option<
+        Option<goodfetch_protocol::settings::session_source::SessionSource>,
+    >,
+    #[case] expected: bool,
+) {
+    use goodfetch_engine::lease::{LeaseCheck, LeaseEnded};
+    use goodfetch_page::page_value::{HeldPlace, PooledSession, ReleaseOptions};
+    use url::Url;
+
+    #[derive(Debug)]
+    struct LiveLease;
+    impl LeaseCheck for LiveLease {
+        fn check(&self) -> Result<(), LeaseEnded> {
+            Ok(())
+        }
+        fn withheld(&self, _ended: LeaseEnded, _method: &str) -> goodfetch_engine::CallError {
+            unreachable!()
+        }
+    }
+
+    let live = LiveRun::start_with(run_settings).await;
+    let resolved = live.browser.identity.settings().unwrap().resolved();
+    let (of_run, second_copies) = test_run_hand_over(&live);
+    let hand_over = test_hand_over(&of_run, &second_copies, "req-1", 1, Arc::new(LiveLease));
+    let pages: Arc<dyn goodfetch_page::page_value::BrowserPages> = Arc::new(
+        CountingDocumentRequestPages::none(Arc::new(crate::sync::AtomicU64::new(0))),
+    );
+    let base =
+        super::http_tier::HttpTier::build(None, None, &live.browser, &live.context, resolved, None)
+            .await
+            .expect("HttpTier::build succeeds");
+    let pooled = PooledSession {
+        id: session("s-browser-fetch"),
+        source: pooled_source,
+        source_origin: None,
+        address_ordinal: None,
+        proxy_kind: None,
+        place: HeldPlace::default(),
+        local_cdp: None,
+    };
+    let in_browser = base.in_browser(
+        pages,
+        &live.browser.identity,
+        &pooled,
+        &hand_over,
+        &live.context,
+        ReleaseOptions::default(),
+    );
+    let url = Url::parse("https://canaries.test/api").unwrap();
+    assert_eq!(
+        in_browser.secret_hop_access(&url).other_code_may_read,
+        expected
+    );
+    drop((in_browser, base, hand_over, of_run, second_copies));
+    live.finish().await;
+}
+
+/// Both [`HttpTier::secret_page_request_transport`] and
+/// [`HttpTier::secret_hop_transport`] preserve a Session's [`WithLocale`]
+/// `Accept-Language` override when `fetch.backend` is configured (ADR 0021).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives async HttpTier::build with LiveRun"
+)]
+#[tokio::test]
+async fn secret_transports_preserve_session_locale_when_fetch_backend_is_configured() {
+    use goodfetch_engine::browser_cache::BuildPlatform;
+    use goodfetch_page::document_request::DocumentRequest;
+    use goodfetch_page::page_value::BrowserPages;
+    use serde_json::json;
+    use url::Url;
+
+    let live = LiveRun::start_with(Some(json!({
+        "fetch": { "backend": "stub-backend" }
+    })))
+    .await;
+    let resolved = live.browser.identity.settings().unwrap().resolved();
+    let doc = DocumentRequest::of_build("141.0.7390.54-linux64", BuildPlatform::LinuxX64).unwrap();
+    let pages: Arc<dyn BrowserPages> = Arc::new(CountingDocumentRequestPages {
+        calls: Arc::new(crate::sync::AtomicU64::new(0)),
+        document: Some(doc),
+    });
+    let tier = super::http_tier::HttpTier::build(
+        Some(&pages),
+        None,
+        &live.browser,
+        &live.context,
+        resolved,
+        None,
+    )
+    .await
+    .expect("HttpTier::build succeeds");
+    assert!(tier.has_backend());
+
+    let sid = session("s-fr-backend");
+    let session_tier = tier
+        .of_session(&sid, None, None, Some("fr-FR"))
+        .expect("of_session succeeds")
+        .keeping_cookies_of(&sid);
+
+    let url = Url::parse("https://canaries.test/api").unwrap();
+    let page_req_transport = session_tier.secret_page_request_transport();
+    assert_eq!(
+        page_req_transport.presents(&url).get("accept-language"),
+        Some("fr-FR"),
+        "secret_page_request_transport must preserve Session WithLocale when fetch.backend is set"
+    );
+    let serve_transport = session_tier.engine_transport();
+    let hop_transport = session_tier.secret_hop_transport(&serve_transport);
+    assert_eq!(
+        hop_transport.presents(&url).get("accept-language"),
+        Some("fr-FR"),
+        "secret_hop_transport must preserve Session WithLocale when fetch.backend is set"
+    );
+    assert_eq!(
+        serve_transport.presents(&url).get("accept-language"),
+        Some("fr-FR"),
+        "engine_transport must preserve Session WithLocale when fetch.backend is set"
+    );
+
+    drop((
+        hop_transport,
+        serve_transport,
+        page_req_transport,
+        session_tier,
+        tier,
+    ));
+    live.finish().await;
+}
+
 fn warc_run_tier() -> (super::HttpTier, crate::driver::FetchBounds) {
     use bytes::Bytes;
     use goodfetch_engine::settings::{Layers, resolve};
@@ -4881,7 +5166,19 @@ fn untyped_pdf_with_fetch_refresh_records_zero_page_parses_and_ignores_meta_refr
     });
 }
 
-struct CountingDocumentRequestPages(Arc<crate::sync::AtomicU64>);
+struct CountingDocumentRequestPages {
+    calls: Arc<crate::sync::AtomicU64>,
+    document: Option<goodfetch_page::document_request::DocumentRequest>,
+}
+
+impl CountingDocumentRequestPages {
+    fn none(calls: Arc<crate::sync::AtomicU64>) -> Self {
+        Self {
+            calls,
+            document: None,
+        }
+    }
+}
 
 impl goodfetch_page::page_value::BrowserPages for CountingDocumentRequestPages {
     fn open<'a>(
@@ -4918,8 +5215,8 @@ impl goodfetch_page::page_value::BrowserPages for CountingDocumentRequestPages {
             goodfetch_page::document_request::Unread,
         >,
     > {
-        self.0.fetch_add(1, crate::sync::Ordering::SeqCst);
-        Box::pin(std::future::ready(Ok(None)))
+        self.calls.fetch_add(1, crate::sync::Ordering::SeqCst);
+        Box::pin(std::future::ready(Ok(self.document.clone())))
     }
     fn certificate_exception<'a>(
         &'a self,
@@ -5222,8 +5519,9 @@ fn strict_http_skips_browser_version_discovery_while_forced_http_keeps_it() {
         }));
 
         let strict_calls = Arc::new(AtomicU64::new(0));
-        let strict_pages: Arc<dyn goodfetch_page::page_value::BrowserPages> =
-            Arc::new(CountingDocumentRequestPages(Arc::clone(&strict_calls)));
+        let strict_pages: Arc<dyn goodfetch_page::page_value::BrowserPages> = Arc::new(
+            CountingDocumentRequestPages::none(Arc::clone(&strict_calls)),
+        );
         let _strict_tier = super::HttpTier::build(
             Some(&strict_pages),
             None,
@@ -5245,8 +5543,9 @@ fn strict_http_skips_browser_version_discovery_while_forced_http_keeps_it() {
             "consent": { "handling": "off" }
         }));
         let control_calls = Arc::new(AtomicU64::new(0));
-        let control_pages: Arc<dyn goodfetch_page::page_value::BrowserPages> =
-            Arc::new(CountingDocumentRequestPages(Arc::clone(&control_calls)));
+        let control_pages: Arc<dyn goodfetch_page::page_value::BrowserPages> = Arc::new(
+            CountingDocumentRequestPages::none(Arc::clone(&control_calls)),
+        );
         let _control_tier = super::HttpTier::build(
             Some(&control_pages),
             None,

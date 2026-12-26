@@ -106,25 +106,9 @@ pub(super) async fn sent_with(
         headers,
         body,
     };
-    let mut last_origin = hop.url.origin();
-    let mut auth_dropped = false;
     let mut chain = vec![hop.url.to_string()];
     loop {
-        let origin = hop.url.origin();
-        if origin != last_origin {
-            auth_dropped = true;
-            last_origin = origin;
-        }
-        let fetched = send_hop(
-            run,
-            hand_over,
-            &gate,
-            http,
-            &hop,
-            request_secrets.as_ref(),
-            auth_dropped,
-        )
-        .await?;
+        let fetched = send_hop(run, hand_over, &gate, http, &hop, request_secrets.as_ref()).await?;
         match location(&fetched) {
             // A count of 0 answers the 3xx itself.
             Some(_) if max_redirects == 0 => {}
@@ -166,13 +150,17 @@ async fn send_hop(
     http: &HttpTier,
     hop: &Hop,
     request_secrets: Option<&secrets::RequestSecrets>,
-    drop_authorization: bool,
 ) -> Result<Fetched, CallError> {
     leased(hand_over, PAGE_REQUEST.name)?;
-    // Domain-check every surviving Secret placeholder before DNS/egress,
-    // politeness permits, or secret resolution (ADRs 0092, 0104 and 0118).
+    // Enforce access guards (`other_code_may_read`, `tls.accept_invalid_certs`)
+    // and bound domains on every surviving Secret placeholder before DNS/egress,
+    // politeness permits, or secret resolution (ADRs 0042, 0092 and 0104).
     if let Some(request_secrets) = request_secrets {
-        request_secrets.admit_for_hop(&hop.url, drop_authorization, hop.body.is_some())?;
+        request_secrets.admit_for_hop(
+            &hop.url,
+            hop.body.is_some(),
+            http.secret_hop_access(&hop.url),
+        )?;
     }
     // The Run's egress policy judges the hop before anything is sent
     // for it, robots.txt included (spec #565).
@@ -194,9 +182,7 @@ async fn send_hop(
     let mut wire_hop;
     let hop_to_send = if let Some(request_secrets) = request_secrets {
         wire_hop = hop.clone();
-        request_secrets
-            .apply_to_hop(&mut wire_hop, drop_authorization)
-            .await?;
+        request_secrets.apply_to_hop(&mut wire_hop).await?;
         leased(hand_over, PAGE_REQUEST.name)?;
         &wire_hop
     } else {

@@ -180,34 +180,19 @@ pub struct StrictReplayContext<'a> {
     pub owner: &'a TaskOwner,
 }
 
-/// SDK callback Plugin kinds that represent external/outbound services or
-/// callbacks incompatible with zero-egress strict replay.
-const FORBIDDEN_SDK_CALLBACK_KINDS: &[&str] = &[
-    "model",
-    "secret",
-    "notification",
-    "proxy",
-    "sink",
-    "search",
-    "challenge",
-    "decision",
-    "browser",
-    "code",
-];
-
-/// Plugin kinds whose manifests represent outbound services incompatible with
-/// strict replay.
-const OUTBOUND_PLUGIN_KINDS: &[&str] = &[
-    "sink",
-    "notification",
-    "secret",
-    "model",
-    "decision",
-    "proxy",
-    "search",
-    "challenge",
-    "code",
-    "browser",
+/// Outbound Plugin kinds and the services reported for their SDK callbacks.
+/// Order determines the first callback refusal. Manifests keep their own order.
+const OUTBOUND_PLUGINS: &[(&str, &str)] = &[
+    ("model", "model_provider"),
+    ("secret", "secret_provider"),
+    ("notification", "notification_channel"),
+    ("proxy", "proxy"),
+    ("sink", "sink"),
+    ("search", "callback"),
+    ("challenge", "callback"),
+    ("decision", "model_provider"),
+    ("browser", "callback"),
+    ("code", "callback"),
 ];
 
 /// Local-only built-in Sink types that never make network connections on their
@@ -338,21 +323,10 @@ fn check_sinks_and_callbacks(
 
 /// Refuses any Connection-registered outbound SDK handler kind.
 fn check_declared_callbacks(
-    declared: &std::collections::BTreeMap<String, BTreeSet<String>>,
+    declared: &BTreeMap<String, BTreeSet<String>>,
 ) -> Result<(), CallError> {
-    for kind in FORBIDDEN_SDK_CALLBACK_KINDS {
-        if let Some(names) = declared.get(*kind)
-            && !names.is_empty()
-        {
-            let first = names.iter().next().map_or("", String::as_str);
-            let service = match *kind {
-                "model" | "decision" => "model_provider",
-                "secret" => "secret_provider",
-                "notification" => "notification_channel",
-                "proxy" => "proxy",
-                "sink" => "sink",
-                _ => "callback",
-            };
+    for &(kind, service) in OUTBOUND_PLUGINS {
+        if let Some(first) = declared.get(kind).and_then(BTreeSet::first) {
             return Err(refuse(
                 "incompatible_callback",
                 None,
@@ -686,7 +660,9 @@ fn is_remote_checkpoint_uri(raw: &str) -> bool {
 }
 
 fn is_outbound_plugin_kind(kind: &PluginKindName) -> bool {
-    OUTBOUND_PLUGIN_KINDS.contains(&kind.as_str())
+    OUTBOUND_PLUGINS
+        .iter()
+        .any(|&(name, _)| name == kind.as_str())
 }
 
 fn reject_non_empty_text(

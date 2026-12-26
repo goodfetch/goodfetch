@@ -549,19 +549,48 @@ async fn refuses_network_and_embedding_sinks_while_allowing_local_sqlite_sink() 
 
 #[test]
 fn refuses_every_forbidden_sdk_callback_kind_and_allows_non_outbound_hooks() {
-    for kind in FORBIDDEN_SDK_CALLBACK_KINDS {
-        let declared = BTreeMap::from([(
-            (*kind).to_owned(),
-            BTreeSet::from(["custom-handler".to_owned()]),
-        )]);
-        let err =
-            check_declared_callbacks(&declared).expect_err("outbound SDK callback must refuse");
-        let details = parse_details(&err);
-        assert_eq!(details.reason.as_deref(), Some("incompatible_callback"));
+    for (service, kinds) in [
+        ("model_provider", &["model", "decision"][..]),
+        ("secret_provider", &["secret"]),
+        ("notification_channel", &["notification"]),
+        ("proxy", &["proxy"]),
+        ("sink", &["sink"]),
+        ("callback", &["search", "challenge", "browser", "code"]),
+    ] {
+        for &kind in kinds {
+            let declared = BTreeMap::from([(
+                kind.to_owned(),
+                BTreeSet::from(["custom-handler".to_owned()]),
+            )]);
+            let err =
+                check_declared_callbacks(&declared).expect_err("outbound SDK callback must refuse");
+            let details = parse_details(&err);
+            assert_eq!(details.reason.as_deref(), Some("incompatible_callback"));
+            assert_eq!(details.service.as_deref(), Some(service), "{kind}");
+        }
     }
 
-    let safe = BTreeMap::from([("hook".to_owned(), BTreeSet::from(["local-hook".to_owned()]))]);
-    check_declared_callbacks(&safe).expect("non-outbound handler kind allowed");
+    let mut declared = BTreeMap::from([
+        ("hook".to_owned(), BTreeSet::from(["local-hook".to_owned()])),
+        ("model".to_owned(), BTreeSet::new()),
+    ]);
+    check_declared_callbacks(&declared).expect("a hook and an empty registration are allowed");
+
+    // Prefer the model over the secret provider, even though decision sorts first.
+    for kind in ["decision", "model", "secret"] {
+        declared.insert(kind.to_owned(), BTreeSet::from(["handler".to_owned()]));
+    }
+    let first = check_declared_callbacks(&declared).expect_err("model takes precedence");
+    assert_eq!(
+        parse_details(&first).service.as_deref(),
+        Some("model_provider")
+    );
+    declared.remove("model");
+    let next = check_declared_callbacks(&declared).expect_err("secret precedes decision");
+    assert_eq!(
+        parse_details(&next).service.as_deref(),
+        Some("secret_provider")
+    );
 }
 
 #[tokio::test]

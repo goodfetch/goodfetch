@@ -107,85 +107,78 @@ fn an_http2_stream_is_reset_after_its_headers_or_ended_by_its_connection() {
     assert_eq!(ended["end"], json!({ "kind": "connection_closed" }));
 }
 
-#[test]
-fn a_late_http2_stream_reset_waits_for_ping_ack_and_falls_back_cleanly() {
+#[rstest::rstest]
+#[case::plain("/cut/late/reset")]
+#[case::cached("/cut/cached/late/reset")]
+fn a_late_http2_stream_reset_records_delivery_before_reset_on_ping_ack(#[case] path: &str) {
     let proving_ground = ProvingGround::start(SEED);
 
-    // 1. Real `h2` clients (which answer `PING(ACK)`) hit `Cut::LateStream` on
-    //    both `/cut/late/reset` and `/cut/cached/late/reset` and observe
-    //    `stream_reset` immediately after the reset arrives.
-    for path in ["/cut/late/reset", "/cut/cached/late/reset"] {
-        let outcomes = raw_clients::http2(&proving_ground, HTTP2, &[path]);
-        assert!(
-            matches!(outcomes[..], [Http2Outcome::BodyCut { status: 200, .. }]),
-            "{path}: {outcomes:?}"
-        );
-        let delivery = &request_for(&proving_ground.observations(), HTTP2, path)["delivery"];
-        assert_eq!(
-            delivery["end"],
-            json!({ "kind": "stream_reset", "error_code": "INTERNAL_ERROR" }),
-            "{path}"
-        );
-        assert!(delivery["body_sent"].as_u64() < delivery["declared_length"].as_u64());
-    }
+    let outcomes = raw_clients::http2(&proving_ground, HTTP2, &[path]);
+    assert!(
+        matches!(outcomes[..], [Http2Outcome::BodyCut { status: 200, .. }]),
+        "{path}: {outcomes:?}"
+    );
+    let delivery = &request_for(&proving_ground.observations(), HTTP2, path)["delivery"];
+    assert_eq!(
+        delivery["end"],
+        json!({ "kind": "stream_reset", "error_code": "INTERNAL_ERROR" }),
+        "{path}"
+    );
+    assert!(delivery["body_sent"].as_u64() < delivery["declared_length"].as_u64());
+}
 
-    // 2. A peer that never sends `PING(ACK)` still observes the server's
-    //    non-ACK `PING` after `HEADERS` + partial `DATA` and receives
-    //    `RST_STREAM(INTERNAL_ERROR)` once the fallback timeout expires.
-    for path in ["/cut/late/reset", "/cut/cached/late/reset"] {
-        let mut h2 = raw_clients::RawHttp2::connect(&proving_ground, HTTP2);
-        h2.send_request_headers(1, "GET", path, true);
-        let mut saw_headers = false;
-        let mut saw_data = false;
-        let mut saw_ping = false;
-        let reset_code = loop {
-            let frame = h2.read_frame();
-            match frame.kind {
-                raw_clients::RawHttp2::HEADERS if frame.stream == 1 => {
-                    assert_eq!(h2.decode_status(&frame.payload), Some(200));
-                    saw_headers = true;
-                }
-                raw_clients::RawHttp2::DATA if frame.stream == 1 => {
-                    assert_ne!(frame.payload.len(), 0);
-                    saw_data = true;
-                }
-                raw_clients::RawHttp2::PING if frame.flags & raw_clients::RawHttp2::ACK == 0 => {
-                    assert!(
-                        saw_headers && saw_data,
-                        "{path}: server PING must follow HEADERS and partial DATA"
-                    );
-                    saw_ping = true;
-                    // Intentionally do NOT reply with PING(ACK) to exercise fallback.
-                }
-                raw_clients::RawHttp2::RST_STREAM if frame.stream == 1 => {
-                    assert_eq!(frame.payload.len(), 4);
-                    break u32::from_be_bytes([
-                        frame.payload[0],
-                        frame.payload[1],
-                        frame.payload[2],
-                        frame.payload[3],
-                    ]);
-                }
-                _ => {}
+#[rstest::rstest]
+#[case::plain("/cut/late/reset")]
+#[case::cached("/cut/cached/late/reset")]
+fn a_late_http2_stream_reset_emits_ping_and_falls_back_without_ping_ack(#[case] path: &str) {
+    let proving_ground = ProvingGround::start(SEED);
+
+    let mut h2 = raw_clients::RawHttp2::connect(&proving_ground, HTTP2);
+    h2.send_request_headers(1, "GET", path, true);
+    let mut saw_headers = false;
+    let mut saw_data = false;
+    let mut saw_ping = false;
+    let reset_code = loop {
+        let frame = h2.read_frame();
+        match frame.kind {
+            raw_clients::RawHttp2::HEADERS if frame.stream == 1 => {
+                assert_eq!(h2.decode_status(&frame.payload), Some(200));
+                saw_headers = true;
             }
-        };
-        assert!(saw_ping, "{path}: expected Cut::LateStream to emit PING");
-        assert_eq!(reset_code, 0x2, "{path}: expected INTERNAL_ERROR");
-    }
-
-    let observations = proving_ground.observations();
-    for path in ["/cut/late/reset", "/cut/cached/late/reset"] {
-        let recorded = requests_for(&observations, HTTP2, path);
-        assert_eq!(recorded.len(), 2, "{path}: {observations}");
-        for req in &recorded {
-            let delivery = &req["delivery"];
-            assert_eq!(
-                delivery["end"],
-                json!({ "kind": "stream_reset", "error_code": "INTERNAL_ERROR" })
-            );
-            assert!(delivery["body_sent"].as_u64() < delivery["declared_length"].as_u64());
+            raw_clients::RawHttp2::DATA if frame.stream == 1 => {
+                assert_ne!(frame.payload.len(), 0);
+                saw_data = true;
+            }
+            raw_clients::RawHttp2::PING if frame.flags & raw_clients::RawHttp2::ACK == 0 => {
+                assert!(
+                    saw_headers && saw_data,
+                    "{path}: server PING must follow HEADERS and partial DATA"
+                );
+                saw_ping = true;
+                // Intentionally do NOT reply with PING(ACK) to exercise fallback.
+            }
+            raw_clients::RawHttp2::RST_STREAM if frame.stream == 1 => {
+                assert_eq!(frame.payload.len(), 4);
+                break u32::from_be_bytes([
+                    frame.payload[0],
+                    frame.payload[1],
+                    frame.payload[2],
+                    frame.payload[3],
+                ]);
+            }
+            _ => {}
         }
-    }
+    };
+    assert!(saw_ping, "{path}: expected Cut::LateStream to emit PING");
+    assert_eq!(reset_code, 0x2, "{path}: expected INTERNAL_ERROR");
+
+    let delivery = &request_for(&proving_ground.observations(), HTTP2, path)["delivery"];
+    assert_eq!(
+        delivery["end"],
+        json!({ "kind": "stream_reset", "error_code": "INTERNAL_ERROR" }),
+        "{path}"
+    );
+    assert!(delivery["body_sent"].as_u64() < delivery["declared_length"].as_u64());
 }
 
 #[test]

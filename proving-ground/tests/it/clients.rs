@@ -344,7 +344,6 @@ pub(crate) fn http2(
             .set_nonblocking(true)
             .expect("nonblocking drain TCP stream");
         let tcp = tokio::net::TcpStream::from_std(std_tcp).expect("a tokio TCP stream");
-        let mut drain = tokio::net::TcpStream::from_std(drain_std).expect("a tokio drain stream");
         let answers = {
             let name = ServerName::try_from(host.to_owned()).expect("a server name");
             let tls = tokio_rustls::TlsConnector::from(config)
@@ -401,6 +400,7 @@ pub(crate) fn http2(
         // Ensure our write half is shut down and wait for server TCP EOF, which
         // strictly happens-after server `Tap::poll_write` and `Wire::poll_write`
         // finish recording every byte before `GET /observations` runs.
+        let mut drain = tokio::net::TcpStream::from_std(drain_std).expect("a tokio drain stream");
         let _ = drain.shutdown().await;
         let mut trailing = [0_u8; 256];
         while matches!(drain.read(&mut trailing).await, Ok(read) if read > 0) {}

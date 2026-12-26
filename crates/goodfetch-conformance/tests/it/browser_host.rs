@@ -1805,8 +1805,13 @@ fn personal_browser_host_connects_out_pauses_offline_reconnects_and_wipes_nothin
         stdin.flush().unwrap();
 
         let mut early_opened: Option<Value> = None;
-        for _ in 0..250 {
-            match rx.recv_timeout(Duration::from_millis(20)) {
+        for attempt_poll in 0..250 {
+            let poll_timeout = if attempt_poll == 0 {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_millis(20)
+            };
+            match rx.recv_timeout(poll_timeout) {
                 Ok(parsed)
                     if parsed.get("id") == Some(&json!(3)) && parsed.get("method").is_none() =>
                 {
@@ -1815,6 +1820,8 @@ fn personal_browser_host_connects_out_pauses_offline_reconnects_and_wipes_nothin
                 }
                 Ok(_) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    drop(stdin);
+                    let _ = engine.wait();
                     panic!("engine stdout closed before run.new_session reply (attempt {attempt})");
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -1833,11 +1840,15 @@ fn personal_browser_host_connects_out_pauses_offline_reconnects_and_wipes_nothin
         let (mut host1, opened) = if let Some(opened) = early_opened {
             (None, opened)
         } else {
-            let host = spawn_personal_now(&listen_addr);
+            let mut host = spawn_personal_now(&listen_addr);
             let opened = loop {
-                let parsed = rx
-                    .recv()
-                    .expect("engine stdout closed before run.new_session reply");
+                let Ok(parsed) = rx.recv() else {
+                    let _ = host.kill();
+                    let _ = host.wait();
+                    drop(stdin);
+                    let _ = engine.wait();
+                    panic!("engine stdout closed before run.new_session reply (attempt {attempt})");
+                };
                 if parsed.get("id") == Some(&json!(3)) && parsed.get("method").is_none() {
                     break parsed;
                 }
@@ -1858,7 +1869,7 @@ fn personal_browser_host_connects_out_pauses_offline_reconnects_and_wipes_nothin
         let bind_collision = opened["error"]["message"].as_str().is_some_and(|message| {
             let lower = message.to_ascii_lowercase();
             message.contains("could not bind personal Browser host listener")
-                && (lower.contains("address already in use")
+                && (lower.contains("address in use")
                     || lower.contains("already in use")
                     || lower.contains("only one usage of each socket address"))
         });

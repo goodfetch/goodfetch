@@ -130,6 +130,8 @@ fn home() -> TestEnv {
 /// Where Linux routes all of 127/8 locally, give each nextest process its
 /// own host away from localhost and the fixture aliases.
 fn restartable_peer_bind() -> String {
+    use std::io::ErrorKind::{AddrNotAvailable, HostUnreachable, NetworkUnreachable};
+
     if !cfg!(target_os = "linux") {
         return LOCAL_PEER.to_owned();
     }
@@ -137,16 +139,25 @@ fn restartable_peer_bind() -> String {
     let host = Ipv4Addr::new(127, high | 0x80, middle, low);
     let bind = SocketAddr::from((host, 0));
 
-    // Some network namespaces have only 127.0.0.1. Probe the host alone.
-    // The Daemon still chooses the port and must reclaim it on restart.
+    // With ip_nonlocal_bind the bind can succeed even without a route.
+    // Connect to the probe once. The Daemon still chooses its own port.
     #[expect(
         clippy::disallowed_types,
         reason = "the test checks its own loopback address outside the engine (ADR 0060)"
     )]
-    let probe = std::net::TcpListener::bind(bind).map(drop);
+    let probe = std::net::TcpListener::bind(bind).and_then(|listener| {
+        std::net::TcpStream::connect_timeout(&listener.local_addr()?, Duration::from_secs(1))
+    });
     match probe {
-        Ok(()) => bind.to_string(),
-        Err(error) if error.kind() == std::io::ErrorKind::AddrNotAvailable => LOCAL_PEER.to_owned(),
+        Ok(_) => bind.to_string(),
+        Err(error)
+            if matches!(
+                error.kind(),
+                AddrNotAvailable | HostUnreachable | NetworkUnreachable
+            ) =>
+        {
+            LOCAL_PEER.to_owned()
+        }
         Err(error) => panic!("checking the peer listener address {host}: {error}"),
     }
 }

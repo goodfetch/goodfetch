@@ -11,6 +11,7 @@ if TYPE_CHECKING:
 
     from goodfetch_collie_client.portal import PrivateLoop
     from goodfetch_collie_client.sequence import AsyncSequence
+    from goodfetch_collie_client.testing import EmptyReplayCapable
 
     from goodfetch_foxhound.crawl import (
         AsyncCrawl,
@@ -32,14 +33,6 @@ if TYPE_CHECKING:
     from goodfetch_foxhound.workers import WorkerPool
 
     R = TypeVar("R")
-
-
-class EmptyReplayCapable(Protocol):
-    """Underlying client connection supporting default empty replay in tests."""
-
-    def enable_empty_replay_by_default(self) -> None:
-        """Enables empty replay when no recording is configured."""
-        ...
 
 
 class CommittedRecordsFn(Protocol):

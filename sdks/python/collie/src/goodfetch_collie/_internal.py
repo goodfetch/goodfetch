@@ -2,17 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Protocol
+from typing import TYPE_CHECKING
 from weakref import WeakKeyDictionary
 
-
-class EmptyReplayCapable(Protocol):
-    """Underlying client connection supporting default empty replay in tests."""
-
-    def enable_empty_replay_by_default(self) -> None:
-        """Enables empty replay when no recording is configured."""
-        ...
-
+if TYPE_CHECKING:
+    from goodfetch_collie_client.testing import EmptyReplayCapable
 
 _connections: WeakKeyDictionary[object, EmptyReplayCapable] = WeakKeyDictionary()
 

@@ -13,7 +13,6 @@ from __future__ import annotations
 import functools
 from typing import TYPE_CHECKING, Any, cast
 
-from goodfetch_collie_client._followed import PagedReading
 from goodfetch_collie_client.caller import result_of
 from goodfetch_collie_client.connection import closed_error
 from goodfetch_collie_client.generated.models import (
@@ -24,14 +23,12 @@ from goodfetch_collie_client.generated.models import (
     RunId,
     RunInstance,
     RunParams,
-    RunProgressParams,
     RunStarted,
     RunStopParams,
     StartedAs,
 )
 from goodfetch_collie_client.handle import NotGiven, not_given, timeout_of
 from goodfetch_collie_client.limits import limit_list
-from goodfetch_collie_client.listeners import spawner
 from goodfetch_collie_client.markers import (
     warn_deprecated_settings,
     warn_entry,
@@ -40,7 +37,6 @@ from goodfetch_collie_client.markers import (
 from goodfetch_collie_client.portal import LoopStopped
 from goodfetch_collie_client.run import AsyncRun, Run
 from goodfetch_collie_client.run_view import AsyncRunView, RunView
-from goodfetch_collie_client.sequence import AsyncSequence, Sequence
 from goodfetch_collie_client.settings import settings_on_wire
 
 from goodfetch_foxhound.generated.models import (
@@ -79,6 +75,7 @@ if TYPE_CHECKING:
     from goodfetch_collie_client.generated.models import Recording
     from goodfetch_collie_client.limits import Limits
     from goodfetch_collie_client.portal import PrivateLoop
+    from goodfetch_collie_client.sequence import AsyncSequence, Sequence
     from pydantic import BaseModel
 
     from goodfetch_foxhound.generated.settings import CrawlSettings
@@ -847,11 +844,7 @@ class AsyncBatchView(AsyncRunView):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_entry("run.report", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        self._ensure_open("run.report")
-        raw = await self._connection.call(
-            "run.report", RunParams(run_id=RunId(self._id))
-        )
-        return result_of(CrawlRunReport, raw)
+        return await self._report(CrawlRunReport)
 
     def progress(self) -> AsyncSequence[CrawlRunProgress]:
         """Follows the batch Run's progress (`run.progress`).
@@ -870,28 +863,7 @@ class AsyncBatchView(AsyncRunView):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_entry("run.progress", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        self._ensure_open("run.progress")
-        run_id = RunId(self._id)
-
-        async def read(after: int | None) -> CrawlRunProgress:
-            self._ensure_open("run.progress")
-            params = RunProgressParams(run_id=run_id)
-            if after is not None:
-                params.after = after
-            return result_of(
-                CrawlRunProgress, await self._connection.call("run.progress", params)
-            )
-
-        reading = PagedReading(
-            read,
-            items=lambda value: (value,),
-            position=lambda value: value.position,
-            last=lambda value: value.last,
-            credits=1,
-            regrant=1,
-        )
-        spawner()(reading.run)
-        return AsyncSequence(reading)
+        return self._progress(CrawlRunProgress)
 
 
 class BatchView(RunView):
@@ -977,10 +949,7 @@ class BatchView(RunView):
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        try:
-            return self._loop.call(self._batch_view.report)
-        except LoopStopped:
-            raise closed_error("run.report") from None
+        return self._report(self._batch_view.report)
 
     def progress(self) -> Sequence[CrawlRunProgress]:
         """Follows the batch Run's progress (`run.progress`).
@@ -998,13 +967,4 @@ class BatchView(RunView):
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        view = self._batch_view
-
-        async def reading() -> AsyncSequence[CrawlRunProgress]:
-            return view.progress()
-
-        try:
-            sequence = self._loop.call(reading)
-        except LoopStopped:
-            raise closed_error("run.progress") from None
-        return Sequence(self._loop, sequence, lambda: closed_error("run.progress"))
+        return self._progress(self._batch_view.progress)

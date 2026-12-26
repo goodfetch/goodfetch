@@ -38,6 +38,7 @@ from typing import (
     overload,
 )
 
+from goodfetch_collie_client._edit_distance import edit_distance
 from goodfetch_collie_client.caller import result_of
 from goodfetch_collie_client.generated.errors import (
     HookDuplicateError,
@@ -67,7 +68,6 @@ from goodfetch_collie_client.settings import settings_on_wire
 from goodfetch_collie_client.url_pattern import link_pattern_on_wire
 from pydantic import BaseModel
 
-from goodfetch_foxhound._crawl_core import block_ending_wire
 from goodfetch_foxhound.generated.errors import (
     AttemptEndedError,
     DatasetDuplicateError,
@@ -332,8 +332,42 @@ class HookEnding:
         raise HookEndedError
 
 
+class _BeforeRequestContextBase(Generic[P]):
+    """Shared fields and ending helpers for `before_request` Hook contexts."""
+
+    def __init__(
+        self,
+        request: CrawlRequest[P],
+        tier: FetchTier | None,
+        previous_error: AttemptError | None,
+        ending: HookEnding | None = None,
+    ) -> None:
+        self._request = request
+        self._tier = tier
+        self._previous_error = previous_error
+        self._ending = ending or HookEnding()
+
+    @property
+    def request(self) -> CrawlRequest[P]:
+        """The crawl request about to be fetched, with its typed Payload."""
+        return self._request
+
+    def tier(self) -> FetchTier | None:
+        """The fetch tier about to fetch this attempt, when known."""
+        return self._tier
+
+    @property
+    def previous_error(self) -> AttemptError | None:
+        """The error of the attempt before; `None` on the first attempt."""
+        return self._previous_error
+
+    def skip(self, message: str) -> NoReturn:
+        """Ends the request `skipped` with reason `hook` and `message` (ADR 0104)."""
+        self._ending.end({"kind": "skip", "message": message}, "skipped")
+
+
 @final
-class AsyncBeforeRequestContext(Generic[P]):
+class AsyncBeforeRequestContext(_BeforeRequestContextBase[P]):
     """Context given to an async `before_request` Hook in code (ADR 0104)."""
 
     def __init__(
@@ -345,38 +379,17 @@ class AsyncBeforeRequestContext(Generic[P]):
         ending: HookEnding | None = None,
     ) -> None:
         """Takes the request, attempt-bound Run, tier, previous error and ending."""
-        self._request = request
+        super().__init__(request, tier, previous_error, ending)
         self._run = run
-        self._tier = tier
-        self._previous_error = previous_error
-        self._ending = ending or HookEnding()
-
-    @property
-    def request(self) -> CrawlRequest[P]:
-        """The crawl request about to be fetched, with its typed Payload."""
-        return self._request
 
     @property
     def run(self) -> AsyncAttemptRun:
         """The crawl's Run bound to this attempt."""
         return self._run
 
-    def tier(self) -> FetchTier | None:
-        """The fetch tier about to fetch this attempt, when known."""
-        return self._tier
-
-    @property
-    def previous_error(self) -> AttemptError | None:
-        """The error of the attempt before; `None` on the first attempt."""
-        return self._previous_error
-
-    def skip(self, message: str) -> NoReturn:
-        """Ends the request `skipped` with reason `hook` and `message` (ADR 0104)."""
-        self._ending.end({"kind": "skip", "message": message}, "skipped")
-
 
 @final
-class BeforeRequestContext(Generic[P]):
+class BeforeRequestContext(_BeforeRequestContextBase[P]):
     """Context given to a sync `before_request` Hook in code (ADR 0104)."""
 
     def __init__(
@@ -388,38 +401,51 @@ class BeforeRequestContext(Generic[P]):
         ending: HookEnding | None = None,
     ) -> None:
         """Takes the request, attempt-bound Run, tier, previous error and ending."""
-        self._request = request
+        super().__init__(request, tier, previous_error, ending)
         self._run = run
-        self._tier = tier
-        self._previous_error = previous_error
-        self._ending = ending or HookEnding()
-
-    @property
-    def request(self) -> CrawlRequest[P]:
-        """The crawl request about to be fetched, with its typed Payload."""
-        return self._request
 
     @property
     def run(self) -> AttemptRun:
         """The crawl's Run bound to this attempt."""
         return self._run
 
-    def tier(self) -> FetchTier | None:
-        """The fetch tier about to fetch this attempt, when known."""
-        return self._tier
+
+class _AfterResponseContextBase(Generic[P]):
+    """Shared fields and ending helpers for `after_response` Hook contexts."""
+
+    def __init__(
+        self,
+        request: CrawlRequest[P],
+        tier: FetchTier | None,
+        ending: HookEnding | None = None,
+    ) -> None:
+        self._request = request
+        self._tier = tier
+        self._ending = ending or HookEnding()
 
     @property
-    def previous_error(self) -> AttemptError | None:
-        """The error of the attempt before; `None` on the first attempt."""
-        return self._previous_error
+    def request(self) -> CrawlRequest[P]:
+        """The crawl request for this attempt, with its typed Payload."""
+        return self._request
 
-    def skip(self, message: str) -> NoReturn:
-        """Ends the request `skipped` with reason `hook` and `message` (ADR 0104)."""
-        self._ending.end({"kind": "skip", "message": message}, "skipped")
+    def tier(self) -> FetchTier | None:
+        """The fetch tier running this attempt, when known."""
+        return self._tier
+
+    def block(self, cause: BlockCause, message: str | None = None) -> NoReturn:
+        """Ends the attempt `blocked` with `cause` and optional `message` (ADR 0104)."""
+        wire: dict[str, object] = {"kind": "block", "cause": cause}
+        if message is not None:
+            wire["message"] = message
+        self._ending.end(wire, "blocked")
+
+    def retry(self, message: str) -> NoReturn:
+        """Ends the attempt with `retry_requested` and `message` (ADR 0104)."""
+        self._ending.end({"kind": "retry", "message": message}, "retry_requested")
 
 
 @final
-class AsyncAfterResponseContext(Generic[P]):
+class AsyncAfterResponseContext(_AfterResponseContextBase[P]):
     """Context given to an async `after_response` Hook in code (ADR 0104)."""
 
     def __init__(
@@ -431,42 +457,23 @@ class AsyncAfterResponseContext(Generic[P]):
         ending: HookEnding | None = None,
     ) -> None:
         """Takes the request, attempt-bound Run, tier, final response and ending."""
-        self._request = request
+        super().__init__(request, tier, ending)
         self._run = run
-        self._tier = tier
         self._response = response
-        self._ending = ending or HookEnding()
-
-    @property
-    def request(self) -> CrawlRequest[P]:
-        """The crawl request for this attempt, with its typed Payload."""
-        return self._request
 
     @property
     def run(self) -> AsyncAttemptRun:
         """The crawl's Run bound to this attempt."""
         return self._run
 
-    def tier(self) -> FetchTier | None:
-        """The fetch tier running this attempt, when known."""
-        return self._tier
-
     @property
     def response(self) -> AsyncResponse:
         """The final response after redirects."""
         return self._response
 
-    def block(self, cause: BlockCause, message: str | None = None) -> NoReturn:
-        """Ends the attempt `blocked` with `cause` and optional `message` (ADR 0104)."""
-        self._ending.end(block_ending_wire(cause, message), "blocked")
-
-    def retry(self, message: str) -> NoReturn:
-        """Ends the attempt with `retry_requested` and `message` (ADR 0104)."""
-        self._ending.end({"kind": "retry", "message": message}, "retry_requested")
-
 
 @final
-class AfterResponseContext(Generic[P]):
+class AfterResponseContext(_AfterResponseContextBase[P]):
     """Context given to a sync `after_response` Hook in code (ADR 0104)."""
 
     def __init__(
@@ -478,42 +485,51 @@ class AfterResponseContext(Generic[P]):
         ending: HookEnding | None = None,
     ) -> None:
         """Takes the request, attempt-bound Run, tier, final response and ending."""
-        self._request = request
+        super().__init__(request, tier, ending)
         self._run = run
-        self._tier = tier
         self._response = response
-        self._ending = ending or HookEnding()
-
-    @property
-    def request(self) -> CrawlRequest[P]:
-        """The crawl request for this attempt, with its typed Payload."""
-        return self._request
 
     @property
     def run(self) -> AttemptRun:
         """The crawl's Run bound to this attempt."""
         return self._run
 
-    def tier(self) -> FetchTier | None:
-        """The fetch tier running this attempt, when known."""
-        return self._tier
-
     @property
     def response(self) -> Response:
         """The final response after redirects."""
         return self._response
 
-    def block(self, cause: BlockCause, message: str | None = None) -> NoReturn:
-        """Ends the attempt `blocked` with `cause` and optional `message` (ADR 0104)."""
-        self._ending.end(block_ending_wire(cause, message), "blocked")
 
-    def retry(self, message: str) -> NoReturn:
-        """Ends the attempt with `retry_requested` and `message` (ADR 0104)."""
-        self._ending.end({"kind": "retry", "message": message}, "retry_requested")
+class _PageHookContextBase(Generic[P]):
+    """Shared fields for page-stage Hook contexts."""
+
+    def __init__(
+        self,
+        request: CrawlRequest[P],
+        tier: FetchTier | None,
+        stage: CrawlHookStage,
+    ) -> None:
+        self._request = request
+        self._tier = tier
+        self._stage = stage
+
+    @property
+    def request(self) -> CrawlRequest[P]:
+        """The crawl request for this attempt, with its typed Payload."""
+        return self._request
+
+    def tier(self) -> FetchTier | None:
+        """The fetch tier running this attempt, when known."""
+        return self._tier
+
+    @property
+    def stage(self) -> CrawlHookStage:
+        """The page Hook stage currently running."""
+        return self._stage
 
 
 @final
-class AsyncPageHookContext(Generic[P]):
+class AsyncPageHookContext(_PageHookContextBase[P]):
     """Context given to an async page-stage Hook in code (ADR 0104)."""
 
     def __init__(
@@ -525,30 +541,14 @@ class AsyncPageHookContext(Generic[P]):
         page: AsyncPage,
     ) -> None:
         """Takes the request, attempt-bound Run, tier, stage and page."""
-        self._request = request
+        super().__init__(request, tier, stage)
         self._run = run
-        self._tier = tier
-        self._stage = stage
         self._page = page
-
-    @property
-    def request(self) -> CrawlRequest[P]:
-        """The crawl request for this attempt, with its typed Payload."""
-        return self._request
 
     @property
     def run(self) -> AsyncAttemptRun:
         """The crawl's Run bound to this attempt."""
         return self._run
-
-    def tier(self) -> FetchTier | None:
-        """The fetch tier running this attempt, when known."""
-        return self._tier
-
-    @property
-    def stage(self) -> CrawlHookStage:
-        """The page Hook stage currently running."""
-        return self._stage
 
     @property
     def page(self) -> AsyncPage:
@@ -557,7 +557,7 @@ class AsyncPageHookContext(Generic[P]):
 
 
 @final
-class PageHookContext(Generic[P]):
+class PageHookContext(_PageHookContextBase[P]):
     """Context given to a sync page-stage Hook in code (ADR 0104)."""
 
     def __init__(
@@ -569,30 +569,14 @@ class PageHookContext(Generic[P]):
         page: Page,
     ) -> None:
         """Takes the request, attempt-bound Run, tier, stage and page."""
-        self._request = request
+        super().__init__(request, tier, stage)
         self._run = run
-        self._tier = tier
-        self._stage = stage
         self._page = page
-
-    @property
-    def request(self) -> CrawlRequest[P]:
-        """The crawl request for this attempt, with its typed Payload."""
-        return self._request
 
     @property
     def run(self) -> AttemptRun:
         """The crawl's Run bound to this attempt."""
         return self._run
-
-    def tier(self) -> FetchTier | None:
-        """The fetch tier running this attempt, when known."""
-        return self._tier
-
-    @property
-    def stage(self) -> CrawlHookStage:
-        """The page Hook stage currently running."""
-        return self._stage
 
     @property
     def page(self) -> Page:
@@ -600,8 +584,47 @@ class PageHookContext(Generic[P]):
         return self._page
 
 
+class _BeforeRecordCommitContextBase(Generic[R]):
+    """Shared fields and ending helpers for `before_record_commit` Hook contexts."""
+
+    def __init__(
+        self,
+        request: CrawlRequest[object],
+        dataset: str,
+        record: R,
+        ending: HookEnding | None = None,
+    ) -> None:
+        self._request = request
+        self._dataset = dataset
+        self._record = record
+        self._ending = ending or HookEnding()
+
+    @property
+    def request(self) -> CrawlRequest[object]:
+        """The crawl request whose attempt staged this Record."""
+        return self._request
+
+    @property
+    def dataset(self) -> str:
+        """The name of the Dataset the Record is about to commit into."""
+        return self._dataset
+
+    @property
+    def record(self) -> R:
+        """The Record about to commit, typed by the Hook's Dataset scope."""
+        return self._record
+
+    def drop(self, reason: str) -> NoReturn:
+        """Drops this Record under `reason`, counted in the report (ADR 0104)."""
+        self._ending.end({"kind": "drop", "reason": reason}, "dropped")
+
+    def reject(self, reason: str) -> NoReturn:
+        """Rejects this Record under `reason` into the rejection table (ADR 0104)."""
+        self._ending.end({"kind": "reject", "reason": reason}, "rejected")
+
+
 @final
-class AsyncBeforeRecordCommitContext(Generic[R]):
+class AsyncBeforeRecordCommitContext(_BeforeRecordCommitContextBase[R]):
     """Context given to an async `before_record_commit` Hook in code (ADR 0104)."""
 
     def __init__(
@@ -613,43 +636,17 @@ class AsyncBeforeRecordCommitContext(Generic[R]):
         ending: HookEnding | None = None,
     ) -> None:
         """Takes the request, attempt-bound Run, Dataset name, Record and ending."""
-        self._request = request
+        super().__init__(request, dataset, record, ending)
         self._run = run
-        self._dataset = dataset
-        self._record = record
-        self._ending = ending or HookEnding()
-
-    @property
-    def request(self) -> CrawlRequest[object]:
-        """The crawl request whose attempt staged this Record."""
-        return self._request
 
     @property
     def run(self) -> AsyncAttemptRun:
         """The crawl's Run bound to this attempt."""
         return self._run
 
-    @property
-    def dataset(self) -> str:
-        """The name of the Dataset the Record is about to commit into."""
-        return self._dataset
-
-    @property
-    def record(self) -> R:
-        """The Record about to commit, typed by the Hook's Dataset scope."""
-        return self._record
-
-    def drop(self, reason: str) -> NoReturn:
-        """Drops this Record under `reason`, counted in the report (ADR 0104)."""
-        self._ending.end({"kind": "drop", "reason": reason}, "dropped")
-
-    def reject(self, reason: str) -> NoReturn:
-        """Rejects this Record under `reason` into the rejection table (ADR 0104)."""
-        self._ending.end({"kind": "reject", "reason": reason}, "rejected")
-
 
 @final
-class BeforeRecordCommitContext(Generic[R]):
+class BeforeRecordCommitContext(_BeforeRecordCommitContextBase[R]):
     """Context given to a sync `before_record_commit` Hook in code (ADR 0104)."""
 
     def __init__(
@@ -661,39 +658,13 @@ class BeforeRecordCommitContext(Generic[R]):
         ending: HookEnding | None = None,
     ) -> None:
         """Takes the request, attempt-bound Run, Dataset name, Record and ending."""
-        self._request = request
+        super().__init__(request, dataset, record, ending)
         self._run = run
-        self._dataset = dataset
-        self._record = record
-        self._ending = ending or HookEnding()
-
-    @property
-    def request(self) -> CrawlRequest[object]:
-        """The crawl request whose attempt staged this Record."""
-        return self._request
 
     @property
     def run(self) -> AttemptRun:
         """The crawl's Run bound to this attempt."""
         return self._run
-
-    @property
-    def dataset(self) -> str:
-        """The name of the Dataset the Record is about to commit into."""
-        return self._dataset
-
-    @property
-    def record(self) -> R:
-        """The Record about to commit, typed by the Hook's Dataset scope."""
-        return self._record
-
-    def drop(self, reason: str) -> NoReturn:
-        """Drops this Record under `reason`, counted in the report (ADR 0104)."""
-        self._ending.end({"kind": "drop", "reason": reason}, "dropped")
-
-    def reject(self, reason: str) -> NoReturn:
-        """Rejects this Record under `reason` into the rejection table (ADR 0104)."""
-        self._ending.end({"kind": "reject", "reason": reason}, "rejected")
 
 
 def retry_requested_error(message: str) -> RetryRequestedError:
@@ -3969,23 +3940,7 @@ def run_hook_declaration(
 def _closest_hook_name(asked: str, candidates: Sequence[str]) -> str | None:
     best: tuple[int, str] | None = None
     for candidate in candidates:
-        edits = _edit_distance(asked, candidate)
+        edits = edit_distance(asked, candidate)
         if best is None or (edits, candidate) < best:
             best = (edits, candidate)
     return None if best is None else best[1]
-
-
-def _edit_distance(left: str, right: str) -> int:
-    previous = list(range(len(right) + 1))
-    for row, left_char in enumerate(left):
-        current = [row + 1]
-        for column, right_char in enumerate(right):
-            current.append(
-                min(
-                    previous[column] + (0 if left_char == right_char else 1),
-                    current[column] + 1,
-                    previous[column + 1] + 1,
-                )
-            )
-        previous = current
-    return previous[-1]

@@ -3477,6 +3477,7 @@ impl Sessions {
             locale: open.effective_locale.clone(),
             timezone_id: open.effective_timezone.clone(),
             proxy_binding: open.proxy.as_deref().map(SessionProxy::binding),
+            narrowing: None,
             machine_binding: open.machine_binding.clone(),
             preserve_existing_machine_binding: true,
             was_lent: open.was_lent.get().is_some(),

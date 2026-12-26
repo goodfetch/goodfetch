@@ -647,6 +647,7 @@ pub(crate) async fn import_identity(
                 locale: meta.locale,
                 timezone_id: meta.timezone_id,
                 proxy_binding: meta.proxy_binding,
+                narrowing: None,
                 machine_binding: meta.machine_binding,
                 preserve_existing_machine_binding: false,
                 was_lent: meta.was_lent,

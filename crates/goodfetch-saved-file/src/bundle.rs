@@ -368,20 +368,25 @@ mod tests {
         );
     }
 
-    #[test]
-    fn bundle_checks_the_path_byte_limit_before_reading_the_path() {
+    fn begin_path(length: u32) -> Result<(), FolderError> {
         let root = tempfile::tempdir().unwrap();
         let mut folder = PartialFolder::create(&root.path().join("unpacked")).unwrap();
-        for length in [4096_u32, 4097] {
-            let mut decoder = FolderBundleDecoder::new();
-            decoder.push(FOLDER_BUNDLE_MAGIC, &mut folder).unwrap();
-            let result = decoder.push(&length.to_be_bytes(), &mut folder);
-            if length == 4096 {
-                result.expect("the maximum path length is accepted");
-            } else {
-                assert!(matches!(result, Err(FolderError::InvalidBundle { .. })));
-            }
-        }
+        let mut decoder = FolderBundleDecoder::new();
+        decoder.push(FOLDER_BUNDLE_MAGIC, &mut folder).unwrap();
+        decoder.push(&length.to_be_bytes(), &mut folder)
+    }
+
+    #[test]
+    fn bundle_accepts_the_maximum_path_length() {
+        begin_path(4096).expect("the maximum path length is accepted");
+    }
+
+    #[test]
+    fn bundle_rejects_an_overlong_path_before_reading_it() {
+        assert!(matches!(
+            begin_path(4097),
+            Err(FolderError::InvalidBundle { .. })
+        ));
     }
 
     #[test]

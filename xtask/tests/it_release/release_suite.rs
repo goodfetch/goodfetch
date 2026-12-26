@@ -970,6 +970,9 @@ fn decoupled_perf_jobs_do_not_block_release_suite_verdict() {
         ran("linux-x64-gnu shard 4/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
         ran("linux-x64-gnu features-audit", "ubuntu-24.04", "2026-10-18", 2, "success"),
         ran("linux-x64-gnu python 3.11", "ubuntu-24.04", "2026-10-18", 5, "success"),
+        ran("linux-x64-gnu python 3.12", "ubuntu-24.04", "2026-10-18", 5, "success"),
+        ran("linux-x64-gnu python 3.13", "ubuntu-24.04", "2026-10-18", 5, "success"),
+        ran("linux-x64-gnu python 3.14", "ubuntu-24.04", "2026-10-18", 5, "success"),
         ran("linux-x64-gnu python 3.14t", "ubuntu-24.04", "2026-10-18", 5, "success"),
         ran("linux-x64-gnu rss", "ubuntu-24.04", "2026-10-18", 3, "success"),
     ],
@@ -985,6 +988,10 @@ fn decoupled_perf_jobs_do_not_block_release_suite_verdict() {
         ran("linux-x64-gnu shard 3/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
         ran("linux-x64-gnu features-audit", "ubuntu-24.04", "2026-10-18", 2, "success"),
         ran("linux-x64-gnu python 3.11", "ubuntu-24.04", "2026-10-18", 5, "success"),
+        ran("linux-x64-gnu python 3.12", "ubuntu-24.04", "2026-10-18", 5, "success"),
+        ran("linux-x64-gnu python 3.13", "ubuntu-24.04", "2026-10-18", 5, "success"),
+        ran("linux-x64-gnu python 3.14", "ubuntu-24.04", "2026-10-18", 5, "success"),
+        ran("linux-x64-gnu python 3.14t", "ubuntu-24.04", "2026-10-18", 5, "success"),
         ran("linux-x64-gnu rss", "ubuntu-24.04", "2026-10-18", 3, "success"),
     ],
     1,
@@ -996,6 +1003,75 @@ fn decoupled_perf_jobs_do_not_block_release_suite_verdict() {
         ran("linux-x64-gnu shard 2/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
         ran("linux-x64-gnu shard 3/4", "ubuntu-24.04", "2026-10-18", 0, "skipped"),
         ran("linux-x64-gnu shard 4/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
+    ],
+    1,
+    vec![finding("cell-failed", "linux-x64-gnu")],
+)]
+#[case::missing_features_audit_fails_closed(
+    vec![
+        ran("linux-x64-gnu build tests", "ubuntu-24.04", "2026-10-18", 15, "success"),
+        ran("linux-x64-gnu build bins", "ubuntu-24.04", "2026-10-18", 12, "success"),
+        ran("linux-x64-gnu shard 1/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
+        ran("linux-x64-gnu shard 2/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
+        ran("linux-x64-gnu shard 3/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
+        ran("linux-x64-gnu shard 4/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
+        ran("linux-x64-gnu python 3.11", "ubuntu-24.04", "2026-10-18", 5, "success"),
+        ran("linux-x64-gnu python 3.12", "ubuntu-24.04", "2026-10-18", 5, "success"),
+        ran("linux-x64-gnu python 3.13", "ubuntu-24.04", "2026-10-18", 5, "success"),
+        ran("linux-x64-gnu python 3.14", "ubuntu-24.04", "2026-10-18", 5, "success"),
+        ran("linux-x64-gnu python 3.14t", "ubuntu-24.04", "2026-10-18", 5, "success"),
+        ran("linux-x64-gnu rss", "ubuntu-24.04", "2026-10-18", 3, "success"),
+    ],
+    1,
+    vec![finding("cell-failed", "linux-x64-gnu")],
+)]
+#[case::missing_rss_fails_closed(
+    vec![
+        ran("linux-x64-gnu build tests", "ubuntu-24.04", "2026-10-18", 15, "success"),
+        ran("linux-x64-gnu build bins", "ubuntu-24.04", "2026-10-18", 12, "success"),
+        ran("linux-x64-gnu shard 1/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
+        ran("linux-x64-gnu shard 2/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
+        ran("linux-x64-gnu shard 3/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
+        ran("linux-x64-gnu shard 4/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
+        ran("linux-x64-gnu features-audit", "ubuntu-24.04", "2026-10-18", 2, "success"),
+        ran("linux-x64-gnu python 3.11", "ubuntu-24.04", "2026-10-18", 5, "success"),
+        ran("linux-x64-gnu python 3.12", "ubuntu-24.04", "2026-10-18", 5, "success"),
+        ran("linux-x64-gnu python 3.13", "ubuntu-24.04", "2026-10-18", 5, "success"),
+        ran("linux-x64-gnu python 3.14", "ubuntu-24.04", "2026-10-18", 5, "success"),
+        ran("linux-x64-gnu python 3.14t", "ubuntu-24.04", "2026-10-18", 5, "success"),
+    ],
+    1,
+    vec![finding("cell-failed", "linux-x64-gnu")],
+)]
+#[case::missing_python_line_fails_closed(
+    vec![
+        ran("linux-x64-gnu build tests", "ubuntu-24.04", "2026-10-18", 15, "success"),
+        ran("linux-x64-gnu build bins", "ubuntu-24.04", "2026-10-18", 12, "success"),
+        ran("linux-x64-gnu shard 1/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
+        ran("linux-x64-gnu shard 2/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
+        ran("linux-x64-gnu shard 3/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
+        ran("linux-x64-gnu shard 4/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
+        ran("linux-x64-gnu features-audit", "ubuntu-24.04", "2026-10-18", 2, "success"),
+        ran("linux-x64-gnu python 3.11", "ubuntu-24.04", "2026-10-18", 5, "success"),
+        ran("linux-x64-gnu python 3.12", "ubuntu-24.04", "2026-10-18", 5, "success"),
+        ran("linux-x64-gnu python 3.14", "ubuntu-24.04", "2026-10-18", 5, "success"),
+        ran("linux-x64-gnu python 3.14t", "ubuntu-24.04", "2026-10-18", 5, "success"),
+        ran("linux-x64-gnu rss", "ubuntu-24.04", "2026-10-18", 3, "success"),
+    ],
+    1,
+    vec![finding("cell-failed", "linux-x64-gnu")],
+)]
+#[case::skipped_unexpanded_python_job_fails_closed(
+    vec![
+        ran("linux-x64-gnu build tests", "ubuntu-24.04", "2026-10-18", 15, "success"),
+        ran("linux-x64-gnu build bins", "ubuntu-24.04", "2026-10-18", 12, "success"),
+        ran("linux-x64-gnu shard 1/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
+        ran("linux-x64-gnu shard 2/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
+        ran("linux-x64-gnu shard 3/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
+        ran("linux-x64-gnu shard 4/4", "ubuntu-24.04", "2026-10-18", 10, "success"),
+        ran("linux-x64-gnu features-audit", "ubuntu-24.04", "2026-10-18", 2, "success"),
+        ran("linux-x64-gnu-python", "ubuntu-24.04", "2026-10-18", 0, "skipped"),
+        ran("linux-x64-gnu rss", "ubuntu-24.04", "2026-10-18", 3, "success"),
     ],
     1,
     vec![finding("cell-failed", "linux-x64-gnu")],
@@ -2077,4 +2153,273 @@ fn release_suite_workflow_wires_record_flakes_after_cells_and_before_caches_and_
         .collect();
     assert!(caches_needs.contains(&"record-flakes"));
     assert!(budgets_needs.contains(&"record-flakes"));
+}
+
+#[test]
+fn merge_retry_junit_cli_discards_vitest_non_retried_skipped_siblings() {
+    let workspace = Workspace::from_fixture("empty");
+
+    // Real Vitest `--testNamePattern` emits `<skipped/>` for all non-matching
+    // tests in the workspace (both same-shard passing tests and other-shard tests).
+    let vitest_a1 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="3" failures="1" errors="0" time="0.600">
+  <testsuite name="sdks/typescript/collie/src/a.test.ts" tests="3" failures="1" skipped="1" time="0.600">
+    <testcase classname="sdks/typescript/collie/src/a.test.ts" name="suite > stable_pass" time="0.200"/>
+    <testcase classname="sdks/typescript/collie/src/a.test.ts" name="suite > stable_skip" time="0.000"><skipped/></testcase>
+    <testcase classname="sdks/typescript/collie/src/a.test.ts" name="suite > flaky_ts" time="0.400"><failure message="race">boom</failure></testcase>
+  </testsuite>
+</testsuites>"#;
+    let vitest_a2 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="5" failures="0" errors="0" time="0.150">
+  <testsuite name="sdks/typescript/collie/src/a.test.ts" tests="3" failures="0" skipped="2" time="0.150">
+    <testcase classname="sdks/typescript/collie/src/a.test.ts" name="suite > stable_pass" time="0.000"><skipped/></testcase>
+    <testcase classname="sdks/typescript/collie/src/a.test.ts" name="suite > stable_skip" time="0.000"><skipped/></testcase>
+    <testcase classname="sdks/typescript/collie/src/a.test.ts" name="suite > flaky_ts" time="0.150"/>
+  </testsuite>
+  <testsuite name="sdks/typescript/collie/src/other.test.ts" tests="2" failures="0" skipped="2" time="0.000">
+    <testcase classname="sdks/typescript/collie/src/other.test.ts" name="other > shard1_only" time="0.000"><skipped/></testcase>
+    <testcase classname="sdks/typescript/collie/src/other.test.ts" name="other > shard4_only" time="0.000"><skipped/></testcase>
+  </testsuite>
+</testsuites>"#;
+    workspace.write("vitest-a1.xml", vitest_a1.as_bytes());
+    workspace.write("vitest-a2.xml", vitest_a2.as_bytes());
+
+    let vitest_outcome = workspace.xtask(&[
+        "release-suite",
+        "merge-retry-junit",
+        "--runner",
+        "vitest",
+        "--attempt1",
+        "vitest-a1.xml",
+        "--attempt2",
+        "vitest-a2.xml",
+        "--out",
+        "target/junit/vitest-node24.xml",
+    ]);
+    assert_eq!(vitest_outcome.code, 0, "stderr: {}", vitest_outcome.stderr);
+    let vitest_xml = workspace.read_text("target/junit/vitest-node24.xml");
+    assert!(vitest_xml.contains(r#"tests="3""#), "{vitest_xml}");
+    assert!(vitest_xml.contains(r#"failures="0""#), "{vitest_xml}");
+    assert!(vitest_xml.contains(r#"skipped="1""#), "{vitest_xml}");
+    assert!(!vitest_xml.contains("other.test.ts"), "{vitest_xml}");
+    assert!(!vitest_xml.contains("shard1_only"), "{vitest_xml}");
+    assert!(!vitest_xml.contains("<failure"), "{vitest_xml}");
+}
+
+#[test]
+fn merge_retry_junit_cli_handles_multi_project_playwright_skips_and_preserves_hostname() {
+    let workspace = Workspace::from_fixture("empty");
+
+    // Real multi-project Playwright (`known-issues.spec.ts`) emits `<skipped/>`
+    // for sibling projects (`default`, `firefox`, `translation`, `elsewhere`)
+    // alongside `Passed` for `webkit`, with `hostname="<project>"`.
+    let pw_a1 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="3" failures="1" errors="0" time="0.900">
+  <testsuite name="test-support/typescript/tests/known-issues.spec.ts" hostname="default" tests="1" failures="0" skipped="1" time="0.000">
+    <testcase classname="test-support/typescript/tests/known-issues.spec.ts" name="WebKit CSP › inline style" time="0.000"><skipped/></testcase>
+  </testsuite>
+  <testsuite name="test-support/typescript/tests/known-issues.spec.ts" hostname="firefox" tests="1" failures="0" skipped="1" time="0.000">
+    <testcase classname="test-support/typescript/tests/known-issues.spec.ts" name="WebKit CSP › inline style" time="0.000"><skipped/></testcase>
+  </testsuite>
+  <testsuite name="test-support/typescript/tests/known-issues.spec.ts" hostname="webkit" tests="1" failures="1" skipped="0" time="0.900">
+    <testcase classname="test-support/typescript/tests/known-issues.spec.ts" name="WebKit CSP › inline style" time="0.900"><failure message="race">boom</failure></testcase>
+  </testsuite>
+</testsuites>"#;
+    let pw_a2 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="5" failures="0" errors="0" time="0.300">
+  <testsuite name="test-support/typescript/tests/known-issues.spec.ts" hostname="default" tests="1" failures="0" skipped="1" time="0.000">
+    <testcase classname="test-support/typescript/tests/known-issues.spec.ts" name="WebKit CSP › inline style" time="0.000"><skipped/></testcase>
+  </testsuite>
+  <testsuite name="test-support/typescript/tests/known-issues.spec.ts" hostname="firefox" tests="1" failures="0" skipped="1" time="0.000">
+    <testcase classname="test-support/typescript/tests/known-issues.spec.ts" name="WebKit CSP › inline style" time="0.000"><skipped/></testcase>
+  </testsuite>
+  <testsuite name="test-support/typescript/tests/known-issues.spec.ts" hostname="webkit" tests="1" failures="0" skipped="0" time="0.300">
+    <testcase classname="test-support/typescript/tests/known-issues.spec.ts" name="WebKit CSP › inline style" time="0.300"/>
+  </testsuite>
+  <testsuite name="test-support/typescript/tests/known-issues.spec.ts" hostname="translation" tests="1" failures="0" skipped="1" time="0.000">
+    <testcase classname="test-support/typescript/tests/known-issues.spec.ts" name="WebKit CSP › inline style" time="0.000"><skipped/></testcase>
+  </testsuite>
+  <testsuite name="test-support/typescript/tests/known-issues.spec.ts" hostname="elsewhere" tests="1" failures="0" skipped="1" time="0.000">
+    <testcase classname="test-support/typescript/tests/known-issues.spec.ts" name="WebKit CSP › inline style" time="0.000"><skipped/></testcase>
+  </testsuite>
+</testsuites>"#;
+    workspace.write("pw-a1.xml", pw_a1.as_bytes());
+    workspace.write("pw-a2.xml", pw_a2.as_bytes());
+
+    let playwright_outcome = workspace.xtask(&[
+        "release-suite",
+        "merge-retry-junit",
+        "--runner",
+        "playwright",
+        "--attempt1",
+        "pw-a1.xml",
+        "--attempt2",
+        "pw-a2.xml",
+        "--out",
+        "target/junit/playwright-node24.xml",
+    ]);
+    assert_eq!(
+        playwright_outcome.code, 0,
+        "stderr: {}",
+        playwright_outcome.stderr
+    );
+    let playwright_xml = workspace.read_text("target/junit/playwright-node24.xml");
+    assert!(playwright_xml.contains(r#"tests="3""#), "{playwright_xml}");
+    assert!(
+        playwright_xml.contains(r#"failures="0""#),
+        "{playwright_xml}"
+    );
+    assert!(
+        playwright_xml.contains(r#"hostname="default""#),
+        "{playwright_xml}"
+    );
+    assert!(
+        playwright_xml.contains(r#"hostname="firefox""#),
+        "{playwright_xml}"
+    );
+    assert!(
+        playwright_xml.contains(r#"hostname="webkit""#),
+        "{playwright_xml}"
+    );
+    assert!(
+        !playwright_xml.contains(r#"hostname="translation""#),
+        "{playwright_xml}"
+    );
+    assert!(
+        !playwright_xml.contains(r#"hostname="elsewhere""#),
+        "{playwright_xml}"
+    );
+    assert!(!playwright_xml.contains("<failure"), "{playwright_xml}");
+}
+
+#[cfg(unix)]
+#[test]
+fn cell_sh_retry_clears_stale_attempt2_junit_before_running_attempt2() {
+    let workspace = setup_cell_sh_workspace();
+    let _ = workspace.commit_all();
+    // Pre-seed a stale passing attempt-2 XML before running `vitest`: if
+    // attempt 2 exits 0 without writing fresh JUnit XML, `cell.sh` must NOT
+    // reuse the stale attempt-2 artifact.
+    workspace.write(
+        "target/junit/raw-attempts/vitest-node24-attempt-2.xml",
+        br#"<testsuites tests="1" failures="0"><testsuite name="a.test.ts" tests="1"><testcase classname="a.test.ts" name="suite > flaky_ts" time="0.1"/></testsuite></testsuites>"#,
+    );
+    write_stub_bin(
+        &workspace,
+        "pnpm",
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+runner=$2
+count_file="${STUB_DIR}/${runner}.count"
+count=0
+[[ -f "$count_file" ]] && count=$(cat "$count_file")
+count=$((count + 1))
+printf '%s\n' "$count" >"$count_file"
+if [[ "$runner" == "vitest" ]]; then
+  junit=""
+  for a in "$@"; do
+    case "$a" in --outputFile.junit=*) junit=${a#--outputFile.junit=} ;; esac
+  done
+  mkdir -p "$(dirname "$junit")"
+  if [[ $count -eq 1 ]]; then
+    cat >"$junit" <<'XML'
+<testsuites tests="2" failures="1"><testsuite name="a.test.ts" tests="2" failures="1">
+  <testcase classname="a.test.ts" name="suite > stable" time="0.1"/>
+  <testcase classname="a.test.ts" name="suite > flaky_ts" time="0.2"><failure>race</failure></testcase>
+</testsuite></testsuites>
+XML
+    exit 1
+  fi
+  # Attempt 2 exits 0 WITHOUT writing fresh JUnit XML.
+  exit 0
+fi
+exit 0
+"#,
+    );
+    let stub_dir = workspace.path().join("stubs");
+    let path_env = format!(
+        "{}:{}",
+        stub_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = workspace
+        .command("bash")
+        .arg(workspace.path().join("ci/release/cell.sh"))
+        .arg("typescript")
+        .env("PATH", &path_env)
+        .env("CELL", "linux-x64-gnu")
+        .env("TARGET", "x86_64-unknown-linux-gnu")
+        .env("SHARD", "2/4")
+        .env("GOODFETCH_NODE_LINES", format!("24={}", stub_dir.display()))
+        .env("GOODFETCH_BROWSERS_PATH", workspace.path().join("browsers"))
+        .env("GOODFETCH_XTASK_BIN", env!("CARGO_BIN_EXE_xtask"))
+        .env("STUB_DIR", &stub_dir)
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "stale attempt-2 XML must not turn a retry without fresh JUnit green"
+    );
+    assert!(
+        workspace
+            .read("target/junit/raw-attempts/vitest-node24-attempt-2.xml")
+            .is_none(),
+        "stale attempt-2 XML should have been removed before attempt 2"
+    );
+    assert!(
+        workspace
+            .read("target/junit/release-flake-audit.json")
+            .is_none()
+    );
+}
+
+#[rstest]
+#[case::linux_x64_gnu("linux-x64-gnu")]
+#[case::linux_x64_musl("linux-x64-musl")]
+#[case::linux_arm64_gnu("linux-arm64-gnu")]
+#[case::linux_arm64_musl("linux-arm64-musl")]
+#[case::windows_x64("windows-x64")]
+#[case::macos_arm64("macos-arm64")]
+#[case::macos_x64("macos-x64")]
+fn release_suite_workflow_stages_features_audit_from_cell_junit(#[case] cell: &str) {
+    let root = crate::common::workspace::repo_root();
+    let suite_text =
+        std::fs::read_to_string(root.join(".github/workflows/release-suite.yml")).unwrap();
+    let suite_doc: serde_json::Value = serde_saphyr::from_str(&suite_text).unwrap();
+    let suite_jobs = suite_doc["jobs"].as_object().unwrap();
+
+    let steps = suite_jobs[cell]["steps"].as_array().unwrap();
+    let stage_step = steps
+        .iter()
+        .find(|step| {
+            step.get("name")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|name| name.starts_with("Stage features-audit inputs"))
+        })
+        .unwrap_or_else(|| panic!("missing Stage features-audit inputs step on cell `{cell}`"));
+    let run = stage_step["run"].as_str().unwrap();
+    assert!(
+        run.contains("target/junit/nextest-${CELL}.xml"),
+        "cell `{cell}` must stage target/junit/nextest-${{CELL}}.xml, got:\n{run}"
+    );
+    assert!(
+        !run.contains("target/nextest/ci/junit.xml"),
+        "cell `{cell}` must not read target/nextest/ci/junit.xml (overwritten by cell.sh lazyfs), got:\n{run}"
+    );
+}
+
+#[rstest]
+#[case::linux_x64_perf("linux-x64-perf", "linux-x64-gnu")]
+#[case::linux_arm64_perf("linux-arm64-perf", "linux-arm64-gnu")]
+fn release_perf_workflow_handles_spaced_cells(#[case] job_id: &str, #[case] cell: &str) {
+    let root = crate::common::workspace::repo_root();
+    let perf_text =
+        std::fs::read_to_string(root.join(".github/workflows/release-perf.yml")).unwrap();
+    let perf_doc: serde_json::Value = serde_saphyr::from_str(&perf_text).unwrap();
+    let perf_jobs = perf_doc["jobs"].as_object().unwrap();
+    let cond = perf_jobs[job_id]["if"].as_str().unwrap();
+    assert!(
+        cond.contains(&format!(",{cell},")) && cond.contains(&format!(", {cell},")),
+        "release-perf job `{job_id}` must match both compact and space-after-comma `inputs.cells`, got: {cond}"
+    );
 }

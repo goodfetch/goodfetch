@@ -469,8 +469,8 @@ jobs:
         run: |
           rm -rf target/release-suite/features-audit
           mkdir -p target/release-suite/features-audit/junit target/release-suite/features-audit/test-records
-          if [[ -f target/nextest/ci/junit.xml ]]; then
-            cp target/nextest/ci/junit.xml "target/release-suite/features-audit/junit/shard-${{ matrix.shard }}.xml"
+          if [[ -f "target/junit/nextest-${CELL}.xml" ]]; then
+            cp "target/junit/nextest-${CELL}.xml" "target/release-suite/features-audit/junit/shard-${{ matrix.shard }}.xml"
           fi
           for record in target/test-records/*.jsonl; do
             if [[ -f "$record" ]]; then
@@ -974,8 +974,8 @@ jobs:
         run: |
           rm -rf target/release-suite/features-audit
           mkdir -p target/release-suite/features-audit/junit target/release-suite/features-audit/test-records
-          if [[ -f target/nextest/ci/junit.xml ]]; then
-            cp target/nextest/ci/junit.xml "target/release-suite/features-audit/junit/shard-${{ matrix.shard }}.xml"
+          if [[ -f "target/junit/nextest-${CELL}.xml" ]]; then
+            cp "target/junit/nextest-${CELL}.xml" "target/release-suite/features-audit/junit/shard-${{ matrix.shard }}.xml"
           fi
           for record in target/test-records/*.jsonl; do
             if [[ -f "$record" ]]; then
@@ -1745,8 +1745,8 @@ jobs:
         run: |
           rm -rf target/release-suite/features-audit
           mkdir -p target/release-suite/features-audit/junit target/release-suite/features-audit/test-records
-          if [[ -f target/nextest/ci/junit.xml ]]; then
-            cp target/nextest/ci/junit.xml "target/release-suite/features-audit/junit/shard-${{ matrix.shard }}.xml"
+          if [[ -f "target/junit/nextest-${CELL}.xml" ]]; then
+            cp "target/junit/nextest-${CELL}.xml" "target/release-suite/features-audit/junit/shard-${{ matrix.shard }}.xml"
           fi
           for record in target/test-records/*.jsonl; do
             if [[ -f "$record" ]]; then
@@ -2219,8 +2219,8 @@ jobs:
         run: |
           rm -rf target/release-suite/features-audit
           mkdir -p target/release-suite/features-audit/junit target/release-suite/features-audit/test-records
-          if [[ -f target/nextest/ci/junit.xml ]]; then
-            cp target/nextest/ci/junit.xml "target/release-suite/features-audit/junit/shard-${{ matrix.shard }}.xml"
+          if [[ -f "target/junit/nextest-${CELL}.xml" ]]; then
+            cp "target/junit/nextest-${CELL}.xml" "target/release-suite/features-audit/junit/shard-${{ matrix.shard }}.xml"
           fi
           for record in target/test-records/*.jsonl; do
             if [[ -f "$record" ]]; then
@@ -2892,8 +2892,8 @@ jobs:
         run: |
           rm -rf target/release-suite/features-audit
           mkdir -p target/release-suite/features-audit/junit target/release-suite/features-audit/test-records
-          if [[ -f target/nextest/ci/junit.xml ]]; then
-            cp target/nextest/ci/junit.xml "target/release-suite/features-audit/junit/shard-${{ matrix.shard }}.xml"
+          if [[ -f "target/junit/nextest-${CELL}.xml" ]]; then
+            cp "target/junit/nextest-${CELL}.xml" "target/release-suite/features-audit/junit/shard-${{ matrix.shard }}.xml"
           fi
           for record in target/test-records/*.jsonl; do
             if [[ -f "$record" ]]; then
@@ -3529,8 +3529,8 @@ jobs:
         run: |
           rm -rf target/release-suite/features-audit
           mkdir -p target/release-suite/features-audit/junit target/release-suite/features-audit/test-records
-          if [[ -f target/nextest/ci/junit.xml ]]; then
-            cp target/nextest/ci/junit.xml "target/release-suite/features-audit/junit/shard-${{ matrix.shard }}.xml"
+          if [[ -f "target/junit/nextest-${CELL}.xml" ]]; then
+            cp "target/junit/nextest-${CELL}.xml" "target/release-suite/features-audit/junit/shard-${{ matrix.shard }}.xml"
           fi
           for record in target/test-records/*.jsonl; do
             if [[ -f "$record" ]]; then
@@ -4306,8 +4306,8 @@ jobs:
         run: |
           rm -rf target/release-suite/features-audit
           mkdir -p target/release-suite/features-audit/junit target/release-suite/features-audit/test-records
-          if [[ -f target/nextest/ci/junit.xml ]]; then
-            cp target/nextest/ci/junit.xml "target/release-suite/features-audit/junit/shard-${{ matrix.shard }}.xml"
+          if [[ -f "target/junit/nextest-${CELL}.xml" ]]; then
+            cp "target/junit/nextest-${CELL}.xml" "target/release-suite/features-audit/junit/shard-${{ matrix.shard }}.xml"
           fi
           for record in target/test-records/*.jsonl; do
             if [[ -f "$record" ]]; then
@@ -4712,9 +4712,10 @@ jobs:
   # Vercel edge-runtime, Deno), Cloud Run contract (`PORT`, `K_SERVICE`,
   # `SIGTERM` -> 10s `SIGKILL`), and Browser host smoke under the outbound deny
   # against the local Proving ground. Reuses the prebuilt `[profile.ci]`
-  # executables and `test-tools.json` from `linux-x64-gnu-handoff` instead of
-  # recompiling `[profile.ci]` from scratch (#412). Named under `linux-x64-gnu `
-  # so a red smoke run fails the Release suite and blocks the merge.
+  # executables and `test-tools.json` from `linux-x64-gnu-tests-handoff` and
+  # `linux-x64-gnu-bins-handoff` instead of recompiling `[profile.ci]` from
+  # scratch (#412). Named under `linux-x64-gnu ` so a red smoke run fails the
+  # Release suite and blocks the merge.
   deploy-smoke:
     name: linux-x64-gnu deploy smoke
     needs: [plan, linux-x64-gnu-build-tests, linux-x64-gnu-build-bins]

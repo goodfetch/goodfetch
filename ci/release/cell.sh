@@ -9,10 +9,9 @@
 #               the resident-memory check runs and the size report reads;
 #   build-tests before the deny: the test archive, `ci-test` test tool
 #               manifest, quarantine exclusions and `trybuild` pre-warm half
-#               of `build`, for parallel split build jobs (`macos-x64`);
+#               of `build`, for parallel split build jobs;
 #   build-bins  before the deny: the thin-LTO `ci` executables and `rss-tools`
-#               manifest half of `build`, for parallel split build jobs
-#               (`macos-x64`);
+#               manifest half of `build`, for parallel split build jobs;
 #   tools       before the deny, for a job that runs no Rust test (the
 #               nightly tier's free-threaded CPython, ADR 0069): the test
 #               tool manifest and the quarantine's exclusions alone;
@@ -949,7 +948,7 @@ retry_vitest_once() {
   mkdir -p target/junit/raw-attempts
   local attempt1_xml="target/junit/raw-attempts/${stem}-attempt-1.xml"
   cp "$final_junit" "$attempt1_xml"
-  rm -f "$final_junit"
+  rm -f "$final_junit" "target/junit/raw-attempts/${stem}-attempt-2.xml"
   local retry_args=() arg
   while IFS= read -r arg; do
     retry_args+=("$arg")
@@ -959,7 +958,7 @@ retry_vitest_once() {
   echo "Release: isolated failure(s) in vitest ($stem) [$id_summary]; running ADR 0064 audited 1x targeted retry" >&2
   local retry_status=0
   PATH="$folder:$PATH" GOODFETCH_SMOKE_PRIMARY_NODE="$primary_node" \
-    pnpm exec vitest run "$@" \
+    pnpm exec vitest run ${@+"$@"} \
     --outputFile.junit="$final_junit" \
     ${retry_args[@]+"${retry_args[@]}"} || retry_status=$?
   finalize_release_retry vitest "$stem" "$final_junit" "$attempt1_xml" "$retry_status" "$inspect_json"
@@ -978,7 +977,7 @@ retry_playwright_once() {
   mkdir -p target/junit/raw-attempts
   local attempt1_xml="target/junit/raw-attempts/${stem}-attempt-1.xml"
   cp "$final_junit" "$attempt1_xml"
-  rm -f "$final_junit"
+  rm -f "$final_junit" "target/junit/raw-attempts/${stem}-attempt-2.xml"
   local retry_args=() arg
   while IFS= read -r arg; do
     retry_args+=("$arg")
@@ -992,12 +991,12 @@ retry_playwright_once() {
       PLAYWRIGHT_JUNIT_OUTPUT_FILE="$final_junit" \
       pnpm exec playwright test \
       --project=docs-site --project=docs-site-firefox --project=docs-site-webkit \
-      "$@" ${retry_args[@]+"${retry_args[@]}"} || retry_status=$?
+      ${@+"$@"} ${retry_args[@]+"${retry_args[@]}"} || retry_status=$?
   else
     PATH="$folder:$PATH" GOODFETCH_EXCLUDE_DOCS_SITE="$exclude_docs_site" \
       PLAYWRIGHT_JUNIT_OUTPUT_FILE="$final_junit" \
       pnpm exec playwright test \
-      "$@" ${retry_args[@]+"${retry_args[@]}"} || retry_status=$?
+      ${@+"$@"} ${retry_args[@]+"${retry_args[@]}"} || retry_status=$?
   fi
   finalize_release_retry playwright "$stem" "$final_junit" "$attempt1_xml" "$retry_status" "$inspect_json"
 }
@@ -1016,7 +1015,7 @@ retry_pytest_once() {
   mkdir -p target/junit/raw-attempts
   local attempt1_xml="target/junit/raw-attempts/${stem}-attempt-1.xml"
   cp "$final_junit" "$attempt1_xml"
-  rm -f "$final_junit"
+  rm -f "$final_junit" "target/junit/raw-attempts/${stem}-attempt-2.xml"
   local retry_args=() arg
   while IFS= read -r arg; do
     retry_args+=("$arg")
@@ -1036,7 +1035,7 @@ retry_pytest_once() {
       ;;
   esac
   local retry_status=0
-  "${retry_cmd[@]}" pytest "$@" \
+  "${retry_cmd[@]}" pytest ${@+"$@"} \
     ${extra_args[@]+"${extra_args[@]}"} \
     --junitxml="$final_junit" \
     ${retry_args[@]+"${retry_args[@]}"} || retry_status=$?
@@ -1278,7 +1277,7 @@ case "$part" in
         mkdir -p target/junit/raw-attempts
         attempt1_xml="target/junit/raw-attempts/nextest-$cell-attempt-1.xml"
         cp target/nextest/ci/junit.xml "$attempt1_xml"
-        rm -f target/nextest/ci/junit.xml
+        rm -f target/nextest/ci/junit.xml "target/junit/raw-attempts/nextest-$cell-attempt-2.xml"
         retry_args=()
         while IFS= read -r arg; do
           retry_args+=("$arg")

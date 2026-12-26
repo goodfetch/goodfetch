@@ -39,7 +39,7 @@ jobs:
   # 7 parallel jobs.
   linux-x64-perf:
     name: ${{ matrix.cell }} perf ${{ matrix.shard }}/${{ matrix.shards }}
-    if: inputs.cells == 'all' || contains(format(',{0},', inputs.cells), ',linux-x64-gnu,')
+    if: inputs.cells == 'all' || contains(format(',{0},', inputs.cells), ',linux-x64-gnu,') || contains(format(',{0},', inputs.cells), ', linux-x64-gnu,')
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     permissions:
@@ -149,7 +149,7 @@ jobs:
   # across 7 parallel jobs.
   linux-arm64-perf:
     name: ${{ matrix.cell }} perf ${{ matrix.shard }}/${{ matrix.shards }}
-    if: inputs.cells == 'all' || contains(format(',{0},', inputs.cells), ',linux-arm64-gnu,')
+    if: inputs.cells == 'all' || contains(format(',{0},', inputs.cells), ',linux-arm64-gnu,') || contains(format(',{0},', inputs.cells), ', linux-arm64-gnu,')
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 360
     permissions:

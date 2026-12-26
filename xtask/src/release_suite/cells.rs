@@ -159,13 +159,35 @@ impl Cell {
         }
     }
 
+    /// The CPython lines `release-suite.yml` splits into `<cell> python <line>`
+    /// jobs for this cell, matching its `ci/runtimes.toml` set (ADR 0069).
+    pub(crate) fn python_lines(self) -> &'static [&'static str] {
+        match self.runtimes() {
+            Set::ReleaseLinuxX64Gnu => &["3.11", "3.12", "3.13", "3.14", "3.14t"],
+            Set::ReleaseLinux => &["3.11", "3.14", "3.14t"],
+            Set::ReleaseOther => &["3.11", "3.14"],
+            Set::PreMerge | Set::Nightly => &[],
+        }
+    }
+
     /// Whether a job of a run belongs to this cell: its name is the cell's,
-    /// or starts with it and a space (a cell split into several jobs).
+    /// starts with it and a space (expanded split jobs), or is one of the
+    /// workflow's unexpanded hyphenated split job IDs (emitted when GitHub
+    /// Actions skips a split or matrix job before expansion).
     pub(crate) fn owns_job(self, name: &str) -> bool {
         name == self.key()
-            || name
-                .strip_prefix(self.key())
-                .is_some_and(|rest| rest.starts_with(' '))
+            || name.strip_prefix(self.key()).is_some_and(|rest| {
+                rest.starts_with(' ')
+                    || matches!(
+                        rest,
+                        "-build"
+                            | "-build-tests"
+                            | "-build-bins"
+                            | "-features-audit"
+                            | "-python"
+                            | "-rss"
+                    )
+            })
     }
 
     /// Whether `name` is a perf shard job (`<cell> perf ...`) from before
@@ -322,5 +344,75 @@ mod tests {
     fn a_split_cells_jobs_belong_to_it_and_a_longer_names_do_not() {
         assert!(Cell::MacosX64.owns_job("macos-x64 shard 1/2"));
         assert!(!Cell::LinuxX64Gnu.owns_job("linux-x64-gnux"));
+        assert!(Cell::LinuxX64Gnu.owns_job("linux-x64-gnu-build"));
+        assert!(Cell::LinuxX64Gnu.owns_job("linux-x64-gnu-build-tests"));
+        assert!(Cell::LinuxX64Gnu.owns_job("linux-x64-gnu-build-bins"));
+        assert!(Cell::LinuxX64Gnu.owns_job("linux-x64-gnu-features-audit"));
+        assert!(Cell::LinuxX64Gnu.owns_job("linux-x64-gnu-python"));
+        assert!(Cell::LinuxX64Gnu.owns_job("linux-x64-gnu-rss"));
+        assert!(!Cell::LinuxX64Gnu.owns_job("linux-x64-gnu-other"));
+        assert!(!Cell::LinuxX64Gnu.owns_job("linux-x64-gnu-perf"));
+    }
+
+    #[rstest::rstest]
+    #[case::linux_x64_gnu(Cell::LinuxX64Gnu)]
+    #[case::linux_x64_musl(Cell::LinuxX64Musl)]
+    #[case::linux_arm64_gnu(Cell::LinuxArm64Gnu)]
+    #[case::linux_arm64_musl(Cell::LinuxArm64Musl)]
+    #[case::windows_x64(Cell::WindowsX64)]
+    #[case::macos_arm64(Cell::MacosArm64)]
+    #[case::macos_x64(Cell::MacosX64)]
+    fn each_cells_python_lines_match_runtimes_toml_and_release_suite_workflow(#[case] cell: Cell) {
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a synchronous unit test reads ci/runtimes.toml and release-suite.yml"
+        )]
+        let runtimes_text =
+            std::fs::read_to_string(manifest_dir.join("../ci/runtimes.toml")).unwrap();
+        let runtimes: toml::Table = toml::from_str(&runtimes_text).unwrap();
+        let sets = runtimes["sets"].as_table().unwrap();
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a synchronous unit test reads release-suite.yml"
+        )]
+        let workflow_text =
+            std::fs::read_to_string(manifest_dir.join("../.github/workflows/release-suite.yml"))
+                .unwrap();
+        let workflow: serde_json::Value = serde_saphyr::from_str(&workflow_text).unwrap();
+        let jobs = workflow["jobs"].as_object().unwrap();
+
+        let set_key = cell.runtimes().key();
+        let from_toml: Vec<&str> = sets[set_key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(toml::Value::as_str)
+            .filter_map(|id| id.strip_prefix("cpython-"))
+            .collect();
+        assert_eq!(
+            cell.python_lines(),
+            from_toml.as_slice(),
+            "Cell::python_lines for {} drifted from ci/runtimes.toml [sets.{set_key}]",
+            cell.key()
+        );
+
+        let job_id = format!("{}-python", cell.key());
+        let from_workflow: Vec<&str> = jobs
+            .get(&job_id)
+            .unwrap_or_else(|| panic!("missing `{job_id}` job in release-suite.yml"))["strategy"]
+            ["matrix"]["python"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            cell.python_lines(),
+            from_workflow.as_slice(),
+            "Cell::python_lines for {} drifted from release-suite.yml job `{job_id}`",
+            cell.key()
+        );
     }
 }

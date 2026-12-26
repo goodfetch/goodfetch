@@ -5,11 +5,13 @@
 //!   for `1..=2` isolated failures (failing closed on 0 failures, `> 2`
 //!   failures, malformed/truncated XML, synthetic unhandled errors, or
 //!   unattributed suite-level failures/errors);
-//! - [`merge_retry_junit`] merges attempt 1 and a passing attempt 2 via
-//!   [`crate::junit::merge_attempt_junits`], replacing only the `1..=2`
-//!   retried failing `<testcase>` entries while preserving every other passing
-//!   or skipped test case intact for `xtask features audit` and
-//!   `xtask junit-summary`;
+//! - [`merge_retry_junit`] filters attempt 2 strictly to the `1..=2` retried
+//!   failing test IDs, verifies attempt 2 passed them with zero failures (while
+//!   allowing sibling-project `<skipped/>` entries for multi-project Playwright
+//!   specs), and patches only those failing `<testcase>` entries in-place in
+//!   attempt 1 while preserving every `<testsuite>` attribute (including
+//!   `hostname`) and every other passing or skipped test case intact for
+//!   `xtask features audit` and `xtask junit-summary`;
 //! - [`record_flakes`] scans downloaded `**/release-flake-audit.{json,tsv}`
 //!   audit files after Release cells finish and opens, updates, or reopens one
 //!   `flaky-test` issue per `(runner, test_id)` through [`Issues::keep`] and
@@ -23,13 +25,13 @@ use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use jiff::Timestamp;
-use quick_xml::Reader;
-use quick_xml::events::Event;
+use quick_xml::events::{BytesEnd, BytesStart, Event};
+use quick_xml::{Reader, Writer, XmlVersion};
 use serde::{Deserialize, Serialize};
 
 use crate::github::Api;
 use crate::issues::{Issues, Label};
-use crate::junit::{self, AttemptJunit, Ending, TestCase};
+use crate::junit::{self, Ending, TestCase};
 use crate::output;
 use crate::owners::{Added, Owners};
 
@@ -240,10 +242,29 @@ pub(crate) fn inspect_failures_xml(runner: FlakeRunner, xml: &str) -> Result<Ins
     Ok(InspectedFailures { runner, ids, args })
 }
 
+struct CapturedSuite {
+    attrs: Vec<(String, String)>,
+    hostname: Option<String>,
+    has_child_suites: bool,
+    cases: Vec<CapturedRetryCase>,
+}
+
+struct CapturedRetryCase {
+    test: String,
+    suite: String,
+    hostname: Option<String>,
+    ending: Ending,
+    time_seconds: f64,
+    xml_bytes: Vec<u8>,
+}
+
 /// Verifies attempt 1 has `1..=2` isolated failures and attempt 2 passed every
-/// single one with zero failures/errors, then merges them via
-/// [`junit::merge_attempt_junits`] so all other attempt-1 passing and skipped
-/// test cases remain intact.
+/// retried failure with zero failures/errors, filters attempt 2 strictly to
+/// the retried failing test IDs (preventing Vitest's non-matching `<skipped/>`
+/// siblings or other-shard tests from polluting attempt 1), and patches only
+/// those failing `<testcase>` entries in-place in attempt 1 while preserving
+/// every `<testsuite>` attribute (including Playwright `hostname`) and every
+/// other passing or skipped test case intact.
 pub(crate) fn merge_retry_junit_xml(
     runner: FlakeRunner,
     attempt1_xml: &str,
@@ -251,6 +272,11 @@ pub(crate) fn merge_retry_junit_xml(
 ) -> Result<String> {
     let inspected =
         inspect_failures_xml(runner, attempt1_xml).context("validating attempt-1 JUnit XML")?;
+    let attempt1_cases =
+        junit::test_cases(runner.name(), attempt1_xml).context("parsing attempt-1 JUnit XML")?;
+    let mut attempt1_suites = capture_junit_suites(attempt1_xml, attempt1_cases)
+        .context("capturing attempt-1 JUnit suites")?;
+
     let attempt2_cases =
         junit::test_cases(runner.name(), attempt2_xml).context("parsing attempt-2 JUnit XML")?;
     ensure!(
@@ -262,77 +288,376 @@ pub(crate) fn merge_retry_junit_xml(
         "attempt-2 JUnit XML contains 0 test cases"
     );
     ensure!(
-        attempt2_cases
-            .iter()
-            .all(|case| case.ending != Ending::Failed),
+        attempt2_cases.iter().all(|c| c.ending != Ending::Failed),
         "attempt-2 JUnit XML still contains failing test cases"
     );
+    let expected_ids: BTreeSet<&str> = inspected.ids.iter().map(String::as_str).collect();
+    let filtered_attempt2: Vec<CapturedRetryCase> =
+        capture_junit_suites(attempt2_xml, attempt2_cases)
+            .context("capturing attempt-2 JUnit suites")?
+            .into_iter()
+            .flat_map(|suite| suite.cases)
+            .filter(|case| expected_ids.contains(case.test.as_str()))
+            .collect();
 
-    for expected_id in &inspected.ids {
-        let mut saw_pass = false;
-        for case in attempt2_cases
-            .iter()
-            .filter(|case| case.test == *expected_id)
-        {
-            ensure!(
-                case.ending == Ending::Passed,
-                "retried test `{expected_id}` did not pass in attempt 2 (ending: {:?})",
-                case.ending
-            );
-            saw_pass = true;
+    validate_filtered_attempt2(runner, &inspected.ids, &filtered_attempt2)?;
+
+    let mut expected_multiset: BTreeMap<(String, Ending), usize> = BTreeMap::new();
+    let mut expected_total = 0_usize;
+    let mut patched_count = 0_usize;
+    for suite in &mut attempt1_suites {
+        let suite_hostname = suite.hostname.as_deref();
+        for case in &mut suite.cases {
+            expected_total += 1;
+            if case.ending == Ending::Failed {
+                let replacement = find_passing_replacement(
+                    runner,
+                    &filtered_attempt2,
+                    &case.test,
+                    &case.suite,
+                    suite_hostname,
+                )?;
+                case.ending = Ending::Passed;
+                case.time_seconds = replacement.time_seconds;
+                case.xml_bytes.clone_from(&replacement.xml_bytes);
+                patched_count += 1;
+            }
+            *expected_multiset
+                .entry((case.test.clone(), case.ending))
+                .or_default() += 1;
         }
+    }
+    ensure!(
+        patched_count > 0 && patched_count <= MAX_ISOLATED_FAILURES,
+        "expected 1..={MAX_ISOLATED_FAILURES} failing test cases patched in attempt 1, patched {patched_count}"
+    );
+
+    let merged_xml = render_patched_junit(&attempt1_suites)?;
+    verify_merged_retry_junit(
+        runner,
+        &merged_xml,
+        expected_total,
+        &expected_multiset,
+        &inspected.ids,
+    )?;
+    Ok(merged_xml)
+}
+
+fn validate_filtered_attempt2(
+    runner: FlakeRunner,
+    expected_ids: &[String],
+    filtered_attempt2: &[CapturedRetryCase],
+) -> Result<()> {
+    for expected_id in expected_ids {
+        let mut matches = filtered_attempt2
+            .iter()
+            .filter(|c| c.test == *expected_id)
+            .peekable();
         ensure!(
-            saw_pass,
+            matches.peek().is_some(),
             "retried test `{expected_id}` was missing from attempt-2 JUnit XML"
         );
-    }
-
-    let merged = junit::merge_attempt_junits(
-        runner.name(),
-        &[
-            AttemptJunit {
-                attempt_n: 1,
-                xml: attempt1_xml,
-            },
-            AttemptJunit {
-                attempt_n: 2,
-                xml: attempt2_xml,
-            },
-        ],
-    )?;
-    ensure!(
-        merged.failures == 0 && merged.errors == 0,
-        "merged JUnit XML still reports failures={} errors={}",
-        merged.failures,
-        merged.errors
-    );
-    let merged_outcomes = junit::test_case_outcomes(runner.name(), &merged.xml)
-        .context("verifying merged JUnit outcomes")?;
-    ensure!(
-        merged_outcomes
-            .iter()
-            .all(|case| case.ending != Ending::Failed),
-        "merged JUnit XML still contains a failing test case"
-    );
-    for expected_id in &inspected.ids {
         let mut saw_pass = false;
-        for case in merged_outcomes
-            .iter()
-            .filter(|case| case.test == *expected_id)
-        {
+        for case in matches {
             ensure!(
-                case.ending == Ending::Passed,
-                "merged JUnit XML did not turn `{expected_id}` green (ending: {:?})",
-                case.ending
+                case.ending != Ending::Failed,
+                "retried test `{expected_id}` failed in attempt 2"
             );
-            saw_pass = true;
+            if case.ending == Ending::Passed {
+                saw_pass = true;
+            } else if runner != FlakeRunner::Playwright {
+                bail!(
+                    "retried test `{expected_id}` did not pass in attempt 2 (ending: {:?})",
+                    case.ending
+                );
+            }
         }
         ensure!(
             saw_pass,
-            "merged JUnit XML is missing retried test `{expected_id}`"
+            "retried test `{expected_id}` did not pass in attempt 2 (no passing entry found)"
         );
     }
-    Ok(merged.xml)
+    Ok(())
+}
+
+fn find_passing_replacement<'a>(
+    runner: FlakeRunner,
+    filtered_attempt2: &'a [CapturedRetryCase],
+    test_id: &str,
+    suite_name: &str,
+    suite_hostname: Option<&str>,
+) -> Result<&'a CapturedRetryCase> {
+    let passing: Vec<&CapturedRetryCase> = filtered_attempt2
+        .iter()
+        .filter(|c| c.test == test_id && c.ending == Ending::Passed)
+        .collect();
+    if runner == FlakeRunner::Playwright
+        && let Some(host) = suite_hostname
+        && filtered_attempt2
+            .iter()
+            .any(|c| c.test == test_id && c.hostname.is_some())
+    {
+        return passing
+            .into_iter()
+            .find(|c| c.hostname.as_deref() == Some(host))
+            .with_context(|| {
+                format!(
+                    "retried Playwright test `{test_id}` did not pass for project `{host}` in attempt 2"
+                )
+            });
+    }
+    passing
+        .iter()
+        .copied()
+        .find(|c| c.suite == suite_name && c.hostname.as_deref() == suite_hostname)
+        .or_else(|| passing.iter().copied().find(|c| c.suite == suite_name))
+        .or_else(|| passing.first().copied())
+        .with_context(|| format!("retried test `{test_id}` did not pass in attempt 2"))
+}
+
+struct SuiteCaptureState<I> {
+    parsed_iter: I,
+    suites: Vec<CapturedSuite>,
+    suite_stack: Vec<(usize, usize)>,
+    active_case: Option<(CapturedRetryCase, usize)>,
+    depth: usize,
+}
+
+impl<I: Iterator<Item = TestCase>> SuiteCaptureState<I> {
+    fn handle_element(&mut self, element: &BytesStart<'_>, empty: bool) -> Result<()> {
+        let ev = || {
+            if empty {
+                Event::Empty(element.to_owned())
+            } else {
+                Event::Start(element.to_owned())
+            }
+        };
+        if self.active_case.is_none() && element.local_name().as_ref() == b"testsuite" {
+            if let Some(&(parent_idx, _)) = self.suite_stack.last() {
+                self.suites[parent_idx].has_child_suites = true;
+            }
+            let idx = self.suites.len();
+            self.suites.push(parse_suite_start(element)?);
+            if !empty {
+                self.suite_stack.push((idx, self.depth));
+            }
+        } else if self.active_case.is_none() && element.local_name().as_ref() == b"testcase" {
+            let parsed_case = self
+                .parsed_iter
+                .next()
+                .context("JUnit XML <testcase> capture exceeded parsed test count")?;
+            let &(suite_idx, _) = self
+                .suite_stack
+                .last()
+                .context("JUnit XML <testcase> appeared outside a <testsuite>")?;
+            let mut xml_bytes = Vec::new();
+            Writer::new(&mut xml_bytes)
+                .write_event(ev())
+                .context("writing captured <testcase> element")?;
+            let captured = CapturedRetryCase {
+                test: parsed_case.test,
+                suite: parsed_case.suite,
+                hostname: self.suites[suite_idx].hostname.clone(),
+                ending: parsed_case.ending,
+                time_seconds: parsed_case.duration_seconds,
+                xml_bytes,
+            };
+            if empty {
+                self.suites[suite_idx].cases.push(captured);
+            } else {
+                self.active_case = Some((captured, self.depth));
+            }
+        } else if let Some((ref mut case, _)) = self.active_case {
+            Writer::new(&mut case.xml_bytes)
+                .write_event(ev())
+                .context("writing captured <testcase> child")?;
+        }
+        if !empty {
+            self.depth += 1;
+        }
+        Ok(())
+    }
+
+    fn handle_end(&mut self, element: &BytesEnd<'_>) -> Result<()> {
+        self.depth = self.depth.saturating_sub(1);
+        if let Some((ref mut case, start_depth)) = self.active_case {
+            Writer::new(&mut case.xml_bytes)
+                .write_event(Event::End(element.borrow()))
+                .context("writing captured <testcase> end")?;
+            if self.depth == start_depth
+                && element.local_name().as_ref() == b"testcase"
+                && let Some((finished, _)) = self.active_case.take()
+            {
+                let &(suite_idx, _) = self
+                    .suite_stack
+                    .last()
+                    .context("JUnit XML <testcase> ended outside a <testsuite>")?;
+                self.suites[suite_idx].cases.push(finished);
+            }
+        } else if element.local_name().as_ref() == b"testsuite"
+            && self
+                .suite_stack
+                .last()
+                .is_some_and(|&(_, sd)| sd == self.depth)
+        {
+            self.suite_stack.pop();
+        }
+        Ok(())
+    }
+}
+
+fn capture_junit_suites(xml: &str, parsed: Vec<TestCase>) -> Result<Vec<CapturedSuite>> {
+    let mut reader = Reader::from_str(xml);
+    let mut state = SuiteCaptureState {
+        parsed_iter: parsed.into_iter(),
+        suites: Vec::new(),
+        suite_stack: Vec::new(),
+        active_case: None,
+        depth: 0,
+    };
+    loop {
+        match reader.read_event().context("parsing JUnit XML")? {
+            Event::Eof => break,
+            Event::Start(el) => state.handle_element(&el, false)?,
+            Event::Empty(el) => state.handle_element(&el, true)?,
+            Event::End(el) => state.handle_end(&el)?,
+            other => {
+                if let Some((ref mut case, _)) = state.active_case {
+                    Writer::new(&mut case.xml_bytes)
+                        .write_event(other.borrow())
+                        .context("writing captured <testcase> content")?;
+                }
+            }
+        }
+    }
+    ensure!(
+        state.active_case.is_none()
+            && state.suite_stack.is_empty()
+            && state.depth == 0
+            && state.parsed_iter.next().is_none(),
+        "JUnit XML capture count or closing-tag mismatch"
+    );
+    Ok(state.suites)
+}
+
+fn parse_suite_start(element: &BytesStart<'_>) -> Result<CapturedSuite> {
+    let (mut attrs, mut hostname) = (Vec::new(), None);
+    for attr in element.attributes() {
+        let attr = attr.context("parsing <testsuite> attribute")?;
+        let local = attr.key.local_name();
+        let key = String::from_utf8(attr.key.as_ref().to_vec())
+            .context("decoding <testsuite> attribute name")?;
+        let val = attr
+            .normalized_value(XmlVersion::Implicit1_0)
+            .context("decoding <testsuite> attribute value")?
+            .into_owned();
+        if local.as_ref() == b"hostname" && !val.trim().is_empty() {
+            hostname = Some(val.clone());
+        }
+        if !matches!(
+            local.as_ref(),
+            b"tests" | b"failures" | b"errors" | b"skipped" | b"time"
+        ) {
+            attrs.push((key, val));
+        }
+    }
+    Ok(CapturedSuite {
+        attrs,
+        hostname,
+        has_child_suites: false,
+        cases: Vec::new(),
+    })
+}
+
+fn render_patched_junit(suites: &[CapturedSuite]) -> Result<String> {
+    let (mut total_tests, mut total_time, mut suites_xml) = (0_usize, 0.0_f64, Vec::new());
+    for suite in suites
+        .iter()
+        .filter(|s| !(s.has_child_suites && s.cases.is_empty()))
+    {
+        ensure!(
+            suite.cases.iter().all(|c| c.ending != Ending::Failed),
+            "merged JUnit XML still contains a failing test case"
+        );
+        let tests = suite.cases.len();
+        let skipped = suite
+            .cases
+            .iter()
+            .filter(|c| c.ending == Ending::Skipped)
+            .count();
+        let suite_time: f64 = suite.cases.iter().map(|c| c.time_seconds).sum();
+        total_tests += tests;
+        total_time += suite_time;
+        if !suites_xml.is_empty() {
+            suites_xml.push(b'\n');
+        }
+        let (tests_s, skipped_s, time_s) = (
+            tests.to_string(),
+            skipped.to_string(),
+            format!("{suite_time:.3}"),
+        );
+        let mut start = BytesStart::new("testsuite");
+        for (k, v) in &suite.attrs {
+            start.push_attribute((k.as_str(), v.as_str()));
+        }
+        for (k, v) in [
+            ("tests", tests_s.as_str()),
+            ("failures", "0"),
+            ("errors", "0"),
+            ("skipped", skipped_s.as_str()),
+            ("time", time_s.as_str()),
+        ] {
+            start.push_attribute((k, v));
+        }
+        Writer::new(&mut suites_xml).write_event(Event::Start(start))?;
+        for case in &suite.cases {
+            suites_xml.extend_from_slice(b"\n  ");
+            suites_xml.extend_from_slice(&case.xml_bytes);
+        }
+        suites_xml.push(b'\n');
+        Writer::new(&mut suites_xml).write_event(Event::End(BytesEnd::new("testsuite")))?;
+    }
+    junit::write::wrap_testsuites(total_tests, 0, 0, Some(total_time), &suites_xml)
+}
+
+fn verify_merged_retry_junit(
+    runner: FlakeRunner,
+    merged_xml: &str,
+    expected_total: usize,
+    expected_multiset: &BTreeMap<(String, Ending), usize>,
+    expected_ids: &[String],
+) -> Result<()> {
+    let totals = junit::suite_failure_error_totals(merged_xml)?;
+    ensure!(totals == (0, 0), "merged JUnit still reports {totals:?}");
+    let declared = junit::declared_tests(merged_xml)?;
+    ensure!(
+        declared == Some(expected_total),
+        "merged JUnit declared {declared:?} tests, expected {expected_total}"
+    );
+    let outcomes = junit::test_case_outcomes(runner.name(), merged_xml)?;
+    ensure!(
+        outcomes.len() == expected_total && outcomes.iter().all(|c| c.ending != Ending::Failed),
+        "merged JUnit has unexpected count or failing test case"
+    );
+    for id in expected_ids {
+        ensure!(
+            outcomes
+                .iter()
+                .any(|c| c.test == *id && c.ending == Ending::Passed),
+            "merged JUnit XML did not turn `{id}` green"
+        );
+    }
+    let mut actual_multiset: BTreeMap<(String, Ending), usize> = BTreeMap::new();
+    for case in &outcomes {
+        *actual_multiset
+            .entry((case.test.clone(), case.ending))
+            .or_default() += 1;
+    }
+    ensure!(
+        actual_multiset == *expected_multiset,
+        "merged JUnit XML round-trip mismatch against attempt-1 shard test cases"
+    );
+    Ok(())
 }
 
 fn has_unattributed_suite_failure(xml: &str, cases: &[TestCase]) -> Result<bool> {
@@ -864,25 +1189,185 @@ mod tests {
     }
 
     #[test]
-    fn merge_retry_junit_fails_closed_when_attempt2_misses_skips_or_fails_retried_test() {
-        let attempt1 = r#"<testsuites tests="2" failures="1">
-  <testsuite name="pkg::it" tests="2" failures="1">
-    <testcase classname="pkg::it" name="ok" time="0.1"/>
-    <testcase classname="pkg::it" name="flaky" time="0.2"><failure>boom</failure></testcase>
+    fn merge_retry_junit_vitest_discards_non_retried_skipped_siblings_and_other_shards() {
+        let attempt1 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="4" failures="1" errors="0" time="1.000">
+  <testsuite name="sdks/typescript/collie/src/a.test.ts" tests="4" failures="1" skipped="1" time="1.000">
+    <testcase classname="sdks/typescript/collie/src/a.test.ts" name="suite > stable_a" time="0.200"/>
+    <testcase classname="sdks/typescript/collie/src/a.test.ts" name="suite > stable_b" time="0.300"/>
+    <testcase classname="sdks/typescript/collie/src/a.test.ts" name="suite > already_skipped" time="0.000"><skipped/></testcase>
+    <testcase classname="sdks/typescript/collie/src/a.test.ts" name="suite > flaky_ts" time="0.500"><failure message="race">boom</failure></testcase>
+  </testsuite>
+</testsuites>"#;
+        // Real `vitest --testNamePattern=...` (unsharded) emits `<skipped/>`
+        // for all non-matching tests across every shard in the workspace.
+        let attempt2 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="7" failures="0" errors="0" time="0.150">
+  <testsuite name="sdks/typescript/collie/src/a.test.ts" tests="4" failures="0" skipped="3" time="0.150">
+    <testcase classname="sdks/typescript/collie/src/a.test.ts" name="suite > stable_a" time="0.000"><skipped/></testcase>
+    <testcase classname="sdks/typescript/collie/src/a.test.ts" name="suite > stable_b" time="0.000"><skipped/></testcase>
+    <testcase classname="sdks/typescript/collie/src/a.test.ts" name="suite > already_skipped" time="0.000"><skipped/></testcase>
+    <testcase classname="sdks/typescript/collie/src/a.test.ts" name="suite > flaky_ts" time="0.150"/>
+  </testsuite>
+  <testsuite name="sdks/typescript/collie/src/other-shard.test.ts" tests="3" failures="0" skipped="3" time="0.000">
+    <testcase classname="sdks/typescript/collie/src/other-shard.test.ts" name="other > shard1_a" time="0.000"><skipped/></testcase>
+    <testcase classname="sdks/typescript/collie/src/other-shard.test.ts" name="other > shard3_b" time="0.000"><skipped/></testcase>
+    <testcase classname="sdks/typescript/collie/src/other-shard.test.ts" name="other > shard4_c" time="0.000"><skipped/></testcase>
   </testsuite>
 </testsuites>"#;
 
-        let attempt2_empty = r#"<testsuites tests="0" failures="0"><testsuite name="pkg::it" tests="0"/></testsuites>"#;
-        assert!(merge_retry_junit_xml(FlakeRunner::Nextest, attempt1, attempt2_empty).is_err());
+        let merged_xml = merge_retry_junit_xml(FlakeRunner::Vitest, attempt1, attempt2).unwrap();
+        let cases = junit::test_cases("vitest", &merged_xml).unwrap();
+        assert_eq!(cases.len(), 4, "merged xml:\n{merged_xml}");
+        assert_eq!(junit::declared_tests(&merged_xml).unwrap(), Some(4));
+        assert_eq!(
+            junit::suite_failure_error_totals(&merged_xml).unwrap(),
+            (0, 0)
+        );
+        let outcomes: BTreeMap<&str, Ending> =
+            cases.iter().map(|c| (c.test.as_str(), c.ending)).collect();
+        assert_eq!(
+            outcomes,
+            BTreeMap::from([
+                ("suite > already_skipped", Ending::Skipped),
+                ("suite > flaky_ts", Ending::Passed),
+                ("suite > stable_a", Ending::Passed),
+                ("suite > stable_b", Ending::Passed),
+            ])
+        );
+        assert!(!merged_xml.contains("other-shard.test.ts"), "{merged_xml}");
+        assert!(!merged_xml.contains("shard1_a"), "{merged_xml}");
+    }
 
-        let attempt2_wrong = r#"<testsuites tests="1" failures="0"><testsuite name="pkg::it" tests="1"><testcase classname="pkg::it" name="ok" time="0.1"/></testsuite></testsuites>"#;
-        assert!(merge_retry_junit_xml(FlakeRunner::Nextest, attempt1, attempt2_wrong).is_err());
+    #[test]
+    fn merge_retry_junit_playwright_multi_project_allows_sibling_skips_and_preserves_hostname() {
+        let attempt1 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="4" failures="1" errors="0" time="1.500">
+  <testsuite name="test-support/typescript/tests/known-issues.spec.ts" timestamp="2026-12-26T00:00:00Z" hostname="default" tests="1" failures="0" skipped="1" time="0.000">
+    <testcase classname="test-support/typescript/tests/known-issues.spec.ts" name="a WebKit screenshot under the production CSP › inline style" time="0.000"><skipped/></testcase>
+  </testsuite>
+  <testsuite name="test-support/typescript/tests/known-issues.spec.ts" timestamp="2026-12-26T00:00:00Z" hostname="firefox" tests="1" failures="0" skipped="1" time="0.000">
+    <testcase classname="test-support/typescript/tests/known-issues.spec.ts" name="a WebKit screenshot under the production CSP › inline style" time="0.000"><skipped/></testcase>
+  </testsuite>
+  <testsuite name="test-support/typescript/tests/known-issues.spec.ts" timestamp="2026-12-26T00:00:00Z" hostname="webkit" tests="2" failures="1" skipped="0" time="1.500">
+    <testcase classname="test-support/typescript/tests/known-issues.spec.ts" name="a WebKit screenshot under the production CSP › page own style" time="0.500"/>
+    <testcase classname="test-support/typescript/tests/known-issues.spec.ts" name="a WebKit screenshot under the production CSP › inline style" time="1.000"><failure message="race">boom</failure></testcase>
+  </testsuite>
+</testsuites>"#;
+        // Real unsharded multi-project Playwright emits 4 `<skipped/>` sibling
+        // projects + 1 `Passed` (`webkit`) for the same `expected_id`.
+        let attempt2 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="5" failures="0" errors="0" time="0.400">
+  <testsuite name="test-support/typescript/tests/known-issues.spec.ts" hostname="default" tests="1" failures="0" skipped="1" time="0.000">
+    <testcase classname="test-support/typescript/tests/known-issues.spec.ts" name="a WebKit screenshot under the production CSP › inline style" time="0.000"><skipped/></testcase>
+  </testsuite>
+  <testsuite name="test-support/typescript/tests/known-issues.spec.ts" hostname="firefox" tests="1" failures="0" skipped="1" time="0.000">
+    <testcase classname="test-support/typescript/tests/known-issues.spec.ts" name="a WebKit screenshot under the production CSP › inline style" time="0.000"><skipped/></testcase>
+  </testsuite>
+  <testsuite name="test-support/typescript/tests/known-issues.spec.ts" hostname="webkit" tests="1" failures="0" skipped="0" time="0.400">
+    <testcase classname="test-support/typescript/tests/known-issues.spec.ts" name="a WebKit screenshot under the production CSP › inline style" time="0.400"/>
+  </testsuite>
+  <testsuite name="test-support/typescript/tests/known-issues.spec.ts" hostname="translation" tests="1" failures="0" skipped="1" time="0.000">
+    <testcase classname="test-support/typescript/tests/known-issues.spec.ts" name="a WebKit screenshot under the production CSP › inline style" time="0.000"><skipped/></testcase>
+  </testsuite>
+  <testsuite name="test-support/typescript/tests/known-issues.spec.ts" hostname="elsewhere" tests="1" failures="0" skipped="1" time="0.000">
+    <testcase classname="test-support/typescript/tests/known-issues.spec.ts" name="a WebKit screenshot under the production CSP › inline style" time="0.000"><skipped/></testcase>
+  </testsuite>
+</testsuites>"#;
 
-        let attempt2_skipped = r#"<testsuites tests="1" failures="0"><testsuite name="pkg::it" tests="1"><testcase classname="pkg::it" name="flaky" time="0.1"><skipped/></testcase></testsuite></testsuites>"#;
-        assert!(merge_retry_junit_xml(FlakeRunner::Nextest, attempt1, attempt2_skipped).is_err());
+        let merged_xml =
+            merge_retry_junit_xml(FlakeRunner::Playwright, attempt1, attempt2).unwrap();
+        let cases = junit::test_cases("playwright", &merged_xml).unwrap();
+        assert_eq!(cases.len(), 4, "merged xml:\n{merged_xml}");
+        assert_eq!(junit::declared_tests(&merged_xml).unwrap(), Some(4));
+        assert_eq!(
+            junit::suite_failure_error_totals(&merged_xml).unwrap(),
+            (0, 0)
+        );
+        assert!(merged_xml.contains(r#"hostname="default""#), "{merged_xml}");
+        assert!(merged_xml.contains(r#"hostname="firefox""#), "{merged_xml}");
+        assert!(merged_xml.contains(r#"hostname="webkit""#), "{merged_xml}");
+        assert!(
+            !merged_xml.contains(r#"hostname="translation""#),
+            "{merged_xml}"
+        );
+        assert!(
+            !merged_xml.contains(r#"hostname="elsewhere""#),
+            "{merged_xml}"
+        );
+        assert!(!merged_xml.contains("<failure"), "{merged_xml}");
 
-        let attempt2_failed = r#"<testsuites tests="1" failures="1"><testsuite name="pkg::it" tests="1" failures="1"><testcase classname="pkg::it" name="flaky" time="0.1"><failure>still red</failure></testcase></testsuite></testsuites>"#;
-        assert!(merge_retry_junit_xml(FlakeRunner::Nextest, attempt1, attempt2_failed).is_err());
+        let mut multiset: BTreeMap<(&str, Ending), usize> = BTreeMap::new();
+        for case in &cases {
+            *multiset
+                .entry((case.test.as_str(), case.ending))
+                .or_default() += 1;
+        }
+        assert_eq!(
+            multiset,
+            BTreeMap::from([
+                (
+                    (
+                        "test-support/typescript/tests/known-issues.spec.ts › a WebKit screenshot under the production CSP › inline style",
+                        Ending::Passed,
+                    ),
+                    1,
+                ),
+                (
+                    (
+                        "test-support/typescript/tests/known-issues.spec.ts › a WebKit screenshot under the production CSP › inline style",
+                        Ending::Skipped,
+                    ),
+                    2,
+                ),
+                (
+                    (
+                        "test-support/typescript/tests/known-issues.spec.ts › a WebKit screenshot under the production CSP › page own style",
+                        Ending::Passed,
+                    ),
+                    1,
+                ),
+            ])
+        );
+    }
+
+    #[rstest]
+    #[case::empty_attempt2(
+        FlakeRunner::Nextest,
+        r#"<testsuites tests="2" failures="1"><testsuite name="pkg::it" tests="2" failures="1"><testcase classname="pkg::it" name="ok" time="0.1"/><testcase classname="pkg::it" name="flaky" time="0.2"><failure>boom</failure></testcase></testsuite></testsuites>"#,
+        r#"<testsuites tests="0" failures="0"><testsuite name="pkg::it" tests="0"/></testsuites>"#
+    )]
+    #[case::wrong_test_only(
+        FlakeRunner::Nextest,
+        r#"<testsuites tests="2" failures="1"><testsuite name="pkg::it" tests="2" failures="1"><testcase classname="pkg::it" name="ok" time="0.1"/><testcase classname="pkg::it" name="flaky" time="0.2"><failure>boom</failure></testcase></testsuite></testsuites>"#,
+        r#"<testsuites tests="1" failures="0"><testsuite name="pkg::it" tests="1"><testcase classname="pkg::it" name="ok" time="0.1"/></testsuite></testsuites>"#
+    )]
+    #[case::retried_test_skipped(
+        FlakeRunner::Nextest,
+        r#"<testsuites tests="2" failures="1"><testsuite name="pkg::it" tests="2" failures="1"><testcase classname="pkg::it" name="ok" time="0.1"/><testcase classname="pkg::it" name="flaky" time="0.2"><failure>boom</failure></testcase></testsuite></testsuites>"#,
+        r#"<testsuites tests="1" failures="0"><testsuite name="pkg::it" tests="1"><testcase classname="pkg::it" name="flaky" time="0.1"><skipped/></testcase></testsuite></testsuites>"#
+    )]
+    #[case::retried_test_still_failed(
+        FlakeRunner::Nextest,
+        r#"<testsuites tests="2" failures="1"><testsuite name="pkg::it" tests="2" failures="1"><testcase classname="pkg::it" name="ok" time="0.1"/><testcase classname="pkg::it" name="flaky" time="0.2"><failure>boom</failure></testcase></testsuite></testsuites>"#,
+        r#"<testsuites tests="1" failures="1"><testsuite name="pkg::it" tests="1" failures="1"><testcase classname="pkg::it" name="flaky" time="0.1"><failure>still red</failure></testcase></testsuite></testsuites>"#
+    )]
+    #[case::playwright_all_projects_skipped(
+        FlakeRunner::Playwright,
+        r#"<testsuites tests="1" failures="1"><testsuite name="a.spec.ts" hostname="webkit" tests="1" failures="1"><testcase classname="a.spec.ts" name="S › t" time="0.1"><failure>boom</failure></testcase></testsuite></testsuites>"#,
+        r#"<testsuites tests="2" failures="0"><testsuite name="a.spec.ts" hostname="default" tests="1" skipped="1"><testcase classname="a.spec.ts" name="S › t" time="0.0"><skipped/></testcase></testsuite><testsuite name="a.spec.ts" hostname="webkit" tests="1" skipped="1"><testcase classname="a.spec.ts" name="S › t" time="0.0"><skipped/></testcase></testsuite></testsuites>"#
+    )]
+    #[case::playwright_failed_project_skipped_while_other_passed(
+        FlakeRunner::Playwright,
+        r#"<testsuites tests="1" failures="1"><testsuite name="a.spec.ts" hostname="webkit" tests="1" failures="1"><testcase classname="a.spec.ts" name="S › t" time="0.1"><failure>boom</failure></testcase></testsuite></testsuites>"#,
+        r#"<testsuites tests="2" failures="0"><testsuite name="a.spec.ts" hostname="default" tests="1"><testcase classname="a.spec.ts" name="S › t" time="0.1"/></testsuite><testsuite name="a.spec.ts" hostname="webkit" tests="1" skipped="1"><testcase classname="a.spec.ts" name="S › t" time="0.0"><skipped/></testcase></testsuite></testsuites>"#
+    )]
+    fn merge_retry_junit_fails_closed_when_attempt2_misses_skips_or_fails_retried_test(
+        #[case] runner: FlakeRunner,
+        #[case] attempt1: &str,
+        #[case] attempt2: &str,
+    ) {
+        assert!(merge_retry_junit_xml(runner, attempt1, attempt2).is_err());
     }
 
     #[test]

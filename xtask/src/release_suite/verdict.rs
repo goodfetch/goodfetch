@@ -79,9 +79,12 @@ fn run_state(cell: Cell, jobs: &[Job]) -> Option<State> {
 
 /// Checks that the cell's primary test coverage is complete and green:
 /// - When any `<cell> shard ...` job is present, every shard name must parse to
-///   a valid `1 <= index <= total` with a single consistent `total >= 1`, and
-///   every shard `1..=total` must be present and `Ended::Success`. Missing,
-///   skipped, failed, inconsistent, or malformed shards fail closed.
+///   a valid `1 <= index <= total` with a single consistent `total >= 1`,
+///   every shard `1..=total` must be present and `Ended::Success`, AND the
+///   cell's required split jobs (`<cell> features-audit`, `<cell> rss`, and
+///   every `<cell> python <line>` expected from `ci/runtimes.toml`) must be
+///   present and `Ended::Success`. Missing, skipped, failed, inconsistent, or
+///   malformed shards or split jobs fail closed.
 /// - Otherwise (unsharded historical dispatch), the unsharded `<cell>` job must
 ///   be present and `Ended::Success`.
 fn primary_coverage_complete(cell: Cell, latest: &[&Job]) -> bool {
@@ -119,9 +122,30 @@ fn primary_coverage_complete(cell: Cell, latest: &[&Job]) -> bool {
 
     if saw_shard {
         shard_total.is_some_and(|total| (1..=total).all(|index| succeeded_shards.contains(&index)))
+            && split_jobs_complete(cell, latest)
     } else {
         unsharded_success
     }
+}
+
+/// Checks that every required split job of a sharded cell (`<cell> features-audit`,
+/// `<cell> rss`, and every expected `<cell> python <line>`) is present in
+/// `latest` with `Ended::Success`.
+fn split_jobs_complete(cell: Cell, latest: &[&Job]) -> bool {
+    let succeeded: BTreeSet<&str> = latest
+        .iter()
+        .filter(|job| job.ended == Ended::Success)
+        .map(|job| job.name.as_str())
+        .collect();
+    let cell_key = cell.key();
+    if !succeeded.contains(format!("{cell_key} features-audit").as_str())
+        || !succeeded.contains(format!("{cell_key} rss").as_str())
+    {
+        return false;
+    }
+    cell.python_lines()
+        .iter()
+        .all(|line| succeeded.contains(format!("{cell_key} python {line}").as_str()))
 }
 
 pub(crate) fn verdict(history: &mut History<'_>, commit: &str) -> Result<Vec<Finding>> {
@@ -302,6 +326,9 @@ mod tests {
             job("linux-x64-gnu shard 4/4", 1, Ended::Success),
             job("linux-x64-gnu features-audit", 1, Ended::Success),
             job("linux-x64-gnu python 3.11", 1, Ended::Success),
+            job("linux-x64-gnu python 3.12", 1, Ended::Success),
+            job("linux-x64-gnu python 3.13", 1, Ended::Success),
+            job("linux-x64-gnu python 3.14", 1, Ended::Success),
             job("linux-x64-gnu python 3.14t", 1, Ended::Success),
             job("linux-x64-gnu rss", 1, Ended::Success),
         ];
@@ -348,6 +375,63 @@ mod tests {
         job("linux-x64-gnu shard 4/4", 1, Ended::Success),
         job("linux-x64-gnu features-audit", 1, Ended::NotRun),
         job("linux-x64-gnu python 3.11", 1, Ended::Success),
+        job("linux-x64-gnu python 3.12", 1, Ended::Success),
+        job("linux-x64-gnu python 3.13", 1, Ended::Success),
+        job("linux-x64-gnu python 3.14", 1, Ended::Success),
+        job("linux-x64-gnu python 3.14t", 1, Ended::Success),
+        job("linux-x64-gnu rss", 1, Ended::Success),
+    ])]
+    #[case::missing_features_audit(vec![
+        job("linux-x64-gnu build tests", 1, Ended::Success),
+        job("linux-x64-gnu build bins", 1, Ended::Success),
+        job("linux-x64-gnu shard 1/4", 1, Ended::Success),
+        job("linux-x64-gnu shard 2/4", 1, Ended::Success),
+        job("linux-x64-gnu shard 3/4", 1, Ended::Success),
+        job("linux-x64-gnu shard 4/4", 1, Ended::Success),
+        job("linux-x64-gnu python 3.11", 1, Ended::Success),
+        job("linux-x64-gnu python 3.12", 1, Ended::Success),
+        job("linux-x64-gnu python 3.13", 1, Ended::Success),
+        job("linux-x64-gnu python 3.14", 1, Ended::Success),
+        job("linux-x64-gnu python 3.14t", 1, Ended::Success),
+        job("linux-x64-gnu rss", 1, Ended::Success),
+    ])]
+    #[case::missing_rss(vec![
+        job("linux-x64-gnu build tests", 1, Ended::Success),
+        job("linux-x64-gnu build bins", 1, Ended::Success),
+        job("linux-x64-gnu shard 1/4", 1, Ended::Success),
+        job("linux-x64-gnu shard 2/4", 1, Ended::Success),
+        job("linux-x64-gnu shard 3/4", 1, Ended::Success),
+        job("linux-x64-gnu shard 4/4", 1, Ended::Success),
+        job("linux-x64-gnu features-audit", 1, Ended::Success),
+        job("linux-x64-gnu python 3.11", 1, Ended::Success),
+        job("linux-x64-gnu python 3.12", 1, Ended::Success),
+        job("linux-x64-gnu python 3.13", 1, Ended::Success),
+        job("linux-x64-gnu python 3.14", 1, Ended::Success),
+        job("linux-x64-gnu python 3.14t", 1, Ended::Success),
+    ])]
+    #[case::missing_python_line(vec![
+        job("linux-x64-gnu build tests", 1, Ended::Success),
+        job("linux-x64-gnu build bins", 1, Ended::Success),
+        job("linux-x64-gnu shard 1/4", 1, Ended::Success),
+        job("linux-x64-gnu shard 2/4", 1, Ended::Success),
+        job("linux-x64-gnu shard 3/4", 1, Ended::Success),
+        job("linux-x64-gnu shard 4/4", 1, Ended::Success),
+        job("linux-x64-gnu features-audit", 1, Ended::Success),
+        job("linux-x64-gnu python 3.11", 1, Ended::Success),
+        job("linux-x64-gnu python 3.12", 1, Ended::Success),
+        job("linux-x64-gnu python 3.14", 1, Ended::Success),
+        job("linux-x64-gnu python 3.14t", 1, Ended::Success),
+        job("linux-x64-gnu rss", 1, Ended::Success),
+    ])]
+    #[case::skipped_unexpanded_python_job_id(vec![
+        job("linux-x64-gnu build tests", 1, Ended::Success),
+        job("linux-x64-gnu build bins", 1, Ended::Success),
+        job("linux-x64-gnu shard 1/4", 1, Ended::Success),
+        job("linux-x64-gnu shard 2/4", 1, Ended::Success),
+        job("linux-x64-gnu shard 3/4", 1, Ended::Success),
+        job("linux-x64-gnu shard 4/4", 1, Ended::Success),
+        job("linux-x64-gnu features-audit", 1, Ended::Success),
+        job("linux-x64-gnu-python", 1, Ended::NotRun),
         job("linux-x64-gnu rss", 1, Ended::Success),
     ])]
     fn sharded_cell_fails_closed_when_any_shard_or_split_job_is_missing_skipped_or_failed(

@@ -30,7 +30,26 @@ use rusqlite::Connection;
 
 use crate::invariants::Invariants;
 use crate::staging::{Answered, Staging};
-use crate::work_items::{self, Adding, AttemptKey, CheckedSeed, Positions, TrapJudgement};
+use crate::work_items::{
+    self, Adding, AttemptKey, CheckedSeed, KeyedLink, Positions, TrapJudgement,
+};
+
+/// Run-scoped admission context shared across seed and enqueue admission paths.
+#[derive(Clone, Copy)]
+pub(crate) struct AdmissionContext<'a> {
+    pub(crate) egress: &'a Policy,
+    pub(crate) invariants: &'a Invariants,
+    pub(crate) work: &'a CountedWork,
+}
+
+/// Handler enqueue inputs passed to [`enqueue`].
+#[derive(Clone, Copy)]
+pub(crate) struct EnqueueInput<'a> {
+    pub(crate) params: &'a CrawlRequestEnqueueParams,
+    pub(crate) payload: Option<&'a Arc<Payload>>,
+    pub(crate) document: Option<&'a ParsedUrl>,
+    pub(crate) known_from: Option<&'a ParsedUrl>,
+}
 
 /// A handler's enqueue as its call's task read it: its params, its Payload
 /// serialized once, and the base URL of the document it names, if any.
@@ -51,11 +70,20 @@ pub(crate) struct Enqueue {
 pub(crate) fn enqueue(
     connection: &Connection,
     positions: &mut Positions,
-    (egress, invariants): (&Policy, &Invariants),
-    (params, payload): (&CrawlRequestEnqueueParams, Option<&Arc<Payload>>),
-    (document, known_from): (Option<&ParsedUrl>, Option<&ParsedUrl>),
-    work: &CountedWork,
+    ctx: AdmissionContext<'_>,
+    input: EnqueueInput<'_>,
 ) -> Answered<Enqueued> {
+    let AdmissionContext {
+        egress,
+        invariants,
+        work,
+    } = ctx;
+    let EnqueueInput {
+        params,
+        payload,
+        document,
+        known_from,
+    } = input;
     let Some((url, depth)) = work_items::attempt(
         connection,
         AttemptKey::new(&params.crawl_request_id, params.lease_epoch),
@@ -120,7 +148,7 @@ pub(crate) fn enqueue(
 pub(crate) fn seed(
     connection: &Connection,
     positions: &mut Positions,
-    (egress, invariants, work): (&Policy, &Invariants, &CountedWork),
+    ctx: AdmissionContext<'_>,
     seed: &Seed,
     attempt: Option<&SeedAttempt>,
 ) -> Answered<Enqueued> {
@@ -133,11 +161,12 @@ pub(crate) fn seed(
     {
         return Ok(None);
     }
-    let checked = match work_items::check_seeds(invariants, std::iter::once(seed.clone()), work) {
-        Ok(checked) => checked,
-        Err(refused) => return Ok(Some(Err(refused))),
-    };
-    let mut answers = admit_seeds(connection, positions, (egress, invariants), &checked)?;
+    let checked =
+        match work_items::check_seeds(ctx.invariants, std::iter::once(seed.clone()), ctx.work) {
+            Ok(checked) => checked,
+            Err(refused) => return Ok(Some(Err(refused))),
+        };
+    let mut answers = admit_seeds(connection, positions, ctx.egress, ctx.invariants, &checked)?;
     Ok(Some(Ok(answers
         .pop()
         .expect("invariant: the Frontier answers each seed"))))
@@ -152,14 +181,14 @@ pub(crate) fn seed(
 pub(crate) fn seeds(
     connection: &Connection,
     positions: &mut Positions,
-    (egress, invariants, work): (&Policy, &Invariants, &CountedWork),
+    ctx: AdmissionContext<'_>,
     seeds: Vec<Seed>,
 ) -> rusqlite::Result<Result<Vec<Enqueued>, CallError>> {
-    let checked = match work_items::check_seeds(invariants, seeds, work) {
+    let checked = match work_items::check_seeds(ctx.invariants, seeds, ctx.work) {
         Ok(checked) => checked,
         Err(refused) => return Ok(Err(refused)),
     };
-    admit_seeds(connection, positions, (egress, invariants), &checked).map(Ok)
+    admit_seeds(connection, positions, ctx.egress, ctx.invariants, &checked).map(Ok)
 }
 
 /// Admits each of `seeds` within the Run's `invariants` and under its
@@ -168,7 +197,7 @@ pub(crate) fn seeds(
 pub(crate) fn staged_seeds(
     connection: &Connection,
     positions: &mut Positions,
-    (egress, invariants, work): (&Policy, &Invariants, &CountedWork),
+    ctx: AdmissionContext<'_>,
     seeds: Vec<Seed>,
     attempt: &SeedAttempt,
 ) -> Answered<Vec<Enqueued>> {
@@ -180,11 +209,11 @@ pub(crate) fn staged_seeds(
     {
         return Ok(None);
     }
-    let checked = match work_items::check_seeds(invariants, seeds, work) {
+    let checked = match work_items::check_seeds(ctx.invariants, seeds, ctx.work) {
         Ok(checked) => checked,
         Err(refused) => return Ok(Some(Err(refused))),
     };
-    let answers = admit_seeds(connection, positions, (egress, invariants), &checked)?;
+    let answers = admit_seeds(connection, positions, ctx.egress, ctx.invariants, &checked)?;
     Ok(Some(Ok(answers)))
 }
 
@@ -198,7 +227,8 @@ pub(crate) fn staged_seeds(
 pub(crate) fn admit_seeds(
     connection: &Connection,
     positions: &mut Positions,
-    (egress, invariants): (&Policy, &Invariants),
+    egress: &Policy,
+    invariants: &Invariants,
     checked: &[CheckedSeed],
 ) -> rusqlite::Result<Vec<Enqueued>> {
     let answers = work_items::admit_seeds(connection, positions, invariants, egress, checked)?;
@@ -418,12 +448,16 @@ pub(crate) fn links(
                     connection,
                     positions,
                     &batch.invariants,
-                    (href, keyed),
-                    Entering {
-                        from: Some(from.as_url()),
-                        depth: depth + 1,
+                    KeyedLink {
+                        given: href,
+                        keyed,
+                        entering: Entering {
+                            from: Some(from.as_url()),
+                            depth: depth + 1,
+                        },
+                        adding,
+                        trap_judgement,
                     },
-                    (adding, trap_judgement),
                 )?;
                 match enqueued {
                     Enqueued::Added { id, url } => {

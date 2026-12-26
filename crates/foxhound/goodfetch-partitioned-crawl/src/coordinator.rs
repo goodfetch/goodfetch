@@ -65,6 +65,7 @@ use goodfetch_protocol::run::{
 };
 use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{SESSION_SOURCE, TIMEOUT_RUN};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -183,6 +184,105 @@ const HOST_HANDLES_UNINITIALIZED: &str = "host handles not initialized";
 
 fn is_host_handles_uninitialized(error: &CallError) -> bool {
     error.to_string().contains(HOST_HANDLES_UNINITIALIZED)
+}
+
+/// Target member and Run ID used when calling a peer extension that may need
+/// `HostHandles` warm-up on a freshly restarted Worker (#4504).
+#[derive(Clone, Copy)]
+struct PeerExtensionTarget<'a> {
+    member: &'a str,
+    peer_address: &'a str,
+    warm_run_id: &'a RunId,
+}
+
+fn decode_partition_value<T: DeserializeOwned>(value: Value, label: &str) -> Result<T, CallError> {
+    serde_json::from_value(value).map_err(|error| {
+        CallError::protocol(
+            ProtocolFailure::InternalError,
+            format!("decoding Partition {label} failed: {error}"),
+        )
+    })
+}
+
+async fn peer_rpc<T: DeserializeOwned>(
+    peer: &Arc<dyn GroupPeer>,
+    slot: &PartitionSlot,
+    method: &str,
+    params: Value,
+    label: &str,
+) -> Result<T, CallError> {
+    let val = peer
+        .call_member_rpc(
+            slot.member.clone(),
+            slot.peer_address.clone(),
+            method.to_owned(),
+            params,
+        )
+        .await?;
+    decode_partition_value(val, label)
+}
+
+async fn read_partition_lifecycle(
+    peer: &Arc<dyn GroupPeer>,
+    member: &str,
+    peer_address: &str,
+    run_id: &RunId,
+) -> Option<Lifecycle> {
+    let val = peer
+        .call_member_rpc(
+            member.to_owned(),
+            peer_address.to_owned(),
+            RUN_PROGRESS_READ.name.to_owned(),
+            json!({ "run_id": run_id }),
+        )
+        .await
+        .ok()?;
+    serde_json::from_value::<RunProgress>(val)
+        .ok()
+        .map(|progress| progress.lifecycle)
+}
+
+async fn call_member_extension_with_warm_retry(
+    peer: &Arc<dyn GroupPeer>,
+    target: PeerExtensionTarget<'_>,
+    method: &str,
+    payload: Value,
+) -> Result<Value, CallError> {
+    match peer
+        .call_member_extension(
+            target.member.to_owned(),
+            target.peer_address.to_owned(),
+            method.to_owned(),
+            payload.clone(),
+        )
+        .await
+    {
+        Ok(raw) => Ok(raw),
+        Err(error) if is_host_handles_uninitialized(&error) => {
+            warm_member_host_handles(peer, target.member, target.peer_address, target.warm_run_id)
+                .await;
+            peer.call_member_extension(
+                target.member.to_owned(),
+                target.peer_address.to_owned(),
+                method.to_owned(),
+                payload,
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn peer_extension_with_warm_retry<Req: Serialize, Resp: DeserializeOwned>(
+    peer: &Arc<dyn GroupPeer>,
+    target: PeerExtensionTarget<'_>,
+    method: &str,
+    req: &Req,
+    label: &str,
+) -> Result<Resp, CallError> {
+    let payload = serde_json::to_value(req).expect("invariant: peer extension request encodes");
+    let raw = call_member_extension_with_warm_retry(peer, target, method, payload).await?;
+    decode_partition_value(raw, label)
 }
 
 async fn warm_member_host_handles(
@@ -3214,16 +3314,8 @@ async fn wait_for_partitions(
             .unwrap_or_else(|| record.clone());
         let mut any_running = false;
         for slot in &current.map.slots {
-            if let Ok(val) = peer
-                .call_member_rpc(
-                    slot.member.clone(),
-                    slot.peer_address.clone(),
-                    RUN_PROGRESS_READ.name.to_owned(),
-                    json!({ "run_id": slot.run_id }),
-                )
-                .await
-                && let Ok(progress) = serde_json::from_value::<RunProgress>(val)
-                && progress.lifecycle == Lifecycle::Running
+            if read_partition_lifecycle(peer, &slot.member, &slot.peer_address, &slot.run_id).await
+                == Some(Lifecycle::Running)
             {
                 any_running = true;
                 break;
@@ -3290,13 +3382,7 @@ async fn handle_report(
             )
             .await;
         if let Ok(val) = res {
-            let report: RunReport = serde_json::from_value(val).map_err(|error| {
-                CallError::protocol(
-                    ProtocolFailure::InternalError,
-                    format!("decoding Partition report failed: {error}"),
-                )
-            })?;
-            reports.push(report);
+            reports.push(decode_partition_value(val, "report")?);
         } else {
             member_report_unavailable = true;
             let usage = fetch_partition_usage(&peer, slot).await.unwrap_or_default();
@@ -3350,20 +3436,14 @@ async fn fetch_partition_usage(
     peer: &Arc<dyn GroupPeer>,
     slot: &PartitionSlot,
 ) -> Result<RunUsage, CallError> {
-    let val = peer
-        .call_member_rpc(
-            slot.member.clone(),
-            slot.peer_address.clone(),
-            RUN_USAGE.name.to_owned(),
-            json!({ "run_id": slot.run_id }),
-        )
-        .await?;
-    serde_json::from_value(val).map_err(|error| {
-        CallError::protocol(
-            ProtocolFailure::InternalError,
-            format!("decoding Partition usage failed: {error}"),
-        )
-    })
+    peer_rpc(
+        peer,
+        slot,
+        RUN_USAGE.name,
+        json!({ "run_id": slot.run_id }),
+        "usage",
+    )
+    .await
 }
 
 async fn handle_progress(
@@ -3377,20 +3457,14 @@ async fn handle_progress(
         .unwrap_or_else(|| record.clone());
     let mut progresses = Vec::with_capacity(current.map.slots.len());
     for slot in &current.map.slots {
-        let val = peer
-            .call_member_rpc(
-                slot.member.clone(),
-                slot.peer_address.clone(),
-                RUN_PROGRESS_READ.name.to_owned(),
-                json!({ "run_id": slot.run_id }),
-            )
-            .await?;
-        let progress: RunProgress = serde_json::from_value(val).map_err(|error| {
-            CallError::protocol(
-                ProtocolFailure::InternalError,
-                format!("decoding Partition progress failed: {error}"),
-            )
-        })?;
+        let progress: RunProgress = peer_rpc(
+            &peer,
+            slot,
+            RUN_PROGRESS_READ.name,
+            json!({ "run_id": slot.run_id }),
+            "progress",
+        )
+        .await?;
         progresses.push(progress);
     }
     let mut lifecycle = aggregate_lifecycle(progresses.iter().map(|p| p.lifecycle));
@@ -3445,20 +3519,14 @@ impl PartitionControl {
             let mut reports = Vec::with_capacity(record.map.slots.len() + record.departed.len());
             let member_report_unavailable = append_departed_reports(&record, &mut reports);
             for slot in &record.map.slots {
-                let value = peer
-                    .call_member_rpc(
-                        slot.member.clone(),
-                        slot.peer_address.clone(),
-                        method.to_owned(),
-                        self.params_for(&slot.run_id),
-                    )
-                    .await?;
-                let report = serde_json::from_value(value).map_err(|error| {
-                    CallError::protocol(
-                        ProtocolFailure::InternalError,
-                        format!("decoding Partition {action} report failed: {error}"),
-                    )
-                })?;
+                let report = peer_rpc(
+                    &peer,
+                    slot,
+                    method,
+                    self.params_for(&slot.run_id),
+                    &format!("{action} report"),
+                )
+                .await?;
                 reports.push(report);
             }
             let report = aggregate_reports_with_availability(
@@ -3496,20 +3564,14 @@ async fn handle_checkpoint(
     for slot in &record.map.slots {
         let mut p = params.clone();
         p.run_id = slot.run_id.clone();
-        let val = peer
-            .call_member_rpc(
-                slot.member.clone(),
-                slot.peer_address.clone(),
-                RUN_CHECKPOINT.name.to_owned(),
-                serde_json::to_value(&p).expect("invariant: RunCheckpointParams encodes"),
-            )
-            .await?;
-        let cp: Checkpoint = serde_json::from_value(val).map_err(|error| {
-            CallError::protocol(
-                ProtocolFailure::InternalError,
-                format!("decoding Partition checkpoint failed: {error}"),
-            )
-        })?;
+        let cp: Checkpoint = peer_rpc(
+            &peer,
+            slot,
+            RUN_CHECKPOINT.name,
+            serde_json::to_value(&p).expect("invariant: RunCheckpointParams encodes"),
+            "checkpoint",
+        )
+        .await?;
         checkpoints.push(cp);
     }
     let total_size: u64 = checkpoints.iter().map(|c| c.size).sum();
@@ -3543,20 +3605,14 @@ async fn handle_resume(
         for slot in &record.map.slots {
             let mut p = params.clone();
             p.run_id = slot.run_id.clone();
-            let val = peer
-                .call_member_rpc(
-                    slot.member.clone(),
-                    slot.peer_address.clone(),
-                    "run.resume".to_owned(),
-                    serde_json::to_value(&p).expect("invariant: RunResumeParams encodes"),
-                )
-                .await?;
-            let started: RunStarted = serde_json::from_value(val).map_err(|error| {
-                CallError::protocol(
-                    ProtocolFailure::InternalError,
-                    format!("decoding Partition resume failed: {error}"),
-                )
-            })?;
+            let started: RunStarted = peer_rpc(
+                &peer,
+                slot,
+                "run.resume",
+                serde_json::to_value(&p).expect("invariant: RunResumeParams encodes"),
+                "resume",
+            )
+            .await?;
             if started.started_as == StartedAs::Resumed {
                 any_resumed = true;
             }
@@ -3588,35 +3644,18 @@ async fn call_member_read_records(
     slot: &PartitionSlot,
     req: &ReadRecordsRequest,
 ) -> Result<ReadRecordsResponse, CallError> {
-    let payload = serde_json::to_value(req).expect("invariant: ReadRecordsRequest encodes");
-    let raw = match peer
-        .call_member_extension(
-            slot.member.clone(),
-            slot.peer_address.clone(),
-            PEER_READ_RECORDS.to_owned(),
-            payload.clone(),
-        )
-        .await
-    {
-        Ok(raw) => raw,
-        Err(error) if is_host_handles_uninitialized(&error) => {
-            warm_member_host_handles(peer, &slot.member, &slot.peer_address, &slot.run_id).await;
-            peer.call_member_extension(
-                slot.member.clone(),
-                slot.peer_address.clone(),
-                PEER_READ_RECORDS.to_owned(),
-                payload,
-            )
-            .await?
-        }
-        Err(error) => return Err(error),
-    };
-    serde_json::from_value(raw).map_err(|error| {
-        CallError::protocol(
-            ProtocolFailure::InternalError,
-            format!("decoding Partition records failed: {error}"),
-        )
-    })
+    peer_extension_with_warm_retry(
+        peer,
+        PeerExtensionTarget {
+            member: &slot.member,
+            peer_address: &slot.peer_address,
+            warm_run_id: &slot.run_id,
+        },
+        PEER_READ_RECORDS,
+        req,
+        "records",
+    )
+    .await
 }
 
 async fn fetch_union_records(
@@ -3743,20 +3782,14 @@ async fn handle_dataset_list(
         }
     }
     for slot in &record.map.slots {
-        let val = peer
-            .call_member_rpc(
-                slot.member.clone(),
-                slot.peer_address.clone(),
-                DATASET_LIST.name.to_owned(),
-                json!({ "run_id": slot.run_id }),
-            )
-            .await?;
-        let part: DatasetList = serde_json::from_value(val).map_err(|error| {
-            CallError::protocol(
-                ProtocolFailure::InternalError,
-                format!("decoding Partition dataset list failed: {error}"),
-            )
-        })?;
+        let part: DatasetList = peer_rpc(
+            &peer,
+            slot,
+            DATASET_LIST.name,
+            json!({ "run_id": slot.run_id }),
+            "dataset list",
+        )
+        .await?;
         merge_summaries(&mut combined, part.datasets);
     }
     Ok(combined.unwrap_or(DatasetList {

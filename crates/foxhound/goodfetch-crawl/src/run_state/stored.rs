@@ -53,7 +53,7 @@ type StagedAnswer<T> = Option<Result<T, CallError>>;
 /// What a links batch's job answers.
 type Linked = asks::Staged<goodfetch_protocol::foxhound::frontier::EnqueuedLinks>;
 
-use super::admission::{self, Enqueue, Link, LinksBatch};
+use super::admission::{self, AdmissionContext, Enqueue, EnqueueInput, Link, LinksBatch};
 use super::asks::{self, Answering, Ask, BatchRetryOutcome, HopAsk, Queued};
 use super::kept::Whole;
 use super::revisits::OpenedRevisits;
@@ -406,7 +406,11 @@ impl Stored {
                 admission::seed(
                     connection,
                     positions,
-                    (&state.egress, &state.invariants, &state.work),
+                    AdmissionContext {
+                        egress: &state.egress,
+                        invariants: &state.invariants,
+                        work: &state.work,
+                    },
                     &seed,
                     Some(attempt),
                 )
@@ -429,7 +433,11 @@ impl Stored {
                 admission::staged_seeds(
                     connection,
                     positions,
-                    (&state.egress, &state.invariants, &state.work),
+                    AdmissionContext {
+                        egress: &state.egress,
+                        invariants: &state.invariants,
+                        work: &state.work,
+                    },
                     seeds,
                     attempt,
                 )
@@ -563,7 +571,11 @@ impl Stored {
             admission::seed(
                 connection,
                 &mut positions,
-                (&self.egress, &self.invariants, &self.work),
+                AdmissionContext {
+                    egress: &self.egress,
+                    invariants: &self.invariants,
+                    work: &self.work,
+                },
                 seed,
                 None,
             )
@@ -582,7 +594,11 @@ impl Stored {
             admission::seeds(
                 connection,
                 &mut positions,
-                (&self.egress, &self.invariants, &self.work),
+                AdmissionContext {
+                    egress: &self.egress,
+                    invariants: &self.invariants,
+                    work: &self.work,
+                },
                 seeds,
             )
         })?;
@@ -688,10 +704,17 @@ impl Stored {
                 admission::enqueue(
                     connection,
                     positions,
-                    (&self.egress, &self.invariants),
-                    (request, enqueue.payload.as_ref()),
-                    (enqueue.document.as_ref(), enqueue.from.as_ref()),
-                    &self.work,
+                    AdmissionContext {
+                        egress: &self.egress,
+                        invariants: &self.invariants,
+                        work: &self.work,
+                    },
+                    EnqueueInput {
+                        params: request,
+                        payload: enqueue.payload.as_ref(),
+                        document: enqueue.document.as_ref(),
+                        known_from: enqueue.from.as_ref(),
+                    },
                 )
             },
         )

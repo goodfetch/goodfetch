@@ -430,11 +430,17 @@ fn sitemap_read() -> SitemapRead {
         let seeded = seeded.with_sitemaps(connection)?;
         let leased = super::lease(connection, std::slice::from_ref(&fetch))?;
         let mut read = Changed::default();
+        let work = CountedWork::default();
         let (keyed, _outcome) = super::read_sitemap(
             connection,
-            &invariants,
-            &policy,
-            (&fetch, leased[0].lease_epoch),
+            super::SourceReadContext {
+                invariants: &invariants,
+                policy: &policy,
+                attempt: super::AttemptKey::new(fetch.as_str(), leased[0].lease_epoch),
+                options: goodfetch_frontier::sitemap::ReadOptions::default(),
+                keys: &keys,
+                work: &work,
+            },
             &Document::Entries {
                 entries: vec![
                     goodfetch_frontier::sitemap::SitemapEntry::loc("https://shop.test/a"),
@@ -442,11 +448,8 @@ fn sitemap_read() -> SitemapRead {
                 ],
                 is_news: false,
             },
-            (
-                goodfetch_frontier::sitemap::ReadOptions::default(),
-                &super::SitemapHintPolicy::default(),
-            ),
-            (&keys, &CountedWork::default(), &mut read),
+            &super::SitemapHintPolicy::default(),
+            &mut read,
         )?
         .expect("the fetch's lease holds");
         let unkeyed: Vec<String> = super::unkeyed(connection, usize::MAX)?

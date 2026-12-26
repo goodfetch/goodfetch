@@ -28,8 +28,8 @@ pub(super) use self::handlers::{
 };
 pub(super) use self::membership::{PartitionMembershipHook, resume_publications};
 use super::{
-    HOST_HANDLES_UNINITIALIZED, OutboundHandoffKey, OutboundHandoffPhase, State,
-    is_host_handles_uninitialized, warm_member_host_handles,
+    HOST_HANDLES_UNINITIALIZED, OutboundHandoffKey, OutboundHandoffPhase, PeerExtensionTarget,
+    State, call_member_extension_with_warm_retry,
 };
 use crate::handoff::{
     ActivateDomainRequest, DomainMove, EndedSourceError, HandoffDomainRequest,
@@ -235,32 +235,27 @@ async fn send_handoff_with_retry(
     mv: &DomainMove,
     payload: &Value,
 ) -> Result<HandoffDomainResponse, CallError> {
+    let target = PeerExtensionTarget {
+        member: &mv.to_member,
+        peer_address: &mv.to_peer_address,
+        warm_run_id: &mv.to_run_id,
+    };
     let mut last_err = None;
     let mut raw_opt = None;
     for attempt in 0..8_u32 {
-        match peer
-            .call_member_extension(
-                mv.to_member.clone(),
-                mv.to_peer_address.clone(),
-                PEER_HANDOFF_DOMAIN.to_owned(),
-                payload.clone(),
-            )
-            .await
+        match call_member_extension_with_warm_retry(
+            peer,
+            target,
+            PEER_HANDOFF_DOMAIN,
+            payload.clone(),
+        )
+        .await
         {
             Ok(raw) => {
                 raw_opt = Some(raw);
                 break;
             }
             Err(error) => {
-                if is_host_handles_uninitialized(&error) {
-                    warm_member_host_handles(
-                        peer,
-                        &mv.to_member,
-                        &mv.to_peer_address,
-                        &mv.to_run_id,
-                    )
-                    .await;
-                }
                 last_err = Some(error);
                 if attempt + 1 < 8 {
                     clock.sleep(Duration::from_millis(50)).await;

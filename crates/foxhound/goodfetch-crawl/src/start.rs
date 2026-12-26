@@ -2810,7 +2810,8 @@ fn initialize(args: InitializeArgs) -> Initialize {
         let answers = run_state::admission::admit_seeds(
             connection,
             &mut positions,
-            (&seeding, &invariants),
+            &seeding,
+            &invariants,
             &admitted,
         )?;
         goodfetch_frontier::seeds::answered(connection, &answers)?;

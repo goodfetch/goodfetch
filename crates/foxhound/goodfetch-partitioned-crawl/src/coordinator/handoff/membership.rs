@@ -19,8 +19,7 @@ use goodfetch_protocol::foxhound::dataset_view::{DATASET_LIST, DatasetList};
 use goodfetch_protocol::home::RUN_FILE;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::{
-    Lifecycle, RUN_ABORT, RUN_PROGRESS_READ, RUN_REPORT, RUN_USAGE, RunAbortParams, RunId,
-    RunProgress, RunReport, RunUsage,
+    Lifecycle, RUN_ABORT, RUN_REPORT, RUN_USAGE, RunAbortParams, RunId, RunReport, RunUsage,
 };
 use serde_json::json;
 
@@ -28,9 +27,10 @@ use super::{
     HandoffOrigin, execute_domain_handoffs, publish_assignment, removal_holds, remove_member,
 };
 use crate::coordinator::{
-    MAX_PARTITION_RUN_ENTRIES, PEER_PREPARE_MEMBER, PreparedPartition, ReconcileControl, State,
-    best_effort_unprepare_slot, build_member_start_params, is_host_handles_uninitialized,
-    prepare_response_supports_marker, warm_member_host_handles,
+    MAX_PARTITION_RUN_ENTRIES, PEER_PREPARE_MEMBER, PeerExtensionTarget, PreparedPartition,
+    ReconcileControl, State, best_effort_unprepare_slot, build_member_start_params,
+    call_member_extension_with_warm_retry, prepare_response_supports_marker,
+    read_partition_lifecycle,
 };
 use crate::handoff::{
     ActivateDomainRequest, ArchivePartitionRequest, DomainMove, DrainDomainsRequest,
@@ -57,28 +57,17 @@ async fn list_slot_domains_with_warm_retry(
         run_id: slot.run_id.clone(),
     };
     let payload = serde_json::to_value(&req).expect("invariant: ListDomainsRequest encodes");
-    let list_result = match peer
-        .call_member_extension(
-            slot.member.clone(),
-            slot.peer_address.clone(),
-            PEER_LIST_DOMAINS.to_owned(),
-            payload.clone(),
-        )
-        .await
-    {
-        Ok(raw) => Ok(raw),
-        Err(error) if is_host_handles_uninitialized(&error) => {
-            warm_member_host_handles(peer, &slot.member, &slot.peer_address, &slot.run_id).await;
-            peer.call_member_extension(
-                slot.member.clone(),
-                slot.peer_address.clone(),
-                PEER_LIST_DOMAINS.to_owned(),
-                payload,
-            )
-            .await
-        }
-        Err(error) => Err(error),
-    };
+    let list_result = call_member_extension_with_warm_retry(
+        peer,
+        PeerExtensionTarget {
+            member: &slot.member,
+            peer_address: &slot.peer_address,
+            warm_run_id: &slot.run_id,
+        },
+        PEER_LIST_DOMAINS,
+        payload,
+    )
+    .await;
     match list_result {
         Ok(raw) => serde_json::from_value::<ListDomainsResponse>(raw)
             .map(|resp| resp.domains)
@@ -320,16 +309,8 @@ async fn add_partition(
 
 async fn any_partition_running(peer: &Arc<dyn GroupPeer>, map: &PartitionMap) -> bool {
     for slot in &map.slots {
-        if let Ok(val) = peer
-            .call_member_rpc(
-                slot.member.clone(),
-                slot.peer_address.clone(),
-                RUN_PROGRESS_READ.name.to_owned(),
-                json!({ "run_id": slot.run_id }),
-            )
-            .await
-            && let Ok(progress) = serde_json::from_value::<RunProgress>(val)
-            && progress.lifecycle == Lifecycle::Running
+        if read_partition_lifecycle(peer, &slot.member, &slot.peer_address, &slot.run_id).await
+            == Some(Lifecycle::Running)
         {
             return true;
         }
@@ -342,21 +323,9 @@ async fn all_partitions_finished(peer: &Arc<dyn GroupPeer>, map: &PartitionMap) 
         return false;
     }
     for slot in &map.slots {
-        let Ok(val) = peer
-            .call_member_rpc(
-                slot.member.clone(),
-                slot.peer_address.clone(),
-                RUN_PROGRESS_READ.name.to_owned(),
-                json!({ "run_id": slot.run_id }),
-            )
-            .await
-        else {
-            return false;
-        };
-        let Ok(progress) = serde_json::from_value::<RunProgress>(val) else {
-            return false;
-        };
-        if progress.lifecycle != Lifecycle::Finished {
+        if read_partition_lifecycle(peer, &slot.member, &slot.peer_address, &slot.run_id).await
+            != Some(Lifecycle::Finished)
+        {
             return false;
         }
     }
@@ -425,26 +394,6 @@ const RECONCILE_INITIAL_BACKOFF: Duration = Duration::from_millis(50);
 const RECONCILE_MAX_BACKOFF: Duration = Duration::from_millis(250);
 const RECONCILE_MAX_ATTEMPTS: u32 = 40;
 
-async fn read_partition_lifecycle(
-    peer: &Arc<dyn GroupPeer>,
-    member: &str,
-    peer_address: &str,
-    run_id: &RunId,
-) -> Option<Lifecycle> {
-    let val = peer
-        .call_member_rpc(
-            member.to_owned(),
-            peer_address.to_owned(),
-            RUN_PROGRESS_READ.name.to_owned(),
-            json!({ "run_id": run_id }),
-        )
-        .await
-        .ok()?;
-    serde_json::from_value::<RunProgress>(val)
-        .ok()
-        .map(|progress| progress.lifecycle)
-}
-
 pub(super) async fn send_drain_domains_with_warm_retry(
     peer: &Arc<dyn GroupPeer>,
     crawl_id: &RunId,
@@ -454,34 +403,17 @@ pub(super) async fn send_drain_domains_with_warm_retry(
 ) -> Result<Vec<String>, CallError> {
     let drain_payload =
         serde_json::to_value(drain_req).expect("invariant: DrainDomainsRequest encodes");
-    let call_result = match peer
-        .call_member_extension(
-            from_member.to_owned(),
-            from_peer_address.to_owned(),
-            PEER_DRAIN_DOMAINS.to_owned(),
-            drain_payload.clone(),
-        )
-        .await
-    {
-        Ok(raw) => Ok(raw),
-        Err(error) if is_host_handles_uninitialized(&error) => {
-            warm_member_host_handles(
-                peer,
-                from_member,
-                from_peer_address,
-                &drain_req.source_run_id,
-            )
-            .await;
-            peer.call_member_extension(
-                from_member.to_owned(),
-                from_peer_address.to_owned(),
-                PEER_DRAIN_DOMAINS.to_owned(),
-                drain_payload,
-            )
-            .await
-        }
-        Err(error) => Err(error),
-    };
+    let call_result = call_member_extension_with_warm_retry(
+        peer,
+        PeerExtensionTarget {
+            member: from_member,
+            peer_address: from_peer_address,
+            warm_run_id: &drain_req.source_run_id,
+        },
+        PEER_DRAIN_DOMAINS,
+        drain_payload,
+    )
+    .await;
     match call_result {
         Ok(raw) => serde_json::from_value::<DrainDomainsResponse>(raw)
             .map(|resp| resp.handed_off)

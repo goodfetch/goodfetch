@@ -671,6 +671,56 @@ impl Drop for PageGuard {
     }
 }
 
+/// Polls `future` to completion while draining `opened.asked` through
+/// [`handle_ask`] so `ctx.run.addSeed`/`addSeeds` and `Ask::Hop` during replay
+/// or browser navigation never deadlock.
+pub(crate) async fn drive_with_asks<T>(
+    run: &Arc<CrawlRun>,
+    opened: &mut Opened,
+    request_id: &str,
+    session_id: &SessionId,
+    future: impl std::future::Future<Output = T>,
+    enqueued_log: &mut Vec<StagedEnqueue>,
+    seeds_log: &mut Vec<StagedSeed>,
+) -> T {
+    let mut fut = std::pin::pin!(future);
+    loop {
+        tokio::select! {
+            biased;
+            output = &mut fut => return output,
+            maybe_msg = opened.asked.next() => {
+                let Some(msg) = maybe_msg else {
+                    return fut.await;
+                };
+                handle_ask(run, opened, request_id, session_id, msg, enqueued_log, seeds_log).await;
+            }
+        }
+    }
+}
+
+/// Convenience wrapper around [`drive_with_asks`] for callers that discard the
+/// staged enqueue and seed logs.
+pub(crate) async fn drive_ignoring_asks<T>(
+    run: &Arc<CrawlRun>,
+    opened: &mut Opened,
+    request_id: &str,
+    session_id: &SessionId,
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    let mut enqueued_log = Vec::new();
+    let mut seeds_log = Vec::new();
+    drive_with_asks(
+        run,
+        opened,
+        request_id,
+        session_id,
+        future,
+        &mut enqueued_log,
+        &mut seeds_log,
+    )
+    .await
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "single dispatch match handling every Crawl Ask variant during an ephemeral Run"
@@ -745,10 +795,17 @@ pub(crate) async fn handle_ask(
                             admission::enqueue(
                                 conn,
                                 positions,
-                                (&egress, &invariants),
-                                (&request, payload.as_ref()),
-                                (document.as_ref(), from.as_ref()),
-                                &work,
+                                admission::AdmissionContext {
+                                    egress: &egress,
+                                    invariants: &invariants,
+                                    work: &work,
+                                },
+                                admission::EnqueueInput {
+                                    params: &request,
+                                    payload: payload.as_ref(),
+                                    document: document.as_ref(),
+                                    known_from: from.as_ref(),
+                                },
                             )
                         },
                     )
@@ -815,7 +872,11 @@ pub(crate) async fn handle_ask(
                             admission::seed(
                                 conn,
                                 positions,
-                                (&egress, &invariants, &work),
+                                admission::AdmissionContext {
+                                    egress: &egress,
+                                    invariants: &invariants,
+                                    work: &work,
+                                },
                                 &seed,
                                 Some(&attempt),
                             )
@@ -847,8 +908,17 @@ pub(crate) async fn handle_ask(
                         &attempt.crawl_request_id,
                         attempt.lease_epoch,
                         |conn, positions| {
-                            admission::seeds(conn, positions, (&egress, &invariants, &work), seeds)
-                                .map(Some)
+                            admission::seeds(
+                                conn,
+                                positions,
+                                admission::AdmissionContext {
+                                    egress: &egress,
+                                    invariants: &invariants,
+                                    work: &work,
+                                },
+                                seeds,
+                            )
+                            .map(Some)
                         },
                     )
                 })
@@ -872,7 +942,17 @@ pub(crate) async fn handle_ask(
             let res = state
                 .write(move |conn| {
                     staging.admit(conn, &req_id, SYNTHETIC_LEASE_EPOCH, |conn, positions| {
-                        admission::seed(conn, positions, (&egress, &invariants, &work), &seed, None)
+                        admission::seed(
+                            conn,
+                            positions,
+                            admission::AdmissionContext {
+                                egress: &egress,
+                                invariants: &invariants,
+                                work: &work,
+                            },
+                            &seed,
+                            None,
+                        )
                     })
                 })
                 .await
@@ -892,8 +972,17 @@ pub(crate) async fn handle_ask(
             let res = state
                 .write(move |conn| {
                     staging.admit(conn, &req_id, SYNTHETIC_LEASE_EPOCH, |conn, positions| {
-                        admission::seeds(conn, positions, (&egress, &invariants, &work), seeds)
-                            .map(Some)
+                        admission::seeds(
+                            conn,
+                            positions,
+                            admission::AdmissionContext {
+                                egress: &egress,
+                                invariants: &invariants,
+                                work: &work,
+                            },
+                            seeds,
+                        )
+                        .map(Some)
                     })
                 })
                 .await

@@ -513,12 +513,20 @@ fn write_source(mut write: SourceWrite<'_>, document: &SourceDocument) -> rusqli
         SourceDocument::Sitemap(document) => {
             let read = work_items::read_sitemap(
                 write.connection,
-                write.invariants,
-                write.egress,
-                (&write.attempt.work_item, write.attempt.lease_epoch),
+                work_items::SourceReadContext {
+                    invariants: write.invariants,
+                    policy: write.egress,
+                    attempt: AttemptKey::new(
+                        write.attempt.work_item.as_str(),
+                        write.attempt.lease_epoch,
+                    ),
+                    options: write.options.sitemap,
+                    keys: write.keys,
+                    work: write.work,
+                },
                 document,
-                (write.options.sitemap, &write.options.hints),
-                (write.keys, write.work, write.changed),
+                &write.options.hints,
+                write.changed,
             )?;
             match read {
                 Some((added, outcome)) => {
@@ -581,12 +589,16 @@ fn write_syndication_source(
 ) -> rusqlite::Result<SourceWriteParts> {
     let read = work_items::read_syndication(
         write.connection,
-        write.invariants,
-        write.egress,
-        (&write.attempt.work_item, write.attempt.lease_epoch),
+        work_items::SourceReadContext {
+            invariants: write.invariants,
+            policy: write.egress,
+            attempt: AttemptKey::new(write.attempt.work_item.as_str(), write.attempt.lease_epoch),
+            options: write.options.sitemap,
+            keys: write.keys,
+            work: write.work,
+        },
         document,
-        write.options.sitemap,
-        (write.keys, write.work, write.changed),
+        write.changed,
     )?;
     match read {
         Some((added, outcome)) => {

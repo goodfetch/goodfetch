@@ -136,36 +136,46 @@ fn from_sitemap<'a>(adding: sitemap::Adding<'a>, hints: &SitemapHintPolicy) -> A
     }
 }
 
-/// Reads `document`, what the sitemap fetch `id` holding its lease under
-/// `lease_epoch` gave, admitting its entries and nested sitemaps within the
-/// Scope of the Run's `invariants` and under its domain policy `policy`,
-/// and ends the fetch, with no outcome. Each work item it adds is keyed
-/// under `keys` as it is added, as an attempt's commit keys its links, so
-/// its fetch's outcome is the one write its read asks for (#2167); answers
-/// them keyed, in order, as they wait for their domains' queues, or `None`
-/// when its lease no longer held. What it did counts in `changed`.
+/// Shared Frontier and accounting context for reading a fetched sitemap or
+/// syndication source document into pending work items.
+pub(crate) struct SourceReadContext<'a> {
+    pub(crate) invariants: &'a goodfetch_frontier::Invariants,
+    pub(crate) policy: &'a Policy,
+    pub(crate) attempt: AttemptKey<&'a str>,
+    pub(crate) options: sitemap::ReadOptions,
+    pub(crate) keys: &'a Keys,
+    pub(crate) work: &'a CountedWork,
+}
+
+/// Reads `document`, what the sitemap fetch in `ctx.attempt` gave, admitting
+/// its entries and nested sitemaps within the Scope of `ctx.invariants` and
+/// under `ctx.policy`, and ends the fetch, with no outcome. Each work item it
+/// adds is keyed under `ctx.keys` as it is added, as an attempt's commit keys
+/// its links, so its fetch's outcome is the one write its read asks for
+/// (#2167); answers them keyed, in order, as they wait for their domains'
+/// queues, or `None` when its lease no longer held. What it did counts in
+/// `changed`.
 #[inline(never)]
 pub(crate) fn read_sitemap(
     connection: &Connection,
-    invariants: &goodfetch_frontier::Invariants,
-    policy: &Policy,
-    (id, lease_epoch): (&str, u64),
+    ctx: SourceReadContext<'_>,
     document: &sitemap::Document,
-    (options, hints): (sitemap::ReadOptions, &SitemapHintPolicy),
-    (keys, work, changed): (&Keys, &CountedWork, &mut Changed),
+    hints: &SitemapHintPolicy,
+    changed: &mut Changed,
 ) -> rusqlite::Result<Option<(Vec<KeyedAdd>, sitemap::ReadOutcome)>> {
-    if !still_leased(connection, AttemptKey::new(id, lease_epoch))? {
+    if !still_leased(connection, ctx.attempt)? {
         return Ok(None);
     }
-    let mut positions = Positions::keying(connection, keys.clone())?;
+    let id = ctx.attempt.work_item;
+    let mut positions = Positions::keying(connection, ctx.keys.clone())?;
     let outcome = sitemap::read(
         connection,
-        invariants,
-        policy,
+        ctx.invariants,
+        ctx.policy,
         id,
         document,
-        options,
-        work,
+        ctx.options,
+        ctx.work,
         |url, adding| add(connection, &mut positions, url, from_sitemap(adding, hints)),
     )?;
     connection
@@ -175,31 +185,31 @@ pub(crate) fn read_sitemap(
     Ok(Some((changed.adds(&mut positions), outcome)))
 }
 
-/// Reads `document`, what the syndication feed fetch `id` holding its lease
-/// under `lease_epoch` gave, admitting its entries in one links batch within
-/// `invariants` and `policy` (ADR 0139, ADR 0140 F3), and ends the fetch with
-/// no outcome.
+/// Reads `document`, what the syndication feed fetch in `ctx.attempt` gave,
+/// admitting its entries in one links batch within `ctx.invariants` and
+/// `ctx.policy` (ADR 0139, ADR 0140 F3), and ends the fetch with no outcome.
 pub(crate) fn read_syndication(
     connection: &Connection,
-    invariants: &goodfetch_frontier::Invariants,
-    policy: &Policy,
-    (id, lease_epoch): (&str, u64),
+    ctx: SourceReadContext<'_>,
     document: &syndication::FeedDocument,
-    options: sitemap::ReadOptions,
-    (keys, work, changed): (&Keys, &CountedWork, &mut Changed),
+    changed: &mut Changed,
 ) -> rusqlite::Result<Option<(Vec<KeyedAdd>, syndication::ReadOutcome)>> {
-    if !still_leased(connection, AttemptKey::new(id, lease_epoch))? {
+    if !still_leased(connection, ctx.attempt)? {
         return Ok(None);
     }
-    let mut positions = Positions::keying(connection, keys.clone())?;
+    let id = ctx.attempt.work_item;
+    let mut positions = Positions::keying(connection, ctx.keys.clone())?;
     let no_hints = SitemapHintPolicy::default();
     let outcome = syndication::read(
         connection,
-        invariants,
-        policy,
+        ctx.invariants,
+        ctx.policy,
         id,
-        syndication::ReadInput { document, options },
-        work,
+        syndication::ReadInput {
+            document,
+            options: ctx.options,
+        },
+        ctx.work,
         |url, label| {
             add(
                 connection,
@@ -514,11 +524,20 @@ pub(crate) enum TrapJudgement {
     Judged(Option<Mark>),
 }
 
-/// Admits the link given as `given` and keyed as `keyed` through the
-/// Frontier as [`admit`] does, entering as `entering` says: the part of a
-/// page's link's admission that needs the Run's state (#2244), its key
-/// made on the task that serves its call. When `trap_judgement` is
-/// [`TrapJudgement::Judged`], the request it adds is marked as `suspected`
+/// A pre-keyed link candidate passed to [`admit_keyed`].
+#[derive(Clone, Copy)]
+pub(crate) struct KeyedLink<'a> {
+    pub(crate) given: &'a str,
+    pub(crate) keyed: &'a Keyed,
+    pub(crate) entering: Entering<'a>,
+    pub(crate) adding: Adding<'a>,
+    pub(crate) trap_judgement: TrapJudgement,
+}
+
+/// Admits the pre-keyed link in `link` through the Frontier as [`admit`] does:
+/// the part of a page's link's admission that needs the Run's state (#2244),
+/// its key made on the task that serves its call. When `link.trap_judgement`
+/// is [`TrapJudgement::Judged`], the request it adds is marked as `suspected`
 /// says its link is suspected a trap, and a request it reaches again,
 /// answered `duplicate`, is told how it was seen (ADR 0035). While an
 /// attempt stages, both are kept in `positions` as decided, for the
@@ -531,10 +550,15 @@ pub(crate) fn admit_keyed(
     connection: &Connection,
     positions: &mut Positions,
     invariants: &Invariants,
-    (given, keyed): (&str, &Keyed),
-    entering: Entering<'_>,
-    (adding, trap_judgement): (Adding<'_>, TrapJudgement),
+    link: KeyedLink<'_>,
 ) -> rusqlite::Result<Enqueued> {
+    let KeyedLink {
+        given,
+        keyed,
+        entering,
+        adding,
+        trap_judgement,
+    } = link;
     let via = match trap_judgement {
         TrapJudgement::Unjudged => Via::Request,
         TrapJudgement::Judged(suspected) => Via::Link(suspected),

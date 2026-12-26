@@ -11,7 +11,7 @@ use goodfetch_collie::executable::output::{ColourFlag, Human};
 use goodfetch_engine::{Dependencies, Engine};
 use serde_json::{Map, Value};
 
-use super::crawl_start::json_object;
+use super::input::json_object;
 
 pub(super) const SET: &str = "set";
 pub(super) const SETTINGS: &str = "settings";

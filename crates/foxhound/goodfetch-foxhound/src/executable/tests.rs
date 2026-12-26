@@ -235,6 +235,60 @@ fn crawl_start_reads_seeds_and_fields_from_files() {
             })
         )
     );
+
+    let batch = asked(
+        Product::Foxhound,
+        &[
+            "batch",
+            "start",
+            "--inputs-file",
+            seeds.to_str().unwrap(),
+            "--fields",
+            fields.to_str().unwrap(),
+            "--field",
+            "title=h1",
+            "--recording",
+            "site.warc",
+        ],
+    )
+    .unwrap()
+    .params_value();
+    let read = asked(
+        Product::Foxhound,
+        &[
+            "crawl",
+            "read",
+            "https://a.test/",
+            "--fields",
+            fields.to_str().unwrap(),
+            "--field",
+            "title=h1",
+            "--recording",
+            "site.warc",
+        ],
+    )
+    .unwrap()
+    .params_value();
+    assert_eq!(
+        batch["inputs"],
+        json!([
+            { "url": "https://b.test/" },
+            { "url": "https://c.test/", "label": "page", "priority": 2 },
+        ])
+    );
+    assert_eq!(batch["extraction"]["formats"], json!({}));
+    assert_eq!(batch["extraction"]["follow"], json!("none"));
+    assert_eq!(
+        batch["extraction"]["fields"],
+        params["extraction"]["fields"]
+    );
+    assert_eq!(read["fields"], params["extraction"]["fields"]);
+    assert!(read.get("formats").is_none());
+    assert_eq!(
+        read["recording"],
+        json!({"mode": "replay", "path": "site.warc"})
+    );
+    assert_eq!(batch["recording"], read["recording"]);
 }
 
 /// A seeds file whose seeds would pass the engine's message limit in
@@ -410,6 +464,24 @@ fn crawl_start_reads_a_declaration_from_a_file() {
             json!([{ "url": "https://a.test/catalog", "label": "listing" }]),
         )
     );
+
+    let fields = folder.path().join("empty.json");
+    std::fs::write(&fields, "{}").unwrap();
+    let both = asked(
+        Product::Foxhound,
+        &[
+            "crawl",
+            "start",
+            "--declaration",
+            declaration_file.to_str().unwrap(),
+            "--fields",
+            fields.to_str().unwrap(),
+        ],
+    )
+    .unwrap()
+    .params_value();
+    assert_eq!(both["declaration"], from_declaration["declaration"]);
+    assert_eq!(both["extraction"], json!({"formats": {"markdown": true}}));
 }
 
 /// Naming `--declaration` alongside `--format`, `--field`, `--fields` or
@@ -730,7 +802,7 @@ fn resolve_recording_path_resolves_relative_and_leaves_empty_and_absolute_untouc
         "recording".to_owned(),
         json!({ "mode": "replay", "path": "fixtures/site.warc" }),
     )]);
-    super::crawl_start::resolve_recording_path(&mut relative);
+    super::input::resolve_recording_path(&mut relative);
     assert_eq!(
         relative["recording"]["path"],
         json!(cwd.join("fixtures/site.warc").to_string_lossy().as_ref())
@@ -740,7 +812,7 @@ fn resolve_recording_path_resolves_relative_and_leaves_empty_and_absolute_untouc
         "recording".to_owned(),
         json!({ "mode": "replay", "path": "" }),
     )]);
-    super::crawl_start::resolve_recording_path(&mut empty);
+    super::input::resolve_recording_path(&mut empty);
     assert_eq!(empty["recording"]["path"], json!(""));
 
     let absolute_path = cwd.join("absolute.warc");
@@ -748,7 +820,7 @@ fn resolve_recording_path_resolves_relative_and_leaves_empty_and_absolute_untouc
         "recording".to_owned(),
         json!({ "mode": "replay", "path": absolute_path.to_string_lossy() }),
     )]);
-    super::crawl_start::resolve_recording_path(&mut absolute);
+    super::input::resolve_recording_path(&mut absolute);
     assert_eq!(
         absolute["recording"]["path"],
         json!(absolute_path.to_string_lossy().as_ref())

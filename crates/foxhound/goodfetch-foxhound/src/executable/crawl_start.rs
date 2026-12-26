@@ -53,10 +53,14 @@ use goodfetch_engine::framing::MAX_MESSAGE_BYTES;
 use goodfetch_engine::{Dependencies, Engine};
 use goodfetch_protocol::catalog::Operation;
 use goodfetch_protocol::foxhound::frontier::{RUN_ADD_SEEDS, SEEDS as SEEDS_NOTIFICATION};
-use goodfetch_protocol::page::FormatsRequest;
 use goodfetch_protocol::run::{Lifecycle, RUN_PROGRESS_READ, RUN_REPORT, RUN_STOP, RunReport};
 use schemars::generate::SchemaSettings;
 use serde_json::{Map, Value, json};
+
+use super::input::{
+    ExtractionFlags, FIELDS, RECORDING, add_recording, extraction_args, input_lines, json_object,
+    recording_arg, resolve_recording_path,
+};
 
 /// `crawl start <url>…`, written by hand in place of `crawl.start`'s
 /// generated command.
@@ -86,9 +90,6 @@ const DATASETS: &str = "datasets";
 /// The param that declares a crawl's Hooks in code.
 const HOOKS: &str = "hooks";
 
-/// The param that names a Response recording (ADR 0105).
-const RECORDING: &str = "recording";
-
 /// How many bytes of the seeds file's seeds `crawl.start` carries at most:
 /// half the engine's message limit, the rest of its params' room.
 const START_SEEDS_BYTES: usize = MAX_MESSAGE_BYTES / 2;
@@ -109,9 +110,6 @@ const CODE_FREE_LABEL: &str = "page";
 const DEFAULT_FORMAT: &str = "markdown";
 
 const URL: &str = "url";
-const FORMAT: &str = "format";
-const FIELD: &str = "field";
-const FIELDS: &str = "fields";
 const LINKS: &str = "links";
 const SEEDS_FILE: &str = "seeds-file";
 
@@ -135,31 +133,11 @@ fn args(command: Command, operation: &Operation) -> Command {
                 .value_parser(declaration)
                 .help("Reads a reviewed CrawlDeclaration as one JSON object in FILE, or from standard input for `-`; naming it with `--format`, `--field`, `--fields` or `--links` is refused with `setting_invalid`"),
         )
-        .arg(
-            Arg::new(FORMAT)
-                .long(FORMAT)
-                .value_name("NAME")
-                .action(ArgAction::Append)
-                .value_parser(PossibleValuesParser::new(
-                    format_names().into_iter().map(PossibleValue::new),
-                ))
-                .help("A format each page's Record holds, as `page.formats` gives it; repeatable; `markdown` when neither a format nor a field is given"),
-        )
-        .arg(
-            Arg::new(FIELD)
-                .long(FIELD)
-                .value_name("NAME=LOCATOR")
-                .action(ArgAction::Append)
-                .value_parser(field)
-                .help("A named field each page's Record holds: the text of the first element a CSS selector, or an XPath expression after `xpath:`, finds; repeatable"),
-        )
-        .arg(
-            Arg::new(FIELDS)
-                .long(FIELDS)
-                .value_name("FILE|-")
-                .value_parser(fields)
-                .help("Reads named fields, each with its locator and its Value transform, as one JSON object by name in FILE, or from standard input for `-`; `--field` beats it"),
-        )
+        .args(extraction_args(
+            "A format each page's Record holds, as `page.formats` gives it; repeatable; `markdown` when neither a format nor a field is given",
+            "A named field each page's Record holds: the text of the first element a CSS selector, or an XPath expression after `xpath:`, finds; repeatable",
+            "Reads named fields, each with its locator and its Value transform, as one JSON object by name in FILE, or from standard input for `-`; `--field` beats it",
+        ))
         .arg(
             Arg::new(LINKS)
                 .long(LINKS)
@@ -173,16 +151,10 @@ fn args(command: Command, operation: &Operation) -> Command {
             Arg::new(SEEDS_FILE)
                 .long(SEEDS_FILE)
                 .value_name("FILE|-")
-                .value_parser(seeds_file)
+                .value_parser(|file: &str| input_lines(file, url_seed))
                 .help("Reads more seeds from FILE, or from standard input for `-`, one per line: a URL, or a seed as JSON"),
         )
-        .arg(
-            Arg::new(RECORDING)
-                .long(RECORDING)
-                .value_name("PATH")
-                .value_parser(recording)
-                .help("Replays a Response recording WARC file at PATH, or takes a Recording JSON object (ADR 0105)"),
-        )
+        .arg(recording_arg())
         .arg(
             Arg::new(FOLLOW)
                 .long(FOLLOW)
@@ -196,19 +168,6 @@ fn args(command: Command, operation: &Operation) -> Command {
                 .requires(FOLLOW)
                 .help("Exits 21 when the Run ended with a Verdict other than `verified`"),
         )
-}
-
-/// The formats `page.formats` takes, by name: the fields of its request.
-pub(super) fn format_names() -> Vec<String> {
-    let mut generator = SchemaSettings::draft2020_12().into_generator();
-    let schema = Value::from(generator.subschema_for::<FormatsRequest>());
-    let definitions = Value::Object(generator.take_definitions(true));
-    resolved(&schema, &definitions)["properties"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .map(|(name, _)| name.clone())
-        .collect()
 }
 
 /// The values `extraction.follow` takes, from `operation`'s params.
@@ -244,131 +203,10 @@ fn choices(schema: &Value, definitions: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Reads `--field`'s `name=locator`: a CSS selector, or one after `css:`,
-/// or an `XPath` expression after `xpath:`, as one named field of the
-/// catalog's JSON form, given by the `text` Value transform.
-pub(super) fn field(text: &str) -> Result<(String, Value), String> {
-    let (name, locator) = text
-        .split_once('=')
-        .ok_or_else(|| "expected `name=locator`, such as `title=h1`".to_owned())?;
-    if name.is_empty() {
-        return Err("a field needs a name before `=`".to_owned());
-    }
-    let (kind, selector) = if let Some(expression) = locator.strip_prefix("xpath:") {
-        ("xpath", expression)
-    } else {
-        ("css", locator.strip_prefix("css:").unwrap_or(locator))
-    };
-    if selector.is_empty() {
-        return Err(format!("the field `{name}` needs a selector after `=`"));
-    }
-    Ok((
-        name.to_owned(),
-        json!({ "locator": { "kind": kind, "selector": selector } }),
-    ))
-}
-
-/// Reads one JSON object from the file `source` names, or from standard
-/// input for `-`.
-pub(super) fn json_object(source: &str, expected: &str) -> Result<Map<String, Value>, String> {
-    match serde_json::from_str(&read(source)?) {
-        Ok(Value::Object(object)) => Ok(object),
-        _ => Err(expected.to_owned()),
-    }
-}
-
 /// Reads `--declaration`'s `CrawlDeclaration` JSON object from the file
 /// `source` names, or from standard input for `-`.
 fn declaration(source: &str) -> Result<Map<String, Value>, String> {
     json_object(source, "expected a JSON object holding a CrawlDeclaration")
-}
-
-/// Reads `--fields`' JSON object of named fields from the file `source`
-/// names, or from standard input for `-`.
-pub(super) fn fields(source: &str) -> Result<Map<String, Value>, String> {
-    json_object(
-        source,
-        "expected a JSON object of named fields, each with its `locator`",
-    )
-}
-
-/// Reads `--seeds-file`'s seeds from the file `source` names, or from
-/// standard input for `-`: one per line, a line holding a JSON object a
-/// seed as it is, any other a URL; a blank line passed over.
-fn seeds_file(source: &str) -> Result<Vec<Value>, String> {
-    Ok(read(source)?
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(|line| match serde_json::from_str(line) {
-            Ok(Value::Object(seed)) => Value::Object(seed),
-            _ => url_seed(line),
-        })
-        .collect())
-}
-
-pub(super) fn read_source(source: &str) -> Result<String, String> {
-    read(source)
-}
-
-/// The text of the file `source` names, or of standard input for `-`,
-/// read while clap reads the command line, before any engine starts.
-fn read(source: &str) -> Result<String, String> {
-    if source == "-" {
-        let mut text = String::new();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "a flag reads standard input while clap reads the command line, before any engine or transport starts"
-        )]
-        std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
-            .map_err(|error| format!("standard input does not read: {error}"))?;
-        return Ok(text);
-    }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the file is read while clap reads the command line, before any runtime starts"
-    )]
-    std::fs::read_to_string(source).map_err(|error| format!("`{source}` does not read: {error}"))
-}
-
-/// Reads `--recording`: a JSON object as the catalog's `Recording` value, or
-/// any other non-empty text as the path of a Response recording WARC file to
-/// replay (ADR 0105).
-pub(super) fn recording(source: &str) -> Result<Value, String> {
-    let trimmed = source.trim();
-    if trimmed.is_empty() {
-        return Err("`--recording` needs a WARC path or a Recording JSON object".to_owned());
-    }
-    if trimmed.starts_with('{') {
-        return match serde_json::from_str::<Value>(trimmed) {
-            Ok(Value::Object(object)) => Ok(Value::Object(object)),
-            Ok(_) => Err("`--recording` JSON must be an object".to_owned()),
-            Err(error) => Err(format!("`--recording` is not valid JSON: {error}")),
-        };
-    }
-    Ok(json!({ "mode": "replay", "path": source }))
-}
-
-/// Resolves a relative `recording.path` against the caller's working directory
-/// so a Daemon (whose working directory is the Goodfetch home) opens the file
-/// the command line named (ADR 0105).
-pub(super) fn resolve_recording_path(params: &mut Map<String, Value>) {
-    let Some(path) = params
-        .get_mut(RECORDING)
-        .and_then(Value::as_object_mut)
-        .and_then(|recording| recording.get_mut("path"))
-    else {
-        return;
-    };
-    let Some(raw) = path.as_str() else {
-        return;
-    };
-    if !raw.is_empty()
-        && std::path::Path::new(raw).is_relative()
-        && let Ok(cwd) = std::env::current_dir()
-    {
-        *path = Value::from(cwd.join(raw).to_string_lossy().into_owned());
-    }
 }
 
 /// The seed of the code-free crawl's Label for `url`.
@@ -458,48 +296,29 @@ impl Flags {
         {
             seeds = declared_seeds;
         }
-        let has_extraction = matches.get_one::<Map<String, Value>>(FIELDS).is_some()
-            || matches.get_many::<(String, Value)>(FIELD).is_some()
-            || matches.get_many::<String>(FORMAT).is_some()
-            || matches.get_one::<String>(LINKS).is_some();
         params.insert(SEEDS.to_owned(), Value::Array(seeds));
-        if declaration.is_none() || has_extraction {
-            let mut named = matches
-                .get_one::<Map<String, Value>>(FIELDS)
-                .cloned()
-                .unwrap_or_default();
-            for (name, field) in matches
-                .get_many::<(String, Value)>(FIELD)
-                .into_iter()
-                .flatten()
-            {
-                named.insert(name.clone(), field.clone());
+        let links = matches.get_one::<String>(LINKS);
+        let mut extraction = ExtractionFlags::read(matches);
+        // Even an empty fields file counts as an explicit extraction alongside a declaration.
+        if declaration.is_none()
+            || links.is_some()
+            || matches.contains_id(FIELDS)
+            || !extraction.is_empty()
+        {
+            if extraction.is_empty() {
+                extraction
+                    .formats
+                    .insert(DEFAULT_FORMAT.to_owned(), Value::Bool(true));
             }
-            let mut formats: Map<String, Value> = matches
-                .get_many::<String>(FORMAT)
-                .into_iter()
-                .flatten()
-                .map(|format| (format.clone(), Value::Bool(true)))
-                .collect();
-            if formats.is_empty() && named.is_empty() {
-                formats.insert(DEFAULT_FORMAT.to_owned(), Value::Bool(true));
-            }
-            let mut extraction = Map::new();
-            extraction.insert("formats".to_owned(), Value::Object(formats));
-            if let Some(links) = matches.get_one::<String>(LINKS) {
-                extraction.insert("follow".to_owned(), Value::from(links.as_str()));
-            }
-            if !named.is_empty() {
-                extraction.insert("fields".to_owned(), Value::Object(named));
-            }
-            params.insert(EXTRACTION.to_owned(), Value::Object(extraction));
+            params.insert(
+                EXTRACTION.to_owned(),
+                extraction.into_crawl(links.map(String::as_str)),
+            );
         }
         if let Some(declaration) = declaration {
             params.insert(DECLARATION.to_owned(), Value::Object(declaration));
         }
-        if let Some(recording) = matches.get_one::<Value>(RECORDING) {
-            params.insert(RECORDING.to_owned(), recording.clone());
-        }
+        add_recording(matches, params);
         Self {
             follow: matches.get_flag(FOLLOW),
             require_verified: matches.get_flag(REQUIRE_VERIFIED),
@@ -684,48 +503,6 @@ fn ended(report: Value, require_verified: bool, json: bool, human: &Human) -> Ex
         );
     }
     ExitCode::from(exit_codes::of_report(&report, require_verified))
-}
-
-/// Appends the shared code-free extraction (`--format`, `--field`, `--fields`)
-/// and `--recording` flags used by `read` and `batch start`.
-pub(super) fn add_extraction_and_recording_args(
-    command: Command,
-    format_help: &'static str,
-    field_help: &'static str,
-) -> Command {
-    command
-        .arg(
-            Arg::new(FORMAT)
-                .long(FORMAT)
-                .value_name("NAME")
-                .action(ArgAction::Append)
-                .value_parser(PossibleValuesParser::new(
-                    format_names().into_iter().map(PossibleValue::new),
-                ))
-                .help(format_help),
-        )
-        .arg(
-            Arg::new(FIELD)
-                .long(FIELD)
-                .value_name("NAME=LOCATOR")
-                .action(ArgAction::Append)
-                .value_parser(field)
-                .help(field_help),
-        )
-        .arg(
-            Arg::new(FIELDS)
-                .long(FIELDS)
-                .value_name("FILE|-")
-                .value_parser(fields)
-                .help("Reads named fields as one JSON object by name from FILE or `-`; `--field` overrides matching keys"),
-        )
-        .arg(
-            Arg::new(RECORDING)
-                .long(RECORDING)
-                .value_name("PATH")
-                .value_parser(recording)
-                .help("Replays a Response recording WARC file at PATH, or takes a Recording JSON object (ADR 0105)"),
-        )
 }
 
 /// The call of `operation`, a Run's read or its stop, with `params`.

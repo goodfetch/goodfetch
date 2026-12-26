@@ -20,7 +20,10 @@ use goodfetch_protocol::catalog::Operation;
 use goodfetch_protocol::foxhound::read::CRAWL_READ;
 use serde_json::{Map, Value};
 
-use super::crawl_start::{add_extraction_and_recording_args, resolve_recording_path};
+use super::input::{
+    ExtractionFlags, RECORDING, add_extraction_and_recording_args, add_recording,
+    resolve_recording_path,
+};
 use super::standalone::{add_standalone_flags, fill_settings, make_standalone_call};
 
 /// `crawl read <url>`, written by hand in place of `crawl.read`'s generated
@@ -42,13 +45,9 @@ pub(super) const STANDALONE: StandaloneCommand = StandaloneCommand {
 
 const NAME: &str = "read";
 const ABOUT: &str = "Reads one URL directly without following links, printing raw Markdown to stdout or structured JSON under `--json`";
-const REPLACES: &[&str] = &["url", "formats", "fields", "recording"];
+const REPLACES: &[&str] = &["url", "formats", "fields", RECORDING];
 
 const URL: &str = "url";
-const FORMAT: &str = "format";
-const FIELD: &str = "field";
-const FIELDS: &str = "fields";
-const RECORDING: &str = "recording";
 const RUN_ID: &str = "run-id";
 const TAG: &str = "tag";
 
@@ -95,30 +94,14 @@ fn fill_common_params(matches: &ArgMatches, params: &mut Map<String, Value>) {
     if let Some(url) = matches.get_one::<String>(URL) {
         params.insert(URL.to_owned(), Value::String(url.clone()));
     }
-    let mut formats = Map::new();
-    for name in matches.get_many::<String>(FORMAT).into_iter().flatten() {
-        formats.insert(name.clone(), Value::Bool(true));
-    }
+    let ExtractionFlags { formats, fields } = ExtractionFlags::read(matches);
     if !formats.is_empty() {
         params.insert("formats".to_owned(), Value::Object(formats));
     }
-    let mut named = matches
-        .get_one::<Map<String, Value>>(FIELDS)
-        .cloned()
-        .unwrap_or_default();
-    for (name, spec) in matches
-        .get_many::<(String, Value)>(FIELD)
-        .into_iter()
-        .flatten()
-    {
-        named.insert(name.clone(), spec.clone());
+    if !fields.is_empty() {
+        params.insert("fields".to_owned(), Value::Object(fields));
     }
-    if !named.is_empty() {
-        params.insert("fields".to_owned(), Value::Object(named));
-    }
-    if let Some(rec) = matches.get_one::<Value>(RECORDING) {
-        params.insert(RECORDING.to_owned(), rec.clone());
-    }
+    add_recording(matches, params);
 }
 
 fn read_own(matches: &ArgMatches, params: &mut Map<String, Value>) -> Box<dyn OwnCall> {

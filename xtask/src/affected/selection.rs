@@ -426,6 +426,9 @@ fn products(paths: &[RepoPath]) -> Products {
 struct Changed<'a> {
     jobs: BTreeSet<Job>,
     crates: BTreeSet<String>,
+    /// `crates` and every crate whose build (normal or build dependencies, not
+    /// dev-dependencies) transitively depends on one of them.
+    built: BTreeSet<String>,
     /// The crates whose tests alone change: a path of their `tests/`
     /// folder, which no build reads, or an executable their tests run
     /// (`runs`), so it reaches no dependant, no executable and no bench
@@ -476,6 +479,7 @@ fn changed<'a>(workspace: &'a Workspace, paths: &[RepoPath], products: Products)
     let mut changed = Changed {
         jobs: BTreeSet::new(),
         crates: BTreeSet::new(),
+        built: BTreeSet::new(),
         tested: BTreeSet::new(),
         packages: Vec::new(),
         file_changed_packages: Vec::new(),
@@ -576,6 +580,7 @@ fn changed<'a>(workspace: &'a Workspace, paths: &[RepoPath], products: Products)
         .filter(|package| runs_a_built_executable(&package.runs))
         .collect();
     changed.packages.extend(executable_packages);
+    changed.built = built;
     changed
 }
 
@@ -694,27 +699,37 @@ pub(crate) fn select(workspace: &Workspace, paths: &[RepoPath], parts: &ChangedP
     let (vitest_packages, pytest_packages) = select_packages(workspace, &mut changed);
     let Changed {
         mut jobs,
-        crates: changed_crates,
+        built,
         tested,
         everything,
         ..
     } = changed;
 
     let members: Vec<&Crate> = workspace.crates.iter().collect();
-    let built = with_dependants(
-        &members,
-        &changed_crates,
-        |krate| &krate.name,
-        |krate| &krate.dependencies,
-    );
-    // The crates whose tests alone change join those whose build does, for
-    // their tests only: their bench targets stay out.
-    let reached: Vec<&Crate> = members
+    // Cargo dev-dependencies are non-transitive: a crate's tests and benches
+    // compile its own dev-dependencies (and their transitive normal/build
+    // dependencies), never a dependency's dev-dependencies. `built` already
+    // holds the transitive normal/build (`built_from`) closure of
+    // `changed.crates`, so add 1-hop dev-dependants without walking *their*
+    // downstream dependants.
+    let compiled: Vec<&Crate> = members
         .iter()
         .copied()
         .filter(|krate| {
-            tested.contains(&krate.name) || built.iter().any(|other| other.name == krate.name)
+            built.contains(&krate.name)
+                || krate
+                    .dependencies
+                    .iter()
+                    .any(|dependency| built.contains(dependency))
         })
+        .collect();
+    let compiled_names = names(&compiled);
+    // The crates whose tests alone change join those whose build or
+    // dev-dependencies do, for their tests only: their bench targets stay out.
+    let reached: Vec<&Crate> = members
+        .iter()
+        .copied()
+        .filter(|krate| tested.contains(&krate.name) || compiled_names.contains(&krate.name))
         .collect();
     let vitest_t2_tiers = select_vitest_t2_tiers(&vitest_packages, paths, everything);
     let t2_playwright =
@@ -743,7 +758,7 @@ pub(crate) fn select(workspace: &Workspace, paths: &[RepoPath], parts: &ChangedP
     if !sinks.is_empty() {
         jobs.insert(Job::Sinks);
     }
-    let bench_targets = select_bench_targets(&members, &built, paths);
+    let bench_targets = select_bench_targets(&members, &compiled, paths);
     // `xtask counts`, in the perf job, holds the counted rows to the
     // register's limits, so a changed register is counted at once; a
     // change to another part of TESTING.md is not one to the register.
@@ -801,7 +816,7 @@ pub(crate) fn select(workspace: &Workspace, paths: &[RepoPath], parts: &ChangedP
 
 fn select_bench_targets(
     members: &[&Crate],
-    built: &[&Crate],
+    compiled: &[&Crate],
     paths: &[RepoPath],
 ) -> BTreeSet<String> {
     // A changed ceiling is checked at once, on the crates it reads.
@@ -814,7 +829,7 @@ fn select_bench_targets(
     let reference_moved = paths
         .iter()
         .any(|path| path.as_str() == perf::REFERENCE_FILE);
-    built
+    compiled
         .iter()
         .copied()
         .chain(
@@ -1075,6 +1090,207 @@ mod t2_docker_sinks_tests {
         assert!(
             real_selection.runs_docker_sinks_in_t2(),
             "real edits under crates/foxhound/goodfetch-sink/ must still trigger t2_docker_sinks:\n{real_selection}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::{Job, Selection, select};
+    use crate::affected::RepoPath;
+    use crate::affected::parts::ChangedParts;
+    use crate::affected::workspace::{Crate, Ecosystem, Kennel, Package, Workspace};
+
+    fn names(items: &[&str]) -> BTreeSet<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    fn crate_with(
+        name: &str,
+        folder: &str,
+        normal_or_build: &[&str],
+        dev_only: &[&str],
+        benches: &[&str],
+    ) -> Crate {
+        let mut dependencies = names(normal_or_build);
+        dependencies.extend(names(dev_only));
+        Crate {
+            name: name.to_owned(),
+            folder: RepoPath::new(folder),
+            dependencies,
+            built_from: names(normal_or_build),
+            build_dependencies: BTreeSet::new(),
+            benches: names(benches),
+            examples: BTreeSet::new(),
+            executable: false,
+            proc_macro: false,
+            build_scripts: BTreeSet::new(),
+            runs: BTreeSet::new(),
+            reads: BTreeSet::new(),
+        }
+    }
+
+    fn value(selection: &Selection, key: &str) -> Option<String> {
+        let rendered = selection.to_string();
+        let prefix = format!("{key}=");
+        rendered
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .map(str::to_owned)
+    }
+
+    #[test]
+    fn dev_dependency_reaches_direct_dev_dependants_and_their_benches_only() {
+        let mut direct_consumer = crate_with(
+            "direct-consumer",
+            "crates/direct-consumer",
+            &["mid"],
+            &["dev-helper"],
+            &[],
+        );
+        direct_consumer.executable = true;
+
+        let mut runner_crate = crate_with("runner-crate", "crates/runner-crate", &[], &[], &[]);
+        runner_crate.runs = names(&["direct-consumer"]);
+
+        let ws = Workspace {
+            crates: vec![
+                crate_with("dev-helper", "crates/dev-helper", &[], &[], &[]),
+                crate_with("mid", "crates/mid", &[], &["dev-helper"], &["mid_bench"]),
+                crate_with(
+                    "downstream-normal",
+                    "crates/downstream-normal",
+                    &["mid"],
+                    &[],
+                    &["downstream_bench"],
+                ),
+                crate_with(
+                    "downstream-dev",
+                    "crates/downstream-dev",
+                    &[],
+                    &["mid"],
+                    &["downstream_dev_bench"],
+                ),
+                direct_consumer,
+                crate_with(
+                    "consumer-of-direct",
+                    "crates/consumer-of-direct",
+                    &["direct-consumer"],
+                    &[],
+                    &[],
+                ),
+                runner_crate,
+            ],
+            packages: vec![Package {
+                ecosystem: Ecosystem::TypeScript,
+                name: "@goodfetch/runner-pkg".to_owned(),
+                folder: RepoPath::new("packages/runner-pkg"),
+                dependencies: BTreeSet::new(),
+                runtime_dependencies: BTreeSet::new(),
+                runs: names(&["direct-consumer"]),
+                loaded_by_every_run: false,
+            }],
+            visual_tests: Vec::new(),
+            models: Vec::new(),
+            miri_crates: BTreeSet::new(),
+            loom_crates: BTreeSet::new(),
+            kennel: Kennel {
+                dependencies: names(&["mid"]),
+                runs: names(&["direct-consumer"]),
+            },
+        };
+
+        let selection = select(
+            &ws,
+            &[RepoPath::new("crates/dev-helper/src/lib.rs")],
+            &ChangedParts::default(),
+        );
+
+        assert_eq!(
+            value(&selection, "crates").as_deref(),
+            Some("dev-helper direct-consumer mid"),
+            "dev-dep change must reach only direct dev-dependants:\n{selection}"
+        );
+        assert_eq!(
+            value(&selection, "bench-targets").as_deref(),
+            Some("mid/mid_bench"),
+            "direct dev-dependants' benches compile dev-deps, transitive dependants' do not:\n{selection}"
+        );
+        assert_eq!(
+            value(&selection, "vitest-packages").as_deref(),
+            Some(""),
+            "dev-dep change must not trigger packages running a dev-dependant executable:\n{selection}"
+        );
+        assert!(
+            !selection.selects(Job::Kennel),
+            "dev-dep change must not propagate into Kennel:\n{selection}"
+        );
+    }
+
+    #[test]
+    fn normal_and_build_dependencies_propagate_transitively_into_one_hop_dev_dependants() {
+        let mut build_dep_user = crate_with(
+            "build-dep-user",
+            "crates/build-dep-user",
+            &["base-lib"],
+            &[],
+            &["build_user_bench"],
+        );
+        build_dep_user.build_dependencies = names(&["base-lib"]);
+
+        let ws = Workspace {
+            crates: vec![
+                crate_with("base-lib", "crates/base-lib", &[], &[], &[]),
+                build_dep_user,
+                crate_with(
+                    "normal-user",
+                    "crates/normal-user",
+                    &["build-dep-user"],
+                    &[],
+                    &["normal_user_bench"],
+                ),
+                crate_with(
+                    "dev-of-normal",
+                    "crates/dev-of-normal",
+                    &[],
+                    &["normal-user"],
+                    &["dev_of_normal_bench"],
+                ),
+                crate_with(
+                    "downstream-of-dev",
+                    "crates/downstream-of-dev",
+                    &["dev-of-normal"],
+                    &[],
+                    &["downstream_of_dev_bench"],
+                ),
+            ],
+            packages: Vec::new(),
+            visual_tests: Vec::new(),
+            models: Vec::new(),
+            miri_crates: BTreeSet::new(),
+            loom_crates: BTreeSet::new(),
+            kennel: Kennel::default(),
+        };
+
+        let selection = select(
+            &ws,
+            &[RepoPath::new("crates/base-lib/src/lib.rs")],
+            &ChangedParts::default(),
+        );
+
+        assert_eq!(
+            value(&selection, "crates").as_deref(),
+            Some("base-lib build-dep-user dev-of-normal normal-user"),
+            "normal/build deps must propagate transitively and reach 1-hop dev-dependants only:\n{selection}"
+        );
+        assert_eq!(
+            value(&selection, "bench-targets").as_deref(),
+            Some(
+                "build-dep-user/build_user_bench dev-of-normal/dev_of_normal_bench normal-user/normal_user_bench"
+            ),
+            "benches of transitive built crates and their 1-hop dev-dependants must be selected:\n{selection}"
         );
     }
 }

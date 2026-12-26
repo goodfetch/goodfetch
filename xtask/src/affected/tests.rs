@@ -761,7 +761,7 @@ fn changed_crate_selects_its_and_its_dependants_bench_targets(
 
 #[rstest]
 #[case::crate_and_its_dependants(&["crates/foxhound/sinks/goodfetch-sink-shared/src/lib.rs"], "goodfetch-sink-kafka goodfetch-sink-s3 goodfetch-sink-shared")]
-#[case::dev_dependency_reaches_its_dependants(&["crates/goodfetch-test-support/src/lib.rs"], "goodfetch-collie goodfetch-conformance goodfetch-engine goodfetch-foxhound goodfetch-frontier goodfetch-proving-ground goodfetch-test-support")]
+#[case::dev_dependency_reaches_its_dependants(&["crates/goodfetch-test-support/src/lib.rs"], "goodfetch-conformance goodfetch-engine goodfetch-proving-ground goodfetch-test-support")]
 #[case::no_crate(&["sdks/typescript/collie/src/index.ts"], "")]
 // Its tests run the Proving ground's executable through the test tool manifest.
 #[case::executable_reaches_the_crates_whose_tests_run_it(&["proving-ground/src/oracle.rs"], "goodfetch-conformance goodfetch-proving-ground")]

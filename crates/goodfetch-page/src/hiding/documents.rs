@@ -185,6 +185,23 @@ impl Documents {
         self.write(key)
     }
 
+    /// Appends a single consent-part rule (such as a Wall-allowance overlay
+    /// hide, ADR 0052) to `key`'s document without discarding existing consent
+    /// rules; the write it needs, as [`Self::set`] answers it.
+    pub(super) fn append_consent(&mut self, key: &Key, rule: String) -> Option<Write> {
+        let document = self.by_key.entry(key.clone()).or_default();
+        if document.consent.is_empty() {
+            document.consent = rule;
+        } else if !document.consent.contains(&rule) {
+            document.consent.push('\n');
+            document.consent.push_str(&rule);
+        }
+        if self.lifted.as_ref().is_some_and(|lifted| lifted != key) {
+            return None;
+        }
+        self.write(key)
+    }
+
     /// Records that the Consent prompt runner detected a prompt on `key`'s
     /// document (optionally pinned to `loader`), keeping live hiding held past
     /// the 5 s cosmetic fallback timer until [`Self::release`] settles the

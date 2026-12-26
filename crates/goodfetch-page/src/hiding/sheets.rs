@@ -90,6 +90,9 @@ enum Change {
         text: String,
         order: Option<u64>,
     },
+    /// Appends a single consent-part hiding rule (Wall allowance, ADR 0052)
+    /// without discarding existing consent rules.
+    AppendConsent { key: Key, rule: String },
     /// Starts live hiding in a document once the runner's first pass settled;
     /// with a loader, only in that load's document.
     Release { key: Key, loader: Option<String> },
@@ -259,6 +262,26 @@ impl Sheets {
             Outcome::Consent(consent) => consent,
             Outcome::Restored(_) | Outcome::Unit => ConsentSheetOutcome::Stale,
         })
+    }
+
+    /// Appends a single consent-part hiding rule to `frame`'s document on
+    /// `session` (used when reading past a Consent wall under `wall.domains`,
+    /// ADR 0052) without discarding existing consent rules.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::set`].
+    pub(crate) async fn append_consent(
+        &self,
+        (session, frame): (&TargetSession, &FrameId),
+        rule: String,
+    ) -> Result<(), NotTaken> {
+        self.queue(Change::AppendConsent {
+            key: (session.clone(), frame.clone()),
+            rule,
+        })
+        .await
+        .map(|_| ())
     }
 
     /// Sets `part` of the sheet of `frame`'s document on the page's own target
@@ -445,6 +468,13 @@ impl Sender {
                     }),
                 }
             }
+            Change::AppendConsent { key, rule } => {
+                let write = self.documents().append_consent(&key, rule);
+                if let Some(write) = write {
+                    self.send(write).await?;
+                }
+                Ok(Outcome::Unit)
+            }
             Change::Release { key, loader } => {
                 let write = self.documents().release(&key, loader.as_deref());
                 if let Some(write) = write {
@@ -471,36 +501,39 @@ impl Sender {
                 self.send_each(writes).await?;
                 Ok(Outcome::Unit)
             }
-            Change::Restore => {
-                let planned: Vec<(Write, String, Option<u64>)> = {
-                    let mut documents = self.documents();
-                    let writes = documents.restore();
-                    writes
-                        .into_iter()
-                        .map(|write| {
-                            let effective = documents.effective_consent_text(&write.key);
-                            let order = documents.consent_order(&write.key);
-                            (write, effective, order)
-                        })
-                        .collect()
-                };
-                let mut restored = Vec::new();
-                for (write, effective_consent, order) in planned {
-                    let (session, frame_id) = write.key.clone();
-                    let loader = write.loader.clone();
-                    if self.send(write).await.is_ok() {
-                        restored.push(RestoredConsent {
-                            session,
-                            frame_id,
-                            loader,
-                            effective_consent,
-                            order,
-                        });
-                    }
-                }
-                Ok(Outcome::Restored(restored))
+            Change::Restore => Ok(Outcome::Restored(self.apply_restore().await)),
+        }
+    }
+
+    /// Restores every sheet lifted during a cross-frame click over CDP.
+    async fn apply_restore(&self) -> Vec<RestoredConsent> {
+        let planned: Vec<(Write, String, Option<u64>)> = {
+            let mut documents = self.documents();
+            let writes = documents.restore();
+            writes
+                .into_iter()
+                .map(|write| {
+                    let effective = documents.effective_consent_text(&write.key);
+                    let order = documents.consent_order(&write.key);
+                    (write, effective, order)
+                })
+                .collect()
+        };
+        let mut restored = Vec::new();
+        for (write, effective_consent, order) in planned {
+            let (session, frame_id) = write.key.clone();
+            let loader = write.loader.clone();
+            if self.send(write).await.is_ok() {
+                restored.push(RestoredConsent {
+                    session,
+                    frame_id,
+                    loader,
+                    effective_consent,
+                    order,
+                });
             }
         }
+        restored
     }
 
     /// Sends each of `writes`, whatever the others did.

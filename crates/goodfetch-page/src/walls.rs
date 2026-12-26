@@ -45,7 +45,7 @@ const BLOCK_MARKERS_READ: &str = include_str!("walls/markers.js");
 
 /// Isolated-world snippet that hides a matched covering overlay and lifts any
 /// `overflow: hidden` scroll lock the Wall left (ADR 0052).
-const UNLOCK_WALL: &str = r"(selector) => {
+pub(crate) const UNLOCK_WALL: &str = r"(selector) => {
   if (selector) {
     for (const el of document.querySelectorAll(selector)) {
       el.style.setProperty('display', 'none', 'important');

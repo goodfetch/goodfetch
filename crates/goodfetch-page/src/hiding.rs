@@ -1382,4 +1382,228 @@ mod tests {
             });
         });
     }
+
+    /// Guard lift on a consent-runner hiding rule affects ONLY the matching
+    /// rule on the current document, resets on reload (`navigated`), retains
+    /// `runner_hidden` extraction exclusion, records `live_hiding_lifted` with
+    /// `list: "consent"`, and grants zero consent/Wall permissions (#4925).
+    #[test]
+    fn consent_guard_lift_is_per_rule_per_document_retains_extraction_and_grants_no_permission() {
+        let env = TestEnv::new();
+        runtime().block_on(async {
+            let (live, run_served) = LiveRun::start(&env).await;
+            let (driver, mut played, page_served) = played_page();
+            let run_id = live.run.identity.id().clone();
+
+            let ((), (), ()) = tokio::join!(run_served, page_served, async move {
+                let sheets = Arc::new(Sheets::new(&driver, &live.run.identity));
+                sheets.styled_main();
+                let hiding = Hiding::new(None, Arc::clone(&sheets));
+                let page_id = PageId("page-guard-lift".to_owned());
+                let session_id = SessionId("session-guard-lift".to_owned());
+
+                // 1. Navigate to loader-1 and apply two consent hiding rules.
+                sheets.navigated_in_page(driver.main_frame(), "loader-1");
+                let both_rules =
+                    "#notice-a { display: none !important; }\n#notice-b { display: none !important; }";
+                let mut written_texts = Vec::new();
+                {
+                    let set_fut = sheets.set_in_page(
+                        driver.main_frame(),
+                        super::Part::Consent,
+                        both_rules.to_owned(),
+                        None,
+                    );
+                    tokio::pin!(set_fut);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            res = &mut set_fut => {
+                                res.expect("initial consent sheet succeeds");
+                                break;
+                            }
+                            cmd = played.command() => {
+                                match cmd["method"].as_str() {
+                                    Some("CSS.createStyleSheet") => {
+                                        played
+                                            .send(&[replay::answer(&cmd, json!({ "styleSheetId": "s-1" }))])
+                                            .await;
+                                    }
+                                    Some("CSS.setStyleSheetText") => {
+                                        written_texts.push(
+                                            cmd["params"]["text"].as_str().unwrap_or_default().to_owned(),
+                                        );
+                                        played.send(&[replay::answer(&cmd, json!({}))]).await;
+                                    }
+                                    other => panic!("unexpected CDP command: {other:?}"),
+                                }
+                            }
+                        }
+                    }
+                }
+                assert_eq!(sheets.runner_applied(), vec!["#notice-a", "#notice-b"]);
+                assert_eq!(hiding.runner_hidden(), vec!["#notice-a", "#notice-b"]);
+                assert_eq!(written_texts, vec![both_rules]);
+
+                // 2. Guard lifts ONLY `#notice-a` on `loader-1`.
+                let (mut order, _asks) = GestureOrder::new();
+                let (tx, rx) = oneshot::channel();
+                order.ask(tx);
+                let granted = rx.await.expect("gesture turn granted");
+                let mut turn = Turn::granted(
+                    CdpPage::of(&driver),
+                    driver.worlds().clone(),
+                    "locator.click",
+                    granted,
+                );
+                let hidden = hiding.hidden(&live.run.trace, (&page_id, &session_id));
+                {
+                    let lift_fut = hidden.lift(
+                        &mut turn,
+                        LocatorRef::plain("#notice-a"),
+                        goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE,
+                        Form::Rust,
+                        "locator.click",
+                    );
+                    tokio::pin!(lift_fut);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            res = &mut lift_fut => {
+                                assert!(matches!(res, Ok(true)));
+                                break;
+                            }
+                            cmd = played.command() => {
+                                match cmd["method"].as_str() {
+                                    Some("Page.createIsolatedWorld") => {
+                                        played
+                                            .send(&[replay::answer(&cmd, json!({ "executionContextId": 1 }))])
+                                            .await;
+                                    }
+                                    Some("Runtime.callFunctionOn") => {
+                                        played
+                                            .send(&[replay::answer(
+                                                &cmd,
+                                                json!({ "result": { "type": "object", "value": ["#notice-a"] } }),
+                                            )])
+                                            .await;
+                                    }
+                                    Some("CSS.setStyleSheetText") => {
+                                        written_texts.push(
+                                            cmd["params"]["text"].as_str().unwrap_or_default().to_owned(),
+                                        );
+                                        played.send(&[replay::answer(&cmd, json!({}))]).await;
+                                    }
+                                    other => panic!("unexpected CDP command during lift: {other:?}"),
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // After lift on loader-1: `#notice-a` is lifted from live sheet,
+                // `#notice-b` stays hidden, extraction exclusion retains BOTH.
+                assert_eq!(sheets.runner_applied(), vec!["#notice-b"]);
+                assert_eq!(hiding.runner_hidden(), vec!["#notice-a", "#notice-b"]);
+                assert_eq!(
+                    written_texts.last().map(String::as_str),
+                    Some("#notice-b { display: none !important; }")
+                );
+
+                // Re-writing the same runner rules on `loader-1` keeps `#notice-a` lifted (no CDP write).
+                sheets
+                    .set_in_page(
+                        driver.main_frame(),
+                        super::Part::Consent,
+                        both_rules.to_owned(),
+                        None,
+                    )
+                    .await
+                    .expect("no-op rewrite succeeds");
+                assert_eq!(sheets.runner_applied(), vec!["#notice-b"]);
+                assert_eq!(written_texts.len(), 2);
+
+                // Guard lift grants ZERO consent/Wall permission in Audit log.
+                let audit_entries = live.run.engine.audit().export().unwrap();
+                assert!(
+                    !audit_entries.iter().any(|entry| {
+                        entry.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name
+                            || entry.entry.kind
+                                == goodfetch_protocol::needs_you::WALL_ALLOWANCE_USED.name
+                    }),
+                    "Guard lift must grant no consent or wall permission: {audit_entries:?}"
+                );
+
+                // 3. Reload to `loader-2`: lift resets so `#notice-a` is hidden again.
+                sheets.navigated_in_page(driver.main_frame(), "loader-2");
+                {
+                    let reload_fut = sheets.set_in_page(
+                        driver.main_frame(),
+                        super::Part::Consent,
+                        both_rules.to_owned(),
+                        None,
+                    );
+                    tokio::pin!(reload_fut);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            res = &mut reload_fut => {
+                                res.expect("reloaded consent sheet succeeds");
+                                break;
+                            }
+                            cmd = played.command() => {
+                                match cmd["method"].as_str() {
+                                    Some("CSS.createStyleSheet") => {
+                                        played
+                                            .send(&[replay::answer(&cmd, json!({ "styleSheetId": "s-2" }))])
+                                            .await;
+                                    }
+                                    Some("CSS.setStyleSheetText") => {
+                                        written_texts.push(
+                                            cmd["params"]["text"].as_str().unwrap_or_default().to_owned(),
+                                        );
+                                        played.send(&[replay::answer(&cmd, json!({}))]).await;
+                                    }
+                                    other => panic!("unexpected CDP command on reload: {other:?}"),
+                                }
+                            }
+                        }
+                    }
+                }
+                assert_eq!(sheets.runner_applied(), vec!["#notice-a", "#notice-b"]);
+                assert_eq!(hiding.runner_hidden(), vec!["#notice-a", "#notice-b"]);
+                assert_eq!(written_texts.last().map(String::as_str), Some(both_rules));
+
+                drop((turn, order, hiding, sheets, driver, played, live));
+            });
+
+            // Provenance recorded `live_hiding_lifted` with `list: "consent"`.
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test fixture reads provenance.jsonl after run finishes"
+            )]
+            let text = std::fs::read_to_string(
+                goodfetch_test_client::HomeLayout::of(env.home())
+                    .run_folder(run_id.as_str())
+                    .join("trace")
+                    .join("provenance.jsonl"),
+            )
+            .expect("provenance.jsonl written");
+            let entries: Vec<Value> = text
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| serde_json::from_str(line).expect("valid provenance json"))
+                .collect();
+            assert!(
+                entries.iter().any(|entry| {
+                    entry["action"] == "live_hiding_lifted"
+                        && entry["list"] == "consent"
+                        && entry["rule"] == "#notice-a"
+                        && entry["operation"] == "locator.click"
+                        && entry["target"] == "#notice-a"
+                }),
+                "expected consent live_hiding_lifted provenance entry: {entries:?}"
+            );
+        });
+    }
 }

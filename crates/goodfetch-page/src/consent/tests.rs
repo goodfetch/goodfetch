@@ -102,6 +102,7 @@ struct Harness {
     sheets: Arc<Sheets>,
     accepted_consent: Arc<Mutex<ConsentAcceptedState>>,
     source_persisted: Arc<crate::sync::Mutex<usize>>,
+    wall_cache_tags: Arc<crate::sync::Mutex<Vec<String>>>,
     played: Played,
     engine: Served,
     connection: Served,
@@ -147,6 +148,8 @@ impl Harness {
         let accepted_consent = Arc::new(Mutex::new(ConsentAcceptedState::default()));
         let source_persisted = Arc::new(crate::sync::Mutex::new(0));
         let persist_counter = Arc::clone(&source_persisted);
+        let wall_cache_tags = Arc::new(crate::sync::Mutex::new(Vec::new()));
+        let cache_tags = Arc::clone(&wall_cache_tags);
         let consent = Consent::default();
         let on_child = {
             let start_fut = consent.start(
@@ -164,6 +167,10 @@ impl Harness {
                         Box::pin(async {})
                     })),
                     navigation_provenance: live.run.navigation_provenance.clone(),
+                    run_walls: live.run.walls.clone(),
+                    on_wall_cache_tag: Some(Arc::new(move |domain: &str| {
+                        cache_tags.lock().push(domain.to_owned());
+                    })),
                 },
                 &sheets,
                 &walls,
@@ -196,6 +203,7 @@ impl Harness {
             sheets,
             accepted_consent,
             source_persisted,
+            wall_cache_tags,
             played,
             engine,
             connection,
@@ -3609,5 +3617,871 @@ fn detected_binding_blocks_cosmetic_fallback_and_preserves_late_wall_after_timeo
         assert_eq!(h.walls.take(), None, "late wall must surface only once");
 
         h.finish().await;
+    });
+}
+
+/// When both `wall.domains` and `consent.domains` cover a domain, the engine
+/// tries authorized reading first: when served content is not withheld, it
+/// hides the overlay via `Sheets` (keeping extraction exclusion), lifts scroll
+/// locks via `UNLOCK_WALL`, tags the cache, records `wall_allowance`
+/// Provenance + one `WALL_ALLOWANCE_USED` Audit per `(run, domain)`, replies
+/// `"read"` without accepting or blocking, and skips duplicate Audit on a
+/// second page of the same domain (#4925, ADRs 0048 & 0052).
+#[test]
+fn wall_allowance_reads_served_content_before_consent_domains_accept() {
+    let env = TestEnv::new();
+    env.user_configuration(
+        "[settings.wall]\ndomains = [\"consent.test\"]\n\
+         [settings.consent]\ndomains = [\"consent.test\"]\n",
+    );
+    let settings = json!({ "consent": { "handling": "answer" } })
+        .as_object()
+        .cloned()
+        .unwrap();
+    runtime().block_on(async {
+        let mut h = Harness::start_with_settings(&env, settings).await;
+        h.sheets.styled_main();
+        let run_id = h.live.run.identity.id().clone();
+        start_main_frame(&mut h, "loader-read-1", WALL_URL, 310).await;
+
+        h.played
+            .send(&[
+                binding_called(310, &json!({ "kind": "detected" })),
+                binding_called(
+                    310,
+                    &json!({ "kind": "wall", "id": 1, "reason": "covers", "selector": "#cmp-wall" }),
+                ),
+            ])
+            .await;
+
+        // 1. Engine reads top-doc URL, then served content (220 words, not withheld).
+        let url_cmd = h.next_command().await;
+        assert_eq!(url_cmd["method"], "Runtime.callFunctionOn");
+        h.played
+            .send(&[replay::answer(
+                &url_cmd,
+                json!({ "result": { "type": "string", "value": WALL_URL } }),
+            )])
+            .await;
+        let served_cmd = h.next_command().await;
+        assert_eq!(served_cmd["method"], "Runtime.callFunctionOn");
+        assert!(
+            served_cmd["params"]["functionDeclaration"]
+                .as_str()
+                .is_some_and(|src| src.contains("function servedContent("))
+        );
+        h.played
+            .send(&[replay::answer(
+                &served_cmd,
+                json!({
+                    "result": {
+                        "type": "object",
+                        "value": { "paid_section_empty": false, "main_words": 220 }
+                    }
+                }),
+            )])
+            .await;
+
+        // 2. Engine hides overlay via `Sheets` and lifts scroll lock via `UNLOCK_WALL`.
+        let create_sheet = h.next_command().await;
+        assert_eq!(create_sheet["method"], "CSS.createStyleSheet");
+        h.played
+            .send(&[replay::answer(
+                &create_sheet,
+                json!({ "styleSheetId": "s-wall-1" }),
+            )])
+            .await;
+        let set_sheet = h.next_command().await;
+        assert_eq!(set_sheet["method"], "CSS.setStyleSheetText");
+        assert!(
+            set_sheet["params"]["text"]
+                .as_str()
+                .is_some_and(|css| css.contains("#cmp-wall") && css.contains("display: none"))
+        );
+        h.played
+            .send(&[replay::answer(&set_sheet, json!({}))])
+            .await;
+
+        let unlock_cmd = h.next_command().await;
+        assert_eq!(unlock_cmd["method"], "Runtime.callFunctionOn");
+        assert!(
+            unlock_cmd["params"]["arguments"][0]["value"].is_null(),
+            "UNLOCK_WALL lifts scroll lock without mutating inline display when Sheets hid overlay"
+        );
+        h.played
+            .send(&[replay::answer(
+                &unlock_cmd,
+                json!({ "result": { "type": "boolean", "value": true } }),
+            )])
+            .await;
+
+        // 3. Engine replies `"read"` (NOT `"accept"` and NOT `"block"`).
+        let answer_cmd = h.next_command().await;
+        assert_eq!(answer_cmd["method"], "Runtime.callFunctionOn");
+        assert_eq!(
+            answer_cmd["params"]["arguments"][0]["value"]["value"],
+            "read"
+        );
+        h.played
+            .send(&[replay::answer(
+                &answer_cmd,
+                json!({ "result": { "type": "boolean", "value": true } }),
+            )])
+            .await;
+
+        // Extraction retains the hidden wall overlay; cache was tagged; no wall queued.
+        assert_eq!(h.sheets.runner_hidden(), vec!["#cmp-wall"]);
+        assert_eq!(*h.wall_cache_tags.lock(), vec!["consent.test"]);
+        assert_eq!(h.walls.take(), None);
+
+        // Second page on the same domain still reads past without duplicating Audit.
+        start_main_frame(&mut h, "loader-read-2", "https://consent.test/second", 311).await;
+        h.played
+            .send(&[binding_called(
+                311,
+                &json!({ "kind": "wall", "id": 2, "reason": "covers", "selector": "#cmp-wall" }),
+            )])
+            .await;
+        let url2 = h.next_command().await;
+        h.played
+            .send(&[replay::answer(
+                &url2,
+                json!({ "result": { "type": "string", "value": "https://consent.test/second" } }),
+            )])
+            .await;
+        let served2 = h.next_command().await;
+        h.played
+            .send(&[replay::answer(
+                &served2,
+                json!({
+                    "result": {
+                        "type": "object",
+                        "value": { "paid_section_empty": false, "main_words": 200 }
+                    }
+                }),
+            )])
+            .await;
+        let cs2 = h.next_command().await;
+        h.played
+            .send(&[replay::answer(&cs2, json!({ "styleSheetId": "s-wall-2" }))])
+            .await;
+        let ss2 = h.next_command().await;
+        h.played.send(&[replay::answer(&ss2, json!({}))]).await;
+        let ul2 = h.next_command().await;
+        h.played
+            .send(&[replay::answer(
+                &ul2,
+                json!({ "result": { "type": "boolean", "value": true } }),
+            )])
+            .await;
+        let ans2 = h.next_command().await;
+        assert_eq!(ans2["params"]["arguments"][0]["value"]["value"], "read");
+        h.played
+            .send(&[replay::answer(
+                &ans2,
+                json!({ "result": { "type": "boolean", "value": true } }),
+            )])
+            .await;
+
+        let audit_entries = h.live.run.engine.audit().export().unwrap();
+        let wall_audits: Vec<_> = audit_entries
+            .iter()
+            .filter(|e| e.entry.kind == goodfetch_protocol::needs_you::WALL_ALLOWANCE_USED.name)
+            .collect();
+        assert_eq!(
+            wall_audits.len(),
+            1,
+            "WALL_ALLOWANCE_USED must fire once per (run, domain): {wall_audits:?}"
+        );
+        assert_eq!(wall_audits[0].entry.details["domain"], json!("consent.test"));
+        assert_eq!(wall_audits[0].entry.details["kind"], json!("consent_wall"));
+        assert!(
+            !audit_entries
+                .iter()
+                .any(|e| e.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name),
+            "reading past must not record CONSENT_WALL_ACCEPTED"
+        );
+
+        h.finish().await;
+
+        let entries = read_provenance_entries(&env, &run_id);
+        assert!(
+            entries.iter().any(|e| {
+                e["action"] == "wall_allowance"
+                    && e["domain"] == "consent.test"
+                    && e["wall"]["kind"] == "consent_wall"
+            }),
+            "expected wall_allowance provenance entry: {entries:?}"
+        );
+    });
+}
+
+/// Lists every `consent_wall` domain currently surfaced by `needs_you.list`
+/// from `env`'s persisted Run index via the real in-process `Engine` RPC.
+async fn needs_you_consent_wall_domains(env: &TestEnv) -> Vec<String> {
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::entropy::Entropy;
+    use goodfetch_engine::home::{Home, RunStateLocation};
+    use goodfetch_engine::run_state::RunStateOptions;
+    use goodfetch_engine::tasks::BlockingPolicy;
+    use goodfetch_engine::transport::{self, Network};
+    use goodfetch_engine::{Channel, Composition, Dependencies, Engine, Identity};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::ProductVersion;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let engine = Engine::new(
+        Identity {
+            product: Product::Collie,
+            product_version: ProductVersion::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+            channel: Channel::CratesIo,
+        },
+        &Composition::default().with(goodfetch_engine::contribution()),
+    )
+    .unwrap();
+    let deps = Dependencies {
+        environment: BTreeMap::new(),
+        keychain: goodfetch_engine::secrets::Keychain::absent(),
+        home: Home::new(env.home().to_owned()),
+        clock: Clock::paused(env.start_time()),
+        entropy: Entropy::seeded(env.seed()),
+        blocking: BlockingPolicy::Inline,
+        run_state_location: RunStateLocation::PerMajor,
+        run_state: RunStateOptions::default(),
+        politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
+    };
+    let (network, dialer) = transport::in_memory();
+    let client = async {
+        let (reader, mut writer) = dialer.connect().await.unwrap().split();
+        let mut lines = BufReader::new(reader).lines();
+        let mut call = async |id: i64, method: &str, params: Value| {
+            let mut line = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            }))
+            .unwrap();
+            line.push(b'\n');
+            writer.write_all(&line).await.unwrap();
+            loop {
+                let raw = lines.next_line().await.unwrap().unwrap();
+                let msg: Value = serde_json::from_str(&raw).unwrap();
+                if msg.get("id") == Some(&json!(id)) {
+                    return msg;
+                }
+            }
+        };
+        let hello = call(
+            1,
+            "hello",
+            json!({
+                "protocol_version": "0.1",
+                "surface": "cli",
+                "needs": "collie",
+                "product_version": env!("CARGO_PKG_VERSION"),
+            }),
+        )
+        .await;
+        assert!(hello.get("result").is_some(), "hello failed: {hello}");
+        let listed = call(2, "needs_you.list", json!({})).await;
+        writer.shutdown().await.unwrap();
+        listed["result"]["items"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|item| item["kind"] == "consent_wall")
+            .filter_map(|item| {
+                item["id"]
+                    .as_str()
+                    .and_then(|id| id.strip_prefix("consent_wall:"))
+                    .map(str::to_owned)
+            })
+            .collect::<Vec<_>>()
+    };
+    let (ran, domains) = tokio::join!(
+        engine.run_attached(Network::InMemory(network), deps),
+        client
+    );
+    ran.unwrap();
+    domains
+}
+
+/// When `wall.domains` allows reading but served content IS withheld, `answer`
+/// mode falls back to `consent.domains` (`"accept"`), while `detect` mode
+/// never accepts (`"block"`) and `wall.denied_domains` denies reading even
+/// under `*` (#4925, ADRs 0048 & 0052).
+#[test]
+fn wall_allowance_withheld_accepts_only_in_answer_mode_and_respects_denied_domains() {
+    // Case A: answer mode + both permissions + withheld (< 150 words) => "accept".
+    {
+        let env = TestEnv::new();
+        env.user_configuration(
+            "[settings.wall]\ndomains = [\"consent.test\"]\n\
+             [settings.consent]\ndomains = [\"consent.test\"]\n",
+        );
+        let settings = json!({ "consent": { "handling": "answer" } })
+            .as_object()
+            .cloned()
+            .unwrap();
+        runtime().block_on(async {
+            let mut h = Harness::start_with_settings(&env, settings).await;
+            start_main_frame(&mut h, "loader-withheld-1", WALL_URL, 320).await;
+            h.played
+                .send(&[binding_called(
+                    320,
+                    &json!({ "kind": "wall", "id": 1, "reason": "covers", "selector": "#wall" }),
+                )])
+                .await;
+            let url_cmd = h.next_command().await;
+            h.played
+                .send(&[replay::answer(
+                    &url_cmd,
+                    json!({ "result": { "type": "string", "value": WALL_URL } }),
+                )])
+                .await;
+            let served_cmd = h.next_command().await;
+            h.played
+                .send(&[replay::answer(
+                    &served_cmd,
+                    json!({
+                        "result": {
+                            "type": "object",
+                            "value": { "paid_section_empty": false, "main_words": 40 }
+                        }
+                    }),
+                )])
+                .await;
+            // Falls back to consent acceptance snapshot + "accept".
+            let cookies = h.next_command().await;
+            assert_eq!(cookies["method"], "Storage.getCookies");
+            h.played
+                .send(&[replay::answer(&cookies, json!({ "cookies": [] }))])
+                .await;
+            let storage = h.next_command().await;
+            h.played
+                .send(&[replay::answer(
+                    &storage,
+                    json!({ "result": { "type": "object", "subtype": "null", "value": null } }),
+                )])
+                .await;
+            let ans = h.next_command().await;
+            assert_eq!(ans["params"]["arguments"][0]["value"]["value"], "accept");
+            h.played
+                .send(&[replay::answer(
+                    &ans,
+                    json!({ "result": { "type": "boolean", "value": true } }),
+                )])
+                .await;
+            h.finish().await;
+        });
+    }
+
+    // Case B: detect mode + both permissions + withheld (paid_section_empty) => "block".
+    {
+        let env = TestEnv::new();
+        env.user_configuration(
+            "[settings.wall]\ndomains = [\"consent.test\"]\n\
+             [settings.consent]\ndomains = [\"consent.test\"]\n",
+        );
+        let settings = json!({ "consent": { "handling": "detect" } })
+            .as_object()
+            .cloned()
+            .unwrap();
+        runtime().block_on(async {
+            let mut h = Harness::start_with_settings(&env, settings).await;
+            start_main_frame(&mut h, "loader-detect-1", WALL_URL, 321).await;
+            h.played
+                .send(&[binding_called(
+                    321,
+                    &json!({ "kind": "wall", "id": 1, "reason": "pays", "selector": "#wall" }),
+                )])
+                .await;
+            let url_cmd = h.next_command().await;
+            h.played
+                .send(&[replay::answer(
+                    &url_cmd,
+                    json!({ "result": { "type": "string", "value": WALL_URL } }),
+                )])
+                .await;
+            let served_cmd = h.next_command().await;
+            h.played
+                .send(&[replay::answer(
+                    &served_cmd,
+                    json!({
+                        "result": {
+                            "type": "object",
+                            "value": { "paid_section_empty": true, "main_words": 300 }
+                        }
+                    }),
+                )])
+                .await;
+            let ans = h.next_command().await;
+            assert_eq!(
+                ans["params"]["arguments"][0]["value"]["value"], "block",
+                "detect mode must never accept even when consent.domains covers the domain"
+            );
+            h.played
+                .send(&[replay::answer(
+                    &ans,
+                    json!({ "result": { "type": "boolean", "value": true } }),
+                )])
+                .await;
+            h.finish().await;
+        });
+    }
+
+    // Case C: wall.denied_domains wins over wall.domains = ["*"] => skips read and blocks.
+    {
+        let env = TestEnv::new();
+        let policy_path = goodfetch_test_client::HomeLayout::of(env.home()).operator_policy();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test writes temporary Operator policy fixture"
+        )]
+        {
+            std::fs::create_dir_all(policy_path.parent().expect("policy parent"))
+                .expect("create policy dir");
+            let v = goodfetch_protocol::formats::OPERATOR_POLICY.version;
+            std::fs::write(
+                &policy_path,
+                format!(
+                    "version = \"{}.{}\"\n[settings.wall]\ndenied_domains = [\"consent.test\"]\n",
+                    v.major, v.minor
+                ),
+            )
+            .expect("write operator policy");
+        }
+        env.user_configuration("[settings.wall]\ndomains = [\"*\"]\n");
+        let settings = json!({ "consent": { "handling": "answer" } })
+            .as_object()
+            .cloned()
+            .unwrap();
+        runtime().block_on(async {
+            let mut h = Harness::start_with_settings(&env, settings).await;
+            start_main_frame(&mut h, "loader-denied-1", WALL_URL, 322).await;
+            h.played
+                .send(&[binding_called(
+                    322,
+                    &json!({ "kind": "wall", "id": 1, "reason": "covers", "selector": "#wall" }),
+                )])
+                .await;
+            let url_cmd = h.next_command().await;
+            h.played
+                .send(&[replay::answer(
+                    &url_cmd,
+                    json!({ "result": { "type": "string", "value": WALL_URL } }),
+                )])
+                .await;
+            let ans = h.next_command().await;
+            assert_eq!(
+                ans["params"]["arguments"][0]["value"]["value"], "block",
+                "denied_domains must block without calling servedContent"
+            );
+            h.played
+                .send(&[replay::answer(
+                    &ans,
+                    json!({ "result": { "type": "boolean", "value": true } }),
+                )])
+                .await;
+            h.finish().await;
+        });
+    }
+}
+
+/// Child-frame prompts with no refusal are judged against the top document:
+/// - a large child frame clipped to a small non-central region is hidden in
+///   `answer` mode (not a wall);
+/// - a visible paying child frame becomes a top-document wall pinned to the
+///   top document's loader and domain in `Walls` and `RunIndex`;
+/// - an unverified subframe `Outcome(Wall)` without `FramePrompt` stays
+///   ignored in `Walls` and `RunIndex` (#4925, #4927).
+#[test]
+fn child_frame_prompt_tests_top_document_obstruction_and_payment_alternatives() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let mut h = Harness::start(&env).await;
+        start_main_frame(&mut h, "loader-child-top", WALL_URL, 330).await;
+        attach_and_start_oopif(
+            &mut h,
+            "oopif-session-4925",
+            "oopif-frame-4925",
+            "loader-oopif-4925",
+            "https://cmp.thirdparty.test/prompt",
+            331,
+        )
+        .await;
+
+        async fn answer_frame_rect(h: &mut Harness, rect_value: Value) {
+            let owner = h.next_command().await;
+            assert_eq!(owner["method"], "DOM.getFrameOwner");
+            h.played
+                .send(&[replay::answer(&owner, json!({ "backendNodeId": 77 }))])
+                .await;
+            let resolve = h.next_command().await;
+            assert_eq!(resolve["method"], "DOM.resolveNode");
+            assert_eq!(resolve["params"]["executionContextId"], 330);
+            h.played
+                .send(&[replay::answer(
+                    &resolve,
+                    json!({ "object": { "type": "object", "objectId": "obj-iframe-1" } }),
+                )])
+                .await;
+            let measure = h.next_command().await;
+            assert_eq!(measure["method"], "Runtime.callFunctionOn");
+            assert_eq!(measure["params"]["objectId"], "obj-iframe-1");
+            h.played
+                .send(&[replay::answer(
+                    &measure,
+                    json!({ "result": { "type": "object", "value": rect_value } }),
+                )])
+                .await;
+            let release = h.next_command().await;
+            assert_eq!(release["method"], "Runtime.releaseObject");
+            h.played.send(&[replay::answer(&release, json!({}))]).await;
+        }
+
+        // 1. Large child frame clipped to small 240x120 corner region, pays=false => "hide".
+        h.played
+            .send(&[session_event(
+                "oopif-session-4925",
+                "Runtime.bindingCalled",
+                &json!({
+                    "name": BINDING,
+                    "payload": json!({
+                        "kind": "frame_prompt",
+                        "id": 10,
+                        "pays": false,
+                        "selector": "body:nth-of-type(1)",
+                    })
+                    .to_string(),
+                    "executionContextId": 331,
+                }),
+            )])
+            .await;
+        answer_frame_rect(
+            &mut h,
+            json!({
+                "visible": true,
+                "left": 1024.0,
+                "top": 584.0,
+                "right": 1264.0,
+                "bottom": 704.0,
+                "viewport_w": 1280.0,
+                "viewport_h": 720.0,
+                "center_hit": false,
+                "selector": "#small-slot > iframe:nth-of-type(1)",
+            }),
+        )
+        .await;
+        let hide_ans = h.next_command().await;
+        assert_eq!(hide_ans["params"]["arguments"][0]["value"]["value"], "hide");
+        h.played
+            .send(&[replay::answer(
+                &hide_ans,
+                json!({ "result": { "type": "boolean", "value": true } }),
+            )])
+            .await;
+        assert_eq!(h.walls.take(), None);
+
+        // 2. Unverified subframe `Outcome(Wall)` without FramePrompt stays ignored.
+        h.played
+            .send(&[session_event(
+                "oopif-session-4925",
+                "Runtime.bindingCalled",
+                &json!({
+                    "name": BINDING,
+                    "payload": json!({
+                        "kind": "outcome",
+                        "url": "https://cmp.thirdparty.test/prompt",
+                        "action": "wall",
+                        "rule": "heuristic",
+                        "reason": "covers",
+                    })
+                    .to_string(),
+                    "executionContextId": 331,
+                }),
+            )])
+            .await;
+        h.assert_no_command().await;
+        assert_eq!(h.walls.take(), None);
+        assert!(
+            needs_you_consent_wall_domains(&env).await.is_empty(),
+            "unverified subframe Outcome(Wall) must not add domain to RunIndex"
+        );
+
+        // 3. Visible paying child frame => "block", pinned to top-doc loader & domain.
+        h.played
+            .send(&[session_event(
+                "oopif-session-4925",
+                "Runtime.bindingCalled",
+                &json!({
+                    "name": BINDING,
+                    "payload": json!({
+                        "kind": "frame_prompt",
+                        "id": 11,
+                        "pays": true,
+                        "selector": "body:nth-of-type(1)",
+                    })
+                    .to_string(),
+                    "executionContextId": 331,
+                }),
+            )])
+            .await;
+        answer_frame_rect(
+            &mut h,
+            json!({
+                "visible": true,
+                "left": 1024.0,
+                "top": 584.0,
+                "right": 1264.0,
+                "bottom": 704.0,
+                "viewport_w": 1280.0,
+                "viewport_h": 720.0,
+                "center_hit": false,
+                "selector": "#pay-frame",
+            }),
+        )
+        .await;
+        let top_url_cmd = h.next_command().await;
+        assert_eq!(top_url_cmd["method"], "Runtime.callFunctionOn");
+        assert_eq!(top_url_cmd["params"]["executionContextId"], 330);
+        h.played
+            .send(&[replay::answer(
+                &top_url_cmd,
+                json!({ "result": { "type": "string", "value": WALL_URL } }),
+            )])
+            .await;
+        let block_ans = h.next_command().await;
+        assert_eq!(
+            block_ans["params"]["arguments"][0]["value"]["value"],
+            "block"
+        );
+        h.played
+            .send(&[replay::answer(
+                &block_ans,
+                json!({ "result": { "type": "boolean", "value": true } }),
+            )])
+            .await;
+
+        h.played
+            .send(&[session_event(
+                "oopif-session-4925",
+                "Runtime.bindingCalled",
+                &json!({
+                    "name": BINDING,
+                    "payload": json!({
+                        "kind": "outcome",
+                        "url": "https://cmp.thirdparty.test/prompt",
+                        "action": "wall",
+                        "rule": "heuristic",
+                        "reason": "pays",
+                    })
+                    .to_string(),
+                    "executionContextId": 331,
+                }),
+            )])
+            .await;
+        let mut saw_wall = false;
+        for _ in 0..32 {
+            tokio::select! {
+                biased;
+                () = &mut h.engine => panic!("engine ended unexpectedly"),
+                () = &mut h.connection => panic!("CDP connection ended unexpectedly"),
+                () = tokio::task::yield_now() => {}
+            }
+            if let Some(w) = h.walls.take() {
+                assert_eq!(
+                    w,
+                    Wall {
+                        loader: "loader-child-top".to_owned(),
+                        rule: "consent-wall-pays",
+                    }
+                );
+                saw_wall = true;
+                break;
+            }
+        }
+        assert!(
+            saw_wall,
+            "visible paying child frame must put a wall pinned to the top document's loader"
+        );
+        // Wait for `recorded()`'s async `record_consent_wall` to finish before finishing harness.
+        for _ in 0..32 {
+            tokio::select! {
+                biased;
+                () = &mut h.engine => panic!("engine ended unexpectedly"),
+                () = &mut h.connection => panic!("CDP connection ended unexpectedly"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+
+        h.finish().await;
+
+        let walls = needs_you_consent_wall_domains(&env).await;
+        assert_eq!(
+            walls,
+            vec!["consent.test".to_owned()],
+            "child-frame wall must record the top document's domain, not the CMP iframe's"
+        );
+    });
+}
+
+/// An obstructing child frame (>= 50% of top viewport) on a `wall.domains`
+/// domain with served content reads past without accepting, hides the top-doc
+/// `<iframe>` via `Sheets`, tags the cache, records `WALL_ALLOWANCE_USED`, and
+/// leaves `needs_you.list` empty (#4925).
+#[test]
+fn obstructing_child_frame_uses_wall_allowance_on_top_document_before_blocking() {
+    let env = TestEnv::new();
+    env.user_configuration("[settings.wall]\ndomains = [\"consent.test\"]\n");
+    let settings = json!({ "consent": { "handling": "answer" } })
+        .as_object()
+        .cloned()
+        .unwrap();
+    runtime().block_on(async {
+        let mut h = Harness::start_with_settings(&env, settings).await;
+        h.sheets.styled_main();
+        start_main_frame(&mut h, "loader-child-read", WALL_URL, 340).await;
+        attach_and_start_oopif(
+            &mut h,
+            "oopif-session-read",
+            "oopif-frame-read",
+            "loader-oopif-read",
+            "https://cmp.thirdparty.test/wall",
+            341,
+        )
+        .await;
+
+        h.played
+            .send(&[session_event(
+                "oopif-session-read",
+                "Runtime.bindingCalled",
+                &json!({
+                    "name": BINDING,
+                    "payload": json!({
+                        "kind": "frame_prompt",
+                        "id": 12,
+                        "pays": false,
+                        "selector": "body:nth-of-type(1)",
+                    })
+                    .to_string(),
+                    "executionContextId": 341,
+                }),
+            )])
+            .await;
+
+        let owner = h.next_command().await;
+        assert_eq!(owner["method"], "DOM.getFrameOwner");
+        h.played
+            .send(&[replay::answer(&owner, json!({ "backendNodeId": 88 }))])
+            .await;
+        let resolve = h.next_command().await;
+        assert_eq!(resolve["method"], "DOM.resolveNode");
+        h.played
+            .send(&[replay::answer(
+                &resolve,
+                json!({ "object": { "type": "object", "objectId": "obj-iframe-wall" } }),
+            )])
+            .await;
+        let measure = h.next_command().await;
+        h.played
+            .send(&[replay::answer(
+                &measure,
+                json!({
+                    "result": {
+                        "type": "object",
+                        "value": {
+                            "visible": true,
+                            "left": 0.0,
+                            "top": 0.0,
+                            "right": 1280.0,
+                            "bottom": 720.0,
+                            "viewport_w": 1280.0,
+                            "viewport_h": 720.0,
+                            "center_hit": true,
+                            "selector": "#cmp-iframe",
+                        }
+                    }
+                }),
+            )])
+            .await;
+        let release = h.next_command().await;
+        assert_eq!(release["method"], "Runtime.releaseObject");
+        h.played.send(&[replay::answer(&release, json!({}))]).await;
+
+        let top_url = h.next_command().await;
+        h.played
+            .send(&[replay::answer(
+                &top_url,
+                json!({ "result": { "type": "string", "value": WALL_URL } }),
+            )])
+            .await;
+        let served = h.next_command().await;
+        assert!(
+            served["params"]["functionDeclaration"]
+                .as_str()
+                .is_some_and(|src| src.contains("function servedContent("))
+        );
+        assert_eq!(served["params"]["arguments"][0]["value"], "#cmp-iframe");
+        h.played
+            .send(&[replay::answer(
+                &served,
+                json!({
+                    "result": {
+                        "type": "object",
+                        "value": { "paid_section_empty": false, "main_words": 260 }
+                    }
+                }),
+            )])
+            .await;
+
+        let create_sheet = h.next_command().await;
+        assert_eq!(create_sheet["method"], "CSS.createStyleSheet");
+        h.played
+            .send(&[replay::answer(
+                &create_sheet,
+                json!({ "styleSheetId": "s-iframe-wall" }),
+            )])
+            .await;
+        let set_sheet = h.next_command().await;
+        assert_eq!(set_sheet["method"], "CSS.setStyleSheetText");
+        assert!(
+            set_sheet["params"]["text"]
+                .as_str()
+                .is_some_and(|css| css.contains("#cmp-iframe") && css.contains("display: none"))
+        );
+        h.played
+            .send(&[replay::answer(&set_sheet, json!({}))])
+            .await;
+
+        let unlock = h.next_command().await;
+        h.played
+            .send(&[replay::answer(
+                &unlock,
+                json!({ "result": { "type": "boolean", "value": true } }),
+            )])
+            .await;
+
+        let read_ans = h.next_command().await;
+        assert_eq!(read_ans["params"]["arguments"][0]["value"]["value"], "read");
+        h.played
+            .send(&[replay::answer(
+                &read_ans,
+                json!({ "result": { "type": "boolean", "value": true } }),
+            )])
+            .await;
+
+        assert_eq!(h.sheets.runner_hidden(), vec!["#cmp-iframe"]);
+        assert_eq!(*h.wall_cache_tags.lock(), vec!["consent.test"]);
+        assert_eq!(h.walls.take(), None);
+
+        h.finish().await;
+
+        assert!(
+            needs_you_consent_wall_domains(&env).await.is_empty(),
+            "reading past an obstructing child frame must not add to RunIndex consent_walls"
+        );
     });
 }

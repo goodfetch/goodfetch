@@ -70,18 +70,24 @@ use goodfetch_engine::run_trace::RunTrace;
 use goodfetch_engine::settings::RunSettings;
 use goodfetch_engine::{CallError, RunIndex};
 use goodfetch_protocol::audit::{Actor, CONSENT_WALL_ACCEPTED};
+use goodfetch_protocol::needs_you::WALL_ALLOWANCE_USED;
 use goodfetch_protocol::page::{PageId, SessionId};
-use goodfetch_protocol::settings::{CONSENT_DOMAINS, CONSENT_ON_WALL};
+use goodfetch_protocol::settings::{CONSENT_DOMAINS, CONSENT_ON_WALL, SettingsLayer, WALL_DOMAINS};
+use goodfetch_protocol::wall::{WallKind, WallMarker};
 use jiff::Timestamp;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{OnceCell, watch};
 
 use crate::sync::AsyncMutex as Mutex;
 
-use self::frames::{Frame, Frames};
+use self::frames::{Frame, Frames, TopDocObstruction, evaluate_top_doc_rect};
 use self::messages::{ANSWER, Action, BINDING, Message, Outcome, RESTART, START};
 use crate::cdp::driver::{GUARD_MARKER, GUARD_WORLD, PageDriver};
-use crate::cdp::{CdpPage, ConsentEvent, ConsentEvents, FrameId, NotTaken, TargetSession};
+use crate::cdp::{
+    CdpPage, ConsentEvent, ConsentEvents, ExecutionContextId, FrameId, FrameRect, NotTaken,
+    TargetSession,
+};
 use crate::consent_walls::{Approval, Wall, Walls};
 use crate::gesture_order::PointerAsks;
 use crate::guard::{self, Element, Readiness};
@@ -94,6 +100,8 @@ use crate::navigation_provenance::{
 };
 use crate::page_children::{Child, ChildKind, OnChild};
 use crate::trace::provenance_with;
+use crate::wall_state::RunWalls;
+use crate::walls::{UNLOCK_WALL, WallPolicy};
 
 /// How long the runner's click may wait for its target to be ready.
 const CLICK_WINDOW: Duration = Duration::from_secs(3);
@@ -117,6 +125,33 @@ pub(crate) const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The watch, in a frame's guard world, of whether the pointer reaches a
 /// click's target there.
 const POINTER: &str = include_str!("consent/pointer.js");
+
+/// Isolated-world check of the top document's served main-content word count
+/// (excluding the matched consent-wall overlay) and JSON-LD paid sections for
+/// ADR 0052's `withholds_content` test (#4925).
+const SERVED_CONTENT_READ: &str = include_str!("consent/served_content.js");
+
+/// Callback that tags the page's pending Response cache entry as fetched under
+/// `wall.domains` for a registrable domain (ADR 0052; #4925).
+pub(crate) type OnWallCacheTag = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Verified top-document wall context recorded when a child frame passes
+/// ADR 0048's top-document obstruction or visible-payment test (#4925).
+#[derive(Clone, Debug)]
+struct TopFrameWall {
+    loader: String,
+    url: Option<String>,
+    domain: Option<String>,
+}
+
+/// Output of [`SERVED_CONTENT_READ`] in the top document's isolated world.
+#[derive(Clone, Copy, Debug, Deserialize)]
+struct ServedContentRead {
+    #[serde(default)]
+    paid_section_empty: bool,
+    #[serde(default)]
+    main_words: usize,
+}
 
 /// The engine's runner bundle, decompressed on the first page that needs
 /// it, through a blocking task of that page's Run (ADR 0060), then shared.
@@ -144,6 +179,8 @@ pub(crate) struct RunPowers {
     pub(crate) accepted_consent: Arc<Mutex<crate::consent_walls::ConsentAcceptedState>>,
     pub(crate) on_source_changed: Option<OnSourceChanged>,
     pub(crate) navigation_provenance: NavigationProvenance,
+    pub(crate) run_walls: RunWalls,
+    pub(crate) on_wall_cache_tag: Option<OnWallCacheTag>,
 }
 
 /// Captures the page's current cookies and main-frame `localStorage` so a
@@ -217,6 +254,10 @@ impl Consent {
         let approval = resolved
             .and_then(|resolved| resolved.effective(&CONSENT_DOMAINS))
             .and_then(|effective| Approval::of(&effective.value, effective.layer));
+        let wall_policy = resolved.map(WallPolicy::of);
+        let wall_domains_layer = resolved
+            .and_then(|resolved| resolved.effective(&WALL_DOMAINS))
+            .map(|effective| effective.layer);
         let guard_world_script = self.guard_world_script(&run.identity).await;
         let cdp = CdpPage::of(driver);
         let (session, events) = cdp.main_consent_events();
@@ -234,9 +275,14 @@ impl Consent {
             accepted_consent: run.accepted_consent,
             on_source_changed: run.on_source_changed,
             navigation_provenance: run.navigation_provenance,
+            run_walls: run.run_walls,
+            on_wall_cache_tag: run.on_wall_cache_tag,
+            wall_policy,
+            wall_domains_layer,
             in_flight: Arc::new(crate::sync::Mutex::new(InFlightAnswers::default())),
             lift_active: Arc::new(watch::Sender::new(false)),
             pending_accept_snapshot: Mutex::new(None),
+            top_frame_walls: Mutex::new(BTreeMap::new()),
             guard_world_script: Arc::clone(guard_world_script),
             frames: Mutex::owned(
                 Frames::new(session.clone(), driver.main_frame().clone()),
@@ -308,6 +354,15 @@ struct Shared {
     on_source_changed: Option<OnSourceChanged>,
     /// Canonical per-navigation C4 Provenance ledger (ADR 0140 Q4; spec #4751).
     navigation_provenance: NavigationProvenance,
+    /// Per-Run Wall allowance state for once-per-`(run, domain)` audit dedup
+    /// (ADR 0052; #4925).
+    run_walls: RunWalls,
+    /// Tags the pending Response cache entry under `wall.domains` (#4925).
+    on_wall_cache_tag: Option<OnWallCacheTag>,
+    /// Resolved `wall.*` policy for reading past consent walls before accepting.
+    wall_policy: Option<WallPolicy>,
+    /// Layer that set `wall.domains`, recorded on `WALL_ALLOWANCE_USED` Audit.
+    wall_domains_layer: Option<SettingsLayer>,
     /// In-flight spawned `answer` tasks per `(session, frame_id)` so
     /// `Message::Outcome` drains pending fire-and-forget `Sheet`/`Click`/`Eval`
     /// witnesses before recording Provenance.
@@ -322,6 +377,9 @@ struct Shared {
     /// answering `"accept"` to a consent wall, diffed once `Action::Accepted`
     /// arrives (#2380).
     pending_accept_snapshot: Mutex<Option<crate::cdp::carried::Carried>>,
+    /// Verified top-document consent-wall context for child frames that passed
+    /// top-document obstruction or visible-payment checks (#4925).
+    top_frame_walls: Mutex<BTreeMap<(TargetSession, FrameId, ExecutionContextId), TopFrameWall>>,
     clock: Clock,
     guard_world_script: Arc<str>,
     frames: Mutex<Frames>,
@@ -442,6 +500,7 @@ async fn react(shared: &Arc<Shared>, session: &TargetSession, event: ConsentEven
             let is_main = shared.driver.is_main_frame(session, &navigated.frame) && navigated.main;
             let (is_new_load, flushed_failed) = {
                 let mut frames = shared.frames.lock().await;
+                frames.set_parent(session, &navigated.frame, navigated.parent.as_deref());
                 let prev_nav = frames.navigation_of(session, &navigated.frame);
                 let is_new = frames.navigated(
                     session,
@@ -484,6 +543,7 @@ async fn react(shared: &Arc<Shared>, session: &TargetSession, event: ConsentEven
                 emit_flushed_failed(shared, &prev_nav, &flushed).await;
             }
             if is_main {
+                shared.top_frame_walls.lock().await.clear();
                 shared.walls.navigated(&navigated.loader);
             }
             let started =
@@ -545,6 +605,11 @@ async fn react_detached(shared: &Arc<Shared>, detached: &TargetSession) {
         }
         frames.forget_session(detached);
     }
+    shared
+        .top_frame_walls
+        .lock()
+        .await
+        .retain(|(owner, _, _), _| owner != detached);
     shared.sheets.forget_session(detached);
     for (nav, flushed) in to_emit {
         emit_flushed_failed(shared, &nav, &flushed).await;
@@ -577,6 +642,17 @@ async fn react_frame_detached(
         }
         frames.forget_frame(session, frame, removed);
     }
+    shared
+        .top_frame_walls
+        .lock()
+        .await
+        .retain(|(owner, id, _), _| {
+            if removed {
+                id != frame
+            } else {
+                !(owner == session && id == frame)
+            }
+        });
     shared.sheets.forget_frame(session, frame);
     for (nav, flushed) in to_emit {
         emit_flushed_failed(shared, &nav, &flushed).await;
@@ -703,11 +779,18 @@ async fn called(shared: &Arc<Shared>, session: &TargetSession, context: i64, pay
             if !frame_navigation_live(shared, &frame) {
                 return;
             }
+            let top_wall = if !main(shared, &frame)
+                && matches!(outcome.action, Action::Wall | Action::Accepted)
+            {
+                take_top_frame_wall(shared, &frame).await
+            } else {
+                None
+            };
             if outcome.action == Action::Wall {
-                left_wall(shared, &frame, &outcome).await;
+                left_wall(shared, &frame, &outcome, top_wall.as_ref()).await;
             }
             tracing::debug!(action = ?outcome.action, rule = %outcome.rule, "Consent prompt");
-            recorded(shared, &frame, &outcome).await;
+            recorded(shared, &frame, &outcome, top_wall.as_ref()).await;
         }
         message => {
             let is_sheet = matches!(message, Message::Sheet { .. });
@@ -890,12 +973,12 @@ async fn answer(
             }
             (id, json!(true))
         }
-        Message::Wall { id, .. } => {
-            let reply = wall_answer(shared, frame).await;
-            if reply == "accept" {
-                let before = snapshot_consent_state(&shared.driver).await;
-                *shared.pending_accept_snapshot.lock().await = before;
-            }
+        Message::Wall { id, selector, .. } => {
+            let reply = wall_answer(shared, frame, selector.as_deref()).await;
+            (id, json!(reply))
+        }
+        Message::FramePrompt { id, pays, .. } => {
+            let reply = frame_prompt_answer(shared, frame, pays).await;
             (id, json!(reply))
         }
         Message::Outcome(_) | Message::Detected | Message::Settled => return,
@@ -915,27 +998,292 @@ async fn answer(
         .await;
 }
 
-/// The engine's answer to a consent wall in `frame`'s document: `accept`
-/// only while the runner answers and on a domain `consent.domains`
-/// approves, `block` otherwise.
-async fn wall_answer(shared: &Shared, frame: &Frame) -> &'static str {
-    let approved = shared.answering
-        && match &shared.approval {
-            Some(approval) => document_url(shared, frame)
-                .await
-                .is_some_and(|url| approval.covers(&url).is_some()),
-            None => false,
-        };
-    if approved { "accept" } else { "block" }
+/// The engine's answer to a top-frame consent wall in `frame`'s document:
+/// tries authorized reading (`wall.domains`) first when content is served,
+/// accepts only while answering is enabled and `consent.domains` approves,
+/// and returns `block` otherwise (ADRs 0048 & 0052; #4925).
+async fn wall_answer(shared: &Shared, frame: &Frame, selector: Option<&str>) -> &'static str {
+    let needs_url = shared
+        .wall_policy
+        .as_ref()
+        .is_some_and(WallPolicy::has_any_allowance)
+        || (shared.answering && shared.approval.is_some());
+    if !needs_url {
+        return "block";
+    }
+    let Some(url) = document_url_in(shared, &frame.session, frame.context).await else {
+        return "block";
+    };
+    eval_wall_decision(
+        shared,
+        (&frame.session, &frame.id, frame.context),
+        &url,
+        selector,
+    )
+    .await
 }
 
-/// The URL of `frame`'s current document, read in its guard world.
-async fn document_url(shared: &Shared, frame: &Frame) -> Option<String> {
+/// Evaluates ADR 0048 & ADR 0052's precedence for a top-document Consent wall:
+/// 1. If `wall.domains` allows the domain (and `wall.denied_domains` does not)
+///    and the served top document does NOT withhold content, hides the overlay
+///    via `Sheets`, lifts scroll locks via `walls::UNLOCK_WALL`, tags the
+///    pending Response cache entry, records `wall_allowance` Provenance +
+///    `WALL_ALLOWANCE_USED` Audit (once per `(run, domain)`), and returns
+///    `"read"`.
+/// 2. Otherwise accepts ONLY when `shared.answering` and `consent.domains`
+///    covers `top_url` (capturing `pending_accept_snapshot`).
+/// 3. Otherwise returns `"block"`.
+async fn eval_wall_decision(
+    shared: &Shared,
+    (top_session, top_frame, top_context): (&TargetSession, &FrameId, ExecutionContextId),
+    top_url: &str,
+    overlay_selector: Option<&str>,
+) -> &'static str {
+    if let (Some(policy), Some(domain)) = (&shared.wall_policy, domain_key(top_url))
+        && policy.is_allowed(&domain)
+        && let Some(served) =
+            read_served_content(shared, top_session, top_context, overlay_selector).await
+        && !goodfetch_clean_up_rules::walls::withholds_content(
+            true,
+            served.paid_section_empty,
+            served.main_words,
+        )
+    {
+        let mut actions = vec!["read_served"];
+        if let Some(sel) = overlay_selector.filter(|s| !s.trim().is_empty()) {
+            let css = format!(
+                "{sel} {{ display: none !important; z-index: -1 !important; pointer-events: none !important; }}"
+            );
+            if shared
+                .sheets
+                .append_consent((top_session, top_frame), css)
+                .await
+                .is_ok()
+            {
+                actions.push("hidden");
+            }
+        }
+        let _ = shared
+            .driver
+            .call_in(top_session, top_context, UNLOCK_WALL, Value::Null)
+            .await;
+        if let Some(tag) = &shared.on_wall_cache_tag {
+            tag(&domain);
+        }
+        let marker = WallMarker {
+            kind: WallKind::ConsentWall,
+            vendor: None,
+        };
+        let page_id = shared.page_id.borrow().clone();
+        provenance_with(&shared.trace, || {
+            json!({
+                "action": "wall_allowance",
+                "page_id": page_id,
+                "session_id": shared.session_id,
+                "url": top_url,
+                "domain": domain,
+                "wall": marker,
+                "actions": actions,
+            })
+        })
+        .await;
+        if shared.run_walls.mark_audited(&domain) {
+            let origin = Origin {
+                actor: Actor::Engine,
+                surface: None,
+                layer: shared.wall_domains_layer,
+                run_id: Some(shared.identity.id().clone()),
+            };
+            let now = Timestamp::try_from(shared.identity.point_in_time())
+                .unwrap_or(Timestamp::UNIX_EPOCH);
+            if let Err(error) = shared
+                .audit
+                .record(
+                    &origin,
+                    &WALL_ALLOWANCE_USED,
+                    json!({
+                        "domain": domain,
+                        "kind": WallKind::ConsentWall,
+                        "actions": actions,
+                    }),
+                    now,
+                )
+                .await
+            {
+                tracing::warn!(%error, "could not record consent wall allowance in Audit log");
+            }
+        }
+        return "read";
+    }
+    let approved = shared.answering
+        && shared
+            .approval
+            .as_ref()
+            .is_some_and(|approval| approval.covers(top_url).is_some());
+    if approved {
+        let before = snapshot_consent_state(&shared.driver).await;
+        *shared.pending_accept_snapshot.lock().await = before;
+        "accept"
+    } else {
+        "block"
+    }
+}
+
+/// Reads served main-content word count (excluding `overlay_selector`) and
+/// JSON-LD paid section emptiness in the top document's isolated guard world.
+async fn read_served_content(
+    shared: &Shared,
+    top_session: &TargetSession,
+    top_context: ExecutionContextId,
+    overlay_selector: Option<&str>,
+) -> Option<ServedContentRead> {
+    let arg = overlay_selector.map_or(Value::Null, |sel| Value::String(sel.to_owned()));
+    let value = shared
+        .driver
+        .call_in(top_session, top_context, SERVED_CONTENT_READ, arg)
+        .await
+        .ok()?;
+    serde_json::from_value(value).ok()
+}
+
+/// Evaluates a child-frame Consent prompt with no refusal against the top
+/// document's clipped viewport geometry and payment rule (#4925):
+/// - non-obstructing, non-paying child frame -> `"hide"` if answering & visible,
+///   else `"left"`;
+/// - obstructing or visible paying child frame -> top-document `wall_policy` ->
+///   `approval` -> `"block"` flow pinned to the top document's loader & domain.
+async fn frame_prompt_answer(shared: &Shared, frame: &Frame, pays: bool) -> &'static str {
+    let Some(obstruction) = measure_frame_obstruction(shared, frame).await else {
+        return "left";
+    };
+    let is_wall = obstruction.obstructs || (pays && obstruction.visible);
+    if !is_wall {
+        return if shared.answering && obstruction.visible {
+            "hide"
+        } else {
+            "left"
+        };
+    }
+    let Some((main_session, main_frame, main_ctx, main_loader)) =
+        shared.frames.lock().await.main_frame_document()
+    else {
+        return "block";
+    };
+    let main_context = match main_ctx {
+        Some(ctx) => ctx,
+        None => match shared
+            .cdp
+            .guard_world_on((&main_session, &main_frame))
+            .await
+        {
+            Ok(ctx) => ctx,
+            Err(_) => return "block",
+        },
+    };
+    let top_url = document_url_in(shared, &main_session, main_context).await;
+    let top_domain = top_url.as_deref().and_then(domain_key);
+    let reply = match top_url.as_deref() {
+        Some(url) => {
+            eval_wall_decision(
+                shared,
+                (&main_session, &main_frame, main_context),
+                url,
+                obstruction.selector.as_deref(),
+            )
+            .await
+        }
+        None => "block",
+    };
+    if reply != "read" {
+        shared.top_frame_walls.lock().await.insert(
+            (frame.session.clone(), frame.id.clone(), frame.context),
+            TopFrameWall {
+                loader: main_loader,
+                url: top_url,
+                domain: top_domain,
+            },
+        );
+    }
+    reply
+}
+
+/// Projects `frame` through each owner `<iframe>` in [`Frames::owner_chain_with_host`]
+/// up to the top document, intersecting with clipping ancestors and viewport at
+/// each level (#4925).
+async fn measure_frame_obstruction(shared: &Shared, frame: &Frame) -> Option<TopDocObstruction> {
+    let chain = shared.frames.lock().await.owner_chain_with_host(frame)?;
+    if chain.is_empty() {
+        return None;
+    }
+    let mut inner_rect: Option<FrameRect> = None;
+    let mut last = None;
+    for (owner_session, owner_frame, child_frame) in chain {
+        let owner_context = match shared
+            .frames
+            .lock()
+            .await
+            .context(&owner_session, &owner_frame)
+        {
+            Some(ctx) => ctx,
+            None => shared
+                .cdp
+                .guard_world_on((&owner_session, &owner_frame))
+                .await
+                .ok()?,
+        };
+        let measured = shared
+            .cdp
+            .frame_owner_rect(
+                (&owner_session, &child_frame),
+                owner_context,
+                inner_rect.as_ref(),
+            )
+            .await
+            .ok()?;
+        if !measured.visible {
+            return Some(evaluate_top_doc_rect(&measured));
+        }
+        inner_rect = Some(FrameRect {
+            left: measured.left,
+            top: measured.top,
+            right: measured.right,
+            bottom: measured.bottom,
+        });
+        last = Some(measured);
+    }
+    last.as_ref().map(evaluate_top_doc_rect)
+}
+
+/// Takes any verified top-document wall context recorded for `frame` when the
+/// page's main document loader still matches, ensuring unverified subframe
+/// `Outcome(Wall)` events stay ignored while verified obstructing child frames
+/// pin their wall to the live top document (#4925).
+async fn take_top_frame_wall(shared: &Shared, frame: &Frame) -> Option<TopFrameWall> {
+    let entry = shared.top_frame_walls.lock().await.remove(&(
+        frame.session.clone(),
+        frame.id.clone(),
+        frame.context,
+    ))?;
+    let current_main_loader = shared
+        .frames
+        .lock()
+        .await
+        .main_frame_document()
+        .map(|(_, _, _, loader)| loader);
+    (current_main_loader.as_deref() == Some(entry.loader.as_str())).then_some(entry)
+}
+
+/// The URL of the document in `session` whose guard world is `context`.
+async fn document_url_in(
+    shared: &Shared,
+    session: &TargetSession,
+    context: ExecutionContextId,
+) -> Option<String> {
     match shared
         .driver
         .call_in(
-            &frame.session,
-            frame.context,
+            session,
+            context,
             "function url() { return location.href; }",
             Value::Null,
         )
@@ -1060,13 +1408,21 @@ async fn record_outcome_decision(
 /// (`navigation_provenance`), preserving Audit log and Run index obligations
 /// even when `provenance.log` is disabled or the navigation already used its
 /// conditional consent slot (ADR 0048, ADR 0140 Q4 & E5).
-async fn recorded(shared: &Shared, frame: &Frame, outcome: &Outcome) {
+async fn recorded(
+    shared: &Shared,
+    frame: &Frame,
+    outcome: &Outcome,
+    top_wall: Option<&TopFrameWall>,
+) {
     let mut accepted_meta: Option<(Option<String>, goodfetch_protocol::settings::SettingsLayer)> =
         None;
     let mut wall_rule: Option<&'static str> = None;
     match outcome.action {
         Action::Accepted => {
-            accepted_meta = record_accepted_wall(shared, frame, &outcome.url).await;
+            let effective_url = top_wall
+                .and_then(|wall| wall.url.as_deref())
+                .unwrap_or(&outcome.url);
+            accepted_meta = record_accepted_wall(shared, frame, effective_url).await;
         }
         Action::Wall => {
             let rule = outcome
@@ -1074,9 +1430,15 @@ async fn recorded(shared: &Shared, frame: &Frame, outcome: &Outcome) {
                 .unwrap_or(messages::WallReason::Covers)
                 .rule();
             wall_rule = Some(rule);
-            // "Needs you" offers the domain for `consent.domains`.
-            if main(shared, frame)
-                && let Some(domain) = domain_key(&outcome.url)
+            // "Needs you" offers the domain for `consent.domains`. Only main
+            // frames or child frames verified as obstructing/paying top-doc
+            // walls record in the Run index (#4925, #4927).
+            let wall_domain = if main(shared, frame) {
+                domain_key(&outcome.url)
+            } else {
+                top_wall.and_then(|wall| wall.domain.clone())
+            };
+            if let Some(domain) = wall_domain
                 && let Err(error) = shared
                     .run_index
                     .record_consent_wall(&shared.identity, domain)
@@ -1212,8 +1574,15 @@ async fn current(shared: &Shared, frame: &Frame) -> bool {
 }
 
 /// Keeps the wall `outcome` left in `frame`'s document for the page's next
-/// call, when that document is the page's main frame's current one.
-async fn left_wall(shared: &Shared, frame: &Frame, outcome: &Outcome) {
+/// call, when that document is the page's main frame's current one or when
+/// `frame` was verified as a top-document obstructing/paying child frame
+/// (#4925).
+async fn left_wall(
+    shared: &Shared,
+    frame: &Frame,
+    outcome: &Outcome,
+    top_wall: Option<&TopFrameWall>,
+) {
     let rule = outcome
         .reason
         .unwrap_or(messages::WallReason::Covers)
@@ -1222,14 +1591,25 @@ async fn left_wall(shared: &Shared, frame: &Frame, outcome: &Outcome) {
     let current = frames.context(&frame.session, &frame.id) == Some(frame.context);
     let loader = frames.loader(&frame.session, &frame.id);
     drop(frames);
-    if main(shared, frame)
-        && current
-        && let Some(loader) = loader
-    {
+    if !current {
+        return;
+    }
+    if main(shared, frame) {
+        if let Some(loader) = loader {
+            if shared.ask_on_wall
+                && let Some(domain) = domain_key(&outcome.url)
+            {
+                shared.walls.put_ask(Wall { loader, rule }, domain);
+            } else {
+                shared.walls.put(Wall { loader, rule });
+            }
+        }
+    } else if let Some(top_wall) = top_wall {
+        let loader = top_wall.loader.clone();
         if shared.ask_on_wall
-            && let Some(domain) = domain_key(&outcome.url)
+            && let Some(domain) = &top_wall.domain
         {
-            shared.walls.put_ask(Wall { loader, rule }, domain);
+            shared.walls.put_ask(Wall { loader, rule }, domain.clone());
         } else {
             shared.walls.put(Wall { loader, rule });
         }

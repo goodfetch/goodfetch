@@ -6,16 +6,17 @@
 # (taking 50*1024 samples so its 2-frame lookahead yields 48 frames), and the
 # Python standard-library step below packs them into an ISO/IEC 14496-12 MP4
 # with `esds` (AOT 42 + DRC), `stss`, `prol` pre-roll (`roll_distance = 2`),
-# and a 48,000-sample (1.0 s) edit list.
+# and a 48,000-sample (1.0 s) edit list. Run `command` from the unpacked
+# upstream source directory with `REPO` set to the repository root.
 generator = "libxaac (https://github.com/ittiam-systems/libxaac)"
-license = "Apache-2.0"
+generator_license = "Apache-2.0"
 version = "0.1.14"
 release = "v0.1.14"
 asset = "v0.1.14.tar.gz"
 url = "https://github.com/ittiam-systems/libxaac/archive/refs/tags/v0.1.14.tar.gz"
 sha256_asset = "f467a6e5bcf3941ce5d1a4d811442835fba7eb3744ae986f3ea37e110584b611"
 date = "2026-12-26"
-command = """
+command = '''
 cmake -B build -DBUILD64=ON && make -C build -j4 xaacenc
 cp test/encoder/impd_drc_config_params.txt .
 python3 - pcm-xhe-in.wav <<'PY'
@@ -29,7 +30,7 @@ with wave.open(sys.argv[1], "wb") as dst:
     dst.writeframes(struct.pack(f"<{n_in}h", *samples))
 PY
 ./build/xaacenc -ifile:pcm-xhe-in.wav -ofile:xhe-aac.es -br:64000 -aot:42 -usac:1 -esbr:0 -ccfl_idx:1 -drc:1
-python3 - xhe-aac.es xhe-aac.txt proving-ground/fixtures/codecs/xhe-aac.m4a <<'PY'
+python3 - xhe-aac.es xhe-aac.txt "$REPO/proving-ground/fixtures/codecs/xhe-aac.m4a" <<'PY'
 import struct, sys
 es = open(sys.argv[1], "rb").read()
 meta, sizes = {}, []
@@ -84,4 +85,4 @@ make_moov = lambda off: box("moov", mvhd + box("tr" "ak", tkhd + edts + box("mdi
 moov = make_moov(len(ftyp) + len(make_moov(0)) + 8)
 open(sys.argv[3], "wb").write(ftyp + moov + box("mdat", b"".join(frames)))
 PY
-"""
+'''

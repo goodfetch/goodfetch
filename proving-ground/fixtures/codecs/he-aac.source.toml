@@ -1,17 +1,19 @@
 # A codec sample (ADR 0062, ADR 0074): one second of a 440 Hz sine on one
 # channel at 48 kHz, in HE-AAC v1 (`mp4a.40.5`, AAC-LC + SBR), in MP4.
 # Generated from `pcm.wav` by the pinned LGPL-2.1+ FAAC source release below,
-# which `release` and `asset` name and `sha256_asset` pins.
+# which `release` and `asset` name and `sha256_asset` pins. Run `command`
+# from the unpacked upstream source directory with `REPO` set to the
+# repository root.
 generator = "faac (https://github.com/FreewareAdvancedAudio/faac)"
-license = "LGPL-2.1-or-later"
+generator_license = "LGPL-2.1-or-later"
 version = "3.1.2"
 release = "faac-3.1.2"
 asset = "faac-3.1.2.tar.gz"
 url = "https://github.com/FreewareAdvancedAudio/faac/archive/refs/tags/faac-3.1.2.tar.gz"
 sha256_asset = "104049c62240d09cf1c98ebf842488dc2cecfccd510aaba36f7ef4cc0d39e6d9"
 date = "2026-12-26"
-command = """
+command = '''
 meson setup build -Dencoder-ps=true -Dfrontend-static=true && meson compile -C build
 ./build/frontend/faac --profile he-v1 -b 32 --faststart --no-encoder-info --creation-time 0 \
-  -o proving-ground/fixtures/codecs/he-aac.m4a proving-ground/fixtures/codecs/pcm.wav
-"""
+  -o "$REPO/proving-ground/fixtures/codecs/he-aac.m4a" "$REPO/proving-ground/fixtures/codecs/pcm.wav"
+'''

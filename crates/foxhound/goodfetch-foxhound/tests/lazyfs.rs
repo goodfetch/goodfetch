@@ -18,7 +18,8 @@ mod lazyfs {
 
     use goodfetch_protocol::catalog::Product;
     use goodfetch_test_client::{Attached, Hello, HomeLayout};
-    use goodfetch_test_support::{LazyFs, MESSAGE_DEADLINE, ProvingGround, TestEnv};
+    use goodfetch_test_lazyfs::LazyFs;
+    use goodfetch_test_support::{MESSAGE_DEADLINE, ProvingGround, TestEnv};
     use rusqlite::Connection;
     use serde_json::{Value, json};
 

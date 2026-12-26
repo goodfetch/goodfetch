@@ -1,8 +1,12 @@
 //! The dependency-direction check over the Cargo workspace's manifests: the
 //! directions STYLE.md's crate rules make the compiler enforce.
 //! - `goodfetch-test-support` depends on no Goodfetch crate, and every other
-//!   crate but `goodfetch-test-client` and `goodfetch-bench` (`publish = false`,
-//!   ADR 0087) takes it only as a dev-dependency (ADR 0062).
+//!   crate but `goodfetch-test-client`, `goodfetch-test-lazyfs` and
+//!   `goodfetch-bench` (`publish = false`, ADR 0087) takes it only as a
+//!   dev-dependency (ADR 0062).
+//! - `goodfetch-test-lazyfs` (`publish = false`, ADR 0060) depends on no
+//!   Goodfetch crate but `goodfetch-test-support`, and every crate takes it
+//!   only as a dev-dependency.
 //! - `goodfetch-test-client` depends on no Goodfetch crate but
 //!   `goodfetch-protocol` and `goodfetch-test-support`, every other crate
 //!   takes it only as a dev-dependency, and `goodfetch-protocol` never takes
@@ -68,6 +72,7 @@ use crate::tree;
 
 const TEST_SUPPORT: &str = "goodfetch-test-support";
 const TEST_CLIENT: &str = "goodfetch-test-client";
+const TEST_LAZYFS: &str = "goodfetch-test-lazyfs";
 /// The test adapter crates (ADR 0125): each implements a Goodfetch
 /// interface for tests. The pull request that adds one adds it here.
 const TEST_ADAPTERS: [&str; 5] = [
@@ -117,35 +122,8 @@ pub(crate) fn check(cargo: &OsStr, root: &Path) -> Result<Vec<Finding>> {
                 "a test adapter has `publish = false` (ADR 0125)",
             ));
         }
-        if package.name == TEST_CLIENT
-            && let Some(dependency) =
-                members().find(|d| d.name != PROTOCOL && d.name != TEST_SUPPORT)
-        {
-            findings.push(Finding::new(
-                "test-client-depends-on-more-than-protocol",
-                &package.name,
-                format!(
-                    "it depends on `{}`; it takes no Goodfetch crate but `{PROTOCOL}` and `{TEST_SUPPORT}`",
-                    dependency.name
-                ),
-            ));
-        } else if package.name == PROTOCOL
-            && package.dependencies.iter().any(|d| d.name == TEST_CLIENT)
-        {
-            findings.push(Finding::new(
-                "protocol-takes-test-client",
-                &package.name,
-                format!(
-                    "it takes `{TEST_CLIENT}`, which would give its tests two copies of its types"
-                ),
-            ));
-        } else if takes_outside_dev(package, TEST_CLIENT) {
-            findings.push(Finding::new(
-                "test-client-not-dev-only",
-                &package.name,
-                format!("it takes `{TEST_CLIENT}` outside `[dev-dependencies]`"),
-            ));
-        }
+        check_test_lazyfs(package, &mut members(), &mut findings);
+        check_test_client(package, &mut members(), &mut findings);
         if is_proving_ground(package, &root)
             && let Some(dependency) = members().find(|d| d.name != TEST_SUPPORT)
         {
@@ -194,6 +172,76 @@ pub(crate) fn check(cargo: &OsStr, root: &Path) -> Result<Vec<Finding>> {
         in_unit_tests_of_its_dependencies(adapter, &packages, &root, &mut findings)?;
     }
     Ok(findings)
+}
+
+/// Enforces ADR 0060's isolation for `goodfetch-test-lazyfs`: never published,
+/// depends on no Goodfetch crate besides `goodfetch-test-support`, and taken
+/// only as a dev-dependency.
+fn check_test_lazyfs<'a>(
+    package: &Package,
+    members: &mut impl Iterator<Item = &'a Dependency>,
+    findings: &mut Vec<Finding>,
+) {
+    if package.name == TEST_LAZYFS {
+        if !package.publish.as_ref().is_some_and(Vec::is_empty) {
+            findings.push(Finding::new(
+                "test-lazyfs-published",
+                &package.name,
+                "the LazyFS test helper has `publish = false` (ADR 0060)",
+            ));
+        }
+        if let Some(dependency) = members.find(|d| d.name != TEST_SUPPORT) {
+            findings.push(Finding::new(
+                "test-lazyfs-depends-on-more-than-test-support",
+                &package.name,
+                format!(
+                    "it depends on `{}`; it takes no Goodfetch crate but `{TEST_SUPPORT}`",
+                    dependency.name
+                ),
+            ));
+        }
+    } else if takes_outside_dev(package, TEST_LAZYFS) {
+        findings.push(Finding::new(
+            "test-lazyfs-not-dev-only",
+            &package.name,
+            format!("it takes `{TEST_LAZYFS}` outside `[dev-dependencies]`"),
+        ));
+    }
+}
+
+/// Enforces ADR 0062's 2026-11-07 rules for `goodfetch-test-client`: depends
+/// only on `goodfetch-protocol` and `goodfetch-test-support`, is never taken
+/// by `goodfetch-protocol`, and is only ever a dev-dependency.
+fn check_test_client<'a>(
+    package: &Package,
+    members: &mut impl Iterator<Item = &'a Dependency>,
+    findings: &mut Vec<Finding>,
+) {
+    if package.name == TEST_CLIENT
+        && let Some(dependency) = members.find(|d| d.name != PROTOCOL && d.name != TEST_SUPPORT)
+    {
+        findings.push(Finding::new(
+            "test-client-depends-on-more-than-protocol",
+            &package.name,
+            format!(
+                "it depends on `{}`; it takes no Goodfetch crate but `{PROTOCOL}` and `{TEST_SUPPORT}`",
+                dependency.name
+            ),
+        ));
+    } else if package.name == PROTOCOL && package.dependencies.iter().any(|d| d.name == TEST_CLIENT)
+    {
+        findings.push(Finding::new(
+            "protocol-takes-test-client",
+            &package.name,
+            format!("it takes `{TEST_CLIENT}`, which would give its tests two copies of its types"),
+        ));
+    } else if takes_outside_dev(package, TEST_CLIENT) {
+        findings.push(Finding::new(
+            "test-client-not-dev-only",
+            &package.name,
+            format!("it takes `{TEST_CLIENT}` outside `[dev-dependencies]`"),
+        ));
+    }
 }
 
 /// Enforces ADR 0087's non-product tooling isolation for `goodfetch-bench`:
@@ -345,14 +393,15 @@ fn takes_none(package: &Package, member: Option<&Dependency>, findings: &mut Vec
     }
 }
 
-/// `goodfetch-test-support`, which `goodfetch-test-client` and
-/// `goodfetch-bench` (`publish = false`, ADR 0087) alone take as a normal
-/// dependency, the test adapters, which no crate does, and
-/// `goodfetch-dev-workspace-hack`, which stays in `[dev-dependencies]` and
+/// `goodfetch-test-support`, which `goodfetch-test-client`,
+/// `goodfetch-test-lazyfs` and `goodfetch-bench` (`publish = false`, ADR 0087)
+/// alone take as a normal dependency, the test adapters, which no crate does,
+/// and `goodfetch-dev-workspace-hack`, which stays in `[dev-dependencies]` and
 /// out of `goodfetch-protocol` (ADR 0094).
 fn takes_test_crates_as_dev_only(package: &Package, findings: &mut Vec<Finding>) {
     if package.name != TEST_SUPPORT
         && package.name != TEST_CLIENT
+        && package.name != TEST_LAZYFS
         && package.name != BENCH
         && takes_outside_dev(package, TEST_SUPPORT)
     {

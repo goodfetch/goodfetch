@@ -342,8 +342,8 @@ filter = """
 """
 priority = 90
 
-# Declarative cost-tier filtersets across all 34 workspace integration test
-# binaries (30 `tests/<target>/main.rs` + 4 standalone `tests/*.rs`, 772
+# Declarative cost-tier filtersets across all 35 workspace integration test
+# binaries (30 `tests/<target>/main.rs` + 5 standalone `tests/*.rs`, 772
 # classified targets total; spec #4187, #4207). `xtask test-tiers` (wired into
 # `just lint`) enforces that every top-level `mod` in every workspace
 # `tests/<target>/main.rs` and every standalone `tests/*.rs` binary belongs to
@@ -432,7 +432,7 @@ leak-timeout = { period = "1s", result = "fail" }
 [profile.container.junit]
 path = "junit.xml"
 
-# Cost tier: `heavy` (35 modules + 2 standalone binaries across 18 integration binaries).
+# Cost tier: `heavy` (34 modules + 3 standalone binaries across 19 integration binaries).
 [profile.heavy]
 default-filter = """
 (binary_id(goodfetch-bench::it) & test(/^(http_parse|validate_core_competitors|validate_scaffolds)::/))
@@ -450,7 +450,8 @@ default-filter = """
 | (binary_id(goodfetch-proving-ground::it) & test(/^(online|tc_netem)::/))
 | (binary_id(goodfetch-simulation::it) & test(/^simulation::/))
 | (binary_id(goodfetch-sink::it) & test(/^simulation::/))
-| (binary_id(goodfetch-test-support::it) & test(/^(cargo_consumer|lazyfs)::/))
+| binary_id(goodfetch-test-lazyfs::lazyfs)
+| (binary_id(goodfetch-test-support::it) & test(/^cargo_consumer::/))
 | (binary_id(xtask::it_gate) & test(/^repeat::/))
 | (binary_id(xtask::it_heavy_fixtures) & test(/^(chromium_launch_args|codegen|compat|feature_generators|gate_hardening|perf_build|stress|test_tools)::/))
 """

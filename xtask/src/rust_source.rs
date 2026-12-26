@@ -128,7 +128,7 @@ pub(crate) fn cfg_test_exactly(attributes: &[syn::Attribute]) -> bool {
 }
 
 /// Path fragments that hold no production Rust code.
-const NON_PRODUCTION_PATHS: [&str; 19] = [
+const NON_PRODUCTION_PATHS: [&str; 20] = [
     "/tests/",
     "/benches/",
     "/examples/",
@@ -138,6 +138,7 @@ const NON_PRODUCTION_PATHS: [&str; 19] = [
     "-compile-fail/",
     "crates/goodfetch-test-support/",
     "crates/goodfetch-test-client/",
+    "crates/goodfetch-test-lazyfs/",
     "crates/goodfetch-conformance/",
     "crates/goodfetch-stub-gateway/",
     "crates/goodfetch-simulation/",

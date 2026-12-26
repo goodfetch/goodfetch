@@ -161,7 +161,7 @@ impl TestEnv {
     }
 
     /// The running test's setup for a LazyFS mount of its folders
-    /// ([`crate::LazyFs`]): its folder made in [`LAZYFS_FOLDER_VARIABLE`]'s
+    /// (`goodfetch_test_lazyfs::LazyFs`): its folder made in [`LAZYFS_FOLDER_VARIABLE`]'s
     /// folder, or in `/tmp`, whatever `TMPDIR` names.
     ///
     /// # Panics
@@ -487,10 +487,7 @@ impl TestEnv {
     /// Starts `command` with the standard streams it sets, and records it,
     /// for a process whose output goes to a file, such as LazyFS's and
     /// Toxiproxy's.
-    pub(crate) fn spawn_with_streams(
-        &self,
-        command: &mut std::process::Command,
-    ) -> io::Result<Process> {
+    pub fn spawn_with_streams(&self, command: &mut std::process::Command) -> io::Result<Process> {
         let program = Path::new(command.get_program())
             .file_name()
             .map_or_else(String::new, |name| name.to_string_lossy().into_owned());

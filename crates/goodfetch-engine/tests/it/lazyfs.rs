@@ -15,7 +15,8 @@ use goodfetch_engine::home::Home;
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_protocol::audit::{Actor, AuditVerified, SECRET_REFERENCE_USED};
 use goodfetch_protocol::connection::Surface;
-use goodfetch_test_support::{LazyFs, TestEnv};
+use goodfetch_test_lazyfs::LazyFs;
+use goodfetch_test_support::TestEnv;
 use serde_json::json;
 
 /// Entries recorded before a power cut still verify after it: the head file

@@ -216,6 +216,9 @@ goodfetch-collie = { path = ".", features = ["executable", "test-util"] }
 # child (tests/it/sdk/fork.rs).
 libc.workspace = true
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+goodfetch-test-lazyfs.workspace = true
+
 [target.'cfg(windows)'.dev-dependencies]
 # The renderer sandbox test reads each process's token integrity level
 # (tests/it/renderer_sandbox.rs).

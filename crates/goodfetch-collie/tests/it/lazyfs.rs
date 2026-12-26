@@ -15,7 +15,8 @@
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::Surface;
 use goodfetch_test_client::HomeLayout;
-use goodfetch_test_support::{LazyFs, TestEnv};
+use goodfetch_test_lazyfs::LazyFs;
+use goodfetch_test_support::TestEnv;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 

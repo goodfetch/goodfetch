@@ -174,6 +174,9 @@ rcgen = { workspace = true, features = ["pem", "ring"] }
 tower-service.workspace = true
 goodfetch-dev-workspace-hack.workspace = true
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+goodfetch-test-lazyfs.workspace = true
+
 # `cargo binstall goodfetch-foxhound` installs the executable from its
 # archive on the GitHub Release of the same version (ADRs 0090 and 0094).
 [package.metadata.binstall]

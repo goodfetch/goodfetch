@@ -1,0 +1,26 @@
+[package]
+name = "goodfetch-test-lazyfs"
+description = "Goodfetch's Linux LazyFS power-cut test helper (ADR 0060); only ever a dev-dependency."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# `goodfetch-test-support` alone, and no other Goodfetch crate (ADR 0060;
+# `xtask dependency-direction`).
+[dependencies]
+goodfetch-workspace-hack.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+goodfetch-test-support.workspace = true
+libc.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+goodfetch-dev-workspace-hack.workspace = true
+
+[lints]
+workspace = true

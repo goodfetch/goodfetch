@@ -1985,6 +1985,11 @@ class _AttemptReads:
         self._run = run
         self._attempt = attempt
 
+    @property
+    def crawl(self) -> AsyncCrawl | Crawl | None:
+        """The crawl whose Labels the handler can use."""
+        return crawl_run_internals(self._run).crawl
+
     def records(
         self, dataset: Dataset[R], after: int | None
     ) -> AsyncSequence[DatasetRecord[R]]:
@@ -2019,32 +2024,6 @@ class _AttemptReads:
             self._run, seeds, attempt=self._attempt
         )
 
-    def build_seed(
-        self,
-        seed_or_url: RequestSeed | SitemapSeed | SyndicationSeed | str,
-        label: Label[Any] | str | None,
-        payload: object,
-        method: str | None,
-        body: bytes | None,
-        headers: Mapping[str, str] | None,
-        priority: int | None,
-        forefront: bool | None,
-        key: str | None,
-    ) -> RequestSeed | SitemapSeed | SyndicationSeed:
-        """Builds and validates one seed against the Run's crawl."""
-        return build_seed_for_crawl(
-            crawl_run_internals(self._run).crawl,
-            seed_or_url,
-            label,
-            payload,
-            method,
-            body,
-            headers,
-            priority,
-            forefront,
-            key,
-        )
-
 
 @final
 class _ThreadedReads:
@@ -2054,6 +2033,11 @@ class _ThreadedReads:
         """Takes the Connection's private loop and the async reads it drives there."""
         self._loop = loop
         self._reads = reads
+
+    @property
+    def crawl(self) -> AsyncCrawl | Crawl | None:
+        """Validate single seeds on the handler's thread before entering the loop."""
+        return self._reads.crawl
 
     def records(
         self, dataset: Dataset[R], after: int | None
@@ -2097,31 +2081,6 @@ class _ThreadedReads:
             return reads.add_seeds(seeds)
 
         return _on_thread(self._loop, "run.add_seeds", opening)
-
-    def build_seed(
-        self,
-        seed_or_url: RequestSeed | SitemapSeed | SyndicationSeed | str,
-        label: Label[Any] | str | None,
-        payload: object,
-        method: str | None,
-        body: bytes | None,
-        headers: Mapping[str, str] | None,
-        priority: int | None,
-        forefront: bool | None,
-        key: str | None,
-    ) -> RequestSeed | SitemapSeed | SyndicationSeed:
-        """Builds and validates one seed against the Run's crawl."""
-        return self._reads.build_seed(
-            seed_or_url,
-            label,
-            payload,
-            method,
-            body,
-            headers,
-            priority,
-            forefront,
-            key,
-        )
 
 
 def _on_thread(

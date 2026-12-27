@@ -19,6 +19,20 @@ export interface DaemonDescription {
   readonly http_token?: string | undefined;
 }
 
+/** The loopback endpoint for Integration tests that request the Daemon's HTTP listener. */
+export function daemonHttpListener(daemon: DaemonDescription): {
+  readonly baseUrl: string;
+  readonly token: string;
+} {
+  if (daemon.http === undefined || daemon.http_token === undefined) {
+    throw new TestSupportError(
+      "integration_harness_failed",
+      "expected Daemon HTTP listener URL and token from goodfetch-test-env",
+    );
+  }
+  return { baseUrl: daemon.http, token: daemon.http_token };
+}
+
 /** The Daemon a description names; `daemon_not_requested` when the test asked for none. */
 export function daemonOf(description: TestEnvDescription): DaemonDescription {
   if (description.daemon === undefined) {

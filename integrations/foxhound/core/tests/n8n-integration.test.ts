@@ -1,23 +1,5 @@
-// Pre-merge integration tests for `@goodfetch/n8n-nodes-foxhound` (ADRs 0027,
-// 0070, 0072, 0090, 0095; spec #611, issue 1524).
-//
-// 1. Builds `@goodfetch/n8n-nodes-foxhound` into `dist/`.
-// 2. Runs the action node against the real Foxhound Daemon HTTP listener
-//    (`goodfetch-test-env --daemon=foxhound --http-listener`), proving `startRecipe`
-//    with `tags` & `settings` parses cleanly (`run_target_unbuilt`, never
-//    `invalid_params`), `getRunProgress`, `getRunReport`, refused token, and
-//    refused protocol version.
-// 3. Exercises **real Daemon webhook delivery** through `GoodfetchFoxhoundTrigger`:
-//    subscribes to a loopback HTTP receiver, starts & finishes a Run on the
-//    real Foxhound Daemon so `SubscriptionRunEndObserver` delivers a real signed
-//    webhook, and verifies signature + single-fire deduplication.
-// 4. Exercises `goodfetch-scripted-engine --mode http` for Error codes the
-//    Proving ground cannot cause (`model_unavailable`).
-// 5. When Docker/Podman is available, loads `dist/` into the pinned n8n
-//    container (`N8N_CUSTOM_EXTENSIONS`, `--network=none`) and runs
-//    `n8n execute --id` against the real Foxhound Daemon.
+// Foxhound n8n Integration (ADR 0070). Only the pinned image needs a container.
 import { execFileSync } from "node:child_process";
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -28,10 +10,12 @@ import {
 } from "@goodfetch/n8n-nodes-foxhound";
 import {
   judgeTask,
+  daemonHttpListener,
+  integrationContainerEngine,
   runN8nWorkflow,
+  startWebhookReceiver,
   test,
   withScriptedHttpEngine,
-  type ProvingGroundDescription,
 } from "@goodfetch/test-support";
 import { CATALOG_TASK, extractRecordValues, runCatalogCrawlOnDaemon } from "./crawl-fixture.ts";
 import {
@@ -43,7 +27,7 @@ import {
   type INode,
   type IWebhookFunctions,
 } from "n8n-workflow";
-import { beforeAll, describe, expect } from "vitest";
+import { describe, expect } from "vitest";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL("../../../..", import.meta.url)));
 const N8N_PACKAGE_ROOT = join(REPO_ROOT, "integrations", "foxhound", "n8n");
@@ -57,84 +41,6 @@ const TEST_NODE: INode = {
   position: [0, 0],
   parameters: {},
 };
-
-interface CapturedDelivery {
-  readonly rawBody: string;
-  readonly body: Record<string, unknown>;
-  readonly headers: Record<string, string | string[] | undefined>;
-}
-
-async function startWebhookReceiver(): Promise<{
-  readonly url: string;
-  readonly nextDelivery: (timeoutMs?: number) => Promise<CapturedDelivery>;
-  readonly close: () => Promise<void>;
-}> {
-  const queue: CapturedDelivery[] = [];
-  const waiters: Array<(delivery: CapturedDelivery) => void> = [];
-  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
-    const chunks: Buffer[] = [];
-    req.on("data", (chunk: Buffer) => chunks.push(chunk));
-    req.on("end", () => {
-      const rawBody = Buffer.concat(chunks).toString("utf8");
-      const parsed: unknown = JSON.parse(rawBody);
-      const body: Record<string, unknown> = {};
-      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-        for (const [k, v] of Object.entries(parsed)) {
-          body[k] = v;
-        }
-      }
-      const delivery: CapturedDelivery = {
-        rawBody,
-        body,
-        headers: { ...req.headers },
-      };
-      const waiter = waiters.shift();
-      if (waiter !== undefined) {
-        waiter(delivery);
-      } else {
-        queue.push(delivery);
-      }
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end('{"ok":true}');
-    });
-  });
-  await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
-  const addr = server.address();
-  if (addr === null || typeof addr === "string") {
-    throw new Error("failed to bind webhook receiver");
-  }
-  return {
-    url: `http://127.0.0.1:${addr.port}/webhook`,
-    nextDelivery: (timeoutMs = 15_000) => {
-      const immediate = queue.shift();
-      if (immediate !== undefined) {
-        return Promise.resolve(immediate);
-      }
-      return new Promise<CapturedDelivery>((resolveDelivery, rejectDelivery) => {
-        const timer = setTimeout(() => {
-          rejectDelivery(new Error(`timed out after ${timeoutMs}ms waiting for Daemon webhook`));
-        }, timeoutMs);
-        waiters.push((delivery) => {
-          clearTimeout(timer);
-          resolveDelivery(delivery);
-        });
-      });
-    },
-    close: () => new Promise<void>((resolveClose) => server.close(() => resolveClose())),
-  };
-}
-
-function hasContainerEngine(): boolean {
-  for (const bin of ["docker", "podman"]) {
-    try {
-      execFileSync(bin, ["info"], { stdio: "ignore", timeout: 5_000 });
-      return true;
-    } catch {
-      // Try next engine.
-    }
-  }
-  return false;
-}
 
 async function fetchHelper(req: IHttpRequestOptions): Promise<unknown> {
   const headers: Record<string, string> = {};
@@ -347,9 +253,37 @@ async function callDaemonJsonRpc(
   return result;
 }
 
-describe.skipIf(process.platform !== "linux")(
-  "@goodfetch/n8n-nodes-foxhound against real Foxhound Daemon, Scripted engine, and pinned n8n image",
-  () => {
+describe.skipIf(process.platform !== "linux")("@goodfetch/n8n-nodes-foxhound", () => {
+  test(
+    "maps a Scripted HTTP recipe failure to model_unavailable",
+    { tags: ["hermetic", "integration:n8n/start-recipe"] },
+    async ({ testEnv, processes }) => {
+      await withScriptedHttpEngine(
+        testEnv,
+        processes,
+        "integrations/model-unavailable.json",
+        "n8n-scripted-token",
+        async (scripted) => {
+          let scriptedErr: unknown;
+          try {
+            await new GoodfetchFoxhound().execute.call(
+              makeExecuteCtx(
+                { ...scripted, protocolVersion: "0.1" },
+                { operation: "startRecipe", recipe: "scripted-model-err" },
+              ),
+            );
+          } catch (err) {
+            scriptedErr = err;
+          }
+          expect(scriptedErr).toBeInstanceOf(NodeOperationError);
+          expect(readFoxhoundErrorMetadata(scriptedErr)?.code).toBe("model_unavailable");
+          expect(readFoxhoundErrorMetadata(scriptedErr)?.group).toBe("unavailable");
+        },
+      );
+    },
+  );
+
+  describe("Foxhound Daemon", () => {
     test.override({
       product: "foxhound",
       withDaemon: true,
@@ -357,40 +291,24 @@ describe.skipIf(process.platform !== "linux")(
       provingGroundSeed: 1467,
     });
 
-    beforeAll(() => {
-      execFileSync("pnpm", ["run", "build"], {
-        cwd: N8N_PACKAGE_ROOT,
-        stdio: "pipe",
-      });
-    }, 60_000);
-
     test(
-      "executes actions (start-crawl, get-records, export-dataset included), receives real Daemon webhook delivery, surfaces Scripted-engine errors, and runs pinned n8n container when available",
+      "fetches verified Records and exports the Dataset",
       {
         tags: [
-          "container",
+          "hermetic",
           "story:11-1139",
           "story:11-1140",
           "story:11-1145",
           "integration:n8n/start-recipe",
-          "integration:n8n/start-catalog-run",
           "integration:n8n/get-run-report",
           "integration:n8n/get-run-progress",
           "integration:n8n/start-crawl",
           "integration:n8n/get-records",
           "integration:n8n/export-dataset",
-          "integration:n8n/notification",
-          "integration:n8n/new-records",
         ],
-        timeout: 300_000,
       },
-      async ({ daemon, processes, provingGround, testEnv }) => {
-        const daemonHttp = daemon.http;
-        const httpToken = daemon.http_token;
-        if (daemonHttp === undefined || httpToken === undefined) {
-          throw new Error("expected Daemon HTTP listener URL and token from goodfetch-test-env");
-        }
-
+      async ({ daemon, provingGround }) => {
+        const { baseUrl: daemonHttp, token: httpToken } = daemonHttpListener(daemon);
         const started = await callDaemonJsonRpc(daemonHttp, httpToken, "run.start", {});
         const runId = String(started["run_id"]);
         const okCreds: IDataObject = {
@@ -400,7 +318,6 @@ describe.skipIf(process.platform !== "linux")(
         };
         const actionNode = new GoodfetchFoxhound();
 
-        // 1. Direct execution against real Foxhound Daemon HTTP listener.
         const progressOut = await actionNode.execute.call(
           makeExecuteCtx(okCreds, { resource: "run", operation: "getRunProgress", runId }),
         );
@@ -412,7 +329,7 @@ describe.skipIf(process.platform !== "linux")(
         );
         expect(reportOut[0]?.[0]?.json["run_id"]).toBe(runId);
 
-        // P10: startRecipe with tags + settings parses cleanly into RecipeStartParams.
+        // startRecipe with tags + settings parses cleanly into RecipeStartParams.
         let recipeErr: unknown;
         try {
           await actionNode.execute.call(
@@ -432,8 +349,6 @@ describe.skipIf(process.platform !== "linux")(
         expect(recipeErr).toBeInstanceOf(NodeOperationError);
         expect(readFoxhoundErrorMetadata(recipeErr)?.code).toBe("run_target_unbuilt");
 
-        // 1b. Foxhound actions (`startCrawl`, `getRecords`, `exportDataset`) against
-        //     a Foxhound crawl with committed Records judged by the Proving ground oracle.
         let crawlRecipeErr: unknown;
         try {
           await actionNode.execute.call(
@@ -507,8 +422,38 @@ describe.skipIf(process.platform !== "linux")(
         );
         expect(atomExportOut[0]?.[0]?.json["format"]).toBe("atom");
         expect(atomExportOut[0]?.[0]?.json["records"]).toBe(100);
+      },
+    );
 
-        // 2. P13: Real Daemon webhook delivery -> GoodfetchFoxhoundTrigger (no synthetic signing).
+    test(
+      "reports invalid_params for an unsupported catalog target",
+      { tags: ["hermetic", "integration:n8n/start-catalog-run"] },
+      async ({ daemon }) => {
+        const credentials = { ...daemonHttpListener(daemon), protocolVersion: "0.1" };
+        const error = await new GoodfetchFoxhound().execute
+          .call(
+            makeExecuteCtx(credentials, {
+              resource: "run",
+              operation: "startCatalogRun",
+              catalogTarget: '{"kind":"nonexistent_target"}',
+            }),
+          )
+          .catch((cause: unknown) => cause);
+        expect(error).toBeInstanceOf(NodeOperationError);
+        expect(readFoxhoundErrorMetadata(error)?.code).toBe("invalid_params");
+      },
+    );
+
+    test(
+      "fires the notification trigger once when a Run finishes",
+      { tags: ["hermetic", "integration:n8n/notification"] },
+      async ({ daemon }) => {
+        const { baseUrl: daemonHttp, token: httpToken } = daemonHttpListener(daemon);
+        const okCreds: IDataObject = {
+          baseUrl: daemonHttp,
+          token: httpToken,
+          protocolVersion: "0.1",
+        };
         const receiver = await startWebhookReceiver();
         const trigger = new GoodfetchFoxhoundTrigger();
         const staticData: IDataObject = {};
@@ -541,7 +486,7 @@ describe.skipIf(process.platform !== "linux")(
             run_id: String(trigRun["run_id"]),
           });
 
-          const delivered = await receiver.nextDelivery();
+          const delivered = await receiver.firstDelivery();
           expect(delivered.body["type"]).toBe("notification.run_finished");
           expect(
             typeof delivered.headers["webhook-signature"] === "string" &&
@@ -576,8 +521,14 @@ describe.skipIf(process.platform !== "linux")(
         } finally {
           await receiver.close();
         }
+      },
+    );
 
-        // 2b. Real Daemon thin-webhook Sink delivery -> GoodfetchFoxhoundNewRecordsTrigger.
+    test(
+      "fires the new-records trigger once per delivered Record range",
+      { tags: ["hermetic", "integration:n8n/new-records"] },
+      async ({ daemon, provingGround }) => {
+        const { token: httpToken } = daemonHttpListener(daemon);
         const THIN_SECRET = "whsec_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
         const thinReceiver = await startWebhookReceiver();
         const newRecordsTrigger = new GoodfetchFoxhoundNewRecordsTrigger();
@@ -589,7 +540,7 @@ describe.skipIf(process.platform !== "linux")(
             runId: "n8n-thin-webhook-crawl",
             thinWebhook: { url: thinReceiver.url, secret: THIN_SECRET },
           });
-          const delivered = await thinReceiver.nextDelivery();
+          const delivered = await thinReceiver.firstDelivery();
           // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- partial n8n IWebhookFunctions test harness.
           const newRecordsCtx = {
             getRequestObject: () => ({
@@ -634,156 +585,166 @@ describe.skipIf(process.platform !== "linux")(
         } finally {
           await thinReceiver.close();
         }
-
-        await withScriptedHttpEngine(
-          testEnv,
-          processes,
-          "integrations/model-unavailable.json",
-          "n8n-scripted-token",
-          async (scripted) => {
-            let scriptedErr: unknown;
-            try {
-              await actionNode.execute.call(
-                makeExecuteCtx(
-                  { ...scripted, protocolVersion: "0.1" },
-                  { operation: "startRecipe", recipe: "scripted-model-err" },
-                ),
-              );
-            } catch (err) {
-              scriptedErr = err;
-            }
-            expect(scriptedErr).toBeInstanceOf(NodeOperationError);
-            expect(readFoxhoundErrorMetadata(scriptedErr)?.code).toBe("model_unavailable");
-            expect(readFoxhoundErrorMetadata(scriptedErr)?.group).toBe("unavailable");
-          },
-        );
-
-        // 4. When Docker/Podman is available, run the built `dist/` node inside the pinned n8n image.
-        await runPinnedN8nContainerChecks(daemonHttp, httpToken, runId, crawlRunId, provingGround);
       },
     );
-  },
-);
 
-async function runPinnedN8nContainerChecks(
-  daemonHttp: string,
-  httpToken: string,
-  runId: string,
-  crawlRunId: string,
-  provingGround: ProvingGroundDescription,
-): Promise<void> {
-  if (!hasContainerEngine()) {
-    return;
-  }
-  const credOk = buildCredential({ id: "cred-ok", baseUrl: daemonHttp, token: httpToken });
-  const progressRes = await runN8nWorkflow({
-    workflowId: "gf-n8n-progress",
-    daemonHttp,
-    customExtensionsDir: DIST_DIR,
-    credentials: [credOk],
-    workflow: buildFoxhoundWorkflow({
-      id: "gf-n8n-progress",
-      credentialId: "cred-ok",
-      parameters: { resource: "run", operation: "getRunProgress", runId },
-    }),
-  });
-  expect(progressRes.exitCode).toBe(0);
-  expect(progressRes.stdout).toContain(runId);
-
-  const reportRes = await runN8nWorkflow({
-    workflowId: "gf-n8n-report",
-    daemonHttp,
-    customExtensionsDir: DIST_DIR,
-    credentials: [credOk],
-    workflow: buildFoxhoundWorkflow({
-      id: "gf-n8n-report",
-      credentialId: "cred-ok",
-      parameters: { resource: "run", operation: "getRunReport", runId },
-    }),
-  });
-  expect(reportRes.exitCode).toBe(0);
-  expect(reportRes.stdout).toContain(runId);
-
-  const recipeRes = await runN8nWorkflow({
-    workflowId: "gf-n8n-recipe",
-    daemonHttp,
-    customExtensionsDir: DIST_DIR,
-    credentials: [credOk],
-    workflow: buildFoxhoundWorkflow({
-      id: "gf-n8n-recipe",
-      credentialId: "cred-ok",
-      continueOnFail: true,
-      parameters: { resource: "run", operation: "startRecipe", recipe: "nonexistent-recipe" },
-    }),
-  });
-  expect(recipeRes.exitCode).toBe(0);
-  expect(recipeRes.stdout).toContain("run_target_unbuilt");
-  expect(recipeRes.stdout).toContain("Fix:");
-
-  const startCrawlRes = await runN8nWorkflow({
-    workflowId: "gf-n8n-start-crawl",
-    daemonHttp,
-    customExtensionsDir: DIST_DIR,
-    credentials: [credOk],
-    workflow: buildFoxhoundWorkflow({
-      id: "gf-n8n-start-crawl",
-      credentialId: "cred-ok",
-      continueOnFail: true,
-      parameters: { resource: "run", operation: "startCrawl", recipe: "nonexistent-crawl-recipe" },
-    }),
-  });
-  expect(startCrawlRes.exitCode).toBe(0);
-  expect(startCrawlRes.stdout).toContain("run_target_unbuilt");
-  expect(startCrawlRes.stdout).toContain("Fix:");
-
-  const getRecordsRes = await runN8nWorkflow({
-    workflowId: "gf-n8n-get-records",
-    daemonHttp,
-    customExtensionsDir: DIST_DIR,
-    credentials: [credOk],
-    workflow: buildFoxhoundWorkflow({
-      id: "gf-n8n-get-records",
-      credentialId: "cred-ok",
-      parameters: {
-        resource: "dataset",
-        operation: "getRecords",
-        runId: crawlRunId,
-        dataset: "products",
-        from: 1,
-        to: 100,
+    test(
+      "runs the compiled node in the pinned n8n image",
+      {
+        tags: [
+          "container",
+          "story:11-1139",
+          "story:11-1140",
+          "story:11-1145",
+          "integration:n8n/start-recipe",
+          "integration:n8n/get-run-report",
+          "integration:n8n/get-run-progress",
+          "integration:n8n/start-crawl",
+          "integration:n8n/get-records",
+          "integration:n8n/export-dataset",
+        ],
       },
-    }),
-  });
-  expect(getRecordsRes.exitCode).toBe(0);
-  const n8nRecordsOut = parseN8nFoxhoundOutput(getRecordsRes.stdout);
-  const n8nRawRecords = Array.isArray(n8nRecordsOut["records"]) ? n8nRecordsOut["records"] : [];
-  expect(n8nRawRecords.length).toBe(100);
-  const n8nJudged = await judgeTask(provingGround, {
-    task: CATALOG_TASK,
-    records: extractRecordValues(n8nRawRecords),
-  });
-  expect(n8nJudged.outcome).toBe("verified");
+      async ({ daemon, provingGround, skip }) => {
+        const engine = integrationContainerEngine(skip);
+        execFileSync("pnpm", ["run", "build"], {
+          cwd: N8N_PACKAGE_ROOT,
+          stdio: "pipe",
+          timeout: 60_000,
+        });
+        const { baseUrl: daemonHttp, token: httpToken } = daemonHttpListener(daemon);
 
-  const exportRes = await runN8nWorkflow({
-    workflowId: "gf-n8n-export-dataset",
-    daemonHttp,
-    customExtensionsDir: DIST_DIR,
-    credentials: [credOk],
-    workflow: buildFoxhoundWorkflow({
-      id: "gf-n8n-export-dataset",
-      credentialId: "cred-ok",
-      parameters: {
-        resource: "dataset",
-        operation: "exportDataset",
-        runId: crawlRunId,
-        dataset: "products",
-        format: "jsonl",
-        compression: "none",
+        const started = await callDaemonJsonRpc(daemonHttp, httpToken, "run.start", {});
+        const runId = String(started["run_id"]);
+        await callDaemonJsonRpc(daemonHttp, httpToken, "run.finish", { run_id: runId });
+        const crawlRunId = await runCatalogCrawlOnDaemon({
+          daemon,
+          provingGround,
+          runId: "n8n-image-crawl",
+        });
+        const credOk = buildCredential({ id: "cred-ok", baseUrl: daemonHttp, token: httpToken });
+        const progressRes = await runN8nWorkflow({
+          engine,
+          workflowId: "gf-n8n-progress",
+          daemonHttp,
+          customExtensionsDir: DIST_DIR,
+          credentials: [credOk],
+          workflow: buildFoxhoundWorkflow({
+            id: "gf-n8n-progress",
+            credentialId: "cred-ok",
+            parameters: { resource: "run", operation: "getRunProgress", runId },
+          }),
+        });
+        expect(progressRes.exitCode).toBe(0);
+        expect(progressRes.stdout).toContain(runId);
+
+        const reportRes = await runN8nWorkflow({
+          engine,
+          workflowId: "gf-n8n-report",
+          daemonHttp,
+          customExtensionsDir: DIST_DIR,
+          credentials: [credOk],
+          workflow: buildFoxhoundWorkflow({
+            id: "gf-n8n-report",
+            credentialId: "cred-ok",
+            parameters: { resource: "run", operation: "getRunReport", runId },
+          }),
+        });
+        expect(reportRes.exitCode).toBe(0);
+        expect(reportRes.stdout).toContain(runId);
+
+        const recipeRes = await runN8nWorkflow({
+          engine,
+          workflowId: "gf-n8n-recipe",
+          daemonHttp,
+          customExtensionsDir: DIST_DIR,
+          credentials: [credOk],
+          workflow: buildFoxhoundWorkflow({
+            id: "gf-n8n-recipe",
+            credentialId: "cred-ok",
+            continueOnFail: true,
+            parameters: { resource: "run", operation: "startRecipe", recipe: "nonexistent-recipe" },
+          }),
+        });
+        expect(recipeRes.exitCode).toBe(0);
+        expect(recipeRes.stdout).toContain("run_target_unbuilt");
+        expect(recipeRes.stdout).toContain("Fix:");
+
+        const startCrawlRes = await runN8nWorkflow({
+          engine,
+          workflowId: "gf-n8n-start-crawl",
+          daemonHttp,
+          customExtensionsDir: DIST_DIR,
+          credentials: [credOk],
+          workflow: buildFoxhoundWorkflow({
+            id: "gf-n8n-start-crawl",
+            credentialId: "cred-ok",
+            continueOnFail: true,
+            parameters: {
+              resource: "run",
+              operation: "startCrawl",
+              recipe: "nonexistent-crawl-recipe",
+            },
+          }),
+        });
+        expect(startCrawlRes.exitCode).toBe(0);
+        expect(startCrawlRes.stdout).toContain("run_target_unbuilt");
+        expect(startCrawlRes.stdout).toContain("Fix:");
+
+        const getRecordsRes = await runN8nWorkflow({
+          engine,
+          workflowId: "gf-n8n-get-records",
+          daemonHttp,
+          customExtensionsDir: DIST_DIR,
+          credentials: [credOk],
+          workflow: buildFoxhoundWorkflow({
+            id: "gf-n8n-get-records",
+            credentialId: "cred-ok",
+            parameters: {
+              resource: "dataset",
+              operation: "getRecords",
+              runId: crawlRunId,
+              dataset: "products",
+              from: 1,
+              to: 100,
+            },
+          }),
+        });
+        expect(getRecordsRes.exitCode).toBe(0);
+        const n8nRecordsOut = parseN8nFoxhoundOutput(getRecordsRes.stdout);
+        const n8nRawRecords = Array.isArray(n8nRecordsOut["records"])
+          ? n8nRecordsOut["records"]
+          : [];
+        expect(n8nRawRecords.length).toBe(100);
+        const n8nJudged = await judgeTask(provingGround, {
+          task: CATALOG_TASK,
+          records: extractRecordValues(n8nRawRecords),
+        });
+        expect(n8nJudged.outcome).toBe("verified");
+
+        const exportRes = await runN8nWorkflow({
+          engine,
+          workflowId: "gf-n8n-export-dataset",
+          daemonHttp,
+          customExtensionsDir: DIST_DIR,
+          credentials: [credOk],
+          workflow: buildFoxhoundWorkflow({
+            id: "gf-n8n-export-dataset",
+            credentialId: "cred-ok",
+            parameters: {
+              resource: "dataset",
+              operation: "exportDataset",
+              runId: crawlRunId,
+              dataset: "products",
+              format: "jsonl",
+              compression: "none",
+            },
+          }),
+        });
+        expect(exportRes.exitCode).toBe(0);
+        const n8nExportOut = parseN8nFoxhoundOutput(exportRes.stdout);
+        expect(n8nExportOut["format"]).toBe("jsonl");
+        expect(n8nExportOut["records"]).toBe(100);
       },
-    }),
+    );
   });
-  expect(exportRes.exitCode).toBe(0);
-  const n8nExportOut = parseN8nFoxhoundOutput(exportRes.stdout);
-  expect(n8nExportOut["format"]).toBe("jsonl");
-  expect(n8nExportOut["records"]).toBe(100);
-}
+});

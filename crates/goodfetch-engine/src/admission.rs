@@ -108,8 +108,9 @@ pub struct Admitted {
     pub id: String,
     /// Its key.
     pub key: String,
-    /// Whether its key's queue holds nothing more, so the Run may give it
-    /// the next requests of that key it keeps.
+    /// Whether the Run must refill this key before its next admission.
+    /// The whole queue may be empty, or one lane may have exhausted the
+    /// requests the gate held while others of that kind still wait outside.
     pub drained: bool,
     /// The time its key's site asked for, when that is further away than
     /// its Run waits: it is not sent, and ends (ADR 0118). Always `None`
@@ -289,7 +290,9 @@ pub trait Gate: Send {
 
     /// Takes the waiting request `id` of `key` out of its queue, never to
     /// be admitted: its Run ended it before it was sent, such as a crawl
-    /// request a learned rule merged. Nothing by default.
+    /// request a learned rule merged. A Run with work waiting outside
+    /// the gate must refill this key before its next admission, even
+    /// when other lanes still hold requests. Nothing by default.
     fn withdraw(&mut self, key: &str, id: &str) {
         let _ = (key, id);
     }

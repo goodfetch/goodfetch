@@ -77,7 +77,7 @@ pub use politeness::{
     latency_measured, longest_wait, paces, refuse_second_copies, settle_late_send, settled_at_send,
     start_after_robots_txt, start_paced, started_again, started_at_send,
 };
-pub use queues::{DomainQueues, LANE_FIRST_VISIT, LANE_REVISIT, LANE_SOURCE};
+pub use queues::{DomainQueues, LANE_FIRST_VISIT, LANE_REVISIT, LANE_SOURCE, Place};
 pub use robots_txt::{SharedRobotsTxt, TABLES as ROBOTS_TXT_TABLES};
 pub use rules::{TABLES as RULES_TABLES, learned_rules, learned_rules_with_totals};
 pub use scope::{Narrowing, Patterns, Scope, Strategy as ScopeStrategy, TABLES as SCOPE_TABLES};

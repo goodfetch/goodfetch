@@ -493,7 +493,7 @@ async fn executable(
 
 /// Extracts the major version from a pinned build ID or `executable --version`
 /// line (e.g. `156.0.8078.4-linux64` or `Google Chrome for Testing 156.0.8078.4`).
-fn parse_major_version(text: &str) -> Option<u32> {
+pub(super) fn parse_major_version(text: &str) -> Option<u32> {
     text.split_whitespace().find_map(|token| {
         let candidate = token.split('-').next()?;
         candidate
@@ -510,7 +510,7 @@ fn parse_major_version(text: &str) -> Option<u32> {
 /// Delegates to [`crate::document_request::printed_version`] so the child runs
 /// inside a [`Children`] process group / Job Object with bounded stdout, an
 /// `ExitStatus::success` check, and `clock`-driven deadline cleanup.
-async fn probe_browser_major(executable: &Path, clock: &Clock) -> Option<u32> {
+pub(super) async fn probe_browser_major(executable: &Path, clock: &Clock) -> Option<u32> {
     let printed = crate::document_request::printed_version(executable, clock)
         .await
         .ok()??;

@@ -42,17 +42,11 @@ pub(crate) fn headers(headers: &network::Headers) -> BTreeMap<String, String> {
 /// The headers of a paused response, by lower-cased name, a repeated one's
 /// values on lines of their own, as the Network domain gives them.
 pub(crate) fn paused_headers(entries: &[fetch::HeaderEntry]) -> BTreeMap<String, String> {
-    let mut headers: BTreeMap<String, String> = BTreeMap::new();
-    for header in entries {
-        headers
-            .entry(header.name.to_ascii_lowercase())
-            .and_modify(|value| {
-                value.push('\n');
-                value.push_str(&header.value);
-            })
-            .or_insert_with(|| header.value.clone());
-    }
-    headers
+    headers_of_pairs(
+        entries
+            .iter()
+            .map(|header| (header.name.as_str(), header.value.as_str())),
+    )
 }
 
 /// The headers of a paused response in their order, each with its
@@ -92,10 +86,11 @@ pub(crate) fn response_of(request_id: &str, response: &network::Response) -> Pag
     }
 }
 
-/// The headers of a list of `(name, value)` pairs, by lower-cased name, a
-/// repeated one's values on lines of their own, as the Network domain gives
-/// them.
-pub(crate) fn headers_of_list(entries: &[(String, String)]) -> BTreeMap<String, String> {
+/// Joins `(name, value)` header pairs into a lower-cased map, separating
+/// repeated values with `\n`, as the Network domain gives them.
+pub(crate) fn headers_of_pairs<'a>(
+    entries: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> BTreeMap<String, String> {
     let mut headers: BTreeMap<String, String> = BTreeMap::new();
     for (name, value) in entries {
         headers
@@ -104,9 +99,32 @@ pub(crate) fn headers_of_list(entries: &[(String, String)]) -> BTreeMap<String, 
                 existing.push('\n');
                 existing.push_str(value);
             })
-            .or_insert_with(|| value.clone());
+            .or_insert_with(|| value.to_owned());
     }
     headers
+}
+
+/// The headers of a list of `(name, value)` pairs, by lower-cased name, a
+/// repeated one's values on lines of their own, as the Network domain gives
+/// them.
+pub(crate) fn headers_of_list(entries: &[(String, String)]) -> BTreeMap<String, String> {
+    headers_of_pairs(
+        entries
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str())),
+    )
+}
+
+/// Drops `content-encoding` and `content-length` (case-insensitively) from
+/// `headers`, which a decoded response body no longer matches.
+pub(crate) fn strip_decoded_headers(headers: Vec<(String, String)>) -> Vec<(String, String)> {
+    headers
+        .into_iter()
+        .filter(|(name, _)| {
+            !name.eq_ignore_ascii_case("content-encoding")
+                && !name.eq_ignore_ascii_case("content-length")
+        })
+        .collect()
 }
 
 /// The `Content-Length` that `headers`, by lower-cased name, declare.

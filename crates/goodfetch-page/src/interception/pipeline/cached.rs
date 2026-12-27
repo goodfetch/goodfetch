@@ -52,9 +52,6 @@ use crate::proxy::{self, PROXY_STATUS};
 /// The response header naming a body's content codings.
 const CONTENT_ENCODING: &str = "content-encoding";
 
-/// The response headers a body served decoded no longer matches.
-const DECODED_AWAY: [&str; 2] = [CONTENT_ENCODING, "content-length"];
-
 /// Main-frame cache-hit and observation metadata applied before `fulfill_whole`
 /// delivers a stored or recorded response to the browser (ADR 0123).
 pub(super) struct ServedNavigation {
@@ -829,7 +826,7 @@ impl PageContext {
         } else {
             ResponseHead {
                 status: head.status,
-                headers: without_codings(head.headers),
+                headers: cdp_response::strip_decoded_headers(head.headers),
             }
         };
         let body_bytes = Bytes::copy_from_slice(body);
@@ -966,7 +963,7 @@ impl PageContext {
         );
         let decoded_head = ResponseHead {
             status: head.status,
-            headers: without_codings(head.headers.clone()),
+            headers: cdp_response::strip_decoded_headers(head.headers.clone()),
         };
         self.stage_read_paused_with_headers(paused, &headers, &ReadBody::Whole(body_bytes.clone()));
         if recording {
@@ -1130,21 +1127,12 @@ impl PageContext {
                 return None;
             }
         };
-        let headers = without_codings(head.headers)
+        let headers = cdp_response::strip_decoded_headers(head.headers)
             .into_iter()
             .map(|(name, value)| Header { name, value })
             .collect();
         Some((head.status, headers, decoded))
     }
-}
-
-/// `headers`, names in lower case, less those a decoded body no longer
-/// matches.
-fn without_codings(headers: Vec<(String, String)>) -> Vec<(String, String)> {
-    headers
-        .into_iter()
-        .filter(|(name, _)| !DECODED_AWAY.contains(&name.as_str()))
-        .collect()
 }
 
 /// The headers `held` leaves with as `command` sends it on, without the
@@ -1190,16 +1178,11 @@ fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
 /// Joins `headers` into a lowercase-keyed map, repeated values separated by
 /// `\n`, as `RouteFetched` and `PageResponse` represent them.
 fn header_map(headers: &[Header]) -> BTreeMap<String, String> {
-    let mut map: BTreeMap<String, String> = BTreeMap::new();
-    for header in headers {
-        map.entry(header.name.to_ascii_lowercase())
-            .and_modify(|existing| {
-                existing.push('\n');
-                existing.push_str(&header.value);
-            })
-            .or_insert_with(|| header.value.clone());
-    }
-    map
+    cdp_response::headers_of_pairs(
+        headers
+            .iter()
+            .map(|header| (header.name.as_str(), header.value.as_str())),
+    )
 }
 
 #[cfg(test)]

@@ -11,13 +11,11 @@ use goodfetch_protocol::page::identity::{
 
 use super::in_call;
 use crate::approvals::Approvals;
-use crate::cdp::launch::Launcher;
 use crate::saved_identity;
 
 /// Adds the `identity.*` handlers to `contribution`.
 pub(super) fn with_identity_handlers(
     contribution: Contribution,
-    launcher: Launcher,
     pins: Vec<goodfetch_engine::browser_cache::PinnedArtifact>,
     approvals: Approvals,
 ) -> Contribution {
@@ -36,12 +34,10 @@ pub(super) fn with_identity_handlers(
         .with_handler(Handler::new(
             &IDENTITY_IMPORT,
             move |params: IdentityImportParams, context: CallContext| {
-                let launcher = launcher.clone();
                 let pins = pins.clone();
                 let approvals = import_approvals.clone();
                 in_call((IDENTITY_IMPORT.name, context.form()), async move {
-                    saved_identity::import_identity(params, &launcher, &pins, &approvals, &context)
-                        .await
+                    saved_identity::import_identity(params, &pins, &approvals, &context).await
                 })
             },
         ))

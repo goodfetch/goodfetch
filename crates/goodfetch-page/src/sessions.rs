@@ -1966,11 +1966,6 @@ impl Sessions {
         self.page_owners.renamed(page_id, next, owner);
     }
 
-    /// How browsers are launched (executable or in-process scripted).
-    pub(crate) fn launcher(&self) -> &Launcher {
-        &self.launcher
-    }
-
     /// The request a Session's browser sends for a document, read from
     /// the build it would launch, pinned or installed, for `run`.
     pub(crate) async fn document_request(
@@ -2039,16 +2034,9 @@ impl Sessions {
         let browser_family = BrowserFamily::of(named.as_ref().map(|n| &n.source));
         let (identity, mut emulation) =
             session_plans(&settings, &run.identity, named.as_ref(), context)?;
-        let (resolved_source, gpc) = opening_source_and_gpc(
-            &settings,
-            &run,
-            named,
-            &self.launcher,
-            &self.pins,
-            &self.approvals,
-            context,
-        )
-        .await?;
+        let (resolved_source, gpc) =
+            opening_source_and_gpc(&settings, &run, named, &self.pins, &self.approvals, context)
+                .await?;
         let opened = &resolved_source.opened;
         if let Some(saved) = opened.saved_identity() {
             crate::saved_identity::check_access_mode(saved, identity.mode)?;
@@ -2455,7 +2443,6 @@ impl Sessions {
             &run,
             &Values::default(),
             named,
-            &self.launcher,
             &self.pins,
             &self.approvals,
             context,
@@ -3590,7 +3577,6 @@ impl Sessions {
             source,
             layer,
             context.surface().acts_for_model(),
-            &self.launcher,
             &self.pins,
             context,
         )
@@ -3743,11 +3729,19 @@ impl Sessions {
             .record(open.run.identity.id(), report.clone());
         trace::provenance_with(&open.run.trace, || provenance_entry(&report)).await;
         let persisted_report = report;
-        let _ = open
+        if let Err(error) = open
             .run
             .state
             .write(move |connection| upsert_recovery_report(connection, &persisted_report))
-            .await;
+            .await
+        {
+            tracing::warn!(
+                run_id = %open.run.identity.id(),
+                session_id = %sid.0,
+                %error,
+                "unconfirmed Session recovery report could not be persisted to run state"
+            );
+        }
         let _ = update_recorded_source_open(open).await;
         persistence_failed_error(
             &sid,
@@ -3838,11 +3832,20 @@ async fn persist_recorded_source_background(
     recovery_ledger.record(open.run.identity.id(), report.clone());
     trace::provenance_with(&open.run.trace, || provenance_entry(&report)).await;
     let persisted_report = report;
-    let _ = open
+    let session_id = persisted_report.session_id.clone();
+    if let Err(error) = open
         .run
         .state
         .write(move |connection| upsert_recovery_report(connection, &persisted_report))
-        .await;
+        .await
+    {
+        tracing::warn!(
+            run_id = %open.run.identity.id(),
+            session_id = %session_id.0,
+            %error,
+            "background Session recovery report could not be persisted to run state"
+        );
+    }
 }
 
 /// Whether `open` is an owned, serving Session whose cookies and storage are
@@ -4280,16 +4283,8 @@ impl Sessions {
                     .session_settings(run_id, &pooled.id, opening);
                 let (identity, emulation) =
                     session_plans(&own, &run.identity, named.as_ref(), context)?;
-                let source = opening_source(
-                    &run,
-                    &own,
-                    named,
-                    &self.launcher,
-                    &self.pins,
-                    &self.approvals,
-                    context,
-                )
-                .await?;
+                let source =
+                    opening_source(&run, &own, named, &self.pins, &self.approvals, context).await?;
                 self.open_held_with_settings(
                     &run,
                     &source,
@@ -5456,7 +5451,6 @@ impl Sessions {
                         human_cell: &runs.human_input,
                         evicting_spares: &evicting_spares,
                         approvals: &self.approvals,
-                        launcher: &self.launcher,
                         pins: &self.pins,
                     },
                     entry.position,
@@ -6731,7 +6725,6 @@ struct ReopenDeps<'a> {
     human_cell: &'a OnceCell<human_input::Plan>,
     evicting_spares: &'a EvictingSpares,
     approvals: &'a Approvals,
-    launcher: &'a Launcher,
     pins: &'a [PinnedArtifact],
 }
 
@@ -6759,7 +6752,6 @@ async fn reopened_session(
         human_cell,
         evicting_spares,
         approvals,
-        launcher,
         pins,
     } = deps;
     let session = session_id(run.identity.id(), position);
@@ -6811,19 +6803,19 @@ async fn reopened_session(
             let browser = rec.browser;
             let chromium_profile = rec.chromium_profile.clone();
             let layer = rec.layer.unwrap_or(SettingsLayer::Run);
-            let pins_owned = pins.to_vec();
-            let launcher_owned = launcher.clone();
             let roots = run.engine.browser_roots();
+            let browser_major = crate::cdp::import::profile_browser_major(
+                pins,
+                browser,
+                Arc::clone(&roots),
+                run.identity.owner(),
+                &run.identity.clock(),
+            )
+            .await;
             match run
                 .identity
                 .owner()
                 .blocking(move || {
-                    let browser_major = crate::cdp::import::profile_browser_major(
-                        &pins_owned,
-                        &launcher_owned,
-                        browser,
-                        &roots,
-                    );
                     crate::profile_directory::inspect(
                         &roots,
                         std::path::Path::new(&path),
@@ -6938,10 +6930,18 @@ async fn reopened_session(
         };
         trace::provenance_with(&run.trace, || provenance_entry(&report)).await;
         let persisted_report = report.clone();
-        let _ = run
+        if let Err(error) = run
             .state
             .write(move |connection| upsert_recovery_report(connection, &persisted_report))
-            .await;
+            .await
+        {
+            tracing::warn!(
+                run_id = %run.identity.id(),
+                session_id = %session.0,
+                %error,
+                "reopened Session recovery report could not be persisted to run state"
+            );
+        }
         Some(report)
     } else {
         None
@@ -7483,7 +7483,6 @@ async fn opening_source(
     run: &Arc<BrowserRun>,
     own: &Values,
     named: Option<NamedSource>,
-    launcher: &Launcher,
     pins: &[PinnedArtifact],
     approvals: &Approvals,
     context: &CallContext,
@@ -7521,16 +7520,7 @@ async fn opening_source(
             .await?;
     }
     let source_for_gpc = source.clone();
-    let opened = open_validated_source(
-        run,
-        source,
-        layer,
-        acting_for_model,
-        launcher,
-        pins,
-        context,
-    )
-    .await?;
+    let opened = open_validated_source(run, source, layer, acting_for_model, pins, context).await?;
     let presented_browser = crate::consent::gpc::PresentedBrowser::of_source_and_saved(
         Some(&source_for_gpc),
         opened
@@ -7608,7 +7598,6 @@ async fn open_validated_source(
     source: SessionSource,
     layer: SettingsLayer,
     acting_for_model: bool,
-    launcher: &Launcher,
     pins: &[PinnedArtifact],
     context: &CallContext,
 ) -> Result<OpenedSource, CallError> {
@@ -7668,7 +7657,6 @@ async fn open_validated_source(
                     domains,
                     layer,
                 },
-                launcher,
                 pins,
                 context,
             )
@@ -7680,19 +7668,19 @@ async fn open_validated_source(
             chromium_profile,
             ..
         } => {
-            let pins_owned = pins.to_vec();
-            let launcher_owned = launcher.clone();
             let roots = run.engine.browser_roots();
+            let browser_major = crate::cdp::import::profile_browser_major(
+                pins,
+                browser,
+                Arc::clone(&roots),
+                run.identity.owner(),
+                &run.identity.clock(),
+            )
+            .await;
             let profile = run
                 .identity
                 .owner()
                 .blocking(move || {
-                    let browser_major = crate::cdp::import::profile_browser_major(
-                        &pins_owned,
-                        &launcher_owned,
-                        browser,
-                        &roots,
-                    );
                     crate::profile_directory::inspect(
                         &roots,
                         std::path::Path::new(&path),
@@ -7795,13 +7783,11 @@ async fn open_running_browser(
 async fn open_installed_browser(
     run: &Arc<BrowserRun>,
     request: crate::cdp::import::ChromiumImportRequest,
-    launcher: &Launcher,
     pins: &[PinnedArtifact],
     context: &CallContext,
 ) -> Result<OpenedSource, CallError> {
     let mut outcome = crate::cdp::import::read_chromium_browser(
         request,
-        launcher,
         run.identity.owner(),
         run.identity.metrics().counted_work().clone(),
         context.engine(),
@@ -8234,12 +8220,11 @@ async fn opening_source_and_gpc(
     settings: &Values,
     run: &Arc<BrowserRun>,
     named: Option<NamedSource>,
-    launcher: &Launcher,
     pins: &[PinnedArtifact],
     approvals: &Approvals,
     context: &CallContext,
 ) -> Result<(ResolvedSource, GpcPlan), CallError> {
-    let resolved = opening_source(run, settings, named, launcher, pins, approvals, context).await?;
+    let resolved = opening_source(run, settings, named, pins, approvals, context).await?;
     let gpc = GpcPlan::of_presented(
         settings,
         run.identity.settings().map(RunSettings::resolved),

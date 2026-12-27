@@ -10,11 +10,6 @@
 //! Probes `Network.enableDeviceBoundSessions` to detect and exclude refreshed
 //! cookies belonging to Device Bound Session Credentials (DBSC), warning that
 //! such a login works only in its own browser.
-//!
-//! Size: Chromium-family CDP profile import is one concern (executable
-//! discovery, short-lived reader launch, DBSC probe, cookie/localStorage/IDB
-//! extraction, and origin filtering share the same CDP session and timeout
-//! helpers).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -27,6 +22,7 @@ use goodfetch_cdp::generated::{
 };
 use goodfetch_cdp::{Connection, Failure, SessionId as TargetSession, Subscription};
 use goodfetch_counted_work::CountedWork;
+use goodfetch_engine::clock::Clock;
 use goodfetch_engine::secrets;
 use goodfetch_engine::tasks::TaskStarter;
 use goodfetch_engine::{BrowserRoots, CallError, EngineContext};
@@ -48,7 +44,7 @@ use goodfetch_protocol::settings::{
 use serde_json::{Value, json};
 use tokio::process::Command;
 
-use super::launch::{self, Launcher};
+use super::launch;
 use crate::profile_directory;
 use crate::state_import::{ImportedCookie, ImportedOrigin, ImportedState, filter_domains};
 
@@ -104,6 +100,27 @@ pub(crate) struct ChromiumImportOutcome {
     pub(crate) warnings: Vec<ImportWarning>,
 }
 
+/// Looks up the default pinned browser artifact matching this platform, if
+/// this platform launches a pinned browser build.
+fn default_pinned_browser(
+    pins: &[goodfetch_engine::browser_cache::PinnedArtifact],
+) -> Option<&goodfetch_engine::browser_cache::PinnedArtifact> {
+    use goodfetch_engine::browser_cache::{BrowserChoice, BrowserSource, Platform, browser_source};
+    use goodfetch_protocol::browser_cache::ArtifactKind;
+    let BrowserSource::Pinned { name, platform, .. } = browser_source(
+        Platform::current(),
+        &BrowserChoice::Default,
+        &std::collections::BTreeMap::new(),
+    ) else {
+        return None;
+    };
+    pins.iter().find(|artifact| {
+        artifact.id.kind == ArtifactKind::Browser
+            && artifact.id.name == name
+            && (artifact.platform.is_none() || artifact.platform == Some(platform))
+    })
+}
+
 /// Returns the running browser family label for the engine's default launched
 /// Chromium build based on `pins` and the current platform (`"chrome"` when
 /// launching pinned Chrome for Testing; `"chromium"` when launching
@@ -111,93 +128,50 @@ pub(crate) struct ChromiumImportOutcome {
 pub(crate) fn running_browser_family(
     pins: &[goodfetch_engine::browser_cache::PinnedArtifact],
 ) -> &'static str {
-    use goodfetch_engine::browser_cache::{BrowserChoice, BrowserSource, Platform, browser_source};
-    use goodfetch_protocol::browser_cache::ArtifactKind;
-    match browser_source(
-        Platform::current(),
-        &BrowserChoice::Default,
-        &std::collections::BTreeMap::new(),
-    ) {
-        BrowserSource::Pinned { name, platform, .. }
-            if pins.iter().any(|artifact| {
-                artifact.id.kind == ArtifactKind::Browser
-                    && artifact.id.name == name
-                    && (artifact.platform.is_none() || artifact.platform == Some(platform))
-            }) =>
-        {
-            "chrome"
-        }
-        _ => "chromium",
+    if default_pinned_browser(pins).is_some() {
+        "chrome"
+    } else {
+        "chromium"
     }
 }
 
 /// Returns the major version of the browser that would launch for `browser`
-/// (from pinned Chrome for Testing for `Chromium`, or by running
-/// `<exe> --version` on the installed browser for `Chrome`/`Edge`/`Brave`,
-/// ADR 0056; ticket #737). Runs on a blocking thread.
-pub(crate) fn profile_browser_major(
+/// (from pinned Chrome for Testing for `Chromium`, or by running bounded
+/// `<exe> --version` via [`launch::probe_browser_major`] for installed
+/// browsers, ADR 0056; ticket #737).
+pub(crate) async fn profile_browser_major(
     pins: &[goodfetch_engine::browser_cache::PinnedArtifact],
-    _launcher: &Launcher,
     browser: BrowserName,
-    roots: &BrowserRoots,
+    roots: Arc<BrowserRoots>,
+    owner: &TaskStarter,
+    clock: &Clock,
 ) -> Option<u32> {
     use goodfetch_engine::browser_cache::{BrowserChoice, BrowserSource, Platform, browser_source};
-    use goodfetch_protocol::browser_cache::ArtifactKind;
     if matches!(
         browser,
         BrowserName::Chrome | BrowserName::Edge | BrowserName::Brave
     ) {
-        let exe = launch::resolve_installed_executable(browser, roots).ok()?;
-        return read_executable_major_version(&exe);
+        let exe = owner
+            .blocking(move || launch::resolve_installed_executable(browser, &roots).ok())
+            .await?;
+        return launch::probe_browser_major(&exe, clock).await;
+    }
+    if let Some(pinned) = default_pinned_browser(pins) {
+        return launch::parse_major_version(&pinned.id.build);
     }
     match browser_source(
         Platform::current(),
         &BrowserChoice::Default,
         &std::collections::BTreeMap::new(),
     ) {
-        BrowserSource::Pinned { name, platform, .. } => {
-            let pinned = pins.iter().find(|artifact| {
-                artifact.id.kind == ArtifactKind::Browser
-                    && artifact.id.name == name
-                    && (artifact.platform.is_none() || artifact.platform == Some(platform))
-            })?;
-            pinned.id.build.split('.').next()?.parse::<u32>().ok()
-        }
+        BrowserSource::Pinned { .. } => None,
         BrowserSource::Installed { candidates, .. } => {
-            let exe = candidates.into_iter().find(|p| p.is_file())?;
-            read_executable_major_version(&exe)
+            let exe = owner
+                .blocking(move || candidates.into_iter().find(|p| p.is_file()))
+                .await?;
+            launch::probe_browser_major(&exe, clock).await
         }
     }
-}
-
-/// Reads the major version number of a Chromium-family executable by invoking
-/// `<executable> --version` on a blocking thread.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "invokes `<browser> --version` synchronously inside a blocking task"
-)]
-pub(crate) fn read_executable_major_version(executable: &Path) -> Option<u32> {
-    let output = std::process::Command::new(executable)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    parse_major_from_version_output(&text)
-}
-
-fn parse_major_from_version_output(text: &str) -> Option<u32> {
-    for token in text.split_whitespace() {
-        let mut parts = token.split('.');
-        if let (Some(major_str), Some(_minor)) = (parts.next(), parts.next())
-            && let Ok(major) = major_str.parse::<u32>()
-            && major > 0
-        {
-            return Some(major);
-        }
-    }
-    None
 }
 
 /// Returns an [`ImportWarning`] when the running browser family differs from
@@ -225,7 +199,6 @@ pub(crate) fn family_mismatch_warning(
 /// closes the browser cleanly.
 pub(crate) async fn read_chromium_browser(
     request: ChromiumImportRequest,
-    _launcher: &Launcher,
     owner: &TaskStarter,
     work: CountedWork,
     engine: &EngineContext,

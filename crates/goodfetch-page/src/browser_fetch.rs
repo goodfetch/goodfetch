@@ -70,7 +70,7 @@ use goodfetch_protocol::page::{
 use crate::cdp::driver::PageDriver;
 use crate::cdp::driver::cdp_response::{
     bodiless, coded, cut_after_sent_on, cut_though_finished, declared_length, encoded_bytes,
-    redirects, short_of_declared,
+    headers_of_list, redirects, short_of_declared, strip_decoded_headers,
 };
 use crate::cdp::{
     AuthChallenge, CdpPage, ContinueRequest, Header, HopEvent, HopEvents, NetworkId, NotTaken,
@@ -918,13 +918,7 @@ impl BodyReader<'_> {
         let headers = if truncated {
             headers
         } else {
-            headers
-                .into_iter()
-                .filter(|(name, _)| {
-                    !name.eq_ignore_ascii_case("content-encoding")
-                        && !name.eq_ignore_ascii_case("content-length")
-                })
-                .collect()
+            strip_decoded_headers(headers)
         };
         let head = ResponseHead { status, headers };
         if let Some(observer) = self.observer {
@@ -1710,16 +1704,7 @@ impl<'a> Load<'a> {
 
     /// A [`PageResponse`] shaped from a recorded [`ResponseHead`].
     fn recorded_response(&self, url: &str, head: &ResponseHead) -> PageResponse {
-        let mut headers: BTreeMap<String, String> = BTreeMap::new();
-        for (name, value) in &head.headers {
-            headers
-                .entry(name.to_ascii_lowercase())
-                .and_modify(|existing| {
-                    existing.push('\n');
-                    existing.push_str(value);
-                })
-                .or_insert_with(|| value.clone());
-        }
+        let headers = headers_of_list(&head.headers);
         PageResponse {
             url: url.to_owned(),
             status: head.status,

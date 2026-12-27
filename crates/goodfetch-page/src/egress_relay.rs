@@ -10,9 +10,6 @@
 //! at the network layer too, with no relaunch. The domain policy is judged
 //! there again, for the connections no interception sees.
 //!
-//! Size: one concern, the per-Session loopback egress relay lifecycle,
-//! credentials, TLS termination handle, and refusal/outcome recording.
-//!
 //! [`EgressRelay::endpoint`] is `relay_for(session)`: a loopback address
 //! and the Session's own credentials, which the engine's interception
 //! gives the browser when it asks (Chromium's `Fetch.authRequired`), so no
@@ -59,7 +56,11 @@ pub(crate) mod head;
 pub(crate) mod leg;
 pub(crate) mod message;
 pub(crate) mod serve;
+mod tcp;
 pub(crate) mod terminate;
+
+pub(crate) use self::tcp::enable_nodelay;
+use self::tcp::{Tcp, serve_browser};
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
@@ -76,9 +77,9 @@ use goodfetch_engine::CallError;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::dns::{Dns, HostMapping};
-use goodfetch_engine::egress::{EndpointPolicy, Gate, Policy, Refused};
+use goodfetch_engine::egress::{EndpointPolicy, Policy, Refused};
 use goodfetch_engine::endpoint::{REFUSAL_TARGET, Refusals, new_token};
-use goodfetch_engine::http_client::{self, LocalBinding};
+use goodfetch_engine::http_client::LocalBinding;
 use goodfetch_engine::known_certificates::ExceptionKind;
 use goodfetch_engine::local_addresses::SessionAddresses;
 use goodfetch_engine::net_error::NetError;
@@ -104,8 +105,7 @@ use self::answers::USERNAME;
 use self::application_settings::ApplicationSettings;
 use self::authority::Authority;
 use self::client_hello::ClientHello;
-use self::leg::Leg;
-use self::serve::{Met, Network, Observe, ProxyRefused, Relaying, Resolved, Unreached, Upstream};
+use self::serve::{Met, Observe, Relaying, Unreached, Upstream};
 use self::terminate::{Stop, Terminating};
 
 /// The most refusals a relay keeps for the calls that wait on them.
@@ -926,131 +926,6 @@ impl Record {
             self.log.request_failed(&failed);
         });
     }
-}
-
-/// The relay's network: TCP connections from this host, names resolved
-/// through the Run's `network.resolve` mapping, then the system resolver;
-/// with the Session's local addresses, each connection bound to its address
-/// of the family and each name resolved by the engine's own resolver from
-/// them (ADR 0044).
-struct Tcp {
-    mapping: HostMapping,
-    /// The upstream proxy's host and port, when there is one.
-    upstream: Option<(String, u16)>,
-    /// The TLS the relay speaks to an `https://` upstream proxy, inside
-    /// which it chains.
-    upstream_tls: Option<Arc<rustls::ClientConfig>>,
-    /// How the upstream proxy's own addresses are judged when the relay
-    /// connects to the proxy itself.
-    judged: Option<EndpointPolicy>,
-    /// The Session's local addresses, when it has them.
-    local: Option<LocalBinding>,
-}
-
-/// Enables `TCP_NODELAY` on a relay socket so Nagle + delayed-ACK never stalls
-/// small HTTP/1.1 exchanges on loopback or upstream connections.
-pub(crate) fn enable_nodelay(stream: &TcpStream) {
-    if let Err(error) = stream.set_nodelay(true) {
-        tracing::debug!(%error, "could not enable TCP_NODELAY on relay socket");
-    }
-}
-
-impl Tcp {
-    /// A TCP connection to `address`, from the Session's address of its
-    /// family when it has local addresses.
-    async fn tcp(&self, address: SocketAddr) -> io::Result<TcpStream> {
-        let stream = match &self.local {
-            Some(local) => local.connect(address).await,
-            None => TcpStream::connect(address).await,
-        }?;
-        enable_nodelay(&stream);
-        Ok(stream)
-    }
-}
-
-impl Network for Tcp {
-    type Stream = Leg;
-
-    async fn resolve(&self, host: &str, port: u16) -> Option<Resolved> {
-        let addresses = match &self.local {
-            Some(local) => local.lookup(host, port, &self.mapping).await,
-            None => http_client::lookup(host, port, &self.mapping).await,
-        }
-        .ok()?;
-        Some(Resolved { addresses })
-    }
-
-    async fn connect(&self, address: SocketAddr) -> io::Result<Leg> {
-        self.tcp(address).await.map(Leg::Plain)
-    }
-
-    async fn connect_upstream(&self) -> io::Result<Leg> {
-        let Some((host, port)) = &self.upstream else {
-            return Err(io::ErrorKind::NotConnected.into());
-        };
-        // The proxy's own addresses are judged as an Operator-configured
-        // endpoint's before any connection, so an answer that changed since
-        // the Session's open reaches nothing (ADR 0017).
-        let resolved = self
-            .resolve(host, *port)
-            .await
-            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-        if let Some(judged) = self.judged {
-            let url = if host.contains(':') {
-                format!("http://[{host}]:{port}")
-            } else {
-                format!("http://{host}:{port}")
-            };
-            Gate::Endpoint(judged)
-                .judge_host(host, &url)
-                .and_then(|judged| judged.addresses(&resolved.addresses))
-                .map_err(|refused| {
-                    io::Error::new(io::ErrorKind::PermissionDenied, ProxyRefused(refused))
-                })?;
-        }
-        let mut last = io::Error::from(io::ErrorKind::NotFound);
-        let mut connected = None;
-        for address in resolved.addresses {
-            match self.tcp(address).await {
-                Ok(stream) => {
-                    connected = Some(stream);
-                    break;
-                }
-                Err(error) => last = error,
-            }
-        }
-        let stream = connected.ok_or(last)?;
-        let Some(config) = &self.upstream_tls else {
-            return Ok(Leg::Plain(stream));
-        };
-        // A proxy whose certificate the Run does not trust is unreachable,
-        // as one that refuses the connection is: nothing goes to it.
-        Leg::tls(stream, host, Arc::clone(config))
-            .await
-            .inspect_err(|error| {
-                tracing::warn!(
-                    %error,
-                    proxy = %host,
-                    "the egress relay could not open TLS to the upstream proxy"
-                );
-            })
-    }
-}
-
-/// Configures an accepted browser TCP socket (`TCP_NODELAY`) and serves it
-/// through [`serve::serve`].
-async fn serve_browser<N, O>(
-    browser: TcpStream,
-    relaying: &Relaying,
-    network: &N,
-    observe: &O,
-) -> serve::Served
-where
-    N: Network,
-    O: Observe,
-{
-    enable_nodelay(&browser);
-    serve::serve(browser, relaying, network, observe).await
 }
 
 /// Accepts the browser's connections until `stop` or its Session's end, its

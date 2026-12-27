@@ -57,6 +57,7 @@ mod context;
 mod declaration;
 mod export;
 mod handles;
+pub(crate) mod hook_metadata;
 mod hooks;
 mod outcomes;
 mod records;

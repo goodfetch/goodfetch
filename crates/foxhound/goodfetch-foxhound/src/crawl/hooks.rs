@@ -30,6 +30,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::context::AttemptRun;
+use super::hook_metadata::{hook_example, impl_hook_metadata};
 use super::{Crawl, CrawlId, Dataset, Label, payload_invalid};
 use crate::sync::Mutex;
 
@@ -496,51 +497,6 @@ struct HookBase {
     finisher: HookFinisher,
 }
 
-// Hook metadata stays available as inherent methods without a trait import (ADR 0104).
-macro_rules! impl_hook_metadata {
-    ($payload:ty) => {
-        /// The connection this call came on, for blocking Hook execution.
-        pub(crate) fn connection(&self) -> &ClientConnection {
-            &self.base.connection
-        }
-
-        /// The crawl request's ID within its Run.
-        pub fn id(&self) -> &str {
-            &self.base.params.crawl_request.id
-        }
-
-        /// The request's current URL.
-        pub fn url(&self) -> &str {
-            &self.base.params.crawl_request.url
-        }
-
-        /// The request's Label name.
-        pub fn label(&self) -> &str {
-            &self.base.params.crawl_request.label
-        }
-
-        /// The request's Payload, as JSON for a Record Hook.
-        pub fn payload(&self) -> &$payload {
-            &self.payload
-        }
-
-        /// The request's crawl depth (`0` for a seed).
-        pub fn depth(&self) -> u32 {
-            self.base.params.crawl_request.depth
-        }
-
-        /// Which attempt this is, from `1`.
-        pub fn attempt(&self) -> u32 {
-            self.base.params.attempt
-        }
-
-        /// The crawl's Run bound to this attempt.
-        pub fn run(&self) -> &AttemptRun {
-            &self.base.run
-        }
-    };
-}
-
 /// What a `before_request` Hook receives for one fetch attempt (ADR 0104):
 /// the request's metadata, typed Payload, Run bound to the attempt, the tier
 /// about to fetch, the enqueued method/body/headers, and any previous
@@ -562,7 +518,7 @@ impl<P> BeforeRequestContext<P> {
         })
     }
 
-    impl_hook_metadata!(P);
+    impl_hook_metadata!(BeforeRequestContext, P);
 
     /// The Fetch tier about to fetch this attempt, when known.
     pub fn tier(&self) -> Option<&FetchTier> {
@@ -634,7 +590,7 @@ impl<P> AfterResponseContext<P> {
         })
     }
 
-    impl_hook_metadata!(P);
+    impl_hook_metadata!(AfterResponseContext, P);
 
     /// The Fetch tier running this attempt, when known.
     pub fn tier(&self) -> Option<&FetchTier> {
@@ -717,7 +673,7 @@ impl<P> PageHookContext<P> {
         })
     }
 
-    impl_hook_metadata!(P);
+    impl_hook_metadata!(PageHookContext, P);
 
     /// The Fetch tier running this attempt, when known.
     pub fn tier(&self) -> Option<&FetchTier> {
@@ -764,7 +720,7 @@ impl<T> BeforeRecordCommitContext<T> {
         Ok((context, pushed.data))
     }
 
-    impl_hook_metadata!(Value);
+    impl_hook_metadata!(BeforeRecordCommitContext, Value);
 
     /// The Dataset the Record is about to commit into.
     pub fn dataset(&self) -> &str {

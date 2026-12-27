@@ -13,41 +13,70 @@ use goodfetch_protocol::foxhound::outcomes::AttemptError;
 use serde_json::Value;
 
 use super::AttemptRun;
+use crate::crawl::hook_metadata::hook_example;
 
 // Hook metadata stays available as inherent methods without a trait import (ADR 0104).
 macro_rules! impl_hook_metadata {
-    ($payload:ty) => {
+    ($context:ident, $payload:ty) => {
         /// The crawl request's ID within its Run.
+        ///
+        /// ```no_run
+        #[doc = hook_example!("goodfetch_foxhound::blocking", $context, id)]
+        /// ```
         pub fn id(&self) -> &str {
             self.inner.id()
         }
 
         /// The request's current URL.
+        ///
+        /// ```no_run
+        #[doc = hook_example!("goodfetch_foxhound::blocking", $context, url)]
+        /// ```
         pub fn url(&self) -> &str {
             self.inner.url()
         }
 
         /// The request's Label name.
+        ///
+        /// ```no_run
+        #[doc = hook_example!("goodfetch_foxhound::blocking", $context, label)]
+        /// ```
         pub fn label(&self) -> &str {
             self.inner.label()
         }
 
         /// The request's Payload, as JSON for a Record Hook.
+        ///
+        /// ```no_run
+        #[doc = hook_example!("goodfetch_foxhound::blocking", $context, payload)]
+        /// ```
         pub fn payload(&self) -> &$payload {
             self.inner.payload()
         }
 
         /// The request's crawl depth (`0` for a seed).
+        ///
+        /// ```no_run
+        #[doc = hook_example!("goodfetch_foxhound::blocking", $context, depth)]
+        /// ```
         pub fn depth(&self) -> u32 {
             self.inner.depth()
         }
 
         /// Which attempt this is, from `1`.
+        ///
+        /// ```no_run
+        #[doc = hook_example!("goodfetch_foxhound::blocking", $context, attempt)]
+        /// ```
         pub fn attempt(&self) -> u32 {
             self.inner.attempt()
         }
 
         /// The crawl's Run bound to this attempt.
+        ///
+        /// ```no_run
+        #[doc = hook_example!("goodfetch_foxhound::blocking", $context, run, "AttemptRun")]
+        /// ```
         pub fn run(&self) -> AttemptRun {
             AttemptRun::new(
                 self.inner.run().clone(),
@@ -69,7 +98,7 @@ impl<P> BeforeRequestContext<P> {
         Self { inner }
     }
 
-    impl_hook_metadata!(P);
+    impl_hook_metadata!(BeforeRequestContext, P);
 
     /// The Fetch tier about to fetch this attempt, when known.
     pub fn tier(&self) -> Option<&FetchTier> {
@@ -116,7 +145,7 @@ impl<P> AfterResponseContext<P> {
         Self { inner }
     }
 
-    impl_hook_metadata!(P);
+    impl_hook_metadata!(AfterResponseContext, P);
 
     /// The Fetch tier running this attempt, when known.
     pub fn tier(&self) -> Option<&FetchTier> {
@@ -155,7 +184,7 @@ impl<P> PageHookContext<P> {
         Self { inner }
     }
 
-    impl_hook_metadata!(P);
+    impl_hook_metadata!(PageHookContext, P);
 
     /// The Fetch tier running this attempt, when known.
     pub fn tier(&self) -> Option<&FetchTier> {
@@ -185,7 +214,7 @@ impl<T> BeforeRecordCommitContext<T> {
         Self { inner }
     }
 
-    impl_hook_metadata!(Value);
+    impl_hook_metadata!(BeforeRecordCommitContext, Value);
 
     /// The Dataset the Record is about to commit into.
     pub fn dataset(&self) -> &str {

@@ -22,7 +22,7 @@
 use goodfetch_protocol::point_in_time;
 use std::collections::BTreeMap;
 
-use goodfetch_counted_work::CountedWork;
+use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::admission::{Ended, Gate as _, Keys, Waiting};
 use goodfetch_engine::egress::Policy;
 use goodfetch_engine::entropy::Entropy;
@@ -1843,100 +1843,125 @@ fn domain_handoff_preserves_useful_identities_without_duplicates() {
     );
 }
 
-#[test]
-fn leasable_counts_sqlite_fallback_parse_while_leasable_added_reuses_known_url_and_lease_does_not_parse()
- {
-    use goodfetch_counted_work::Row;
-    use goodfetch_frontier::ParsedUrl;
-
-    let subject = Subject::open();
-    subject.write(|connection| {
-        let invariants =
-            goodfetch_frontier::Invariants::new(Scope::default(), Bounds::read(connection)?)
-                .unwrap();
-        let policy = Policy::new(&["*"], &[] as &[&str]).unwrap();
-        let keys = Keys::new(|_| "shop.test".to_owned());
-        let mut positions = super::Positions::keying(connection, keys)?;
-        let url_a = "https://shop.test/a";
-        let url_b = "https://shop.test/b";
-        let get = HttpMethod::default();
-        let mut add_one = |url: &str| -> rusqlite::Result<String> {
-            let declared = Declared {
-                method: &get,
-                body: None,
-                key: None,
-                keeps_fragment: false,
-            };
-            let Enqueued::Added { id, .. } = admit(
-                connection,
-                &invariants,
-                &policy,
-                Candidate::Seed { url, declared },
-                |request| {
-                    super::admission::add(
-                        connection,
-                        &mut positions,
-                        request,
-                        Adding {
-                            method: &get,
-                            body: None,
-                            headers: None,
-                            secret_headers: None,
-                            label: "page",
-                            payload: None,
-                            priority: 0,
-                            forefront: false,
-                            depth: 0,
-                            initial_interval_ms: None,
-                        },
-                    )
-                },
-            )?
-            else {
-                panic!("candidate {url} must be added");
-            };
-            Ok(id)
+fn add_pages<const N: usize>(
+    connection: &Connection,
+    paths: [&str; N],
+) -> rusqlite::Result<[super::KeyedAdd; N]> {
+    let invariants =
+        goodfetch_frontier::Invariants::new(Scope::default(), Bounds::read(connection)?).unwrap();
+    let policy = Policy::new(&["*"], &[] as &[&str]).unwrap();
+    let keys = Keys::new(|_| "shop.test".to_owned());
+    let mut positions = super::Positions::keying(connection, keys)?;
+    let method = HttpMethod::default();
+    for path in paths {
+        let url = format!("https://shop.test/{path}");
+        let declared = Declared {
+            method: &method,
+            body: None,
+            key: None,
+            keeps_fragment: false,
         };
-        let id_a = add_one(url_a)?;
-        let id_b = add_one(url_b)?;
-        let mut changed = Changed::default();
-        let added = changed.adds(&mut positions);
-        assert_eq!(added.len(), 2);
+        let Enqueued::Added { .. } = admit(
+            connection,
+            &invariants,
+            &policy,
+            Candidate::Seed {
+                url: &url,
+                declared,
+            },
+            |request| {
+                super::admission::add(
+                    connection,
+                    &mut positions,
+                    request,
+                    Adding {
+                        method: &method,
+                        body: None,
+                        headers: None,
+                        secret_headers: None,
+                        label: "page",
+                        payload: None,
+                        priority: 0,
+                        forefront: false,
+                        depth: 0,
+                        initial_interval_ms: None,
+                    },
+                )
+            },
+        )?
+        else {
+            panic!("candidate {url} must be added");
+        };
+    }
+    Ok(Changed::default().adds(&mut positions).try_into().unwrap())
+}
 
-        // `leasable_added` reuses the carried `ParsedUrl` with zero fallback parses.
-        let from_added = super::leasable_added(connection, &added)?;
-        assert_eq!(from_added.len(), 2);
-        assert_eq!(
-            from_added[0].url.as_ref().map(ParsedUrl::as_str),
-            Some(url_a)
-        );
-        assert_eq!(
-            from_added[1].url.as_ref().map(ParsedUrl::as_str),
-            Some(url_b)
-        );
-
-        // Mismatched `known_url` is rejected rather than silently paired with a different row.
-        let mut mismatched = added[0].clone();
-        mismatched.url = ParsedUrl::parse("https://other.test/wrong").unwrap();
-        let from_mismatched = super::leasable_added(connection, &[mismatched])?;
-        assert_eq!(from_mismatched[0].url, None);
-
-        // `leasable` hydrates from SQLite and counts the fallback parse on `Row::PageUrlParses`.
+#[test]
+fn same_transaction_leases_keep_their_own_parsed_url_in_request_order() {
+    Subject::open().write(|connection| {
+        let [a, b] = add_pages(connection, ["a", "b"])?;
+        let rows = super::leasable_added(connection, &[b, a])?;
         let work = CountedWork::default();
-        let from_sqlite = super::leasable(connection, &[id_a], &work)?;
-        assert_eq!(from_sqlite.len(), 1);
+        assert_eq!(rows.len(), 2);
+        for (row, url) in rows
+            .iter()
+            .zip(["https://shop.test/b", "https://shop.test/a"])
+        {
+            assert_eq!(row.parsed_url(&work).unwrap().as_str(), url);
+        }
+        assert_eq!(work.read(Row::PageUrlParses), 0);
+        Ok(())
+    });
+}
+
+#[test]
+fn a_mismatched_carried_url_falls_back_to_the_stored_request() {
+    Subject::open().write(|connection| {
+        let [mut item] = add_pages(connection, ["a"])?;
+        item.url = goodfetch_frontier::ParsedUrl::parse("https://other.test/wrong").unwrap();
+        let rows = super::leasable_added(connection, &[item])?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].url, None);
+        let work = CountedWork::default();
         assert_eq!(
-            from_sqlite[0].url.as_ref().map(ParsedUrl::as_str),
-            Some(url_a)
+            rows[0].parsed_url(&work).unwrap().as_str(),
+            "https://shop.test/a"
         );
         assert_eq!(work.read(Row::PageUrlParses), 1);
+        Ok(())
+    });
+}
 
-        // `lease` leaves `url: None` without running an uncounted `ParsedUrl::parse`.
-        let leased = super::lease(connection, &[id_b])?;
-        assert_eq!(leased.len(), 1);
-        assert_eq!(leased[0].url, None);
+#[test]
+fn a_cold_lease_read_counts_one_parse_and_keeps_it_for_delivery() {
+    Subject::open().write(|connection| {
+        let [item] = add_pages(connection, ["a"])?;
+        let work = CountedWork::default();
+        let rows = super::leasable(connection, &[item.id], &work)?;
+        assert_eq!(rows.len(), 1);
         assert_eq!(work.read(Row::PageUrlParses), 1);
+        assert_eq!(
+            rows[0].parsed_url(&work).unwrap().as_str(),
+            "https://shop.test/a"
+        );
+        assert_eq!(work.read(Row::PageUrlParses), 1);
+        Ok(())
+    });
+}
 
+#[test]
+fn claiming_a_row_leaves_url_parsing_to_the_consumer() {
+    Subject::open().write(|connection| {
+        let [item] = add_pages(connection, ["b"])?;
+        let rows = super::lease(connection, &[item.id])?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].url, None);
+        let work = CountedWork::default();
+        assert_eq!(
+            rows[0].parsed_url(&work).unwrap().as_str(),
+            "https://shop.test/b"
+        );
+        assert_eq!(work.read(Row::PageUrlParses), 1);
         Ok(())
     });
 }
@@ -1948,53 +1973,7 @@ fn leasable_counts_sqlite_fallback_parse_while_leasable_added_reuses_known_url_a
 fn rate_limit_retry_consumes_once_and_rejects_second_429_and_effect() {
     let subject = Subject::open();
     subject.write(|connection| {
-        let invariants =
-            goodfetch_frontier::Invariants::new(Scope::default(), Bounds::read(connection)?)
-                .unwrap();
-        let policy = Policy::new(&["*"], &[] as &[&str]).unwrap();
-        let keys = Keys::new(|_| "shop.test".to_owned());
-        let mut positions = super::Positions::keying(connection, keys)?;
-        let get = HttpMethod::default();
-        let mut add_one = |url: &str| -> rusqlite::Result<String> {
-            let declared = Declared {
-                method: &get,
-                body: None,
-                key: None,
-                keeps_fragment: false,
-            };
-            let Enqueued::Added { id, .. } = admit(
-                connection,
-                &invariants,
-                &policy,
-                Candidate::Seed { url, declared },
-                |request| {
-                    super::admission::add(
-                        connection,
-                        &mut positions,
-                        request,
-                        Adding {
-                            method: &get,
-                            body: None,
-                            headers: None,
-                            secret_headers: None,
-                            label: "page",
-                            payload: None,
-                            priority: 0,
-                            forefront: false,
-                            depth: 0,
-                            initial_interval_ms: None,
-                        },
-                    )
-                },
-            )?
-            else {
-                panic!("candidate {url} must be added");
-            };
-            Ok(id)
-        };
-
-        let id_normal = add_one("https://shop.test/rl-1")?;
-        let id_effect = add_one("https://shop.test/rl-effect")?;
+        let [id_normal, id_effect] = add_pages(connection, ["rl-1", "rl-effect"])?.map(|item| item.id);
         let mut changed = Changed::default();
         let now = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000);
         let failure = Failure::new("blocked", "site returned 429");
@@ -2090,55 +2069,11 @@ fn rate_limit_retry_consumes_once_and_rejects_second_429_and_effect() {
 fn finalize_unproved_and_recover_leases_grant_no_replacement_on_crash() {
     let subject = Subject::open();
     subject.write(|connection| {
-        let invariants =
-            goodfetch_frontier::Invariants::new(Scope::default(), Bounds::read(connection)?)
-                .unwrap();
-        let policy = Policy::new(&["*"], &[] as &[&str]).unwrap();
-        let keys = Keys::new(|_| "shop.test".to_owned());
-        let mut positions = super::Positions::keying(connection, keys)?;
-        let get = HttpMethod::default();
-        let mut add_one = |url: &str| -> rusqlite::Result<String> {
-            let declared = Declared {
-                method: &get,
-                body: None,
-                key: None,
-                keeps_fragment: false,
-            };
-            let Enqueued::Added { id, .. } = admit(
-                connection,
-                &invariants,
-                &policy,
-                Candidate::Seed { url, declared },
-                |request| {
-                    super::admission::add(
-                        connection,
-                        &mut positions,
-                        request,
-                        Adding {
-                            method: &get,
-                            body: None,
-                            headers: None,
-                            secret_headers: None,
-                            label: "page",
-                            payload: None,
-                            priority: 0,
-                            forefront: false,
-                            depth: 0,
-                            initial_interval_ms: None,
-                        },
-                    )
-                },
-            )?
-            else {
-                panic!("candidate {url} must be added");
-            };
-            Ok(id)
-        };
-
-        let id_unproved = add_one("https://shop.test/unproved")?;
-        let id_before_send = add_one("https://shop.test/crash-before")?;
-        let id_after_send = add_one("https://shop.test/crash-after")?;
-        let id_later_503 = add_one("https://shop.test/later-503")?;
+        let [id_unproved, id_before_send, id_after_send, id_later_503] = add_pages(
+            connection,
+            ["unproved", "crash-before", "crash-after", "later-503"],
+        )?
+        .map(|item| item.id);
         let mut changed = Changed::default();
         let now = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2_000);
         let block_fail = Failure::new("blocked", "site returned 429");

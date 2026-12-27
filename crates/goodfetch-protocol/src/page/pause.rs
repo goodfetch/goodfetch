@@ -211,7 +211,7 @@ pub const HUMAN_PAUSE_KIND: &str = "human_pause";
 pub const HUMAN_PAUSE: SharedTypeValue = SharedTypeValue {
     shared_type: SharedType::NeedsYouKind,
     name: HUMAN_PAUSE_KIND,
-    description: "A page waits in a Human pause for a person to act in the headful window or the Live view and answer `page.pause_answer` (ADRs 0006, 0092 and 0102); `details` give `session`, `page`, `raised_by`, and for an engine-raised pause its `step` (such as `challenge` for the Challenge ladder).",
+    description: "A page waits in a Human pause for a person to act in the headful window or the Live view and answer `page.pause_answer` (ADRs 0006, 0092 and 0102); `details` give `session`, `page`, `raised_by`, and for an engine-raised pause its `step` (such as `challenge` for the Challenge ladder or `approval` for a `consent.on_wall: ask` pause on the affected Page).",
     arrived_in: ARRIVED_IN,
 };
 

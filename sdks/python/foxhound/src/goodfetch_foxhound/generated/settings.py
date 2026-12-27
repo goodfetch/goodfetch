@@ -549,7 +549,7 @@ class ConnectionConsentSettings(TypedDict):
     """
 
     on_wall: NotRequired[Literal["report", "ask"]]
-    """What a consent wall on a domain outside `consent.domains` does: `report` (the default) leaves the page at `consent_required`, raised as `blocked`; `ask` raises a Human pause for a person's answer, for this run or always for the domain. Until the Human pause takes a person's answer, `ask` opens no page: `capability_unavailable`.
+    """What a consent wall on a domain outside `consent.domains` does: `report` (the default) leaves the page at `consent_required`, raised as `blocked`; `ask` raises a Human pause on the affected Page for a person to act on it and answer `page.pause_answer` for this run, recording only an observed site response and leaving persistent `consent.domains` grants to a separate person decision.
 
     `consent.on_wall`.
     """
@@ -4042,7 +4042,7 @@ class RunConsentSettings(TypedDict):
     """
 
     on_wall: NotRequired[Literal["report", "ask"]]
-    """What a consent wall on a domain outside `consent.domains` does: `report` (the default) leaves the page at `consent_required`, raised as `blocked`; `ask` raises a Human pause for a person's answer, for this run or always for the domain. Until the Human pause takes a person's answer, `ask` opens no page: `capability_unavailable`.
+    """What a consent wall on a domain outside `consent.domains` does: `report` (the default) leaves the page at `consent_required`, raised as `blocked`; `ask` raises a Human pause on the affected Page for a person to act on it and answer `page.pause_answer` for this run, recording only an observed site response and leaving persistent `consent.domains` grants to a separate person decision.
 
     `consent.on_wall`.
     """

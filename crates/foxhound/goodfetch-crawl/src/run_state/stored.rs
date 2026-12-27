@@ -27,7 +27,7 @@ use std::time::SystemTime;
 
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::CallError;
-use goodfetch_engine::admission::{Admission, Journal, Keys, Waiting};
+use goodfetch_engine::admission::{Admission, Journal, Keys, Placement, Waiting};
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::egress::Policy;
 use goodfetch_engine::entropy::Entropy;
@@ -1075,6 +1075,7 @@ impl Stored {
         &self,
         admission: &mut Admission,
         found: Unkeyed,
+        mut enqueued: impl FnMut(Placement),
     ) -> Result<bool, StateError> {
         let mut keyed = false;
         loop {
@@ -1094,7 +1095,7 @@ impl Stored {
                     .collect();
                 self.key(keys, found).await?;
                 for waiting in items {
-                    admission.enqueue(waiting);
+                    enqueued(admission.enqueue(waiting));
                 }
                 self.seal().await?;
                 keyed = true;

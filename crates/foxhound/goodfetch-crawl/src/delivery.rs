@@ -775,7 +775,7 @@ async fn fill(
     key: Option<String>,
 ) -> Result<(), StateError> {
     for waiting in state.waiting(key, admission.bound()).await? {
-        admission.enqueue(waiting);
+        state.enqueued(admission.enqueue(waiting));
     }
     Ok(())
 }

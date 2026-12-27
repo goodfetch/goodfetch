@@ -2,6 +2,7 @@
 //! counts in memory (ADR 0142), on a real run file's table.
 
 mod model;
+mod queued_revisits;
 mod revisits;
 
 use std::sync::Arc;

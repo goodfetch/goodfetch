@@ -90,6 +90,17 @@ pub struct Waiting {
     pub lane: u8,
 }
 
+/// What happened when a request competed for a place in a bounded queue.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Placement {
+    /// Already waiting or outside the queue's bound.
+    Declined,
+    /// Accepted without displacing another request.
+    Queued,
+    /// Accepted in place of the request with this ID.
+    Displaced(String),
+}
+
 /// A request a gate admitted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Admitted {
@@ -210,10 +221,9 @@ pub trait Gate: Send {
     /// How many requests of one key it holds at most.
     fn bound(&self) -> usize;
 
-    /// Takes `request` into its key's queue; `false` when that queue
-    /// already holds it, or is full, or may leave out requests of its key
-    /// that go ahead of it, so it waits outside until the queue drains.
-    fn enqueue(&mut self, request: Waiting) -> bool;
+    /// Offers `request` to its key's queue, reporting any request that
+    /// now waits outside until the queue drains.
+    fn enqueue(&mut self, request: Waiting) -> Placement;
 
     /// When it next has a request to admit: at or before `now` when one is
     /// ready, and `None` when it holds none.
@@ -877,9 +887,9 @@ impl Admission {
         self.gate.bound()
     }
 
-    /// Takes `request` into its key's queue; `false` when the gate leaves
-    /// it out (see [`Gate::enqueue`]).
-    pub fn enqueue(&mut self, request: Waiting) -> bool {
+    /// Offers `request` to its key's queue (see [`Gate::enqueue`]).
+    #[must_use = "a displaced request may need to compete again"]
+    pub fn enqueue(&mut self, request: Waiting) -> Placement {
         self.gate.enqueue(request)
     }
 

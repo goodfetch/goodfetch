@@ -304,9 +304,9 @@ pub(super) async fn completed(args: CompletedArgs<'_>) {
         .iter()
         .map(|(settling, _)| settling.waiting.id.as_str());
     show_counted(run, state, &fetching.in_flight, ended).await;
-    returned(run, admission, returning.into_iter()).await;
+    returned(run, admission, state, returning.into_iter()).await;
     for waiting in keyed {
-        admission.enqueue(waiting);
+        state.enqueued(admission.enqueue(waiting));
     }
     journal(run, state, admission).await;
 }
@@ -462,6 +462,7 @@ fn scored(
 async fn returned(
     run: &CrawlRun,
     admission: &mut Admission,
+    state: &mut RunState,
     settled: impl Iterator<Item = (Settling, Again)>,
 ) {
     for (settling, again) in settled {
@@ -496,7 +497,7 @@ async fn returned(
             count_retry(run.identity());
         }
         if !matches!(again, Again::Not) {
-            admission.enqueue(waiting);
+            state.enqueued(admission.enqueue(waiting));
         }
     }
 }
@@ -541,7 +542,7 @@ pub(super) async fn resolve_pending_rate_limit(args: ResolvePendingRateLimitArgs
             state.settled(item.leased, Again::Retried, item.written_commits);
             if !halting {
                 count_retry(run.identity());
-                admission.enqueue(item.waiting);
+                state.enqueued(admission.enqueue(item.waiting));
             }
             continue;
         }

@@ -14,8 +14,8 @@ use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::admission::Waiting;
 use goodfetch_frontier::{SharedBudget, hash_table_bytes};
 use rusqlite::Connection;
-use serde_json::Value;
 
+use super::lease_text_bytes;
 use crate::work_items::{self, Again, Leased};
 
 /// A work item, as its lease reads what the crawl kept of it.
@@ -241,7 +241,7 @@ impl Kept {
             .map(|(id, known)| {
                 id.len()
                     + match known {
-                        Known::Pending(leased, _) => text(leased),
+                        Known::Pending(leased, _) => lease_text_bytes(leased),
                         Known::InFlight | Known::Gone(_) => 0,
                     }
             })
@@ -310,20 +310,6 @@ fn place(waiting: &Waiting) -> Place {
 /// place's in its queue.
 const ROW_BYTES: usize = size_of::<(String, Leased)>() + size_of::<Place>();
 
-/// The text memory holds of `leased`: its ID's four copies, in its row's
-/// key, its request, how it waits and its place, and the rest of its
-/// row's, its Payload's included.
-fn text(leased: &Leased) -> usize {
-    let request = &leased.crawl_request;
-    4 * request.id.len()
-        + request.url.len()
-        + request.label.len()
-        + request.method.as_str().len()
-        + leased.waiting.key.len()
-        + request.body.as_ref().map_or(0, |body| body.bytes().len())
-        + request.payload.as_ref().map_or(0, value_bytes)
-}
-
 /// The bytes a leaf of a queue's tree takes, as std's `BTreeSet` lays it
 /// out: its parent, its index in it and its length, and room for eleven
 /// places.
@@ -348,20 +334,6 @@ const fn tree(len: usize) -> usize {
             leaves * LEAF_BYTES + leaves.div_ceil(5) * INNER_BYTES
         }
     }
-}
-
-/// The bytes memory holds of `value`, roughly.
-fn value_bytes(value: &Value) -> usize {
-    size_of::<Value>()
-        + match value {
-            Value::String(text) => text.len(),
-            Value::Array(items) => items.iter().map(value_bytes).sum(),
-            Value::Object(fields) => fields
-                .iter()
-                .map(|(name, value)| size_of::<String>() + name.len() + value_bytes(value))
-                .sum(),
-            Value::Null | Value::Bool(_) | Value::Number(_) => 0,
-        }
 }
 
 /// Every pending work item that is not leased, as its next lease takes it,
@@ -437,7 +409,7 @@ impl Whole {
         let queue = self.queues.entry(key.clone()).or_default();
         let len = queue.len();
         queue.insert(place(&leased.waiting));
-        self.held += text(leased) + tree(len + 1) - tree(len);
+        self.held += lease_text_bytes(leased) + tree(len + 1) - tree(len);
         if len == 0 {
             self.held += key.len();
         }
@@ -466,7 +438,7 @@ impl Whole {
         let Some(leased) = self.rows.remove(id) else {
             return;
         };
-        self.held -= text(&leased);
+        self.held -= lease_text_bytes(&leased);
         let key = &leased.waiting.key;
         if let Some(queue) = self.queues.get_mut(key) {
             let len = queue.len();

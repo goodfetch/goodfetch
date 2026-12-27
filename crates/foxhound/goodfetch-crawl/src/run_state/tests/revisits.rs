@@ -1,7 +1,7 @@
 //! Admission of due sources and pages after reopening a Continuous crawl.
 
 use goodfetch_counted_work::Row;
-use goodfetch_engine::admission::{Gate as _, Waiting};
+use goodfetch_engine::admission::{Gate as _, Placement, Waiting};
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::metrics::Metrics;
@@ -94,16 +94,17 @@ fn admitted(env: &TestEnv, due: Vec<Waiting>) -> Vec<String> {
     let now = Clock::paused(env.start_time()).now();
     let mut gate = DomainQueues::new(DomainKeys::default(), 64, Entropy::seeded(env.seed()))
         .with_revisit_turn(RevisitOrder::DEFAULT, RevisitDomainShare::DEFAULT.get());
-    assert!(gate.enqueue(Waiting {
+    let first = gate.enqueue(Waiting {
         id: "first".to_owned(),
         key: KEY.to_owned(),
         priority: 20,
         order: 8,
         forefront: false,
         lane: LANE_FIRST_VISIT,
-    }));
+    });
+    assert_eq!(first, Placement::Queued);
     for waiting in due {
-        assert!(gate.enqueue(waiting));
+        assert_eq!(gate.enqueue(waiting), Placement::Queued);
     }
     std::iter::from_fn(|| gate.admit(now).map(|admitted| admitted.id)).collect()
 }

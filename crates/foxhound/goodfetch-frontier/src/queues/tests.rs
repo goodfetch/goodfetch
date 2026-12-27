@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use goodfetch_engine::admission::{Ended, Gate, Gates, Held, Waiting};
+use goodfetch_engine::admission::{Ended, Gate, Gates, Held, Placement, Waiting};
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::run_state::BatchWriter;
 use goodfetch_engine::settings::{Layers, Values, resolve};
@@ -33,17 +33,23 @@ fn queues() -> DomainQueues {
 
 /// Enqueues a request of `url` named `id` at `priority`, its order the
 /// count of requests enqueued before it in the test.
-fn enqueue(gate: &mut dyn Gate, id: &str, url: &str, priority: i64) -> bool {
+fn enqueue(gate: &mut dyn Gate, id: &str, url: &str, priority: i64) -> Placement {
     enqueue_as(gate, id, url, priority, false)
 }
 
 /// Enqueues a request of `url` named `id` at `priority` that goes ahead of
 /// its domain's pending requests.
-fn enqueue_forefront(gate: &mut dyn Gate, id: &str, url: &str, priority: i64) -> bool {
+fn enqueue_forefront(gate: &mut dyn Gate, id: &str, url: &str, priority: i64) -> Placement {
     enqueue_as(gate, id, url, priority, true)
 }
 
-fn enqueue_as(gate: &mut dyn Gate, id: &str, url: &str, priority: i64, forefront: bool) -> bool {
+fn enqueue_as(
+    gate: &mut dyn Gate,
+    id: &str,
+    url: &str,
+    priority: i64,
+    forefront: bool,
+) -> Placement {
     thread_local! {
         static ORDER: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
     }
@@ -188,7 +194,13 @@ fn a_full_queue_puts_out_its_last_request_for_one_that_goes_ahead() {
     assert_eq!(
         (taken, first.id, second.id, second.drained),
         (
-            vec![true, true, true, false, true],
+            vec![
+                Placement::Queued,
+                Placement::Queued,
+                Placement::Displaced("2".to_owned()),
+                Placement::Declined,
+                Placement::Queued
+            ],
             "front".to_owned(),
             "1".to_owned(),
             true
@@ -254,7 +266,26 @@ fn a_domains_queue_holds_its_bound_and_refuses_more() {
         enqueue(&mut queues, "a", "https://a.test/", 0),
     ];
 
-    assert_eq!(taken, [true, true, false, false, true]);
+    assert_eq!(
+        taken,
+        [
+            Placement::Queued,
+            Placement::Queued,
+            Placement::Declined,
+            Placement::Declined,
+            Placement::Queued
+        ]
+    );
+}
+
+#[test]
+fn a_queue_without_slots_declines_the_request() {
+    let mut queues = DomainQueues::new(DomainKeys::default(), 0, Entropy::seeded(1));
+    assert_eq!(
+        enqueue(&mut queues, "1", "https://heavy.test/1", 0),
+        Placement::Declined
+    );
+    assert_eq!(queues.waiting(), 0);
 }
 
 /// Covers: `story:3-50`
@@ -788,7 +819,7 @@ proptest! {
                         forefront: false,
                         lane: LANE_FIRST_VISIT,
                     });
-                    prop_assert!(enqueued);
+                    prop_assert_eq!(enqueued, Placement::Queued);
                     model.entry(key).or_default().waiting.push(id);
                 }
                 Change::Withdraw(at) => {
@@ -944,7 +975,7 @@ proptest! {
                         forefront: false,
                         lane: LANE_FIRST_VISIT,
                     });
-                    prop_assert!(enqueued);
+                    prop_assert_eq!(enqueued, Placement::Queued);
                     let modeled = model.entry(key.clone()).or_default();
                     if modeled.waiting.is_empty() {
                         turns.push(key);
@@ -1054,7 +1085,7 @@ fn enqueue_lane(
         order,
         forefront,
         lane,
-    })
+    }) != Placement::Declined
 }
 
 /// Default `crawl.revisit.order` admits sources, then first visits, then

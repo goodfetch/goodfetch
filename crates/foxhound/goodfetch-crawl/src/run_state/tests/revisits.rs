@@ -455,7 +455,7 @@ fn due_feeds(db: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Covers: `operation:run.finish`, `setting:crawl.revisit.order`
+/// Covers: `setting:crawl.revisit.order`
 #[rstest]
 #[case::resident(1_000_000)]
 #[case::spilled(0)]

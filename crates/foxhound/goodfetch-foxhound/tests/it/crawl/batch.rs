@@ -1085,18 +1085,6 @@ fn batch_detach_refused_on_attached_engine_and_cli_batch_subcommands_work() {
     assert_eq!(retried_json["retried_requests"], json!(0));
 }
 
-struct BatchDaemonAlwaysPick;
-
-impl goodfetch_engine::daemon::Succession for BatchDaemonAlwaysPick {
-    fn is_pick(&self) -> bool {
-        true
-    }
-
-    fn begin_handover(&self) -> Box<dyn Send> {
-        Box::new(())
-    }
-}
-
 /// Named token authorization on batch operations (#4820, ADR 0149):
 /// - a read-only Named token is rejected on `batch.start` with
 ///   `token_not_authorized` (`reason: "read_only_scope"`) and creates zero Run state;
@@ -1273,7 +1261,7 @@ fn batch_named_token_rejects_read_only_start_and_mid_wait_revocation() {
             idle_timeout: Duration::from_secs(600),
             keep_alive: false,
             holds: Holds::new(),
-            succession: Arc::new(BatchDaemonAlwaysPick),
+            succession: Arc::new(goodfetch_engine::daemon::NoHandover),
             drain: Drain {
                 asked: None,
                 grace: Duration::from_secs(30),

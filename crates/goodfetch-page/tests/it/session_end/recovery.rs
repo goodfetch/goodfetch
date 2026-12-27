@@ -1554,7 +1554,7 @@ fn block_precedes_page_check_for_429_rate_limit_challenge_unsolved_and_logged_ou
 fn resumed_recipe_bound_session_pauses_for_approval_widens_domains_and_persists() {
     use std::time::Duration;
 
-    use goodfetch_engine::daemon::{DaemonEnd, DaemonOptions, Drain, Holds, Succession};
+    use goodfetch_engine::daemon::{DaemonEnd, DaemonOptions, Drain, Holds, NoHandover};
     use goodfetch_engine::ops::Ops;
     use goodfetch_engine::{Channel, Composition, Engine, Identity};
     use goodfetch_protocol::catalog::Product;
@@ -1570,16 +1570,6 @@ fn resumed_recipe_bound_session_pauses_for_approval_widens_domains_and_persists(
     };
 
     const APPROVAL_DAEMON_TOKEN: &str = "resume-approval-daemon-token";
-
-    struct Pick;
-    impl Succession for Pick {
-        fn is_pick(&self) -> bool {
-            true
-        }
-        fn begin_handover(&self) -> Box<dyn Send> {
-            Box::new(())
-        }
-    }
 
     type DualPhaseWork = Box<
         dyn FnOnce(
@@ -1710,7 +1700,7 @@ fn resumed_recipe_bound_session_pauses_for_approval_widens_domains_and_persists(
                 idle_timeout: Duration::from_secs(60),
                 keep_alive: false,
                 holds: Holds::new(),
-                succession: Arc::new(Pick),
+                succession: Arc::new(NoHandover),
                 drain: Drain {
                     asked: Some(shutdown),
                     grace: Duration::from_secs(5),

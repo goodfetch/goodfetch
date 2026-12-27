@@ -3055,7 +3055,7 @@ fn partitioned_records_stream_is_credit_bounded_and_reauthorizes_after_pause() {
     use goodfetch_engine::GroupPeer;
     use goodfetch_engine::accounts::AccountsStore;
     use goodfetch_engine::clock::Clock;
-    use goodfetch_engine::daemon::{DaemonEnd, DaemonOptions, Drain, Holds, Succession};
+    use goodfetch_engine::daemon::{DaemonEnd, DaemonOptions, Drain, Holds, NoHandover};
     use goodfetch_engine::transport::{self, Network};
     use goodfetch_protocol::catalog::Product;
     use goodfetch_protocol::connection::{HELLO, ProductVersion, Surface};
@@ -3079,16 +3079,6 @@ fn partitioned_records_stream_is_credit_bounded_and_reauthorizes_after_pause() {
     const ACTIVE_TOKEN: &str = "part-rec-active-token";
     const REVOKED_TOKEN: &str = "part-rec-revoked-token";
     const PAGE_REVOKED_TOKEN: &str = "part-page-revoked-token";
-
-    struct AlwaysPick;
-    impl Succession for AlwaysPick {
-        fn is_pick(&self) -> bool {
-            true
-        }
-        fn begin_handover(&self) -> Box<dyn Send> {
-            Box::new(())
-        }
-    }
 
     let sha256_hex = |secret: &str| -> String {
         let mut hex = String::with_capacity(64);
@@ -3237,7 +3227,7 @@ fn partitioned_records_stream_is_credit_bounded_and_reauthorizes_after_pause() {
             idle_timeout: Duration::from_secs(600),
             keep_alive: false,
             holds: Holds::new(),
-            succession: Arc::new(AlwaysPick),
+            succession: Arc::new(NoHandover),
             drain: Drain {
                 asked: None,
                 grace: Duration::from_secs(30),

@@ -34,7 +34,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use goodfetch_collie::EngineChoice;
 use goodfetch_counted_work::Row;
 use goodfetch_engine::clock::Clock;
-use goodfetch_engine::daemon::{DaemonOptions, Drain, Holds, Succession};
+use goodfetch_engine::daemon::{DaemonOptions, Drain, Holds, NoHandover};
 use goodfetch_engine::endpoint::{Authorities, Exposure, Termination};
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::{Home, RunStateLocation};
@@ -643,18 +643,6 @@ fn verify_thin_delivery(
     )
 }
 
-struct InProcessPick;
-
-impl Succession for InProcessPick {
-    fn is_pick(&self) -> bool {
-        true
-    }
-
-    fn begin_handover(&self) -> Box<dyn Send> {
-        Box::new(())
-    }
-}
-
 fn measure_http_records_writer_reads(
     env: &TestEnv,
     rt: &tokio::runtime::Runtime,
@@ -696,7 +684,7 @@ fn measure_http_records_writer_reads(
             idle_timeout: Duration::from_millis(50),
             keep_alive: false,
             holds,
-            succession: Arc::new(InProcessPick),
+            succession: Arc::new(NoHandover),
             drain: Drain {
                 asked: None,
                 grace: Duration::from_secs(1),

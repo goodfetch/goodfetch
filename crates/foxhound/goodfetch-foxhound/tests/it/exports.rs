@@ -1370,7 +1370,7 @@ fn export_rechecks_authority_handles_cancel_preserves_prior_file_and_allows_fres
 
     use goodfetch_engine::accounts::{AccountsStore, TokenScope};
     use goodfetch_engine::clock::Clock;
-    use goodfetch_engine::daemon::{DaemonEnd, DaemonOptions, Drain, Holds, Succession};
+    use goodfetch_engine::daemon::{DaemonEnd, DaemonOptions, Drain, Holds, NoHandover};
     use goodfetch_engine::entropy::Entropy;
     use goodfetch_engine::home::{Home, RunStateLocation};
     use goodfetch_engine::ops::Ops;
@@ -1393,17 +1393,6 @@ fn export_rechecks_authority_handles_cancel_preserves_prior_file_and_allows_fres
     const ACTIVE_TOKEN: &str = "export-auth-active-token";
     const REVOKED_TOKEN: &str = "export-auth-revoked-token";
     const PRODUCT_VERSION: &str = env!("CARGO_PKG_VERSION");
-
-    struct AlwaysPick;
-    impl Succession for AlwaysPick {
-        fn is_pick(&self) -> bool {
-            true
-        }
-
-        fn begin_handover(&self) -> Box<dyn Send> {
-            Box::new(())
-        }
-    }
 
     struct LineClient {
         lines: tokio::io::Lines<BufReader<ConnectionReader>>,
@@ -1529,7 +1518,7 @@ fn export_rechecks_authority_handles_cancel_preserves_prior_file_and_allows_fres
             idle_timeout: Duration::from_secs(600),
             keep_alive: false,
             holds: Holds::new(),
-            succession: Arc::new(AlwaysPick),
+            succession: Arc::new(NoHandover),
             drain: Drain {
                 asked: None,
                 grace: Duration::from_secs(30),

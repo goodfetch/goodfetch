@@ -245,6 +245,158 @@ fn challenge(site: &FeedSite, callback: &str) -> u16 {
     goodfetch_engine::websub::handle_get_challenge(site.engine.websub(), id, &query).0
 }
 
+async fn pause(client: &mut Client) {
+    let paused = client
+        .call("run.pause", json!({"run_id": RUN}), &mut no_records)
+        .await;
+    assert_eq!(paused["result"]["stop_reason"]["kind"], "pause");
+}
+
+async fn resume(client: &mut Client, mode: &str) -> Value {
+    client
+        .call(
+            "run.resume",
+            json!({
+                "run_id": RUN,
+                "settings": {
+                    "run_state": { "memory": { "budget": 0 } },
+                    "crawl": { "syndication": { "websub": { "mode": mode } } }
+                }
+            }),
+            &mut no_records,
+        )
+        .await
+}
+
+#[test]
+fn retrying_a_failed_continuous_crawl_checks_the_listener_before_readmission() {
+    let env = TestEnv::new();
+    super::crawl(
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let id = json!({"run_id": RUN});
+            let began = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": RUN,
+                        "seeds": super::seeds(1),
+                        "labels": { "page": {} },
+                        "settings": { "crawl": { "continuous": { "enabled": true } } }
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            assert_eq!(began["result"]["started_as"], "new", "{began}");
+            let ended = client
+                .call("run.finish", id.clone(), &mut |_| {
+                    Reply::Fails("handler_failed", false)
+                })
+                .await;
+            assert_eq!(ended["result"]["requests"]["failed"], 1, "{ended}");
+            let refused = client
+                .call(
+                    "run.retry_failed",
+                    json!({
+                        "run_id": RUN,
+                        "settings": { "crawl": { "syndication": { "websub": { "mode": "on" } } } }
+                    }),
+                    &mut no_records,
+                )
+                .await;
+            assert_eq!(
+                refused["error"]["data"]["code"], "websub_listener_required",
+                "{refused}"
+            );
+            let retried = client.call("run.retry_failed", id, &mut no_records).await;
+            assert_eq!(retried["result"]["readmitted"], 1, "{retried}");
+            finish(client).await;
+        },
+    );
+}
+
+#[test]
+fn resuming_with_websub_on_requires_a_listener_before_reopening() {
+    let env = TestEnv::new();
+    let (site, _) = FeedSite::new(String::new(), None);
+    crawl_on(
+        &site.engine,
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            start(client, json!({"crawl": {"continuous": {"enabled": true}}})).await;
+            site.due_after(client, 1).await;
+            pause(client).await;
+            let refused = resume(client, "on").await;
+            assert_eq!(
+                refused["error"]["data"]["code"], "websub_listener_required",
+                "{refused}"
+            );
+            assert_eq!(refused["error"]["data"]["retryable"], false);
+            let resumed = resume(client, "off").await;
+            assert!(resumed["result"].is_object(), "{resumed}");
+            finish(client).await;
+        },
+    );
+}
+
+#[rstest::rstest]
+#[case::document(document_hub(HUB), None)]
+#[case::response_link(String::new(), Some(200))]
+fn enabling_websub_on_resume_uses_the_previously_discovered_hub(
+    #[case] channel: String,
+    #[case] announce_on: Option<u16>,
+) {
+    let env = TestEnv::new();
+    let (site, mut posts) = FeedSite::new(channel, announce_on);
+    crawl_on(
+        &site.engine,
+        || listener_dependencies(&env),
+        async |client| {
+            start(client, json!({"crawl": {"continuous": {"enabled": true}}})).await;
+            site.due_after(client, 1).await;
+            pause(client).await;
+            assert!(posts.is_empty());
+            let resumed = resume(client, "on").await;
+            assert!(resumed["result"].is_object(), "{resumed}");
+            advance(Duration::from_hours(24)).await;
+            let current = subscription(&mut posts, HUB).await;
+            assert_eq!(current["hub.topic"], FEED);
+            finish(client).await;
+        },
+    );
+    site.assert_revalidated(2);
+}
+
+#[test]
+fn polling_with_websub_off_preserves_a_revalidated_hub_for_the_next_listener() {
+    let env = TestEnv::new();
+    let (site, mut posts) = FeedSite::new(document_hub(HUB), None);
+    crawl_on(
+        &site.engine,
+        || listener_dependencies(&env),
+        async |client| {
+            start(client, websub_settings()).await;
+            let old = subscription(&mut posts, HUB).await;
+            site.due_after(client, 1).await;
+            pause(client).await;
+            let off = resume(client, "off").await;
+            assert!(off["result"].is_object(), "{off}");
+            advance(Duration::from_hours(24)).await;
+            site.due_after(client, 2).await;
+            pause(client).await;
+            assert!(posts.is_empty());
+            let on = resume(client, "on").await;
+            assert!(on["result"].is_object(), "{on}");
+            advance(Duration::from_hours(24)).await;
+            let current = subscription(&mut posts, HUB).await;
+            assert_eq!(current["hub.topic"], FEED);
+            assert_ne!(current["hub.callback"], old["hub.callback"]);
+            finish(client).await;
+        },
+    );
+    site.assert_revalidated(3);
+}
+
 #[rstest::rstest]
 #[case::document(document_hub(HUB), None)]
 #[case::response_link(String::new(), Some(200))]
@@ -262,23 +414,8 @@ fn a_resumed_feed_recovers_its_hub_on_a_headerless_304(
             site.due_after(client, 1).await;
             let old = subscription(&mut posts, HUB).await;
             assert_eq!(challenge(&site, &old["hub.callback"]), 200);
-            let paused = client
-                .call("run.pause", json!({"run_id": RUN}), &mut no_records)
-                .await;
-            assert_eq!(paused["result"]["stop_reason"]["kind"], "pause");
-            let resumed = client
-                .call(
-                    "run.resume",
-                    json!({
-                        "run_id": RUN,
-                        "settings": {
-                            "run_state": { "memory": { "budget": 0 } },
-                            "crawl": { "syndication": { "websub": { "mode": "on" } } }
-                        }
-                    }),
-                    &mut no_records,
-                )
-                .await;
+            pause(client).await;
+            let resumed = resume(client, "on").await;
             assert!(resumed["result"].is_object(), "{resumed}");
             advance(Duration::from_hours(24)).await;
             let current = subscription(&mut posts, HUB).await;

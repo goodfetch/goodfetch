@@ -25,7 +25,7 @@ use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner, TaskStarter};
 use goodfetch_engine::transport::{self, Network};
 use goodfetch_engine::user_store::UserStore;
 use goodfetch_engine::{
-    CallError, Channel, Composition, Dependencies, Engine, GroupMembershipContext,
+    CallContext, CallError, Channel, Composition, Dependencies, Engine, GroupMembershipContext,
     GroupMembershipHook as _, GroupPeer, Identity, PeerExtensionHandler, RunIndex,
 };
 use goodfetch_frontier::Url;
@@ -692,7 +692,7 @@ async fn the_coordinator_releases_only_after_every_partition_starts(#[case] laun
 async fn with_admission_client<F: Future<Output = ()>>(
     scenario: impl FnOnce(AdmissionClient, PartitionMap) -> F,
 ) {
-    with_state_admission_client(|client, _, map| scenario(client, map)).await;
+    with_state_admission_client(|client, _, map, _| scenario(client, map)).await;
 }
 
 /// Both member RPCs use the same in-process ledger. Delay the second until
@@ -1711,14 +1711,9 @@ async fn failed_start_unregister_refuses_active_replacement_and_live_forwarder()
     assert!(saved, "SQLite registration must survive stale unregister");
 }
 
-async fn with_state_admission_client_ctx<F: Future<Output = ()>>(
+async fn with_state_admission_client_policy<F: Future<Output = ()>>(
     blocking: BlockingPolicy,
-    scenario: impl FnOnce(
-        AdmissionClient,
-        Arc<State>,
-        PartitionMap,
-        Arc<Mutex<Option<goodfetch_engine::CallContext>>>,
-    ) -> F,
+    scenario: impl FnOnce(AdmissionClient, Arc<State>, PartitionMap, CallContext) -> F,
 ) {
     let env = TestEnv::new();
     let fetched = Arc::new(tokio::sync::Notify::new());
@@ -1729,16 +1724,16 @@ async fn with_state_admission_client_ctx<F: Future<Output = ()>>(
     });
     let runtime = CrawlRuntime::new(site.tiers(), Sinks::new());
     let state = Arc::new(State::new(runtime.clone()));
-    let captured_ctx: Arc<Mutex<Option<goodfetch_engine::CallContext>>> =
-        Arc::new(Mutex::new(None));
-    let capture_slot = Arc::clone(&captured_ctx);
+    // Only the first usage.list provides the context. Keeping it in the guard
+    // would keep the Engine alive while run_attached is draining.
+    let (capture, mut captured) = tokio::sync::oneshot::channel();
+    let capture = Mutex::new(Some(capture));
     let capture_contrib = goodfetch_engine::Contribution::new("test-context-capture")
         .with_operation_guard(
             &["usage.list"],
             Arc::new(move |_op, _params, _typed, context| {
-                let mut slot = capture_slot.lock();
-                if slot.is_none() {
-                    *slot = Some(context.clone());
+                if let Some(first) = capture.lock().take() {
+                    let _ = first.send(context.clone());
                 }
                 None
             }),
@@ -1799,10 +1794,10 @@ async fn with_state_admission_client_ctx<F: Future<Output = ()>>(
             fetched,
         };
         let _ = client.call("usage.list", json!({})).await;
-        scenario(client, state, map, Arc::clone(&captured_ctx)).await;
-        // Release the captured CallContext (which holds EngineContext) before
-        // `engine.run_attached` drains and exits.
-        *captured_ctx.lock() = None;
+        let context = captured
+            .try_recv()
+            .expect("usage.list reached the operation guard");
+        scenario(client, state, map, context).await;
     };
     let (served, ()) = tokio::join!(
         engine.run_attached(Network::InMemory(network), dependencies),
@@ -1811,18 +1806,8 @@ async fn with_state_admission_client_ctx<F: Future<Output = ()>>(
     served.unwrap();
 }
 
-async fn with_state_admission_client_policy<F: Future<Output = ()>>(
-    blocking: BlockingPolicy,
-    scenario: impl FnOnce(AdmissionClient, Arc<State>, PartitionMap) -> F,
-) {
-    with_state_admission_client_ctx(blocking, |client, state, map, _ctx| {
-        scenario(client, state, map)
-    })
-    .await;
-}
-
 pub(super) async fn with_state_admission_client<F: Future<Output = ()>>(
-    scenario: impl FnOnce(AdmissionClient, Arc<State>, PartitionMap) -> F,
+    scenario: impl FnOnce(AdmissionClient, Arc<State>, PartitionMap, CallContext) -> F,
 ) {
     with_state_admission_client_policy(BlockingPolicy::Inline, scenario).await;
 }
@@ -1879,7 +1864,7 @@ fn standalone_resume_params(id: &RunId) -> Value {
 
 #[tokio::test(start_paused = true)]
 async fn dropped_opening_and_stale_admission_cannot_trap_later_run_resume() {
-    with_state_admission_client(|mut client, state, map| async move {
+    with_state_admission_client(|mut client, state, map, ctx| async move {
         let slot = &map.slots[0];
         let id = &slot.run_id;
         pause_after_first_request(&mut client, &map, "init").await;
@@ -1890,7 +1875,7 @@ async fn dropped_opening_and_stale_admission_cannot_trap_later_run_resume() {
         let (_, ticket, opening) = state.take_prepared(id, Some("abandoned")).unwrap();
         let ticket = ticket.expect("ticketed start");
         let previous = {
-            let clock = state.clock().expect("engine clock recorded");
+            let clock = ctx.engine().clock();
             let forwarders = state.active_forwarders.lock();
             let handle = Arc::clone(forwarders.get(id).expect("paused forwarder present"));
             handle.hold_start(ticket.clone(), clock);
@@ -1916,7 +1901,7 @@ async fn dropped_opening_and_stale_admission_cannot_trap_later_run_resume() {
         // while prepared is NOT in Opening (e.g. a resumed driver exited early before
         // wait_for_start), standalone run.resume must clear it and NOT inherit it.
         {
-            let clock = state.clock().expect("engine clock recorded");
+            let clock = ctx.engine().clock();
             previous.hold_start(
                 super::StartTicket {
                     sender: "lead".to_owned(),
@@ -1953,7 +1938,7 @@ async fn dropped_opening_and_stale_admission_cannot_trap_later_run_resume() {
 
 #[tokio::test(start_paused = true)]
 async fn run_resume_is_busy_during_opening_and_failed_start_preserves_unrelated_forwarder() {
-    with_state_admission_client(|mut client, state, map| async move {
+    with_state_admission_client(|mut client, state, map, ctx| async move {
         let slot = &map.slots[0];
         let id = &slot.run_id;
         pause_after_first_request(&mut client, &map, "init").await;
@@ -1991,14 +1976,7 @@ async fn run_resume_is_busy_during_opening_and_failed_start_preserves_unrelated_
 
         // A losing start's cleanup_failed_partition_start scoped to its own handle/ticket
         // must NOT cancel or remove the unrelated live resumed forwarder or its metadata.
-        let starter = state
-            .host
-            .lock()
-            .runtime
-            .as_ref()
-            .expect("engine bound")
-            .task_starter
-            .clone();
+        let starter = ctx.engine().task_starter().clone();
         let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("lead"));
         let (losing_handle, _stop_rx) = ForwarderHandle::for_target(
             RunId::parse("binding").unwrap(),
@@ -2031,7 +2009,7 @@ async fn run_resume_is_busy_during_opening_and_failed_start_preserves_unrelated_
 
 #[tokio::test(start_paused = true)]
 async fn unprepare_member_during_opening_cancels_in_flight_start_and_allows_immediate_retry() {
-    with_state_admission_client(|mut client, state, map| async move {
+    with_state_admission_client(|mut client, state, map, ctx| async move {
         let slot = &map.slots[0];
         let id = &slot.run_id;
         client.prepare(slot, &map, "t1").await;
@@ -2105,7 +2083,7 @@ async fn unprepare_member_during_opening_cancels_in_flight_start_and_allows_imme
         let (_, ticket3, opening3) = state.take_prepared(id, Some("t3")).unwrap();
         let ticket3 = ticket3.expect("ticketed start");
         let attached = {
-            let clock = state.clock().expect("engine clock recorded");
+            let clock = ctx.engine().clock();
             let forwarders = state.active_forwarders.lock();
             let handle = Arc::clone(forwarders.get(id).expect("forwarder present"));
             handle.hold_start(ticket3.clone(), clock);
@@ -2124,14 +2102,7 @@ async fn unprepare_member_during_opening_cancels_in_flight_start_and_allows_imme
             !attached.release_start(&ticket3, state.monotonic_now()),
             "unprepare_member during Opening must cancel the attached handle's StartAdmission"
         );
-        let task_starter = state
-            .host
-            .lock()
-            .runtime
-            .as_ref()
-            .expect("engine bound")
-            .task_starter
-            .clone();
+        let task_starter = ctx.engine().task_starter().clone();
         let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("lead"));
         let (resumed_handle, _stop_rx) = ForwarderHandle::for_target(
             RunId::parse("binding").unwrap(),
@@ -10504,9 +10475,9 @@ async fn double_failed_start_with_delayed_worker_unregister_leaves_no_ghost_and_
 /// refuses to displace a newer `StandaloneResume` forwarder.
 #[tokio::test]
 async fn concurrent_run_resume_never_steals_opening_ticket_and_is_not_displaced_by_start() {
-    with_state_admission_client_ctx(
+    with_state_admission_client_policy(
         BlockingPolicy::Threads,
-        |mut client, state, map, captured_ctx| async move {
+        |mut client, state, map, ctx| async move {
             let slot = &map.slots[0];
             let id = &slot.run_id;
 
@@ -10587,7 +10558,6 @@ async fn concurrent_run_resume_never_steals_opening_ticket_and_is_not_displaced_
                 .expect("t1 still prepared when run.resume cleared guard");
             let ticket = ticket.expect("ticketed start");
             let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("lead"));
-            let ctx = captured_ctx.lock().clone().expect("CallContext captured");
             let (_router, h_start) = state
                 .attach_forwarder(
                     super::forwarder::ForwarderTarget {
@@ -11121,9 +11091,9 @@ async fn superseded_named_start_never_aborts_winning_replacement_on_older_peer()
 #[tokio::test]
 async fn unticketed_opening_unprepare_cancels_only_before_launch_and_drop_reclaims_cancellable_forwarder()
  {
-    with_state_admission_client_ctx(
+    with_state_admission_client_policy(
         BlockingPolicy::Threads,
-        |mut client, state, map, captured_ctx| async move {
+        |mut client, state, map, ctx| async move {
             let slot = &map.slots[0];
             let id = &slot.run_id;
             let limit = client
@@ -11209,7 +11179,6 @@ async fn unticketed_opening_unprepare_cancels_only_before_launch_and_drop_reclai
             // `attach_forwarder`, and leaves 0 requests / 0 extra charges.
             let pre_id = &map.slots[1].run_id;
             let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("lead"));
-            let ctx = captured_ctx.lock().clone().expect("CallContext captured");
             let pre_prepared = PreparedPartition {
                 crawl_id: RunId::parse("binding").unwrap(),
                 partition: map.slots[1].partition,
@@ -11836,7 +11805,7 @@ async fn attach_ticketed_start_forwarder(
     client: &AdmissionClient,
     state: &Arc<State>,
     map: &PartitionMap,
-    captured_ctx: &Arc<Mutex<Option<goodfetch_engine::CallContext>>>,
+    ctx: &CallContext,
     token: &str,
 ) -> (
     super::StartTicket,
@@ -11849,7 +11818,6 @@ async fn attach_ticketed_start_forwarder(
     let (_, ticket, mut opening) = state.take_prepared(id, Some(token)).unwrap();
     let ticket = ticket.expect("ticketed");
     let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("lead"));
-    let ctx = captured_ctx.lock().clone().expect("ctx");
     let (_router, h_start) = state
         .attach_forwarder(
             super::forwarder::ForwarderTarget {
@@ -11863,7 +11831,7 @@ async fn attach_ticketed_start_forwarder(
                 delivery_deadline: super::forwarder::DEFAULT_FORWARD_DELIVERY_DEADLINE,
             },
             peer,
-            &ctx,
+            ctx,
             &super::ForwarderFor::Start {
                 ticket: Some(ticket.clone()),
                 max_replaceable_seq: state.forwarder_seq(),
@@ -11881,9 +11849,9 @@ async fn attach_ticketed_start_forwarder(
 /// in `active_forwarders`.
 #[tokio::test]
 async fn cleanup_failed_partition_start_preserves_resume_domain_keys_and_preexisting_fences() {
-    with_state_admission_client_ctx(
+    with_state_admission_client_policy(
         BlockingPolicy::Threads,
-        |client, state, map, captured_ctx| async move {
+        |client, state, map, ctx| async move {
             let id = &map.slots[0].run_id;
 
             let record = state.get_known(&RunId::parse("binding").unwrap()).unwrap();
@@ -11909,7 +11877,7 @@ async fn cleanup_failed_partition_start_preserves_resume_domain_keys_and_preexis
             state.record_draining_out_epochs(id, 2, ["draining.test".to_owned()]);
 
             let (ticket, opening, h_start) =
-                attach_ticketed_start_forwarder(&client, &state, &map, &captured_ctx, "lose-start")
+                attach_ticketed_start_forwarder(&client, &state, &map, &ctx, "lose-start")
                     .await;
             let inserted = state.record_held_incoming_fences(
                 id,
@@ -12354,12 +12322,12 @@ async fn duplicate_failed_start_on_rebalanced_lead_leaves_no_ghost_on_new_slot_p
 /// while still removing untouched fences inserted by the failed start.
 #[tokio::test(start_paused = true)]
 async fn cleanup_failed_partition_start_preserves_same_epoch_concurrent_rebalance_fence() {
-    with_state_admission_client_ctx(
+    with_state_admission_client_policy(
         BlockingPolicy::Inline,
-        |client, state, map, captured_ctx| async move {
+        |client, state, map, ctx| async move {
             let id = &map.slots[0].run_id;
             let (ticket, opening, h_start) =
-                attach_ticketed_start_forwarder(&client, &state, &map, &captured_ctx, "c2-tok")
+                attach_ticketed_start_forwarder(&client, &state, &map, &ctx, "c2-tok")
                     .await;
 
             let inserted = state.record_held_incoming_fences(
@@ -12794,12 +12762,12 @@ async fn deposed_lead_register_err_with_local_protected_still_unregisters_new_le
 /// the replacement forwarder.
 #[tokio::test(start_paused = true)]
 async fn cleanup_failed_partition_start_cleans_unmodified_fences_when_forwarder_replaced() {
-    with_state_admission_client_ctx(
+    with_state_admission_client_policy(
         BlockingPolicy::Inline,
-        |client, state, map, captured_ctx| async move {
+        |client, state, map, ctx| async move {
             let id = &map.slots[0].run_id;
             let (ticket, opening, h_start) =
-                attach_ticketed_start_forwarder(&client, &state, &map, &captured_ctx, "r4d-unmatched")
+                attach_ticketed_start_forwarder(&client, &state, &map, &ctx, "r4d-unmatched")
                     .await;
             let inserted = state.record_held_incoming_fences(
                 id,
@@ -12825,7 +12793,6 @@ async fn cleanup_failed_partition_start_cleans_unmodified_fences_when_forwarder_
 
             // Concurrent StandaloneResume replaces `active_forwarders[id]`.
             let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("lead"));
-            let ctx = captured_ctx.lock().clone().expect("ctx");
             let (_resumed_router, h_resume) = state
                 .attach_forwarder(
                     super::forwarder::ForwarderTarget {
@@ -12968,10 +12935,9 @@ async fn poll_until_held_fence_present<F, T>(
 /// its fences because the Partition already launched unheld.
 #[tokio::test(start_paused = true)]
 async fn cancelled_and_dropped_opening_clean_unmodified_initial_held_fences() {
-    with_state_admission_client_ctx(
+    with_state_admission_client_policy(
         BlockingPolicy::Inline,
-        |client, state, map, captured_ctx| async move {
-            let ctx = captured_ctx.lock().clone().expect("ctx");
+        |client, state, map, ctx| async move {
 
             // Subcase A: `!opening.admitted` (cancelled by PEER_UNPREPARE_MEMBER
             // while `start_partition` is in flight).

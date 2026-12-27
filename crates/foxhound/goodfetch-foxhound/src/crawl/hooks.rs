@@ -1,9 +1,6 @@
-//! A crawl's Hooks in code (ADR 0104): scope builders ([`HookOn`],
-//! [`RecordHookOn`]), stage contexts ([`BeforeRequestContext`],
-//! [`AfterResponseContext`], [`PageHookContext`],
-//! [`BeforeRecordCommitContext`]), change builders ([`RequestChange`],
-//! [`ResponseChange`]), declaration checks, and `crawl_hook.handle`
-//! dispatch inside [`Crawl::serve`](super::Crawl::serve).
+//! A crawl declares its Hooks by stage and scope (ADR 0104).
+//! [`Crawl::serve`](super::Crawl::serve) dispatches `crawl_hook.handle`
+//! to the matching Hook with that stage's typed context.
 
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -272,23 +269,24 @@ impl DeliveredHook {
 ///   `runHook` and the Run trace; anonymous closures otherwise get
 ///   `stage#position`).
 ///
-/// ```compile_fail
-/// use goodfetch_foxhound::{BeforeRequestContext, Crawl, RequestChange};
-///
-/// fn mismatched_payload(crawl: &mut Crawl<'_>) {
-///     let book = crawl.label::<String>("book").unwrap();
-///     let _ = crawl.before_request(&book, |_ctx: BeforeRequestContext<()>| async {
-///         Ok(RequestChange::none())
-///     });
-/// }
-/// ```
-///
 /// ```
 /// use goodfetch_foxhound::{BeforeRequestContext, Crawl, RequestChange};
 ///
 /// let mut crawl = Crawl::new();
 /// let book = crawl.label::<String>("book").unwrap();
 /// crawl.before_request(&book, |_ctx: BeforeRequestContext<String>| async {
+///     Ok(RequestChange::none())
+/// }).unwrap();
+/// ```
+///
+/// The same Label rejects a Hook that expects a different Payload.
+///
+/// ```compile_fail,E0631
+/// use goodfetch_foxhound::{BeforeRequestContext, Crawl, RequestChange};
+///
+/// let mut crawl = Crawl::new();
+/// let book = crawl.label::<String>("book").unwrap();
+/// crawl.before_request(&book, |_ctx: BeforeRequestContext<()>| async {
 ///     Ok(RequestChange::none())
 /// }).unwrap();
 /// ```

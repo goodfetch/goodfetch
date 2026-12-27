@@ -126,6 +126,35 @@ pub struct FileProbe {
     pub superseded_by: Option<u64>,
 }
 
+impl FileProbe {
+    pub(crate) const fn new(class: GuaranteeClass, superseded_by: Option<u64>) -> Self {
+        Self {
+            class,
+            delivered: BTreeMap::new(),
+            next_parts: BTreeMap::new(),
+            superseded_by,
+        }
+    }
+
+    pub(crate) fn observe_key(&mut self, prefix: &str, run: &RunCopy, sink_name: &str, key: &str) {
+        let Some(part) = parse_part_key(prefix, &run.run_id, sink_name, key) else {
+            return;
+        };
+        if part.run_epoch != run.run_epoch {
+            return;
+        }
+        let next = part.part_number + 1;
+        self.delivered
+            .entry(part.dataset.clone())
+            .and_modify(|max| *max = (*max).max(part.through))
+            .or_insert(part.through);
+        self.next_parts
+            .entry(part.dataset)
+            .and_modify(|max| *max = (*max).max(next))
+            .or_insert(next);
+    }
+}
+
 /// Outcome of writing one part to a [`FileDestination`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PutOutcome {
@@ -451,6 +480,16 @@ impl<D: FileDestination> FilesSink<D> {
         &mut self.destination
     }
 
+    fn merge_next_parts(&mut self, next_parts: BTreeMap<String, u64>) {
+        for (dataset, next_part) in next_parts {
+            let buffer = self
+                .buffers
+                .entry(dataset)
+                .or_insert_with(|| PartBuffer::new(&self.config));
+            buffer.next_part = buffer.next_part.max(next_part);
+        }
+    }
+
     fn flush_dataset(
         &mut self,
         dataset: &str,
@@ -521,18 +560,11 @@ impl<D: FileDestination> Primitives for FilesSink<D> {
             .destination
             .probe(run)
             .map_err(FilesError::Destination)?;
-        // Clear any unflushed in-memory buffers on re-probe so a retry after a
-        // mid-batch failure never duplicates records that were not uploaded.
+        // A retry after a mid-batch failure will replay every unflushed Record.
         for buffer in self.buffers.values_mut() {
             buffer.clear_open_part();
         }
-        for (dataset, next_part) in probed.next_parts {
-            let buffer = self
-                .buffers
-                .entry(dataset)
-                .or_insert_with(|| PartBuffer::new(&self.config));
-            buffer.next_part = buffer.next_part.max(next_part);
-        }
+        self.merge_next_parts(probed.next_parts);
         Ok(Probe {
             class: probed.class,
             delivered: probed.delivered,
@@ -544,15 +576,8 @@ impl<D: FileDestination> Primitives for FilesSink<D> {
             .destination
             .probe(run)
             .map_err(FilesError::Destination)?;
-        // Preserve unflushed in-memory buffers and `opened_at` during healthy
-        // periodic reprobes so `sink.files.rotate_after` is never starved.
-        for (dataset, next_part) in probed.next_parts {
-            let buffer = self
-                .buffers
-                .entry(dataset)
-                .or_insert_with(|| PartBuffer::new(&self.config));
-            buffer.next_part = buffer.next_part.max(next_part);
-        }
+        // Healthy reprobes must preserve open parts and their rotation deadlines.
+        self.merge_next_parts(probed.next_parts);
         Ok(probed.class)
     }
 
@@ -844,26 +869,9 @@ pub(crate) fn probe_from_keys(
     sink_name: &str,
     keys: impl IntoIterator<Item = String>,
 ) -> FileProbe {
-    let mut delivered: BTreeMap<String, u64> = BTreeMap::new();
-    let mut next_parts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut probe = FileProbe::new(GuaranteeClass::Keyed, None);
     for key in keys {
-        if let Some(parsed) = parse_part_key(prefix, &run.run_id, sink_name, &key)
-            && parsed.run_epoch == run.run_epoch
-        {
-            delivered
-                .entry(parsed.dataset.clone())
-                .and_modify(|max| *max = (*max).max(parsed.through))
-                .or_insert(parsed.through);
-            next_parts
-                .entry(parsed.dataset)
-                .and_modify(|next| *next = (*next).max(parsed.part_number + 1))
-                .or_insert(parsed.part_number + 1);
-        }
+        probe.observe_key(prefix, run, sink_name, &key);
     }
-    FileProbe {
-        class: GuaranteeClass::Keyed,
-        delivered,
-        next_parts,
-        superseded_by: None,
-    }
+    probe
 }

@@ -11,16 +11,18 @@
 mod tar_reader;
 mod zip_reader;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use goodfetch_counted_work::{CountedWork, Row};
+use goodfetch_encoding::sniff;
 use goodfetch_protocol::convert::{
-    ConvertFormats, ConvertResult, DocumentOmission, DocumentOmissionReason, DocumentTextStatus,
+    ConvertFormats, ConvertInvalidReason, ConvertResult, DocumentOmission, DocumentOmissionReason,
+    DocumentTextStatus,
 };
 use goodfetch_protocol::page::{FormatsRequest, Metadata, PageFormats, Table};
 
-use crate::bounded_io::ExpansionBudget;
+use crate::bounded_io::{ExpansionBudget, sanitize_archive_path, unreadable_document_error};
 use crate::convert_error::ConvertError;
 use crate::doc_formats::{
     DispatchedContainer, FamilyFormatPolicy, any_nested_text, append_nested_omissions,
@@ -357,26 +359,149 @@ fn parse_archive_within_depth(
     work: &CountedWork,
 ) -> Result<ParsedArchive, ConvertError> {
     work.count(Row::PageDocumentParses);
-    let members = match format {
-        ArchiveFormat::Zip => zip_reader::parse_zip_members(bytes, origin, budget)?,
-        ArchiveFormat::Tar => tar_reader::parse_tar_members(bytes, origin, budget)?,
-        ArchiveFormat::TarGz => tar_reader::parse_tar_gz_members(bytes, origin, budget)?,
-        ArchiveFormat::TarZst => tar_reader::parse_tar_zst_members(bytes, origin, budget)?,
+    let mut members = Members {
+        parent: origin,
+        seen_paths: BTreeSet::new(),
+        entries: Vec::new(),
     };
+    match format {
+        ArchiveFormat::Zip => zip_reader::parse_zip_members(bytes, &mut members, budget)?,
+        ArchiveFormat::Tar => tar_reader::parse_tar_members(bytes, &mut members, budget)?,
+        ArchiveFormat::TarGz => tar_reader::parse_tar_gz_members(bytes, &mut members, budget)?,
+        ArchiveFormat::TarZst => tar_reader::parse_tar_zst_members(bytes, &mut members, budget)?,
+    }
     Ok(ParsedArchive {
         format,
         origin: origin.to_owned(),
-        members,
+        members: members.entries,
     })
 }
 
-pub(super) fn format_member_origin(parent: &str, position: usize, display_name: &str) -> String {
-    format!("{parent}#{position}:{display_name}")
+struct Members<'a> {
+    parent: &'a str,
+    seen_paths: BTreeSet<String>,
+    entries: Vec<ArchiveMember>,
+}
+
+enum EntryKind {
+    File,
+    Directory(&'static str),
+    Special(MemberRefusalReason, String),
+}
+
+impl Members<'_> {
+    /// Only safe directories disappear. Every refusal occupies a position, but
+    /// only regular files claim a path, even if opening or reading them fails.
+    fn push(
+        &mut self,
+        name: Result<String, String>,
+        kind: EntryKind,
+        declared_size: u64,
+        compressed_size: Option<u64>,
+        read: impl FnOnce(&str) -> Result<MemberOutcome, ConvertError>,
+    ) -> Result<(), ConvertError> {
+        let position = self.entries.len() + 1;
+        let (raw_name, normalized_path, outcome) = match (name, kind) {
+            (Err(detail), _) => (
+                format!("<entry-{position}>"),
+                None,
+                MemberOutcome::Refused {
+                    reason: MemberRefusalReason::MalformedMember,
+                    detail,
+                },
+            ),
+            (Ok(raw), EntryKind::Special(reason, detail)) => (
+                bound_raw_name(&raw),
+                sanitize_archive_path(&raw).ok(),
+                MemberOutcome::Refused { reason, detail },
+            ),
+            (Ok(raw), EntryKind::Directory(label)) => {
+                let Err(err) = validate_directory_path(&raw, label) else {
+                    return Ok(());
+                };
+                (bound_raw_name(&raw), None, traversal(&err))
+            }
+            (Ok(raw), EntryKind::File) => {
+                let bounded = bound_raw_name(&raw);
+                match sanitize_archive_path(&raw) {
+                    Ok(path) => {
+                        let outcome = self.read_file(&path, read)?;
+                        (bounded, Some(path), outcome)
+                    }
+                    Err(err) => (bounded, None, traversal(&err)),
+                }
+            }
+        };
+        let display = normalized_path.as_deref().unwrap_or(&raw_name);
+        let content_type = match &outcome {
+            MemberOutcome::Extracted { bytes } => Some(sniff(bytes, display).to_owned()),
+            MemberOutcome::Refused { .. } => None,
+        };
+        self.entries.push(ArchiveMember {
+            parent: self.parent.to_owned(),
+            position,
+            origin: format!("{}#{position}:{display}", self.parent),
+            raw_name,
+            normalized_path,
+            declared_size: Some(declared_size),
+            compressed_size,
+            content_type,
+            outcome,
+        });
+        Ok(())
+    }
+
+    fn read_file(
+        &mut self,
+        path: &str,
+        read: impl FnOnce(&str) -> Result<MemberOutcome, ConvertError>,
+    ) -> Result<MemberOutcome, ConvertError> {
+        if !self.seen_paths.insert(path.to_owned()) {
+            return Ok(MemberOutcome::Refused {
+                reason: MemberRefusalReason::DuplicateName,
+                detail: format!("archive member `{path}` duplicates an earlier normalized path"),
+            });
+        }
+        match read(path) {
+            Err(
+                err @ ConvertError::Invalid {
+                    reason: ConvertInvalidReason::LimitExceeded,
+                    ..
+                },
+            ) => Err(err),
+            Err(err) => Ok(MemberOutcome::Refused {
+                reason: MemberRefusalReason::MalformedMember,
+                detail: err.to_string(),
+            }),
+            Ok(outcome) => Ok(outcome),
+        }
+    }
+}
+
+fn traversal(err: &ConvertError) -> MemberOutcome {
+    MemberOutcome::Refused {
+        reason: MemberRefusalReason::PathTraversal,
+        detail: err.to_string(),
+    }
+}
+
+fn validate_directory_path(raw: &str, label: &str) -> Result<(), ConvertError> {
+    if raw.starts_with(['/', '\\']) || raw.contains('\0') {
+        return Err(unreadable_document_error(format!(
+            "{label} directory path `{}` is absolute or contains a NUL byte",
+            bound_raw_name(raw)
+        )));
+    }
+    let trimmed = raw.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() || trimmed == "." {
+        return Ok(());
+    }
+    sanitize_archive_path(trimmed).map(|_| ())
 }
 
 /// Caps raw untrusted archive entry names stored for diagnostics to prevent
 /// metadata bloat while preserving traversal visibility.
-pub(super) fn bound_raw_name(raw: &str) -> String {
+fn bound_raw_name(raw: &str) -> String {
     const MAX_DISPLAY_BYTES: usize = 512;
     if raw.len() <= MAX_DISPLAY_BYTES {
         return raw.to_owned();

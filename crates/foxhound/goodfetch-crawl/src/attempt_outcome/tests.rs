@@ -261,7 +261,7 @@ fn an_outcome_whose_learning_fails_still_commits() {
 
         let written = pages
             .state
-            .write(move |connection| outcome.write(connection))
+            .write(move |connection| outcome.write_with_batch(connection, false))
             .await;
 
         assert!(
@@ -320,7 +320,7 @@ fn a_failed_attempt_still_commits_what_it_learned() {
 
         let written = pages
             .state
-            .write(move |connection| outcome.write(connection))
+            .write(move |connection| outcome.write_with_batch(connection, false))
             .await
             .unwrap();
 
@@ -370,13 +370,13 @@ fn one_pages_failing_outcome_rolls_back_alone() {
             .reserve()
             .await
             .unwrap()
-            .write(move |connection| first.write(connection));
+            .write(move |connection| first.write_with_batch(connection, false));
         let second = pages
             .state
             .reserve()
             .await
             .unwrap()
-            .write(move |connection| second.write(connection));
+            .write(move |connection| second.write_with_batch(connection, false));
         let (first, second) = tokio::join!(first, second);
 
         assert!(
@@ -651,13 +651,17 @@ fn a_chosen_tier_rides_the_run_state_batch_with_zero_page_waits_and_no_extra_tra
                 .reserve()
                 .await
                 .unwrap()
-                .write_with(syncing, move |connection| first.write(connection));
+                .write_with(syncing, move |connection| {
+                    first.write_with_batch(connection, false)
+                });
             let w2 = pages
                 .state
                 .reserve()
                 .await
                 .unwrap()
-                .write_with(syncing, move |connection| second.write(connection));
+                .write_with(syncing, move |connection| {
+                    second.write_with_batch(connection, false)
+                });
             let (r1, r2) = tokio::join!(w1, w2);
             assert!(
                 matches!(

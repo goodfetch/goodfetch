@@ -4,17 +4,12 @@
 use std::collections::BTreeSet;
 use std::io::Cursor;
 
-use goodfetch_encoding::sniff;
-use goodfetch_protocol::convert::ConvertInvalidReason;
 use zip::ZipArchive;
 use zip::result::ZipError;
 
-use super::{
-    ArchiveMember, MemberOutcome, MemberRefusalReason, bound_raw_name, format_member_origin,
-};
+use super::{EntryKind, MemberOutcome, MemberRefusalReason, Members, bound_raw_name};
 use crate::bounded_io::{
-    ExpansionBudget, limit_exceeded_error, read_bounded, sanitize_archive_path,
-    unreadable_document_error,
+    ExpansionBudget, limit_exceeded_error, read_bounded, unreadable_document_error,
 };
 use crate::convert_error::ConvertError;
 
@@ -37,9 +32,9 @@ const CDFH_SIGNATURE: &[u8; 4] = b"PK\x01\x02";
 /// refusal, duplicate normalized member refusal, and [`ExpansionBudget`] caps.
 pub(super) fn parse_zip_members(
     bytes: &[u8],
-    parent: &str,
+    members: &mut Members<'_>,
     budget: &mut ExpansionBudget,
-) -> Result<Vec<ArchiveMember>, ConvertError> {
+) -> Result<(), ConvertError> {
     let mut archive = ZipArchive::new(Cursor::new(bytes))
         .map_err(|err| unreadable_document_error(format!("invalid ZIP archive: {err}")))?;
 
@@ -65,253 +60,42 @@ pub(super) fn parse_zip_members(
         )));
     }
 
-    let mut members = Vec::new();
-    let mut seen_paths = BTreeSet::new();
-    let mut position = 0usize;
-
     for index in 0..entry_count {
         budget.reserve_entry()?;
-        if let Some(member) = read_zip_entry(
-            &mut archive,
-            index,
-            parent,
-            &mut position,
-            &mut seen_paths,
-            budget,
-        )? {
-            members.push(member);
-        }
+        let meta = archive.by_index_data(index).map_err(|err| {
+            unreadable_document_error(format!(
+                "ZIP central directory entry {index} unreadable: {err}"
+            ))
+        })?;
+        let name = meta
+            .name()
+            .map(std::borrow::Cow::into_owned)
+            .map_err(|err| format!("invalid ZIP entry filename encoding: {err}"));
+        let kind = zip_entry_kind(meta.unix_mode(), meta.is_dir());
+        let declared_size = meta.size();
+        let compressed_size = meta.compressed_size();
+        let encrypted = meta.encrypted();
+        members.push(name, kind, declared_size, Some(compressed_size), |_| {
+            if encrypted {
+                return Ok(MemberOutcome::Refused {
+                    reason: MemberRefusalReason::EncryptedMember,
+                    detail: "ZIP member is encrypted and cannot be decrypted offline".to_owned(),
+                });
+            }
+            check_declared_size_against_budget(declared_size, budget)?;
+            let file = match archive.by_index(index) {
+                Ok(file) => file,
+                Err(err) => {
+                    let (reason, detail) = classify_zip_open_error(&err);
+                    return Ok(MemberOutcome::Refused { reason, detail });
+                }
+            };
+            let bytes = read_bounded(file, budget.limits().max_member_bytes, budget)?;
+            Ok(MemberOutcome::Extracted { bytes })
+        })?;
     }
 
-    Ok(members)
-}
-
-fn read_zip_entry(
-    archive: &mut ZipArchive<Cursor<&[u8]>>,
-    index: usize,
-    parent: &str,
-    position: &mut usize,
-    seen_paths: &mut BTreeSet<String>,
-    budget: &mut ExpansionBudget,
-) -> Result<Option<ArchiveMember>, ConvertError> {
-    let meta = archive.by_index_data(index).map_err(|err| {
-        unreadable_document_error(format!(
-            "ZIP central directory entry {index} unreadable: {err}"
-        ))
-    })?;
-    let declared_size = meta.size();
-    let compressed_size = Some(meta.compressed_size());
-    let is_dir_entry = meta.is_dir();
-    let unix_mode = meta.unix_mode();
-    let encrypted = meta.encrypted();
-    let raw_name = match meta.name() {
-        Ok(name) => name.into_owned(),
-        Err(err) => {
-            *position += 1;
-            return Ok(Some(refused_member(
-                parent,
-                *position,
-                format!("<entry-{position}>"),
-                None,
-                Some(declared_size),
-                compressed_size,
-                MemberRefusalReason::MalformedMember,
-                format!("invalid ZIP entry filename encoding: {err}"),
-            )));
-        }
-    };
-
-    if let Some((reason, detail)) = classify_unix_special_mode(unix_mode) {
-        *position += 1;
-        let normalized = sanitize_archive_path(&raw_name).ok();
-        return Ok(Some(refused_member(
-            parent,
-            *position,
-            bound_raw_name(&raw_name),
-            normalized,
-            Some(declared_size),
-            compressed_size,
-            reason,
-            detail,
-        )));
-    }
-
-    if is_dir_entry || is_unix_directory(unix_mode) {
-        return Ok(validate_directory_path(&raw_name).err().map(|err| {
-            *position += 1;
-            refused_member(
-                parent,
-                *position,
-                bound_raw_name(&raw_name),
-                None,
-                Some(declared_size),
-                compressed_size,
-                MemberRefusalReason::PathTraversal,
-                err.to_string(),
-            )
-        }));
-    }
-
-    *position += 1;
-    let bounded = bound_raw_name(&raw_name);
-    let normalized = match sanitize_archive_path(&raw_name) {
-        Ok(path) => path,
-        Err(err) => {
-            return Ok(Some(refused_member(
-                parent,
-                *position,
-                bounded,
-                None,
-                Some(declared_size),
-                compressed_size,
-                MemberRefusalReason::PathTraversal,
-                err.to_string(),
-            )));
-        }
-    };
-
-    if let Some(refusal) = check_zip_member_admission(&normalized, seen_paths, encrypted) {
-        return Ok(Some(refused_member(
-            parent,
-            *position,
-            bounded,
-            Some(normalized),
-            Some(declared_size),
-            compressed_size,
-            refusal.0,
-            refusal.1,
-        )));
-    }
-
-    check_declared_size_against_budget(declared_size, budget)?;
-    extract_zip_file_bytes(
-        archive,
-        index,
-        parent,
-        *position,
-        bounded,
-        normalized,
-        declared_size,
-        compressed_size,
-        budget,
-    )
-    .map(Some)
-}
-
-fn check_zip_member_admission(
-    normalized: &str,
-    seen_paths: &mut BTreeSet<String>,
-    encrypted: bool,
-) -> Option<(MemberRefusalReason, String)> {
-    if !seen_paths.insert(normalized.to_owned()) {
-        return Some((
-            MemberRefusalReason::DuplicateName,
-            format!("archive member `{normalized}` duplicates an earlier normalized path"),
-        ));
-    }
-    if encrypted {
-        return Some((
-            MemberRefusalReason::EncryptedMember,
-            "ZIP member is encrypted and cannot be decrypted offline".to_owned(),
-        ));
-    }
-    None
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal ZIP member extraction keeps validated metadata fields explicit without cloning a context struct"
-)]
-fn extract_zip_file_bytes(
-    archive: &mut ZipArchive<Cursor<&[u8]>>,
-    index: usize,
-    parent: &str,
-    position: usize,
-    raw_name: String,
-    normalized: String,
-    declared_size: u64,
-    compressed_size: Option<u64>,
-    budget: &mut ExpansionBudget,
-) -> Result<ArchiveMember, ConvertError> {
-    let file = match archive.by_index(index) {
-        Ok(file) => file,
-        Err(err) => {
-            let (reason, detail) = classify_zip_open_error(&err);
-            return Ok(refused_member(
-                parent,
-                position,
-                raw_name,
-                Some(normalized),
-                Some(declared_size),
-                compressed_size,
-                reason,
-                detail,
-            ));
-        }
-    };
-
-    match read_bounded(file, budget.limits().max_member_bytes, budget) {
-        Ok(extracted) => {
-            let mime = sniff(&extracted, &normalized).to_owned();
-            let origin = format_member_origin(parent, position, &normalized);
-            Ok(ArchiveMember {
-                parent: parent.to_owned(),
-                position,
-                origin,
-                raw_name,
-                normalized_path: Some(normalized),
-                declared_size: Some(declared_size),
-                compressed_size,
-                content_type: Some(mime),
-                outcome: MemberOutcome::Extracted { bytes: extracted },
-            })
-        }
-        Err(
-            err @ ConvertError::Invalid {
-                reason: ConvertInvalidReason::LimitExceeded,
-                ..
-            },
-        ) => Err(err),
-        Err(err) => Ok(refused_member(
-            parent,
-            position,
-            raw_name,
-            Some(normalized),
-            Some(declared_size),
-            compressed_size,
-            MemberRefusalReason::MalformedMember,
-            err.to_string(),
-        )),
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "constructs an ArchiveMember refusal record from all explicit metadata fields"
-)]
-fn refused_member(
-    parent: &str,
-    position: usize,
-    raw_name: String,
-    normalized_path: Option<String>,
-    declared_size: Option<u64>,
-    compressed_size: Option<u64>,
-    reason: MemberRefusalReason,
-    detail: String,
-) -> ArchiveMember {
-    let display = normalized_path.as_deref().unwrap_or(&raw_name);
-    let origin = format_member_origin(parent, position, display);
-    ArchiveMember {
-        parent: parent.to_owned(),
-        position,
-        origin,
-        raw_name,
-        normalized_path,
-        declared_size,
-        compressed_size,
-        content_type: None,
-        outcome: MemberOutcome::Refused { reason, detail },
-    }
+    Ok(())
 }
 
 /// Strictly `O(N)` scan of the raw PKZIP central directory rejecting exact-byte
@@ -378,38 +162,20 @@ fn verify_central_directory_no_raw_duplicates(
     Ok(())
 }
 
-fn classify_unix_special_mode(unix_mode: Option<u32>) -> Option<(MemberRefusalReason, String)> {
-    let mode = unix_mode?;
-    let file_type = mode & UNIX_FILE_TYPE_MASK;
-    match file_type {
-        0 | UNIX_FILE_TYPE_REG | UNIX_FILE_TYPE_DIR => None,
-        UNIX_FILE_TYPE_LNK => Some((
+fn zip_entry_kind(unix_mode: Option<u32>, is_dir: bool) -> EntryKind {
+    match unix_mode.unwrap_or_default() & UNIX_FILE_TYPE_MASK {
+        UNIX_FILE_TYPE_DIR => EntryKind::Directory("archive"),
+        0 | UNIX_FILE_TYPE_REG if is_dir => EntryKind::Directory("archive"),
+        0 | UNIX_FILE_TYPE_REG => EntryKind::File,
+        UNIX_FILE_TYPE_LNK => EntryKind::Special(
             MemberRefusalReason::Symlink,
             "ZIP member is a symbolic link and cannot be extracted".to_owned(),
-        )),
-        other => Some((
+        ),
+        other => EntryKind::Special(
             MemberRefusalReason::SpecialFile,
             format!("ZIP member has disallowed special Unix mode `0o{other:o}`"),
-        )),
+        ),
     }
-}
-
-fn is_unix_directory(unix_mode: Option<u32>) -> bool {
-    unix_mode.is_some_and(|mode| (mode & UNIX_FILE_TYPE_MASK) == UNIX_FILE_TYPE_DIR)
-}
-
-fn validate_directory_path(raw: &str) -> Result<(), ConvertError> {
-    if raw.starts_with(['/', '\\']) || raw.contains('\0') {
-        return Err(unreadable_document_error(format!(
-            "archive directory path `{}` is absolute or contains a NUL byte",
-            bound_raw_name(raw)
-        )));
-    }
-    let trimmed = raw.trim_end_matches(['/', '\\']);
-    if trimmed.is_empty() || trimmed == "." {
-        return Ok(());
-    }
-    sanitize_archive_path(trimmed).map(|_| ())
 }
 
 fn check_declared_size_against_budget(

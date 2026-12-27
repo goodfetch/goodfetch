@@ -214,23 +214,9 @@ pub(crate) struct Written {
 }
 
 impl Outcome {
-    /// Writes it in `connection`'s transaction, answering how its work item
-    /// ended and what it changed of the crawl's requests by state.
-    ///
-    /// # Errors
-    ///
-    /// The run state's: the job's savepoint then rolls it back whole.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "tests call the non-batch shorthand")
-    )]
-    pub(crate) fn write(self, connection: &Connection) -> rusqlite::Result<Written> {
-        self.write_with_batch(connection, false)
-    }
-
-    /// Writes it in `connection`'s transaction, additionally emitting
-    /// `batch_deliveries` rows in the same transaction when `batch_enabled` is
-    /// true (zero SQL and zero allocation cost when `false`).
+    /// Writes the outcome in `connection`'s transaction, returning how the work
+    /// item ended and what changed. Only a Run with Batch delivery enabled
+    /// writes `batch_deliveries` rows in the same transaction.
     ///
     /// # Errors
     ///

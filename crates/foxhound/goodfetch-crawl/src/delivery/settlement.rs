@@ -16,13 +16,12 @@ use goodfetch_session_pool::Effect;
 
 use super::attempt::{Answer, Attempt, effect};
 use super::fetching::{Fetching, Read};
-use super::outcomes::{Finished, PlannedOutcome, QueueOutcomeArgs, Scored, queue_outcome};
+use super::outcomes::{Finished, PlannedOutcome, Scored, queue_outcome};
 use super::politeness::{domain_ending, held_past_bound};
 use super::revisit::{planned_claim_judgement, planned_revisit, source_read_options};
 use super::websub;
 use super::{Serving, count_retry, journal, now_ms_of, show_counted, wall_ms, warn_rotated};
 use crate::crawl_run::CrawlRun;
-use crate::policy::CrawlPolicy;
 use crate::run_state::{AttemptSessions, RunState};
 use crate::tier_choice::Unit;
 use crate::work_items::{Again, Leased};
@@ -98,14 +97,9 @@ struct Settling {
 /// waits for alone (#2168).
 pub(super) type Settlements = FuturesUnordered<Settlement>;
 
-pub(super) struct CompletedSettlement {
-    settlings: Vec<Settling>,
-    finished: Vec<Finished>,
-}
+pub(super) struct CompletedSettlement(Vec<(Settling, Finished)>);
 
-/// A group of ended attempts whose outcomes are queued with the run
-/// state's writer: once each is answered, what each one's settling keeps
-/// and what its outcome left the delivery to do, in their order.
+/// The delivery loop can poll a group of outcomes alongside other work.
 pub(super) type Settlement = Pin<Box<dyn Future<Output = CompletedSettlement> + Send>>;
 
 pub(super) struct SettledArgs<'a> {
@@ -118,38 +112,15 @@ pub(super) struct SettledArgs<'a> {
     pub(super) ended: Vec<Attempt>,
 }
 
-struct ScoredAttempts {
-    attempts: Vec<Attempt>,
-    settlings: Vec<Settling>,
-    scores: Vec<Scored>,
-}
-
-struct WarcSettlementArgs<'a> {
-    run: &'a std::sync::Arc<CrawlRun>,
-    read: Read,
-    state: &'a RunState,
-    fetching: &'a Fetching<'a>,
-    websub: Option<&'a websub::WebSubManager>,
-    scored: ScoredAttempts,
-    now_ms: u64,
-}
-
-struct PreparedWarcAttempt {
-    policy: CrawlPolicy,
-    held: bool,
+struct ScoredAttempt {
     attempt: Attempt,
-    planned: PlannedOutcome,
+    settling: Settling,
+    scored: Scored,
 }
 
-/// Settles the attempts that ended, `ended`, in the order they ended,
-/// under the Run's policy and pool settings, resolved as it opened (ADR
-/// 0138): scores each one's Session; queues each one's outcome as one job of the run state's
-/// writer, in their order, so the writer takes them in one group rather
-/// than the loop waiting for each in turn (#1765), and each one's failure
-/// rolls back its own alone (ADR 0138). It answers the group's
-/// settlement, which the loop polls beside its other work rather than
-/// waiting for it (#2168): at `batch` an outcome rides the writer's open
-/// batch, and no page waits for the writer. [`completed`] finishes it.
+/// Score Sessions in completion order before planning any writes. Normally
+/// all jobs enter the writer's open batch before the delivery loop polls
+/// their settlement alongside its other work (#1765, #2168, ADR 0138).
 pub(super) async fn settled(args: SettledArgs<'_>) -> Settlement {
     let SettledArgs {
         run,
@@ -160,10 +131,10 @@ pub(super) async fn settled(args: SettledArgs<'_>) -> Settlement {
         websub,
         ended,
     } = args;
-    let (attempts, settlings, scores) = scored(run, read, &mut *state, servers, ended);
+    let attempts = scored(run, read, state, servers, ended);
     if let Some(context) = attempts
         .first()
-        .map(|first| &servers[first.server].context)
+        .map(|first| &servers[first.attempt.server].context)
         .or_else(|| servers.first().map(|server| &server.context))
     {
         let notices = state.drain_pool_notices();
@@ -176,134 +147,60 @@ pub(super) async fn settled(args: SettledArgs<'_>) -> Settlement {
     }
     let now_ms = wall_ms(run.identity());
     let outcomes = state.outcome_writer();
-    if run.has_warc() {
-        return warc_settlement(WarcSettlementArgs {
-            run,
-            read,
-            state,
-            fetching,
-            websub,
-            scored: ScoredAttempts {
-                attempts,
-                settlings,
-                scores,
-            },
-            now_ms,
-        });
-    }
-    let mut queued = Vec::with_capacity(attempts.len());
-    for ((attempt, settling), scored) in attempts.into_iter().zip(&settlings).zip(scores) {
-        let held = settling.held.is_some();
-        // A Label's own `crawl.retry.handler_failed` replaces the Run's
-        // for its requests' handler and Hooks (ADR 0104).
+    let planned = attempts.into_iter().map(|scored_attempt| {
+        let ScoredAttempt {
+            attempt,
+            settling,
+            scored,
+        } = scored_attempt;
+        // A Label can override the Run's retry policy for handlers and Hooks (ADR 0104).
         let policy = read.policy.under_label(
             fetching
                 .labels
                 .retries_handler_failed(&attempt.leased.crawl_request.label),
         );
-        let revisit_row = planned_revisit(run, read, state, fetching, &attempt, now_ms);
-        let claim_judgement =
-            planned_claim_judgement(read, fetching, &attempt, revisit_row.as_ref());
+        let revisit = planned_revisit(run, read, state, fetching, &attempt, now_ms);
+        let claim_judgement = planned_claim_judgement(read, fetching, &attempt, revisit.as_ref());
         let source_options =
             source_read_options(run, read, state, fetching, websub, &attempt, now_ms);
-        queued.push(
-            queue_outcome(QueueOutcomeArgs {
-                run,
-                file: &outcomes,
-                policy,
-                held,
-                touch_visited: read.forget_after_enabled,
-                attempt,
-                planned: PlannedOutcome {
-                    scored,
-                    revisit: revisit_row,
-                    claim_judgement,
-                    source_options,
-                },
-            })
-            .await,
-        );
-    }
-    Box::pin(async move {
-        let finished = join_all(queued.into_iter().map(|queued| queued.finished(&outcomes))).await;
-        CompletedSettlement {
-            settlings,
-            finished,
-        }
-    })
-}
+        let outcome = PlannedOutcome {
+            policy,
+            held: settling.held.is_some(),
+            touch_visited: read.forget_after_enabled,
+            attempt,
+            scored,
+            revisit,
+            claim_judgement,
+            source_options,
+        };
+        (settling, outcome)
+    });
 
-/// Builds a sequential [`Settlement`] for WARC-enabled crawls so each attempt's
-/// SQLite outcome settles (or triggers `warc_rollback`) before the next attempt
-/// appends to the WARC file (ADR 0122).
-fn warc_settlement(args: WarcSettlementArgs<'_>) -> Settlement {
-    let WarcSettlementArgs {
-        run,
-        read,
-        state,
-        fetching,
-        websub,
-        scored:
-            ScoredAttempts {
-                attempts,
-                settlings,
-                scores,
-            },
-        now_ms,
-    } = args;
-    let outcomes = state.outcome_writer();
-    let mut prepared = Vec::with_capacity(attempts.len());
-    for ((attempt, settling), scored) in attempts.into_iter().zip(&settlings).zip(scores) {
-        let held = settling.held.is_some();
-        let policy = read.policy.under_label(
-            fetching
-                .labels
-                .retries_handler_failed(&attempt.leased.crawl_request.label),
-        );
-        let revisit_row = planned_revisit(run, read, state, fetching, &attempt, now_ms);
-        let claim_judgement =
-            planned_claim_judgement(read, fetching, &attempt, revisit_row.as_ref());
-        let source_options =
-            source_read_options(run, read, state, fetching, websub, &attempt, now_ms);
-        prepared.push(PreparedWarcAttempt {
-            policy,
-            held,
-            attempt,
-            planned: PlannedOutcome {
-                scored,
-                revisit: revisit_row,
-                claim_judgement,
-                source_options,
-            },
+    if run.has_warc() {
+        // Each SQLite outcome must commit or roll back its WARC append before
+        // the next attempt touches the file (ADR 0122).
+        let prepared: Vec<_> = planned.collect();
+        let run = std::sync::Arc::clone(run);
+        return Box::pin(async move {
+            let mut finished = Vec::with_capacity(prepared.len());
+            for (settling, outcome) in prepared {
+                let queued = queue_outcome(&run, &outcomes, outcome).await;
+                finished.push((settling, queued.finished(&outcomes).await));
+            }
+            CompletedSettlement(finished)
         });
     }
-    let run = std::sync::Arc::clone(run);
-    let touch_visited = read.forget_after_enabled;
+
+    let mut queued = Vec::with_capacity(planned.len());
+    for (settling, outcome) in planned {
+        queued.push((settling, queue_outcome(run, &outcomes, outcome).await));
+    }
     Box::pin(async move {
-        let mut finished = Vec::with_capacity(prepared.len());
-        for PreparedWarcAttempt {
-            policy,
-            held,
-            attempt,
-            planned,
-        } in prepared
-        {
-            let outcome = queue_outcome(QueueOutcomeArgs {
-                run: &run,
-                file: &outcomes,
-                policy,
-                held,
-                touch_visited,
-                attempt,
-                planned,
-            })
-            .await;
-            finished.push(outcome.finished(&outcomes).await);
-        }
-        CompletedSettlement {
-            settlings,
-            finished,
-        }
+        let writer = &outcomes;
+        let finishing = queued
+            .into_iter()
+            .map(|(settling, outcome)| async move { (settling, outcome.finished(writer).await) });
+        CompletedSettlement(join_all(finishing).await)
     })
 }
 
@@ -319,16 +216,9 @@ pub(super) struct CompletedArgs<'a> {
     pub(super) written: CompletedSettlement,
 }
 
-/// Finishes a settlement once its outcomes were written: frees each
-/// attempt's place on its Connection, which its page holds until then so
-/// that a Connection's handler concurrency counts the pages it has not
-/// settled and a retried work item goes back before its place is leased
-/// again; counts what they changed of the crawl's requests by state and
-/// shows it with the attempts out of the requests in flight, as one change
-/// of the Run's progress (#2167); then returns each one's domain turn and
-/// puts each retried work item back in its queue, in their order, offers
-/// its domain's queue each work item an outcome added, keyed as it was
-/// added, and journals what the queues changed.
+/// Each page holds its Connection slot until the writer answers. Update
+/// request counts and in-flight progress together (#2167), then return
+/// domain turns and requeue retries in order before admitting new work.
 pub(super) async fn completed(args: CompletedArgs<'_>) {
     let CompletedArgs {
         run,
@@ -339,17 +229,14 @@ pub(super) async fn completed(args: CompletedArgs<'_>) {
         websub,
         pending_rate_limit,
         synced_commits,
-        written: CompletedSettlement {
-            settlings,
-            finished,
-        },
+        written: CompletedSettlement(finished),
     } = args;
-    let mut again = Vec::with_capacity(finished.len());
+    let mut returning = Vec::with_capacity(finished.len());
     let mut keyed = Vec::new();
     let mut lastmod_generated = false;
     let mut discovered_hubs = Vec::new();
     let synced_now = *synced_commits.borrow();
-    for (outcome, settling) in finished.into_iter().zip(&settlings) {
+    for (settling, outcome) in finished {
         servers[settling.server].in_flight -= 1;
         if let Some((revisit_row, outcome_kind)) = outcome.revisit {
             state.record_revisit(
@@ -378,17 +265,17 @@ pub(super) async fn completed(args: CompletedArgs<'_>) {
             state,
             pending_rate_limit,
             synced_now,
-            settling,
+            settling: &settling,
             leased: outcome.leased,
             again: outcome.again,
             commits: outcome.commits,
         });
-        again.push(next_again);
+        returning.push((settling, next_again));
         keyed.extend(state.added(outcome.keyed, outcome.commits));
         state.changed(outcome.changed);
     }
     if let Some(router) = state.partition_router() {
-        for settling in &settlings {
+        for (settling, _) in &returning {
             router.on_finish_fetch(&settling.waiting.key);
         }
     }
@@ -413,11 +300,11 @@ pub(super) async fn completed(args: CompletedArgs<'_>) {
             })
             .await;
     }
-    let ended = settlings
+    let ended = returning
         .iter()
-        .map(|settling| settling.waiting.id.as_str());
+        .map(|(settling, _)| settling.waiting.id.as_str());
     show_counted(run, state, &fetching.in_flight, ended).await;
-    returned(run, admission, settlings.into_iter().zip(again)).await;
+    returned(run, admission, returning.into_iter()).await;
     for waiting in keyed {
         admission.enqueue(waiting);
     }
@@ -472,22 +359,16 @@ pub(super) async fn abandoned(settling: &mut Settlements) {
     while settling.next().await.is_some() {}
 }
 
-/// Marks the Connection of each attempt of `ended` gone when its client
-/// went, and scores its Session in `state`'s pool under what the loop
-/// `read`, in their order, answering them with what each one's settling
-/// keeps and what its outcome writes of its score and tier choice. Each
-/// stays among the requests in flight its Run's progress shows until its
-/// outcome is written.
+/// Scoring changes the Session pool immediately. The attempt stays in
+/// flight until its outcome is written.
 fn scored(
     run: &CrawlRun,
     read: Read,
     state: &mut RunState,
     servers: &mut [Serving],
     ended: Vec<Attempt>,
-) -> (Vec<Attempt>, Vec<Settling>, Vec<Scored>) {
+) -> Vec<ScoredAttempt> {
     let mut attempts = Vec::with_capacity(ended.len());
-    let mut settlings = Vec::with_capacity(ended.len());
-    let mut scores = Vec::with_capacity(ended.len());
     for mut attempt in ended {
         let chosen = tier_choice_update(run, state, &mut attempt);
         if let Some((raced, latency)) = attempt.raced.take() {
@@ -514,21 +395,15 @@ fn scored(
         if attempt.moved {
             state.moved_to_browser(&waiting.key);
         }
-        // An attempt that escalated from its Session's own transport ran
-        // again in a Session of the browser, whose answer is the attempt's:
-        // the first met what only a browser serves, which says nothing of
-        // how its client fares. One its site refused on the transport
-        // retires its Session and moves no proxy tier (#2419).
+        // A browser-only page says nothing about the transport Session's
+        // health. A transport refusal retires it without changing proxy tier (#2419).
         let effect = if attempt.refused {
             Effect::TransportRefused
         } else {
             effect(&attempt.answer)
         };
-        // The Session whose run answered takes the score, and every other
-        // one the attempt drew none: a sample's `http` run sent from a
-        // Session of its own, whose attempt's answer is its browser run's,
-        // or a race's first request sent from one, unless its answer is
-        // the attempt's (#2421).
+        // Only the Session that supplied the final answer takes a score,
+        // even when a sample or race used several Sessions (#2421).
         let now = run.identity().clock().wall();
         let (changes, escalate_retry) = state.settle_sessions(
             AttemptSessions {
@@ -560,22 +435,24 @@ fn scored(
                 read.longest_wait,
             )
         };
-        settlings.push(Settling {
-            server: attempt.server,
-            waiting,
-            domain_key: attempt.domain_key.clone(),
-            domain,
-            held,
+        attempts.push(ScoredAttempt {
+            settling: Settling {
+                server: attempt.server,
+                waiting,
+                domain_key: attempt.domain_key.clone(),
+                domain,
+                held,
+            },
+            scored: Scored {
+                changes,
+                chosen,
+                escalate_retry,
+                resample_release,
+            },
+            attempt,
         });
-        scores.push(Scored {
-            changes,
-            chosen,
-            escalate_retry,
-            resample_release,
-        });
-        attempts.push(attempt);
     }
-    (attempts, settlings, scores)
+    attempts
 }
 
 /// Returns, in their order, each settled attempt's domain turn to

@@ -400,6 +400,52 @@ fn zip_rejects_traversal_symlinks_special_files_and_normalized_duplicates_withou
 }
 
 #[test]
+fn only_unsafe_directories_take_a_member_position() {
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    for path in ["safe/", "/escape/"] {
+        writer
+            .add_directory(path, SimpleFileOptions::default())
+            .expect("zip directory");
+    }
+    writer
+        .start_file("safe/a.txt", SimpleFileOptions::default())
+        .expect("zip file");
+    writer.write_all(b"kept").expect("zip payload");
+    let zip = writer.finish().expect("finish zip").into_inner();
+    let tar = make_tar_bytes(|builder| {
+        for path in ["safe/", "/escape/"] {
+            let mut directory = TarHeader::new_gnu();
+            directory.set_entry_type(EntryType::Directory);
+            directory.set_size(0);
+            append_tar_raw_entry(builder, directory, path, b"");
+        }
+        append_tar_file(builder, "safe/a.txt", b"kept");
+    });
+
+    for (format, bytes) in [(ArchiveFormat::Zip, zip), (ArchiveFormat::Tar, tar)] {
+        let parsed = parse_archive(
+            &bytes,
+            format,
+            "parent",
+            &mut ExpansionBudget::new(ExpansionLimits::default(), bytes.len()),
+            &CountedWork::default(),
+        )
+        .expect("directories preserve siblings");
+        assert_eq!(parsed.members.len(), 2);
+        assert_eq!(parsed.members[0].origin, "parent#1:/escape/");
+        assert_eq!(
+            parsed.members[0].refusal_reason(),
+            Some(MemberRefusalReason::PathTraversal)
+        );
+        assert_eq!(parsed.members[1].origin, "parent#2:safe/a.txt");
+        assert_eq!(
+            parsed.members[1].extracted_bytes(),
+            Some(b"kept".as_slice())
+        );
+    }
+}
+
+#[test]
 fn zip_rejects_exact_raw_duplicate_central_directory_entries() {
     let regular = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
     let mut zip_bytes = make_zip(&[
@@ -443,7 +489,8 @@ fn zip_refuses_corrupt_crc_and_encrypted_members_without_aborting_siblings() {
     let mut zip_bytes = make_zip(&[
         ("ok1.txt", b"alpha", regular),
         ("bad_crc.txt", b"corrupt-me", regular),
-        ("locked.txt", b"secret-bytes", regular),
+        ("./locked.txt", b"secret-bytes", regular),
+        ("locked.txt", b"duplicate", regular),
         ("ok2.txt", b"omega", regular),
     ]);
 
@@ -455,18 +502,18 @@ fn zip_refuses_corrupt_crc_and_encrypted_members_without_aborting_siblings() {
     zip_bytes[bad_pos] ^= 0xFF;
 
     // Set general-purpose bit 0 (encrypted flag) on both the local header and
-    // central directory header for `locked.txt`.
+    // central directory header for `./locked.txt`.
     let lfh_pos = zip_bytes
-        .windows(b"locked.txt".len())
-        .position(|w| w == b"locked.txt")
+        .windows(b"./locked.txt".len())
+        .position(|w| w == b"./locked.txt")
         .expect("lfh filename")
         - 30;
     assert_eq!(&zip_bytes[lfh_pos..lfh_pos + 4], b"PK\x03\x04");
     zip_bytes[lfh_pos + 6] |= 0x01;
 
     let cd_pos = zip_bytes
-        .windows(b"locked.txt".len())
-        .rposition(|w| w == b"locked.txt")
+        .windows(b"./locked.txt".len())
+        .rposition(|w| w == b"./locked.txt")
         .expect("cdfh filename")
         - 46;
     assert_eq!(&zip_bytes[cd_pos..cd_pos + 4], b"PK\x01\x02");
@@ -483,7 +530,7 @@ fn zip_refuses_corrupt_crc_and_encrypted_members_without_aborting_siblings() {
     )
     .expect("damaged zip isolates malformed & encrypted members");
 
-    assert_eq!(parsed.members.len(), 4);
+    assert_eq!(parsed.members.len(), 5);
     assert_eq!(
         parsed.members[0].extracted_bytes(),
         Some(b"alpha".as_slice())
@@ -497,7 +544,11 @@ fn zip_refuses_corrupt_crc_and_encrypted_members_without_aborting_siblings() {
         Some(MemberRefusalReason::EncryptedMember)
     );
     assert_eq!(
-        parsed.members[3].extracted_bytes(),
+        parsed.members[3].refusal_reason(),
+        Some(MemberRefusalReason::DuplicateName)
+    );
+    assert_eq!(
+        parsed.members[4].extracted_bytes(),
         Some(b"omega".as_slice())
     );
 }

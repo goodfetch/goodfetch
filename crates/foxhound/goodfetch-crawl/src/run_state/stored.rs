@@ -887,7 +887,7 @@ impl Stored {
             .read(move |connection| {
                 batch_enabled.store(batch::is_batch_run(connection)?, Ordering::Relaxed);
                 let whole = match budget.clone() {
-                    Some(budget) => Whole::read(connection, budget, beside, &work)?,
+                    Some(budget) => Whole::read(connection, budget, beside, &work, continuous)?,
                     None => None,
                 };
                 let revisits = if continuous {
@@ -1133,8 +1133,8 @@ impl Stored {
     }
 
     /// The pending work items of `key`, or of every key when `None`, at
-    /// most `bound` of each key, in the order its per-domain queue admits
-    /// them. Counts one `F3.lease_reads` when `for_lease` is true.
+    /// most `bound` from each queue. Counts one `F3.lease_reads` when
+    /// `for_lease` is true.
     ///
     /// # Errors
     ///
@@ -1142,7 +1142,7 @@ impl Stored {
     pub(crate) async fn waiting(
         &self,
         key: Option<String>,
-        bound: usize,
+        bound: queue_position::PendingBound,
         for_lease: bool,
     ) -> Result<Vec<Waiting>, StateError> {
         if for_lease {

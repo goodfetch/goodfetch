@@ -2,6 +2,8 @@
 //! Both reads use the source registrations that dispatch consults. A page
 //! can declare an empty Label, just like the placeholder stored for a source.
 
+use std::collections::BTreeMap;
+
 use goodfetch_engine::admission::Waiting;
 use rusqlite::Connection;
 
@@ -22,10 +24,15 @@ pub struct QueuePosition {
 
 // Keep the projection next to its decoder. The work item is always aliased as w.
 macro_rules! queue_columns {
-    () => {
-        "w.priority, w.position, w.forefront IS NOT NULL,
-         (EXISTS (SELECT 1 FROM sitemaps WHERE work_item = w.id)
+    (source) => {
+        "(EXISTS (SELECT 1 FROM sitemaps WHERE work_item = w.id)
           OR EXISTS (SELECT 1 FROM syndication_sources WHERE work_item = w.id))"
+    };
+    () => {
+        concat!(
+            "w.priority, w.position, w.forefront IS NOT NULL, ",
+            $crate::queue_position::queue_columns!(source)
+        )
     };
 }
 pub(crate) use queue_columns;
@@ -78,7 +85,37 @@ fn waiting_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Waiting> {
     Ok(QueuePosition::read(row, 2)?.waiting(row.get(0)?, row.get(1)?, LANE_FIRST_VISIT))
 }
 
-/// Pending work for one domain or every domain, up to `bound` per domain.
+/// How many candidates the domain queue needs before choosing its next item.
+#[derive(Clone, Copy, Debug)]
+pub enum PendingBound {
+    /// Batch crawls rank all pending work together.
+    PerDomain(usize),
+    /// Continuous crawls choose between sources and first visits at admission.
+    PerLane(usize),
+}
+
+impl PendingBound {
+    /// The bound for the queues in this Run.
+    #[must_use]
+    pub const fn for_run(continuous: bool, bound: usize) -> Self {
+        if continuous {
+            Self::PerLane(bound)
+        } else {
+            Self::PerDomain(bound)
+        }
+    }
+
+    /// The length of each queue's prefix.
+    #[must_use]
+    pub const fn count(self) -> usize {
+        match self {
+            Self::PerDomain(count) | Self::PerLane(count) => count,
+        }
+    }
+}
+
+/// Pending work for one domain or every domain, in the caller's read transaction.
+/// Across domains the earliest position gets the first turn.
 ///
 /// # Errors
 ///
@@ -86,10 +123,10 @@ fn waiting_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Waiting> {
 pub fn waiting(
     connection: &Connection,
     key: Option<&str>,
-    bound: usize,
+    bound: PendingBound,
 ) -> rusqlite::Result<Vec<Waiting>> {
-    let bound = i64::try_from(bound).unwrap_or(i64::MAX);
-    match key {
+    let limit = i64::try_from(bound.count()).unwrap_or(i64::MAX);
+    let mut prefix = match key {
         Some(key) => connection
             .prepare_cached(concat!(
                 "SELECT w.id, w.domain_key, ",
@@ -97,8 +134,8 @@ pub fn waiting(
                 " FROM work_items w WHERE w.status = 'pending' AND w.domain_key = ?1
                  ORDER BY w.forefront DESC, w.priority DESC, w.position LIMIT ?2",
             ))?
-            .query_map((key, bound), waiting_from_row)?
-            .collect(),
+            .query_map((key, limit), waiting_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
         None => connection
             .prepare_cached(concat!(
                 "SELECT w.id, w.domain_key, ",
@@ -110,7 +147,71 @@ pub fn waiting(
                      FROM work_items WHERE status = 'pending' AND domain_key IS NOT NULL
                  ) w WHERE w.rank <= ?1 ORDER BY w.position",
             ))?
-            .query_map([bound], waiting_from_row)?
-            .collect(),
+            .query_map([limit], waiting_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
+    };
+    if let PendingBound::PerLane(count) = bound
+        && count > 0
+        && prefix.len() >= count
+    {
+        let more = complete_lanes(connection, &prefix, limit)?;
+        if !more.is_empty() {
+            prefix.extend(more);
+            if key.is_none() {
+                prefix.sort_unstable_by_key(|item| item.order);
+            }
+        }
     }
+    Ok(prefix)
+}
+
+/// A full mixed prefix may hide a whole lane. Each lane needs as many
+/// more candidates as the other lane took from the prefix.
+fn complete_lanes(
+    connection: &Connection,
+    prefix: &[Waiting],
+    bound: i64,
+) -> rusqlite::Result<Vec<Waiting>> {
+    let mut counts = BTreeMap::<&str, [i64; 2]>::new();
+    for item in prefix {
+        counts.entry(&item.key).or_default()[usize::from(item.lane == LANE_SOURCE)] += 1;
+    }
+    let mut more = Vec::new();
+    for (key, [pages, sources]) in counts {
+        if pages + sources < bound {
+            continue;
+        }
+        if sources > 0 {
+            let mut query = connection.prepare_cached(concat!(
+                "SELECT w.id, w.domain_key, ",
+                queue_columns!(),
+                " FROM work_items w WHERE w.status = 'pending' AND w.domain_key = ?1 AND NOT ",
+                queue_columns!(source),
+                " ORDER BY w.forefront DESC, w.priority DESC, w.position LIMIT ?2 OFFSET ?3",
+            ))?;
+            for item in query.query_map((key, sources, pages), waiting_from_row)? {
+                more.push(item?);
+            }
+        }
+        if pages > 0 {
+            // Drive the join from registrations so a rare source never
+            // requires walking the domain's entire backlog of pages.
+            let mut query = connection.prepare_cached(concat!(
+                "SELECT w.id, w.domain_key, ",
+                queue_columns!(),
+                " FROM (
+                     SELECT work_item FROM sitemaps
+                     UNION ALL
+                     SELECT f.work_item FROM syndication_sources f
+                     WHERE NOT EXISTS (SELECT 1 FROM sitemaps WHERE work_item = f.work_item)
+                 ) s CROSS JOIN work_items w ON w.id = s.work_item
+                 WHERE w.status = 'pending' AND w.domain_key = ?1
+                 ORDER BY w.forefront DESC, w.priority DESC, w.position LIMIT ?2 OFFSET ?3",
+            ))?;
+            for item in query.query_map((key, pages, sources), waiting_from_row)? {
+                more.push(item?);
+            }
+        }
+    }
+    Ok(more)
 }

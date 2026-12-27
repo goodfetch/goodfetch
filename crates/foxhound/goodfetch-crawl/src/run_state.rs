@@ -79,6 +79,8 @@ use crate::tier_race::Latencies;
 use crate::work_items::{
     self, Again, AttemptKey, Changed, Claiming, Failure, Leased, Unsuccessful,
 };
+use goodfetch_frontier::LANE_SOURCE;
+use goodfetch_frontier::queue_position::PendingBound;
 use goodfetch_frontier::revisit::{DueEntry, RevisitRow, ScheduledRevisit};
 use kept::{Kept, Leasing};
 use revisits::RevisitTracker;
@@ -384,24 +386,28 @@ impl Learned {
     }
 }
 
-/// At most `bound` of each key of `waiting`, each key's in the order its
-/// per-domain queue admits them (`forefront` ones latest first, then
-/// highest priority first, then in order), all of them in order when
-/// `in_order`, as the run file's read of them answers.
-fn in_queue_order(mut waiting: Vec<Waiting>, bound: usize, in_order: bool) -> Vec<Waiting> {
-    waiting.sort_by_key(|waiting| {
+/// Limit the merged candidates of each queue, then restore domain turn
+/// order when refilling all domains together.
+fn in_queue_order(mut waiting: Vec<Waiting>, bound: PendingBound, in_order: bool) -> Vec<Waiting> {
+    let rank = |waiting: &Waiting| {
         (
-            waiting.key.clone(),
             std::cmp::Reverse(waiting.forefront.then_some(waiting.order)),
             std::cmp::Reverse(waiting.priority),
             waiting.order,
         )
-    });
-    let mut taken: HashMap<String, usize> = HashMap::new();
-    waiting.retain(|waiting| {
-        let count = taken.entry(waiting.key.clone()).or_default();
-        *count += 1;
-        *count <= bound
+    };
+    waiting.sort_by(|a, b| a.key.cmp(&b.key).then_with(|| rank(a).cmp(&rank(b))));
+    let separate = matches!(bound, PendingBound::PerLane(_));
+    let mut key = String::new();
+    let mut taken = [0; 2];
+    waiting.retain(|item| {
+        if key != item.key {
+            key.clone_from(&item.key);
+            taken = [0; 2];
+        }
+        let lane = usize::from(separate && item.lane == LANE_SOURCE);
+        taken[lane] += 1;
+        taken[lane] <= bound.count()
     });
     if in_order {
         waiting.sort_by_key(|waiting| waiting.order);
@@ -843,13 +849,13 @@ impl RunState {
         Arc::make_mut(&mut self.tally).apply_drained_domain(purged_pending, &[]);
     }
 
-    /// The pending work items of `key`, or of every key when `None`, at
-    /// most `bound` of each key, in the order its per-domain queue admits
-    /// them, as the crawl knows them, with no seal (ADR 0142): the run
-    /// file's, less each the crawl leased, ended or saw merged in a change
-    /// the read does not see yet, with each it knows pending in such a
-    /// change, a retry or a work item an attempt added. While the crawl
-    /// holds every pending work item whole, it reads nothing (#2169).
+    /// Up to `bound` candidates per queue for one domain or all domains.
+    /// Continuous crawls keep sources and first visits separate until admission.
+    ///
+    /// Merge retries and arrivals with the run file's pending work, excluding
+    /// claims, endings and merges the reader may still see as pending. This
+    /// keeps the batch open (ADR 0142) and skips the read entirely while
+    /// every pending work item fits in memory (#2169).
     ///
     /// # Errors
     ///
@@ -872,13 +878,15 @@ impl RunState {
             return Ok(Vec::new());
         }
         self.kept.seen(self.stored.commits());
-        // Those it leaves out could take a key's whole bound: it reads
-        // past them.
+        // A queue's entire prefix could be held by the current batch.
         let read = bound.saturating_add(self.kept.held());
+        let continuous = self.revisits.enabled();
         let mut waiting = if let Some(whole) = self.kept.whole(|| self.stored.frontier_bytes()) {
             whole.waiting(key.as_deref(), read)
         } else {
-            self.stored.waiting(key.clone(), read, true).await?
+            self.stored
+                .waiting(key.clone(), PendingBound::for_run(continuous, read), true)
+                .await?
         };
         let invariants = self.stored.invariants();
         waiting.retain(|waiting| {
@@ -895,7 +903,11 @@ impl RunState {
                 waiting.push(pending.clone());
             }
         }
-        Ok(in_queue_order(waiting, bound, key.is_none()))
+        Ok(in_queue_order(
+            waiting,
+            PendingBound::for_run(continuous, bound),
+            key.is_none(),
+        ))
     }
 
     /// Whether a work item is pending, as the crawl knows them, with no

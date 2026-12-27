@@ -78,6 +78,7 @@ fn kept(budget: u64) -> Kept {
         SharedBudget::new(budget),
         0,
         &goodfetch_counted_work::CountedWork::default(),
+        false,
     )
     .unwrap();
     assert!(

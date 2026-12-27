@@ -2,6 +2,7 @@
 //! counts in memory (ADR 0142), on a real run file's table.
 
 mod model;
+mod pending;
 mod queued_revisits;
 mod revisits;
 
@@ -163,10 +164,11 @@ fn the_items_known_pending_merge_in_the_order_the_run_file_reads() {
             .collect::<Vec<String>>()
     };
 
+    let bound = super::PendingBound::PerDomain(3);
     assert_eq!(
         (
-            ids(in_queue_order(merged(), 3, false)),
-            ids(in_queue_order(merged(), 3, true)),
+            ids(in_queue_order(merged(), bound, false)),
+            ids(in_queue_order(merged(), bound, true)),
         ),
         (
             ["a4", "a3", "a2", "b5", "b6", "b7"]

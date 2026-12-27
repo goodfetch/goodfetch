@@ -12,6 +12,7 @@ import { StringDecoder } from "node:string_decoder";
 import { ATTACHED_ENGINE_COMMAND, EngineNotFoundError } from "./generated/index.ts";
 import type { Logger } from "./logger.ts";
 import type { Transport } from "./rpc.ts";
+import { TIMED_OUT, within } from "./within.ts";
 
 /** How much of the engine's stderr its exit keeps (ADR 0078). */
 const STDERR_TAIL_BYTES = 64 * 1024;
@@ -123,23 +124,12 @@ export class AttachedEngine {
    * milliseconds.
    */
   async stop(timeout: number): Promise<EngineExit> {
-    let timer: NodeJS.Timeout | undefined;
-    let resolveLate: ((value: "late") => void) | undefined;
-    const late = new Promise<"late">((resolve) => {
-      resolveLate = resolve;
-      timer = setTimeout(() => resolve("late"), timeout);
-    });
-    try {
-      const exit = await Promise.race([this.exited, late]);
-      if (exit !== "late") {
-        return exit;
-      }
-      this.kill();
-      return await this.exited;
-    } finally {
-      clearTimeout(timer);
-      resolveLate?.("late");
+    const exit = await within(this.exited, timeout);
+    if (exit !== TIMED_OUT) {
+      return exit;
     }
+    this.kill();
+    return this.exited;
   }
 
   /** Ends the engine's process at once. */

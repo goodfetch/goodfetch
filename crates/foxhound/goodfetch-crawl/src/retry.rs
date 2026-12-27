@@ -24,6 +24,7 @@
 
 use std::future::Future;
 
+use goodfetch_engine::response_recording::Replayed;
 use goodfetch_engine::run::{
     checkpoint_interval, prepare_resumed_driver, run_error, run_layer, through_owner,
     verify_strict_replay_resume,
@@ -31,7 +32,7 @@ use goodfetch_engine::run::{
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_state::RunState;
 use goodfetch_engine::runs::{Resume, Resumed, RunError};
-use goodfetch_engine::settings::Opening;
+use goodfetch_engine::settings::{Opening, RunSettings};
 use goodfetch_engine::settings_error::settings_error;
 use goodfetch_engine::{CallContext, CallError, Handler};
 use goodfetch_frontier::payload::PayloadRules;
@@ -239,13 +240,54 @@ fn readmittable(
         .map(|()| waiting))
 }
 
+/// Validate the stored recording against the effective settings before
+/// claiming declarations or taking the Run's writer role.
+async fn retry_preflight(
+    run_id: &RunId,
+    settings: &Map<String, Value>,
+    project: Option<ProjectSettings>,
+    context: &CallContext,
+) -> Result<(RunSettings, Option<Replayed>), CallError> {
+    let (recorded, recorded_recording) = context
+        .runs()
+        .recorded_for_resume(run_id, None)
+        .await
+        .map_err(|error| run_error(error, context))?;
+    let (settings, _) = context
+        .engine()
+        .settings()
+        .open_resumed(
+            Opening {
+                run: None,
+                project,
+                recipe: None,
+                settings: run_layer(settings, context)?,
+                origin: Some(RunOrigin::Settings),
+                registered: context.registered_settings().clone(),
+                acting_for_model: context.surface().acts_for_model(),
+                exposed: context.exposed(),
+            },
+            &recorded,
+        )
+        .await
+        .map_err(|error| settings_error(&error, context))?;
+    let preverified_recording = match recorded_recording.as_ref() {
+        Some(recording_val) => {
+            verify_strict_replay_resume(run_id, recording_val, settings.resolved(), None, context)
+                .await?
+        }
+        None => None,
+    };
+    Ok((settings, preverified_recording))
+}
+
 /// Reopens an ended Run for retry, runs `readmit_fn` against its `RunState`
 /// before launching the resumed driver, and returns `None` if the Run remained
 /// ended.
 async fn reopen_with_readmit<T, F, Fut>(
     run_id: RunId,
-    settings: serde_json::Map<String, serde_json::Value>,
-    project: Option<goodfetch_protocol::settings::ProjectSettings>,
+    settings: Map<String, Value>,
+    project: Option<ProjectSettings>,
     context: CallContext,
     redeclared: &Redeclared,
     readmit_fn: F,
@@ -254,29 +296,8 @@ where
     F: FnOnce(RunIdentity, RunState) -> Fut,
     Fut: Future<Output = Result<T, CallError>>,
 {
-    let (settings, _) = context
-        .engine()
-        .settings()
-        .open(Opening {
-            run: None,
-            project,
-            recipe: None,
-            settings: run_layer(&settings, &context)?,
-            origin: Some(RunOrigin::Settings),
-            registered: context.registered_settings().clone(),
-            acting_for_model: context.surface().acts_for_model(),
-            exposed: context.exposed(),
-        })
-        .await
-        .map_err(|error| settings_error(&error, &context))?;
-    let recorded_recording = context.runs().recorded_recording(&run_id, None).await;
-    let preverified_recording = match recorded_recording.as_ref() {
-        Some(recording_val) => {
-            verify_strict_replay_resume(&run_id, recording_val, settings.resolved(), None, &context)
-                .await?
-        }
-        None => None,
-    };
+    let (settings, preverified_recording) =
+        retry_preflight(&run_id, &settings, project, &context).await?;
     // Atomically claim any declarations kept by a prior `crawl.start` so at
     // most one concurrent reopen can authorize them (#3542). If reopening
     // fails before a driver starts, restore the claim for a subsequent retry.

@@ -199,7 +199,7 @@ use crate::run_state::{
 };
 use crate::run_trace::{self, CallLog, RawCallLine, RunTrace};
 use crate::secrets::{Purpose, RunSecrets, SecretError, Secrets};
-use crate::settings::{Resolved, RunSettings, get_or_default};
+use crate::settings::{Resolved, ResumeSettings, RunSettings, get_or_default};
 use crate::tasks::{OwnerKind, TaskOwner};
 use crate::trace::{self, Link, RawCallMeta, RawMark};
 use crate::transition;
@@ -4695,14 +4695,9 @@ impl Runs {
             })
     }
 
-    /// Reads the raw persisted `run.inputs` JSON string for `run_id` from a
-    /// local `checkpoint` (using `None` VFS) or from the Run's `run.sqlite`
-    /// (with `self.vfs`).
-    async fn read_recorded_inputs(
-        &self,
-        run_id: &RunId,
-        checkpoint: Option<&Path>,
-    ) -> Option<String> {
+    /// Reads a local or staged Checkpoint with no VFS, or the Run's
+    /// `run.sqlite` with the engine's VFS.
+    async fn read_start(&self, run_id: &RunId, checkpoint: Option<&Path>) -> Option<Found> {
         let (file, vfs) = match checkpoint {
             Some(path) => match path
                 .to_str()
@@ -4718,30 +4713,40 @@ impl Runs {
                 self.vfs.clone(),
             ),
         };
-        let recorded = self
-            .engine
+        self.engine
             .owner()
-            .blocking(move || folder::read_recorded(&file, vfs.as_deref()))
+            .blocking(move || folder::read_found(&file, vfs.as_deref()))
             .await
-            .ok()??;
-        Some(recorded.inputs)
+            .ok()?
     }
 
-    /// Reads the persisted [`crate::settings::RunRecipe`] recorded in
-    /// `run.inputs` for `run_id` (from `checkpoint` when a local or staged
-    /// path is given, using `None` VFS, otherwise from the Run's `run.sqlite`
-    /// with `self.vfs`), if any (ADR 0096).
+    /// The fixed settings, Recipe identity and Response recording to check
+    /// before reopening the Run, all from the same Run file or Checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// `Unavailable` if the Run's stored fixed settings are malformed.
     ///
     /// # Cancel safety
     ///
     /// Dropping the future loses only the answer.
-    pub(crate) async fn recorded_recipe(
+    pub async fn recorded_for_resume(
         &self,
         run_id: &RunId,
         checkpoint: Option<&Path>,
-    ) -> Option<crate::settings::RunRecipe> {
-        let inputs = self.read_recorded_inputs(run_id, checkpoint).await?;
-        parse_recorded_recipe(&inputs)
+    ) -> Result<(ResumeSettings, Option<Value>), RunError> {
+        let Some(found) = self.read_start(run_id, checkpoint).await else {
+            return Ok((ResumeSettings::default(), None));
+        };
+        let Some(fixed) = FixedSettings::for_resume(&found.fixed_settings) else {
+            return Err(RunError::Unavailable {
+                run_id: run_id.clone(),
+                folder: self.folder(run_id.clone()).await?,
+                error: "the Run's fixed settings are malformed".to_owned(),
+            });
+        };
+        let (recipe, recording) = parse_recorded_inputs(&found.inputs);
+        Ok((ResumeSettings { recipe, fixed }, recording))
     }
 
     /// Reads the persisted `StartInput::Recording` JSON value recorded in
@@ -4756,9 +4761,8 @@ impl Runs {
         run_id: &RunId,
         checkpoint: Option<&Path>,
     ) -> Option<Value> {
-        let inputs = self.read_recorded_inputs(run_id, checkpoint).await?;
-        let mut parsed = serde_json::from_str::<BTreeMap<StartInput, Value>>(&inputs).ok()?;
-        parsed.remove(&StartInput::Recording)
+        let found = self.read_start(run_id, checkpoint).await?;
+        parse_recorded_inputs(&found.inputs).1
     }
 }
 
@@ -4771,21 +4775,18 @@ pub(crate) fn is_remote_checkpoint(raw: &str) -> bool {
     )
 }
 
-/// Parses a persisted [`crate::settings::RunRecipe`] from canonical `run.inputs` JSON.
-fn parse_recorded_recipe(inputs_json: &str) -> Option<crate::settings::RunRecipe> {
-    let inputs = serde_json::from_str::<BTreeMap<StartInput, Value>>(inputs_json).ok()?;
-    let value = inputs.get(&StartInput::Recipe)?;
-    serde_json::from_value(value.clone()).ok()
+/// The Recipe identity and Response recording kept in canonical `run.inputs`.
+fn parse_recorded_inputs(inputs_json: &str) -> (Option<crate::settings::RunRecipe>, Option<Value>) {
+    let mut inputs =
+        serde_json::from_str::<BTreeMap<StartInput, Value>>(inputs_json).unwrap_or_default();
+    let recipe = inputs
+        .remove(&StartInput::Recipe)
+        .and_then(|value| serde_json::from_value(value).ok());
+    (recipe, inputs.remove(&StartInput::Recording))
 }
 
-/// Whether canonical `run.inputs` JSON carries a `strict_replay` Response
-/// recording (`recording.mode == "strict_replay"`, #4868).
-fn parse_strict_replay(inputs_json: &str) -> bool {
-    let Ok(inputs) = serde_json::from_str::<BTreeMap<StartInput, Value>>(inputs_json) else {
-        return false;
-    };
-    inputs
-        .get(&StartInput::Recording)
+fn is_strict_replay(recording: Option<&Value>) -> bool {
+    recording
         .and_then(|value| value.get("mode"))
         .and_then(Value::as_str)
         == Some("strict_replay")
@@ -8174,8 +8175,8 @@ impl Registry {
             detached,
             ..
         } = activation;
-        let recipe = parse_recorded_recipe(&inputs);
-        let strict_replay = parse_strict_replay(&inputs);
+        let (recipe, recording) = parse_recorded_inputs(&inputs);
+        let strict_replay = is_strict_replay(recording.as_ref());
         let (run, let_finish) = self.new_run(NewRunArgs {
             run_id: &run_id,
             kind,
@@ -8716,8 +8717,8 @@ impl opening::OpeningHost for Decisions {
                 checkpoint_interval,
             } = activation;
             let (id, kind, tags) = (run_id.clone(), recorded.kind, recorded.tags.clone());
-            let recipe = parse_recorded_recipe(&recorded.inputs);
-            let strict_replay = parse_strict_replay(&recorded.inputs);
+            let (recipe, recording) = parse_recorded_inputs(&recorded.inputs);
+            let strict_replay = is_strict_replay(recording.as_ref());
             let (run, let_finish, disk_owner) = self
                 .ask(|answer| Decision::NewResumedRun {
                     params: Box::new(NewResumedRun {

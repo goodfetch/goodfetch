@@ -84,7 +84,7 @@ use crate::runs::{
 };
 use crate::secrets::secret_error;
 use crate::settings::{
-    Opening, Resolved, RunRecipe, RunSettings, SettingsError, beneath_connection,
+    Opening, Resolved, ResumeSettings, RunRecipe, RunSettings, SettingsError, beneath_connection,
     beneath_connection_for_run, beneath_connection_for_staging, check_scope,
 };
 use crate::settings_error::{run_origin, settings_error, settings_error_for_recipe};
@@ -1945,20 +1945,17 @@ async fn resume(params: RunResumeParams, context: CallContext) -> Result<RunStar
         .as_ref()
         .map(|staged| staged.path().to_path_buf())
         .or_else(|| params.checkpoint.as_ref().map(PathBuf::from));
-    let recorded_recipe = context
+    let (recorded, recorded_recording) = context
         .runs()
-        .recorded_recipe(&params.run_id, effective_checkpoint.as_deref())
-        .await;
-    let recorded_recording = context
-        .runs()
-        .recorded_recording(&params.run_id, effective_checkpoint.as_deref())
-        .await;
+        .recorded_for_resume(&params.run_id, effective_checkpoint.as_deref())
+        .await
+        .map_err(|error| run_error(error, &context))?;
     let result = Box::pin(resume_with_recipe(
         params,
         context.clone(),
         effective_checkpoint,
         raw_checkpoint,
-        recorded_recipe,
+        recorded,
         recorded_recording,
     ))
     .await;
@@ -1975,14 +1972,14 @@ async fn resume_with_recipe(
     context: CallContext,
     checkpoint_path: Option<PathBuf>,
     raw_checkpoint: Option<String>,
-    recorded_recipe: Option<RunRecipe>,
+    recorded: ResumeSettings,
     recorded_recording: Option<Value>,
 ) -> Result<RunStarted, CallError> {
     let engine = context.identity().product;
-    let refused = |error: SettingsError| {
-        settings_error_for_recipe(&error, recorded_recipe.as_ref(), &context)
-    };
-    let (run_settings_map, inherited_unapplied) = match &recorded_recipe {
+    let recorded_recipe = recorded.recipe.as_ref();
+    let refused =
+        |error: SettingsError| settings_error_for_recipe(&error, recorded_recipe, &context);
+    let (run_settings_map, inherited_unapplied) = match recorded_recipe {
         Some(recipe) if !recipe.product.contains(Product::Foxhound) => {
             check_scope(&params.settings, SettingScope::Run, engine).map_err(refused)?;
             beneath_connection_for_run(
@@ -2000,7 +1997,7 @@ async fn resume_with_recipe(
         .settings()
         .open_resumed(
             Opening {
-                run: recorded_recipe.as_ref().map(|recipe| recipe.product),
+                run: recorded_recipe.map(|recipe| recipe.product),
                 project: params.project,
                 recipe: None,
                 settings: run_settings_map,
@@ -2009,12 +2006,12 @@ async fn resume_with_recipe(
                 acting_for_model: context.surface().acts_for_model(),
                 exposed: context.exposed(),
             },
-            recorded_recipe.clone(),
+            &recorded,
         )
         .await
         .map_err(refused)?;
     let settings = settings.with_unapplied(inherited_unapplied);
-    check_run_plugins_in_product(settings.resolved(), recorded_recipe.as_ref(), &context).await?;
+    check_run_plugins_in_product(settings.resolved(), recorded_recipe, &context).await?;
     crate::response_limits::check_analysis_budget(settings.resolved())?;
     refuse_strict_http_run_conflicts(settings.resolved())?;
     let preverified_recording = match recorded_recording.as_ref() {

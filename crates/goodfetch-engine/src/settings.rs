@@ -27,6 +27,7 @@ mod scopes;
 mod tests;
 mod values;
 
+use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
 
@@ -239,6 +240,18 @@ impl HostSearch {
             ..self
         }
     }
+}
+
+/// What the Run keeps across resumes (ADRs 0096 and 0102).
+#[derive(Default)]
+pub struct ResumeSettings {
+    pub(crate) recipe: Option<RunRecipe>,
+    pub(crate) fixed: BTreeMap<String, SavedFixed>,
+}
+
+pub(crate) enum SavedFixed {
+    Value(Value),
+    Masked,
 }
 
 /// What a scope that opens gives the resolver beside the machine's layers.
@@ -664,8 +677,9 @@ impl Settings {
         self.open_under(opening, None, host).await
     }
 
-    /// As [`Self::open`], restoring a persisted [`RunRecipe`] identity on
-    /// resume when the original [`RecipeManifest`] is not supplied (ADR 0096).
+    /// As [`Self::open`], restoring the Recipe identity and any fixed key
+    /// no current layer supplies (ADRs 0096 and 0102). A key a layer sets,
+    /// even to its catalog default, stays explicit for the resume check.
     ///
     /// # Errors
     ///
@@ -677,10 +691,46 @@ impl Settings {
     pub async fn open_resumed(
         &self,
         opening: Opening,
-        recipe_identity: Option<RunRecipe>,
+        recorded: &ResumeSettings,
     ) -> Result<(RunSettings, MachineLayers), SettingsError> {
         let host = self.opening_defaults().await;
-        self.open_under(opening, recipe_identity, host).await
+        let acting_for_model = opening.acting_for_model;
+        let (mut settings, machine) = self
+            .open_under(opening, recorded.recipe.clone(), host)
+            .await?;
+        let mut inherited = Map::new();
+        for key in fixed_keys() {
+            let Some(current) = settings.resolved.effective(key) else {
+                continue;
+            };
+            if current.layer != SettingsLayer::Default {
+                continue;
+            }
+            match recorded.fixed.get(key.name) {
+                Some(SavedFixed::Masked) => {
+                    return Err(SettingsError::NotApplicable {
+                        key: key.name.to_owned(),
+                        layer: SettingsLayer::Run,
+                        fix: format!("supply `{}` again because the Run kept it masked", key.name),
+                    });
+                }
+                Some(SavedFixed::Value(value)) if current.value != *value => {
+                    inherited.insert(key.name.to_owned(), value.clone());
+                }
+                _ => {}
+            }
+        }
+        if !inherited.is_empty() {
+            // A Checkpoint can supply Run values, never grant itself the
+            // authority of the machine's configuration or Operator policy.
+            let mut values = Values::read(SettingsLayer::Run, &inherited, self.0.product)?
+                .from_origin(RunOrigin::Settings);
+            if acting_for_model {
+                values = values.from_model();
+            }
+            settings.resolved.apply_run_values(&values)?;
+        }
+        Ok((settings, machine))
     }
 
     async fn open_under(

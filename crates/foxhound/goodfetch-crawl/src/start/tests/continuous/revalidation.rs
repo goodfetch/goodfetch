@@ -269,7 +269,13 @@ fn a_resumed_feed_recovers_its_hub_on_a_headerless_304(
             let resumed = client
                 .call(
                     "run.resume",
-                    json!({"run_id": RUN, "settings": websub_settings()}),
+                    json!({
+                        "run_id": RUN,
+                        "settings": {
+                            "run_state": { "memory": { "budget": 0 } },
+                            "crawl": { "syndication": { "websub": { "mode": "on" } } }
+                        }
+                    }),
                     &mut no_records,
                 )
                 .await;

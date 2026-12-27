@@ -988,8 +988,8 @@ impl Entries {
         u64::try_from(self.slab.texts_total()).unwrap_or(u64::MAX)
     }
 
-    /// The bytes the slab, tables and queues holding the entries take, by
-    /// the room each has ([`hash_table_bytes`]).
+    /// The bytes allocated by the slab, tables and queues. Deletion can
+    /// reduce a table's reported capacity without releasing any buckets.
     pub(super) fn containers(&self) -> u64 {
         let slab = self.slab.room() * size_of::<Slot>()
             + self.slab.chunks.capacity() * size_of::<Vec<Slot>>()
@@ -1000,9 +1000,9 @@ impl Entries {
                 .as_deref()
                 .map_or(0, PrefixTable::container_bytes);
         let bytes = slab
-            + hash_table_bytes::<Id>(self.visited.capacity())
-            + hash_table_bytes::<(Id, i64)>(self.learned.capacity())
-            + hash_table_bytes::<Id>(self.seeds.capacity())
+            + self.visited.allocation_size()
+            + self.learned.allocation_size()
+            + self.seeds.allocation_size()
             + self.written.container_bytes()
             + self.resident.places.capacity() * size_of::<Id>();
         u64::try_from(bytes).unwrap_or(u64::MAX)
@@ -1024,9 +1024,9 @@ impl Entries {
         let bytes = slots * size_of::<Slot>()
             + chunks * size_of::<Vec<Slot>>()
             + prefixes
-            + hash_table_bytes::<Id>(room(ample(self.visited.len())))
-            + hash_table_bytes::<(Id, i64)>(room(ample(self.learned.len())))
-            + hash_table_bytes::<Id>(room(ample(self.seeds.len())))
+            + hash_table_bytes::<Id>(ample(self.visited.len()))
+            + hash_table_bytes::<(Id, i64)>(ample(self.learned.len()))
+            + hash_table_bytes::<Id>(ample(self.seeds.len()))
             + self.written.least_bytes()
             + ample(self.resident.places.len() + queued) * size_of::<Id>();
         u64::try_from(bytes).unwrap_or(u64::MAX)
@@ -1229,28 +1229,31 @@ pub(super) fn ample(len: usize) -> usize {
     if len == 0 { 0 } else { len + len / 8 + 1 }
 }
 
-/// The room a hash table asked for room for `len` entries keeps, as
-/// hashbrown sizes it: a power of two of buckets, one in eight kept empty
-/// past eight.
-fn room(len: usize) -> usize {
-    if len == 0 {
-        return 0;
-    }
-    let buckets = match len {
-        1..4 => 4,
-        4..8 => 8,
-        _ => (len.saturating_mul(8) / 7).next_power_of_two(),
-    };
-    if buckets <= 8 {
-        buckets - 1
-    } else {
-        buckets / 8 * 7
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    #[case::visited(Space::Visited)]
+    #[case::learned(Space::Learned)]
+    #[case::seeds(Space::Seed)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test fixes table placement with Entropy::seeded (ADR 0059)"
+    )]
+    fn pruning_a_cluster_keeps_the_table_charged_until_shrink(#[case] space: Space) {
+        let mut entries = Entries::new(Entropy::seeded(1));
+        for key in 0..28 {
+            let id = entries.insert(space, (&key.to_string(), 1), "", State::Unplaced);
+            entries.push_written(id, 1);
+        }
+        let allocated = entries.containers();
+
+        entries.prune_evicting(2, |_| {});
+
+        assert_eq!(entries.texts(), 0);
+        assert_eq!(entries.containers(), allocated);
+    }
 
     #[test]
     #[expect(

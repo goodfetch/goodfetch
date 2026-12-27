@@ -17,15 +17,15 @@
 //! The rules themselves, their kinds and the lookups that read them, are
 //! `rules`': this module only holds the rows.
 
-use std::collections::HashMap;
+use std::hash::RandomState;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use hashbrown::HashMap;
 use rusqlite::Connection;
 use rusqlite::hooks::Action;
 
 use super::Holding;
-use super::budget::hash_table_bytes;
 
 /// One learned rule, as the file's row holds it.
 #[derive(Clone, Debug)]
@@ -49,7 +49,7 @@ impl HeldRule {
 /// The learned rules, by host, each host's in the order of their IDs.
 #[derive(Debug, Default)]
 pub(crate) struct LearnedRules {
-    by_host: HashMap<Box<str>, Vec<HeldRule>>,
+    by_host: HashMap<Box<str>, Vec<HeldRule>, RandomState>,
     /// The bytes the hosts, the rules' texts and each host's list take;
     /// the table holding the lists adds its own ([`Self::bytes`]).
     entries: usize,
@@ -63,7 +63,7 @@ impl LearnedRules {
 
     /// The bytes held.
     pub(super) fn bytes(&self) -> u64 {
-        let lists = hash_table_bytes::<(Box<str>, Vec<HeldRule>)>(self.by_host.capacity());
+        let lists = self.by_host.allocation_size();
         u64::try_from(self.entries.saturating_add(lists)).unwrap_or(u64::MAX)
     }
 

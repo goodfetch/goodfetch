@@ -1,3 +1,6 @@
+//! Shared in-memory archive and format fixture helpers for `goodfetch-extractor`
+//! unit tests.
+
 use std::io::{Cursor, Write as _};
 
 use goodfetch_counted_work::CountedWork;

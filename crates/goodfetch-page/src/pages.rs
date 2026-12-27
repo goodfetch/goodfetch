@@ -108,6 +108,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::approvals::Approvals;
+use crate::block_detection::BlockPlan;
 use crate::blocks::{Block, BlockClassifier, NoBlocks};
 use crate::browser_fetch;
 use crate::browser_host::{self, RemoteSessions};
@@ -261,9 +262,8 @@ pub(super) fn check_chromium_family(
     });
     if page.browser_family != crate::access_mode::BrowserFamily::Chromium || product_non_chromium {
         let kind = match page.browser_family {
-            crate::access_mode::BrowserFamily::Firefox => "firefox",
-            crate::access_mode::BrowserFamily::WebKit => "webkit",
             crate::access_mode::BrowserFamily::Chromium => "non_chromium",
+            family => family.as_str(),
         };
         return Err(CallError::new(
             &goodfetch_protocol::settings::CAPABILITY_UNAVAILABLE,
@@ -2709,16 +2709,10 @@ impl Pages {
         if current_loader == PageEvents::loader_of(&response.request_id) {
             return None;
         }
-        let block_plan = blocked::plan(&page.run, &page.driver, self.blocks.as_ref(), response);
+        let block_plan = BlockPlan::new(&page.run, &page.driver, self.blocks.as_ref(), response);
         if !block_plan.markers.is_empty() {
             if let Some(body) = page_events.response_body_text(&response.request_id).await {
-                if let Some(found) = blocked::classify_document(
-                    &page.run,
-                    self.blocks.as_ref(),
-                    response,
-                    block_plan.party,
-                    &body,
-                ) {
+                if let Some(found) = self.blocks.classify(response, block_plan.party, &body) {
                     return Some(found);
                 }
             } else if current_response.url == response.url
@@ -2733,14 +2727,8 @@ impl Pages {
         page_events.judged(&current_response.request_id);
         *response = current_response;
         *received = current_received;
-        let current_plan = blocked::plan(&page.run, &page.driver, self.blocks.as_ref(), response);
-        blocked::classify(
-            &page.run,
-            self.blocks.as_ref(),
-            response,
-            current_plan.party,
-            markers,
-        )
+        let current_plan = BlockPlan::new(&page.run, &page.driver, self.blocks.as_ref(), response);
+        current_plan.classify(response, markers)
     }
 
     /// Runs the shared post-settlement checks (consent verdict, wall ask
@@ -3531,7 +3519,7 @@ impl Pages {
         loader: Option<&str>,
         read_encoding: bool,
     ) -> Result<DetectedNavigation, CallError> {
-        let block_plan = blocked::plan(&page.run, &page.driver, self.blocks.as_ref(), response);
+        let block_plan = BlockPlan::new(&page.run, &page.driver, self.blocks.as_ref(), response);
         let resolved_loader = loader.or_else(|| Some(PageEvents::loader_of(&response.request_id)));
         let consent = if ConsentHandling::of(&page.run.identity) == ConsentHandling::Off {
             recovery::ConsentCheck::Off
@@ -3563,13 +3551,7 @@ impl Pages {
         } else {
             ConsentObserved::None
         };
-        let block = blocked::classify(
-            &page.run,
-            self.blocks.as_ref(),
-            response,
-            block_plan.party,
-            read.markers(),
-        );
+        let block = block_plan.classify(response, read.markers());
         Ok(DetectedNavigation {
             block,
             consent_observed,
@@ -3705,7 +3687,7 @@ impl Pages {
         };
         record_navigation_observation(page, Some(PageEvents::loader_of(&response.request_id)));
         record_scriptlets_for_url(page_id, page, &response.url, None).await;
-        let block_plan = blocked::plan(&page.run, &page.driver, self.blocks.as_ref(), &response);
+        let block_plan = BlockPlan::new(&page.run, &page.driver, self.blocks.as_ref(), &response);
         let judging =
             arrival::judging_unsent(page, page_id, &requested, waiting, self.blocks.as_ref());
         let detected = recovery::detect(
@@ -3720,13 +3702,7 @@ impl Pages {
         )
         .await
         .map_err(UnjudgedOutcome::Error)?;
-        if let Some(block) = blocked::classify(
-            &page.run,
-            self.blocks.as_ref(),
-            &response,
-            block_plan.party,
-            detected.markers(),
-        ) {
+        if let Some(block) = block_plan.classify(&response, detected.markers()) {
             stop_wall_refetch_on_block(page, page_id, &response.url, block.cause.as_str()).await;
             page.owner.interception().discard_cached_navigation();
             if block.checks_the_browser() {

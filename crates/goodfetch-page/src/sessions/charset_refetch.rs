@@ -23,13 +23,11 @@ use goodfetch_counted_work::Row;
 use goodfetch_engine::CallError;
 use goodfetch_engine::ledger::{ChargeError, Refusal as LedgerRefusal};
 use goodfetch_engine::response_limits::Limits;
-use goodfetch_engine::retry_after::{self, RetryAfter};
 use goodfetch_engine::run::{limit_not_understood, limit_reached, state_unavailable};
 use goodfetch_protocol::block::BlockCause;
 use goodfetch_protocol::connection::{CancelledBy, ClosedValue, WaitedFor};
 use goodfetch_protocol::page::{
-    BLOCKED, BlockedDetails, NAVIGATION_FAILED, NavigationFailedDetails, PageId, PageResponse,
-    SessionId,
+    NAVIGATION_FAILED, NavigationFailedDetails, PageId, PageResponse, SessionId,
 };
 use goodfetch_protocol::usage::REQUESTS;
 use tokio::sync::watch;
@@ -38,9 +36,9 @@ use super::{EngineWork, Session};
 use crate::browser_fetch::{self, Body, Fetched};
 use crate::browser_run::BrowserRun;
 use crate::cdp::driver::{Lost, NavigationGuard, PageDriver};
-use crate::errors::{browser_crashed, cancelled, events_lost, renderer_crashed, run_stopped};
+use crate::errors::{self, browser_crashed, cancelled, events_lost, renderer_crashed, run_stopped};
 use crate::interception::{CharsetExpected, CharsetRefetch, CharsetVerification, EngineRequests};
-use crate::proxy::{PROXY_STATUS, Party, SessionProxy, party, proxy_error};
+use crate::proxy::SessionProxy;
 
 /// Maximum redirects the verification GET follows (the intercepted URL is
 /// already the final hop, so this only bounds a site that redirects on retry).
@@ -343,7 +341,7 @@ fn judge_verification(
     expected: CharsetExpected<'_>,
     fetched: Fetched,
 ) -> CharsetVerification {
-    if let Some(error) = answered_by_proxy(proxy, expected.url, &fetched.response) {
+    if let Some(error) = proxy.and_then(|proxy| proxy.page_error(expected.url, &fetched.response)) {
         return CharsetVerification::Failed(error);
     }
     if fetched.response.status == 429 && expected.status != 429 {
@@ -395,45 +393,17 @@ fn judge_verification(
     }
 }
 
-/// `proxy_unavailable` when `response` was answered by the Session's proxy
-/// rather than the site (mirroring `page_navigation::answered_by_proxy`).
-fn answered_by_proxy(
-    proxy: Option<&SessionProxy>,
-    url: &str,
-    response: &PageResponse,
-) -> Option<CallError> {
-    let proxy = proxy?;
-    let proxy_status = response.headers.get(PROXY_STATUS).map(String::as_str);
-    if party(proxy.response(&response.url, proxy_status)) != Party::Proxy {
-        return None;
-    }
-    let error = proxy_status.and_then(proxy_error).unwrap_or_default();
-    Some(proxy.answered(url, &error))
-}
-
 /// `blocked` (`rate_limit`) for a site 429 on the verification GET, carrying
 /// any parsed `Retry-After` so `delivery/failure.rs` and `politeness.rs` keep
 /// the refusal and wait.
 fn rate_limited(response: &PageResponse, received: SystemTime) -> CallError {
-    let date = response.headers.get("date").map(String::as_str);
-    let until = response.headers.get("retry-after").and_then(|raw| {
-        let RetryAfter::Until(at) = retry_after::read(raw, date, received) else {
-            return None;
-        };
-        jiff::Timestamp::try_from(at).ok()
-    });
-    let details = BlockedDetails {
-        cause: BlockCause::RateLimit,
-        url: response.url.clone(),
-        status: Some(response.status),
-        retry_after: until.map(SystemTime::from),
-    };
-    let message = format!(
-        "charset verification for `{}` answered 429 (rate_limit){}",
-        response.url,
-        until.map_or_else(String::new, |at| format!("; retry after {at}")),
-    );
-    CallError::new(&BLOCKED, message, &details)
+    errors::blocked(response, received, BlockCause::RateLimit, |_, until| {
+        format!(
+            "charset verification for `{}` answered 429 (rate_limit){}",
+            response.url,
+            until.map_or_else(String::new, |at| format!("; retry after {at}")),
+        )
+    })
 }
 
 /// `navigation_failed` with a typed diagnostic code for a verification

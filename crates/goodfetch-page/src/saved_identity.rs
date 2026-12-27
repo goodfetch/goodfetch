@@ -54,7 +54,7 @@ use secrecy::zeroize::Zeroizing;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
-use crate::access_mode::{AccessMode, BrowserFamily};
+use crate::access_mode::AccessMode;
 use crate::approvals::{ApprovalAction, ApprovalWait, Approvals, caller_actor_label};
 use crate::cdp::carried::Carried;
 
@@ -101,15 +101,6 @@ pub(crate) fn validate_name(name: &str) -> Result<String, CallError> {
         ));
     }
     Ok(trimmed.to_owned())
-}
-
-/// Canonical wire name for a [`BrowserFamily`].
-pub(crate) const fn browser_family_str(family: BrowserFamily) -> &'static str {
-    match family {
-        BrowserFamily::Chromium => "chromium",
-        BrowserFamily::Firefox => "firefox",
-        BrowserFamily::WebKit => "webkit",
-    }
 }
 
 /// Converts a [`StoreError`] to a [`CallError`], mapping `lowest_minor` /

@@ -5,13 +5,17 @@
 //! browser refused, named from the browser's network error; the gate's
 //! refusals; and a call's cancellation, the page's close and a panic.
 
+use std::time::SystemTime;
+
 use futures_util::FutureExt as _;
 use goodfetch_engine::CallError;
 use goodfetch_engine::crash_report;
 use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::net_error::{BROWSER_REDIRECT_CHAIN, CertificateError, NetError};
+use goodfetch_engine::retry_after::{self, RetryAfter};
 use goodfetch_engine::run::limit_reached;
 use goodfetch_engine::run_identity::RunIdentity;
+use goodfetch_protocol::block::BlockCause;
 use goodfetch_protocol::connection::{
     CALL_CANCELLED, CLOSED, CallCancelledDetails, CancelledBy, ClosedValue, EnginePanickedDetails,
     INTERNAL, InternalDetails, PanicEnded,
@@ -22,10 +26,11 @@ use goodfetch_protocol::page::cdp_session::CdpSessionId;
 use goodfetch_protocol::page::events::PAGE_EVENTS_LOST;
 use goodfetch_protocol::page::route::RouteId;
 use goodfetch_protocol::page::{
-    BrowserExit, NAVIGATION_FAILED, NAVIGATION_INTERRUPTED, NavigationFailedDetails,
-    NavigationInterruptedDetails, PAGE_CRASHED, PageCrashedDetails, PageId, RESPONSE_TRUNCATED,
-    RedirectLimit, ResponseTruncatedDetails, SITE_PREFERENCES_REFUSED, SessionId,
-    SitePreferencesRefusedDetails, TOO_MANY_REDIRECTS, TooManyRedirectsDetails,
+    BLOCKED, BlockedDetails, BrowserExit, NAVIGATION_FAILED, NAVIGATION_INTERRUPTED,
+    NavigationFailedDetails, NavigationInterruptedDetails, PAGE_CRASHED, PageCrashedDetails,
+    PageId, PageResponse, RESPONSE_TRUNCATED, RedirectLimit, ResponseTruncatedDetails,
+    SITE_PREFERENCES_REFUSED, SessionId, SitePreferencesRefusedDetails, TOO_MANY_REDIRECTS,
+    TooManyRedirectsDetails,
 };
 
 use goodfetch_protocol::run::StopReason;
@@ -354,6 +359,33 @@ pub(crate) fn invalid_transition(object: &str, state: &str, event: &str) -> Call
             object: object.to_owned(),
             state: state.to_owned(),
             event: event.to_owned(),
+        },
+    )
+}
+
+/// Use the same representable deadline for the diagnostic and the
+/// structured details consumed by Politeness.
+pub(crate) fn blocked(
+    response: &PageResponse,
+    received: SystemTime,
+    cause: BlockCause,
+    message: impl FnOnce(&BlockCause, Option<jiff::Timestamp>) -> String,
+) -> CallError {
+    let until = response.headers.get("retry-after").and_then(|raw| {
+        let date = response.headers.get("date").map(String::as_str);
+        let RetryAfter::Until(at) = retry_after::read(raw, date, received) else {
+            return None;
+        };
+        jiff::Timestamp::try_from(at).ok()
+    });
+    CallError::new(
+        &BLOCKED,
+        message(&cause, until),
+        &BlockedDetails {
+            cause,
+            url: response.url.clone(),
+            status: Some(response.status),
+            retry_after: until.map(SystemTime::from),
         },
     )
 }

@@ -52,8 +52,9 @@ use crate::delivery::{
 };
 use crate::ephemeral::{
     EphemeralHandOver, EphemeralRunArgs, EphemeralSetup, PageGuard, RequestIds,
-    SYNTHETIC_LEASE_EPOCH, StartedEphemeral, build_ephemeral_hand_over, decode_saved_response,
-    drive_ignoring_asks, open_handler_replay, prepare_ephemeral_setup, start_ephemeral_run,
+    SYNTHETIC_LEASE_EPOCH, StartedEphemeral, attempt_end_error, build_ephemeral_hand_over,
+    decode_saved_response, drive_ignoring_asks, open_handler_replay, prepare_ephemeral_setup,
+    start_ephemeral_run,
 };
 use crate::serving::{Crawls, Opened};
 
@@ -608,12 +609,7 @@ async fn execute_hook(
                 Err(exceeded) => {
                     sent.cancel().await;
                     Ok(HookEnd::Failed {
-                        error: AttemptEndError {
-                            code: exceeded.code().to_owned(),
-                            message: exceeded.message().to_owned(),
-                            retryable: exceeded.retryable(),
-                            details: exceeded.details().cloned().unwrap_or_default(),
-                        },
+                        error: attempt_end_error(&exceeded),
                     })
                 }
             }
@@ -718,12 +714,7 @@ async fn dispatch_pre_nav_hook(
                 Ok(answer) => PreNavOutcome::Answered(answer),
                 Err(exceeded) => {
                     sent.cancel().await;
-                    PreNavOutcome::TimedOut(AttemptEndError {
-                        code: exceeded.code().to_owned(),
-                        message: exceeded.message().to_owned(),
-                        retryable: exceeded.retryable(),
-                        details: exceeded.details().cloned().unwrap_or_default(),
-                    })
+                    PreNavOutcome::TimedOut(attempt_end_error(&exceeded))
                 }
             }
         }
@@ -1194,11 +1185,6 @@ async fn check_rewritten_url(
 
 fn failure_to_hook_end(failure: AttemptFailure) -> HookEnd {
     HookEnd::Failed {
-        error: AttemptEndError {
-            code: failure.code,
-            message: failure.message,
-            retryable: failure.retryable,
-            details: failure.details,
-        },
+        error: failure.into(),
     }
 }

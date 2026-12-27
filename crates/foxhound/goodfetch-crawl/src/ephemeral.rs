@@ -35,7 +35,7 @@ use goodfetch_protocol::foxhound::frontier::{
     Enqueued, EnqueuedLink, PAYLOAD_INVALID, PayloadInvalidDetails,
 };
 use goodfetch_protocol::foxhound::run_handler::{
-    PriorEffectAnswer, SavedResponse, StagedEnqueue, StagedSeed,
+    AttemptEndError, PriorEffectAnswer, SavedResponse, StagedEnqueue, StagedSeed,
 };
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::{PageId, SessionId};
@@ -58,6 +58,26 @@ use crate::run_state::{Ask, LendPhase, Message, Question};
 use crate::serving::{Crawls, Opened};
 use crate::staging::Staging;
 use crate::sync::{Ordering, StaticAtomicU64};
+
+pub(crate) fn attempt_end_error(error: &CallError) -> AttemptEndError {
+    AttemptEndError {
+        code: error.code().to_owned(),
+        message: error.message().to_owned(),
+        retryable: error.retryable(),
+        details: error.details().cloned().unwrap_or_default(),
+    }
+}
+
+impl From<delivery::AttemptFailure> for AttemptEndError {
+    fn from(failure: delivery::AttemptFailure) -> Self {
+        Self {
+            code: failure.code,
+            message: failure.message,
+            retryable: failure.retryable,
+            details: failure.details,
+        }
+    }
+}
 
 /// Each operation has its own sequence for calls without a Client correlation ID.
 pub(crate) struct RequestIds {

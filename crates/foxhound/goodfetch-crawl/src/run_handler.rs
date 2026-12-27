@@ -36,9 +36,7 @@ use goodfetch_protocol::foxhound::run_handler::{
 };
 use goodfetch_protocol::foxhound::session_pool::{ProxyTier, ServingSession};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
-use goodfetch_protocol::page::{
-    BLOCKED, CHALLENGE_UNSOLVED, PageId, PageResponse, SITE_PREFERENCES_REFUSED, SessionId,
-};
+use goodfetch_protocol::page::{PageId, PageResponse, SITE_PREFERENCES_REFUSED, SessionId};
 use goodfetch_protocol::run::{RECORDING_INVALID, RESPONSE_NOT_RECORDED, RunUsage};
 use serde_json::{Map, Value};
 
@@ -46,8 +44,9 @@ use crate::crawl_run::CrawlRun;
 use crate::delivery;
 use crate::ephemeral::{
     EphemeralHandOver, EphemeralRunArgs, EphemeralSetup, PageGuard, RequestIds,
-    SYNTHETIC_LEASE_EPOCH, StartedEphemeral, build_ephemeral_hand_over, decode_saved_response,
-    drive_with_asks, open_handler_replay, prepare_ephemeral_setup, start_ephemeral_run,
+    SYNTHETIC_LEASE_EPOCH, StartedEphemeral, attempt_end_error, build_ephemeral_hand_over,
+    decode_saved_response, drive_with_asks, open_handler_replay, prepare_ephemeral_setup,
+    start_ephemeral_run,
 };
 use crate::serving::{Crawls, Opened};
 
@@ -494,22 +493,23 @@ async fn execute_attempt(args: AttemptExecution<'_>) -> Result<CrawlRunHandlerRe
     })
 }
 
-/// Extracts a [`BlockCause`] from `BLOCKED` (`cause`) or `CHALLENGE_UNSOLVED`
-/// (`block_cause`) error details, defaulting to [`BlockCause::Challenge`] when
-/// the cause field is absent or unrecognized.
-fn blocked_cause(code: &str, details: Option<&Map<String, Value>>) -> Option<BlockCause> {
-    let field = if code == BLOCKED.name {
-        "cause"
-    } else if code == CHALLENGE_UNSOLVED.name {
-        "block_cause"
-    } else {
-        return None;
-    };
-    let cause = details
-        .and_then(|map| map.get(field))
-        .and_then(|value| serde_json::from_value::<BlockCause>(value.clone()).ok())
-        .unwrap_or(BlockCause::Challenge);
-    Some(cause)
+fn classify_attempt_error(error: AttemptEndError) -> AttemptEnd {
+    if let Some(block) = delivery::reported_block(&error.code, &error.details) {
+        return AttemptEnd::Blocked {
+            cause: block.cause.unwrap_or(BlockCause::Challenge),
+        };
+    }
+    if error.code == SITE_PREFERENCES_REFUSED.name {
+        let reason = match error.details.get("by").and_then(Value::as_str) {
+            Some("robots_txt") => SkipReason::RobotsTxt,
+            _ => SkipReason::UseSignals,
+        };
+        return AttemptEnd::Skipped {
+            reason,
+            message: Some(error.message),
+        };
+    }
+    AttemptEnd::Failed { error }
 }
 
 /// Classifies a `tiers.browser(...)` error into an `AttemptEnd`, propagating
@@ -522,26 +522,9 @@ fn classify_browser_open_error(
         return Ok(stop_to_attempt_end(stop));
     }
     let code = error.code();
-    if let Some(cause) = blocked_cause(code, error.details()) {
-        return Ok(AttemptEnd::Blocked { cause });
-    }
     if code == EGRESS_REFUSED.name {
         return Ok(AttemptEnd::Skipped {
             reason: SkipReason::DomainPolicy,
-            message: Some(error.message().to_owned()),
-        });
-    }
-    if code == SITE_PREFERENCES_REFUSED.name {
-        let reason = error
-            .details()
-            .and_then(|details| details.get("by"))
-            .and_then(Value::as_str)
-            .map_or(SkipReason::UseSignals, |by| match by {
-                "robots_txt" => SkipReason::RobotsTxt,
-                _ => SkipReason::UseSignals,
-            });
-        return Ok(AttemptEnd::Skipped {
-            reason,
             message: Some(error.message().to_owned()),
         });
     }
@@ -554,29 +537,14 @@ fn classify_browser_open_error(
     {
         return Err(error);
     }
-    Ok(AttemptEnd::Failed {
-        error: AttemptEndError {
-            code: code.to_owned(),
-            message: error.message().to_owned(),
-            retryable: error.retryable(),
-            details: error.details().cloned().unwrap_or_default(),
-        },
-    })
+    Ok(classify_attempt_error(attempt_end_error(&error)))
 }
 
 fn stop_to_attempt_end(stop: Stop) -> AttemptEnd {
     match stop {
-        Stop::Failed(failure) => {
-            let error = failure.into_error();
-            AttemptEnd::Failed {
-                error: AttemptEndError {
-                    code: error.code().to_owned(),
-                    message: error.message().to_owned(),
-                    retryable: error.retryable(),
-                    details: error.details().cloned().unwrap_or_default(),
-                },
-            }
-        }
+        Stop::Failed(failure) => AttemptEnd::Failed {
+            error: attempt_end_error(&failure.into_error()),
+        },
         Stop::Skipped(skip) => AttemptEnd::Skipped {
             reason: skip.reason,
             message: None,
@@ -617,12 +585,7 @@ async fn check_document_before_handler(
         let wall = run.identity().clock().wall();
         if let Some(failure) = delivery::status_failure(response, false, handle_statuses, wall) {
             return Some(AttemptEnd::Failed {
-                error: AttemptEndError {
-                    code: failure.code,
-                    message: failure.message,
-                    retryable: failure.retryable,
-                    details: failure.details,
-                },
+                error: failure.into(),
             });
         }
     }
@@ -670,47 +633,27 @@ fn classify_handler_answer(
                     message: Some(handler_message),
                 };
             }
-            if let Some(cause) = blocked_cause(&code, Some(&details)) {
-                return AttemptEnd::Blocked { cause };
-            }
-            if code == SITE_PREFERENCES_REFUSED.name {
-                let reason = details.get("by").and_then(Value::as_str).map_or(
-                    SkipReason::UseSignals,
-                    |by| match by {
-                        "robots_txt" => SkipReason::RobotsTxt,
-                        _ => SkipReason::UseSignals,
-                    },
-                );
-                return AttemptEnd::Skipped {
-                    reason,
-                    message: Some(message),
-                };
-            }
+            classify_attempt_error(AttemptEndError {
+                code,
+                message,
+                retryable,
+                details,
+            })
+        }
+        Err(error) => {
+            let message = match error {
+                ClientRequestError::Malformed(message) => message,
+                other => other.to_string(),
+            };
             AttemptEnd::Failed {
                 error: AttemptEndError {
-                    code,
+                    code: HANDLER_FAILED.name.to_owned(),
                     message,
-                    retryable,
-                    details,
+                    retryable: false,
+                    details: Map::new(),
                 },
             }
         }
-        Err(ClientRequestError::Malformed(message)) => AttemptEnd::Failed {
-            error: AttemptEndError {
-                code: HANDLER_FAILED.name.to_owned(),
-                message,
-                retryable: false,
-                details: Map::new(),
-            },
-        },
-        Err(other) => AttemptEnd::Failed {
-            error: AttemptEndError {
-                code: HANDLER_FAILED.name.to_owned(),
-                message: other.to_string(),
-                retryable: false,
-                details: Map::new(),
-            },
-        },
     }
 }
 
@@ -744,7 +687,7 @@ fn convert_staged_write(write: &StagedWrite) -> StagedKeyValueWrite {
 #[cfg(test)]
 mod tests {
     use goodfetch_protocol::jsonrpc::ProtocolFailure;
-    use goodfetch_protocol::page::NAVIGATION_FAILED;
+    use goodfetch_protocol::page::{BLOCKED, CHALLENGE_UNSOLVED, NAVIGATION_FAILED};
     use serde_json::json;
 
     use super::*;

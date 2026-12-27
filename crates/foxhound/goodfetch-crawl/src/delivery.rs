@@ -119,7 +119,7 @@ pub(crate) use attempt::{
     hook_raised_failure, invalid_hook_change_failure, run_hand_over, status_failure,
     unexpected_ending_failure, validate_before_request_headers,
 };
-pub(crate) use failure::AttemptFailure;
+pub(crate) use failure::{AttemptFailure, reported_block};
 pub(crate) use open::{DriveArgs, ResumeArgs, drive, resume};
 
 use attempt::Lessons;

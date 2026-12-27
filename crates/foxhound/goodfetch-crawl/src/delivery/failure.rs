@@ -25,6 +25,7 @@ use goodfetch_protocol::page::{
 };
 use goodfetch_protocol::run::RUN_STATE_UNAVAILABLE;
 use goodfetch_protocol::settings::{TIMEOUT_FIRST_BYTE, TIMEOUT_NAVIGATION};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::policy::CrawlPolicy;
@@ -231,6 +232,27 @@ impl AttemptFailure {
     }
 }
 
+/// A reported block can lack a usable cause. The retry rules and the
+/// isolated handler give that case different meanings (ADRs 0105 and 0127).
+pub(crate) struct ReportedBlock {
+    pub(crate) cause: Option<BlockCause>,
+}
+
+pub(crate) fn reported_block(code: &str, details: &Map<String, Value>) -> Option<ReportedBlock> {
+    let field = if code == BLOCKED.name {
+        "cause"
+    } else if code == CHALLENGE_UNSOLVED.name {
+        "block_cause"
+    } else {
+        return None;
+    };
+    Some(ReportedBlock {
+        cause: details
+            .get(field)
+            .and_then(|value| BlockCause::deserialize(value).ok()),
+    })
+}
+
 /// Why an error object with `code` and `details` says its attempt failed.
 fn read(code: &str, details: &Map<String, Value>) -> Why {
     let text = |name: &str| details.get(name).and_then(Value::as_str);
@@ -240,17 +262,8 @@ fn read(code: &str, details: &Map<String, Value>) -> Why {
             .and_then(Value::as_u64)
             .and_then(|status| u16::try_from(status).ok())
     };
-    if code == BLOCKED.name {
-        return details
-            .get("cause")
-            .and_then(|cause| serde_json::from_value(cause.clone()).ok())
-            .map_or(Why::Other, Why::Blocked);
-    }
-    if code == CHALLENGE_UNSOLVED.name {
-        return details
-            .get("block_cause")
-            .and_then(|cause| serde_json::from_value(cause.clone()).ok())
-            .map_or(Why::Other, Why::Blocked);
+    if let Some(block) = reported_block(code, details) {
+        return block.cause.map_or(Why::Other, Why::Blocked);
     }
     if code == RESPONSE_UNAVAILABLE.name {
         return Why::Unavailable(status());

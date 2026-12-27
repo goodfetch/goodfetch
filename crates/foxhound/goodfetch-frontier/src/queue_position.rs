@@ -29,13 +29,26 @@ macro_rules! queue_columns {
           OR EXISTS (SELECT 1 FROM syndication_sources WHERE work_item = w.id))"
     };
     () => {
-        concat!(
-            "w.priority, w.position, w.forefront IS NOT NULL, ",
-            $crate::queue_position::queue_columns!(source)
-        )
+        $crate::queue_position::queue_columns!($crate::queue_position::queue_columns!(source))
+    };
+    ($source:expr) => {
+        concat!("w.priority, w.position, w.forefront IS NOT NULL, ", $source)
     };
 }
 pub(crate) use queue_columns;
+
+macro_rules! ranked {
+    ($from:expr) => {
+        concat!(
+            "SELECT w.id, w.domain_key, w.priority, w.position, w.forefront,
+                    row_number() OVER (
+                        PARTITION BY w.domain_key ORDER BY w.forefront DESC, w.priority DESC, w.position
+                    ) AS rank",
+            $from,
+            " AND w.domain_key IS NOT NULL"
+        )
+    };
+}
 
 impl QueuePosition {
     /// Where this row competes within its lane.
@@ -146,12 +159,9 @@ pub fn waiting(
             .prepare_cached(concat!(
                 "SELECT w.id, w.domain_key, ",
                 queue_columns!(),
-                " FROM (
-                     SELECT id, domain_key, priority, position, forefront, row_number() OVER (
-                         PARTITION BY domain_key ORDER BY forefront DESC, priority DESC, position
-                     ) AS rank
-                     FROM work_items WHERE status = 'pending' AND domain_key IS NOT NULL
-                 ) w WHERE w.rank <= ?1 ORDER BY w.position",
+                " FROM (",
+                ranked!(" FROM work_items w WHERE w.status = 'pending'"),
+                ") w WHERE w.rank <= ?1 ORDER BY w.position",
             ))?
             .query_map([limit], waiting_from_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?,
@@ -183,6 +193,7 @@ fn complete_lanes(
         counts.entry(&item.key).or_default()[usize::from(item.lane == LANE_SOURCE)] += 1;
     }
     let mut more = Vec::new();
+    let mut offsets = BTreeMap::new();
     for (key, [pages, sources]) in counts {
         if pages + sources < bound {
             continue;
@@ -190,7 +201,7 @@ fn complete_lanes(
         if sources > 0 {
             let mut query = connection.prepare_cached(concat!(
                 "SELECT w.id, w.domain_key, ",
-                queue_columns!(),
+                queue_columns!("0"),
                 " FROM work_items w WHERE w.status = 'pending' AND w.domain_key = ?1 AND NOT ",
                 queue_columns!(source),
                 " ORDER BY w.forefront DESC, w.priority DESC, w.position LIMIT ?2 OFFSET ?3",
@@ -200,24 +211,66 @@ fn complete_lanes(
             }
         }
         if pages > 0 {
-            // Drive the join from registrations so a rare source never
-            // requires walking the domain's entire backlog of pages.
-            let mut query = connection.prepare_cached(concat!(
-                "SELECT w.id, w.domain_key, ",
-                queue_columns!(),
-                " FROM (
-                     SELECT work_item FROM sitemaps
-                     UNION ALL
-                     SELECT f.work_item FROM syndication_sources f
-                     WHERE NOT EXISTS (SELECT 1 FROM sitemaps WHERE work_item = f.work_item)
-                 ) s CROSS JOIN work_items w ON w.id = s.work_item
-                 WHERE w.status = 'pending' AND w.domain_key = ?1
-                 ORDER BY w.forefront DESC, w.priority DESC, w.position LIMIT ?2 OFFSET ?3",
-            ))?;
-            for item in query.query_map((key, pages, sources), waiting_from_row)? {
-                more.push(item?);
-            }
+            offsets.insert(key, sources);
         }
     }
+    complete_sources(connection, &offsets, bound, &mut more)?;
     Ok(more)
+}
+
+/// Drive the read from the registrations. A rare source may follow any
+/// number of higher-priority pages. A source in both tables waits only once.
+macro_rules! registered_sources {
+    () => {
+        " FROM (
+             SELECT work_item FROM sitemaps
+             UNION ALL
+             SELECT f.work_item FROM syndication_sources f
+             WHERE NOT EXISTS (SELECT 1 FROM sitemaps WHERE work_item = f.work_item)
+         ) s CROSS JOIN work_items w ON w.id = s.work_item
+         WHERE w.status = 'pending'"
+    };
+}
+
+fn complete_sources(
+    connection: &Connection,
+    offsets: &BTreeMap<&str, i64>,
+    bound: i64,
+    more: &mut Vec<Waiting>,
+) -> rusqlite::Result<()> {
+    let Some((&key, &offset)) = offsets.first_key_value() else {
+        return Ok(());
+    };
+    if offsets.len() == 1 {
+        let mut query = connection.prepare_cached(concat!(
+            "SELECT w.id, w.domain_key, ",
+            queue_columns!("1"),
+            registered_sources!(),
+            " AND w.domain_key = ?1
+              ORDER BY w.forefront DESC, w.priority DESC, w.position LIMIT ?2 OFFSET ?3",
+        ))?;
+        for item in query.query_map((key, bound - offset, offset), waiting_from_row)? {
+            more.push(item?);
+        }
+        return Ok(());
+    }
+
+    // Opening a Run can fill thousands of domains. Rank the registrations
+    // once across all of them, returning at most one prefix per domain.
+    let mut query = connection.prepare_cached(concat!(
+        "SELECT w.id, w.domain_key, ",
+        queue_columns!("1"),
+        ", w.rank FROM (",
+        ranked!(registered_sources!()),
+        ") w WHERE w.rank <= ?1",
+    ))?;
+    let mut rows = query.query([bound])?;
+    while let Some(row) = rows.next()? {
+        let key: String = row.get(1)?;
+        let rank: i64 = row.get(6)?;
+        if offsets.get(key.as_str()).is_some_and(|&seen| rank > seen) {
+            more.push(QueuePosition::read(row, 2)?.waiting(row.get(0)?, key, LANE_SOURCE));
+        }
+    }
+    Ok(())
 }

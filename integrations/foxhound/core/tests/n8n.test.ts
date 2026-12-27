@@ -10,11 +10,14 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseRpcError, type ExportFormat } from "@goodfetch/foxhound-integrations-core";
 import {
+  callFoxhoundRpc,
+  fixForFoxhoundError,
   GoodfetchFoxhound,
   GoodfetchFoxhoundApi,
   GoodfetchFoxhoundNewRecordsTrigger,
   GoodfetchFoxhoundTrigger,
   mapCatalogErrorToN8n,
+  parseCredentials,
   parseRpcErrorResponse,
   rangePageParams,
   readFoxhoundErrorMetadata,
@@ -544,6 +547,71 @@ describe("@goodfetch/n8n-nodes-foxhound", () => {
       const nextRange = makeDelivery(2, "r_resume_1/hooks/products/11-20", 11, 20);
       const secondFire = await trigger.webhook.call(makeCtx(nextRange, { signingSecret: secret }));
       expect(secondFire.workflowData?.[0]?.[0]?.json["from"]).toBe(11);
+    },
+  );
+
+  test(
+    "binds Foxhound product headers, fallback node, and product-specific error messages",
+    { tags: ["hermetic", "story:11-1139"] },
+    async () => {
+      expect(fixForFoxhoundError("unauthorized", "refused")).toBe(
+        "Verify the Foxhound Daemon HTTP listener Bearer token in your n8n credentials.",
+      );
+      expect(fixForFoxhoundError("protocol_version_unsupported", "unavailable")).toBe(
+        "Upgrade `@goodfetch/n8n-nodes-foxhound` or the Foxhound Daemon so their protocol versions match.",
+      );
+
+      let credErr: unknown;
+      try {
+        parseCredentials({ baseUrl: "   " });
+      } catch (error) {
+        credErr = error;
+      }
+      expect(credErr).toBeInstanceOf(NodeOperationError);
+      expect(credErr).toMatchObject({ node: { id: "goodfetch-foxhound" } });
+      expect(readFoxhoundErrorMetadata(credErr)).toMatchObject({
+        code: "invalid_credentials",
+        group: "program",
+        fix: "Set Base URL in your Goodfetch Foxhound API credentials (for example http://127.0.0.1:7801).",
+      });
+
+      const statusErr = parseRpcErrorResponse("bad gateway", 502, TEST_NODE);
+      expect(statusErr.message).toContain("Foxhound Daemon HTTP listener returned status 502");
+      expect(readFoxhoundErrorMetadata(statusErr)).toMatchObject({
+        code: "unavailable",
+        group: "unavailable",
+        httpCode: "502",
+      });
+
+      let seenHeaders: IDataObject | undefined;
+      let badResultErr: unknown;
+      try {
+        await callFoxhoundRpc({
+          helpers: {
+            httpRequest: async (req) => {
+              seenHeaders = req.headers;
+              return { statusCode: 200, body: { jsonrpc: "2.0", id: 1, result: "not-an-object" } };
+            },
+          },
+          credentials: { baseUrl: "http://127.0.0.1:7801", token: "tok", protocolVersion: "0.1" },
+          method: "run.progress",
+          params: { run_id: "r_1" },
+          node: TEST_NODE,
+        });
+      } catch (error) {
+        badResultErr = error;
+      }
+      expect(seenHeaders?.["Goodfetch-Product"]).toBe("foxhound");
+      expect(seenHeaders?.["Goodfetch-Form"]).toBe("catalog");
+      expect(badResultErr).toBeInstanceOf(NodeOperationError);
+      expect(badResultErr instanceof Error ? badResultErr.message : "").toContain(
+        "Foxhound Daemon HTTP listener returned a non-object JSON-RPC result",
+      );
+      expect(readFoxhoundErrorMetadata(badResultErr)).toMatchObject({
+        code: "engine_output_invalid",
+        group: "internal",
+        httpCode: "200",
+      });
     },
   );
 });

@@ -20,6 +20,13 @@ import {
   recordsAnswer as readRecordsAnswer,
   type RecordRange,
 } from "./generated/records.ts";
+import {
+  createN8nRpc,
+  isRecord as isN8nRecord,
+  DEFAULT_PROTOCOL_VERSION,
+  RPC_PATH,
+  readStringParam,
+} from "./generated/rpc.ts";
 
 export {
   MAX_RECORDS_PER_ANSWER,
@@ -31,21 +38,10 @@ export {
 
 export const FOXHOUND_PRODUCT = "foxhound" as const;
 export const FOXHOUND_FORM = "catalog" as const;
-export const DEFAULT_PROTOCOL_VERSION = "0.1" as const;
-export const RPC_PATH = "/v1/rpc" as const;
+export { DEFAULT_PROTOCOL_VERSION, RPC_PATH, readStringParam };
 
 export { normalizeGroup, type FoxhoundErrorGroup };
 export { verifyStandardWebhookSignature } from "./generated/standard-webhook.ts";
-
-const GROUP_FIX_GUIDANCE: Readonly<Record<FoxhoundErrorGroup, string>> = {
-  program: "Check the n8n node parameters, JSON inputs, or settings and try again.",
-  refused: "Check the Foxhound Daemon policy, limits, token, or approval rules before retrying.",
-  page: "Inspect the Run trace and adjust the Recipe, selector, wait, or access mode.",
-  model: "Check the Model provider configuration or switch to another model.",
-  deadline_exceeded: "Increase the timeout or wait budget and try again.",
-  unavailable: "Check that the Foxhound Daemon and network dependencies are reachable and retry.",
-  internal: "Inspect the Foxhound Daemon logs and report the internal error if it persists.",
-};
 
 export interface FoxhoundCredentials {
   readonly baseUrl: string;
@@ -83,39 +79,30 @@ const FALLBACK_NODE: INode = {
   parameters: {},
 };
 
-const ERROR_METADATA = new WeakMap<Error, N8nFoxhoundErrorMetadata>();
+const foxhoundRpc = createN8nRpc({
+  product: FOXHOUND_PRODUCT,
+  form: FOXHOUND_FORM,
+  productName: "Foxhound",
+  packageName: "@goodfetch/n8n-nodes-foxhound",
+  fallbackNode: FALLBACK_NODE,
+  NodeOperationError,
+  normalizeGroup,
+  rpcErrorIdentity,
+});
 
 export function readFoxhoundErrorMetadata(error: unknown): N8nFoxhoundErrorMetadata | undefined {
-  return error instanceof Error ? ERROR_METADATA.get(error) : undefined;
+  return foxhoundRpc.readErrorMetadata(error);
 }
 
 export function createFoxhoundNodeError(
   info: N8nFoxhoundErrorInfo,
   node?: INode,
 ): NodeOperationError {
-  const err = new NodeOperationError(
-    node ?? FALLBACK_NODE,
-    `[${info.code}] (${info.group}) ${info.message} Fix: ${info.fix}`,
-    {
-      description: `code=${info.code} group=${info.group} fix=${info.fix}`,
-    },
-  );
-  ERROR_METADATA.set(err, {
-    code: info.code,
-    group: info.group,
-    fix: info.fix,
-    httpCode: info.httpStatus === undefined ? undefined : String(info.httpStatus),
-    details: info.details,
-  });
-  return err;
+  return foxhoundRpc.createNodeError(info, node);
 }
 
 export function isRecord(value: unknown): value is IDataObject {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-export function readStringParam(raw: unknown, fallback = ""): string {
-  return typeof raw === "string" ? raw : fallback;
+  return isN8nRecord(value);
 }
 
 export function fixForFoxhoundError(
@@ -123,25 +110,7 @@ export function fixForFoxhoundError(
   group: FoxhoundErrorGroup,
   message?: string,
 ): string {
-  if (code === "unauthorized" || code === "token_invalid") {
-    return "Verify the Foxhound Daemon HTTP listener Bearer token in your n8n credentials.";
-  }
-  if (code === "protocol_version_unsupported") {
-    return "Upgrade `@goodfetch/n8n-nodes-foxhound` or the Foxhound Daemon so their protocol versions match.";
-  }
-  if (code === "cdp_url_not_allowed") {
-    return "Remove the loopback cdp_url; n8n nodes act for a model and cannot attach to local browsers.";
-  }
-  if (code === "setting_locked") {
-    return "Remove locked settings (model keys, Secret bindings, prices) from the n8n node parameters.";
-  }
-  if (code === "egress_refused") {
-    return "Use a publicly reachable webhook or target URL allowed by the Daemon's egress policy.";
-  }
-  if (message !== undefined && message.trim().length > 0) {
-    return `${GROUP_FIX_GUIDANCE[group]} (${code}: ${message.trim()})`;
-  }
-  return GROUP_FIX_GUIDANCE[group];
+  return foxhoundRpc.fixForError(code, group, message);
 }
 
 export function mapCatalogErrorToN8n(
@@ -152,46 +121,11 @@ export function mapCatalogErrorToN8n(
   },
   node?: INode,
 ): NodeOperationError {
-  const group = normalizeGroup(entry.group);
-  const message =
-    entry.description !== undefined && entry.description.trim().length > 0
-      ? entry.description.trim()
-      : entry.code;
-  return createFoxhoundNodeError(
-    {
-      code: entry.code,
-      group,
-      fix: fixForFoxhoundError(entry.code, group, entry.description),
-      message,
-    },
-    node,
-  );
+  return foxhoundRpc.mapCatalogErrorToN8n(entry, node);
 }
 
 export function parseCredentials(raw: IDataObject, node?: INode): FoxhoundCredentials {
-  const rawBaseUrl = typeof raw["baseUrl"] === "string" ? raw["baseUrl"].trim() : "";
-  const rawToken = typeof raw["token"] === "string" ? raw["token"] : "";
-  const rawProtocol =
-    typeof raw["protocolVersion"] === "string" && raw["protocolVersion"].trim().length > 0
-      ? raw["protocolVersion"].trim()
-      : DEFAULT_PROTOCOL_VERSION;
-
-  if (rawBaseUrl.length === 0) {
-    throw createFoxhoundNodeError(
-      {
-        code: "invalid_credentials",
-        group: "program",
-        fix: "Set Base URL in your Goodfetch Foxhound API credentials (for example http://127.0.0.1:7801).",
-        message: "Goodfetch Foxhound API credentials require a non-empty Base URL.",
-      },
-      node,
-    );
-  }
-  return {
-    baseUrl: rawBaseUrl.replace(/\/+$/, ""),
-    token: rawToken,
-    protocolVersion: rawProtocol,
-  };
+  return foxhoundRpc.parseCredentials(raw, node);
 }
 
 export function parseJsonObjectParam(
@@ -199,42 +133,7 @@ export function parseJsonObjectParam(
   fieldName: string,
   node?: INode,
 ): IDataObject | undefined {
-  if (raw === undefined || raw === null || raw === "") {
-    return undefined;
-  }
-  let parsed: unknown = raw;
-  if (typeof raw === "string") {
-    const trimmed = raw.trim();
-    if (trimmed.length === 0) {
-      return undefined;
-    }
-    try {
-      parsed = JSON.parse(trimmed);
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      throw createFoxhoundNodeError(
-        {
-          code: "invalid_json_parameter",
-          group: "program",
-          fix: `Provide a valid JSON object for ${fieldName}.`,
-          message: `Invalid JSON in ${fieldName}: ${detail}`,
-        },
-        node,
-      );
-    }
-  }
-  if (!isRecord(parsed)) {
-    throw createFoxhoundNodeError(
-      {
-        code: "invalid_json_parameter",
-        group: "program",
-        fix: `Provide a JSON object (not an array or primitive) for ${fieldName}.`,
-        message: `${fieldName} must be a JSON object.`,
-      },
-      node,
-    );
-  }
-  return parsed;
+  return foxhoundRpc.parseJsonObjectParam(raw, fieldName, node);
 }
 
 export function parseJsonStringArrayParam(
@@ -242,42 +141,7 @@ export function parseJsonStringArrayParam(
   fieldName: string,
   node?: INode,
 ): string[] | undefined {
-  if (raw === undefined || raw === null) {
-    return undefined;
-  }
-  let parsed: unknown = raw;
-  if (typeof raw === "string") {
-    const trimmed = raw.trim();
-    if (trimmed.length === 0) {
-      return undefined;
-    }
-    try {
-      parsed = JSON.parse(trimmed);
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      throw createFoxhoundNodeError(
-        {
-          code: "invalid_json_parameter",
-          group: "program",
-          fix: `Provide a valid JSON array of strings for ${fieldName}.`,
-          message: `Invalid JSON in ${fieldName}: ${detail}`,
-        },
-        node,
-      );
-    }
-  }
-  if (!Array.isArray(parsed) || !parsed.every((item): item is string => typeof item === "string")) {
-    throw createFoxhoundNodeError(
-      {
-        code: "invalid_json_parameter",
-        group: "program",
-        fix: `Provide a JSON array of strings for ${fieldName}.`,
-        message: `${fieldName} must be a JSON array of strings.`,
-      },
-      node,
-    );
-  }
-  return [...parsed];
+  return foxhoundRpc.parseJsonStringArrayParam(raw, fieldName, node);
 }
 
 export function rangePageParams(
@@ -311,131 +175,15 @@ export function parseRpcErrorResponse(
   httpStatus: number,
   node?: INode,
 ): NodeOperationError {
-  let parsedBody: unknown = body;
-  if (typeof body === "string" && body.trim().length > 0) {
-    try {
-      parsedBody = JSON.parse(body);
-    } catch {
-      parsedBody = null;
-    }
-  }
-
-  if (isRecord(parsedBody) && isRecord(parsedBody["error"])) {
-    const rpcErr = parsedBody["error"];
-    const data = isRecord(rpcErr["data"]) ? rpcErr["data"] : undefined;
-    const { code: rawCode, group } = rpcErrorIdentity(rpcErr["code"], data, httpStatus);
-    const message =
-      typeof rpcErr["message"] === "string" ? rpcErr["message"] : `HTTP ${httpStatus} RPC error`;
-    const explicitFix =
-      typeof data?.["fix"] === "string" && data["fix"].trim().length > 0
-        ? data["fix"]
-        : fixForFoxhoundError(rawCode, group, message);
-    const details = isRecord(data?.["details"]) ? data["details"] : data;
-    return createFoxhoundNodeError(
-      {
-        code: rawCode,
-        group,
-        fix: explicitFix,
-        message,
-        httpStatus,
-        details,
-      },
-      node,
-    );
-  }
-
-  const code = httpStatus === 401 || httpStatus === 403 ? "unauthorized" : "unavailable";
-  const group: FoxhoundErrorGroup =
-    httpStatus === 401 || httpStatus === 403 ? "refused" : "unavailable";
-  const message = `Foxhound Daemon HTTP listener returned status ${httpStatus}`;
-  return createFoxhoundNodeError(
-    {
-      code,
-      group,
-      fix: fixForFoxhoundError(code, group, message),
-      message,
-      httpStatus,
-    },
-    node,
-  );
+  return foxhoundRpc.parseRpcErrorResponse(body, httpStatus, node);
 }
 
-export async function callFoxhoundRpc(options: {
+export function callFoxhoundRpc(options: {
   readonly helpers: FoxhoundHttpHelper;
   readonly credentials: FoxhoundCredentials;
   readonly method: string;
   readonly params: IDataObject;
   readonly node?: INode | undefined;
 }): Promise<IDataObject> {
-  const rpcUrl = options.credentials.baseUrl.endsWith(RPC_PATH)
-    ? options.credentials.baseUrl
-    : `${options.credentials.baseUrl}${RPC_PATH}`;
-
-  let rawResponse: unknown;
-  try {
-    rawResponse = await options.helpers.httpRequest({
-      method: "POST",
-      url: rpcUrl,
-      headers: {
-        Authorization: `Bearer ${options.credentials.token}`,
-        "Content-Type": "application/json",
-        "Goodfetch-Protocol": options.credentials.protocolVersion,
-        "Goodfetch-Product": FOXHOUND_PRODUCT,
-        "Goodfetch-Form": FOXHOUND_FORM,
-      },
-      body: {
-        jsonrpc: "2.0",
-        id: 1,
-        method: options.method,
-        params: options.params,
-      },
-      json: true,
-      returnFullResponse: true,
-      ignoreHttpStatusErrors: true,
-    });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw createFoxhoundNodeError(
-      {
-        code: "daemon_unreachable",
-        group: "unavailable",
-        fix: fixForFoxhoundError("daemon_unreachable", "unavailable", message),
-        message,
-      },
-      options.node,
-    );
-  }
-
-  let statusCode = 200;
-  let body: unknown = rawResponse;
-  if (isRecord(rawResponse) && typeof rawResponse["statusCode"] === "number") {
-    statusCode = rawResponse["statusCode"];
-    body = rawResponse["body"];
-  }
-  if (typeof body === "string" && body.trim().length > 0) {
-    try {
-      body = JSON.parse(body);
-    } catch {
-      // Leave raw string so parseRpcErrorResponse reports status/error.
-    }
-  }
-
-  if (statusCode < 200 || statusCode >= 300 || (isRecord(body) && body["error"] !== undefined)) {
-    throw parseRpcErrorResponse(body, statusCode, options.node);
-  }
-
-  if (!isRecord(body) || !isRecord(body["result"])) {
-    throw createFoxhoundNodeError(
-      {
-        code: "engine_output_invalid",
-        group: "internal",
-        fix: fixForFoxhoundError("engine_output_invalid", "internal"),
-        message: "Foxhound Daemon HTTP listener returned a non-object JSON-RPC result",
-        httpStatus: statusCode,
-      },
-      options.node,
-    );
-  }
-
-  return body["result"];
+  return foxhoundRpc.callRpc(options);
 }

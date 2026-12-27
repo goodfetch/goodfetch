@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use goodfetch_engine::run_state::RunStateTables;
+use goodfetch_engine::sqlite_store::has_column;
 use goodfetch_protocol::foxhound::session_pool::ProxyTier;
 use rusqlite::Connection;
 
@@ -152,12 +153,7 @@ pub(crate) struct Stored {
 /// The run file's, and [`PREDATES_CLIENTS`] when its pool table was made
 /// before Sessions kept their client: no reader of that shape exists.
 pub(crate) fn read(connection: &Connection) -> rusqlite::Result<Stored> {
-    let keeps_clients = connection
-        .prepare_cached(
-            "SELECT count(*) FROM pragma_table_info('pool_sessions') WHERE name = 'sends_from'",
-        )?
-        .query_row([], |row| row.get::<_, i64>(0))?;
-    if keeps_clients == 0 {
+    if !has_column(connection, "pool_sessions", "sends_from")? {
         return Err(rusqlite::Error::SqliteFailure(
             rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
             Some(PREDATES_CLIENTS.to_owned()),

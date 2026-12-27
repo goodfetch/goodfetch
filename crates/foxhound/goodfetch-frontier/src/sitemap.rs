@@ -43,6 +43,7 @@ use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::egress::{Policy, RequestKind, judge_url};
 use goodfetch_engine::response_limits::{BodyFailure, Decoding, GZIP_MAGIC, LimitExceeded, Limits};
 use goodfetch_engine::run_state::RunStateTables;
+use goodfetch_engine::sqlite_store::has_table;
 use goodfetch_protocol::foxhound::crawl::SitemapSeed;
 use goodfetch_protocol::foxhound::frontier::{Enqueued, NotAddedReason};
 use goodfetch_protocol::foxhound::outcomes::{Ending, SkipReason};
@@ -1566,12 +1567,7 @@ pub(crate) fn reason_name(reason: &NotAddedReason) -> String {
 ///
 /// When the run file cannot be read.
 pub fn reports(connection: &Connection) -> rusqlite::Result<Vec<SitemapReport>> {
-    let has_sitemaps = connection
-        .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sitemaps'")
-        .and_then(|mut cached| cached.query_row([], |_| Ok(())))
-        .optional()?
-        .is_some();
-    if !has_sitemaps {
+    if !has_table(connection, "sitemaps")? {
         return Ok(Vec::new());
     }
     let count = |count: i64| u64::try_from(count).unwrap_or_default();

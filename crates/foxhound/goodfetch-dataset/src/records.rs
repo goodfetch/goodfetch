@@ -24,6 +24,7 @@ use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::StoredTime;
 use goodfetch_engine::mask::{Masks, Scope};
 use goodfetch_engine::runs::{RunError, RunReader};
+use goodfetch_engine::sqlite_store::has_table;
 use goodfetch_protocol::foxhound::crawl::PushedRecord;
 use goodfetch_protocol::foxhound::dataset::{DatasetRecord, RecordData};
 use goodfetch_protocol::foxhound::outcomes::DatasetRecords;
@@ -470,12 +471,7 @@ pub fn commit(
 ///
 /// The run file's, when the index cannot be inspected or warmed.
 pub fn warm_search_index(connection: &Connection) -> rusqlite::Result<()> {
-    let has_index = connection
-        .prepare_cached(
-            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'record_search_idx'",
-        )?
-        .exists([])?;
-    if !has_index {
+    if !has_table(connection, "record_search_idx")? {
         return Ok(());
     }
     let populated = connection

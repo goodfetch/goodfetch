@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use goodfetch_engine::CallError;
+use goodfetch_engine::sqlite_store::has_table;
 use goodfetch_protocol::page::SessionId;
 use goodfetch_protocol::page::session::{
     SESSION_PERSISTENCE_FAILED, SessionPersistenceFailedDetails, SessionPersistenceStage,
@@ -108,13 +109,7 @@ pub(crate) fn upsert_recovery_report(
 pub(crate) fn load_persisted_reports(
     connection: &rusqlite::Connection,
 ) -> rusqlite::Result<BTreeMap<SessionId, SessionRecoveryReport>> {
-    let table_exists: bool = connection
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master \
-             WHERE type = 'table' AND name = 'page_session_recovery')",
-        )?
-        .query_row([], |row| row.get(0))?;
-    if !table_exists {
+    if !has_table(connection, "page_session_recovery")? {
         return Ok(BTreeMap::new());
     }
     let mut stmt = connection

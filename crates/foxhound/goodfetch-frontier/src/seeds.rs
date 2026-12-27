@@ -7,9 +7,10 @@
 use goodfetch_engine::run::run_error;
 use goodfetch_engine::run_state::RunStateTables;
 use goodfetch_engine::runs::RunError;
+use goodfetch_engine::sqlite_store::has_table;
 use goodfetch_engine::{CallContext, CallError, Handler};
 use goodfetch_protocol::foxhound::frontier::{Enqueued, RUN_SEEDS, RunSeeds, RunSeedsParams};
-use rusqlite::{Connection, OptionalExtension as _};
+use rusqlite::Connection;
 
 /// The table of a crawl's seeds' answers, by the seed's position from 1.
 pub(crate) const TABLES: RunStateTables = RunStateTables {
@@ -55,12 +56,7 @@ async fn seeds(params: RunSeedsParams, context: CallContext) -> Result<RunSeeds,
 ///
 /// When the run file cannot be read, or a recorded seed answer no longer decodes.
 pub fn read(connection: &Connection) -> rusqlite::Result<Vec<Enqueued>> {
-    let has_seeds = connection
-        .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'seeds'")
-        .and_then(|mut cached| cached.query_row([], |_| Ok(())))
-        .optional()?
-        .is_some();
-    if !has_seeds {
+    if !has_table(connection, "seeds")? {
         return Ok(Vec::new());
     }
     answers(connection)

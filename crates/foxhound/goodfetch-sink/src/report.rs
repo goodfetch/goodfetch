@@ -7,13 +7,14 @@ use goodfetch_engine::clock;
 use goodfetch_engine::mask::{Masks, Scope};
 use goodfetch_engine::run_state::{RunStateTables, run_row};
 use goodfetch_engine::runs::{ExplainPart, ReportPart};
+use goodfetch_engine::sqlite_store::has_table;
 use goodfetch_protocol::foxhound::report::{SinkReport, SinkStatus};
 use goodfetch_protocol::run::{RunKind, RunReport};
 use goodfetch_protocol::settings::SettingsExplanation;
 use rusqlite::{Connection, OptionalExtension as _};
 
 use crate::contract::GuaranteeClass;
-use crate::dead_letters::{self, has_table};
+use crate::dead_letters;
 use crate::schedule::PauseReason;
 pub use crate::schedule::{SinkNotification, SinkNotificationEvent};
 

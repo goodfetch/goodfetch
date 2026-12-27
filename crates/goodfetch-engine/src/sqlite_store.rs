@@ -474,6 +474,29 @@ pub fn no_checkpoint_on_close(connection: &Connection) -> rusqlite::Result<()> {
         .map(drop)
 }
 
+/// Whether the file contains a table with this exact name. A view or a
+/// temporary table cannot satisfy a stored format's requirements.
+///
+/// # Errors
+///
+/// SQLite's error when the catalog cannot be read.
+pub fn has_table(connection: &Connection, name: &str) -> rusqlite::Result<bool> {
+    connection
+        .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1")?
+        .exists([name])
+}
+
+/// Whether `table` exposes a column with this exact name in `table_info`.
+///
+/// # Errors
+///
+/// SQLite's error when the table definition cannot be read.
+pub fn has_column(connection: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    connection
+        .prepare_cached("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?
+        .exists([table, column])
+}
+
 /// Runs `statement`, which binds nothing, through `connection`'s statement
 /// cache: a writer's transactions and savepoints prepare once per
 /// connection, not once per group, job or entry, as rusqlite's own

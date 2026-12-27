@@ -20,6 +20,7 @@
 use std::collections::BTreeMap;
 
 use goodfetch_engine::run_state::RunStateTables;
+use goodfetch_engine::sqlite_store::has_table;
 use goodfetch_protocol::foxhound::continuous::{
     LASTMOD_TRUST_DEFAULT_MIN_CLAIMS, LASTMOD_TRUST_DEFAULT_MIN_PRECISION,
     LASTMOD_TRUST_DEFAULT_WINDOW, RevisitPolicy,
@@ -410,14 +411,7 @@ pub struct TrustSummary {
 ///
 /// Returns SQLite errors from reading `host_lastmod_trust`.
 pub fn summary(connection: &Connection) -> rusqlite::Result<TrustSummary> {
-    let has_table = connection
-        .prepare_cached(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'host_lastmod_trust'",
-        )?
-        .query_row([], |_| Ok(()))
-        .optional()?
-        .is_some();
-    if !has_table {
+    if !has_table(connection, "host_lastmod_trust")? {
         return Ok(TrustSummary::default());
     }
     let mut statement = connection.prepare_cached(

@@ -19,6 +19,7 @@ use goodfetch_crawl::partition::{
     ADOPTED_DOMAIN_STATE_AREA, ARCHIVED_DOMAIN_STATE_AREA, DomainHandoffSnapshot, HandoffSource,
     PARTITION_SENTINEL_DOMAIN_KEY, distinct_handoff_visited_domains, read_domain_handoff_snapshot,
 };
+use goodfetch_engine::sqlite_store::has_table;
 use goodfetch_engine::{
     AdoptHookOutcome, AdoptPeerClient, CallError, RefetchStopped, RunAdoptHook,
 };
@@ -766,14 +767,6 @@ pub fn read_domain_state(
     Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
 }
 
-fn has_sqlite_table(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
-    Ok(conn
-        .prepare_cached("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")?
-        .query_row([table], |_| Ok(()))
-        .optional()?
-        .is_some())
-}
-
 /// Reads all distinct domain keys present in a Partition's run file
 /// (`work_items`, `partition_domain_state`, and transferred `visited` rows),
 /// recovering WAL-without-`-shm` via [`ended_source::with_offline_read`] and
@@ -896,7 +889,7 @@ fn read_kept_partition_in_txn(
     conn: &Connection,
     folder: &Path,
 ) -> Result<Option<KeptPartitionExport>, AdoptReadError> {
-    if !has_sqlite_table(conn, "partitioned_crawl_membership")? {
+    if !has_table(conn, "partitioned_crawl_membership")? {
         return Ok(None);
     }
     let Some((crawl_id, partition_index, saved_map)) = read_partition_membership(conn)? else {
@@ -966,7 +959,7 @@ fn read_kept_partition_in_txn(
         refetch_stops.remove(&adopted);
     }
 
-    let has_payloads = has_sqlite_table(conn, "payloads")?;
+    let has_payloads = has_table(conn, "payloads")?;
     let mut snapshots = Vec::with_capacity(domains.len());
     for domain_key in domains {
         snapshots.push(read_domain_handoff_snapshot(

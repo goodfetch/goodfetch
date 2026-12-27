@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use goodfetch_engine::run::run_error;
 use goodfetch_engine::runs::RunError;
 use goodfetch_engine::settings::Resolved;
+use goodfetch_engine::sqlite_store::has_table;
 use goodfetch_engine::{CallContext, CallError};
 use goodfetch_protocol::foxhound::crawl::{
     CODE_FREE_DATASET, CODE_FREE_LABEL, CrawlExtraction, CrawlStartParams, CrawlStarted,
@@ -180,7 +181,7 @@ fn read_outcome_and_record(
     connection: &Connection,
 ) -> rusqlite::Result<(Option<CrawlRequestOutcome>, Option<String>)> {
     let transaction = connection.unchecked_transaction()?;
-    let outcome = if table_exists(&transaction, "outcomes")? {
+    let outcome = if has_table(&transaction, "outcomes")? {
         let raw: Option<String> = transaction
             .prepare_cached("SELECT outcome FROM outcomes ORDER BY position DESC LIMIT 1")?
             .query_row([], |row| row.get(0))
@@ -198,7 +199,7 @@ fn read_outcome_and_record(
     } else {
         None
     };
-    let record_json = if table_exists(&transaction, "records")? {
+    let record_json = if has_table(&transaction, "records")? {
         transaction
             .prepare_cached(
                 "SELECT data FROM records WHERE dataset = ?1 ORDER BY number DESC LIMIT 1",
@@ -210,14 +211,6 @@ fn read_outcome_and_record(
     };
     transaction.finish()?;
     Ok((outcome, record_json))
-}
-
-fn table_exists(connection: &Connection, table: &str) -> rusqlite::Result<bool> {
-    Ok(connection
-        .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1")?
-        .query_row([table], |_| Ok(()))
-        .optional()?
-        .is_some())
 }
 
 /// Assembles [`CrawlReadResult`] from the single committed `pages` Record JSON

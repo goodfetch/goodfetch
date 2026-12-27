@@ -26,6 +26,7 @@ use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::egress::{Policy, RequestKind, judge_url};
 use goodfetch_engine::response_limits::Limits;
 use goodfetch_engine::run_state::RunStateTables;
+use goodfetch_engine::sqlite_store::has_table;
 use goodfetch_protocol::foxhound::crawl::SyndicationSeed;
 use goodfetch_protocol::foxhound::frontier::{Enqueued, NotAddedReason};
 use goodfetch_protocol::foxhound::outcomes::{Ending, SkipReason};
@@ -1157,14 +1158,7 @@ pub fn ended(connection: &Connection, id: &str, ending: &Ending) -> rusqlite::Re
 ///
 /// When the run file cannot be read.
 pub fn reports(connection: &Connection) -> rusqlite::Result<Vec<SourceReport>> {
-    let has_table = connection
-        .prepare_cached(
-            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'syndication_sources'",
-        )
-        .and_then(|mut cached| cached.query_row([], |_| Ok(())))
-        .optional()?
-        .is_some();
-    if !has_table {
+    if !has_table(connection, "syndication_sources")? {
         return Ok(Vec::new());
     }
     let count = |count: i64| u64::try_from(count).unwrap_or_default();

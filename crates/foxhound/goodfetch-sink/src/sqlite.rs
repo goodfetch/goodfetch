@@ -20,6 +20,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use goodfetch_engine::sqlite_store::has_table;
 use goodfetch_protocol::foxhound::sink::{SchemaContract, SinkSchema, WriteMode};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{
@@ -187,15 +188,7 @@ impl SqliteSink {
     /// the epoch above already-delivered rows and wipe them.
     #[must_use]
     pub fn current_epoch(&self, run_id: &str) -> Option<u64> {
-        let has_deliveries: bool = self
-            .connection
-            .prepare_cached(
-                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_goodfetch_deliveries')",
-            )
-            .ok()?
-            .query_row([], |row| row.get(0))
-            .ok()?;
-        if !has_deliveries {
+        if !has_table(&self.connection, "_goodfetch_deliveries").ok()? {
             return None;
         }
         let epoch: Option<i64> = self

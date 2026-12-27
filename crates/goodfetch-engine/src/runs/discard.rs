@@ -22,7 +22,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use goodfetch_protocol::run::RunId;
-use rusqlite::{Connection, OptionalExtension as _};
+use rusqlite::Connection;
 
 use super::RUN_FILE;
 use super::writer::{LOCK_FILE, retried, try_lock};
@@ -241,13 +241,7 @@ fn destroy_key(file: &Path, vfs: Option<&str>, installed: bool) -> Result<bool, 
     connection
         .pragma_update(None, "secure_delete", "ON")
         .map_err(failed)?;
-    let keyed = connection
-        .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'run_key'")
-        .and_then(|mut statement| statement.query_row([], |_| Ok(())))
-        .optional()
-        .map_err(failed)?
-        .is_some();
-    if keyed {
+    if sqlite_store::has_table(&connection, "run_key").map_err(failed)? {
         sqlite_store::run_cached(&connection, "DELETE FROM run_key").map_err(failed)?;
     }
     Ok(true)

@@ -15,6 +15,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use goodfetch_engine::retry_after::{self, RetryAfter};
 use goodfetch_engine::run_state::RunStateTables;
+use goodfetch_engine::sqlite_store::has_table;
 use goodfetch_protocol::foxhound::continuous::RevisitPolicy;
 use goodfetch_protocol::foxhound::report::{DomainFreshness, FreshnessReport};
 use rusqlite::{Connection, OptionalExtension as _, params};
@@ -703,12 +704,7 @@ pub fn never_visited_failed_by_error_code(
 ///
 /// Returns SQLite errors from probing the table.
 pub fn has_any(connection: &Connection) -> rusqlite::Result<bool> {
-    let has_table: bool = connection
-        .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'revisits'")
-        .and_then(|mut cached| cached.query_row([], |_| Ok(())))
-        .optional()?
-        .is_some();
-    if !has_table {
+    if !has_table(connection, "revisits")? {
         return Ok(false);
     }
     connection

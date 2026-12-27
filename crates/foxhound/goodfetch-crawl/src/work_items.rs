@@ -32,6 +32,7 @@ use goodfetch_dataset::{Checked, Committing, StagedRecords};
 use goodfetch_engine::admission::Waiting;
 use goodfetch_engine::mask::Masks;
 use goodfetch_engine::run_state::{BatchRows, BatchWriter, RunStateTables, run_row};
+use goodfetch_engine::sqlite_store::has_table;
 use goodfetch_frontier::payload;
 use goodfetch_frontier::trap_links;
 use goodfetch_frontier::{LANE_FIRST_VISIT, LANE_SOURCE, ParsedUrl, sitemap, syndication};
@@ -2134,15 +2135,6 @@ fn statuses_json(blocked: bool) -> String {
     serde_json::to_string(readmitted(blocked)).expect("invariant: names encode")
 }
 
-/// Whether `connection` has the crawl's `work_items` table.
-fn work_items_table_exists(connection: &Connection) -> rusqlite::Result<bool> {
-    Ok(connection
-        .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'work_items'")
-        .and_then(|mut cached| cached.query_row([], |_| Ok(())))
-        .optional()?
-        .is_some())
-}
-
 /// The Labels of the work items [`readmit`] would re-admit with `blocked`
 /// now, each once, in order. A sitemap's fetch, whose Label is the
 /// engine's empty one, is none of them.
@@ -2166,7 +2158,7 @@ pub(crate) fn readmitted_labels(
 /// in a run file no crawl wrote. Matches `run.failed_requests` by excluding
 /// source-only fetches that have no visible page outcome (spec #4752, #4846).
 pub(crate) fn readmittable(connection: &Connection, blocked: bool) -> rusqlite::Result<u64> {
-    if !work_items_table_exists(connection)? {
+    if !has_table(connection, "work_items")? {
         return Ok(0);
     }
     connection
@@ -2230,7 +2222,7 @@ pub(crate) fn filter_readmittable_ids(
     ids: &[String],
     blocked: bool,
 ) -> rusqlite::Result<Vec<String>> {
-    if ids.is_empty() || !work_items_table_exists(connection)? {
+    if ids.is_empty() || !has_table(connection, "work_items")? {
         return Ok(Vec::new());
     }
     let ids_json = serde_json::to_string(ids).expect("invariant: IDs encode");
@@ -2253,7 +2245,7 @@ pub(crate) fn readmitted_labels_for_ids(
     ids: &[String],
     blocked: bool,
 ) -> rusqlite::Result<Vec<String>> {
-    if ids.is_empty() || !work_items_table_exists(connection)? {
+    if ids.is_empty() || !has_table(connection, "work_items")? {
         return Ok(Vec::new());
     }
     let ids_json = serde_json::to_string(ids).expect("invariant: IDs encode");

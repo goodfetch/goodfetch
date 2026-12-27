@@ -13,9 +13,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
+use goodfetch_engine::sqlite_store::has_table;
 use goodfetch_protocol::foxhound::frontier::{HttpBody, HttpMethod};
 use goodfetch_protocol::run::LimitScope;
-use rusqlite::{Connection, OptionalExtension as _};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -59,14 +60,6 @@ pub const ARCHIVED_DOMAIN_STATE_AREA: &str = "__goodfetch_archived";
 /// Sentinel `partition_domain_state.domain_key` used for Partition-wide
 /// sentinel rows such as [`ARCHIVED_DOMAIN_STATE_AREA`].
 pub const PARTITION_SENTINEL_DOMAIN_KEY: &str = "__goodfetch_partition";
-
-fn has_sqlite_table(connection: &Connection, table: &str) -> rusqlite::Result<bool> {
-    Ok(connection
-        .prepare_cached("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")?
-        .query_row([table], |_| Ok(()))
-        .optional()?
-        .is_some())
-}
 
 fn has_work_items_fallback_columns(connection: &Connection) -> rusqlite::Result<bool> {
     let count: i64 = connection
@@ -298,7 +291,7 @@ struct OfflineFragments {
 impl OfflineFragments {
     fn read(connection: &Connection) -> rusqlite::Result<Self> {
         let mut fragments = Self::default();
-        if !has_sqlite_table(connection, "url_fragments")? {
+        if !has_table(connection, "url_fragments")? {
             return Ok(fragments);
         }
         let rows: Vec<(String, bool)> = connection
@@ -444,7 +437,7 @@ pub fn purge_seen_pending_work_items(
     keeps_fragment: Option<&dyn Fn(&str) -> bool>,
 ) -> rusqlite::Result<Vec<String>> {
     if seen_fingerprints.is_empty()
-        || (keeps_fragment.is_none() && !has_sqlite_table(connection, "work_items")?)
+        || (keeps_fragment.is_none() && !has_table(connection, "work_items")?)
     {
         return Ok(Vec::new());
     }
@@ -459,7 +452,7 @@ pub fn purge_seen_pending_work_items(
     for id in &purged_ids {
         del_visited.execute([id.as_str()])?;
     }
-    if keeps_fragment.is_some() || has_sqlite_table(connection, "payloads")? {
+    if keeps_fragment.is_some() || has_table(connection, "payloads")? {
         let mut del_payload =
             connection.prepare_cached("DELETE FROM payloads WHERE request = ?1")?;
         for id in &purged_ids {

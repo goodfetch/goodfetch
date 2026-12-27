@@ -10,12 +10,13 @@
 
 use goodfetch_engine::run::{run_error, through_owner};
 use goodfetch_engine::runs::{RunError, RunReader};
+use goodfetch_engine::sqlite_store::has_table;
 use goodfetch_engine::{CallContext, CallError, Handler};
 use goodfetch_protocol::foxhound::outcomes::{
     CrawlRequestOutcome, CrawlRequestOutcomes, FailedRequests, OUTCOMES_PAGE, OutcomeKind,
     OutcomesAfter, RUN_FAILED_REQUESTS, RUN_OUTCOMES, RunFailedRequestsParams, RunOutcomesParams,
 };
-use rusqlite::{Connection, OptionalExtension as _};
+use rusqlite::Connection;
 
 use crate::work_items;
 
@@ -136,19 +137,9 @@ async fn failed_requests(
     Ok(FailedRequests { requests })
 }
 
-/// Whether the run file holds a crawl's outcomes: a Run no crawl wrote has
-/// none.
-fn has_outcomes(connection: &Connection) -> rusqlite::Result<bool> {
-    Ok(connection
-        .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'outcomes'")
-        .and_then(|mut cached| cached.query_row([], |_| Ok(())))
-        .optional()?
-        .is_some())
-}
-
 /// The position of the last outcome committed, 0 before the first.
 fn last_position(connection: &Connection) -> rusqlite::Result<u64> {
-    if !has_outcomes(connection)? {
+    if !has_table(connection, "outcomes")? {
         return Ok(0);
     }
     connection
@@ -163,7 +154,7 @@ fn last_position(connection: &Connection) -> rusqlite::Result<u64> {
 /// The outcomes after `after` that `filter` takes, at most a page, in
 /// commit order, read in one transaction.
 fn page(connection: &Connection, after: u64, filter: &Filter) -> rusqlite::Result<Page> {
-    if !has_outcomes(connection)? {
+    if !has_table(connection, "outcomes")? {
         return Ok(Page {
             outcomes: Vec::new(),
             next: after,
@@ -210,7 +201,7 @@ fn latest_of_readmitted(
     connection: &Connection,
     blocked: bool,
 ) -> rusqlite::Result<Vec<CrawlRequestOutcome>> {
-    if !has_outcomes(connection)? {
+    if !has_table(connection, "outcomes")? {
         return Ok(Vec::new());
     }
     let statuses = serde_json::to_string(work_items::readmitted(blocked))

@@ -13,6 +13,7 @@ use goodfetch_engine::StoredTime;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_state::{RunState, RunStateError};
 use goodfetch_engine::settings::Resolved;
+use goodfetch_engine::sqlite_store::has_table;
 use goodfetch_protocol::foxhound::dataset::{DATASETS, read_dataset_settings};
 use rusqlite::Connection;
 
@@ -55,17 +56,10 @@ pub fn prune_expired(
     now: SystemTime,
 ) -> rusqlite::Result<u64> {
     let mut deleted = 0_u64;
-    let has_records: bool = connection
-        .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'records'")?
-        .exists([])?;
-    if !has_records {
+    if !has_table(connection, "records")? {
         return Ok(0);
     }
-    let has_search: bool = connection
-        .prepare_cached(
-            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'record_search'",
-        )?
-        .exists([])?;
+    let has_search = has_table(connection, "record_search")?;
     let mut secured = false;
     for (dataset, retention) in retentions {
         let Some(cutoff) = now.checked_sub(*retention) else {

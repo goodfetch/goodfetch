@@ -31,7 +31,7 @@ use goodfetch_protocol::run::{Completeness, Lifecycle, RunId, RunReport};
 use rusqlite::{Connection, OptionalExtension as _};
 use serde_json::Value;
 
-use super::{TransferredRefetchStop, has_sqlite_table};
+use super::TransferredRefetchStop;
 use crate::store::ArchivedPartition;
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -207,7 +207,7 @@ fn install_db_has_run_entry(
         Err(err) => return Err(err),
     };
     let query = in_cached_txn(&conn, "BEGIN DEFERRED", |conn| {
-        if !has_sqlite_table(conn, "files")? {
+        if !sqlite_store::has_table(conn, "files")? {
             return Ok(false);
         }
         Ok(conn
@@ -377,7 +377,7 @@ pub(crate) fn lookup_run_folder_in_index(per_major: &Path, run_id: &RunId) -> Op
         None,
         |conn| {
             in_cached_txn(conn, "BEGIN DEFERRED", |conn| {
-                if !has_sqlite_table(conn, "runs")? {
+                if !sqlite_store::has_table(conn, "runs")? {
                     return Ok(None);
                 }
                 conn.prepare_cached("SELECT location FROM runs WHERE run_id = ?1")?
@@ -607,7 +607,7 @@ pub(super) fn read_refetch_stops_offline(
         None,
         |conn| {
             in_cached_txn(conn, "BEGIN DEFERRED", |conn| {
-                if !has_sqlite_table(conn, "refetch_stops")? {
+                if !sqlite_store::has_table(conn, "refetch_stops")? {
                     return Ok(Vec::new());
                 }
                 let mut stmt = conn.prepare_cached(
@@ -711,20 +711,10 @@ pub(crate) fn delete_refetch_stops_atomic(
     })
 }
 
-fn has_sqlite_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
-    // Only called with static internal table names (`run`).
-    let sql = format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1");
-    Ok(conn
-        .prepare_cached(&sql)?
-        .query_row([column], |_| Ok(()))
-        .optional()?
-        .is_some())
-}
-
 fn read_offline_report(conn: &Connection) -> rusqlite::Result<Option<RunReport>> {
-    if !has_sqlite_table(conn, "run")?
-        || !has_sqlite_column(conn, "run", "report")?
-        || !has_sqlite_column(conn, "run", "ended_at")?
+    if !sqlite_store::has_table(conn, "run")?
+        || !sqlite_store::has_column(conn, "run", "report")?
+        || !sqlite_store::has_column(conn, "run", "ended_at")?
     {
         return Ok(None);
     }
@@ -778,7 +768,7 @@ fn read_committed_records_on_conn(
     dataset_names: &[String],
 ) -> rusqlite::Result<BTreeMap<String, Vec<DatasetRecord>>> {
     let mut by_name = BTreeMap::new();
-    if !has_sqlite_table(conn, "records")? {
+    if !sqlite_store::has_table(conn, "records")? {
         return Ok(by_name);
     }
     let names: Vec<String> = if dataset_names.is_empty() {
@@ -834,7 +824,7 @@ pub(crate) fn read_partition_dataset_records_page_offline(
         per_major,
         |conn| {
             in_cached_txn(conn, "BEGIN DEFERRED", |conn| {
-                if !has_sqlite_table(conn, "records")? {
+                if !sqlite_store::has_table(conn, "records")? {
                     return Ok((Vec::new(), false));
                 }
                 match limit {
@@ -913,10 +903,10 @@ pub(super) fn read_kept_partition_archive(
                     Some(parsed) => parsed.usage.clone(),
                     None => read_usage_from_connection(conn, Vec::new())?,
                 };
-                let datasets = if has_sqlite_table(conn, "datasets")?
-                    && has_sqlite_table(conn, "request_counts")?
-                    && has_sqlite_table(conn, "record_counts")?
-                    && has_sqlite_table(conn, "record_drop_counts")?
+                let datasets = if sqlite_store::has_table(conn, "datasets")?
+                    && sqlite_store::has_table(conn, "request_counts")?
+                    && sqlite_store::has_table(conn, "record_counts")?
+                    && sqlite_store::has_table(conn, "record_drop_counts")?
                 {
                     goodfetch_crawl::read_dataset_summaries(conn)?
                 } else {
@@ -971,7 +961,7 @@ pub(crate) fn install_ended_domain_snapshot(
         });
     }
     with_ended_run_write_txn(run_file, per_major, |conn| {
-        if has_sqlite_table(conn, "partition_domain_state")?
+        if sqlite_store::has_table(conn, "partition_domain_state")?
             && conn.prepare_cached(
                 "SELECT 1 FROM partition_domain_state WHERE domain_key = ?1 AND area IN (?2, ?3)",
             )?.exists((snapshot.domain_key.as_str(), HELD_INCOMING_DOMAIN_STATE_AREA, DRAINING_OUT_DOMAIN_STATE_AREA))?
@@ -994,7 +984,9 @@ pub(crate) fn install_ended_domain_snapshot(
                 stmt.execute((identity.as_str(), tag.as_str()))?;
             }
         }
-        if !snapshot.domain_state.is_empty() && has_sqlite_table(conn, "partition_domain_state")? {
+        if !snapshot.domain_state.is_empty()
+            && sqlite_store::has_table(conn, "partition_domain_state")?
+        {
             let mut stmt = conn.prepare_cached(
                 "INSERT INTO partition_domain_state (domain_key, area, state_json)
                  VALUES (?1, ?2, ?3)
@@ -1006,7 +998,9 @@ pub(crate) fn install_ended_domain_snapshot(
                 stmt.execute((snapshot.domain_key.as_str(), area.as_str(), encoded))?;
             }
         }
-        if !snapshot.useful_identities.is_empty() && has_sqlite_table(conn, "useful_documents")? {
+        if !snapshot.useful_identities.is_empty()
+            && sqlite_store::has_table(conn, "useful_documents")?
+        {
             let mut stmt = conn.prepare_cached(
                 "INSERT OR IGNORE INTO useful_documents (identity, recorded_at, domain_key)
                  VALUES (?1, 0, ?2)",
@@ -1066,7 +1060,7 @@ pub(super) fn mark_kept_partition_adopted(folder: &Path, run_id: &RunId, acked_d
     {
         let idx_outcome = open_read_write_no_create(&index_path, None).and_then(|conn| {
             in_cached_txn(&conn, "BEGIN IMMEDIATE", |conn| -> rusqlite::Result<()> {
-                if !has_sqlite_table(conn, "refetch_stops")? {
+                if !sqlite_store::has_table(conn, "refetch_stops")? {
                     return Ok(());
                 }
                 let mut stmt = conn.prepare_cached(
@@ -1097,7 +1091,7 @@ pub(super) fn mark_kept_partition_archived(folder: &Path) {
     let run_file = folder.join(RUN_FILE);
     let outcome = with_offline_write(&run_file, None, |conn| {
         in_cached_txn(conn, "BEGIN IMMEDIATE", |conn| -> rusqlite::Result<()> {
-            if !has_sqlite_table(conn, "partition_domain_state")? {
+            if !sqlite_store::has_table(conn, "partition_domain_state")? {
                 return Ok(());
             }
             conn.prepare_cached(

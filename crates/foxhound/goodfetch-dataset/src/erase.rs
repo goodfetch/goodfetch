@@ -17,6 +17,7 @@ use goodfetch_engine::durable;
 use goodfetch_engine::host_name;
 use goodfetch_engine::response_cache::{Clearing, ResponseCacheError};
 use goodfetch_engine::run::run_error;
+use goodfetch_engine::sqlite_store::has_table;
 use goodfetch_engine::{CALLER, CallContext, CallError, Handler};
 use goodfetch_protocol::audit::Actor;
 use goodfetch_protocol::formats::RESPONSE_CACHE;
@@ -227,13 +228,6 @@ async fn record_audit(context: &CallContext, run_id: &RunId, details: Value) {
             "the erasure was not recorded in the Audit log"
         );
     }
-}
-
-/// Whether a table named `table` exists in `connection`.
-fn has_table(connection: &Connection, table: &str) -> rusqlite::Result<bool> {
-    connection
-        .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1")?
-        .exists([table])
 }
 
 /// Erases every matching Record, rejected Record, Baseline row and run-state

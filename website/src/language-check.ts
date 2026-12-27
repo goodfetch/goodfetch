@@ -5,6 +5,7 @@
 // count against `target/docs-samples/manifest.json`.
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
+import { products, sectionOf, type ProductKey } from "./product-switch.ts";
 
 export interface MarkdownNode {
   type: string;
@@ -27,7 +28,7 @@ export type RemarkPlugin = () => RemarkTransformer;
 
 export interface LanguageCheckEntry {
   page: string;
-  rendering: "collie" | "foxhound";
+  rendering: ProductKey;
   line: number;
   language: string;
 }
@@ -105,35 +106,24 @@ function isSampleBlock(lang: string, meta: string | null | undefined): boolean {
   return false;
 }
 
-function mapDocPath(
-  docsDir: string | undefined,
-  filePath: string,
-): { page: string; rendering: "collie" | "foxhound" } | undefined {
+type SamplePage = Pick<LanguageCheckEntry, "page" | "rendering">;
+
+function mapDocPath(docsDir: string | undefined, filePath: string): SamplePage | undefined {
   if (docsDir === undefined) {
     return undefined;
   }
   const rel = relative(docsDir, filePath).split(sep).join("/");
-  if (rel.startsWith("../") || rel === "..") {
+  const rendering = sectionOf(rel);
+  if (rendering === undefined) {
     return undefined;
   }
-  const slash = rel.indexOf("/");
-  if (slash === -1) {
+  const page = rel.slice(rendering.length + 1);
+  // Only top-level reference and API directories are generated.
+  const [section] = page.split("/", 1);
+  if (section === "reference" || section === "api") {
     return undefined;
   }
-  const section = rel.slice(0, slash);
-  if (section !== "collie" && section !== "foxhound") {
-    return undefined;
-  }
-  const pageRel = rel.slice(slash + 1);
-  // Generated reference and API pages live under `<product>/reference/` and
-  // `<product>/api/` and are not source pages in `docs/`.
-  if (pageRel.startsWith("reference/") || pageRel.startsWith("api/")) {
-    return undefined;
-  }
-  return {
-    page: `docs/${pageRel}`,
-    rendering: section,
-  };
+  return { page: `docs/${page}`, rendering };
 }
 
 function compareEntries(a: LanguageCheckEntry, b: LanguageCheckEntry): number {
@@ -157,7 +147,7 @@ const SKIP_DIRS = new Set([
   "fixtures",
 ]);
 
-function packageProduct(pkgDir: string): "collie" | "foxhound" | undefined {
+function packageProduct(pkgDir: string): ProductKey | undefined {
   const words = new Set(pkgDir.split(/[/\-_]/));
   if (words.has("foxhound")) {
     return "foxhound";
@@ -168,36 +158,7 @@ function packageProduct(pkgDir: string): "collie" | "foxhound" | undefined {
   return undefined;
 }
 
-function walkPackageReadmes(
-  repoRoot: string,
-  dir: string,
-  found: { relPath: string; absPath: string; product: "collie" | "foxhound" }[],
-): void {
-  const entries = readdirSync(dir, { withFileTypes: true });
-  const names = new Set(entries.map((entry) => entry.name));
-  if (names.has("README.md") && PACKAGE_MANIFESTS.some((manifest) => names.has(manifest))) {
-    const pkgRel = relative(repoRoot, dir).split(sep).join("/");
-    const product = packageProduct(pkgRel);
-    if (product !== undefined) {
-      found.push({
-        relPath: `${pkgRel}/README.md`,
-        absPath: join(dir, "README.md"),
-        product,
-      });
-    }
-  }
-  for (const entry of entries) {
-    if (entry.isDirectory() && !entry.name.startsWith(".") && !SKIP_DIRS.has(entry.name)) {
-      walkPackageReadmes(repoRoot, join(dir, entry.name), found);
-    }
-  }
-}
-
-function scanFencedBlocks(
-  relPath: string,
-  rendering: "collie" | "foxhound",
-  text: string,
-): LanguageCheckEntry[] {
+function scanFencedBlocks(source: SamplePage, text: string): LanguageCheckEntry[] {
   const entries: LanguageCheckEntry[] = [];
   let open: { char: string; length: number } | undefined;
   const lines = text.split(/\r?\n/);
@@ -233,7 +194,7 @@ function scanFencedBlocks(
     const lineNumber = index + 1;
     if (info === "") {
       throw new Error(
-        `${relPath}:${lineNumber}: a fenced block names no language; use \`text\` for output and prose`,
+        `${source.page}:${lineNumber}: a fenced block names no language; use \`text\` for output and prose`,
       );
     }
     const spaceIdx = info.search(/\s/);
@@ -241,8 +202,7 @@ function scanFencedBlocks(
     const meta = spaceIdx === -1 ? undefined : info.slice(spaceIdx + 1).trim();
     if (isSampleBlock(lang, meta)) {
       entries.push({
-        page: relPath,
-        rendering,
+        ...source,
         line: lineNumber,
         language: lang,
       });
@@ -252,64 +212,60 @@ function scanFencedBlocks(
 }
 
 function scanPackageReadmes(repoRoot: string): LanguageCheckEntry[] {
-  const readmes: { relPath: string; absPath: string; product: "collie" | "foxhound" }[] = [];
-  for (const folder of PACKAGE_FOLDERS) {
-    const abs = join(repoRoot, folder);
-    if (existsSync(abs)) {
-      walkPackageReadmes(repoRoot, abs, readmes);
-    }
-  }
-  const entries: LanguageCheckEntry[] = [];
-  for (const readme of readmes) {
-    const text = readFileSync(readme.absPath, "utf8");
-    entries.push(...scanFencedBlocks(readme.relPath, readme.product, text));
-  }
-  return entries;
-}
+  const found: LanguageCheckEntry[] = [];
 
-function walkDocsSection(
-  docsDir: string,
-  dir: string,
-  rendering: "collie" | "foxhound",
-  seen: ReadonlySet<string>,
-  found: LanguageCheckEntry[],
-): void {
-  const entries = readdirSync(dir, { withFileTypes: true });
-  for (const entry of entries) {
-    if (entry.name.startsWith(".")) {
-      continue;
-    }
-    const absPath = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      const rel = relative(docsDir, absPath).split(sep).join("/");
-      const pageRel = rel.slice(rendering.length + 1);
-      if (pageRel === "reference" || pageRel === "api") {
-        continue;
+  function walk(dir: string): void {
+    const entries = readdirSync(dir, { withFileTypes: true });
+    const names = new Set(entries.map((entry) => entry.name));
+    if (names.has("README.md") && PACKAGE_MANIFESTS.some((manifest) => names.has(manifest))) {
+      const pkgRel = relative(repoRoot, dir).split(sep).join("/");
+      const rendering = packageProduct(pkgRel);
+      if (rendering !== undefined) {
+        const text = readFileSync(join(dir, "README.md"), "utf8");
+        found.push(...scanFencedBlocks({ page: `${pkgRel}/README.md`, rendering }, text));
       }
-      walkDocsSection(docsDir, absPath, rendering, seen, found);
-      continue;
     }
-    if (!entry.name.endsWith(".md") && !entry.name.endsWith(".mdx")) {
-      continue;
+    for (const entry of entries) {
+      if (entry.isDirectory() && !entry.name.startsWith(".") && !SKIP_DIRS.has(entry.name)) {
+        walk(join(dir, entry.name));
+      }
     }
-    if (seen.has(absPath)) {
-      continue;
-    }
-    const mapped = mapDocPath(docsDir, absPath);
-    if (mapped === undefined) {
-      continue;
-    }
-    const text = readFileSync(absPath, "utf8");
-    found.push(...scanFencedBlocks(mapped.page, mapped.rendering, text));
   }
+
+  for (const folder of PACKAGE_FOLDERS) {
+    const dir = join(repoRoot, folder);
+    if (existsSync(dir)) {
+      walk(dir);
+    }
+  }
+  return found;
 }
 
 function scanCachedDocs(docsDir: string, seen: ReadonlySet<string>): LanguageCheckEntry[] {
   const found: LanguageCheckEntry[] = [];
-  for (const rendering of ["collie", "foxhound"] as const) {
-    const sectionDir = join(docsDir, rendering);
-    if (existsSync(sectionDir)) {
-      walkDocsSection(docsDir, sectionDir, rendering, seen, found);
+
+  function walk(dir: string): void {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name.startsWith(".")) {
+        continue;
+      }
+      const path = join(dir, entry.name);
+      const mapped = mapDocPath(docsDir, path);
+      if (mapped === undefined) {
+        continue;
+      }
+      if (entry.isDirectory()) {
+        walk(path);
+      } else if (!seen.has(path) && /\.mdx?$/.test(entry.name)) {
+        found.push(...scanFencedBlocks(mapped, readFileSync(path, "utf8")));
+      }
+    }
+  }
+
+  for (const product of products) {
+    const dir = join(docsDir, product);
+    if (existsSync(dir)) {
+      walk(dir);
     }
   }
   return found;
@@ -358,8 +314,7 @@ export function createLanguageCheck(options: LanguageCheckOptions = {}): Languag
       }
       if (mapped !== undefined && isSampleBlock(lang, node.meta)) {
         found.push({
-          page: mapped.page,
-          rendering: mapped.rendering,
+          ...mapped,
           line: node.position?.start.line ?? 0,
           language: lang,
         });

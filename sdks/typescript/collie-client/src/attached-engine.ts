@@ -1,9 +1,6 @@
-// An Attached engine's process (ADRs 0024 and 0078): started from its
-// executable with exactly the program's environment map, in a process group
-// of its own so a terminal's Ctrl+C reaches only the host, its stdio the
-// Connection's transport. Its stderr is piped, never inherited: each line is
-// passed to the host's logger at warning, and the last 64 KiB are kept for
-// the error its unexpected exit raises.
+// Use exactly the program's environment and a separate process group so
+// Ctrl+C reaches only the host (ADRs 0024 and 0078). Keep stderr off the
+// terminal even without a logger. Its tail explains unexpected exits.
 import { spawn, type ChildProcess } from "node:child_process";
 import { constants } from "node:fs";
 import { access, stat } from "node:fs/promises";
@@ -12,11 +9,11 @@ import { StringDecoder } from "node:string_decoder";
 import { ATTACHED_ENGINE_COMMAND, EngineNotFoundError } from "./generated/index.ts";
 import type { Logger } from "./logger.ts";
 import type { Transport } from "./rpc.ts";
+import { TIMED_OUT, within } from "./within.ts";
 
 /** How much of the engine's stderr its exit keeps (ADR 0078). */
 const STDERR_TAIL_BYTES = 64 * 1024;
 
-/** How an engine's process ended. */
 export interface EngineExit {
   /** Its exit code; `null` when a signal ended it. */
   readonly exitCode: number | null;
@@ -26,7 +23,6 @@ export interface EngineExit {
   readonly stderrTail: string;
 }
 
-/** What starting an Attached engine takes. */
 export interface AttachedEngineStart {
   /** The engine's executable. */
   readonly path: string;
@@ -38,7 +34,6 @@ export interface AttachedEngineStart {
   readonly logger?: Logger | undefined;
 }
 
-/** A running Attached engine. */
 export class AttachedEngine {
   /** Its executable. */
   readonly path: string;
@@ -123,23 +118,12 @@ export class AttachedEngine {
    * milliseconds.
    */
   async stop(timeout: number): Promise<EngineExit> {
-    let timer: NodeJS.Timeout | undefined;
-    let resolveLate: ((value: "late") => void) | undefined;
-    const late = new Promise<"late">((resolve) => {
-      resolveLate = resolve;
-      timer = setTimeout(() => resolve("late"), timeout);
-    });
-    try {
-      const exit = await Promise.race([this.exited, late]);
-      if (exit !== "late") {
-        return exit;
-      }
-      this.kill();
-      return await this.exited;
-    } finally {
-      clearTimeout(timer);
-      resolveLate?.("late");
+    const exit = await within(this.exited, timeout);
+    if (exit !== TIMED_OUT) {
+      return exit;
     }
+    this.kill();
+    return this.exited;
   }
 
   /** Ends the engine's process at once. */

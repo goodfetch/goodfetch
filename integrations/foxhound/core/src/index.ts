@@ -11,10 +11,27 @@ import {
   type StandardWebhookFailureReason,
 } from "@goodfetch/collie-client/runtime";
 import { CatalogClient, type IntegrationClientOptions } from "../../../shared/client.ts";
-import { integrationFor, isRecord, ToolError, type Integration } from "../../../shared/errors.ts";
+import { integrationFor, ToolError, type Integration } from "../../../shared/errors.ts";
 import { NotificationSubscription } from "../../../shared/notification.ts";
 import * as errors from "./generated/error-groups.ts";
+import {
+  datasetPageParams,
+  parseRecordsAvailablePayload,
+  recordsAnswer,
+  type RecordRange,
+  type RecordsAnswer,
+  type RecordsAvailablePayload,
+} from "./generated/records.ts";
 
+export {
+  MAX_RECORDS_PER_ANSWER,
+  parseRecordsAvailablePayload,
+  recordsAnswer,
+  recordsAvailableDedupKey,
+  type RecordRange,
+  type RecordsAnswer,
+  type RecordsAvailablePayload,
+} from "./generated/records.ts";
 export { deliveryBody, firstDelivery } from "../../../shared/notification.ts";
 
 export { KEPT_OFF_OPERATIONS as KEPT_OFF_INTEGRATION_OPERATIONS } from "@goodfetch/collie-client/mcp-tools";
@@ -29,9 +46,6 @@ export {
 export type { IntegrationErrorEntry } from "../../../shared/errors.ts";
 
 export const INTEGRATION_PRODUCT = "foxhound" as const;
-
-/** The most Records one `get-records` answer carries (`dataset.page`'s cap). */
-export const MAX_RECORDS_PER_ANSWER = 1000;
 
 export interface IntegrationActionSpec {
   readonly id:
@@ -134,22 +148,6 @@ export const fixForErrorCode: Integration["fixForErrorCode"] = integration.fixFo
 export const mapCatalogError: Integration["mapCatalogError"] = integration.mapCatalogError;
 export const parseRpcError: Integration["parseRpcError"] = integration.parseRpcError;
 
-/** An inclusive range of Record numbers, from 1. */
-export interface RecordRange {
-  readonly from: number;
-  readonly to: number;
-}
-
-/** What `get-records` answers: at most 1,000 Records of the range, and the
- * first number not returned, or `null` once the range is read. */
-export interface RecordsAnswer {
-  readonly dataset: string;
-  readonly from: number;
-  readonly to: number;
-  readonly records: readonly unknown[];
-  readonly next: number | null;
-}
-
 export type ExportFormat =
   | "json"
   | "jsonl"
@@ -174,48 +172,20 @@ function invalidRange(message: string): IntegrationToolError {
   });
 }
 
-/** Checks a range and returns the `dataset.page` params that read it, at most
- * `MAX_RECORDS_PER_ANSWER` Records. */
 export function rangePageParams(
   runId: string,
   dataset: string,
   range: RecordRange,
 ): Record<string, unknown> {
   const { from, to } = range;
-  if (!Number.isSafeInteger(from) || from < 1) {
+  const params = datasetPageParams(runId, dataset, { from, to });
+  if (params === "from") {
     throw invalidRange(`\`from\` must be a whole number from 1, got ${String(from)}.`);
   }
-  if (!Number.isSafeInteger(to) || to < from) {
+  if (params === "to") {
     throw invalidRange(`\`to\` must be a whole number at least \`from\`, got ${String(to)}.`);
   }
-  const params: Record<string, unknown> = {
-    run_id: runId,
-    dataset,
-    through: to,
-    limit: Math.min(to - from + 1, MAX_RECORDS_PER_ANSWER),
-  };
-  if (from > 1) {
-    params["after"] = from - 1;
-  }
   return params;
-}
-
-/** Reads a `dataset.page` answer as a `get-records` answer over `range`. */
-export function recordsAnswer(
-  dataset: string,
-  range: RecordRange,
-  page: Readonly<Record<string, unknown>>,
-): RecordsAnswer {
-  const records = Array.isArray(page["records"]) ? page["records"] : [];
-  const lastRecord = records.length > 0 ? records[records.length - 1] : undefined;
-  const lastNumber =
-    isRecord(lastRecord) && typeof lastRecord["number"] === "number"
-      ? lastRecord["number"]
-      : undefined;
-  const pageNext = page["next"];
-  const next =
-    typeof pageNext === "number" && pageNext < range.to && records.length > 0 ? pageNext + 1 : null;
-  return { dataset, from: range.from, to: lastNumber ?? range.to, records, next };
 }
 
 export class IntegrationHttpClient extends CatalogClient {
@@ -278,78 +248,6 @@ export const notificationSubscription: NotificationSubscription = new Notificati
   INTEGRATION_PRODUCT,
   verifyNotificationDelivery,
 );
-
-/** A thin webhook Sink's `records.available` payload (ADRs 0026, 0027; spec #611, issue 1525). */
-export interface RecordsAvailablePayload {
-  readonly type: "records.available";
-  readonly run_id: string;
-  readonly dataset: string;
-  readonly from: number;
-  readonly to: number;
-  readonly count: number;
-  readonly fetch_url: string;
-  readonly run_epoch?: number | undefined;
-}
-
-/** Deduplication key `(run_id, dataset, from)` for `new-records` triggers so a
- * resumed Run or retry never fires the same range twice. */
-export function recordsAvailableDedupKey(
-  payload: Pick<RecordsAvailablePayload, "run_id" | "dataset" | "from">,
-): string {
-  return `${payload.run_id}\0${payload.dataset}\0${String(payload.from)}`;
-}
-
-/** Parses and validates a `records.available` payload (accepting either the
- * Standard Webhooks Sink envelope `{ run_epoch, data }` or the direct payload
- * object); returns `undefined` when invalid. */
-export function parseRecordsAvailablePayload(body: unknown): RecordsAvailablePayload | undefined {
-  if (!isRecord(body)) {
-    return undefined;
-  }
-  const runEpoch =
-    typeof body["run_epoch"] === "number" && Number.isSafeInteger(body["run_epoch"])
-      ? body["run_epoch"]
-      : undefined;
-  const candidate = isRecord(body["data"]) ? body["data"] : body;
-  if (candidate["type"] !== "records.available") {
-    return undefined;
-  }
-  const runId = candidate["run_id"];
-  const dataset = candidate["dataset"];
-  const from = candidate["from"];
-  const to = candidate["to"];
-  const count = candidate["count"];
-  const fetchUrl = candidate["fetch_url"];
-  if (
-    typeof runId !== "string" ||
-    runId.length === 0 ||
-    typeof dataset !== "string" ||
-    dataset.length === 0 ||
-    typeof from !== "number" ||
-    !Number.isSafeInteger(from) ||
-    from < 1 ||
-    typeof to !== "number" ||
-    !Number.isSafeInteger(to) ||
-    to < from ||
-    typeof count !== "number" ||
-    !Number.isSafeInteger(count) ||
-    count < 1 ||
-    typeof fetchUrl !== "string" ||
-    fetchUrl.length === 0
-  ) {
-    return undefined;
-  }
-  return {
-    type: "records.available",
-    run_id: runId,
-    dataset,
-    from,
-    to,
-    count,
-    fetch_url: fetchUrl,
-    ...(runEpoch === undefined ? {} : { run_epoch: runEpoch }),
-  };
-}
 
 function webhookFailureError(reason: StandardWebhookFailureReason): IntegrationToolError {
   switch (reason) {

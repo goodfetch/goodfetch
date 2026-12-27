@@ -15,6 +15,19 @@ import {
   rpcErrorIdentity,
   type ErrorGroup as FoxhoundErrorGroup,
 } from "./generated/error-groups.ts";
+import {
+  datasetPageParams,
+  recordsAnswer as readRecordsAnswer,
+  type RecordRange,
+} from "./generated/records.ts";
+
+export {
+  MAX_RECORDS_PER_ANSWER,
+  parseRecordsAvailablePayload,
+  recordsAvailableDedupKey,
+  type RecordRange,
+  type RecordsAvailablePayload,
+} from "./generated/records.ts";
 
 export const FOXHOUND_PRODUCT = "foxhound" as const;
 export const FOXHOUND_FORM = "catalog" as const;
@@ -267,17 +280,6 @@ export function parseJsonStringArrayParam(
   return [...parsed];
 }
 
-/** The most Records one `getRecords` answer carries (`dataset.page`'s cap). */
-export const MAX_RECORDS_PER_ANSWER = 1000;
-
-/** An inclusive range of Record numbers, from 1. */
-export interface RecordRange {
-  readonly from: number;
-  readonly to: number;
-}
-
-/** Checks `range` and returns the `dataset.page` params that read it, at most
- * `MAX_RECORDS_PER_ANSWER` Records. */
 export function rangePageParams(
   runId: string,
   dataset: string,
@@ -285,7 +287,8 @@ export function rangePageParams(
   node?: INode,
 ): IDataObject {
   const { from, to } = range;
-  if (!Number.isSafeInteger(from) || from < 1 || !Number.isSafeInteger(to) || to < from) {
+  const params = datasetPageParams(runId, dataset, { from, to });
+  if (typeof params === "string") {
     throw createFoxhoundNodeError(
       {
         code: "invalid_params",
@@ -296,32 +299,11 @@ export function rangePageParams(
       node,
     );
   }
-  const params: IDataObject = {
-    run_id: runId,
-    dataset,
-    through: to,
-    limit: Math.min(to - from + 1, MAX_RECORDS_PER_ANSWER),
-  };
-  if (from > 1) {
-    params["after"] = from - 1;
-  }
   return params;
 }
 
-/** Reads a `dataset.page` answer as a `getRecords` answer over `range`: its
- * Records and `next`, the first number not returned, or `null` once the range
- * is read. */
 export function recordsAnswer(dataset: string, range: RecordRange, page: IDataObject): IDataObject {
-  const records = Array.isArray(page["records"]) ? page["records"] : [];
-  const lastRecord = records.length > 0 ? records[records.length - 1] : undefined;
-  const lastNumber =
-    isRecord(lastRecord) && typeof lastRecord["number"] === "number"
-      ? lastRecord["number"]
-      : undefined;
-  const pageNext = page["next"];
-  const next =
-    typeof pageNext === "number" && pageNext < range.to && records.length > 0 ? pageNext + 1 : null;
-  return { dataset, from: range.from, to: lastNumber ?? range.to, records, next };
+  return { ...readRecordsAnswer(dataset, range, page) };
 }
 
 export function parseRpcErrorResponse(
@@ -456,70 +438,4 @@ export async function callFoxhoundRpc(options: {
   }
 
   return body["result"];
-}
-
-export interface RecordsAvailablePayload {
-  readonly type: "records.available";
-  readonly run_id: string;
-  readonly dataset: string;
-  readonly from: number;
-  readonly to: number;
-  readonly count: number;
-  readonly fetch_url: string;
-  readonly run_epoch?: number | undefined;
-}
-
-export function recordsAvailableDedupKey(
-  payload: Pick<RecordsAvailablePayload, "run_id" | "dataset" | "from">,
-): string {
-  return `${payload.run_id}\0${payload.dataset}\0${String(payload.from)}`;
-}
-
-export function parseRecordsAvailablePayload(body: unknown): RecordsAvailablePayload | undefined {
-  if (!isRecord(body)) {
-    return undefined;
-  }
-  const runEpoch =
-    typeof body["run_epoch"] === "number" && Number.isSafeInteger(body["run_epoch"])
-      ? body["run_epoch"]
-      : undefined;
-  const candidate = isRecord(body["data"]) ? body["data"] : body;
-  if (candidate["type"] !== "records.available") {
-    return undefined;
-  }
-  const runId = candidate["run_id"];
-  const dataset = candidate["dataset"];
-  const from = candidate["from"];
-  const to = candidate["to"];
-  const count = candidate["count"];
-  const fetchUrl = candidate["fetch_url"];
-  if (
-    typeof runId !== "string" ||
-    runId.length === 0 ||
-    typeof dataset !== "string" ||
-    dataset.length === 0 ||
-    typeof from !== "number" ||
-    !Number.isSafeInteger(from) ||
-    from < 1 ||
-    typeof to !== "number" ||
-    !Number.isSafeInteger(to) ||
-    to < from ||
-    typeof count !== "number" ||
-    !Number.isSafeInteger(count) ||
-    count < 1 ||
-    typeof fetchUrl !== "string" ||
-    fetchUrl.length === 0
-  ) {
-    return undefined;
-  }
-  return {
-    type: "records.available",
-    run_id: runId,
-    dataset,
-    from,
-    to,
-    count,
-    fetch_url: fetchUrl,
-    ...(runEpoch === undefined ? {} : { run_epoch: runEpoch }),
-  };
 }

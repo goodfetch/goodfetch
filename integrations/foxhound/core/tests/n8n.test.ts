@@ -8,7 +8,7 @@ import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseRpcError } from "@goodfetch/foxhound-integrations-core";
+import { parseRpcError, type ExportFormat } from "@goodfetch/foxhound-integrations-core";
 import {
   GoodfetchFoxhound,
   GoodfetchFoxhoundApi,
@@ -88,7 +88,7 @@ describe("Foxhound Integration", { tags: ["hermetic", "story:11-1139"] }, () => 
 describe("@goodfetch/n8n-nodes-foxhound", () => {
   test(
     "passes official strict n8n-node lint with zero errors and zero warnings (zero runtime deps, verified-node cloud rules)",
-    { tags: ["hermetic", "story:11-1139"] },
+    { tags: ["hermetic", "story:11-1139", "story:11-1145"] },
     () => {
       // `eslint-plugin-n8n-nodes-base` mocks filenames when `NODE_ENV=test` (Vitest).
       const lintEnv: NodeJS.ProcessEnv = { ...process.env };
@@ -136,7 +136,7 @@ describe("@goodfetch/n8n-nodes-foxhound", () => {
         "rss",
         "xlsx",
         "xml",
-      ]);
+      ] satisfies ExportFormat[]);
 
       const compressionProp = node.description.properties.find((p) => p.name === "compression");
       const compressionValues = (compressionProp?.options ?? []).map((opt) =>
@@ -191,8 +191,8 @@ describe("@goodfetch/n8n-nodes-foxhound", () => {
   );
 
   test(
-    "parses refused token, protocol version, and range paging helpers without fake HTTP listeners",
-    { tags: ["hermetic", "story:11-1139", "story:11-1145"] },
+    "parses refused token and protocol version errors",
+    { tags: ["hermetic", "story:11-1139"] },
     () => {
       const tokenErr = parseRpcErrorResponse(
         {
@@ -231,7 +231,13 @@ describe("@goodfetch/n8n-nodes-foxhound", () => {
       expect(versionMeta?.code).toBe("protocol_version_unsupported");
       expect(versionMeta?.group).toBe("unavailable");
       expect((versionMeta?.fix ?? "").length).toBeGreaterThan(0);
+    },
+  );
 
+  test(
+    "n8n requests a capped page beginning at the first unread Record",
+    { tags: ["hermetic", "story:11-1139"] },
+    () => {
       expect(rangePageParams("r_1", "products", { from: 1001, to: 2500 }, TEST_NODE)).toEqual({
         run_id: "r_1",
         dataset: "products",
@@ -239,7 +245,13 @@ describe("@goodfetch/n8n-nodes-foxhound", () => {
         through: 2500,
         limit: 1000,
       });
+    },
+  );
 
+  test(
+    "n8n returns the page's Records with the next unread number",
+    { tags: ["hermetic", "story:11-1139"] },
+    () => {
       const capped = recordsAnswer(
         "products",
         { from: 1001, to: 2500 },
@@ -252,13 +264,21 @@ describe("@goodfetch/n8n-nodes-foxhound", () => {
         records: [{ number: 1001 }, { number: 2000 }],
         next: 2001,
       });
+    },
+  );
 
+  test(
+    "n8n attaches an invalid Record range to the requesting node",
+    { tags: ["hermetic", "story:11-1139"] },
+    () => {
       let rangeError: unknown;
       try {
         rangePageParams("r_1", "products", { from: 5, to: 4 }, TEST_NODE);
       } catch (error) {
         rangeError = error;
       }
+      expect(rangeError).toBeInstanceOf(NodeOperationError);
+      expect(rangeError).toMatchObject({ node: { id: TEST_NODE.id } });
       expect(readFoxhoundErrorMetadata(rangeError)?.code).toBe("invalid_params");
     },
   );

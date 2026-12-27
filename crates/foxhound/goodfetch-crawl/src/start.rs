@@ -64,9 +64,7 @@ use goodfetch_fetch_tier::FetchTiers;
 use goodfetch_protocol::audit::Actor;
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::foxhound::batch::{BATCH_START, BatchStartParams, BatchStarted};
-use goodfetch_protocol::foxhound::continuous::{
-    CRAWL_CONTINUOUS, CRAWL_SYNDICATION_WEBSUB_MODE, WEBSUB_LISTENER_REQUIRED, WebSubMode,
-};
+use goodfetch_protocol::foxhound::continuous::CRAWL_CONTINUOUS;
 use goodfetch_protocol::foxhound::crawl::{
     CRAWL_KEEP_ALIVE, CRAWL_SERVE, CRAWL_START, CrawlStartParams, CrawlStarted, LabelDeclaration,
     Seed,
@@ -79,7 +77,6 @@ use goodfetch_protocol::foxhound::read::{CRAWL_READ, CrawlReadParams, CrawlReadR
 use goodfetch_protocol::foxhound::settings::{
     FEATURE_SWITCHED_OFF, PROVENANCE_LOG, SWITCHED_OFF_FEATURES,
 };
-use goodfetch_protocol::http_listener::PUBLIC_URL as HTTP_LISTENER_PUBLIC_URL;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::warning::PERSONAL_DATA_NOTICE as PERSONAL_DATA_WARNING;
 use goodfetch_protocol::run::{
@@ -1073,7 +1070,7 @@ const DRIVING: Driving = Driving {
 };
 
 /// Validates a crawl reopen (`run.resume` or `run.retry_failed`) against
-/// persisted Hooks (when not redeclared) and `fetch.strict_http` / tier /
+/// the listener, persisted Hooks (when not redeclared), and `fetch.strict_http` / tier /
 /// servable / Label browser-source rules before reopening the Run (ADR 0104's
 /// note of #2912; Spec #4754 / #4850).
 fn reopen_check(
@@ -1088,6 +1085,9 @@ fn reopen_check(
         return Ok(Err(error));
     }
     if let Some(settings) = settings {
+        if let Err(error) = delivery::check_websub_listener(settings) {
+            return Ok(Err(error));
+        }
         let declared = if redeclared.labels {
             BTreeMap::new()
         } else {
@@ -1254,7 +1254,7 @@ async fn validate_crawl_config(
     own_sinks: &BTreeSet<String>,
     context: &CallContext,
 ) -> Result<ValidatedCrawlConfig, CallError> {
-    check_websub_listener(settings.resolved())?;
+    delivery::check_websub_listener(settings.resolved())?;
     check_analysis_budget(settings.resolved())?;
     let label_settings = goodfetch_fetch_tier::LabelSettings::of(&params.labels)?;
     let label_pools = goodfetch_session_pool::LabelPools::of(&params.labels)?;
@@ -2490,27 +2490,6 @@ async fn start_new(args: StartNewArgs<'_>) -> Result<CrawlStarted, CallError> {
         seeds,
         partitions: Vec::new(),
     })
-}
-
-/// Refuses a Continuous crawl start with `websub_listener_required` when
-/// `crawl.syndication.websub.mode: on` and no public HTTP listener address
-/// (`http_listener.public_url`) is configured (ADR 0139, issue 1880).
-fn check_websub_listener(resolved: &goodfetch_engine::settings::Resolved) -> Result<(), CallError> {
-    if !resolved.get::<bool>(&CRAWL_CONTINUOUS) {
-        return Ok(());
-    }
-    let mode = WebSubMode::from_setting(resolved.get::<&str>(&CRAWL_SYNDICATION_WEBSUB_MODE));
-    let public_url = resolved
-        .get::<Option<&str>>(&HTTP_LISTENER_PUBLIC_URL)
-        .filter(|value| !value.trim().is_empty());
-    if mode == WebSubMode::On && public_url.is_none() {
-        return Err(CallError::new(
-            &WEBSUB_LISTENER_REQUIRED,
-            "`crawl.syndication.websub.mode: on` requires a public HTTP listener address (`http_listener.public_url`)",
-            &serde_json::json!({}),
-        ));
-    }
-    Ok(())
 }
 
 /// Marks a newly started keep-alive crawl `idle: true` before its delivery task

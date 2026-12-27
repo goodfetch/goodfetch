@@ -103,12 +103,9 @@ pub(crate) struct SourceRevisitPlan {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum FeedSubscription {
-    Listening,
-    Registered {
-        hub: goodfetch_frontier::Url,
-        poll_factor: Option<u64>,
-    },
+pub(crate) struct FeedSubscription {
+    pub(crate) hub: goodfetch_frontier::Url,
+    pub(crate) poll_factor: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -587,17 +584,17 @@ fn feed_hub_update(
     feed: &FeedRead,
     previous: Option<&str>,
 ) -> Option<HubUpdate> {
-    let registered = match plan.subscription.as_ref()? {
-        FeedSubscription::Listening => None,
-        FeedSubscription::Registered { hub, .. } => Some(hub.as_str()),
-    };
-    let base = goodfetch_frontier::Url::parse(&plan.url).ok()?;
+    let registered = plan.subscription.as_ref().map(|sub| sub.hub.as_str());
     // A 304 revalidates the live address or, after resume, the saved one.
     // A new document replaces it even if no hub is announced.
     let fallback = feed
         .document
         .as_ref()
         .map_or(registered.or(previous), |doc| doc.hub.as_deref());
+    if fallback.is_none() && registered.is_none() && feed.headers.link.is_empty() {
+        return None;
+    }
+    let base = goodfetch_frontier::Url::parse(&plan.url).ok()?;
     match syndication::discover_hub(&feed.headers.link, fallback, &base) {
         Some(hub) => Some(HubUpdate::Announced(hub)),
         None if registered.is_some() => Some(HubUpdate::Withdrawn),
@@ -852,7 +849,7 @@ fn schedule_syndication_revisit(
         .flatten();
     outcome.record_poll(connection, work_item, scheduled.map(|s| s.interval_ms), hub)?;
     let scheduled = scheduled.map(|mut s| {
-        if let Some(FeedSubscription::Registered {
+        if let Some(FeedSubscription {
             hub: verified,
             poll_factor: Some(poll_factor),
         }) = &plan.subscription

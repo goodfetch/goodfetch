@@ -18,8 +18,8 @@ use goodfetch_engine::websub::{
 use goodfetch_fetch_tier::HttpTier;
 use goodfetch_frontier::Url;
 use goodfetch_protocol::foxhound::continuous::{
-    CRAWL_SYNDICATION_WEBSUB_MODE, CRAWL_SYNDICATION_WEBSUB_POLL_FACTOR,
-    WEBSUB_DEFAULT_POLL_FACTOR, WebSubMode,
+    CRAWL_CONTINUOUS, CRAWL_SYNDICATION_WEBSUB_MODE, CRAWL_SYNDICATION_WEBSUB_POLL_FACTOR,
+    WEBSUB_DEFAULT_POLL_FACTOR, WEBSUB_LISTENER_REQUIRED, WebSubMode,
 };
 use goodfetch_protocol::foxhound::report::{
     WEBSUB_BAD_SIGNATURE, WEBSUB_LEASE_LAPSED, WEBSUB_LISTENER_UNAVAILABLE, WEBSUB_PRIVATE_HUB,
@@ -37,8 +37,8 @@ const DEFAULT_LEASE_SECONDS: u64 = 86_400;
 /// Minimum remaining lease time before renewing (60 seconds).
 const MIN_RENEWAL_LEAD_MS: u64 = 60_000;
 
-/// Minimum wait before retrying a failed or unverified `WebSub` subscribe or
-/// lease-renewal `POST` (60 seconds).
+/// Give a hub time to verify a pending request. An explicit failure allows
+/// another attempt on the next feed read.
 const SUBSCRIBE_RETRY_BACKOFF_MS: u64 = 60_000;
 
 enum Lease {
@@ -113,6 +113,36 @@ impl ActiveSubscription {
     }
 }
 
+fn subscription_mode(continuous: bool, resolved: &Resolved) -> WebSubMode {
+    if continuous {
+        WebSubMode::from_setting(resolved.get::<&str>(&CRAWL_SYNDICATION_WEBSUB_MODE))
+    } else {
+        WebSubMode::Off
+    }
+}
+
+fn listener_url(resolved: &Resolved) -> Option<&str> {
+    resolved
+        .get::<Option<&str>>(&PUBLIC_URL)
+        .map(|value| value.trim().trim_end_matches('/'))
+        .filter(|value| !value.is_empty())
+}
+
+pub(crate) fn check_websub_listener(
+    resolved: &Resolved,
+) -> Result<(), goodfetch_engine::CallError> {
+    if subscription_mode(resolved.get::<bool>(&CRAWL_CONTINUOUS), resolved) == WebSubMode::On
+        && listener_url(resolved).is_none()
+    {
+        return Err(goodfetch_engine::CallError::new(
+            &WEBSUB_LISTENER_REQUIRED,
+            "`crawl.syndication.websub.mode: on` requires a public HTTP listener address (`http_listener.public_url`)",
+            &serde_json::json!({}),
+        ));
+    }
+    Ok(())
+}
+
 /// Manages `WebSub` subscriptions for one Continuous crawl Run.
 pub(crate) struct WebSubManager {
     mode: WebSubMode,
@@ -135,10 +165,7 @@ impl WebSubManager {
         resolved: &Resolved,
         registry: Arc<WebSubRegistry>,
     ) -> Option<Box<Self>> {
-        if !continuous {
-            return None;
-        }
-        let mode = WebSubMode::from_setting(resolved.get::<&str>(&CRAWL_SYNDICATION_WEBSUB_MODE));
+        let mode = subscription_mode(continuous, resolved);
         if mode == WebSubMode::Off {
             return None;
         }
@@ -147,11 +174,7 @@ impl WebSubManager {
             .as_u64()
             .filter(|&f| f >= 1)
             .unwrap_or(WEBSUB_DEFAULT_POLL_FACTOR);
-        let public_url = resolved
-            .get::<Option<&str>>(&PUBLIC_URL)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(|value| value.trim_end_matches('/').to_owned());
+        let public_url = listener_url(resolved).map(str::to_owned);
         let (events_tx, events_rx) = mpsc::channel(256);
         let (failed_tx, failed_rx) = mpsc::channel(256);
         Some(Box::new(Self {
@@ -203,16 +226,14 @@ impl WebSubManager {
     }
 
     /// The listener can slow a poll only while its lease on this hub is valid.
-    pub(super) fn subscription_for(&self, topic: &str, now_ms: u64) -> FeedSubscription {
-        let Some(sub) = self.subscriptions.get(topic) else {
-            return FeedSubscription::Listening;
-        };
+    pub(super) fn subscription_for(&self, topic: &str, now_ms: u64) -> Option<FeedSubscription> {
+        let sub = self.subscriptions.get(topic)?;
         let verified =
             matches!(sub.lease, Lease::Verified { expires_at_ms, .. } if now_ms < expires_at_ms);
-        FeedSubscription::Registered {
+        Some(FeedSubscription {
             hub: sub.hub.clone(),
             poll_factor: verified.then_some(self.poll_factor),
-        }
+        })
     }
 
     /// Dropping the old guard retires the callback before another hub can

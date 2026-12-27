@@ -158,7 +158,7 @@ pub(super) fn source_read_options(
             run_hint: cfg.lastmod_hint,
         })),
         subscription: websub
-            .map(|ws| ws.subscription_for(&attempt.leased.crawl_request.url, now_ms)),
+            .and_then(|ws| ws.subscription_for(&attempt.leased.crawl_request.url, now_ms)),
     });
     Some(attempt_outcome::SourceReadOptions {
         sitemap,

@@ -250,7 +250,9 @@ pub(super) async fn completed(args: CompletedArgs<'_>) {
             state.bring_revisit_forward(row, outcome.commits);
         }
         state.forget_revisits(&outcome.forgotten_work_items);
-        if let Some(update) = outcome.hub_update {
+        if websub.is_some()
+            && let Some(update) = outcome.hub_update
+        {
             hub_updates.push((
                 outcome.leased.crawl_request.id.clone(),
                 outcome.leased.crawl_request.url.clone(),

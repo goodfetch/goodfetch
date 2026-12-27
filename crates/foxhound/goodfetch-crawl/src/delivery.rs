@@ -121,6 +121,7 @@ pub(crate) use attempt::{
 };
 pub(crate) use failure::{AttemptFailure, reported_block};
 pub(crate) use open::{DriveArgs, ResumeArgs, drive, resume};
+pub(crate) use websub::check_websub_listener;
 
 use attempt::Lessons;
 use continuous::{

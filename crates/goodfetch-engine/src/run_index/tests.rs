@@ -130,7 +130,9 @@ fn a_newer_minor_that_adds_a_row_an_older_engine_reads_leaves_the_marker_unchang
 #[test]
 fn an_engine_that_finds_the_lowest_minor_raised_stops_using_the_index() {
     let (_folder, path) = index();
-    write_as(&path, &older(), &row("older")).unwrap();
+    let file = IndexFile::new(path.clone(), older(), None);
+    let connection = file.open().unwrap();
+    file.write(&connection, &row("older")).unwrap();
     #[expect(
         clippy::disallowed_methods,
         reason = "test opens SQLite directly to seed or inspect fixture database"
@@ -145,7 +147,7 @@ fn an_engine_that_finds_the_lowest_minor_raised_stops_using_the_index() {
     )
     .unwrap();
 
-    let refused = write_as(&path, &older(), &row("later"));
+    let refused = file.write(&connection, &row("later"));
 
     assert_eq!(
         (refused, rows_as(&path, &newer()).unwrap()),

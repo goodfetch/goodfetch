@@ -437,7 +437,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::time::{Duration, UNIX_EPOCH};
 
-    use goodfetch_protocol::page::{BLOCKED, NAVIGATION_FAILED, RESPONSE_TRUNCATED};
+    use goodfetch_protocol::page::{BLOCKED, BlockedDetails};
 
     use super::*;
     use crate::page_value::FetchObservation;
@@ -462,6 +462,26 @@ mod tests {
         }
     }
 
+    fn failure_details<T: serde::de::DeserializeOwned>(
+        result: CharsetVerification,
+        code: &str,
+    ) -> T {
+        let CharsetVerification::Failed(error) = result else {
+            panic!("expected {code}");
+        };
+        assert_eq!(error.code(), code);
+        let details = error.details().expect("error details").clone();
+        serde_json::from_value(serde_json::Value::Object(details)).unwrap()
+    }
+
+    fn assert_rate_limit(result: CharsetVerification, url: &str, until: SystemTime) {
+        let details: BlockedDetails = failure_details(result, BLOCKED.name);
+        assert_eq!(details.cause, BlockCause::RateLimit);
+        assert_eq!(details.status, Some(429));
+        assert_eq!(details.url, url);
+        assert_eq!(details.retry_after, Some(until));
+    }
+
     #[test]
     fn judge_verification_accepts_only_complete_match() {
         let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
@@ -484,85 +504,59 @@ mod tests {
         assert!(matches!(matched, CharsetVerification::Whole));
     }
 
-    #[test]
-    fn judge_verification_rejects_url_status_and_equal_length_body_mismatches() {
-        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    fn assert_mismatch(url: &str, status: u16, body: &[u8], reason: &str) {
         let expected = CharsetExpected {
             url: "https://site.test/doc",
             status: 200,
             body: b"hello-world",
         };
-
-        let url_mismatch = judge_verification(
+        let result = judge_verification(
             None,
-            now,
+            UNIX_EPOCH,
             expected,
-            fetched_response(
-                "https://site.test/other",
-                200,
-                &[],
-                Body::Whole(b"hello-world".to_vec()),
-            ),
+            fetched_response(url, status, &[], Body::Whole(body.to_vec())),
         );
-        let CharsetVerification::Failed(error) = url_mismatch else {
-            panic!("URL mismatch must fail");
-        };
-        assert_eq!(error.code(), NAVIGATION_FAILED.name);
-        assert_ne!(error.code(), RESPONSE_TRUNCATED.name);
-        assert_eq!(
-            error
-                .details()
-                .and_then(|d| d.get("error"))
-                .and_then(serde_json::Value::as_str),
-            Some(URL_MISMATCH)
-        );
+        let details: NavigationFailedDetails = failure_details(result, NAVIGATION_FAILED.name);
+        assert_eq!(details.url.as_deref(), Some(expected.url));
+        assert_eq!(details.error.as_deref(), Some(reason));
+    }
 
-        let status_mismatch = judge_verification(
-            None,
-            now,
-            expected,
-            fetched_response(
-                "https://site.test/doc",
-                201,
-                &[],
-                Body::Whole(b"hello-world".to_vec()),
-            ),
+    #[test]
+    fn judge_verification_rejects_url_status_and_equal_length_body_mismatches() {
+        assert_mismatch(
+            "https://site.test/other",
+            201,
+            b"HELLO-WORLD",
+            "charset_verification_url_mismatch",
         );
-        let CharsetVerification::Failed(error) = status_mismatch else {
-            panic!("status mismatch must fail");
-        };
-        assert_eq!(error.code(), NAVIGATION_FAILED.name);
-        assert_eq!(
-            error
-                .details()
-                .and_then(|d| d.get("error"))
-                .and_then(serde_json::Value::as_str),
-            Some(STATUS_MISMATCH)
-        );
+    }
 
-        let equal_len_diff = judge_verification(
-            None,
-            now,
-            expected,
-            fetched_response(
-                "https://site.test/doc",
-                200,
-                &[],
-                Body::Whole(b"HELLO-WORLD".to_vec()),
-            ),
-        );
-        let CharsetVerification::Failed(error) = equal_len_diff else {
-            panic!("equal-length changed body must fail");
-        };
-        assert_eq!(error.code(), NAVIGATION_FAILED.name);
-        assert_ne!(error.code(), RESPONSE_TRUNCATED.name);
-        assert_eq!(
-            error
-                .details()
-                .and_then(|d| d.get("error"))
-                .and_then(serde_json::Value::as_str),
-            Some(BODY_MISMATCH)
-        );
+    #[rstest::rstest]
+    #[case::url(
+        "https://site.test/other",
+        200,
+        b"hello-world",
+        "charset_verification_url_mismatch"
+    )]
+    #[case::status(
+        "https://site.test/doc",
+        201,
+        b"hello-world",
+        "charset_verification_status_mismatch"
+    )]
+    #[case::equal_length_body(
+        "https://site.test/doc",
+        200,
+        b"HELLO-WORLD",
+        "charset_verification_body_mismatch"
+    )]
+    fn judge_verification_reports_the_changed_document_field(
+        #[case] url: &str,
+        #[case] status: u16,
+        #[case] body: &[u8],
+        #[case] reason: &str,
+    ) {
+        assert_mismatch(url, status, body, reason);
     }
 
     #[test]
@@ -573,45 +567,38 @@ mod tests {
             status: 200,
             body: b"body",
         };
+        let final_url = "https://site.test/limited";
         let limited = judge_verification(
             None,
             now,
             expected,
             fetched_response(
-                "https://site.test/doc",
+                final_url,
                 429,
                 &[("retry-after", "30")],
-                Body::Whole(b"slow down".to_vec()),
+                Body::Cut {
+                    received: 2,
+                    expected: None,
+                },
             ),
         );
-        let CharsetVerification::Failed(error) = limited else {
-            panic!("site 429 must fail with blocked");
-        };
-        assert_eq!(error.code(), BLOCKED.name);
-        let details = error.details().expect("blocked details");
-        assert_eq!(
-            details.get("cause").and_then(serde_json::Value::as_str),
-            Some("rate_limit")
-        );
-        assert_eq!(
-            details.get("status").and_then(serde_json::Value::as_u64),
-            Some(429)
-        );
-        assert!(
-            details
-                .get("retry_after")
-                .and_then(|v| v.as_str())
-                .is_some(),
-            "429 must preserve parsed Retry-After timestamp: {details:?}"
-        );
+        assert_rate_limit(limited, final_url, now + Duration::from_secs(30));
+    }
 
+    #[test]
+    fn judge_verification_keeps_the_received_byte_count_of_a_cut_document() {
+        let expected = CharsetExpected {
+            url: "https://site.test/doc",
+            status: 200,
+            body: b"body",
+        };
         let cut = judge_verification(
             None,
-            now,
+            UNIX_EPOCH,
             expected,
             fetched_response(
-                "https://site.test/doc",
-                200,
+                expected.url,
+                expected.status,
                 &[],
                 Body::Cut {
                     received: 2,
@@ -629,8 +616,7 @@ mod tests {
     }
 
     #[test]
-    fn judge_verification_preserves_429_when_expected_is_429() {
-        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    fn judge_verification_accepts_an_unchanged_429_document() {
         let expected = CharsetExpected {
             url: "https://site.test/doc",
             status: 429,
@@ -638,47 +624,41 @@ mod tests {
         };
         let same = judge_verification(
             None,
-            now,
+            UNIX_EPOCH,
             expected,
             fetched_response(
-                "https://site.test/doc",
-                429,
+                expected.url,
+                expected.status,
                 &[("retry-after", "45")],
-                Body::Whole(b"rate limited req-a".to_vec()),
+                Body::Whole(expected.body.to_vec()),
             ),
         );
         assert!(matches!(same, CharsetVerification::Whole));
+    }
 
+    #[test]
+    fn judge_verification_preserves_429_when_expected_is_429() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let expected = CharsetExpected {
+            url: "https://site.test/doc",
+            status: 429,
+            body: b"rate limited req-a",
+        };
+        let headers = [
+            ("date", "Wed, 21 Oct 2015 07:28:00 GMT"),
+            ("retry-after", "Wed, 21 Oct 2015 07:28:45 GMT"),
+        ];
         let dynamic = judge_verification(
             None,
             now,
             expected,
             fetched_response(
-                "https://site.test/doc",
-                429,
-                &[("retry-after", "45")],
+                expected.url,
+                expected.status,
+                &headers,
                 Body::Whole(b"rate limited req-b".to_vec()),
             ),
         );
-        let CharsetVerification::Failed(error) = dynamic else {
-            panic!("429 verifier with dynamic body must fail with blocked rate_limit");
-        };
-        assert_eq!(error.code(), BLOCKED.name);
-        let details = error.details().expect("blocked details");
-        assert_eq!(
-            details.get("cause").and_then(serde_json::Value::as_str),
-            Some("rate_limit")
-        );
-        assert_eq!(
-            details.get("status").and_then(serde_json::Value::as_u64),
-            Some(429)
-        );
-        assert!(
-            details
-                .get("retry_after")
-                .and_then(serde_json::Value::as_str)
-                .is_some(),
-            "dynamic 429 verifier must keep Retry-After: {details:?}"
-        );
+        assert_rate_limit(dynamic, expected.url, now + Duration::from_secs(45));
     }
 }

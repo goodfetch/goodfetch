@@ -7,6 +7,8 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 
+use schemars::JsonSchema;
+use schemars::generate::SchemaSettings;
 use serde_json::{Value, json};
 
 use crate::secret_reference::{REFERENCE_PATTERN, SecretReference};
@@ -66,6 +68,23 @@ pub struct ValueShape {
     /// Values of it, the first the most common, that together give each of
     /// its fields a value.
     pub examples: fn() -> Vec<Value>,
+}
+
+impl ValueShape {
+    /// A shape embedded in the settings schema needs its subschemas inline
+    /// and inherits the enclosing document's dialect and title.
+    pub(crate) fn inline_schema<T: JsonSchema>() -> Value {
+        let schema = SchemaSettings::draft2020_12()
+            .with(|settings| settings.inline_subschemas = true)
+            .into_generator()
+            .into_root_schema_for::<T>();
+        let mut schema = serde_json::to_value(schema).expect("invariant: a JSON Schema is JSON");
+        if let Some(object) = schema.as_object_mut() {
+            object.remove("$schema");
+            object.remove("title");
+        }
+        schema
+    }
 }
 
 /// Two shapes are one when they name one type.

@@ -814,7 +814,7 @@ fn schedule_syndication_revisit(
         Some(HubUpdate::Announced(hub)) => Some(hub),
         _ => None,
     };
-    let mut previous = previous_revisit_state(plan.previous.as_ref());
+    let mut previous = revisit::PreviousState::of(plan.previous.as_ref());
     previous.interval_ms = outcome.policy_interval_ms;
     let changed = outcome.changed;
     let visit_result = visit_result_for(changed);
@@ -888,7 +888,7 @@ fn schedule_sitemap_revisit(
     } else {
         &plan.sitemap_policy
     };
-    let previous = previous_revisit_state(plan.previous.as_ref());
+    let previous = revisit::PreviousState::of(plan.previous.as_ref());
     let scheduled = (!plan.let_finish)
         .then(|| {
             revisit::next_visit(
@@ -916,16 +916,6 @@ const fn visit_result_for(changed: bool) -> revisit::VisitResult {
     } else {
         revisit::VisitResult::Unchanged
     }
-}
-
-fn previous_revisit_state(previous: Option<&RevisitRow>) -> revisit::PreviousState {
-    previous.map_or_else(revisit::PreviousState::default, |row| {
-        revisit::PreviousState {
-            interval_ms: row.interval_ms,
-            visits: row.visits,
-            changes: row.changes,
-        }
-    })
 }
 
 #[derive(Default)]

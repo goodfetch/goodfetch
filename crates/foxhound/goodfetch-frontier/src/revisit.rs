@@ -114,6 +114,18 @@ pub struct PreviousState {
     pub changes: u64,
 }
 
+impl PreviousState {
+    /// The history used by the policy, empty on a first visit.
+    #[must_use]
+    pub fn of(row: Option<&RevisitRow>) -> Self {
+        row.map_or_else(Self::default, |row| Self {
+            interval_ms: row.interval_ms,
+            visits: row.visits,
+            changes: row.changes,
+        })
+    }
+}
+
 /// How a visit ended for revisit scheduling purposes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VisitResult {
@@ -583,6 +595,22 @@ macro_rules! select_revisit {
     (scheduled) => {
         concat!(select_revisit!(), ", ", queue_columns!())
     };
+}
+
+/// Reads the last visit for each work item in a batch of leases, reusing
+/// the prepared statement. Placement is already known when a lease is drawn.
+///
+/// # Errors
+///
+/// Returns SQLite errors from preparing the lookup or reading each visit.
+pub fn previous_visits(
+    connection: &Connection,
+) -> rusqlite::Result<impl FnMut(&str) -> rusqlite::Result<Option<RevisitRow>>> {
+    let mut statement = connection.prepare_cached(concat!(
+        select_revisit!(),
+        " FROM revisits r WHERE r.work_item = ?1"
+    ))?;
+    Ok(move |id: &str| statement.query_row([id], decode_row).optional())
 }
 
 /// Reads a schedule and its queue position by work item ID.

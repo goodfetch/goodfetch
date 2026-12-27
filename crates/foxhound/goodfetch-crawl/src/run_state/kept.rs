@@ -14,7 +14,7 @@ use goodfetch_engine::admission::Waiting;
 use goodfetch_frontier::{LANE_SOURCE, Place, SharedBudget, hash_table_bytes};
 use rusqlite::Connection;
 
-use super::lease_text_bytes;
+use super::{ResidentBytes, lease_text_bytes};
 use crate::work_items::{self, Again, Leased};
 
 /// A work item, as its lease reads what the crawl kept of it.
@@ -213,7 +213,7 @@ impl Kept {
         if self
             .whole
             .as_ref()
-            .is_some_and(|whole| !whole.within(beside()))
+            .is_some_and(|whole| !whole.resident.fits(beside()))
         {
             self.spill();
         }
@@ -240,7 +240,7 @@ impl Kept {
             .map(|(id, known)| {
                 id.len()
                     + match known {
-                        Known::Pending(leased, _) => lease_text_bytes(leased),
+                        Known::Pending(leased, _) => size_of::<Leased>() + lease_text_bytes(leased),
                         Known::InFlight | Known::Gone(_) => 0,
                     }
             })
@@ -297,6 +297,11 @@ fn place(waiting: &Waiting) -> Ranked {
     (Place::of(waiting), waiting.id.clone())
 }
 
+/// The pending row and its queue position each own an ID.
+fn indexed_text_bytes(leased: &Leased) -> usize {
+    lease_text_bytes(leased) + leased.crawl_request.id.len() + leased.waiting.id.len()
+}
+
 /// The least memory holds of a pending work item: its row's slot and its
 /// place's in its queue.
 const ROW_BYTES: usize = size_of::<(String, Leased)>() + size_of::<Ranked>();
@@ -341,13 +346,7 @@ pub(crate) struct Whole {
     /// The bytes held past the maps' tables: the rows' text, and each
     /// queue's key and tree.
     held: usize,
-    budget: SharedBudget,
-}
-
-impl Drop for Whole {
-    fn drop(&mut self) {
-        self.budget.pending_hold(0);
-    }
+    resident: ResidentBytes,
 }
 
 impl Whole {
@@ -381,14 +380,14 @@ impl Whole {
             queues: HashMap::new(),
             sources: continuous.then(HashMap::new),
             held: 0,
-            budget,
+            resident: ResidentBytes::new(budget),
         };
         for leased in work_items::pending_leases(connection, &ids, work, continuous)? {
             if !whole.insert(&leased, beside) {
                 return Ok(None);
             }
         }
-        Ok(whole.within(beside).then_some(whole))
+        Ok(whole.resident.fits(beside).then_some(whole))
     }
 
     fn queues_for(&mut self, waiting: &Waiting) -> &mut Queues {
@@ -416,14 +415,14 @@ impl Whole {
             .or_default();
         let len = queue.len();
         queue.insert(place(&leased.waiting));
-        self.held += lease_text_bytes(leased) + tree(len + 1) - tree(len);
+        self.held += indexed_text_bytes(leased) + tree(len + 1) - tree(len);
         if len == 0 {
             self.held += key.len();
         }
         self.rows
             .insert(leased.crawl_request.id.clone(), leased.clone());
-        self.budget.pending_hold(self.bytes());
-        self.within(beside)
+        self.resident.set(self.bytes());
+        self.resident.fits(beside)
     }
 
     /// Lets every pending work item of `domain_key` go from memory after a
@@ -445,7 +444,7 @@ impl Whole {
         let Some(leased) = self.rows.remove(id) else {
             return;
         };
-        self.held -= lease_text_bytes(&leased);
+        self.held -= indexed_text_bytes(&leased);
         let key = &leased.waiting.key;
         let queues = self.queues_for(&leased.waiting);
         if let Some(queue) = queues.get_mut(key) {
@@ -457,7 +456,7 @@ impl Whole {
             }
             self.held -= tree(len) - tree(len - 1);
         }
-        self.budget.pending_hold(self.bytes());
+        self.resident.set(self.bytes());
     }
 
     /// Count map capacity as well as text and queue trees.
@@ -468,12 +467,6 @@ impl Whole {
             + queue_bytes(&self.queues)
             + self.sources.as_ref().map_or(0, queue_bytes);
         u64::try_from(self.held + tables).unwrap_or(u64::MAX)
-    }
-
-    /// Whether they all fit within the budget beside `beside` bytes, and the
-    /// governor is not under memory pressure.
-    fn within(&self, beside: u64) -> bool {
-        !self.budget.under_pressure() && self.bytes().saturating_add(beside) <= self.budget.bytes()
     }
 
     /// Leading candidates of each queue for one domain or all domains.

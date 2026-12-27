@@ -19,38 +19,52 @@ use goodfetch_frontier::queue_position::QueuePosition;
 use goodfetch_frontier::revisit::{
     self, DUE_WINDOW_LIMIT, DueEntry, DueKey, DueWindow, RevisitRow, ScheduledRevisit,
 };
-use goodfetch_frontier::{Place, SharedBudget};
+use goodfetch_frontier::{Place, SharedBudget, hash_table_bytes};
 use rusqlite::Connection;
 
-use super::{RunState, StateError};
+use super::{ResidentBytes, RunState, StateError, lease_text_bytes, revisit_text_bytes};
 use crate::work_items::{CountedAs, Failure, Leased};
 
-/// Estimated bytes held in memory for one cached revisit entry.
-const ENTRY_BYTES: u64 = 256
-    + size_of::<(bool, Place)>() as u64
-    + size_of::<QueuePosition>() as u64
-    + size_of::<Option<Arc<Leased>>>() as u64;
-
 /// A visit and the lease it prepared. The complete schedule and the open
-/// batch share the lease, including its Payload and the outcome to reopen.
+/// batch share the row and its lease, including validators and Payload.
 /// A row loaded on resume reads its lease from the run file on admission.
-#[derive(Clone)]
 struct Visit {
     scheduled: ScheduledRevisit,
     next: Option<Arc<Leased>>,
 }
 
 impl Visit {
+    /// Both maps own the same key and visit. Only the due indexes own
+    /// additional copies of their text.
+    fn indexed(self) -> (Arc<str>, Arc<Self>) {
+        (
+            Arc::from(self.scheduled.row.work_item.as_str()),
+            Arc::new(self),
+        )
+    }
+
     fn bytes(&self) -> u64 {
-        let Some(next) = &self.next else {
-            return ENTRY_BYTES;
-        };
-        let outcome = next
-            .revisit_previous_outcome
+        let row = &self.scheduled.row;
+        let lease = self
+            .next
             .as_ref()
-            .map_or(0, |(_, name)| name.len());
-        let held = size_of::<Leased>() + super::lease_text_bytes(next) + outcome;
-        ENTRY_BYTES.saturating_add(u64::try_from(held).unwrap_or(u64::MAX))
+            .map_or(0, |next| size_of::<Leased>() + lease_text_bytes(next));
+        let held = size_of::<Self>() + revisit_text_bytes(row) + row.work_item.len() + lease;
+        u64::try_from(held).unwrap_or(u64::MAX)
+    }
+
+    fn indexed_bytes(&self) -> u64 {
+        let row = &self.scheduled.row;
+        let indexes = if row.next_visit_at.is_some() {
+            size_of::<DueKey>()
+                + size_of::<(bool, Place, String)>()
+                + row.domain_key.len()
+                + 2 * row.work_item.len()
+        } else {
+            0
+        };
+        self.bytes()
+            .saturating_add(u64::try_from(indexes).unwrap_or(u64::MAX))
     }
 }
 
@@ -66,13 +80,13 @@ pub(super) struct RevisitTracker {
     /// once spilled (or when `budget == 0`), in which case due windows are
     /// read from the run file through a reader.
     whole: Option<WholeRevisits>,
-    /// Overlay of revisit rows written in open Run-state batches not yet
-    /// acknowledged by readers, keyed by `work_item` ID with the commit count
-    /// at which the write ran.
-    unwritten: BTreeMap<String, (Visit, u64)>,
+    /// Only changes made at `seen_commits` can still be invisible to readers.
+    unwritten: BTreeMap<Arc<str>, Arc<Visit>>,
     /// What a spill leaves behind. Budget checks must stay independent
     /// of the number of visits in the open batch.
     unwritten_bytes: u64,
+    /// Prune once per acknowledged batch, even when no visit is due.
+    seen_commits: u64,
     /// First schedule date not offered to the gate. An empty schedule
     /// stays asleep until a visit, a site hint or a push supplies a date.
     next_due: Option<u64>,
@@ -97,9 +111,10 @@ enum ActiveRevisit {
 
 /// Full in-memory revisit schedule within the Run's memory budget.
 struct WholeRevisits {
-    budget: SharedBudget,
-    bytes: u64,
-    rows: HashMap<String, Visit>,
+    resident: ResidentBytes,
+    /// Visits and due indexes, excluding the rows table's capacity.
+    held: u64,
+    rows: HashMap<Arc<str>, Arc<Visit>>,
     /// Global due index: `(next_visit_at_ms, domain_key, work_item_id)`.
     due_global: BTreeSet<(u64, String, String)>,
     /// A refill competes by lane and place, independent of the order of expiry.
@@ -109,8 +124,8 @@ struct WholeRevisits {
 impl WholeRevisits {
     fn new(budget: SharedBudget) -> Self {
         Self {
-            budget,
-            bytes: 0,
+            resident: ResidentBytes::new(budget),
+            held: 0,
             rows: HashMap::new(),
             due_global: BTreeSet::new(),
             by_place: BTreeMap::new(),
@@ -120,13 +135,14 @@ impl WholeRevisits {
     fn remove(&mut self, work_item: &str) {
         if let Some(visit) = self.rows.remove(work_item) {
             self.remove_due(&visit.scheduled);
-            self.bytes = self.bytes.saturating_sub(visit.bytes());
+            self.held = self.held.saturating_sub(visit.indexed_bytes());
+            self.report();
         }
     }
 
-    fn within(&self, beside: u64) -> bool {
-        let cap = self.budget.bytes();
-        cap > 0 && !self.budget.under_pressure() && self.bytes.saturating_add(beside) <= cap
+    fn report(&mut self) {
+        let table = hash_table_bytes::<(Arc<str>, Arc<Visit>)>(self.rows.capacity());
+        self.resident.set(self.held.saturating_add(table as u64));
     }
 
     fn remove_due(&mut self, scheduled: &ScheduledRevisit) {
@@ -139,29 +155,32 @@ impl WholeRevisits {
                 domain_set.remove(&(position.source, position.place(), row.work_item.clone()));
                 if domain_set.is_empty() {
                     self.by_place.remove(&row.domain_key);
+                    self.held = self.held.saturating_sub(row.domain_key.len() as u64);
                 }
             }
         }
     }
 
-    fn insert(&mut self, visit: Visit, beside: u64) -> bool {
+    fn insert(&mut self, id: Arc<str>, visit: Arc<Visit>, beside: u64) -> bool {
         let row = &visit.scheduled.row;
         self.remove(&row.work_item);
-        self.bytes = self.bytes.saturating_add(visit.bytes());
+        self.held = self.held.saturating_add(visit.indexed_bytes());
         if let Some(due) = row.next_visit_at {
             self.due_global
                 .insert((due, row.domain_key.clone(), row.work_item.clone()));
-            self.by_place
-                .entry(row.domain_key.clone())
-                .or_default()
-                .insert((
-                    visit.scheduled.position.source,
-                    visit.scheduled.position.place(),
-                    row.work_item.clone(),
-                ));
+            let places = self.by_place.entry(row.domain_key.clone()).or_default();
+            if places.is_empty() {
+                self.held = self.held.saturating_add(row.domain_key.len() as u64);
+            }
+            places.insert((
+                visit.scheduled.position.source,
+                visit.scheduled.position.place(),
+                row.work_item.clone(),
+            ));
         }
-        self.rows.insert(row.work_item.clone(), visit);
-        self.within(beside)
+        self.rows.insert(id, visit);
+        self.report();
+        self.resident.fits(beside)
     }
 
     fn arrivals(&self, from: DueKey, now_ms: u64) -> DueWindow {
@@ -171,7 +190,7 @@ impl WholeRevisits {
                 window.next = Some((*due, key.clone(), id.clone()));
                 break;
             }
-            if let Some(visit) = self.rows.get(id)
+            if let Some(visit) = self.rows.get(id.as_str())
                 && let Some(entry) = visit.scheduled.due_entry(now_ms)
             {
                 window.entries.push(entry);
@@ -191,7 +210,7 @@ impl WholeRevisits {
                 if *source != from.source {
                     break;
                 }
-                if let Some(visit) = self.rows.get(id)
+                if let Some(visit) = self.rows.get(id.as_str())
                     && let Some(entry) = visit.scheduled.due_entry(now_ms)
                 {
                     if window.entries.len() == DUE_WINDOW_LIMIT {
@@ -238,22 +257,20 @@ impl OpenedRevisits {
                 whole: None,
             });
         };
-        let cap = budget.bytes();
-        if cap == 0 || beside > cap {
+        let mut whole = WholeRevisits::new(budget);
+        if !whole.resident.fits(beside) {
             return Ok(Self {
                 enabled: true,
                 whole: None,
             });
         }
-        let mut whole = WholeRevisits::new(budget);
         let complete = revisit::load_schedule(connection, |scheduled| {
-            whole.insert(
-                Visit {
-                    scheduled,
-                    next: None,
-                },
-                beside,
-            )
+            let (id, visit) = Visit {
+                scheduled,
+                next: None,
+            }
+            .indexed();
+            whole.insert(id, visit, beside)
         })?;
         Ok(Self {
             enabled: true,
@@ -270,6 +287,7 @@ impl RevisitTracker {
             whole: opened.whole,
             unwritten: BTreeMap::new(),
             unwritten_bytes: 0,
+            seen_commits: 0,
             next_due: opened.enabled.then_some(0),
             outside: HashMap::new(),
             active: HashMap::new(),
@@ -279,13 +297,10 @@ impl RevisitTracker {
 
     /// Drops unwritten-batch overlay entries that readers can now see.
     fn seen(&mut self, committed: u64) {
-        self.unwritten.retain(|_, (visit, wrote)| {
-            if *wrote >= committed {
-                return true;
-            }
-            self.unwritten_bytes = self.unwritten_bytes.saturating_sub(visit.bytes());
-            false
-        });
+        if committed > self.seen_commits {
+            self.sealed();
+            self.seen_commits = committed;
+        }
     }
 
     /// Drops all unwritten-batch overlay entries after `seal()`.
@@ -303,19 +318,20 @@ impl RevisitTracker {
     /// Approximate bytes retained by the in-memory revisit schedule and
     /// unwritten-batch overlay.
     pub(super) fn bytes(&self) -> u64 {
-        if let Some(whole) = &self.whole {
-            // The complete schedule already counts the shared leases.
-            let rows = u64::try_from(self.unwritten.len()).unwrap_or(u64::MAX);
-            return whole.bytes.saturating_add(rows.saturating_mul(ENTRY_BYTES));
-        }
-        self.unwritten_bytes
+        // The schedule already counts every shared visit and lookup key.
+        let held = self
+            .whole
+            .as_ref()
+            .map_or(self.unwritten_bytes, |whole| whole.resident.bytes());
+        let entry = size_of::<(Arc<str>, Arc<Visit>)>() as u64;
+        held.saturating_add(entry.saturating_mul(self.unwritten.len() as u64))
     }
 
     fn visit(&self, work_item: &str) -> Option<&Visit> {
         self.unwritten
             .get(work_item)
-            .map(|(visit, _)| visit)
             .or_else(|| self.whole.as_ref()?.rows.get(work_item))
+            .map(Arc::as_ref)
     }
 
     /// Records a committed (or unchanged/failed/gone) attempt's updated
@@ -347,16 +363,20 @@ impl RevisitTracker {
         self.active.remove(work_item);
     }
 
-    /// Whether the tracker holds its full schedule in memory (0 SQL reads).
-    pub(super) fn holds_whole(&mut self, beside: impl FnOnce() -> u64) -> bool {
+    /// Recheck the schedule after other parts of the Frontier grow.
+    pub(super) fn spill_if_over_budget(&mut self, beside: impl FnOnce() -> u64) {
         if self
             .whole
             .as_ref()
-            .is_some_and(|whole| !whole.within(beside()))
+            .is_some_and(|whole| !whole.resident.fits(beside()))
         {
             self.spill();
         }
-        self.whole.is_some()
+    }
+
+    /// A file window can still contain the previous date of a changed visit.
+    fn shadows(&self, id: &str) -> bool {
+        self.whole.is_none() && self.unwritten.contains_key(id)
     }
 
     /// A committed row cannot compete with the same ID's newer date. Offer
@@ -366,7 +386,7 @@ impl RevisitTracker {
         if self.whole.is_some() {
             return window;
         }
-        for (visit, _) in self.unwritten.values() {
+        for visit in self.unwritten.values() {
             let scheduled = &visit.scheduled;
             if domain.is_some_and(|key| scheduled.row.domain_key != key) {
                 continue;
@@ -475,20 +495,30 @@ impl RevisitTracker {
     }
 
     fn update(&mut self, visit: Visit, committed: u64, beside: impl FnOnce() -> u64) {
+        self.seen(committed);
         if let Some(due) = visit.scheduled.row.next_visit_at {
             self.next_due = Some(self.next_due.map_or(due, |next| next.min(due)));
         }
+        let (id, visit) = visit.indexed();
         if let Some(whole) = &mut self.whole
-            && !whole.insert(visit.clone(), beside())
+            && !whole.insert(Arc::clone(&id), Arc::clone(&visit), beside())
         {
             self.spill();
         }
+        // A late answer may already be visible to readers.
+        if committed < self.seen_commits {
+            return;
+        }
         self.unwritten_bytes = self.unwritten_bytes.saturating_add(visit.bytes());
-        if let Some((old, _)) = self
-            .unwritten
-            .insert(visit.scheduled.row.work_item.clone(), (visit, committed))
-        {
-            self.unwritten_bytes = self.unwritten_bytes.saturating_sub(old.bytes());
+        // A map replacement keeps the old key. Remove it first so that
+        // the overlay and the schedule still share the new allocation.
+        self.remove_unwritten(&id);
+        self.unwritten.insert(id, visit);
+    }
+
+    fn remove_unwritten(&mut self, id: &str) {
+        if let Some(visit) = self.unwritten.remove(id) {
+            self.unwritten_bytes = self.unwritten_bytes.saturating_sub(visit.bytes());
         }
     }
 
@@ -502,9 +532,7 @@ impl RevisitTracker {
             if let Some(whole) = &mut self.whole {
                 whole.remove(id);
             }
-            if let Some((visit, _)) = self.unwritten.remove(id) {
-                self.unwritten_bytes = self.unwritten_bytes.saturating_sub(visit.bytes());
-            }
+            self.remove_unwritten(id);
             self.active.remove(id);
         }
     }
@@ -636,11 +664,12 @@ impl RunState {
         now_ms: u64,
         mut place: impl FnMut(Waiting) -> Placement,
     ) -> Result<(), StateError> {
+        self.revisits.seen(self.stored.commits());
         let Some(first) = self.revisits.next_due.filter(|&due| due <= now_ms) else {
             return Ok(());
         };
-        self.revisits.seen(self.stored.commits());
-        let resident = self.revisits.holds_whole(|| self.stored.frontier_bytes());
+        self.revisits
+            .spill_if_over_budget(|| self.stored.frontier_bytes());
         let batch = self.revisits.unwritten_window(None, first, now_ms);
         let mut changes = batch.entries.into_iter().peekable();
         let mut from = (first, String::new(), String::new());
@@ -651,7 +680,7 @@ impl RunState {
                 self.stored.revisit_due_window(from, now_ms).await?
             };
             for entry in window.entries {
-                if !resident && self.revisits.unwritten.contains_key(&entry.work_item) {
+                if self.revisits.shadows(&entry.work_item) {
                     continue;
                 }
                 while let Some(earlier) =
@@ -684,11 +713,12 @@ impl RunState {
         now_ms: u64,
         mut place: impl FnMut(Waiting) -> Placement,
     ) -> Result<(), StateError> {
+        self.revisits.seen(self.stored.commits());
         let Some(tails) = self.revisits.outside.remove(key) else {
             return Ok(());
         };
-        self.revisits.seen(self.stored.commits());
-        let resident = self.revisits.holds_whole(|| self.stored.frontier_bytes());
+        self.revisits
+            .spill_if_over_budget(|| self.stored.frontier_bytes());
         for mut from in [tails.sources, tails.pages].into_iter().flatten() {
             let mut offered = 0;
             loop {
@@ -702,7 +732,7 @@ impl RunState {
                 };
                 for entry in window.entries {
                     if self.revisits.active.contains_key(&entry.work_item)
-                        || (!resident && self.revisits.unwritten.contains_key(&entry.work_item))
+                        || self.revisits.shadows(&entry.work_item)
                     {
                         continue;
                     }

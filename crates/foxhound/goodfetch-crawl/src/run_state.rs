@@ -80,7 +80,8 @@ use crate::work_items::{
     self, Again, AttemptKey, Changed, Claiming, Failure, Leased, Unsuccessful,
 };
 use goodfetch_frontier::queue_position::PendingBound;
-use goodfetch_frontier::{LANE_SOURCE, Place};
+use goodfetch_frontier::revisit::RevisitRow;
+use goodfetch_frontier::{LANE_SOURCE, Place, SharedBudget};
 use kept::{Kept, Leasing};
 use revisits::RevisitTracker;
 
@@ -412,26 +413,72 @@ fn in_queue_order(mut waiting: Vec<Waiting>, bound: PendingBound, in_order: bool
     waiting
 }
 
-/// Text retained by a pending or prepared lease. Count the ID in the
-/// index, request, waiting item and queue position, plus the Payload.
+/// One complete collection's share of the work held beside Frontier
+/// visits. The opening reader and then the Run's actor are the sole
+/// writer of the combined amount. The Frontier only reads it.
+struct ResidentBytes {
+    budget: SharedBudget,
+    bytes: u64,
+}
+
+impl ResidentBytes {
+    fn new(budget: SharedBudget) -> Self {
+        Self { budget, bytes: 0 }
+    }
+
+    fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    fn set(&mut self, bytes: u64) {
+        let other = self.budget.pending().saturating_sub(self.bytes);
+        self.budget.pending_hold(other.saturating_add(bytes));
+        self.bytes = bytes;
+    }
+
+    fn fits(&self, frontier: u64) -> bool {
+        let cap = self.budget.bytes();
+        cap > 0
+            && !self.budget.under_pressure()
+            && self.budget.pending().saturating_add(frontier) <= cap
+    }
+}
+
+impl Drop for ResidentBytes {
+    fn drop(&mut self) {
+        self.set(0);
+    }
+}
+
+/// Text retained by the lease itself. Each collection accounts for its
+/// own index keys separately.
 fn lease_text_bytes(leased: &Leased) -> usize {
     let request = &leased.crawl_request;
-    4 * request.id.len()
+    request.id.len()
+        + leased.waiting.id.len()
         + request.url.len()
         + request.label.len()
         + request.method.as_str().len()
         + leased.waiting.key.len()
         + request.body.as_ref().map_or(0, |body| body.bytes().len())
         + request.payload.as_ref().map_or(0, value_bytes)
-        + leased.revisit_row.as_ref().map_or(0, |row| {
-            row.work_item.len()
-                + row.identity.len()
-                + row.domain_key.len()
-                + row.signature.as_ref().map_or(0, String::len)
-                + row.etag.as_ref().map_or(0, String::len)
-                + row.last_modified.as_ref().map_or(0, String::len)
-                + row.last_tier.as_ref().map_or(0, String::len)
-        })
+        + leased.revisit_row.as_ref().map_or(0, revisit_text_bytes)
+        + leased
+            .revisit_previous_outcome
+            .as_ref()
+            .map_or(0, |(_, name)| name.len())
+}
+
+/// A pending retry carries the row on its lease. A scheduled revisit
+/// keeps it separately, including when a resumed Run has no cached lease.
+fn revisit_text_bytes(row: &RevisitRow) -> usize {
+    row.work_item.len()
+        + row.identity.len()
+        + row.domain_key.len()
+        + row.signature.as_ref().map_or(0, String::len)
+        + row.etag.as_ref().map_or(0, String::len)
+        + row.last_modified.as_ref().map_or(0, String::len)
+        + row.last_tier.as_ref().map_or(0, String::len)
 }
 
 fn value_bytes(value: &Value) -> usize {
@@ -1060,11 +1107,8 @@ impl RunState {
         } else {
             self.stored.prune_frontier();
             let _ = self.kept.whole(|| self.stored.frontier_bytes());
-            let _ = self.revisits.holds_whole(|| {
-                self.stored
-                    .frontier_bytes()
-                    .saturating_add(self.kept.bytes())
-            });
+            self.revisits
+                .spill_if_over_budget(|| self.stored.frontier_bytes());
         }
         Ok(())
     }

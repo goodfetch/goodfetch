@@ -739,28 +739,18 @@ impl SavedIdentityStore {
         self.store
             .read(Some(Vec::new()), move |file, connection| {
                 file.in_transaction(connection, Transaction::Read, |connection| {
-                    let mut notified = BTreeMap::<String, StoredTime>::new();
-                    if exclude_notified {
-                        let has_notifications_table: bool = connection
+                    let notified = if exclude_notified
+                        && sqlite_store::has_table(connection, "cookie_expiry_notifications")?
+                    {
+                        connection
                             .prepare_cached(
-                                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cookie_expiry_notifications'",
-                            )?
-                            .query_row([], |_| Ok(true))
-                            .optional()?
-                            .unwrap_or(false);
-                        if has_notifications_table {
-                            let mut notif_stmt = connection.prepare_cached(
                                 "SELECT name, earliest_expiry FROM cookie_expiry_notifications",
-                            )?;
-                            let rows = notif_stmt.query_map([], |row| {
-                                Ok((row.get::<_, String>(0)?, row.get::<_, StoredTime>(1)?))
-                            })?;
-                            for item in rows {
-                                let (name, expiry) = item?;
-                                notified.insert(name, expiry);
-                            }
-                        }
-                    }
+                            )?
+                            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                            .collect::<rusqlite::Result<BTreeMap<String, StoredTime>>>()?
+                    } else {
+                        BTreeMap::new()
+                    };
                     let mut stmt = connection.prepare_cached(
                         "SELECT name, domain_expiries, last_used_at FROM saved_identities ORDER BY name",
                     )?;
@@ -791,10 +781,9 @@ impl SavedIdentityStore {
                         let Some(earliest) = earliest_domain_expiry(&domain_expiries) else {
                             continue;
                         };
-                        if exclude_notified
-                            && notified
-                                .get(&name)
-                                .is_some_and(|sent| same_stored_time(*sent, earliest.earliest_expiry))
+                        if notified
+                            .get(&name)
+                            .is_some_and(|sent| same_stored_time(*sent, earliest.earliest_expiry))
                         {
                             continue;
                         }

@@ -166,7 +166,7 @@ pub(super) async fn answered(
         stamp_unseen_visits(run, "seeding").await;
     }
     for waiting in added {
-        admission.enqueue(waiting);
+        state.enqueued(admission.enqueue(waiting));
     }
     show_counted(run, state, in_flight, []).await;
     true
@@ -325,7 +325,7 @@ async fn install_handoff_command(
             let count = installed.added.len();
             state.changed(installed.changed);
             for waiting in state.added(installed.added, committed) {
-                admission.enqueue(waiting);
+                state.enqueued(admission.enqueue(waiting));
             }
             show_counted(run, state, in_flight, []).await;
             let _ = answer.send(Ok(count));
@@ -390,7 +390,7 @@ async fn admit_forwarded_command(
         stamp_unseen_visits(run, "forwarded_seeds").await;
     }
     for waiting in added {
-        admission.enqueue(waiting);
+        state.enqueued(admission.enqueue(waiting));
     }
     show_counted(run, state, in_flight, []).await;
     true

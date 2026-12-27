@@ -621,7 +621,7 @@ async fn open(
         run.identity().metrics(),
     );
     stored
-        .key_unkeyed(&mut admission, Unkeyed::Opening)
+        .key_unkeyed(&mut admission, Unkeyed::Opening, drop)
         .await
         .map_err(|error| error.to_string())?;
     // As the crawl opens it has claimed nothing: the run file holds every
@@ -643,7 +643,8 @@ async fn open(
         if has_draining && invariants.is_draining_out(&waiting.key) {
             continue;
         }
-        admission.enqueue(waiting);
+        // No revisits have entered the queues while opening.
+        let _ = admission.enqueue(waiting);
     }
     let continuous: bool = resolved.get(&CRAWL_CONTINUOUS);
     let (pool, opening) = stored

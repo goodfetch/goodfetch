@@ -5,7 +5,6 @@ use std::time::{Duration, SystemTime};
 
 use goodfetch_engine::admission::Admission;
 use goodfetch_engine::settings::Resolved;
-use goodfetch_frontier::revisit;
 use goodfetch_protocol::foxhound::continuous::{
     CRAWL_CONTINUOUS_FORGET_AFTER, CRAWL_CONTINUOUS_RETENTION,
 };
@@ -262,7 +261,7 @@ pub(super) async fn advance_revisits(
         return true;
     }
     if run.is_let_finish() {
-        state.drop_unleased_revisits();
+        state.drop_unleased_revisits(admission);
     } else if !stopping && let Err(error) = enqueue_due_revisits(run, admission, state).await {
         tracing::error!(%error, run_id = %run.identity().id(), "the crawl's due revisits could not be read");
         end(run, admission, failed(run.identity(), &error)).await;
@@ -377,13 +376,11 @@ pub(super) async fn enqueue_due_revisits(
     admission: &mut Admission,
     state: &mut RunState,
 ) -> Result<(), StateError> {
-    let due = state
-        .due_revisits(None, wall_ms(run.identity()), revisit::DUE_WINDOW_LIMIT)
-        .await?;
-    for waiting in due {
-        admission.enqueue(waiting);
-    }
-    Ok(())
+    state
+        .enqueue_due_revisits(wall_ms(run.identity()), |waiting| {
+            admission.enqueue(waiting)
+        })
+        .await
 }
 
 /// Emits [`REVISIT_DOMAIN_BEHIND`] once per domain that has due revisits

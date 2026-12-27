@@ -35,7 +35,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use goodfetch_engine::admission::{
-    Admitted, Ended, Gate, Gates, Held, Journal, Keys, QueuedGroup, Waiting,
+    Admitted, Ended, Gate, Gates, Held, Journal, Keys, Placement, QueuedGroup, Waiting,
 };
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::politeness::{Ending, SharedRule, milliseconds};
@@ -663,9 +663,9 @@ impl Gate for DomainQueues {
         self.bound
     }
 
-    fn enqueue(&mut self, request: Waiting) -> bool {
-        if self.ids.contains(&request.id) {
-            return false;
+    fn enqueue(&mut self, request: Waiting) -> Placement {
+        if self.bound == 0 || self.ids.contains(&request.id) {
+            return Placement::Declined;
         }
         let lane = self.normalized_lane(request.lane);
         let place = (Place::of(&request), request.id);
@@ -675,7 +675,7 @@ impl Gate for DomainQueues {
             let worse_than_last = domain_worst(domain, self.revisit_order)
                 .is_none_or(|(last_rank, last)| (new_rank, &place) > (last_rank, last));
             if worse_than_last {
-                return false;
+                return Placement::Declined;
             }
         }
         let before = domain_waiting_len(domain);
@@ -692,14 +692,17 @@ impl Gate for DomainQueues {
         if domain_waiting_len(domain) >= self.bound {
             domain.outside = true;
         }
-        if domain_waiting_len(domain) > self.bound
+        let placement = if domain_waiting_len(domain) > self.bound
             && let Some(put_out) = domain_pop_worst(domain, self.revisit_order)
         {
             self.ids.remove(&put_out);
-        }
+            Placement::Displaced(put_out)
+        } else {
+            Placement::Queued
+        };
         let after = domain_waiting_len(domain);
         self.queue_changed(&request.key, before, after);
-        true
+        placement
     }
 
     fn withdraw(&mut self, key: &str, id: &str) {

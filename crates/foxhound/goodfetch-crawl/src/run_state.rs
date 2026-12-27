@@ -49,7 +49,7 @@ use futures_util::FutureExt as _;
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
 
-use goodfetch_engine::admission::{Admission, Journal, Waiting};
+use goodfetch_engine::admission::{Admission, Journal, Placement, Waiting};
 use goodfetch_engine::governor::RunShare;
 use goodfetch_engine::ledger::{ChargeError, RunCharging, UnjournaledCharges};
 use goodfetch_engine::local_addresses::{SessionAddresses, Unavailable};
@@ -67,6 +67,7 @@ use goodfetch_session_pool::{
     Wanted,
 };
 use rusqlite::Connection;
+use serde_json::Value;
 
 use crate::attempt_outcome::{self, Ended, Ending, Outcome};
 use crate::hooks::Hooks;
@@ -406,6 +407,32 @@ fn in_queue_order(mut waiting: Vec<Waiting>, bound: usize, in_order: bool) -> Ve
         waiting.sort_by_key(|waiting| waiting.order);
     }
     waiting
+}
+
+/// Text retained by a pending or prepared lease. Count the ID in the
+/// index, request, waiting item and queue position, plus the Payload.
+fn lease_text_bytes(leased: &Leased) -> usize {
+    let request = &leased.crawl_request;
+    4 * request.id.len()
+        + request.url.len()
+        + request.label.len()
+        + request.method.as_str().len()
+        + leased.waiting.key.len()
+        + request.body.as_ref().map_or(0, |body| body.bytes().len())
+        + request.payload.as_ref().map_or(0, value_bytes)
+}
+
+fn value_bytes(value: &Value) -> usize {
+    size_of::<Value>()
+        + match value {
+            Value::String(text) => text.len(),
+            Value::Array(items) => items.iter().map(value_bytes).sum(),
+            Value::Object(fields) => fields
+                .iter()
+                .map(|(name, value)| size_of::<String>() + name.len() + value_bytes(value))
+                .sum(),
+            Value::Null | Value::Bool(_) | Value::Number(_) => 0,
+        }
 }
 
 /// The crawl's Run state, which its delivery loop owns.
@@ -773,11 +800,15 @@ impl RunState {
     /// Keys any unkeyed pending work items, offering each to `admission` and
     /// sealing keyed rounds.
     pub(crate) async fn key_unkeyed(
-        &self,
+        &mut self,
         admission: &mut Admission,
         found: Unkeyed,
     ) -> Result<bool, StateError> {
-        self.stored.key_unkeyed(admission, found).await
+        self.stored
+            .key_unkeyed(admission, found, |placement| {
+                self.revisits.enqueued(placement);
+            })
+            .await
     }
 
     /// Leases and fails each unsent work item whose site refused it.
@@ -942,11 +973,29 @@ impl RunState {
         self.revisits.settled_unsuccessful(id);
     }
 
-    /// Pulls up to `limit` due revisit entries (at `now_ms`), marks them queued
-    /// for admission, and returns their `Waiting` items. Reads memory when
-    /// within budget (0 SQL reads) or reads a bounded window through a reader
-    /// when spilled (`F3.revisits_due_window_reads`).
-    pub(crate) async fn due_revisits(
+    /// What a pending item displaced when it entered its queue.
+    pub(crate) fn enqueued(&mut self, placement: Placement) {
+        self.revisits.enqueued(placement);
+    }
+
+    pub(crate) async fn enqueue_due_revisits(
+        &mut self,
+        now_ms: u64,
+        mut place: impl FnMut(Waiting) -> Placement,
+    ) -> Result<(), StateError> {
+        let due = self
+            .due_revisits(None, now_ms, goodfetch_frontier::revisit::DUE_WINDOW_LIMIT)
+            .await?;
+        for waiting in due {
+            self.revisits.queue_due(waiting, &mut place);
+        }
+        Ok(())
+    }
+
+    /// Reads candidates from memory or, after a spill, through a bounded
+    /// window (`F3.revisits_due_window_reads`). A candidate may still lose
+    /// its place to another request in the same domain.
+    async fn due_revisits(
         &mut self,
         domain_key: Option<&str>,
         now_ms: u64,
@@ -967,10 +1016,7 @@ impl RunState {
             self.revisits
                 .merge_due_window(from_disk, domain_key, now_ms, limit)
         };
-        Ok(entries
-            .into_iter()
-            .map(|entry| self.revisits.queue_due(entry))
-            .collect())
+        Ok(entries.into_iter().map(work_items::due_waiting).collect())
     }
 
     /// Returns the earliest `next_visit_at` across all unqueued revisits (ms
@@ -998,8 +1044,9 @@ impl RunState {
     }
 
     /// Cancels queued-but-unleased revisits when `run.finish` is called.
-    pub(crate) fn drop_unleased_revisits(&mut self) {
-        self.revisits.drop_unleased();
+    pub(crate) fn drop_unleased_revisits(&mut self, admission: &mut Admission) {
+        self.revisits
+            .drop_unleased(|key, id| admission.withdraw(key, id));
     }
 
     /// A site hint or verified push can bring the next visit forward
@@ -1489,6 +1536,7 @@ impl RunState {
     /// Removes all pending entries for `domain_key` from in-memory `kept`
     /// after `domain_key` has been handed off to another Partition (ADR 0054).
     pub(crate) fn remove_domain_pending(&mut self, domain_key: &str) {
+        self.revisits.remove_domain(domain_key);
         self.kept.remove_domain(domain_key);
     }
 
@@ -1517,18 +1565,12 @@ impl RunState {
         let mut kept = HashMap::new();
         let mut unread = Vec::new();
         let mut unread_revisits = Vec::new();
-        let mut reopened = Vec::new();
         for (id, _) in &asked {
-            if self.revisits.is_active(id) {
-                if let Some((cached, prev)) = self.revisits.begin_lease(id) {
-                    if let Some(prev) = prev {
-                        reopened.push(prev);
-                    }
-                    if let Some(leased) = cached {
-                        kept.insert(id.clone(), leased);
-                    } else {
-                        unread_revisits.push(id.clone());
-                    }
+            if self.revisits.dequeue(id) {
+                if let Some(leased) = self.revisits.cached_lease(id) {
+                    kept.insert(id.clone(), leased);
+                } else {
+                    unread_revisits.push(id.clone());
                 }
                 continue;
             }
@@ -1553,30 +1595,35 @@ impl RunState {
                 .collect()
         };
         if !unread_revisits.is_empty() {
-            for mut leased in self.stored.leasable_revisits(unread_revisits).await? {
-                if let Some(prev) = leased.revisit_previous_outcome.take() {
-                    reopened.push(prev);
-                }
+            for leased in self.stored.leasable_revisits(unread_revisits).await? {
                 read.insert(leased.crawl_request.id.clone(), leased);
             }
         }
-        if !reopened.is_empty() {
-            self.changed(Changed {
-                reopened,
-                ..Changed::default()
-            });
-        }
-        Ok(asked
+        let mut reopened = Vec::new();
+        let leased = asked
             .into_iter()
             .filter_map(|(id, key)| {
                 let mut leased = kept.remove(&id).or_else(|| read.remove(&id))?;
+                if leased.is_revisit {
+                    self.revisits.leased(id);
+                    if let Some(prev) = leased.revisit_previous_outcome.take() {
+                        reopened.push(prev);
+                    }
+                }
                 // A work item keyed in a batch the read does not see yet
                 // reads with no key: its queue's is the one it was keyed
                 // under.
                 leased.waiting.key = key;
                 Some(leased)
             })
-            .collect())
+            .collect();
+        if !reopened.is_empty() {
+            self.changed(Changed {
+                reopened,
+                ..Changed::default()
+            });
+        }
+        Ok(leased)
     }
 
     /// The job that claims `leased`, as [`leasable`](Self::leasable) read

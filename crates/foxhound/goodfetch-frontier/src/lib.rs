@@ -82,7 +82,7 @@ pub use robots_txt::{SharedRobotsTxt, TABLES as ROBOTS_TXT_TABLES};
 pub use rules::{TABLES as RULES_TABLES, learned_rules, learned_rules_with_totals};
 pub use scope::{Narrowing, Patterns, Scope, Strategy as ScopeStrategy, TABLES as SCOPE_TABLES};
 pub use staged::{Admitting, Refused, Staged};
-pub use unwritten::{Lookup, SharedBudget, UnwrittenVisits, hash_table_bytes};
+pub use unwritten::{Lookup, SharedBudget, UnwrittenVisits};
 pub use url::{document_base, document_base_url, resolve_link};
 
 /// A validated, shared WHATWG URL carried across internal boundaries without

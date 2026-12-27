@@ -81,7 +81,7 @@ impl SharedBudget {
 /// extra group of control bytes per table. For existing tables use
 /// `allocation_size()` because tombstones can hide allocated buckets.
 #[must_use]
-pub const fn hash_table_bytes<T>(capacity: usize) -> usize {
+pub(super) const fn hash_table_bytes<T>(capacity: usize) -> usize {
     let buckets = match capacity {
         0 => return 0,
         1..=3 => 4,

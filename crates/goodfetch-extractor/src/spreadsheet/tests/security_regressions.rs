@@ -543,5 +543,5 @@ fn xlsx_and_pptx_prefer_prefixed_rel_id_over_unprefixed_id() {
     let parsed_pptx =
         parse_spreadsheet_document(&pptx_bytes, PPTX_CONTENT_TYPE, &CountedWork::default())
             .expect("prefixed rel:id resolves in pptx");
-    assert_eq!(parsed_pptx.sections()[0].title, "DeckOK");
+    assert_eq!(parsed_pptx.combined_markdown(), "## DeckOK");
 }

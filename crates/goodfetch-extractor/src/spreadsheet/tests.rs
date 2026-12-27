@@ -19,37 +19,13 @@ use super::*;
 use crate::bounded_io::ExpansionLimits;
 use crate::test_fixtures::build_zip;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum DocumentKind {
-    Workbook,
-    Presentation,
-}
-
-impl SpreadsheetFormat {
-    pub(super) const fn kind(self) -> DocumentKind {
-        match self {
-            Self::Xlsx | Self::Xls | Self::Ods => DocumentKind::Workbook,
-            Self::Pptx | Self::Odp => DocumentKind::Presentation,
-        }
-    }
-}
-
-pub(super) fn is_spreadsheet_content_type(essence: &str) -> bool {
-    SpreadsheetFormat::from_content_type(essence).is_some()
-}
-
-impl ParsedSpreadsheet {
-    pub(super) const fn format(&self) -> SpreadsheetFormat {
-        self.format
-    }
-
-    pub(super) fn sections(&self) -> &[ParsedSection] {
-        &self.sections
-    }
-
-    pub(super) fn metadata(&self) -> &Metadata {
-        &self.metadata
-    }
+fn headings(page: &DocumentPage) -> Vec<&str> {
+    page.markdown
+        .as_deref()
+        .expect("page Markdown")
+        .lines()
+        .filter(|line| line.starts_with('#'))
+        .collect()
 }
 
 pub(super) fn parse_spreadsheet_document(
@@ -78,6 +54,20 @@ pub(super) fn parse_spreadsheet_document_with_limits(
 }
 
 #[test]
+fn the_workbook_and_presentation_parser_refuses_pdf_before_parsing() {
+    let work = CountedWork::default();
+    let result = parse_spreadsheet_document(b"%PDF-1.4", "application/pdf", &work);
+    assert!(matches!(
+        result,
+        Err(ConvertError::Unsupported {
+            reason: ConvertUnsupportedReason::UnsupportedContentType,
+            ..
+        })
+    ));
+    assert_eq!(work.read(Row::PageDocumentParses), 0);
+}
+
+#[test]
 fn xlsx_preserves_sheet_order_empty_cells_cached_formulas_and_single_parse() {
     let bytes = sample_xlsx_bytes();
     let work = CountedWork::default();
@@ -85,23 +75,16 @@ fn xlsx_preserves_sheet_order_empty_cells_cached_formulas_and_single_parse() {
 
     assert_eq!(work.read(Row::PageDocumentParses), 1);
     assert_eq!(work.read(Row::PageParses), 0);
-    assert_eq!(parsed.format(), SpreadsheetFormat::Xlsx);
-    assert_eq!(parsed.format().kind(), DocumentKind::Workbook);
-    assert!(is_spreadsheet_content_type(XLSX_CONTENT_TYPE));
-    assert!(!is_spreadsheet_content_type("application/pdf"));
+    assert_eq!(
+        parsed.content_type(),
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    );
     assert_eq!(parsed.text_status(), DocumentTextStatus::Present);
     assert_eq!(parsed.omissions(), []);
-    assert_eq!(
-        parsed.metadata().title.as_deref(),
-        Some("Quarterly Metrics")
-    );
-    assert_eq!(
-        parsed.metadata().meta.get("author").map(String::as_str),
-        Some("Analyst")
-    );
-
-    let titles: Vec<&str> = parsed.sections().iter().map(|s| s.title.as_str()).collect();
-    assert_eq!(titles, vec!["Summary", "Details"]);
+    let pages = parsed.project_pages(true);
+    assert_eq!(pages.len(), 2);
+    assert_eq!(headings(&pages[0]), ["## Summary"]);
+    assert_eq!(headings(&pages[1]), ["## Details"]);
 
     let summary_table = &parsed.tables()[0];
     assert_eq!(summary_table.caption.as_deref(), Some("Summary"));
@@ -248,12 +231,15 @@ fn ods_honors_repeats_empty_cells_trailing_padding_and_cached_values() {
     let work = CountedWork::default();
     let parsed = parse_spreadsheet_document(&bytes, ODS_CONTENT_TYPE, &work).expect("valid ods");
 
-    assert_eq!(parsed.format(), SpreadsheetFormat::Ods);
-    assert_eq!(parsed.format().kind(), DocumentKind::Workbook);
+    assert_eq!(
+        parsed.content_type(),
+        "application/vnd.oasis.opendocument.spreadsheet"
+    );
     assert_eq!(work.read(Row::PageDocumentParses), 1);
-    assert_eq!(parsed.sections().len(), 2);
-    assert_eq!(parsed.sections()[0].title, "Budget");
-    assert_eq!(parsed.sections()[1].status, DocumentPageStatus::Blank);
+    let pages = parsed.project_pages(true);
+    assert_eq!(pages.len(), 2);
+    assert_eq!(headings(&pages[0]), ["## Budget"]);
+    assert_eq!(pages[1].status, DocumentPageStatus::Blank);
     assert_eq!(
         parsed.omissions()[0].reason,
         DocumentOmissionReason::BlankPage
@@ -389,13 +375,13 @@ fn xls_biff8_parses_sst_continue_rk_mulrk_formula_boolerr_and_empty_cells() {
     let work = CountedWork::default();
     let parsed = parse_spreadsheet_document(&bytes, XLS_CONTENT_TYPE, &work).expect("valid xls");
 
-    assert_eq!(parsed.format(), SpreadsheetFormat::Xls);
-    assert_eq!(parsed.format().kind(), DocumentKind::Workbook);
+    assert_eq!(parsed.content_type(), "application/vnd.ms-excel");
     assert_eq!(work.read(Row::PageDocumentParses), 1);
     assert_eq!(work.read(Row::PageParses), 0);
-    assert_eq!(parsed.sections().len(), 2);
-    assert_eq!(parsed.sections()[0].title, "Main");
-    assert_eq!(parsed.sections()[1].title, "Notes");
+    let pages = parsed.project_pages(true);
+    assert_eq!(pages.len(), 2);
+    assert_eq!(headings(&pages[0]), ["## Main"]);
+    assert_eq!(headings(&pages[1]), ["## Notes"]);
 
     let t0 = &parsed.tables()[0];
     assert_eq!(t0.header_rows, vec![vec!["Header", "", "Value"]]);
@@ -522,18 +508,20 @@ fn pptx_preserves_declared_slide_order_headings_tables_empty_cells_and_notes() {
 
     let work = CountedWork::default();
     let parsed = parse_spreadsheet_document(&bytes, PPTX_CONTENT_TYPE, &work).expect("valid pptx");
-    assert_eq!(parsed.format(), SpreadsheetFormat::Pptx);
-    assert_eq!(parsed.format().kind(), DocumentKind::Presentation);
-    assert_eq!(work.read(Row::PageDocumentParses), 1);
-    assert_eq!(parsed.sections().len(), 3);
-    assert_eq!(parsed.sections()[0].title, "Architecture Overview");
     assert_eq!(
-        parsed.sections()[0].headings,
-        vec!["Architecture Overview", "Q4 Plan"]
+        parsed.content_type(),
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation"
     );
-    assert_eq!(parsed.sections()[1].status, DocumentPageStatus::Blank);
-    assert_eq!(parsed.sections()[2].index, 3);
-    assert_eq!(parsed.sections()[2].title, "Closing");
+    assert_eq!(work.read(Row::PageDocumentParses), 1);
+    let pages = parsed.project_pages(true);
+    assert_eq!(pages.len(), 3);
+    assert_eq!(
+        headings(&pages[0]),
+        ["## Architecture Overview", "### Q4 Plan", "### Notes"]
+    );
+    assert_eq!(pages[1].status, DocumentPageStatus::Blank);
+    assert_eq!(pages[2].page, 3);
+    assert_eq!(headings(&pages[2]), ["## Closing"]);
 
     let table = &parsed.tables()[0];
     assert_eq!(table.header_rows, vec![vec!["Stage", "", "Owner"]]);
@@ -594,13 +582,17 @@ fn odp_preserves_slide_order_headings_tables_empty_cells_and_notes() {
     let parsed = parse_spreadsheet_document(&bytes, ODP_CONTENT_TYPE, &CountedWork::default())
         .expect("valid odp");
 
-    assert_eq!(parsed.sections().len(), 2);
-    assert_eq!(parsed.sections()[0].title, "Launch Plan");
     assert_eq!(
-        parsed.sections()[0].headings,
-        vec!["Launch Plan", "Milestones"]
+        parsed.content_type(),
+        "application/vnd.oasis.opendocument.presentation"
     );
-    assert_eq!(parsed.sections()[1].status, DocumentPageStatus::Blank);
+    let pages = parsed.project_pages(true);
+    assert_eq!(pages.len(), 2);
+    assert_eq!(
+        headings(&pages[0]),
+        ["## Launch Plan", "### Milestones", "### Notes"]
+    );
+    assert_eq!(pages[1].status, DocumentPageStatus::Blank);
     assert_eq!(
         parsed.tables()[0].header_rows,
         vec![vec!["Task", "", "Status"]]
@@ -795,6 +787,12 @@ fn convert_and_page_formats_projections_validate_and_match() {
     assert_eq!(convert_res.text, page_res.text);
     assert_eq!(convert_res.tables, page_res.tables);
     assert_eq!(convert_res.metadata, page_res.metadata);
+    let metadata = convert_res.metadata.expect("workbook metadata");
+    assert_eq!(metadata.title.as_deref(), Some("Quarterly Metrics"));
+    assert_eq!(
+        metadata.meta.get("author").map(String::as_str),
+        Some("Analyst")
+    );
     assert_eq!(convert_res.pages, page_res.pages);
     assert_eq!(convert_res.text_status, page_res.text_status);
 }

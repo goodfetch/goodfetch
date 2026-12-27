@@ -31,7 +31,7 @@ use goodfetch_crawl::partition::{DomainHandoffSnapshot, PartitionRouter, Partiti
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::run::{open_run_settings, run_id};
-use goodfetch_engine::tasks::{BlockingThreads, TaskStarter};
+use goodfetch_engine::tasks::TaskStarter;
 use goodfetch_engine::user_store::UserStore;
 use goodfetch_engine::{
     Answered, CallContext, CallError, Contribution, GroupMembershipContext, GroupPeer, Guard,
@@ -183,7 +183,7 @@ const PEER_READ_RECORDS: &str = "partition.read_records";
 const HOST_HANDLES_UNINITIALIZED: &str = "host handles not initialized";
 
 fn is_host_handles_uninitialized(error: &CallError) -> bool {
-    error.to_string().contains(HOST_HANDLES_UNINITIALIZED)
+    error.message().contains(HOST_HANDLES_UNINITIALIZED)
 }
 
 /// Target member and Run ID used when calling a peer extension that may need
@@ -432,28 +432,28 @@ struct ReadRecordsResponse {
     has_more: bool,
 }
 
-/// Lazily populated handles to the host engine, grouped under one lock so
-/// first-call initialization updates them together without holding strong
-/// `EngineContext` or `Runs` references.
+/// The store and peer can bind independently of the first engine context.
 #[derive(Default)]
 struct HostHandles {
-    /// Tracked blocking threads handle from the engine's task owner (no strong
-    /// `EngineContext` or `Runs` reference, so no shutdown `Arc` cycle).
-    blocking: Option<BlockingThreads>,
-    /// Shared engine-owned store, also bound before the first peer request.
     store: Option<UserStore>,
-    /// Weak handle to the engine's `GroupPeer` (never strong, avoiding any
-    /// `EngineContext <-> State` shutdown `Arc` cycle).
+    /// A strong peer would keep the engine alive during shutdown.
     peer_weak: Option<Weak<dyn GroupPeer>>,
-    /// Local Run index handle for moving Wall allowance refetch stops
-    /// (ADR 0052 and 0054; holds no `EngineContext`).
-    run_index: Option<RunIndex>,
-    /// Engine clock for deterministic retry and commit-wait sleeps (ADR 0059).
-    clock: Option<Clock>,
-    /// Tracked task starter from the engine's task owner so peer-extension
-    /// handlers (`RemoveMemberMapHandler`) can respawn the member-addition
-    /// handoff reconciler without holding `EngineContext` or `Runs` (#4512).
-    task_starter: Option<TaskStarter>,
+    runtime: Option<HostRuntime>,
+}
+
+impl HostHandles {
+    fn peer(&self) -> Option<Arc<dyn GroupPeer>> {
+        self.peer_weak.as_ref().and_then(Weak::upgrade)
+    }
+}
+
+/// Keep these from the same engine without retaining `EngineContext` or `Runs`.
+struct HostRuntime {
+    /// Moves Wall allowance refetch stops with their Partition (ADRs 0052 and 0054).
+    run_index: RunIndex,
+    clock: Clock,
+    /// Owns the blocking threads and the handoff reconciler (#4512).
+    task_starter: TaskStarter,
 }
 
 /// Source-side identity of one outbound domain handoff so repeated
@@ -747,15 +747,23 @@ impl State {
     }
 
     fn peer(&self) -> Option<Arc<dyn GroupPeer>> {
-        self.host.lock().peer_weak.as_ref().and_then(Weak::upgrade)
+        self.host.lock().peer()
     }
 
     fn run_index(&self) -> Option<RunIndex> {
-        self.host.lock().run_index.clone()
+        self.host
+            .lock()
+            .runtime
+            .as_ref()
+            .map(|runtime| runtime.run_index.clone())
     }
 
     fn clock(&self) -> Option<Clock> {
-        self.host.lock().clock
+        self.host
+            .lock()
+            .runtime
+            .as_ref()
+            .map(|runtime| runtime.clock)
     }
 
     fn monotonic_now(&self) -> tokio::time::Instant {
@@ -764,56 +772,42 @@ impl State {
 
     fn handoff_handles(&self) -> Option<(Arc<dyn GroupPeer>, RunIndex, Clock)> {
         let host = self.host.lock();
-        let peer = host.peer_weak.as_ref().and_then(Weak::upgrade)?;
-        let run_index = host.run_index.clone()?;
-        let clock = host.clock?;
-        Some((peer, run_index, clock))
+        let runtime = host.runtime.as_ref()?;
+        Some((host.peer()?, runtime.run_index.clone(), runtime.clock))
     }
 
     fn reconciler_handles(&self) -> Option<(Arc<dyn GroupPeer>, Clock, TaskStarter)> {
         let host = self.host.lock();
-        let peer = host.peer_weak.as_ref().and_then(Weak::upgrade)?;
-        let clock = host.clock?;
-        let task_starter = host.task_starter.clone()?;
-        Some((peer, clock, task_starter))
+        let runtime = host.runtime.as_ref()?;
+        Some((host.peer()?, runtime.clock, runtime.task_starter.clone()))
     }
 
     fn remember_host_handles(
         &self,
-        blocking: impl FnOnce() -> BlockingThreads,
         peer: Option<&Arc<dyn GroupPeer>>,
-        run_index: impl FnOnce() -> RunIndex,
-        clock: impl FnOnce() -> Clock,
-        task_starter: impl FnOnce() -> TaskStarter,
+        run_index: &RunIndex,
+        clock: Clock,
+        task_starter: &TaskStarter,
     ) {
         let mut host = self.host.lock();
-        if host.blocking.is_none() {
-            host.blocking = Some(blocking());
-        }
         if let Some(peer) = peer
-            && host.peer_weak.as_ref().and_then(Weak::upgrade).is_none()
+            && host.peer().is_none()
         {
             host.peer_weak = Some(Arc::downgrade(peer));
         }
-        if host.run_index.is_none() {
-            host.run_index = Some(run_index());
-        }
-        if host.clock.is_none() {
-            host.clock = Some(clock());
-        }
-        if host.task_starter.is_none() {
-            host.task_starter = Some(task_starter());
-        }
+        host.runtime.get_or_insert_with(|| HostRuntime {
+            run_index: run_index.clone(),
+            clock,
+            task_starter: task_starter.clone(),
+        });
     }
 
     fn remember_engine(&self, engine: &goodfetch_engine::EngineContext) {
-        let peer = engine.group_peer();
         self.remember_host_handles(
-            || engine.task_starter().blocking_threads(),
-            peer.as_ref(),
-            || engine.run_index().clone(),
-            || engine.clock(),
-            || engine.task_starter().clone(),
+            engine.group_peer().as_ref(),
+            engine.run_index(),
+            engine.clock(),
+            engine.task_starter(),
         );
     }
 
@@ -822,11 +816,10 @@ impl State {
         ctx: &GroupMembershipContext,
     ) -> Result<(), CallError> {
         self.remember_host_handles(
-            || ctx.task_starter.blocking_threads(),
             Some(&ctx.peer),
-            || ctx.run_index.clone(),
-            || ctx.clock,
-            || ctx.task_starter.clone(),
+            &ctx.run_index,
+            ctx.clock,
+            &ctx.task_starter,
         );
         self.hydrate().await
     }
@@ -1298,7 +1291,12 @@ impl State {
         &self,
         work: impl FnOnce() -> T + Send + 'static,
     ) -> T {
-        let blocking = self.host.lock().blocking.clone();
+        let blocking = self
+            .host
+            .lock()
+            .runtime
+            .as_ref()
+            .map(|runtime| runtime.task_starter.blocking_threads());
         match blocking {
             Some(threads) => threads.run(work).await,
             None => work(),
@@ -1598,7 +1596,6 @@ fn build_run_ops_guard(run_ops_state: Arc<State>) -> Guard {
             }
         }
 
-        // Check if this call targets a Partitioned crawl ID.
         let crawl_id = extract_run_id_from_typed(op, typed)?;
         let record = run_ops_state.get_known(&crawl_id)?;
         dispatch_partitioned_run_op(

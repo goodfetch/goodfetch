@@ -322,13 +322,7 @@ async fn verify_reroute_after_concurrent_bump(from_member: Option<&str>) {
         None,
         Arc::clone(&owner),
     ));
-    state.remember_host_handles(
-        || owner.blocking_threads(),
-        Some(&peer),
-        || run_index,
-        Clock::system,
-        || goodfetch_engine::tasks::TaskStarter::clone(&owner),
-    );
+    state.remember_host_handles(Some(&peer), &run_index, Clock::system(), &owner);
 
     let handler = RerouteAdoptedDomainHandler(Arc::clone(&state));
     let payload = serde_json::to_value(RerouteAdoptedDomainRequest {
@@ -804,13 +798,7 @@ async fn unregister_handler_reclaims_failed_start_memory_and_sqlite_and_protects
     );
     let state = Arc::new(State::new(CrawlRuntime::default()));
     state.bind_store(user_store.clone());
-    state.remember_host_handles(
-        || owner.blocking_threads(),
-        None,
-        || run_index,
-        Clock::system,
-        || goodfetch_engine::tasks::TaskStarter::clone(&owner),
-    );
+    state.remember_host_handles(None, &run_index, Clock::system(), &owner);
 
     let register = RegisterHandler(Arc::clone(&state));
     register
@@ -1663,8 +1651,8 @@ async fn unregister_failed_start_honors_guard_preserves_rebalanced_sqlite_and_mi
 async fn eviction_protects_active_crawls_stamps_wall_created_at_and_never_cancels_live_forwarders()
 {
     use goodfetch_engine::PeerExtensionHandler as _;
+    use goodfetch_engine::RunIndex;
     use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
-    use goodfetch_engine::{RunIndex, tasks::TaskStarter};
     use goodfetch_protocol::connection::ProductVersion;
     use goodfetch_test_support::TestEnv;
 
@@ -1692,13 +1680,7 @@ async fn eviction_protects_active_crawls_stamps_wall_created_at_and_never_cancel
         None,
         Arc::clone(&owner),
     ));
-    state.remember_host_handles(
-        || owner.blocking_threads(),
-        None,
-        || run_index,
-        || paused_clock,
-        || TaskStarter::clone(&owner),
-    );
+    state.remember_host_handles(None, &run_index, paused_clock, &owner);
 
     let make_slot = |crawl_name: &str, part: u32, member: &str| PartitionSlot {
         partition: part,

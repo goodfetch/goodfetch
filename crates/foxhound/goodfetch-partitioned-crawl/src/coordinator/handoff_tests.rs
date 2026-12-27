@@ -1890,7 +1890,7 @@ async fn dropped_opening_and_stale_admission_cannot_trap_later_run_resume() {
         let (_, ticket, opening) = state.take_prepared(id, Some("abandoned")).unwrap();
         let ticket = ticket.expect("ticketed start");
         let previous = {
-            let clock = state.host.lock().clock.expect("engine clock recorded");
+            let clock = state.clock().expect("engine clock recorded");
             let forwarders = state.active_forwarders.lock();
             let handle = Arc::clone(forwarders.get(id).expect("paused forwarder present"));
             handle.hold_start(ticket.clone(), clock);
@@ -1916,7 +1916,7 @@ async fn dropped_opening_and_stale_admission_cannot_trap_later_run_resume() {
         // while prepared is NOT in Opening (e.g. a resumed driver exited early before
         // wait_for_start), standalone run.resume must clear it and NOT inherit it.
         {
-            let clock = state.host.lock().clock.expect("engine clock recorded");
+            let clock = state.clock().expect("engine clock recorded");
             previous.hold_start(
                 super::StartTicket {
                     sender: "lead".to_owned(),
@@ -1994,9 +1994,11 @@ async fn run_resume_is_busy_during_opening_and_failed_start_preserves_unrelated_
         let starter = state
             .host
             .lock()
+            .runtime
+            .as_ref()
+            .expect("engine bound")
             .task_starter
-            .clone()
-            .expect("task starter recorded");
+            .clone();
         let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("lead"));
         let (losing_handle, _stop_rx) = ForwarderHandle::for_target(
             RunId::parse("binding").unwrap(),
@@ -2103,7 +2105,7 @@ async fn unprepare_member_during_opening_cancels_in_flight_start_and_allows_imme
         let (_, ticket3, opening3) = state.take_prepared(id, Some("t3")).unwrap();
         let ticket3 = ticket3.expect("ticketed start");
         let attached = {
-            let clock = state.host.lock().clock.expect("engine clock recorded");
+            let clock = state.clock().expect("engine clock recorded");
             let forwarders = state.active_forwarders.lock();
             let handle = Arc::clone(forwarders.get(id).expect("forwarder present"));
             handle.hold_start(ticket3.clone(), clock);
@@ -2125,9 +2127,11 @@ async fn unprepare_member_during_opening_cancels_in_flight_start_and_allows_imme
         let task_starter = state
             .host
             .lock()
+            .runtime
+            .as_ref()
+            .expect("engine bound")
             .task_starter
-            .clone()
-            .expect("task starter recorded");
+            .clone();
         let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("lead"));
         let (resumed_handle, _stop_rx) = ForwarderHandle::for_target(
             RunId::parse("binding").unwrap(),
@@ -7741,13 +7745,7 @@ fn ended_owner_resolve_fixture() -> EndedOwnerResolveFixture {
         Arc::clone(&owner),
     );
     state.bind_store(store);
-    state.remember_host_handles(
-        || owner.blocking_threads(),
-        Some(&peer),
-        || run_index.clone(),
-        Clock::system,
-        || goodfetch_engine::tasks::TaskStarter::clone(&owner),
-    );
+    state.remember_host_handles(Some(&peer), &run_index, Clock::system(), &owner);
     EndedOwnerResolveFixture {
         env,
         _peer: peer,

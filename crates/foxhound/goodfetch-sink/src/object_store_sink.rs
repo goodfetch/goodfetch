@@ -556,17 +556,12 @@ mod tests {
     }
 
     #[test]
-    fn a_reopened_store_recovers_each_dataset_and_fences_the_previous_copy() {
+    fn a_reopened_store_recovers_each_dataset_for_the_requested_epoch() {
         let runtime = goodfetch_runtime::current_thread().build().unwrap();
         let _entered = runtime.enter();
-        let run = RunCopy {
-            run_id: "run".to_owned(),
-            run_epoch: 2,
-        };
-        let mut first = ObjectStoreDestination::from_store(Arc::new(InMemory::new()), "sink", "p");
-        assert_eq!(first.probe(&run).unwrap().class, GuaranteeClass::Fenced);
+        let (run, mut first) =
+            store_with_part("p", "p/run/sink/a/epoch-2/part-00003-id-r11-16.jsonl");
         for key in [
-            "p/run/sink/a/epoch-2/part-00003-id-r11-16.jsonl",
             "p/run/sink/a/epoch-2/part-00002-id-r6-10.jsonl",
             "p/run/sink/b/epoch-2/part-00001-id-r1-4.jsonl",
             "p/run/sink/b/epoch-1/part-00005-id-r40-50.jsonl",
@@ -579,6 +574,7 @@ mod tests {
 
         let mut reopened = ObjectStoreDestination::from_store(first.store(), "sink", "p");
         let recovered = reopened.probe(&run).unwrap();
+        assert_eq!(recovered.class, GuaranteeClass::Fenced);
         assert_eq!(
             recovered.delivered,
             BTreeMap::from([("a".to_owned(), 16), ("b".to_owned(), 4)])
@@ -587,17 +583,61 @@ mod tests {
             recovered.next_parts,
             BTreeMap::from([("a".to_owned(), 4), ("b".to_owned(), 2)])
         );
+    }
 
+    fn fenced_store() -> (RunCopy, ObjectStoreDestination) {
+        let (run, mut first) =
+            store_with_part("p", "p/run/sink/a/epoch-2/part-00003-id-r11-16.jsonl");
+        assert_eq!(first.probe(&run).unwrap().class, GuaranteeClass::Fenced);
+        (run, first)
+    }
+
+    #[test]
+    fn advancing_the_epoch_starts_without_delivered_records() {
+        let runtime = goodfetch_runtime::current_thread().build().unwrap();
+        let _entered = runtime.enter();
+        let (mut run, mut store) = fenced_store();
+        run.run_epoch = 3;
+
+        let newer = store.probe(&run).unwrap();
+
+        assert!(newer.delivered.is_empty() && newer.next_parts.is_empty());
+    }
+
+    fn superseded_store() -> (RunCopy, ObjectStoreDestination) {
+        let (run, first) = fenced_store();
+        let mut reopened = ObjectStoreDestination::from_store(first.store(), "sink", "p");
         let newer = RunCopy {
             run_epoch: 3,
             ..run.clone()
         };
-        assert!(reopened.probe(&newer).unwrap().delivered.is_empty());
-        assert_eq!(
-            first.put_part("late", Vec::new(), &run).unwrap(),
-            PutOutcome::Superseded { run_epoch: 3 }
-        );
+        reopened.probe(&newer).unwrap();
+        (run, first)
+    }
+
+    #[test]
+    fn a_superseded_copy_cannot_publish_a_part() {
+        let runtime = goodfetch_runtime::current_thread().build().unwrap();
+        let _entered = runtime.enter();
+        let (run, mut first) = superseded_store();
+
+        let outcome = first.put_part("late", Vec::new(), &run).unwrap();
+
+        assert_eq!(outcome, PutOutcome::Superseded { run_epoch: 3 });
+        assert!(matches!(
+            runtime.block_on(first.store().head(&ObjectPath::from("late"))),
+            Err(object_store::Error::NotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn a_superseded_copy_reports_the_new_epoch_without_recovery_positions() {
+        let runtime = goodfetch_runtime::current_thread().build().unwrap();
+        let _entered = runtime.enter();
+        let (run, mut first) = superseded_store();
+
         let stale = first.probe(&run).unwrap();
+
         assert_eq!(stale.superseded_by, Some(3));
         assert!(stale.delivered.is_empty() && stale.next_parts.is_empty());
     }

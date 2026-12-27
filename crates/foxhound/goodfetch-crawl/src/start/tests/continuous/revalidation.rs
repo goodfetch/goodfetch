@@ -7,13 +7,14 @@ use goodfetch_engine::run_state::RunStateOptions;
 use goodfetch_protocol::point_in_time::from_rfc3339;
 use goodfetch_test_support::TestEnv;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
 
 use super::super::{Client, Reply, crawl_on, dependencies};
-use super::{ScriptedSite, advance, engine_with_site, progress_matching};
+use super::{
+    HUB, ScriptedSite, Subscriptions, advance, engine_with_site, listener_dependencies,
+    progress_matching, site_with_hub, subscription,
+};
 
 const FEED: &str = "https://revalidate.test/feed.xml";
-const HUB: &str = "https://hub.example/push";
 const RUN: &str = "conditional-feed";
 
 struct FeedSite {
@@ -22,39 +23,31 @@ struct FeedSite {
 }
 
 impl FeedSite {
-    fn new(channel: String, hub_on: Option<u16>) -> (Self, mpsc::UnboundedReceiver<Vec<u8>>) {
-        let (posts, subscriptions) = mpsc::unbounded_channel();
-        let requests = Arc::new(ScriptedSite {
-            recorded: std::sync::Mutex::new(Vec::new()),
-            respond: Box::new(move |hop| {
-                if hop.url.as_str() == HUB {
-                    posts.send(hop.body.as_deref().unwrap().to_vec()).unwrap();
-                    return (202, vec![], String::new());
-                }
-                if hop.url.as_str() != FEED {
-                    return (
-                        200,
-                        vec![("content-type".into(), "text/html".into())],
-                        "page".into(),
-                    );
-                }
-                let mut headers = vec![("etag".to_owned(), "\"feed-1\"".to_owned())];
-                let (status, body) = if hop.headers.get("if-none-match") == Some("\"feed-1\"") {
-                    (304, String::new())
-                } else {
-                    headers.push(("content-type".into(), "application/rss+xml".into()));
-                    (
-                        200,
-                        format!(
-                            r#"<rss version="2.0" xmlns:sy="http://purl.org/rss/1.0/modules/syndication/"><channel><title>Feed</title>{channel}</channel></rss>"#
-                        ),
-                    )
-                };
-                if hub_on == Some(status) {
-                    headers.push(("link".into(), format!(r#"<{HUB}>; rel="hub""#)));
-                }
-                (status, headers, body)
-            }),
+    fn new(channel: String, hub_on: Option<u16>) -> (Self, Subscriptions) {
+        let (requests, subscriptions) = site_with_hub(move |hop| {
+            if hop.url.as_str() != FEED {
+                return (
+                    200,
+                    vec![("content-type".into(), "text/html".into())],
+                    "page".into(),
+                );
+            }
+            let mut headers = vec![("etag".to_owned(), "\"feed-1\"".to_owned())];
+            let (status, body) = if hop.headers.get("if-none-match") == Some("\"feed-1\"") {
+                (304, String::new())
+            } else {
+                headers.push(("content-type".into(), "application/rss+xml".into()));
+                (
+                    200,
+                    format!(
+                        r#"<rss version="2.0" xmlns:sy="http://purl.org/rss/1.0/modules/syndication/"><channel><title>Feed</title>{channel}</channel></rss>"#
+                    ),
+                )
+            };
+            if hub_on == Some(status) {
+                headers.push(("link".into(), format!(r#"<{HUB}>; rel="hub""#)));
+            }
+            (status, headers, body)
         });
         (
             Self {
@@ -143,18 +136,6 @@ fn a_304_renews_the_feed_floor(#[case] hint: &str, #[case] seconds: u64) {
     assert_eq!(next.duration_since(first).unwrap().as_secs(), seconds);
 }
 
-fn listener(env: &TestEnv) -> goodfetch_engine::Dependencies {
-    let deps = dependencies(env, RunStateOptions::default());
-    let files = goodfetch_engine::settings::SettingsFiles::of(
-        &deps.home,
-        &goodfetch_protocol::connection::ProductVersion::parse("1.4.0").unwrap(),
-    );
-    let mut config = std::fs::read_to_string(files.user_configuration()).unwrap();
-    config.push_str("\n[settings.http_listener]\npublic_url = \"https://crawler.example\"\n");
-    std::fs::write(files.user_configuration(), config).unwrap();
-    deps
-}
-
 fn websub_settings() -> Value {
     json!({
         "run_state": { "memory": { "budget": 0 } },
@@ -163,16 +144,6 @@ fn websub_settings() -> Value {
             "syndication": { "websub": { "mode": "on", "poll_factor": 3 } }
         }
     })
-}
-
-async fn subscription(
-    posts: &mut mpsc::UnboundedReceiver<Vec<u8>>,
-) -> std::collections::HashMap<String, String> {
-    let post = tokio::time::timeout(Duration::from_secs(30), posts.recv())
-        .await
-        .expect("hub announcement before the next feed poll")
-        .unwrap();
-    goodfetch_engine::websub::parse_form_urlencoded(&post)
 }
 
 #[rstest::rstest]
@@ -186,7 +157,7 @@ fn a_revalidated_feed_subscribes_to_the_current_hub(
     let (site, mut subscriptions) = FeedSite::new(channel, announce_on);
     let (post, _) = crawl_on(
         &site.engine,
-        || listener(&env),
+        || listener_dependencies(&env),
         async |client| {
             start(client, websub_settings()).await;
             site.due_after(client, 1).await;
@@ -218,7 +189,7 @@ fn consecutive_304s_apply_the_websub_factor_once_per_poll() {
     let (site, mut subscriptions) = FeedSite::new(channel, Some(200));
     let ((second, third), _) = crawl_on(
         &site.engine,
-        || listener(&env),
+        || listener_dependencies(&env),
         async |client| {
             start(client, websub_settings()).await;
             site.due_after(client, 1).await;

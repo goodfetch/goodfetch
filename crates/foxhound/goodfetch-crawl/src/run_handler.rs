@@ -686,129 +686,105 @@ fn convert_staged_write(write: &StagedWrite) -> StagedKeyValueWrite {
 
 #[cfg(test)]
 mod tests {
+    use goodfetch_protocol::catalog::ErrorCodeDefinition;
     use goodfetch_protocol::jsonrpc::ProtocolFailure;
     use goodfetch_protocol::page::{BLOCKED, CHALLENGE_UNSOLVED, NAVIGATION_FAILED};
     use serde_json::json;
 
     use super::*;
 
+    #[rstest::rstest]
+    #[case::rate_limit(CallError::new(&BLOCKED, "rate limited", &json!({ "cause": "rate_limit" })), Ok(AttemptEnd::Blocked { cause: BlockCause::RateLimit }))]
+    #[case::missing_cause(CallError::new(&BLOCKED, "challenge", &json!({})), Ok(AttemptEnd::Blocked { cause: BlockCause::Challenge }))]
+    #[case::protocol(
+        CallError::protocol(ProtocolFailure::InvalidParams, "bad input"),
+        Err("invalid_params")
+    )]
+    fn classify_browser_open_error_maps_attempt_outcomes_and_propagates_setup_errors(
+        #[case] error: CallError,
+        #[case] expected: Result<AttemptEnd, &'static str>,
+    ) {
+        let result = classify_browser_open_error(None, error).map_err(|error| error.code());
+        assert_eq!(result, expected);
+    }
+
+    #[rstest::rstest]
+    #[case::egress(&EGRESS_REFUSED, json!({ "host": "x" }), SkipReason::DomainPolicy)]
+    #[case::robots(&SITE_PREFERENCES_REFUSED, json!({ "by": "robots_txt" }), SkipReason::RobotsTxt)]
+    #[case::signals(&SITE_PREFERENCES_REFUSED, json!({ "by": "content_signal" }), SkipReason::UseSignals)]
+    fn browser_refusal_skips_with_the_original_message(
+        #[case] code: &'static ErrorCodeDefinition,
+        #[case] details: Value,
+        #[case] reason: SkipReason,
+    ) {
+        let error = CallError::new(code, "blocked by site", &details);
+        assert_eq!(
+            classify_browser_open_error(None, error).unwrap(),
+            AttemptEnd::Skipped {
+                reason,
+                message: Some("blocked by site".to_owned())
+            }
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::missing_recording(&RESPONSE_NOT_RECORDED)]
+    #[case::offline(&ARTIFACT_UNAVAILABLE_OFFLINE)]
+    #[case::invalid_recording(&RECORDING_INVALID)]
+    #[case::cancelled(&CALL_CANCELLED)]
+    #[case::closed(&CLOSED)]
+    fn setup_and_cancellation_errors_keep_their_rpc_details(
+        #[case] code: &'static ErrorCodeDefinition,
+    ) {
+        let error = CallError::new(code, "setup failed", &json!({ "path": "a.warc" }));
+        let returned = classify_browser_open_error(None, error).unwrap_err();
+        assert_eq!(returned.code(), code.name);
+        assert_eq!(returned.details().unwrap()["path"], "a.warc");
+    }
+
     #[test]
-    fn classify_browser_open_error_maps_attempt_outcomes_and_propagates_setup_errors() {
-        let blocked = CallError::new(&BLOCKED, "rate limited", &json!({ "cause": "rate_limit" }));
-        assert_eq!(
-            classify_browser_open_error(None, blocked).expect("attempt end"),
-            AttemptEnd::Blocked {
-                cause: BlockCause::RateLimit
-            }
-        );
-
-        let blocked_default = CallError::new(&BLOCKED, "challenge", &json!({}));
-        assert_eq!(
-            classify_browser_open_error(None, blocked_default).expect("attempt end"),
-            AttemptEnd::Blocked {
-                cause: BlockCause::Challenge
-            }
-        );
-
-        let egress = CallError::new(&EGRESS_REFUSED, "blocked host", &json!({ "host": "x" }));
-        assert_eq!(
-            classify_browser_open_error(None, egress).expect("attempt end"),
-            AttemptEnd::Skipped {
-                reason: SkipReason::DomainPolicy,
-                message: Some("blocked host".to_owned()),
-            }
-        );
-
-        let robots = CallError::new(
-            &SITE_PREFERENCES_REFUSED,
-            "robots disallowed",
-            &json!({ "by": "robots_txt" }),
-        );
-        assert_eq!(
-            classify_browser_open_error(None, robots).expect("attempt end"),
-            AttemptEnd::Skipped {
-                reason: SkipReason::RobotsTxt,
-                message: Some("robots disallowed".to_owned()),
-            }
-        );
-        let signals = CallError::new(
-            &SITE_PREFERENCES_REFUSED,
-            "ai-train disallowed",
-            &json!({ "by": "content_signal" }),
-        );
-        assert_eq!(
-            classify_browser_open_error(None, signals).expect("attempt end"),
-            AttemptEnd::Skipped {
-                reason: SkipReason::UseSignals,
-                message: Some("ai-train disallowed".to_owned()),
-            }
-        );
-
-        // Setup/replay/cancellation errors stay RPC errors.
-        for code in [
-            &RESPONSE_NOT_RECORDED,
-            &ARTIFACT_UNAVAILABLE_OFFLINE,
-            &RECORDING_INVALID,
-            &CALL_CANCELLED,
-            &CLOSED,
-        ] {
-            let err = CallError::new(code, "setup error", &json!({ "path": "a.warc" }));
-            let returned = classify_browser_open_error(None, err)
-                .expect_err("setup error must propagate as RPC error");
-            assert_eq!(returned.code(), code.name);
-        }
-
-        let bare = CallError::protocol(ProtocolFailure::InvalidParams, "bare");
-        assert!(classify_browser_open_error(None, bare).is_err());
-
+    fn a_navigation_failure_preserves_its_attempt_error() {
         let nav = CallError::new(
             &NAVIGATION_FAILED,
             "tls handshake failed",
             &json!({ "url": "https://example.test/" }),
-        );
-        match classify_browser_open_error(None, nav).expect("attempt end") {
-            AttemptEnd::Failed { error } => {
-                assert_eq!(error.code, NAVIGATION_FAILED.name);
-                assert_eq!(error.message, "tls handshake failed");
-            }
-            other => panic!("expected Failed, got {other:?}"),
-        }
+        )
+        .non_retryable();
+        let AttemptEnd::Failed { error } = classify_browser_open_error(None, nav).unwrap() else {
+            panic!("expected a failed attempt");
+        };
+        assert_eq!(error.code, NAVIGATION_FAILED.name);
+        assert_eq!(error.message, "tls handshake failed");
+        assert_eq!(error.details["url"], "https://example.test/");
+        assert!(!error.retryable);
+    }
 
-        // A recorded browser_stop takes precedence over the error.
+    #[test]
+    fn a_recorded_browser_stop_wins_over_a_later_error() {
         let stop = Stop::NotModified {
             headers: Vec::new(),
         };
+        let later = CallError::protocol(ProtocolFailure::InvalidParams, "ignored");
         assert_eq!(
-            classify_browser_open_error(
-                Some(stop),
-                CallError::protocol(ProtocolFailure::InvalidParams, "ignored"),
-            )
-            .expect("attempt end"),
+            classify_browser_open_error(Some(stop), later).unwrap(),
             AttemptEnd::Returned
         );
     }
 
-    #[test]
-    fn classify_browser_open_error_maps_challenge_unsolved_to_blocked() {
-        let challenge_captcha = CallError::new(
-            &CHALLENGE_UNSOLVED,
-            "captcha unsolved",
-            &json!({ "block_cause": "captcha" }),
-        );
-        assert_eq!(
-            classify_browser_open_error(None, challenge_captcha).expect("attempt end"),
-            AttemptEnd::Blocked {
-                cause: BlockCause::Captcha
-            }
-        );
-
-        let challenge_default =
-            CallError::new(&CHALLENGE_UNSOLVED, "challenge unsolved", &json!({}));
-        assert_eq!(
-            classify_browser_open_error(None, challenge_default).expect("attempt end"),
-            AttemptEnd::Blocked {
-                cause: BlockCause::Challenge
-            }
-        );
+    #[rstest::rstest]
+    #[case::captcha(json!({ "block_cause": "captcha" }), "captcha")]
+    #[case::missing(json!({}), "challenge")]
+    #[case::malformed(json!({ "block_cause": 1 }), "challenge")]
+    #[case::newer_engine(json!({ "block_cause": "future_cause" }), "future_cause")]
+    fn classify_browser_open_error_maps_challenge_unsolved_to_blocked(
+        #[case] details: Value,
+        #[case] expected: &str,
+    ) {
+        let error = CallError::new(&CHALLENGE_UNSOLVED, "challenge unsolved", &details);
+        let AttemptEnd::Blocked { cause } = classify_browser_open_error(None, error).unwrap()
+        else {
+            panic!("expected a blocked attempt");
+        };
+        assert_eq!(cause.as_str(), expected);
     }
 }

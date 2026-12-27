@@ -215,16 +215,17 @@ impl HttpTier {
             validators.apply(&mut hop, following.to_mut());
         }
         let kind = source.description();
+        let following = following.as_ref();
         let fetched = match follow(
             hop,
-            &following,
+            following,
             &gate,
             FollowRuntime {
                 clock: &clock,
                 owner: run.owner(),
                 work: run.metrics().counted_work(),
             },
-            |hop| async move { self.fetch_hop(&hop, &clock).await },
+            |hop| async move { self.fetch_source_hop(&hop, &clock, following).await },
         )
         .await
         {

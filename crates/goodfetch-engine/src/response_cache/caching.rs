@@ -217,6 +217,20 @@ impl Caching {
             .await
     }
 
+    /// A caller sending its own validators needs the site's 304 (ADR 0139).
+    /// Skip `revalidate` reads while preserving recording and explicit replay.
+    pub async fn source_for_conditional(
+        &self,
+        request: &CacheRequest,
+        kept_out: Option<KeptOut>,
+    ) -> Source {
+        if self.source.revalidates() {
+            self.source_for_refetch(request, kept_out).await
+        } else {
+            self.source(request, kept_out).await
+        }
+    }
+
     /// As [`Self::source`], for a Wall refetch (ADR 0052): never reads the
     /// Response cache.
     pub async fn source_for_refetch(

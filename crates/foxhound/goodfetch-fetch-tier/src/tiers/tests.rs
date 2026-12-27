@@ -13,6 +13,7 @@ use goodfetch_engine::dns::{HostMapping, ResolverConfiguration};
 use goodfetch_engine::egress::Policy;
 use goodfetch_engine::tls::{CertificateExceptions, Trust};
 use goodfetch_protocol::page::SessionId;
+use goodfetch_protocol::response_cache::CacheMode;
 
 use super::http_tier::SessionTransports;
 use crate::transports::{LocalSource, TransportConfig};
@@ -3003,7 +3004,13 @@ fn scripted_fetch_routes() -> std::collections::BTreeMap<String, ScriptedRespons
         "http://shop.test/revisit".to_owned(),
         ScriptedResponse {
             status: 304,
-            headers: vec![("ETag".to_owned(), "\"updated\"".to_owned())],
+            headers: vec![
+                ("ETag".to_owned(), "\"updated\"".to_owned()),
+                (
+                    "Link".to_owned(),
+                    "<https://hub.test/>; rel=\"hub\"".to_owned(),
+                ),
+            ],
             body: Bytes::new(),
         },
     );
@@ -3024,6 +3031,10 @@ struct ServeFixture {
 
 impl ServeFixture {
     async fn start(block_classification: bool) -> Self {
+        Self::with_cache(block_classification, CacheMode::Replay).await
+    }
+
+    async fn with_cache(block_classification: bool, mode: CacheMode) -> Self {
         use goodfetch_engine::settings::{Layers, Values, resolve};
         use goodfetch_page::page_value::HandlerPages as _;
         use goodfetch_protocol::catalog::Product;
@@ -3041,7 +3052,7 @@ impl ServeFixture {
             "site_preferences": { "respect_robots_txt": false },
             "fetch": { "block_classification": block_classification },
             "crawl": { "handle_statuses": [403] },
-            "cache": { "mode": "replay" },
+            "cache": { "mode": mode },
         })))
         .await;
         let classify_calls = Arc::new(crate::sync::Mutex::new(Vec::new()));
@@ -3052,7 +3063,7 @@ impl ServeFixture {
         let run_map = json!({
             "site_preferences.respect_robots_txt": false,
             "crawl.handle_statuses": [403],
-            "cache.mode": "replay",
+            "cache.mode": mode,
         });
         let run_layer = Values::read(
             goodfetch_protocol::settings::SettingsLayer::Run,
@@ -3068,7 +3079,7 @@ impl ServeFixture {
         let http = tiers
             .built(&live.browser, &live.context, &resolved, None)
             .await
-            .expect("build HttpTier with replay cache");
+            .expect("build HttpTier with Response cache");
         let (of_run, second_copies) = test_run_hand_over_with(&live, &layers);
         Self {
             live,
@@ -3087,6 +3098,40 @@ impl ServeFixture {
             },
             session_id: session("serve-session"),
         }
+    }
+
+    async fn cache_previous_read(&self, url: &url::Url, control: &str) {
+        use bytes::Bytes;
+        use goodfetch_engine::response_cache::{CacheRequest, Partition, ResponseHead};
+
+        let run = &self.live.parts.identity;
+        let stored = self
+            .live
+            .engine
+            .response_cache()
+            .store(
+                &Partition {
+                    person: goodfetch_engine::CALLER.to_owned(),
+                    ..Partition::default()
+                },
+                &CacheRequest::new("GET", url, &[], Bytes::new()),
+                &ResponseHead {
+                    status: 200,
+                    headers: vec![
+                        ("cache-control".to_owned(), control.to_owned()),
+                        ("etag".to_owned(), "\"updated\"".to_owned()),
+                        (
+                            "last-modified".to_owned(),
+                            "Tue, 20 Jan 2026 12:00:00 GMT".to_owned(),
+                        ),
+                    ],
+                },
+                Bytes::from_static(b"<feed/>"),
+                Some(run.id()),
+                run.clock().wall(),
+            )
+            .await;
+        assert!(stored);
     }
 
     fn hand_over(
@@ -3112,6 +3157,18 @@ impl ServeFixture {
         Arc::new(ho)
     }
 
+    async fn read_feed(
+        &self,
+        url: &url::Url,
+        validators: Option<crate::ConditionalRevisit>,
+    ) -> Result<crate::SourceFetched, crate::FetchFailure> {
+        let mut visit = self.hand_over("feed", false, crate::ContentTypes::default());
+        Arc::make_mut(&mut visit).conditional_revisit = validators;
+        self.http
+            .fetch_source(crate::SourceKind::Syndication, url, &visit)
+            .await
+    }
+
     async fn serve_page(
         &self,
         req_id: &'static str,
@@ -3119,6 +3176,18 @@ impl ServeFixture {
         need_tree: bool,
         content_types: crate::content_types::ContentTypes,
     ) -> (goodfetch_protocol::page::PageId, super::AttemptPages) {
+        let ho = self.hand_over(req_id, need_tree, content_types);
+        self.try_serve_page(req_id, url, ho)
+            .await
+            .unwrap_or_else(|e| panic!("serve {url}: {e:?}"))
+    }
+
+    async fn try_serve_page(
+        &self,
+        req_id: &'static str,
+        url: &str,
+        ho: Arc<crate::HandOver>,
+    ) -> Result<(goodfetch_protocol::page::PageId, super::AttemptPages), crate::Unfollowed> {
         use std::collections::BTreeMap;
 
         use goodfetch_protocol::foxhound::crawl::CrawlRequest;
@@ -3126,7 +3195,6 @@ impl ServeFixture {
 
         use crate::redundant::Requester;
 
-        let ho = self.hand_over(req_id, need_tree, content_types);
         let guard = self.tiers.attempt_pages(Arc::clone(&ho));
         let request = CrawlRequest {
             id: req_id.to_owned(),
@@ -3160,9 +3228,8 @@ impl ServeFixture {
                 &self.choice,
                 &ho,
             )
-            .await
-            .unwrap_or_else(|e| panic!("serve {url}: {e:?}"));
-        (page_id, guard)
+            .await?;
+        Ok((page_id, guard))
     }
 }
 
@@ -3174,16 +3241,8 @@ impl ServeFixture {
 async fn a_first_feed_read_rejects_an_unsolicited_304() {
     let fx = ServeFixture::start(false).await;
     let url = url::Url::parse("http://shop.test/revisit").unwrap();
-    let first = fx.hand_over(
-        "first",
-        false,
-        crate::content_types::ContentTypes::default(),
-    );
 
-    let answer = fx
-        .http
-        .fetch_source(crate::SourceKind::Syndication, &url, &first)
-        .await;
+    let answer = fx.read_feed(&url, None).await;
     fx.live.finish().await;
 
     let requests = fx.hits.lock();
@@ -3199,20 +3258,16 @@ async fn a_first_feed_read_rejects_an_unsolicited_304() {
 )]
 #[tokio::test]
 async fn only_a_conditional_feed_read_accepts_a_304_and_refreshes_validators() {
-    use crate::{ConditionalRevisit, SourceFetched, SourceKind};
+    use crate::{ConditionalRevisit, SourceFetched};
 
     let fx = ServeFixture::start(false).await;
     let url = url::Url::parse("http://shop.test/revisit").unwrap();
-    let mut revisit = fx.hand_over("next", false, crate::content_types::ContentTypes::default());
     let validators = ConditionalRevisit {
         etag: Some("\"old\"".to_owned()),
         last_modified: Some("Tue, 20 Jan 2026 12:00:00 GMT".to_owned()),
     };
-    Arc::make_mut(&mut revisit).conditional_revisit = Some(validators.clone());
-    let answer = fx
-        .http
-        .fetch_source(SourceKind::Syndication, &url, &revisit)
-        .await;
+
+    let answer = fx.read_feed(&url, Some(validators.clone())).await;
     fx.live.finish().await;
 
     let requests = fx.hits.lock();
@@ -3227,6 +3282,111 @@ async fn only_a_conditional_feed_read_accepts_a_304_and_refreshes_validators() {
         panic!("a 304 carries no new feed body");
     };
     assert_eq!(headers.etag.as_deref(), Some("\"updated\""));
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives the in-memory HTTP tier and Run"
+)]
+#[tokio::test]
+async fn a_stale_cache_entry_cannot_consume_a_feed_revisits_304() {
+    use crate::{ConditionalRevisit, SourceFetched};
+
+    let fx = ServeFixture::with_cache(false, CacheMode::Revalidate).await;
+    let url = url::Url::parse("http://shop.test/revisit").unwrap();
+    fx.cache_previous_read(&url, "max-age=0").await;
+    let validators = ConditionalRevisit {
+        etag: Some("\"updated\"".to_owned()),
+        last_modified: None,
+    };
+
+    let answer = fx.read_feed(&url, Some(validators)).await;
+    fx.live.finish().await;
+
+    let SourceFetched::NotModified { headers } = answer.unwrap() else {
+        panic!("a 304 must skip parsing the stored feed");
+    };
+    assert_eq!(headers.link, ["<https://hub.test/>; rel=\"hub\""]);
+    let requests = fx.hits.lock();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].headers.get("if-none-match"),
+        Some("\"updated\"")
+    );
+    assert!(!requests[0].headers.contains("if-modified-since"));
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives the in-memory HTTP tier and Run"
+)]
+#[tokio::test]
+async fn a_fresh_cache_entry_cannot_hide_a_page_revisits_304() {
+    use goodfetch_counted_work::Row;
+
+    use crate::{ConditionalRevisit, Stop, Unfollowed};
+
+    let fx = ServeFixture::with_cache(false, CacheMode::Revalidate).await;
+    let url = url::Url::parse("http://shop.test/revisit").unwrap();
+    fx.cache_previous_read(&url, "max-age=3600").await;
+    let mut revisit = fx.hand_over("next", true, crate::content_types::ContentTypes::default());
+    let modified = "Sun, 18 Jan 2026 10:00:00 GMT";
+    Arc::make_mut(&mut revisit).conditional_revisit = Some(ConditionalRevisit {
+        etag: None,
+        last_modified: Some(modified.to_owned()),
+    });
+
+    let answer = fx.try_serve_page("next", url.as_str(), revisit).await;
+    let parses = fx
+        .live
+        .parts
+        .identity
+        .metrics()
+        .counted_work()
+        .read(Row::PageParses);
+    fx.live.finish().await;
+
+    assert!(matches!(
+        answer,
+        Err(Unfollowed {
+            stop: Stop::NotModified { .. },
+            ..
+        })
+    ));
+    assert_eq!(parses, 0);
+    let requests = fx.hits.lock();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].headers.get("if-modified-since"), Some(modified));
+    assert!(!requests[0].headers.contains("if-none-match"));
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives the in-memory HTTP tier and Run"
+)]
+#[tokio::test]
+async fn explicit_cache_replay_serves_a_feed_revisit_without_a_request() {
+    use crate::{ConditionalRevisit, SourceFetched};
+
+    let fx = ServeFixture::with_cache(false, CacheMode::Replay).await;
+    let url = url::Url::parse("http://shop.test/ok").unwrap();
+    let first = fx.read_feed(&url, None).await;
+    let validators = ConditionalRevisit {
+        etag: Some("\"previous\"".to_owned()),
+        last_modified: None,
+    };
+
+    let replayed = fx.read_feed(&url, Some(validators)).await;
+    fx.live.finish().await;
+
+    let SourceFetched::Modified { body, .. } = first.unwrap() else {
+        panic!("the initial read must supply the feed");
+    };
+    let SourceFetched::Modified { body: copy, .. } = replayed.unwrap() else {
+        panic!("replay must return the original response");
+    };
+    assert_eq!(copy, body);
+    assert_eq!(fx.hits.lock().len(), 1);
 }
 
 /// Behavioral coverage for spec #4974 / #4978: read-ahead unblocked pages,
@@ -3675,21 +3835,21 @@ async fn keeping_cookies_of_reuses_cached_with_jar_isolates_sessions_and_rebuild
     let s1_nested = s1_first.keeping_cookies_of(&s1);
     assert!(std::ptr::eq(run_tier.following(), s1_first.following()));
     assert!(std::ptr::eq(run_tier.following(), s1_nested.following()));
-    let s1_first_transport = s1_first.deferred_transport().0;
+    let s1_first_transport = s1_first.deferred_transport(s1_first.following()).0;
     assert!(Arc::ptr_eq(
         &s1_first_transport,
-        &s1_second.deferred_transport().0
+        &s1_second.deferred_transport(s1_second.following()).0
     ));
     assert!(Arc::ptr_eq(
         &s1_first_transport,
-        &s1_nested.deferred_transport().0
+        &s1_nested.deferred_transport(s1_nested.following()).0
     ));
 
     // A distinct Session gets its own WithJar and never sees s1's cookies.
     let s2_tier = run_tier.keeping_cookies_of(&s2);
     assert!(!Arc::ptr_eq(
         &s1_first_transport,
-        &s2_tier.deferred_transport().0
+        &s2_tier.deferred_transport(s2_tier.following()).0
     ));
 
     s1_first.fetch_hop(&login, &clock).await.unwrap();
@@ -3706,7 +3866,7 @@ async fn keeping_cookies_of_reuses_cached_with_jar_isolates_sessions_and_rebuild
     assert!(std::ptr::eq(run_tier.following(), s1_locale.following()));
     assert!(!Arc::ptr_eq(
         &s1_first_transport,
-        &s1_locale.deferred_transport().0
+        &s1_locale.deferred_transport(s1_locale.following()).0
     ));
     s1_locale.fetch_hop(&next, &clock).await.unwrap();
 
@@ -3715,7 +3875,7 @@ async fn keeping_cookies_of_reuses_cached_with_jar_isolates_sessions_and_rebuild
     let s1_after = run_tier.keeping_cookies_of(&s1);
     assert!(!Arc::ptr_eq(
         &s1_first_transport,
-        &s1_after.deferred_transport().0
+        &s1_after.deferred_transport(s1_after.following()).0
     ));
     s1_after.fetch_hop(&next, &clock).await.unwrap();
 
@@ -3849,7 +4009,7 @@ async fn with_warc_capture_and_deferred_transport_avoid_double_wrapping() {
     let masks = Masks::new();
     let hop = Hop::get(Url::parse("http://127.0.0.1/doc").unwrap());
     let session_tier = run_tier.keeping_cookies_of(&s1);
-    let cached_with_jar = session_tier.deferred_transport().0;
+    let cached_with_jar = session_tier.deferred_transport(session_tier.following()).0;
 
     // `WarcContent::Documents`: non-document `engine_transport` reuses the
     // cached `WithJar` directly; `deferred_transport` wraps it once.
@@ -3859,7 +4019,7 @@ async fn with_warc_capture_and_deferred_transport_avoid_double_wrapping() {
     assert!(Arc::ptr_eq(&cached_with_jar, &docs_tier.engine_transport()));
     docs_tier.fetch_hop(&hop, &clock).await.unwrap();
     assert_eq!(docs_capture.take().len(), 0);
-    let (docs_deferred, _) = docs_tier.deferred_transport();
+    let (docs_deferred, _) = docs_tier.deferred_transport(docs_tier.following());
     fetch(docs_deferred.as_ref(), &hop, &bounds, &clock)
         .await
         .unwrap();
@@ -3870,7 +4030,7 @@ async fn with_warc_capture_and_deferred_transport_avoid_double_wrapping() {
     let all_capture = warc_capture(WarcContent::All, &masks, clock);
     let all_tier = session_tier.with_warc_capture(all_capture.clone());
     assert!(std::ptr::eq(run_tier.following(), all_tier.following()));
-    let (all_deferred, _) = all_tier.deferred_transport();
+    let (all_deferred, _) = all_tier.deferred_transport(all_tier.following());
     assert!(Arc::ptr_eq(&all_tier.engine_transport(), &all_deferred));
     fetch(all_deferred.as_ref(), &hop, &bounds, &clock)
         .await

@@ -588,6 +588,27 @@ async fn a_recording_miss_never_falls_through_to_the_cache_or_network() {
     );
 }
 
+#[tokio::test]
+async fn a_request_with_its_own_validators_cannot_escape_a_recording_miss() {
+    use goodfetch_protocol::run::RunId;
+
+    use crate::clock::Clock;
+    use crate::response_cache::Caching;
+
+    let env = TestEnv::new();
+    let cache = cache(&env, &CountedWork::default());
+    let source = ResponseSource::of(&cache, CacheMode::Revalidate)
+        .recording(Arc::new(Missing))
+        .strict_replay(true);
+    let run = RunId::parse("replay").unwrap();
+    let caching = Caching::of(source, "ada", run, Clock::paused(start())).unwrap();
+    let revisit = request("GET", "/page", &[("if-none-match", "\"v1\"")], "");
+
+    let answer = caching.source_for_conditional(&revisit, None).await;
+
+    assert!(matches!(answer, Source::NotRecorded(_)));
+}
+
 #[derive(Debug, Default)]
 struct NoopCapture;
 

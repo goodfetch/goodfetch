@@ -907,6 +907,38 @@ impl HttpTier {
         fetch(self.transport.as_ref(), hop, &self.config.bounds, clock).await
     }
 
+    /// Only deferred stores and caller-owned validators need a chain's own
+    /// cache wrapper. Ordinary source reads reuse the Session's transport.
+    fn cache_for_chain(
+        &self,
+        following: &Following,
+        deferred: Option<&cached::DeferredStores>,
+    ) -> Option<Arc<dyn Transport>> {
+        let caching = self.caching.as_ref()?;
+        if deferred.is_none() && !following.conditional_revisit {
+            return None;
+        }
+        Some(cached::for_chain(
+            caching,
+            Arc::clone(&self.uncached),
+            deferred.cloned(),
+            following.conditional_revisit,
+        ))
+    }
+
+    pub(super) async fn fetch_source_hop(
+        &self,
+        hop: &Hop,
+        clock: &Clock,
+        following: &Following,
+    ) -> Result<Fetched, FetchFailure> {
+        let Some(transport) = self.cache_for_chain(following, None) else {
+            return self.fetch_hop(hop, clock).await;
+        };
+        let transport = wrap_warc_if_all(self.warc.as_ref(), self.with_session_cookies(transport));
+        fetch(transport.as_ref(), hop, &self.config.bounds, clock).await
+    }
+
     /// Sends one hop of a served page's `page.request`, bypassing any Fetch
     /// backend when `bypass_backend` is true (Effects and Secret-bearing
     /// requests; ADRs 0092, 0104 and 0106).
@@ -1096,9 +1128,14 @@ impl HttpTier {
     /// A transport for one served document fetch whose cache stores wait in
     /// the returned [`cached::DeferredStores`] until Block classification and
     /// Page check pass (ADRs 0006 and 0046, issue 795).
-    pub(super) fn deferred_transport(&self) -> (Arc<dyn Transport>, cached::DeferredStores) {
-        let Some(caching) = &self.caching else {
-            let transport = match &self.warc {
+    pub(super) fn deferred_transport(
+        &self,
+        following: &Following,
+    ) -> (Arc<dyn Transport>, cached::DeferredStores) {
+        let deferred = cached::DeferredStores::default();
+        let transport = match self.cache_for_chain(following, Some(&deferred)) {
+            Some(cached) => self.document_transport(cached),
+            None => match &self.warc {
                 Some(capture)
                     if capture.content == goodfetch_protocol::foxhound::warc::WarcContent::All =>
                 {
@@ -1106,13 +1143,9 @@ impl HttpTier {
                 }
                 Some(capture) => crate::warc::wrap(capture.clone(), Arc::clone(&self.transport)),
                 None => Arc::clone(&self.transport),
-            };
-            return (transport, cached::DeferredStores::default());
+            },
         };
-        let deferred = cached::DeferredStores::default();
-        let cached_transport =
-            cached::over_deferred(caching, Arc::clone(&self.uncached), deferred.clone());
-        (self.document_transport(cached_transport), deferred)
+        (transport, deferred)
     }
 
     /// Returns a clone whose Fetch backend transport is bound to `lease` and

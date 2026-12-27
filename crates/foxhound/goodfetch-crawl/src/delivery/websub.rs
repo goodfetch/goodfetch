@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::websub::{
-    SecretString, SubscriptionGuard, WebSubEvent, WebSubRegistry, encode_subscribe_form,
-    generate_secret, is_private_hub_url,
+    SecretString, SubscriptionGuard, WebSubEvent, WebSubEventKind, WebSubRegistry,
+    encode_subscribe_form, generate_secret, is_private_hub_url,
 };
 use goodfetch_fetch_tier::HttpTier;
 use goodfetch_frontier::Url;
@@ -28,6 +28,7 @@ use goodfetch_protocol::http_listener::{PUBLIC_URL, WEBSUB_PATH};
 use goodfetch_protocol::run::RunWarning;
 use tokio::sync::mpsc;
 
+use crate::attempt_outcome::{FeedSubscription, HubUpdate};
 use crate::crawl_run::CrawlRun;
 
 /// Default requested `WebSub` lease duration in seconds (24 hours).
@@ -40,19 +41,76 @@ const MIN_RENEWAL_LEAD_MS: u64 = 60_000;
 /// lease-renewal `POST` (60 seconds).
 const SUBSCRIBE_RETRY_BACKOFF_MS: u64 = 60_000;
 
+enum Lease {
+    Pending {
+        retry_at_ms: u64,
+    },
+    Verified {
+        renew_at_ms: u64,
+        expires_at_ms: u64,
+    },
+}
+
+impl Lease {
+    fn verified(now_ms: u64, seconds: Option<u64>) -> Self {
+        let duration = seconds
+            .unwrap_or(DEFAULT_LEASE_SECONDS)
+            .saturating_mul(1_000)
+            .max(1_000);
+        let lead = (duration / 5).max(MIN_RENEWAL_LEAD_MS).min(duration / 2);
+        let expires_at_ms = now_ms.saturating_add(duration);
+        Self::Verified {
+            renew_at_ms: expires_at_ms.saturating_sub(lead),
+            expires_at_ms,
+        }
+    }
+}
+
 struct ActiveSubscription {
     work_item: String,
     hub: Url,
-    _guard: SubscriptionGuard,
+    guard: SubscriptionGuard,
     callback_url: String,
     secret: SecretString,
-    verified: bool,
-    initial_failed: bool,
-    subscribe_attempted_at_ms: u64,
-    lease_ms: u64,
-    lease_expires_at_ms: Option<u64>,
-    renewal_in_flight: bool,
-    renewal_attempted_at_ms: Option<u64>,
+    lease: Lease,
+}
+
+struct FailedSubscribe {
+    topic: String,
+    callback_id: String,
+}
+
+impl ActiveSubscription {
+    fn subscribe(
+        &self,
+        run: &CrawlRun,
+        http: &Arc<HttpTier>,
+        topic: &str,
+        failed: &mpsc::Sender<FailedSubscribe>,
+    ) {
+        let form = encode_subscribe_form(
+            &self.callback_url,
+            topic,
+            &self.secret,
+            DEFAULT_LEASE_SECONDS,
+        );
+        let hub = self.hub.clone();
+        let http = Arc::clone(http);
+        let failed = failed.clone();
+        let attempt = FailedSubscribe {
+            topic: topic.to_owned(),
+            callback_id: self.guard.id().to_owned(),
+        };
+        let clock = run.identity().clock();
+        let run_id = run.identity().id().clone();
+        run.identity().spawn(async move {
+            if let Err(error) = http.websub_subscribe(&hub, form, &clock).await {
+                let hub_origin = hub.origin().ascii_serialization();
+                tracing::warn!(%run_id, %hub_origin, "{error}");
+                let _ = failed.try_send(attempt);
+            }
+        });
+    }
 }
 
 /// Manages `WebSub` subscriptions for one Continuous crawl Run.
@@ -64,8 +122,8 @@ pub(crate) struct WebSubManager {
     subscriptions: BTreeMap<String, ActiveSubscription>,
     events_tx: mpsc::Sender<WebSubEvent>,
     events_rx: mpsc::Receiver<WebSubEvent>,
-    failed_tx: mpsc::Sender<String>,
-    failed_rx: mpsc::Receiver<String>,
+    failed_tx: mpsc::Sender<FailedSubscribe>,
+    failed_rx: mpsc::Receiver<FailedSubscribe>,
 }
 
 impl WebSubManager {
@@ -128,60 +186,58 @@ impl WebSubManager {
             .await;
     }
 
-    /// Drains any failed outbound subscribe/renewal notifications so retries
-    /// are unblocked without waiting indefinitely on `renewal_in_flight`.
+    fn current(&mut self, topic: &str, callback_id: &str) -> Option<&mut ActiveSubscription> {
+        self.subscriptions
+            .get_mut(topic)
+            .filter(|sub| sub.guard.id() == callback_id)
+    }
+
     fn drain_failed_subscribes(&mut self) {
-        while let Ok(topic) = self.failed_rx.try_recv() {
-            if let Some(sub) = self.subscriptions.get_mut(&topic) {
-                if sub.verified {
-                    sub.renewal_in_flight = false;
-                } else {
-                    sub.initial_failed = true;
-                }
+        while let Ok(failed) = self.failed_rx.try_recv() {
+            if let Some(sub) = self.current(&failed.topic, &failed.callback_id)
+                && let Lease::Pending { retry_at_ms } = &mut sub.lease
+            {
+                *retry_at_ms = 0;
             }
         }
     }
 
-    /// Keep a hub available for retries until the subscription is verified.
-    /// Only a live lease slows the next scheduled poll (ADR 0139).
-    pub(super) fn subscription_for(
-        &self,
-        topic: &str,
-        now_ms: u64,
-    ) -> Option<crate::attempt_outcome::FeedSubscription> {
-        use crate::attempt_outcome::FeedSubscription;
-        let sub = self.subscriptions.get(topic)?;
-        Some(
-            if sub.verified
-                && sub
-                    .lease_expires_at_ms
-                    .is_some_and(|expiry| now_ms < expiry)
-            {
-                FeedSubscription::Verified {
-                    poll_factor: self.poll_factor,
-                }
-            } else {
-                FeedSubscription::Pending {
-                    hub: sub.hub.clone(),
-                }
-            },
-        )
+    /// The listener can slow a poll only while its lease on this hub is valid.
+    pub(super) fn subscription_for(&self, topic: &str, now_ms: u64) -> FeedSubscription {
+        let Some(sub) = self.subscriptions.get(topic) else {
+            return FeedSubscription::Listening;
+        };
+        let verified =
+            matches!(sub.lease, Lease::Verified { expires_at_ms, .. } if now_ms < expires_at_ms);
+        FeedSubscription::Registered {
+            hub: sub.hub.clone(),
+            poll_factor: verified.then_some(self.poll_factor),
+        }
     }
 
-    /// Handles a discovered `WebSub` `hub` for a syndication source (`work_item`,
-    /// `topic`): refuses private-address hubs with a warning, or registers a
-    /// per-subscription secret and sends a `POST` subscription request (retrying
-    /// if a prior unverified subscribe failed or timed out).
-    pub(crate) async fn on_hub_discovered(
+    /// Dropping the old guard retires the callback before another hub can
+    /// receive a new one. Only the same subscription reuses its secret.
+    pub(crate) async fn on_hub_update(
         &mut self,
         run: &CrawlRun,
-        http: Option<Arc<HttpTier>>,
+        http: Option<&Arc<HttpTier>>,
         work_item: &str,
         topic: &str,
-        hub: Url,
+        update: HubUpdate,
         now_ms: u64,
     ) {
         self.drain_failed_subscribes();
+        let HubUpdate::Announced(hub) = update else {
+            self.subscriptions.remove(topic);
+            return;
+        };
+        if self
+            .subscriptions
+            .get(topic)
+            .is_some_and(|sub| sub.hub != hub || sub.work_item != work_item)
+        {
+            self.subscriptions.remove(topic);
+        }
         let Some(public_url) = self.public_url.as_deref() else {
             return;
         };
@@ -202,65 +258,35 @@ impl WebSubManager {
                 .await;
             return;
         }
-        if let Some(existing) = self.subscriptions.get_mut(topic) {
-            if existing.verified {
-                return;
-            }
-            let backoff_elapsed = now_ms.saturating_sub(existing.subscribe_attempted_at_ms)
-                >= SUBSCRIBE_RETRY_BACKOFF_MS;
-            if !existing.initial_failed && !backoff_elapsed {
-                return;
-            }
-            existing.hub = hub.clone();
-            existing.initial_failed = false;
-            existing.subscribe_attempted_at_ms = now_ms;
-            let form = encode_subscribe_form(
-                &existing.callback_url,
-                topic,
-                &existing.secret,
-                DEFAULT_LEASE_SECONDS,
-            );
-            spawn_subscribe(
-                run,
-                http,
-                hub,
-                form,
-                topic.to_owned(),
-                self.failed_tx.clone(),
-            );
+        let Some(http) = http else {
             return;
+        };
+        let sub = self
+            .subscriptions
+            .entry(topic.to_owned())
+            .or_insert_with(|| {
+                let secret = generate_secret();
+                let guard = self.registry.register(
+                    topic.to_owned(),
+                    secret.clone(),
+                    self.events_tx.clone(),
+                );
+                let callback_url = format!("{public_url}{WEBSUB_PATH}/{}", guard.id());
+                ActiveSubscription {
+                    work_item: work_item.to_owned(),
+                    hub,
+                    guard,
+                    callback_url,
+                    secret,
+                    lease: Lease::Pending { retry_at_ms: 0 },
+                }
+            });
+        if let Lease::Pending { retry_at_ms } = &mut sub.lease
+            && now_ms >= *retry_at_ms
+        {
+            *retry_at_ms = now_ms.saturating_add(SUBSCRIBE_RETRY_BACKOFF_MS);
+            sub.subscribe(run, http, topic, &self.failed_tx);
         }
-        let secret = generate_secret();
-        let (guard, _verified_rx) =
-            self.registry
-                .register(topic.to_owned(), secret.clone(), self.events_tx.clone());
-        let callback_url = format!("{public_url}{WEBSUB_PATH}/{}", guard.id());
-        let form = encode_subscribe_form(&callback_url, topic, &secret, DEFAULT_LEASE_SECONDS);
-        self.subscriptions.insert(
-            topic.to_owned(),
-            ActiveSubscription {
-                work_item: work_item.to_owned(),
-                hub: hub.clone(),
-                _guard: guard,
-                callback_url,
-                secret,
-                verified: false,
-                initial_failed: false,
-                subscribe_attempted_at_ms: now_ms,
-                lease_ms: DEFAULT_LEASE_SECONDS * 1_000,
-                lease_expires_at_ms: None,
-                renewal_in_flight: false,
-                renewal_attempted_at_ms: None,
-            },
-        );
-        spawn_subscribe(
-            run,
-            http,
-            hub,
-            form,
-            topic.to_owned(),
-            self.failed_tx.clone(),
-        );
     }
 
     /// Awaits the next [`WebSubEvent`] from the HTTP listener's callback
@@ -277,30 +303,19 @@ impl WebSubManager {
         event: WebSubEvent,
         now_ms: u64,
     ) -> Option<String> {
-        match event {
-            WebSubEvent::Verified {
-                topic,
-                lease_seconds,
-            } => {
-                if let Some(sub) = self.subscriptions.get_mut(&topic) {
-                    sub.verified = true;
-                    sub.initial_failed = false;
-                    sub.renewal_in_flight = false;
-                    sub.renewal_attempted_at_ms = None;
-                    let lease_ms = lease_seconds
-                        .unwrap_or(DEFAULT_LEASE_SECONDS)
-                        .saturating_mul(1_000)
-                        .max(1_000);
-                    sub.lease_ms = lease_ms;
-                    sub.lease_expires_at_ms = Some(now_ms.saturating_add(lease_ms));
-                }
+        let WebSubEvent {
+            topic,
+            callback_id,
+            kind,
+        } = event;
+        let sub = self.current(&topic, &callback_id)?;
+        match kind {
+            WebSubEventKind::Verified { lease_seconds } => {
+                sub.lease = Lease::verified(now_ms, lease_seconds);
                 None
             }
-            WebSubEvent::Push { topic } => self
-                .subscriptions
-                .get(&topic)
-                .map(|sub| sub.work_item.clone()),
-            WebSubEvent::BadSignature { topic } => {
+            WebSubEventKind::Push => Some(sub.work_item.clone()),
+            WebSubEventKind::BadSignature => {
                 let _ = run
                     .warnings()
                     .warn_once_deferred(RunWarning {
@@ -319,9 +334,7 @@ impl WebSubManager {
         }
     }
 
-    /// Checks for lapsed `WebSub` leases (clearing `verified`, restoring normal
-    /// polling, and recording `websub_lease_lapsed`) and renews any verified
-    /// subscription whose lease is nearing expiry.
+    /// An expired lease restores ordinary polling until the hub verifies again.
     pub(crate) async fn renew_expiring(
         &mut self,
         run: &CrawlRun,
@@ -331,54 +344,24 @@ impl WebSubManager {
         self.drain_failed_subscribes();
         let mut lapsed = Vec::new();
         for (topic, sub) in &mut self.subscriptions {
-            if !sub.verified {
-                continue;
-            }
-            let Some(expires_at) = sub.lease_expires_at_ms else {
+            let Lease::Verified {
+                renew_at_ms,
+                expires_at_ms,
+            } = sub.lease
+            else {
                 continue;
             };
-            if now_ms >= expires_at {
-                sub.verified = false;
-                sub.initial_failed = true;
-                sub.renewal_in_flight = false;
-                sub.renewal_attempted_at_ms = None;
-                sub.lease_expires_at_ms = None;
+            if now_ms >= expires_at_ms {
+                sub.lease = Lease::Pending { retry_at_ms: 0 };
                 lapsed.push(topic.clone());
-                continue;
-            }
-            let Some(http) = http else {
-                continue;
-            };
-            let lead = (sub.lease_ms / 5)
-                .max(MIN_RENEWAL_LEAD_MS)
-                .min(sub.lease_ms / 2);
-            if now_ms.saturating_add(lead) < expires_at {
-                continue;
-            }
-            let ready_to_attempt = match (sub.renewal_in_flight, sub.renewal_attempted_at_ms) {
-                (false, None) => true,
-                (_, Some(attempted)) => {
-                    now_ms.saturating_sub(attempted) >= SUBSCRIBE_RETRY_BACKOFF_MS
-                }
-                (true, None) => false,
-            };
-            if ready_to_attempt {
-                sub.renewal_in_flight = true;
-                sub.renewal_attempted_at_ms = Some(now_ms);
-                let form = encode_subscribe_form(
-                    &sub.callback_url,
-                    topic,
-                    &sub.secret,
-                    DEFAULT_LEASE_SECONDS,
-                );
-                spawn_subscribe(
-                    run,
-                    Some(Arc::clone(http)),
-                    sub.hub.clone(),
-                    form,
-                    topic.clone(),
-                    self.failed_tx.clone(),
-                );
+            } else if let Some(http) = http
+                && now_ms >= renew_at_ms
+            {
+                sub.lease = Lease::Verified {
+                    renew_at_ms: now_ms.saturating_add(SUBSCRIBE_RETRY_BACKOFF_MS),
+                    expires_at_ms,
+                };
+                sub.subscribe(run, http, topic, &self.failed_tx);
             }
         }
         for topic in lapsed {
@@ -405,49 +388,13 @@ impl WebSubManager {
     pub(crate) fn next_renewal_at_ms(&self) -> Option<u64> {
         self.subscriptions
             .values()
-            .filter(|sub| sub.verified)
-            .filter_map(|sub| {
-                let expires_at = sub.lease_expires_at_ms?;
-                if sub.renewal_in_flight {
-                    return Some(sub.renewal_attempted_at_ms.map_or(expires_at, |attempted| {
-                        expires_at.min(attempted.saturating_add(SUBSCRIBE_RETRY_BACKOFF_MS))
-                    }));
-                }
-                let lead = (sub.lease_ms / 5)
-                    .max(MIN_RENEWAL_LEAD_MS)
-                    .min(sub.lease_ms / 2);
-                let renew_at = expires_at.saturating_sub(lead);
-                let wake_at = match sub.renewal_attempted_at_ms {
-                    Some(attempted) => renew_at
-                        .max(attempted.saturating_add(SUBSCRIBE_RETRY_BACKOFF_MS))
-                        .min(expires_at),
-                    None => renew_at,
-                };
-                Some(wake_at)
+            .filter_map(|sub| match sub.lease {
+                Lease::Pending { .. } => None,
+                Lease::Verified {
+                    renew_at_ms,
+                    expires_at_ms,
+                } => Some(renew_at_ms.min(expires_at_ms)),
             })
             .min()
     }
-}
-
-fn spawn_subscribe(
-    run: &CrawlRun,
-    http: Option<Arc<HttpTier>>,
-    hub: Url,
-    form: Vec<u8>,
-    topic: String,
-    failed_tx: mpsc::Sender<String>,
-) {
-    let Some(http) = http else {
-        let _ = failed_tx.try_send(topic);
-        return;
-    };
-    let clock = run.identity().clock();
-    let run_id = run.identity().id().clone();
-    run.identity().spawn(async move {
-        if let Err(error) = http.websub_subscribe(&hub, form, &clock).await {
-            let hub_origin = hub.origin().ascii_serialization();
-            tracing::warn!(%run_id, %hub_origin, "{error}");
-            let _ = failed_tx.try_send(topic);
-        }
-    });
 }

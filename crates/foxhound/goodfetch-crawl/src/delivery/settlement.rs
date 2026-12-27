@@ -234,7 +234,7 @@ pub(super) async fn completed(args: CompletedArgs<'_>) {
     let mut returning = Vec::with_capacity(finished.len());
     let mut keyed = Vec::new();
     let mut lastmod_generated = false;
-    let mut discovered_hubs = Vec::new();
+    let mut hub_updates = Vec::new();
     let synced_now = *synced_commits.borrow();
     for (settling, outcome) in finished {
         servers[settling.server].in_flight -= 1;
@@ -252,11 +252,11 @@ pub(super) async fn completed(args: CompletedArgs<'_>) {
             state.bring_revisit_forward(row, outcome.commits);
         }
         state.forget_revisits(&outcome.forgotten_work_items);
-        if let Some(hub) = outcome.discovered_hub {
-            discovered_hubs.push((
+        if let Some(update) = outcome.hub_update {
+            hub_updates.push((
                 outcome.leased.crawl_request.id.clone(),
                 outcome.leased.crawl_request.url.clone(),
-                hub,
+                update,
             ));
         }
         lastmod_generated |= outcome.lastmod_generated;
@@ -282,8 +282,8 @@ pub(super) async fn completed(args: CompletedArgs<'_>) {
     if let Some(ws) = websub {
         let http = fetching.http.cloned().map(std::sync::Arc::new);
         let now_ms = now_ms_of(run);
-        for (work_item, topic, hub) in discovered_hubs {
-            ws.on_hub_discovered(run, http.clone(), &work_item, &topic, hub, now_ms)
+        for (work_item, topic, update) in hub_updates {
+            ws.on_hub_update(run, http.as_ref(), &work_item, &topic, update, now_ms)
                 .await;
         }
     }

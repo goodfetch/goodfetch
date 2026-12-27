@@ -854,7 +854,8 @@ fn read_syndication(connection: &rusqlite::Connection) -> rusqlite::Result<()> {
         &goodfetch_counted_work::CountedWork::default(),
         |_, _| Err(rusqlite::Error::InvalidQuery),
     )?;
-    read.record_interval(connection, &good_id, Some(900_000))?;
+    let hub = goodfetch_frontier::Url::parse("https://hub.test/subscribe").expect("public hub");
+    read.record_poll(connection, &good_id, Some(900_000), Some(&hub))?;
     let bad = SyndicationSeed {
         syndication: "https://feeds.test/missing.xml".to_owned(),
         rules,

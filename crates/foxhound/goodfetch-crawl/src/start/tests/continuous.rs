@@ -453,7 +453,7 @@ impl goodfetch_fetch_tier::Transport for ScriptedSite {
 
 const HUB: &str = "https://hub.example/push";
 
-type Subscriptions = tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>;
+type Subscriptions = tokio::sync::mpsc::UnboundedReceiver<(String, Vec<u8>)>;
 
 fn site_with_hub(
     respond: impl Fn(&goodfetch_fetch_tier::Hop) -> SiteResponse + Send + Sync + 'static,
@@ -462,9 +462,12 @@ fn site_with_hub(
     let site = ScriptedSite {
         recorded: std::sync::Mutex::new(Vec::new()),
         respond: Box::new(move |hop| {
-            if hop.url.as_str() == HUB {
+            if hop.method.as_str() == "POST" {
                 posts
-                    .send(hop.body.as_deref().expect("subscription form").to_vec())
+                    .send((
+                        hop.url.to_string(),
+                        hop.body.as_deref().expect("subscription form").to_vec(),
+                    ))
                     .unwrap();
                 (202, vec![], String::new())
             } else {
@@ -487,11 +490,15 @@ fn listener_dependencies(env: &TestEnv) -> goodfetch_engine::Dependencies {
     deps
 }
 
-async fn subscription(posts: &mut Subscriptions) -> std::collections::HashMap<String, String> {
-    let post = tokio::time::timeout(Duration::from_secs(30), posts.recv())
+async fn subscription(
+    posts: &mut Subscriptions,
+    expected_hub: &str,
+) -> std::collections::HashMap<String, String> {
+    let (url, post) = tokio::time::timeout(Duration::from_secs(30), posts.recv())
         .await
         .expect("expected the hub to receive a subscription POST")
         .unwrap();
+    assert_eq!(url, expected_hub);
     goodfetch_engine::websub::parse_form_urlencoded(&post)
 }
 
@@ -4139,7 +4146,7 @@ fn websub_refuses_without_listener_warns_on_auto_and_brings_source_forward_on_pu
                 &mut handler,
             )
             .await;
-            let form = subscription(&mut subscriptions).await;
+            let form = subscription(&mut subscriptions, HUB).await;
             assert_eq!(feed_fetches.load(Ordering::SeqCst), 1);
             assert_eq!(form.get("hub.mode").map(String::as_str), Some("subscribe"));
             assert_eq!(
@@ -4942,7 +4949,7 @@ fn websub_poll_factor_renewal_lapsed_lease_and_spilled_push() {
                 &mut handler,
             )
             .await;
-            let form = subscription(&mut subscriptions).await;
+            let form = subscription(&mut subscriptions, HUB).await;
             let sub_id = form
                 .get("hub.callback")
                 .unwrap()
@@ -4986,7 +4993,7 @@ fn websub_poll_factor_renewal_lapsed_lease_and_spilled_push() {
             // The hub does not verify the renewal. The lease expires after 300 s,
             // before the next poll at 720 s.
             advance(Duration::from_secs(250)).await;
-            let renewal = subscription(&mut subscriptions).await;
+            let renewal = subscription(&mut subscriptions, HUB).await;
             assert_eq!(renewal["hub.callback"], form["hub.callback"]);
             advance(Duration::from_secs(480)).await;
             let _ = progress_matching(

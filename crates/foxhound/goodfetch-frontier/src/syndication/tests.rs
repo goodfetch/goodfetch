@@ -401,10 +401,8 @@ fn parses_ttl_sy_update_period_and_entry_dates_across_formats() {
     assert_eq!(atom_doc.entries[0].updated_at, Some(expected_ts));
 }
 
-#[test]
-fn a_replacement_feed_can_remove_both_polling_floors() {
+fn admitted_feed() -> (Connection, Invariants, Policy, String) {
     let (connection, invariants, policy) = test_db();
-    let work = CountedWork::default();
     let seed = SyndicationSeed {
         syndication: "http://shop.test/updates.xml".to_owned(),
         rules: vec![SitemapRule {
@@ -418,6 +416,32 @@ fn a_replacement_feed_can_remove_both_polling_floors() {
     .unwrap() else {
         panic!("feed must be admitted");
     };
+    (connection, invariants, policy, id)
+}
+
+#[rstest::rstest]
+#[case::ordinary("https://hub.example/subscribe", Some("https://hub.example/subscribe"))]
+#[case::user_info("https://name:example@hub.example/subscribe", None)]
+fn revalidation_only_recovers_a_hub_address_without_credentials(
+    #[case] address: &str,
+    #[case] expected: Option<&str>,
+) {
+    let (connection, _, _, id) = admitted_feed();
+    let hub = url::Url::parse(address).unwrap();
+    let poll = super::record_unchanged_read(&connection, &id).unwrap();
+    poll.record_poll(&connection, &id, Some(60_000), Some(&hub))
+        .unwrap();
+
+    let resumed = super::record_unchanged_read(&connection, &id).unwrap();
+
+    assert_eq!(resumed.previous_hub.as_deref(), expected);
+    assert_eq!(resumed.policy_interval_ms, Some(60_000));
+}
+
+#[test]
+fn a_replacement_feed_can_remove_both_polling_floors() {
+    let (connection, invariants, policy, id) = admitted_feed();
+    let work = CountedWork::default();
     let replace = |document: &FeedDocument| {
         read(
             &connection,

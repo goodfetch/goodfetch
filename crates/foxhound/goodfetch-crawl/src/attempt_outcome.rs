@@ -104,8 +104,17 @@ pub(crate) struct SourceRevisitPlan {
 
 #[derive(Clone, Debug)]
 pub(crate) enum FeedSubscription {
-    Verified { poll_factor: u64 },
-    Pending { hub: goodfetch_frontier::Url },
+    Listening,
+    Registered {
+        hub: goodfetch_frontier::Url,
+        poll_factor: Option<u64>,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) enum HubUpdate {
+    Announced(goodfetch_frontier::Url),
+    Withdrawn,
 }
 
 /// Parameters for judging an open `<lastmod>` / `news:publication_date` claim
@@ -200,7 +209,7 @@ pub(crate) enum Ended {
         brought_forward: Vec<RevisitRow>,
         forgotten_work_items: Vec<String>,
         lastmod_generated: bool,
-        discovered_hub: Option<goodfetch_frontier::Url>,
+        hub_update: Option<HubUpdate>,
     },
 }
 
@@ -510,7 +519,7 @@ fn write_source(write: SourceWrite<'_>, document: &SourceDocument) -> rusqlite::
     let mut revisit = None;
     let mut brought_forward = Vec::new();
     let mut lastmod_generated = false;
-    let mut discovered_hub = None;
+    let mut hub_update = None;
     let added = match document {
         SourceDocument::Sitemap(document) => {
             let read = work_items::read_sitemap(
@@ -534,7 +543,7 @@ fn write_source(write: SourceWrite<'_>, document: &SourceDocument) -> rusqlite::
             let read =
                 work_items::read_syndication(write.connection, ctx, document, write.changed)?;
             if let (Some((_, outcome)), Some(plan)) = (&read, write.options.revisit) {
-                discovered_hub = feed_hub(&plan, feed);
+                hub_update = feed_hub_update(&plan, feed, outcome.previous_hub.as_deref());
                 if let Some(document) = document
                     && !plan.let_finish
                 {
@@ -546,7 +555,8 @@ fn write_source(write: SourceWrite<'_>, document: &SourceDocument) -> rusqlite::
                     work_item,
                     plan,
                     feed,
-                    *outcome,
+                    outcome,
+                    hub_update.as_ref(),
                 )?);
             }
             read.map(|(added, _)| added)
@@ -563,18 +573,31 @@ fn write_source(write: SourceWrite<'_>, document: &SourceDocument) -> rusqlite::
         brought_forward,
         forgotten_work_items,
         lastmod_generated,
-        discovered_hub,
+        hub_update,
     })
 }
 
-fn feed_hub(plan: &SourceRevisitPlan, feed: &FeedRead) -> Option<goodfetch_frontier::Url> {
-    let base = goodfetch_frontier::Url::parse(&plan.url).ok()?;
-    let fallback = match (&feed.document, &plan.subscription) {
-        (Some(doc), _) => doc.hub.as_deref(),
-        (None, Some(FeedSubscription::Pending { hub })) => Some(hub.as_str()),
-        _ => None,
+fn feed_hub_update(
+    plan: &SourceRevisitPlan,
+    feed: &FeedRead,
+    previous: Option<&str>,
+) -> Option<HubUpdate> {
+    let registered = match plan.subscription.as_ref()? {
+        FeedSubscription::Listening => None,
+        FeedSubscription::Registered { hub, .. } => Some(hub.as_str()),
     };
-    syndication::discover_hub(&feed.headers.link, fallback, &base)
+    let base = goodfetch_frontier::Url::parse(&plan.url).ok()?;
+    // A 304 revalidates the live address or, after resume, the saved one.
+    // A new document replaces it even if no hub is announced.
+    let fallback = feed
+        .document
+        .as_ref()
+        .map_or(registered.or(previous), |doc| doc.hub.as_deref());
+    match syndication::discover_hub(&feed.headers.link, fallback, &base) {
+        Some(hub) => Some(HubUpdate::Announced(hub)),
+        None if registered.is_some() => Some(HubUpdate::Withdrawn),
+        None => None,
+    }
 }
 
 /// Evaluates `<lastmod>` and `<news:publication_date>` claims on already-visited
@@ -736,7 +759,7 @@ fn apply_syndication_update_claims(
 fn syndication_site_hints(
     plan: &SourceRevisitPlan,
     feed: &FeedRead,
-    outcome: syndication::ReadOutcome,
+    outcome: &syndication::ReadOutcome,
     has_validators: bool,
 ) -> revisit::SiteHints {
     let headers = &feed.headers;
@@ -782,8 +805,13 @@ fn schedule_syndication_revisit(
     work_item: &str,
     plan: SourceRevisitPlan,
     feed: &FeedRead,
-    outcome: syndication::ReadOutcome,
+    outcome: &syndication::ReadOutcome,
+    hub_update: Option<&HubUpdate>,
 ) -> rusqlite::Result<RevisitRow> {
+    let hub = match hub_update {
+        Some(HubUpdate::Announced(hub)) => Some(hub),
+        _ => None,
+    };
     let mut previous = previous_revisit_state(plan.previous.as_ref());
     previous.interval_ms = outcome.policy_interval_ms;
     let changed = outcome.changed;
@@ -816,9 +844,14 @@ fn schedule_syndication_revisit(
             )
         })
         .flatten();
-    outcome.record_interval(connection, work_item, scheduled.map(|s| s.interval_ms))?;
+    outcome.record_poll(connection, work_item, scheduled.map(|s| s.interval_ms), hub)?;
     let scheduled = scheduled.map(|mut s| {
-        if let Some(FeedSubscription::Verified { poll_factor }) = &plan.subscription {
+        if let Some(FeedSubscription::Registered {
+            hub: verified,
+            poll_factor: Some(poll_factor),
+        }) = &plan.subscription
+            && hub == Some(verified)
+        {
             s.interval_ms = s.interval_ms.saturating_mul(*poll_factor);
             s.next_visit_at = plan
                 .now_ms

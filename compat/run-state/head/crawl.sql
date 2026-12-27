@@ -751,10 +751,11 @@ CREATE TABLE syndication_sources (
             failures INTEGER NOT NULL,
             ttl_ms INTEGER,
             update_period_ms INTEGER,
-            policy_interval_ms INTEGER
+            policy_interval_ms INTEGER,
+            hub_url TEXT
         ) STRICT;
-INSERT INTO "syndication_sources" VALUES('23','https://feeds.test/atom.xml','[{"pattern":"**/articles/*","label":"home"}]',1,0,2700000,1800000,900000);
-INSERT INTO "syndication_sources" VALUES('24','https://feeds.test/missing.xml','[{"pattern":"**/articles/*","label":"home"}]',0,1,NULL,NULL,NULL);
+INSERT INTO "syndication_sources" VALUES('23','https://feeds.test/atom.xml','[{"pattern":"**/articles/*","label":"home"}]',1,0,2700000,1800000,900000,'https://hub.test/subscribe');
+INSERT INTO "syndication_sources" VALUES('24','https://feeds.test/missing.xml','[{"pattern":"**/articles/*","label":"home"}]',0,1,NULL,NULL,NULL,NULL);
 CREATE TABLE tags (position INTEGER NOT NULL PRIMARY KEY, tag TEXT NOT NULL) STRICT;
 INSERT INTO "tags" VALUES(0,'schedule:nightly');
 CREATE TABLE tier_choices (

@@ -16,6 +16,7 @@ use super::{
 
 const FEED: &str = "https://revalidate.test/feed.xml";
 const RUN: &str = "conditional-feed";
+const MEMORY_HUB: &str = "https://name@hub.example/push";
 
 struct FeedSite {
     engine: goodfetch_engine::Engine,
@@ -66,6 +67,25 @@ impl FeedSite {
             .iter()
             .filter(|(url, _)| url == FEED)
             .count()
+    }
+
+    fn assert_revalidated(&self, reads: usize) {
+        let recorded = self.requests.recorded.lock().unwrap();
+        let validators: Vec<_> = recorded
+            .iter()
+            .filter(|(url, _)| url == FEED)
+            .map(|(_, headers)| {
+                headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("if-none-match"))
+                    .map(|(_, tag)| tag.as_str())
+            })
+            .collect();
+        assert_eq!(validators.len(), reads);
+        assert_eq!(validators[0], None);
+        for tag in &validators[1..] {
+            assert_eq!(*tag, Some("\"feed-1\""));
+        }
     }
 
     async fn due_after(&self, client: &mut Client, reads: usize) -> SystemTime {
@@ -132,7 +152,7 @@ fn a_304_renews_the_feed_floor(#[case] hint: &str, #[case] seconds: u64) {
             (first, next)
         },
     );
-    assert_eq!(site.reads(), 2);
+    site.assert_revalidated(2);
     assert_eq!(next.duration_since(first).unwrap().as_secs(), seconds);
 }
 
@@ -147,11 +167,13 @@ fn websub_settings() -> Value {
 }
 
 #[rstest::rstest]
-#[case::response_link(String::new(), Some(304))]
-#[case::unverified_document_hub(format!(r#"<atom:link xmlns:atom="http://www.w3.org/2005/Atom" rel="hub" href="{HUB}"/>"#), None)]
+#[case::response_link(String::new(), Some(304), HUB)]
+#[case::unverified_document_hub(document_hub(HUB), None, HUB)]
+#[case::in_memory_hub(document_hub(MEMORY_HUB), None, MEMORY_HUB)]
 fn a_revalidated_feed_subscribes_to_the_current_hub(
     #[case] channel: String,
     #[case] announce_on: Option<u16>,
+    #[case] hub: &str,
 ) {
     let env = TestEnv::new();
     let (site, mut subscriptions) = FeedSite::new(channel, announce_on);
@@ -162,15 +184,16 @@ fn a_revalidated_feed_subscribes_to_the_current_hub(
             start(client, websub_settings()).await;
             site.due_after(client, 1).await;
             if announce_on.is_none() {
-                let _unverified = subscription(&mut subscriptions).await;
+                let _unverified = subscription(&mut subscriptions, hub).await;
             }
             advance(Duration::from_hours(24)).await;
             site.due_after(client, 2).await;
-            let post = subscription(&mut subscriptions).await;
+            let post = subscription(&mut subscriptions, hub).await;
             finish(client).await;
             post
         },
     );
+    site.assert_revalidated(2);
     assert_eq!(post["hub.topic"], FEED);
     assert_eq!(post["hub.mode"], "subscribe");
 }
@@ -193,17 +216,8 @@ fn consecutive_304s_apply_the_websub_factor_once_per_poll() {
         async |client| {
             start(client, websub_settings()).await;
             site.due_after(client, 1).await;
-            let form = subscription(&mut subscriptions).await;
-            let id = form["hub.callback"]
-                .strip_prefix("https://crawler.example/v1/websub/")
-                .unwrap();
-            let query = format!(
-                "hub.mode=subscribe&hub.topic={}&hub.challenge=verified&hub.lease_seconds=604800",
-                goodfetch_engine::websub::encode_query_value(FEED)
-            );
-            let (status, _) =
-                goodfetch_engine::websub::handle_get_challenge(site.engine.websub(), id, &query);
-            assert_eq!(status, 200);
+            let form = subscription(&mut subscriptions, HUB).await;
+            assert_eq!(challenge(&site, &form["hub.callback"]), 200);
             advance(Duration::from_hours(12)).await;
             let second = site.due_after(client, 2).await;
             advance(Duration::from_hours(36)).await;
@@ -212,6 +226,133 @@ fn consecutive_304s_apply_the_websub_factor_once_per_poll() {
             (second, third)
         },
     );
-    assert_eq!(site.reads(), 3);
+    site.assert_revalidated(3);
     assert_eq!(third.duration_since(second).unwrap().as_secs(), 129_600);
+}
+
+fn document_hub(hub: &str) -> String {
+    format!(r#"<atom:link xmlns:atom="http://www.w3.org/2005/Atom" rel="hub" href="{hub}"/>"#)
+}
+
+fn challenge(site: &FeedSite, callback: &str) -> u16 {
+    let id = callback
+        .strip_prefix("https://crawler.example/v1/websub/")
+        .unwrap();
+    let query = format!(
+        "hub.mode=subscribe&hub.topic={}&hub.challenge=verified&hub.lease_seconds=604800",
+        goodfetch_engine::websub::encode_query_value(FEED)
+    );
+    goodfetch_engine::websub::handle_get_challenge(site.engine.websub(), id, &query).0
+}
+
+#[rstest::rstest]
+#[case::document(document_hub(HUB), None)]
+#[case::response_link(String::new(), Some(200))]
+fn a_resumed_feed_recovers_its_hub_on_a_headerless_304(
+    #[case] channel: String,
+    #[case] announce_on: Option<u16>,
+) {
+    let env = TestEnv::new();
+    let (site, mut posts) = FeedSite::new(channel, announce_on);
+    crawl_on(
+        &site.engine,
+        || listener_dependencies(&env),
+        async |client| {
+            start(client, websub_settings()).await;
+            site.due_after(client, 1).await;
+            let old = subscription(&mut posts, HUB).await;
+            assert_eq!(challenge(&site, &old["hub.callback"]), 200);
+            let paused = client
+                .call("run.pause", json!({"run_id": RUN}), &mut no_records)
+                .await;
+            assert_eq!(paused["result"]["stop_reason"]["kind"], "pause");
+            let resumed = client
+                .call(
+                    "run.resume",
+                    json!({"run_id": RUN, "settings": websub_settings()}),
+                    &mut no_records,
+                )
+                .await;
+            assert!(resumed["result"].is_object(), "{resumed}");
+            advance(Duration::from_hours(24)).await;
+            let current = subscription(&mut posts, HUB).await;
+            assert_eq!(current["hub.topic"], FEED);
+            assert_ne!(current["hub.callback"], old["hub.callback"]);
+            assert!(current["hub.secret"] != old["hub.secret"]);
+            assert_eq!(challenge(&site, &old["hub.callback"]), 404);
+            assert_eq!(challenge(&site, &current["hub.callback"]), 200);
+            finish(client).await;
+        },
+    );
+    site.assert_revalidated(2);
+}
+
+#[rstest::rstest]
+#[case::unverified(false)]
+#[case::verified(true)]
+fn a_304_can_replace_a_hub_even_before_the_old_one_is_due_for_retry(#[case] verified: bool) {
+    const ORIGINAL: &str = "https://first-hub.example/push";
+    let env = TestEnv::new();
+    let (site, mut posts) = FeedSite::new(document_hub(ORIGINAL), Some(304));
+    let mut settings = websub_settings();
+    settings["crawl"]["syndication"]["revisit"] = json!({"kind": "every", "interval": 10_000});
+    crawl_on(
+        &site.engine,
+        || listener_dependencies(&env),
+        async |client| {
+            start(client, settings).await;
+            let first = site.due_after(client, 1).await;
+            let old = subscription(&mut posts, ORIGINAL).await;
+            if verified {
+                assert_eq!(challenge(&site, &old["hub.callback"]), 200);
+            }
+            advance(Duration::from_secs(10)).await;
+            let second = site.due_after(client, 2).await;
+            let new = subscription(&mut posts, HUB).await;
+            assert_eq!(challenge(&site, &old["hub.callback"]), 404);
+            assert_ne!(new["hub.callback"], old["hub.callback"]);
+            assert_eq!(challenge(&site, &new["hub.callback"]), 200);
+            assert_eq!(second.duration_since(first).unwrap().as_secs(), 10);
+            finish(client).await;
+        },
+    );
+}
+
+#[rstest::rstest]
+#[case::persisted(HUB)]
+#[case::in_memory_only(MEMORY_HUB)]
+fn a_replacement_feed_can_withdraw_a_hub(#[case] hub: &'static str) {
+    let env = TestEnv::new();
+    let (requests, mut posts) = site_with_hub(move |hop| {
+        let channel = if hop.headers.get("if-none-match").is_none() {
+            document_hub(hub)
+        } else {
+            String::new()
+        };
+        (
+            200,
+            vec![
+                ("etag".into(), "\"feed\"".into()),
+                ("content-type".into(), "application/rss+xml".into()),
+            ],
+            format!("<rss version=\"2.0\"><channel><title>Feed</title>{channel}</channel></rss>"),
+        )
+    });
+    let site = FeedSite {
+        engine: engine_with_site(Arc::clone(&requests)),
+        requests,
+    };
+    crawl_on(
+        &site.engine,
+        || listener_dependencies(&env),
+        async |client| {
+            start(client, websub_settings()).await;
+            site.due_after(client, 1).await;
+            let initial = subscription(&mut posts, hub).await;
+            advance(Duration::from_hours(24)).await;
+            site.due_after(client, 2).await;
+            assert_eq!(challenge(&site, &initial["hub.callback"]), 404);
+            finish(client).await;
+        },
+    );
 }

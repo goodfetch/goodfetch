@@ -72,7 +72,7 @@ pub(super) struct Finished {
     pub(super) brought_forward: Vec<RevisitRow>,
     pub(super) forgotten_work_items: Vec<String>,
     pub(super) lastmod_generated: bool,
-    pub(super) discovered_hub: Option<goodfetch_frontier::Url>,
+    pub(super) hub_update: Option<attempt_outcome::HubUpdate>,
 }
 
 /// Builds the `handler_lost` failure for an expired lease, naming the Resource
@@ -570,7 +570,7 @@ impl QueuedOutcome {
                     brought_forward: Vec::new(),
                     forgotten_work_items: Vec::new(),
                     lastmod_generated: false,
-                    discovered_hub: None,
+                    hub_update: None,
                 };
             }
         };
@@ -584,7 +584,7 @@ impl QueuedOutcome {
             brought_forward: Vec::new(),
             forgotten_work_items: Vec::new(),
             lastmod_generated: false,
-            discovered_hub: None,
+            hub_update: None,
         };
         match written.answer.ended {
             attempt_outcome::Ended::Committed(committed) => {
@@ -641,7 +641,7 @@ impl QueuedOutcome {
                 brought_forward,
                 forgotten_work_items,
                 lastmod_generated,
-                discovered_hub,
+                hub_update,
             } => {
                 if added.is_none() && wrote_warc {
                     run.warc_rollback().await;
@@ -654,7 +654,7 @@ impl QueuedOutcome {
                         revisit.map(|row| (*row, (OutcomeKind::Succeeded, String::new())));
                     finished.brought_forward = brought_forward;
                     finished.lastmod_generated = lastmod_generated;
-                    finished.discovered_hub = discovered_hub;
+                    finished.hub_update = hub_update;
                 } else {
                     tracing::debug!(run_id = %run.identity().id(), work_item = %leased.crawl_request.id, "a source fetch past its lease reads nothing");
                 }

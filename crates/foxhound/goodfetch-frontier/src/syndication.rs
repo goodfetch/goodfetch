@@ -61,7 +61,8 @@ pub const TABLES: RunStateTables = RunStateTables {
             failures INTEGER NOT NULL,
             ttl_ms INTEGER,
             update_period_ms INTEGER,
-            policy_interval_ms INTEGER
+            policy_interval_ms INTEGER,
+            hub_url TEXT
         ) STRICT",
         "CREATE TABLE IF NOT EXISTS syndication_entries (
             work_item TEXT NOT NULL,
@@ -87,13 +88,13 @@ const RECORD_READ: &str = "UPDATE syndication_sources SET reads = reads + 1,
         ttl_ms = CASE WHEN ?2 THEN ?3 ELSE ttl_ms END,
         update_period_ms = CASE WHEN ?2 THEN ?4 ELSE update_period_ms END
      WHERE work_item = ?1
-     RETURNING ttl_ms, update_period_ms, policy_interval_ms";
+     RETURNING ttl_ms, update_period_ms, policy_interval_ms, hub_url";
 const CLEAR_FAILURE: &str = "DELETE FROM syndication_failures WHERE work_item = ?1";
 const COUNT_ENTRIES: &str =
     "INSERT INTO syndication_entries (work_item, reason, count) VALUES (?1, ?2, ?3)
      ON CONFLICT DO UPDATE SET count = count + excluded.count";
-const RECORD_INTERVAL: &str =
-    "UPDATE syndication_sources SET policy_interval_ms = ?2 WHERE work_item = ?1";
+const RECORD_POLL: &str =
+    "UPDATE syndication_sources SET policy_interval_ms = ?2, hub_url = ?3 WHERE work_item = ?1";
 
 /// Prepared by [`crate::admission_statements`] before a feed enters the hot path
 /// (ADR 0140, F3).
@@ -102,7 +103,7 @@ pub(crate) const READ: [&str; 5] = [
     RECORD_READ,
     CLEAR_FAILURE,
     COUNT_ENTRIES,
-    RECORD_INTERVAL,
+    RECORD_POLL,
 ];
 
 /// One entry in a syndication feed (ADR 0139).
@@ -243,7 +244,7 @@ impl FeedDocument {
 
 /// Summary of one [`read`] call, used by Continuous crawls to schedule the
 /// syndication source's next read under `entry_rate` (ADR 0139).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReadOutcome {
     /// `true` when the read added at least one new entry, or saw at least one
     /// entry updated strictly after `previous_fetched_at`.
@@ -254,25 +255,34 @@ pub struct ReadOutcome {
     pub hints: RefreshHints,
     /// Last interval selected by policy, before applying a `WebSub` multiplier.
     pub policy_interval_ms: Option<u64>,
+    /// The previous response's hub, to be revalidated like a document link.
+    pub previous_hub: Option<String>,
 }
 
 impl ReadOutcome {
-    /// Remembers the unscaled interval for the next adaptive or entry-rate poll.
-    /// The effective interval stays in the Run's revisit row.
+    /// Remembers the unscaled interval and the selected hub. Only the discovery
+    /// URL belongs to the source. Callbacks, secrets and leases belong to the
+    /// live listener.
     ///
     /// # Errors
     ///
     /// Returns a SQLite error if the source cannot be updated.
-    pub fn record_interval(
+    pub fn record_poll(
         &self,
         connection: &Connection,
         id: &str,
         interval_ms: Option<u64>,
+        hub: Option<&Url>,
     ) -> rusqlite::Result<()> {
-        if self.policy_interval_ms != interval_ms {
-            connection
-                .prepare_cached(RECORD_INTERVAL)?
-                .execute((id, interval_ms.map(u64_to_i64)))?;
+        let url = hub
+            .filter(|url| url.username().is_empty() && url.password().is_none())
+            .map(Url::as_str);
+        if self.policy_interval_ms != interval_ms || self.previous_hub.as_deref() != url {
+            connection.prepare_cached(RECORD_POLL)?.execute((
+                id,
+                interval_ms.map(u64_to_i64),
+                url,
+            ))?;
         }
         Ok(())
     }
@@ -1144,6 +1154,7 @@ fn finish_read(
                     update_period_ms: row.get::<_, Option<i64>>(1)?.map(i64_to_u64),
                 },
                 policy_interval_ms: row.get::<_, Option<i64>>(2)?.map(i64_to_u64),
+                previous_hub: row.get(3)?,
                 ..ReadOutcome::default()
             })
         },

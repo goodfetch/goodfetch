@@ -70,14 +70,13 @@ pub(super) const DUE_GLOBALLY: &str = concat!(
 /// The empty key and ID sort before the first item at the given millisecond.
 pub type DueKey = (u64, String, String);
 
-/// One bounded read. The next key may point into the same burst or to the
-/// first future wake when no more items are due.
+/// One bounded read, by date for discovery or by place for a refill.
 #[derive(Debug, Default)]
-pub struct DueWindow {
-    /// Eligible candidates in time order. The gate chooses within each domain.
+pub struct DueWindow<K = DueKey> {
+    /// Eligible candidates in index order. The gate chooses within each domain.
     pub entries: Vec<DueEntry>,
-    /// First unread (date, domain, work item) in the index.
-    pub next: Option<DueKey>,
+    /// First unread entry in the same index, possibly a future wake.
+    pub next: Option<K>,
 }
 
 /// Reads a bounded prefix starting at `from`, optionally within one domain.
@@ -115,6 +114,103 @@ pub fn due_window(
         window.entries.push(decode_due(row)?);
     }
     Ok(window)
+}
+
+// The index starts with (status, domain, forefront DESC, priority DESC,
+// position). SQLite can merge one ordered stream per ended status without
+// sorting the domain. The leading part of each range is always fixed.
+macro_rules! by_status {
+    ($status:literal, $range:literal) => {
+        concat!(
+            "SELECT w.id, w.domain_key, r.next_visit_at, ",
+            queue_columns!(),
+            " AS source, w.forefront
+             FROM work_items w CROSS JOIN revisits r ON r.work_item = w.id
+             WHERE w.status = '",
+            $status,
+            "' AND w.domain_key = ?1
+               AND r.next_visit_at <= ?2 AND source = ?3 AND ",
+            $range
+        )
+    };
+}
+
+macro_rules! by_place {
+    ($range:literal) => {
+        concat!(
+            by_status!("succeeded", $range),
+            " UNION ALL ",
+            by_status!("failed", $range),
+            " UNION ALL ",
+            by_status!("unchanged", $range),
+            " ORDER BY w.forefront DESC, w.priority DESC, w.position LIMIT ?6"
+        )
+    };
+}
+
+const FOREMOST: &str = by_place!("w.forefront <= ?4");
+const SAME_PRIORITY: &str =
+    by_place!("w.forefront IS NULL AND w.priority = ?4 AND w.position >= ?5");
+const LOWER_PRIORITY: &str = by_place!("w.forefront IS NULL AND w.priority < ?4");
+
+/// A domain lane that exhausted its resident requests. Start at its first
+/// excluded position, even while earlier claims await the writer.
+///
+/// # Errors
+///
+/// Returns errors from reading the schedule and work items.
+pub fn refill_window(
+    connection: &Connection,
+    key: &str,
+    from: QueuePosition,
+    now_ms: u64,
+) -> rusqlite::Result<DueWindow<QueuePosition>> {
+    // When only a few dates have elapsed, selecting by date also avoids
+    // walking past an arbitrary number of sleeping higher-priority rows.
+    let by_date = due_window(connection, Some(key), &DueKey::default(), now_ms, BOUND)?;
+    if by_date.next.is_none_or(|(due, _, _)| due > now_ms) {
+        let mut entries = by_date.entries;
+        entries.retain(|entry| {
+            entry.position.source == from.source && entry.position.place() >= from.place()
+        });
+        return Ok(DueWindow {
+            entries,
+            next: None,
+        });
+    }
+    let mut entries = Vec::new();
+    let mut read = |sql: &str, bound: i64, position: i64| -> rusqlite::Result<()> {
+        let room = (BOUND + 1).saturating_sub(entries.len());
+        if room > 0 {
+            let mut query = connection.prepare_cached(sql)?;
+            let mut rows = query.query(params![
+                key,
+                u64_to_i64(now_ms),
+                from.source,
+                bound,
+                position,
+                i64::try_from(room).unwrap_or(i64::MAX)
+            ])?;
+            while let Some(row) = rows.next()? {
+                entries.push(decode_due(row)?);
+            }
+        }
+        Ok(())
+    };
+    let (priority, position) = if from.forefront {
+        read(FOREMOST, from.order, 0)?;
+        (i64::MAX, i64::MIN)
+    } else {
+        (from.priority, from.order)
+    };
+    read(SAME_PRIORITY, priority, position)?;
+    read(LOWER_PRIORITY, priority, 0)?;
+    let next = if entries.len() > BOUND {
+        entries.pop().map(|entry| entry.position)
+    } else {
+        None
+    };
+    Ok(DueWindow { entries, next })
 }
 
 /// Returns the earliest `next_visit_at` across all scheduled revisits in

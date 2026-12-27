@@ -5,7 +5,7 @@
 use goodfetch_engine::admission::Waiting;
 use rusqlite::Connection;
 
-use crate::queues::{LANE_FIRST_VISIT, LANE_SOURCE};
+use crate::queues::{LANE_FIRST_VISIT, LANE_SOURCE, Place};
 
 /// The place of a work item in its domain, independent of any cached lease.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +31,12 @@ macro_rules! queue_columns {
 pub(crate) use queue_columns;
 
 impl QueuePosition {
+    /// Where this row competes within its lane.
+    #[must_use]
+    pub fn place(self) -> Place {
+        Place::new(self.forefront, self.priority, self.order)
+    }
+
     pub(crate) fn read(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Self> {
         Ok(Self {
             priority: row.get(column)?,

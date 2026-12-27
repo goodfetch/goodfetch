@@ -38,6 +38,7 @@ use goodfetch_engine::run_state::{
 };
 use goodfetch_engine::runs::CompletenessReason;
 use goodfetch_fetch_tier::ChainHop;
+use goodfetch_frontier::queue_position::QueuePosition;
 use goodfetch_frontier::revisit::{self, DueKey, DueWindow};
 use goodfetch_frontier::{Lookup, SharedBudget, queue_position};
 use goodfetch_protocol::foxhound::batch::InputPosition;
@@ -1218,7 +1219,6 @@ impl Stored {
     /// One checkout per bounded schedule window after a spill (ADR 0139).
     pub(super) async fn revisit_due_window(
         &self,
-        domain_key: Option<String>,
         from: DueKey,
         now_ms: u64,
     ) -> Result<DueWindow, StateError> {
@@ -1226,14 +1226,21 @@ impl Stored {
         Ok(self
             .writer
             .read(move |connection| {
-                revisit::due_window(
-                    connection,
-                    domain_key.as_deref(),
-                    &from,
-                    now_ms,
-                    revisit::DUE_WINDOW_LIMIT,
-                )
+                revisit::due_window(connection, None, &from, now_ms, revisit::DUE_WINDOW_LIMIT)
             })
+            .await?)
+    }
+
+    pub(super) async fn revisit_refill(
+        &self,
+        key: String,
+        from: QueuePosition,
+        now_ms: u64,
+    ) -> Result<DueWindow<QueuePosition>, StateError> {
+        self.work.count(Row::RevisitsDueWindowReads);
+        Ok(self
+            .writer
+            .read(move |connection| revisit::refill_window(connection, &key, from, now_ms))
             .await?)
     }
 

@@ -103,10 +103,14 @@ impl Place {
     /// The rank used both for a run-file refill and for live admission.
     #[must_use]
     pub fn of(request: &Waiting) -> Self {
+        Self::new(request.forefront, request.priority, request.order)
+    }
+
+    pub(crate) fn new(forefront: bool, priority: i64, order: i64) -> Self {
         Self {
-            forefront: Reverse(request.forefront.then_some(request.order)),
-            priority: Reverse(request.priority),
-            order: request.order,
+            forefront: Reverse(forefront.then_some(order)),
+            priority: Reverse(priority),
+            order,
         }
     }
 }

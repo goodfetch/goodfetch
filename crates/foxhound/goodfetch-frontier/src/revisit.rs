@@ -23,7 +23,9 @@ use goodfetch_protocol::foxhound::report::{DomainFreshness, FreshnessReport};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
 use crate::queue_position::{QueuePosition, queue_columns};
-pub use due::{DUE_WINDOW_LIMIT, DueEntry, DueKey, DueWindow, due_window, earliest_due};
+pub use due::{
+    DUE_WINDOW_LIMIT, DueEntry, DueKey, DueWindow, due_window, earliest_due, refill_window,
+};
 
 /// The `revisits` table and its covering due-order indexes in every run file
 /// (ADR 0139). Only a Continuous crawl writes rows into it.

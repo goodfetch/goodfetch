@@ -128,13 +128,13 @@ fn admitted(env: &TestEnv, due: Vec<Waiting>) -> Vec<String> {
 
 /// Covers: `setting:crawl.revisit.order`, `setting:crawl.revisit.domain_share`
 #[rstest]
-#[case::resident(1_000_000, None, 0)]
-#[case::spilled(0, None, 1)]
-#[case::over_budget(512, None, 1)]
-#[case::one_domain(0, Some(KEY), 1)]
+#[case::resident(1_000_000, false, 0)]
+#[case::spilled(0, false, 1)]
+#[case::over_budget(512, false, 1)]
+#[case::one_domain(1_000_000, true, 1)]
 fn resumed_turn_preserves_source_priority_forefront_and_position(
     #[case] budget: u64,
-    #[case] domain: Option<&str>,
+    #[case] spill_on_pressure: bool,
     #[case] window_reads: u64,
 ) {
     let env = TestEnv::new();
@@ -143,9 +143,12 @@ fn resumed_turn_preserves_source_priority_forefront_and_position(
         let owner = TaskOwner::root(BlockingPolicy::Inline);
         let (mut state, writer) = reopened(&env, &owner, budget, &metrics, schedule).await;
 
+        if spill_on_pressure {
+            state.revisits.spill();
+        }
         let mut due = Vec::new();
         state
-            .offer_revisits(domain, 0, NOW, |item| {
+            .enqueue_due_revisits(NOW, |item| {
                 due.push(item);
                 Placement::Queued
             })

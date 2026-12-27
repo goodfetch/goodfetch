@@ -129,7 +129,7 @@ mod settings_editor;
 pub mod settings_error;
 pub mod signed_set;
 mod signing_key_operations;
-mod sqlite_store;
+pub mod sqlite_store;
 pub mod sqlite_wal;
 pub mod staging;
 mod stored_time;

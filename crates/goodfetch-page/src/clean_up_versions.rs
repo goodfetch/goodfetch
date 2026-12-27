@@ -584,34 +584,14 @@ impl Sources {
         let path = self.state.clone();
         let written = self
             .kept
-            .blocking(move || replace(&path, state.to_string().as_bytes()))
+            .blocking(move || {
+                goodfetch_engine::durable::create_and_replace(&path, state.to_string().as_bytes())
+            })
             .await;
         if let Err(error) = written {
             tracing::warn!(%error, "the Clean-up rules' sources cannot record their state");
         }
     }
-}
-
-/// Replaces `path`'s content with `bytes`: written to a hidden partial file
-/// beside it, synced, renamed over it, and its folder synced.
-fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let folder = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(folder)?;
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let partial = folder.join(format!(".{name}.partial"));
-    let mut file = std::fs::File::create(&partial)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&partial, path)?;
-    if let Ok(folder) = std::fs::File::open(folder) {
-        let _ = folder.sync_all();
-    }
-    Ok(())
 }
 
 /// The `manifest.json` of a version of the Clean-up rules, as the engine

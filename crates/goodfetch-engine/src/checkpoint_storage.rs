@@ -351,7 +351,7 @@ impl Driver {
         let bytes = self.download_bytes(object).await?;
         let dest = destination.to_owned();
         self.blocking
-            .run(move || write_atomic(&dest, &bytes))
+            .run(move || durable::create_and_replace(&dest, &bytes))
             .await
             .map_err(|error| StoreError::LocalIo(error.to_string()))
     }
@@ -895,10 +895,4 @@ async fn resolve_azure_config(
         account,
         auth,
     })
-}
-
-pub(crate) fn write_atomic(destination: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
-    durable::create_folder(parent)?;
-    durable::replace(destination, bytes)
 }

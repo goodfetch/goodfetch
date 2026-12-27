@@ -147,11 +147,9 @@ impl SettingsFiles {
         if !path.is_file() {
             return None;
         }
-        let connection = rusqlite::Connection::open_with_flags(
-            &path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .ok()?;
+        let connection = crate::sqlite_store::File::new(&path, None)
+            .connect_existing(crate::sqlite_store::Access::ReadOnly)
+            .ok()??;
         let mut statement = connection
             .prepare_cached("SELECT name FROM identity LIMIT 1")
             .ok()?;

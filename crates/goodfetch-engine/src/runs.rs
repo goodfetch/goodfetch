@@ -128,7 +128,9 @@ pub use self::progress::{
 };
 pub use self::reader::{CheckpointRead, RunFileOpener, RunReader};
 pub use self::reindex::{Reindexed, reindex};
-pub use self::report::{ExplainPart, RUN_WARNING_NOTIFICATION, ReportPart, ReportWarnings};
+pub use self::report::{
+    ExplainPart, RUN_WARNING_NOTIFICATION, ReportPart, ReportWarnings, read_usage_from_connection,
+};
 pub(crate) use self::send_window::ExternalDrivers;
 pub(crate) use self::send_window::SendWindow;
 pub use self::send_window::{
@@ -8890,7 +8892,7 @@ impl StagedCheckpointFile {
         blocking
             .run(move || {
                 let guard = Self::new(path);
-                crate::checkpoint_storage::write_atomic(guard.path(), &bytes)?;
+                crate::durable::create_and_replace(guard.path(), &bytes)?;
                 Ok(guard)
             })
             .await

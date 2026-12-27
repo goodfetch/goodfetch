@@ -48,13 +48,14 @@ use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
 
 use goodfetch_engine::browser_cache::{self, CacheLocation, HOME_FOLDER, MaxUnusedAge};
+use goodfetch_engine::call_error::store_refusal;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::daemon::files::DaemonFiles;
 use goodfetch_engine::daemon::{RefusedClient, RefusedExecutable, refusal_fix};
 use goodfetch_engine::home::Home;
 use goodfetch_engine::installed::{InstalledList, Seen, fingerprint, pick, stores_floor};
-use goodfetch_engine::run::{local_settings_error, store_refusal};
 use goodfetch_engine::settings::{Resolved, SettingsError};
+use goodfetch_engine::settings_error::local_settings_error;
 use goodfetch_engine::{CallError, Identity};
 use goodfetch_protocol::browser_cache::MAX_UNUSED_AGE;
 use goodfetch_protocol::catalog::Product;

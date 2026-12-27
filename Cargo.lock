@@ -4324,6 +4324,7 @@ dependencies = [
  "goodfetch-notification",
  "goodfetch-protocol",
  "goodfetch-runtime",
+ "goodfetch-saved-file",
  "goodfetch-simulation",
  "goodfetch-sync",
  "goodfetch-test-support",
@@ -4362,7 +4363,6 @@ dependencies = [
  "toml 1.1.8+spec-1.1.0",
  "tracing",
  "url",
- "webpki-roots",
  "zstd",
 ]
 

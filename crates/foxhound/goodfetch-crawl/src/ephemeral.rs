@@ -14,9 +14,10 @@ use data_encoding::BASE64;
 use goodfetch_dataset::Datasets;
 use goodfetch_engine::lease::{LeaseCheck, LeaseEnded, PermitWait};
 use goodfetch_engine::response_recording::{Replayed, recording_invalid_error};
-use goodfetch_engine::run::{run_layer, settings_error, start_error};
+use goodfetch_engine::run::{run_layer, start_error};
 use goodfetch_engine::runs::{EndedBy, Ending, RunParts, RunSendWindow, Start, Started};
 use goodfetch_engine::settings::{Opening, RunSettings};
+use goodfetch_engine::settings_error::settings_error;
 use goodfetch_engine::{CallContext, CallError, EngineContext};
 use goodfetch_fetch_tier::{
     AttemptBytes, BrowserChain, BrowserStop, Choosing, ContentTypes, FetchAdmission, FetchTiers,

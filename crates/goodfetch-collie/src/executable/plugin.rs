@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Subcommand;
-use goodfetch_engine::run::local_settings_error;
 use goodfetch_engine::settings::{find_project, project_settings};
+use goodfetch_engine::settings_error::local_settings_error;
 use goodfetch_engine::{CallError, Dependencies, Engine};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::plugin::add::{PLUGIN_ADD, PluginAddParams, PluginAdded, PluginApproval};

@@ -488,7 +488,8 @@ fn run_resume_refuses_newer_checkpoint_format_and_older_major_names_upgrade_file
         version: ProtocolVersion { major: 1, minor: 0 },
         ..RUN_STATE
     };
-    let older = goodfetch_engine::run::format_refusal(&reader, "0.1", Compatibility::OlderMajor);
+    let older =
+        goodfetch_engine::call_error::format_refusal(&reader, "0.1", Compatibility::OlderMajor);
     assert_eq!(older.code(), "format_version_unsupported");
     assert!(
         older.message().contains("upgrade-files"),

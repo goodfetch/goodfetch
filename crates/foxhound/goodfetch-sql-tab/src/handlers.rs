@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use goodfetch_dataset::{open_dataset, open_run};
 use goodfetch_engine::deadline::Deadline;
-use goodfetch_engine::run::{run_error, settings_error, through_owner};
+use goodfetch_engine::run::{run_error, through_owner};
 use goodfetch_engine::runs::RunReader;
 use goodfetch_engine::settings::{Opening, Resolved, catalog_value, value_as};
+use goodfetch_engine::settings_error::settings_error;
 use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
 use goodfetch_protocol::foxhound::search::{
     DATASET_SEARCH, DatasetSearchPage, DatasetSearchParams, RECORD_SEARCH, RecordSearchParams,

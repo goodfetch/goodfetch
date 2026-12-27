@@ -26,8 +26,8 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use goodfetch_engine::run::local_settings_error;
 use goodfetch_engine::settings::{SettingsError, find_project, project_settings};
+use goodfetch_engine::settings_error::local_settings_error;
 use goodfetch_engine::{Dependencies, Engine};
 use goodfetch_protocol::entries::YIELDING;
 use goodfetch_protocol::settings::{

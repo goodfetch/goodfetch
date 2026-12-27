@@ -49,7 +49,7 @@ use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::egress::Policy;
 use goodfetch_engine::run::{
     InProgram, ResumeSource, StartLimits, check_detached_resolved, checkpoint_interval,
-    client_start_preflight, resume_run, run_error, run_id, run_layer, settings_error, start_error,
+    client_start_preflight, resume_run, run_error, run_id, run_layer, start_error,
 };
 use goodfetch_engine::run_state::run_row;
 use goodfetch_engine::runs::{
@@ -57,6 +57,7 @@ use goodfetch_engine::runs::{
     Start, StartError, Started,
 };
 use goodfetch_engine::settings::{Opening, Resolved, RunSettings};
+use goodfetch_engine::settings_error::settings_error;
 use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
 use goodfetch_fetch_tier::FetchTiers;
 use goodfetch_protocol::audit::Actor;

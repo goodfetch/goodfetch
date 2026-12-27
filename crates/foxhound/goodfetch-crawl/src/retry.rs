@@ -25,13 +25,14 @@
 use std::future::Future;
 
 use goodfetch_engine::run::{
-    checkpoint_interval, prepare_resumed_driver, run_error, run_layer, settings_error,
-    through_owner, verify_strict_replay_resume,
+    checkpoint_interval, prepare_resumed_driver, run_error, run_layer, through_owner,
+    verify_strict_replay_resume,
 };
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_state::RunState;
 use goodfetch_engine::runs::{Resume, Resumed, RunError};
 use goodfetch_engine::settings::Opening;
+use goodfetch_engine::settings_error::settings_error;
 use goodfetch_engine::{CallContext, CallError, Handler};
 use goodfetch_frontier::payload::PayloadRules;
 use goodfetch_protocol::catalog::Operation;

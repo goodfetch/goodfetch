@@ -19,6 +19,7 @@ use goodfetch_engine::GroupPeer;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::{Resolved, Values};
+use goodfetch_engine::sqlite_store;
 use goodfetch_engine::tasks::{BlockingThreads, TaskStarter};
 use goodfetch_frontier::{DomainKeys, host_of};
 use goodfetch_protocol::catalog::Product;
@@ -34,7 +35,7 @@ use goodfetch_protocol::run::durability::{
 };
 use goodfetch_protocol::run::{RunId, StopReason};
 use goodfetch_protocol::settings::SettingsLayer;
-use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{Map, Value};
 use tokio::sync::{Notify, mpsc, watch};
 
@@ -1221,22 +1222,31 @@ impl OutboxDb {
     }
 
     fn open_existing(&self) -> Result<Connection, String> {
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "canonical opener for the partitioned-crawl forwarder outbox SQLite store; applies busy timeout, sqlite_wal::enter, and synchronous pragma"
-        )]
-        let conn = Connection::open_with_flags(&self.path, flags)
-            .map_err(|e| format!("open forward outbox: {e}"))?;
-        let busy_timeout = Duration::from_secs(5);
-        conn.busy_timeout(busy_timeout)
-            .map_err(|e| format!("configure forward outbox timeout: {e}"))?;
-        goodfetch_engine::sqlite_wal::enter(&conn, busy_timeout)
-            .map_err(|e| format!("enter forward outbox WAL: {e}"))?;
-        let sync_level = if self.sync_writes { "FULL" } else { "NORMAL" };
-        conn.pragma_update(None, "synchronous", sync_level)
-            .map_err(|e| format!("configure forward outbox: {e}"))?;
-        Ok(conn)
+        let sync = if self.sync_writes {
+            sqlite_store::Synchronous::Full
+        } else {
+            sqlite_store::Synchronous::Normal
+        };
+        let opening = sqlite_store::Opening {
+            folder: sqlite_store::Folder::Exists,
+            access: sqlite_store::Access::ReadWrite,
+            wait: sqlite_store::Wait::Busy(Duration::from_secs(5)),
+            durability: sqlite_store::Durability {
+                synchronous: sync,
+                opening: sync,
+                full_fsync: if self.sync_writes {
+                    sqlite_store::FullFsync::Commits
+                } else {
+                    sqlite_store::FullFsync::Off
+                },
+                wal_on_close: sqlite_store::WalOnClose::Kept,
+            },
+            counting: None,
+            schema: None,
+        };
+        sqlite_store::File::new(&self.path, None)
+            .open(&opening)
+            .map_err(|e| format!("open forward outbox: {e}"))
     }
 
     fn open_for_write(&self) -> Result<Connection, String> {

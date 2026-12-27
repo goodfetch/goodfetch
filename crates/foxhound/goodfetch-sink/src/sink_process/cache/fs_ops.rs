@@ -528,7 +528,11 @@ pub(super) fn write_atomic_file(
         });
     }
 
-    rename_atomic_file(&tmp, target, bytes)
+    rename_atomic_file(&tmp, target, bytes)?;
+    goodfetch_saved_file::sync_folder(parent).map_err(|source| SinkProcessError::Io {
+        context: format!("syncing cache directory `{}`", parent.display()),
+        source,
+    })
 }
 
 #[cfg(any(windows, test))]

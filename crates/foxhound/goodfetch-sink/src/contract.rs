@@ -14,12 +14,9 @@ use goodfetch_protocol::foxhound::sink::WriteMode;
 use serde_json::Value;
 
 /// Builds the shared `rustls::ClientConfig` backed by the engine's `ring`
-/// provider and `webpki_roots` for TLS-capable Sinks (`postgres`, `ftp`).
-pub(crate) fn tls_client_config() -> Result<rustls::ClientConfig, rustls::Error> {
-    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    rustls::ClientConfig::builder_with_provider(Arc::new(goodfetch_engine::tls::ring_provider()))
-        .with_safe_default_protocol_versions()
-        .map(|builder| builder.with_root_certificates(roots).with_no_client_auth())
+/// provider and Mozilla `WebPKI` roots for TLS-capable Sinks (`postgres`, `ftp`).
+pub(crate) fn tls_client_config() -> std::io::Result<rustls::ClientConfig> {
+    goodfetch_engine::tls_provider::default_client_config(None)
 }
 
 /// Runs an asynchronous Sink operation on the current runtime from the

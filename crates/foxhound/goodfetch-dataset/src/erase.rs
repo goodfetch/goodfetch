@@ -12,10 +12,11 @@ use std::io;
 use std::path::Path;
 
 use goodfetch_engine::audit::Origin;
+use goodfetch_engine::call_error::format_refusal;
 use goodfetch_engine::durable;
 use goodfetch_engine::host_name;
 use goodfetch_engine::response_cache::{Clearing, ResponseCacheError};
-use goodfetch_engine::run::{format_refusal, run_error};
+use goodfetch_engine::run::run_error;
 use goodfetch_engine::{CALLER, CallContext, CallError, Handler};
 use goodfetch_protocol::audit::Actor;
 use goodfetch_protocol::formats::RESPONSE_CACHE;

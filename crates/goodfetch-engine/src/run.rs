@@ -70,7 +70,7 @@ use goodfetch_protocol::settings::{
     SettingNotApplicableDetails, SettingsLayer, TIMEOUT_CLOSE, TIMEOUT_RUN,
 };
 
-use crate::call_error::CallError;
+use crate::call_error::{CallError, format_refusal, store_refusal};
 use crate::composition::{CallContext, Handler};
 use crate::deadline::Deadline;
 use crate::product::Requested;
@@ -87,15 +87,7 @@ use crate::settings::{
     Opening, Resolved, RunRecipe, RunSettings, SettingsError, beneath_connection,
     beneath_connection_for_run, beneath_connection_for_staging, check_scope,
 };
-use crate::settings_error::run_origin;
-
-// Temporary Wave 3 re-exports for external crates outside Pack C
-// (`crates/foxhound/**`, `crates/goodfetch-collie/**`); Wave 4 updates those
-// callers and drops these.
-pub use crate::call_error::{format_refusal, store_refusal};
-pub use crate::settings_error::{
-    below_registrable, local_settings_error, settings_error, settings_error_for_recipe,
-};
+use crate::settings_error::{run_origin, settings_error, settings_error_for_recipe};
 
 pub mod accounts;
 mod detached;

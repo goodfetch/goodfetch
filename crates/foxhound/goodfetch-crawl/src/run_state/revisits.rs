@@ -1,8 +1,7 @@
 //! In-memory and spilled revisit schedule owned by the crawl's Run state
 //! (ADR 0139, ADR 0142).
 //!
-//! On a batch crawl (`continuous == false`), this tracker is [`Disabled`] and
-//! performs zero allocations and zero queries.
+//! Batch crawls allocate no revisit state and never query the schedule.
 //!
 //! On a Continuous crawl (`continuous == true`), it tracks every visited URL's
 //! [`RevisitRow`] and due order in memory while within `run_state.memory.budget`,
@@ -16,9 +15,8 @@ use std::sync::Arc;
 
 use goodfetch_engine::admission::{Placement, Waiting};
 use goodfetch_frontier::SharedBudget;
-use goodfetch_frontier::revisit::{
-    self, DueEntry, PreviousState, QueuePosition, RevisitRow, ScheduledRevisit,
-};
+use goodfetch_frontier::queue_position::QueuePosition;
+use goodfetch_frontier::revisit::{self, DueEntry, RevisitRow, ScheduledRevisit};
 use rusqlite::Connection;
 
 use crate::work_items::{CountedAs, Leased};
@@ -299,15 +297,6 @@ impl RevisitTracker {
         self.scheduled(work_item).map(|scheduled| &scheduled.row)
     }
 
-    /// Returns previous schedule state for `work_item` from memory if known.
-    pub(super) fn previous_state(&self, work_item: &str) -> Option<PreviousState> {
-        self.previous_row(work_item).map(|row| PreviousState {
-            interval_ms: row.interval_ms,
-            visits: row.visits,
-            changes: row.changes,
-        })
-    }
-
     /// Records a committed (or unchanged/failed/gone) attempt's updated
     /// [`RevisitRow`] and caches its [`Leased`] template while in memory.
     pub(super) fn record_committed(
@@ -468,7 +457,6 @@ impl RevisitTracker {
     pub(super) fn cached_lease(&self, id: &str) -> Option<Leased> {
         let visit = self.visit(id)?;
         let mut lease = visit.next.as_deref()?.clone();
-        lease.revisit_previous = self.previous_state(id)?;
         lease.revisit_row = Some(visit.scheduled.row.clone());
         Some(lease)
     }

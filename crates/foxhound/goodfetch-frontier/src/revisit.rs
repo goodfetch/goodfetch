@@ -1,7 +1,7 @@
 //! Revisit scheduling and run-file persistence for Continuous crawls (ADR 0139).
 //!
 //! The revisit schedule is a pure function of the Label's [`RevisitPolicy`],
-//! the URL's previous [`RevisitState`], how the visit ended ([`VisitResult`]),
+//! the URL's [`PreviousState`], how the visit ended ([`VisitResult`]),
 //! the site's caching hints ([`SiteHints`]), and the current wall-clock time
 //! in milliseconds since the Unix epoch.
 //!
@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, UNIX_EPOCH};
 
+use goodfetch_engine::admission::Waiting;
 use goodfetch_engine::retry_after::{self, RetryAfter};
 use goodfetch_engine::run_state::RunStateTables;
 use goodfetch_engine::sqlite_store::has_table;
@@ -20,8 +21,8 @@ use goodfetch_protocol::foxhound::continuous::RevisitPolicy;
 use goodfetch_protocol::foxhound::report::{DomainFreshness, FreshnessReport};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
-pub use crate::queue_position::QueuePosition;
-use crate::queue_position::queue_columns;
+use crate::queue_position::{QueuePosition, queue_columns};
+use crate::queues::LANE_REVISIT;
 
 /// Default bounded window of due revisit rows read per domain queue fill
 /// when revisit state is read from the run file (ADR 0139).
@@ -531,6 +532,15 @@ pub struct DueEntry {
     pub next_visit_at: u64,
     /// Where this work item waits within its domain.
     pub position: QueuePosition,
+}
+
+impl DueEntry {
+    /// A due source competes with new sources. A returning page competes with other revisits.
+    #[must_use]
+    pub fn into_waiting(self) -> Waiting {
+        self.position
+            .waiting(self.work_item, self.domain_key, LANE_REVISIT)
+    }
 }
 
 /// Inserts or updates a URL's revisit row in `connection` inside the caller's

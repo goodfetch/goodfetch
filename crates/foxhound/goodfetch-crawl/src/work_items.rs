@@ -35,12 +35,10 @@ use goodfetch_engine::run_state::{BatchRows, BatchWriter, RunStateTables, run_ro
 use goodfetch_engine::sqlite_store::has_table;
 use goodfetch_fetch_tier::SourceKind;
 use goodfetch_frontier::payload;
-pub(crate) use goodfetch_frontier::queue_position::{unkeyed, waiting};
-use goodfetch_frontier::revisit::{self, DueEntry, QueuePosition};
+use goodfetch_frontier::queue_position::QueuePosition;
+use goodfetch_frontier::revisit;
 use goodfetch_frontier::trap_links;
-use goodfetch_frontier::{
-    LANE_FIRST_VISIT, LANE_REVISIT, LANE_SOURCE, ParsedUrl, sitemap, syndication,
-};
+use goodfetch_frontier::{LANE_FIRST_VISIT, LANE_SOURCE, ParsedUrl, sitemap, syndication};
 use goodfetch_protocol::foxhound::block::BlockCause;
 use goodfetch_protocol::foxhound::crawl::CrawlRequest;
 use goodfetch_protocol::foxhound::frontier::{HttpBody, HttpMethod};
@@ -249,11 +247,7 @@ pub(crate) struct Leased {
     /// Whether this lease is a Continuous crawl revisit of a previously
     /// visited work item (ADR 0139).
     pub(crate) is_revisit: bool,
-    /// Previous revisit schedule state for this URL when known (loaded on
-    /// spilled revisit lease or resume with 0 extra queries).
-    pub(crate) revisit_previous: goodfetch_frontier::revisit::PreviousState,
-    /// Previous persisted [`RevisitRow`] for this URL when known (loaded on
-    /// revisit lease for conditional GET validators, signature, and `last_tier`).
+    /// The prior visit supplies the schedule, validators, signature and fetch tier.
     pub(crate) revisit_row: Option<goodfetch_frontier::revisit::RevisitRow>,
     /// Prior outcome counted in `request_counts` for this revisit, loaded from
     /// SQLite when `RevisitTracker` spilled or after resume so in-memory `Tally`
@@ -550,12 +544,6 @@ pub(crate) fn attempt(
         .optional()
 }
 
-pub(crate) fn due_waiting(entry: DueEntry) -> Waiting {
-    entry
-        .position
-        .waiting(entry.work_item, entry.domain_key, LANE_REVISIT)
-}
-
 /// Work items' domain keys, each with its item's ID, as the delivery loop
 /// keyed them: a Run-state batch's rows (ADR 0142).
 pub(crate) struct DomainKeys(pub(crate) Vec<(String, String)>);
@@ -697,7 +685,6 @@ pub(crate) fn leasable_revisits(
         row.revisit_previous_outcome =
             latest_outcome(connection, id)?.map(|o| counted_as(&o.ending));
         row.revisit_row = previous(id)?;
-        row.revisit_previous = revisit::PreviousState::of(row.revisit_row.as_ref());
     }
     Ok(rows)
 }
@@ -807,7 +794,6 @@ fn parse_leased_row(row: &rusqlite::Row<'_>, source: LeaseUrl<'_>) -> rusqlite::
         source: None,
         trap_link_suspected: false,
         is_revisit: false,
-        revisit_previous: goodfetch_frontier::revisit::PreviousState::default(),
         revisit_row: None,
         revisit_previous_outcome: None,
         initial_interval_ms: row

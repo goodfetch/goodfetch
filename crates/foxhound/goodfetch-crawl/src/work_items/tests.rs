@@ -31,7 +31,7 @@ use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_frontier::sitemap::Document;
 use goodfetch_frontier::{
     BOUNDS_TABLES, Bounds, Candidate, Declared, DomainKeys, DomainQueues, SCOPE_TABLES, Scope,
-    VISITED_TABLES, admit,
+    VISITED_TABLES, admit, queue_position,
 };
 use goodfetch_protocol::foxhound::crawl::{SitemapRule, SitemapSeed};
 use goodfetch_protocol::foxhound::frontier::{Enqueued, HttpMethod};
@@ -274,7 +274,7 @@ impl Subject {
             .map(drop)
         });
         let keys: Vec<(String, String)> = self
-            .read(|connection| super::unkeyed(connection, usize::MAX))
+            .read(|connection| queue_position::unkeyed(connection, usize::MAX))
             .into_iter()
             .map(|(_, waiting)| (waiting.id, key.clone()))
             .collect();
@@ -291,7 +291,7 @@ impl Subject {
     fn lease(&self, url: &str) -> Option<(String, String, u64)> {
         let key = self.keys.key(url);
         let next: Vec<String> = self
-            .read(move |connection| super::waiting(connection, Some(key.as_str()), 1))
+            .read(move |connection| queue_position::waiting(connection, Some(key.as_str()), 1))
             .into_iter()
             .map(|waiting| waiting.id)
             .collect();
@@ -365,7 +365,7 @@ impl Subject {
         super::recover_leases(&connection, &lost, u32::MAX, at, &mut Changed::default()).unwrap();
         let now = tokio::time::Instant::now();
         let mut queues = DomainQueues::new(DomainKeys::default(), BOUND, Entropy::seeded(1));
-        for waiting in super::waiting(&connection, None, BOUND).unwrap() {
+        for waiting in queue_position::waiting(&connection, None, BOUND).unwrap() {
             queues.enqueue(waiting);
         }
         let mut admitted: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -379,7 +379,8 @@ impl Subject {
                     .push(leased.crawl_request.url);
             }
             if next.drained {
-                for waiting in super::waiting(&connection, Some(next.key.as_str()), BOUND).unwrap()
+                for waiting in
+                    queue_position::waiting(&connection, Some(next.key.as_str()), BOUND).unwrap()
                 {
                     queues.enqueue(waiting);
                 }
@@ -441,8 +442,8 @@ fn an_empty_page_label_does_not_make_a_request_a_source(#[case] read: PendingRea
         let added = Changed::default().adds(&mut positions);
         Ok(match read {
             PendingRead::Added => super::leasable_added(connection, &added)?[0].waiting.lane,
-            PendingRead::Unkeyed => super::unkeyed(connection, 1)?[0].1.lane,
-            PendingRead::Waiting(domain) => super::waiting(connection, domain, 1)?[0].lane,
+            PendingRead::Unkeyed => queue_position::unkeyed(connection, 1)?[0].1.lane,
+            PendingRead::Waiting(domain) => queue_position::waiting(connection, domain, 1)?[0].lane,
         })
     });
     assert_eq!(lane, goodfetch_frontier::LANE_FIRST_VISIT);
@@ -504,7 +505,7 @@ fn sitemap_read() -> SitemapRead {
             &mut read,
         )?
         .expect("the fetch's lease holds");
-        let unkeyed: Vec<String> = super::unkeyed(connection, usize::MAX)?
+        let unkeyed: Vec<String> = queue_position::unkeyed(connection, usize::MAX)?
             .into_iter()
             .map(|(url, _)| url)
             .collect();

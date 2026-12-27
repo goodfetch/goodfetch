@@ -39,7 +39,7 @@ use goodfetch_engine::run_state::{
 use goodfetch_engine::runs::CompletenessReason;
 use goodfetch_fetch_tier::ChainHop;
 use goodfetch_frontier::revisit::{self, DueEntry};
-use goodfetch_frontier::{Lookup, SharedBudget};
+use goodfetch_frontier::{Lookup, SharedBudget, queue_position};
 use goodfetch_protocol::foxhound::batch::InputPosition;
 use goodfetch_protocol::foxhound::crawl::Seed;
 use goodfetch_protocol::foxhound::frontier::{Enqueued, SeedAttempt};
@@ -1032,7 +1032,7 @@ impl Stored {
     ) -> Result<Vec<(String, Waiting)>, StateError> {
         Ok(self
             .writer
-            .read(move |connection| work_items::unkeyed(connection, at_once))
+            .read(move |connection| queue_position::unkeyed(connection, at_once))
             .await?)
     }
 
@@ -1150,7 +1150,7 @@ impl Stored {
         }
         Ok(self
             .writer
-            .read(move |connection| work_items::waiting(connection, key.as_deref(), bound))
+            .read(move |connection| queue_position::waiting(connection, key.as_deref(), bound))
             .await?)
     }
 

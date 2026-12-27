@@ -79,7 +79,7 @@ use crate::tier_race::Latencies;
 use crate::work_items::{
     self, Again, AttemptKey, Changed, Claiming, Failure, Leased, Unsuccessful,
 };
-use goodfetch_frontier::revisit::{PreviousState, RevisitRow, ScheduledRevisit};
+use goodfetch_frontier::revisit::{DueEntry, RevisitRow, ScheduledRevisit};
 use kept::{Kept, Leasing};
 use revisits::RevisitTracker;
 
@@ -948,11 +948,6 @@ impl RunState {
         self.revisits.scheduled(id)
     }
 
-    /// Previous revisit schedule state for `id` held in memory, if any.
-    pub(crate) fn revisit_previous(&self, id: &str) -> Option<PreviousState> {
-        self.revisits.previous_state(id)
-    }
-
     /// Records a committed (or unchanged/failed/gone) attempt's revisit row in
     /// memory (ADR 0139).
     pub(crate) fn record_revisit(
@@ -1016,7 +1011,7 @@ impl RunState {
             self.revisits
                 .merge_due_window(from_disk, domain_key, now_ms, limit)
         };
-        Ok(entries.into_iter().map(work_items::due_waiting).collect())
+        Ok(entries.into_iter().map(DueEntry::into_waiting).collect())
     }
 
     /// Returns the earliest `next_visit_at` across all unqueued revisits (ms

@@ -42,7 +42,7 @@ impl QueuePosition {
 
     /// How this item waits for its first visit or a later visit.
     #[must_use]
-    pub fn waiting(self, id: String, key: String, page_lane: u8) -> Waiting {
+    pub(crate) fn waiting(self, id: String, key: String, page_lane: u8) -> Waiting {
         Waiting {
             id,
             key,

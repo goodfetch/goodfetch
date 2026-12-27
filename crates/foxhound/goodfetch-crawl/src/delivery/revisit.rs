@@ -211,7 +211,7 @@ fn site_hints_for(
 fn preserved_revisit_row(
     attempt: &Attempt,
     prev_row: Option<&RevisitRow>,
-    previous: goodfetch_frontier::revisit::PreviousState,
+    previous: revisit::PreviousState,
     next_visit_at: Option<u64>,
     last_fetched_at: Option<u64>,
     consecutive_gone: u32,
@@ -286,7 +286,7 @@ fn planned_unsuccessful_revisit(
     fetching: &Fetching<'_>,
     attempt: &Attempt,
     prev_row: Option<&RevisitRow>,
-    previous: goodfetch_frontier::revisit::PreviousState,
+    previous: revisit::PreviousState,
     now_ms: u64,
 ) -> Option<RevisitRow> {
     let request = &attempt.leased.crawl_request;
@@ -380,7 +380,7 @@ fn planned_unsuccessful_revisit(
 fn clear_revisit_schedule(
     attempt: &Attempt,
     prev_row: Option<&RevisitRow>,
-    previous: goodfetch_frontier::revisit::PreviousState,
+    previous: revisit::PreviousState,
 ) -> RevisitRow {
     preserved_revisit_row(
         attempt,
@@ -412,9 +412,7 @@ pub(super) fn planned_revisit(
     let prev_row = state
         .revisit_row(&request.id)
         .or(attempt.leased.revisit_row.as_ref());
-    let previous = state
-        .revisit_previous(&request.id)
-        .unwrap_or(attempt.leased.revisit_previous);
+    let previous = revisit::PreviousState::of(prev_row);
     if let Some(row) =
         planned_unsuccessful_revisit(run, read, fetching, attempt, prev_row, previous, now_ms)
     {

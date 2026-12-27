@@ -75,14 +75,6 @@ pub(super) struct Finished {
     pub(super) discovered_hub: Option<goodfetch_frontier::Url>,
 }
 
-/// Queues `attempt`'s outcome as one job of the run state's writer (ADR
-/// 0138), with what its Session's score changed and its tier choice,
-/// `scored`: its Records committed once while its lease holds, its
-/// links admitted and keyed, or its handler's skip, its block, or its work
-/// item retried or failed, under `policy`, its Label's own, with no retry when its
-/// failure's site asked for a time further away than the Run waits
-/// (`held`), or its sitemap's entries admitted and keyed, the fetch ended
-/// with no outcome (ADR 0093).
 /// Builds the `handler_lost` failure for an expired lease, naming the Resource
 /// governor admission wait in its message and details when the lease ran out
 /// during one (ADR 0040).
@@ -124,42 +116,38 @@ struct AttemptLease {
 }
 
 pub(super) struct PlannedOutcome {
+    pub(super) policy: CrawlPolicy,
+    pub(super) held: bool,
+    pub(super) touch_visited: bool,
+    pub(super) attempt: Attempt,
     pub(super) scored: Scored,
     pub(super) revisit: Option<RevisitRow>,
     pub(super) claim_judgement: Option<attempt_outcome::ClaimJudgement>,
     pub(super) source_options: Option<attempt_outcome::SourceReadOptions>,
 }
 
-pub(super) struct QueueOutcomeArgs<'a> {
-    pub(super) run: &'a std::sync::Arc<CrawlRun>,
-    pub(super) file: &'a OutcomeWriter,
-    pub(super) policy: CrawlPolicy,
-    pub(super) held: bool,
-    pub(super) touch_visited: bool,
-    pub(super) attempt: Attempt,
-    pub(super) planned: PlannedOutcome,
-}
-
+/// One writer job commits the attempt, its Session score and tier choice
+/// under the same lease (ADR 0138). A sitemap admits its entries without
+/// recording an outcome (ADR 0093).
 #[expect(
     clippy::too_many_lines,
     reason = "maps every Answer variant into its Run-state writer Ending"
 )]
-pub(super) async fn queue_outcome(args: QueueOutcomeArgs<'_>) -> QueuedOutcome {
-    let QueueOutcomeArgs {
-        run,
-        file,
+pub(super) async fn queue_outcome(
+    run: &std::sync::Arc<CrawlRun>,
+    file: &OutcomeWriter,
+    planned: PlannedOutcome,
+) -> QueuedOutcome {
+    let PlannedOutcome {
         policy,
         held,
         touch_visited,
         attempt,
-        planned:
-            PlannedOutcome {
-                scored,
-                revisit,
-                claim_judgement,
-                source_options,
-            },
-    } = args;
+        scored,
+        revisit,
+        claim_judgement,
+        source_options,
+    } = planned;
     let Attempt {
         leased,
         lease,
@@ -207,7 +195,6 @@ pub(super) async fn queue_outcome(args: QueueOutcomeArgs<'_>) -> QueuedOutcome {
     let failure = move |failure, why: &Why, retryable| {
         retried_or_failed(policy, tries, failure, why, retryable)
     };
-    let mut commits = false;
     let ended_reason = match &answer {
         Answer::Handled(CrawlRequestHandled {
             skipped: Some(_), ..
@@ -276,7 +263,6 @@ pub(super) async fn queue_outcome(args: QueueOutcomeArgs<'_>) -> QueuedOutcome {
                     warc_files,
                     ending,
                 },
-                false,
             )
             .await;
         }
@@ -298,7 +284,6 @@ pub(super) async fn queue_outcome(args: QueueOutcomeArgs<'_>) -> QueuedOutcome {
                     } else {
                         Vec::new()
                     };
-                    commits = true;
                     let ending = attempt_outcome::Ending::Commit(commit);
                     let revisit = revisit.map(|row| (row, (OutcomeKind::Succeeded, String::new())));
                     let discovered_feeds =
@@ -315,7 +300,6 @@ pub(super) async fn queue_outcome(args: QueueOutcomeArgs<'_>) -> QueuedOutcome {
                             warc_files,
                             ending,
                         },
-                        commits,
                     )
                     .await;
                 }
@@ -391,7 +375,6 @@ pub(super) async fn queue_outcome(args: QueueOutcomeArgs<'_>) -> QueuedOutcome {
             warc_files: Vec::new(),
             ending,
         },
-        commits,
     )
     .await
 }
@@ -421,7 +404,6 @@ async fn release_after_warc_failure(
             warc_files: Vec::new(),
             ending,
         },
-        false,
     )
     .await
 }
@@ -495,13 +477,10 @@ struct QueuedParts {
     ending: attempt_outcome::Ending,
 }
 
-/// Queues the outcome of `leased`'s attempt under `lease`, ending as
-/// `ending` says beside `scored`, in the run state's writer's queue now.
 async fn queued(
     target: OutcomeTarget<'_>,
     attempt: AttemptLease,
     parts: QueuedParts,
-    commits: bool,
 ) -> QueuedOutcome {
     let OutcomeTarget { run, file, policy } = target;
     let AttemptLease { leased, lease } = attempt;
@@ -514,6 +493,7 @@ async fn queued(
         warc_files,
         ending,
     } = parts;
+    let commits = matches!(ending, attempt_outcome::Ending::Commit(_));
     let wrote_warc = !warc_files.is_empty();
     let outcome = Outcome {
         scored: scored.changes,
@@ -568,7 +548,6 @@ impl QueuedOutcome {
                 }
                 let cause = error.to_string();
                 if commits {
-                    // Traced as a commit the run file refused.
                     if let Err(CommitError::RunState(error)) =
                         lease.committed(Err(error.run_file()))
                     {
@@ -717,7 +696,7 @@ async fn outcome_lost(
         Ok(ran) => ran,
         Err(error) => {
             tracing::warn!(%error, run_id = %run.identity().id(), work_item = %leased.crawl_request.id, "an attempt whose outcome was not committed was not ended: its work item stays leased until the crawl's finish");
-            // No job ran: its work item stays leased, out of every read.
+            // Reads exclude the still-leased item until the crawl finishes.
             let (answer, commits) = ((Again::Not, Changed::default()), outcomes.commits());
             return Ran { answer, commits };
         }

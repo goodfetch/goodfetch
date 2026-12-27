@@ -390,7 +390,6 @@ impl RevisitTracker {
         now_ms: u64,
         limit: usize,
     ) -> Vec<DueEntry> {
-        // Drop entries superseded by unwritten overlay or already active.
         from_disk.retain(|entry| {
             !self.active.contains_key(&entry.work_item)
                 && !self.unwritten.contains_key(&entry.work_item)

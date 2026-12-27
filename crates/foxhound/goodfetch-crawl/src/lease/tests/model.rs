@@ -762,7 +762,10 @@ impl HostWriter {
             warc_files: Vec::new(),
             ending: Ending::Commit(commit),
         };
-        let written = runtime.block_on(self.state.write(move |conn| outcome.write(conn)));
+        let written = runtime.block_on(
+            self.state
+                .write(move |conn| outcome.write_with_batch(conn, false)),
+        );
         match written {
             Ok(written) => match written.ended {
                 Ended::Committed(committed) => {
@@ -1114,9 +1117,9 @@ fn commit(
                 warc_files: Vec::new(),
                 ending: Ending::Commit(commit),
             };
-            let written = subject
-                .runtime
-                .block_on(state.write(move |connection| outcome.write(connection)));
+            let written = subject.runtime.block_on(
+                state.write(move |connection| outcome.write_with_batch(connection, false)),
+            );
             match written.map(|written| written.ended) {
                 Ok(Ended::Committed(committed)) => {
                     let _clock = subject.runtime.enter();

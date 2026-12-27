@@ -190,49 +190,42 @@ describe("@goodfetch/n8n-nodes-foxhound", () => {
     },
   );
 
-  test(
-    "parses refused token and protocol version errors",
-    { tags: ["hermetic", "story:11-1139"] },
-    () => {
-      const tokenErr = parseRpcErrorResponse(
-        {
-          jsonrpc: "2.0",
-          id: null,
-          error: {
-            code: -32600,
-            message: "unauthorized",
-            data: { code: "invalid_request", retryable: false },
-          },
+  test.for([
+    {
+      name: "a refused token",
+      status: 401,
+      body: {
+        jsonrpc: "2.0",
+        id: null,
+        error: {
+          code: -32600,
+          message: "unauthorized",
+          data: { code: "invalid_request", retryable: false },
         },
-        401,
-        TEST_NODE,
-      );
-      expect(tokenErr).toBeInstanceOf(NodeOperationError);
-      const tokenMeta = readFoxhoundErrorMetadata(tokenErr);
-      expect(tokenMeta?.code).toBe("invalid_request");
-      expect(tokenMeta?.group).toBe("refused");
-      expect((tokenMeta?.fix ?? "").length).toBeGreaterThan(0);
-
-      const versionErr = parseRpcErrorResponse(
-        {
-          jsonrpc: "2.0",
-          id: 1,
-          error: {
-            code: -32006,
-            message: "protocol version 99.0 is not supported",
-            data: { code: "protocol_version_unsupported", retryable: false },
-          },
-        },
-        400,
-        TEST_NODE,
-      );
-      expect(versionErr).toBeInstanceOf(NodeOperationError);
-      const versionMeta = readFoxhoundErrorMetadata(versionErr);
-      expect(versionMeta?.code).toBe("protocol_version_unsupported");
-      expect(versionMeta?.group).toBe("unavailable");
-      expect((versionMeta?.fix ?? "").length).toBeGreaterThan(0);
+      },
+      expected: { code: "invalid_request", group: "refused" },
     },
-  );
+    {
+      name: "an unsupported protocol version",
+      status: 400,
+      body: {
+        jsonrpc: "2.0",
+        id: 1,
+        error: {
+          code: -32006,
+          message: "protocol version 99.0 is not supported",
+          data: { code: "protocol_version_unsupported", retryable: false },
+        },
+      },
+      expected: { code: "protocol_version_unsupported", group: "unavailable" },
+    },
+  ])("reports $name to n8n", { tags: ["hermetic"] }, ({ body, status, expected }) => {
+    const error = parseRpcErrorResponse(body, status, TEST_NODE);
+    expect(error).toBeInstanceOf(NodeOperationError);
+    const metadata = readFoxhoundErrorMetadata(error);
+    expect(metadata).toMatchObject(expected);
+    expect((metadata?.fix ?? "").length).toBeGreaterThan(0);
+  });
 
   test(
     "n8n requests a capped page beginning at the first unread Record",

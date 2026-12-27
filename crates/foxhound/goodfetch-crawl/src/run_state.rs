@@ -520,35 +520,6 @@ impl OutcomeWriter {
 pub(crate) type Claim = Pin<Box<dyn Future<Output = Result<Vec<String>, ChargeError>> + Send>>;
 
 impl RunState {
-    /// The state of a crawl that draws from `pool`, learned `choices` and
-    /// counts its requests on from `tally`, what is still the run file's
-    /// read and written through `stored`, holding its pending work items
-    /// `whole` when they fit within the Run's memory budget.
-    #[cfg(test)]
-    pub(crate) fn new(
-        pool: SessionPool,
-        choices: TierChoices,
-        (tally, whole, revisits): Opening,
-        stored: Stored,
-    ) -> Self {
-        Self {
-            pool,
-            browser_holds: HashMap::new(),
-            pending_lends: BTreeMap::new(),
-            learned: Learned::from(choices),
-            latencies: Latencies::default(),
-            tally: Arc::new(tally),
-            stored,
-            kept: Kept::new(whole),
-            revisits: RevisitTracker::from_opened(revisits),
-            claims: crate::sync::AsyncMutex::new(FuturesUnordered::new()),
-            undrawn: VecDeque::new(),
-            escalations: BTreeMap::new(),
-            transport_refusals: BTreeSet::new(),
-            analysis_budget: AnalysisBudget::unlimited(),
-        }
-    }
-
     pub(crate) fn owned(
         pool: SessionPool,
         choices: TierChoices,

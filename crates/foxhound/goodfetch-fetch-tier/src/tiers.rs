@@ -2298,16 +2298,6 @@ impl FetchTiers {
     fn served_page(&self, page_id: &PageId) -> Option<Arc<ServedPage>> {
         self.served.served_page(page_id)
     }
-
-    #[cfg(test)]
-    fn lookup_attempt(
-        &self,
-        run: &RunId,
-        attempt: &goodfetch_protocol::page::PageAttempt,
-        own: bool,
-    ) -> Option<Arc<HandOver>> {
-        self.served.lookup_attempt(run, attempt, own)
-    }
 }
 
 // The Run a raw call names by a page a document tier serves, whose trace

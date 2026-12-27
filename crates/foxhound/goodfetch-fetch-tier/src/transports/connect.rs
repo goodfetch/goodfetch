@@ -15,10 +15,6 @@
 //! Each socket keeps the libraries' own defaults: TCP keepalive after 15 s
 //! of quiet, every 15 s, 3 probes, and on Linux a 30 s user timeout; the
 //! library sets `TCP_NODELAY` on the stream it is given.
-#![expect(
-    clippy::disallowed_types,
-    reason = "the HTTP fetch tier's transports open their own sockets (ADR 0060)"
-)]
 
 use std::error::Error;
 use std::future::{Future, ready};
@@ -35,7 +31,6 @@ use goodfetch_engine::happy_eyeballs::{Delays, Families, Race, RaceError};
 use goodfetch_engine::local_addresses::Device;
 use goodfetch_engine::tls::{ClientCertificates, SharedTrust};
 use goodfetch_protocol::dns::IpFamily;
-use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::mpsc;
 
 use super::{
@@ -123,7 +118,11 @@ impl Connect {
 
     /// A connection to `uri`'s host on its port: its address, or the race
     /// over those its name resolves to.
-    async fn to(&self, uri: &http::Uri) -> Result<TcpStream, BoxError> {
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the HTTP fetch tier's TCP connector returns its opened socket stream (ADR 0060)"
+    )]
+    async fn to(&self, uri: &http::Uri) -> Result<tokio::net::TcpStream, BoxError> {
         let host = uri.host().ok_or(ResolveFailure::NotResolved)?;
         let host = host
             .strip_prefix('[')
@@ -208,10 +207,14 @@ impl Connect {
     }
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "the HTTP fetch tier's TCP connector service returns its opened socket stream (ADR 0060)"
+)]
 impl tower_service::Service<http::Uri> for Connect {
-    type Response = TcpStream;
+    type Response = tokio::net::TcpStream;
     type Error = BoxError;
-    type Future = Pin<Box<dyn Future<Output = Result<TcpStream, BoxError>> + Send>>;
+    type Future = Pin<Box<dyn Future<Output = Result<tokio::net::TcpStream, BoxError>> + Send>>;
 
     fn poll_ready(&mut self, _context: &mut Context<'_>) -> Poll<Result<(), BoxError>> {
         Poll::Ready(Ok(()))
@@ -225,15 +228,19 @@ impl tower_service::Service<http::Uri> for Connect {
 
 /// One connection attempt to `address`, from `local` when the Session
 /// holds a local address of its family, bound to `device`.
+#[expect(
+    clippy::disallowed_types,
+    reason = "the HTTP fetch tier's transports open and bind their own sockets (ADR 0060)"
+)]
 pub(crate) async fn attempt(
     address: SocketAddr,
     local: Option<IpAddr>,
     device: &Device,
-) -> io::Result<TcpStream> {
+) -> io::Result<tokio::net::TcpStream> {
     let socket = if address.is_ipv4() {
-        TcpSocket::new_v4()?
+        tokio::net::TcpSocket::new_v4()?
     } else {
-        TcpSocket::new_v6()?
+        tokio::net::TcpSocket::new_v6()?
     };
     let options = socket2::SockRef::from(&socket);
     if let Err(error) = options.set_tcp_keepalive(&KEEPALIVE) {

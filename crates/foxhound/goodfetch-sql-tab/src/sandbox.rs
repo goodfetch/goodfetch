@@ -5,13 +5,9 @@
 //! nothing spilled to disk; and the one statement it runs, checked to be a
 //! single `SELECT` or `WITH` before it runs, whose first rows it returns
 //! and the rest it counts.
-#![expect(
-    clippy::disallowed_types,
-    reason = "a query is stopped from another thread while DuckDB runs it on its own, outside the engine's tasks, through std's atomic, which no loom model reaches (ADR 0060)"
-)]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use duckdb::{Config, Connection, InterruptHandle};
 use goodfetch_protocol::foxhound::sql_tab::{QueryColumn, QueryRefusal};
@@ -41,18 +37,26 @@ pub struct Answer {
 }
 
 /// The query connection over the runs a query selected.
+#[expect(
+    clippy::disallowed_types,
+    reason = "a query is stopped from another thread while DuckDB runs it on its own, outside the engine's tasks, through std's atomic, which no loom model reaches (ADR 0060)"
+)]
 pub struct Sandbox {
     connection: Connection,
     registered: Arc<Registered>,
     limits: Limits,
-    stopped: Arc<AtomicBool>,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// What stops the query a [`Sandbox`] runs, from another thread: the step
 /// running now is interrupted, and no later step starts.
 #[derive(Clone)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "a query is stopped from another thread while DuckDB runs it on its own, outside the engine's tasks, through std's atomic, which no loom model reaches (ADR 0060)"
+)]
 pub struct Stop {
-    stopped: Arc<AtomicBool>,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
     interrupt: Arc<InterruptHandle>,
 }
 
@@ -67,6 +71,10 @@ impl Stop {
 impl Sandbox {
     /// A locked connection over `runs`, each a Run ID and what opens its
     /// run file, under `limits`.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "a query is stopped from another thread while DuckDB runs it on its own, outside the engine's tasks, through std's atomic, which no loom model reaches (ADR 0060)"
+    )]
     pub fn open(
         runs: impl IntoIterator<Item = (String, OpenRun)>,
         limits: Limits,
@@ -78,7 +86,7 @@ impl Sandbox {
             connection,
             registered,
             limits,
-            stopped: Arc::new(AtomicBool::new(false)),
+            stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 

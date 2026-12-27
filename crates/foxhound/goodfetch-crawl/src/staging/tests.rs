@@ -21,7 +21,7 @@ use goodfetch_protocol::run::CrawlRequestRef;
 use rusqlite::Connection;
 use serde_json::json;
 
-use super::{Answered, AttemptKey, Staging};
+use super::{Answered, AttemptKey, SoFar, Staging, enqueues_of};
 use crate::invariants::fixture;
 use crate::work_items::{self, Adding, Positions};
 
@@ -34,6 +34,17 @@ impl Staging {
         lease_epoch: u64,
     ) {
         self.open_with_url(request, None, lease_epoch);
+    }
+
+    /// What the attempt staged so far, which stays staged (test helper).
+    pub(crate) fn pushed(&self, work_item: &str, lease_epoch: u64) -> SoFar {
+        self.entries()
+            .get(&AttemptKey::new(work_item.to_owned(), lease_epoch))
+            .map(|entry| SoFar {
+                records: entry.records.clone(),
+                enqueues: enqueues_of(&entry.staged),
+            })
+            .unwrap_or_default()
     }
 }
 

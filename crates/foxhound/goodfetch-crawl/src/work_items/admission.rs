@@ -138,6 +138,7 @@ fn from_sitemap<'a>(adding: sitemap::Adding<'a>, hints: &SitemapHintPolicy) -> A
 
 /// Shared Frontier and accounting context for reading a fetched sitemap or
 /// syndication source document into pending work items.
+#[derive(Clone, Copy)]
 pub(crate) struct SourceReadContext<'a> {
     pub(crate) invariants: &'a goodfetch_frontier::Invariants,
     pub(crate) policy: &'a Policy,

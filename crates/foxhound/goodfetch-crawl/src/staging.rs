@@ -543,18 +543,6 @@ impl Staging {
             .unwrap_or_default()
     }
 
-    /// What the attempt staged so far, which stays staged (test helper).
-    #[cfg(test)]
-    pub(crate) fn pushed(&self, work_item: &str, lease_epoch: u64) -> SoFar {
-        self.entries()
-            .get(&AttemptKey::new(work_item.to_owned(), lease_epoch))
-            .map(|entry| SoFar {
-                records: entry.records.clone(),
-                enqueues: enqueues_of(&entry.staged),
-            })
-            .unwrap_or_default()
-    }
-
     /// Sets aside what `attempt` staged so far and stages anew, while a run
     /// whose staging is then discarded runs after it: a sample's
     /// `discovered_api` run, which needs the browser's run before it (ADR

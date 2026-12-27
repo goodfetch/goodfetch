@@ -1237,11 +1237,11 @@ mod tests {
     #[case::visited(Space::Visited)]
     #[case::learned(Space::Learned)]
     #[case::seeds(Space::Seed)]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "unit test fixes table placement with Entropy::seeded (ADR 0059)"
-    )]
     fn pruning_a_cluster_keeps_the_table_charged_until_shrink(#[case] space: Space) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "unit test fixes table placement with Entropy::seeded (ADR 0059)"
+        )]
         let mut entries = Entries::new(Entropy::seeded(1));
         for key in 0..28 {
             let id = entries.insert(space, (&key.to_string(), 1), "", State::Unplaced);

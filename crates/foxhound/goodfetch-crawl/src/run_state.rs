@@ -78,7 +78,7 @@ use crate::tier_race::Latencies;
 use crate::work_items::{
     self, Again, AttemptKey, Changed, Claiming, Failure, Leased, Unsuccessful,
 };
-use goodfetch_frontier::revisit::{PreviousState, RevisitRow};
+use goodfetch_frontier::revisit::{PreviousState, RevisitRow, ScheduledRevisit};
 use kept::{Kept, Leasing};
 use revisits::RevisitTracker;
 
@@ -913,6 +913,10 @@ impl RunState {
         self.revisits.previous_row(id)
     }
 
+    pub(crate) fn scheduled_revisit(&self, id: &str) -> Option<&ScheduledRevisit> {
+        self.revisits.scheduled(id)
+    }
+
     /// Previous revisit schedule state for `id` held in memory, if any.
     pub(crate) fn revisit_previous(&self, id: &str) -> Option<PreviousState> {
         self.revisits.previous_state(id)
@@ -964,7 +968,7 @@ impl RunState {
                 .merge_due_window(from_disk, domain_key, now_ms, limit)
         };
         Ok(entries
-            .iter()
+            .into_iter()
             .map(|entry| self.revisits.queue_due(entry))
             .collect())
     }
@@ -998,12 +1002,11 @@ impl RunState {
         self.revisits.drop_unleased();
     }
 
-    /// Updates an already-tracked revisit row in memory when a trusted
-    /// `<lastmod>` or `news:publication_date` claim brings its due time forward
-    /// (ADR 0139, spec #1836).
-    pub(crate) fn bring_revisit_forward(&mut self, row: RevisitRow, committed: u64) {
+    /// A site hint or verified push can bring the next visit forward
+    /// without changing its place in the domain's queue.
+    pub(crate) fn bring_revisit_forward(&mut self, scheduled: ScheduledRevisit, committed: u64) {
         self.revisits
-            .bring_forward(row, committed, || self.stored.frontier_bytes());
+            .update_schedule(scheduled, committed, || self.stored.frontier_bytes());
     }
 
     /// Removes forgotten work items from the in-memory revisit schedule

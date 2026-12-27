@@ -35,8 +35,11 @@ use goodfetch_engine::run_state::{BatchRows, BatchWriter, RunStateTables, run_ro
 use goodfetch_engine::sqlite_store::has_table;
 use goodfetch_fetch_tier::SourceKind;
 use goodfetch_frontier::payload;
+use goodfetch_frontier::revisit::{DueEntry, QueuePosition};
 use goodfetch_frontier::trap_links;
-use goodfetch_frontier::{LANE_FIRST_VISIT, LANE_SOURCE, ParsedUrl, sitemap, syndication};
+use goodfetch_frontier::{
+    LANE_FIRST_VISIT, LANE_REVISIT, LANE_SOURCE, ParsedUrl, sitemap, syndication,
+};
 use goodfetch_protocol::foxhound::block::BlockCause;
 use goodfetch_protocol::foxhound::crawl::CrawlRequest;
 use goodfetch_protocol::foxhound::frontier::{HttpBody, HttpMethod};
@@ -276,6 +279,15 @@ impl Leased {
     /// syndication feed).
     pub(crate) const fn is_source(&self) -> bool {
         self.source.is_some()
+    }
+
+    pub(crate) const fn queue_position(&self) -> QueuePosition {
+        QueuePosition {
+            priority: self.waiting.priority,
+            order: self.waiting.order,
+            forefront: self.waiting.forefront,
+            source: self.is_source(),
+        }
     }
 
     /// The same work item as its next lease takes it, once this attempt
@@ -537,42 +549,49 @@ pub(crate) fn attempt(
         .optional()
 }
 
-/// Maps a work item's `label = ''` source flag to its scheduler lane.
-const fn lane_of(is_source: bool) -> u8 {
-    if is_source {
-        LANE_SOURCE
-    } else {
-        LANE_FIRST_VISIT
+fn waiting_at(id: String, key: String, position: QueuePosition, page_lane: u8) -> Waiting {
+    Waiting {
+        id,
+        key,
+        priority: position.priority,
+        order: position.order,
+        forefront: position.forefront,
+        lane: if position.source {
+            LANE_SOURCE
+        } else {
+            page_lane
+        },
     }
 }
 
-/// Parses an unkeyed work-item row `(url, id, priority, position, forefront, is_source)`.
+pub(crate) fn due_waiting(entry: DueEntry) -> Waiting {
+    waiting_at(
+        entry.work_item,
+        entry.domain_key,
+        entry.position,
+        LANE_REVISIT,
+    )
+}
+
 fn unkeyed_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, Waiting)> {
-    let is_source: bool = row.get(5)?;
     Ok((
         row.get(0)?,
-        Waiting {
-            id: row.get(1)?,
-            key: String::new(),
-            priority: row.get(2)?,
-            order: row.get(3)?,
-            forefront: row.get(4)?,
-            lane: lane_of(is_source),
-        },
+        waiting_at(
+            row.get(1)?,
+            String::new(),
+            QueuePosition::read(row, 2)?,
+            LANE_FIRST_VISIT,
+        ),
     ))
 }
 
-/// Parses a keyed pending work-item row `(id, domain_key, priority, position, forefront, is_source)`.
 fn waiting_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Waiting> {
-    let is_source: bool = row.get(5)?;
-    Ok(Waiting {
-        id: row.get(0)?,
-        key: row.get(1)?,
-        priority: row.get(2)?,
-        order: row.get(3)?,
-        forefront: row.get(4)?,
-        lane: lane_of(is_source),
-    })
+    Ok(waiting_at(
+        row.get(0)?,
+        row.get(1)?,
+        QueuePosition::read(row, 2)?,
+        LANE_FIRST_VISIT,
+    ))
 }
 
 /// The first `limit` work items not keyed yet, in order: each one's URL,
@@ -1730,8 +1749,7 @@ fn write_outcome(write: &mut EndWrite<'_>, id: &str, ending: Ending) -> rusqlite
     Ok(())
 }
 
-/// Reads the Label name of work item `id`, if present.
-pub(crate) fn label_of(connection: &Connection, id: &str) -> rusqlite::Result<Option<String>> {
+fn label_of(connection: &Connection, id: &str) -> rusqlite::Result<Option<String>> {
     connection
         .prepare_cached("SELECT label FROM work_items WHERE id = ?1")?
         .query_row([id], |row| row.get(0))

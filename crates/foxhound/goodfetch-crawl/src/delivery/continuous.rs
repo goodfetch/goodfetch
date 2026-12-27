@@ -334,8 +334,8 @@ pub(super) async fn next_websub_event(
 /// Brings a syndication source's next read forward to `now` when a verified
 /// `WebSub` push arrives (never replacing the read, ADR 0139, issue 1880).
 async fn bring_source_forward_on_push(run: &CrawlRun, state: &mut RunState, work_item: &str) {
-    let row = if let Some(row) = state.revisit_row(work_item).cloned() {
-        Some(row)
+    let scheduled = if let Some(entry) = state.scheduled_revisit(work_item).cloned() {
+        Some(entry)
     } else {
         let work_item_id = work_item.to_owned();
         run.state()
@@ -344,9 +344,10 @@ async fn bring_source_forward_on_push(run: &CrawlRun, state: &mut RunState, work
             .ok()
             .flatten()
     };
-    let Some(mut row) = row else {
+    let Some(mut scheduled) = scheduled else {
         return;
     };
+    let row = &mut scheduled.row;
     let now_ms = now_ms_of(run);
     if row.next_visit_at.is_none_or(|due| now_ms < due) {
         row.next_visit_at = Some(now_ms);
@@ -357,7 +358,7 @@ async fn bring_source_forward_on_push(run: &CrawlRun, state: &mut RunState, work
             .await
             .is_ok()
         {
-            state.bring_revisit_forward(row, 0);
+            state.bring_revisit_forward(scheduled, 0);
         }
     }
 }

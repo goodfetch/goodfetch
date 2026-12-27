@@ -6,7 +6,6 @@ use proptest::prelude::*;
 use rstest::rstest;
 use rusqlite::Connection;
 
-use super::due::{DUE_FOR_DOMAIN, DUE_GLOBALLY};
 use super::{
     DueEntry, PreviousState, QueuePosition, RevisitHeaders, RevisitRow, SiteHintSwitches,
     SiteHints, TABLES, VisitResult, due_window, earliest_due, get, next_visit, read_all, upsert,
@@ -165,34 +164,6 @@ fn scheduled_visits() -> Connection {
     connection
 }
 
-fn query_plan(connection: &Connection, sql: &str, params: impl rusqlite::Params) -> String {
-    connection
-        .prepare_cached(&format!("EXPLAIN QUERY PLAN {sql}"))
-        .unwrap()
-        .query_map(params, |row| row.get::<_, String>(3))
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap()
-        .join("\n")
-}
-
-fn assert_indexed_window(
-    connection: &Connection,
-    sql: &str,
-    params: impl rusqlite::Params,
-    index: &str,
-) {
-    let plan = query_plan(connection, sql, params);
-    assert!(
-        plan.contains(&format!("USING COVERING INDEX {index} ")),
-        "{plan}"
-    );
-    assert!(
-        plan.contains("SEARCH w USING INDEX") && plan.contains("(id=?)"),
-        "{plan}"
-    );
-}
-
 #[test]
 fn a_site_hint_recovers_the_page_label_and_queue_position_together() {
     let connection = scheduled_visits();
@@ -216,12 +187,6 @@ fn a_site_hint_recovers_the_page_label_and_queue_position_together() {
 #[test]
 fn global_due_window_bounds_the_lookup_across_domains() {
     let connection = scheduled_visits();
-    assert_indexed_window(
-        &connection,
-        DUE_GLOBALLY,
-        (0, "", "", 3),
-        "revisits_next_due",
-    );
     let window = due_window(&connection, None, &Default::default(), 5000, 2).unwrap();
     let next = window.next.unwrap();
     assert_eq!(next, (2000, "news.test".to_owned(), "1".to_owned()));
@@ -242,12 +207,6 @@ fn global_due_window_bounds_the_lookup_across_domains() {
 #[test]
 fn revisits_table_due_window_uses_covering_index_and_bounds_results() {
     let connection = scheduled_visits();
-    assert_indexed_window(
-        &connection,
-        DUE_FOR_DOMAIN,
-        (0, "news.test", "", 3),
-        "revisits_due",
-    );
     let window = due_window(&connection, Some("news.test"), &Default::default(), 5000, 2)
         .unwrap()
         .entries;

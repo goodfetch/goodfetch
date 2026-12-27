@@ -45,6 +45,8 @@ use rusqlite::Connection;
 
 use super::{Adding, Changed, Failure, TABLES, Unsuccessful};
 
+mod queue_reads;
+
 #[rstest]
 #[case::punctuation("Az09!#$%&'*+-.^_`|~", None, None)]
 #[case::empty("", Some("invalid_params"), Some("header_forbidden"))]
@@ -166,6 +168,7 @@ impl Subject {
                     SCOPE_TABLES,
                     BOUNDS_TABLES,
                     goodfetch_frontier::RULES_TABLES,
+                    goodfetch_frontier::revisit::TABLES,
                     goodfetch_frontier::payload::TABLES,
                     goodfetch_frontier::sitemap::TABLES,
                     goodfetch_frontier::syndication::TABLES,

@@ -48,7 +48,7 @@ impl DueEntry {
 
 // Seek the next unread tuple. Several domains and whole windows of items
 // can have the same timestamp. A time-only cursor would lose those ties.
-pub(super) const DUE_FOR_DOMAIN: &str = concat!(
+const DUE_FOR_DOMAIN: &str = concat!(
     "SELECT r.work_item, r.domain_key, r.next_visit_at, ",
     queue_columns!(),
     " FROM revisits r CROSS JOIN work_items w ON w.id = r.work_item
@@ -57,7 +57,7 @@ pub(super) const DUE_FOR_DOMAIN: &str = concat!(
       ORDER BY r.next_visit_at, r.work_item LIMIT ?4"
 );
 
-pub(super) const DUE_GLOBALLY: &str = concat!(
+const DUE_GLOBALLY: &str = concat!(
     "SELECT r.work_item, r.domain_key, r.next_visit_at, ",
     queue_columns!(),
     " FROM revisits r CROSS JOIN work_items w ON w.id = r.work_item
@@ -148,13 +148,12 @@ macro_rules! by_place {
     };
 }
 
-pub(super) const BEYOND_WINDOW: &str =
-    "SELECT 1 FROM revisits WHERE domain_key = ?1 AND next_visit_at <= ?2
+const BEYOND_WINDOW: &str = "SELECT 1 FROM revisits WHERE domain_key = ?1 AND next_visit_at <= ?2
      ORDER BY next_visit_at, work_item LIMIT 1 OFFSET ?3";
-pub(super) const FOREMOST: &str = by_place!("w.forefront <= ?4");
-pub(super) const SAME_PRIORITY: &str =
+const FOREMOST: &str = by_place!("w.forefront <= ?4");
+const SAME_PRIORITY: &str =
     by_place!("w.forefront IS NULL AND w.priority = ?4 AND w.position >= ?5");
-pub(super) const LOWER_PRIORITY: &str = by_place!("w.forefront IS NULL AND w.priority < ?4");
+const LOWER_PRIORITY: &str = by_place!("w.forefront IS NULL AND w.priority < ?4");
 
 /// A domain lane that exhausted its resident requests. Start at its first
 /// excluded position, even while earlier claims await the writer.

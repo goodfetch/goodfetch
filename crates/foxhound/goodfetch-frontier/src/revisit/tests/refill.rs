@@ -1,49 +1,18 @@
 //! A drained lane resumes at its first missing place under all ended statuses.
 
-use rusqlite::Connection;
-
-use super::{query_plan, scheduled_visits};
+use super::scheduled_visits;
 use crate::queue_position::QueuePosition;
-use crate::revisit::due::{BEYOND_WINDOW, FOREMOST, LOWER_PRIORITY, SAME_PRIORITY};
 use crate::revisit::{DUE_WINDOW_LIMIT, RevisitRow, refill_window, upsert};
 
-fn indexed_domain() -> Connection {
+#[test]
+fn a_refill_merges_ended_statuses_and_resumes_at_the_first_excluded_place() {
     let connection = scheduled_visits();
     connection
         .execute_batch(
             "ALTER TABLE work_items ADD COLUMN domain_key TEXT NOT NULL DEFAULT 'news.test';
-             UPDATE work_items SET domain_key='other.test' WHERE id='5';
-             CREATE INDEX work_items_by_domain ON work_items
-                 (status, domain_key, forefront DESC, priority DESC, position);",
+             UPDATE work_items SET domain_key='other.test' WHERE id='5';",
         )
         .unwrap();
-    connection
-}
-
-#[test]
-fn a_dense_refill_seeks_past_earlier_visits_without_sorting_the_domain() {
-    let connection = indexed_domain();
-    let probe = query_plan(&connection, BEYOND_WINDOW, ("news.test", 5000, 64));
-    assert!(
-        probe.contains("USING COVERING INDEX revisits_due "),
-        "{probe}"
-    );
-    for sql in [FOREMOST, SAME_PRIORITY, LOWER_PRIORITY] {
-        let plan = query_plan(&connection, sql, ("news.test", 5000, false, 1, 23, 65));
-        assert!(
-            plan.contains("SEARCH w USING INDEX work_items_by_domain "),
-            "{plan}"
-        );
-        assert!(
-            !plan.contains("SCAN w") && !plan.contains("TEMP B-TREE"),
-            "{plan}"
-        );
-    }
-}
-
-#[test]
-fn a_refill_merges_ended_statuses_and_resumes_at_the_first_excluded_place() {
-    let connection = indexed_domain();
     connection
         .execute_batch(
             "WITH RECURSIVE n(i) AS (SELECT 10 UNION ALL SELECT i+1 FROM n WHERE i < 145)

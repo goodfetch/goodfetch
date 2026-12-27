@@ -24,7 +24,7 @@ use super::FixedSettingChanged;
 use crate::durable;
 use crate::engine_context::CALLER;
 use crate::mask::{Masks, Scope};
-use crate::settings::{RunSettings, fixed_keys};
+use crate::settings::{RunSettings, SavedFixed, fixed_keys};
 use crate::sqlite_store::{Access, File};
 use crate::stored_time::StoredTime;
 
@@ -204,6 +204,8 @@ pub(super) enum Compared {
 }
 
 impl FixedSettings {
+    const MASKED: &str = "$masked";
+
     pub(super) fn of(settings: Option<&RunSettings>, masks: &Masks) -> Self {
         let Some(resolved) = settings.map(RunSettings::resolved) else {
             return Self(Vec::new());
@@ -225,14 +227,39 @@ impl FixedSettings {
         )
     }
 
-    /// As the run file keeps them: an object of each key's masked value.
+    /// Keep each value for comparison and name the keys a Mask changed.
+    /// A literal `%name%` and a Mask's replacement otherwise look identical.
     pub(super) fn kept(&self) -> String {
-        let object: Map<String, Value> = self
-            .0
-            .iter()
-            .map(|fixed| (fixed.key.to_owned(), fixed.kept.clone()))
-            .collect();
+        let mut object = Map::new();
+        let mut masked = Vec::new();
+        for fixed in &self.0 {
+            object.insert(fixed.key.to_owned(), fixed.kept.clone());
+            if fixed.kept != fixed.given {
+                masked.push(Value::String(fixed.key.to_owned()));
+            }
+        }
+        if !masked.is_empty() {
+            object.insert(Self::MASKED.to_owned(), Value::Array(masked));
+        }
         Value::Object(object).to_string()
+    }
+
+    /// Only unmasked values can stand in for a key left out on resume.
+    /// A malformed list or a name absent from the object makes it unreadable.
+    pub(super) fn for_resume(text: &str) -> Option<BTreeMap<String, SavedFixed>> {
+        let mut object = serde_json::from_str::<Map<String, Value>>(text).ok()?;
+        let mut fixed = BTreeMap::new();
+        if let Some(masked) = object.remove(Self::MASKED) {
+            for name in masked.as_array()? {
+                let name = name.as_str()?;
+                object.remove(name)?;
+                fixed.insert(name.to_owned(), SavedFixed::Masked);
+            }
+        }
+        for (name, value) in object {
+            fixed.insert(name, SavedFixed::Value(value));
+        }
+        Some(fixed)
     }
 
     /// Whether every key `compared` reads keeps the value the Run `run_id`

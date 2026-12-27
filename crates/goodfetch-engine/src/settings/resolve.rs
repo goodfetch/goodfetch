@@ -546,6 +546,14 @@ impl Resolved {
     /// ([`Resolved::refuse_unbuilt`]).
     pub fn beneath(&self, own: &Values) -> Result<Self, SettingsError> {
         let mut beneath = self.clone();
+        beneath.apply_run_values(own)?;
+        beneath.session_keys.extend(own.keys());
+        Ok(beneath)
+    }
+
+    /// Enforce current authority, locks and caps for both a nearer scope and
+    /// settings inherited from a Run file or Checkpoint.
+    pub(super) fn apply_run_values(&mut self, own: &Values) -> Result<(), SettingsError> {
         for (name, value) in own.applied() {
             let (Some(key), Some(effective)) = (keys::find(name), self.settings.get(name)) else {
                 return Err(SettingsError::NotApplicable {
@@ -572,11 +580,9 @@ impl Resolved {
                 value,
                 Some(own.given()),
             )?;
-            beneath.settings.insert(name, state.effective);
-            beneath.session_keys.insert(name);
+            self.settings.insert(name, state.effective);
         }
-        beneath.refuse_unbuilt()?;
-        Ok(beneath)
+        self.refuse_unbuilt()
     }
 
     /// The settings of an already-opened Session beneath this Run: its own

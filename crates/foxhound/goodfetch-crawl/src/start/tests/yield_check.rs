@@ -1247,25 +1247,37 @@ fn retry_failed_without_settings_recovers_persisted_yield_policy() {
                 )
                 .await;
 
-            // Recover seed 3 and call `run.retry_failed` WITHOUT re-passing `settings`.
             fail_seed3.store(false, Ordering::SeqCst);
+            // The report also reads the stored policy directly. Ask the live
+            // Run what the retried attempt actually opened with.
+            let mut answer_retry = |req: &Value| {
+                let url = &req["crawl_request"]["url"];
+                Reply::Calls(
+                    vec![(
+                        "config.explain",
+                        json!({
+                            "run_id": req["run_id"],
+                            "keys": ["crawl.yield.min_documents"]
+                        }),
+                    )],
+                    Box::new(Reply::Records(vec![json!({ "url": url })])),
+                )
+            };
             let retried = client
                 .call(
                     "run.retry_failed",
                     json!({ "run_id": "retry-yield-recover" }),
-                    &mut |_| Reply::Silent,
+                    &mut answer_retry,
                 )
                 .await;
             let second_report = client
                 .call(
                     "run.finish",
                     json!({ "run_id": "retry-yield-recover" }),
-                    &mut |req| {
-                        let url = req["crawl_request"]["url"].as_str().unwrap_or("");
-                        Reply::Records(vec![json!({ "url": url })])
-                    },
+                    &mut answer_retry,
                 )
                 .await;
+            assert_eq!(client.replies[0]["result"]["settings"][0]["value"], 3);
             (first_report, retried, second_report)
         },
     )

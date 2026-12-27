@@ -44,7 +44,7 @@ async fn wait_group(
 /// Follows the progress of `run_id` from its first value to the first that
 /// `shows`, answering every handler request with `handler`, and answers
 /// that value.
-async fn first_showing(
+pub(super) async fn first_showing(
     client: &mut Client,
     run_id: &str,
     shows: impl Fn(&Value) -> bool,

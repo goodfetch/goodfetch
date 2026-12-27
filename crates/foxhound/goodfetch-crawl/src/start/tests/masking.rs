@@ -8,9 +8,9 @@ use std::ffi::OsString;
 use goodfetch_engine::Dependencies;
 use goodfetch_engine::run_state::RunStateOptions;
 use goodfetch_test_support::{Canaries, Output, SecretKind, TestEnv};
-use serde_json::json;
+use serde_json::{Value, json};
 
-use super::{Reply, crawl, default_dependencies, run_file, seeds};
+use super::{Reply, answer_all, crawl, default_dependencies, run_file, seeds};
 
 /// The variable the Run's key-encryption key is read from.
 const KEY_VARIABLE: &str = "GF_TEST_RUN_KEY";
@@ -74,4 +74,64 @@ fn a_handlers_failure_is_kept_without_a_value_the_run_resolved() {
             Vec::new()
         )
     );
+}
+
+/// A kept Mask replacement cannot be reused as a Plugin setting, even
+/// inside an array. An explicit value still compares under the live Mask.
+///
+/// Covers: `story:3-172`, `setting:plugins`, `operation:run.resume`, `error:setting_not_applicable`
+#[test]
+fn a_resume_requires_a_fixed_key_whose_nested_value_was_masked() {
+    let env = TestEnv::new();
+    let mut canaries = Canaries::new(env.seed());
+    let key = canaries.plant(SecretKind::RunDataKey).value().to_owned();
+    let settings = json!({ "plugins": { "kettle": {
+        "settings": { "items": [{ "value": format!("prefix-{key}") }] }
+    } } });
+    let id = json!({ "run_id": "masked" });
+
+    let (omitted, supplied) = crawl(
+        || keyed(&env, &key),
+        async |client| {
+            // Hold the Mask across both openings of the second Run.
+            for (run_id, options) in [
+                ("holder", json!({ "crawl": { "keep_alive": true } })),
+                ("masked", settings.clone()),
+            ] {
+                let started = client
+                    .call(
+                        "crawl.start",
+                        json!({
+                            "run_id": run_id, "seeds": seeds(1),
+                            "labels": { "page": {} }, "settings": options
+                        }),
+                        &mut answer_all,
+                    )
+                    .await;
+                assert_eq!(started["result"]["started_as"], "new", "{started}");
+            }
+            let paused = client.call("run.pause", id.clone(), &mut answer_all).await;
+            assert_eq!(paused["result"]["stop_reason"]["kind"], "pause");
+            let omitted = client.call("run.resume", id, &mut answer_all).await;
+            let supplied = client
+                .call(
+                    "run.resume",
+                    json!({ "run_id": "masked", "settings": settings }),
+                    &mut answer_all,
+                )
+                .await;
+            (omitted, supplied)
+        },
+    );
+    let kept: String = run_file(&env, "masked")
+        .query_row("SELECT fixed_settings FROM run", [], |row| row.get(0))
+        .unwrap();
+    let fixed: Value = serde_json::from_str(&kept).unwrap();
+    assert_eq!(
+        fixed["plugins"]["kettle"]["settings"]["items"][0]["value"],
+        "prefix-%run_state.key_reference%"
+    );
+    assert_eq!(omitted["error"]["data"]["code"], "setting_not_applicable");
+    assert_eq!(omitted["error"]["data"]["key"], "plugins");
+    assert_eq!(supplied["result"]["started_as"], "resumed", "{supplied}");
 }

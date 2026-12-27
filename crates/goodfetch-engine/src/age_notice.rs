@@ -10,10 +10,6 @@
 //! that is no release has none, and never prints the notice. The caller
 //! writes the line, on stderr only, never on a protocol stream or in
 //! `--json` output.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the notice is read and recorded on the command's own thread, before any runtime starts"
-)]
 
 use std::io;
 use std::path::PathBuf;
@@ -78,6 +74,10 @@ impl AgeNotice {
             .to_zoned(TimeZone::UTC)
             .date()
             .to_string();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "reads the last-shown age-notice stamp on the command's own thread before any runtime starts"
+        )]
         match std::fs::read_to_string(&self.shown) {
             Ok(shown) if shown.trim() == today => return Ok(None),
             Ok(_) => {}
@@ -87,10 +87,16 @@ impl AgeNotice {
         if !self.turned_on() {
             return Ok(None);
         }
-        if let Some(folder) = self.shown.parent() {
-            std::fs::create_dir_all(folder)?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "persists today's age-notice stamp on the command's own thread before any runtime starts"
+        )]
+        {
+            if let Some(folder) = self.shown.parent() {
+                std::fs::create_dir_all(folder)?;
+            }
+            std::fs::write(&self.shown, format!("{today}\n"))?;
         }
-        std::fs::write(&self.shown, format!("{today}\n"))?;
         Ok(Some(self.line(released)))
     }
 

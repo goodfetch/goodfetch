@@ -2,13 +2,12 @@
 //! (`enable_nodelay`), and browser stream serving entrypoint (`serve_browser`).
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use goodfetch_engine::dns::HostMapping;
 use goodfetch_engine::egress::{EndpointPolicy, Gate};
 use goodfetch_engine::http_client::{self, LocalBinding};
-use tokio::net::TcpStream;
 
 use super::leg::Leg;
 use super::serve::{self, Network, Observe, ProxyRefused, Relaying, Resolved};
@@ -32,13 +31,22 @@ pub(super) struct Tcp {
     pub(super) local: Option<LocalBinding>,
 }
 
+/// Binds the per-Session loopback egress relay listener on `127.0.0.1:0`.
+#[expect(
+    clippy::disallowed_types,
+    reason = "the egress relay binds its per-Session loopback TCP listener here (ADR 0060)"
+)]
+pub(super) async fn bind_loopback() -> io::Result<tokio::net::TcpListener> {
+    tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await
+}
+
 /// Enables `TCP_NODELAY` on a relay socket so Nagle + delayed-ACK never stalls
 /// small HTTP/1.1 exchanges on loopback or upstream connections.
 #[expect(
     clippy::disallowed_types,
     reason = "configures TCP_NODELAY on sockets owned by the egress relay (ADR 0060)"
 )]
-pub(crate) fn enable_nodelay(stream: &TcpStream) {
+pub(crate) fn enable_nodelay(stream: &tokio::net::TcpStream) {
     if let Err(error) = stream.set_nodelay(true) {
         tracing::debug!(%error, "could not enable TCP_NODELAY on relay socket");
     }
@@ -51,10 +59,10 @@ impl Tcp {
         clippy::disallowed_types,
         reason = "the egress relay opens its outbound TCP connections here (ADR 0060)"
     )]
-    pub(super) async fn tcp(&self, address: SocketAddr) -> io::Result<TcpStream> {
+    pub(super) async fn tcp(&self, address: SocketAddr) -> io::Result<tokio::net::TcpStream> {
         let stream = match &self.local {
             Some(local) => local.connect(address).await,
-            None => TcpStream::connect(address).await,
+            None => tokio::net::TcpStream::connect(address).await,
         }?;
         enable_nodelay(&stream);
         Ok(stream)
@@ -137,7 +145,7 @@ impl Network for Tcp {
     reason = "serves accepted browser TCP streams owned by the egress relay (ADR 0060)"
 )]
 pub(super) async fn serve_browser<N, O>(
-    browser: TcpStream,
+    browser: tokio::net::TcpStream,
     relaying: &Relaying,
     network: &N,
     observe: &O,

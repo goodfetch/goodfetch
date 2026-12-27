@@ -4,10 +4,6 @@
 //! place of another, and the folder sync that keeps its name through a
 //! power cut. Its calls block: their callers run them under their owner's
 //! blocking policy.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "ADR 0140: a file opened on no counted row yet, under its caller's blocking policy; the Shared paths audit moves it onto its counted function"
-)]
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -79,6 +75,10 @@ impl PartialSave {
 
 /// Creates the temporary file at `path`, hidden on Windows, where a leading
 /// dot hides nothing. A file already at `path` is an error, not reused.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "creates a temporary partial-save file under the caller's blocking policy (ADR 0002)"
+)]
 fn create_hidden(path: &Path) -> io::Result<File> {
     let mut options = File::options();
     options.read(true).write(true).create_new(true);
@@ -133,6 +133,10 @@ fn unhide(path: &Path) -> io::Result<()> {
 /// # Errors
 ///
 /// When the temporary path cannot be kept or renamed over `target`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "atomically renames the synced temporary file into place under the caller's blocking policy (#3515)"
+)]
 pub fn persist(file: NamedTempFile, target: &Path) -> io::Result<()> {
     let kept = file.into_temp_path().keep().map_err(|error| error.error)?;
     if let Err(error) = std::fs::rename(&kept, target) {
@@ -157,6 +161,13 @@ pub fn persist(file: NamedTempFile, target: &Path) -> io::Result<()> {
 /// `fsync(2)` are treated as unsupported no-ops; `File::open` failures and
 /// real durability failures (`EIO`, `ENOSPC`, `EDQUOT`, `EROFS`, `EACCES`,
 /// `EBADF`, …) always propagate.
+#[cfg_attr(
+    unix,
+    expect(
+        clippy::disallowed_methods,
+        reason = "opens the parent folder to fsync its directory entry under the caller's blocking policy (ADR 0002)"
+    )
+)]
 pub fn sync_folder(folder: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {

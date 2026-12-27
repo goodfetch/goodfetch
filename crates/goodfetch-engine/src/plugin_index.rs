@@ -6,10 +6,6 @@
 //! third-party loading while an index is expired (still allowing
 //! first-party Plugins), and detects revoked digests/signers for
 //! `plugin_revoked` refusal and Audit log recording.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "index persistence runs on the tasks module's blocking policy, never on an async worker"
-)]
 
 use std::fs;
 use std::io;
@@ -153,6 +149,10 @@ impl PluginIndexStore {
     ///
     /// Returns [`IndexError::Io`] or [`IndexError::Malformed`] if the
     /// persisted file exists and cannot be read.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "reads persisted last-seen index version under the caller's blocking policy"
+    )]
     pub fn last_seen_version(&self) -> Result<Option<u64>, IndexError> {
         let path = self.folder.join(LAST_SEEN_FILE);
         let bytes = match fs::read(&path) {
@@ -171,6 +171,10 @@ impl PluginIndexStore {
     ///
     /// Returns [`IndexError::Io`] or [`IndexError::Malformed`] if present
     /// and unreadable.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "reads persisted Plugin index bundle under the caller's blocking policy"
+    )]
     pub fn load_bundle(&self) -> Result<Option<SignedBundle<PluginIndex>>, IndexError> {
         let path = self.folder.join(INDEX_FILE);
         let bytes = match fs::read(&path) {
@@ -284,6 +288,10 @@ impl PluginIndexStore {
         }
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "creates Plugin index folder under the caller's blocking policy"
+    )]
     fn persist(&self, signed: &SignedBundle<PluginIndex>, version: u64) -> Result<(), IndexError> {
         fs::create_dir_all(&self.folder).map_err(|source| IndexError::Io {
             path: self.folder.clone(),

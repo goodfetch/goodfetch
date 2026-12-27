@@ -8,10 +8,6 @@
 //! download host that answers `404`. It is the one host whose bytes no
 //! seed generates: the files are the test's own, such as Chrome for
 //! Testing's archives as `ci/chrome-for-testing-fetch.sh` lays them out.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "`serve` reads the builds' folder once, on its main thread, before its runtime starts"
-)]
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -39,6 +35,10 @@ impl BrowserBuilds {
     /// # Errors
     ///
     /// When the folder or one of its files cannot be read.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "`serve` reads the builds' folder once on its main thread before its runtime starts"
+    )]
     pub(crate) fn read(folder: &Path) -> Result<Self> {
         let mut files = BTreeMap::new();
         let mut folders = vec![(folder.to_path_buf(), String::new())];

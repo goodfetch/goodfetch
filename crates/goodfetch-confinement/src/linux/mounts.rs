@@ -9,10 +9,6 @@
     unsafe_code,
     reason = "mounting, pivoting the root and asking a mount's flags are raw system calls"
 )]
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the applier runs in a launcher's one thread before the Plugin starts, never on an async worker"
-)]
 
 use std::collections::BTreeMap;
 use std::ffi::{CString, OsString};
@@ -57,6 +53,10 @@ enum Exposed {
 
 /// Gives the calling process, which must be the only one in a fresh user,
 /// PID and mount namespace, a root that holds only `policy`'s paths.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "creates pivot_root mount directories in the launcher's single thread before Plugin exec"
+)]
 pub(super) fn expose_only(policy: &Policy) -> Result<(), ConfineError> {
     let mut exposed = BTreeMap::new();
     // A loader maps the libraries it reads executable, which a mount
@@ -112,6 +112,10 @@ pub(super) fn expose_only(policy: &Policy) -> Result<(), ConfineError> {
 }
 
 /// Binds `path` of the old root at the same place in the new one.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "creates mountpoint targets in the launcher's single thread before Plugin exec"
+)]
 fn bound(path: &Path, access: Exposed) -> Result<(), ConfineError> {
     let source = under(OLD_ROOT, path);
     let target = under(NEW_ROOT, path);
@@ -160,6 +164,10 @@ fn remounted_read_only(mount_point: &Path, extra: libc::c_ulong) -> Result<(), C
 
 /// `target` and the mount points under it, from the old root's view of
 /// this process's mounts.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reads /proc/self/mountinfo in the launcher's single thread before Plugin exec"
+)]
 fn mounts_under(target: &Path) -> Result<Vec<PathBuf>, ConfineError> {
     let table = fs::read(under(OLD_ROOT, Path::new("/proc/self/mountinfo")))
         .map_err(|error| failed("/proc/self/mountinfo", error))?;

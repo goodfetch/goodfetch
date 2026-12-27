@@ -38,40 +38,21 @@ const SCAN_ROOTS: [&str; 2] = ["crates", "proving-ground"];
 ///
 /// Removing a waiver from one of these files requires removing its path here in
 /// the same change; adding a new file here is forbidden without explicit review.
-const ALLOWED_PROD_FILES: [&str; 34] = [
+const ALLOWED_PROD_FILES: [&str; 15] = [
     "crates/goodfetch-confinement/src/bin/goodfetch-confinement-probe.rs",
-    "crates/goodfetch-confinement/src/linux/mounts.rs",
-    "crates/goodfetch-engine/src/age_notice.rs",
     "crates/goodfetch-engine/src/attached/files.rs",
-    "crates/goodfetch-engine/src/browser_cache/artifact.rs",
     "crates/goodfetch-engine/src/browser_cache/extract.rs",
-    "crates/goodfetch-engine/src/browser_cache/record.rs",
-    "crates/goodfetch-engine/src/browser_cache/runtime.rs",
     "crates/goodfetch-engine/src/browser_cache/store.rs",
     "crates/goodfetch-engine/src/checkpoint.rs",
-    "crates/goodfetch-engine/src/children.rs",
     "crates/goodfetch-engine/src/daemon/files.rs",
-    "crates/goodfetch-engine/src/governor/storage/disks/unix.rs",
     "crates/goodfetch-engine/src/governor/system/linux.rs",
     "crates/goodfetch-engine/src/installed.rs",
-    "crates/goodfetch-engine/src/ledger/authority.rs",
     "crates/goodfetch-engine/src/plugin_bundle.rs",
-    "crates/goodfetch-engine/src/plugin_index.rs",
-    "crates/goodfetch-engine/src/plugin_install.rs",
     "crates/goodfetch-engine/src/plugin_setup.rs",
     "crates/goodfetch-engine/src/plugin_store.rs",
-    "crates/goodfetch-engine/src/recipe.rs",
     "crates/goodfetch-engine/src/run_files/carry.rs",
-    "crates/goodfetch-engine/src/run_files/save.rs",
-    "crates/goodfetch-engine/src/runs/import.rs",
     "crates/goodfetch-engine/src/secrets/secretfile.rs",
-    "crates/goodfetch-engine/src/settings/files.rs",
     "crates/goodfetch-engine/src/upgrade.rs",
-    "crates/goodfetch-filter-broker/src/win32.rs",
-    "crates/goodfetch-page/src/clean_up_versions.rs",
-    "crates/goodfetch-page/src/human_input/recordings.rs",
-    "crates/goodfetch-saved-file/src/partial.rs",
-    "proving-ground/src/browser_builds.rs",
     "proving-ground/src/firefox_profile.rs",
 ];
 

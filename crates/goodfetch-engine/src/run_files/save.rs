@@ -11,10 +11,6 @@
 //! one of the storage by `io::ErrorKind`. [`Saving`] writes a path the same
 //! way from bytes that arrive in parts. Its calls block: run them under the
 //! owner's blocking policy.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "its calls block: their callers run them under their owner's blocking policy"
-)]
 
 use std::fs::File;
 use std::io::{self, Read as _};
@@ -97,6 +93,10 @@ impl SaveError {
 /// # Errors
 ///
 /// As [`SaveError`] says; none leaves a file beside `path` or changes it.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "opens the kept source file under the caller's blocking policy"
+)]
 pub(crate) fn save(
     source: &Path,
     path: &Path,
@@ -175,6 +175,10 @@ impl Saving {
                 message: format!("`{}` names no file", path.display()),
             });
         };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "checks destination metadata under the caller's blocking policy"
+        )]
         if std::fs::metadata(path).is_ok_and(|found| found.is_dir()) {
             return Err(SaveError::Path {
                 reason: "is_a_directory",
@@ -186,6 +190,10 @@ impl Saving {
             Some(folder) if !folder.as_os_str().is_empty() => folder,
             _ => Path::new("."),
         };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "creates missing destination folders under the caller's blocking policy"
+        )]
         std::fs::create_dir_all(folder).map_err(|error| {
             if error.kind() == io::ErrorKind::AlreadyExists {
                 SaveError::Path {

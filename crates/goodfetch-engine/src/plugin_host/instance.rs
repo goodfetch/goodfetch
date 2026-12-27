@@ -43,17 +43,13 @@
 //! late-result refusal, uncertain Effect reporting and `net.fetch` call
 //! backs all mutate the same [`Instance`] state in one loop.
 
-#![expect(
-    clippy::disallowed_types,
-    reason = "the next call's id is taken in one step, never across an `.await` or under a lock, so there is no lock order for loom to test (ADR 0060)"
-)]
-
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, SystemTime};
+
+use crate::sync::{AtomicBool, Ordering, StaticAtomicI64};
 
 use futures_util::future::BoxFuture;
 use goodfetch_confinement::launch::Launch;
@@ -124,12 +120,12 @@ const READ_BYTES: usize = 64 * 1024;
 const MAX_ABANDONED: usize = 1024;
 
 #[cfg(windows)]
-static WINDOWS_APPCONTAINER_SEQ: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(1);
+static WINDOWS_APPCONTAINER_SEQ: crate::sync::StaticAtomicU64 =
+    crate::sync::StaticAtomicU64::new(1);
 
 #[cfg(windows)]
 fn unique_windows_app_container_name(plugin_name: &str) -> String {
-    let seq = WINDOWS_APPCONTAINER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let seq = WINDOWS_APPCONTAINER_SEQ.fetch_add(1, Ordering::Relaxed);
     let sanitized: String = plugin_name
         .chars()
         .map(|ch| if ch == ':' { '_' } else { ch })
@@ -516,7 +512,7 @@ pub struct PluginInstance {
     cancels: mpsc::Sender<Cancel>,
     owner: TaskStarter,
     state_owner: StateOwner,
-    next: Arc<AtomicI64>,
+    next: Arc<StaticAtomicI64>,
     clock: Clock,
     spend: Option<DeclaredSpend>,
     stopping: CancellationToken,
@@ -786,7 +782,7 @@ impl PluginInstance {
             cancels,
             owner: TaskStarter::clone(owner),
             state_owner,
-            next: Arc::new(AtomicI64::new(HELLO_ID + 1)),
+            next: Arc::new(StaticAtomicI64::new(HELLO_ID + 1)),
             clock,
             spend: declared_spend,
             stopping,

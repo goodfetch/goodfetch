@@ -4,10 +4,6 @@
 //! target's body runs the import as a resume does: the format and the Run
 //! it holds read, the file restored as a run file, the next run epoch
 //! taken, then what the run file records read back.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the fuzz body writes its input to a file and runs the import's blocking calls outside any async worker"
-)]
 
 use crate::checkpoint;
 use crate::run_state::{self, RunStateOptions};
@@ -24,6 +20,10 @@ use super::folder::read_recorded;
 /// When no temporary folder can be made or the fuzz input cannot be written
 /// into it, so an unwritable fuzz environment fails loud instead of silently
 /// no-oping.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "writes fuzz input into a temp file outside any async worker"
+)]
 pub fn fuzz_run_state_import(data: &[u8]) {
     let folder = tempfile::tempdir().expect("invariant: a temporary folder");
     let imported = folder.path().join("imported.sqlite");

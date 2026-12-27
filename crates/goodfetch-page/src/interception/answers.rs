@@ -5,17 +5,12 @@
 //! ended, so any later answer raises `route_already_handled`; a slot holds
 //! one answer at a time (STYLE.md: every channel is bounded), so one that
 //! comes while the one before is still unread raises it too.
-#![expect(
-    clippy::disallowed_types,
-    reason = "routes are armed and answers delivered as their call arrives, before any `.await`: each lock guards one table or map for one operation, never across another lock or an `.await`, so there is no lock order to test under loom (ADR 0060)"
-)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::errors::{Closed, closed};
-use crate::sync::Mutex;
+use crate::sync::{AtomicU64, Mutex, Ordering};
 
 use goodfetch_engine::CallError;
 use goodfetch_protocol::page::route::{

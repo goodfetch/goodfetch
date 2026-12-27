@@ -15,17 +15,14 @@
 //!
 //! What the host holds is read through [`Host`]: the OS's own in
 //! [`System`], a table in tests.
-#![expect(
-    clippy::disallowed_types,
-    reason = "a Run's count of the Sessions it bound, an atomic counter nothing else synchronizes on, which no loom test reaches"
-)]
 
 mod device;
 mod host;
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::sync::{AtomicU64, Ordering};
 
 use goodfetch_protocol::egress::{
     EGRESS_LOCAL_ADDRESSES, EGRESS_ROTATION_BLOCK_IPV4, EGRESS_ROTATION_BLOCK_IPV6,

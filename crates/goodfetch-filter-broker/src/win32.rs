@@ -26,10 +26,6 @@
     unsafe_code,
     reason = "Windows filter broker calls Win32 WFP, Named Pipe, Job Object, Event Log, Network Isolation and SCM APIs via windows-sys (ADR 0033)"
 )]
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the filter broker service runs blocking Win32 I/O outside any async engine runtime"
-)]
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -724,6 +720,10 @@ impl JobController for Win32JobController {
         Ok(token)
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "polls Win32 Job Object drain synchronously inside the filter broker service"
+    )]
     fn terminate_job(&mut self, broker_job: u64) -> Result<(), BackendError> {
         let Some(&handle) = self.handles.get(&broker_job) else {
             return Err(BackendError::Job(format!("unknown job token {broker_job}")));
@@ -923,6 +923,10 @@ impl EventLogSink for Win32EventLog {
 pub struct Win32CallerVerifier;
 
 impl CallerVerifier for Win32CallerVerifier {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "reads the peer engine executable synchronously to verify its SHA-256 digest"
+    )]
     fn executable_digest(&self, caller_pid: u32) -> Result<String, BackendError> {
         // SAFETY: opens peer process for image-path query only.
         let proc_handle =
@@ -1048,6 +1052,10 @@ fn create_broker_pipe_instance(
 /// # Errors
 ///
 /// Returns an error string on fatal WFP, SDDL, or named-pipe failure.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "spawns per-client OS threads inside the synchronous Windows filter broker service"
+)]
 pub fn serve_pipe_loop(
     pipe_name: &str,
     allowed_user_sid: &str,

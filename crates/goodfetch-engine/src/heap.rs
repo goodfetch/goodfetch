@@ -18,14 +18,13 @@
     unsafe_code,
     reason = "a global allocator implements `GlobalAlloc`, an unsafe trait, by calling the allocator it wraps (STYLE.md, `unsafe`)"
 )]
-#![expect(
-    clippy::disallowed_types,
-    reason = "a global allocator counts on statics, built at compile time, which loom's atomics cannot be; no loom model allocates through it (ADR 0060)"
-)]
-
 use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+
+use crate::sync::{
+    Ordering, StaticAtomicBool as AtomicBool, StaticAtomicI64 as AtomicI64,
+    StaticAtomicUsize as AtomicUsize,
+};
 
 /// How many threads count on a slot of their own.
 const SLOTS: usize = 1024;

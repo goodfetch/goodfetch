@@ -13,10 +13,6 @@
 //! starts goes through here: Clippy refuses `tokio::process::Command::spawn`
 //! elsewhere. System calls that Miri cannot run: the tests on each real OS
 //! cover them (STYLE.md, `unsafe`).
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the one module that starts the engine's child processes (ADR 0024)"
-)]
 #![cfg_attr(
     any(target_os = "linux", windows),
     expect(
@@ -35,16 +31,13 @@ pub(crate) use windows::Job;
 /// the engine itself (`governor.huge_pages`, ADR 0138), so that the
 /// engine's children keep the host's state.
 #[cfg(target_os = "linux")]
-#[expect(
-    clippy::disallowed_types,
-    reason = "a constructor's static is built at compile time, which loom's atomics cannot be; no loom model starts a child (ADR 0060)"
-)]
 mod huge_pages {
     use std::ffi::c_ulong;
-    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::sync::{Ordering, StaticAtomicBool};
 
     /// What `PR_GET_THP_DISABLE` answered before `main`.
-    static OFF_AT_START: AtomicBool = AtomicBool::new(false);
+    static OFF_AT_START: StaticAtomicBool = StaticAtomicBool::new(false);
 
     /// Reads the flag. The entry's section name gives it priority 100, so
     /// the loader runs it before mimalloc's constructor, of priority 101,
@@ -202,6 +195,10 @@ impl Children {
             }
         }
         #[cfg(unix)]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Children::spawn is the canonical child-process spawner (ADR 0024)"
+        )]
         let child = command.kill_on_drop(true).spawn()?;
         #[cfg(windows)]
         let child = self.start_in_job(&mut command, Vec::new())?;
@@ -247,6 +244,10 @@ impl Children {
                 Ok(())
             });
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Children::spawn_with_fd is a canonical child-process spawner (ADR 0024)"
+        )]
         let child = command.kill_on_drop(true).spawn()?;
         drop(fd);
         if let Some(id) = child.id().and_then(|id| i32::try_from(id).ok()) {
@@ -352,6 +353,10 @@ mod windows {
                 return Err(io::Error::last_os_error());
             }
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Children::start_in_job is the canonical Windows child-process spawner (ADR 0024)"
+        )]
         let child = command.spawn();
         drop(handles);
         child

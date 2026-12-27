@@ -3,7 +3,6 @@
 //! lock a panic interrupted.
 
 pub(crate) use goodfetch_sync::{
-    AsyncMutex, AtomicU64, Mutex, MutexGuard, Ordering, StaticAtomicU64,
+    AsyncMutex, AtomicBool, AtomicU64, AtomicUsize, Mutex, MutexGuard, Ordering, StaticAtomicU8,
+    StaticAtomicU16, StaticAtomicU32, StaticAtomicU64,
 };
-#[cfg(test)]
-pub(crate) use goodfetch_sync::{AtomicBool, AtomicUsize};

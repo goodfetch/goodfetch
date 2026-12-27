@@ -74,10 +74,6 @@
 //! side and each worker's, and how each is put under it; the pipeline, its steps, routes,
 //! answers, hops, pending navigations and the lookups of a browser no
 //! relay is under are in their own modules.
-#![expect(
-    clippy::disallowed_types,
-    reason = "routes are armed and answers delivered as their call arrives, before any `.await`: each lock guards one table or map for one operation, never across another lock or an `.await`, so there is no lock order to test under loom (ADR 0060)"
-)]
 
 mod answers;
 pub(crate) mod authentication;
@@ -95,10 +91,11 @@ pub(crate) mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
-use crate::sync::{Mutex, MutexGuard};
+use crate::sync::{
+    AtomicBool, AtomicU64, AtomicUsize, Mutex, MutexGuard, Ordering, StaticAtomicU16 as AtomicU16,
+};
 
 use data_encoding::BASE64;
 use goodfetch_clean_up_rules::matching::{Choices, ResourceKind};

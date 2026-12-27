@@ -6,10 +6,6 @@
 //! from it. Under `egress.offline`, a missing runtime fails with
 //! `artifact_unavailable_offline` naming the artifact and every installed
 //! Plugin that declares it; no download is attempted.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "blocking filesystem work runs on the tasks module's blocking policy, never on an async worker"
-)]
 
 use std::fs::File;
 use std::io::{self, BufReader};
@@ -379,17 +375,29 @@ async fn unpack_runtime(
                         .and_then(|stem| std::path::Path::new(stem).extension())
                         .is_some_and(|e| e.eq_ignore_ascii_case("tar")));
             if is_tar_gz {
-                std::fs::create_dir_all(&files)?;
-                let file = File::open(&archive)?;
-                plugin_bundle::unpack(BufReader::new(file), Compression::Gzip, &files)
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-                std::fs::remove_file(&archive)?;
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "unpacks runtime archive inside BlockingThreads::run"
+                )]
+                {
+                    std::fs::create_dir_all(&files)?;
+                    let file = File::open(&archive)?;
+                    plugin_bundle::unpack(BufReader::new(file), Compression::Gzip, &files)
+                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                    std::fs::remove_file(&archive)?;
+                }
             } else if ext.is_some_and(|e| e.eq_ignore_ascii_case("tar")) {
-                std::fs::create_dir_all(&files)?;
-                let file = File::open(&archive)?;
-                plugin_bundle::unpack(BufReader::new(file), Compression::None, &files)
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-                std::fs::remove_file(&archive)?;
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "unpacks runtime archive inside BlockingThreads::run"
+                )]
+                {
+                    std::fs::create_dir_all(&files)?;
+                    let file = File::open(&archive)?;
+                    plugin_bundle::unpack(BufReader::new(file), Compression::None, &files)
+                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                    std::fs::remove_file(&archive)?;
+                }
             } else if ext.is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
                 extract::unpack(&archive, &files)?;
             } else {

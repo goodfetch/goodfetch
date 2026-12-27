@@ -16,15 +16,12 @@
 //!   `needs_you.answer_approval` (or `page.pause_answer` for a page-level
 //!   navigation pause). `session.recovery.human_pause: false` never skips
 //!   these approvals, which wait under `timeout.human_pause`.
-#![expect(
-    clippy::disallowed_types,
-    reason = "AtomicU64 generates approval IDs outside loom tests (ADR 0060)"
-)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+use crate::sync::{AtomicU64, Ordering};
 
 use goodfetch_engine::audit::Origin;
 use goodfetch_engine::deadline::Deadline;

@@ -12,7 +12,6 @@ use btls::pkey::{PKey, Private};
 use btls::ssl::{self, AlpnError, SslAcceptor, SslMethod};
 use btls::x509::X509;
 use rcgen::{CertificateParams, KeyPair};
-use tokio::net::TcpListener;
 use tokio_btls::SslStream;
 
 use super::application_settings::{ApplicationSettings, of_peer, offer};
@@ -34,8 +33,12 @@ const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
 /// # Cancel safety
 ///
 /// Dropping the future closes the connection being read and the listener.
+#[expect(
+    clippy::disallowed_types,
+    reason = "accepts connections on a caller-provided loopback listener during ALPS pinning capture (ADR 0042)"
+)]
 pub async fn capture_application_settings(
-    listener: TcpListener,
+    listener: tokio::net::TcpListener,
 ) -> io::Result<ApplicationSettings> {
     let acceptor = capturing()?;
     loop {

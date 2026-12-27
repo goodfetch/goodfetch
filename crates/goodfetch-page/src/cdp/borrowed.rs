@@ -15,10 +15,6 @@
 //! TCP/TLS socket, `/json/version` HTTP probe, WebSocket upgrade, and
 //! NUL-framed CDP bridge inside `cdp::borrowed` alone under one
 //! `clippy::disallowed_types` expectation.
-#![expect(
-    clippy::disallowed_types,
-    reason = "a Borrowed browser's connection is opened here alone, to the addresses its `cdp_url` was judged on, so no other lookup chooses where it goes (ADRs 0056 and 0060)"
-)]
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -59,7 +55,6 @@ use secrecy::{ExposeSecret as _, SecretString};
 use tokio::io::{
     AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf,
 };
-use tokio::net::TcpStream;
 use tokio::time::Instant;
 use tokio_rustls::client::TlsStream;
 use tokio_tungstenite::WebSocketStream;
@@ -184,9 +179,13 @@ pub(crate) fn resolve_of(settings: Option<&Resolved>) -> HostMapping {
 }
 
 /// Stream transport supporting plain TCP and TLS over the engine's [`Trust`].
+#[expect(
+    clippy::disallowed_types,
+    reason = "holds the TCP/TLS stream to a Borrowed browser (ADRs 0056 and 0060)"
+)]
 enum Transport {
-    Plain(TcpStream),
-    Tls(Box<TlsStream<TcpStream>>),
+    Plain(tokio::net::TcpStream),
+    Tls(Box<TlsStream<tokio::net::TcpStream>>),
 }
 
 impl AsyncRead for Transport {
@@ -848,6 +847,10 @@ fn build_ws_request(
     Ok(request)
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "dials judged `cdp_url` addresses for a Borrowed browser (ADRs 0056 and 0060)"
+)]
 async fn dial(
     addresses: &[SocketAddr],
     host: &str,
@@ -858,7 +861,7 @@ async fn dial(
 ) -> Result<Transport, CallError> {
     let tcp = tokio::select! {
         biased;
-        connected = TcpStream::connect(addresses) => {
+        connected = tokio::net::TcpStream::connect(addresses) => {
             connected.map_err(|error| {
                 let failure = match error.kind() {
                     std::io::ErrorKind::ConnectionReset
@@ -1370,9 +1373,15 @@ pub(crate) fn validate_loopback_ws(ws_url: &str) -> Result<(std::net::IpAddr, u1
 ///
 /// `browser_launch_failed` when `ws_url` is not a loopback `ws://` address or
 /// the endpoint refuses the TCP / WebSocket handshake.
-pub(crate) async fn open_local_ws(ws_url: &str) -> Result<WebSocketStream<TcpStream>, CallError> {
+#[expect(
+    clippy::disallowed_types,
+    reason = "opens a loopback WebSocket TCP connection to a local CDP endpoint (ADR 0060)"
+)]
+pub(crate) async fn open_local_ws(
+    ws_url: &str,
+) -> Result<WebSocketStream<tokio::net::TcpStream>, CallError> {
     let (ip, port) = validate_loopback_ws(ws_url)?;
-    let stream = TcpStream::connect((ip, port))
+    let stream = tokio::net::TcpStream::connect((ip, port))
         .await
         .map_err(|error| local_unreachable(ws_url, &error.to_string()))?;
     // Disable Nagle's algorithm so pipelined CDP commands never wait on the
@@ -1388,8 +1397,12 @@ pub(crate) async fn open_local_ws(ws_url: &str) -> Result<WebSocketStream<TcpStr
 /// Bridges an upgraded loopback WebSocket onto a [`goodfetch_cdp::Connection`]
 /// without spawning tasks, returning the connection, stoppable driver future,
 /// and stoppable WebSocket bridge future for supervised shutdown (issue 2594).
+#[expect(
+    clippy::disallowed_types,
+    reason = "bridges a loopback WebSocket TCP stream onto a CDP connection (ADR 0060)"
+)]
 pub(crate) fn bridge_local_ws(
-    socket: WebSocketStream<TcpStream>,
+    socket: WebSocketStream<tokio::net::TcpStream>,
     work: CountedWork,
     log: Option<CommandLog>,
     hook: goodfetch_cdp::OwnerHook,

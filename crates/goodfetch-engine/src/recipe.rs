@@ -8,10 +8,6 @@
 //! the Browser cache's rule over those files, each path in Unicode NFC,
 //! and a package whose paths have no portable form is refused rather than
 //! given a digest another system would not compute.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "a package is read on the tasks module's blocking policy, never on an async worker"
-)]
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -57,6 +53,10 @@ pub struct RecipePackage {
 /// form ([`digest`]) in the package, a file that does not read, or an
 /// entry the package does not hold; `format_version_unsupported` for a
 /// manifest of a version this engine does not read.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reads recipe manifest file under the caller's blocking policy"
+)]
 pub fn package(root: &Path) -> Result<RecipePackage, CallError> {
     let text = std::fs::read_to_string(root.join(RECIPE_MANIFEST_FILE)).map_err(|error| {
         invalid(&RecipeInvalidDetails {

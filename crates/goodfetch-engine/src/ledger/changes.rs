@@ -7,17 +7,11 @@
 //! changes reach a run when it reads its Limits again, before a Slice or
 //! after its `usage.ledger_read_interval` (ADR 0041, issue 2602).
 
-#![expect(
-    clippy::disallowed_types,
-    reason = "a count of changes nothing else synchronizes on, and the registry that shares it, locked for one lookup with nothing else under it: no lock order for loom to test, and no loom model opens a ledger (ADR 0060)"
-)]
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
-use crate::sync::StaticMutex;
+use crate::sync::{AtomicU64, Ordering, StaticMutex};
 
 use tokio::sync::broadcast;
 

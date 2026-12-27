@@ -9,13 +9,8 @@
     unsafe_code,
     reason = "entering namespaces, forking, waiting and dropping capabilities are raw system calls"
 )]
-#![expect(
-    clippy::disallowed_types,
-    reason = "returns the loopback listener bound inside the Plugin's network namespace before exec (ADR 0033)"
-)]
 
 use std::io;
-use std::net::TcpListener;
 
 use super::{ConfineError, mounts, relay as proxy_relay};
 use crate::policy::Policy;
@@ -49,11 +44,15 @@ struct CapabilitySets {
 ///
 /// The calling process must have one thread: the kernel refuses a user
 /// namespace to any other.
+#[expect(
+    clippy::disallowed_types,
+    reason = "returns the loopback TcpListener bound inside the Plugin's network namespace before exec (ADR 0033)"
+)]
 pub(super) fn enter(
     files: Option<&Policy>,
     network: bool,
     bind_relay: bool,
-) -> Result<Option<(TcpListener, u16)>, ConfineError> {
+) -> Result<Option<(std::net::TcpListener, u16)>, ConfineError> {
     // SAFETY: neither call reads or writes memory.
     let (user, group) = unsafe { (libc::getuid(), libc::getgid()) };
     let mount = if files.is_some() {
@@ -83,9 +82,13 @@ pub(super) fn enter(
 /// CLONE_NEWNET`) without forking a PID namespace (for Landlock ABI 6 where
 /// Landlock already scopes signals). Brings up `lo`, optionally binds the
 /// relay's loopback listener, and drops all capabilities.
+#[expect(
+    clippy::disallowed_types,
+    reason = "returns the loopback TcpListener bound inside the Plugin's network namespace before exec (ADR 0033)"
+)]
 pub(super) fn enter_network_only(
     bind_relay: bool,
-) -> Result<Option<(TcpListener, u16)>, ConfineError> {
+) -> Result<Option<(std::net::TcpListener, u16)>, ConfineError> {
     // SAFETY: neither call reads or writes memory.
     let (user, group) = unsafe { (libc::getuid(), libc::getgid()) };
     // SAFETY: `unshare` takes flags only.
@@ -119,7 +122,11 @@ fn map_self(user: libc::uid_t, group: libc::gid_t) -> Result<(), ConfineError> {
     Ok(())
 }
 
-fn setup_network(bind_relay: bool) -> Result<Option<(TcpListener, u16)>, ConfineError> {
+#[expect(
+    clippy::disallowed_types,
+    reason = "returns the loopback TcpListener bound inside the Plugin's network namespace before exec (ADR 0033)"
+)]
+fn setup_network(bind_relay: bool) -> Result<Option<(std::net::TcpListener, u16)>, ConfineError> {
     proxy_relay::bring_up_loopback().map_err(|error| ConfineError::Namespace {
         call: "SIOCSIFFLAGS",
         error,
@@ -222,11 +229,15 @@ fn written(path: &'static str, map: &str) -> Result<(), ConfineError> {
 /// The child: ends with its parent, brings up loopback when entering a network
 /// namespace, sees only `files`' paths when given, and drops every capability
 /// the new user namespace gave it.
+#[expect(
+    clippy::disallowed_types,
+    reason = "returns the loopback TcpListener bound inside the Plugin's network namespace before exec (ADR 0033)"
+)]
 fn first_process(
     files: Option<&Policy>,
     network: bool,
     bind_relay: bool,
-) -> Result<Option<(TcpListener, u16)>, ConfineError> {
+) -> Result<Option<(std::net::TcpListener, u16)>, ConfineError> {
     // SAFETY: `prctl` takes numbers only.
     if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } == -1 {
         return Err(ConfineError::Namespace {

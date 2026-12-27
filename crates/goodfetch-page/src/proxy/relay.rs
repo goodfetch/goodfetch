@@ -48,10 +48,6 @@
 //! its address (ADR 0059), and it closes, with every connection it relays,
 //! when the Session's proxy is dropped or the owner its tasks run on, its
 //! Session's (ADR 0146), stops, as its Run's end does.
-#![expect(
-    clippy::disallowed_types,
-    reason = "the per-Session proxy relay opens its own loopback listener and its connections to the proxy, in the proxy module only, and its tasks set flags and one answer, each read alone with no lock order (ADR 0060)"
-)]
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -64,7 +60,6 @@ use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_protocol::audit::{Listener, RefusalReason};
 use secrecy::{ExposeSecret as _, SecretString};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
-use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::RunPowers;
@@ -178,7 +173,11 @@ impl Upstream {
         };
         for address in &self.addresses {
             let connecting = async {
-                let tcp = TcpStream::connect(*address).await?;
+                #[expect(
+                    clippy::disallowed_types,
+                    reason = "the per-Session proxy relay dials the upstream proxy over TCP (ADR 0060)"
+                )]
+                let tcp = tokio::net::TcpStream::connect(*address).await?;
                 enable_nodelay(&tcp);
                 match tls {
                     Some(tls) => Leg::tls(tcp, &tls.host, Arc::clone(&tls.config))
@@ -229,7 +228,11 @@ impl Relay {
         keeps_refusals: bool,
     ) -> std::io::Result<Self> {
         let password = new_token().map_err(std::io::Error::other)?;
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        #[expect(
+            clippy::disallowed_types,
+            reason = "the per-Session proxy relay binds its loopback TCP listener (ADR 0060)"
+        )]
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let address = listener.local_addr()?;
         let keeps_refusals = keeps_refusals && matches!(mode, Mode::Http { .. });
         let upstream = Arc::new(Upstream {
@@ -295,8 +298,12 @@ impl Relay {
 
 /// Accepts the browser's connections until `stop` or the end of the owner
 /// `run` starts its tasks on, each relayed on a task of its own there.
+#[expect(
+    clippy::disallowed_types,
+    reason = "the per-Session proxy relay accepts browser TCP connections on its loopback listener (ADR 0060)"
+)]
 async fn accept(
-    listener: TcpListener,
+    listener: tokio::net::TcpListener,
     upstream: Arc<Upstream>,
     run: RunIdentity,
     stop: CancellationToken,
@@ -380,7 +387,11 @@ fn one_connections(error: &std::io::Error) -> bool {
 /// Relays one of its client's connections through the proxy, once the
 /// client gave the relay's credentials; a client that sends no whole
 /// request head within [`HEAD_DEADLINE`] is dropped.
-async fn relay(mut client: TcpStream, upstream: &Upstream) {
+#[expect(
+    clippy::disallowed_types,
+    reason = "relays an accepted browser TCP stream through the upstream proxy (ADR 0060)"
+)]
+async fn relay(mut client: tokio::net::TcpStream, upstream: &Upstream) {
     enable_nodelay(&client);
     let reading = head::read(&mut client);
     let Some(read) = within_or_none(&upstream.clock, HEAD_DEADLINE, reading).await else {
@@ -429,8 +440,12 @@ async fn relay(mut client: TcpStream, upstream: &Upstream) {
 /// with `authorization`: a plain request in absolute form, a tunnel through
 /// the proxy's own, its answer passed back as the proxy gave it, its body
 /// left out, and kept when the proxy refused the tunnel.
+#[expect(
+    clippy::disallowed_types,
+    reason = "relays an accepted browser TCP stream through an HTTP upstream proxy (ADR 0060)"
+)]
 async fn http(
-    mut client: TcpStream,
+    mut client: tokio::net::TcpStream,
     head: &Head,
     rest: &[u8],
     upstream: &Upstream,
@@ -524,8 +539,12 @@ fn provider_answer(bytes: &[u8]) -> Option<ProviderAnswer> {
 /// Relays `head`'s request, and `rest` after it, through a SOCKS5 proxy, in
 /// a tunnel to its host's name authenticated with `credentials`, if any: a
 /// `CONNECT` answered as opened, a plain request sent on in origin form.
+#[expect(
+    clippy::disallowed_types,
+    reason = "relays an accepted browser TCP stream through a SOCKS5 upstream proxy (ADR 0060)"
+)]
 async fn socks5(
-    mut client: TcpStream,
+    mut client: tokio::net::TcpStream,
     head: &Head,
     rest: &[u8],
     upstream: &Upstream,
@@ -604,7 +623,15 @@ async fn read_reply(proxy: &mut (impl AsyncRead + Unpin)) -> std::io::Result<boo
 
 /// Carries `rest`, the client's bytes read past its head, to the proxy,
 /// then bytes both ways.
-async fn carry(client: TcpStream, mut proxy: Tallied, rest: &[u8]) -> std::io::Result<()> {
+#[expect(
+    clippy::disallowed_types,
+    reason = "carries bytes between an accepted browser TCP stream and the upstream proxy (ADR 0060)"
+)]
+async fn carry(
+    client: tokio::net::TcpStream,
+    mut proxy: Tallied,
+    rest: &[u8],
+) -> std::io::Result<()> {
     if !rest.is_empty() {
         proxy.send(rest).await?;
     }
@@ -742,7 +769,11 @@ impl AsyncWrite for Tallied {
 /// ends close, each direction on its own, charging ahead what the browser
 /// sends before the proxy is given it and what the proxy sends before it
 /// is read; it stops at the first refused charge.
-async fn pass(browser: TcpStream, proxy: Tallied) -> std::io::Result<()> {
+#[expect(
+    clippy::disallowed_types,
+    reason = "passes bytes bidirectionally between an accepted browser TCP stream and the upstream proxy (ADR 0060)"
+)]
+async fn pass(browser: tokio::net::TcpStream, proxy: Tallied) -> std::io::Result<()> {
     let Tallied {
         stream,
         mut up,

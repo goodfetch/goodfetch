@@ -9,22 +9,22 @@
 //! the engine's, and it refuses remote clients: a process that opens one
 //! first makes the launch fail, never reads or writes the browser's
 //! commands.
-#![expect(
-    clippy::disallowed_types,
-    reason = "the CDP connection to a browser process, which ADR 0060 lets its module open"
-)]
 
 use std::io;
 use std::os::windows::io::{AsRawHandle as _, OwnedHandle};
 
-use tokio::net::windows::named_pipe::{NamedPipeServer, PipeEnd, ServerOptions};
+use tokio::net::windows::named_pipe::{PipeEnd, ServerOptions};
 
 /// The engine's ends of a browser's debugging pipe, and the browser's.
+#[expect(
+    clippy::disallowed_types,
+    reason = "holds the engine's Windows named-pipe server ends for a browser's CDP pipe (ADR 0060)"
+)]
 pub(super) struct DebuggingPipe {
     /// What the browser writes.
-    pub(super) reader: NamedPipeServer,
+    pub(super) reader: tokio::net::windows::named_pipe::NamedPipeServer,
     /// What the browser reads.
-    pub(super) writer: NamedPipeServer,
+    pub(super) writer: tokio::net::windows::named_pipe::NamedPipeServer,
     /// The browser's ends.
     pub(super) browser: BrowserEnds,
 }
@@ -102,7 +102,17 @@ pub(super) async fn debugging_pipe() -> io::Result<DebuggingPipe> {
 
 /// One pipe named `name`, which only `writer` writes: its server end and
 /// its client end.
-fn pipe(name: &str, writer: PipeEnd) -> io::Result<(NamedPipeServer, OwnedHandle)> {
+#[expect(
+    clippy::disallowed_types,
+    reason = "creates a Windows named-pipe server end for a browser's CDP pipe (ADR 0060)"
+)]
+fn pipe(
+    name: &str,
+    writer: PipeEnd,
+) -> io::Result<(
+    tokio::net::windows::named_pipe::NamedPipeServer,
+    OwnedHandle,
+)> {
     let server_writes = writer == PipeEnd::Server;
     let server = ServerOptions::new()
         .access_inbound(!server_writes)

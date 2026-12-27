@@ -41,6 +41,7 @@
 //! `revisits`, `stored`, `tally`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::hash::RandomState;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -413,6 +414,10 @@ fn in_queue_order(mut waiting: Vec<Waiting>, bound: PendingBound, in_order: bool
     }
     waiting
 }
+
+/// Deletions can reduce usable capacity without freeing any buckets.
+/// Measure the allocation while retaining the standard randomized hasher.
+type ResidentMap<K, V> = hashbrown::HashMap<K, V, RandomState>;
 
 /// One complete collection's share of the work held beside Frontier
 /// visits. The opening reader and then the Run's actor are the sole

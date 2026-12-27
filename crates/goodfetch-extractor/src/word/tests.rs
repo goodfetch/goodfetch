@@ -9,11 +9,10 @@ use goodfetch_protocol::convert::{
     DocumentTextStatus,
 };
 use goodfetch_protocol::page::{Asked, FormatsRequest, HtmlKind, MarkdownFormat};
-use zip::CompressionMethod;
-use zip::write::SimpleFileOptions;
 
 use super::*;
 use crate::bounded_io::{ExpansionBudget, ExpansionLimits};
+use crate::test_fixtures::build_zip;
 
 impl WordFormat {
     pub(super) const fn content_type(self) -> &'static str {
@@ -43,20 +42,6 @@ pub(super) fn parse_word_document(
         declared_charset,
         work,
     )
-}
-
-pub(super) fn build_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
-    let mut cursor = Cursor::new(Vec::new());
-    {
-        let mut writer = zip::ZipWriter::new(&mut cursor);
-        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-        for &(name, data) in entries {
-            writer.start_file(name, opts).expect("start zip file");
-            writer.write_all(data).expect("write zip entry");
-        }
-        writer.finish().expect("finish zip");
-    }
-    cursor.into_inner()
 }
 
 pub(super) fn default_work() -> CountedWork {

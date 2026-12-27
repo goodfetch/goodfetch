@@ -10,6 +10,7 @@ use zip::{CompressionMethod, ZipWriter};
 
 use super::*;
 use crate::bounded_io::ExpansionLimits;
+use crate::test_fixtures::{build_zip, zip_with_compression};
 
 impl ArchiveMember {
     const fn is_extracted(&self) -> bool {
@@ -88,19 +89,6 @@ pub(crate) fn parse_archive(
 ) -> Result<ParsedArchive, ConvertError> {
     let mut depth_guard = budget.enter_depth()?;
     parse_archive_within_depth(bytes, format, origin, &mut depth_guard, work)
-}
-
-fn make_zip(entries: &[(&str, &[u8], SimpleFileOptions)]) -> Vec<u8> {
-    let mut cursor = Cursor::new(Vec::new());
-    {
-        let mut writer = ZipWriter::new(&mut cursor);
-        for (name, data, options) in entries {
-            writer.start_file(*name, *options).expect("start zip file");
-            writer.write_all(data).expect("write zip entry");
-        }
-        writer.finish().expect("finish zip");
-    }
-    cursor.into_inner()
 }
 
 fn make_tar_bytes(build: impl FnOnce(&mut TarBuilder<Vec<u8>>)) -> Vec<u8> {
@@ -202,13 +190,12 @@ fn detect_archive_format_matches_mime_extension_and_magic() {
 
 #[test]
 fn zip_archive_preserves_order_identity_mime_and_counts_one_parse() {
-    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     let pdf1 = b"%PDF-1.4\nfirst pdf\n";
     let pdf2 = b"%PDF-1.4\nsecond pdf\n";
-    let zip_bytes = make_zip(&[
-        ("docs/first.pdf", pdf1, opts),
-        ("notes.txt", b"hello archive", opts),
-        ("docs/second.pdf", pdf2, opts),
+    let zip_bytes = build_zip(&[
+        ("docs/first.pdf", pdf1),
+        ("notes.txt", b"hello archive"),
+        ("docs/second.pdf", pdf2),
     ]);
 
     let work = CountedWork::default();
@@ -447,10 +434,9 @@ fn only_unsafe_directories_take_a_member_position() {
 
 #[test]
 fn zip_rejects_exact_raw_duplicate_central_directory_entries() {
-    let regular = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-    let mut zip_bytes = make_zip(&[
-        ("dup1.txt", b"first", regular),
-        ("dup2.txt", b"second", regular),
+    let mut zip_bytes = zip_with_compression(&[
+        ("dup1.txt", b"first", CompressionMethod::Stored),
+        ("dup2.txt", b"second", CompressionMethod::Stored),
     ]);
     // Patch the second entry's raw filename in both local and central headers so both are `dup1.txt`.
     let lfh_pos = zip_bytes
@@ -485,13 +471,12 @@ fn zip_rejects_exact_raw_duplicate_central_directory_entries() {
 
 #[test]
 fn zip_refuses_corrupt_crc_and_encrypted_members_without_aborting_siblings() {
-    let regular = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-    let mut zip_bytes = make_zip(&[
-        ("ok1.txt", b"alpha", regular),
-        ("bad_crc.txt", b"corrupt-me", regular),
-        ("./locked.txt", b"secret-bytes", regular),
-        ("locked.txt", b"duplicate", regular),
-        ("ok2.txt", b"omega", regular),
+    let mut zip_bytes = zip_with_compression(&[
+        ("ok1.txt", b"alpha", CompressionMethod::Stored),
+        ("bad_crc.txt", b"corrupt-me", CompressionMethod::Stored),
+        ("./locked.txt", b"secret-bytes", CompressionMethod::Stored),
+        ("locked.txt", b"duplicate", CompressionMethod::Stored),
+        ("ok2.txt", b"omega", CompressionMethod::Stored),
     ]);
 
     // Corrupt a payload byte inside `bad_crc.txt` so CRC-32 verification fails on read.
@@ -633,8 +618,7 @@ fn compression_bombs_fail_closed_across_zip_tar_gz_and_tar_zst() {
     let payload = vec![b'A'; 128 * 1024];
 
     // 1. ZIP ratio bomb.
-    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-    let zip_bomb = make_zip(&[("bomb.bin", &payload, opts)]);
+    let zip_bomb = build_zip(&[("bomb.bin", &payload)]);
     let work = CountedWork::default();
     let limits = ExpansionLimits {
         max_total_bytes: 64 * 1024 * 1024,
@@ -701,13 +685,10 @@ fn compression_bombs_fail_closed_across_zip_tar_gz_and_tar_zst() {
 
 #[test]
 fn entry_count_and_nested_depth_and_shared_budget_limits_fail_closed() {
-    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-
-    // Entry-count cap.
-    let many_zip = make_zip(&[
-        ("a.txt", b"1", opts),
-        ("b.txt", b"2", opts),
-        ("c.txt", b"3", opts),
+    let many_zip = zip_with_compression(&[
+        ("a.txt", b"1", CompressionMethod::Stored),
+        ("b.txt", b"2", CompressionMethod::Stored),
+        ("c.txt", b"3", CompressionMethod::Stored),
     ]);
     let work = CountedWork::default();
     let mut entry_budget = ExpansionBudget::new(
@@ -734,12 +715,13 @@ fn entry_count_and_nested_depth_and_shared_budget_limits_fail_closed() {
     ));
 
     // Nested archive exceeding `max_depth = 1` via `parse_archive_with_dispatch`.
-    let inner_zip = make_zip(&[("deep.pdf", b"%PDF-1.4\ndeep", opts)]);
-    let outer_zip = make_zip(&[
-        ("one.pdf", b"%PDF-1.4\none", opts),
-        ("two.pdf", b"%PDF-1.4\ntwo", opts),
-        ("../refused.txt", b"bad", opts),
-        ("nested.zip", &inner_zip, opts),
+    let inner_zip =
+        zip_with_compression(&[("deep.pdf", b"%PDF-1.4\ndeep", CompressionMethod::Stored)]);
+    let outer_zip = zip_with_compression(&[
+        ("one.pdf", b"%PDF-1.4\none", CompressionMethod::Stored),
+        ("two.pdf", b"%PDF-1.4\ntwo", CompressionMethod::Stored),
+        ("../refused.txt", b"bad", CompressionMethod::Stored),
+        ("nested.zip", &inner_zip, CompressionMethod::Stored),
     ]);
 
     let work = CountedWork::default();

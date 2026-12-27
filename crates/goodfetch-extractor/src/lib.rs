@@ -42,6 +42,8 @@ mod stream;
 mod structured_data;
 mod sync;
 mod tables;
+#[cfg(test)]
+mod test_fixtures;
 mod whitespace;
 mod word;
 

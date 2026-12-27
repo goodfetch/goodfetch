@@ -1,15 +1,13 @@
-use std::io::{Cursor, Write};
-
+use data_encoding::BASE64;
 use encoding_rs::WINDOWS_1252;
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::convert::ConvertInvalidReason;
-use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipWriter};
 
 use super::*;
 use crate::archive::ArchiveFormat;
 use crate::archive::tests::{detect_archive_format, parse_archive};
 use crate::bounded_io::ExpansionLimits;
+use crate::test_fixtures::build_zip;
 
 const CFB_MAGIC: &[u8; 8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1";
 
@@ -73,43 +71,6 @@ pub(super) fn parse_mail(
     )
 }
 
-fn make_zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
-    let mut cursor = Cursor::new(Vec::new());
-    {
-        let mut writer = ZipWriter::new(&mut cursor);
-        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-        for (name, data) in entries {
-            writer.start_file(*name, opts).expect("start zip file");
-            writer.write_all(data).expect("write zip entry");
-        }
-        writer.finish().expect("finish zip");
-    }
-    cursor.into_inner()
-}
-
-fn encode_base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = *chunk.get(1).unwrap_or(&0);
-        let b2 = *chunk.get(2).unwrap_or(&0);
-        out.push(TABLE[(b0 >> 2) as usize] as char);
-        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(b2 & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
 #[test]
 fn detect_mail_format_recognizes_mime_extension_and_mbox_magic() {
     assert_eq!(
@@ -156,8 +117,8 @@ fn detect_mail_format_recognizes_mime_extension_and_mbox_magic() {
 
 #[test]
 fn eml_preserves_headers_bodies_attachment_order_provenance_and_refusals() {
-    let pdf1_b64 = encode_base64(b"%PDF-1.4\nfirst pdf");
-    let pdf2_b64 = encode_base64(b"%PDF-1.4\nsecond pdf");
+    let pdf1_b64 = BASE64.encode(b"%PDF-1.4\nfirst pdf");
+    let pdf2_b64 = BASE64.encode(b"%PDF-1.4\nsecond pdf");
     let eml = format!(
         "From: Alice <alice@example.com>\r\n\
          To: Bob <bob@example.com>\r\n\
@@ -510,10 +471,10 @@ fn mbox_frames_multiple_messages_unescapes_from_lines_and_enforces_limits() {
 
 #[test]
 fn mail_dispatch_shares_one_budget_across_two_pdfs_refused_attachment_and_nested_zip() {
-    let pdf1_b64 = encode_base64(b"%PDF-1.4\nfirst admitted");
-    let pdf2_b64 = encode_base64(b"%PDF-1.4\nsecond admitted");
-    let nested_zip = make_zip_bytes(&[("inner/doc.txt", &vec![b'Z'; 16 * 1024])]);
-    let nested_zip_b64 = encode_base64(&nested_zip);
+    let pdf1_b64 = BASE64.encode(b"%PDF-1.4\nfirst admitted");
+    let pdf2_b64 = BASE64.encode(b"%PDF-1.4\nsecond admitted");
+    let nested_zip = build_zip(&[("inner/doc.txt", &vec![b'Z'; 16 * 1024])]);
+    let nested_zip_b64 = BASE64.encode(&nested_zip);
 
     let eml = format!(
         "Subject: Combined Container Test\r\n\

@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::io::{Cursor, Write};
 
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::convert::{
@@ -10,11 +9,10 @@ use goodfetch_protocol::page::{
     Asked, FormatsRequest, HtmlFormat, HtmlKind, HtmlOptions, MarkdownFormat,
 };
 use zip::CompressionMethod;
-use zip::ZipWriter;
-use zip::write::SimpleFileOptions;
 
 use super::*;
 use crate::bounded_io::ExpansionLimits;
+use crate::test_fixtures::zip_with_compression;
 
 const SUPPORTED_EBOOK_EXTENSIONS: &[&str] = &[".epub", ".fb2"];
 
@@ -42,20 +40,6 @@ fn parse_fb2_document(
     work: &CountedWork,
 ) -> Result<ParsedEbook, ConvertError> {
     parse_ebook_document(bytes, FB2_CONTENT_TYPE, limits, work)
-}
-
-fn build_zip(entries: &[(&str, &[u8], CompressionMethod)]) -> Vec<u8> {
-    let mut buf = Cursor::new(Vec::new());
-    {
-        let mut writer = ZipWriter::new(&mut buf);
-        for (name, data, method) in entries {
-            let options = SimpleFileOptions::default().compression_method(*method);
-            writer.start_file(*name, options).expect("start zip entry");
-            writer.write_all(data).expect("write zip entry");
-        }
-        writer.finish().expect("finish zip");
-    }
-    buf.into_inner()
 }
 
 fn container_xml(opf_path: &str) -> Vec<u8> {
@@ -87,7 +71,7 @@ fn declared_ebook_types_and_sniffing_cover_supported_and_unsupported() {
     assert!(UNSUPPORTED_EBOOK_EXTENSIONS.contains(&".mobi"));
     assert!(UNSUPPORTED_EBOOK_EXTENSIONS.contains(&".azw3"));
 
-    let epub_bytes = build_zip(&[(
+    let epub_bytes = zip_with_compression(&[(
         "mimetype",
         EPUB_CONTENT_TYPE.as_bytes(),
         CompressionMethod::Stored,
@@ -165,7 +149,7 @@ fn epub3_multi_chapter_strict_spine_order_headings_code_and_sanitization() {
 </html>"#;
 
     // Deliberately store ZIP entries out of spine order (`ch3`, `ch1`, `ch2`).
-    let bytes = build_zip(&[
+    let bytes = zip_with_compression(&[
         (
             "mimetype",
             EPUB_CONTENT_TYPE.as_bytes(),
@@ -343,7 +327,7 @@ fn epub2_parses_metadata_and_percent_encoded_href() {
     let ch1 = r#"<?xml version="1.0" encoding="UTF-8"?>
 <html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Intro</h1><p>Hello &amp; welcome.</p></body></html>"#;
 
-    let bytes = build_zip(&[
+    let bytes = zip_with_compression(&[
         (
             "META-INF/container.xml",
             &container_xml("content.opf"),
@@ -386,7 +370,7 @@ fn epub_missing_manifest_item_and_missing_member_preserve_positions_and_record_o
   </spine>
 </package>"#;
 
-    let bytes = build_zip(&[
+    let bytes = zip_with_compression(&[
         (
             "META-INF/container.xml",
             &container_xml("content.opf"),
@@ -434,7 +418,7 @@ fn epub_missing_manifest_item_and_missing_member_preserve_positions_and_record_o
 fn epub_refuses_drm_and_encrypted_packages() {
     let opf = r#"<package version="3.0"><metadata/><manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#;
 
-    let encrypted = build_zip(&[
+    let encrypted = zip_with_compression(&[
         (
             "META-INF/container.xml",
             &container_xml("content.opf"),
@@ -463,7 +447,7 @@ fn epub_refuses_drm_and_encrypted_packages() {
         }
     ));
 
-    let drm = build_zip(&[
+    let drm = zip_with_compression(&[
         (
             "META-INF/container.xml",
             &container_xml("content.opf"),
@@ -497,7 +481,7 @@ fn epub_rejects_path_traversal_and_external_references_in_container_and_opf() {
     let work = CountedWork::default();
 
     // 1. Traversal in container.xml full-path.
-    let bad_container = build_zip(&[(
+    let bad_container = zip_with_compression(&[(
         "META-INF/container.xml",
         &container_xml("../outside.opf"),
         CompressionMethod::Deflated,
@@ -522,7 +506,7 @@ fn epub_rejects_path_traversal_and_external_references_in_container_and_opf() {
         let opf = format!(
             r#"<package version="3.0"><metadata/><manifest><item id="c" href="{malicious_href}" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#
         );
-        let bytes = build_zip(&[
+        let bytes = zip_with_compression(&[
             (
                 "META-INF/container.xml",
                 &container_xml("OEBPS/content.opf"),
@@ -546,7 +530,7 @@ fn epub_rejects_path_traversal_and_external_references_in_container_and_opf() {
     }
 
     // 3. Traversal entry directly in ZIP central directory.
-    let zip_slip = build_zip(&[
+    let zip_slip = zip_with_compression(&[
         (
             "META-INF/container.xml",
             &container_xml("content.opf"),
@@ -572,7 +556,7 @@ fn epub_rejects_xxe_dtd_in_container_opf_and_chapter() {
     let work = CountedWork::default();
 
     // XXE in container.xml
-    let xxe_container = build_zip(&[(
+    let xxe_container = zip_with_compression(&[(
         "META-INF/container.xml",
         br#"<?xml version="1.0"?><!DOCTYPE container SYSTEM "http://evil.test/xxe.dtd"><container/>"#,
         CompressionMethod::Deflated,
@@ -586,7 +570,7 @@ fn epub_rejects_xxe_dtd_in_container_opf_and_chapter() {
     ));
 
     // XXE in OPF
-    let xxe_opf = build_zip(&[
+    let xxe_opf = zip_with_compression(&[
         ("META-INF/container.xml", &container_xml("content.opf"), CompressionMethod::Deflated),
         (
             "content.opf",
@@ -604,7 +588,7 @@ fn epub_rejects_xxe_dtd_in_container_opf_and_chapter() {
 
     // XXE in XHTML chapter
     let opf = r#"<package version="3.0"><metadata/><manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#;
-    let xxe_chapter = build_zip(&[
+    let xxe_chapter = zip_with_compression(&[
         ("META-INF/container.xml", &container_xml("content.opf"), CompressionMethod::Deflated),
         ("content.opf", opf.as_bytes(), CompressionMethod::Deflated),
         (
@@ -631,7 +615,7 @@ fn epub_enforces_single_shared_expansion_budget_against_zip_bomb() {
 
     // Highly compressible chapters that explode far beyond a tight ratio/total cap.
     let big_body = format!("<html><body><p>{}</p></body></html>", "A".repeat(40_000));
-    let bytes = build_zip(&[
+    let bytes = zip_with_compression(&[
         (
             "META-INF/container.xml",
             &container_xml("content.opf"),
@@ -791,7 +775,7 @@ fn fb2_and_opf_decode_xml_entities_cdata_multi_title_and_html5_void_tags() {
     );
     let d = CompressionMethod::Deflated;
     let cxml = container_xml("content.opf");
-    let epub = build_zip(&[
+    let epub = zip_with_compression(&[
         ("META-INF/container.xml", &cxml, d),
         ("content.opf", opf.as_bytes(), d),
         ("c1.html", html_ch.as_bytes(), d),

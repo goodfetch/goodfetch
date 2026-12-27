@@ -12,11 +12,12 @@ use goodfetch_protocol::page::{Asked, FormatsRequest, HtmlFormat, HtmlKind, Mark
 
 use self::fixtures::{
     biff_bof, biff_boolerr, biff_boundsheet, biff_eof, biff_formula_num, biff_formula_str,
-    biff_label, biff_labelsst, biff_mulrk, biff_number, biff_rec, biff_rk, build_xls_cfb,
-    build_zip, rk_float, rk_int, sample_pptx_bytes, sample_xlsx_bytes,
+    biff_label, biff_labelsst, biff_mulrk, biff_number, biff_rec, biff_rk, build_xls_cfb, rk_float,
+    rk_int, sample_pptx_bytes, sample_xlsx_bytes,
 };
 use super::*;
 use crate::bounded_io::ExpansionLimits;
+use crate::test_fixtures::build_zip;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum DocumentKind {

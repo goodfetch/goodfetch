@@ -3580,6 +3580,7 @@ version = "0.0.0"
 dependencies = [
  "cfb",
  "csv",
+ "data-encoding",
  "dom_query",
  "dom_smoothie",
  "encoding_rs",

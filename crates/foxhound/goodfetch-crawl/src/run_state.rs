@@ -79,7 +79,7 @@ use crate::tier_race::Latencies;
 use crate::work_items::{
     self, Again, AttemptKey, Changed, Claiming, Failure, Leased, Unsuccessful,
 };
-use goodfetch_frontier::revisit::{DueEntry, RevisitRow, ScheduledRevisit};
+use goodfetch_frontier::revisit::{RevisitRow, ScheduledRevisit};
 use kept::{Kept, Leasing};
 use revisits::RevisitTracker;
 
@@ -973,71 +973,6 @@ impl RunState {
         self.revisits.enqueued(placement);
     }
 
-    pub(crate) async fn enqueue_due_revisits(
-        &mut self,
-        now_ms: u64,
-        mut place: impl FnMut(Waiting) -> Placement,
-    ) -> Result<(), StateError> {
-        let due = self
-            .due_revisits(None, now_ms, goodfetch_frontier::revisit::DUE_WINDOW_LIMIT)
-            .await?;
-        for waiting in due {
-            self.revisits.queue_due(waiting, &mut place);
-        }
-        Ok(())
-    }
-
-    /// Reads candidates from memory or, after a spill, through a bounded
-    /// window (`F3.revisits_due_window_reads`). A candidate may still lose
-    /// its place to another request in the same domain.
-    async fn due_revisits(
-        &mut self,
-        domain_key: Option<&str>,
-        now_ms: u64,
-        limit: usize,
-    ) -> Result<Vec<Waiting>, StateError> {
-        if !self.revisits.enabled() {
-            return Ok(Vec::new());
-        }
-        self.revisits.seen(self.stored.commits());
-        let entries = if self.revisits.holds_whole(|| self.stored.frontier_bytes()) {
-            self.revisits
-                .due_window_in_memory(domain_key, now_ms, limit)
-        } else {
-            let from_disk = self
-                .stored
-                .revisit_due_window(domain_key.map(str::to_owned), now_ms, limit)
-                .await?;
-            self.revisits
-                .merge_due_window(from_disk, domain_key, now_ms, limit)
-        };
-        Ok(entries.into_iter().map(DueEntry::into_waiting).collect())
-    }
-
-    /// Returns the earliest `next_visit_at` across all unqueued revisits (ms
-    /// since Unix epoch), reading memory when within budget or the index when
-    /// spilled.
-    pub(crate) async fn next_revisit_due_at(&mut self) -> Result<Option<u64>, StateError> {
-        if !self.revisits.enabled() {
-            return Ok(None);
-        }
-        self.revisits.seen(self.stored.commits());
-        if self.revisits.holds_whole(|| self.stored.frontier_bytes()) {
-            Ok(self.revisits.earliest_due_in_memory())
-        } else {
-            let from_disk = self.stored.revisit_earliest_due().await?;
-            Ok(self.revisits.merge_earliest_due(from_disk))
-        }
-    }
-
-    /// O(1) in-memory earliest `next_visit_at`, or `None` if disabled/spilled.
-    pub(crate) fn next_revisit_due_in_memory(&self) -> Option<u64> {
-        if !self.revisits.enabled() {
-            return None;
-        }
-        self.revisits.earliest_due_in_memory()
-    }
-
     /// Cancels queued-but-unleased revisits when `run.finish` is called.
     pub(crate) fn drop_unleased_revisits(&mut self, admission: &mut Admission) {
         self.revisits
@@ -1590,7 +1525,12 @@ impl RunState {
                 .collect()
         };
         if !unread_revisits.is_empty() {
-            for leased in self.stored.leasable_revisits(unread_revisits).await? {
+            let count = unread_revisits.len();
+            let leases = self.stored.leasable_revisits(unread_revisits).await?;
+            if leases.len() != count {
+                self.revisits.recheck();
+            }
+            for leased in leases {
                 read.insert(leased.crawl_request.id.clone(), leased);
             }
         }

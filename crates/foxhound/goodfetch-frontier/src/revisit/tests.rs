@@ -6,10 +6,10 @@ use proptest::prelude::*;
 use rstest::rstest;
 use rusqlite::Connection;
 
+use super::due::{DUE_FOR_DOMAIN, DUE_GLOBALLY};
 use super::{
-    DUE_FOR_DOMAIN, DUE_GLOBALLY, DueEntry, PreviousState, QueuePosition, RevisitRow,
-    SiteHintSwitches, SiteHints, TABLES, VisitResult, due_window, earliest_due, get, next_visit,
-    read_all, upsert,
+    DueEntry, PreviousState, QueuePosition, RevisitRow, SiteHintSwitches, SiteHints, TABLES,
+    VisitResult, due_window, earliest_due, get, next_visit, read_all, upsert,
 };
 
 /// Table-driven tests of `next_visit` for `never` and `every` policies with
@@ -124,9 +124,10 @@ fn scheduled_visits() -> Connection {
         .execute_batch(
             "CREATE TABLE work_items (
             id TEXT NOT NULL PRIMARY KEY, priority INTEGER NOT NULL,
-            position INTEGER NOT NULL, forefront INTEGER, label TEXT NOT NULL
+            position INTEGER NOT NULL, forefront INTEGER, label TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'succeeded'
          ) STRICT;
-         INSERT INTO work_items VALUES
+         INSERT INTO work_items (id, priority, position, forefront, label) VALUES
             ('1', 42, 3, 3, 'page'), ('2', 7, 4, NULL, ''), ('3', 1, 5, NULL, 'page'),
             ('4', 0, 6, NULL, 'page'), ('5', 0, 7, NULL, 'page');
          INSERT INTO syndication_sources (work_item, url, rules, reads, failures)
@@ -209,8 +210,20 @@ fn a_site_hint_recovers_the_page_label_and_queue_position_together() {
 #[test]
 fn global_due_window_bounds_the_lookup_across_domains() {
     let connection = scheduled_visits();
-    assert_indexed_window(&connection, DUE_GLOBALLY, (5000, 2), "revisits_next_due");
-    let window = due_window(&connection, None, 5000, 2).unwrap();
+    assert_indexed_window(
+        &connection,
+        DUE_GLOBALLY,
+        (0, "", "", 3),
+        "revisits_next_due",
+    );
+    let window = due_window(&connection, None, &Default::default(), 5000, 2).unwrap();
+    let next = window.next.unwrap();
+    assert_eq!(next, (2000, "news.test".to_owned(), "1".to_owned()));
+    let continued = due_window(&connection, None, &next, 2000, 2).unwrap();
+    assert_eq!(continued.entries.len(), 1);
+    assert_eq!(continued.entries[0].work_item, "1");
+    assert_eq!(continued.next.unwrap().0, 3000);
+    let window = window.entries;
     assert_eq!(
         window
             .iter()
@@ -226,10 +239,12 @@ fn revisits_table_due_window_uses_covering_index_and_bounds_results() {
     assert_indexed_window(
         &connection,
         DUE_FOR_DOMAIN,
-        ("news.test", 5000, 2),
+        (0, "news.test", "", 3),
         "revisits_due",
     );
-    let window = due_window(&connection, Some("news.test"), 5000, 2).unwrap();
+    let window = due_window(&connection, Some("news.test"), &Default::default(), 5000, 2)
+        .unwrap()
+        .entries;
     assert_eq!(
         window,
         vec![

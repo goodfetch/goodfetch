@@ -270,7 +270,7 @@ pub(super) async fn advance_revisits(
     true
 }
 
-/// Earliest wakeup instant across Politeness readiness and in-memory revisits.
+/// Wake for the next domain turn or the next newly eligible visit.
 pub(super) fn next_wake_at(
     run: &CrawlRun,
     read: &Read,
@@ -286,7 +286,7 @@ pub(super) fn next_wake_at(
     let revisit_wake = (read.continuous && !run.is_let_finish())
         .then(|| {
             state
-                .next_revisit_due_in_memory()
+                .next_revisit_due_at()
                 .map(|due_ms| due_instant(run, now_instant, due_ms))
         })
         .flatten();

@@ -143,8 +143,12 @@ fn resumed_turn_preserves_source_priority_forefront_and_position(
         let owner = TaskOwner::root(BlockingPolicy::Inline);
         let (mut state, writer) = reopened(&env, &owner, budget, &metrics, schedule).await;
 
-        let due = state
-            .due_revisits(domain, NOW, revisit::DUE_WINDOW_LIMIT)
+        let mut due = Vec::new();
+        state
+            .offer_revisits(domain, 0, NOW, |item| {
+                due.push(item);
+                Placement::Queued
+            })
             .await
             .unwrap();
 
@@ -192,7 +196,14 @@ fn an_unwritten_revisit_keeps_its_place_after_a_spill() {
         );
         state.revisits.spill();
 
-        let due = state.due_revisits(None, NOW - 1, 1).await.unwrap();
+        let mut due = Vec::new();
+        state
+            .enqueue_due_revisits(NOW - 1, |item| {
+                due.push(item);
+                Placement::Queued
+            })
+            .await
+            .unwrap();
 
         drop(state);
         drop(writer);
@@ -228,7 +239,14 @@ fn an_earlier_source_read_keeps_its_priority_before_the_writer_commits() {
         source.row.next_visit_at = Some(NOW - 1);
         state.bring_revisit_forward(source, state.stored.commits());
 
-        let due = state.due_revisits(None, NOW - 1, 1).await.unwrap();
+        let mut due = Vec::new();
+        state
+            .enqueue_due_revisits(NOW - 1, |item| {
+                due.push(item);
+                Placement::Queued
+            })
+            .await
+            .unwrap();
 
         drop(state);
         drop(writer);
@@ -343,8 +361,7 @@ fn a_held_domain_cannot_hide_a_smaller_ready_domain_or_its_next_wake(#[case] bud
             .admit(clock.now())
             .expect("the small domain has a turn");
         assert_eq!(small.id, "page-145");
-        assert_eq!(state.next_revisit_due_in_memory(), Some(NOW + 100));
-        assert_eq!(state.next_revisit_due_at().await.unwrap(), Some(NOW + 100));
+        assert_eq!(state.next_revisit_due_at(), Some(NOW + 100));
         assert!(gate.admit(clock.now()).is_none());
         state
             .enqueue_due_revisits(NOW + 100, |item| gate.enqueue(item))

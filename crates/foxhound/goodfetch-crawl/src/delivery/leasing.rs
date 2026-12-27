@@ -354,11 +354,17 @@ async fn admit(
         let Some(admitted) = admission.admit(now).await else {
             break;
         };
+        // Claim the group before a truncated lane refills. Otherwise a
+        // second turn can miss its head or offer the same request twice.
+        let refill_first = admitted.drained && admission.waiting_under(&admitted.key) > 0;
         if let Some(until) = admitted.refused_until {
             if admitted.drained {
                 drained.push(admitted.key.clone());
             }
             refused.push((admitted, until));
+            if refill_first {
+                break;
+            }
             continue;
         }
         match run
@@ -375,6 +381,9 @@ async fn admit(
         }
         ids.push(admitted.id);
         keys.push(admitted.key);
+        if refill_first {
+            break;
+        }
     }
     if pooled.fetching.continuous && ids.len() < room && pooled.state.has_queued_revisits() {
         warn_domains_behind(run, admission, pooled.state, now).await;
@@ -411,7 +420,7 @@ async fn admit(
         }
     }
     for key in drained {
-        fill(pooled.state, admission, Some(key)).await?;
+        fill(run, pooled.state, admission, Some(key)).await?;
     }
     Ok(drawn)
 }

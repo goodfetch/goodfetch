@@ -116,11 +116,18 @@ async fn offer_due(state: &mut RunState, gate: &mut DomainQueues) {
 
 async fn lease(state: &mut RunState, gate: &mut DomainQueues, clock: &Clock) -> Option<Leased> {
     let next = gate.admit(clock.now())?;
-    state
-        .leasable(vec![(next.id, next.key)])
+    let leased = state
+        .leasable(vec![(next.id, next.key.clone())])
         .await
         .unwrap()
-        .pop()
+        .pop();
+    if next.drained {
+        state
+            .refill_revisits(&next.key, NOW, |item| gate.enqueue(item))
+            .await
+            .unwrap();
+    }
+    leased
 }
 
 /// Covers: `setting:crawl.revisit.order`
@@ -160,17 +167,20 @@ fn a_revisit_outside_a_full_domain_queue_returns_after_drain(
 fn a_higher_priority_revisit_displaces_a_page_for_one_turn() {
     with_queue(0, async |state, writer, gate, clock| {
         offer_due(state, gate).await;
-        writer
+        let earlier = writer
             .write(|db| {
                 db.prepare_cached(
                     "UPDATE work_items SET status='succeeded', attempts=1, lease_epoch=1
                  WHERE id='first'",
                 )?
                 .execute([])?;
-                revisit::upsert(db, &due("first"))
+                revisit::upsert(db, &due("first"))?;
+                revisit::get(db, "first")
             })
             .await
+            .unwrap()
             .unwrap();
+        state.bring_revisit_forward(earlier, 0);
 
         offer_due(state, gate).await;
         let first = lease(state, gate, clock).await.unwrap();

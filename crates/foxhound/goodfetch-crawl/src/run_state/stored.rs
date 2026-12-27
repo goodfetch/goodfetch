@@ -38,7 +38,7 @@ use goodfetch_engine::run_state::{
 };
 use goodfetch_engine::runs::CompletenessReason;
 use goodfetch_fetch_tier::ChainHop;
-use goodfetch_frontier::revisit::{self, DueEntry};
+use goodfetch_frontier::revisit::{self, DueKey, DueWindow};
 use goodfetch_frontier::{Lookup, SharedBudget, queue_position};
 use goodfetch_protocol::foxhound::batch::InputPosition;
 use goodfetch_protocol::foxhound::crawl::Seed;
@@ -1215,28 +1215,26 @@ impl Stored {
             .await?)
     }
 
-    /// Reads up to `limit` due revisit entries from the run file's covering
-    /// index `revisits_due` on a reader, counting one `F3.revisits_due_window_reads`
-    /// per fill (ADR 0139, ADR 0140).
+    /// One checkout per bounded schedule window after a spill (ADR 0139).
     pub(super) async fn revisit_due_window(
         &self,
         domain_key: Option<String>,
+        from: DueKey,
         now_ms: u64,
-        limit: usize,
-    ) -> Result<Vec<DueEntry>, StateError> {
+    ) -> Result<DueWindow, StateError> {
         self.work.count(Row::RevisitsDueWindowReads);
         Ok(self
             .writer
             .read(move |connection| {
-                revisit::due_window(connection, domain_key.as_deref(), now_ms, limit)
+                revisit::due_window(
+                    connection,
+                    domain_key.as_deref(),
+                    &from,
+                    now_ms,
+                    revisit::DUE_WINDOW_LIMIT,
+                )
             })
             .await?)
-    }
-
-    /// Reads the earliest `next_visit_at` from the run file's `revisits_next_due`
-    /// index on a reader (used when revisit state spilled from memory).
-    pub(super) async fn revisit_earliest_due(&self) -> Result<Option<u64>, StateError> {
-        Ok(self.writer.read(revisit::earliest_due).await?)
     }
 
     /// Queues a charged claim job on `charging` for `count` leased work items;

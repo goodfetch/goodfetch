@@ -10,10 +10,11 @@
 //! a covering index. Only a Continuous crawl writes rows here; a batch crawl
 //! writes nothing and runs no query against it.
 
+mod due;
+
 use std::collections::BTreeMap;
 use std::time::{Duration, UNIX_EPOCH};
 
-use goodfetch_engine::admission::Waiting;
 use goodfetch_engine::retry_after::{self, RetryAfter};
 use goodfetch_engine::run_state::RunStateTables;
 use goodfetch_engine::sqlite_store::has_table;
@@ -22,11 +23,7 @@ use goodfetch_protocol::foxhound::report::{DomainFreshness, FreshnessReport};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
 use crate::queue_position::{QueuePosition, queue_columns};
-use crate::queues::LANE_REVISIT;
-
-/// Default bounded window of due revisit rows read per domain queue fill
-/// when revisit state is read from the run file (ADR 0139).
-pub const DUE_WINDOW_LIMIT: usize = 64;
+pub use due::{DUE_WINDOW_LIMIT, DueEntry, DueKey, DueWindow, due_window, earliest_due};
 
 /// The `revisits` table and its covering due-order indexes in every run file
 /// (ADR 0139). Only a Continuous crawl writes rows into it.
@@ -508,41 +505,6 @@ pub struct ScheduledRevisit {
     pub position: QueuePosition,
 }
 
-impl ScheduledRevisit {
-    /// The queue entry for a scheduled visit. Gone URLs have no due time.
-    #[must_use]
-    pub fn due_entry(&self, now_ms: u64) -> Option<DueEntry> {
-        Some(DueEntry {
-            next_visit_at: self.row.next_visit_at.filter(|&due| due <= now_ms)?,
-            work_item: self.row.work_item.clone(),
-            domain_key: self.row.domain_key.clone(),
-            position: self.position,
-        })
-    }
-}
-
-/// A due revisit and its place in its domain's queue.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DueEntry {
-    /// Work item ID.
-    pub work_item: String,
-    /// Domain key.
-    pub domain_key: String,
-    /// Scheduled due timestamp in milliseconds since Unix epoch.
-    pub next_visit_at: u64,
-    /// Where this work item waits within its domain.
-    pub position: QueuePosition,
-}
-
-impl DueEntry {
-    /// A due source competes with new sources. A returning page competes with other revisits.
-    #[must_use]
-    pub fn into_waiting(self) -> Waiting {
-        self.position
-            .waiting(self.work_item, self.domain_key, LANE_REVISIT)
-    }
-}
-
 /// Inserts or updates a URL's revisit row in `connection` inside the caller's
 /// active transaction (0 extra transactions, prepared statement cached).
 ///
@@ -713,74 +675,6 @@ pub fn at_min_floor(connection: &Connection) -> rusqlite::Result<Vec<String>> {
     )?;
     let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
     rows.collect()
-}
-
-// Limit the covering-index read before looking up queue positions. The outer
-// order keeps ties deterministic independently of the join plan.
-const DUE_FOR_DOMAIN: &str = concat!(
-    "SELECT d.work_item, d.domain_key, d.next_visit_at, ",
-    queue_columns!(),
-    " FROM (
-         SELECT work_item, domain_key, next_visit_at FROM revisits
-         WHERE domain_key = ?1 AND next_visit_at IS NOT NULL AND next_visit_at <= ?2
-         ORDER BY next_visit_at, work_item LIMIT ?3
-     ) d JOIN work_items w ON w.id = d.work_item
-     ORDER BY d.next_visit_at, d.work_item"
-);
-
-const DUE_GLOBALLY: &str = concat!(
-    "SELECT d.work_item, d.domain_key, d.next_visit_at, ",
-    queue_columns!(),
-    " FROM (
-         SELECT work_item, domain_key, next_visit_at FROM revisits
-         WHERE next_visit_at IS NOT NULL AND next_visit_at <= ?1
-         ORDER BY next_visit_at, domain_key, work_item LIMIT ?2
-     ) d JOIN work_items w ON w.id = d.work_item
-     ORDER BY d.next_visit_at, d.domain_key, d.work_item"
-);
-
-/// Reads up to `limit` due revisit entries for `domain_key` (or globally when
-/// `None`) whose `next_visit_at <= now_ms`, through the covering index.
-///
-/// # Errors
-///
-/// Returns SQLite errors from reading the index.
-pub fn due_window(
-    connection: &Connection,
-    domain_key: Option<&str>,
-    now_ms: u64,
-    limit: usize,
-) -> rusqlite::Result<Vec<DueEntry>> {
-    let now = u64_to_i64(now_ms);
-    let cap = i64::try_from(limit).unwrap_or(i64::MAX);
-    if let Some(domain) = domain_key {
-        let mut statement = connection.prepare_cached(DUE_FOR_DOMAIN)?;
-        let rows = statement.query_map(params![domain, now, cap], decode_due)?;
-        rows.collect()
-    } else {
-        let mut statement = connection.prepare_cached(DUE_GLOBALLY)?;
-        let rows = statement.query_map(params![now, cap], decode_due)?;
-        rows.collect()
-    }
-}
-
-/// Returns the earliest `next_visit_at` across all scheduled revisits in
-/// `connection`, using the `revisits_next_due` index, or `None` if none is
-/// scheduled.
-///
-/// # Errors
-///
-/// Returns SQLite errors from reading the index.
-pub fn earliest_due(connection: &Connection) -> rusqlite::Result<Option<u64>> {
-    let mut statement = connection.prepare_cached(
-        "SELECT next_visit_at FROM revisits
-         WHERE next_visit_at IS NOT NULL
-         ORDER BY next_visit_at ASC
-         LIMIT 1",
-    )?;
-    statement
-        .query_row([], |row| Ok(i64_to_u64(row.get::<_, i64>(0)?)))
-        .optional()
 }
 
 /// Counts failed work items that have NEVER been visited (`visits == 0` or no
@@ -963,15 +857,6 @@ fn decode_scheduled(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledRevisi
     Ok(ScheduledRevisit {
         row: decode_row(row)?,
         position: QueuePosition::read(row, 16)?,
-    })
-}
-
-fn decode_due(row: &rusqlite::Row<'_>) -> rusqlite::Result<DueEntry> {
-    Ok(DueEntry {
-        work_item: row.get(0)?,
-        domain_key: row.get(1)?,
-        next_visit_at: i64_to_u64(row.get::<_, i64>(2)?),
-        position: QueuePosition::read(row, 3)?,
     })
 }
 

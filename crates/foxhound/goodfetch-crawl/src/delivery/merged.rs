@@ -45,7 +45,7 @@ pub(super) async fn merged(
     state.changed(changed);
     show_counted(run, state, in_flight, []).await;
     for key in keys {
-        if let Err(error) = fill(state, admission, Some(key)).await {
+        if let Err(error) = fill(run, state, admission, Some(key)).await {
             tracing::warn!(%error, run_id = %run.identity().id(), "a queue a learned rule thinned was not filled again");
         }
     }

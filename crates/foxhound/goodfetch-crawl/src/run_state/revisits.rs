@@ -16,9 +16,12 @@ use std::sync::Arc;
 use goodfetch_engine::admission::{Placement, Waiting};
 use goodfetch_frontier::SharedBudget;
 use goodfetch_frontier::queue_position::QueuePosition;
-use goodfetch_frontier::revisit::{self, DueEntry, RevisitRow, ScheduledRevisit};
+use goodfetch_frontier::revisit::{
+    self, DUE_WINDOW_LIMIT, DueKey, DueWindow, RevisitRow, ScheduledRevisit,
+};
 use rusqlite::Connection;
 
+use super::{RunState, StateError};
 use crate::work_items::{CountedAs, Leased};
 
 /// Estimated bytes held in memory for one cached revisit entry.
@@ -63,6 +66,11 @@ pub(super) struct RevisitTracker {
     /// What a spill leaves behind. Budget checks must stay independent
     /// of the number of visits in the open batch.
     unwritten_bytes: u64,
+    /// First schedule date not offered to the gate. An empty schedule
+    /// stays asleep until a visit, a site hint or a push supplies a date.
+    next_due: Option<u64>,
+    /// Keys with eligible work beyond their gate's resident prefixes.
+    outside: HashSet<String>,
     /// Only accepted or leased revisits are excluded from due windows.
     active: HashMap<String, ActiveRevisit>,
     /// Domains for which `revisit_domain_behind` has already been warned once.
@@ -137,40 +145,36 @@ impl WholeRevisits {
         self.within(beside)
     }
 
-    fn earliest_due(&self, active: &HashMap<String, ActiveRevisit>) -> Option<u64> {
-        self.due_global
-            .iter()
-            .find(|(_, _, id)| !active.contains_key(id))
-            .map(|(due, _, _)| *due)
-    }
-
-    fn due_window(
-        &self,
-        domain_key: Option<&str>,
-        now_ms: u64,
-        limit: usize,
-        active: &HashMap<String, ActiveRevisit>,
-    ) -> Vec<DueEntry> {
-        match domain_key {
-            Some(domain) => self
-                .due_by_domain
-                .get(domain)
-                .into_iter()
-                .flat_map(|set| set.iter())
-                .take_while(|(due, _)| *due <= now_ms)
-                .filter(|(_, id)| !active.contains_key(id))
-                .take(limit)
-                .filter_map(|(_, id)| self.rows.get(id)?.scheduled.due_entry(now_ms))
-                .collect(),
-            None => self
-                .due_global
-                .iter()
-                .take_while(|(due, _, _)| *due <= now_ms)
-                .filter(|(_, _, id)| !active.contains_key(id))
-                .take(limit)
-                .filter_map(|(_, _, id)| self.rows.get(id)?.scheduled.due_entry(now_ms))
-                .collect(),
+    fn due_window(&self, domain: Option<&str>, from: DueKey, now_ms: u64) -> DueWindow {
+        let mut window = DueWindow::default();
+        let mut add = |due: u64, domain: &str, id: &str| {
+            if due > now_ms || window.entries.len() == DUE_WINDOW_LIMIT {
+                window.next = Some((due, domain.to_owned(), id.to_owned()));
+                return false;
+            }
+            if let Some(visit) = self.rows.get(id)
+                && let Some(entry) = visit.scheduled.due_entry(now_ms)
+            {
+                window.entries.push(entry);
+            }
+            true
+        };
+        if let Some(domain) = domain {
+            if let Some(set) = self.due_by_domain.get(domain) {
+                for (due, id) in set.range((from.0, from.2)..) {
+                    if !add(*due, domain, id) {
+                        break;
+                    }
+                }
+            }
+        } else {
+            for (due, key, id) in self.due_global.range(from..) {
+                if !add(*due, key, id) {
+                    break;
+                }
+            }
         }
+        window
     }
 }
 
@@ -238,14 +242,11 @@ impl RevisitTracker {
             whole: opened.whole,
             unwritten: BTreeMap::new(),
             unwritten_bytes: 0,
+            next_due: opened.enabled.then_some(0),
+            outside: HashSet::new(),
             active: HashMap::new(),
             behind_domains: HashSet::new(),
         }
-    }
-
-    /// Whether Continuous crawl revisit tracking is active.
-    pub(super) const fn enabled(&self) -> bool {
-        self.enabled
     }
 
     /// Drops unwritten-batch overlay entries that readers can now see.
@@ -339,83 +340,66 @@ impl RevisitTracker {
         self.whole.is_some()
     }
 
-    /// Earliest due timestamp in memory (when `whole` is `Some`), or overlay
-    /// minimum merged with a reader's `from_disk` when spilled.
-    pub(super) fn earliest_due_in_memory(&self) -> Option<u64> {
-        self.whole.as_ref()?.earliest_due(&self.active)
-    }
-
-    /// Merges a reader's earliest due timestamp with the unwritten overlay.
-    pub(super) fn merge_earliest_due(&self, from_disk: Option<u64>) -> Option<u64> {
-        let overlay = self
-            .unwritten
-            .iter()
-            .filter(|(id, _)| !self.active.contains_key(*id))
-            .filter_map(|(_, (visit, _))| visit.scheduled.row.next_visit_at)
-            .min();
-        match (from_disk, overlay) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
-    }
-
-    /// Due window from in-memory schedule (0 SQL reads).
-    pub(super) fn due_window_in_memory(
-        &self,
-        domain_key: Option<&str>,
+    /// A committed row cannot compete with the same ID's newer date. Offer
+    /// changes in the open batch once, independently of the number of reads.
+    fn offer_unwritten(
+        &mut self,
+        domain: Option<&str>,
+        first: u64,
         now_ms: u64,
-        limit: usize,
-    ) -> Vec<DueEntry> {
-        self.whole.as_ref().map_or_else(Vec::new, |whole| {
-            whole.due_window(domain_key, now_ms, limit, &self.active)
-        })
-    }
-
-    /// Merges a reader's due window with the unwritten overlay and excludes
-    /// active/in-flight revisits.
-    pub(super) fn merge_due_window(
-        &self,
-        mut from_disk: Vec<DueEntry>,
-        domain_key: Option<&str>,
-        now_ms: u64,
-        limit: usize,
-    ) -> Vec<DueEntry> {
-        from_disk.retain(|entry| {
-            !self.active.contains_key(&entry.work_item)
-                && !self.unwritten.contains_key(&entry.work_item)
-        });
-        for (id, (visit, _)) in &self.unwritten {
+        mut next: Option<u64>,
+        mut place: impl FnMut(Waiting) -> Placement,
+    ) -> Option<u64> {
+        let mut due = Vec::new();
+        for (visit, _) in self.unwritten.values() {
             let scheduled = &visit.scheduled;
-            if !self.active.contains_key(id)
-                && domain_key.is_none_or(|key| scheduled.row.domain_key == key)
-                && let Some(entry) = scheduled.due_entry(now_ms)
-            {
-                from_disk.push(entry);
+            if domain.is_some_and(|key| scheduled.row.domain_key != key) {
+                continue;
+            }
+            if let Some(at) = scheduled.row.next_visit_at.filter(|&at| at >= first) {
+                if at > now_ms {
+                    next = Some(next.map_or(at, |date| date.min(at)));
+                } else if let Some(entry) = scheduled.due_entry(now_ms) {
+                    due.push(entry);
+                }
             }
         }
-        from_disk.sort_by(|a, b| {
-            a.next_visit_at
-                .cmp(&b.next_visit_at)
-                .then_with(|| a.work_item.cmp(&b.work_item))
+        due.sort_unstable_by(|a, b| {
+            (a.next_visit_at, &a.domain_key, &a.work_item).cmp(&(
+                b.next_visit_at,
+                &b.domain_key,
+                &b.work_item,
+            ))
         });
-        from_disk.truncate(limit);
-        from_disk
+        for entry in due {
+            self.queue_due(entry.into_waiting(), &mut place);
+        }
+        next
     }
 
     /// First visits, retries and later revisits can all displace a revisit.
     pub(super) fn enqueued(&mut self, placement: Placement) {
-        if let Placement::Displaced(id) = placement {
-            self.dequeue(&id);
+        if let Placement::Displaced(id) = placement
+            && let Some(ActiveRevisit::Queued(key)) = self.active.remove(&id)
+        {
+            self.outside.insert(key);
         }
     }
 
-    pub(super) fn queue_due(&mut self, waiting: Waiting, place: impl FnOnce(Waiting) -> Placement) {
+    fn queue_due(&mut self, waiting: Waiting, place: impl FnOnce(Waiting) -> Placement) {
+        if self.active.contains_key(&waiting.id) {
+            return;
+        }
         let id = waiting.id.clone();
         let key = waiting.key.clone();
-        let placement = place(waiting);
-        if placement != Placement::Declined {
-            self.enqueued(placement);
-            self.active.insert(id, ActiveRevisit::Queued(key));
+        match place(waiting) {
+            Placement::Declined => {
+                self.outside.insert(key);
+            }
+            accepted => {
+                self.enqueued(accepted);
+                self.active.insert(id, ActiveRevisit::Queued(key));
+            }
         }
     }
 
@@ -454,6 +438,11 @@ impl RevisitTracker {
         self.active.insert(id, ActiveRevisit::InFlight);
     }
 
+    /// The work item changed between admission and the lease read.
+    pub(super) fn recheck(&mut self) {
+        self.next_due = Some(0);
+    }
+
     pub(super) fn cached_lease(&self, id: &str) -> Option<Leased> {
         let visit = self.visit(id)?;
         let mut lease = visit.next.as_deref()?.clone();
@@ -473,6 +462,7 @@ impl RevisitTracker {
     }
 
     pub(super) fn remove_domain(&mut self, domain_key: &str) {
+        self.outside.remove(domain_key);
         self.active
             .retain(|_, active| !matches!(active, ActiveRevisit::Queued(key) if key == domain_key));
     }
@@ -494,6 +484,9 @@ impl RevisitTracker {
     }
 
     fn update(&mut self, visit: Visit, committed: u64, beside: impl FnOnce() -> u64) {
+        if let Some(due) = visit.scheduled.row.next_visit_at {
+            self.next_due = Some(self.next_due.map_or(due, |next| next.min(due)));
+        }
         if let Some(whole) = &mut self.whole
             && !whole.insert(visit.clone(), beside())
         {
@@ -523,5 +516,77 @@ impl RevisitTracker {
             }
             self.active.remove(id);
         }
+    }
+}
+
+impl RunState {
+    /// Give every newly eligible candidate a chance before a domain takes a
+    /// turn. The time index bounds each read, the gate bounds each queue.
+    pub(crate) async fn enqueue_due_revisits(
+        &mut self,
+        now_ms: u64,
+        place: impl FnMut(Waiting) -> Placement,
+    ) -> Result<(), StateError> {
+        if let Some(first) = self.revisits.next_due.filter(|&due| due <= now_ms) {
+            self.revisits.next_due = self.offer_revisits(None, first, now_ms, place).await?;
+        }
+        Ok(())
+    }
+
+    /// Reconsider a displaced tail only when its key needs a refill.
+    pub(crate) async fn refill_revisits(
+        &mut self,
+        key: &str,
+        now_ms: u64,
+        place: impl FnMut(Waiting) -> Placement,
+    ) -> Result<(), StateError> {
+        if self.revisits.outside.remove(key) {
+            self.offer_revisits(Some(key), 0, now_ms, place).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn offer_revisits(
+        &mut self,
+        domain: Option<&str>,
+        first: u64,
+        now_ms: u64,
+        mut place: impl FnMut(Waiting) -> Placement,
+    ) -> Result<Option<u64>, StateError> {
+        self.revisits.seen(self.stored.commits());
+        let _ = self.revisits.holds_whole(|| self.stored.frontier_bytes());
+        let mut from = (first, String::new(), String::new());
+        let next = loop {
+            let window = if let Some(whole) = &self.revisits.whole {
+                whole.due_window(domain, from, now_ms)
+            } else {
+                self.stored
+                    .revisit_due_window(domain.map(str::to_owned), from, now_ms)
+                    .await?
+            };
+            for entry in window.entries {
+                if self.revisits.whole.is_some()
+                    || !self.revisits.unwritten.contains_key(&entry.work_item)
+                {
+                    self.revisits.queue_due(entry.into_waiting(), &mut place);
+                }
+            }
+            match window.next {
+                Some(cursor) if cursor.0 <= now_ms => from = cursor,
+                wake => break wake.map(|(due, _, _)| due),
+            }
+        };
+        if self.revisits.whole.is_some() {
+            Ok(next)
+        } else {
+            Ok(self
+                .revisits
+                .offer_unwritten(domain, first, now_ms, next, place))
+        }
+    }
+
+    /// First schedule date the gate has not yet considered, also after a spill.
+    pub(crate) fn next_revisit_due_at(&self) -> Option<u64> {
+        self.revisits.next_due
     }
 }

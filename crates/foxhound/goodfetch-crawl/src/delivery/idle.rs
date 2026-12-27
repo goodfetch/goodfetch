@@ -249,29 +249,13 @@ async fn wait_kept_alive(args: DrainedArgs<'_>, continuous: bool) -> Waited {
     if let Err(error) = args.delivery.state.seal().await {
         tracing::warn!(%error, run_id = %args.run.identity().id(), "the open batch was not sealed");
     }
-    let next_due = if continuous {
-        match args.delivery.state.next_revisit_due_at().await {
-            Ok(Some(due_ms)) => {
-                let now_ms = wall_ms(args.run.identity());
-                if due_ms <= now_ms {
-                    return Waited::Again;
-                }
-                let wall = std::time::UNIX_EPOCH + Duration::from_millis(due_ms);
-                let instant = due_instant(args.run, args.run.identity().clock().now(), due_ms);
-                Some((wall, instant))
-            }
-            Ok(None) => None,
-            Err(error) => {
-                tracing::error!(%error, run_id = %args.run.identity().id(), "the crawl's revisit schedule could not be read");
-                end(
-                    args.run,
-                    args.delivery.admission,
-                    failed(args.run.identity(), &error),
-                )
-                .await;
-                return Waited::Ended;
-            }
+    let next_due = if continuous && let Some(due_ms) = args.delivery.state.next_revisit_due_at() {
+        if due_ms <= wall_ms(args.run.identity()) {
+            return Waited::Again;
         }
+        let wall = std::time::UNIX_EPOCH + Duration::from_millis(due_ms);
+        let instant = due_instant(args.run, args.run.identity().clock().now(), due_ms);
+        Some((wall, instant))
     } else {
         None
     };
@@ -424,7 +408,7 @@ async fn when_idle(
     if state.key_unkeyed(admission, Unkeyed::Running).await? {
         state.spill();
     }
-    fill(state, admission, None).await?;
+    fill(run, state, admission, None).await?;
     if continuous && !run.is_let_finish() {
         enqueue_due_revisits(run, admission, state).await?;
     }

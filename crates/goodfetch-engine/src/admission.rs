@@ -917,6 +917,12 @@ impl Admission {
         self.gate.remove_key(key);
     }
 
+    /// Requests still competing for a turn after a queue needs a refill.
+    #[must_use]
+    pub fn waiting_under(&self, key: &str) -> usize {
+        self.gate.waiting_under(key)
+    }
+
     /// Number of currently in-flight requests for `key` tracked by the gate.
     #[must_use]
     pub fn in_flight(&self, key: &str) -> usize {

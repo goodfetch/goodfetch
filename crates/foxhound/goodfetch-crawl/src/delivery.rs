@@ -767,15 +767,24 @@ async fn warn_rotated(run: &CrawlRun, rotated: Rotated) {
     }
 }
 
-/// Fills the queue of `key`, or of every key when `None`, from the pending
-/// work items `state` reads, at most its bound.
+/// Put back pending requests and any displaced visits for the same key.
 async fn fill(
+    run: &CrawlRun,
     state: &mut RunState,
     admission: &mut Admission,
     key: Option<String>,
 ) -> Result<(), StateError> {
-    for waiting in state.waiting(key, admission.bound()).await? {
+    for waiting in state.waiting(key.clone(), admission.bound()).await? {
         state.enqueued(admission.enqueue(waiting));
+    }
+    if let Some(key) = key
+        && !run.is_let_finish()
+    {
+        state
+            .refill_revisits(&key, wall_ms(run.identity()), |item| {
+                admission.enqueue(item)
+            })
+            .await?;
     }
     Ok(())
 }

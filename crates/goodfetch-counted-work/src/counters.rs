@@ -196,12 +196,6 @@ impl CountedWork {
         })
     }
 
-    /// How many selectors the engine's cache keeps, at most [`crate::compiled::CAPACITY`].
-    #[cfg(test)]
-    pub(super) fn kept(&self) -> u64 {
-        self.0.compiled.selectors()
-    }
-
     /// `pattern` compiled, counted on `row`: the one function a regular
     /// expression compiles through (ADR 0140).
     ///

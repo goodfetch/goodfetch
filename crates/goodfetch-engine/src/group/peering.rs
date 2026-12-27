@@ -1980,11 +1980,7 @@ pub(super) use leaving::ask_to_leave;
 pub use limits::{TOKEN_CHECK_CACHE_MAX_TTL, TokenCheckCache};
 pub use run_index::reindex_to_lead;
 use wire::ask_lead;
-#[cfg(test)]
-use wire::ask_peer;
 pub(super) use wire::{Asking, ask_to_join};
-#[cfg(test)]
-use wire::{ask, connect_peer_tls};
 
 #[cfg(test)]
 mod loopback;

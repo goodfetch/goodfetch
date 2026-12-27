@@ -153,9 +153,6 @@ pub(crate) fn validate_handshake(
 
 mod table;
 
-#[cfg(test)]
-pub(crate) use table::shared_host_url_allowed;
-
 /// Classifies a CDP command sent by a lent library according to ADR 0089's
 /// data-driven command table (`lending/command_table.json`, fail closed at
 /// browser level).

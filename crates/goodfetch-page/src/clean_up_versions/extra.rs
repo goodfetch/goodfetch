@@ -489,6 +489,10 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tokio::test builds a test runtime for the async unit test"
+    )]
     async fn project_extra_from_model_or_exposed_daemon_downgrades_to_page_reachable() {
         let from_model = fetch_project_extra_with_operator_client_cert(
             SettingsLayer::ProjectConfiguration,

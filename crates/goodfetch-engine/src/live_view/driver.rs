@@ -205,20 +205,9 @@ struct Showing {
 }
 
 impl LiveView {
-    /// The Live view of `sessions`, its feeds tasks of an owner under
-    /// `owner`, whose panic ends what they feed and not the engine
-    /// (ADR 0148).
-    #[cfg(test)]
-    pub(crate) fn new(
-        sessions: Arc<[Arc<dyn WatchedSessions>]>,
-        owner: &TaskOwner,
-        clock: Clock,
-    ) -> Self {
-        Self::with_settings(sessions, owner, clock, None)
-    }
-
-    /// As [`LiveView::new`], deriving capture start/stop timeouts from
-    /// `settings` (`timeout.launch`, ADR 0059).
+    /// The Live view of `sessions`, its feeds tasks of an owner under `owner`,
+    /// whose panic ends what they feed and not the engine (ADR 0148), deriving
+    /// capture start/stop timeouts from `settings` (`timeout.launch`, ADR 0059).
     pub(crate) fn with_settings(
         sessions: Arc<[Arc<dyn WatchedSessions>]>,
         owner: &TaskOwner,
@@ -694,13 +683,4 @@ impl Drop for Viewing {
             true
         });
     }
-}
-
-/// The Session `watched` would be, for the tests that name none.
-#[cfg(test)]
-pub(super) fn watched(
-    tabs: watch::Receiver<Vec<PageId>>,
-    sources: Vec<Box<dyn FrameSource>>,
-) -> super::WatchedSession {
-    super::WatchedSession { tabs, sources }
 }

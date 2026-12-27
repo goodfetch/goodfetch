@@ -16,7 +16,8 @@ use goodfetch_test_support::real_time_runtime;
 use tracing_subscriber::layer::SubscriberExt as _;
 
 use super::super::loopback::{clock_at, closed_address, identity, lead, now};
-use super::super::{PeerServices, Peering, ask_peer};
+use super::super::wire::ask_peer;
+use super::super::{PeerServices, Peering};
 use crate::group::CERTIFICATE_LIFETIME;
 use crate::group::identity::KeptIdentity;
 use crate::group::store;
@@ -491,10 +492,10 @@ fn a_peer_link_lead_epoch_message_raises_epoch_durably() {
 
         // Open one link, say hello at 1, then send group.lead_epoch at 5.
         let mut stream =
-            super::super::connect_peer_tls(&lead.kept, "worker", &worker.peer_address, clock)
+            super::super::wire::connect_peer_tls(&lead.kept, "worker", &worker.peer_address, clock)
                 .await
                 .unwrap();
-        let _: PeerHelloResult = super::super::ask(
+        let _: PeerHelloResult = super::super::wire::ask(
             &mut stream,
             &worker.peer_address,
             HELLO,
@@ -507,7 +508,7 @@ fn a_peer_link_lead_epoch_message_raises_epoch_durably() {
         )
         .await
         .unwrap();
-        let raised: LeadEpochResult = super::super::ask(
+        let raised: LeadEpochResult = super::super::wire::ask(
             &mut stream,
             &worker.peer_address,
             LEAD_EPOCH,

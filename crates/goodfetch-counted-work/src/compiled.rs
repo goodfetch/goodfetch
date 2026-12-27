@@ -82,16 +82,6 @@ impl<V: Clone + Send + Sync + 'static> Part<V> {
     pub(crate) fn count(&self) -> Option<u64> {
         self.cache.get().map(moka::sync::Cache::entry_count)
     }
-
-    /// How many it keeps now, its evictions done; none before its first
-    /// text.
-    #[cfg(test)]
-    fn len(&self) -> u64 {
-        self.cache.get().map_or(0, |cache| {
-            cache.run_pending_tasks();
-            cache.entry_count()
-        })
-    }
 }
 
 /// The engine's bounded cache of compiled selectors, regular expressions,
@@ -178,11 +168,5 @@ impl Compiled {
             .map(|built| {
                 Arc::downcast(built).expect("invariant: a value is kept under its own type's name")
             })
-    }
-
-    /// How many selectors it keeps now, its evictions done.
-    #[cfg(test)]
-    pub(crate) fn selectors(&self) -> u64 {
-        self.selectors.len()
     }
 }

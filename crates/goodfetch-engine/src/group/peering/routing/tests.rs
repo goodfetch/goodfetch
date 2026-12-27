@@ -701,10 +701,11 @@ fn events_and_live_view_redirect_when_advertised_and_forward_otherwise() {
 
         let session_redirect = SessionId("s-redirect".to_owned());
         let lv_owner_b = TaskOwner::root(BlockingPolicy::Inline);
-        let lv_b = LiveView::new(
+        let lv_b = LiveView::with_settings(
             Arc::from([StubSessions::with(session_redirect.clone()) as Arc<dyn WatchedSessions>]),
             &lv_owner_b,
             clock,
+            None,
         );
         let member_b = spawn_member(
             &lead,
@@ -719,10 +720,11 @@ fn events_and_live_view_redirect_when_advertised_and_forward_otherwise() {
 
         let session_relay = SessionId("s-relay".to_owned());
         let lv_owner_c = TaskOwner::root(BlockingPolicy::Inline);
-        let lv_c = LiveView::new(
+        let lv_c = LiveView::with_settings(
             Arc::from([StubSessions::with(session_relay.clone()) as Arc<dyn WatchedSessions>]),
             &lv_owner_c,
             clock,
+            None,
         );
         let events_work_c = CountedWork::default();
         let events_owner_c = TaskOwner::root(BlockingPolicy::Inline);

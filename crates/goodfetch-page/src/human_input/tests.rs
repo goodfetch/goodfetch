@@ -14,11 +14,18 @@ use proptest::prelude::*;
 use rstest::rstest;
 use serde_json::json;
 
-use super::recordings::{CURSORY_FILE, cursory_pin, replacement_path};
+use super::recordings::{CURSORY_FILE, RecordingsError, cursory_pin, replacement_path};
 use super::{
     EVENTS_PER_GESTURE, HumanInput, InputStyle, KeyKind, KeyboardLayout, Keystroke, Point,
-    Recordings, RecordingsError, ScrollStyle, Shapes, TREMOR_RADIUS, Viewport,
+    Recordings, ScrollStyle, Shapes, TREMOR_RADIUS, Viewport,
 };
+
+impl HumanInput {
+    /// Where the pointer is, once a path moved it.
+    fn at(&self) -> Option<Point> {
+        self.at
+    }
+}
 
 fn default_input(seed: u64, recorded: bool) -> HumanInput {
     HumanInput::with_style(

@@ -98,11 +98,6 @@ impl Pending {
         PageDriver::service_worker(&browser, attached)
     }
 
-    #[cfg(test)]
-    fn recorded_browser_ids(&self) -> Vec<BrowserId> {
-        lock(&self.worker_browsers).keys().copied().collect()
-    }
-
     /// Whether any navigation is pending.
     pub(super) fn any(&self) -> bool {
         self.pages()
@@ -231,6 +226,12 @@ mod tests {
 
     use super::*;
     use crate::cdp::driver::replay;
+
+    impl Pending {
+        fn recorded_browser_ids(&self) -> Vec<BrowserId> {
+            lock(&self.worker_browsers).keys().copied().collect()
+        }
+    }
 
     fn attached_worker(browser_id: BrowserId, session: &str) -> AttachedTarget {
         AttachedTarget::played(

@@ -2,6 +2,10 @@
 //! once, so a large command the engine writes and a large message the
 //! browser sends cross without either waiting on the other, and it ends at
 //! the Run's stop whatever it was writing.
+#![expect(
+    clippy::disallowed_types,
+    reason = "loopback test binds a local TcpListener"
+)]
 
 use std::collections::BTreeMap;
 use std::time::Duration;

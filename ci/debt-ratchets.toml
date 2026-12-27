@@ -41,10 +41,8 @@ goodfetch-session-pool = 1
 goodfetch-sink = 6
 
 [non_module_cfg_test_items]
-goodfetch-counted-work = 4
 goodfetch-crawl = 6
-goodfetch-engine = 16
+goodfetch-engine = 7
 goodfetch-fetch-tier = 7
 goodfetch-frontier = 1
-goodfetch-page = 19
-goodfetch-proving-ground = 1
+goodfetch-page = 10

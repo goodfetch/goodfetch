@@ -450,7 +450,7 @@ fn the_challenge_ladder_table_matches_state_and_event_with_no_wildcard() {
 #[test]
 fn headful_human_channel_excludes_linux_headless_xvfb() {
     use crate::cdp::launch::Window;
-    use crate::sessions::is_visible_headful;
+    use crate::sessions::session_pages::is_visible_headful;
 
     assert!(!is_visible_headful(false, Window::Headless, false, true));
     assert!(!is_visible_headful(false, Window::Headful, true, false));

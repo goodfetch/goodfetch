@@ -356,12 +356,6 @@ pub(crate) struct RawMark {
 }
 
 impl RawMark {
-    /// The mark of a raw call whose line is `line`, if it has one.
-    #[cfg(test)]
-    pub(crate) fn new(line: Option<Arc<RawCallLine>>) -> Self {
-        Self { line, meta: None }
-    }
-
     /// The mark of a raw call with its operation and arrival timestamp.
     pub(crate) fn with_meta(
         line: Option<Arc<RawCallLine>>,

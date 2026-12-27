@@ -108,14 +108,17 @@ fn source_maps_browser_names_to_presented_browser() {
         domains: Vec::new(),
     };
     assert_eq!(
-        PresentedBrowser::of_source(Some(&brave)),
+        PresentedBrowser::of_source_and_saved(Some(&brave), None),
         PresentedBrowser::Brave
     );
     assert_eq!(
-        PresentedBrowser::of_source(Some(&chrome)),
+        PresentedBrowser::of_source_and_saved(Some(&chrome), None),
         PresentedBrowser::Chrome
     );
-    assert_eq!(PresentedBrowser::of_source(None), PresentedBrowser::Chrome);
+    assert_eq!(
+        PresentedBrowser::of_source_and_saved(None, None),
+        PresentedBrowser::Chrome
+    );
 }
 
 #[test]

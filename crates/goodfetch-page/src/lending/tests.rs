@@ -8,10 +8,8 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::http::StatusCode;
 
-use super::{
-    CommandDecision, classify_command, refused_history_entry, shared_host_url_allowed,
-    validate_handshake,
-};
+use super::table::shared_host_url_allowed;
+use super::{CommandDecision, classify_command, refused_history_entry, validate_handshake};
 
 fn loopback() -> Authorities {
     Authorities::loopback(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 43210))

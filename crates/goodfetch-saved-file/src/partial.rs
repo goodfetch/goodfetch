@@ -211,6 +211,10 @@ fn is_unsupported_dir_sync(error: &io::Error) -> bool {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous unit tests inspect temporary saved-file fixtures"
+)]
 mod tests {
     use rstest::rstest;
 

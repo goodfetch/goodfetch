@@ -127,12 +127,6 @@ impl<V, const LIMIT: usize> BoundedBytes<V, LIMIT> {
         self.order.clear();
         self.bytes = 0;
     }
-
-    /// Current total byte weight stored.
-    #[cfg(test)]
-    pub(super) fn total_bytes(&self) -> usize {
-        self.bytes
-    }
 }
 
 impl<V, const LIMIT: usize> Default for BoundedBytes<V, LIMIT> {
@@ -147,6 +141,13 @@ impl<V, const LIMIT: usize> Default for BoundedBytes<V, LIMIT> {
 #[cfg(test)]
 mod tests {
     use super::{BoundedBytes, Latest};
+
+    impl<V, const LIMIT: usize> BoundedBytes<V, LIMIT> {
+        /// Current total byte weight stored.
+        fn total_bytes(&self) -> usize {
+            self.bytes
+        }
+    }
 
     /// Past its limit, the oldest value goes and the latest stay; keeping
     /// one again replaces it in place.

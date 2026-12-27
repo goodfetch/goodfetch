@@ -207,16 +207,6 @@ impl Authority {
     pub(crate) fn server_config(&self) -> Arc<ServerConfig> {
         Arc::clone(&self.server_config)
     }
-
-    /// How many host names' leaves the handshakes so far have signed.
-    #[cfg(test)]
-    fn leaves_signed(&self) -> usize {
-        self.leaves
-            .by_name
-            .values()
-            .filter(|leaf| leaf.certified.get().is_some())
-            .count()
-    }
 }
 
 /// The leaf certificate of each host name, by its lowercased name.
@@ -473,6 +463,17 @@ mod tests {
 
     use super::{Authority, ring_provider};
     use crate::certificates::{CLIENT_CERTIFICATE_HOST, Defect};
+
+    impl Authority {
+        /// How many host names' leaves the handshakes so far have signed.
+        fn leaves_signed(&self) -> usize {
+            self.leaves
+                .by_name
+                .values()
+                .filter(|leaf| leaf.certified.get().is_some())
+                .count()
+        }
+    }
 
     /// 2026-10-01T00:00:00Z, the authority's "now" and the client's clock.
     const NOW: Duration = Duration::from_hours(20_727 * 24);

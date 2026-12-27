@@ -50,9 +50,7 @@ pub(crate) mod lifecycle;
 mod memory;
 mod recovery_report;
 mod robots_txt;
-mod session_pages;
-#[cfg(test)]
-pub(crate) use session_pages::is_visible_headful;
+pub(crate) mod session_pages;
 mod spare;
 mod spare_store;
 #[cfg(test)]

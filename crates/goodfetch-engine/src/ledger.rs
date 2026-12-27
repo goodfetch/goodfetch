@@ -1178,37 +1178,14 @@ impl Ledger {
     /// holds `now`, in one transaction on `kept` as [`Ledger::on`] writes:
     /// sized by `sizing` from what is left and the live runs holding Slices
     /// of it, and at least `needing`, as a reserved worst case needs; none
-    /// when less than that is left, or nothing.
+    /// when less than that is left, or nothing. Records any crossings of
+    /// `thresholds` and any 100 % "Needs you" item inside the same
+    /// transaction (ADR 0041). Only the engine whose insert writes a crossing
+    /// row receives it in the returned vector to send and mark sent.
     ///
     /// # Errors
     ///
     /// When the ledger cannot be written.
-    #[cfg(test)]
-    pub(crate) fn take_slice(
-        &self,
-        kept: &mut Option<Connection>,
-        stored: &StoredLimit,
-        holder: &Holder,
-        now: Timestamp,
-        sizing: SliceSizing,
-        needing: u64,
-    ) -> Result<Option<Slice>, LedgerError> {
-        let (slice, _) = self.take_slice_with_thresholds(
-            kept,
-            stored,
-            holder,
-            now,
-            sizing,
-            needing,
-            &goodfetch_protocol::usage::THRESHOLDS_DEFAULT,
-        )?;
-        Ok(slice)
-    }
-
-    /// Takes a Slice of `stored` as [`Ledger::take_slice`] does, recording any
-    /// crossings of `thresholds` and any 100 % "Needs you" item inside the same
-    /// transaction (ADR 0041). Only the engine whose insert writes a crossing
-    /// row receives it in the returned vector to send and mark sent.
     #[expect(
         clippy::too_many_arguments,
         reason = "takes the kept connection, Limit, holder, clock, sizing, needed amount and threshold settings in one ledger transaction"

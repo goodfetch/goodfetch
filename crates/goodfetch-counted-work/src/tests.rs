@@ -376,19 +376,26 @@ fn a_cache_is_built_by_the_first_text_of_its_kind_and_none_before() {
     );
 }
 
-/// The cache holds at most [`super::CAPACITY`] compilations: one over it
-/// evicts one kept before rather than grows.
+/// The cache holds at most [`crate::compiled::CAPACITY`] compilations: one over
+/// it evicts one kept before rather than grows.
 #[test]
 fn a_compilation_over_the_bound_evicts_rather_than_grows() {
     let work = CountedWork::default();
     let row = Row::PageSelectorCompilations;
-    let over = super::CAPACITY + 64;
+    let over = crate::compiled::CAPACITY + 2_048;
     for class in 0..over {
         let _ = work.selector(row, &format!(".c{class}"));
     }
+    assert_eq!(work.read(row), over);
 
-    assert_eq!(
-        (work.kept() <= super::CAPACITY, work.read(row)),
-        (true, over)
+    // Re-querying every inserted selector must suffer cache misses because a
+    // cache bounded at CAPACITY cannot retain all `over` entries at once.
+    for class in 0..over {
+        let _ = work.selector(row, &format!(".c{class}"));
+    }
+    assert!(
+        work.read(row) > over,
+        "re-querying {over} selectors never recompiled (count stayed at {}), so none were evicted",
+        work.read(row)
     );
 }

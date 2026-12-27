@@ -10,7 +10,8 @@
 //! no head is dropped at the head deadline.
 #![expect(
     clippy::disallowed_methods,
-    reason = "the accept loop's test runs on the test Clock and Tokio's paused clock (ADR 0059)"
+    clippy::disallowed_types,
+    reason = "loopback relay tests run on test clocks, local TCP listeners/streams, and test atomics (ADR 0059)"
 )]
 
 use std::collections::{BTreeMap, VecDeque};

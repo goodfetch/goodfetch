@@ -1,6 +1,10 @@
 //! Pipeline response-stage staging, single-read reuse, limit enforcement,
 //! document-reader staging, and fulfilled-path staging without a real browser
 //! (ADRs 0118 and 0119, issue #2919).
+#![expect(
+    clippy::disallowed_types,
+    reason = "unit tests use standard atomics directly in test fixtures"
+)]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64};

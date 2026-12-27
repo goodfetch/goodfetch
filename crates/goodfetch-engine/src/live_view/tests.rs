@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::{Error, Message};
 
-use super::driver::{self, Frame};
+use super::driver::Frame;
 use super::{
     Admission, Channel, Diagnosis, FrameSize, FrameSource, LiveView, NotWatched, SourceFrame,
     Tiers, VideoOutput, Viewing, WatchFailure, WatchedSession, WatchedSessions, Watching,
@@ -164,12 +164,15 @@ impl Watched {
         let sessions = Sessions::default();
         sessions.0.lock().unwrap().insert(
             session(),
-            VecDeque::from([driver::watched(tabs_now, sources)]),
+            VecDeque::from([WatchedSession {
+                tabs: tabs_now,
+                sources,
+            }]),
         );
         let owner = TaskOwner::root(BlockingPolicy::Inline);
         let clock = Clock::paused(SystemTime::UNIX_EPOCH);
         let sessions: Arc<dyn WatchedSessions> = Arc::new(sessions);
-        let live_view = LiveView::new(Arc::from([sessions]), &owner, clock);
+        let live_view = LiveView::with_settings(Arc::from([sessions]), &owner, clock, None);
         Self {
             live_view,
             owner,

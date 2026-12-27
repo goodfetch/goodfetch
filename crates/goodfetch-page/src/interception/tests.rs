@@ -2,6 +2,10 @@
 //! out of its Session's, what a replacement of its request part ends, and
 //! where a handler's failure waits; and the headers step 7 sends a request
 //! on with when its Session signs.
+#![expect(
+    clippy::disallowed_types,
+    reason = "unit tests use standard atomics directly in test fixtures"
+)]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

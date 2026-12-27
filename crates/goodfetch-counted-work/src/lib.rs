@@ -25,9 +25,6 @@ pub use html::MAX_HTML_NESTING_DEPTH;
 
 use std::sync::Arc;
 
-#[cfg(test)]
-use compiled::CAPACITY;
-
 /// A tree of an HTML document, parsed by [`CountedWork::parse_html`] (ADR 0140).
 ///
 /// A type of its own with no `From` implementation, so callers outside

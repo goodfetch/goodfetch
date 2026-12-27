@@ -17,6 +17,10 @@ runtime = { language = "node", version = "24" }
 "#;
 
 /// A package's folder holding `files`, each a path and its text.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous unit test writes temporary package fixture files"
+)]
 fn folder(files: &[(&str, &str)]) -> TempDir {
     let root = TempDir::new().unwrap();
     for (path, text) in files {

@@ -208,6 +208,10 @@ mod tests {
     use crate::clean_up_versions::{Kept, Sources};
 
     #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tokio::test builds a test runtime for the async unit test"
+    )]
     async fn anonymous_token_surfaces_client_certificate_refusal_instead_of_returning_none() {
         let env = TestEnv::new();
         #[expect(

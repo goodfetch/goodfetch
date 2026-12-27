@@ -157,7 +157,8 @@ fn revoking_a_member_closes_its_existing_peer_link_and_refuses_new_ones() {
     use goodfetch_protocol::group::LEAD_EPOCH;
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
-    use super::{connect_peer_tls, loopback, store};
+    use super::wire::connect_peer_tls;
+    use super::{loopback, store};
 
     let runtime = goodfetch_runtime::current_thread()
         .enable_all()
@@ -324,7 +325,8 @@ fn revoked_peer_writing_immediately_still_receives_certificate_revoked_alert() {
 
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    use super::{connect_peer_tls, loopback, store};
+    use super::wire::connect_peer_tls;
+    use super::{loopback, store};
 
     let runtime = goodfetch_runtime::current_thread()
         .enable_all()

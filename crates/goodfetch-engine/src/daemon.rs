@@ -191,6 +191,20 @@ pub trait Succession: Send + Sync {
     fn begin_handover(&self) -> Box<dyn Send>;
 }
 
+/// The caller chose this executable for the Daemon's whole lifetime,
+/// as for a foreground Daemon or an in-process MCP server (ADR 0098).
+pub struct NoHandover;
+
+impl Succession for NoHandover {
+    fn is_pick(&self) -> bool {
+        true
+    }
+
+    fn begin_handover(&self) -> Box<dyn Send> {
+        Box::new(())
+    }
+}
+
 /// Why a Daemon stopped.
 pub enum DaemonEnd {
     /// No Client was connected for `daemon.idle_timeout`.

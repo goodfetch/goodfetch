@@ -151,6 +151,14 @@ pub(crate) enum BrowserFamily {
 }
 
 impl BrowserFamily {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Chromium => "chromium",
+            Self::Firefox => "firefox",
+            Self::WebKit => "webkit",
+        }
+    }
+
     /// The family a Session opened from `source` runs on: its browser's for
     /// a source that names one, Goodfetch's Chromium otherwise.
     pub(crate) fn of(source: Option<&SessionSource>) -> Self {

@@ -8,7 +8,6 @@
 use std::borrow::Cow;
 use std::net::IpAddr;
 
-use schemars::generate::SchemaSettings;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
@@ -328,18 +327,7 @@ impl crate::catalog::SettingJson for PolitenessStoreConfiguration {
 pub const POLITENESS_STORE_SHAPE: ValueShape = ValueShape {
     name: "PolitenessStoreConfiguration",
     check: |value| PolitenessStoreConfiguration::read(value).map(drop),
-    schema: || {
-        let schema = SchemaSettings::draft2020_12()
-            .with(|settings| settings.inline_subschemas = true)
-            .into_generator()
-            .into_root_schema_for::<PolitenessStoreConfiguration>();
-        let mut schema = serde_json::to_value(schema).expect("invariant: a JSON Schema is JSON");
-        if let Some(object) = schema.as_object_mut() {
-            object.remove("$schema");
-            object.remove("title");
-        }
-        schema
-    },
+    schema: ValueShape::inline_schema::<PolitenessStoreConfiguration>,
     examples: || {
         vec![
             json!({

@@ -5,7 +5,6 @@
 //! other code may read or a host reached through `tls.accept_invalid_certs`.
 
 use schemars::JsonSchema;
-use schemars::generate::SchemaSettings;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -64,18 +63,7 @@ fn check_credentials(value: &serde_json::Value) -> Result<(), String> {
 pub const HTTP_CREDENTIALS_SHAPE: ValueShape = ValueShape {
     name: "HttpCredentials",
     check: check_credentials,
-    schema: || {
-        let schema = SchemaSettings::draft2020_12()
-            .with(|settings| settings.inline_subschemas = true)
-            .into_generator()
-            .into_root_schema_for::<Vec<HttpCredential>>();
-        let mut schema = serde_json::to_value(schema).expect("invariant: a JSON Schema is JSON");
-        if let Some(object) = schema.as_object_mut() {
-            object.remove("$schema");
-            object.remove("title");
-        }
-        schema
-    },
+    schema: ValueShape::inline_schema::<Vec<HttpCredential>>,
     examples: || {
         vec![json!([{
             "username": "alice",

@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use goodfetch_crawl::CrawlRuntime;
-use goodfetch_engine::daemon::{DaemonOptions, Drain, Holds, Succession};
+use goodfetch_engine::daemon::{DaemonOptions, Drain, Holds, NoHandover};
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::{Home, RunStateLocation};
 use goodfetch_engine::ops::Ops;
@@ -921,18 +921,6 @@ fn spawn_crawl_handle_loop(
     });
 }
 
-struct AlwaysPick;
-
-impl Succession for AlwaysPick {
-    fn is_pick(&self) -> bool {
-        true
-    }
-
-    fn begin_handover(&self) -> Box<dyn Send> {
-        Box::new(())
-    }
-}
-
 fn sim_page(_url: &goodfetch_memory_site::Url) -> Page {
     Page::html(
         "<!doctype html><html><head><title>Sim</title></head><body><h1>Sim</h1></body></html>",
@@ -1159,7 +1147,7 @@ pub(super) async fn start_member_host_with_storage(
         idle_timeout: Duration::from_secs(60),
         keep_alive: true,
         holds: Holds::new(),
-        succession: Arc::new(AlwaysPick),
+        succession: Arc::new(NoHandover),
         drain: Drain {
             asked: Some(daemon_drain.child_token()),
             grace: Duration::from_secs(5),

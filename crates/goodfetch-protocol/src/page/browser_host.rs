@@ -6,7 +6,6 @@
 use std::net::{IpAddr, SocketAddr};
 
 use schemars::JsonSchema;
-use schemars::generate::SchemaSettings;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -196,18 +195,7 @@ fn check_browser_host(value: &Value) -> Result<(), String> {
 pub const BROWSER_HOST_SHAPE: ValueShape = ValueShape {
     name: "BrowserHostSetting",
     check: check_browser_host,
-    schema: || {
-        let schema = SchemaSettings::draft2020_12()
-            .with(|settings| settings.inline_subschemas = true)
-            .into_generator()
-            .into_root_schema_for::<BrowserHostSetting>();
-        let mut schema = serde_json::to_value(schema).expect("invariant: a JSON Schema is JSON");
-        if let Some(object) = schema.as_object_mut() {
-            object.remove("$schema");
-            object.remove("title");
-        }
-        schema
-    },
+    schema: ValueShape::inline_schema::<BrowserHostSetting>,
     examples: || {
         vec![
             json!({

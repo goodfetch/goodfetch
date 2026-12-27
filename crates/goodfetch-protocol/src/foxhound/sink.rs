@@ -9,7 +9,6 @@
 use std::time::SystemTime;
 
 use schemars::JsonSchema;
-use schemars::generate::SchemaSettings;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -442,18 +441,7 @@ impl crate::catalog::SettingJson for SinkSettings {
 pub const SINK_SHAPE: ValueShape = ValueShape {
     name: "SinkSettings",
     check: |value| read_sink_settings(value).map(drop),
-    schema: || {
-        let schema = SchemaSettings::draft2020_12()
-            .with(|settings| settings.inline_subschemas = true)
-            .into_generator()
-            .into_root_schema_for::<SinkSettings>();
-        let mut schema = serde_json::to_value(schema).expect("invariant: a JSON Schema is JSON");
-        if let Some(object) = schema.as_object_mut() {
-            object.remove("$schema");
-            object.remove("title");
-        }
-        schema
-    },
+    schema: ValueShape::inline_schema::<SinkSettings>,
     // The first gives every key a value: the settings corpus of a
     // format's compatibility set takes a map's entry from it alone.
     examples: || {

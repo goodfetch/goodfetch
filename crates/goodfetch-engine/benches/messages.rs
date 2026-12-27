@@ -27,7 +27,7 @@ use std::time::Duration;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt as _, StreamExt as _};
 use goodfetch_engine::clock::Clock;
-use goodfetch_engine::daemon::{DaemonEnd, DaemonOptions, Drain, Holds, Succession};
+use goodfetch_engine::daemon::{DaemonEnd, DaemonOptions, Drain, Holds, NoHandover};
 use goodfetch_engine::endpoint::{Authorities, Exposure, Termination};
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::{Home, RunStateLocation};
@@ -1217,19 +1217,6 @@ pub(crate) fn run(
     })
 }
 
-/// The Daemon's Succession: it is its major's pick, so it never hands over.
-struct Pick;
-
-impl Succession for Pick {
-    fn is_pick(&self) -> bool {
-        true
-    }
-
-    fn begin_handover(&self) -> Box<dyn Send> {
-        Box::new(())
-    }
-}
-
 /// Serves the Client's one Connection on `carriage`: as an Attached engine
 /// over stdio, or as an Exposed Daemon at [`ADDRESS`], which stops idle a
 /// second after the Client left.
@@ -1257,7 +1244,7 @@ async fn serve(
                 idle_timeout: Duration::from_secs(1),
                 keep_alive: false,
                 holds: Holds::new(),
-                succession: Arc::new(Pick),
+                succession: Arc::new(NoHandover),
                 drain: Drain {
                     asked: None,
                     grace: Duration::from_secs(1),
@@ -1296,7 +1283,7 @@ async fn serve_unix(
         idle_timeout: Duration::from_secs(1),
         keep_alive: false,
         holds,
-        succession: Arc::new(Pick),
+        succession: Arc::new(NoHandover),
         drain: Drain {
             asked: None,
             grace: Duration::from_secs(1),
@@ -1338,7 +1325,7 @@ async fn serve_http(
         idle_timeout: Duration::from_secs(1),
         keep_alive: false,
         holds: Holds::new(),
-        succession: Arc::new(Pick),
+        succession: Arc::new(NoHandover),
         drain: Drain {
             asked: None,
             grace: Duration::from_secs(1),

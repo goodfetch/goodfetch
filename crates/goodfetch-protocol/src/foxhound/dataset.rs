@@ -8,7 +8,6 @@
 //! codes of a declaration or a Record that does not hold. Foxhound's own.
 
 use schemars::JsonSchema;
-use schemars::generate::SchemaSettings;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -379,18 +378,7 @@ impl crate::catalog::SettingJson for DatasetSettings {
 pub const DATASET_SETTINGS_SHAPE: ValueShape = ValueShape {
     name: "DatasetSettings",
     check: |value| read_dataset_settings(value).map(drop),
-    schema: || {
-        let schema = SchemaSettings::draft2020_12()
-            .with(|settings| settings.inline_subschemas = true)
-            .into_generator()
-            .into_root_schema_for::<DatasetSettings>();
-        let mut schema = serde_json::to_value(schema).expect("invariant: a JSON Schema is JSON");
-        if let Some(object) = schema.as_object_mut() {
-            object.remove("$schema");
-            object.remove("title");
-        }
-        schema
-    },
+    schema: ValueShape::inline_schema::<DatasetSettings>,
     examples: || vec![json!({ "retention": 86_400_000 })],
 };
 

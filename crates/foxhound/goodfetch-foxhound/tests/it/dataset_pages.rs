@@ -578,18 +578,6 @@ fn sparse_null_missing_and_deleted_sort_anchors_behave_unambiguously() {
     assert!(engine.finished());
 }
 
-struct PageDaemonAlwaysPick;
-
-impl goodfetch_engine::daemon::Succession for PageDaemonAlwaysPick {
-    fn is_pick(&self) -> bool {
-        true
-    }
-
-    fn begin_handover(&self) -> Box<dyn Send> {
-        Box::new(())
-    }
-}
-
 /// Revocation refuses `dataset.page` with `token_not_authorized` before
 /// exposing whether a sort position exists, and `dataset.page` is cancellable
 /// in flight via `$/cancel`.
@@ -734,7 +722,7 @@ fn revoked_reader_refuses_dataset_page_before_position_and_cancel_works() {
             idle_timeout: Duration::from_secs(600),
             keep_alive: false,
             holds: Holds::new(),
-            succession: Arc::new(PageDaemonAlwaysPick),
+            succession: Arc::new(goodfetch_engine::daemon::NoHandover),
             drain: Drain {
                 asked: None,
                 grace: Duration::from_secs(30),

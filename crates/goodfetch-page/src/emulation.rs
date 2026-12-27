@@ -220,11 +220,7 @@ impl Refusal {
                 context,
             ),
             Self::ChromiumOnly { key, layer, family } => {
-                let family_name = match family {
-                    BrowserFamily::Chromium => "chromium",
-                    BrowserFamily::Firefox => "firefox",
-                    BrowserFamily::WebKit => "webkit",
-                };
+                let family_name = family.as_str();
                 CallError::new(
                     &CAPABILITY_UNAVAILABLE,
                     format!(

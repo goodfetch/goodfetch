@@ -22,7 +22,7 @@ use goodfetch_protocol::usage::PROXY_BYTES;
 use secrecy::SecretString;
 
 use super::limits::ProxyPermit;
-use super::party::{Answer, Party, party, proxy_error, relays};
+use super::party::{Answer, relays};
 use super::relay::{Mode, Relay};
 use super::{Opening, RunPowers, SessionProxy, lookup, proxy_addresses, relay_unavailable};
 use crate::browser_run::BrowserRun;
@@ -223,11 +223,7 @@ impl TransportProxy {
         {
             return Some(self.proxy.auth_failed(url));
         }
-        if party(answer) != Party::Proxy {
-            return None;
-        }
-        let error = proxy_status.and_then(proxy_error).unwrap_or_default();
-        Some(self.proxy.answered(url, &error))
+        self.proxy.answered(url, answer)
     }
 
     /// The error a hop to `url` that failed with the network error

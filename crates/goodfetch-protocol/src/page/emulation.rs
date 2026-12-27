@@ -9,7 +9,6 @@
 use std::fmt;
 
 use schemars::JsonSchema;
-use schemars::generate::SchemaSettings;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -198,7 +197,7 @@ pub const VIEWPORT_SHAPE: ValueShape = ValueShape {
         }
         Ok(())
     },
-    schema: shape_schema::<Viewport>,
+    schema: ValueShape::inline_schema::<Viewport>,
     examples: || vec![json!({ "width": 1280, "height": 720 })],
 };
 
@@ -332,7 +331,7 @@ pub const GEOLOCATION_SHAPE: ValueShape = ValueShape {
         }
         Ok(())
     },
-    schema: shape_schema::<Geolocation>,
+    schema: ValueShape::inline_schema::<Geolocation>,
     examples: || {
         vec![json!({
             "latitude": 48.8566,
@@ -383,7 +382,7 @@ pub const NETWORK_THROTTLE_SHAPE: ValueShape = ValueShape {
                 )
             })
     },
-    schema: shape_schema::<NetworkThrottle>,
+    schema: ValueShape::inline_schema::<NetworkThrottle>,
     examples: || {
         vec![json!({
             "offline": false,
@@ -393,19 +392,6 @@ pub const NETWORK_THROTTLE_SHAPE: ValueShape = ValueShape {
         })]
     },
 };
-
-fn shape_schema<T: JsonSchema>() -> Value {
-    let schema = SchemaSettings::draft2020_12()
-        .with(|settings| settings.inline_subschemas = true)
-        .into_generator()
-        .into_root_schema_for::<T>();
-    let mut schema = serde_json::to_value(schema).expect("invariant: a JSON Schema is JSON");
-    if let Some(object) = schema.as_object_mut() {
-        object.remove("$schema");
-        object.remove("title");
-    }
-    schema
-}
 
 fn default_viewport() -> Value {
     json!({

@@ -58,7 +58,6 @@ use goodfetch_engine::tls::Trust;
 use goodfetch_engine::{CallError, named};
 use goodfetch_protocol::catalog::Setting;
 use goodfetch_protocol::connection::WaitedFor;
-use goodfetch_protocol::page::SessionId;
 use goodfetch_protocol::page::proxy::{
     CountryCode, PROXY_AUTH_FAILED, PROXY_BYPASS, PROXY_COUNTRY, PROXY_KIND, PROXY_PASSWORD,
     PROXY_PROVIDER, PROXY_PROVIDER_UNAVAILABLE, PROXY_PROVIDERS, PROXY_RELAY_UNAVAILABLE,
@@ -66,6 +65,7 @@ use goodfetch_protocol::page::proxy::{
     ProxyKind, ProxyProviderConfiguration, ProxyProviderFailure, ProxyProviderUnavailableDetails,
     ProxyRelayUnavailableDetails, ProxyScheme, ProxyServer, ProxyUnavailableDetails,
 };
+use goodfetch_protocol::page::{PageResponse, SessionId};
 use goodfetch_protocol::plugin::kinds::{
     PROXY_ACQUIRE, PROXY_HANDLER_FAILED, ProxyAcquireParams, ProxyAcquireResult,
     ProxyHandlerFailedDetails,
@@ -83,7 +83,7 @@ pub(crate) use self::limits::{
     whole_key_state,
 };
 pub use self::party::{Answer, Party, party};
-pub(crate) use self::party::{PROXY_STATUS, proxy_error, refusal};
+pub(crate) use self::party::{PROXY_STATUS, refusal};
 use self::relay::{Credentials, Mode, Relay, UpstreamTls, basic};
 use crate::egress_relay::serve::{Met, Upstream};
 use crate::egress_relay::{Chain, Outcomes};
@@ -1081,10 +1081,13 @@ impl SessionProxy {
     /// sent through a SOCKS proxy): the only case where the proxy itself
     /// can write a `Proxy-Status` member on a response that reaches callers.
     pub(crate) fn forwarded(&self, url: &str) -> bool {
-        !self.server.scheme.is_socks()
-            && url::Url::parse(url).is_ok_and(|parsed| {
-                parsed.scheme() == "http" && !self.bypass_rules.matches_url(&parsed)
-            })
+        !self.server.scheme.is_socks() && self.proxied_http(url)
+    }
+
+    fn proxied_http(&self, url: &str) -> bool {
+        url::Url::parse(url).is_ok_and(|parsed| {
+            parsed.scheme() == "http" && !self.bypass_rules.matches_url(&parsed)
+        })
     }
 
     /// A response to `url` through the proxy, carrying the `Proxy-Status`
@@ -1096,9 +1099,6 @@ impl SessionProxy {
     /// connection, so a site's own `Proxy-Status` naming the relay is still
     /// the site's, whatever another connection met.
     pub(crate) fn response<'a>(&self, url: &str, proxy_status: Option<&'a str>) -> Answer<'a> {
-        let proxied = url::Url::parse(url).is_ok_and(|parsed| {
-            parsed.scheme() == "http" && !self.bypass_rules.matches_url(&parsed)
-        });
         let socks = self.server.scheme.is_socks();
         let relays = socks
             && proxy_status.is_some_and(party::relays)
@@ -1106,20 +1106,29 @@ impl SessionProxy {
                 || self.through_relay.answered(url));
         Answer::Response {
             proxy_status,
-            forwarded: self.forwarded(url) || (proxied && relays),
+            forwarded: self.proxied_http(url) && (!socks || relays),
         }
     }
 
-    /// The Error code a navigation to `url` raises whose response is the
-    /// proxy's own, naming `error`: `proxy_auth_failed` when a SOCKS5
-    /// proxy refused the Session's credentials on `url`'s latest
-    /// connection, `proxy_unavailable` otherwise.
-    pub(crate) fn answered(&self, url: &str, error: &str) -> CallError {
+    pub(crate) fn page_response<'a>(&self, response: &'a PageResponse) -> Answer<'a> {
+        self.response(
+            &response.url,
+            response.headers.get(PROXY_STATUS).map(String::as_str),
+        )
+    }
+
+    /// The final URL determines who answered after redirects. A proxy
+    /// failure still belongs to the navigation's original URL.
+    pub(crate) fn page_error(&self, url: &str, response: &PageResponse) -> Option<CallError> {
+        self.answered(url, self.page_response(response))
+    }
+
+    fn answered(&self, url: &str, answer: Answer<'_>) -> Option<CallError> {
+        let error = answer.response_error()?;
         if self.server.scheme.is_socks() && self.refused_credentials(url) {
-            self.auth_failed(url)
-        } else {
-            self.unavailable(url, error)
+            return Some(self.auth_failed(url));
         }
+        Some(self.unavailable(url, &error))
     }
 
     /// Whether `answer` to a request to `url`, with `status` for a

@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use goodfetch_engine::clock::Clock;
-use goodfetch_engine::daemon::{DaemonOptions, Drain, Holds, Succession};
+use goodfetch_engine::daemon::{DaemonOptions, Drain, Holds, NoHandover};
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::{Home, RunStateLocation};
 use goodfetch_engine::needs_you::{
@@ -228,19 +228,6 @@ fn daemon_scenario() -> Vec<Value> {
     ]
 }
 
-/// A Daemon that is its major's pick and never hands over.
-struct ThePick;
-
-impl Succession for ThePick {
-    fn is_pick(&self) -> bool {
-        true
-    }
-
-    fn begin_handover(&self) -> Box<dyn Send> {
-        Box::new(())
-    }
-}
-
 /// Sends each call of `scenario` on `connection` and waits for its reply.
 async fn play(
     connection: transport::Connection,
@@ -332,7 +319,7 @@ pub(crate) fn run(output_dir: std::path::PathBuf) -> Result<(), Box<dyn std::err
             idle_timeout: Duration::from_hours(1),
             keep_alive: true,
             holds: Holds::new(),
-            succession: Arc::new(ThePick),
+            succession: Arc::new(NoHandover),
             drain: Drain {
                 asked: None,
                 grace: Duration::from_secs(110),

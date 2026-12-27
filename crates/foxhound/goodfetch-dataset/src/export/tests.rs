@@ -12,7 +12,7 @@ use std::time::Duration;
 use goodfetch_sync::Mutex;
 
 use goodfetch_engine::clock::Clock;
-use goodfetch_engine::daemon::{DaemonEnd, DaemonOptions, Drain, Holds, Succession};
+use goodfetch_engine::daemon::{DaemonEnd, DaemonOptions, Drain, Holds, NoHandover};
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::{Home, RunStateLocation};
 use goodfetch_engine::ops::Ops;
@@ -45,18 +45,6 @@ use crate::records::Pages;
 
 const TEST_TOKEN: &str = "export-unit-test-token";
 const PRODUCT_VERSION: &str = env!("CARGO_PKG_VERSION");
-
-struct AlwaysPick;
-
-impl Succession for AlwaysPick {
-    fn is_pick(&self) -> bool {
-        true
-    }
-
-    fn begin_handover(&self) -> Box<dyn Send> {
-        Box::new(())
-    }
-}
 
 /// Populates a real run file at `<home>/<major>/runs/<run_id>/run.sqlite` with
 /// the `books` Dataset and the given `(number, data_json, wall_json)` rows.
@@ -261,7 +249,7 @@ where
             idle_timeout: Duration::from_secs(600),
             keep_alive: true,
             holds: Holds::new(),
-            succession: Arc::new(AlwaysPick),
+            succession: Arc::new(NoHandover),
             drain: Drain {
                 asked: None,
                 grace: Duration::from_secs(30),

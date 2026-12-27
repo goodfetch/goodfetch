@@ -33,7 +33,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use goodfetch_engine::clock::Clock;
-use goodfetch_engine::daemon::{DaemonOptions, Drain, Holds, LiveViewAt, Succession};
+use goodfetch_engine::daemon::{DaemonOptions, Drain, Holds, LiveViewAt, NoHandover};
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::{Home, RunStateLocation};
 use goodfetch_engine::live_view::{
@@ -531,18 +531,6 @@ fn run_mcp_trial(
     result
 }
 
-struct DaemonPick;
-
-impl Succession for DaemonPick {
-    fn is_pick(&self) -> bool {
-        true
-    }
-
-    fn begin_handover(&self) -> Box<dyn Send> {
-        Box::new(())
-    }
-}
-
 fn in_memory_daemon_listener(path: &str) -> (DaemonListener, InMemoryDialer) {
     let (network, dialer) = transport::in_memory();
     let (listener, _) = Network::InMemory(network)
@@ -692,7 +680,7 @@ fn spawn_live_view_daemon(
                 idle_timeout: Duration::from_millis(50),
                 keep_alive: true,
                 holds: Holds::new(),
-                succession: Arc::new(DaemonPick),
+                succession: Arc::new(NoHandover),
                 drain: Drain {
                     asked: None,
                     grace: Duration::from_millis(50),

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use goodfetch_collie_client::transport::{Endpoint, ExposedDaemon, Network};
 use goodfetch_collie_client::{ClientConnection, ConnectionRuntime};
-use goodfetch_engine::daemon::{DaemonOptions, Drain, Holds, Succession};
+use goodfetch_engine::daemon::{DaemonOptions, Drain, Holds, NoHandover};
 use goodfetch_engine::endpoint::Authorities;
 use goodfetch_engine::ops::Ops;
 use goodfetch_protocol::connection::HelloParams;
@@ -24,19 +24,6 @@ use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
 use crate::connection::{dependencies, engine, hello};
-
-/// The Daemon's major's pick, which never hands over.
-struct Pick;
-
-impl Succession for Pick {
-    fn is_pick(&self) -> bool {
-        true
-    }
-
-    fn begin_handover(&self) -> Box<dyn Send> {
-        Box::new(())
-    }
-}
 
 #[test]
 fn neither_end_of_an_exposed_daemons_websocket_logs_hellos_token_at_trace() {
@@ -73,7 +60,7 @@ fn neither_end_of_an_exposed_daemons_websocket_logs_hellos_token_at_trace() {
             idle_timeout: Duration::from_secs(600),
             keep_alive: true,
             holds: Holds::default(),
-            succession: Arc::new(Pick),
+            succession: Arc::new(NoHandover),
             drain: Drain {
                 asked: Some(asked.clone()),
                 grace: Duration::from_secs(5),

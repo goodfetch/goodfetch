@@ -736,18 +736,6 @@ fn continuing_read_reports_unread_gaps_and_supports_fresh_recovery() {
     }
 }
 
-struct RecordsDaemonAlwaysPick;
-
-impl goodfetch_engine::daemon::Succession for RecordsDaemonAlwaysPick {
-    fn is_pick(&self) -> bool {
-        true
-    }
-
-    fn begin_handover(&self) -> Box<dyn Send> {
-        Box::new(())
-    }
-}
-
 /// A reader paused at zero credits holds no read transaction while unread
 /// Records are erased; resuming after credits returns `dataset_gap` to an
 /// authorized reader, and `token_not_authorized` (with no position or gap
@@ -880,7 +868,7 @@ fn zero_credit_pause_detects_gap_and_reauthorizes_before_resuming() {
             idle_timeout: Duration::from_secs(600),
             keep_alive: false,
             holds: Holds::new(),
-            succession: Arc::new(RecordsDaemonAlwaysPick),
+            succession: Arc::new(goodfetch_engine::daemon::NoHandover),
             drain: Drain {
                 asked: None,
                 grace: Duration::from_secs(30),

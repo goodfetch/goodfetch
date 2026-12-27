@@ -84,7 +84,7 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::browser_cache::{BrowserCache, CacheLocation, PinnedArtifact};
 use goodfetch_engine::clock::Clock;
-use goodfetch_engine::daemon::{DaemonEnd, DaemonOptions, Drain, Holds, LiveViewAt, Succession};
+use goodfetch_engine::daemon::{DaemonEnd, DaemonOptions, Drain, Holds, LiveViewAt, NoHandover};
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::{Home, RunStateLocation};
 use goodfetch_engine::metrics::Metrics;
@@ -3334,19 +3334,6 @@ async fn view(
     frames
 }
 
-/// The Daemon's Succession: it is its major's pick, so it never hands over.
-struct Pick;
-
-impl Succession for Pick {
-    fn is_pick(&self) -> bool {
-        true
-    }
-
-    fn begin_handover(&self) -> Box<dyn Send> {
-        Box::new(())
-    }
-}
-
 /// The machine's Daemon the scenario's engine runs as, on `listener`, its
 /// Live view channels on `live_view`, its `daemon.address` at [`ADDRESS`],
 /// which stops once idle for [`IDLE`] after its Client left. Its Clients
@@ -3366,7 +3353,7 @@ async fn daemon(
         idle_timeout: IDLE,
         keep_alive: false,
         holds,
-        succession: Arc::new(Pick),
+        succession: Arc::new(NoHandover),
         drain: Drain {
             asked: None,
             grace: IDLE,

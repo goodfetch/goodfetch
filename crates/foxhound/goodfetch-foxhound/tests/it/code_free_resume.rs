@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use goodfetch_engine::clock::Clock;
-use goodfetch_engine::daemon::{DaemonOptions, Drain, Holds, Succession};
+use goodfetch_engine::daemon::{DaemonOptions, Drain, Holds, NoHandover};
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::{Home, RunStateLocation};
 use goodfetch_engine::ops::Ops;
@@ -578,19 +578,6 @@ fn a_changed_setting_on_resume_applies_and_is_recorded_in_the_run_trace_with_its
     );
 }
 
-/// Succession standing in for the Daemon's pick in in-memory Daemon tests.
-struct AlwaysPick;
-
-impl Succession for AlwaysPick {
-    fn is_pick(&self) -> bool {
-        true
-    }
-
-    fn begin_handover(&self) -> Box<dyn Send> {
-        Box::new(())
-    }
-}
-
 /// Sends `hello` (with `surface` and `token`) then each `(method, params)`
 /// on one Connection to `dialer`, closes the Connection, and answers the
 /// replies to `calls`.
@@ -622,7 +609,7 @@ fn test_daemon_options(token: &str) -> DaemonOptions {
         idle_timeout: Duration::from_secs(600),
         keep_alive: false,
         holds: Holds::new(),
-        succession: Arc::new(AlwaysPick),
+        succession: Arc::new(NoHandover),
         drain: Drain {
             asked: None,
             grace: Duration::from_secs(110),

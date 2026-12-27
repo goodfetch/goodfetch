@@ -23,7 +23,7 @@ use std::time::{Duration, SystemTime};
 
 use goodfetch_protocol::catalog::{ProtocolVersion, schema_of};
 use goodfetch_protocol::connection::ProductVersion;
-use goodfetch_protocol::formats::{Compatibility, Format, Rule, Storage};
+use goodfetch_protocol::formats::{Format, Rule, Storage};
 use goodfetch_protocol::page::identity::{DomainCookieExpiry, SavedIdentityInfo};
 use goodfetch_protocol::session_export::SavedProxyBinding;
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
@@ -32,7 +32,7 @@ use secrecy::zeroize::Zeroizing;
 use tokio::sync::watch;
 
 use crate::hostile_input::read_file_capped_blocking;
-use crate::lowest_minor::{self, Opener};
+use crate::lowest_minor::{self, Opener, SqliteOpener, Transaction, TransactionError};
 use crate::response_cache::{ResponseCache, ResponseCacheError};
 use crate::run_key::KeyError;
 use crate::run_key::sealing::{
@@ -248,7 +248,6 @@ pub struct CookieExpiryEntry {
 #[derive(Clone, Debug)]
 pub struct SavedIdentityStore {
     store: Arc<KeptStore<IdentityStoreFile>>,
-    locked_out: Arc<watch::Sender<bool>>,
     changed: Arc<watch::Sender<u64>>,
     owner: Arc<TaskOwner>,
     response_cache: Option<(ResponseCache, String)>,
@@ -265,23 +264,20 @@ impl SavedIdentityStore {
         vfs: Option<String>,
         owner: Arc<TaskOwner>,
     ) -> Self {
-        let locked_out = Arc::new(watch::Sender::new(false));
-        let changed = Arc::new(watch::Sender::new(0));
-        let file = IdentityStoreFile::new(
+        let file = IdentityStoreFile {
             path,
             lock_path,
-            opener(engine),
+            opener: SqliteOpener::new(Opener::new(&SAVED_IDENTITY_STORE, engine.major_minor())),
             vfs,
-            Arc::clone(&locked_out),
-        );
+            settings: None,
+        };
         Self {
             store: Arc::new(KeptStore::of(
                 file,
                 "saved-identities-writer",
                 Arc::clone(&owner),
             )),
-            locked_out,
-            changed,
+            changed: Arc::new(watch::Sender::new(0)),
             owner,
             response_cache: None,
         }
@@ -362,7 +358,7 @@ impl SavedIdentityStore {
 
     /// Whether a call found the store's `lowest_minor` raised past this engine.
     pub fn locked_out(&self) -> watch::Receiver<bool> {
-        self.locked_out.subscribe()
+        self.store.file().opener.locked_out()
     }
 
     /// Encrypts `new_identity` under a fresh per-identity data key wrapped by
@@ -443,7 +439,7 @@ impl SavedIdentityStore {
             .store
             .write(None, move |file, connection| {
                 let _lock = file.lock_exclusive()?;
-                let result = file.in_transaction(connection, true, |connection| {
+                let result = file.in_transaction(connection, Transaction::Write, |connection| {
                     upsert_row(connection, prepared)
                 });
                 file.restrict_permissions();
@@ -479,7 +475,7 @@ impl SavedIdentityStore {
         let expired = self
             .store
             .read(Some(Vec::new()), move |file, connection| {
-                file.in_transaction(connection, false, |connection| {
+                file.in_transaction(connection, Transaction::Read, |connection| {
                     find_expired_names(connection, now, max_age)
                 })
             })
@@ -491,19 +487,20 @@ impl SavedIdentityStore {
             .store
             .write(None, move |file, connection| {
                 let _lock = file.lock_exclusive()?;
-                let deleted = file.in_transaction(connection, true, |connection| {
-                    let names = find_expired_names(connection, now, max_age)?;
-                    let mut stmt = connection
-                        .prepare_cached("DELETE FROM saved_identities WHERE name = ?1")?;
-                    let mut notif_stmt = connection.prepare_cached(
-                        "DELETE FROM cookie_expiry_notifications WHERE name = ?1",
-                    )?;
-                    for name in &names {
-                        stmt.execute([name.as_str()])?;
-                        notif_stmt.execute([name.as_str()])?;
-                    }
-                    Ok(names)
-                })?;
+                let deleted =
+                    file.in_transaction(connection, Transaction::Write, |connection| {
+                        let names = find_expired_names(connection, now, max_age)?;
+                        let mut stmt = connection
+                            .prepare_cached("DELETE FROM saved_identities WHERE name = ?1")?;
+                        let mut notif_stmt = connection.prepare_cached(
+                            "DELETE FROM cookie_expiry_notifications WHERE name = ?1",
+                        )?;
+                        for name in &names {
+                            stmt.execute([name.as_str()])?;
+                            notif_stmt.execute([name.as_str()])?;
+                        }
+                        Ok(names)
+                    })?;
                 file.restrict_permissions();
                 Ok(deleted)
             })
@@ -544,7 +541,7 @@ impl SavedIdentityStore {
         let rows = self
             .store
             .read(Some(Vec::new()), move |file, connection| {
-                file.in_transaction(connection, false, |connection| {
+                file.in_transaction(connection, Transaction::Read, |connection| {
                     let mut stmt = connection.prepare_cached(&format!(
                         "SELECT {COLUMNS} FROM saved_identities ORDER BY name"
                     ))?;
@@ -586,7 +583,7 @@ impl SavedIdentityStore {
             let loaded = self
                 .store
                 .read(Some(None), move |file, connection| {
-                    file.in_transaction(connection, false, |connection| {
+                    file.in_transaction(connection, Transaction::Read, |connection| {
                         let mut stmt = connection.prepare_cached(&format!(
                             "SELECT {COLUMNS} FROM saved_identities WHERE name = ?1"
                         ))?;
@@ -606,7 +603,7 @@ impl SavedIdentityStore {
             .store
             .write(None, move |file, connection| {
                 let _lock = file.lock_exclusive()?;
-                let loaded = file.in_transaction(connection, true, |connection| {
+                let loaded = file.in_transaction(connection, Transaction::Write, |connection| {
                     let updated = connection
                         .prepare_cached(
                             "UPDATE saved_identities SET last_used_at = ?2 WHERE name = ?1",
@@ -632,7 +629,7 @@ impl SavedIdentityStore {
         let name = name.to_owned();
         self.store
             .read(Some(false), move |file, connection| {
-                file.in_transaction(connection, false, |connection| {
+                file.in_transaction(connection, Transaction::Read, |connection| {
                     let found: Option<i64> = connection
                         .prepare_cached("SELECT 1 FROM saved_identities WHERE name = ?1")?
                         .query_row([name.as_str()], |row| row.get(0))
@@ -672,15 +669,18 @@ impl SavedIdentityStore {
             .store
             .write(None, move |file, connection| {
                 let _lock = file.lock_exclusive()?;
-                let deleted = file.in_transaction(connection, true, |connection| {
-                    let count = connection
-                        .prepare_cached("DELETE FROM saved_identities WHERE name = ?1")?
-                        .execute([name.as_str()])?;
-                    connection
-                        .prepare_cached("DELETE FROM cookie_expiry_notifications WHERE name = ?1")?
-                        .execute([name.as_str()])?;
-                    Ok(count > 0)
-                })?;
+                let deleted =
+                    file.in_transaction(connection, Transaction::Write, |connection| {
+                        let count = connection
+                            .prepare_cached("DELETE FROM saved_identities WHERE name = ?1")?
+                            .execute([name.as_str()])?;
+                        connection
+                            .prepare_cached(
+                                "DELETE FROM cookie_expiry_notifications WHERE name = ?1",
+                            )?
+                            .execute([name.as_str()])?;
+                        Ok(count > 0)
+                    })?;
                 file.restrict_permissions();
                 Ok(deleted)
             })
@@ -738,7 +738,7 @@ impl SavedIdentityStore {
     ) -> Result<Vec<CookieExpiryEntry>, StoreError> {
         self.store
             .read(Some(Vec::new()), move |file, connection| {
-                file.in_transaction(connection, false, |connection| {
+                file.in_transaction(connection, Transaction::Read, |connection| {
                     let mut notified = BTreeMap::<String, StoredTime>::new();
                     if exclude_notified {
                         let has_notifications_table: bool = connection
@@ -836,7 +836,7 @@ impl SavedIdentityStore {
         self.store
             .write(None, move |file, connection| {
                 let _lock = file.lock_exclusive()?;
-                let recorded = file.in_transaction(connection, true, |connection| {
+                let recorded = file.in_transaction(connection, Transaction::Write, |connection| {
                     let exists: Option<i64> = connection
                         .prepare_cached("SELECT 1 FROM saved_identities WHERE name = ?1")?
                         .query_row([name.as_str()], |row| row.get(0))
@@ -995,51 +995,16 @@ fn decode_sealed(
     })
 }
 
-fn opener(engine: &ProductVersion) -> Opener {
-    Opener::new(&SAVED_IDENTITY_STORE, engine.major_minor())
-}
-
 #[derive(Debug)]
 struct IdentityStoreFile {
     path: PathBuf,
     lock_path: PathBuf,
-    opener: Opener,
+    opener: SqliteOpener,
     vfs: Option<String>,
-    locked_out: Arc<watch::Sender<bool>>,
     settings: Option<crate::settings::Settings>,
 }
 
-enum Failure {
-    Sqlite(rusqlite::Error),
-    Refused(RunStateError),
-}
-
-impl From<rusqlite::Error> for Failure {
-    fn from(error: rusqlite::Error) -> Self {
-        Self::Sqlite(error)
-    }
-}
-
 impl IdentityStoreFile {
-    /// The store file at `path`, which tells `locked_out` once a call finds
-    /// the store's `lowest_minor` raised past this engine.
-    fn new(
-        path: PathBuf,
-        lock_path: PathBuf,
-        opener: Opener,
-        vfs: Option<String>,
-        locked_out: Arc<watch::Sender<bool>>,
-    ) -> Self {
-        Self {
-            path,
-            lock_path,
-            opener,
-            vfs,
-            locked_out,
-            settings: None,
-        }
-    }
-
     fn busy_timeout(&self) -> Duration {
         self.settings.as_ref().map_or_else(
             || crate::waits::Waits::catalog_defaults().store_busy,
@@ -1103,37 +1068,15 @@ impl IdentityStoreFile {
     fn in_transaction<T>(
         &self,
         connection: &Connection,
-        writes: bool,
+        mode: Transaction,
         work: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> Result<T, StoreError> {
-        let checked = |connection: &Connection| -> Result<T, Failure> {
-            let found = lowest_minor::read_sqlite(connection, SAVED_IDENTITY_STORE.name)?
-                .unwrap_or_else(|| self.opener.created());
-            self.opener.check(&found).map_err(|refusal| {
-                if matches!(refusal.compatibility, Compatibility::NewerMinor) {
-                    self.locked_out
-                        .send_if_modified(|locked_out| !std::mem::replace(locked_out, true));
-                }
-                Failure::Refused(RunStateError::refused(refusal))
-            })?;
-            let answer = work(connection)?;
-            if writes {
-                let marked = self.opener.written(found, None);
-                if marked != found {
-                    lowest_minor::write_sqlite(connection, SAVED_IDENTITY_STORE.name, marked)?;
-                }
-            }
-            Ok(answer)
-        };
-        let done = if writes {
-            sqlite_store::immediate(connection, checked)
-        } else {
-            sqlite_store::deferred(connection, checked)
-        };
-        done.map_err(|failure| match failure {
-            Failure::Sqlite(error) => self.failed(&error),
-            Failure::Refused(refused) => StoreError::State(refused),
-        })
+        self.opener
+            .transaction(connection, mode, work)
+            .map_err(|error| match error {
+                TransactionError::Sqlite(error) => self.failed(&error),
+                TransactionError::Refused(refusal) => RunStateError::refused(refusal).into(),
+            })
     }
 }
 
@@ -1193,24 +1136,9 @@ impl StoreFile for IdentityStoreFile {
             sqlite_store::run_cached(&connection, statement)
                 .map_err(|error| self.failed(&error))?;
         }
-        let marked = lowest_minor::read_sqlite(&connection, SAVED_IDENTITY_STORE.name)
+        self.opener
+            .initialize(&connection)
             .map_err(|error| self.failed(&error))?;
-        if marked.is_none() {
-            let created = self.opener.created();
-            connection
-                .prepare_cached(
-                    "INSERT INTO format (name, version, lowest_minor) VALUES (?1, ?2, ?3) \
-                     ON CONFLICT (name) DO NOTHING",
-                )
-                .and_then(|mut statement| {
-                    statement.execute((
-                        SAVED_IDENTITY_STORE.name,
-                        created.version.to_string(),
-                        i64::from(created.lowest_minor),
-                    ))
-                })
-                .map_err(|error| self.failed(&error))?;
-        }
         self.restrict_permissions();
         Ok(connection)
     }

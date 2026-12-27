@@ -3472,8 +3472,7 @@ impl Sessions {
             name,
             access_mode: open.access_mode.as_str().to_owned(),
             identity_seed: open.identity_seed.0,
-            browser_family: crate::saved_identity::browser_family_str(open.browser_family)
-                .to_owned(),
+            browser_family: open.browser_family.as_str().to_owned(),
             user_agent,
             locale: open.effective_locale.clone(),
             timezone_id: open.effective_timezone.clone(),

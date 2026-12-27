@@ -2,10 +2,8 @@
 //! proxy failure, but it does not lower the proxy's ceiling (ADR 0053).
 
 use goodfetch_engine::net_error::NetError;
-pub(crate) use goodfetch_engine::proxy_party::proxy_error;
-pub use goodfetch_engine::proxy_party::{Answer, party};
+pub use goodfetch_engine::proxy_party::{Answer, Party, party};
 
-pub use crate::blocks::Party;
 use crate::egress_relay::answers::{RELAY, failed};
 pub(crate) use crate::proxy_status::PROXY_STATUS;
 use crate::proxy_status::{name, nearest};

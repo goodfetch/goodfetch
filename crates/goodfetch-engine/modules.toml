@@ -141,6 +141,21 @@ webhook_signing = ["hostile_input"]
 websub = ["sync"]
 wire = []
 
+# External crate confinement walls (ADR 0146): only the owning boundary modules
+# may name these crates in production `src/`.
+[crates]
+apple_native_keyring_store = ["secrets"]
+chacha20poly1305 = ["run_key"]
+hickory_resolver = ["dns"]
+keyring_core = ["secrets"]
+rcgen = ["group"]
+redis = ["politeness"]
+security_framework = ["secrets"]
+web_bot_auth = ["request_signing"]
+webpki_roots = ["tls", "tls_provider"]
+windows_native_keyring_store = ["secrets"]
+zbus = ["secrets"]
+
 # Which of `tls`'s own modules may import which.
 [submodules.tls]
 client_certificates = []

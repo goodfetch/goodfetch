@@ -20,7 +20,7 @@ use crate::{compat, deploy_templates, features, license_allowlist, products, reg
 /// Fixed files and folders `xtask codegen` reads directly or builds through
 /// Cargo, besides the per-module slices and structural rules checked in
 /// [`is_input`].
-const FIXED_INPUTS: [&str; 49] = [
+const FIXED_INPUTS: [&str; 51] = [
     // Workspace manifests, lockfiles, toolchain, cargo-deny, license allowlist
     // and typed Quality register.
     "Cargo.toml",
@@ -36,6 +36,7 @@ const FIXED_INPUTS: [&str; 49] = [
     // `xtask` codegen implementation and the helpers it imports.
     "xtask/Cargo.toml",
     "xtask/src/main.rs",
+    "xtask/src/advisories.rs",
     "xtask/src/codegen.rs",
     "xtask/src/codegen",
     "xtask/src/features.rs",
@@ -75,7 +76,8 @@ const FIXED_INPUTS: [&str; 49] = [
     super::special_purpose::FOLDER,
     super::rust::MANIFEST,
     deploy_templates::DIGESTS_FILE,
-    super::DATASET_PAGE,
+    super::adapters::DATASET_PAGE,
+    super::adapters::LANGCHAIN_TOOLS,
 ];
 
 /// Executable CLI sources (`goodfetch-foxhound`'s `command-lines` example) and
@@ -253,6 +255,7 @@ mod tests {
     #[case::features_story("features/stories/01.toml", true)]
     #[case::adapter_manifest("adapters/collie/langchain/package.json", true)]
     #[case::foxhound_dataset_page("adapters/foxhound/shared/_dataset_page.py", true)]
+    #[case::langchain_tools("adapters/shared/_langchain_tools.py", true)]
     #[case::integration_manifest("integrations/foxhound/n8n/integration.toml", true)]
     #[case::compat_releases("compat/releases.toml", true)]
     #[case::compat_skew_checks("compat/skew-checks.toml", true)]

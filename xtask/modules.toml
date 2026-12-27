@@ -18,7 +18,7 @@ child_cargo = []
 child_cargo_guard = ["check", "tree"]
 chromium = ["check", "environment", "git", "github", "http", "issues", "junit", "license_allowlist", "modules", "output", "runners", "rust_source"]
 clients = ["check", "environment", "features", "journeys", "output", "products", "runners"]
-codegen = ["check", "child_cargo", "compat", "deploy_templates", "docs_samples", "environment", "features", "license_allowlist", "product_version", "products", "register", "rust_source", "tree", "wording"]
+codegen = ["advisories", "check", "child_cargo", "compat", "deploy_templates", "docs_samples", "environment", "features", "license_allowlist", "product_version", "products", "register", "rust_source", "tree", "wording"]
 commit_messages = ["check", "git", "judged_commits"]
 compat = ["check", "child_cargo", "environment", "git", "journeys", "metadata", "output", "product_version", "products", "release_suite", "tree"]
 container_rm = ["check", "tree"]
@@ -96,7 +96,7 @@ results = ["git", "github", "junit", "release_suite"]
 rss = ["check", "environment", "output", "perf", "quiet_host", "test_tools"]
 runners = ["child_cargo", "git", "tree"]
 runtimes = ["check", "output", "workflow"]
-rust_source = []
+rust_source = ["tree"]
 scan = ["check", "github", "issues", "live_checks", "output", "owners", "results"]
 scorecard = ["output"]
 screenshots = ["check", "environment", "tree"]
@@ -305,6 +305,7 @@ python = ["entry", "license"]
 
 # Which of `codegen`'s own modules may import which.
 [submodules.codegen]
+adapters = []
 cdp = []
 counted_work = []
 deny = []
@@ -319,6 +320,7 @@ facts = ["helpers", "test_support"]
 handles = ["layer"]
 helpers = []
 inputs = [
+  "adapters",
   "cdp",
   "deny",
   "facts",

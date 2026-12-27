@@ -85,27 +85,7 @@ pub(super) fn crate_licenses(root: &Path) -> Result<Vec<String>> {
 /// `.cargo/audit.toml` rendered from `deny.toml`'s `[advisories].ignore` list
 /// so `deny.toml` stays the single source of truth for RustSec ignores.
 pub(super) fn render_cargo_audit(deny_text: &str) -> Result<String> {
-    let parsed: toml::Value =
-        toml::from_str(deny_text).context("parsing deny.toml for cargo-audit ignores")?;
-    let mut ids = Vec::new();
-    if let Some(ignores) = parsed
-        .get("advisories")
-        .and_then(toml::Value::as_table)
-        .and_then(|table| table.get("ignore"))
-        .and_then(toml::Value::as_array)
-    {
-        for entry in ignores {
-            if let Some(id) = entry.as_str() {
-                ids.push(id.to_owned());
-            } else if let Some(id) = entry
-                .as_table()
-                .and_then(|table| table.get("id"))
-                .and_then(toml::Value::as_str)
-            {
-                ids.push(id.to_owned());
-            }
-        }
-    }
+    let ids = crate::advisories::parse_ignore_ids(deny_text, "deny.toml for cargo-audit ignores")?;
     let formatted = ids
         .iter()
         .map(|id| format!("{id:?}"))

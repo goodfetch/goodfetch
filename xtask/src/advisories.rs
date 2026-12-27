@@ -330,7 +330,7 @@ fn check_lockfile_inventory(root: &Path, findings: &mut Vec<Finding>) -> Result<
     Ok(())
 }
 
-fn parse_ignore_ids(toml_text: &str, label: &str) -> Result<Vec<String>> {
+pub(crate) fn parse_ignore_ids(toml_text: &str, label: &str) -> Result<Vec<String>> {
     let parsed: toml::Value =
         toml::from_str(toml_text).with_context(|| format!("parsing {label}"))?;
     let mut ids = Vec::new();

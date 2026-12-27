@@ -11,22 +11,17 @@
 //!   `mod sub;`), and
 //! - any stale entry in [`ALLOWED_PROD_FILES`] whose file no longer carries a
 //!   blanket waiver (shrink-only ratchet).
-#![expect(
-    clippy::disallowed_methods,
-    reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
-)]
 
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use syn::visit::{self, Visit};
 
 use crate::check::Finding;
 use crate::rust_source::{
-    OutOfLineTestMods, has_cfg_test, is_production_rust, item_attributes, needs_test,
+    has_cfg_test, item_attributes, needs_test, parse_production_files, split_first_top_level_comma,
 };
-use crate::tree;
 
 const CHECK_KIND: &str = "disallowed-methods";
 
@@ -62,44 +57,13 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
 
 fn check_with_allowlist(root: &Path, allowlist: &[&str]) -> Result<Vec<Finding>> {
     let mut findings = Vec::new();
-    let existing_roots: Vec<&str> = SCAN_ROOTS
-        .iter()
-        .copied()
-        .filter(|dir| root.join(dir).is_dir())
-        .collect();
-    if existing_roots.is_empty() {
-        return Ok(findings);
-    }
-
-    let mut parsed = Vec::new();
-    let mut out_of_line_tests = OutOfLineTestMods::default();
-
-    for scan_root in existing_roots {
-        for path in tree::files(root, scan_root)? {
-            if !is_production_rust(&path) {
-                continue;
-            }
-            let source = std::fs::read_to_string(root.join(&path))
-                .with_context(|| format!("reading {path}"))?;
-            let has_waiver_text = source.contains("disallowed_methods");
-            if !has_waiver_text && !source.contains("mod ") {
-                continue;
-            }
-            let file = syn::parse_file(&source).with_context(|| format!("parsing {path}"))?;
-            out_of_line_tests.collect(&path, &file);
-            if has_waiver_text {
-                parsed.push((path, file));
-            }
-        }
-    }
-
+    let parsed = parse_production_files(root, &SCAN_ROOTS, |source| {
+        source.contains("disallowed_methods")
+    })?;
     let allowed: BTreeSet<&str> = allowlist.iter().copied().collect();
     let mut found_files = BTreeSet::new();
 
     for (path, file) in &parsed {
-        if out_of_line_tests.contains(path) {
-            continue;
-        }
         let mut visitor = BlanketWaiverVisitor { found: false };
         visitor.visit_file(file);
         if visitor.found {
@@ -202,24 +166,6 @@ fn cfg_attr_waives_disallowed_methods(list: &syn::MetaList) -> bool {
     )
 }
 
-/// Splits `tokens` at the first top-level `,` into `(predicate, rest)`.
-/// Returns `None` when `tokens` contains no top-level comma.
-fn split_first_top_level_comma(
-    tokens: &proc_macro2::TokenStream,
-) -> Option<(proc_macro2::TokenStream, proc_macro2::TokenStream)> {
-    let mut predicate = Vec::new();
-    let mut iter = tokens.clone().into_iter();
-    for tree in iter.by_ref() {
-        if let proc_macro2::TokenTree::Punct(punct) = &tree
-            && punct.as_char() == ','
-        {
-            return Some((predicate.into_iter().collect(), iter.collect()));
-        }
-        predicate.push(tree);
-    }
-    None
-}
-
 fn predicate_is_inactive_or_test_only(predicate: proc_macro2::TokenStream) -> bool {
     if let Ok(lit) = syn::parse2::<syn::LitBool>(predicate.clone()) {
         return !lit.value;
@@ -248,6 +194,10 @@ fn is_disallowed_methods_lint(meta: &syn::Meta) -> bool {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit tests create temporary fixture trees with blocking std::fs"
+)]
 mod tests {
     use std::fs;
     use std::path::Path;

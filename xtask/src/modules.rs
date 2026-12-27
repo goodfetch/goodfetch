@@ -50,6 +50,18 @@ const MODULES_FILE: &str = "modules.toml";
 /// ADR 0126's size alarm.
 const SIZE_ALARM_LINES: usize = 1000;
 
+/// Shrink-only exemption list for protected/frozen `xtask` gate and lint files
+/// that still carry a `//! Size:` header at or under 1,000 non-test lines.
+const FROZEN_STALE_SIZE_HEADERS: [&str; 7] = [
+    "xtask/src/affected/compile_scope.rs",
+    "xtask/src/gate/budget.rs",
+    "xtask/src/gate/host.rs",
+    "xtask/src/gate/phase_checkpoint.rs",
+    "xtask/src/gate/release.rs",
+    "xtask/src/gate/store_fs.rs",
+    "xtask/src/lint.rs",
+];
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ModulesFile {
@@ -217,6 +229,19 @@ impl Level {
                         "forbidden-crate",
                         format!("{name}/{module}->{walled}"),
                         message.clone(),
+                    ));
+                }
+            }
+            for module in allowed.iter().collect::<BTreeSet<_>>() {
+                if let Some(child) = self.modules.get(module)
+                    && !child.names_crate(walled)
+                {
+                    findings.push(Finding::new(
+                        "unused-crate-wall",
+                        format!("{name}/{module}->{walled}"),
+                        format!(
+                            "{MODULES_FILE}'s [crates] lets `{module}` name `{walled}`, but `{module}` never names it"
+                        ),
                     ));
                 }
             }
@@ -508,13 +533,29 @@ fn oversized(root: &Path, source: &Source, findings: &mut Vec<Finding>) {
                     .starts_with("Size:")
             })
     });
+    let relative =
+        tree::strip_normalized_prefix(root, &source.path).unwrap_or_else(|| source.path.clone());
+    let relative = tree::slashed(&relative);
+    let is_frozen_stale = FROZEN_STALE_SIZE_HEADERS.contains(&relative.as_str());
     if counted > SIZE_ALARM_LINES && !states_why {
-        let relative = tree::strip_normalized_prefix(root, &source.path)
-            .unwrap_or_else(|| source.path.clone());
         findings.push(Finding::new(
             "oversized-file",
-            tree::slashed(&relative),
+            relative,
             format!("{counted} lines past 1,000 need a `Size:` line in the `//!` header saying why it is one concern"),
+        ));
+    } else if counted <= SIZE_ALARM_LINES && states_why {
+        if !is_frozen_stale {
+            findings.push(Finding::new(
+                "stale-size-header",
+                relative,
+                format!("{counted} lines are within 1,000 so the `Size:` line in the `//!` header is stale; remove it"),
+            ));
+        }
+    } else if is_frozen_stale {
+        findings.push(Finding::new(
+            "stale-size-header-exemption",
+            relative,
+            "file no longer has a stale `Size:` header; remove it from `FROZEN_STALE_SIZE_HEADERS`",
         ));
     }
 }

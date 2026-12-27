@@ -2,9 +2,6 @@
 //! with deterministic `host_hard_hash` SHA-256), real build metadata detection,
 //! JSON serialization, and Markdown rendering for benchmark provenance and
 //! reproducibility (ADR 0025; #4151, #4697).
-//!
-//! Size: one concern, the two-tier `HostIdentity` schema, canonical SHA-256
-//! fingerprint, compile-time `BuildMetadata` loader, validation, and tests.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

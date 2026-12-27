@@ -5,10 +5,6 @@
 //! sources that omit `--volumes` or `-v` (including combined short flags such
 //! as `-fv`), while permitting explicit named-volume teardown (`volume rm`) and
 //! `run --rm`.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
-)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -36,31 +32,14 @@ const SCAN_ROOTS: [&str; 5] = [
 
 pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
     let mut findings = Vec::new();
-    for scan_root in SCAN_ROOTS {
-        let dir = root.join(scan_root);
-        if !dir.is_dir() {
-            continue;
-        }
-        for path in tree::files(root, scan_root)? {
-            if !should_scan(&path) {
-                continue;
-            }
-            let source = std::fs::read_to_string(root.join(&path))
-                .with_context(|| format!("reading {path}"))?;
-            scan_source(&path, &source, &mut findings)?;
-        }
-    }
+    tree::visit_sources(
+        root,
+        &SCAN_ROOTS,
+        tree::is_scannable_rust,
+        |path, source| scan_source(path, source, &mut findings),
+    )?;
     findings.sort_by(|a, b| a.subject.cmp(&b.subject).then(a.kind.cmp(b.kind)));
     Ok(findings)
-}
-
-fn should_scan(path: &str) -> bool {
-    if Path::new(path).extension().is_none_or(|ext| ext != "rs") {
-        return false;
-    }
-    !path.contains("/generated/")
-        && !path.contains("/tests/it/fixtures/")
-        && !path.contains("/tests/fixtures/")
 }
 
 fn scan_source(path: &str, source: &str, findings: &mut Vec<Finding>) -> Result<()> {

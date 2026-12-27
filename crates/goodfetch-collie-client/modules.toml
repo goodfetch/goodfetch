@@ -131,6 +131,14 @@ transport = ["logging"]
 webhook = ["error"]
 write_queue = ["sync"]
 
+# External crate confinement walls (ADR 0146).
+[crates]
+ed25519_dalek = ["webhook"]
+goodfetch_saved_file = ["file_saving"]
+libc = ["transport"]
+rustls = ["transport"]
+tokio_rustls = ["transport"]
+
 # Event markers implement the listeners on the handles they yield.
 [submodules.generated]
 events = ["handles"]

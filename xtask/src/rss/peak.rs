@@ -1360,76 +1360,92 @@ mod linux {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn measure_polled_child(
+    command: &mut std::process::Command,
+    initial_phase: Phase,
+    host_label: &str,
+    sample_once: fn(u32, &std::sync::Mutex<TreeSampleAccumulator>, Option<Phase>),
+    fallback_rss: impl FnOnce(&std::process::Child) -> Option<u64>,
+    drive: impl FnOnce(&mut std::process::Child, &PhaseHandle) -> Result<()>,
+) -> Result<Resident> {
+    const INTERVAL: Duration = Duration::from_millis(5);
+
+    let mut child = command.spawn().context("starting the measured command")?;
+    let root_pid = child.id();
+    let acc = std::sync::Arc::new(std::sync::Mutex::new({
+        let mut a =
+            TreeSampleAccumulator::new(root_pid, CgroupState::Unavailable(host_label.to_owned()));
+        a.set_active_phase(initial_phase);
+        a
+    }));
+
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let sampler_acc = std::sync::Arc::clone(&acc);
+    let sampler_thread = std::thread::spawn(move || {
+        loop {
+            sample_once(root_pid, &sampler_acc, None);
+            match stop_rx.recv_timeout(INTERVAL) {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
+
+    let mark_acc = std::sync::Arc::clone(&acc);
+    let phase_handle = PhaseHandle {
+        on_mark: Box::new(move |phase| sample_once(root_pid, &mark_acc, Some(phase))),
+    };
+
+    let driven = drive(&mut child, &phase_handle);
+    drop(phase_handle);
+    if driven.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().context("waiting for the measured command");
+    let _ = stop_tx.send(());
+    let _ = sampler_thread.join();
+    let status = status?;
+    driven?;
+    if !status.success() {
+        bail!("the measured command exited with {status}");
+    }
+
+    let fallback = fallback_rss(&child);
+    Ok(std::sync::Arc::try_unwrap(acc)
+        .ok()
+        .and_then(|mutex| mutex.into_inner().ok())
+        .expect("invariant: sampler thread joined before finalize")
+        .finalize(None, fallback))
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
     use std::collections::BTreeSet;
     use std::ffi::{c_int, c_void};
     use std::process::{Child, Command};
-    use std::sync::{Arc, Mutex, mpsc};
-    use std::time::Duration;
+    use std::sync::Mutex;
 
-    use anyhow::{Context as _, Result, bail};
+    use anyhow::Result;
 
     use super::{
-        CgroupState, Phase, PhaseHandle, Resident, RssMetric, SmapsRollupSample, TickErrors,
-        TreeSampleAccumulator, read_getrusage_max_rss,
+        Phase, PhaseHandle, Resident, RssMetric, SmapsRollupSample, TickErrors,
+        TreeSampleAccumulator, measure_polled_child, read_getrusage_max_rss,
     };
-
-    const INTERVAL: Duration = Duration::from_millis(5);
 
     pub(super) fn measure_child(
         command: &mut Command,
         initial_phase: Phase,
         drive: impl FnOnce(&mut Child, &PhaseHandle) -> Result<()>,
     ) -> Result<Resident> {
-        let mut child = command.spawn().context("starting the measured command")?;
-        let root_pid = child.id();
-        let acc = Arc::new(Mutex::new({
-            let mut a = TreeSampleAccumulator::new(
-                root_pid,
-                CgroupState::Unavailable("macOS host".to_owned()),
-            );
-            a.set_active_phase(initial_phase);
-            a
-        }));
-
-        let (stop_tx, stop_rx) = mpsc::channel::<()>();
-        let sampler_acc = Arc::clone(&acc);
-        let sampler_thread = std::thread::spawn(move || {
-            loop {
-                sample_once(root_pid, &sampler_acc, None);
-                match stop_rx.recv_timeout(INTERVAL) {
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-            }
-        });
-
-        let mark_acc = Arc::clone(&acc);
-        let phase_handle = PhaseHandle {
-            on_mark: Box::new(move |phase| sample_once(root_pid, &mark_acc, Some(phase))),
-        };
-
-        let driven = drive(&mut child, &phase_handle);
-        drop(phase_handle);
-        if driven.is_err() {
-            let _ = child.kill();
-        }
-        let status = child.wait().context("waiting for the measured command");
-        let _ = stop_tx.send(());
-        let _ = sampler_thread.join();
-        let status = status?;
-        driven?;
-        if !status.success() {
-            bail!("the measured command exited with {status}");
-        }
-
-        let rusage_fallback = read_getrusage_max_rss().ok();
-        let mut resident = Arc::try_unwrap(acc)
-            .ok()
-            .and_then(|mutex| mutex.into_inner().ok())
-            .expect("invariant: sampler thread joined before finalize")
-            .finalize(None, rusage_fallback);
+        let mut resident = measure_polled_child(
+            command,
+            initial_phase,
+            "macOS host",
+            sample_once,
+            |_| read_getrusage_max_rss().ok(),
+            drive,
+        )?;
         if resident.metric == RssMetric::SumPss {
             resident.metric = RssMetric::PhysFootprint;
             resident.fallback_metric = Some(RssMetric::PhysFootprint);
@@ -1517,10 +1533,9 @@ mod windows {
     use std::collections::{BTreeMap, BTreeSet};
     use std::os::windows::io::AsRawHandle as _;
     use std::process::{Child, Command};
-    use std::sync::{Arc, Mutex, mpsc};
-    use std::time::Duration;
+    use std::sync::Mutex;
 
-    use anyhow::{Context as _, Result, bail};
+    use anyhow::{Context as _, Result};
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -1532,65 +1547,23 @@ mod windows {
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
     use super::{
-        CgroupState, Phase, PhaseHandle, Resident, RssMetric, SmapsRollupSample, TickErrors,
-        TreeSampleAccumulator,
+        Phase, PhaseHandle, Resident, RssMetric, SmapsRollupSample, TickErrors,
+        TreeSampleAccumulator, measure_polled_child,
     };
-
-    const INTERVAL: Duration = Duration::from_millis(5);
 
     pub(super) fn measure_child(
         command: &mut Command,
         initial_phase: Phase,
         drive: impl FnOnce(&mut Child, &PhaseHandle) -> Result<()>,
     ) -> Result<Resident> {
-        let mut child = command.spawn().context("starting the measured command")?;
-        let root_pid = child.id();
-        let acc = Arc::new(Mutex::new({
-            let mut a = TreeSampleAccumulator::new(
-                root_pid,
-                CgroupState::Unavailable("Windows host".to_owned()),
-            );
-            a.set_active_phase(initial_phase);
-            a
-        }));
-
-        let (stop_tx, stop_rx) = mpsc::channel::<()>();
-        let sampler_acc = Arc::clone(&acc);
-        let sampler_thread = std::thread::spawn(move || {
-            loop {
-                sample_once(root_pid, &sampler_acc, None);
-                match stop_rx.recv_timeout(INTERVAL) {
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-            }
-        });
-
-        let mark_acc = Arc::clone(&acc);
-        let phase_handle = PhaseHandle {
-            on_mark: Box::new(move |phase| sample_once(root_pid, &mark_acc, Some(phase))),
-        };
-
-        let driven = drive(&mut child, &phase_handle);
-        drop(phase_handle);
-        if driven.is_err() {
-            let _ = child.kill();
-        }
-        let status = child.wait().context("waiting for the measured command");
-        let _ = stop_tx.send(());
-        let _ = sampler_thread.join();
-        let status = status?;
-        driven?;
-        if !status.success() {
-            bail!("the measured command exited with {status}");
-        }
-
-        let fallback_ws = read_child_peak_working_set(&child).ok();
-        let mut resident = Arc::try_unwrap(acc)
-            .ok()
-            .and_then(|mutex| mutex.into_inner().ok())
-            .expect("invariant: sampler thread joined before finalize")
-            .finalize(None, fallback_ws);
+        let mut resident = measure_polled_child(
+            command,
+            initial_phase,
+            "Windows host",
+            sample_once,
+            |child| read_child_peak_working_set(child).ok(),
+            drive,
+        )?;
         if resident.metric == RssMetric::SumPss {
             resident.metric = RssMetric::PrivateWorkingSet;
             resident.fallback_metric = Some(RssMetric::PrivateWorkingSet);

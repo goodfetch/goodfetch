@@ -822,6 +822,47 @@ mod tests {
         }
     }
 
+    fn sdk_fixture<'a>(
+        language: Language,
+        members: &'a [Member],
+        exported: &'a [Exported],
+    ) -> Sdk<'a> {
+        let manifest = match language {
+            Language::TypeScript => "sdks/typescript/manifest.toml",
+            Language::Rust => "crates/goodfetch-collie-client/manifest.toml",
+            Language::Python => "sdks/python/manifest.toml",
+        };
+        Sdk {
+            manifest,
+            language,
+            members,
+            exported,
+        }
+    }
+
+    fn eval_member(sdks: &[Sdk<'_>], selector: Selector) -> (Vec<(String, String)>, Vec<String>) {
+        let mut texts = Vec::new();
+        let mut unbound = Vec::new();
+        members(&[selector], sdks, &mut texts, &mut unbound);
+        (texts, unbound)
+    }
+
+    fn receiver_selector(receiver: &str, member: &str) -> Selector {
+        Selector {
+            entry: None,
+            receiver: Some(receiver.to_owned()),
+            member: Some(member.to_owned()),
+        }
+    }
+
+    fn entry_selector(entry: &str, member: &str) -> Selector {
+        Selector {
+            entry: Some(entry.to_owned()),
+            receiver: None,
+            member: Some(member.to_owned()),
+        }
+    }
+
     #[test]
     fn non_op_selector_reads_exported_docs_even_when_omitted_from_manifest() {
         const DOC: &str = "decoded with the response's own encoding (ADR 0119)";
@@ -868,34 +909,11 @@ mod tests {
             ),
         ];
         let sdks = [
-            Sdk {
-                manifest: "sdks/typescript/manifest.toml",
-                language: Language::TypeScript,
-                members: &[],
-                exported: &ts_exported,
-            },
-            Sdk {
-                manifest: "crates/goodfetch-collie-client/manifest.toml",
-                language: Language::Rust,
-                members: &[],
-                exported: &rust_exported,
-            },
-            Sdk {
-                manifest: "sdks/python/manifest.toml",
-                language: Language::Python,
-                members: &[],
-                exported: &py_exported,
-            },
+            sdk_fixture(Language::TypeScript, &[], &ts_exported),
+            sdk_fixture(Language::Rust, &[], &rust_exported),
+            sdk_fixture(Language::Python, &[], &py_exported),
         ];
-        let selector = Selector {
-            entry: None,
-            receiver: Some("Response".to_owned()),
-            member: Some("text".to_owned()),
-        };
-
-        let mut texts = Vec::new();
-        let mut unbound = Vec::new();
-        members(&[selector], &sdks, &mut texts, &mut unbound);
+        let (texts, unbound) = eval_member(&sdks, receiver_selector("Response", "text"));
 
         assert!(unbound.is_empty(), "unexpected unbound: {unbound:?}");
         let expected: Vec<(String, String)> = [
@@ -934,28 +952,10 @@ mod tests {
             "HTTP status.",
         )];
         let sdks = [
-            Sdk {
-                manifest: "sdks/typescript/manifest.toml",
-                language: Language::TypeScript,
-                members: &[],
-                exported: &ts_exported,
-            },
-            Sdk {
-                manifest: "sdks/python/manifest.toml",
-                language: Language::Python,
-                members: &[],
-                exported: &py_exported,
-            },
+            sdk_fixture(Language::TypeScript, &[], &ts_exported),
+            sdk_fixture(Language::Python, &[], &py_exported),
         ];
-        let selector = Selector {
-            entry: None,
-            receiver: Some("Response".to_owned()),
-            member: Some("text".to_owned()),
-        };
-
-        let mut texts = Vec::new();
-        let mut unbound = Vec::new();
-        members(&[selector], &sdks, &mut texts, &mut unbound);
+        let (_, unbound) = eval_member(&sdks, receiver_selector("Response", "text"));
 
         assert_eq!(unbound, vec!["sdks/python/manifest.toml Response.text"]);
     }
@@ -977,28 +977,10 @@ mod tests {
             "waits",
         )];
         let sdks = [
-            Sdk {
-                manifest: "sdks/typescript/manifest.toml",
-                language: Language::TypeScript,
-                members: &[],
-                exported: &ts_exported,
-            },
-            Sdk {
-                manifest: "sdks/python/manifest.toml",
-                language: Language::Python,
-                members: &[],
-                exported: &py_exported,
-            },
+            sdk_fixture(Language::TypeScript, &[], &ts_exported),
+            sdk_fixture(Language::Python, &[], &py_exported),
         ];
-        let selector = Selector {
-            entry: None,
-            receiver: Some("Page".to_owned()),
-            member: Some("wait_for_url".to_owned()),
-        };
-
-        let mut texts = Vec::new();
-        let mut unbound = Vec::new();
-        members(&[selector], &sdks, &mut texts, &mut unbound);
+        let (texts, unbound) = eval_member(&sdks, receiver_selector("Page", "wait_for_url"));
 
         assert!(unbound.is_empty(), "unexpected unbound: {unbound:?}");
         assert_eq!(texts.len(), 2);
@@ -1006,14 +988,7 @@ mod tests {
 
     #[test]
     fn op_selector_with_member_fails_when_one_language_omits_manifest_row() {
-        let ts_member = Member {
-            package: "@goodfetch/collie-client".to_owned(),
-            receiver: "Run".to_owned(),
-            name: "close".to_owned(),
-            entry: MemberEntry::One("run.abort".to_owned()),
-            words: vec!["close".to_owned()],
-            form: "closer".to_owned(),
-        };
+        let ts_member = op_member("@goodfetch/collie-client", "Run", "close", "run.abort");
         let ts_exported = vec![export(
             "@goodfetch/collie-client",
             "Run",
@@ -1022,28 +997,14 @@ mod tests {
             "stops",
         )];
         let sdks = [
-            Sdk {
-                manifest: "sdks/typescript/manifest.toml",
-                language: Language::TypeScript,
-                members: std::slice::from_ref(&ts_member),
-                exported: &ts_exported,
-            },
-            Sdk {
-                manifest: "crates/goodfetch-collie-client/manifest.toml",
-                language: Language::Rust,
-                members: &[],
-                exported: &[],
-            },
+            sdk_fixture(
+                Language::TypeScript,
+                std::slice::from_ref(&ts_member),
+                &ts_exported,
+            ),
+            sdk_fixture(Language::Rust, &[], &[]),
         ];
-        let selector = Selector {
-            entry: Some("run.abort".to_owned()),
-            receiver: None,
-            member: Some("close".to_owned()),
-        };
-
-        let mut texts = Vec::new();
-        let mut unbound = Vec::new();
-        members(&[selector], &sdks, &mut texts, &mut unbound);
+        let (_, unbound) = eval_member(&sdks, entry_selector("run.abort", "close"));
 
         assert_eq!(unbound, vec!["Rust entry run.abort *.close"]);
     }
@@ -1090,34 +1051,11 @@ mod tests {
             ),
         ];
         let sdks = [
-            Sdk {
-                manifest: "sdks/typescript/manifest.toml",
-                language: Language::TypeScript,
-                members: &[],
-                exported: &ts_exported,
-            },
-            Sdk {
-                manifest: "crates/goodfetch-collie-client/manifest.toml",
-                language: Language::Rust,
-                members: &[],
-                exported: &rust_exported,
-            },
-            Sdk {
-                manifest: "sdks/python/manifest.toml",
-                language: Language::Python,
-                members: &[],
-                exported: &py_exported,
-            },
+            sdk_fixture(Language::TypeScript, &[], &ts_exported),
+            sdk_fixture(Language::Rust, &[], &rust_exported),
+            sdk_fixture(Language::Python, &[], &py_exported),
         ];
-        let selector = Selector {
-            entry: None,
-            receiver: Some("Response".to_owned()),
-            member: Some("text".to_owned()),
-        };
-
-        let mut texts = Vec::new();
-        let mut unbound = Vec::new();
-        members(&[selector], &sdks, &mut texts, &mut unbound);
+        let (_, unbound) = eval_member(&sdks, receiver_selector("Response", "text"));
 
         assert_eq!(
             unbound,
@@ -1167,34 +1105,11 @@ mod tests {
             ),
         ];
         let sdks = [
-            Sdk {
-                manifest: "sdks/typescript/manifest.toml",
-                language: Language::TypeScript,
-                members: &[],
-                exported: &ts_exported,
-            },
-            Sdk {
-                manifest: "crates/goodfetch-collie-client/manifest.toml",
-                language: Language::Rust,
-                members: &[],
-                exported: &rust_exported,
-            },
-            Sdk {
-                manifest: "sdks/python/manifest.toml",
-                language: Language::Python,
-                members: &[],
-                exported: &py_exported,
-            },
+            sdk_fixture(Language::TypeScript, &[], &ts_exported),
+            sdk_fixture(Language::Rust, &[], &rust_exported),
+            sdk_fixture(Language::Python, &[], &py_exported),
         ];
-        let selector = Selector {
-            entry: None,
-            receiver: Some("Response".to_owned()),
-            member: Some("text".to_owned()),
-        };
-
-        let mut texts = Vec::new();
-        let mut unbound = Vec::new();
-        members(&[selector], &sdks, &mut texts, &mut unbound);
+        let (_, unbound) = eval_member(&sdks, receiver_selector("Response", "text"));
 
         assert_eq!(
             unbound,
@@ -1235,34 +1150,11 @@ mod tests {
             ),
         ];
         let sdks = [
-            Sdk {
-                manifest: "sdks/typescript/manifest.toml",
-                language: Language::TypeScript,
-                members: &[],
-                exported: &ts_exported,
-            },
-            Sdk {
-                manifest: "crates/goodfetch-collie-client/manifest.toml",
-                language: Language::Rust,
-                members: &[],
-                exported: &rust_exported,
-            },
-            Sdk {
-                manifest: "sdks/python/manifest.toml",
-                language: Language::Python,
-                members: &[],
-                exported: &py_exported,
-            },
+            sdk_fixture(Language::TypeScript, &[], &ts_exported),
+            sdk_fixture(Language::Rust, &[], &rust_exported),
+            sdk_fixture(Language::Python, &[], &py_exported),
         ];
-        let selector = Selector {
-            entry: None,
-            receiver: Some("Response".to_owned()),
-            member: Some("text".to_owned()),
-        };
-
-        let mut texts = Vec::new();
-        let mut unbound = Vec::new();
-        members(&[selector], &sdks, &mut texts, &mut unbound);
+        let (_, unbound) = eval_member(&sdks, receiver_selector("Response", "text"));
 
         assert_eq!(unbound, vec!["Python Response.text"]);
     }
@@ -1310,15 +1202,7 @@ mod tests {
             members: &[],
             exported: &exported,
         }];
-        let selector = Selector {
-            entry: None,
-            receiver: Some("Response".to_owned()),
-            member: Some("text".to_owned()),
-        };
-
-        let mut texts = Vec::new();
-        let mut unbound = Vec::new();
-        members(&[selector], &sdks, &mut texts, &mut unbound);
+        let (_, unbound) = eval_member(&sdks, receiver_selector("Response", "text"));
 
         assert_eq!(unbound, vec![expected_unbound]);
     }
@@ -1389,34 +1273,23 @@ mod tests {
             ),
         ];
         let sdks = [
-            Sdk {
-                manifest: "sdks/typescript/manifest.toml",
-                language: Language::TypeScript,
-                members: std::slice::from_ref(&ts_member),
-                exported: &ts_exported,
-            },
-            Sdk {
-                manifest: "crates/goodfetch-collie-client/manifest.toml",
-                language: Language::Rust,
-                members: std::slice::from_ref(&rust_member),
-                exported: &rust_exported,
-            },
-            Sdk {
-                manifest: "sdks/python/manifest.toml",
-                language: Language::Python,
-                members: std::slice::from_ref(&py_member),
-                exported: &py_exported,
-            },
+            sdk_fixture(
+                Language::TypeScript,
+                std::slice::from_ref(&ts_member),
+                &ts_exported,
+            ),
+            sdk_fixture(
+                Language::Rust,
+                std::slice::from_ref(&rust_member),
+                &rust_exported,
+            ),
+            sdk_fixture(
+                Language::Python,
+                std::slice::from_ref(&py_member),
+                &py_exported,
+            ),
         ];
-        let selector = Selector {
-            entry: Some("run.abort".to_owned()),
-            receiver: None,
-            member: Some("close".to_owned()),
-        };
-
-        let mut texts = Vec::new();
-        let mut unbound = Vec::new();
-        members(&[selector], &sdks, &mut texts, &mut unbound);
+        let (texts, unbound) = eval_member(&sdks, entry_selector("run.abort", "close"));
 
         assert!(unbound.is_empty(), "unexpected unbound: {unbound:?}");
         assert!(texts.contains(&(
@@ -1469,34 +1342,23 @@ mod tests {
             type_export("goodfetch_collie", MODULE, "AsyncRun", "py:AsyncRun", &[]),
         ];
         let sdks = [
-            Sdk {
-                manifest: "sdks/typescript/manifest.toml",
-                language: Language::TypeScript,
-                members: std::slice::from_ref(&ts_member),
-                exported: &ts_exported,
-            },
-            Sdk {
-                manifest: "crates/goodfetch-collie-client/manifest.toml",
-                language: Language::Rust,
-                members: std::slice::from_ref(&rust_member),
-                exported: &rust_exported,
-            },
-            Sdk {
-                manifest: "sdks/python/manifest.toml",
-                language: Language::Python,
-                members: std::slice::from_ref(&py_member),
-                exported: &py_exported,
-            },
+            sdk_fixture(
+                Language::TypeScript,
+                std::slice::from_ref(&ts_member),
+                &ts_exported,
+            ),
+            sdk_fixture(
+                Language::Rust,
+                std::slice::from_ref(&rust_member),
+                &rust_exported,
+            ),
+            sdk_fixture(
+                Language::Python,
+                std::slice::from_ref(&py_member),
+                &py_exported,
+            ),
         ];
-        let selector = Selector {
-            entry: Some("run.abort".to_owned()),
-            receiver: None,
-            member: Some("close".to_owned()),
-        };
-
-        let mut texts = Vec::new();
-        let mut unbound = Vec::new();
-        members(&[selector], &sdks, &mut texts, &mut unbound);
+        let (_, unbound) = eval_member(&sdks, entry_selector("run.abort", "close"));
 
         assert_eq!(
             unbound,

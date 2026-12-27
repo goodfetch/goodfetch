@@ -4,3 +4,8 @@ definition = ["trigger"]
 operations = ["definition", "store", "trigger"]
 store = []
 trigger = []
+
+# External crate confinement walls (ADR 0146).
+[crates]
+croner = ["trigger"]
+rusqlite = ["store"]

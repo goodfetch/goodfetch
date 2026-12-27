@@ -11,3 +11,8 @@ probes = ["deny_list", "policy", "seccomp"]
 seccomp = []
 sync = []
 windows = ["deny_list", "host", "policy", "probes", "seccomp", "sync"]
+
+# External crate confinement walls (ADR 0146).
+[crates]
+landlock = ["linux", "probes"]
+seccompiler = ["linux"]

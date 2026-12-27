@@ -555,24 +555,24 @@ fn is_sha256_hex(digest: &str) -> bool {
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
-fn hosts_overlap(training_host: &str, scenario_pattern: &str) -> bool {
-    let training_lower = training_host.to_ascii_lowercase();
-    let pattern_lower = scenario_pattern.to_ascii_lowercase();
+fn match_host_pattern(host: &str, pattern: &str, allow_substring: bool) -> bool {
+    let host_lower = host.to_ascii_lowercase();
+    let pattern_lower = pattern.to_ascii_lowercase();
     if let Some((prefix, suffix)) = pattern_lower.split_once('*') {
-        training_lower.starts_with(prefix) && training_lower.ends_with(suffix)
+        host_lower.starts_with(prefix) && host_lower.ends_with(suffix)
+    } else if allow_substring {
+        host_lower == pattern_lower || host_lower.contains(&pattern_lower)
     } else {
-        training_lower == pattern_lower
+        host_lower == pattern_lower
     }
 }
 
+fn hosts_overlap(training_host: &str, scenario_pattern: &str) -> bool {
+    match_host_pattern(training_host, scenario_pattern, false)
+}
+
 fn host_overlaps_reserved(host: &str, reserved: &str) -> bool {
-    let host_lower = host.to_ascii_lowercase();
-    let reserved_lower = reserved.to_ascii_lowercase();
-    if let Some((prefix, suffix)) = reserved_lower.split_once('*') {
-        host_lower.starts_with(prefix) && host_lower.ends_with(suffix)
-    } else {
-        host_lower == reserved_lower || host_lower.contains(&reserved_lower)
-    }
+    match_host_pattern(host, reserved, true)
 }
 
 fn paths_overlap(path: &str, reserved: &str) -> bool {

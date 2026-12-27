@@ -69,7 +69,12 @@ walls = ["blocks", "browser_run", "cdp", "interception", "page_owner", "page_rea
 # benches and test harnesses can drive a fake browser end below `Page`
 # without adding test-only seams to production code.
 [crates]
+btls = ["bench_api", "egress_relay"]
+btls_sys = ["egress_relay"]
 goodfetch_cdp = ["cdp", "bench_api"]
+rcgen = ["bench_api", "egress_relay"]
+tokio_btls = ["bench_api", "egress_relay"]
+tokio_tungstenite = ["cdp", "lending"]
 
 # Which of `cdp`'s own modules may import which.
 [submodules.cdp]

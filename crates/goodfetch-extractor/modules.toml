@@ -33,3 +33,9 @@ sync = []
 tables = ["whitespace"]
 whitespace = []
 word = ["bounded_io", "convert_error", "doc_formats", "whitespace"]
+
+# External crate confinement walls (ADR 0146).
+[crates]
+dom_smoothie = ["extractor"]
+lopdf = ["pdf"]
+rs_trafilatura = ["extractor"]

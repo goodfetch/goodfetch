@@ -14,7 +14,7 @@ use super::{
     document_page_formats, is_builtin_document_content_type, parse_document,
     validate_document_page_formats,
 };
-use crate::test_fixtures::build_zip;
+use crate::test_fixtures::{build_zip, mobipocket_header};
 
 fn default_input<'a>(bytes: &'a [u8], fields: &'a BTreeMap<String, String>) -> ConvertInput<'a> {
     ConvertInput {
@@ -303,57 +303,51 @@ fn minimal_pdf(text: &str) -> Vec<u8> {
     out
 }
 
-#[test]
-fn unified_classifier_and_builtin_document_registry_cover_all_families() {
-    assert!(!is_builtin_document_content_type("text/html"));
-    assert!(!is_builtin_document_content_type("application/xhtml+xml"));
-    assert!(!is_builtin_document_content_type("image/png"));
-    assert!(!is_builtin_document_content_type(
-        "application/octet-stream"
-    ));
-    assert!(!is_builtin_document_content_type(
-        "application/x-mobipocket-ebook"
-    ));
+#[rstest::rstest]
+#[case::html("text/html", false)]
+#[case::xhtml("application/xhtml+xml", false)]
+#[case::image("image/png", false)]
+#[case::binary("application/octet-stream", false)]
+#[case::mobi("application/x-mobipocket-ebook", false)]
+#[case::pdf("application/pdf", true)]
+#[case::docx(
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    true
+)]
+#[case::rtf("application/rtf", true)]
+#[case::xlsx(
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    true
+)]
+#[case::csv("text/csv", true)]
+#[case::rss("application/rss+xml", true)]
+#[case::zip("application/zip", true)]
+#[case::email("message/rfc822", true)]
+#[case::epub("application/epub+zip", true)]
+#[case::fictionbook("application/x-fictionbook+xml", true)]
+#[case::markdown("text/markdown", true)]
+#[case::rust("text/x-rust", true)]
+fn unified_classifier_and_builtin_document_registry_cover_all_families(
+    #[case] essence: &str,
+    #[case] supported: bool,
+) {
+    assert_eq!(is_builtin_document_content_type(essence), supported);
+}
 
-    for ct in [
-        "application/pdf",
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "application/rtf",
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "text/csv",
-        "application/rss+xml",
-        "application/zip",
-        "message/rfc822",
-        "application/epub+zip",
-        "application/x-fictionbook+xml",
-        "text/markdown",
-        "text/x-rust",
-    ] {
-        assert!(
-            is_builtin_document_content_type(ct),
-            "expected built-in document support for `{ct}`"
-        );
-    }
-
+#[rstest::rstest]
+#[case::rtf(br"{\rtf1\ansi Hello}", None, "application/rtf")]
+#[case::csv(b"a,b\n1,2\n", Some("data.csv"), "text/csv")]
+#[case::markdown(b"# Title\nBody\n", Some("README.md"), "text/markdown")]
+#[case::rust(b"fn main() {}\n", Some("main.rs"), "text/x-rust")]
+#[case::fictionbook(b"<FictionBook></FictionBook>", None, "application/x-fictionbook+xml")]
+fn untyped_documents_are_identified_by_bytes_and_filename(
+    #[case] bytes: &[u8],
+    #[case] filename: Option<&str>,
+    #[case] expected: &str,
+) {
     assert_eq!(
-        classify_convert_content_type(None, b"{\\rtf1\\ansi Hello}", None).0,
-        "application/rtf"
-    );
-    assert_eq!(
-        classify_convert_content_type(None, b"a,b\n1,2\n", Some("data.csv")).0,
-        "text/csv"
-    );
-    assert_eq!(
-        classify_convert_content_type(None, b"# Title\nBody\n", Some("README.md")).0,
-        "text/markdown"
-    );
-    assert_eq!(
-        classify_convert_content_type(None, b"fn main() {}\n", Some("main.rs")).0,
-        "text/x-rust"
-    );
-    assert_eq!(
-        classify_convert_content_type(None, b"<FictionBook></FictionBook>", None).0,
-        "application/x-fictionbook+xml"
+        classify_convert_content_type(None, bytes, filename).0,
+        expected
     );
 }
 
@@ -629,9 +623,7 @@ fn unsupported_encrypted_and_malformed_inputs_fail_closed() {
     let fields = BTreeMap::new();
     let work = CountedWork::default();
 
-    // Unsupported e-book (.mobi) fails closed with UnsupportedContentType.
-    let mut mobi_bytes = vec![0u8; 72];
-    mobi_bytes[60..68].copy_from_slice(b"BOOKMOBI");
+    let mobi_bytes = mobipocket_header();
     let mut mobi_in = default_input(&mobi_bytes, &fields);
     mobi_in.filename = Some("book.mobi");
     assert!(matches!(

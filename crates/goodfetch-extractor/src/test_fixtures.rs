@@ -46,3 +46,9 @@ pub(crate) fn nested_archive_origins(
     })
     .map(|result| result.dispatched)
 }
+
+pub(crate) fn mobipocket_header() -> [u8; 72] {
+    let mut bytes = [0; 72];
+    bytes[60..68].copy_from_slice(b"BOOKMOBI");
+    bytes
+}

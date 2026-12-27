@@ -12,9 +12,8 @@ use zip::CompressionMethod;
 
 use super::*;
 use crate::bounded_io::ExpansionLimits;
-use crate::test_fixtures::zip_with_compression;
-
-const SUPPORTED_EBOOK_EXTENSIONS: &[&str] = &[".epub", ".fb2"];
+use crate::test_fixtures::{mobipocket_header, zip_with_compression};
+use crate::{classify_convert_content_type, is_builtin_document_content_type};
 
 fn parse_ebook_document(
     bytes: &[u8],
@@ -54,47 +53,41 @@ fn container_xml(opf_path: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-#[test]
-fn declared_ebook_types_and_sniffing_cover_supported_and_unsupported() {
-    assert!(is_supported_ebook_content_type(EPUB_CONTENT_TYPE));
-    assert!(is_supported_ebook_content_type(FB2_CONTENT_TYPE));
-    assert!(!is_supported_ebook_content_type(
-        "application/x-mobipocket-ebook"
-    ));
-    assert!(is_unsupported_ebook_content_type(
-        "application/x-mobipocket-ebook"
-    ));
-    assert!(is_unsupported_ebook_content_type(
-        "application/vnd.amazon.mobi8-ebook"
-    ));
-    assert!(SUPPORTED_EBOOK_EXTENSIONS.contains(&".epub"));
-    assert!(UNSUPPORTED_EBOOK_EXTENSIONS.contains(&".mobi"));
-    assert!(UNSUPPORTED_EBOOK_EXTENSIONS.contains(&".azw3"));
+#[rstest::rstest]
+#[case::epub_mimetype(
+    &zip_with_compression(&[("mimetype", b"application/epub+zip", CompressionMethod::Stored)]),
+    None,
+    "application/epub+zip",
+    true
+)]
+#[case::epub_extension(b"PK\x03\x04", Some("book.epub"), "application/epub+zip", true)]
+#[case::fictionbook_xml(
+    b"<FictionBook><body/></FictionBook>",
+    None,
+    "application/x-fictionbook+xml",
+    true
+)]
+#[case::fictionbook_extension(b"<?xml?>", Some("book.fb2"), "application/x-fictionbook+xml", true)]
+#[case::mobipocket_signature(&mobipocket_header(), None, "application/x-mobipocket-ebook", false)]
+#[case::mobi_extension(b"opaque", Some("book.mobi"), "application/x-mobipocket-ebook", false)]
+#[case::azw3_extension(
+    b"opaque",
+    Some("book.azw3"),
+    "application/vnd.amazon.mobi8-ebook",
+    false
+)]
+fn declared_ebook_types_and_sniffing_cover_supported_and_unsupported(
+    #[case] bytes: &[u8],
+    #[case] filename: Option<&str>,
+    #[case] expected: &str,
+    #[case] supported: bool,
+) {
+    let (essence, _) = classify_convert_content_type(None, bytes, filename);
 
-    let epub_bytes = zip_with_compression(&[(
-        "mimetype",
-        EPUB_CONTENT_TYPE.as_bytes(),
-        CompressionMethod::Stored,
-    )]);
-    assert_eq!(
-        sniff_ebook_content_type(&epub_bytes, None),
-        Some(EPUB_CONTENT_TYPE)
-    );
-    assert_eq!(
-        sniff_ebook_content_type(b"<FictionBook><body/></FictionBook>", None),
-        Some(FB2_CONTENT_TYPE)
-    );
-
-    let mut mobi = vec![0_u8; 80];
-    mobi[60..68].copy_from_slice(b"BOOKMOBI");
-    assert_eq!(
-        sniff_ebook_content_type(&mobi, Some("novel.mobi")),
-        Some("application/x-mobipocket-ebook")
-    );
-    assert_eq!(
-        sniff_ebook_content_type(b"opaque", Some("book.azw3")),
-        Some("application/vnd.amazon.mobi8-ebook")
-    );
+    assert_eq!(essence, expected);
+    assert_eq!(is_builtin_document_content_type(&essence), supported);
+    assert_eq!(is_supported_ebook_content_type(&essence), supported);
+    assert_eq!(is_unsupported_ebook_content_type(&essence), !supported);
 }
 
 #[test]
@@ -643,31 +636,19 @@ fn epub_enforces_single_shared_expansion_budget_against_zip_bomb() {
     ));
 }
 
-#[test]
-fn unsupported_ebook_formats_are_refused_explicitly() {
+#[rstest::rstest]
+#[case::mobi("application/x-mobipocket-ebook", b"fake-mobi")]
+#[case::azw3("application/vnd.amazon.mobi8-ebook", b"fake-mobi")]
+#[case::azw("application/vnd.amazon.ebook", b"fake-mobi")]
+#[case::mislabeled_epub("application/epub+zip", &mobipocket_header())]
+fn unsupported_ebook_formats_are_refused_explicitly(
+    #[case] content_type: &str,
+    #[case] bytes: &[u8],
+) {
     let work = CountedWork::default();
-    for unsupported in [
-        "application/x-mobipocket-ebook",
-        "application/vnd.amazon.mobi8-ebook",
-        "application/vnd.amazon.ebook",
-    ] {
-        let err =
-            parse_ebook_document(b"fake-mobi", unsupported, ExpansionLimits::default(), &work)
-                .expect_err(unsupported);
-        assert!(matches!(
-            err,
-            ConvertError::Unsupported {
-                reason: ConvertUnsupportedReason::UnsupportedContentType,
-                ..
-            }
-        ));
-    }
+    let err = parse_ebook_document(bytes, content_type, ExpansionLimits::default(), &work)
+        .expect_err("unsupported e-book");
 
-    // Even if mislabeled as EPUB, Mobipocket magic is refused explicitly.
-    let mut mobi = vec![0_u8; 80];
-    mobi[60..68].copy_from_slice(b"BOOKMOBI");
-    let err = parse_ebook_document(&mobi, EPUB_CONTENT_TYPE, ExpansionLimits::default(), &work)
-        .expect_err("mislabeled mobi refused");
     assert!(matches!(
         err,
         ConvertError::Unsupported {
@@ -675,6 +656,7 @@ fn unsupported_ebook_formats_are_refused_explicitly() {
             ..
         }
     ));
+    assert_eq!(work.read(Row::PageDocumentParses), 0);
 }
 
 #[test]

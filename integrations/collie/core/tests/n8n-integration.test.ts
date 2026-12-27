@@ -1,23 +1,5 @@
-// Pre-merge integration tests for `@goodfetch/n8n-nodes-collie` (ADRs 0027,
-// 0070, 0072, 0090, 0095; spec #608, issue 1405).
-//
-// 1. Builds `@goodfetch/n8n-nodes-collie` into `dist/`.
-// 2. Runs the action node against the real Collie Daemon HTTP listener
-//    (`goodfetch-test-env --daemon=collie --http-listener`), proving `startRecipe`
-//    with `tags` & `settings` parses cleanly (`run_target_unbuilt`, never
-//    `invalid_params`), `getRunProgress`, `getRunReport`, refused token, and
-//    refused protocol version.
-// 3. Exercises **real Daemon webhook delivery** through `GoodfetchCollieTrigger`:
-//    subscribes to a loopback HTTP receiver, starts & finishes a Run on the
-//    real Collie Daemon so `SubscriptionRunEndObserver` delivers a real signed
-//    webhook, and verifies signature + single-fire deduplication.
-// 4. Exercises `goodfetch-scripted-engine --mode http` for Error codes the
-//    Proving ground cannot cause (`model_unavailable`).
-// 5. When Docker/Podman is available, loads `dist/` into the pinned n8n
-//    container (`N8N_CUSTOM_EXTENSIONS`, `--network=none`) and runs
-//    `n8n execute --id` against the real Collie Daemon.
+// Collie n8n Integration (ADR 0070). Only the pinned image needs a container.
 import { execFileSync } from "node:child_process";
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -25,7 +7,14 @@ import {
   GoodfetchCollieTrigger,
   readCollieErrorMetadata,
 } from "@goodfetch/n8n-nodes-collie";
-import { runN8nWorkflow, test, withScriptedHttpEngine } from "@goodfetch/test-support";
+import {
+  daemonHttpListener,
+  integrationContainerEngine,
+  runN8nWorkflow,
+  startWebhookReceiver,
+  test,
+  withScriptedHttpEngine,
+} from "@goodfetch/test-support";
 import {
   NodeOperationError,
   type IDataObject,
@@ -35,7 +24,7 @@ import {
   type INode,
   type IWebhookFunctions,
 } from "n8n-workflow";
-import { beforeAll, describe, expect } from "vitest";
+import { describe, expect } from "vitest";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL("../../../..", import.meta.url)));
 const N8N_PACKAGE_ROOT = join(REPO_ROOT, "integrations", "collie", "n8n");
@@ -49,84 +38,6 @@ const TEST_NODE: INode = {
   position: [0, 0],
   parameters: {},
 };
-
-interface CapturedDelivery {
-  readonly rawBody: string;
-  readonly body: Record<string, unknown>;
-  readonly headers: Record<string, string | string[] | undefined>;
-}
-
-async function startWebhookReceiver(): Promise<{
-  readonly url: string;
-  readonly nextDelivery: (timeoutMs?: number) => Promise<CapturedDelivery>;
-  readonly close: () => Promise<void>;
-}> {
-  const queue: CapturedDelivery[] = [];
-  const waiters: Array<(delivery: CapturedDelivery) => void> = [];
-  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
-    const chunks: Buffer[] = [];
-    req.on("data", (chunk: Buffer) => chunks.push(chunk));
-    req.on("end", () => {
-      const rawBody = Buffer.concat(chunks).toString("utf8");
-      const parsed: unknown = JSON.parse(rawBody);
-      const body: Record<string, unknown> = {};
-      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-        for (const [k, v] of Object.entries(parsed)) {
-          body[k] = v;
-        }
-      }
-      const delivery: CapturedDelivery = {
-        rawBody,
-        body,
-        headers: { ...req.headers },
-      };
-      const waiter = waiters.shift();
-      if (waiter !== undefined) {
-        waiter(delivery);
-      } else {
-        queue.push(delivery);
-      }
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end('{"ok":true}');
-    });
-  });
-  await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
-  const addr = server.address();
-  if (addr === null || typeof addr === "string") {
-    throw new Error("failed to bind webhook receiver");
-  }
-  return {
-    url: `http://127.0.0.1:${addr.port}/webhook`,
-    nextDelivery: (timeoutMs = 15_000) => {
-      const immediate = queue.shift();
-      if (immediate !== undefined) {
-        return Promise.resolve(immediate);
-      }
-      return new Promise<CapturedDelivery>((resolveDelivery, rejectDelivery) => {
-        const timer = setTimeout(() => {
-          rejectDelivery(new Error(`timed out after ${timeoutMs}ms waiting for Daemon webhook`));
-        }, timeoutMs);
-        waiters.push((delivery) => {
-          clearTimeout(timer);
-          resolveDelivery(delivery);
-        });
-      });
-    },
-    close: () => new Promise<void>((resolveClose) => server.close(() => resolveClose())),
-  };
-}
-
-function hasContainerEngine(): boolean {
-  for (const bin of ["docker", "podman"]) {
-    try {
-      execFileSync(bin, ["info"], { stdio: "ignore", timeout: 5_000 });
-      return true;
-    } catch {
-      // Try next engine.
-    }
-  }
-  return false;
-}
 
 async function fetchHelper(req: IHttpRequestOptions): Promise<unknown> {
   const headers: Record<string, string> = {};
@@ -265,39 +176,52 @@ async function callDaemonJsonRpc(
   return result;
 }
 
-describe.skipIf(process.platform !== "linux")(
-  "@goodfetch/n8n-nodes-collie against real Collie Daemon, Scripted engine, and pinned n8n image",
-  () => {
+describe.skipIf(process.platform !== "linux")("@goodfetch/n8n-nodes-collie", () => {
+  test(
+    "maps a Scripted HTTP recipe failure to model_unavailable",
+    { tags: ["hermetic", "integration:n8n/start-recipe"] },
+    async ({ testEnv, processes }) => {
+      await withScriptedHttpEngine(
+        testEnv,
+        processes,
+        "integrations/model-unavailable.json",
+        "n8n-scripted-token",
+        async (scripted) => {
+          let scriptedErr: unknown;
+          try {
+            await new GoodfetchCollie().execute.call(
+              makeExecuteCtx(
+                { ...scripted, protocolVersion: "0.1" },
+                { operation: "startRecipe", recipe: "scripted-model-err" },
+              ),
+            );
+          } catch (err) {
+            scriptedErr = err;
+          }
+          expect(scriptedErr).toBeInstanceOf(NodeOperationError);
+          expect(readCollieErrorMetadata(scriptedErr)?.code).toBe("model_unavailable");
+          expect(readCollieErrorMetadata(scriptedErr)?.group).toBe("unavailable");
+        },
+      );
+    },
+  );
+
+  describe("Collie Daemon", () => {
     test.override({ withDaemon: true, withHttpListener: true });
 
-    beforeAll(() => {
-      execFileSync("pnpm", ["run", "build"], {
-        cwd: N8N_PACKAGE_ROOT,
-        stdio: "pipe",
-      });
-    }, 60_000);
-
     test(
-      "executes actions, receives real Daemon webhook delivery, surfaces Scripted-engine errors, and runs pinned n8n container when available",
+      "reports Run progress and surfaces recipe errors",
       {
         tags: [
-          "container",
+          "hermetic",
           "story:11-249",
           "integration:n8n/start-recipe",
-          "integration:n8n/start-catalog-run",
           "integration:n8n/get-run-report",
           "integration:n8n/get-run-progress",
-          "integration:n8n/notification",
         ],
-        timeout: 300_000,
       },
-      async ({ daemon, processes, testEnv }) => {
-        const daemonHttp = daemon.http;
-        const httpToken = daemon.http_token;
-        if (daemonHttp === undefined || httpToken === undefined) {
-          throw new Error("expected Daemon HTTP listener URL and token from goodfetch-test-env");
-        }
-
+      async ({ daemon }) => {
+        const { baseUrl: daemonHttp, token: httpToken } = daemonHttpListener(daemon);
         const started = await callDaemonJsonRpc(daemonHttp, httpToken, "run.start", {});
         const runId = String(started["run_id"]);
         const okCreds: IDataObject = {
@@ -307,7 +231,6 @@ describe.skipIf(process.platform !== "linux")(
         };
         const actionNode = new GoodfetchCollie();
 
-        // 1. Direct execution against real Collie Daemon HTTP listener.
         const progressOut = await actionNode.execute.call(
           makeExecuteCtx(okCreds, { operation: "getRunProgress", runId }),
         );
@@ -319,7 +242,7 @@ describe.skipIf(process.platform !== "linux")(
         );
         expect(reportOut[0]?.[0]?.json["run_id"]).toBe(runId);
 
-        // P10: startRecipe with tags + settings parses cleanly into RecipeStartParams.
+        // startRecipe with tags + settings parses cleanly into RecipeStartParams.
         let recipeErr: unknown;
         try {
           await actionNode.execute.call(
@@ -337,8 +260,37 @@ describe.skipIf(process.platform !== "linux")(
         }
         expect(recipeErr).toBeInstanceOf(NodeOperationError);
         expect(readCollieErrorMetadata(recipeErr)?.code).toBe("run_target_unbuilt");
+      },
+    );
 
-        // 2. P13: Real Daemon webhook delivery -> GoodfetchCollieTrigger (no synthetic signing).
+    test(
+      "reports invalid_params for an unsupported catalog target",
+      { tags: ["hermetic", "integration:n8n/start-catalog-run"] },
+      async ({ daemon }) => {
+        const credentials = { ...daemonHttpListener(daemon), protocolVersion: "0.1" };
+        const error = await new GoodfetchCollie().execute
+          .call(
+            makeExecuteCtx(credentials, {
+              operation: "startCatalogRun",
+              catalogTarget: '{"kind":"nonexistent_target"}',
+            }),
+          )
+          .catch((cause: unknown) => cause);
+        expect(error).toBeInstanceOf(NodeOperationError);
+        expect(readCollieErrorMetadata(error)?.code).toBe("invalid_params");
+      },
+    );
+
+    test(
+      "fires the notification trigger once when a Run finishes",
+      { tags: ["hermetic", "integration:n8n/notification"] },
+      async ({ daemon }) => {
+        const { baseUrl: daemonHttp, token: httpToken } = daemonHttpListener(daemon);
+        const okCreds: IDataObject = {
+          baseUrl: daemonHttp,
+          token: httpToken,
+          protocolVersion: "0.1",
+        };
         const receiver = await startWebhookReceiver();
         const trigger = new GoodfetchCollieTrigger();
         const staticData: IDataObject = {};
@@ -368,7 +320,7 @@ describe.skipIf(process.platform !== "linux")(
             run_id: String(trigRun["run_id"]),
           });
 
-          const delivered = await receiver.nextDelivery();
+          const delivered = await receiver.firstDelivery();
           expect(delivered.body["type"]).toBe("notification.run_finished");
           expect(
             typeof delivered.headers["webhook-signature"] === "string" &&
@@ -403,87 +355,81 @@ describe.skipIf(process.platform !== "linux")(
         } finally {
           await receiver.close();
         }
-
-        await withScriptedHttpEngine(
-          testEnv,
-          processes,
-          "integrations/model-unavailable.json",
-          "n8n-scripted-token",
-          async (scripted) => {
-            let scriptedErr: unknown;
-            try {
-              await actionNode.execute.call(
-                makeExecuteCtx(
-                  { ...scripted, protocolVersion: "0.1" },
-                  { operation: "startRecipe", recipe: "scripted-model-err" },
-                ),
-              );
-            } catch (err) {
-              scriptedErr = err;
-            }
-            expect(scriptedErr).toBeInstanceOf(NodeOperationError);
-            expect(readCollieErrorMetadata(scriptedErr)?.code).toBe("model_unavailable");
-            expect(readCollieErrorMetadata(scriptedErr)?.group).toBe("unavailable");
-          },
-        );
-
-        // 4. When Docker/Podman is available, run the built `dist/` node inside the pinned n8n image.
-        await runPinnedN8nContainerChecks(daemonHttp, httpToken, runId);
       },
     );
-  },
-);
 
-async function runPinnedN8nContainerChecks(
-  daemonHttp: string,
-  httpToken: string,
-  runId: string,
-): Promise<void> {
-  if (!hasContainerEngine()) {
-    return;
-  }
-  const credOk = buildCredential({ id: "cred-ok", baseUrl: daemonHttp, token: httpToken });
-  const progressRes = await runN8nWorkflow({
-    workflowId: "gf-n8n-progress",
-    daemonHttp,
-    customExtensionsDir: DIST_DIR,
-    credentials: [credOk],
-    workflow: buildCollieWorkflow({
-      id: "gf-n8n-progress",
-      credentialId: "cred-ok",
-      parameters: { operation: "getRunProgress", runId },
-    }),
-  });
-  expect(progressRes.exitCode).toBe(0);
-  expect(progressRes.stdout).toContain(runId);
+    test(
+      "runs the compiled node in the pinned n8n image",
+      {
+        tags: [
+          "container",
+          "story:11-249",
+          "integration:n8n/start-recipe",
+          "integration:n8n/get-run-report",
+          "integration:n8n/get-run-progress",
+        ],
+      },
+      async ({ daemon, skip }) => {
+        const engine = integrationContainerEngine(skip);
+        execFileSync("pnpm", ["run", "build"], {
+          cwd: N8N_PACKAGE_ROOT,
+          stdio: "pipe",
+          timeout: 60_000,
+        });
+        const { baseUrl: daemonHttp, token: httpToken } = daemonHttpListener(daemon);
 
-  const reportRes = await runN8nWorkflow({
-    workflowId: "gf-n8n-report",
-    daemonHttp,
-    customExtensionsDir: DIST_DIR,
-    credentials: [credOk],
-    workflow: buildCollieWorkflow({
-      id: "gf-n8n-report",
-      credentialId: "cred-ok",
-      parameters: { operation: "getRunReport", runId },
-    }),
-  });
-  expect(reportRes.exitCode).toBe(0);
-  expect(reportRes.stdout).toContain(runId);
+        const started = await callDaemonJsonRpc(daemonHttp, httpToken, "run.start", {});
+        const runId = String(started["run_id"]);
+        await callDaemonJsonRpc(daemonHttp, httpToken, "run.finish", { run_id: runId });
 
-  const recipeRes = await runN8nWorkflow({
-    workflowId: "gf-n8n-recipe",
-    daemonHttp,
-    customExtensionsDir: DIST_DIR,
-    credentials: [credOk],
-    workflow: buildCollieWorkflow({
-      id: "gf-n8n-recipe",
-      credentialId: "cred-ok",
-      continueOnFail: true,
-      parameters: { operation: "startRecipe", recipe: "nonexistent-recipe" },
-    }),
+        const credOk = buildCredential({ id: "cred-ok", baseUrl: daemonHttp, token: httpToken });
+        const progressRes = await runN8nWorkflow({
+          engine,
+          workflowId: "gf-n8n-progress",
+          daemonHttp,
+          customExtensionsDir: DIST_DIR,
+          credentials: [credOk],
+          workflow: buildCollieWorkflow({
+            id: "gf-n8n-progress",
+            credentialId: "cred-ok",
+            parameters: { operation: "getRunProgress", runId },
+          }),
+        });
+        expect(progressRes.exitCode).toBe(0);
+        expect(progressRes.stdout).toContain(runId);
+
+        const reportRes = await runN8nWorkflow({
+          engine,
+          workflowId: "gf-n8n-report",
+          daemonHttp,
+          customExtensionsDir: DIST_DIR,
+          credentials: [credOk],
+          workflow: buildCollieWorkflow({
+            id: "gf-n8n-report",
+            credentialId: "cred-ok",
+            parameters: { operation: "getRunReport", runId },
+          }),
+        });
+        expect(reportRes.exitCode).toBe(0);
+        expect(reportRes.stdout).toContain(runId);
+
+        const recipeRes = await runN8nWorkflow({
+          engine,
+          workflowId: "gf-n8n-recipe",
+          daemonHttp,
+          customExtensionsDir: DIST_DIR,
+          credentials: [credOk],
+          workflow: buildCollieWorkflow({
+            id: "gf-n8n-recipe",
+            credentialId: "cred-ok",
+            continueOnFail: true,
+            parameters: { operation: "startRecipe", recipe: "nonexistent-recipe" },
+          }),
+        });
+        expect(recipeRes.exitCode).toBe(0);
+        expect(recipeRes.stdout).toContain("run_target_unbuilt");
+        expect(recipeRes.stdout).toContain("Fix:");
+      },
+    );
   });
-  expect(recipeRes.exitCode).toBe(0);
-  expect(recipeRes.stdout).toContain("run_target_unbuilt");
-  expect(recipeRes.stdout).toContain("Fix:");
-}
+});

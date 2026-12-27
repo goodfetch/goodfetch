@@ -88,8 +88,10 @@ export {
   type ProtocolByteCounts,
   type ProtocolCounts,
 } from "./protocol-counts.ts";
-export { daemonOf, type DaemonDescription } from "./daemon.ts";
+export { daemonHttpListener, daemonOf, type DaemonDescription } from "./daemon.ts";
+export { startWebhookReceiver } from "./webhook-receiver.ts";
 export {
+  integrationContainerEngine,
   readIntegrationImages,
   runN8nWorkflow,
   startActivepieces,

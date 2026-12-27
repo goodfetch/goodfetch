@@ -300,13 +300,21 @@ function detectContainerEngine(): ContainerEngine | undefined {
   return undefined;
 }
 
+const NO_CONTAINER_ENGINE = "no container engine (`docker` or `podman`) answers on this host";
+
+/** Standalone Vitest can skip an image. Pre-merge (including T2) and Release require it. */
+export function integrationContainerEngine(skip: (reason: string) => never): ContainerEngine {
+  requireCostTag("container", "integrationContainerEngine");
+  if (process.env["GOODFETCH_TEST_SUITE"] || process.env["GOODFETCH_GATE_FAIL_ON_SKIP"] === "1") {
+    return requireEngine();
+  }
+  return detectContainerEngine() ?? skip(NO_CONTAINER_ENGINE);
+}
+
 function requireEngine(engine?: ContainerEngine): ContainerEngine {
   const resolved = engine ?? detectContainerEngine();
   if (resolved === undefined) {
-    throw new TestSupportError(
-      "container_engine_missing",
-      "no container engine (`docker` or `podman`) answers on this host",
-    );
+    throw new TestSupportError("container_engine_missing", NO_CONTAINER_ENGINE);
   }
   return resolved;
 }

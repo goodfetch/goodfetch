@@ -9,14 +9,10 @@ import { posix, win32 } from "node:path";
 import {
   pnpmInvocation,
   type PnpmInvocation,
-  type ResolvePnpmOptions as PnpmOptions,
+  type ResolvePnpmOptions,
 } from "../../../../../scripts/pnpm.mts";
 
-export type { PnpmInvocation } from "../../../../../scripts/pnpm.mts";
-
-export interface ResolvePnpmOptions extends PnpmOptions {
-  readonly platform?: NodeJS.Platform;
-}
+export type { PnpmInvocation, ResolvePnpmOptions };
 
 export function resolvePnpmInvocation(
   args: readonly string[],

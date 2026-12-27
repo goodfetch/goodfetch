@@ -188,7 +188,6 @@ pub(super) fn skip_inline_image_without_decompression(
     budget: &mut ParseBudget,
 ) -> Result<usize, ConvertError> {
     let len = bytes.len();
-    // 1. Scan inline image dictionary entries until keyword `ID`.
     while pos < len {
         pos = skip_ws_and_comments(bytes, pos);
         if pos >= len {
@@ -206,7 +205,7 @@ pub(super) fn skip_inline_image_without_decompression(
         }
     }
 
-    // 2. Skip single whitespace byte following `ID` (PDF 1.7 §8.9.7).
+    // Whitespace beyond the `ID` delimiter belongs to the image (PDF 1.7 §8.9.7).
     if pos < len && is_pdf_ws(bytes[pos]) {
         if bytes[pos] == b'\r' && pos + 1 < len && bytes[pos + 1] == b'\n' {
             pos += 2;
@@ -215,7 +214,6 @@ pub(super) fn skip_inline_image_without_decompression(
         }
     }
 
-    // 3. Scan forward for whitespace-framed `EI` without decompressing.
     let mut i = pos;
     while i + 2 <= len {
         if bytes[i] == b'E' && bytes[i + 1] == b'I' {

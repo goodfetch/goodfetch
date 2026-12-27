@@ -7,7 +7,6 @@
 //! crawl's requests are fetched by a tier.
 
 use schemars::JsonSchema;
-use schemars::generate::SchemaSettings;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -290,18 +289,7 @@ pub const KEPT_RESPONSE_URL_SHAPE: ValueShape = ValueShape {
                 )
             })
     },
-    schema: || {
-        let schema = SchemaSettings::draft2020_12()
-            .with(|settings| settings.inline_subschemas = true)
-            .into_generator()
-            .into_root_schema_for::<KeptResponseUrl>();
-        let mut schema = serde_json::to_value(schema).expect("invariant: a JSON Schema is JSON");
-        if let Some(object) = schema.as_object_mut() {
-            object.remove("$schema");
-            object.remove("title");
-        }
-        schema
-    },
+    schema: ValueShape::inline_schema::<KeptResponseUrl>,
     examples: || {
         vec![
             json!("**/api/**"),

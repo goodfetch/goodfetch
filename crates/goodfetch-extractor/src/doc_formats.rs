@@ -2,6 +2,8 @@
 //! projection helpers for built-in non-HTML document parsers (`word`,
 //! `spreadsheet`, `feeds`, `archive`, `mail`, `ebook`, `source`; spec #4755).
 
+pub(crate) mod code;
+
 use std::collections::BTreeMap;
 
 use goodfetch_protocol::convert::{

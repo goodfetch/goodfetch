@@ -34,6 +34,7 @@ pub mod map;
 mod metamorphic;
 pub mod payload;
 mod politeness;
+pub mod queue_position;
 mod queues;
 pub mod revisit;
 mod robots_txt;
@@ -76,12 +77,12 @@ pub use politeness::{
     latency_measured, longest_wait, paces, refuse_second_copies, settle_late_send, settled_at_send,
     start_after_robots_txt, start_paced, started_again, started_at_send,
 };
-pub use queues::{DomainQueues, LANE_FIRST_VISIT, LANE_REVISIT, LANE_SOURCE};
+pub use queues::{DomainQueues, LANE_FIRST_VISIT, LANE_REVISIT, LANE_SOURCE, Place};
 pub use robots_txt::{SharedRobotsTxt, TABLES as ROBOTS_TXT_TABLES};
 pub use rules::{TABLES as RULES_TABLES, learned_rules, learned_rules_with_totals};
 pub use scope::{Narrowing, Patterns, Scope, Strategy as ScopeStrategy, TABLES as SCOPE_TABLES};
 pub use staged::{Admitting, Refused, Staged};
-pub use unwritten::{Lookup, SharedBudget, UnwrittenVisits, hash_table_bytes};
+pub use unwritten::{Lookup, SharedBudget, UnwrittenVisits};
 pub use url::{document_base, document_base_url, resolve_link};
 
 /// A validated, shared WHATWG URL carried across internal boundaries without

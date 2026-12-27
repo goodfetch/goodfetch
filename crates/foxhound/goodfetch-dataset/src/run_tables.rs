@@ -7,6 +7,7 @@
 //! reader of the run file that goes through it cannot drift from them.
 
 use goodfetch_engine::run_state::RunStateTables;
+use goodfetch_engine::sqlite_store::has_table;
 use rusqlite::Connection;
 
 /// The tables of a crawl's Datasets in every run file: `datasets`, each
@@ -222,9 +223,7 @@ impl RunFileTable {
     ///
     /// When the run file cannot be read.
     pub fn held_by(&self, connection: &Connection) -> rusqlite::Result<bool> {
-        connection
-            .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1")?
-            .exists([self.name])
+        has_table(connection, self.name)
     }
 }
 

@@ -23,8 +23,8 @@ use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::catalog::Product;
 
 use super::{
-    Admission, Admitted, BesideShared, Ended, Gate, Held, Journal, Keys, PermitAnswer, RateCap,
-    Room, SecondCopies, Waiting, rate_cap_of,
+    Admission, Admitted, BesideShared, Ended, Gate, Held, Journal, Keys, PermitAnswer, Placement,
+    RateCap, Room, SecondCopies, Waiting, rate_cap_of,
 };
 
 impl Admission {
@@ -398,8 +398,8 @@ impl Gate for OneKey {
         1
     }
 
-    fn enqueue(&mut self, _: Waiting) -> bool {
-        false
+    fn enqueue(&mut self, _: Waiting) -> Placement {
+        Placement::Declined
     }
 
     fn ready_at(&self, now: Instant) -> Option<Instant> {
@@ -551,8 +551,8 @@ impl Gate for InOrder {
         3
     }
 
-    fn enqueue(&mut self, _: Waiting) -> bool {
-        false
+    fn enqueue(&mut self, _: Waiting) -> Placement {
+        Placement::Declined
     }
 
     fn ready_at(&self, now: Instant) -> Option<Instant> {
@@ -915,8 +915,8 @@ impl Gate for RecordingGate {
     fn bound(&self) -> usize {
         4
     }
-    fn enqueue(&mut self, _: Waiting) -> bool {
-        false
+    fn enqueue(&mut self, _: Waiting) -> Placement {
+        Placement::Declined
     }
     fn ready_at(&self, now: Instant) -> Option<Instant> {
         self.waiting.front().map(|_| now)
@@ -1215,8 +1215,8 @@ impl Gate for DynamicGate {
     fn bound(&self) -> usize {
         8
     }
-    fn enqueue(&mut self, _: Waiting) -> bool {
-        false
+    fn enqueue(&mut self, _: Waiting) -> Placement {
+        Placement::Declined
     }
     fn ready_at(&self, now: Instant) -> Option<Instant> {
         let (_, key) = self.waiting.front()?;
@@ -2023,8 +2023,8 @@ fn far_future_taken_wait_saturates_in_admit_permit_and_second_copies() {
         fn bound(&self) -> usize {
             4
         }
-        fn enqueue(&mut self, _: Waiting) -> bool {
-            false
+        fn enqueue(&mut self, _: Waiting) -> Placement {
+            Placement::Declined
         }
         fn ready_at(&self, now: Instant) -> Option<Instant> {
             let (_, key) = self.waiting.front()?;

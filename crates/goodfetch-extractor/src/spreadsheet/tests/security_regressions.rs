@@ -6,10 +6,10 @@ use goodfetch_protocol::convert::ConvertInvalidReason;
 use super::super::*;
 use super::fixtures::{
     biff_bof, biff_boundsheet, biff_eof, biff_label, biff_labelsst, biff_rec, build_xls_cfb,
-    build_zip,
 };
 use super::{parse_spreadsheet_document, parse_spreadsheet_document_with_limits};
 use crate::bounded_io::ExpansionLimits;
+use crate::test_fixtures::build_zip;
 
 const CFB_MAGIC: &[u8; 8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1";
 const ENDOFCHAIN: u32 = 0xFFFF_FFFE;
@@ -543,5 +543,5 @@ fn xlsx_and_pptx_prefer_prefixed_rel_id_over_unprefixed_id() {
     let parsed_pptx =
         parse_spreadsheet_document(&pptx_bytes, PPTX_CONTENT_TYPE, &CountedWork::default())
             .expect("prefixed rel:id resolves in pptx");
-    assert_eq!(parsed_pptx.sections()[0].title, "DeckOK");
+    assert_eq!(parsed_pptx.combined_markdown(), "## DeckOK");
 }

@@ -23,6 +23,9 @@ use serde_json::{Value, json};
 
 use super::{Client, Reply, answer_all, crawl, crawl_connected, dependencies, seeds};
 
+mod refusals;
+mod revalidation;
+
 fn seed(url: &str) -> Value {
     json!({ "url": url, "label": "page" })
 }
@@ -447,6 +450,57 @@ impl goodfetch_fetch_tier::Transport for ScriptedSite {
         };
         Box::pin(std::future::ready(Ok(sent)))
     }
+}
+
+const HUB: &str = "https://hub.example/push";
+
+type Subscriptions = tokio::sync::mpsc::UnboundedReceiver<(String, Vec<u8>)>;
+
+fn site_with_hub(
+    respond: impl Fn(&goodfetch_fetch_tier::Hop) -> SiteResponse + Send + Sync + 'static,
+) -> (std::sync::Arc<ScriptedSite>, Subscriptions) {
+    let (posts, subscriptions) = tokio::sync::mpsc::unbounded_channel();
+    let site = ScriptedSite {
+        recorded: std::sync::Mutex::new(Vec::new()),
+        respond: Box::new(move |hop| {
+            if hop.method.as_str() == "POST" {
+                posts
+                    .send((
+                        hop.url.to_string(),
+                        hop.body.as_deref().expect("subscription form").to_vec(),
+                    ))
+                    .unwrap();
+                (202, vec![], String::new())
+            } else {
+                respond(hop)
+            }
+        }),
+    };
+    (std::sync::Arc::new(site), subscriptions)
+}
+
+fn listener_dependencies(env: &TestEnv) -> goodfetch_engine::Dependencies {
+    let deps = dependencies(env, RunStateOptions::default());
+    let files = goodfetch_engine::settings::SettingsFiles::of(
+        &deps.home,
+        &goodfetch_protocol::connection::ProductVersion::parse("1.4.0").unwrap(),
+    );
+    let mut config = std::fs::read_to_string(files.user_configuration()).unwrap();
+    config.push_str("\n[settings.http_listener]\npublic_url = \"https://crawler.example\"\n");
+    std::fs::write(files.user_configuration(), config).unwrap();
+    deps
+}
+
+async fn subscription(
+    posts: &mut Subscriptions,
+    expected_hub: &str,
+) -> std::collections::HashMap<String, String> {
+    let (url, post) = tokio::time::timeout(Duration::from_secs(30), posts.recv())
+        .await
+        .expect("expected the hub to receive a subscription POST")
+        .unwrap();
+    assert_eq!(url, expected_hub);
+    goodfetch_engine::websub::parse_form_urlencoded(&post)
 }
 
 fn engine_with_site(site: std::sync::Arc<ScriptedSite>) -> goodfetch_engine::Engine {
@@ -4014,26 +4068,11 @@ fn websub_refuses_without_listener_warns_on_auto_and_brings_source_forward_on_pu
     //     valid signed push brings the source's next read forward before its 24h interval!
     let env = TestEnv::new();
     let feed_fetches = Arc::new(AtomicU32::new(0));
-    let sub_request: Arc<std::sync::Mutex<Option<(String, String)>>> =
-        Arc::new(std::sync::Mutex::new(None));
     let ff = Arc::clone(&feed_fetches);
-    let sr = Arc::clone(&sub_request);
-
-    let site = Arc::new(ScriptedSite {
-        recorded: std::sync::Mutex::new(Vec::new()),
-        respond: Box::new(move |hop| {
-            let url = hop.url.as_str();
-            if url == "https://hub.example/push" {
-                let body = hop
-                    .body
-                    .as_ref()
-                    .map(|b| String::from_utf8_lossy(b).into_owned())
-                    .unwrap_or_default();
-                *sr.lock().unwrap() = Some((url.to_owned(), body));
-                return (202, Vec::new(), String::new());
-            }
-            if url == "https://private-hub.test/feed.xml" {
-                return (
+    let (site, mut subscriptions) = site_with_hub(move |hop| {
+        let url = hop.url.as_str();
+        if url == "https://private-hub.test/feed.xml" {
+            return (
                     200,
                     vec![
                         ("content-type".to_owned(), "application/atom+xml".to_owned()),
@@ -4041,51 +4080,38 @@ fn websub_refuses_without_listener_warns_on_auto_and_brings_source_forward_on_pu
                     ],
                     r#"<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><entry><link href="https://private-hub.test/p1"/></entry></feed>"#.to_owned(),
                 );
-            }
-            if url == "https://pub.test/feed.xml" {
-                let n = ff.fetch_add(1, Ordering::SeqCst) + 1;
-                let extra = if n >= 2 {
-                    r#"<entry><link href="https://pub.test/a2"/></entry>"#
-                } else {
-                    ""
-                };
-                return (
-                    200,
-                    vec![
-                        ("content-type".to_owned(), "application/atom+xml".to_owned()),
-                        (
-                            "link".to_owned(),
-                            "<https://hub.example/push>; rel=\"hub\"".to_owned(),
-                        ),
-                    ],
-                    format!(
-                        r#"<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><link rel="hub" href="https://doc-hub.example/ignored"/><entry><link href="https://pub.test/a1"/></entry>{extra}</feed>"#
-                    ),
-                );
-            }
-            (
+        }
+        if url == "https://pub.test/feed.xml" {
+            let n = ff.fetch_add(1, Ordering::SeqCst) + 1;
+            let extra = if n >= 2 {
+                r#"<entry><link href="https://pub.test/a2"/></entry>"#
+            } else {
+                ""
+            };
+            return (
                 200,
-                vec![("content-type".to_owned(), "text/html".to_owned())],
-                format!("<html><body><h1>{url}</h1></body></html>"),
-            )
-        }),
+                vec![
+                    ("content-type".to_owned(), "application/atom+xml".to_owned()),
+                    (
+                        "link".to_owned(),
+                        "<https://hub.example/push>; rel=\"hub\"".to_owned(),
+                    ),
+                ],
+                format!(
+                    r#"<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><link rel="hub" href="https://doc-hub.example/ignored"/><entry><link href="https://pub.test/a1"/></entry>{extra}</feed>"#
+                ),
+            );
+        }
+        (
+            200,
+            vec![("content-type".to_owned(), "text/html".to_owned())],
+            format!("<html><body><h1>{url}</h1></body></html>"),
+        )
     });
     let engine = engine_with_site(site);
     let (report,) = super::crawl_on(
         &engine,
-        || {
-            let deps = dependencies(&env, RunStateOptions::default());
-            let files = goodfetch_engine::settings::SettingsFiles::of(
-                &deps.home,
-                &goodfetch_protocol::connection::ProductVersion::parse("1.4.0").unwrap(),
-            );
-            let mut cfg_text =
-                std::fs::read_to_string(files.user_configuration()).unwrap_or_default();
-            cfg_text
-                .push_str("\n[settings.http_listener]\npublic_url = \"https://crawler.example\"\n");
-            std::fs::write(files.user_configuration(), cfg_text).unwrap();
-            deps
-        },
+        || listener_dependencies(&env),
         async |client| {
             let started = client
                 .call(
@@ -4114,7 +4140,6 @@ fn websub_refuses_without_listener_warns_on_auto_and_brings_source_forward_on_pu
                 .await;
             assert!(started.get("error").is_none(), "{started}");
 
-            // Wait until initial reads settle and hub subscribe POST arrives.
             let _ = progress_matching(
                 client,
                 "websub-live",
@@ -4122,16 +4147,8 @@ fn websub_refuses_without_listener_warns_on_auto_and_brings_source_forward_on_pu
                 &mut handler,
             )
             .await;
-            advance(Duration::from_millis(50)).await;
+            let form = subscription(&mut subscriptions, HUB).await;
             assert_eq!(feed_fetches.load(Ordering::SeqCst), 1);
-
-            let (hub_url, form_body) = sub_request
-                .lock()
-                .unwrap()
-                .clone()
-                .expect("POST subscribe to Link-header hub");
-            assert_eq!(hub_url, "https://hub.example/push");
-            let form = goodfetch_engine::websub::parse_form_urlencoded(form_body.as_bytes());
             assert_eq!(form.get("hub.mode").map(String::as_str), Some("subscribe"));
             assert_eq!(
                 form.get("hub.topic").map(String::as_str),
@@ -4183,9 +4200,6 @@ fn websub_refuses_without_listener_warns_on_auto_and_brings_source_forward_on_pu
             );
             assert!((200..300).contains(&good));
 
-            // Advance 1 second (far less than 24h) and verify the feed is re-read immediately
-            // without virtual time auto-advancing to the 24h revisit due time (D2).
-            advance(Duration::from_secs(1)).await;
             let _ = progress_matching(
                 client,
                 "websub-live",
@@ -4865,69 +4879,42 @@ fn websub_poll_factor_renewal_lapsed_lease_and_spilled_push() {
     let env = TestEnv::new();
     let feed_fetches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let feed_fetches_http = std::sync::Arc::clone(&feed_fetches);
-    let hub_posts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let hub_posts_http = std::sync::Arc::clone(&hub_posts);
-
-    let site = std::sync::Arc::new(ScriptedSite {
-        recorded: std::sync::Mutex::new(Vec::new()),
-        respond: Box::new(move |hop| {
-            let url = hop.url.as_str();
-            if hop.url.path() == "/robots.txt" {
-                return (
-                    200,
-                    vec![("content-type".to_owned(), "text/plain".to_owned())],
-                    String::new(),
-                );
-            }
-            if url == "https://hub.example/push" {
-                let body = hop
-                    .body
-                    .as_deref()
-                    .map(|b| String::from_utf8_lossy(b).into_owned())
-                    .unwrap_or_default();
-                hub_posts_http.lock().unwrap().push(body);
-                return (202, vec![], String::new());
-            }
-            if url == "https://ws-spilled.test/feed.xml" {
-                let n = feed_fetches_http.fetch_add(1, Ordering::SeqCst) + 1;
-                return (
-                    200,
-                    vec![
-                        ("content-type".to_owned(), "application/rss+xml".to_owned()),
-                        (
-                            "link".to_owned(),
-                            r#"<https://hub.example/push>; rel="hub""#.to_owned(),
-                        ),
-                    ],
-                    format!(
-                        r#"<?xml version="1.0"?><rss version="2.0"><channel><item><link>https://ws-spilled.test/a{n}</link></item></channel></rss>"#
-                    ),
-                );
-            }
-            (
+    let (site, mut subscriptions) = site_with_hub(move |hop| {
+        let url = hop.url.as_str();
+        if url == "https://ws-spilled.test/feed.xml" {
+            let n = feed_fetches_http.fetch_add(1, Ordering::SeqCst) + 1;
+            return (
                 200,
-                vec![("content-type".to_owned(), "text/html".to_owned())],
-                format!("<html><body>{url}</body></html>"),
-            )
-        }),
+                vec![
+                    ("content-type".to_owned(), "application/rss+xml".to_owned()),
+                    (
+                        "link".to_owned(),
+                        r#"<https://hub.example/push>; rel="hub""#.to_owned(),
+                    ),
+                ],
+                format!(
+                    r#"<?xml version="1.0"?><rss version="2.0"><channel><item><link>https://ws-spilled.test/a{n}</link></item></channel></rss>"#
+                ),
+            );
+        }
+        (
+            200,
+            vec![("content-type".to_owned(), "text/html".to_owned())],
+            format!("<html><body>{url}</body></html>"),
+        )
     });
     let engine = engine_with_site(site);
     let run_id = "websub-spilled-lifecycle";
-    let (report, post_count, interval_verified, interval_after_lapse) = super::crawl_on(
+    let interval_ms = || {
+        super::run_file(&env, run_id).query_row(
+            "SELECT interval_ms FROM revisits WHERE identity = 'https://ws-spilled.test/feed.xml'",
+            [],
+            |row| row.get::<_, i64>(0),
+        ).unwrap()
+    };
+    let (report, renewal, interval_verified, interval_after_lapse) = super::crawl_on(
         &engine,
-        || {
-            let deps = dependencies(&env, RunStateOptions::default());
-            let files = goodfetch_engine::settings::SettingsFiles::of(
-                &deps.home,
-                &goodfetch_protocol::connection::ProductVersion::parse("1.4.0").unwrap(),
-            );
-            let mut cfg_text =
-                std::fs::read_to_string(files.user_configuration()).unwrap_or_default();
-            cfg_text
-                .push_str("\n[settings.http_listener]\npublic_url = \"https://crawler.example\"\n");
-            std::fs::write(files.user_configuration(), cfg_text).unwrap();
-            deps
-        },
+        || listener_dependencies(&env),
         async |client| {
             let mut handler = |_: &Value| Reply::Records(vec![]);
             let started = client
@@ -4963,9 +4950,7 @@ fn websub_poll_factor_renewal_lapsed_lease_and_spilled_push() {
                 &mut handler,
             )
             .await;
-            advance(Duration::from_millis(50)).await;
-            let first_form = hub_posts.lock().unwrap()[0].clone();
-            let form = goodfetch_engine::websub::parse_form_urlencoded(first_form.as_bytes());
+            let form = subscription(&mut subscriptions, HUB).await;
             let sub_id = form
                 .get("hub.callback")
                 .unwrap()
@@ -4973,7 +4958,6 @@ fn websub_poll_factor_renewal_lapsed_lease_and_spilled_push() {
                 .unwrap();
             let secret = form.get("hub.secret").unwrap();
 
-            // Verify with a short 300s lease.
             let registry = engine.websub();
             let verify_q = format!(
                 "hub.mode=subscribe&hub.topic={}&hub.challenge=tok-spilled&hub.lease_seconds=300",
@@ -4982,9 +4966,7 @@ fn websub_poll_factor_renewal_lapsed_lease_and_spilled_push() {
             let (status, body) =
                 goodfetch_engine::websub::handle_get_challenge(registry, sub_id, &verify_q);
             assert_eq!((status, body.as_str()), (200, "tok-spilled"));
-            advance(Duration::from_millis(50)).await;
 
-            // Spilled-mode push (D9.2): brings source forward from SQLite even with budget = 0!
             let payload = b"<feed>push</feed>";
             let sig = goodfetch_engine::websub::sign_sha256(secret, payload);
             let before_push = tokio::time::Instant::now();
@@ -4994,7 +4976,6 @@ fn websub_poll_factor_renewal_lapsed_lease_and_spilled_push() {
                 Some(&sig),
                 payload,
             )));
-            advance(Duration::from_secs(1)).await;
             let _ = progress_matching(
                 client,
                 run_id,
@@ -5008,40 +4989,14 @@ fn websub_poll_factor_renewal_lapsed_lease_and_spilled_push() {
                 before_push.elapsed()
             );
 
-            // Check 12x poll_factor applied on verified feed read #2 (60s * 12 = 720s).
-            let interval_verified: i64 = {
-                let conn = super::run_file(&env, run_id);
-                conn.query_row(
-                    "SELECT interval_ms FROM revisits WHERE identity = 'https://ws-spilled.test/feed.xml'",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap()
-            };
+            let interval_verified = interval_ms();
 
-            // Advance 250s (within renewal lead of 300s lease, well before 720s poll):
-            // idle crawl wakes and sends a renewal POST to the hub!
+            // The hub does not verify the renewal. The lease expires after 300 s,
+            // before the next poll at 720 s.
             advance(Duration::from_secs(250)).await;
-            for _ in 0..20 {
-                tokio::task::yield_now().await;
-                if hub_posts.lock().unwrap().len() >= 2 {
-                    break;
-                }
-                advance(Duration::from_millis(50)).await;
-            }
-            let post_count = hub_posts.lock().unwrap().len();
-
-            // Do not verify renewal -> advance 60s past 300s lease expiry:
-            // idle crawl detects lapse, emits `websub_lease_lapsed`, and clears `verified`.
-            advance(Duration::from_secs(60)).await;
-            for _ in 0..10 {
-                tokio::task::yield_now().await;
-                advance(Duration::from_millis(50)).await;
-            }
-
-            // Advance to next feed read (420s left of the 720s interval) -> after lapse,
-            // feed read #3 schedules normal 60s interval (not 12x 720s!).
-            advance(Duration::from_secs(430)).await;
+            let renewal = subscription(&mut subscriptions, HUB).await;
+            assert_eq!(renewal["hub.callback"], form["hub.callback"]);
+            advance(Duration::from_secs(480)).await;
             let _ = progress_matching(
                 client,
                 run_id,
@@ -5049,15 +5004,7 @@ fn websub_poll_factor_renewal_lapsed_lease_and_spilled_push() {
                 &mut handler,
             )
             .await;
-            let interval_after_lapse: i64 = {
-                let conn = super::run_file(&env, run_id);
-                conn.query_row(
-                    "SELECT interval_ms FROM revisits WHERE identity = 'https://ws-spilled.test/feed.xml'",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap()
-            };
+            let interval_after_lapse = interval_ms();
 
             let _ = client
                 .call("run.finish", json!({ "run_id": run_id }), &mut handler)
@@ -5065,15 +5012,13 @@ fn websub_poll_factor_renewal_lapsed_lease_and_spilled_push() {
             let report = client
                 .call("run.report", json!({ "run_id": run_id }), &mut handler)
                 .await;
-            (report, post_count, interval_verified, interval_after_lapse)
+            (report, renewal, interval_verified, interval_after_lapse)
         },
     )
     .0;
 
-    assert!(
-        post_count >= 2,
-        "idle crawl must wake before lease expiry and send renewal POST (saw {post_count})"
-    );
+    assert_eq!(renewal["hub.mode"], "subscribe");
+    assert_eq!(renewal["hub.topic"], "https://ws-spilled.test/feed.xml");
     assert_eq!(
         interval_verified, 720_000,
         "verified WebSub subscription must slow poll interval by 12x (60s -> 720s)"

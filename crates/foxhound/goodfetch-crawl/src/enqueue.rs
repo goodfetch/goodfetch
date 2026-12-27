@@ -99,7 +99,6 @@ async fn enqueue(
         .await;
     match answered {
         Ok(Some(answered)) => answered,
-        // The crawl ended with its attempts.
         Ok(None) => Err(ended(
             staging.ended_reason(&params.crawl_request_id, params.lease_epoch),
         )),

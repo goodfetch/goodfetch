@@ -20,10 +20,11 @@ use goodfetch_engine::egress::Policy;
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::run_state::WriteWatch;
+use goodfetch_engine::sqlite_store::has_table;
 use goodfetch_engine::url_pattern::{UnsupportedPattern, UrlPattern};
 use goodfetch_protocol::foxhound::crawl::SitemapRule;
 use goodfetch_protocol::foxhound::frontier::NotAddedReason;
-use rusqlite::{Connection, OptionalExtension as _};
+use rusqlite::Connection;
 use url::{Position, Url};
 
 use crate::behind::{Behind, Lesson, Watches};
@@ -758,12 +759,7 @@ impl Rules {
 ///
 /// When the run file cannot be read.
 fn kept_rules(connection: &Connection) -> rusqlite::Result<Vec<String>> {
-    let kept = connection
-        .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sitemaps'")?
-        .query_row([], |_| Ok(()))
-        .optional()?
-        .is_some();
-    if !kept {
+    if !has_table(connection, "sitemaps")? {
         return Ok(Vec::new());
     }
     connection

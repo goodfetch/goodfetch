@@ -828,15 +828,23 @@ impl Secrets {
                     .insert(*provider, Implementation(factory(&inputs)));
             }
         }
-        let each_use = settings
-            .value(&SECRETS_RESOLVE_EACH_USE)
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(serde_json::Value::as_str)
-            .map(str::to_owned)
-            .collect();
+        let each_use = rotating_references(settings).map(str::to_owned).collect();
         secrets.for_run_reusing(timeout, redaction, each_use)
+    }
+
+    /// Checks that no rotating credential listed in
+    /// `secrets.resolve_each_use` uses a local-only provider (`keychain:` or
+    /// `secretfile:`) when this engine belongs to a Daemon group (ADR 0055).
+    ///
+    /// # Errors
+    ///
+    /// [`SecretError::ProviderNotShared`] naming the first local-only
+    /// rotating reference and a shared Secret provider as the fix.
+    pub fn check_rotating_providers(&self, settings: &Resolved) -> Result<(), SecretError> {
+        if !self.in_group() {
+            return Ok(());
+        }
+        check_rotating_references(true, rotating_references(settings))
     }
 
     /// Every live Run's resolved values.
@@ -996,6 +1004,39 @@ type Reused = Arc<tokio::sync::OnceCell<SecretString>>;
 /// `resolver_failed`'s fix names (ADR 0092).
 const RESOLVER_OPTION: &str = "`resolveSecret` in `connect()` (`resolve_secret` in Python, `ConnectOptions::resolve_secret()` and `gf.secret_requests()` in Rust)";
 
+/// The Secret references listed in `secrets.resolve_each_use`.
+fn rotating_references(settings: &Resolved) -> impl Iterator<Item = &str> {
+    settings
+        .value(&SECRETS_RESOLVE_EACH_USE)
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+}
+
+/// Checks that no rotating credential uses a local-only provider
+/// (`keychain:` or `secretfile:`) when this engine belongs to a Daemon group
+/// (ADR 0055).
+fn check_rotating_references<'a>(
+    in_group: bool,
+    each_use: impl IntoIterator<Item = &'a str>,
+) -> Result<(), SecretError> {
+    if !in_group {
+        return Ok(());
+    }
+    for raw in each_use {
+        if let Ok(reference) = SecretReference::parse(raw)
+            && reference.provider().is_local_only()
+        {
+            return Err(provider_not_shared(
+                SECRETS_RESOLVE_EACH_USE.name,
+                &reference,
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The fix of a `caller:` reference whose resolver gave no answer within
 /// `timeout`, its `timeout.secret`.
 fn silent(reference: &SecretReference, timeout: Duration) -> String {
@@ -1083,20 +1124,10 @@ impl RunSecrets {
     /// [`SecretError::ProviderNotShared`] naming the first local-only
     /// rotating reference and a shared Secret provider as the fix.
     pub fn check_rotating_providers(&self) -> Result<(), SecretError> {
-        if !self.0.secrets.in_group() {
-            return Ok(());
-        }
-        for raw in &self.0.each_use {
-            if let Ok(reference) = SecretReference::parse(raw)
-                && reference.provider().is_local_only()
-            {
-                return Err(provider_not_shared(
-                    SECRETS_RESOLVE_EACH_USE.name,
-                    &reference,
-                ));
-            }
-        }
-        Ok(())
+        check_rotating_references(
+            self.0.secrets.in_group(),
+            self.0.each_use.iter().map(String::as_str),
+        )
     }
 
     /// The value `reference` points to for `purpose`: refused for a domain

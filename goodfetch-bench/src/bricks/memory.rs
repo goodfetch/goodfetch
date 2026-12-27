@@ -18,7 +18,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::clock::Clock;
-use goodfetch_engine::daemon::{DaemonOptions, Drain, Holds, Succession};
+use goodfetch_engine::daemon::{DaemonOptions, Drain, Holds, NoHandover};
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::events::EventsOptions;
 use goodfetch_engine::home::{Home, RunStateLocation};
@@ -140,18 +140,6 @@ pub const BRICKS: [BrickSpec; 8] = [
         run: run_engine_heap,
     },
 ];
-
-struct NoHandoverSuccession;
-
-impl Succession for NoHandoverSuccession {
-    fn is_pick(&self) -> bool {
-        true
-    }
-
-    fn begin_handover(&self) -> Box<dyn Send> {
-        Box::new(())
-    }
-}
 
 fn build_bench_engine(brick: &str, retained_events: usize) -> Result<Engine, MicroError> {
     let identity = Identity {
@@ -400,7 +388,7 @@ fn build_daemon_options(token: &str) -> DaemonOptions {
         idle_timeout: Duration::from_secs(60),
         keep_alive: false,
         holds: Holds::new(),
-        succession: Arc::new(NoHandoverSuccession),
+        succession: Arc::new(NoHandover),
         drain: Drain {
             asked: None,
             grace: Duration::from_secs(5),

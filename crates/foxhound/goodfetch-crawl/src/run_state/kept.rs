@@ -7,15 +7,15 @@
 //! the pending work items from the run file again, beside the changes it
 //! keeps, which it went on keeping all along.
 
-use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
+use std::hash::RandomState;
 
 use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::admission::Waiting;
-use goodfetch_frontier::{SharedBudget, hash_table_bytes};
+use goodfetch_frontier::{LANE_SOURCE, Place, SharedBudget};
 use rusqlite::Connection;
-use serde_json::Value;
 
+use super::{ResidentBytes, ResidentMap, lease_heap_bytes, parsed_url_bytes, tree_bytes};
 use crate::work_items::{self, Again, Leased};
 
 /// A work item, as its lease reads what the crawl kept of it.
@@ -57,7 +57,7 @@ const KNOWN_SHRINK_FLOOR: usize = 256;
 /// commits were acknowledged is in a batch that commits after them, so a
 /// read that starts once more have been acknowledged sees it.
 pub(super) struct Kept {
-    known: HashMap<String, Known>,
+    known: ResidentMap<String, Known>,
     whole: Option<Whole>,
     /// Highest acknowledged commit count observed so far: any non-in-flight
     /// change answered before it is already visible to readers.
@@ -69,7 +69,7 @@ impl Kept {
     /// with them all in memory.
     pub(super) fn new(whole: Option<Whole>) -> Self {
         Self {
-            known: HashMap::new(),
+            known: ResidentMap::default(),
             whole,
             seen_commits: 0,
         }
@@ -163,7 +163,7 @@ impl Kept {
         let id = leased.crawl_request.id.clone();
         let next = leased.after(again);
         if let Some(next) = &next {
-            self.keep_whole(|whole| whole.insert(next, beside()));
+            self.keep_whole(|whole| whole.insert(next.clone(), beside()));
         }
         if committed >= self.seen_commits {
             let known = match next {
@@ -188,7 +188,7 @@ impl Kept {
         beside: impl FnOnce() -> u64,
     ) -> Waiting {
         self.advance_seen(committed);
-        self.keep_whole(|whole| whole.insert(&leased, beside()));
+        self.keep_whole(|whole| whole.insert(leased.clone(), beside()));
         let waiting = leased.waiting.clone();
         if committed >= self.seen_commits {
             self.known.insert(
@@ -214,7 +214,7 @@ impl Kept {
         if self
             .whole
             .as_ref()
-            .is_some_and(|whole| !whole.within(beside()))
+            .is_some_and(|whole| !whole.resident.fits(beside()))
         {
             self.spill();
         }
@@ -234,14 +234,22 @@ impl Kept {
     /// uncommitted overlay `known`).
     pub(super) fn bytes(&self) -> u64 {
         let whole = self.whole.as_ref().map_or(0, Whole::bytes);
-        let known_table = hash_table_bytes::<(String, Known)>(self.known.capacity());
+        let known_table = self.known.allocation_size();
         let known_entries: usize = self
             .known
             .iter()
             .map(|(id, known)| {
                 id.len()
                     + match known {
-                        Known::Pending(leased, _) => text(leased),
+                        Known::Pending(leased, _) => {
+                            // Only the parsed URL is shared with the complete cache.
+                            let shared = if self.whole.is_some() {
+                                parsed_url_bytes(leased)
+                            } else {
+                                0
+                            };
+                            size_of::<Leased>() + lease_heap_bytes(leased) - shared
+                        }
                         Known::InFlight | Known::Gone(_) => 0,
                     }
             })
@@ -291,98 +299,35 @@ impl Kept {
     }
 }
 
-/// Where a work item waits in its domain's queue: `forefront` ones latest
-/// first, then highest priority first, then in order, as
-/// [`in_queue_order`](super::in_queue_order) sorts them.
-type Place = (Reverse<Option<i64>>, Reverse<i64>, i64, String);
+type Ranked = (Place, String);
+type Queues = ResidentMap<String, BTreeSet<Ranked>>;
 
-/// The place of `waiting` in its domain's queue.
-fn place(waiting: &Waiting) -> Place {
-    (
-        Reverse(waiting.forefront.then_some(waiting.order)),
-        Reverse(waiting.priority),
-        waiting.order,
-        waiting.id.clone(),
-    )
+fn place(waiting: &Waiting) -> Ranked {
+    (Place::of(waiting), waiting.id.clone())
+}
+
+/// The pending row and its queue position each own an ID.
+fn indexed_heap_bytes(leased: &Leased) -> usize {
+    lease_heap_bytes(leased) + leased.crawl_request.id.len() + leased.waiting.id.len()
 }
 
 /// The least memory holds of a pending work item: its row's slot and its
 /// place's in its queue.
-const ROW_BYTES: usize = size_of::<(String, Leased)>() + size_of::<Place>();
-
-/// The text memory holds of `leased`: its ID's four copies, in its row's
-/// key, its request, how it waits and its place, and the rest of its
-/// row's, its Payload's included.
-fn text(leased: &Leased) -> usize {
-    let request = &leased.crawl_request;
-    4 * request.id.len()
-        + request.url.len()
-        + request.label.len()
-        + request.method.as_str().len()
-        + leased.waiting.key.len()
-        + request.body.as_ref().map_or(0, |body| body.bytes().len())
-        + request.payload.as_ref().map_or(0, value_bytes)
-}
-
-/// The bytes a leaf of a queue's tree takes, as std's `BTreeSet` lays it
-/// out: its parent, its index in it and its length, and room for eleven
-/// places.
-const LEAF_BYTES: usize = (size_of::<usize>() + 2 * size_of::<u16>() + 11 * size_of::<Place>())
-    .next_multiple_of(align_of::<Place>());
-
-/// The bytes an inner node of a queue's tree takes: a leaf's, and room
-/// for twelve edges.
-const INNER_BYTES: usize = LEAF_BYTES + 12 * size_of::<usize>();
-
-/// The bytes the tree of a queue of `len` work items takes, at most. One
-/// leaf holds up to eleven places; past them, a node holds at least five,
-/// each beside the place its parent keeps between it and the next, as an
-/// insert splits it or a removal merges it: a leaf for each six places,
-/// and an inner node for each five leaves, the nodes above them counted.
-const fn tree(len: usize) -> usize {
-    match len {
-        0 => 0,
-        1..=11 => LEAF_BYTES,
-        _ => {
-            let leaves = len.div_ceil(6);
-            leaves * LEAF_BYTES + leaves.div_ceil(5) * INNER_BYTES
-        }
-    }
-}
-
-/// The bytes memory holds of `value`, roughly.
-fn value_bytes(value: &Value) -> usize {
-    size_of::<Value>()
-        + match value {
-            Value::String(text) => text.len(),
-            Value::Array(items) => items.iter().map(value_bytes).sum(),
-            Value::Object(fields) => fields
-                .iter()
-                .map(|(name, value)| size_of::<String>() + name.len() + value_bytes(value))
-                .sum(),
-            Value::Null | Value::Bool(_) | Value::Number(_) => 0,
-        }
-}
+const ROW_BYTES: usize = size_of::<(String, Leased)>() + size_of::<Ranked>();
 
 /// Every pending work item that is not leased, as its next lease takes it,
 /// each in its domain's queue, within the Run's memory budget, which it
 /// shares with the Frontier's visits: it tells the budget the bytes it
-/// holds as they change, and none once it is dropped. Like the Frontier's
-/// ([`hash_table_bytes`]), it counts its maps by their room, not by their
-/// entries.
+/// holds as they change, and none once it is dropped.
 pub(crate) struct Whole {
-    rows: HashMap<String, Leased>,
-    queues: HashMap<String, BTreeSet<Place>>,
-    /// The bytes held past the maps' tables: the rows' text, and each
+    rows: ResidentMap<String, Leased>,
+    queues: Queues,
+    /// Only Continuous crawls need a separate prefix for sources.
+    sources: Option<Queues>,
+    /// The bytes held past the maps' tables: the rows' heap data and each
     /// queue's key and tree.
     held: usize,
-    budget: SharedBudget,
-}
-
-impl Drop for Whole {
-    fn drop(&mut self) {
-        self.budget.pending_hold(0);
-    }
+    resident: ResidentBytes,
 }
 
 impl Whole {
@@ -399,6 +344,7 @@ impl Whole {
         budget: SharedBudget,
         beside: u64,
         work: &CountedWork,
+        continuous: bool,
     ) -> rusqlite::Result<Option<Self>> {
         let room =
             budget.bytes().saturating_sub(beside) / u64::try_from(ROW_BYTES).unwrap_or(u64::MAX);
@@ -411,40 +357,52 @@ impl Whole {
             return Ok(None);
         }
         let mut whole = Self {
-            rows: HashMap::with_capacity(ids.len()),
-            queues: HashMap::new(),
+            rows: ResidentMap::with_capacity_and_hasher(ids.len(), RandomState::new()),
+            queues: Queues::default(),
+            sources: continuous.then(Queues::default),
             held: 0,
-            budget,
+            resident: ResidentBytes::new(budget),
         };
-        for leased in work_items::leasable(connection, &ids, work)? {
-            if !whole.insert(&leased, beside) {
-                return Ok(None);
-            }
+        let complete =
+            work_items::load_pending_leases(connection, &ids, work, continuous, |item| {
+                whole.insert(item, beside)
+            })?;
+        Ok((complete && whole.resident.fits(beside)).then_some(whole))
+    }
+
+    fn queues_for(&mut self, waiting: &Waiting) -> &mut Queues {
+        if waiting.lane == LANE_SOURCE
+            && let Some(sources) = &mut self.sources
+        {
+            return sources;
         }
-        Ok(whole.within(beside).then_some(whole))
+        &mut self.queues
     }
 
     /// Keeps `leased` pending in its domain's queue, in place of any row
     /// kept of it; answers whether they all still fit within the budget
     /// beside the Frontier's visits, which hold `beside` bytes, and
     /// whether it has a domain key.
-    fn insert(&mut self, leased: &Leased, beside: u64) -> bool {
+    fn insert(&mut self, leased: Leased, beside: u64) -> bool {
         let key = &leased.waiting.key;
         if key.is_empty() {
             return false;
         }
         self.remove(&leased.crawl_request.id);
-        let queue = self.queues.entry(key.clone()).or_default();
+        let queue = self
+            .queues_for(&leased.waiting)
+            .entry(key.clone())
+            .or_default();
         let len = queue.len();
         queue.insert(place(&leased.waiting));
-        self.held += text(leased) + tree(len + 1) - tree(len);
+        self.held +=
+            indexed_heap_bytes(&leased) + tree_bytes::<Ranked>(len + 1) - tree_bytes::<Ranked>(len);
         if len == 0 {
             self.held += key.len();
         }
-        self.rows
-            .insert(leased.crawl_request.id.clone(), leased.clone());
-        self.budget.pending_hold(self.bytes());
-        self.within(beside)
+        self.rows.insert(leased.crawl_request.id.clone(), leased);
+        self.resident.set(self.bytes());
+        self.resident.fits(beside)
     }
 
     /// Lets every pending work item of `domain_key` go from memory after a
@@ -466,49 +424,51 @@ impl Whole {
         let Some(leased) = self.rows.remove(id) else {
             return;
         };
-        self.held -= text(&leased);
+        self.held -= indexed_heap_bytes(&leased);
         let key = &leased.waiting.key;
-        if let Some(queue) = self.queues.get_mut(key) {
+        let queues = self.queues_for(&leased.waiting);
+        if let Some(queue) = queues.get_mut(key) {
             let len = queue.len();
             queue.remove(&place(&leased.waiting));
-            self.held -= tree(len) - tree(len - 1);
             if queue.is_empty() {
+                queues.remove(key);
                 self.held -= key.len();
-                self.queues.remove(key);
             }
+            self.held -= tree_bytes::<Ranked>(len) - tree_bytes::<Ranked>(len - 1);
         }
-        self.budget.pending_hold(self.bytes());
+        self.resident.set(self.bytes());
     }
 
-    /// The bytes they hold: past their text and trees, the tables of the
-    /// two maps, by their room.
+    /// Count allocated tables as well as row data and queue trees.
     fn bytes(&self) -> u64 {
-        let tables = hash_table_bytes::<(String, Leased)>(self.rows.capacity())
-            + hash_table_bytes::<(String, BTreeSet<Place>)>(self.queues.capacity());
+        let tables = self.rows.allocation_size()
+            + self.queues.allocation_size()
+            + self.sources.as_ref().map_or(0, Queues::allocation_size);
         u64::try_from(self.held + tables).unwrap_or(u64::MAX)
     }
 
-    /// Whether they all fit within the budget beside `beside` bytes, and the
-    /// governor is not under memory pressure.
-    fn within(&self, beside: u64) -> bool {
-        !self.budget.under_pressure() && self.bytes().saturating_add(beside) <= self.budget.bytes()
-    }
-
-    /// The pending work items of `key`, or of every key when `None`, at
-    /// most `bound` of each key, in the order its queue admits them.
+    /// Leading candidates of each queue for one domain or all domains.
     pub(super) fn waiting(&self, key: Option<&str>, bound: usize) -> Vec<Waiting> {
-        let queue = |queue: &BTreeSet<Place>| {
-            queue
-                .iter()
-                .take(bound)
-                .filter_map(|place| self.rows.get(&place.3))
-                .map(|leased| leased.waiting.clone())
-                .collect::<Vec<_>>()
+        let mut waiting = Vec::new();
+        let mut append = |queue: &BTreeSet<Ranked>| {
+            waiting.extend(
+                queue
+                    .iter()
+                    .take(bound)
+                    .filter_map(|(_, id)| self.rows.get(id))
+                    .map(|leased| leased.waiting.clone()),
+            );
         };
-        match key {
-            Some(key) => self.queues.get(key).map(queue).unwrap_or_default(),
-            None => self.queues.values().flat_map(queue).collect(),
+        for queues in std::iter::once(&self.queues).chain(self.sources.as_ref()) {
+            if let Some(key) = key {
+                if let Some(queue) = queues.get(key) {
+                    append(queue);
+                }
+            } else {
+                queues.values().for_each(&mut append);
+            }
         }
+        waiting
     }
 
     /// The IDs of at most `limit` pending work items.

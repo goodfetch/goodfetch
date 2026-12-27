@@ -161,7 +161,6 @@ impl WordDocumentBuilder {
     }
 
     pub(super) fn push_table(&mut self, mut table: Table) -> Result<(), ConvertError> {
-        // Drop rows that have zero cells.
         table.header_rows.retain(|row| !row.is_empty());
         table.body_rows.retain(|row| !row.is_empty());
         if table.header_rows.is_empty() && table.body_rows.is_empty() {

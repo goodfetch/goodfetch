@@ -3,7 +3,10 @@
 //! `proxy.bypass`, so a site's own `Proxy-Status` over a tunnel or a SOCKS
 //! proxy stays the site's.
 
-use goodfetch_protocol::page::proxy::{PROXY_PASSWORD, PROXY_USERNAME, ProxyServer};
+use goodfetch_protocol::page::PageResponse;
+use goodfetch_protocol::page::proxy::{
+    PROXY_PASSWORD, PROXY_UNAVAILABLE, PROXY_USERNAME, ProxyServer,
+};
 use rstest::rstest;
 use secrecy::SecretString;
 
@@ -86,6 +89,30 @@ fn only_a_response_the_proxy_forwarded_can_be_its_own(
         (party(answer), proxy.refusal(url, answer, Some(429))),
         (expected, refused)
     );
+}
+
+/// Covers: `story:5-88`, `story:5-90`, `error:proxy_unavailable`
+#[test]
+fn a_proxy_failure_after_a_redirect_names_the_original_url() {
+    let proxy = proxy("http://fwd:3128", None);
+    let original = "https://original.example/start";
+    let response = PageResponse {
+        url: "http://shop.example/refused".to_owned(),
+        status: 429,
+        status_text: String::new(),
+        headers: [("proxy-status".to_owned(), ITS_OWN.to_owned())].into(),
+        encoding: None,
+        request_id: "req-1".to_owned(),
+        from_service_worker: false,
+        redirect_chain: Vec::new(),
+    };
+
+    let error = proxy.page_error(original, &response).unwrap();
+
+    assert_eq!(error.code(), PROXY_UNAVAILABLE.name);
+    let details = error.details().unwrap();
+    assert_eq!(details["url"], original);
+    assert_eq!(details["error"], "http_request_denied");
 }
 
 /// Through a SOCKS5 proxy, a plain response naming the Session's relay is

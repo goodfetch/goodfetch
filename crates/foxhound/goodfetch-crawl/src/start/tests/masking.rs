@@ -8,9 +8,9 @@ use std::ffi::OsString;
 use goodfetch_engine::Dependencies;
 use goodfetch_engine::run_state::RunStateOptions;
 use goodfetch_test_support::{Canaries, Output, SecretKind, TestEnv};
-use serde_json::json;
+use serde_json::{Value, json};
 
-use super::{Reply, crawl, default_dependencies, run_file, seeds};
+use super::{Client, Reply, answer_all, crawl, default_dependencies, run_file, seeds};
 
 /// The variable the Run's key-encryption key is read from.
 const KEY_VARIABLE: &str = "GF_TEST_RUN_KEY";
@@ -74,4 +74,145 @@ fn a_handlers_failure_is_kept_without_a_value_the_run_resolved() {
             Vec::new()
         )
     );
+}
+
+fn plugin_settings(value: &str) -> Value {
+    json!({ "plugins": { "kettle": {
+        "settings": { "items": [{ "value": format!("prefix-{value}") }] }
+    } } })
+}
+
+fn start_with(settings: &Value) -> Value {
+    json!({ "run_id": "masked", "seeds": seeds(1), "labels": { "page": {} }, "settings": settings })
+}
+
+/// Keep the key's Mask active even after the second Run gives up its writer.
+async fn start_under_mask(client: &mut Client, settings: &Value) {
+    let holder = client
+        .call(
+            "crawl.start",
+            json!({
+                "run_id": "holder", "seeds": seeds(1), "labels": { "page": {} },
+                "settings": { "crawl": { "keep_alive": true } }
+            }),
+            &mut answer_all,
+        )
+        .await;
+    assert_eq!(holder["result"]["started_as"], "new");
+    let started = client
+        .call("crawl.start", start_with(settings), &mut |_| Reply::Silent)
+        .await;
+    assert_eq!(started["result"]["started_as"], "new");
+}
+
+/// Covers: `story:3-172`, `setting:plugins`, `error:setting_not_applicable`
+#[rstest::rstest]
+#[case::start("crawl.start")]
+#[case::resume("run.resume")]
+#[case::retry("run.retry_failed")]
+fn a_fixed_setting_distinguishes_a_mask_replacement_from_the_same_literal(
+    #[case] method: &str,
+    #[values(true, false)] began_masked: bool,
+) {
+    let env = TestEnv::new();
+    let mut canaries = Canaries::new(env.seed());
+    let key = canaries.plant(SecretKind::RunDataKey).value().to_owned();
+    let masked = plugin_settings(&key);
+    let literal = plugin_settings("%run_state.key_reference%");
+    let (began, changed) = if began_masked {
+        (&masked, &literal)
+    } else {
+        (&literal, &masked)
+    };
+    let refused = crawl(
+        || keyed(&env, &key),
+        async |client| {
+            start_under_mask(client, began).await;
+            let finished = client
+                .call("run.finish", json!({ "run_id": "masked" }), &mut |_| {
+                    Reply::Fails("handler_failed", false)
+                })
+                .await;
+            assert_eq!(finished["result"]["lifecycle"], "finished");
+            let params = if method == "crawl.start" {
+                start_with(changed)
+            } else {
+                json!({ "run_id": "masked", "settings": changed })
+            };
+            client.call(method, params, &mut answer_all).await
+        },
+    );
+    assert_eq!(refused["error"]["data"]["code"], "setting_not_applicable");
+    assert_eq!(refused["error"]["data"]["key"], "plugins");
+}
+
+/// Covers: `operation:run.resume`, `setting:plugins`, `error:run_in_use`
+#[rstest::rstest]
+#[case::live(None, "run_in_use")]
+#[case::finished(Some("run.finish"), "ended")]
+fn an_omitted_masked_key_is_not_needed_when_resume_leaves_a_run_alone(
+    #[case] end: Option<&str>,
+    #[case] expected: &str,
+) {
+    let env = TestEnv::new();
+    let mut canaries = Canaries::new(env.seed());
+    let key = canaries.plant(SecretKind::RunDataKey).value().to_owned();
+    let id = json!({ "run_id": "masked" });
+    let answer = crawl(
+        || keyed(&env, &key),
+        async |client| {
+            start_under_mask(client, &plugin_settings(&key)).await;
+            if let Some(method) = end {
+                let report = client.call(method, id.clone(), &mut answer_all).await;
+                assert_eq!(report["result"]["lifecycle"], "finished");
+            }
+            client.call("run.resume", id, &mut answer_all).await
+        },
+    );
+    let outcome = answer["error"]["data"]["code"]
+        .as_str()
+        .or_else(|| answer["result"]["started_as"].as_str());
+    assert_eq!(outcome, Some(expected));
+}
+
+/// A kept Mask replacement cannot be reused as a Plugin setting, even
+/// inside an array. An explicit value still compares under the live Mask.
+///
+/// Covers: `story:3-172`, `setting:plugins`, `operation:run.resume`, `error:setting_not_applicable`
+#[test]
+fn a_resume_requires_a_fixed_key_whose_nested_value_was_masked() {
+    let env = TestEnv::new();
+    let mut canaries = Canaries::new(env.seed());
+    let key = canaries.plant(SecretKind::RunDataKey).value().to_owned();
+    let settings = plugin_settings(&key);
+    let id = json!({ "run_id": "masked" });
+
+    let (omitted, supplied) = crawl(
+        || keyed(&env, &key),
+        async |client| {
+            start_under_mask(client, &settings).await;
+            let paused = client.call("run.pause", id.clone(), &mut answer_all).await;
+            assert_eq!(paused["result"]["stop_reason"]["kind"], "pause");
+            let omitted = client.call("run.resume", id, &mut answer_all).await;
+            let supplied = client
+                .call(
+                    "run.resume",
+                    json!({ "run_id": "masked", "settings": settings }),
+                    &mut answer_all,
+                )
+                .await;
+            (omitted, supplied)
+        },
+    );
+    let kept: String = run_file(&env, "masked")
+        .query_row("SELECT fixed_settings FROM run", [], |row| row.get(0))
+        .unwrap();
+    let fixed: Value = serde_json::from_str(&kept).unwrap();
+    assert_eq!(
+        fixed["plugins"]["kettle"]["settings"]["items"][0]["value"],
+        "prefix-%run_state.key_reference%"
+    );
+    assert_eq!(omitted["error"]["data"]["code"], "setting_not_applicable");
+    assert_eq!(omitted["error"]["data"]["key"], "plugins");
+    assert_eq!(supplied["result"]["started_as"], "resumed", "{supplied}");
 }

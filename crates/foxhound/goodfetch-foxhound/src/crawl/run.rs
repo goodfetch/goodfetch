@@ -21,7 +21,7 @@ use serde_json::Value;
 
 use super::export::{ExportDataset, ExportStatic};
 use super::outcomes::{ReadFailedRequests, ReadOutcomes, RetryFailed};
-use super::records::{Reach, ReadRecords, ReadRejectedRecords};
+use super::records::{Reach, ReadRecords, ReadRejectedRecords, RunReads};
 use super::seeds::{AddSeed, AddSeeds};
 use super::{CrawlContext, CrawlId, Dataset, Seed, delivered, params_unread, sent};
 use crate::crawl_requests::{CrawlRequests, ReaderGuard};
@@ -44,6 +44,10 @@ pub struct CrawlRun {
 }
 
 impl CrawlRun {
+    fn reads(&self) -> RunReads {
+        RunReads::new(&self.connection, self.id(), Reach::Follows)
+    }
+
     /// The Run's ID.
     pub fn id(&self) -> &RunId {
         self.run.id()
@@ -346,7 +350,7 @@ impl CrawlRun {
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
-    /// Each Record is a [`DatasetRecord`] whose value is the Dataset's own
+    /// Each Record is a [`DatasetRecord`](crate::DatasetRecord) whose value is the Dataset's own
     /// type `I`, which `I`'s `Deserialize` parses from the Record's JSON
     /// (ADR 0103). A field `I` does not declare is kept as `I` keeps it: a
     /// `#[serde(flatten)]` map holds each one, and a Dataset of
@@ -389,18 +393,26 @@ impl CrawlRun {
     ///
     /// Dropping the stream cancels the read, and leaves the Run as it is.
     pub fn records<I>(&self, dataset: &Dataset<I>) -> ReadRecords<I> {
-        ReadRecords::new(
-            self.connection.clone(),
-            self.id().clone(),
-            &dataset.name,
-            Reach::Follows,
-        )
+        self.reads().records(dataset)
     }
 
     /// Reads the committed Records of `dataset` numbered past `after`
     /// (`run.records`, ADR 0103), shorthand for `self.records(dataset).after(after)`.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// ```no_run
+    /// # use goodfetch_foxhound::{CrawlRun, Dataset, Error};
+    /// # async fn example(run: &CrawlRun, books: &Dataset<String>) -> Result<(), Error> {
+    /// let mut more = run.records_after(books, 100);
+    /// let next = more.next().await.transpose()?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The stream has the same errors as [`Self::records`].
     pub fn records_after<I>(&self, dataset: &Dataset<I>, after: u64) -> ReadRecords<I> {
         self.records(dataset).after(after)
     }
@@ -412,11 +424,22 @@ impl CrawlRun {
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
-    /// Each entry is a [`RejectedRecord`]; the stream reads the table page
+    /// Each entry is a [`RejectedRecord`](crate::RejectedRecord); the stream reads the table page
     /// after page and ends with the page that says it ended (ADR 0104).
     /// [`ReadRejectedRecords::after`] sets `after`; a handler reads through
     /// [`AttemptRun::rejected_records`](crate::AttemptRun::rejected_records),
     /// which sets `through`.
+    ///
+    /// ```no_run
+    /// # use goodfetch_foxhound::{CrawlRun, Dataset, Error};
+    /// # async fn example(run: &CrawlRun, books: &Dataset<String>) -> Result<(), Error> {
+    /// let mut rejected = run.rejected_records(books);
+    /// if let Some(row) = rejected.next().await.transpose()? {
+    ///     println!("{}", row.request_id);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// # Errors
     ///
@@ -429,12 +452,7 @@ impl CrawlRun {
     /// Dropping the stream cancels the page being read, and leaves the Run
     /// as it is.
     pub fn rejected_records<I>(&self, dataset: &Dataset<I>) -> ReadRejectedRecords {
-        ReadRejectedRecords::new(
-            self.connection.clone(),
-            self.id().clone(),
-            &dataset.name,
-            Reach::Follows,
-        )
+        self.reads().rejected_records(dataset)
     }
 
     /// Reads `dataset`'s rejection table past entry `after`
@@ -442,6 +460,19 @@ impl CrawlRun {
     /// `self.rejected_records(dataset).after(after)`.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// ```no_run
+    /// # use goodfetch_foxhound::{CrawlRun, Dataset, Error};
+    /// # async fn example(run: &CrawlRun, books: &Dataset<String>) -> Result<(), Error> {
+    /// let mut more = run.rejected_records_after(books, 5);
+    /// let next_rejection = more.next().await.transpose()?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The stream has the same errors as [`Self::rejected_records`].
     pub fn rejected_records_after<I>(
         &self,
         dataset: &Dataset<I>,
@@ -463,6 +494,17 @@ impl CrawlRun {
     /// [`Export`](crate::Export) only once the engine's file is whole
     /// (ADRs 0103 and 0116).
     ///
+    /// ```no_run
+    /// # use goodfetch_foxhound::{CrawlRun, Dataset, Error};
+    /// # async fn example(run: &CrawlRun, books: &Dataset<String>) -> Result<(), Error> {
+    /// use goodfetch_foxhound::ExportFormat;
+    ///
+    /// let export = run.export(books, ExportFormat::Jsonl).await?;
+    /// export.save_as(std::path::Path::new("books.jsonl")).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
     /// # Errors
     ///
     /// Once awaited: `dataset_unknown`, `setting_invalid`,
@@ -470,12 +512,7 @@ impl CrawlRun {
     /// `export_selection_changed`, `csv_header_collision`, `closed`, or the
     /// engine's error.
     pub fn export<I>(&self, dataset: &Dataset<I>, format: ExportFormat) -> ExportDataset {
-        ExportDataset::new(
-            self.connection.clone(),
-            self.id().clone(),
-            &dataset.name,
-            format,
-        )
+        self.reads().export(dataset, format)
     }
 
     /// Export a crawl Run's captures to a sanitized offline static HTML folder
@@ -512,7 +549,7 @@ impl CrawlRun {
     /// captures, `path_not_writable`, `file_write_failed`, `closed`, or the
     /// engine's error.
     pub fn export_static(&self) -> ExportStatic {
-        ExportStatic::new(self.connection.clone(), self.id().clone())
+        self.reads().export_static()
     }
 
     /// A log of endings, not current state: a re-admitted request's new
@@ -530,12 +567,26 @@ impl CrawlRun {
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
+    /// ```no_run
+    /// # use goodfetch_foxhound::{CrawlRun, Error};
+    /// # async fn example(run: &CrawlRun) -> Result<(), Error> {
+    /// let mut changes = run.outcomes().after_now();
+    /// let next = changes.next().await.transpose()?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The read can fail with `run_not_found` or `run_busy` when the Run
+    /// cannot be opened, or `closed` when the connection has ended.
+    ///
     /// # Cancel safety
     ///
     /// Dropping the stream cancels the page being read and leaves the Run as
     /// it is.
     pub fn outcomes(&self) -> ReadOutcomes {
-        ReadOutcomes::new(self.connection.clone(), self.id().clone())
+        self.reads().outcomes()
     }
 
     /// Reads from a crawl's committed state the requests whose latest outcome
@@ -544,8 +595,24 @@ impl CrawlRun {
     /// is a decision and is never listed.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// ```no_run
+    /// # use goodfetch_foxhound::{CrawlRun, Error};
+    /// # async fn example(run: &CrawlRun) -> Result<(), Error> {
+    /// let failed = run.failed_requests().await?;
+    /// for outcome in failed {
+    ///     println!("{}", outcome.request.id);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The read can fail with `run_not_found` or `run_busy` when the Run
+    /// cannot be opened, or `closed` when the connection has ended.
     pub fn failed_requests(&self) -> ReadFailedRequests {
-        ReadFailedRequests::new(self.connection.clone(), self.id().clone())
+        self.reads().failed_requests()
     }
 
     /// Re-admits every crawl request whose latest outcome is `failed` (and

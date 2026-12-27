@@ -126,6 +126,37 @@ pub struct FileProbe {
     pub superseded_by: Option<u64>,
 }
 
+impl FileProbe {
+    pub(crate) const fn new(class: GuaranteeClass, superseded_by: Option<u64>) -> Self {
+        Self {
+            class,
+            delivered: BTreeMap::new(),
+            next_parts: BTreeMap::new(),
+            superseded_by,
+        }
+    }
+
+    pub(crate) fn observe_key(&mut self, root: &str, run_epoch: u64, key: &str) {
+        let Some(part) = parse_listed_part(root, key) else {
+            return;
+        };
+        if part.run_epoch != run_epoch {
+            return;
+        }
+        let Some(next) = part.part_number.checked_add(1) else {
+            return;
+        };
+        self.delivered
+            .entry(part.dataset.clone())
+            .and_modify(|max| *max = (*max).max(part.through))
+            .or_insert(part.through);
+        self.next_parts
+            .entry(part.dataset)
+            .and_modify(|max| *max = (*max).max(next))
+            .or_insert(next);
+    }
+}
+
 /// Outcome of writing one part to a [`FileDestination`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PutOutcome {
@@ -189,6 +220,8 @@ pub trait FileDestination: Send {
 /// Error returned by [`FilesSink`] before translation.
 #[derive(Debug)]
 pub enum FilesError<E> {
+    /// Publishing this part would leave no representable next part number.
+    PartNumberExhausted,
     /// Encoding a part as an Export failed (e.g. XLSX sheet capacity).
     Encode(WriteExportError),
     /// The underlying destination returned an error.
@@ -451,6 +484,16 @@ impl<D: FileDestination> FilesSink<D> {
         &mut self.destination
     }
 
+    fn merge_next_parts(&mut self, next_parts: BTreeMap<String, u64>) {
+        for (dataset, next_part) in next_parts {
+            let buffer = self
+                .buffers
+                .entry(dataset)
+                .or_insert_with(|| PartBuffer::new(&self.config));
+            buffer.next_part = buffer.next_part.max(next_part);
+        }
+    }
+
     fn flush_dataset(
         &mut self,
         dataset: &str,
@@ -462,6 +505,10 @@ impl<D: FileDestination> FilesSink<D> {
         if buffer.is_empty() {
             return Ok(None);
         }
+        let next_part = buffer
+            .next_part
+            .checked_add(1)
+            .ok_or(FilesError::PartNumberExhausted)?;
         let first_delivery_id = buffer
             .first_delivery_id
             .as_ref()
@@ -500,7 +547,7 @@ impl<D: FileDestination> FilesSink<D> {
                     .published_records
                     .saturating_add(u64::try_from(buffer.record_count).unwrap_or(u64::MAX));
                 buffer.clear_open_part();
-                buffer.next_part += 1;
+                buffer.next_part = next_part;
                 if self.written_keys.len() >= MAX_RETAINED_WRITTEN_KEYS {
                     let drop_count = self.written_keys.len() - MAX_RETAINED_WRITTEN_KEYS + 1;
                     self.written_keys.drain(..drop_count);
@@ -521,18 +568,11 @@ impl<D: FileDestination> Primitives for FilesSink<D> {
             .destination
             .probe(run)
             .map_err(FilesError::Destination)?;
-        // Clear any unflushed in-memory buffers on re-probe so a retry after a
-        // mid-batch failure never duplicates records that were not uploaded.
+        // A retry after a mid-batch failure will replay every unflushed Record.
         for buffer in self.buffers.values_mut() {
             buffer.clear_open_part();
         }
-        for (dataset, next_part) in probed.next_parts {
-            let buffer = self
-                .buffers
-                .entry(dataset)
-                .or_insert_with(|| PartBuffer::new(&self.config));
-            buffer.next_part = buffer.next_part.max(next_part);
-        }
+        self.merge_next_parts(probed.next_parts);
         Ok(Probe {
             class: probed.class,
             delivered: probed.delivered,
@@ -544,15 +584,8 @@ impl<D: FileDestination> Primitives for FilesSink<D> {
             .destination
             .probe(run)
             .map_err(FilesError::Destination)?;
-        // Preserve unflushed in-memory buffers and `opened_at` during healthy
-        // periodic reprobes so `sink.files.rotate_after` is never starved.
-        for (dataset, next_part) in probed.next_parts {
-            let buffer = self
-                .buffers
-                .entry(dataset)
-                .or_insert_with(|| PartBuffer::new(&self.config));
-            buffer.next_part = buffer.next_part.max(next_part);
-        }
+        // Healthy reprobes must preserve open parts and their rotation deadlines.
+        self.merge_next_parts(probed.next_parts);
         Ok(probed.class)
     }
 
@@ -683,6 +716,10 @@ impl<D: FileDestination> Primitives for FilesSink<D> {
 
     fn map_failure(&self, error: Self::Error) -> Failure {
         match error {
+            FilesError::PartNumberExhausted => Failure::new(
+                FailureKind::Permanent,
+                "the Files-mode Sink ran out of part numbers for this Dataset",
+            ),
             FilesError::Encode(err) => Failure::new(FailureKind::Permanent, err.to_string()),
             FilesError::Destination(err) => self.destination.map_failure(err),
         }
@@ -767,15 +804,16 @@ pub fn parse_part_key(
     sink_name: &str,
     key: &str,
 ) -> Option<ParsedPartKey> {
-    let trimmed = key.trim_start_matches('/');
-    let base = if prefix.is_empty() {
-        format!("{run_id}/{sink_name}/")
-    } else {
-        format!("{}/{run_id}/{sink_name}/", prefix.trim_matches('/'))
-    };
-    let rest = trimmed.strip_prefix(&base)?;
+    parse_listed_part(&relative_run_root(prefix, run_id, sink_name), key)
+}
+
+fn parse_listed_part(root: &str, key: &str) -> Option<ParsedPartKey> {
+    let rest = key
+        .trim_start_matches('/')
+        .strip_prefix(root)?
+        .strip_prefix('/')?;
     let mut segments = rest.split('/');
-    let dataset = segments.next()?.to_owned();
+    let dataset = segments.next()?;
     let epoch_seg = segments.next()?;
     let run_epoch: u64 = epoch_seg.strip_prefix("epoch-")?.parse().ok()?;
     let filename = segments.next()?;
@@ -790,7 +828,7 @@ pub fn parse_part_key(
     let (_from_str, through_str) = range.split_once('-')?;
     let through: u64 = through_str.parse().ok()?;
     Some(ParsedPartKey {
-        dataset,
+        dataset: dataset.to_owned(),
         run_epoch,
         part_number,
         through,
@@ -804,7 +842,7 @@ pub(crate) fn relative_run_root(prefix: &str, run_id: &str, sink_name: &str) -> 
     if prefix.is_empty() {
         format!("{run_id}/{sink_name}")
     } else {
-        format!("{prefix}/{run_id}/{sink_name}")
+        format!("{}/{run_id}/{sink_name}", prefix.trim_matches('/'))
     }
 }
 
@@ -835,35 +873,44 @@ pub(crate) fn temp_upload_path(final_path: &str, nonce: u64) -> (&str, String) {
     (parent, tmp_path)
 }
 
-/// Builds a [`GuaranteeClass::Keyed`] [`FileProbe`] from the listed relative
-/// part keys under `{prefix}/{run_id}/{sink_name}/`.
+/// Builds a [`GuaranteeClass::Keyed`] [`FileProbe`] from the keys beneath the listed root.
 #[must_use]
 pub(crate) fn probe_from_keys(
-    prefix: &str,
-    run: &RunCopy,
-    sink_name: &str,
+    root: &str,
+    run_epoch: u64,
     keys: impl IntoIterator<Item = String>,
 ) -> FileProbe {
-    let mut delivered: BTreeMap<String, u64> = BTreeMap::new();
-    let mut next_parts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut probe = FileProbe::new(GuaranteeClass::Keyed, None);
     for key in keys {
-        if let Some(parsed) = parse_part_key(prefix, &run.run_id, sink_name, &key)
-            && parsed.run_epoch == run.run_epoch
-        {
-            delivered
-                .entry(parsed.dataset.clone())
-                .and_modify(|max| *max = (*max).max(parsed.through))
-                .or_insert(parsed.through);
-            next_parts
-                .entry(parsed.dataset)
-                .and_modify(|next| *next = (*next).max(parsed.part_number + 1))
-                .or_insert(parsed.part_number + 1);
-        }
+        probe.observe_key(root, run_epoch, &key);
     }
-    FileProbe {
-        class: GuaranteeClass::Keyed,
-        delivered,
-        next_parts,
-        superseded_by: None,
+    probe
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case::no_prefix("", "/run/sink/a/epoch-2/part-00003-id-r11-16.jsonl")]
+    #[case::trimmed_prefix("/p/", "//p/run/sink/a/epoch-2/part-00003-id-r11-16.jsonl")]
+    fn part_keys_accept_leading_slashes(#[case] prefix: &str, #[case] key: &str) {
+        assert_eq!(
+            parse_part_key(prefix, "run", "sink", key),
+            Some(ParsedPartKey {
+                dataset: "a".to_owned(),
+                run_epoch: 2,
+                part_number: 3,
+                through: 16,
+            })
+        );
+    }
+
+    #[test]
+    fn a_part_key_must_match_the_entire_sink_name() {
+        let key = "p/run/sink2/a/epoch-2/part-00003-id-r11-16.jsonl";
+        assert_eq!(parse_part_key("p", "run", "sink", key), None);
     }
 }

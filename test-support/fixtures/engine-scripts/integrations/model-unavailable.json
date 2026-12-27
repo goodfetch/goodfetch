@@ -1,0 +1,29 @@
+{
+  "description": "A detached Recipe fails because its Model provider returned a server error.",
+  "steps": [
+    {
+      "expect": {
+        "method": "recipe.start",
+        "params": {
+          "recipe": "scripted-model-err",
+          "detached": true
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32006,
+          "message": "The Model provider returned 503.",
+          "data": {
+            "code": "model_unavailable",
+            "retryable": true,
+            "reason": "server_error",
+            "retry_after": null,
+            "fix": "Switch to another configured model or retry later."
+          }
+        }
+      }
+    }
+  ]
+}

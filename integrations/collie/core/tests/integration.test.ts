@@ -4,10 +4,7 @@
 // (`goodfetch-test-env --daemon=collie --http-listener`) and
 // `goodfetch-scripted-engine --mode http` for Error codes the Proving ground
 // cannot cause.
-import { spawn } from "node:child_process";
-import { writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { test, toolPath } from "@goodfetch/test-support";
+import { test, withScriptedHttpEngine } from "@goodfetch/test-support";
 import { describe, expect } from "vitest";
 import { IntegrationHttpClient, IntegrationToolError } from "../src/index.ts";
 
@@ -25,89 +22,6 @@ async function expectToolError(promise: Promise<unknown>): Promise<IntegrationTo
   expect(caught.code.length).toBeGreaterThan(0);
   expect(caught.fix.length).toBeGreaterThan(0);
   return caught;
-}
-
-async function startScriptedHttpEngine(options: {
-  readonly executable: string;
-  readonly scriptPath: string;
-  readonly token: string;
-  readonly env: Readonly<Record<string, string>>;
-}): Promise<{
-  readonly baseUrl: string;
-  readonly token: string;
-  readonly waitExit: () => Promise<number | null>;
-  readonly kill: () => void;
-}> {
-  const child = spawn(
-    options.executable,
-    ["--script", options.scriptPath, "--mode", "http", "--token", options.token],
-    {
-      env: { ...options.env },
-      stdio: ["ignore", "pipe", "pipe"],
-    },
-  );
-  child.stdout.setEncoding("utf8");
-  child.stderr.setEncoding("utf8");
-  let stderr = "";
-  child.stderr.on("data", (chunk: string) => {
-    stderr += chunk;
-  });
-
-  const announced = await new Promise<{ readonly address: string; readonly token: string }>(
-    (resolveReady, rejectReady) => {
-      let buf = "";
-      const onData = (chunk: string): void => {
-        buf += chunk;
-        const nl = buf.indexOf("\n");
-        if (nl !== -1) {
-          child.stdout.off("data", onData);
-          try {
-            const parsed: unknown = JSON.parse(buf.slice(0, nl));
-            if (
-              typeof parsed !== "object" ||
-              parsed === null ||
-              Array.isArray(parsed) ||
-              typeof Reflect.get(parsed, "address") !== "string" ||
-              typeof Reflect.get(parsed, "token") !== "string"
-            ) {
-              rejectReady(
-                new TypeError(`unexpected scripted engine announcement: ${buf.slice(0, nl)}`),
-              );
-              return;
-            }
-            resolveReady({
-              address: String(Reflect.get(parsed, "address")),
-              token: String(Reflect.get(parsed, "token")),
-            });
-          } catch (err) {
-            rejectReady(err);
-          }
-        }
-      };
-      child.stdout.on("data", onData);
-      child.once("exit", (code) => {
-        rejectReady(
-          new Error(`goodfetch-scripted-engine exited (${String(code)}) before ready: ${stderr}`),
-        );
-      });
-    },
-  );
-
-  return {
-    baseUrl: `http://${announced.address}`,
-    token: announced.token,
-    waitExit: () =>
-      new Promise<number | null>((resolveExit) => {
-        if (child.exitCode !== null) {
-          resolveExit(child.exitCode);
-          return;
-        }
-        child.once("exit", (code) => resolveExit(code));
-      }),
-    kill: () => {
-      child.kill("SIGKILL");
-    },
-  };
 }
 
 describe(
@@ -129,7 +43,7 @@ describe(
           "operation:notification.unsubscribe",
         ],
       },
-      async ({ daemon, testEnv }) => {
+      async ({ daemon, processes, testEnv }) => {
         if (daemon.http === undefined || daemon.http_token === undefined) {
           throw new Error("expected Daemon HTTP listener URL and token from goodfetch-test-env");
         }
@@ -294,113 +208,35 @@ describe(
         expect(secretLockErr.code).toBe("setting_locked");
         expect(secretLockErr.group).toBe("refused");
 
-        // 6. P13: Scripted engine as a Daemon with an HTTP listener (`--mode http`)
-        //    returns Error codes the Proving ground cannot cause (`model_unavailable`,
-        //    `budget_exceeded`), surfaced with code, group, and fix.
-        const scriptedBin = toolPath(testEnv.tools, "scripted_engine");
-        const modelScriptPath = join(testEnv.folder, "integration-core-scripted-model.json");
-        writeFileSync(
-          modelScriptPath,
-          JSON.stringify({
-            description: "Returns model_unavailable over HTTP listener",
-            steps: [
-              {
-                expect: {
-                  method: "recipe.start",
-                  params: { recipe: "scripted-model-err", detached: true },
-                },
-              },
-              {
-                reply: {
-                  error: {
-                    code: -32006,
-                    message: "upstream model provider returned 503",
-                    data: {
-                      code: "model_unavailable",
-                      retryable: true,
-                      reason: "server_error",
-                      retry_after: null,
-                      fix: "Switch to another configured model or retry later.",
-                    },
-                  },
-                },
-              },
-            ],
-          }),
-          "utf8",
+        await withScriptedHttpEngine(
+          testEnv,
+          processes,
+          "integrations/model-unavailable.json",
+          "scripted-http-token-1",
+          async (scripted) => {
+            const scriptedClient = new IntegrationHttpClient(scripted);
+            const modelErr = await expectToolError(
+              scriptedClient.startRecipe({ recipe: "scripted-model-err" }),
+            );
+            expect(modelErr.code).toBe("model_unavailable");
+            expect(modelErr.group).toBe("unavailable");
+            expect(modelErr.fix).toContain("model");
+          },
         );
 
-        const scriptedModel = await startScriptedHttpEngine({
-          executable: scriptedBin,
-          scriptPath: modelScriptPath,
-          token: "scripted-http-token-1",
-          env: testEnv.env,
-        });
-        try {
-          const scriptedClient = new IntegrationHttpClient({
-            baseUrl: scriptedModel.baseUrl,
-            token: scriptedModel.token,
-          });
-          const modelErr = await expectToolError(
-            scriptedClient.startRecipe({ recipe: "scripted-model-err" }),
-          );
-          expect(modelErr.code).toBe("model_unavailable");
-          expect(modelErr.group).toBe("unavailable");
-          expect(modelErr.fix).toContain("model");
-        } finally {
-          scriptedModel.kill();
-          await scriptedModel.waitExit();
-        }
-
-        const budgetScriptPath = join(testEnv.folder, "integration-core-scripted-budget.json");
-        writeFileSync(
-          budgetScriptPath,
-          JSON.stringify({
-            description: "Returns budget_exceeded over HTTP listener",
-            steps: [
-              {
-                expect: {
-                  method: "run.progress",
-                  params: { run_id: "r_budget" },
-                },
-              },
-              {
-                reply: {
-                  error: {
-                    code: -32002,
-                    message: "run currency limit reached",
-                    data: {
-                      code: "budget_exceeded",
-                      retryable: false,
-                      fix: "Raise the Run budget in Operator policy or start a smaller Run.",
-                    },
-                  },
-                },
-              },
-            ],
-          }),
-          "utf8",
+        await withScriptedHttpEngine(
+          testEnv,
+          processes,
+          "integrations/limit-reached.json",
+          "scripted-http-token-2",
+          async (scripted) => {
+            const scriptedClient = new IntegrationHttpClient(scripted);
+            const limitErr = await expectToolError(scriptedClient.getRunProgress("r_budget"));
+            expect(limitErr.code).toBe("limit_reached");
+            expect(limitErr.group).toBe("refused");
+            expect(limitErr.fix).toContain("budget");
+          },
         );
-
-        const scriptedBudget = await startScriptedHttpEngine({
-          executable: scriptedBin,
-          scriptPath: budgetScriptPath,
-          token: "scripted-http-token-2",
-          env: testEnv.env,
-        });
-        try {
-          const scriptedClient = new IntegrationHttpClient({
-            baseUrl: scriptedBudget.baseUrl,
-            token: scriptedBudget.token,
-          });
-          const budgetErr = await expectToolError(scriptedClient.getRunProgress("r_budget"));
-          expect(budgetErr.code).toBe("budget_exceeded");
-          expect(budgetErr.group).toBe("refused");
-          expect(budgetErr.fix).toContain("budget");
-        } finally {
-          scriptedBudget.kill();
-          await scriptedBudget.waitExit();
-        }
       },
     );
   },

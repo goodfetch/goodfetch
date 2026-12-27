@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use goodfetch_engine::clock::Clock;
-use goodfetch_engine::daemon::{DaemonEnd, DaemonOptions, Drain, Holds, Succession};
+use goodfetch_engine::daemon::{DaemonEnd, DaemonOptions, Drain, Holds, NoHandover};
 use goodfetch_engine::ops::Ops;
 use goodfetch_engine::transport::{self, ConnectionReader, ConnectionWriter, Network};
 use goodfetch_protocol::daemon::DaemonEndpoint;
@@ -1341,16 +1341,6 @@ fn human_pause_suspends_wait_enforces_action_respects_schedule_cap_and_handles_b
 /// Covers: `story:4-61`, `operation:page.pause`, `operation:page.read`, `operation:page.formats`, `operation:page.evaluate`, `operation:page.on`
 #[test]
 fn model_client_observes_nothing_during_human_pause_while_program_reads_normally() {
-    struct Pick;
-    impl Succession for Pick {
-        fn is_pick(&self) -> bool {
-            true
-        }
-        fn begin_handover(&self) -> Box<dyn Send> {
-            Box::new(())
-        }
-    }
-
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, 7329).expect("the Proving ground starts");
     let cache = browser_cache(&env).expect("Chrome for Testing is installed");
@@ -1634,7 +1624,7 @@ fn model_client_observes_nothing_during_human_pause_while_program_reads_normally
             idle_timeout: Duration::from_secs(60),
             keep_alive: false,
             holds: Holds::new(),
-            succession: Arc::new(Pick),
+            succession: Arc::new(NoHandover),
             drain: Drain {
                 asked: Some(shutdown),
                 grace: Duration::from_secs(5),

@@ -41,6 +41,7 @@
 //! `revisits`, `stored`, `tally`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::hash::RandomState;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -62,11 +63,13 @@ use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::session_pool::ServingSession;
 use goodfetch_protocol::governor::WorkKind;
 use goodfetch_protocol::page::SessionId;
+use goodfetch_protocol::page::request::SecretHeader;
 use goodfetch_session_pool::{
     Changes, Effect, PoolKey, PoolNotices, PoolSettings, SendsFrom, SessionPool, SettleOutcome,
     Wanted,
 };
 use rusqlite::Connection;
+use serde_json::Value;
 
 use crate::attempt_outcome::{self, Ended, Ending, Outcome};
 use crate::hooks::Hooks;
@@ -78,7 +81,9 @@ use crate::tier_race::Latencies;
 use crate::work_items::{
     self, Again, AttemptKey, Changed, Claiming, Failure, Leased, Unsuccessful,
 };
-use goodfetch_frontier::revisit::{PreviousState, RevisitRow};
+use goodfetch_frontier::queue_position::PendingBound;
+use goodfetch_frontier::revisit::RevisitRow;
+use goodfetch_frontier::{LANE_SOURCE, Place, SharedBudget};
 use kept::{Kept, Leasing};
 use revisits::RevisitTracker;
 
@@ -383,29 +388,171 @@ impl Learned {
     }
 }
 
-/// At most `bound` of each key of `waiting`, each key's in the order its
-/// per-domain queue admits them (`forefront` ones latest first, then
-/// highest priority first, then in order), all of them in order when
-/// `in_order`, as the run file's read of them answers.
-fn in_queue_order(mut waiting: Vec<Waiting>, bound: usize, in_order: bool) -> Vec<Waiting> {
-    waiting.sort_by_key(|waiting| {
-        (
-            waiting.key.clone(),
-            std::cmp::Reverse(waiting.forefront.then_some(waiting.order)),
-            std::cmp::Reverse(waiting.priority),
-            waiting.order,
-        )
+/// Limit the merged candidates of each queue, then restore domain turn
+/// order when refilling all domains together.
+fn in_queue_order(mut waiting: Vec<Waiting>, bound: PendingBound, in_order: bool) -> Vec<Waiting> {
+    waiting.sort_by(|a, b| {
+        a.key
+            .cmp(&b.key)
+            .then_with(|| Place::of(a).cmp(&Place::of(b)))
+            .then_with(|| a.id.cmp(&b.id))
     });
-    let mut taken: HashMap<String, usize> = HashMap::new();
-    waiting.retain(|waiting| {
-        let count = taken.entry(waiting.key.clone()).or_default();
-        *count += 1;
-        *count <= bound
+    let separate = matches!(bound, PendingBound::PerLane(_));
+    let mut key = String::new();
+    let mut taken = [0; 2];
+    waiting.retain(|item| {
+        if key != item.key {
+            key.clone_from(&item.key);
+            taken = [0; 2];
+        }
+        let lane = usize::from(separate && item.lane == LANE_SOURCE);
+        taken[lane] += 1;
+        taken[lane] <= bound.count()
     });
     if in_order {
         waiting.sort_by_key(|waiting| waiting.order);
     }
     waiting
+}
+
+/// Deletions can reduce usable capacity without freeing any buckets.
+/// Measure the allocation while retaining the standard randomized hasher.
+type ResidentMap<K, V> = hashbrown::HashMap<K, V, RandomState>;
+
+/// One complete collection's share of the work held beside Frontier
+/// visits. The opening reader and then the Run's actor are the sole
+/// writer of the combined amount. The Frontier only reads it.
+struct ResidentBytes {
+    budget: SharedBudget,
+    bytes: u64,
+}
+
+impl ResidentBytes {
+    fn new(budget: SharedBudget) -> Self {
+        Self { budget, bytes: 0 }
+    }
+
+    fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    fn set(&mut self, bytes: u64) {
+        let other = self.budget.pending().saturating_sub(self.bytes);
+        self.budget.pending_hold(other.saturating_add(bytes));
+        self.bytes = bytes;
+    }
+
+    fn fits(&self, frontier: u64) -> bool {
+        let cap = self.budget.bytes();
+        cap > 0
+            && !self.budget.under_pressure()
+            && self.budget.pending().saturating_add(frontier) <= cap
+    }
+}
+
+impl Drop for ResidentBytes {
+    fn drop(&mut self) {
+        self.set(0);
+    }
+}
+
+/// Estimated storage for a B-tree of sets or maps, excluding the heap
+/// data owned by each entry. A leaf has room for eleven entries. After
+/// splitting, each node below the root holds at least five entries,
+/// plus the separator its parent holds between adjacent nodes.
+const fn tree_bytes<Entry>(len: usize) -> usize {
+    let leaf = (size_of::<usize>() + 2 * size_of::<u16>() + 11 * size_of::<Entry>())
+        .next_multiple_of(align_of::<Entry>());
+    match len {
+        0 => 0,
+        // Deleting from a split tree can leave eleven entries in two
+        // leaves of five and their parent's separator.
+        1..=10 => leaf,
+        _ => {
+            let leaves = len.div_ceil(6);
+            let inner = leaf + 12 * size_of::<usize>();
+            leaves * leaf + leaves.div_ceil(5) * inner
+        }
+    }
+}
+
+/// A parsed URL owns its serialization separately from the request URL.
+/// The pending cache and its open batch share this allocation.
+fn parsed_url_bytes(leased: &Leased) -> usize {
+    leased.url.as_ref().map_or(0, |url| {
+        size_of_val(url.as_url()) + url.as_str().len() + 2 * size_of::<usize>()
+    })
+}
+
+/// Heap data retained by a lease. Its collection pays for the inline
+/// fields and any index keys separately.
+fn lease_heap_bytes(leased: &Leased) -> usize {
+    let request = &leased.crawl_request;
+    request.id.len()
+        + leased.waiting.id.len()
+        + request.url.len()
+        + parsed_url_bytes(leased)
+        + tree_bytes::<(String, String)>(request.headers.len())
+        + request
+            .headers
+            .iter()
+            .map(|(name, value)| name.len() + value.len())
+            .sum::<usize>()
+        + tree_bytes::<(String, SecretHeader)>(leased.secret_headers.len())
+        + leased
+            .secret_headers
+            .iter()
+            .map(|(name, header)| {
+                name.len()
+                    + header.placeholder().len()
+                    + match header {
+                        SecretHeader::Value { prefix, .. } => {
+                            prefix.as_ref().map_or(0, String::len)
+                        }
+                        SecretHeader::Basic { username, .. } => username.len(),
+                    }
+            })
+            .sum::<usize>()
+        + request.label.len()
+        + request.method.as_str().len()
+        + leased.waiting.key.len()
+        + request.body.as_ref().map_or(0, |body| body.bytes().len())
+        + request.payload.as_ref().map_or(0, value_bytes)
+        + leased.revisit_row.as_ref().map_or(0, revisit_text_bytes)
+        + leased
+            .revisit_previous_outcome
+            .as_ref()
+            .map_or(0, |(_, name)| name.len())
+}
+
+/// A pending retry carries the row on its lease. A scheduled revisit
+/// keeps it separately, including when a resumed Run has no cached lease.
+fn revisit_text_bytes(row: &RevisitRow) -> usize {
+    row.work_item.len()
+        + row.identity.len()
+        + row.domain_key.len()
+        + row.signature.as_ref().map_or(0, String::len)
+        + row.etag.as_ref().map_or(0, String::len)
+        + row.last_modified.as_ref().map_or(0, String::len)
+        + row.last_tier.as_ref().map_or(0, String::len)
+}
+
+/// The parent lease, array or object already includes each inline Value.
+fn value_bytes(value: &Value) -> usize {
+    match value {
+        Value::String(text) => text.len(),
+        Value::Array(items) => {
+            items.capacity() * size_of::<Value>() + items.iter().map(value_bytes).sum::<usize>()
+        }
+        Value::Object(fields) => {
+            tree_bytes::<(String, Value)>(fields.len())
+                + fields
+                    .iter()
+                    .map(|(name, value)| name.len() + value_bytes(value))
+                    .sum::<usize>()
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
+    }
 }
 
 /// The crawl's Run state, which its delivery loop owns.
@@ -773,20 +920,15 @@ impl RunState {
     /// Keys any unkeyed pending work items, offering each to `admission` and
     /// sealing keyed rounds.
     pub(crate) async fn key_unkeyed(
-        &self,
+        &mut self,
         admission: &mut Admission,
         found: Unkeyed,
     ) -> Result<bool, StateError> {
-        self.stored.key_unkeyed(admission, found).await
-    }
-
-    /// Leases and fails each unsent work item whose site refused it.
-    pub(crate) async fn end_unsent(
-        &self,
-        unsent: Vec<(String, Failure)>,
-        ended_at: SystemTime,
-    ) -> Result<Ran<Changed>, StateError> {
-        self.stored.end_unsent(unsent, ended_at).await
+        self.stored
+            .key_unkeyed(admission, found, |placement| {
+                self.revisits.enqueued(placement);
+            })
+            .await
     }
 
     /// Applies any pending post-ack drained-domain tally decrements queued on
@@ -812,20 +954,20 @@ impl RunState {
         Arc::make_mut(&mut self.tally).apply_drained_domain(purged_pending, &[]);
     }
 
-    /// The pending work items of `key`, or of every key when `None`, at
-    /// most `bound` of each key, in the order its per-domain queue admits
-    /// them, as the crawl knows them, with no seal (ADR 0142): the run
-    /// file's, less each the crawl leased, ended or saw merged in a change
-    /// the read does not see yet, with each it knows pending in such a
-    /// change, a retry or a work item an attempt added. While the crawl
-    /// holds every pending work item whole, it reads nothing (#2169).
+    /// Up to `bound` candidates per queue for one domain or all domains.
+    /// Continuous crawls keep sources and first visits separate until admission.
+    ///
+    /// Merge retries and arrivals with the run file's pending work, excluding
+    /// claims, endings and merges the reader may still see as pending. This
+    /// keeps the batch open (ADR 0142) and skips the read entirely while
+    /// every pending work item fits in memory (#2169).
     ///
     /// # Errors
     ///
     /// The run file's.
     pub(crate) async fn waiting(
         &mut self,
-        key: Option<String>,
+        key: Option<&str>,
         bound: usize,
     ) -> Result<Vec<Waiting>, StateError> {
         self.apply_drained_tally_deltas();
@@ -833,7 +975,7 @@ impl RunState {
         let has_draining = invariants.has_draining_out();
         let has_held = invariants.has_held_incoming();
         if (has_draining || has_held)
-            && key.as_deref().is_some_and(|k| {
+            && key.is_some_and(|k| {
                 (has_draining && invariants.is_draining_out(k))
                     || (has_held && invariants.is_held_incoming(k))
             })
@@ -841,13 +983,19 @@ impl RunState {
             return Ok(Vec::new());
         }
         self.kept.seen(self.stored.commits());
-        // Those it leaves out could take a key's whole bound: it reads
-        // past them.
+        // A queue's entire prefix could be held by the current batch.
         let read = bound.saturating_add(self.kept.held());
+        let continuous = self.revisits.enabled;
         let mut waiting = if let Some(whole) = self.kept.whole(|| self.stored.frontier_bytes()) {
-            whole.waiting(key.as_deref(), read)
+            whole.waiting(key, read)
         } else {
-            self.stored.waiting(key.clone(), read, true).await?
+            self.stored
+                .waiting(
+                    key.map(str::to_owned),
+                    PendingBound::for_run(continuous, read),
+                    true,
+                )
+                .await?
         };
         let invariants = self.stored.invariants();
         waiting.retain(|waiting| {
@@ -856,7 +1004,7 @@ impl RunState {
                 && (!has_held || !invariants.is_held_incoming(&waiting.key))
         });
         let mut known: HashSet<String> = waiting.iter().map(|waiting| waiting.id.clone()).collect();
-        for pending in self.kept.pending(key.as_deref()) {
+        for pending in self.kept.pending(key) {
             if (!has_draining || !invariants.is_draining_out(&pending.key))
                 && (!has_held || !invariants.is_held_incoming(&pending.key))
                 && known.insert(pending.id.clone())
@@ -864,7 +1012,11 @@ impl RunState {
                 waiting.push(pending.clone());
             }
         }
-        Ok(in_queue_order(waiting, bound, key.is_none()))
+        Ok(in_queue_order(
+            waiting,
+            PendingBound::for_run(continuous, bound),
+            key.is_none(),
+        ))
     }
 
     /// Whether a work item is pending, as the crawl knows them, with no
@@ -906,126 +1058,6 @@ impl RunState {
         self.kept.sealed();
         self.revisits.sealed();
         self.heard()
-    }
-
-    /// Previous [`RevisitRow`] for `id` held in memory, if any.
-    pub(crate) fn revisit_row(&self, id: &str) -> Option<&RevisitRow> {
-        self.revisits.previous_row(id)
-    }
-
-    /// Previous revisit schedule state for `id` held in memory, if any.
-    pub(crate) fn revisit_previous(&self, id: &str) -> Option<PreviousState> {
-        self.revisits.previous_state(id)
-    }
-
-    /// Records a committed (or unchanged/failed/gone) attempt's revisit row in
-    /// memory (ADR 0139).
-    pub(crate) fn record_revisit(
-        &mut self,
-        leased: Leased,
-        row: RevisitRow,
-        outcome: crate::work_items::CountedAs,
-        committed: u64,
-    ) {
-        self.revisits
-            .record_committed(leased, row, outcome, committed, || {
-                self.stored.frontier_bytes()
-            });
-    }
-
-    /// Marks an unsuccessful revisit attempt as no longer active.
-    pub(crate) fn revisit_unsuccessful(&mut self, id: &str) {
-        self.revisits.settled_unsuccessful(id);
-    }
-
-    /// Pulls up to `limit` due revisit entries (at `now_ms`), marks them queued
-    /// for admission, and returns their `Waiting` items. Reads memory when
-    /// within budget (0 SQL reads) or reads a bounded window through a reader
-    /// when spilled (`F3.revisits_due_window_reads`).
-    pub(crate) async fn due_revisits(
-        &mut self,
-        domain_key: Option<&str>,
-        now_ms: u64,
-        limit: usize,
-    ) -> Result<Vec<Waiting>, StateError> {
-        if !self.revisits.enabled() {
-            return Ok(Vec::new());
-        }
-        self.revisits.seen(self.stored.commits());
-        let entries = if self.revisits.holds_whole(|| self.stored.frontier_bytes()) {
-            self.revisits
-                .due_window_in_memory(domain_key, now_ms, limit)
-        } else {
-            let from_disk = self
-                .stored
-                .revisit_due_window(domain_key.map(str::to_owned), now_ms, limit)
-                .await?;
-            self.revisits
-                .merge_due_window(from_disk, domain_key, now_ms, limit)
-        };
-        Ok(entries
-            .iter()
-            .map(|entry| self.revisits.queue_due(entry))
-            .collect())
-    }
-
-    /// Returns the earliest `next_visit_at` across all unqueued revisits (ms
-    /// since Unix epoch), reading memory when within budget or the index when
-    /// spilled.
-    pub(crate) async fn next_revisit_due_at(&mut self) -> Result<Option<u64>, StateError> {
-        if !self.revisits.enabled() {
-            return Ok(None);
-        }
-        self.revisits.seen(self.stored.commits());
-        if self.revisits.holds_whole(|| self.stored.frontier_bytes()) {
-            Ok(self.revisits.earliest_due_in_memory())
-        } else {
-            let from_disk = self.stored.revisit_earliest_due().await?;
-            Ok(self.revisits.merge_earliest_due(from_disk))
-        }
-    }
-
-    /// O(1) in-memory earliest `next_visit_at`, or `None` if disabled/spilled.
-    pub(crate) fn next_revisit_due_in_memory(&self) -> Option<u64> {
-        if !self.revisits.enabled() {
-            return None;
-        }
-        self.revisits.earliest_due_in_memory()
-    }
-
-    /// Cancels queued-but-unleased revisits when `run.finish` is called.
-    pub(crate) fn drop_unleased_revisits(&mut self) {
-        self.revisits.drop_unleased();
-    }
-
-    /// Updates an already-tracked revisit row in memory when a trusted
-    /// `<lastmod>` or `news:publication_date` claim brings its due time forward
-    /// (ADR 0139, spec #1836).
-    pub(crate) fn bring_revisit_forward(&mut self, row: RevisitRow, committed: u64) {
-        self.revisits
-            .bring_forward(row, committed, || self.stored.frontier_bytes());
-    }
-
-    /// Removes forgotten work items from the in-memory revisit schedule
-    /// (`crawl.continuous.forget_after`, ADR 0139).
-    pub(crate) fn forget_revisits(&mut self, work_items: &[String]) {
-        self.revisits.forget(work_items);
-    }
-
-    /// Whether any due revisit is queued waiting in `admission`.
-    pub(crate) fn has_queued_revisits(&self) -> bool {
-        self.revisits.has_queued()
-    }
-
-    /// Whether `domain_key` has a due revisit queued waiting in `admission`.
-    pub(crate) fn has_queued_revisit_for(&self, domain_key: &str) -> bool {
-        self.revisits.has_queued_for(domain_key)
-    }
-
-    /// Records that `domain_key` fell behind under Politeness, returning `true`
-    /// only the first time for that domain.
-    pub(crate) fn mark_revisit_domain_behind(&mut self, domain_key: &str) -> bool {
-        self.revisits.mark_behind(domain_key)
     }
 
     /// Lets the crawl's pending work items go from memory for good: some
@@ -1136,11 +1168,8 @@ impl RunState {
         } else {
             self.stored.prune_frontier();
             let _ = self.kept.whole(|| self.stored.frontier_bytes());
-            let _ = self.revisits.holds_whole(|| {
-                self.stored
-                    .frontier_bytes()
-                    .saturating_add(self.kept.bytes())
-            });
+            self.revisits
+                .spill_if_over_budget(|| self.stored.frontier_bytes());
         }
         Ok(())
     }
@@ -1161,6 +1190,9 @@ impl RunState {
     /// work item waits again as `again` says, as its next lease takes it,
     /// or else it ended.
     pub(crate) fn settled(&mut self, leased: Leased, again: Again, committed: u64) {
+        if again == Again::Not && leased.is_revisit_attempt() {
+            self.revisits.settled(&leased.crawl_request.id);
+        }
         self.kept
             .settled(leased, again, committed, || self.stored.frontier_bytes());
     }
@@ -1173,6 +1205,11 @@ impl RunState {
         added
             .into_iter()
             .map(|leased| {
+                if leased.revisit_row.is_some() {
+                    // run.retry_failed has already made this visit pending.
+                    self.revisits
+                        .forget(std::slice::from_ref(&leased.crawl_request.id));
+                }
                 self.kept
                     .added(leased, committed, || self.stored.frontier_bytes())
             })
@@ -1243,7 +1280,7 @@ impl RunState {
                 return None;
             }
         };
-        let (added, changed) = self.stored.answer(ask).await?;
+        let (added, changed) = self.stored.answer(ask, self.revisits.enabled).await?;
         self.changed(changed);
         // The ask was answered just now: its job ran before at most the
         // commits acknowledged now, and a later stamp only keeps it a
@@ -1486,6 +1523,7 @@ impl RunState {
     /// Removes all pending entries for `domain_key` from in-memory `kept`
     /// after `domain_key` has been handed off to another Partition (ADR 0054).
     pub(crate) fn remove_domain_pending(&mut self, domain_key: &str) {
+        self.revisits.remove_domain(domain_key);
         self.kept.remove_domain(domain_key);
     }
 
@@ -1514,18 +1552,12 @@ impl RunState {
         let mut kept = HashMap::new();
         let mut unread = Vec::new();
         let mut unread_revisits = Vec::new();
-        let mut reopened = Vec::new();
         for (id, _) in &asked {
-            if self.revisits.is_active(id) {
-                if let Some((cached, prev)) = self.revisits.begin_lease(id) {
-                    if let Some(prev) = prev {
-                        reopened.push(prev);
-                    }
-                    if let Some(leased) = cached {
-                        kept.insert(id.clone(), leased);
-                    } else {
-                        unread_revisits.push(id.clone());
-                    }
+            if self.revisits.dequeue(id).is_some() {
+                if let Some(leased) = self.revisits.cached_lease(id) {
+                    kept.insert(id.clone(), leased);
+                } else {
+                    unread_revisits.push(id.clone());
                 }
                 continue;
             }
@@ -1543,37 +1575,42 @@ impl RunState {
             whole.leasable(&unread)
         } else {
             self.stored
-                .leasable(unread)
+                .leasable(unread, self.revisits.enabled)
                 .await?
                 .into_iter()
                 .map(|leased| (leased.crawl_request.id.clone(), leased))
                 .collect()
         };
         if !unread_revisits.is_empty() {
-            for mut leased in self.stored.leasable_revisits(unread_revisits).await? {
-                if let Some(prev) = leased.revisit_previous_outcome.take() {
-                    reopened.push(prev);
-                }
+            let count = unread_revisits.len();
+            let leases = self.stored.leasable_revisits(unread_revisits).await?;
+            if leases.len() != count {
+                self.revisits.recheck();
+            }
+            for leased in leases {
                 read.insert(leased.crawl_request.id.clone(), leased);
             }
         }
-        if !reopened.is_empty() {
-            self.changed(Changed {
-                reopened,
-                ..Changed::default()
-            });
-        }
-        Ok(asked
+        let mut changed = Changed::default();
+        let leased = asked
             .into_iter()
             .filter_map(|(id, key)| {
                 let mut leased = kept.remove(&id).or_else(|| read.remove(&id))?;
+                if leased.is_revisit {
+                    self.revisits.leased(id);
+                    leased.reopen(&mut changed);
+                }
                 // A work item keyed in a batch the read does not see yet
                 // reads with no key: its queue's is the one it was keyed
                 // under.
                 leased.waiting.key = key;
                 Some(leased)
             })
-            .collect())
+            .collect();
+        if !changed.reopened.is_empty() || changed.fetches_reopened > 0 {
+            self.changed(changed);
+        }
+        Ok(leased)
     }
 
     /// The job that claims `leased`, as [`leasable`](Self::leasable) read
@@ -1704,56 +1741,52 @@ impl RunState {
         let request = &leased.crawl_request;
         let labels = drawing.labels;
         let key = labels.pool(&request.label);
-        let to_browser = self.pool.browser(&leased.waiting.key);
-        // A sitemap or syndication feed's fetch runs no handler and takes no
-        // tier choice: its attempt fetches it on the Run's HTTP tier.
-        let choosing =
-            (!leased.is_source()).then(|| labels.choose(&request.label, drawing.run_tier.clone()));
-        // A request keeping its URL's fragment is served only by a tier
-        // that runs the page's scripts, which the engine's choice is then
-        // (ADR 0120); the start refused it on any forced tier but those.
-        let keeps_fragment = !leased.is_source() && labels.keeps_fragment(&request.label);
-        let browser = AttemptPlan::On(TierChoice {
-            tier: FetchTier::Browser,
-            forced: None,
-        });
         let http_from = labels.http_from(&request.label, drawing.http_from);
         let from = if http_from.from_transport() {
             SendsFrom::Transport
         } else {
             SendsFrom::Browser
         };
-        let learned = &mut self.learned;
-        let mut learned = || {
-            learned.serve(
-                &request.label,
-                &leased.waiting.key,
-                &request.url,
-                (http_from, drawing.wall.1),
-            )
-        };
-        let chosen = match choosing {
-            None => Chosen::Planned(match leased.source {
-                Some(crate::work_items::SourceKind::Syndication) => AttemptPlan::Syndication,
-                _ => AttemptPlan::Sitemap,
-            }),
-            Some(Choosing::Engine) if keeps_fragment => Chosen::Planned(browser),
-            Some(Choosing::Engine)
-                if drawing.races
-                    && !to_browser
-                    && drawing.hooks.lets_race(&request.label)
-                    && self.analysis_budget.fits_when_empty(2) =>
-            {
-                Chosen::Racing(learned())
+        let chosen = if let Some(kind) = leased.source {
+            Chosen::Planned(AttemptPlan::Source(kind))
+        } else {
+            let to_browser = self.pool.browser(&leased.waiting.key);
+            // A request keeping its URL's fragment is served only by a tier
+            // that runs the page's scripts, which the engine's choice is then
+            // (ADR 0120); the start refused it on any forced tier but those.
+            let keeps_fragment = labels.keeps_fragment(&request.label);
+            let browser = AttemptPlan::On(TierChoice {
+                tier: FetchTier::Browser,
+                forced: None,
+            });
+            let learned = &mut self.learned;
+            let mut learned = || {
+                learned.serve(
+                    &request.label,
+                    &leased.waiting.key,
+                    &request.url,
+                    (http_from, drawing.wall.1),
+                )
+            };
+            match labels.choose(&request.label, drawing.run_tier.clone()) {
+                Choosing::Engine if keeps_fragment => Chosen::Planned(browser),
+                Choosing::Engine
+                    if drawing.races
+                        && !to_browser
+                        && drawing.hooks.lets_race(&request.label)
+                        && self.analysis_budget.fits_when_empty(2) =>
+                {
+                    Chosen::Racing(learned())
+                }
+                Choosing::Forced(choice) => Chosen::Planned(self.learned.serve_forced(
+                    &request.label,
+                    &leased.waiting.key,
+                    choice,
+                    drawing.wall_test,
+                )),
+                Choosing::Engine if to_browser => Chosen::Planned(browser),
+                Choosing::Engine => Chosen::Planned(learned()),
             }
-            Some(Choosing::Forced(choice)) => Chosen::Planned(self.learned.serve_forced(
-                &request.label,
-                &leased.waiting.key,
-                choice,
-                drawing.wall_test,
-            )),
-            Some(Choosing::Engine) if to_browser => Chosen::Planned(browser),
-            Some(Choosing::Engine) => Chosen::Planned(learned()),
         };
         // The Session is drawn for the client its plan sends from, so it
         // never serves a request of the other one. A race, and a sample

@@ -26,8 +26,7 @@ use super::{
     reconcile_withdrawn_target_moves, remove_member,
 };
 use crate::coordinator::{
-    HOST_HANDLES_UNINITIALIZED, Incoming, PEER_REGISTER, State, registration_payload,
-    warm_member_host_handles,
+    HostHandles, Incoming, PEER_REGISTER, State, registration_payload, warm_member_host_handles,
 };
 use crate::handoff::{
     ActivateDomainRequest, ArchivePartitionRequest, DomainMove, DrainDomainsRequest,
@@ -127,13 +126,10 @@ impl PeerExtensionHandler for DrainDomainsHandler {
                 )
             })?;
             let Some((peer, run_index, clock)) = state.handoff_handles() else {
-                return Err(CallError::protocol(
-                    ProtocolFailure::InternalError,
-                    format!(
-                        "{HOST_HANDLES_UNINITIALIZED} for `partition.drain_domains` on `{}`",
-                        req.source_run_id
-                    ),
-                ));
+                return Err(HostHandles::uninitialized(format_args!(
+                    " for `partition.drain_domains` on `{}`",
+                    req.source_run_id
+                )));
             };
             let handed_off = if req.reconcile_withdrawn_target {
                 reconcile_withdrawn_target_moves(
@@ -175,12 +171,9 @@ async fn install_offline_adopted_domain(
 ) -> Result<bool, CallError> {
     let Some(folder) = state.resolve_run_folder(target_run_id).await else {
         if state.per_major().is_none() {
-            return Err(CallError::protocol(
-                ProtocolFailure::InternalError,
-                format!(
-                    "{HOST_HANDLES_UNINITIALIZED} for offline adopt into Partition `{target_run_id}`"
-                ),
-            ));
+            return Err(HostHandles::uninitialized(format_args!(
+                " for offline adopt into Partition `{target_run_id}`"
+            )));
         }
         return Ok(false);
     };
@@ -355,14 +348,11 @@ async fn handle_handoff_domain(
     }
     let run_index = state.run_index();
     if !req.refetch_stops.is_empty() && run_index.is_none() {
-        return Err(CallError::protocol(
-            ProtocolFailure::InternalError,
-            format!(
-                "{HOST_HANDLES_UNINITIALIZED}: cannot record {} transferred refetch stop(s) on `{}` without a Run index handle",
-                req.refetch_stops.len(),
-                req.to_run_id
-            ),
-        ));
+        return Err(HostHandles::uninitialized(format_args!(
+            ": cannot record {} transferred refetch stop(s) on `{}` without a Run index handle",
+            req.refetch_stops.len(),
+            req.to_run_id
+        )));
     }
     // Step 1: Write transferred Wall allowance refetch stops to
     // `run-index.sqlite` BEFORE committing the snapshot to `run.sqlite`
@@ -1041,13 +1031,10 @@ impl PeerExtensionHandler for ResolveForwardOwnerHandler {
                 })?;
             state.hydrate().await?;
             let Some(peer) = state.peer() else {
-                return Err(CallError::protocol(
-                    ProtocolFailure::InternalError,
-                    format!(
-                        "{HOST_HANDLES_UNINITIALIZED} for `partition.resolve_owner` on `{}`",
-                        req.crawl_id
-                    ),
-                ));
+                return Err(HostHandles::uninitialized(format_args!(
+                    " for `partition.resolve_owner` on `{}`",
+                    req.crawl_id
+                )));
             };
             let resp = resolve_forward_owner_inner(&state, &peer, req).await?;
             Ok(serde_json::to_value(resp).expect("invariant: ResolveForwardOwnerResponse encodes"))

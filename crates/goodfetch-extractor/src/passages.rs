@@ -634,7 +634,6 @@ pub(crate) fn segment_markdown(
             continue;
         }
 
-        // ATX heading.
         if let Some((level, title)) = parse_atx_heading(line) {
             // If a previous heading had no body blocks before the next heading,
             // emit it as a heading passage so no text is lost.

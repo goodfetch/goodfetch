@@ -175,13 +175,18 @@ const PACKAGES: [Package; 4] = [
     },
 ];
 
-/// The same RPC error projection ships in both Integration packages and their
-/// standalone n8n nodes, which cannot depend on the SDK (ADR 0027).
-const INTEGRATION_FOLDERS: [&str; 4] = [
-    "integrations/collie/core/src/generated",
-    "integrations/collie/n8n/nodes/GoodfetchCollie/generated",
+const FOXHOUND_INTEGRATION_FOLDERS: [&str; 2] = [
     "integrations/foxhound/core/src/generated",
     "integrations/foxhound/n8n/nodes/GoodfetchFoxhound/generated",
+];
+
+/// Verified nodes cannot depend on the core or the SDK (ADR 0027).
+const INTEGRATION_FOLDERS: [[&str; 2]; 2] = [
+    [
+        "integrations/collie/core/src/generated",
+        "integrations/collie/n8n/nodes/GoodfetchCollie/generated",
+    ],
+    FOXHOUND_INTEGRATION_FOLDERS,
 ];
 
 /// The outside generators, as paths to their executables.
@@ -403,7 +408,7 @@ impl Plan {
             helpers::PYTHON_FOLDER,
         ]
         .into_iter()
-        .chain(INTEGRATION_FOLDERS)
+        .chain(INTEGRATION_FOLDERS.into_iter().flatten())
         .chain(adapters::folders())
         .chain(PACKAGES.iter().map(|package| package.folder))
     }
@@ -541,8 +546,21 @@ fn sdk_packages(
     files: &mut BTreeMap<String, Vec<u8>>,
 ) -> Result<Vec<External>> {
     let groups = typescript::integration_error_groups(collie).into_bytes();
-    for folder in INTEGRATION_FOLDERS {
-        files.insert(format!("{folder}/error-groups.ts"), groups.clone());
+    for [core, n8n] in INTEGRATION_FOLDERS {
+        for folder in [core, n8n] {
+            files.insert(format!("{folder}/error-groups.ts"), groups.clone());
+        }
+        files.insert(format!("{n8n}/rpc.ts"), typescript::N8N_RPC.to_vec());
+        files.insert(
+            format!("{n8n}/standard-webhook.ts"),
+            typescript::N8N_WEBHOOK.to_vec(),
+        );
+    }
+    for folder in FOXHOUND_INTEGRATION_FOLDERS {
+        files.insert(
+            format!("{folder}/records.ts"),
+            typescript::FOXHOUND_RECORDS.to_vec(),
+        );
     }
     let mut externals = Vec::new();
     let mut python_fields = Vec::new();

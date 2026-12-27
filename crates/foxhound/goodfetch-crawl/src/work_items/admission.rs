@@ -11,13 +11,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock};
 
 use goodfetch_counted_work::CountedWork;
-use goodfetch_engine::admission::{Keys, Waiting};
+use goodfetch_engine::admission::Keys;
 use goodfetch_engine::egress::Policy;
 use goodfetch_frontier::payload::{self, Payload};
 use goodfetch_frontier::trap_links::{self, Mark};
 use goodfetch_frontier::{
-    Candidate, Declared, Entering, Keyed, LANE_FIRST_VISIT, LANE_SOURCE, ParsedUrl, Url, sitemap,
-    syndication,
+    Candidate, Declared, Entering, Keyed, ParsedUrl, Url, sitemap, syndication,
 };
 use goodfetch_protocol::foxhound::crawl::{Seed, SitemapSeed, SyndicationSeed};
 use goodfetch_protocol::foxhound::frontier::{Enqueued, HttpBody, HttpMethod, NotAddedReason};
@@ -186,70 +185,60 @@ pub(crate) fn read_sitemap(
     Ok(Some((changed.adds(&mut positions), outcome)))
 }
 
-/// Reads `document`, what the syndication feed fetch in `ctx.attempt` gave,
-/// admitting its entries in one links batch within `ctx.invariants` and
-/// `ctx.policy` (ADR 0139, ADR 0140 F3), and ends the fetch with no outcome.
+/// A feed read with no document is a 304. It counts as a successful read
+/// without admitting entries. A new document admits its entries in one
+/// batch within `ctx.invariants` and `ctx.policy` (ADR 0139, ADR 0140 F3).
 pub(crate) fn read_syndication(
     connection: &Connection,
     ctx: SourceReadContext<'_>,
-    document: &syndication::FeedDocument,
+    document: Option<&syndication::FeedDocument>,
     changed: &mut Changed,
 ) -> rusqlite::Result<Option<(Vec<KeyedAdd>, syndication::ReadOutcome)>> {
     if !still_leased(connection, ctx.attempt)? {
         return Ok(None);
     }
     let id = ctx.attempt.work_item;
-    let mut positions = Positions::keying(connection, ctx.keys.clone())?;
-    let no_hints = SitemapHintPolicy::default();
-    let outcome = syndication::read(
-        connection,
-        ctx.invariants,
-        ctx.policy,
-        id,
-        syndication::ReadInput {
-            document,
-            options: ctx.options,
-        },
-        ctx.work,
-        |url, label| {
-            add(
-                connection,
-                &mut positions,
-                url,
-                from_sitemap(
-                    sitemap::Adding::Entry {
-                        label,
-                        changefreq: None,
-                        priority: None,
-                    },
-                    &no_hints,
-                ),
-            )
-        },
-    )?;
+    let (added, outcome) = if let Some(document) = document {
+        let mut positions = Positions::keying(connection, ctx.keys.clone())?;
+        let no_hints = SitemapHintPolicy::default();
+        let outcome = syndication::read(
+            connection,
+            ctx.invariants,
+            ctx.policy,
+            id,
+            syndication::ReadInput {
+                document,
+                options: ctx.options,
+            },
+            ctx.work,
+            |url, label| {
+                add(
+                    connection,
+                    &mut positions,
+                    url,
+                    from_sitemap(
+                        sitemap::Adding::Entry {
+                            label,
+                            changefreq: None,
+                            priority: None,
+                        },
+                        &no_hints,
+                    ),
+                )
+            },
+        )?;
+        (changed.adds(&mut positions), outcome)
+    } else {
+        (
+            Vec::new(),
+            syndication::record_unchanged_read(connection, id)?,
+        )
+    };
     connection
         .prepare_cached(ENDED)
         .and_then(|mut cached| cached.execute((SUCCEEDED, id)))?;
     changed.record_fetch_ended();
-    Ok(Some((changed.adds(&mut positions), outcome)))
-}
-
-/// Ends a standing syndication feed fetch whose conditional request answered
-/// `304 Not Modified`, incrementing its read count with no new entries.
-pub(crate) fn read_syndication_unchanged(
-    connection: &Connection,
-    (id, lease_epoch): (&str, u64),
-    changed: &mut Changed,
-) -> rusqlite::Result<bool> {
-    if !still_leased(connection, AttemptKey::new(id, lease_epoch))? {
-        return Ok(false);
-    }
-    syndication::record_unchanged_read(connection, id)?;
-    connection
-        .prepare_cached(ENDED)
-        .and_then(|mut cached| cached.execute((SUCCEEDED, id)))?;
-    changed.record_fetch_ended();
-    Ok(true)
+    Ok(Some((added, outcome)))
 }
 
 /// Admits RSS/Atom feeds discovered via `<link rel="alternate">` on a page in
@@ -290,11 +279,7 @@ pub(crate) fn admit_discovered_feeds(
         }
     }
     let waiting = changed.adds(&mut positions);
-    let mut leased = leasable_added(connection, &waiting)?;
-    for item in &mut leased {
-        item.waiting.lane = LANE_SOURCE;
-    }
-    Ok(leased)
+    leasable_added(connection, &waiting)
 }
 
 /// Admits each seed through the Frontier within the Run's `invariants` and
@@ -1048,31 +1033,11 @@ impl Positions {
         self.keyed.as_ref().map(|(keys, _)| keys.key(url))
     }
 
-    /// Notes one work item added at `position` with `id` and optional domain
-    /// `key`, queueing it as [`Waiting`] when these positions key added items.
-    fn record_added(
-        &mut self,
-        id: &str,
-        url: &Url,
-        key: Option<String>,
-        adding: Adding<'_>,
-        position: i64,
-    ) {
+    fn record_added(&mut self, id: &str, url: &Url) {
         self.added += 1;
-        if let (Some(key), Some((_, keyed))) = (key, self.keyed.as_mut()) {
+        if let Some((_, keyed)) = self.keyed.as_mut() {
             keyed.push(KeyedAdd {
-                waiting: Waiting {
-                    id: id.to_owned(),
-                    key,
-                    priority: adding.priority,
-                    order: position,
-                    forefront: adding.forefront,
-                    lane: if adding.label.is_empty() {
-                        LANE_SOURCE
-                    } else {
-                        LANE_FIRST_VISIT
-                    },
-                },
+                id: id.to_owned(),
                 url: ParsedUrl::from_url(url.clone()),
             });
         }
@@ -1169,7 +1134,7 @@ pub(super) fn add(
             initial_interval_ms,
         ), |row| row.get(0)))?;
     payload::store(connection, &id, adding.payload.map(|payload| &**payload))?;
-    positions.record_added(&id, url, key, adding, position);
+    positions.record_added(&id, url);
     Ok(id)
 }
 

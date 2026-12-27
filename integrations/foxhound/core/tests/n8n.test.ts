@@ -8,13 +8,16 @@ import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseRpcError } from "@goodfetch/foxhound-integrations-core";
+import { parseRpcError, type ExportFormat } from "@goodfetch/foxhound-integrations-core";
 import {
+  callFoxhoundRpc,
+  fixForFoxhoundError,
   GoodfetchFoxhound,
   GoodfetchFoxhoundApi,
   GoodfetchFoxhoundNewRecordsTrigger,
   GoodfetchFoxhoundTrigger,
   mapCatalogErrorToN8n,
+  parseCredentials,
   parseRpcErrorResponse,
   rangePageParams,
   readFoxhoundErrorMetadata,
@@ -136,7 +139,7 @@ describe("@goodfetch/n8n-nodes-foxhound", () => {
         "rss",
         "xlsx",
         "xml",
-      ]);
+      ] satisfies ExportFormat[]);
 
       const compressionProp = node.description.properties.find((p) => p.name === "compression");
       const compressionValues = (compressionProp?.options ?? []).map((opt) =>
@@ -190,48 +193,47 @@ describe("@goodfetch/n8n-nodes-foxhound", () => {
     },
   );
 
+  test.for([
+    {
+      name: "a refused token",
+      status: 401,
+      body: {
+        jsonrpc: "2.0",
+        id: null,
+        error: {
+          code: -32600,
+          message: "unauthorized",
+          data: { code: "invalid_request", retryable: false },
+        },
+      },
+      expected: { code: "invalid_request", group: "refused" },
+    },
+    {
+      name: "an unsupported protocol version",
+      status: 400,
+      body: {
+        jsonrpc: "2.0",
+        id: 1,
+        error: {
+          code: -32006,
+          message: "protocol version 99.0 is not supported",
+          data: { code: "protocol_version_unsupported", retryable: false },
+        },
+      },
+      expected: { code: "protocol_version_unsupported", group: "unavailable" },
+    },
+  ])("reports $name to n8n", { tags: ["hermetic"] }, ({ body, status, expected }) => {
+    const error = parseRpcErrorResponse(body, status, TEST_NODE);
+    expect(error).toBeInstanceOf(NodeOperationError);
+    const metadata = readFoxhoundErrorMetadata(error);
+    expect(metadata).toMatchObject(expected);
+    expect((metadata?.fix ?? "").length).toBeGreaterThan(0);
+  });
+
   test(
-    "parses refused token, protocol version, and range paging helpers without fake HTTP listeners",
-    { tags: ["hermetic", "story:11-1139", "story:11-1145"] },
+    "n8n requests a capped page beginning at the first unread Record",
+    { tags: ["hermetic", "story:11-1139"] },
     () => {
-      const tokenErr = parseRpcErrorResponse(
-        {
-          jsonrpc: "2.0",
-          id: null,
-          error: {
-            code: -32600,
-            message: "unauthorized",
-            data: { code: "invalid_request", retryable: false },
-          },
-        },
-        401,
-        TEST_NODE,
-      );
-      expect(tokenErr).toBeInstanceOf(NodeOperationError);
-      const tokenMeta = readFoxhoundErrorMetadata(tokenErr);
-      expect(tokenMeta?.code).toBe("invalid_request");
-      expect(tokenMeta?.group).toBe("refused");
-      expect((tokenMeta?.fix ?? "").length).toBeGreaterThan(0);
-
-      const versionErr = parseRpcErrorResponse(
-        {
-          jsonrpc: "2.0",
-          id: 1,
-          error: {
-            code: -32006,
-            message: "protocol version 99.0 is not supported",
-            data: { code: "protocol_version_unsupported", retryable: false },
-          },
-        },
-        400,
-        TEST_NODE,
-      );
-      expect(versionErr).toBeInstanceOf(NodeOperationError);
-      const versionMeta = readFoxhoundErrorMetadata(versionErr);
-      expect(versionMeta?.code).toBe("protocol_version_unsupported");
-      expect(versionMeta?.group).toBe("unavailable");
-      expect((versionMeta?.fix ?? "").length).toBeGreaterThan(0);
-
       expect(rangePageParams("r_1", "products", { from: 1001, to: 2500 }, TEST_NODE)).toEqual({
         run_id: "r_1",
         dataset: "products",
@@ -239,7 +241,13 @@ describe("@goodfetch/n8n-nodes-foxhound", () => {
         through: 2500,
         limit: 1000,
       });
+    },
+  );
 
+  test(
+    "n8n returns the page's Records with the next unread number",
+    { tags: ["hermetic", "story:11-1139"] },
+    () => {
       const capped = recordsAnswer(
         "products",
         { from: 1001, to: 2500 },
@@ -252,13 +260,21 @@ describe("@goodfetch/n8n-nodes-foxhound", () => {
         records: [{ number: 1001 }, { number: 2000 }],
         next: 2001,
       });
+    },
+  );
 
+  test(
+    "n8n attaches an invalid Record range to the requesting node",
+    { tags: ["hermetic", "story:11-1139"] },
+    () => {
       let rangeError: unknown;
       try {
         rangePageParams("r_1", "products", { from: 5, to: 4 }, TEST_NODE);
       } catch (error) {
         rangeError = error;
       }
+      expect(rangeError).toBeInstanceOf(NodeOperationError);
+      expect(rangeError).toMatchObject({ node: { id: TEST_NODE.id } });
       expect(readFoxhoundErrorMetadata(rangeError)?.code).toBe("invalid_params");
     },
   );
@@ -531,6 +547,71 @@ describe("@goodfetch/n8n-nodes-foxhound", () => {
       const nextRange = makeDelivery(2, "r_resume_1/hooks/products/11-20", 11, 20);
       const secondFire = await trigger.webhook.call(makeCtx(nextRange, { signingSecret: secret }));
       expect(secondFire.workflowData?.[0]?.[0]?.json["from"]).toBe(11);
+    },
+  );
+
+  test(
+    "binds Foxhound product headers, fallback node, and product-specific error messages",
+    { tags: ["hermetic", "story:11-1139"] },
+    async () => {
+      expect(fixForFoxhoundError("unauthorized", "refused")).toBe(
+        "Verify the Foxhound Daemon HTTP listener Bearer token in your n8n credentials.",
+      );
+      expect(fixForFoxhoundError("protocol_version_unsupported", "unavailable")).toBe(
+        "Upgrade `@goodfetch/n8n-nodes-foxhound` or the Foxhound Daemon so their protocol versions match.",
+      );
+
+      let credErr: unknown;
+      try {
+        parseCredentials({ baseUrl: "   " });
+      } catch (error) {
+        credErr = error;
+      }
+      expect(credErr).toBeInstanceOf(NodeOperationError);
+      expect(credErr).toMatchObject({ node: { id: "goodfetch-foxhound" } });
+      expect(readFoxhoundErrorMetadata(credErr)).toMatchObject({
+        code: "invalid_credentials",
+        group: "program",
+        fix: "Set Base URL in your Goodfetch Foxhound API credentials (for example http://127.0.0.1:7801).",
+      });
+
+      const statusErr = parseRpcErrorResponse("bad gateway", 502, TEST_NODE);
+      expect(statusErr.message).toContain("Foxhound Daemon HTTP listener returned status 502");
+      expect(readFoxhoundErrorMetadata(statusErr)).toMatchObject({
+        code: "unavailable",
+        group: "unavailable",
+        httpCode: "502",
+      });
+
+      let seenHeaders: IDataObject | undefined;
+      let badResultErr: unknown;
+      try {
+        await callFoxhoundRpc({
+          helpers: {
+            httpRequest: async (req) => {
+              seenHeaders = req.headers;
+              return { statusCode: 200, body: { jsonrpc: "2.0", id: 1, result: "not-an-object" } };
+            },
+          },
+          credentials: { baseUrl: "http://127.0.0.1:7801", token: "tok", protocolVersion: "0.1" },
+          method: "run.progress",
+          params: { run_id: "r_1" },
+          node: TEST_NODE,
+        });
+      } catch (error) {
+        badResultErr = error;
+      }
+      expect(seenHeaders?.["Goodfetch-Product"]).toBe("foxhound");
+      expect(seenHeaders?.["Goodfetch-Form"]).toBe("catalog");
+      expect(badResultErr).toBeInstanceOf(NodeOperationError);
+      expect(badResultErr instanceof Error ? badResultErr.message : "").toContain(
+        "Foxhound Daemon HTTP listener returned a non-object JSON-RPC result",
+      );
+      expect(readFoxhoundErrorMetadata(badResultErr)).toMatchObject({
+        code: "engine_output_invalid",
+        group: "internal",
+        httpCode: "200",
+      });
     },
   );
 });

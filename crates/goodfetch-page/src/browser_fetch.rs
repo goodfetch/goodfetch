@@ -2268,7 +2268,6 @@ mod tests {
                 .expect("chunked empty gzip stream must succeed"),
                 Vec::<u8>::new()
             );
-            // Explicit Content-Length: 0 on coded response.
             assert_eq!(
                 classify_missing_finished_body(
                     &response(&[("content-encoding", "gzip"), ("content-length", "0")]),

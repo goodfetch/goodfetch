@@ -863,21 +863,17 @@ mod tests {
             .expect("2-body race fits in remaining 3 KiB");
         assert_eq!(run.read(), 3_072);
 
-        // 2 more bodies do not fit in 4 KiB (3 KiB + 2 KiB > 4 KiB).
         assert!(run.try_reserve_attempt(2, false).is_none());
 
-        // Hedge takes the last 1 KiB.
         let hedge = run.try_reserve_hedge().expect("hedge fits in last 1 KiB");
         assert_eq!(run.read(), 4_096);
         assert!(run.try_reserve_attempt(1, false).is_none());
         assert!(run.try_reserve_hedge().is_none());
 
-        // Settling a1's completed download of 256 B frees 768 B.
         let g1 = a1.body_fetched(256);
         assert_eq!(run.read(), 3_328);
         assert_eq!(a1.held(), 256);
 
-        // Dropping the hedge returns 1 KiB immediately.
         drop(hedge);
         assert_eq!(run.read(), 2_304);
 
@@ -885,7 +881,6 @@ mod tests {
         drop(a2);
         assert_eq!(run.read(), 256);
 
-        // Dropping g1 and a1 returns everything to 0.
         drop(g1);
         drop(a1);
         assert_eq!(run.read(), 0);
@@ -912,7 +907,6 @@ mod tests {
         a1.fit_plan(1, false);
         assert_eq!(run.read(), 1_024);
 
-        // Remaining 1 slot fits a second attempt.
         let a2 = run.try_reserve_attempt(1, false).expect("1 slot fits");
         assert_eq!(run.read(), 2_048);
 

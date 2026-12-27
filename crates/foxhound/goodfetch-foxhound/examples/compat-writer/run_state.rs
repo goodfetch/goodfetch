@@ -837,9 +837,12 @@ fn read_syndication(connection: &rusqlite::Connection) -> rusqlite::Result<()> {
     };
     let feed_document = FeedDocument {
         entries: vec![syndication::FeedEntry::link("/about")],
+        ttl_minutes: Some(45),
+        sy_update_period: Some(syndication::SyUpdatePeriod::Hourly),
+        sy_update_frequency: Some(2),
         ..FeedDocument::default()
     };
-    syndication::read(
+    let read = syndication::read(
         connection,
         &invariants,
         &policy,
@@ -851,6 +854,8 @@ fn read_syndication(connection: &rusqlite::Connection) -> rusqlite::Result<()> {
         &goodfetch_counted_work::CountedWork::default(),
         |_, _| Err(rusqlite::Error::InvalidQuery),
     )?;
+    let hub = goodfetch_frontier::Url::parse("https://hub.test/subscribe").expect("public hub");
+    read.record_poll(connection, &good_id, Some(900_000), Some(&hub))?;
     let bad = SyndicationSeed {
         syndication: "https://feeds.test/missing.xml".to_owned(),
         rules,

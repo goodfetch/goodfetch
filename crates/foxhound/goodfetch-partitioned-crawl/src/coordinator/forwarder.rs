@@ -7998,7 +7998,7 @@ mod tests {
         use crate::coordinator::UnregisterOutcome;
         use crate::store::{FailedStartGuard, PartitionedCrawlRecord};
 
-        with_state_admission_client(|mut client, state, map| async move {
+        with_state_admission_client(|mut client, state, map, _| async move {
             let slot = &map.slots[0];
             let id = &slot.run_id;
             let crawl_id = RunId::parse("binding").unwrap();

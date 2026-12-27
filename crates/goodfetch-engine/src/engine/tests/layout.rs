@@ -23,7 +23,7 @@ use super::run::call;
 use super::{Client, attached_on, dependencies, engine_with, hello};
 use crate::call_error::CallError;
 use crate::composition::{CallContext, Contribution, Handler};
-use crate::daemon::{DaemonOptions, Holds, Succession};
+use crate::daemon::{DaemonOptions, Holds, NoHandover};
 use crate::engine::Engine;
 use crate::ops::Ops;
 use crate::run_state::install::{INSTALL_FILE, InstallDatabase};
@@ -80,19 +80,6 @@ fn noting() -> Contribution {
 
 fn engine() -> Engine {
     engine_with(Product::Collie, Some(noting()))
-}
-
-/// The Daemon's own pick, which never hands over.
-struct ThePick;
-
-impl Succession for ThePick {
-    fn is_pick(&self) -> bool {
-        true
-    }
-
-    fn begin_handover(&self) -> Box<dyn Send> {
-        Box::new(())
-    }
 }
 
 /// A Client's Connection: each call's reply.
@@ -208,7 +195,7 @@ where
             idle_timeout: Duration::from_secs(60),
             keep_alive: false,
             holds: Holds::new(),
-            succession: Arc::new(ThePick),
+            succession: Arc::new(NoHandover),
             drain: crate::daemon::Drain {
                 asked: None,
                 grace: Duration::from_secs(110),

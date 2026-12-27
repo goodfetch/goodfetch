@@ -18,8 +18,7 @@ use tokio::time::Instant;
 use super::attempt::Answer;
 use super::document_answer::{self, Document};
 use super::failure::{Why, unsent};
-use crate::run_state::{Ran, RunState, StateError};
-use crate::work_items::Changed;
+use crate::run_state::{RunState, StateError};
 
 /// What an attempt's ending says of its domain (ADRs 0021, 0053, 0086 and
 /// 0118; the `backoff_classes` rule): what its handler's failure says
@@ -201,32 +200,31 @@ pub(super) fn held_past_bound(
     })
 }
 
-/// Ends `failed` with `response_unavailable` each request admitted while
-/// its domain's site asked for a time further away than the Run waits, with
-/// no handler request sent: its status `null`, that time as `retry_after`
-/// and a `fix` naming `politeness.retry_after.max` (ADR 0118). Its attempt
-/// counts, so `run.failed_requests` lists it and `run.retry_failed`
-/// re-admits it. Answers what ending them changed of the crawl's requests
-/// by state, with the commits acknowledged when its job ran.
+/// A hold past the Run's wait limit ends each admitted item without a
+/// send (ADR 0118). Even a stale admission must give its turn back.
 pub(super) async fn end_unsent(
-    run: &RunIdentity,
-    state: &RunState,
+    identity: &RunIdentity,
+    state: &mut RunState,
     admission: &mut Admission,
     refused: Vec<(Admitted, SystemTime)>,
-) -> Result<Ran<Changed>, StateError> {
-    let unsent = refused
+    on_error: impl Fn(&str) -> Option<u64> + Send + 'static,
+) -> Result<(), StateError> {
+    let items = refused
         .iter()
-        .map(|(admitted, until)| (admitted.id.clone(), unsent(*until)))
-        .collect();
-    let ended = state.end_unsent(unsent, run.point_in_time()).await?;
-    let now = run.clock().now();
+        .map(|(admitted, until)| (admitted.id.clone(), unsent(*until), *until));
+    let ended = state
+        .end_unsent(items, identity.point_in_time(), on_error)
+        .await;
+    let now = identity.clock().now();
     for (admitted, _) in refused {
-        record_outcome(run, RESPONSE_UNAVAILABLE.name);
         admission
             .ended(&admitted.id, &admitted.key, None, now, Ended::Done)
             .await;
     }
-    Ok(ended)
+    for _ in 0..ended? {
+        record_outcome(identity, RESPONSE_UNAVAILABLE.name);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

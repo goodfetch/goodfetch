@@ -297,13 +297,9 @@ impl StoreFile for UserStoreFile {
             .map_err(|error| failed(&error))?;
         let mut present = 0_usize;
         for table in std::iter::once(&"format").chain(self.kind.tables) {
-            let found: i64 = connection
-                .prepare_cached(
-                    "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-                )
-                .and_then(|mut statement| statement.query_row([table], |row| row.get(0)))
-                .map_err(|error| failed(&error))?;
-            present += usize::from(found > 0);
+            let found =
+                sqlite_store::has_table(&connection, table).map_err(|error| failed(&error))?;
+            present += usize::from(found);
         }
         if present <= self.kind.tables.len() {
             drop(connection);

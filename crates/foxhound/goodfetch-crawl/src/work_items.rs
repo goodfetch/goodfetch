@@ -32,7 +32,11 @@ use goodfetch_dataset::{Checked, Committing, StagedRecords};
 use goodfetch_engine::admission::Waiting;
 use goodfetch_engine::mask::Masks;
 use goodfetch_engine::run_state::{BatchRows, BatchWriter, RunStateTables, run_row};
+use goodfetch_engine::sqlite_store::has_table;
+use goodfetch_fetch_tier::SourceKind;
 use goodfetch_frontier::payload;
+use goodfetch_frontier::queue_position::QueuePosition;
+use goodfetch_frontier::revisit;
 use goodfetch_frontier::trap_links;
 use goodfetch_frontier::{LANE_FIRST_VISIT, LANE_SOURCE, ParsedUrl, sitemap, syndication};
 use goodfetch_protocol::foxhound::block::BlockCause;
@@ -59,7 +63,7 @@ mod validation;
 pub(crate) use admission::{
     Adding, Decided, KeyedLink, Positions, SitemapHintPolicy, SourceReadContext, TrapJudgement,
     admit, admit_discovered_feeds, admit_keyed, admit_seeds, admit_with_proof, read_sitemap,
-    read_syndication, read_syndication_unchanged,
+    read_syndication,
 };
 pub(crate) use handoff::{
     InstalledHandoff, distinct_domains, export_domains, install_domain_handoff,
@@ -205,21 +209,12 @@ const ENDED: &str = "UPDATE work_items SET status = ?1, error_code = NULL WHERE 
 /// before it (ADR 0140, `F3.prepares.sitemap`).
 pub(crate) const SITEMAP_READ: [&str; 2] = [STILL_LEASED, ENDED];
 
-/// Which source kind a non-handler work item fetches (ADRs 0093 and 0139).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SourceKind {
-    /// A sitemap or robots.txt fetch.
-    Sitemap,
-    /// An RSS or Atom syndication feed fetch.
-    Syndication,
-}
-
 /// A newly added work item paired with its already-parsed URL so
 /// [`leasable_added`] populates [`Leased::url`] without re-parsing (#5017).
 #[derive(Clone, Debug)]
 pub(crate) struct KeyedAdd {
-    pub(crate) waiting: Waiting,
-    pub(crate) url: ParsedUrl,
+    id: String,
+    url: ParsedUrl,
 }
 
 /// A work item leased to one attempt.
@@ -252,11 +247,7 @@ pub(crate) struct Leased {
     /// Whether this lease is a Continuous crawl revisit of a previously
     /// visited work item (ADR 0139).
     pub(crate) is_revisit: bool,
-    /// Previous revisit schedule state for this URL when known (loaded on
-    /// spilled revisit lease or resume with 0 extra queries).
-    pub(crate) revisit_previous: goodfetch_frontier::revisit::PreviousState,
-    /// Previous persisted [`RevisitRow`] for this URL when known (loaded on
-    /// revisit lease for conditional GET validators, signature, and `last_tier`).
+    /// The prior visit supplies the schedule, validators, signature and fetch tier.
     pub(crate) revisit_row: Option<goodfetch_frontier::revisit::RevisitRow>,
     /// Prior outcome counted in `request_counts` for this revisit, loaded from
     /// SQLite when `RevisitTracker` spilled or after resume so in-memory `Tally`
@@ -271,10 +262,27 @@ pub(crate) struct Leased {
 }
 
 impl Leased {
+    /// Reusing the admitted URL keeps the F1 parse count independent of
+    /// the number of consumers in the attempt (ADR 0140).
+    pub(crate) fn parsed_url(&self, work: &CountedWork) -> Option<ParsedUrl> {
+        self.url
+            .clone()
+            .or_else(|| ParsedUrl::parse_counted(work, &self.crawl_request.url).ok())
+    }
+
     /// Whether this work item is a non-handler source fetch (sitemap or
     /// syndication feed).
     pub(crate) const fn is_source(&self) -> bool {
         self.source.is_some()
+    }
+
+    pub(crate) const fn queue_position(&self) -> QueuePosition {
+        QueuePosition {
+            priority: self.waiting.priority,
+            order: self.waiting.order,
+            forefront: self.waiting.forefront,
+            source: self.is_source(),
+        }
     }
 
     /// The same work item as its next lease takes it, once this attempt
@@ -287,6 +295,16 @@ impl Leased {
             lease_epoch: self.lease_epoch.saturating_add(1),
             is_revisit: false,
             ..self
+        }
+    }
+
+    /// Reopening replaces a page's prior outcome or adds one source fetch
+    /// back to the remaining work. A retry already counts as pending.
+    pub(crate) fn reopen(&mut self, changed: &mut Changed) {
+        if let Some(previous) = self.revisit_previous_outcome.take() {
+            changed.reopened.push(previous);
+        } else if self.is_source() {
+            changed.record_fetch_reopened();
         }
     }
 
@@ -536,59 +554,6 @@ pub(crate) fn attempt(
         .optional()
 }
 
-/// Maps a work item's `label = ''` source flag to its scheduler lane.
-const fn lane_of(is_source: bool) -> u8 {
-    if is_source {
-        LANE_SOURCE
-    } else {
-        LANE_FIRST_VISIT
-    }
-}
-
-/// Parses an unkeyed work-item row `(url, id, priority, position, forefront, is_source)`.
-fn unkeyed_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, Waiting)> {
-    let is_source: bool = row.get(5)?;
-    Ok((
-        row.get(0)?,
-        Waiting {
-            id: row.get(1)?,
-            key: String::new(),
-            priority: row.get(2)?,
-            order: row.get(3)?,
-            forefront: row.get(4)?,
-            lane: lane_of(is_source),
-        },
-    ))
-}
-
-/// Parses a keyed pending work-item row `(id, domain_key, priority, position, forefront, is_source)`.
-fn waiting_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Waiting> {
-    let is_source: bool = row.get(5)?;
-    Ok(Waiting {
-        id: row.get(0)?,
-        key: row.get(1)?,
-        priority: row.get(2)?,
-        order: row.get(3)?,
-        forefront: row.get(4)?,
-        lane: lane_of(is_source),
-    })
-}
-
-/// The first `limit` work items not keyed yet, in order: each one's URL,
-/// and how it waits once keyed, its key still empty.
-pub(crate) fn unkeyed(
-    connection: &Connection,
-    limit: usize,
-) -> rusqlite::Result<Vec<(String, Waiting)>> {
-    connection
-        .prepare_cached(
-            "SELECT url, id, priority, position, forefront IS NOT NULL, label = '' FROM work_items
-             WHERE domain_key IS NULL ORDER BY position LIMIT ?1",
-        )?
-        .query_map([i64::try_from(limit).unwrap_or(i64::MAX)], unkeyed_from_row)?
-        .collect()
-}
-
 /// Work items' domain keys, each with its item's ID, as the delivery loop
 /// keyed them: a Run-state batch's rows (ADR 0142).
 pub(crate) struct DomainKeys(pub(crate) Vec<(String, String)>);
@@ -600,39 +565,6 @@ impl BatchRows for DomainKeys {
             update.write((id, key))?;
         }
         Ok(())
-    }
-}
-
-/// The pending work items of `key`, or of every key when `None`, at most
-/// `bound` of each key, in the order its per-domain queue admits them
-/// (`forefront` ones latest first, then highest priority first, then in
-/// order): what fills that queue.
-pub(crate) fn waiting(
-    connection: &Connection,
-    key: Option<&str>,
-    bound: usize,
-) -> rusqlite::Result<Vec<Waiting>> {
-    let bound = i64::try_from(bound).unwrap_or(i64::MAX);
-    match key {
-        Some(key) => connection
-            .prepare_cached(
-                "SELECT id, domain_key, priority, position, forefront IS NOT NULL, label = '' FROM work_items
-                 WHERE status = 'pending' AND domain_key = ?1
-                 ORDER BY forefront DESC, priority DESC, position LIMIT ?2",
-            )?
-            .query_map((key, bound), waiting_from_row)?
-            .collect(),
-        None => connection
-            .prepare_cached(
-                "SELECT id, domain_key, priority, position, forefront IS NOT NULL, label = '' FROM (
-                     SELECT id, domain_key, priority, position, forefront, label, row_number() OVER (
-                         PARTITION BY domain_key ORDER BY forefront DESC, priority DESC, position
-                     ) AS rank
-                     FROM work_items WHERE status = 'pending' AND domain_key IS NOT NULL
-                 ) WHERE rank <= ?1 ORDER BY position",
-            )?
-            .query_map([bound], waiting_from_row)?
-            .collect(),
     }
 }
 
@@ -650,7 +582,11 @@ pub(crate) fn lease(connection: &Connection, ids: &[String]) -> rusqlite::Result
          WHERE id = ?1 AND status = 'pending'
          RETURNING id, url, label, attempts, lease_epoch, domain_key, priority, position,
              forefront IS NOT NULL, method, body, attempts - retried_from, headers, initial_interval_ms, secret_headers, depth")?;
-    leased_rows(connection, &mut statement, ids, None)
+    leased_rows(
+        connection,
+        &mut statement,
+        ids.iter().map(|id| (id.as_str(), LeaseUrl::Unparsed)),
+    )
 }
 
 /// Each pending work item of `ids`, in that order, as its next lease takes
@@ -665,8 +601,54 @@ pub(crate) fn leasable(
     ids: &[String],
     work: &CountedWork,
 ) -> rusqlite::Result<Vec<Leased>> {
+    pending_leases(connection, ids, work, false)
+}
+
+/// A pending retry on a reopened or spilled Run has already uncounted
+/// the previous outcome. Recover its visit, including the validators, in
+/// the same checkout as the lease. First visits need no schedule lookup.
+pub(crate) fn pending_leases(
+    connection: &Connection,
+    ids: &[String],
+    work: &CountedWork,
+    continuous: bool,
+) -> rusqlite::Result<Vec<Leased>> {
+    let mut items = Vec::with_capacity(ids.len());
+    load_pending_leases(connection, ids, work, continuous, |item| {
+        items.push(item);
+        true
+    })?;
+    Ok(items)
+}
+
+/// Read in ID order until `keep` declines a lease. Opening a Run can
+/// then spill without decoding any more bodies, Payloads or prior visits.
+pub(crate) fn load_pending_leases(
+    connection: &Connection,
+    ids: &[String],
+    work: &CountedWork,
+    continuous: bool,
+    mut keep: impl FnMut(Leased) -> bool,
+) -> rusqlite::Result<bool> {
     let mut statement = connection.prepare_cached(LEASABLE_SQL)?;
-    leased_rows(connection, &mut statement, ids, Some(work))
+    let mut previous = None;
+    for id in ids {
+        let Some(mut item) = leased_row(connection, &mut statement, id, LeaseUrl::Parse(work))?
+        else {
+            continue;
+        };
+        if continuous && item.attempt > 1 {
+            let lookup = match &mut previous {
+                Some(lookup) => lookup,
+                None => previous.insert(revisit::previous_visits(connection)?),
+            };
+            item.revisit_row = lookup(id)?;
+        }
+        if !keep(item) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Each of `added`, the work items a write just added, keyed, in order, as
@@ -676,33 +658,18 @@ pub(crate) fn leasable_added(
     added: &[KeyedAdd],
 ) -> rusqlite::Result<Vec<Leased>> {
     let mut statement = connection.prepare_cached(LEASABLE_SQL)?;
-    let mut rows = Vec::with_capacity(added.len());
-    for keyed in added {
-        if let Some(mut row) = statement
-            .query_row([&keyed.waiting.id], |row| {
-                parse_leased_row_with(row, Some(keyed.url.clone()), None)
-            })
-            .optional()?
-        {
-            enrich_leased(connection, &mut row)?;
-            // Each waits as it was keyed, which the row holds once its batch does.
-            row.waiting = keyed.waiting.clone();
-            rows.push(row);
-        }
-    }
-    Ok(rows)
+    leased_rows(
+        connection,
+        &mut statement,
+        added
+            .iter()
+            .map(|item| (item.id.as_str(), LeaseUrl::Known(&item.url))),
+    )
 }
 
 /// Reads a non-negative `INTEGER` column as `u64`, saturating negative values to `0`.
 fn parse_u64(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<u64> {
     Ok(u64::try_from(row.get::<_, i64>(column)?).unwrap_or(0))
-}
-
-/// Reads a nullable non-negative `INTEGER` column as `Option<u64>`.
-fn parse_opt_u64(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Option<u64>> {
-    Ok(row
-        .get::<_, Option<i64>>(column)?
-        .map(|value| u64::try_from(value).unwrap_or(0)))
 }
 
 /// Decodes a JSON `TEXT` column into `T`, reporting decode errors as SQL conversion failures.
@@ -741,62 +708,14 @@ fn parse_http_method(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result
     })
 }
 
-/// Parses a persisted `revisits` row for `leased`.
-fn parse_revisit_row(
-    row: &rusqlite::Row<'_>,
-    leased: &Leased,
-) -> rusqlite::Result<goodfetch_frontier::revisit::RevisitRow> {
-    Ok(goodfetch_frontier::revisit::RevisitRow {
-        work_item: leased.crawl_request.id.clone(),
-        identity: leased.crawl_request.url.clone(),
-        domain_key: leased.waiting.key.clone(),
-        next_visit_at: None,
-        interval_ms: parse_opt_u64(row, 0)?,
-        last_fetched_at: parse_opt_u64(row, 1)?,
-        last_changed_at: parse_opt_u64(row, 2)?,
-        signature: row.get(3)?,
-        etag: row.get(4)?,
-        last_modified: row.get(5)?,
-        visits: parse_u64(row, 6)?,
-        changes: parse_u64(row, 7)?,
-        consecutive_gone: u32::try_from(row.get::<_, i64>(8)?).unwrap_or(0),
-        last_tier: row.get(9)?,
-        at_min_floor: row.get::<_, i64>(10)? != 0,
-        floor_at_ms: parse_opt_u64(row, 11)?,
-    })
-}
-
-/// Loads the prior outcome bucket and `revisits` schedule row onto `leased`.
-fn load_revisit_state(
-    connection: &Connection,
-    prev_stmt: &mut rusqlite::CachedStatement<'_>,
-    leased: &mut Leased,
-) -> rusqlite::Result<()> {
-    leased.is_revisit = true;
-    leased.revisit_previous_outcome =
-        latest_outcome(connection, &leased.crawl_request.id)?.map(|o| counted_as(&o.ending));
-    if let Some(prev_row) = prev_stmt
-        .query_row([&leased.crawl_request.id], |r| parse_revisit_row(r, leased))
-        .optional()?
-    {
-        leased.revisit_previous = goodfetch_frontier::revisit::PreviousState {
-            interval_ms: prev_row.interval_ms,
-            visits: prev_row.visits,
-            changes: prev_row.changes,
-        };
-        leased.revisit_row = Some(prev_row);
-    }
-    Ok(())
-}
-
 /// Each revisit work item of `ids` whose status is ended (`succeeded`,
 /// `failed`, `unchanged`), in that order, as its next revisit lease takes it:
 /// attempts and lease epoch one up, `tries = 1`, `is_revisit = true`, with its
 /// prior revisit schedule state loaded in the same query.
 /// Reads on one of the run file's readers without mutating anything.
-pub(crate) fn leasable_revisits(
+pub(crate) fn leasable_revisits<'a>(
     connection: &Connection,
-    ids: &[String],
+    ids: impl ExactSizeIterator<Item = &'a str>,
     work: &CountedWork,
 ) -> rusqlite::Result<Vec<Leased>> {
     let mut statement = connection.prepare_cached(
@@ -806,16 +725,41 @@ pub(crate) fn leasable_revisits(
          FROM work_items w
          WHERE w.id = ?1 AND w.status IN ('succeeded', 'failed', 'unchanged')",
     )?;
-    let mut prev_stmt = connection.prepare_cached(
-        "SELECT interval_ms, last_fetched_at, last_changed_at, signature, etag, last_modified,
-                visits, changes, consecutive_gone, last_tier, at_min_floor, floor_at_ms
-         FROM revisits WHERE work_item = ?1",
+    let mut previous = revisit::previous_visits(connection)?;
+    let mut rows = leased_rows(
+        connection,
+        &mut statement,
+        ids.map(|id| (id, LeaseUrl::Parse(work))),
     )?;
-    let mut rows = leased_rows(connection, &mut statement, ids, Some(work))?;
     for row in &mut rows {
-        load_revisit_state(connection, &mut prev_stmt, row)?;
+        row.is_revisit = true;
+        let id = &row.crawl_request.id;
+        row.revisit_previous_outcome =
+            latest_outcome(connection, id)?.map(|o| counted_as(&o.ending));
+        row.revisit_row = previous(id)?;
     }
     Ok(rows)
+}
+
+/// Claims a scheduled admission in the writer, where an earlier attempt's
+/// outcome and due date are visible even before the batch commits.
+pub(crate) fn lease_due(
+    connection: &Connection,
+    id: &str,
+    now_ms: u64,
+    work: &CountedWork,
+) -> rusqlite::Result<Option<Leased>> {
+    let Some(leased) = leasable_revisits(connection, std::iter::once(id), work)?.pop() else {
+        return Ok(None);
+    };
+    let due = leased
+        .revisit_row
+        .as_ref()
+        .and_then(|row| row.next_visit_at);
+    if due.is_none_or(|at| at > now_ms) || !claim_revisit(connection, id, leased.lease_epoch)? {
+        return Ok(None);
+    }
+    Ok(Some(leased))
 }
 
 /// One work item being claimed in [`claim`]: either a normal pending work
@@ -884,19 +828,20 @@ pub(crate) fn claim(connection: &Connection, claims: &[Claiming]) -> rusqlite::R
     Ok(unclaimed)
 }
 
-/// Parses a leased work-item row from the standard 16-column projection,
-/// reusing `known_url` when it matches the stored URL, or falling back to a
-/// counted parse on `work` when a SQLite-lease caller needs `Leased::url`
-/// (#5017).
-fn parse_leased_row_with(
-    row: &rusqlite::Row<'_>,
-    known_url: Option<ParsedUrl>,
-    work: Option<&CountedWork>,
-) -> rusqlite::Result<Leased> {
+#[derive(Clone, Copy)]
+enum LeaseUrl<'a> {
+    Unparsed,
+    Known(&'a ParsedUrl),
+    Parse(&'a CountedWork),
+}
+
+fn parse_leased_row(row: &rusqlite::Row<'_>, source: LeaseUrl<'_>) -> rusqlite::Result<Leased> {
     let url_str: String = row.get(1)?;
-    let url = known_url
-        .filter(|parsed| parsed.as_str() == url_str)
-        .or_else(|| work.and_then(|work| ParsedUrl::parse_counted(work, &url_str).ok()));
+    let url = match source {
+        LeaseUrl::Known(parsed) if parsed.as_str() == url_str => Some(parsed.clone()),
+        LeaseUrl::Parse(work) => ParsedUrl::parse_counted(work, &url_str).ok(),
+        LeaseUrl::Known(_) | LeaseUrl::Unparsed => None,
+    };
     Ok(Leased {
         crawl_request: CrawlRequest {
             id: row.get(0)?,
@@ -923,7 +868,6 @@ fn parse_leased_row_with(
         source: None,
         trap_link_suspected: false,
         is_revisit: false,
-        revisit_previous: goodfetch_frontier::revisit::PreviousState::default(),
         revisit_row: None,
         revisit_previous_outcome: None,
         initial_interval_ms: row
@@ -951,23 +895,29 @@ fn enrich_leased(connection: &Connection, leased: &mut Leased) -> rusqlite::Resu
     Ok(())
 }
 
-/// Each row `statement` answers for each of `ids`, in that order, as a
-/// lease of it: its ID, URL, Label, attempts, lease epoch, domain key,
-/// priority, position, whether it goes to the forefront, method, body and
-/// tries since its latest admission.
-fn leased_rows(
+fn leased_row(
     connection: &Connection,
     statement: &mut rusqlite::CachedStatement<'_>,
-    ids: &[String],
-    work: Option<&CountedWork>,
+    id: &str,
+    url: LeaseUrl<'_>,
+) -> rusqlite::Result<Option<Leased>> {
+    let mut item = statement
+        .query_row([id], |row| parse_leased_row(row, url))
+        .optional()?;
+    if let Some(row) = &mut item {
+        enrich_leased(connection, row)?;
+    }
+    Ok(item)
+}
+
+fn leased_rows<'a>(
+    connection: &Connection,
+    statement: &mut rusqlite::CachedStatement<'_>,
+    items: impl ExactSizeIterator<Item = (&'a str, LeaseUrl<'a>)>,
 ) -> rusqlite::Result<Vec<Leased>> {
-    let mut leased = Vec::with_capacity(ids.len());
-    for id in ids {
-        if let Some(mut row) = statement
-            .query_row([id], |row| parse_leased_row_with(row, None, work))
-            .optional()?
-        {
-            enrich_leased(connection, &mut row)?;
+    let mut leased = Vec::with_capacity(items.len());
+    for (id, url) in items {
+        if let Some(row) = leased_row(connection, statement, id, url)? {
             leased.push(row);
         }
     }
@@ -1729,8 +1679,7 @@ fn write_outcome(write: &mut EndWrite<'_>, id: &str, ending: Ending) -> rusqlite
     Ok(())
 }
 
-/// Reads the Label name of work item `id`, if present.
-pub(crate) fn label_of(connection: &Connection, id: &str) -> rusqlite::Result<Option<String>> {
+fn label_of(connection: &Connection, id: &str) -> rusqlite::Result<Option<String>> {
     connection
         .prepare_cached("SELECT label FROM work_items WHERE id = ?1")?
         .query_row([id], |row| row.get(0))
@@ -2134,15 +2083,6 @@ fn statuses_json(blocked: bool) -> String {
     serde_json::to_string(readmitted(blocked)).expect("invariant: names encode")
 }
 
-/// Whether `connection` has the crawl's `work_items` table.
-fn work_items_table_exists(connection: &Connection) -> rusqlite::Result<bool> {
-    Ok(connection
-        .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'work_items'")
-        .and_then(|mut cached| cached.query_row([], |_| Ok(())))
-        .optional()?
-        .is_some())
-}
-
 /// The Labels of the work items [`readmit`] would re-admit with `blocked`
 /// now, each once, in order. A sitemap's fetch, whose Label is the
 /// engine's empty one, is none of them.
@@ -2166,7 +2106,7 @@ pub(crate) fn readmitted_labels(
 /// in a run file no crawl wrote. Matches `run.failed_requests` by excluding
 /// source-only fetches that have no visible page outcome (spec #4752, #4846).
 pub(crate) fn readmittable(connection: &Connection, blocked: bool) -> rusqlite::Result<u64> {
-    if !work_items_table_exists(connection)? {
+    if !has_table(connection, "work_items")? {
         return Ok(0);
     }
     connection
@@ -2230,7 +2170,7 @@ pub(crate) fn filter_readmittable_ids(
     ids: &[String],
     blocked: bool,
 ) -> rusqlite::Result<Vec<String>> {
-    if ids.is_empty() || !work_items_table_exists(connection)? {
+    if ids.is_empty() || !has_table(connection, "work_items")? {
         return Ok(Vec::new());
     }
     let ids_json = serde_json::to_string(ids).expect("invariant: IDs encode");
@@ -2253,7 +2193,7 @@ pub(crate) fn readmitted_labels_for_ids(
     ids: &[String],
     blocked: bool,
 ) -> rusqlite::Result<Vec<String>> {
-    if ids.is_empty() || !work_items_table_exists(connection)? {
+    if ids.is_empty() || !has_table(connection, "work_items")? {
         return Ok(Vec::new());
     }
     let ids_json = serde_json::to_string(ids).expect("invariant: IDs encode");

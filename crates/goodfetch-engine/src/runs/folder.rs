@@ -24,7 +24,7 @@ use super::FixedSettingChanged;
 use crate::durable;
 use crate::engine_context::CALLER;
 use crate::mask::{Masks, Scope};
-use crate::settings::{RunSettings, fixed_keys};
+use crate::settings::{RunSettings, SavedFixed, fixed_keys};
 use crate::sqlite_store::{Access, File};
 use crate::stored_time::StoredTime;
 
@@ -204,6 +204,8 @@ pub(super) enum Compared {
 }
 
 impl FixedSettings {
+    const MASKED: &str = "$masked";
+
     pub(super) fn of(settings: Option<&RunSettings>, masks: &Masks) -> Self {
         let Some(resolved) = settings.map(RunSettings::resolved) else {
             return Self(Vec::new());
@@ -225,23 +227,42 @@ impl FixedSettings {
         )
     }
 
-    /// As the run file keeps them: an object of each key's masked value.
+    /// Keep each value for comparison and name the keys a Mask changed.
+    /// A literal `%name%` and a Mask's replacement otherwise look identical.
     pub(super) fn kept(&self) -> String {
-        let object: Map<String, Value> = self
-            .0
-            .iter()
-            .map(|fixed| (fixed.key.to_owned(), fixed.kept.clone()))
-            .collect();
+        let mut object = Map::new();
+        let mut masked = Vec::new();
+        for fixed in &self.0 {
+            object.insert(fixed.key.to_owned(), fixed.kept.clone());
+            if fixed.kept != fixed.given {
+                masked.push(Value::String(fixed.key.to_owned()));
+            }
+        }
+        if !masked.is_empty() {
+            object.insert(Self::MASKED.to_owned(), Value::Array(masked));
+        }
         Value::Object(object).to_string()
     }
 
+    /// A malformed list or a name absent from the object makes it unreadable.
+    pub(super) fn read(text: &str) -> Option<BTreeMap<String, SavedFixed>> {
+        let mut object = serde_json::from_str::<Map<String, Value>>(text).ok()?;
+        let mut fixed = BTreeMap::new();
+        if let Some(masked) = object.remove(Self::MASKED) {
+            for name in masked.as_array()? {
+                let name = name.as_str()?;
+                fixed.insert(name.to_owned(), SavedFixed::Masked(object.remove(name)?));
+            }
+        }
+        for (name, value) in object {
+            fixed.insert(name, SavedFixed::Value(value));
+        }
+        Some(fixed)
+    }
+
     /// Whether every key `compared` reads keeps the value the Run `run_id`
-    /// began with, `began` as [`kept`](Self::kept) wrote it. A value that
-    /// left the masks since the Run kept it masked is no difference: a
-    /// value differs when it differs both masked and as given, as an input
-    /// does. A key the Run did not keep, one its Product does not honour,
-    /// is no difference either, and neither is a `began` that no longer
-    /// reads, as an input that no longer reads is none.
+    /// began with. Compare a literal as given even if a new Mask covers it.
+    /// A saved replacement matches only another actual Mask replacement.
     ///
     /// # Errors
     ///
@@ -249,18 +270,19 @@ impl FixedSettings {
     pub(super) fn unchanged(
         &self,
         run_id: &RunId,
-        began: &str,
+        began: &BTreeMap<String, SavedFixed>,
         compared: Compared,
     ) -> Result<(), FixedSettingChanged> {
-        let began = stored_object(began);
         match self
             .0
             .iter()
             .filter(|fixed| compared == Compared::Every || fixed.layer != SettingsLayer::Default)
-            .find(|fixed| {
-                began
-                    .get(fixed.key)
-                    .is_some_and(|value| *value != fixed.kept && *value != fixed.given)
+            .find(|fixed| match began.get(fixed.key) {
+                Some(SavedFixed::Value(value)) => *value != fixed.given,
+                Some(SavedFixed::Masked(value)) => {
+                    fixed.kept == fixed.given || *value != fixed.kept
+                }
+                None => false,
             }) {
             Some(fixed) => Err(FixedSettingChanged {
                 run_id: run_id.clone(),

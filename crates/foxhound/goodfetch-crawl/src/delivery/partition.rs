@@ -10,7 +10,7 @@ use goodfetch_protocol::run::{RUN_BUSY, RunDetails};
 use tokio::sync::oneshot;
 
 use super::continuous::{forget_stale_identities, stamp_unseen_visits};
-use super::{DeliveryState, show_counted};
+use super::{DeliveryState, fill, show_counted};
 use crate::crawl_run::CrawlRun;
 use crate::partition::DomainHandoffSnapshot;
 use crate::progress::SharedInFlight;
@@ -165,9 +165,7 @@ pub(super) async fn answered(
     if is_seeding && state.forget_after_ms().is_some() {
         stamp_unseen_visits(run, "seeding").await;
     }
-    for waiting in added {
-        admission.enqueue(waiting);
-    }
+    state.enqueue_pending(added, |item| admission.enqueue(item));
     show_counted(run, state, in_flight, []).await;
     true
 }
@@ -224,6 +222,14 @@ async fn handle_partition_command(
             install_handoff_command(run, delivery, in_flight, *snapshot, answer).await
         }
         PartitionCommand::Unfence { domains, answer } => {
+            // Installation can purge the whole visible prefix as already
+            // seen. Restore its successors while the gate is still fenced.
+            for key in &domains {
+                if let Err(error) = fill(run, delivery.state, delivery.admission, Some(key)).await {
+                    let _ = answer.send(Err(error));
+                    return false;
+                }
+            }
             for d in &domains {
                 delivery.handoffs.held_incoming.remove(d);
                 delivery.admission.unfence_key(d);
@@ -324,9 +330,8 @@ async fn install_handoff_command(
             }
             let count = installed.added.len();
             state.changed(installed.changed);
-            for waiting in state.added(installed.added, committed) {
-                admission.enqueue(waiting);
-            }
+            let added = state.added(installed.added, committed);
+            state.enqueue_pending(added, |item| admission.enqueue(item));
             show_counted(run, state, in_flight, []).await;
             let _ = answer.send(Ok(count));
         }
@@ -389,9 +394,7 @@ async fn admit_forwarded_command(
     if state.forget_after_ms().is_some() {
         stamp_unseen_visits(run, "forwarded_seeds").await;
     }
-    for waiting in added {
-        admission.enqueue(waiting);
-    }
+    state.enqueue_pending(added, |item| admission.enqueue(item));
     show_counted(run, state, in_flight, []).await;
     true
 }

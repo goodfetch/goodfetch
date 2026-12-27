@@ -74,7 +74,7 @@ def test_local_strict_replay_preserves_symlink_path_with_abspath(
 ) -> None:
     """Relative local strict_replay uses os.path.abspath without resolving symlinks."""
     if sys.platform == "win32":
-        return
+        pytest.skip("Creating symlinks can require extra Windows privileges")
     real_warc = tmp_path / "real.warc"
     real_warc.write_bytes(b"WARC/1.1\r\n")
     link_warc = tmp_path / "link.warc"

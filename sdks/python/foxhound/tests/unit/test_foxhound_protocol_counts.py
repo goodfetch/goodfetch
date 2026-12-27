@@ -40,10 +40,6 @@ if TYPE_CHECKING:
     from goodfetch_collie_client.json_values import JSONObject
     from goodfetch_foxhound import Dataset, Label
     from goodfetch_foxhound.generated.models import DatasetRecord, RequestSeed
-    from goodfetch_test_support import PlayedScript
-
-WAIT_POLLS = 10_000
-"""How many times, a millisecond apart, a test checks the Client's answers."""
 
 
 def _field(field: object) -> PageField:
@@ -103,15 +99,6 @@ def _build_two_page_types_crawl() -> tuple[
 
     del _read_listing, _read_product
     return crawl, listing, products
-
-
-async def _wait_replies(played: PlayedScript, count: int) -> None:
-    for _ in range(WAIT_POLLS):
-        if protocol_counts(played.messages)["replies"] >= count:
-            return
-        await anyio.sleep(0.001)
-    msg = f"timed out waiting for {count} handler replies"
-    raise TimeoutError(msg)
 
 
 class _AddSeedsScriptedStream(ByteStream):
@@ -286,7 +273,7 @@ async def test_start_crawl_records_protocol_counts() -> None:
     run = await foxhound.start_crawl(
         crawl, seeds=[seed("https://shop.test/catalog/1", listing)]
     )
-    await _wait_replies(played, 2)
+    await played.until(lambda messages: protocol_counts(messages)["replies"] >= 2)
     report = await run.finish()
     records: list[DatasetRecord] = []
     async with run.records(products) as read:
@@ -327,7 +314,7 @@ async def test_start_crawl_outcomes_protocol_counts() -> None:
     run = await foxhound.start_crawl(
         crawl, seeds=[seed("https://shop.test/catalog/1", listing)]
     )
-    await _wait_replies(played, 2)
+    await played.until(lambda messages: protocol_counts(messages)["replies"] >= 2)
     report = await run.finish()
     records: list[DatasetRecord] = []
     async with run.records(products) as read:
@@ -416,7 +403,7 @@ async def test_before_request_hook_protocol_counts() -> None:
     played = play_script("sdk-python/counted/foxhound-before-request-hook.json")
     foxhound = await async_connect_over(played.transport)
     run = await foxhound.start_crawl(crawl, seeds=[seed("https://shop.test/1", page)])
-    await _wait_replies(played, 2)
+    await played.until(lambda messages: protocol_counts(messages)["replies"] >= 2)
     report = await run.finish()
     await foxhound.close()
 

@@ -30,6 +30,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use url::Url;
 
+use crate::block_detection::BlockPlan;
 use crate::blocks::{Block, BlockClassifier};
 use crate::browser_run::BrowserRun;
 use crate::cdp::CdpPage;
@@ -37,13 +38,10 @@ use crate::cdp::driver::PageDriver;
 use crate::interception::domain_key;
 use crate::page_owner::PageOwner;
 use crate::page_reads::Reads;
-use crate::proxy;
 use crate::trace;
 pub(crate) use crate::wall_state::{RefetchEligibility, WallAsk};
 
-/// Marker-matching script shared with `pages::blocked` for classifying a
-/// reloaded page after a Wall refetch without creating a module cycle.
-const BLOCK_MARKERS_READ: &str = include_str!("pages/blocked/markers.js");
+const BLOCK_MARKERS_READ: &str = include_str!("walls/markers.js");
 
 /// Isolated-world snippet that hides a matched covering overlay and lifts any
 /// `overflow: hidden` scroll lock the Wall left (ADR 0052).
@@ -368,11 +366,7 @@ async fn attempt_refetch<F, Fut>(
                 .await;
                 return;
             }
-            let work = ctx.run.identity.metrics().counted_work();
-            if crate::blocks::enabled(&ctx.run.identity)
-                && let Some(block) =
-                    classify_reloaded_block(ctx.driver, work, ctx.blocks, &reloaded).await
-            {
+            if let Some(block) = classify_reloaded_block(ctx, &reloaded).await {
                 ctx.owner.interception().discard_cached_navigation();
                 record_refetch_stop(
                     ctx.run,
@@ -437,48 +431,31 @@ async fn record_refetched_provenance(
     .await;
 }
 
-/// Classifies a reloaded Wall-refetch document for a Block or Challenge cause
-/// using the same marker-read rules as `pages::blocked::block_of`.
-async fn classify_reloaded_block(
-    driver: &PageDriver,
-    work: &goodfetch_counted_work::CountedWork,
-    blocks: &dyn BlockClassifier,
-    response: &PageResponse,
-) -> Option<Block> {
-    let party = driver.proxy().map_or(proxy::Party::Site, |proxy| {
-        let proxy_status = response
-            .headers
-            .get(proxy::PROXY_STATUS)
-            .map(String::as_str);
-        proxy::party(proxy.response(&response.url, proxy_status))
-    });
-    let markers = match party {
-        proxy::Party::Proxy => &[][..],
-        proxy::Party::Site => blocks.markers(response.status),
-    };
-    let holding: Vec<String> = if markers.is_empty() {
-        Vec::new()
-    } else {
-        #[derive(serde::Serialize)]
-        struct MarkersArgument<'a> {
-            markers: &'a [&'a str],
-        }
-        work.count(goodfetch_counted_work::Row::NavigationDetectionReads);
-        Reads::of(CdpPage::of(driver))
-            .in_page_if_readable::<_, Vec<String>>(
-                BLOCK_MARKERS_READ,
-                &MarkersArgument { markers },
-                "wall.refetch_block_check",
-            )
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default()
-    };
-    if holding.is_empty() {
-        return blocks.classify(response, party, "");
+async fn classify_reloaded_block(ctx: &WallContext<'_>, response: &PageResponse) -> Option<Block> {
+    #[derive(serde::Serialize)]
+    struct MarkersArgument {
+        markers: &'static [&'static str],
     }
-    blocks.classify(response, party, &holding.join("\n"))
+
+    let plan = BlockPlan::new(ctx.run, ctx.driver, ctx.blocks, response);
+    if plan.markers.is_empty() {
+        return plan.classify(response, &[]);
+    }
+    let work = ctx.run.identity.metrics().counted_work();
+    work.count(goodfetch_counted_work::Row::NavigationDetectionReads);
+    let holding = Reads::of(CdpPage::of(ctx.driver))
+        .in_page_if_readable::<_, Vec<String>>(
+            BLOCK_MARKERS_READ,
+            &MarkersArgument {
+                markers: plan.markers,
+            },
+            "wall.refetch_block_check",
+        )
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    plan.classify(response, &holding)
 }
 
 /// Records a stopped refetch in `RunWalls`, Provenance, and `RunIndex` so

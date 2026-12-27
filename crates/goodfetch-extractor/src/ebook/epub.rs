@@ -33,13 +33,10 @@ pub(super) fn parse_epub_with_budget(
     let limits = depth_guard.limits();
     let mut package = BoundedZipPackage::open(bytes, &mut depth_guard)?;
 
-    // Refuse DRM-protected or encrypted/obfuscated EPUB packages explicitly.
     reject_drm_or_encryption(&mut package, &mut depth_guard)?;
 
-    // Validate optional `mimetype` member when present.
     validate_optional_mimetype(&mut package, &mut depth_guard)?;
 
-    // Locate and parse `META-INF/container.xml`.
     let container_bytes = package
         .read_part_bytes(CONTAINER_PATH, &mut depth_guard)?
         .ok_or_else(|| {
@@ -51,7 +48,6 @@ pub(super) fn parse_epub_with_budget(
     let raw_rootfile = parse_container_rootfile(&container_decoded.text)?;
     let opf_path = resolve_container_rootfile_path(&raw_rootfile)?;
 
-    // Read and parse OPF package document.
     let opf_bytes = package
         .read_part_bytes(&opf_path, &mut depth_guard)?
         .ok_or_else(|| {

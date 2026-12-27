@@ -5,7 +5,6 @@ use std::time::{Duration, SystemTime};
 
 use goodfetch_engine::admission::Admission;
 use goodfetch_engine::settings::Resolved;
-use goodfetch_frontier::revisit;
 use goodfetch_protocol::foxhound::continuous::{
     CRAWL_CONTINUOUS_FORGET_AFTER, CRAWL_CONTINUOUS_RETENTION,
 };
@@ -17,7 +16,7 @@ use tokio::time::Instant;
 
 use super::fetching::Read;
 use super::websub;
-use super::{end, failed, now_ms_of, wall_ms};
+use super::{end, failed, fill, now_ms_of, wall_ms};
 use crate::crawl_run::CrawlRun;
 use crate::run_state::{RunState, StateError};
 
@@ -262,7 +261,13 @@ pub(super) async fn advance_revisits(
         return true;
     }
     if run.is_let_finish() {
-        state.drop_unleased_revisits();
+        let keys = state.drop_unleased_revisits(|key, id| admission.withdraw(key, id));
+        for key in keys {
+            if let Err(error) = fill(run, state, admission, Some(&key)).await {
+                end(run, admission, failed(run.identity(), &error)).await;
+                return false;
+            }
+        }
     } else if !stopping && let Err(error) = enqueue_due_revisits(run, admission, state).await {
         tracing::error!(%error, run_id = %run.identity().id(), "the crawl's due revisits could not be read");
         end(run, admission, failed(run.identity(), &error)).await;
@@ -271,7 +276,7 @@ pub(super) async fn advance_revisits(
     true
 }
 
-/// Earliest wakeup instant across Politeness readiness and in-memory revisits.
+/// Wake for the next domain turn or the next newly eligible visit.
 pub(super) fn next_wake_at(
     run: &CrawlRun,
     read: &Read,
@@ -287,7 +292,7 @@ pub(super) fn next_wake_at(
     let revisit_wake = (read.continuous && !run.is_let_finish())
         .then(|| {
             state
-                .next_revisit_due_in_memory()
+                .next_revisit_due_at()
                 .map(|due_ms| due_instant(run, now_instant, due_ms))
         })
         .flatten();
@@ -334,8 +339,8 @@ pub(super) async fn next_websub_event(
 /// Brings a syndication source's next read forward to `now` when a verified
 /// `WebSub` push arrives (never replacing the read, ADR 0139, issue 1880).
 async fn bring_source_forward_on_push(run: &CrawlRun, state: &mut RunState, work_item: &str) {
-    let row = if let Some(row) = state.revisit_row(work_item).cloned() {
-        Some(row)
+    let scheduled = if let Some(entry) = state.scheduled_revisit(work_item).cloned() {
+        Some(entry)
     } else {
         let work_item_id = work_item.to_owned();
         run.state()
@@ -344,9 +349,10 @@ async fn bring_source_forward_on_push(run: &CrawlRun, state: &mut RunState, work
             .ok()
             .flatten()
     };
-    let Some(mut row) = row else {
+    let Some(mut scheduled) = scheduled else {
         return;
     };
+    let row = &mut scheduled.row;
     let now_ms = now_ms_of(run);
     if row.next_visit_at.is_none_or(|due| now_ms < due) {
         row.next_visit_at = Some(now_ms);
@@ -357,7 +363,7 @@ async fn bring_source_forward_on_push(run: &CrawlRun, state: &mut RunState, work
             .await
             .is_ok()
         {
-            state.bring_revisit_forward(row, 0);
+            state.bring_revisit_forward(scheduled, 0);
         }
     }
 }
@@ -376,13 +382,11 @@ pub(super) async fn enqueue_due_revisits(
     admission: &mut Admission,
     state: &mut RunState,
 ) -> Result<(), StateError> {
-    let due = state
-        .due_revisits(None, wall_ms(run.identity()), revisit::DUE_WINDOW_LIMIT)
-        .await?;
-    for waiting in due {
-        admission.enqueue(waiting);
-    }
-    Ok(())
+    state
+        .enqueue_due_revisits(wall_ms(run.identity()), |waiting| {
+            admission.enqueue(waiting)
+        })
+        .await
 }
 
 /// Emits [`REVISIT_DOMAIN_BEHIND`] once per domain that has due revisits

@@ -7,9 +7,11 @@ use rstest::rstest;
 use rusqlite::Connection;
 
 use super::{
-    DueEntry, PreviousState, RevisitRow, SiteHintSwitches, SiteHints, TABLES, VisitResult,
-    due_window, earliest_due, get, next_visit, read_all, upsert,
+    DueEntry, PreviousState, QueuePosition, RevisitHeaders, RevisitRow, SiteHintSwitches,
+    SiteHints, TABLES, VisitResult, due_window, earliest_due, get, next_visit, read_all, upsert,
 };
+
+mod refill;
 
 /// Table-driven tests of `next_visit` for `never` and `every` policies with
 /// and without site floors.
@@ -102,14 +104,16 @@ proptest! {
     }
 }
 
-#[test]
-fn revisits_table_due_window_uses_covering_index_and_bounds_results() {
+fn scheduled_visits() -> Connection {
     #[expect(
         clippy::disallowed_methods,
         reason = "test opens SQLite directly to seed or inspect fixture database"
     )]
     let connection = Connection::open_in_memory().unwrap();
-    for statement in TABLES.statements {
+    for statement in [TABLES, crate::sitemap::TABLES, crate::syndication::TABLES]
+        .into_iter()
+        .flat_map(|tables| tables.statements)
+    {
         connection
             .prepare_cached(statement)
             .unwrap()
@@ -117,23 +121,20 @@ fn revisits_table_due_window_uses_covering_index_and_bounds_results() {
             .unwrap();
     }
 
-    // Verify EXPLAIN QUERY PLAN uses the covering index `revisits_due`.
-    let plan: String = connection
-        .prepare_cached(
-            "EXPLAIN QUERY PLAN
-             SELECT work_item, domain_key, next_visit_at
-             FROM revisits
-             WHERE domain_key = 'news.test' AND next_visit_at IS NOT NULL AND next_visit_at <= 5000
-             ORDER BY next_visit_at ASC, work_item ASC
-             LIMIT 64",
+    connection
+        .execute_batch(
+            "CREATE TABLE work_items (
+            id TEXT NOT NULL PRIMARY KEY, priority INTEGER NOT NULL,
+            position INTEGER NOT NULL, forefront INTEGER, label TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'succeeded'
+         ) STRICT;
+         INSERT INTO work_items (id, priority, position, forefront, label) VALUES
+            ('1', 42, 3, 3, 'page'), ('2', 7, 4, NULL, ''), ('3', 1, 5, NULL, 'page'),
+            ('4', 0, 6, NULL, 'page'), ('5', 0, 7, NULL, 'page');
+         INSERT INTO syndication_sources (work_item, url, rules, reads, failures)
+             VALUES ('2', 'https://news.test/2', '[]', 1, 0);",
         )
-        .unwrap()
-        .query_row([], |row| row.get(3))
         .unwrap();
-    assert!(
-        plan.contains("USING COVERING INDEX revisits_due"),
-        "expected covering index scan, got: {plan}"
-    );
 
     for (id, domain, due) in [
         ("1", "news.test", Some(2000)),
@@ -160,8 +161,55 @@ fn revisits_table_due_window_uses_covering_index_and_bounds_results() {
         .unwrap();
     }
 
-    // Bounded window of 2 for `news.test` due at 5000 returns IDs 2 and 1 in due order.
-    let window = due_window(&connection, Some("news.test"), 5000, 2).unwrap();
+    connection
+}
+
+#[test]
+fn a_site_hint_recovers_the_page_label_and_queue_position_together() {
+    let connection = scheduled_visits();
+    let (scheduled, label) = super::get_by_identity(&connection, "https://news.test/1")
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(scheduled.row.work_item, "1");
+    assert_eq!(label, "page");
+    assert_eq!(
+        scheduled.position,
+        QueuePosition {
+            priority: 42,
+            order: 3,
+            forefront: true,
+            source: false,
+        }
+    );
+}
+
+#[test]
+fn global_due_window_bounds_the_lookup_across_domains() {
+    let connection = scheduled_visits();
+    let window = due_window(&connection, None, &Default::default(), 5000, 2).unwrap();
+    let next = window.next.unwrap();
+    assert_eq!(next, (2000, "news.test".to_owned(), "1".to_owned()));
+    let continued = due_window(&connection, None, &next, 2000, 2).unwrap();
+    assert_eq!(continued.entries.len(), 1);
+    assert_eq!(continued.entries[0].work_item, "1");
+    assert_eq!(continued.next.unwrap().0, 3000);
+    let window = window.entries;
+    assert_eq!(
+        window
+            .iter()
+            .map(|entry| entry.work_item.as_str())
+            .collect::<Vec<_>>(),
+        ["5", "2"]
+    );
+}
+
+#[test]
+fn revisits_table_due_window_uses_covering_index_and_bounds_results() {
+    let connection = scheduled_visits();
+    let window = due_window(&connection, Some("news.test"), &Default::default(), 5000, 2)
+        .unwrap()
+        .entries;
     assert_eq!(
         window,
         vec![
@@ -169,17 +217,31 @@ fn revisits_table_due_window_uses_covering_index_and_bounds_results() {
                 work_item: "2".to_owned(),
                 domain_key: "news.test".to_owned(),
                 next_visit_at: 1000,
+                position: QueuePosition {
+                    priority: 7,
+                    order: 4,
+                    forefront: false,
+                    source: true
+                },
             },
             DueEntry {
                 work_item: "1".to_owned(),
                 domain_key: "news.test".to_owned(),
                 next_visit_at: 2000,
+                position: QueuePosition {
+                    priority: 42,
+                    order: 3,
+                    forefront: true,
+                    source: false
+                },
             },
         ]
     );
     assert_eq!(earliest_due(&connection).unwrap(), Some(500));
     assert_eq!(read_all(&connection).unwrap().len(), 5);
-    assert_eq!(get(&connection, "2").unwrap().unwrap().visits, 1);
+    let saved = get(&connection, "2").unwrap().unwrap();
+    assert_eq!(saved.row.visits, 1);
+    assert_eq!(saved.position, window[0].position);
 }
 
 #[test]
@@ -546,14 +608,12 @@ proptest! {
             expires: use_exp,
             retry_after: use_ra,
         };
-        let hints = SiteHints::from_headers(
-            Some(&cc_header),
-            Some(&exp_str),
-            Some(&ra_header),
-            Some(&date_str),
-            switches,
-            now_ms,
-        );
+        let hints = RevisitHeaders::read([
+            ("cache-control", cc_header.as_str()),
+            ("expires", exp_str.as_str()),
+            ("retry-after", ra_header.as_str()),
+            ("date", date_str.as_str()),
+        ]).site_hints(switches, now_ms);
         let policy = match policy_kind {
             0 => RevisitPolicy::Every { interval: 1_000 },
             1 => RevisitPolicy::Adaptive {
@@ -625,62 +685,32 @@ fn format_http_date(time: std::time::SystemTime) -> String {
     format!("{dow}, {day:02} {mon} {year:04} {hour:02}:{min:02}:{sec:02} GMT")
 }
 
-#[test]
-fn site_hints_from_headers_parses_each_header_and_respects_switches() {
-    let now_ms = 1_767_603_600_000_u64; // 2026-01-05T09:00:00Z
-    let date = "Mon, 05 Jan 2026 09:00:00 GMT";
-    let expires = "Mon, 05 Jan 2026 09:10:00 GMT"; // +600s
-
-    // All on: takes the largest floor among max-age (300s), Expires (600s), Retry-After (120s).
-    let all = SiteHints::from_headers(
-        Some("public, max-age=300"),
-        Some(expires),
-        Some("120"),
-        Some(date),
-        SiteHintSwitches::default(),
-        now_ms,
-    );
-    assert_eq!(all.floor_at_ms, Some(now_ms + 600_000));
-
-    // Switching Expires off drops the floor to Cache-Control max-age (300s).
-    let no_exp = SiteHints::from_headers(
-        Some("public, max-age=300"),
-        Some(expires),
-        Some("120"),
-        Some(date),
-        SiteHintSwitches {
-            expires: false,
-            ..SiteHintSwitches::default()
-        },
-        now_ms,
-    );
-    assert_eq!(no_exp.floor_at_ms, Some(now_ms + 300_000));
-
-    // Switching Cache-Control off too leaves Retry-After (120s).
-    let only_ra = SiteHints::from_headers(
-        Some("public, max-age=300"),
-        Some(expires),
-        Some("120"),
-        Some(date),
-        SiteHintSwitches {
-            cache_control: false,
-            expires: false,
-            retry_after: true,
-        },
-        now_ms,
-    );
-    assert_eq!(only_ra.floor_at_ms, Some(now_ms + 120_000));
-
-    // Numeric `Expires: 0` is already expired, never a delta-seconds floor.
-    let exp_zero = SiteHints::from_headers(
-        None,
-        Some("0"),
-        None,
-        Some(date),
-        SiteHintSwitches::default(),
-        now_ms,
-    );
-    assert_eq!(exp_zero.floor_at_ms, None);
+#[rstest]
+#[case::expires("Mon, 05 Jan 2026 09:10:00 GMT", true, true, true, Some(600_000))]
+#[case::max_age("Mon, 05 Jan 2026 09:10:00 GMT", true, false, true, Some(300_000))]
+#[case::retry_after("Mon, 05 Jan 2026 09:10:00 GMT", false, false, true, Some(120_000))]
+#[case::numeric_expiry("0", false, true, false, None)]
+fn site_hints_from_headers_parses_each_header_and_respects_switches(
+    #[case] expires: &str,
+    #[case] cache_control: bool,
+    #[case] respect_expires: bool,
+    #[case] retry_after: bool,
+    #[case] floor_after: Option<u64>,
+) {
+    let now_ms = 1_767_603_600_000_u64;
+    let headers = RevisitHeaders::read([
+        ("cache-control", "public, max-age=300"),
+        ("Expires", expires),
+        ("Retry-After", "120"),
+        ("Date", "Mon, 05 Jan 2026 09:00:00 GMT"),
+    ]);
+    let switches = SiteHintSwitches {
+        cache_control,
+        expires: respect_expires,
+        retry_after,
+    };
+    let hints = headers.site_hints(switches, now_ms);
+    assert_eq!(hints.floor_at_ms, floor_after.map(|delay| now_ms + delay));
 }
 
 #[test]

@@ -38,6 +38,7 @@ use rusqlite::{Connection, OptionalExtension as _};
 use super::CompletenessReason;
 use crate::mask::{Mask, Masks, Scope};
 use crate::run_state::{RunState, RunStateError, Syncing};
+use crate::sqlite_store::{has_column, has_table};
 
 /// The Usage kind of Paid fetches, which only Foxhound charges (ADR 0045),
 /// named here since every Run's report carries them (ADR 0101).
@@ -549,39 +550,23 @@ pub fn read_usage_from_connection(
         limits,
         ..RunUsage::default()
     };
-    if has_sqlite_table(connection, "run")? && has_run_column(connection, "uncapped")? {
+    if has_table(connection, "run")? && has_column(connection, "run", "uncapped")? {
         usage.uncapped = connection
             .prepare_cached("SELECT uncapped FROM run")
             .and_then(|mut cached| cached.query_row([], |row| row.get(0)))
             .optional()?
             .unwrap_or(false);
     }
-    if has_sqlite_table(connection, "usage_parts")? {
+    if has_table(connection, "usage_parts")? {
         usage.proxy_bytes_by_kind = proxy_bytes_by_kind(connection)?;
         usage.plugins = plugins(connection)?;
         usage.plugin_units = plugin_units(connection)?;
         usage.plugin_streams = plugin_streams(connection)?;
     }
-    if has_sqlite_table(connection, "usage_totals")? {
+    if has_table(connection, "usage_totals")? {
         read_usage_totals(connection, &mut usage)?;
     }
     Ok(usage)
-}
-
-fn has_sqlite_table(connection: &Connection, table: &str) -> rusqlite::Result<bool> {
-    Ok(connection
-        .prepare_cached("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1")?
-        .query_row([table], |row| row.get::<_, i64>(0))
-        .optional()?
-        .is_some())
-}
-
-fn has_run_column(connection: &Connection, column: &str) -> rusqlite::Result<bool> {
-    Ok(connection
-        .prepare_cached("SELECT 1 FROM pragma_table_info('run') WHERE name = ?1 LIMIT 1")?
-        .query_row([column], |row| row.get::<_, i64>(0))
-        .optional()?
-        .is_some())
 }
 
 fn read_usage_totals(connection: &Connection, usage: &mut RunUsage) -> rusqlite::Result<()> {

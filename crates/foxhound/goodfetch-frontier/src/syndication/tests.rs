@@ -374,10 +374,11 @@ fn parses_ttl_sy_update_period_and_entry_dates_across_formats() {
     assert_eq!(doc.ttl_minutes, Some(45));
     assert_eq!(doc.sy_update_period, Some(SyUpdatePeriod::Hourly));
     assert_eq!(doc.sy_update_frequency, Some(1));
-    assert_eq!(doc.floor_duration_ms(true, false), Some(45 * 60_000));
-    assert_eq!(doc.floor_duration_ms(false, true), Some(60 * 60_000));
-    assert_eq!(doc.floor_duration_ms(true, true), Some(60 * 60_000));
-    assert_eq!(doc.floor_duration_ms(false, false), None);
+    let hints = doc.refresh_hints();
+    assert_eq!(hints.floor_duration_ms(true, false), Some(45 * 60_000));
+    assert_eq!(hints.floor_duration_ms(false, true), Some(60 * 60_000));
+    assert_eq!(hints.floor_duration_ms(true, true), Some(60 * 60_000));
+    assert_eq!(hints.floor_duration_ms(false, false), None);
     let expected_ts = parse_feed_date("2026-11-02T12:30:00Z").expect("iso");
     assert_eq!(doc.entries[0].updated_at, Some(expected_ts));
     assert_eq!(
@@ -398,6 +399,75 @@ fn parses_ttl_sy_update_period_and_entry_dates_across_formats() {
 </feed>"#;
     let atom_doc = parse(atom.as_bytes()).expect("atom with dates");
     assert_eq!(atom_doc.entries[0].updated_at, Some(expected_ts));
+}
+
+fn admitted_feed() -> (Connection, Invariants, Policy, String) {
+    let (connection, invariants, policy) = test_db();
+    let seed = SyndicationSeed {
+        syndication: "http://shop.test/updates.xml".to_owned(),
+        rules: vec![SitemapRule {
+            pattern: "**".into(),
+            label: "article".to_owned(),
+        }],
+    };
+    let Enqueued::Added { id, .. } = admit_seed(&connection, &invariants, &policy, &seed, |_| {
+        Ok("feed".to_owned())
+    })
+    .unwrap() else {
+        panic!("feed must be admitted");
+    };
+    (connection, invariants, policy, id)
+}
+
+#[rstest::rstest]
+#[case::ordinary("https://hub.example/subscribe", Some("https://hub.example/subscribe"))]
+#[case::user_info("https://name:example@hub.example/subscribe", None)]
+fn revalidation_only_recovers_a_hub_address_without_credentials(
+    #[case] address: &str,
+    #[case] expected: Option<&str>,
+) {
+    let (connection, _, _, id) = admitted_feed();
+    let hub = url::Url::parse(address).unwrap();
+    let poll = super::record_unchanged_read(&connection, &id).unwrap();
+    poll.record_poll(&connection, &id, Some(60_000), Some(&hub))
+        .unwrap();
+
+    let resumed = super::record_unchanged_read(&connection, &id).unwrap();
+
+    assert_eq!(resumed.previous_hub.as_deref(), expected);
+    assert_eq!(resumed.policy_interval_ms, Some(60_000));
+}
+
+#[test]
+fn a_replacement_feed_can_remove_both_polling_floors() {
+    let (connection, invariants, policy, id) = admitted_feed();
+    let work = CountedWork::default();
+    let replace = |document: &FeedDocument| {
+        read(
+            &connection,
+            &invariants,
+            &policy,
+            &id,
+            ReadInput {
+                document,
+                options: ReadOptions::default(),
+            },
+            &work,
+            |_, _| panic!("the channel is empty"),
+        )
+        .unwrap()
+    };
+    let first = replace(&FeedDocument {
+        ttl_minutes: Some(120),
+        sy_update_period: Some(SyUpdatePeriod::Hourly),
+        ..FeedDocument::default()
+    });
+    assert_eq!(first.hints.floor_duration_ms(true, true), Some(7_200_000));
+
+    let _replacement = replace(&FeedDocument::default());
+    let unchanged = super::record_unchanged_read(&connection, &id).unwrap();
+
+    assert_eq!(unchanged.hints.floor_duration_ms(true, true), None);
 }
 
 #[test]

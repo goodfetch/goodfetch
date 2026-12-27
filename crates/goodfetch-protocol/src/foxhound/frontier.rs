@@ -29,7 +29,6 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 
-use schemars::generate::SchemaSettings;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -679,18 +678,7 @@ impl crate::catalog::SettingJson for LinkPattern {
 pub const LINK_PATTERN_SHAPE: ValueShape = ValueShape {
     name: "LinkPattern",
     check: |value| LinkPattern::read(value).map(drop),
-    schema: || {
-        let schema = SchemaSettings::draft2020_12()
-            .with(|settings| settings.inline_subschemas = true)
-            .into_generator()
-            .into_root_schema_for::<LinkPattern>();
-        let mut schema = serde_json::to_value(schema).expect("invariant: a JSON Schema is JSON");
-        if let Some(object) = schema.as_object_mut() {
-            object.remove("$schema");
-            object.remove("title");
-        }
-        schema
-    },
+    schema: ValueShape::inline_schema::<LinkPattern>,
     examples: || {
         vec![
             json!("**/products/**"),

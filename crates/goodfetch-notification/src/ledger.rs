@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use goodfetch_engine::entropy::RunEntropy;
 use goodfetch_engine::run_state::{RunState, RunStateError, RunStateTables, run_row};
 use goodfetch_engine::runs::{RunReader, Runs};
+use goodfetch_engine::sqlite_store::has_table;
 use goodfetch_protocol::run::RunId;
 use rusqlite::{Connection, OptionalExtension as _, params};
 
@@ -68,14 +69,8 @@ impl SinkOwner {
         state: &RunState,
         entropy: &RunEntropy,
     ) -> Result<Option<Self>, RunStateError> {
-        let available: bool = state
-            .read(|db| {
-                db.prepare_cached(
-                    "SELECT EXISTS (SELECT 1 FROM sqlite_schema
-                                    WHERE type = 'table' AND name = 'notification_deliveries')",
-                )?
-                .query_row([], |row| row.get(0))
-            })
+        let available = state
+            .read(|db| has_table(db, "notification_deliveries"))
             .await?;
         if !available {
             return Ok(None);

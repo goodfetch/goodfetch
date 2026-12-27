@@ -199,7 +199,7 @@ use crate::run_state::{
 };
 use crate::run_trace::{self, CallLog, RawCallLine, RunTrace};
 use crate::secrets::{Purpose, RunSecrets, SecretError, Secrets};
-use crate::settings::{Resolved, RunSettings, get_or_default};
+use crate::settings::{Resolved, ResumeSettings, RunSettings, get_or_default};
 use crate::tasks::{OwnerKind, TaskOwner};
 use crate::trace::{self, Link, RawCallMeta, RawMark};
 use crate::transition;
@@ -1098,10 +1098,52 @@ impl Unlocked {
     }
 }
 
-/// A resumed Run's data key, unwrapped, with the wrapped key its file held.
-struct Unwrapped {
-    stored: StoredKey,
-    key: RunKey,
+/// The same read supplies the settings, recording and wrapped key. Live
+/// state allows a product-aware settings check, never a new writer.
+enum ResumeRead {
+    Live {
+        inputs: String,
+        fixed_settings: String,
+    },
+    Stored(Box<checkpoint::Held>),
+}
+
+impl ResumeRead {
+    fn decode(self) -> Option<RecordedResume> {
+        let (inputs, fixed_settings) = match &self {
+            Self::Live {
+                inputs,
+                fixed_settings,
+            } => (inputs, fixed_settings),
+            Self::Stored(held) => (&held.inputs, &held.fixed_settings),
+        };
+        let (recipe, recording) = parse_recorded_inputs(inputs)?;
+        let fixed = FixedSettings::read(fixed_settings)?;
+        Some(RecordedResume {
+            settings: ResumeSettings { recipe, fixed },
+            recording,
+            source: self,
+            ready: Ok(()),
+        })
+    }
+}
+
+/// The Run state selected before checking its fixed settings and recording.
+pub struct RecordedResume {
+    /// Settings to resolve under the caller's authority.
+    pub(crate) settings: ResumeSettings,
+    /// The Response recording to verify against those effective settings.
+    pub(crate) recording: Option<Value>,
+    /// An omitted Mask replacement matters only to a new writer.
+    pub(crate) ready: Result<(), CallError>,
+    source: ResumeRead,
+}
+
+impl RecordedResume {
+    /// The start's saved Response recording for the strict replay check.
+    pub fn recording(&self) -> Option<&Value> {
+        self.recording.as_ref()
+    }
 }
 
 /// Why a Run has no data key.
@@ -1689,7 +1731,8 @@ struct ResumeRequest {
     resume: Resume,
     link: Link,
     unlocked: Unlocked,
-    stored: Option<StoredKey>,
+    source: ResumeRead,
+    ready: Result<(), CallError>,
 }
 
 enum Command {
@@ -1750,10 +1793,10 @@ enum Command {
         ClientConnection,
         oneshot::Sender<Result<Resumed, RunError>>,
     ),
-    StoredKey(
+    ReadResume(
         RunId,
         Option<PathBuf>,
-        oneshot::Sender<Result<Option<StoredKey>, RunError>>,
+        oneshot::Sender<Result<ResumeRead, RunError>>,
     ),
     Machine(oneshot::Sender<Result<String, RunError>>),
     GenerateId(oneshot::Sender<RunId>),
@@ -1946,7 +1989,7 @@ impl Command {
             | Self::Live(run_id, _)
             | Self::Checkpoint(run_id, ..)
             | Self::Stop(run_id, ..)
-            | Self::StoredKey(run_id, ..)
+            | Self::ReadResume(run_id, ..)
             | Self::SafeStop(run_id, ..)
             | Self::Reader(run_id, _)
             | Self::Progress(run_id, _)
@@ -2093,8 +2136,6 @@ pub struct Runs {
     /// lock-free on the E1 JSON-RPC dispatch path so non-Recipe traffic pays
     /// a single atomic load.
     collie_recipes: Arc<crate::sync::AtomicU64>,
-    /// The SQLite VFS run files open through (for read-only pre-resume probes).
-    vfs: Option<String>,
     /// The per-user Politeness file/store shared across Runs and read-only operations.
     politeness: Arc<SharedPoliteness>,
     /// Becomes `true` once the registry finishes its startup writes
@@ -2600,7 +2641,6 @@ impl Runs {
             registry: Arc::new(owner.part("Run registry")),
             live,
             collie_recipes: Arc::clone(&collie_recipes),
-            vfs: setup.run_state.vfs.clone(),
             politeness: Arc::clone(&politeness),
             startup_done,
         };
@@ -2932,6 +2972,18 @@ impl Runs {
             .await
             .map_err(|_| RunError::Stopped)?;
         answered.await.map_err(|_| RunError::Stopped)?
+    }
+
+    /// Checks that no rotating credential listed in
+    /// `secrets.resolve_each_use` uses a local-only provider (`keychain:` or
+    /// `secretfile:`) when this engine belongs to a Daemon group (ADR 0055).
+    ///
+    /// # Errors
+    ///
+    /// [`SecretError::ProviderNotShared`] naming the first local-only
+    /// rotating reference and a shared Secret provider as the fix.
+    pub fn check_rotating_providers(&self, settings: &Resolved) -> Result<(), SecretError> {
+        self.secrets.check_rotating_providers(settings)
     }
 
     /// Begins a Run, or returns the one its Run ID names. A new Run's span
@@ -3545,6 +3597,24 @@ impl Runs {
     ///
     /// Dropping the future after the resume was sent still resumes the Run.
     pub async fn resume(&self, resume: Resume) -> Result<Resumed, RunError> {
+        self.resume_checked(resume, None).await
+    }
+
+    /// As [`Self::resume`], using the same state that supplied the settings
+    /// and recording when the caller has already checked them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::resume`], including `Unavailable` if that state changed.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future after the resume was sent still resumes the Run.
+    pub(crate) async fn resume_checked(
+        &self,
+        resume: Resume,
+        recorded: Option<RecordedResume>,
+    ) -> Result<Resumed, RunError> {
         // With `security.audit_chain` off, the resumed Run's entries, from
         // its key's use on, are written unchained (ADR 0016); a resume
         // that takes no epoch chains them again.
@@ -3555,7 +3625,7 @@ impl Runs {
             .unwrap_or_default();
         let (audit, run_id) = (self.engine.audit().clone(), resume.run_id.clone());
         let newly_unchained = switched.unchains() && audit.unchain(run_id.clone());
-        let resumed = self.resume_unchained(resume).await;
+        let resumed = self.resume_unchained(resume, recorded).await;
         match &resumed {
             // Each control it switches off that its report did not list
             // yet is reported as a start's are (ADR 0016).
@@ -3580,7 +3650,11 @@ impl Runs {
     }
 
     /// [`Runs::resume`] once its entries' chaining is set.
-    async fn resume_unchained(&self, mut resume: Resume) -> Result<Resumed, RunError> {
+    async fn resume_unchained(
+        &self,
+        mut resume: Resume,
+        recorded: Option<RecordedResume>,
+    ) -> Result<Resumed, RunError> {
         let secrets = run_secrets(&self.secrets, resume.settings.as_ref());
         secrets
             .check_rotating_providers()
@@ -3618,7 +3692,7 @@ impl Runs {
                 }
             }
         }
-        let result = self.resume_staged(resume, secrets).await;
+        let result = self.resume_staged(resume, secrets, recorded).await;
         if let Some(staged) = staged_checkpoint {
             staged.remove(&self.engine.blocking_threads()).await;
         }
@@ -3632,11 +3706,24 @@ impl Runs {
         &self,
         resume: Resume,
         secrets: RunSecrets,
+        recorded: Option<RecordedResume>,
     ) -> Result<Resumed, RunError> {
-        let unwrapped = self.unwrapped_key(&resume, &secrets).await?;
-        let (stored, key) = match unwrapped {
-            Some(Unwrapped { stored, key }) => (Some(stored), Some(key)),
-            None => (None, None),
+        let RecordedResume { source, ready, .. } = match recorded {
+            Some(recorded) => recorded,
+            None => {
+                self.recorded_for_resume(
+                    &resume.run_id,
+                    resume.checkpoint.as_ref().map(|from| from.path.as_path()),
+                )
+                .await?
+            }
+        };
+        let key = match &source {
+            ResumeRead::Stored(held) => {
+                self.unwrapped_key(&resume, &secrets, held.key.as_ref())
+                    .await?
+            }
+            ResumeRead::Live { .. } => None,
         };
         let settings = resume.settings.clone();
         let (answer, answered) = oneshot::channel();
@@ -3646,7 +3733,8 @@ impl Runs {
                     resume,
                     link: Link::to_current(),
                     unlocked: Unlocked { secrets, key },
-                    stored,
+                    source,
+                    ready,
                 }),
                 ClientConnection {
                     connection: self.connection,
@@ -3680,17 +3768,8 @@ impl Runs {
         &self,
         resume: &Resume,
         secrets: &RunSecrets,
-    ) -> Result<Option<Unwrapped>, RunError> {
-        let (answer, answered) = oneshot::channel();
-        self.commands
-            .send(Command::StoredKey(
-                resume.run_id.clone(),
-                resume.checkpoint.as_ref().map(|from| from.path.clone()),
-                answer,
-            ))
-            .await
-            .map_err(|_| RunError::Stopped)?;
-        let stored = answered.await.map_err(|_| RunError::Stopped)??;
+        stored: Option<&StoredKey>,
+    ) -> Result<Option<RunKey>, RunError> {
         let Some(stored) = stored else {
             return Ok(None);
         };
@@ -3717,7 +3796,7 @@ impl Runs {
                 wrapped_by: stored.key_reference.clone(),
             }
         })?;
-        Ok(Some(Unwrapped { stored, key }))
+        Ok(Some(key))
     }
 
     /// The identity of the machine this engine's Goodfetch home is on,
@@ -4695,70 +4774,69 @@ impl Runs {
             })
     }
 
-    /// Reads the raw persisted `run.inputs` JSON string for `run_id` from a
-    /// local `checkpoint` (using `None` VFS) or from the Run's `run.sqlite`
-    /// (with `self.vfs`).
-    async fn read_recorded_inputs(
+    /// The fixed settings, Recipe identity and Response recording to check
+    /// before reopening the Run, all from the same Run file or Checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` for a missing Run, `Format` for an unsupported version,
+    /// `Unavailable` for unreadable state or a different Run.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future loses only the answer.
+    pub(crate) async fn recorded_for_resume(
         &self,
         run_id: &RunId,
         checkpoint: Option<&Path>,
-    ) -> Option<String> {
-        let (file, vfs) = match checkpoint {
-            Some(path) => match path
-                .to_str()
-                .map(crate::checkpoint_storage::Location::parse)
-            {
-                Some(Ok(crate::checkpoint_storage::Location::Object(_)) | Err(_)) => return None,
-                Some(Ok(crate::checkpoint_storage::Location::Local(_))) | None => {
-                    (path.to_path_buf(), None)
-                }
-            },
-            None => (
-                self.folder(run_id.clone()).await.ok()?.join(RUN_FILE),
-                self.vfs.clone(),
-            ),
-        };
-        let recorded = self
-            .engine
-            .owner()
-            .blocking(move || folder::read_recorded(&file, vfs.as_deref()))
+    ) -> Result<RecordedResume, RunError> {
+        let (answer, answered) = oneshot::channel();
+        self.commands
+            .send(Command::ReadResume(
+                run_id.clone(),
+                checkpoint.map(Path::to_owned),
+                answer,
+            ))
             .await
-            .ok()??;
-        Some(recorded.inputs)
+            .map_err(|_| RunError::Stopped)?;
+        let source = answered.await.map_err(|_| RunError::Stopped)??;
+        let Some(recorded) = source.decode() else {
+            return Err(RunError::Unavailable {
+                run_id: run_id.clone(),
+                folder: self.folder(run_id.clone()).await?,
+                error: "the Run's start inputs or fixed settings are malformed".to_owned(),
+            });
+        };
+        Ok(recorded)
     }
 
-    /// Reads the persisted [`crate::settings::RunRecipe`] recorded in
-    /// `run.inputs` for `run_id` (from `checkpoint` when a local or staged
-    /// path is given, using `None` VFS, otherwise from the Run's `run.sqlite`
-    /// with `self.vfs`), if any (ADR 0096).
+    /// Read the state available locally to check a start's recording
+    /// (#4868). A remote Checkpoint has yet to be staged. When checking
+    /// the local Run before staging, it may not exist on this machine.
+    ///
+    /// # Errors
+    ///
+    /// A failed read or an unsupported Checkpoint cannot rule out strict replay.
     ///
     /// # Cancel safety
     ///
     /// Dropping the future loses only the answer.
-    pub(crate) async fn recorded_recipe(
+    pub async fn recorded_start(
         &self,
         run_id: &RunId,
         checkpoint: Option<&Path>,
-    ) -> Option<crate::settings::RunRecipe> {
-        let inputs = self.read_recorded_inputs(run_id, checkpoint).await?;
-        parse_recorded_recipe(&inputs)
-    }
-
-    /// Reads the persisted `StartInput::Recording` JSON value recorded in
-    /// `run.inputs` for `run_id` (from `checkpoint` when a local path is given,
-    /// otherwise from the Run's `run.sqlite`), if any (#4868).
-    ///
-    /// # Cancel safety
-    ///
-    /// Dropping the future loses only the answer.
-    pub async fn recorded_recording(
-        &self,
-        run_id: &RunId,
-        checkpoint: Option<&Path>,
-    ) -> Option<Value> {
-        let inputs = self.read_recorded_inputs(run_id, checkpoint).await?;
-        let mut parsed = serde_json::from_str::<BTreeMap<StartInput, Value>>(&inputs).ok()?;
-        parsed.remove(&StartInput::Recording)
+    ) -> Result<Option<RecordedResume>, RunError> {
+        if checkpoint
+            .and_then(Path::to_str)
+            .is_some_and(is_remote_checkpoint)
+        {
+            return Ok(None);
+        }
+        match self.recorded_for_resume(run_id, checkpoint).await {
+            Ok(recorded) => Ok(Some(recorded)),
+            Err(RunError::NotFound(_)) if checkpoint.is_none() => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -4771,21 +4849,29 @@ pub(crate) fn is_remote_checkpoint(raw: &str) -> bool {
     )
 }
 
-/// Parses a persisted [`crate::settings::RunRecipe`] from canonical `run.inputs` JSON.
-fn parse_recorded_recipe(inputs_json: &str) -> Option<crate::settings::RunRecipe> {
-    let inputs = serde_json::from_str::<BTreeMap<StartInput, Value>>(inputs_json).ok()?;
-    let value = inputs.get(&StartInput::Recipe)?;
-    serde_json::from_value(value.clone()).ok()
+/// The Recipe identity and Response recording kept in canonical `run.inputs`.
+fn parse_recorded_inputs(
+    inputs_json: &str,
+) -> Option<(Option<crate::settings::RunRecipe>, Option<Value>)> {
+    let mut inputs = serde_json::from_str::<BTreeMap<StartInput, Value>>(inputs_json).ok()?;
+    let recipe = inputs
+        .remove(&StartInput::Recipe)
+        .map(serde_json::from_value)
+        .transpose()
+        .ok()?;
+    let recording = inputs.remove(&StartInput::Recording);
+    // Strict recordings include pinned digests. Their verifier checks
+    // those extra fields and gives the recording-specific refusal.
+    if let Some(value) = &recording
+        && !is_strict_replay(Some(value))
+    {
+        serde_json::from_value::<goodfetch_protocol::run::Recording>(value.clone()).ok()?;
+    }
+    Some((recipe, recording))
 }
 
-/// Whether canonical `run.inputs` JSON carries a `strict_replay` Response
-/// recording (`recording.mode == "strict_replay"`, #4868).
-fn parse_strict_replay(inputs_json: &str) -> bool {
-    let Ok(inputs) = serde_json::from_str::<BTreeMap<StartInput, Value>>(inputs_json) else {
-        return false;
-    };
-    inputs
-        .get(&StartInput::Recording)
+fn is_strict_replay(recording: Option<&Value>) -> bool {
+    recording
         .and_then(|value| value.get("mode"))
         .and_then(Value::as_str)
         == Some("strict_replay")
@@ -5583,8 +5669,8 @@ impl Registry {
                 self.reply(&run_id, stopped, answer);
             }
             Command::GenerateId(answer) => _ = answer.send(self.generated_id()),
-            Command::StoredKey(run_id, checkpoint, answer) => {
-                self.stored_key(run_id, checkpoint, answer);
+            Command::ReadResume(run_id, checkpoint, answer) => {
+                self.read_resume(run_id, checkpoint, answer);
             }
             Command::Resume(request, client, answer) => {
                 self.resume(request, client, answer);
@@ -6491,7 +6577,7 @@ impl Registry {
             | Command::SafeStop(run_id, ..)
             | Command::Stop(run_id, ..)
             | Command::Checkpoint(run_id, ..)
-            | Command::StoredKey(run_id, ..)
+            | Command::ReadResume(run_id, ..)
             | Command::Reader(run_id, _)
             | Command::Progress(run_id, _)
             | Command::ReportSnapshot(run_id, _)
@@ -6525,7 +6611,7 @@ impl Registry {
                 _ = answer.send(Err(refused()));
             }
             Command::Checkpoint(_, _, answer) => _ = answer.send(Err(refused())),
-            Command::StoredKey(_, _, answer) => _ = answer.send(Err(refused())),
+            Command::ReadResume(_, _, answer) => _ = answer.send(Err(refused())),
             Command::Reader(_, answer) => _ = answer.send(Err(refused())),
             Command::Progress(_, answer) => _ = answer.send(Err(refused())),
             Command::ReportSnapshot(_, answer) => _ = answer.send(Err(refused())),
@@ -7776,23 +7862,40 @@ impl Registry {
         }
     }
 
-    /// Answers `answer` the wrapped data key of the Run `run_id` that this
-    /// engine does not run, in the Checkpoint `checkpoint` or else its run
-    /// file here, read beside the loop.
-    fn stored_key(
+    /// The registry supplies live inputs without reading through an active
+    /// writer. Only a verified Run file or Checkpoint can supply a new writer.
+    fn read_resume(
         &mut self,
         run_id: RunId,
         checkpoint: Option<PathBuf>,
-        answer: oneshot::Sender<Result<Option<StoredKey>, RunError>>,
+        answer: oneshot::Sender<Result<ResumeRead, RunError>>,
     ) {
-        if self.live.contains_key(&run_id) {
-            let _ = answer.send(Ok(None));
+        let live = self.live.get(&run_id);
+        if checkpoint.is_none()
+            && let Some(live) = live
+        {
+            let _ = answer.send(Ok(ResumeRead::Live {
+                inputs: live.inputs.clone(),
+                fixed_settings: live.fixed_settings.clone(),
+            }));
             return;
         }
+        let in_use = live.is_some();
         let disk = self.disk_of(&run_id);
         self.beside(Some(run_id), async move {
             let held = disk.held(checkpoint.as_deref()).await;
-            let _ = answer.send(held.map(|held| held.key));
+            // Validate an explicit Checkpoint even when the ID is live,
+            // but never resolve its key for a writer we cannot open.
+            let _ = answer.send(held.map(|held| {
+                if in_use {
+                    ResumeRead::Live {
+                        inputs: held.inputs,
+                        fixed_settings: held.fixed_settings,
+                    }
+                } else {
+                    ResumeRead::Stored(Box::new(held))
+                }
+            }));
         });
     }
 
@@ -7806,14 +7909,28 @@ impl Registry {
     ) -> Option<Result<Resumed, RunError>> {
         let live = self.live.get(run_id)?;
         Some(
-            fixed
-                .unchanged(run_id, &live.fixed_settings, Compared::Given)
+            self.check_resume_settings(run_id, fixed, &live.fixed_settings)
                 .map(|()| Resumed::Live {
                     run_id: run_id.clone(),
                     folder: self.folder(run_id),
-                })
-                .map_err(RunError::FixedSetting),
+                }),
         )
+    }
+
+    fn check_resume_settings(
+        &self,
+        run_id: &RunId,
+        fixed: &FixedSettings,
+        kept: &str,
+    ) -> Result<(), RunError> {
+        let began = FixedSettings::read(kept).ok_or_else(|| RunError::Unavailable {
+            run_id: run_id.clone(),
+            folder: self.folder(run_id),
+            error: "the Run's fixed settings are malformed".to_owned(),
+        })?;
+        fixed
+            .unchanged(run_id, &began, Compared::Given)
+            .map_err(RunError::FixedSetting)
     }
 
     /// Records that the live Run `run_id` needs `product` now: in the loop,
@@ -7980,7 +8097,8 @@ impl Registry {
             resume,
             link,
             unlocked,
-            stored,
+            source,
+            ready,
         } = *request;
         // Fixed keys the resume gives keep their values, in any state (ADR 0102).
         let fixed = FixedSettings::of(resume.settings.as_ref(), &self.setup.masks);
@@ -7989,13 +8107,23 @@ impl Registry {
             return;
         }
         let run_id = resume.run_id.clone();
+        let ResumeRead::Stored(expected) = source else {
+            // The live writer finished between preflight and this decision.
+            let _ = answer.send(Err(RunError::InUse {
+                folder: self.folder(&run_id),
+                run_id,
+            }));
+            return;
+        };
         let essential = vec![
             self.run_state_of(&self.folder(&run_id)),
             self.setup.engine.home().root().to_owned(),
         ];
         let opening = self.opening(&run_id, client, essential, resume.settings.as_ref());
         self.beside(Some(run_id), async move {
-            let resumed = opening.resume(resume, fixed, unlocked, stored).await;
+            let resumed = opening
+                .resume(resume, fixed, unlocked, *expected, ready)
+                .await;
             if let Ok(Resumed::New { run, .. }) = &resumed {
                 link.add_to(run.identity.span());
             }
@@ -8040,9 +8168,15 @@ impl Registry {
         }
         // A start declares the whole Run again: every key fixed for
         // its life keeps the value it began with (ADRs 0102 and 0120).
+        let began =
+            FixedSettings::read(&found.fixed_settings).ok_or_else(|| StartError::Unavailable {
+                run_id: run_id.clone(),
+                folder: self.folder(run_id),
+                error: "the Run's fixed settings are malformed".to_owned(),
+            })?;
         declared
             .fixed
-            .unchanged(run_id, &found.fixed_settings, Compared::Every)
+            .unchanged(run_id, &began, Compared::Every)
             .map_err(StartError::FixedSetting)?;
         if let Err(refused) = lifecycle::apply(found.lifecycle, RunEvent::Start) {
             let folder = self.folder(run_id);
@@ -8106,7 +8240,7 @@ impl Registry {
                 filesystem,
             })));
         }
-        fixed.unchanged(run_id, &held.fixed_settings, Compared::Given)?;
+        self.check_resume_settings(run_id, fixed, &held.fixed_settings)?;
         match lifecycle::apply(held.lifecycle, event) {
             Ok(Next::To(next)) => Ok(Some(next)),
             Ok(Next::Unchanged) => Ok(None),
@@ -8174,8 +8308,8 @@ impl Registry {
             detached,
             ..
         } = activation;
-        let recipe = parse_recorded_recipe(&inputs);
-        let strict_replay = parse_strict_replay(&inputs);
+        let (recipe, recording) = parse_recorded_inputs(&inputs).unwrap_or_default();
+        let strict_replay = is_strict_replay(recording.as_ref());
         let (run, let_finish) = self.new_run(NewRunArgs {
             run_id: &run_id,
             kind,
@@ -8716,8 +8850,8 @@ impl opening::OpeningHost for Decisions {
                 checkpoint_interval,
             } = activation;
             let (id, kind, tags) = (run_id.clone(), recorded.kind, recorded.tags.clone());
-            let recipe = parse_recorded_recipe(&recorded.inputs);
-            let strict_replay = parse_strict_replay(&recorded.inputs);
+            let (recipe, recording) = parse_recorded_inputs(&recorded.inputs).unwrap_or_default();
+            let strict_replay = is_strict_replay(recording.as_ref());
             let (run, let_finish, disk_owner) = self
                 .ask(|answer| Decision::NewResumedRun {
                     params: Box::new(NewResumedRun {

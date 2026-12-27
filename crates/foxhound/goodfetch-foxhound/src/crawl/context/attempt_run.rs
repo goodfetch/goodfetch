@@ -11,7 +11,7 @@ use goodfetch_protocol::foxhound::frontier::SeedAttempt;
 use goodfetch_protocol::key_value_store::KeyValueStoreAttempt;
 use goodfetch_protocol::run::RunId;
 
-use crate::crawl::records::{Reach, ReadRecords, ReadRejectedRecords};
+use crate::crawl::records::{Reach, ReadRecords, ReadRejectedRecords, RunReads};
 use crate::crawl::seeds::{AddSeed, AddSeeds};
 use crate::crawl::{CrawlId, Dataset, Seed};
 
@@ -33,6 +33,10 @@ pub struct AttemptRun {
 }
 
 impl AttemptRun {
+    fn reads(&self) -> RunReads {
+        RunReads::new(&self.connection, self.id(), Reach::Committed)
+    }
+
     /// `run` bound to the attempt `params` names, read on `connection`.
     pub(super) fn new(
         run: &Run,
@@ -104,6 +108,24 @@ impl AttemptRun {
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
+    /// ```no_run
+    /// use goodfetch_foxhound::{AttemptRun, Dataset, Error};
+    ///
+    /// async fn has_title(
+    ///     run: &AttemptRun,
+    ///     titles: &Dataset<String>,
+    ///     title: &str,
+    /// ) -> Result<bool, Error> {
+    ///     let mut records = run.records(titles);
+    ///     while let Some(record) = records.next().await {
+    ///         if record?.value == title {
+    ///             return Ok(true);
+    ///         }
+    ///     }
+    ///     Ok(false)
+    /// }
+    /// ```
+    ///
     /// # Errors
     ///
     /// An item fails as [`CrawlRun::records`](crate::CrawlRun::records)'s
@@ -113,12 +135,7 @@ impl AttemptRun {
     ///
     /// Dropping the stream cancels the read, and leaves the Run as it is.
     pub fn records<I>(&self, dataset: &Dataset<I>) -> ReadRecords<I> {
-        ReadRecords::new(
-            self.connection.clone(),
-            self.run_id.clone(),
-            &dataset.name,
-            Reach::Committed,
-        )
+        self.reads().records(dataset)
     }
 
     /// Reads the entries of `dataset`'s rejection table committed when the
@@ -129,6 +146,18 @@ impl AttemptRun {
     /// the last.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// ```no_run
+    /// use goodfetch_foxhound::{AttemptRun, Dataset, Error};
+    ///
+    /// async fn first_rejection(
+    ///     run: &AttemptRun,
+    ///     titles: &Dataset<String>,
+    /// ) -> Result<Option<String>, Error> {
+    ///     let mut rejected = run.rejected_records(titles);
+    ///     Ok(rejected.next().await.transpose()?.map(|entry| entry.reason))
+    /// }
+    /// ```
     ///
     /// # Errors
     ///
@@ -141,12 +170,7 @@ impl AttemptRun {
     /// Dropping the stream cancels the page being read, and leaves the Run
     /// as it is.
     pub fn rejected_records<I>(&self, dataset: &Dataset<I>) -> ReadRejectedRecords {
-        ReadRejectedRecords::new(
-            self.connection.clone(),
-            self.run_id.clone(),
-            &dataset.name,
-            Reach::Committed,
-        )
+        self.reads().rejected_records(dataset)
     }
 
     /// Adds one seed to a running crawl, `run.addSeed`, admitted and answered

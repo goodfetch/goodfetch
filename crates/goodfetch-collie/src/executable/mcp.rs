@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_engine::audit::{AuditLog, Origin};
-use goodfetch_engine::daemon::{DaemonOptions, Drain, Holds, Succession};
+use goodfetch_engine::daemon::{DaemonOptions, Drain, Holds, NoHandover};
 use goodfetch_engine::endpoint::{Refusals, Termination};
 use goodfetch_engine::ops::Ops;
 use goodfetch_engine::settings::{Resolved, SettingsError, get_or_default};
@@ -407,18 +407,6 @@ fn parse_oauth_config(
             reason: err.reason,
         }
     })
-}
-
-struct InProcessSuccession;
-
-impl Succession for InProcessSuccession {
-    fn is_pick(&self) -> bool {
-        true
-    }
-
-    fn begin_handover(&self) -> Box<dyn Send> {
-        Box::new(())
-    }
 }
 
 /// Runs the MCP server over stdio (default) or Streamable HTTP (`--http`).
@@ -869,7 +857,7 @@ async fn serve_http_in_process(
         idle_timeout: Duration::from_secs(3600),
         keep_alive: true,
         holds: Holds::new(),
-        succession: Arc::new(InProcessSuccession),
+        succession: Arc::new(NoHandover),
         drain: Drain {
             asked: Some(shutdown),
             grace: Duration::from_secs(2),

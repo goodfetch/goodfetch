@@ -3,7 +3,7 @@ use std::io::{Cursor, Write};
 use goodfetch_protocol::convert::ConvertInvalidReason;
 
 use super::super::*;
-use super::{build_rho_cycle_cfb, default_work, parse_word_document};
+use super::{build_rho_cycle_cfb, parse_word_document};
 use crate::bounded_io::ExpansionLimits;
 
 fn build_synthetic_doc(
@@ -176,9 +176,11 @@ fn word_doc_decodes_piece_table_cp1252_utf16_headings_fields_and_tables() {
         ExpansionLimits::default(),
         None,
         None,
-        &default_work(),
+        &CountedWork::default(),
     )
     .expect("parse valid synthetic .doc");
+
+    assert_eq!(parsed.content_type, DOC_CONTENT_TYPE);
 
     assert_eq!(parsed.title.as_deref(), Some("Legacy Spec"));
     assert_eq!(
@@ -213,7 +215,7 @@ fn word_doc_rejects_encrypted_empty_cfb_rho_fat_cycle_and_piece_amplification() 
         ExpansionLimits::default(),
         None,
         None,
-        &default_work(),
+        &CountedWork::default(),
     )
     .expect_err("encrypted .doc must fail");
     assert!(matches!(
@@ -240,7 +242,7 @@ fn word_doc_rejects_encrypted_empty_cfb_rho_fat_cycle_and_piece_amplification() 
         ExpansionLimits::default(),
         None,
         None,
-        &default_work(),
+        &CountedWork::default(),
     )
     .expect_err("cfb without WordDocument must fail");
     assert!(matches!(
@@ -260,7 +262,7 @@ fn word_doc_rejects_encrypted_empty_cfb_rho_fat_cycle_and_piece_amplification() 
         ExpansionLimits::default(),
         None,
         None,
-        &default_work(),
+        &CountedWork::default(),
     )
     .expect_err("rho FAT cycle must be rejected cleanly");
     assert!(matches!(
@@ -291,7 +293,7 @@ fn word_doc_rejects_encrypted_empty_cfb_rho_fat_cycle_and_piece_amplification() 
         ExpansionLimits::default(),
         None,
         None,
-        &default_work(),
+        &CountedWork::default(),
     )
     .expect_err("cyclic directory tree in .doc CFB must be rejected before opening");
     assert!(
@@ -359,7 +361,7 @@ fn word_doc_rejects_encrypted_empty_cfb_rho_fat_cycle_and_piece_amplification() 
         tight,
         None,
         None,
-        &default_work(),
+        &CountedWork::default(),
     )
     .expect_err("piece-table amplification bomb must fail with LimitExceeded");
     assert!(matches!(
@@ -427,7 +429,7 @@ fn word_doc_caps_cell_mark_spam_and_preserves_empty_middle_cell_with_papx() {
         limits,
         None,
         None,
-        &default_work(),
+        &CountedWork::default(),
     )
     .expect_err("0x07 cell-mark spam must hit MAX_TOTAL_TABLE_CELLS");
     assert!(matches!(
@@ -449,7 +451,7 @@ fn word_doc_caps_cell_mark_spam_and_preserves_empty_middle_cell_with_papx() {
         ExpansionLimits::default(),
         None,
         None,
-        &default_work(),
+        &CountedWork::default(),
     )
     .expect("parse doc with empty middle cell");
     assert_eq!(parsed.tables.len(), 1);
@@ -480,7 +482,7 @@ fn word_rtf_parses_headings_unicode_bin_skip_codepages_and_tables() {
         ExpansionLimits::default(),
         None,
         None,
-        &default_work(),
+        &CountedWork::default(),
     )
     .expect("parse valid rtf");
 
@@ -525,7 +527,7 @@ fn word_rtf_decodes_multibyte_shift_jis_codepage() {
         ExpansionLimits::default(),
         None,
         None,
-        &default_work(),
+        &CountedWork::default(),
     )
     .expect("parse shift_jis rtf");
     assert_eq!(parsed.text, "日本");
@@ -540,7 +542,7 @@ fn word_rtf_rejects_bad_bin_deep_nesting_and_corrupt_inputs() {
         ExpansionLimits::default(),
         None,
         None,
-        &default_work(),
+        &CountedWork::default(),
     )
     .expect_err("negative bin must fail");
     assert!(matches!(
@@ -557,7 +559,7 @@ fn word_rtf_rejects_bad_bin_deep_nesting_and_corrupt_inputs() {
         ExpansionLimits::default(),
         None,
         None,
-        &default_work(),
+        &CountedWork::default(),
     )
     .expect_err("truncated bin must fail");
     assert!(matches!(
@@ -578,7 +580,7 @@ fn word_rtf_rejects_bad_bin_deep_nesting_and_corrupt_inputs() {
         tight,
         None,
         None,
-        &default_work(),
+        &CountedWork::default(),
     )
     .expect_err("oversized bin must fail with LimitExceeded");
     assert!(matches!(
@@ -603,7 +605,7 @@ fn word_rtf_rejects_bad_bin_deep_nesting_and_corrupt_inputs() {
         ExpansionLimits::default(),
         None,
         None,
-        &default_work(),
+        &CountedWork::default(),
     )
     .expect_err("deep nesting must fail");
     assert!(matches!(
@@ -621,7 +623,7 @@ fn word_rtf_rejects_bad_bin_deep_nesting_and_corrupt_inputs() {
             ExpansionLimits::default(),
             None,
             None,
-            &default_work(),
+            &CountedWork::default(),
         )
         .expect_err("corrupt rtf must fail");
         assert!(matches!(

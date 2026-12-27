@@ -233,7 +233,6 @@ pub(crate) async fn enqueue_links(
     let (asking, staging, batch) = prepared(&params, context.form(), &crawls, &tiers).await?;
     match asking.links(batch).await {
         Ok(Some(answered)) => answered,
-        // The crawl ended with its attempts.
         Ok(None) => {
             Err(attempt.ended(staging.ended_reason(&params.crawl_request_id, params.lease_epoch)))
         }

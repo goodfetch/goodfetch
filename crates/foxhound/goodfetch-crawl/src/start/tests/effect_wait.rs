@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use goodfetch_engine::daemon::{DaemonEnd, DaemonOptions, Drain, Holds, Succession};
+use goodfetch_engine::daemon::{DaemonEnd, DaemonOptions, Drain, Holds, NoHandover};
 use goodfetch_engine::ops::Ops;
 use goodfetch_engine::run_state::RunStateOptions;
 use goodfetch_engine::transport::{self, Network};
@@ -147,19 +147,6 @@ fn a_crawl_stopping_while_an_effect_runs_waits_for_its_close(
 /// The Daemon's token, which `hello` carries.
 const TOKEN: &str = "the-launch-token";
 
-/// The Daemon's major's pick, which never hands over.
-struct Pick;
-
-impl Succession for Pick {
-    fn is_pick(&self) -> bool {
-        true
-    }
-
-    fn begin_handover(&self) -> Box<dyn Send> {
-        Box::new(())
-    }
-}
-
 /// A Daemon asked to drain while a crawl's handler runs an Effect body
 /// waits for the body's `effect.close` before the crawl stops for the
 /// drain (ADR 0049), judged `done`; a body that never returns is waited
@@ -190,7 +177,7 @@ fn a_drained_crawl_waits_for_its_running_effect_to_close(
         idle_timeout: Duration::from_secs(600),
         keep_alive: true,
         holds: Holds::new(),
-        succession: Arc::new(Pick),
+        succession: Arc::new(NoHandover),
         drain: Drain {
             asked: Some(asked.clone()),
             grace,

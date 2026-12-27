@@ -13,6 +13,7 @@ use goodfetch_fetch_tier::{
     ContentTypes, FetchTiers, HopChecks, HttpFrom, HttpTier, LocalSource, RunHandOver,
 };
 use goodfetch_frontier::Bounds;
+use goodfetch_frontier::queue_position::PendingBound;
 use goodfetch_protocol::catalog::Setting;
 use goodfetch_protocol::egress::EGRESS_LOCAL_ADDRESSES;
 use goodfetch_protocol::foxhound::continuous::{
@@ -621,7 +622,7 @@ async fn open(
         run.identity().metrics(),
     );
     stored
-        .key_unkeyed(&mut admission, Unkeyed::Opening)
+        .key_unkeyed(&mut admission, Unkeyed::Opening, drop)
         .await
         .map_err(|error| error.to_string())?;
     // As the crawl opens it has claimed nothing: the run file holds every
@@ -635,17 +636,19 @@ async fn open(
             admission.fence_key(&domain);
         }
     }
+    let continuous: bool = resolved.get(&CRAWL_CONTINUOUS);
+    let bound = PendingBound::for_run(continuous, admission.bound());
     for waiting in stored
-        .waiting(None, admission.bound(), false)
+        .waiting(None, bound, false)
         .await
         .map_err(|error| error.to_string())?
     {
         if has_draining && invariants.is_draining_out(&waiting.key) {
             continue;
         }
-        admission.enqueue(waiting);
+        // No revisits have entered the queues while opening.
+        let _ = admission.enqueue(waiting);
     }
-    let continuous: bool = resolved.get(&CRAWL_CONTINUOUS);
     let (pool, opening) = stored
         .open(run.fork_entropy().await, continuous)
         .await

@@ -57,7 +57,7 @@ use goodfetch_protocol::run::durability::{
     BATCH_BYTES, BATCH_INTERVAL_MS, BATCH_PAGES, BatchThreshold, MEMORY_BUDGET, SYNC_EACH,
     SYNC_INTERVAL, SYNC_NEVER, SYNC_OFF,
 };
-use rusqlite::{Connection, OptionalExtension as _};
+use rusqlite::Connection;
 use tokio::sync::{mpsc, oneshot, watch};
 
 /// Reads additional [`goodfetch_protocol::run::LimitScope`]s stored inside an
@@ -2318,12 +2318,7 @@ fn open_file(
 /// `run_state.durability: off`, returning `Ok(false)` when no `unclean` table
 /// exists yet (a file with no schema yet, or a Run that never ran at `off`).
 pub(crate) fn has_unclean_mark(connection: &Connection) -> rusqlite::Result<bool> {
-    let exists = connection
-        .prepare_cached("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'unclean'")?
-        .query_row([], |_| Ok(()))
-        .optional()?
-        .is_some();
-    if !exists {
+    if !sqlite_store::has_table(connection, "unclean")? {
         return Ok(false);
     }
     connection

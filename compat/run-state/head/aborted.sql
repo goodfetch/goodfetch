@@ -558,7 +558,11 @@ CREATE TABLE syndication_sources (
             url TEXT NOT NULL UNIQUE,
             rules TEXT NOT NULL,
             reads INTEGER NOT NULL,
-            failures INTEGER NOT NULL
+            failures INTEGER NOT NULL,
+            ttl_ms INTEGER,
+            update_period_ms INTEGER,
+            policy_interval_ms INTEGER,
+            hub_url TEXT
         ) STRICT;
 CREATE TABLE tags (position INTEGER NOT NULL PRIMARY KEY, tag TEXT NOT NULL) STRICT;
 INSERT INTO "tags" VALUES(0,'manual');

@@ -57,6 +57,7 @@ mod context;
 mod declaration;
 mod export;
 mod handles;
+pub(crate) mod hook_metadata;
 mod hooks;
 mod outcomes;
 mod records;
@@ -78,8 +79,7 @@ pub use hooks::{
     RecordHookOn, RequestChange, ResponseChange,
 };
 use hooks::{
-    DeclaredHook, DeliveredHook, HookFuture, build_declaration, decode_payload, decode_record,
-    encode_hook_record, hook_panicked, hook_params_unread,
+    DeclaredHook, DeliveredHook, HookFuture, encode_hook_record, hook_panicked, hook_params_unread,
 };
 pub use outcomes::{ReadFailedRequests, ReadOutcomes, RetryFailed};
 pub use records::{DatasetRecord, ReadRecords, ReadRejectedRecords};
@@ -190,25 +190,21 @@ impl fmt::Debug for Crawl<'_> {
     }
 }
 
-/// Wire declarations returned for `crawl.run_handler` (ADR 0105).
+/// The same Label and Dataset declarations accompany either test-kit RPC (ADR 0105).
 #[cfg(feature = "test-util")]
-pub(crate) type RunHandlerDeclarations = (
-    CrawlId,
-    BTreeMap<String, WireLabel>,
-    BTreeMap<String, WireDataset>,
-    Arc<[String]>,
-);
-
-/// Wire declarations returned for `crawl.run_hook` (ADR 0105).
-#[cfg(feature = "test-util")]
-pub(crate) struct RunHookDeclarations {
-    pub(crate) crawl_id: CrawlId,
+pub(crate) struct RunDeclarations {
+    pub(crate) id: CrawlId,
     pub(crate) labels: BTreeMap<String, WireLabel>,
     pub(crate) datasets: BTreeMap<String, WireDataset>,
+    pub(crate) declared: Arc<[String]>,
+}
+
+#[cfg(feature = "test-util")]
+pub(crate) struct RunHookDeclarations {
+    pub(crate) crawl: RunDeclarations,
     pub(crate) hooks: Vec<CrawlHookDeclaration>,
     pub(crate) label: String,
     pub(crate) dataset: Option<String>,
-    pub(crate) declared: Arc<[String]>,
 }
 
 impl<'a> Crawl<'a> {
@@ -397,22 +393,12 @@ impl<'a> Crawl<'a> {
         F: FnOnce(BeforeRequestContext<P>) -> Fut + Clone + Send + Sync + 'a,
         Fut: Future<Output = Result<RequestChange, BoxError>> + Send + 'a,
     {
-        let (labels, name) = on.into().into_parts();
-        let wire = build_declaration(
-            self.id,
-            &self.declared(),
-            &self.declared_datasets(),
-            &self.hooks,
-            CrawlHookStage::BeforeRequest,
-            labels,
-            None,
-            name,
-        )?;
+        let wire = on.into().declaration(self, CrawlHookStage::BeforeRequest)?;
         let run = Arc::new(move |delivered: DeliveredHook| {
-            let payload = decode_payload::<P>(delivered.payload.clone())?;
+            let ctx = BeforeRequestContext::new(delivered)?;
             let hook = hook.clone();
             let future: HookFuture<'a> = Box::pin(async move {
-                let change = hook(BeforeRequestContext::new(delivered, payload)).await?;
+                let change = hook(ctx).await?;
                 Ok(change.into_handled())
             });
             Ok(future)
@@ -440,20 +426,9 @@ impl<'a> Crawl<'a> {
         F: FnOnce(AfterResponseContext<P>) -> Fut + Clone + Send + Sync + 'a,
         Fut: Future<Output = Result<ResponseChange, BoxError>> + Send + 'a,
     {
-        let (labels, name) = on.into().into_parts();
-        let wire = build_declaration(
-            self.id,
-            &self.declared(),
-            &self.declared_datasets(),
-            &self.hooks,
-            CrawlHookStage::AfterResponse,
-            labels,
-            None,
-            name,
-        )?;
+        let wire = on.into().declaration(self, CrawlHookStage::AfterResponse)?;
         let run = Arc::new(move |delivered: DeliveredHook| {
-            let payload = decode_payload::<P>(delivered.payload.clone())?;
-            let ctx = AfterResponseContext::new(delivered, payload)?;
+            let ctx = AfterResponseContext::new(delivered)?;
             let hook = hook.clone();
             let future: HookFuture<'a> = Box::pin(async move {
                 let change = hook(ctx).await?;
@@ -542,20 +517,9 @@ impl<'a> Crawl<'a> {
         F: FnOnce(PageHookContext<P>) -> Fut + Clone + Send + Sync + 'a,
         Fut: Future<Output = Result<(), BoxError>> + Send + 'a,
     {
-        let (labels, name) = on.into().into_parts();
-        let wire = build_declaration(
-            self.id,
-            &self.declared(),
-            &self.declared_datasets(),
-            &self.hooks,
-            stage,
-            labels,
-            None,
-            name,
-        )?;
+        let wire = on.into().declaration(self, stage)?;
         let run = Arc::new(move |delivered: DeliveredHook| {
-            let payload = decode_payload::<P>(delivered.payload.clone())?;
-            let ctx = PageHookContext::new(delivered, payload)?;
+            let ctx = PageHookContext::new(delivered)?;
             let hook = hook.clone();
             let future: HookFuture<'a> = Box::pin(async move {
                 hook(ctx).await?;
@@ -586,26 +550,13 @@ impl<'a> Crawl<'a> {
         F: FnOnce(BeforeRecordCommitContext<T>) -> Fut + Clone + Send + Sync + 'a,
         Fut: Future<Output = Result<T, BoxError>> + Send + 'a,
     {
-        let (datasets, labels, name) = on.into().into_parts();
-        let wire = build_declaration(
-            self.id,
-            &self.declared(),
-            &self.declared_datasets(),
-            &self.hooks,
-            CrawlHookStage::BeforeRecordCommit,
-            labels,
-            datasets,
-            name,
-        )?;
-        let run = Arc::new(move |mut delivered: DeliveredHook| {
-            let dataset = delivered.record_dataset.take().unwrap_or_default();
-            let original = delivered.record_raw.take();
-            let record = decode_record::<T>(delivered.record_value.take())?;
-            let ctx = BeforeRecordCommitContext::new(delivered, dataset, record);
+        let wire = on.into().declaration(self)?;
+        let run = Arc::new(move |delivered: DeliveredHook| {
+            let (ctx, original) = BeforeRecordCommitContext::new(delivered)?;
             let hook = hook.clone();
             let future: HookFuture<'a> = Box::pin(async move {
                 let updated = hook(ctx).await?;
-                encode_hook_record(&updated, original.as_ref())
+                encode_hook_record(&updated, &original)
             });
             Ok(future)
         });
@@ -679,11 +630,11 @@ impl<'a> Crawl<'a> {
                 biased;
                 Some(()) = attempts.next(), if !attempts.is_empty() => {}
                 call = run.requests.next(run_id), if reading_requests => match call {
-                    Some(call) => attempts.push(Box::pin(self.attempt(call, run, declared))),
+                    Some(call) => attempts.push(Box::pin(self.attempt_on(call, &run.connection, &run.run, declared))),
                     None => reading_requests = false,
                 },
                 call = run.requests.next_hook(run_id), if reading_hooks => match call {
-                    Some(call) => attempts.push(Box::pin(self.hook_call(call, run, declared))),
+                    Some(call) => attempts.push(Box::pin(self.hook_call_on(call, &run.connection, &run.run, declared))),
                     None => reading_hooks = false,
                 },
             }
@@ -692,25 +643,7 @@ impl<'a> Crawl<'a> {
 
     /// Runs one `crawl_hook.handle` call with its declared Hook and answers
     /// the engine, catching panics as `hook_failed` (ADRs 0104 and 0109).
-    async fn hook_call(&self, call: HandlerCall, run: &CrawlRun, declared: &Arc<[String]>) {
-        self.hook_call_on(call, &run.connection, &run.run, declared)
-            .await;
-    }
-
-    /// Runs one ephemeral `crawl.run_hook` call on `run` (ADR 0105).
-    #[cfg(feature = "test-util")]
-    pub(crate) async fn hook_ephemeral(
-        &self,
-        call: HandlerCall,
-        connection: &ClientConnection,
-        run: &Run,
-        declared: &Arc<[String]>,
-    ) {
-        self.hook_call_on(call, connection, run, declared).await;
-    }
-
-    /// Shared Hook executor for both `Crawl::serve` and `TestEngine::run_hook`.
-    async fn hook_call_on(
+    pub(crate) async fn hook_call_on(
         &self,
         call: HandlerCall,
         connection: &ClientConnection,
@@ -769,25 +702,7 @@ impl<'a> Crawl<'a> {
     /// Runs one attempt with its Label's handler and answers the engine:
     /// a `ctx.skip` or `ctx.retry` the handler called ends the attempt as
     /// it asked, whatever the handler then returned (ADR 0109).
-    async fn attempt(&self, call: HandlerCall, run: &CrawlRun, declared: &Arc<[String]>) {
-        self.attempt_on(call, &run.connection, &run.run, declared)
-            .await;
-    }
-
-    /// Runs one ephemeral `crawl.run_handler` attempt on `run` (ADR 0105).
-    #[cfg(feature = "test-util")]
-    pub(crate) async fn attempt_ephemeral(
-        &self,
-        call: HandlerCall,
-        connection: &ClientConnection,
-        run: &Run,
-        declared: &Arc<[String]>,
-    ) {
-        self.attempt_on(call, connection, run, declared).await;
-    }
-
-    /// Shared attempt executor for both `Crawl::serve` and `TestEngine::run_handler`.
-    async fn attempt_on(
+    pub(crate) async fn attempt_on(
         &self,
         call: HandlerCall,
         connection: &ClientConnection,
@@ -839,7 +754,7 @@ impl<'a> Crawl<'a> {
         &self,
         label_name: &str,
         label_crawl: CrawlId,
-    ) -> Result<RunHandlerDeclarations, Error> {
+    ) -> Result<RunDeclarations, Error> {
         if label_crawl != self.id {
             return Err(self.label_unknown(label_name));
         }
@@ -858,6 +773,11 @@ impl<'a> Crawl<'a> {
                 &json!({ "label": label_name }),
             ));
         }
+        Ok(self.run_declarations())
+    }
+
+    #[cfg(feature = "test-util")]
+    fn run_declarations(&self) -> RunDeclarations {
         let labels = self
             .labels
             .iter()
@@ -869,7 +789,12 @@ impl<'a> Crawl<'a> {
             .map(|dataset| (dataset.name.clone(), dataset.clone()))
             .collect();
         let declared: Arc<[String]> = self.declared().into();
-        Ok((self.id, labels, datasets, declared))
+        RunDeclarations {
+            id: self.id,
+            labels,
+            datasets,
+            declared,
+        }
     }
 
     /// Validates that `hook_name` exists on this crawl, resolves the target
@@ -891,26 +816,11 @@ impl<'a> Crawl<'a> {
         let resolved_label = self.resolve_hook_label(hook_name, &target.wire, label)?;
         let resolved_dataset = self.resolve_hook_dataset(hook_name, &target.wire, dataset)?;
 
-        let labels = self
-            .labels
-            .iter()
-            .map(|declared| (declared.name.to_string(), declared.wire.clone()))
-            .collect();
-        let datasets = self
-            .datasets
-            .iter()
-            .map(|dataset| (dataset.name.clone(), dataset.clone()))
-            .collect();
-        let hooks = self.hooks.iter().map(|hook| hook.wire.clone()).collect();
-        let declared: Arc<[String]> = self.declared().into();
         Ok(RunHookDeclarations {
-            crawl_id: self.id,
-            labels,
-            datasets,
-            hooks,
+            crawl: self.run_declarations(),
+            hooks: self.hooks.iter().map(|hook| hook.wire.clone()).collect(),
             label: resolved_label,
             dataset: resolved_dataset,
-            declared,
         })
     }
 
@@ -1378,8 +1288,8 @@ impl Foxhound {
     /// Awaiting sends it; [`Crawl::serve`] then serves the Run. The crawl's
     /// declarations are checked before anything is sent.
     ///
-    /// A code-free crawl, a [`CrawlDeclaration`] or a [`CrawlExtraction`],
-    /// starts the same way with no handler: its seeds name their Labels by
+    /// A code-free crawl uses [`crate::CrawlDeclaration`] or [`crate::CrawlExtraction`]
+    /// and starts without a handler. Its seeds name their Labels by
     /// name ([`Seed::named`]), the program reads its Datasets by name with
     /// the raw call `dataset.page` ([`Foxhound::call`]), and
     /// [`StartCrawl::detached`] lets its Run outlive the Connection on a

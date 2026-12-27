@@ -322,13 +322,7 @@ async fn verify_reroute_after_concurrent_bump(from_member: Option<&str>) {
         None,
         Arc::clone(&owner),
     ));
-    state.remember_host_handles(
-        || owner.blocking_threads(),
-        Some(&peer),
-        || run_index,
-        Clock::system,
-        || goodfetch_engine::tasks::TaskStarter::clone(&owner),
-    );
+    state.remember_host_handles(Some(&peer), &run_index, Clock::system(), &owner);
 
     let handler = RerouteAdoptedDomainHandler(Arc::clone(&state));
     let payload = serde_json::to_value(RerouteAdoptedDomainRequest {
@@ -374,10 +368,8 @@ async fn verify_reroute_after_concurrent_bump(from_member: Option<&str>) {
     owner.stop().await;
 }
 
-/// Regression for #4504 (Disprove #6b): `ReadRecordsHandler` on a freshly
-/// booted Worker whose `HostHandles` have not yet been hydrated must fail
-/// closed with an error (`HOST_HANDLES_UNINITIALIZED`) rather than silently
-/// returning `records: []` and dropping committed records.
+/// On a restarted Worker an empty result would silently drop committed
+/// records before the first local RPC binds the handles (#4504).
 #[tokio::test]
 async fn read_records_handler_fails_closed_before_host_handles_hydrated() {
     use goodfetch_engine::PeerExtensionHandler as _;
@@ -401,11 +393,9 @@ async fn read_records_handler_fails_closed_before_host_handles_hydrated() {
         )
         .await
         .expect_err("uninitialized worker must fail closed instead of returning empty records");
-    let text = format!("{err:?}");
-    assert!(
-        text.contains(HOST_HANDLES_UNINITIALIZED),
-        "expected HOST_HANDLES_UNINITIALIZED marker in error, got: {text}"
-    );
+    assert_eq!(err.code(), ProtocolFailure::InternalError.name());
+    assert!(err.details().is_none());
+    assert!(err.message().starts_with("host handles not initialized"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -804,13 +794,7 @@ async fn unregister_handler_reclaims_failed_start_memory_and_sqlite_and_protects
     );
     let state = Arc::new(State::new(CrawlRuntime::default()));
     state.bind_store(user_store.clone());
-    state.remember_host_handles(
-        || owner.blocking_threads(),
-        None,
-        || run_index,
-        Clock::system,
-        || goodfetch_engine::tasks::TaskStarter::clone(&owner),
-    );
+    state.remember_host_handles(None, &run_index, Clock::system(), &owner);
 
     let register = RegisterHandler(Arc::clone(&state));
     register
@@ -1663,8 +1647,8 @@ async fn unregister_failed_start_honors_guard_preserves_rebalanced_sqlite_and_mi
 async fn eviction_protects_active_crawls_stamps_wall_created_at_and_never_cancels_live_forwarders()
 {
     use goodfetch_engine::PeerExtensionHandler as _;
+    use goodfetch_engine::RunIndex;
     use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
-    use goodfetch_engine::{RunIndex, tasks::TaskStarter};
     use goodfetch_protocol::connection::ProductVersion;
     use goodfetch_test_support::TestEnv;
 
@@ -1692,13 +1676,7 @@ async fn eviction_protects_active_crawls_stamps_wall_created_at_and_never_cancel
         None,
         Arc::clone(&owner),
     ));
-    state.remember_host_handles(
-        || owner.blocking_threads(),
-        None,
-        || run_index,
-        || paused_clock,
-        || TaskStarter::clone(&owner),
-    );
+    state.remember_host_handles(None, &run_index, paused_clock, &owner);
 
     let make_slot = |crawl_name: &str, part: u32, member: &str| PartitionSlot {
         partition: part,
@@ -3055,7 +3033,7 @@ fn partitioned_records_stream_is_credit_bounded_and_reauthorizes_after_pause() {
     use goodfetch_engine::GroupPeer;
     use goodfetch_engine::accounts::AccountsStore;
     use goodfetch_engine::clock::Clock;
-    use goodfetch_engine::daemon::{DaemonEnd, DaemonOptions, Drain, Holds, Succession};
+    use goodfetch_engine::daemon::{DaemonEnd, DaemonOptions, Drain, Holds, NoHandover};
     use goodfetch_engine::transport::{self, Network};
     use goodfetch_protocol::catalog::Product;
     use goodfetch_protocol::connection::{HELLO, ProductVersion, Surface};
@@ -3079,16 +3057,6 @@ fn partitioned_records_stream_is_credit_bounded_and_reauthorizes_after_pause() {
     const ACTIVE_TOKEN: &str = "part-rec-active-token";
     const REVOKED_TOKEN: &str = "part-rec-revoked-token";
     const PAGE_REVOKED_TOKEN: &str = "part-page-revoked-token";
-
-    struct AlwaysPick;
-    impl Succession for AlwaysPick {
-        fn is_pick(&self) -> bool {
-            true
-        }
-        fn begin_handover(&self) -> Box<dyn Send> {
-            Box::new(())
-        }
-    }
 
     let sha256_hex = |secret: &str| -> String {
         let mut hex = String::with_capacity(64);
@@ -3237,7 +3205,7 @@ fn partitioned_records_stream_is_credit_bounded_and_reauthorizes_after_pause() {
             idle_timeout: Duration::from_secs(600),
             keep_alive: false,
             holds: Holds::new(),
-            succession: Arc::new(AlwaysPick),
+            succession: Arc::new(NoHandover),
             drain: Drain {
                 asked: None,
                 grace: Duration::from_secs(30),

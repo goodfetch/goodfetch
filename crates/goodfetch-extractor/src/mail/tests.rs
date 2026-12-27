@@ -1,17 +1,12 @@
-use std::io::{Cursor, Write};
-
+use data_encoding::BASE64;
 use encoding_rs::WINDOWS_1252;
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::convert::ConvertInvalidReason;
-use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipWriter};
 
 use super::*;
-use crate::archive::ArchiveFormat;
-use crate::archive::tests::{detect_archive_format, parse_archive};
 use crate::bounded_io::ExpansionLimits;
-
-const CFB_MAGIC: &[u8; 8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1";
+use crate::classify_convert_content_type;
+use crate::test_fixtures::{build_zip, nested_archive_origins};
 
 impl MailAttachment {
     pub(super) const fn is_extracted(&self) -> bool {
@@ -26,34 +21,6 @@ impl MailAttachment {
     }
 }
 
-pub(super) fn detect_mail_format(
-    content_type: Option<&str>,
-    filename: Option<&str>,
-    bytes: &[u8],
-) -> Option<MailFormat> {
-    if let Some(format) = content_type.and_then(MailFormat::from_content_type) {
-        return Some(format);
-    }
-    if let Some(name) = filename {
-        let ext = std::path::Path::new(name).extension();
-        if ext.is_some_and(|e| e.eq_ignore_ascii_case("eml")) {
-            return Some(MailFormat::Eml);
-        }
-        if ext.is_some_and(|e| e.eq_ignore_ascii_case("mbox")) {
-            return Some(MailFormat::Mbox);
-        }
-        if ext.is_some_and(|e| e.eq_ignore_ascii_case("msg"))
-            && (bytes.is_empty() || bytes.starts_with(CFB_MAGIC))
-        {
-            return Some(MailFormat::Msg);
-        }
-    }
-    if bytes.starts_with(b"From ") {
-        return Some(MailFormat::Mbox);
-    }
-    None
-}
-
 pub(super) fn parse_mail(
     bytes: &[u8],
     format: MailFormat,
@@ -62,102 +29,51 @@ pub(super) fn parse_mail(
     budget: &mut ExpansionBudget,
     work: &CountedWork,
 ) -> Result<ParsedMailbox, ConvertError> {
-    let mut depth_guard = budget.enter_depth()?;
-    parse_mail_within_depth(
+    parse_mail_with_dispatch(
         bytes,
         format,
         origin,
         forced_encoding,
-        &mut depth_guard,
+        budget,
         work,
+        |_, _| Ok(()),
     )
+    .map(|result| result.mailbox)
 }
 
-fn make_zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
-    let mut cursor = Cursor::new(Vec::new());
-    {
-        let mut writer = ZipWriter::new(&mut cursor);
-        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-        for (name, data) in entries {
-            writer.start_file(*name, opts).expect("start zip file");
-            writer.write_all(data).expect("write zip entry");
-        }
-        writer.finish().expect("finish zip");
-    }
-    cursor.into_inner()
-}
-
-fn encode_base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = *chunk.get(1).unwrap_or(&0);
-        let b2 = *chunk.get(2).unwrap_or(&0);
-        out.push(TABLE[(b0 >> 2) as usize] as char);
-        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(b2 & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
-#[test]
-fn detect_mail_format_recognizes_mime_extension_and_mbox_magic() {
-    assert_eq!(
-        detect_mail_format(Some("message/rfc822"), None, b""),
-        Some(MailFormat::Eml)
-    );
-    assert_eq!(
-        detect_mail_format(Some("application/mbox"), None, b""),
-        Some(MailFormat::Mbox)
-    );
-    assert_eq!(
-        detect_mail_format(Some("application/vnd.ms-outlook"), None, b""),
-        Some(MailFormat::Msg)
-    );
-    assert_eq!(
-        detect_mail_format(None, Some("note.EML"), b""),
-        Some(MailFormat::Eml)
-    );
-    assert_eq!(
-        detect_mail_format(None, Some("archive.mbox"), b""),
-        Some(MailFormat::Mbox)
-    );
-    assert_eq!(
-        detect_mail_format(
-            None,
-            Some("outlook.msg"),
-            b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1"
-        ),
-        Some(MailFormat::Msg)
-    );
-    assert_eq!(
-        detect_mail_format(
-            None,
-            None,
-            b"From alice@example.com Mon Jan 1 00:00:00 2026\n"
-        ),
-        Some(MailFormat::Mbox)
-    );
-    assert_eq!(MailFormat::Eml.content_type(), EML_CONTENT_TYPE);
-    assert_eq!(MailFormat::Mbox.label(), "mbox");
-    assert_eq!(MailFormat::Msg.content_type(), MSG_CONTENT_TYPE);
-    assert_eq!(detect_mail_format(None, Some("doc.pdf"), b"%PDF-1.4"), None);
+#[rstest::rstest]
+#[case::eml_mime(Some("message/rfc822"), b"", None, Some(MailFormat::Eml))]
+#[case::mbox_mime(Some("application/mbox"), b"", None, Some(MailFormat::Mbox))]
+#[case::msg_mime(Some("application/vnd.ms-outlook"), b"", None, Some(MailFormat::Msg))]
+#[case::eml_extension(None, b"", Some("note.EML"), Some(MailFormat::Eml))]
+#[case::mbox_extension(None, b"", Some("archive.mbox"), Some(MailFormat::Mbox))]
+#[case::outlook_cfb(
+    None,
+    b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1",
+    Some("outlook.msg"),
+    Some(MailFormat::Msg)
+)]
+#[case::mbox_magic(
+    None,
+    b"From alice@example.com Mon Jan 1 00:00:00 2026\n",
+    None,
+    Some(MailFormat::Mbox)
+)]
+#[case::pdf(None, b"%PDF-1.4", Some("doc.pdf"), None)]
+fn detect_mail_format_recognizes_mime_extension_and_mbox_magic(
+    #[case] header: Option<&str>,
+    #[case] bytes: &[u8],
+    #[case] filename: Option<&str>,
+    #[case] expected: Option<MailFormat>,
+) {
+    let (essence, _) = classify_convert_content_type(header, bytes, filename);
+    assert_eq!(MailFormat::from_content_type(&essence), expected);
 }
 
 #[test]
 fn eml_preserves_headers_bodies_attachment_order_provenance_and_refusals() {
-    let pdf1_b64 = encode_base64(b"%PDF-1.4\nfirst pdf");
-    let pdf2_b64 = encode_base64(b"%PDF-1.4\nsecond pdf");
+    let pdf1_b64 = BASE64.encode(b"%PDF-1.4\nfirst pdf");
+    let pdf2_b64 = BASE64.encode(b"%PDF-1.4\nsecond pdf");
     let eml = format!(
         "From: Alice <alice@example.com>\r\n\
          To: Bob <bob@example.com>\r\n\
@@ -213,6 +129,8 @@ fn eml_preserves_headers_bodies_attachment_order_provenance_and_refusals() {
         &work,
     )
     .expect("valid eml");
+
+    assert_eq!(mailbox.format.content_type(), "message/rfc822");
 
     assert_eq!(work.read(Row::PageDocumentParses), 1);
     assert_eq!(work.read(Row::PageParses), 0);
@@ -441,6 +359,8 @@ fn mbox_frames_multiple_messages_unescapes_from_lines_and_enforces_limits() {
     )
     .expect("valid mbox");
 
+    assert_eq!(mailbox.format.label(), "mbox");
+
     assert_eq!(work.read(Row::PageDocumentParses), 1);
     assert_eq!(mailbox.messages.len(), 2);
     assert_eq!(mailbox.messages[0].position, 1);
@@ -508,14 +428,13 @@ fn mbox_frames_multiple_messages_unescapes_from_lines_and_enforces_limits() {
     ));
 }
 
-#[test]
-fn mail_dispatch_shares_one_budget_across_two_pdfs_refused_attachment_and_nested_zip() {
-    let pdf1_b64 = encode_base64(b"%PDF-1.4\nfirst admitted");
-    let pdf2_b64 = encode_base64(b"%PDF-1.4\nsecond admitted");
-    let nested_zip = make_zip_bytes(&[("inner/doc.txt", &vec![b'Z'; 16 * 1024])]);
-    let nested_zip_b64 = encode_base64(&nested_zip);
+fn mail_with_nested_zip() -> String {
+    let pdf1_b64 = BASE64.encode(b"%PDF-1.4\nfirst admitted");
+    let pdf2_b64 = BASE64.encode(b"%PDF-1.4\nsecond admitted");
+    let nested_zip = build_zip(&[("inner/doc.txt", &vec![b'Z'; 16 * 1024])]);
+    let nested_zip_b64 = BASE64.encode(&nested_zip);
 
-    let eml = format!(
+    format!(
         "Subject: Combined Container Test\r\n\
          MIME-Version: 1.0\r\n\
          Content-Type: multipart/mixed; boundary=\"bnd\"\r\n\
@@ -549,50 +468,60 @@ fn mail_dispatch_shares_one_budget_across_two_pdfs_refused_attachment_and_nested
          \r\n\
          {nested_zip_b64}\r\n\
          --bnd--\r\n"
-    );
+    )
+}
 
-    // 1. Within budget: two PDFs extracted, traversal refused, nested ZIP parsed once.
-    let work = CountedWork::default();
-    let mut ok_budget = ExpansionBudget::new(ExpansionLimits::default(), eml.len());
-    let mut nested_member_origins = Vec::new();
-    let dispatched = parse_mail_with_dispatch(
+fn dispatch_attachments(
+    eml: &str,
+    budget: &mut ExpansionBudget,
+    work: &CountedWork,
+) -> Result<DispatchedMailbox<Vec<String>>, ConvertError> {
+    parse_mail_with_dispatch(
         eml.as_bytes(),
         MailFormat::Eml,
         "combo.eml",
         None,
-        &mut ok_budget,
-        &work,
-        |att, shared_budget| {
-            if let Some(bytes) = att.extracted_bytes()
-                && detect_archive_format(
-                    Some(&att.content_type),
-                    att.normalized_filename.as_deref(),
-                    bytes,
-                ) == Some(ArchiveFormat::Zip)
-            {
-                let inner =
-                    parse_archive(bytes, ArchiveFormat::Zip, &att.origin, shared_budget, &work)?;
-                for m in &inner.members {
-                    nested_member_origins.push(m.origin.clone());
-                }
-            }
-            Ok(att.origin.clone())
+        budget,
+        work,
+        |attachment, shared| {
+            nested_archive_origins(
+                attachment.extracted_bytes(),
+                Some(&attachment.content_type),
+                attachment.normalized_filename.as_deref(),
+                &attachment.origin,
+                shared,
+                work,
+            )
         },
     )
-    .expect("within budget succeeds");
+}
+
+#[test]
+fn mail_dispatch_shares_one_budget_across_two_pdfs_refused_attachment_and_nested_zip() {
+    let eml = mail_with_nested_zip();
+    let work = CountedWork::default();
+    let mut budget = ExpansionBudget::new(ExpansionLimits::default(), eml.len());
+
+    let result = dispatch_attachments(&eml, &mut budget, &work).expect("within budget");
 
     assert_eq!(work.read(Row::PageDocumentParses), 2);
     assert_eq!(work.read(Row::PageParses), 0);
-    assert_eq!(dispatched.dispatched.len(), 4);
     assert_eq!(
-        nested_member_origins,
-        vec!["combo.eml#attachment/4:nested.zip#1:inner/doc.txt".to_owned()]
+        result.dispatched,
+        [
+            vec![],
+            vec![],
+            vec![],
+            vec!["combo.eml#attachment/4:nested.zip#1:inner/doc.txt"]
+        ]
     );
-    assert_eq!(ok_budget.depth(), 0);
+    assert_eq!(budget.depth(), 0);
+}
 
-    // 2. Tighter total budget: outer email succeeds, nested ZIP crosses the shared operation budget!
-    let work_over = CountedWork::default();
-    let mut tight_budget = ExpansionBudget::new(
+#[test]
+fn a_nested_zip_cannot_exceed_the_mailbox_expansion_budget() {
+    let eml = mail_with_nested_zip();
+    let mut budget = ExpansionBudget::new(
         ExpansionLimits {
             max_total_bytes: 4 * 1024,
             max_ratio: 0,
@@ -600,33 +529,11 @@ fn mail_dispatch_shares_one_budget_across_two_pdfs_refused_attachment_and_nested
         },
         eml.len(),
     );
-    let err = parse_mail_with_dispatch(
-        eml.as_bytes(),
-        MailFormat::Eml,
-        "combo.eml",
-        None,
-        &mut tight_budget,
-        &work_over,
-        |att, shared_budget| {
-            if let Some(bytes) = att.extracted_bytes()
-                && detect_archive_format(
-                    Some(&att.content_type),
-                    att.normalized_filename.as_deref(),
-                    bytes,
-                ) == Some(ArchiveFormat::Zip)
-            {
-                let _ = parse_archive(
-                    bytes,
-                    ArchiveFormat::Zip,
-                    &att.origin,
-                    shared_budget,
-                    &work_over,
-                )?;
-            }
-            Ok(())
-        },
-    )
-    .expect_err("nested zip exceeding shared budget must fail closed");
+
+    let work = CountedWork::default();
+    let err = dispatch_attachments(&eml, &mut budget, &work)
+        .expect_err("nested zip exceeding shared budget must fail closed");
+
     assert!(matches!(
         err,
         ConvertError::Invalid {
@@ -634,5 +541,6 @@ fn mail_dispatch_shares_one_budget_across_two_pdfs_refused_attachment_and_nested
             ..
         }
     ));
-    assert_eq!(tight_budget.depth(), 0);
+    assert_eq!(work.read(Row::PageDocumentParses), 2);
+    assert_eq!(budget.depth(), 0);
 }

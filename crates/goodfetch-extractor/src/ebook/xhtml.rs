@@ -7,11 +7,12 @@ use quick_xml::events::{BytesStart, Event};
 use super::EbookHeading;
 use super::xhtml_text::{
     attr_value, collapse_inline_whitespace, decode_xml_entities, escape_md_destination,
-    extract_code_lang, local_tag_name, min_backtick_fence_len, normalize_block_output,
-    normalize_line_endings, resolve_named_or_char_ref, sanitize_chapter_href,
+    extract_code_lang, local_tag_name, normalize_block_output, resolve_named_or_char_ref,
+    sanitize_chapter_href,
 };
 use crate::bounded_io::{limit_exceeded_error, unreadable_document_error};
 use crate::convert_error::ConvertError;
+use crate::doc_formats::code;
 use crate::whitespace;
 
 /// Maximum XML element nesting depth allowed while walking an XHTML chapter.
@@ -540,13 +541,12 @@ impl ChapterWalker {
     }
 
     fn flush_pre_block(&mut self) {
-        let normalized = normalize_line_endings(&self.pre_buf);
+        let normalized = code::normalize_line_endings(&self.pre_buf);
         self.pre_buf.clear();
         let lang = self.pre_lang.take().unwrap_or_default();
         if normalized.is_empty() {
             return;
         }
-        let fence_len = min_backtick_fence_len(&normalized);
         self.push_block_break();
         self.text.push_str(&normalized);
         if !normalized.ends_with('\n') {
@@ -554,18 +554,7 @@ impl ChapterWalker {
         }
         self.text.push('\n');
 
-        for _ in 0..fence_len {
-            self.markdown.push('`');
-        }
-        self.markdown.push_str(&lang);
-        self.markdown.push('\n');
-        self.markdown.push_str(&normalized);
-        if !normalized.ends_with('\n') {
-            self.markdown.push('\n');
-        }
-        for _ in 0..fence_len {
-            self.markdown.push('`');
-        }
+        code::append_fenced(&mut self.markdown, &normalized, &lang);
         self.markdown.push_str("\n\n");
     }
 

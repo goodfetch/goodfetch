@@ -1,12 +1,12 @@
-//! A sitemap's fetch on a Run's HTTP tier (ADR 0093): the one request a
-//! crawl's sitemap seed sends itself, its redirects followed as a crawl
-//! request's are, under the domain policy the tier's transport enforces,
-//! and never measured against the scope.
+//! A Run's HTTP tier reads sitemaps and syndication feeds (ADRs 0093 and
+//! 0139). The domain policy applies at every hop, independently of scope.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use bytes::Bytes;
 use goodfetch_engine::CallError;
+use goodfetch_frontier::revisit::RevisitHeaders;
 use goodfetch_page::page_value::Permit;
 use goodfetch_protocol::foxhound::crawl::{RESPONSE_NOT_OK, RESPONSE_UNAVAILABLE};
 use url::Url;
@@ -14,24 +14,14 @@ use url::Url;
 use super::http_tier::HttpTier;
 use crate::chain::{FollowRuntime, Gating, HopGate, Skip, Stop, follow};
 use crate::driver::{FetchFailure, Hop};
-use crate::gate::{ConditionalRevisit, HandOver};
+use crate::gate::HandOver;
 
 /// Response headers of a syndication source fetch relevant to revisit
 /// scheduling (`ETag`, `Last-Modified`, caching floors; ADR 0139).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SourceHeaders {
-    /// `ETag` validator header, if returned.
-    pub etag: Option<String>,
-    /// `Last-Modified` validator header, if returned.
-    pub last_modified: Option<String>,
-    /// `Cache-Control` header, if returned.
-    pub cache_control: Option<String>,
-    /// `Expires` header, if returned.
-    pub expires: Option<String>,
-    /// `Retry-After` header, if returned.
-    pub retry_after: Option<String>,
-    /// `Date` header, if returned.
-    pub date: Option<String>,
+    /// Fields shared with page revisits.
+    pub revisit: RevisitHeaders,
     /// All `Link` headers returned on the response (RFC 8288; `WebSub` hub
     /// discovery, ADR 0139).
     pub link: Vec<String>,
@@ -39,24 +29,13 @@ pub struct SourceHeaders {
 
 impl SourceHeaders {
     fn from_pairs(pairs: &[(String, String)]) -> Self {
-        let find = |target: &str| {
-            pairs
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(target))
-                .map(|(_, value)| value.clone())
-        };
         let link = pairs
             .iter()
             .filter(|(name, _)| name.eq_ignore_ascii_case("link"))
             .map(|(_, value)| value.clone())
             .collect();
         Self {
-            etag: find("etag"),
-            last_modified: find("last-modified"),
-            cache_control: find("cache-control"),
-            expires: find("expires"),
-            retry_after: find("retry-after"),
-            date: find("date"),
+            revisit: RevisitHeaders::from_pairs(pairs),
             link,
         }
     }
@@ -101,78 +80,44 @@ impl std::fmt::Display for WebSubSubscribeError {
 
 impl std::error::Error for WebSubSubscribeError {}
 
-/// Outcome of fetching a syndication feed with optional conditional validators
-/// (ADR 0139).
+/// Which document a source work item fetches without running a handler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceKind {
+    /// A sitemap or the `Sitemap:` lines in robots.txt.
+    Sitemap,
+    /// An RSS or Atom feed.
+    Syndication,
+}
+
+impl SourceKind {
+    /// Name used for fetch and parse failures.
+    #[must_use]
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Sitemap => "sitemap",
+            Self::Syndication => "syndication feed",
+        }
+    }
+}
+
+/// A source's response after redirects and content decoding (ADR 0139).
 #[derive(Clone, Debug)]
-pub enum SyndicationFetched {
-    /// The server returned a 2xx feed body.
+pub enum SourceFetched {
+    /// A 2xx response.
     Modified {
-        /// The decoded feed body.
+        /// The decoded document.
         body: Bytes,
         /// Response validators and caching floor headers.
         headers: SourceHeaders,
     },
-    /// The server answered `304 Not Modified` to our conditional request.
+    /// A conditional feed read confirmed the previous document.
     NotModified {
-        /// Updated validators / caching headers from the 304 response, if any.
+        /// Updated validators and caching headers from the 304.
         headers: SourceHeaders,
     },
 }
 
 impl HttpTier {
-    /// Fetches the sitemap at `url` for `hand_over`'s Run (ADR 0093): a
-    /// `GET` whose redirects are followed as a crawl request's are, under
-    /// the Run's domain policy, which its transport enforces on every hop,
-    /// and never the scope; each hop's send recorded as its domain's start
-    /// and its answer's latency for the adaptive delay, through the
-    /// attempt's `hand_over`, as a page's hops are (ADR 0086); answers its
-    /// body, its content codings decoded.
-    ///
-    /// # Errors
-    ///
-    /// The fetch driver's and the chain's errors; `response_unavailable`
-    /// for a 408, 429 or 5xx and `response_not_ok` for any other status
-    /// but a 2xx, each naming the `url` and the `status`.
-    ///
-    /// # Cancel safety
-    ///
-    /// Dropping the future closes the fetch's connection.
-    pub async fn sitemap(&self, url: &Url, hand_over: &HandOver) -> Result<Bytes, FetchFailure> {
-        match self.source_fetch("sitemap", url, hand_over, None).await? {
-            SyndicationFetched::Modified { body, .. } => Ok(body),
-            SyndicationFetched::NotModified { .. } => Err(CallError::new(
-                &RESPONSE_NOT_OK,
-                "unexpected 304 Not Modified on a sitemap fetch",
-                &serde_json::json!({ "url": url.as_str() }),
-            )
-            .into()),
-        }
-    }
-
-    /// Fetches the syndication feed at `url` for `hand_over`'s Run (ADRs 0093
-    /// and 0139): same transport, redirect and Politeness rules as
-    /// [`Self::sitemap`], optionally sending `If-None-Match` /
-    /// `If-Modified-Since` from `conditional` and returning `304 Not Modified`
-    /// as [`SyndicationFetched::NotModified`].
-    ///
-    /// # Errors
-    ///
-    /// The fetch driver's and the chain's errors; `response_unavailable` for
-    /// 408, 429 or 5xx and `response_not_ok` for any other non-2xx status.
-    ///
-    /// # Cancel safety
-    ///
-    /// Dropping the future closes the fetch's connection.
-    pub async fn syndication(
-        &self,
-        url: &Url,
-        hand_over: &HandOver,
-        conditional: Option<&ConditionalRevisit>,
-    ) -> Result<SyndicationFetched, FetchFailure> {
-        self.source_fetch("syndication feed", url, hand_over, conditional)
-            .await
-    }
-
     /// Sends a `WebSub` `POST` subscription (or renewal) request to `hub` with
     /// `application/x-www-form-urlencoded` `form_body` (W3C `WebSub` §5.1,
     /// ADR 0139, issue 1880).
@@ -221,67 +166,70 @@ impl HttpTier {
         }
     }
 
-    async fn source_fetch(
+    /// Fetches a source on the Run's HTTP tier. Every hop records its domain's
+    /// start and latency for adaptive delay (ADR 0086). A syndication revisit
+    /// can use the validators of its previous read (ADR 0139).
+    ///
+    /// # Errors
+    ///
+    /// The fetch driver's and chain's errors, `response_unavailable` for a 408,
+    /// 429 or 5xx, and `response_not_ok` for other unsuccessful responses.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future closes the fetch's connection.
+    pub async fn fetch_source(
         &self,
-        kind: &str,
+        source: SourceKind,
         url: &Url,
         hand_over: &HandOver,
-        conditional: Option<&ConditionalRevisit>,
-    ) -> Result<SyndicationFetched, FetchFailure> {
+    ) -> Result<SourceFetched, FetchFailure> {
         let run = &hand_over.run().identity;
         let clock = run.clock();
-        let gate = SitemapHops(hand_over);
+        let gate = SourceHops(hand_over);
         let mut hop = Hop::get(url.clone());
-        if let Some(cond) = conditional {
-            if let Some(etag) = &cond.etag {
-                hop.headers.push("if-none-match", etag.clone());
-            }
-            if let Some(last_modified) = &cond.last_modified {
-                hop.headers.push("if-modified-since", last_modified.clone());
-            }
+        let mut following = Cow::Borrowed(self.following());
+        if source == SourceKind::Syndication
+            && let Some(validators) = &hand_over.conditional_revisit
+        {
+            validators.apply(&mut hop, following.to_mut());
         }
+        let kind = source.description();
+        let following = following.as_ref();
         let fetched = match follow(
             hop,
-            self.following(),
+            following,
             &gate,
             FollowRuntime {
                 clock: &clock,
                 owner: run.owner(),
                 work: run.metrics().counted_work(),
             },
-            |hop| async move { self.fetch_hop(&hop, &clock).await },
+            |hop| async move { self.fetch_source_hop(&hop, &clock, following).await },
         )
         .await
         {
             Ok(fetched) => fetched,
-            Err(Stop::NotModified { headers, .. }) if conditional.is_some() => {
-                return Ok(SyndicationFetched::NotModified {
+            Err(Stop::NotModified { headers, .. }) => {
+                return Ok(SourceFetched::NotModified {
                     headers: SourceHeaders::from_pairs(&headers),
                 });
             }
-            Err(stop) => {
-                return Err(match stop {
-                    Stop::Failed(failure) => failure,
-                    // The open gate skips no hop, and reads no robots.txt.
-                    Stop::Skipped(Skip { message, .. })
-                    | Stop::RobotsTxtUnreachable { message, .. } => CallError::new(
-                        &RESPONSE_NOT_OK,
-                        message,
-                        &serde_json::json!({ "url": url.as_str() }),
-                    )
-                    .into(),
-                    Stop::NotModified { .. } => CallError::new(
-                        &RESPONSE_NOT_OK,
-                        format!("unexpected 304 Not Modified on a {kind} fetch"),
-                        &serde_json::json!({ "url": url.as_str() }),
-                    )
-                    .into(),
-                });
+            Err(Stop::Failed(failure)) => return Err(failure),
+            Err(
+                Stop::Skipped(Skip { message, .. }) | Stop::RobotsTxtUnreachable { message, .. },
+            ) => {
+                return Err(CallError::new(
+                    &RESPONSE_NOT_OK,
+                    message,
+                    &serde_json::json!({ "url": url.as_str() }),
+                )
+                .into());
             }
         };
         let status = fetched.status;
         if (200..300).contains(&status) {
-            return Ok(SyndicationFetched::Modified {
+            return Ok(SourceFetched::Modified {
                 body: fetched.body,
                 headers: SourceHeaders::from_pairs(fetched.headers.as_pairs()),
             });
@@ -307,14 +255,14 @@ impl HttpTier {
     }
 }
 
-/// The hops of a sitemap's fetch after its first: each sent at once, under
+/// The hops of a source fetch after its first: each sent at once, under
 /// the domain policy its transport enforces, with no scope to leave and no
 /// handler page whose gate would admit it; a redirect's `Retry-After`
 /// waited out on the Run's clock; each hop's send, the first's included,
 /// and its answer's latency recorded through the attempt's hand-over.
-struct SitemapHops<'h>(&'h HandOver);
+struct SourceHops<'h>(&'h HandOver);
 
-impl HopGate for SitemapHops<'_> {
+impl HopGate for SourceHops<'_> {
     fn admit<'a>(&'a self, _hop: &'a Hop) -> Gating<'a, Result<Permit, Stop>> {
         Box::pin(async { Ok(Permit::unlimited()) })
     }

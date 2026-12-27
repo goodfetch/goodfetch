@@ -1666,7 +1666,7 @@ impl Subject {
             Ended::Unsuccessful { ended, again, .. } => {
                 (ended, if ended { again } else { Again::Not })
             }
-            Ended::SitemapRead { .. } => panic!("the model reads no sitemap"),
+            Ended::SourceRead { .. } => panic!("the model reads no sitemap or feed"),
         };
         if !settled {
             crawl.state.settled(leased, again, written.commits);
@@ -1734,14 +1734,11 @@ impl Subject {
         else {
             return false;
         };
-        let unsent = vec![(waiting.id.clone(), failure(SITE_REFUSED))];
-        let ran = self
-            .runtime
-            .block_on(crawl.state.end_unsent(unsent, ended_at()))
-            .unwrap();
-        crawl.state.changed(ran.answer);
-        crawl.state.gone([(waiting.id, ran.commits)]);
-        true
+        let unsent = [(waiting.id, failure(SITE_REFUSED), ended_at())];
+        self.runtime
+            .block_on(crawl.state.end_unsent(unsent, ended_at(), |_| None))
+            .unwrap()
+            == 1
     }
 
     /// The loop, once no attempt is in flight, asks whether the crawl

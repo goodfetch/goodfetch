@@ -588,7 +588,7 @@ async fn process_one_sitemap(
     let clock = session.clock;
     let gate = MapHopGate {
         session: Arc::clone(session),
-        request_kind: SiteRequest::Sitemap,
+        request_kind: SiteRequest::Source,
         check_scope: false,
     };
     let runtime = FollowRuntime {
@@ -663,7 +663,7 @@ async fn sitemap_source_allowed(
         && let Err(not_allowed) =
             session
                 .site_preferences
-                .judge_fetched(SiteRequest::Sitemap, sitemap_url, &copy)
+                .judge_fetched(SiteRequest::Source, sitemap_url, &copy)
     {
         record_not_allowed_source(
             collector,

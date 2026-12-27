@@ -14,6 +14,8 @@ import {
   type Trigger,
 } from "@activepieces/pieces-framework";
 import {
+  deliveryBody,
+  firstDelivery,
   recordsAvailableDedupKey,
   verifyRecordsAvailableDelivery,
 } from "@goodfetch/foxhound-integrations-core";
@@ -25,20 +27,6 @@ const SEEN_CAP = 4096;
 export interface NewRecordsTriggerProps extends Record<string, unknown> {
   readonly signingSecret: string;
   readonly dataset?: string | undefined;
-}
-
-function normalizeHeaders(
-  headers: Record<string, string | string[] | undefined>,
-): Record<string, string | undefined> {
-  const out: Record<string, string | undefined> = {};
-  for (const [key, value] of Object.entries(headers)) {
-    if (typeof value === "string") {
-      out[key] = value;
-    } else if (Array.isArray(value) && value.length > 0) {
-      out[key] = value[0];
-    }
-  }
-  return out;
 }
 
 export const newRecordsTrigger: Trigger<
@@ -93,24 +81,14 @@ export const newRecordsTrigger: Trigger<
   },
   async run(context) {
     const secret = context.propsValue.signingSecret.trim();
-    // Fail closed whenever no signing secret is configured.
     if (secret.length === 0) {
       return [];
     }
 
-    const rawBody =
-      typeof context.payload.rawBody === "string"
-        ? context.payload.rawBody
-        : context.payload.rawBody instanceof Uint8Array
-          ? new TextDecoder().decode(context.payload.rawBody)
-          : JSON.stringify(context.payload.body);
+    const rawBody = deliveryBody(context.payload);
     let payload;
     try {
-      payload = await verifyRecordsAvailableDelivery(
-        rawBody,
-        normalizeHeaders(context.payload.headers),
-        secret,
-      );
+      payload = await verifyRecordsAvailableDelivery(rawBody, context.payload.headers, secret);
     } catch {
       return [];
     }
@@ -122,19 +100,8 @@ export const newRecordsTrigger: Trigger<
     }
 
     const dedupKey = recordsAvailableDedupKey(payload);
-    const rawSeen = await context.store.get<string[]>(STORE_KEY_SEEN_RANGES);
-    const existing = Array.isArray(rawSeen)
-      ? rawSeen.filter((item): item is string => typeof item === "string")
+    return (await firstDelivery(context.store, STORE_KEY_SEEN_RANGES, dedupKey, SEEN_CAP))
+      ? [payload]
       : [];
-    if (existing.includes(dedupKey)) {
-      return [];
-    }
-    const next = [...existing, dedupKey];
-    if (next.length > SEEN_CAP) {
-      next.splice(0, next.length - SEEN_CAP);
-    }
-    await context.store.put(STORE_KEY_SEEN_RANGES, next);
-
-    return [payload];
   },
 });

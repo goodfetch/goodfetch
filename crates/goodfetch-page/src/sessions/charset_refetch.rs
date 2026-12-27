@@ -14,47 +14,32 @@
 //! `requests` through `ledger::charging` only when a permitted hop actually
 //! leaves the browser.
 
-use goodfetch_sync::{AtomicBool, Ordering};
+mod verification;
+
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
-use std::time::SystemTime;
 
 use goodfetch_counted_work::Row;
 use goodfetch_engine::CallError;
 use goodfetch_engine::ledger::{ChargeError, Refusal as LedgerRefusal};
 use goodfetch_engine::response_limits::Limits;
-use goodfetch_engine::retry_after::{self, RetryAfter};
 use goodfetch_engine::run::{limit_not_understood, limit_reached, state_unavailable};
-use goodfetch_protocol::block::BlockCause;
 use goodfetch_protocol::connection::{CancelledBy, ClosedValue, WaitedFor};
-use goodfetch_protocol::page::{
-    BLOCKED, BlockedDetails, NAVIGATION_FAILED, NavigationFailedDetails, PageId, PageResponse,
-    SessionId,
-};
+use goodfetch_protocol::page::{PageId, SessionId};
 use goodfetch_protocol::usage::REQUESTS;
+use goodfetch_sync::{AtomicBool, Ordering};
 use tokio::sync::watch;
 
 use super::{EngineWork, Session};
-use crate::browser_fetch::{self, Body, Fetched};
+use crate::browser_fetch::{self, Fetched};
 use crate::browser_run::BrowserRun;
 use crate::cdp::driver::{Lost, NavigationGuard, PageDriver};
 use crate::errors::{browser_crashed, cancelled, events_lost, renderer_crashed, run_stopped};
 use crate::interception::{CharsetExpected, CharsetRefetch, CharsetVerification, EngineRequests};
-use crate::proxy::{PROXY_STATUS, Party, SessionProxy, party, proxy_error};
 
 /// Maximum redirects the verification GET follows (the intercepted URL is
 /// already the final hop, so this only bounds a site that redirects on retry).
 const REDIRECTS: u32 = 5;
-
-/// Diagnostic error code on `navigation_failed` when the verification GET
-/// landed on a different final URL than the original intercepted document.
-const URL_MISMATCH: &str = "charset_verification_url_mismatch";
-/// Diagnostic error code on `navigation_failed` when the verification GET
-/// returned a different HTTP status than the original intercepted document.
-const STATUS_MISMATCH: &str = "charset_verification_status_mismatch";
-/// Diagnostic error code on `navigation_failed` when the verification GET
-/// returned different decoded bytes than the original intercepted document.
-const BODY_MISMATCH: &str = "charset_verification_body_mismatch";
 
 /// Sends the single verification GET for a page whose document reader supplies
 /// a charset on a chunked or content-coded response. Holds a weak reference to
@@ -310,7 +295,7 @@ impl Refetcher {
         let _ = self.run.charging.settle(reservation, u64::from(sent)).await;
         match outcome {
             SendOutcome::Abandoned => CharsetVerification::Abandoned,
-            SendOutcome::Finished(Ok(fetched)) => judge_verification(
+            SendOutcome::Finished(Ok(fetched)) => verification::document(
                 self.driver.proxy(),
                 self.run.identity.clock().wall(),
                 expected,
@@ -332,125 +317,6 @@ impl CharsetRefetch for Refetcher {
     }
 }
 
-/// Judges the verification GET's outcome against the original intercepted
-/// response (`expected`): accepts `Whole` only on a complete URL, status, and
-/// decoded-byte match, preserving proxy answers, site 429 rate limits (with
-/// `Retry-After`), and cut outcomes without substituting bytes or mislabeling
-/// a changed response as truncated (#4914).
-fn judge_verification(
-    proxy: Option<&SessionProxy>,
-    received: SystemTime,
-    expected: CharsetExpected<'_>,
-    fetched: Fetched,
-) -> CharsetVerification {
-    if let Some(error) = answered_by_proxy(proxy, expected.url, &fetched.response) {
-        return CharsetVerification::Failed(error);
-    }
-    if fetched.response.status == 429 && expected.status != 429 {
-        return CharsetVerification::Failed(rate_limited(&fetched.response, received));
-    }
-    match fetched.body {
-        Body::Cut { received, expected } => CharsetVerification::Cut { received, expected },
-        Body::Whole(bytes) => {
-            if fetched.response.url == expected.url
-                && fetched.response.status == expected.status
-                && bytes.as_slice() == expected.body
-            {
-                return CharsetVerification::Whole;
-            }
-            if fetched.response.status == 429 {
-                return CharsetVerification::Failed(rate_limited(&fetched.response, received));
-            }
-            if fetched.response.url != expected.url {
-                return CharsetVerification::Failed(mismatch_error(
-                    expected.url,
-                    URL_MISMATCH,
-                    format!(
-                        "charset verification for {} ended at final URL {} instead of {}",
-                        expected.url, fetched.response.url, expected.url
-                    ),
-                ));
-            }
-            if fetched.response.status != expected.status {
-                return CharsetVerification::Failed(mismatch_error(
-                    expected.url,
-                    STATUS_MISMATCH,
-                    format!(
-                        "charset verification for {} answered status {} instead of {}",
-                        expected.url, fetched.response.status, expected.status
-                    ),
-                ));
-            }
-            CharsetVerification::Failed(mismatch_error(
-                expected.url,
-                BODY_MISMATCH,
-                format!(
-                    "charset verification for {} returned different decoded bytes ({} bytes vs original {} bytes)",
-                    expected.url,
-                    bytes.len(),
-                    expected.body.len()
-                ),
-            ))
-        }
-    }
-}
-
-/// `proxy_unavailable` when `response` was answered by the Session's proxy
-/// rather than the site (mirroring `page_navigation::answered_by_proxy`).
-fn answered_by_proxy(
-    proxy: Option<&SessionProxy>,
-    url: &str,
-    response: &PageResponse,
-) -> Option<CallError> {
-    let proxy = proxy?;
-    let proxy_status = response.headers.get(PROXY_STATUS).map(String::as_str);
-    if party(proxy.response(&response.url, proxy_status)) != Party::Proxy {
-        return None;
-    }
-    let error = proxy_status.and_then(proxy_error).unwrap_or_default();
-    Some(proxy.answered(url, &error))
-}
-
-/// `blocked` (`rate_limit`) for a site 429 on the verification GET, carrying
-/// any parsed `Retry-After` so `delivery/failure.rs` and `politeness.rs` keep
-/// the refusal and wait.
-fn rate_limited(response: &PageResponse, received: SystemTime) -> CallError {
-    let date = response.headers.get("date").map(String::as_str);
-    let until = response.headers.get("retry-after").and_then(|raw| {
-        let RetryAfter::Until(at) = retry_after::read(raw, date, received) else {
-            return None;
-        };
-        jiff::Timestamp::try_from(at).ok()
-    });
-    let details = BlockedDetails {
-        cause: BlockCause::RateLimit,
-        url: response.url.clone(),
-        status: Some(response.status),
-        retry_after: until.map(SystemTime::from),
-    };
-    let message = format!(
-        "charset verification for `{}` answered 429 (rate_limit){}",
-        response.url,
-        until.map_or_else(String::new, |at| format!("; retry after {at}")),
-    );
-    CallError::new(&BLOCKED, message, &details)
-}
-
-/// `navigation_failed` with a typed diagnostic code for a verification
-/// mismatch, never `response_truncated`.
-fn mismatch_error(url: &str, code: &str, message: String) -> CallError {
-    CallError::new(
-        &NAVIGATION_FAILED,
-        message,
-        &NavigationFailedDetails {
-            url: Some(url.to_owned()),
-            error: Some(code.to_owned()),
-        },
-    )
-}
-
-/// Translates a lost original page driver during verification into its typed
-/// error without modifying `errors.rs`.
 fn lost_error(lost: Lost, page_id: &PageId, session: &SessionId) -> CallError {
     match lost {
         Lost::RendererCrashed => renderer_crashed(),
@@ -465,11 +331,16 @@ fn lost_error(lost: Lost, page_id: &PageId, session: &SessionId) -> CallError {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::time::{Duration, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use goodfetch_protocol::page::{BLOCKED, NAVIGATION_FAILED, RESPONSE_TRUNCATED};
+    use goodfetch_protocol::block::BlockCause;
+    use goodfetch_protocol::page::{
+        BLOCKED, BlockedDetails, NAVIGATION_FAILED, NavigationFailedDetails, PageResponse,
+    };
 
-    use super::*;
+    use super::verification;
+    use crate::browser_fetch::{Body, Fetched};
+    use crate::interception::{CharsetExpected, CharsetVerification};
     use crate::page_value::FetchObservation;
 
     fn fetched_response(url: &str, status: u16, headers: &[(&str, &str)], body: Body) -> Fetched {
@@ -492,6 +363,26 @@ mod tests {
         }
     }
 
+    fn failure_details<T: serde::de::DeserializeOwned>(
+        result: CharsetVerification,
+        code: &str,
+    ) -> T {
+        let CharsetVerification::Failed(error) = result else {
+            panic!("expected {code}");
+        };
+        assert_eq!(error.code(), code);
+        let details = error.details().expect("error details").clone();
+        serde_json::from_value(serde_json::Value::Object(details)).unwrap()
+    }
+
+    fn assert_rate_limit(result: CharsetVerification, url: &str, until: SystemTime) {
+        let details: BlockedDetails = failure_details(result, BLOCKED.name);
+        assert_eq!(details.cause, BlockCause::RateLimit);
+        assert_eq!(details.status, Some(429));
+        assert_eq!(details.url, url);
+        assert_eq!(details.retry_after, Some(until));
+    }
+
     #[test]
     fn judge_verification_accepts_only_complete_match() {
         let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
@@ -500,7 +391,7 @@ mod tests {
             status: 200,
             body: "café".as_bytes(),
         };
-        let matched = judge_verification(
+        let matched = verification::document(
             None,
             now,
             expected,
@@ -514,85 +405,59 @@ mod tests {
         assert!(matches!(matched, CharsetVerification::Whole));
     }
 
-    #[test]
-    fn judge_verification_rejects_url_status_and_equal_length_body_mismatches() {
-        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    fn assert_mismatch(url: &str, status: u16, body: &[u8], reason: &str) {
         let expected = CharsetExpected {
             url: "https://site.test/doc",
             status: 200,
             body: b"hello-world",
         };
-
-        let url_mismatch = judge_verification(
+        let result = verification::document(
             None,
-            now,
+            UNIX_EPOCH,
             expected,
-            fetched_response(
-                "https://site.test/other",
-                200,
-                &[],
-                Body::Whole(b"hello-world".to_vec()),
-            ),
+            fetched_response(url, status, &[], Body::Whole(body.to_vec())),
         );
-        let CharsetVerification::Failed(error) = url_mismatch else {
-            panic!("URL mismatch must fail");
-        };
-        assert_eq!(error.code(), NAVIGATION_FAILED.name);
-        assert_ne!(error.code(), RESPONSE_TRUNCATED.name);
-        assert_eq!(
-            error
-                .details()
-                .and_then(|d| d.get("error"))
-                .and_then(serde_json::Value::as_str),
-            Some(URL_MISMATCH)
-        );
+        let details: NavigationFailedDetails = failure_details(result, NAVIGATION_FAILED.name);
+        assert_eq!(details.url.as_deref(), Some(expected.url));
+        assert_eq!(details.error.as_deref(), Some(reason));
+    }
 
-        let status_mismatch = judge_verification(
-            None,
-            now,
-            expected,
-            fetched_response(
-                "https://site.test/doc",
-                201,
-                &[],
-                Body::Whole(b"hello-world".to_vec()),
-            ),
+    #[test]
+    fn judge_verification_rejects_url_status_and_equal_length_body_mismatches() {
+        assert_mismatch(
+            "https://site.test/other",
+            201,
+            b"HELLO-WORLD",
+            "charset_verification_url_mismatch",
         );
-        let CharsetVerification::Failed(error) = status_mismatch else {
-            panic!("status mismatch must fail");
-        };
-        assert_eq!(error.code(), NAVIGATION_FAILED.name);
-        assert_eq!(
-            error
-                .details()
-                .and_then(|d| d.get("error"))
-                .and_then(serde_json::Value::as_str),
-            Some(STATUS_MISMATCH)
-        );
+    }
 
-        let equal_len_diff = judge_verification(
-            None,
-            now,
-            expected,
-            fetched_response(
-                "https://site.test/doc",
-                200,
-                &[],
-                Body::Whole(b"HELLO-WORLD".to_vec()),
-            ),
-        );
-        let CharsetVerification::Failed(error) = equal_len_diff else {
-            panic!("equal-length changed body must fail");
-        };
-        assert_eq!(error.code(), NAVIGATION_FAILED.name);
-        assert_ne!(error.code(), RESPONSE_TRUNCATED.name);
-        assert_eq!(
-            error
-                .details()
-                .and_then(|d| d.get("error"))
-                .and_then(serde_json::Value::as_str),
-            Some(BODY_MISMATCH)
-        );
+    #[rstest::rstest]
+    #[case::url(
+        "https://site.test/other",
+        200,
+        b"hello-world",
+        "charset_verification_url_mismatch"
+    )]
+    #[case::status(
+        "https://site.test/doc",
+        201,
+        b"hello-world",
+        "charset_verification_status_mismatch"
+    )]
+    #[case::equal_length_body(
+        "https://site.test/doc",
+        200,
+        b"HELLO-WORLD",
+        "charset_verification_body_mismatch"
+    )]
+    fn judge_verification_reports_the_changed_document_field(
+        #[case] url: &str,
+        #[case] status: u16,
+        #[case] body: &[u8],
+        #[case] reason: &str,
+    ) {
+        assert_mismatch(url, status, body, reason);
     }
 
     #[test]
@@ -603,45 +468,38 @@ mod tests {
             status: 200,
             body: b"body",
         };
-        let limited = judge_verification(
+        let final_url = "https://site.test/limited";
+        let limited = verification::document(
             None,
             now,
             expected,
             fetched_response(
-                "https://site.test/doc",
+                final_url,
                 429,
                 &[("retry-after", "30")],
-                Body::Whole(b"slow down".to_vec()),
+                Body::Cut {
+                    received: 2,
+                    expected: None,
+                },
             ),
         );
-        let CharsetVerification::Failed(error) = limited else {
-            panic!("site 429 must fail with blocked");
-        };
-        assert_eq!(error.code(), BLOCKED.name);
-        let details = error.details().expect("blocked details");
-        assert_eq!(
-            details.get("cause").and_then(serde_json::Value::as_str),
-            Some("rate_limit")
-        );
-        assert_eq!(
-            details.get("status").and_then(serde_json::Value::as_u64),
-            Some(429)
-        );
-        assert!(
-            details
-                .get("retry_after")
-                .and_then(|v| v.as_str())
-                .is_some(),
-            "429 must preserve parsed Retry-After timestamp: {details:?}"
-        );
+        assert_rate_limit(limited, final_url, now + Duration::from_secs(30));
+    }
 
-        let cut = judge_verification(
+    #[test]
+    fn judge_verification_keeps_the_received_byte_count_of_a_cut_document() {
+        let expected = CharsetExpected {
+            url: "https://site.test/doc",
+            status: 200,
+            body: b"body",
+        };
+        let cut = verification::document(
             None,
-            now,
+            UNIX_EPOCH,
             expected,
             fetched_response(
-                "https://site.test/doc",
-                200,
+                expected.url,
+                expected.status,
                 &[],
                 Body::Cut {
                     received: 2,
@@ -659,6 +517,27 @@ mod tests {
     }
 
     #[test]
+    fn judge_verification_accepts_an_unchanged_429_document() {
+        let expected = CharsetExpected {
+            url: "https://site.test/doc",
+            status: 429,
+            body: b"rate limited req-a",
+        };
+        let same = verification::document(
+            None,
+            UNIX_EPOCH,
+            expected,
+            fetched_response(
+                expected.url,
+                expected.status,
+                &[("retry-after", "45")],
+                Body::Whole(expected.body.to_vec()),
+            ),
+        );
+        assert!(matches!(same, CharsetVerification::Whole));
+    }
+
+    #[test]
     fn judge_verification_preserves_429_when_expected_is_429() {
         let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         let expected = CharsetExpected {
@@ -666,49 +545,21 @@ mod tests {
             status: 429,
             body: b"rate limited req-a",
         };
-        let same = judge_verification(
+        let headers = [
+            ("date", "Wed, 21 Oct 2015 07:28:00 GMT"),
+            ("retry-after", "Wed, 21 Oct 2015 07:28:45 GMT"),
+        ];
+        let dynamic = verification::document(
             None,
             now,
             expected,
             fetched_response(
-                "https://site.test/doc",
-                429,
-                &[("retry-after", "45")],
-                Body::Whole(b"rate limited req-a".to_vec()),
-            ),
-        );
-        assert!(matches!(same, CharsetVerification::Whole));
-
-        let dynamic = judge_verification(
-            None,
-            now,
-            expected,
-            fetched_response(
-                "https://site.test/doc",
-                429,
-                &[("retry-after", "45")],
+                expected.url,
+                expected.status,
+                &headers,
                 Body::Whole(b"rate limited req-b".to_vec()),
             ),
         );
-        let CharsetVerification::Failed(error) = dynamic else {
-            panic!("429 verifier with dynamic body must fail with blocked rate_limit");
-        };
-        assert_eq!(error.code(), BLOCKED.name);
-        let details = error.details().expect("blocked details");
-        assert_eq!(
-            details.get("cause").and_then(serde_json::Value::as_str),
-            Some("rate_limit")
-        );
-        assert_eq!(
-            details.get("status").and_then(serde_json::Value::as_u64),
-            Some(429)
-        );
-        assert!(
-            details
-                .get("retry_after")
-                .and_then(serde_json::Value::as_str)
-                .is_some(),
-            "dynamic 429 verifier must keep Retry-After: {details:?}"
-        );
+        assert_rate_limit(dynamic, expected.url, now + Duration::from_secs(45));
     }
 }

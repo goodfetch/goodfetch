@@ -280,7 +280,7 @@ impl FileDestination for FtpDestination {
         let mut files = Vec::new();
         list_ftp_parts(&mut ftp, &remote_root, &rel_root, run.run_epoch, &mut files);
         ftp.quit();
-        Ok(probe_from_keys(&self.prefix, run, &self.sink_name, files))
+        Ok(probe_from_keys(&rel_root, run.run_epoch, files))
     }
 
     fn put_part_chunks(

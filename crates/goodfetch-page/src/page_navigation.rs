@@ -19,9 +19,7 @@ use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::net_error::NetError;
 use goodfetch_engine::tls::CertificateInvalid;
 use goodfetch_protocol::connection::WaitedFor;
-use goodfetch_protocol::page::{
-    PAGE_GO_BACK, PAGE_GO_FORWARD, PAGE_GOTO, PAGE_RELOAD, PageResponse, WaitUntil,
-};
+use goodfetch_protocol::page::{PAGE_GO_BACK, PAGE_GO_FORWARD, PAGE_GOTO, PAGE_RELOAD, WaitUntil};
 use tracing::Instrument as _;
 
 use crate::cdp::driver::PageDriver;
@@ -32,7 +30,6 @@ use crate::errors::{
     self, Call, interrupted, network_error, renderer_crashed, too_many_redirects, truncated,
 };
 use crate::page_owner::PageOwner;
-use crate::proxy::{PROXY_STATUS, Party, party, proxy_error};
 
 /// Where a navigation goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,7 +199,10 @@ impl Navigating {
         let (followed, stopped) = self.as_the_site_sent(followed?);
         match followed {
             Ok(Ok(Arrived::Document(Some(doc))))
-                if let Some(failed) = self.answered_by_proxy(&url, &doc.response) =>
+                if let Some(failed) = self
+                    .page
+                    .proxy()
+                    .and_then(|proxy| proxy.page_error(&url, &doc.response)) =>
             {
                 Err(failed)
             }
@@ -290,19 +290,6 @@ impl Navigating {
     /// only as a network error.
     fn refused_by_relay(&self, mark: Option<u64>, url: &str) -> Option<CallError> {
         Some(self.page.relay()?.take_refusal(url, Some(mark?))?.error())
-    }
-
-    /// `proxy_unavailable` when `response`, the document's response to a
-    /// navigation to `url`, is the Session's proxy's own, never the site's
-    /// (the proxy-or-site rule).
-    fn answered_by_proxy(&self, url: &str, response: &PageResponse) -> Option<CallError> {
-        let proxy = self.page.proxy()?;
-        let proxy_status = response.headers.get(PROXY_STATUS).map(String::as_str);
-        if party(proxy.response(&response.url, proxy_status)) != Party::Proxy {
-            return None;
-        }
-        let error = proxy_status.and_then(proxy_error).unwrap_or_default();
-        Some(proxy.answered(url, &error))
     }
 }
 

@@ -1,12 +1,6 @@
-//! A crawl's Hooks in code (ADR 0104): scope builders ([`HookOn`],
-//! [`RecordHookOn`]), stage contexts ([`BeforeRequestContext`],
-//! [`AfterResponseContext`], [`PageHookContext`],
-//! [`BeforeRecordCommitContext`]), change builders ([`RequestChange`],
-//! [`ResponseChange`]), declaration checks, and `crawl_hook.handle`
-//! dispatch inside [`Crawl::serve`](super::Crawl::serve).
-//!
-//! Size: one concern, the Rust SDK's Crawl Hook declarations, typed contexts,
-//! change builders, ending finishers, and `crawl_hook.handle` dispatch.
+//! A crawl declares its Hooks by stage and scope (ADR 0104).
+//! [`Crawl::serve`](super::Crawl::serve) dispatches `crawl_hook.handle`
+//! to the matching Hook with that stage's typed context.
 
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -36,7 +30,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::context::AttemptRun;
-use super::{CrawlId, Dataset, Label, payload_invalid};
+use super::hook_metadata::{hook_example, impl_hook_metadata};
+use super::{Crawl, CrawlId, Dataset, Label, payload_invalid};
 use crate::sync::Mutex;
 
 /// A Hook's future, borrowing what the crawl's Hooks borrow (ADR 0112).
@@ -44,7 +39,7 @@ pub(super) type HookFuture<'a> =
     Pin<Box<dyn Future<Output = Result<CrawlHookHandled, BoxError>> + Send + 'a>>;
 
 /// Optional list of scoped Label or Dataset `(name, crawl)` pairs.
-pub(super) type ScopedHandles = Option<Vec<(Arc<str>, CrawlId)>>;
+type ScopedHandles = Option<Vec<(Arc<str>, CrawlId)>>;
 
 /// One declared Hook's runtime closure, called for each matching
 /// `crawl_hook.handle` call.
@@ -215,16 +210,9 @@ impl ResponseChange {
 
 /// What `crawl_hook.handle` delivered for one Hook invocation.
 pub(super) struct DeliveredHook {
-    pub(super) connection: ClientConnection,
-    pub(super) run: AttemptRun,
-    pub(super) page: Option<Page>,
-    pub(super) response: Option<Response>,
-    pub(super) params: CrawlHookHandleParams,
-    pub(super) payload: Value,
-    pub(super) record_dataset: Option<String>,
-    pub(super) record_value: Option<Value>,
-    pub(super) record_raw: Option<RecordData>,
-    pub(super) finisher: HookFinisher,
+    base: HookBase,
+    page: Option<Page>,
+    payload: Value,
 }
 
 impl DeliveredHook {
@@ -246,42 +234,27 @@ impl DeliveredHook {
             crawl,
             declared,
         );
-        let page_attempt = PageAttempt {
-            crawl_request_id: params.crawl_request.id.clone(),
-            lease_epoch: params.lease_epoch,
-        };
-        let page = params
-            .page
-            .clone()
-            .map(|page_ref| run.page_of(page_ref.page_id, page_ref.session_id, Some(page_attempt)));
-        let response = params
-            .response
-            .clone()
-            .and_then(|wire_response| page.as_ref().map(|page| page.response_of(wire_response)));
-        let (record_dataset, record_value, record_raw) = match params.record.take() {
-            Some(pushed) => {
-                let value =
-                    serde_json::from_str::<Value>(pushed.data.json()).unwrap_or(Value::Null);
-                (Some(pushed.dataset), Some(value), Some(pushed.data))
-            }
-            None => (None, None, None),
-        };
+        let page = params.page.take().map(|reference| {
+            let attempt = PageAttempt {
+                crawl_request_id: params.crawl_request.id.clone(),
+                lease_epoch: params.lease_epoch,
+            };
+            run.page_of(reference.page_id, reference.session_id, Some(attempt))
+        });
         Self {
-            connection,
-            run: attempt_run,
+            base: HookBase {
+                connection,
+                run: attempt_run,
+                params,
+                finisher: HookFinisher::default(),
+            },
             page,
-            response,
-            params,
             payload,
-            record_dataset,
-            record_value,
-            record_raw,
-            finisher: HookFinisher::default(),
         }
     }
 
     pub(super) fn finisher(&self) -> HookFinisher {
-        self.finisher.clone()
+        self.base.finisher.clone()
     }
 }
 
@@ -297,19 +270,30 @@ impl DeliveredHook {
 ///   `runHook` and the Run trace; anonymous closures otherwise get
 ///   `stage#position`).
 ///
-/// ```compile_fail
+/// ```
 /// use goodfetch_foxhound::{BeforeRequestContext, Crawl, RequestChange};
 ///
-/// fn undefined_label_handle(crawl: &mut Crawl<'_>) {
-///     let _book = crawl.label::<()>("book").unwrap();
-///     let _ = crawl.before_request(&missing_label, |_ctx: BeforeRequestContext<()>| async {
-///         Ok(RequestChange::none())
-///     });
-/// }
+/// let mut crawl = Crawl::new();
+/// let book = crawl.label::<String>("book").unwrap();
+/// crawl.before_request(&book, |_ctx: BeforeRequestContext<String>| async {
+///     Ok(RequestChange::none())
+/// }).unwrap();
+/// ```
+///
+/// The same Label rejects a Hook that expects a different Payload.
+///
+/// ```compile_fail,E0631
+/// use goodfetch_foxhound::{BeforeRequestContext, Crawl, RequestChange};
+///
+/// let mut crawl = Crawl::new();
+/// let book = crawl.label::<String>("book").unwrap();
+/// crawl.before_request(&book, |_ctx: BeforeRequestContext<()>| async {
+///     Ok(RequestChange::none())
+/// }).unwrap();
 /// ```
 #[derive(Clone, Debug)]
 pub struct HookOn<P = Value> {
-    labels: Option<Vec<(Arc<str>, CrawlId)>>,
+    labels: ScopedHandles,
     name: Option<String>,
     payload: PhantomData<fn() -> P>,
 }
@@ -377,8 +361,12 @@ impl<P> HookOn<P> {
         self
     }
 
-    pub(super) fn into_parts(self) -> (ScopedHandles, Option<String>) {
-        (self.labels, self.name)
+    pub(super) fn declaration(
+        self,
+        crawl: &Crawl<'_>,
+        stage: CrawlHookStage,
+    ) -> Result<CrawlHookDeclaration, Error> {
+        build_declaration(crawl, stage, self.labels, None, self.name)
     }
 }
 
@@ -394,8 +382,8 @@ impl<P> HookOn<P> {
 /// - [`RecordHookOn::named`] sets the Hook's name explicitly.
 #[derive(Clone, Debug)]
 pub struct RecordHookOn<T = Value> {
-    datasets: Option<Vec<(Arc<str>, CrawlId)>>,
-    labels: Option<Vec<(Arc<str>, CrawlId)>>,
+    datasets: ScopedHandles,
+    labels: ScopedHandles,
     name: Option<String>,
     record: PhantomData<fn() -> T>,
 }
@@ -489,8 +477,14 @@ impl<T> RecordHookOn<T> {
         self
     }
 
-    pub(super) fn into_parts(self) -> (ScopedHandles, ScopedHandles, Option<String>) {
-        (self.datasets, self.labels, self.name)
+    pub(super) fn declaration(self, crawl: &Crawl<'_>) -> Result<CrawlHookDeclaration, Error> {
+        build_declaration(
+            crawl,
+            CrawlHookStage::BeforeRecordCommit,
+            self.labels,
+            self.datasets,
+            self.name,
+        )
     }
 }
 
@@ -514,57 +508,17 @@ pub struct BeforeRequestContext<P> {
 }
 
 impl<P> BeforeRequestContext<P> {
-    pub(super) fn new(delivered: DeliveredHook, payload: P) -> Self {
-        Self {
-            base: HookBase {
-                connection: delivered.connection,
-                run: delivered.run,
-                params: delivered.params,
-                finisher: delivered.finisher,
-            },
-            payload,
-        }
+    pub(super) fn new(delivered: DeliveredHook) -> Result<Self, Error>
+    where
+        P: DeserializeOwned,
+    {
+        Ok(Self {
+            base: delivered.base,
+            payload: P::deserialize(delivered.payload).map_err(payload_invalid)?,
+        })
     }
 
-    /// The connection this call came on, for blocking Hook execution.
-    pub(crate) fn connection(&self) -> &ClientConnection {
-        &self.base.connection
-    }
-
-    /// The crawl request's ID within its Run.
-    pub fn id(&self) -> &str {
-        &self.base.params.crawl_request.id
-    }
-
-    /// The request's current URL.
-    pub fn url(&self) -> &str {
-        &self.base.params.crawl_request.url
-    }
-
-    /// The request's Label name.
-    pub fn label(&self) -> &str {
-        &self.base.params.crawl_request.label
-    }
-
-    /// The request's Payload, typed by the Hook's scope.
-    pub fn payload(&self) -> &P {
-        &self.payload
-    }
-
-    /// The request's crawl depth (`0` for a seed).
-    pub fn depth(&self) -> u32 {
-        self.base.params.crawl_request.depth
-    }
-
-    /// Which attempt this is, from `1`.
-    pub fn attempt(&self) -> u32 {
-        self.base.params.attempt
-    }
-
-    /// The crawl's Run bound to this attempt.
-    pub fn run(&self) -> &AttemptRun {
-        &self.base.run
-    }
+    impl_hook_metadata!(BeforeRequestContext, P);
 
     /// The Fetch tier about to fetch this attempt, when known.
     pub fn tier(&self) -> Option<&FetchTier> {
@@ -617,79 +571,31 @@ pub struct AfterResponseContext<P> {
 }
 
 impl<P> AfterResponseContext<P> {
-    pub(super) fn new(delivered: DeliveredHook, payload: P) -> Result<Self, Error> {
-        let Some(response) = delivered.response else {
-            let reason = if delivered.params.response.is_some() && delivered.page.is_none() {
-                "an `after_response` Hook call carried no `page`"
-            } else {
-                "an `after_response` Hook call carried no `response`"
-            };
-            return Err(Error::refused(
-                CRAWL_HOOK_HANDLE.name,
-                reason,
-                "Use an engine of this SDK's own version.",
-            ));
-        };
+    pub(super) fn new(mut delivered: DeliveredHook) -> Result<Self, Error>
+    where
+        P: DeserializeOwned,
+    {
+        let payload = P::deserialize(delivered.payload).map_err(payload_invalid)?;
+        let response =
+            delivered.base.params.response.take().ok_or_else(|| {
+                missing_input("an `after_response` Hook call carried no `response`")
+            })?;
+        let page = delivered
+            .page
+            .ok_or_else(|| missing_input("an `after_response` Hook call carried no `page`"))?;
         Ok(Self {
-            base: HookBase {
-                connection: delivered.connection,
-                run: delivered.run,
-                params: delivered.params,
-                finisher: delivered.finisher,
-            },
+            base: delivered.base,
             payload,
-            response,
+            response: page.response_of(response),
         })
     }
 
-    // Each async hook context intentionally exposes inherent request-metadata accessors
-    // mirroring `BeforeRequestContext` without requiring a trait import (ADR 0104).
-    // jscpd:ignore-start
-    /// The connection this call came on, for blocking Hook execution.
-    pub(crate) fn connection(&self) -> &ClientConnection {
-        &self.base.connection
-    }
-
-    /// The crawl request's ID within its Run.
-    pub fn id(&self) -> &str {
-        &self.base.params.crawl_request.id
-    }
-
-    /// The request's current URL.
-    pub fn url(&self) -> &str {
-        &self.base.params.crawl_request.url
-    }
-
-    /// The request's Label name.
-    pub fn label(&self) -> &str {
-        &self.base.params.crawl_request.label
-    }
-
-    /// The request's Payload, typed by the Hook's scope.
-    pub fn payload(&self) -> &P {
-        &self.payload
-    }
-
-    /// The request's crawl depth (`0` for a seed).
-    pub fn depth(&self) -> u32 {
-        self.base.params.crawl_request.depth
-    }
-
-    /// Which attempt this is, from `1`.
-    pub fn attempt(&self) -> u32 {
-        self.base.params.attempt
-    }
-
-    /// The crawl's Run bound to this attempt.
-    pub fn run(&self) -> &AttemptRun {
-        &self.base.run
-    }
+    impl_hook_metadata!(AfterResponseContext, P);
 
     /// The Fetch tier running this attempt, when known.
     pub fn tier(&self) -> Option<&FetchTier> {
         self.base.params.tier.as_ref()
     }
-    // jscpd:ignore-end
 
     /// The final response after redirects.
     pub fn response(&self) -> &Response {
@@ -754,74 +660,25 @@ pub struct PageHookContext<P> {
 }
 
 impl<P> PageHookContext<P> {
-    pub(super) fn new(delivered: DeliveredHook, payload: P) -> Result<Self, Error> {
-        let Some(page) = delivered.page else {
-            return Err(Error::refused(
-                CRAWL_HOOK_HANDLE.name,
-                "a page Hook call carried no `page`",
-                "Use an engine of this SDK's own version.",
-            ));
-        };
+    pub(super) fn new(delivered: DeliveredHook) -> Result<Self, Error>
+    where
+        P: DeserializeOwned,
+    {
         Ok(Self {
-            base: HookBase {
-                connection: delivered.connection,
-                run: delivered.run,
-                params: delivered.params,
-                finisher: delivered.finisher,
-            },
-            payload,
-            page,
+            base: delivered.base,
+            payload: P::deserialize(delivered.payload).map_err(payload_invalid)?,
+            page: delivered
+                .page
+                .ok_or_else(|| missing_input("a page Hook call carried no `page`"))?,
         })
     }
 
-    // Each async hook context intentionally exposes inherent request-metadata accessors
-    // mirroring `BeforeRequestContext` without requiring a trait import (ADR 0104).
-    // jscpd:ignore-start
-    /// The connection this call came on, for blocking Hook execution.
-    pub(crate) fn connection(&self) -> &ClientConnection {
-        &self.base.connection
-    }
-
-    /// The crawl request's ID within its Run.
-    pub fn id(&self) -> &str {
-        &self.base.params.crawl_request.id
-    }
-
-    /// The request's current URL.
-    pub fn url(&self) -> &str {
-        &self.base.params.crawl_request.url
-    }
-
-    /// The request's Label name.
-    pub fn label(&self) -> &str {
-        &self.base.params.crawl_request.label
-    }
-
-    /// The request's Payload, typed by the Hook's scope.
-    pub fn payload(&self) -> &P {
-        &self.payload
-    }
-
-    /// The request's crawl depth (`0` for a seed).
-    pub fn depth(&self) -> u32 {
-        self.base.params.crawl_request.depth
-    }
-
-    /// Which attempt this is, from `1`.
-    pub fn attempt(&self) -> u32 {
-        self.base.params.attempt
-    }
-
-    /// The crawl's Run bound to this attempt.
-    pub fn run(&self) -> &AttemptRun {
-        &self.base.run
-    }
+    impl_hook_metadata!(PageHookContext, P);
 
     /// The Fetch tier running this attempt, when known.
     pub fn tier(&self) -> Option<&FetchTier> {
         self.base.params.tier.as_ref()
     }
-    // jscpd:ignore-end
 
     /// Which page stage this Hook is running at.
     pub fn stage(&self) -> &CrawlHookStage {
@@ -845,59 +702,25 @@ pub struct BeforeRecordCommitContext<T> {
 }
 
 impl<T> BeforeRecordCommitContext<T> {
-    pub(super) fn new(delivered: DeliveredHook, dataset: String, record: T) -> Self {
-        Self {
-            base: HookBase {
-                connection: delivered.connection,
-                run: delivered.run,
-                params: delivered.params,
-                finisher: delivered.finisher,
-            },
+    pub(super) fn new(mut delivered: DeliveredHook) -> Result<(Self, RecordData), Error>
+    where
+        T: DeserializeOwned,
+    {
+        let pushed = delivered.base.params.record.take().ok_or_else(|| {
+            missing_input("a `before_record_commit` Hook call carried no `record`")
+        })?;
+        let record = T::deserialize(pushed.data.value())
+            .map_err(|error| Error::of_program(Box::new(error), ErrorCode::HOOK_FAILED))?;
+        let context = Self {
+            base: delivered.base,
             payload: delivered.payload,
-            dataset,
+            dataset: pushed.dataset,
             record,
-        }
+        };
+        Ok((context, pushed.data))
     }
 
-    /// The connection this call came on, for blocking Hook execution.
-    pub(crate) fn connection(&self) -> &ClientConnection {
-        &self.base.connection
-    }
-
-    /// The crawl request's ID within its Run.
-    pub fn id(&self) -> &str {
-        &self.base.params.crawl_request.id
-    }
-
-    /// The request's current URL.
-    pub fn url(&self) -> &str {
-        &self.base.params.crawl_request.url
-    }
-
-    /// The request's Label name.
-    pub fn label(&self) -> &str {
-        &self.base.params.crawl_request.label
-    }
-
-    /// The request's Payload as JSON.
-    pub fn payload(&self) -> &Value {
-        &self.payload
-    }
-
-    /// The request's crawl depth (`0` for a seed).
-    pub fn depth(&self) -> u32 {
-        self.base.params.crawl_request.depth
-    }
-
-    /// Which attempt this is, from `1`.
-    pub fn attempt(&self) -> u32 {
-        self.base.params.attempt
-    }
-
-    /// The crawl's Run bound to this attempt.
-    pub fn run(&self) -> &AttemptRun {
-        &self.base.run
-    }
+    impl_hook_metadata!(BeforeRecordCommitContext, Value);
 
     /// The Dataset the Record is about to commit into.
     pub fn dataset(&self) -> &str {
@@ -954,10 +777,10 @@ impl<T> BeforeRecordCommitContext<T> {
 /// Records skip a second schema validation (ADR 0140, F4).
 pub(super) fn encode_hook_record<T: Serialize>(
     record: &T,
-    original: Option<&RecordData>,
+    original: &RecordData,
 ) -> Result<CrawlHookHandled, BoxError> {
     let encoded = RecordData::of(record).map_err(|error| Box::new(error) as BoxError)?;
-    if original.is_some_and(|before| *before == encoded) {
+    if *original == encoded {
         return Ok(CrawlHookHandled::default());
     }
     Ok(CrawlHookHandled {
@@ -970,34 +793,27 @@ pub(super) fn encode_hook_record<T: Serialize>(
 /// on a crawl: checks empty scopes (`hook_ineffective`), foreign Labels or
 /// Datasets (`label_unknown`, `dataset_unknown`), resolves the default name
 /// `stage#position`, and refuses duplicate names (`hook_duplicate`).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper bundling the crawl's declaration tables and Hook scope inputs"
-)]
-pub(super) fn build_declaration(
-    crawl_id: CrawlId,
-    declared_labels: &[String],
-    declared_datasets: &[String],
-    existing_hooks: &[DeclaredHook<'_>],
+fn build_declaration(
+    crawl: &Crawl<'_>,
     stage: CrawlHookStage,
-    labels: Option<Vec<(Arc<str>, CrawlId)>>,
-    datasets: Option<Vec<(Arc<str>, CrawlId)>>,
+    labels: ScopedHandles,
+    datasets: ScopedHandles,
     explicit_name: Option<String>,
 ) -> Result<CrawlHookDeclaration, Error> {
-    let position = existing_hooks
-        .iter()
-        .filter(|existing| existing.wire.stage == stage)
-        .count()
-        + 1;
     let name = match explicit_name {
         Some(name) if !name.is_empty() => name,
-        _ => format!("{}#{position}", stage.as_str()),
+        _ => {
+            let position = crawl
+                .hooks
+                .iter()
+                .filter(|hook| hook.wire.stage == stage)
+                .count()
+                + 1;
+            format!("{}#{position}", stage.as_str())
+        }
     };
 
-    if existing_hooks
-        .iter()
-        .any(|existing| existing.wire.name == name)
-    {
+    if crawl.hooks.iter().any(|hook| hook.wire.name == name) {
         return Err(Error::of_sdk(
             &HOOK_DUPLICATE,
             &format!(
@@ -1012,47 +828,30 @@ pub(super) fn build_declaration(
         ));
     }
 
-    let wire_labels = match labels {
-        Some(scoped) => {
-            if scoped.is_empty() {
-                return Err(hook_ineffective(
-                    &name,
-                    &stage,
-                    "has an empty `labels` scope and can never run",
-                ));
-            }
-            let mut names = Vec::with_capacity(scoped.len());
-            for (label_name, owner) in scoped {
-                if owner != crawl_id {
-                    return Err(super::label_unknown(&label_name, declared_labels.to_vec()));
-                }
-                names.push(label_name.to_string());
-            }
-            Some(names)
-        }
-        None => None,
-    };
-
-    let wire_datasets = match datasets {
-        Some(scoped) => {
-            if scoped.is_empty() {
-                return Err(hook_ineffective(
-                    &name,
-                    &stage,
-                    "has an empty `datasets` scope and can never run",
-                ));
-            }
-            let mut names = Vec::with_capacity(scoped.len());
-            for (dataset_name, owner) in scoped {
-                if owner != crawl_id {
-                    return Err(dataset_unknown(&dataset_name, declared_datasets.to_vec()));
-                }
-                names.push(dataset_name.to_string());
-            }
-            Some(names)
-        }
-        None => None,
-    };
+    let wire_labels = scope_names(
+        crawl.id,
+        labels,
+        || {
+            hook_ineffective(
+                &name,
+                &stage,
+                "has an empty `labels` scope and can never run",
+            )
+        },
+        |label| crawl.label_unknown(label),
+    )?;
+    let wire_datasets = scope_names(
+        crawl.id,
+        datasets,
+        || {
+            hook_ineffective(
+                &name,
+                &stage,
+                "has an empty `datasets` scope and can never run",
+            )
+        },
+        |dataset| dataset_unknown(dataset, crawl.declared_datasets()),
+    )?;
 
     Ok(CrawlHookDeclaration {
         name,
@@ -1060,6 +859,28 @@ pub(super) fn build_declaration(
         labels: wire_labels,
         datasets: wire_datasets,
     })
+}
+
+fn scope_names(
+    crawl: CrawlId,
+    handles: ScopedHandles,
+    empty: impl FnOnce() -> Error,
+    unknown: impl Fn(&str) -> Error,
+) -> Result<Option<Vec<String>>, Error> {
+    let Some(handles) = handles else {
+        return Ok(None);
+    };
+    if handles.is_empty() {
+        return Err(empty());
+    }
+    let mut names = Vec::with_capacity(handles.len());
+    for (name, owner) in handles {
+        if owner != crawl {
+            return Err(unknown(&name));
+        }
+        names.push(name.to_string());
+    }
+    Ok(Some(names))
 }
 
 fn hook_ineffective(hook: &str, stage: &CrawlHookStage, reason: &str) -> Error {
@@ -1086,22 +907,12 @@ fn dataset_unknown(dataset: &str, declared: Vec<String>) -> Error {
     )
 }
 
-/// Decodes a Hook's Payload into `P`.
-pub(super) fn decode_payload<P: DeserializeOwned>(payload: Value) -> Result<P, Error> {
-    P::deserialize(payload).map_err(payload_invalid)
-}
-
-/// Decodes a Hook's Record into `T`.
-pub(super) fn decode_record<T: DeserializeOwned>(record: Option<Value>) -> Result<T, Error> {
-    let Some(value) = record else {
-        return Err(Error::refused(
-            CRAWL_HOOK_HANDLE.name,
-            "a `before_record_commit` Hook call carried no `record`",
-            "Use an engine of this SDK's own version.",
-        ));
-    };
-    T::deserialize(value)
-        .map_err(|error| Error::of_program(Box::new(error), ErrorCode::HOOK_FAILED))
+fn missing_input(reason: &str) -> Error {
+    Error::refused(
+        CRAWL_HOOK_HANDLE.name,
+        reason,
+        "Use an engine of this SDK's own version.",
+    )
 }
 
 /// The `hook_failed` of a Hook that panicked inside `serve` (ADRs 0104 and

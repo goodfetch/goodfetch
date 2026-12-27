@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use goodfetch_dataset::{Checked, Datasets};
 use goodfetch_engine::CallError;
 use goodfetch_engine::settings::Resolved;
+use goodfetch_engine::sqlite_store::has_table;
 use goodfetch_protocol::foxhound::crawl::LabelDeclaration;
 use goodfetch_protocol::foxhound::outcomes::DatasetRecords;
 use goodfetch_protocol::foxhound::settings::DATASET_RECORDS;
@@ -579,14 +580,6 @@ pub(crate) fn insert_identities(
     Ok(())
 }
 
-fn has_table(connection: &Connection, name: &str) -> rusqlite::Result<bool> {
-    Ok(connection
-        .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1")?
-        .query_row([name], |_| Ok(()))
-        .optional()?
-        .is_some())
-}
-
 fn is_partition_member(connection: &Connection) -> rusqlite::Result<bool> {
     if !has_table(connection, "partitioned_crawl_membership")? {
         return Ok(false);
@@ -642,14 +635,7 @@ fn read_identities_bounded(connection: &Connection, limit: usize) -> rusqlite::R
 pub(crate) fn read_prior_endings(
     connection: &Connection,
 ) -> rusqlite::Result<Vec<YieldEndingSnapshot>> {
-    let exists = connection
-        .prepare_cached(
-            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'yield_endings'",
-        )?
-        .query_row([], |_| Ok(()))
-        .optional()?
-        .is_some();
-    if !exists {
+    if !has_table(connection, "yield_endings")? {
         return Ok(Vec::new());
     }
     let rows: Vec<String> = connection

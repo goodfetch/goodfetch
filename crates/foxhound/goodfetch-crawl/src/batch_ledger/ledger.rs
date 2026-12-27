@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::egress::Policy;
+use goodfetch_engine::sqlite_store::has_table;
 use goodfetch_frontier::payload::Payload;
 use goodfetch_frontier::{Candidate, Declared};
 use goodfetch_protocol::foxhound::batch::{
@@ -58,7 +59,7 @@ pub(crate) struct StoredDeliveryRow {
 /// Called once when a crawl's Run state opens so non-batch crawls pay zero
 /// SQL or allocation overhead on attempt commits.
 pub(crate) fn is_batch_run(connection: &Connection) -> rusqlite::Result<bool> {
-    if !table_exists(connection, "batch_meta")? {
+    if !has_table(connection, "batch_meta")? {
         return Ok(false);
     }
     Ok(connection
@@ -86,7 +87,7 @@ pub(crate) fn init_meta(connection: &Connection, meta: &BatchMeta) -> rusqlite::
 
 /// Reads the singleton `batch_meta` row, or `None` for non-batch Runs.
 pub(crate) fn read_meta(connection: &Connection) -> rusqlite::Result<Option<BatchMeta>> {
-    if !table_exists(connection, "batch_meta")? {
+    if !has_table(connection, "batch_meta")? {
         return Ok(None);
     }
     connection
@@ -327,7 +328,7 @@ fn record_work_item_outcome_inner(
 /// terminal `outcomes` row outside normal attempt settlement (for example
 /// lease recovery after a crash).
 pub(crate) fn record_missing_outcomes(connection: &Connection) -> rusqlite::Result<()> {
-    if !table_exists(connection, "outcomes")? || !table_exists(connection, "batch_positions")? {
+    if !has_table(connection, "outcomes")? || !has_table(connection, "batch_positions")? {
         return Ok(());
     }
     let missing_ids: Vec<String> = connection
@@ -814,7 +815,7 @@ fn latest_outcome_position(
     connection: &Connection,
     crawl_request_id: &str,
 ) -> rusqlite::Result<Option<u64>> {
-    if !table_exists(connection, "outcomes")? {
+    if !has_table(connection, "outcomes")? {
         return Ok(None);
     }
     connection
@@ -831,7 +832,7 @@ fn record_refs_of(
     connection: &Connection,
     crawl_request_id: &str,
 ) -> rusqlite::Result<Vec<DatasetRecordRef>> {
-    if !table_exists(connection, "records")? {
+    if !has_table(connection, "records")? {
         return Ok(Vec::new());
     }
     connection
@@ -846,14 +847,6 @@ fn record_refs_of(
             })
         })?
         .collect()
-}
-
-fn table_exists(connection: &Connection, table: &str) -> rusqlite::Result<bool> {
-    Ok(connection
-        .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1")?
-        .query_row([table], |_| Ok(()))
-        .optional()?
-        .is_some())
 }
 
 fn kind_as_str(kind: &BatchDeliveryKind) -> &'static str {

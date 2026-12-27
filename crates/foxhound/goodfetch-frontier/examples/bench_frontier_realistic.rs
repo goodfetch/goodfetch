@@ -33,7 +33,7 @@ use std::time::Instant;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use goodfetch_counted_work::CountedWork;
-use goodfetch_engine::admission::{Ended, Gate, Waiting};
+use goodfetch_engine::admission::{Ended, Gate, Placement, Waiting};
 use goodfetch_engine::egress::Policy;
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::response_limits::Limits as ResponseLimits;
@@ -144,14 +144,15 @@ fn bench_zipf_queues(urls: &[String]) -> f64 {
     let mut deferred = 0_usize;
     for (order, url) in urls.iter().enumerate() {
         let key = queues.key(url);
-        if !queues.enqueue(Waiting {
+        let placement = queues.enqueue(Waiting {
             id: url.clone(),
             key,
             priority: i64::from(order % 5 == 0),
             order: i64::try_from(order).unwrap_or(i64::MAX),
             forefront: false,
             lane: 0,
-        }) {
+        });
+        if placement == Placement::Declined {
             deferred += 1;
         }
         while queues.waiting() >= QUEUE_BOUND {

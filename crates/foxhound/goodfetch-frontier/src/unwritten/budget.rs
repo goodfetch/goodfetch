@@ -76,25 +76,36 @@ impl SharedBudget {
     }
 }
 
-/// The bytes a hash table with room for `capacity` entries of `T` takes,
-/// as hashbrown's lays it out, std's too: for each bucket a slot and a
-/// control byte, one bucket in eight kept empty past seven, and a group
-/// of control bytes more. A table never gives back the room it grew to,
-/// and grows past what it holds as entries leave and others come, so its
-/// room, not its entries, is what it costs: each holder of the budget
-/// counts its tables so.
+/// Projects the bytes for a new hashbrown table requested to hold `capacity`
+/// entries of `T`. Each bucket needs a slot and a control byte, plus one
+/// extra group of control bytes per table. For existing tables use
+/// `allocation_size()` because tombstones can hide allocated buckets.
 #[must_use]
-pub const fn hash_table_bytes<T>(capacity: usize) -> usize {
-    if capacity == 0 {
-        return 0;
-    }
-    let buckets = if capacity < 8 {
-        capacity + 1
-    } else {
-        capacity / 7 * 8
+pub(super) const fn hash_table_bytes<T>(capacity: usize) -> usize {
+    let buckets = match capacity {
+        0 => return 0,
+        1..=3 => 4,
+        4..=7 => 8,
+        // Larger tables keep one bucket in eight empty.
+        _ => capacity.div_ceil(7).next_power_of_two() * 8,
     };
     buckets * (size_of::<T>() + 1) + CONTROL_GROUP
 }
 
-/// The control bytes a hash table holds past its buckets.
+/// The largest group of control bytes across supported targets.
 const CONTROL_GROUP: usize = 16;
+
+#[cfg(test)]
+mod tests {
+    use super::hash_table_bytes;
+
+    #[rstest::rstest]
+    #[case::first_allocation(1)]
+    #[case::past_four_buckets(4)]
+    #[case::past_eight_buckets(8)]
+    #[case::past_sixteen_buckets(15)]
+    fn projected_bytes_cover_the_requested_table(#[case] capacity: usize) {
+        let table = hashbrown::HashTable::<u32>::with_capacity(capacity);
+        assert!(hash_table_bytes::<u32>(capacity) >= table.allocation_size());
+    }
+}

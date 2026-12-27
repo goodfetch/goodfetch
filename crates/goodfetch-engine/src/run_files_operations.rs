@@ -203,7 +203,6 @@ async fn recording_save_as(
         .await
         .map_err(failed)?;
 
-    // Flush any staged exchanges if the Run is still live with a Recorder.
     let live_recorder = context.engine().recordings().recorder(&run_id);
     let has_live_recorder = live_recorder.is_some();
     if let (Some(recorder), Ok(live)) = (live_recorder, context.runs().live(run_id.clone()).await) {

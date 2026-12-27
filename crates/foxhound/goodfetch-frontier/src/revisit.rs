@@ -1,7 +1,7 @@
 //! Revisit scheduling and run-file persistence for Continuous crawls (ADR 0139).
 //!
 //! The revisit schedule is a pure function of the Label's [`RevisitPolicy`],
-//! the URL's previous [`RevisitState`], how the visit ended ([`VisitResult`]),
+//! the URL's [`PreviousState`], how the visit ended ([`VisitResult`]),
 //! the site's caching hints ([`SiteHints`]), and the current wall-clock time
 //! in milliseconds since the Unix epoch.
 //!
@@ -10,18 +10,24 @@
 //! a covering index. Only a Continuous crawl writes rows here; a batch crawl
 //! writes nothing and runs no query against it.
 
-use std::collections::BTreeMap;
-use std::time::{Duration, UNIX_EPOCH};
+mod due;
+mod headers;
 
-use goodfetch_engine::retry_after::{self, RetryAfter};
+use std::collections::BTreeMap;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 use goodfetch_engine::run_state::RunStateTables;
+use goodfetch_engine::sqlite_store::has_table;
 use goodfetch_protocol::foxhound::continuous::RevisitPolicy;
 use goodfetch_protocol::foxhound::report::{DomainFreshness, FreshnessReport};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
-/// Default bounded window of due revisit rows read per domain queue fill
-/// when revisit state is read from the run file (ADR 0139).
-pub const DUE_WINDOW_LIMIT: usize = 64;
+use crate::queue_position::{QueuePosition, queue_columns};
+pub use due::{
+    DUE_WINDOW_LIMIT, DueEntry, DueKey, DueWindow, due_window, earliest_due, refill_window,
+};
+
+pub use headers::{RevisitHeaders, SiteHintSwitches, SiteHints};
 
 /// The `revisits` table and its covering due-order indexes in every run file
 /// (ADR 0139). Only a Continuous crawl writes rows into it.
@@ -99,6 +105,53 @@ pub struct RevisitRow {
     pub floor_at_ms: Option<u64>,
 }
 
+/// Converts a Run clock reading to the time used by the schedule.
+#[must_use]
+pub fn timestamp_ms(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH).map_or(0, |since| {
+        u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+    })
+}
+
+impl RevisitRow {
+    /// Record one completed visit, including unchanged documents. A failed
+    /// attempt or a site hint must not advance these counters (ADR 0139).
+    #[must_use]
+    pub fn completed(
+        self,
+        previous: Option<&Self>,
+        result: VisitResult,
+        scheduled: Option<Scheduled>,
+        now_ms: u64,
+    ) -> Self {
+        let changed = result == VisitResult::Changed;
+        let history = PreviousState::of(previous);
+        Self {
+            next_visit_at: scheduled.map(|next| next.next_visit_at),
+            interval_ms: scheduled.map(|next| next.interval_ms),
+            at_min_floor: scheduled.is_some_and(|next| next.clamped_at_min),
+            last_fetched_at: Some(now_ms),
+            last_changed_at: if changed {
+                Some(now_ms)
+            } else {
+                previous.and_then(|row| row.last_changed_at)
+            },
+            visits: history.visits.saturating_add(1),
+            changes: history.changes.saturating_add(u64::from(changed)),
+            consecutive_gone: 0,
+            ..self
+        }
+    }
+
+    /// An error keeps the previous visit and its history. A site deadline
+    /// constrains later hints too, even when the policy would poll sooner.
+    pub fn after_error(&mut self, now_ms: u64, delay_ms: u64, floor_at_ms: Option<u64>) {
+        self.floor_at_ms = self.floor_at_ms.max(floor_at_ms);
+        let due = now_ms.saturating_add(delay_ms.max(1));
+        self.next_visit_at = Some(due.max(self.floor_at_ms.unwrap_or_default()));
+    }
+}
+
 /// Previous schedule-relevant state of a URL before computing its next due date.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PreviousState {
@@ -110,6 +163,18 @@ pub struct PreviousState {
     pub changes: u64,
 }
 
+impl PreviousState {
+    /// The history used by the policy, empty on a first visit.
+    #[must_use]
+    pub fn of(row: Option<&RevisitRow>) -> Self {
+        row.map_or_else(Self::default, |row| Self {
+            interval_ms: row.interval_ms,
+            visits: row.visits,
+            changes: row.changes,
+        })
+    }
+}
+
 /// How a visit ended for revisit scheduling purposes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VisitResult {
@@ -119,120 +184,15 @@ pub enum VisitResult {
     Unchanged,
 }
 
-/// Per-header switches controlling which HTTP caching headers act as revisit
-/// floors (`revisit.site_hints.*`, ADR 0139). All three are `true` by default.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SiteHintSwitches {
-    /// Respect `Cache-Control: max-age` as a revisit floor.
-    pub cache_control: bool,
-    /// Respect `Expires` as a revisit floor.
-    pub expires: bool,
-    /// Respect `Retry-After` as a revisit floor.
-    pub retry_after: bool,
-}
-
-impl Default for SiteHintSwitches {
-    fn default() -> Self {
-        Self {
-            cache_control: true,
-            expires: true,
-            retry_after: true,
-        }
-    }
-}
-
-/// Caching and freshness hints returned by the site (ADR 0139).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct SiteHints {
-    /// Earliest wall-clock timestamp (ms since Unix epoch) allowed by site
-    /// caching headers (`Cache-Control: max-age`, `Expires`, `Retry-After`)
-    /// or feed hints (`<ttl>`, `sy:updatePeriod`).
-    pub floor_at_ms: Option<u64>,
-    /// Optional initial revisit interval hint in milliseconds (for example from
-    /// a sitemap entry's `<changefreq>` when `revisit.site_hints.changefreq` is
-    /// enabled), applied on the URL's first visit and clamped to `[min, max]`.
-    pub initial_interval_ms: Option<u64>,
-    /// Observed new entries per week for `RevisitPolicy::EntryRate` (ADR 0139).
-    pub entries_per_week: Option<f64>,
-    /// Whether the source returned HTTP validators (`ETag` or `Last-Modified`),
-    /// which allows `RevisitPolicy::EntryRate` to use its 15-minute floor
-    /// instead of the 1-hour floor (ADR 0139).
-    pub has_validators: bool,
-}
-
-impl SiteHints {
-    /// Computes the revisit floor timestamp from HTTP response headers under
-    /// `switches`, measured at wall-clock `now_ms` (ADR 0139).
+impl VisitResult {
+    /// Whether a completed fetch changed the page or source.
     #[must_use]
-    pub fn from_headers(
-        cache_control: Option<&str>,
-        expires: Option<&str>,
-        retry_after_header: Option<&str>,
-        date: Option<&str>,
-        switches: SiteHintSwitches,
-        now_ms: u64,
-    ) -> Self {
-        let mut floor: Option<u64> = None;
-        let mut raise = |candidate: Option<u64>| {
-            if let Some(ts) = candidate {
-                floor = Some(floor.map_or(ts, |current| current.max(ts)));
-            }
-        };
-        if switches.cache_control
-            && let Some(cc) = cache_control
-        {
-            raise(cache_control_max_age_floor(cc, now_ms));
+    pub const fn from_changed(changed: bool) -> Self {
+        if changed {
+            Self::Changed
+        } else {
+            Self::Unchanged
         }
-        if switches.expires
-            && let Some(exp) = expires
-        {
-            raise(expires_floor(exp, date, now_ms));
-        }
-        if switches.retry_after
-            && let Some(ra) = retry_after_header
-        {
-            raise(retry_after_floor(ra, date, now_ms));
-        }
-        Self {
-            floor_at_ms: floor,
-            initial_interval_ms: None,
-            entries_per_week: None,
-            has_validators: false,
-        }
-    }
-}
-
-fn cache_control_max_age_floor(header: &str, now_ms: u64) -> Option<u64> {
-    for directive in header.split(',') {
-        let Some((name, raw_val)) = directive.split_once('=') else {
-            continue;
-        };
-        if name.trim().eq_ignore_ascii_case("max-age") {
-            let trimmed = raw_val.trim().trim_matches('"');
-            let secs: u64 = trimmed.parse().ok()?;
-            return (secs > 0).then(|| now_ms.saturating_add(secs.saturating_mul(1_000)));
-        }
-    }
-    None
-}
-
-fn expires_floor(header: &str, date: Option<&str>, now_ms: u64) -> Option<u64> {
-    let trimmed = header.trim_matches([' ', '\t']);
-    // RFC 9111 §5.3: numeric values like `0` or `-1` mean already expired, not delta-seconds.
-    if trimmed.is_empty() || trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    retry_after_floor(trimmed, date, now_ms)
-}
-
-fn retry_after_floor(header: &str, date: Option<&str>, now_ms: u64) -> Option<u64> {
-    let received = UNIX_EPOCH.checked_add(Duration::from_millis(now_ms))?;
-    match retry_after::read(header, date, received) {
-        RetryAfter::Until(until) => {
-            let ms = until.duration_since(UNIX_EPOCH).ok()?.as_millis();
-            Some(u64::try_from(ms).unwrap_or(u64::MAX))
-        }
-        RetryAfter::NoWait | RetryAfter::Unparsable => None,
     }
 }
 
@@ -482,15 +442,13 @@ fn freshness_rate_product(target_freshness: f64) -> f64 {
     f64::midpoint(lo, hi)
 }
 
-/// A due revisit entry read from the `revisits` table's covering index.
+/// A schedule entry retained across visits or brought forward by a site hint.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DueEntry {
-    /// Work item ID.
-    pub work_item: String,
-    /// Domain key.
-    pub domain_key: String,
-    /// Scheduled due timestamp in milliseconds since Unix epoch.
-    pub next_visit_at: u64,
+pub struct ScheduledRevisit {
+    /// The persisted visit state.
+    pub row: RevisitRow,
+    /// Where this work item waits when due.
+    pub position: QueuePosition,
 }
 
 /// Inserts or updates a URL's revisit row in `connection` inside the caller's
@@ -544,22 +502,52 @@ pub fn upsert(connection: &Connection, row: &RevisitRow) -> rusqlite::Result<()>
     Ok(())
 }
 
-/// Reads one URL's revisit row by `work_item`, if present.
+// Keep the column order of decode_row and decode_scheduled in one place
+// without constructing a SQL string for each site hint.
+macro_rules! select_revisit {
+    () => {
+        "SELECT r.work_item, r.identity, r.domain_key, r.next_visit_at, r.interval_ms,
+                r.last_fetched_at, r.last_changed_at, r.signature, r.etag, r.last_modified,
+                r.visits, r.changes, r.consecutive_gone, r.last_tier, r.at_min_floor, r.floor_at_ms"
+    };
+    (scheduled) => {
+        concat!(select_revisit!(), ", ", queue_columns!())
+    };
+}
+
+/// Reads the last visit for each work item in a batch of leases, reusing
+/// the prepared statement. Placement is already known when a lease is drawn.
+///
+/// # Errors
+///
+/// Returns SQLite errors from preparing the lookup or reading each visit.
+pub fn previous_visits(
+    connection: &Connection,
+) -> rusqlite::Result<impl FnMut(&str) -> rusqlite::Result<Option<RevisitRow>>> {
+    let mut statement = connection.prepare_cached(concat!(
+        select_revisit!(),
+        " FROM revisits r WHERE r.work_item = ?1"
+    ))?;
+    Ok(move |id: &str| statement.query_row([id], decode_row).optional())
+}
+
+/// Reads a schedule and its queue position by work item ID.
 ///
 /// # Errors
 ///
 /// Returns SQLite errors from reading the row.
-pub fn get(connection: &Connection, work_item: &str) -> rusqlite::Result<Option<RevisitRow>> {
-    let mut statement = connection.prepare_cached(
-        "SELECT work_item, identity, domain_key, next_visit_at, interval_ms,
-                last_fetched_at, last_changed_at, signature, etag, last_modified,
-                visits, changes, consecutive_gone, last_tier, at_min_floor, floor_at_ms
-         FROM revisits WHERE work_item = ?1",
-    )?;
-    statement.query_row([work_item], decode_row).optional()
+pub fn get(connection: &Connection, work_item: &str) -> rusqlite::Result<Option<ScheduledRevisit>> {
+    let mut statement = connection.prepare_cached(concat!(
+        select_revisit!(scheduled),
+        " FROM revisits r JOIN work_items w ON w.id = r.work_item WHERE r.work_item = ?1"
+    ))?;
+    statement
+        .query_row([work_item], decode_scheduled)
+        .optional()
 }
 
-/// Reads one URL's revisit row by normalized URL `identity`, if present.
+/// Reads a schedule and the Label whose site hints decide whether an update
+/// to this normalized URL should bring its next visit forward.
 ///
 /// # Errors
 ///
@@ -567,29 +555,56 @@ pub fn get(connection: &Connection, work_item: &str) -> rusqlite::Result<Option<
 pub fn get_by_identity(
     connection: &Connection,
     identity: &str,
-) -> rusqlite::Result<Option<RevisitRow>> {
-    let mut statement = connection.prepare_cached(
-        "SELECT work_item, identity, domain_key, next_visit_at, interval_ms,
-                last_fetched_at, last_changed_at, signature, etag, last_modified,
-                visits, changes, consecutive_gone, last_tier, at_min_floor, floor_at_ms
-         FROM revisits WHERE identity = ?1 LIMIT 1",
-    )?;
-    statement.query_row([identity], decode_row).optional()
+) -> rusqlite::Result<Option<(ScheduledRevisit, String)>> {
+    let mut statement = connection.prepare_cached(concat!(
+        select_revisit!(scheduled),
+        ", w.label FROM revisits r JOIN work_items w ON w.id = r.work_item
+         WHERE r.identity = ?1 LIMIT 1"
+    ))?;
+    statement
+        .query_row([identity], |row| {
+            Ok((decode_scheduled(row)?, row.get("label")?))
+        })
+        .optional()
 }
 
-/// Reads all revisit rows from `connection` on Run open/resume so the Run state
-/// can hold the revisit schedule in memory while within its budget.
+/// A pending retry carries its last visit on the lease. Only ended work
+/// can enter the schedule. Stop as soon as the Run's budget is exhausted.
+/// Returns whether the whole schedule fit.
+///
+/// # Errors
+///
+/// Returns SQLite errors from reading the schedule and its work items.
+pub fn load_schedule(
+    connection: &Connection,
+    mut keep: impl FnMut(ScheduledRevisit) -> bool,
+) -> rusqlite::Result<bool> {
+    // Drive the join from the schedule even when the Run has many more
+    // pending work items than visits. Stop before reading beyond the budget.
+    let mut statement = connection.prepare_cached(concat!(
+        select_revisit!(scheduled),
+        " FROM revisits r CROSS JOIN work_items w ON w.id = r.work_item
+          WHERE w.status IN ('succeeded', 'failed', 'unchanged')"
+    ))?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        if !keep(decode_scheduled(row)?) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Reads the visits without their queue positions for inspection.
 ///
 /// # Errors
 ///
 /// Returns SQLite errors from reading the table.
 pub fn read_all(connection: &Connection) -> rusqlite::Result<Vec<RevisitRow>> {
-    let mut statement = connection.prepare_cached(
-        "SELECT work_item, identity, domain_key, next_visit_at, interval_ms,
-                last_fetched_at, last_changed_at, signature, etag, last_modified,
-                visits, changes, consecutive_gone, last_tier, at_min_floor, floor_at_ms
-         FROM revisits ORDER BY work_item",
-    )?;
+    let mut statement = connection.prepare_cached(concat!(
+        select_revisit!(),
+        " FROM revisits r ORDER BY r.work_item"
+    ))?;
     let rows = statement.query_map([], decode_row)?;
     rows.collect()
 }
@@ -608,62 +623,6 @@ pub fn at_min_floor(connection: &Connection) -> rusqlite::Result<Vec<String>> {
     )?;
     let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
     rows.collect()
-}
-
-/// Reads up to `limit` due revisit entries for `domain_key` (or globally when
-/// `None`) whose `next_visit_at <= now_ms`, through the covering index.
-///
-/// # Errors
-///
-/// Returns SQLite errors from reading the index.
-pub fn due_window(
-    connection: &Connection,
-    domain_key: Option<&str>,
-    now_ms: u64,
-    limit: usize,
-) -> rusqlite::Result<Vec<DueEntry>> {
-    let now = u64_to_i64(now_ms);
-    let cap = i64::try_from(limit).unwrap_or(i64::MAX);
-    if let Some(domain) = domain_key {
-        let mut statement = connection.prepare_cached(
-            "SELECT work_item, domain_key, next_visit_at
-             FROM revisits
-             WHERE domain_key = ?1 AND next_visit_at IS NOT NULL AND next_visit_at <= ?2
-             ORDER BY next_visit_at ASC, work_item ASC
-             LIMIT ?3",
-        )?;
-        let rows = statement.query_map(params![domain, now, cap], decode_due)?;
-        rows.collect()
-    } else {
-        let mut statement = connection.prepare_cached(
-            "SELECT work_item, domain_key, next_visit_at
-             FROM revisits
-             WHERE next_visit_at IS NOT NULL AND next_visit_at <= ?1
-             ORDER BY next_visit_at ASC, domain_key ASC, work_item ASC
-             LIMIT ?2",
-        )?;
-        let rows = statement.query_map(params![now, cap], decode_due)?;
-        rows.collect()
-    }
-}
-
-/// Returns the earliest `next_visit_at` across all scheduled revisits in
-/// `connection`, using the `revisits_next_due` index, or `None` if none is
-/// scheduled.
-///
-/// # Errors
-///
-/// Returns SQLite errors from reading the index.
-pub fn earliest_due(connection: &Connection) -> rusqlite::Result<Option<u64>> {
-    let mut statement = connection.prepare_cached(
-        "SELECT next_visit_at FROM revisits
-         WHERE next_visit_at IS NOT NULL
-         ORDER BY next_visit_at ASC
-         LIMIT 1",
-    )?;
-    statement
-        .query_row([], |row| Ok(i64_to_u64(row.get::<_, i64>(0)?)))
-        .optional()
 }
 
 /// Counts failed work items that have NEVER been visited (`visits == 0` or no
@@ -703,12 +662,7 @@ pub fn never_visited_failed_by_error_code(
 ///
 /// Returns SQLite errors from probing the table.
 pub fn has_any(connection: &Connection) -> rusqlite::Result<bool> {
-    let has_table: bool = connection
-        .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'revisits'")
-        .and_then(|mut cached| cached.query_row([], |_| Ok(())))
-        .optional()?
-        .is_some();
-    if !has_table {
+    if !has_table(connection, "revisits")? {
         return Ok(false);
     }
     connection
@@ -847,19 +801,18 @@ fn decode_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RevisitRow> {
     })
 }
 
-fn decode_due(row: &rusqlite::Row<'_>) -> rusqlite::Result<DueEntry> {
-    Ok(DueEntry {
-        work_item: row.get(0)?,
-        domain_key: row.get(1)?,
-        next_visit_at: i64_to_u64(row.get::<_, i64>(2)?),
+fn decode_scheduled(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledRevisit> {
+    Ok(ScheduledRevisit {
+        row: decode_row(row)?,
+        position: QueuePosition::read(row, 16)?,
     })
 }
 
-fn u64_to_i64(value: u64) -> i64 {
+pub(crate) fn u64_to_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
-fn i64_to_u64(value: i64) -> u64 {
+pub(crate) fn i64_to_u64(value: i64) -> u64 {
     u64::try_from(value).unwrap_or(0)
 }
 

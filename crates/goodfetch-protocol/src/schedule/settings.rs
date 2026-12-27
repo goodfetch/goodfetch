@@ -13,7 +13,6 @@
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 
-use schemars::generate::SchemaSettings;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -22,19 +21,6 @@ use crate::catalog::{
     Authority, ProtocolVersion, Setting, SettingJson, ValueKind, ValueShape, shape_json,
 };
 use crate::run::RunLimit;
-
-fn inline_schema_for<T: JsonSchema>() -> Value {
-    let schema = SchemaSettings::draft2020_12()
-        .with(|settings| settings.inline_subschemas = true)
-        .into_generator()
-        .into_root_schema_for::<T>();
-    let mut schema = serde_json::to_value(schema).expect("invariant: a JSON Schema is JSON");
-    if let Some(object) = schema.as_object_mut() {
-        object.remove("$schema");
-        object.remove("title");
-    }
-    schema
-}
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
 
@@ -182,7 +168,7 @@ impl SettingJson for ScheduleCatchUp {
 pub const SCHEDULE_CATCH_UP_SHAPE: ValueShape = ValueShape {
     name: "ScheduleCatchUp",
     check: |value| ScheduleCatchUp::read(value).map(drop),
-    schema: inline_schema_for::<ScheduleCatchUp>,
+    schema: ValueShape::inline_schema::<ScheduleCatchUp>,
     examples: || vec![json!(CATCH_UP_UNTIL_NEXT), json!(300_000)],
 };
 
@@ -271,7 +257,7 @@ impl SettingJson for SchedulePauseTimeout {
 pub const SCHEDULE_PAUSE_TIMEOUT_SHAPE: ValueShape = ValueShape {
     name: "SchedulePauseTimeout",
     check: |value| SchedulePauseTimeout::read(value).map(drop),
-    schema: inline_schema_for::<SchedulePauseTimeout>,
+    schema: ValueShape::inline_schema::<SchedulePauseTimeout>,
     examples: || vec![json!(PAUSE_TIMEOUT_NEXT_OCCURRENCE), json!(ONE_DAY_MS)],
 };
 
@@ -367,7 +353,7 @@ impl SchedulePeriodLimits {
 pub const SCHEDULE_PERIOD_LIMITS_SHAPE: ValueShape = ValueShape {
     name: "SchedulePeriodLimits",
     check: |value| SchedulePeriodLimits::read(value).map(drop),
-    schema: inline_schema_for::<SchedulePeriodLimits>,
+    schema: ValueShape::inline_schema::<SchedulePeriodLimits>,
     examples: || {
         vec![json!({
             "day": [

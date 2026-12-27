@@ -46,14 +46,26 @@ pub enum Answer<'a> {
     },
 }
 
+impl Answer<'_> {
+    /// The error named by the forwarding proxy. A site's own
+    /// `Proxy-Status` after a tunnel does not describe the Session's proxy.
+    #[must_use]
+    pub fn response_error(self) -> Option<String> {
+        match self {
+            Self::Response {
+                proxy_status: Some(field),
+                forwarded: true,
+            } => proxy_error(field),
+            Self::Failure { .. } | Self::Response { .. } => None,
+        }
+    }
+}
+
 /// Who gave `answer`.
 pub fn party(answer: Answer<'_>) -> Party {
     match answer {
         Answer::Failure { error } if error.from_the_proxy() => Party::Proxy,
-        Answer::Response {
-            proxy_status: Some(field),
-            forwarded: true,
-        } if proxy_error(field).is_some() => Party::Proxy,
+        Answer::Response { .. } if answer.response_error().is_some() => Party::Proxy,
         Answer::Failure { .. } | Answer::Response { .. } => Party::Site,
     }
 }

@@ -162,12 +162,9 @@ pub fn room_taken(room: Room, now: Instant) -> Result<SecondCopy, Instant> {
     }
 }
 
-/// What an attempt hands over with its Run's pages while its handler runs:
-/// what every attempt of its Run hands over alike, built once as the Run's
-/// crawl starts and shared (ADR 0138), and what is its own. The crawl
-/// builds it once per attempt, before the attempt starts, and each of its
-/// Validators carried by a Continuous crawl revisit for conditional HTTP
-/// requests (`If-None-Match` / `If-Modified-Since`, ADR 0139).
+/// Validators from the Continuous crawl's previous visit. The revisit
+/// handles the site's 304 itself, even with Response cache revalidation
+/// enabled (ADR 0139).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConditionalRevisit {
     /// Stored `ETag` validator from the previous visit.

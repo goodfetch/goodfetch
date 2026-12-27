@@ -25,14 +25,11 @@
 use std::future::Future;
 
 use goodfetch_engine::run::{
-    checkpoint_interval, prepare_resumed_driver, run_error, run_layer, through_owner,
-    verify_strict_replay_resume,
+    checkpoint_interval, prepare_resume, prepare_resumed_driver, run_error, through_owner,
 };
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_state::RunState;
 use goodfetch_engine::runs::{Resume, Resumed, RunError};
-use goodfetch_engine::settings::Opening;
-use goodfetch_engine::settings_error::settings_error;
 use goodfetch_engine::{CallContext, CallError, Handler};
 use goodfetch_frontier::payload::PayloadRules;
 use goodfetch_protocol::catalog::Operation;
@@ -244,8 +241,8 @@ fn readmittable(
 /// ended.
 async fn reopen_with_readmit<T, F, Fut>(
     run_id: RunId,
-    settings: serde_json::Map<String, serde_json::Value>,
-    project: Option<goodfetch_protocol::settings::ProjectSettings>,
+    settings: Map<String, Value>,
+    project: Option<ProjectSettings>,
     context: CallContext,
     redeclared: &Redeclared,
     readmit_fn: F,
@@ -254,29 +251,15 @@ where
     F: FnOnce(RunIdentity, RunState) -> Fut,
     Fut: Future<Output = Result<T, CallError>>,
 {
-    let (settings, _) = context
-        .engine()
-        .settings()
-        .open(Opening {
-            run: None,
-            project,
-            recipe: None,
-            settings: run_layer(&settings, &context)?,
-            origin: Some(RunOrigin::Settings),
-            registered: context.registered_settings().clone(),
-            acting_for_model: context.surface().acts_for_model(),
-            exposed: context.exposed(),
-        })
-        .await
-        .map_err(|error| settings_error(&error, &context))?;
-    let recorded_recording = context.runs().recorded_recording(&run_id, None).await;
-    let preverified_recording = match recorded_recording.as_ref() {
-        Some(recording_val) => {
-            verify_strict_replay_resume(&run_id, recording_val, settings.resolved(), None, &context)
-                .await?
-        }
-        None => None,
-    };
+    let (settings, checked) = prepare_resume(
+        &context,
+        &run_id,
+        &settings,
+        project,
+        None,
+        RunOrigin::Settings,
+    )
+    .await?;
     // Atomically claim any declarations kept by a prior `crawl.start` so at
     // most one concurrent reopen can authorize them (#3542). If reopening
     // fails before a driver starts, restore the claim for a subsequent retry.
@@ -290,20 +273,23 @@ where
         }
         return Err(error);
     }
-    let resumed = match context
-        .runs()
-        .resume(Resume {
-            run_id: run_id.clone(),
-            checkpoint: None,
-            checkpoint_interval: checkpoint_interval(settings.resolved()),
-            timeout: settings.resolved().get(&TIMEOUT_RUN),
-            settings: Some(settings.clone()),
-            retry_failed: true,
-            redeclared: goodfetch_engine::runs::ReopenRedeclared::all(claim.is_some()),
-            detached: false,
-            accept_plugin_change: Vec::new(),
-            accepted_by: None,
-        })
+    let resumed = match checked
+        .reopen(
+            &context,
+            &settings,
+            Resume {
+                run_id: run_id.clone(),
+                checkpoint: None,
+                checkpoint_interval: checkpoint_interval(settings.resolved()),
+                timeout: settings.resolved().get(&TIMEOUT_RUN),
+                settings: Some(settings.clone()),
+                retry_failed: true,
+                redeclared: goodfetch_engine::runs::ReopenRedeclared::all(claim.is_some()),
+                detached: false,
+                accept_plugin_change: Vec::new(),
+                accepted_by: None,
+            },
+        )
         .await
     {
         Ok(resumed) => resumed,
@@ -311,17 +297,11 @@ where
             if let Some(claim) = claim {
                 claim.restore();
             }
-            return Err(run_error(error, &context));
+            return Err(error);
         }
     };
     match resumed {
         Resumed::New { run, kind, .. } => {
-            if let Some(replayed) = preverified_recording {
-                context
-                    .engine()
-                    .recordings()
-                    .attach(run.identity.id().clone(), replayed);
-            }
             let identity = &run.identity;
             // Until delivery the claim restores its declarations on drop.
             let driver =

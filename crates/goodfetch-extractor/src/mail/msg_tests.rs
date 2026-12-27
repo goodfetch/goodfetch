@@ -155,6 +155,8 @@ fn msg_parses_mapi_properties_and_attachments_in_order() {
     )
     .expect("valid msg");
 
+    assert_eq!(mailbox.format.content_type(), "application/vnd.ms-outlook");
+
     assert_eq!(work.read(Row::PageDocumentParses), 1);
     assert_eq!(mailbox.messages.len(), 1);
     let msg = &mailbox.messages[0];

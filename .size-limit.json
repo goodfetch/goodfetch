@@ -221,7 +221,7 @@
   },
   {
     "name": "collie-integrations-core",
-    "path": "integrations/collie/core/dist/index.js",
+    "path": "integrations/collie/core/dist/collie/core/src/index.js",
     "import": "*",
     "ignore": [
       "@goodfetch/collie-client",
@@ -250,7 +250,7 @@
   },
   {
     "name": "foxhound-integrations-core",
-    "path": "integrations/foxhound/core/dist/index.js",
+    "path": "integrations/foxhound/core/dist/foxhound/core/src/index.js",
     "import": "*",
     "ignore": [
       "@goodfetch/collie-client",

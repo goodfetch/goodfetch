@@ -9,22 +9,10 @@ use goodfetch_protocol::convert::{
     DocumentTextStatus,
 };
 use goodfetch_protocol::page::{Asked, FormatsRequest, HtmlKind, MarkdownFormat};
-use zip::CompressionMethod;
-use zip::write::SimpleFileOptions;
 
 use super::*;
 use crate::bounded_io::{ExpansionBudget, ExpansionLimits};
-
-impl WordFormat {
-    pub(super) const fn content_type(self) -> &'static str {
-        match self {
-            Self::Docx => DOCX_CONTENT_TYPE,
-            Self::Doc => DOC_CONTENT_TYPE,
-            Self::Odt => ODT_CONTENT_TYPE,
-            Self::Rtf => RTF_CONTENT_TYPE,
-        }
-    }
-}
+use crate::test_fixtures::build_zip;
 
 pub(super) fn parse_word_document(
     bytes: &[u8],
@@ -43,24 +31,6 @@ pub(super) fn parse_word_document(
         declared_charset,
         work,
     )
-}
-
-pub(super) fn build_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
-    let mut cursor = Cursor::new(Vec::new());
-    {
-        let mut writer = zip::ZipWriter::new(&mut cursor);
-        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-        for &(name, data) in entries {
-            writer.start_file(name, opts).expect("start zip file");
-            writer.write_all(data).expect("write zip entry");
-        }
-        writer.finish().expect("finish zip");
-    }
-    cursor.into_inner()
-}
-
-pub(super) fn default_work() -> CountedWork {
-    CountedWork::default()
 }
 
 pub(super) fn build_rho_cycle_cfb() -> Vec<u8> {
@@ -154,7 +124,7 @@ fn word_docx_parses_headings_tables_metadata_footnotes_and_ignores_external_rels
         ("word/footnotes.xml", footnotes),
     ]);
 
-    let work = default_work();
+    let work = CountedWork::default();
     let parsed = parse_word_document(
         &zip_bytes,
         WordFormat::Docx,
@@ -164,6 +134,8 @@ fn word_docx_parses_headings_tables_metadata_footnotes_and_ignores_external_rels
         &work,
     )
     .expect("parse valid docx");
+
+    assert_eq!(parsed.content_type, DOCX_CONTENT_TYPE);
 
     assert_eq!(work.read(Row::PageDocumentParses), 1);
     assert_eq!(work.read(Row::PageParses), 0);
@@ -233,7 +205,7 @@ fn nested_word_tables(
         ExpansionLimits::default(),
         None,
         None,
-        &default_work(),
+        &CountedWork::default(),
     )
 }
 
@@ -291,7 +263,7 @@ fn headings_in_cells_stay_in_their_table_across_nested_tables(
         ExpansionLimits::default(),
         None,
         None,
-        &default_work(),
+        &CountedWork::default(),
     )
     .expect("parse nested tables");
     assert_eq!(parsed.headings, []);
@@ -312,7 +284,7 @@ fn word_docx_decodes_windows1252_xml_declaration() {
         ExpansionLimits::default(),
         None,
         None,
-        &default_work(),
+        &CountedWork::default(),
     )
     .expect("parse cp1252 docx");
 
@@ -331,7 +303,7 @@ fn word_docx_rejects_xxe_path_traversal_zip_bomb_and_encrypted_cfb() {
         ExpansionLimits::default(),
         None,
         None,
-        &default_work(),
+        &CountedWork::default(),
     )
     .expect_err("xxe must fail");
     assert!(matches!(
@@ -352,7 +324,7 @@ fn word_docx_rejects_xxe_path_traversal_zip_bomb_and_encrypted_cfb() {
         ExpansionLimits::default(),
         None,
         None,
-        &default_work(),
+        &CountedWork::default(),
     )
     .expect_err("path traversal must fail");
     assert!(matches!(
@@ -382,7 +354,7 @@ fn word_docx_rejects_xxe_path_traversal_zip_bomb_and_encrypted_cfb() {
         tight,
         None,
         None,
-        &default_work(),
+        &CountedWork::default(),
     )
     .expect_err("zip bomb must fail");
     assert!(matches!(
@@ -411,7 +383,7 @@ fn word_docx_rejects_xxe_path_traversal_zip_bomb_and_encrypted_cfb() {
         ExpansionLimits::default(),
         None,
         None,
-        &default_work(),
+        &CountedWork::default(),
     )
     .expect_err("encrypted docx must fail");
     assert!(matches!(
@@ -430,7 +402,7 @@ fn word_docx_rejects_xxe_path_traversal_zip_bomb_and_encrypted_cfb() {
         ExpansionLimits::default(),
         None,
         None,
-        &default_work(),
+        &CountedWork::default(),
     )
     .expect_err("rho-cycle CFB masquerading as docx must be rejected before cfb::open_with");
     assert!(matches!(
@@ -502,9 +474,11 @@ fn word_odt_parses_headings_tables_meta_and_bounds_repeated_cells() {
         ExpansionLimits::default(),
         None,
         None,
-        &default_work(),
+        &CountedWork::default(),
     )
     .expect("parse valid odt");
+
+    assert_eq!(parsed.content_type, ODT_CONTENT_TYPE);
 
     assert_eq!(parsed.title.as_deref(), Some("ODT Handbook"));
     assert_eq!(parsed.metadata.lang.as_deref(), Some("fr"));
@@ -546,7 +520,7 @@ fn word_odt_rejects_encrypted_manifest_and_xxe() {
         ExpansionLimits::default(),
         None,
         None,
-        &default_work(),
+        &CountedWork::default(),
     )
     .expect_err("encrypted odt must fail");
     assert!(matches!(
@@ -568,7 +542,7 @@ fn word_odt_rejects_encrypted_manifest_and_xxe() {
         ExpansionLimits::default(),
         None,
         None,
-        &default_work(),
+        &CountedWork::default(),
     )
     .expect_err("xxe odt must fail");
     assert!(matches!(
@@ -616,7 +590,7 @@ fn word_odt_rejects_repeated_large_cell_amplification_before_table_flush() {
         tight,
         None,
         None,
-        &default_work(),
+        &CountedWork::default(),
     )
     .expect_err("repeated large ODT cell must fail closed before pre-flush amplification");
     assert!(matches!(
@@ -628,34 +602,25 @@ fn word_odt_rejects_repeated_large_cell_amplification_before_table_flush() {
     ));
 }
 
+#[rstest::rstest]
+#[case::docx(
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    Some(WordFormat::Docx)
+)]
+#[case::doc("application/msword", Some(WordFormat::Doc))]
+#[case::odt("application/vnd.oasis.opendocument.text", Some(WordFormat::Odt))]
+#[case::rtf("application/rtf", Some(WordFormat::Rtf))]
+#[case::text_rtf("text/rtf", Some(WordFormat::Rtf))]
+#[case::plain_text("text/plain", None)]
+fn word_format_matches_the_declared_mime_type(
+    #[case] essence: &str,
+    #[case] format: Option<WordFormat>,
+) {
+    assert_eq!(WordFormat::from_content_type(essence), format);
+}
+
 #[test]
 fn word_format_validation_and_projections_reject_incompatible_formats() {
-    assert_eq!(
-        WordFormat::from_content_type(DOCX_CONTENT_TYPE),
-        Some(WordFormat::Docx)
-    );
-    assert_eq!(
-        WordFormat::from_content_type(DOC_CONTENT_TYPE),
-        Some(WordFormat::Doc)
-    );
-    assert_eq!(
-        WordFormat::from_content_type(ODT_CONTENT_TYPE),
-        Some(WordFormat::Odt)
-    );
-    assert_eq!(
-        WordFormat::from_content_type(RTF_CONTENT_TYPE),
-        Some(WordFormat::Rtf)
-    );
-    assert_eq!(
-        WordFormat::from_content_type(TEXT_RTF_CONTENT_TYPE),
-        Some(WordFormat::Rtf)
-    );
-    assert_eq!(WordFormat::from_content_type("text/plain"), None);
-    assert_eq!(WordFormat::Docx.content_type(), DOCX_CONTENT_TYPE);
-    assert_eq!(WordFormat::Doc.content_type(), DOC_CONTENT_TYPE);
-    assert_eq!(WordFormat::Odt.content_type(), ODT_CONTENT_TYPE);
-    assert_eq!(WordFormat::Rtf.content_type(), RTF_CONTENT_TYPE);
-
     let rtf = br"{\rtf1\ansi\pard Hello\par\trowd\intbl A\cell B\cell\row}";
     let parsed = parse_word_document(
         rtf,
@@ -663,7 +628,7 @@ fn word_format_validation_and_projections_reject_incompatible_formats() {
         ExpansionLimits::default(),
         None,
         None,
-        &default_work(),
+        &CountedWork::default(),
     )
     .expect("parse rtf");
 
@@ -746,7 +711,7 @@ fn word_shared_expansion_budget_persists_across_nested_document_parse() {
         &mut budget,
         None,
         None,
-        &default_work(),
+        &CountedWork::default(),
     )
     .expect_err("remaining 12 bytes cannot fit 24-byte rtf");
     assert!(matches!(

@@ -7,7 +7,6 @@
 //! Revisit settings, yielding rules, and policy value shapes.
 
 use schemars::JsonSchema;
-use schemars::generate::SchemaSettings;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -676,18 +675,7 @@ fn validate_bounds(kind: &str, initial: u64, min: u64, max: u64) -> Result<(), S
 pub const REVISIT_POLICY_SHAPE: ValueShape = ValueShape {
     name: "RevisitPolicy",
     check: |value| RevisitPolicy::read(value).map(drop),
-    schema: || {
-        let schema = SchemaSettings::draft2020_12()
-            .with(|settings| settings.inline_subschemas = true)
-            .into_generator()
-            .into_root_schema_for::<RevisitPolicy>();
-        let mut schema = serde_json::to_value(schema).expect("invariant: a JSON Schema is JSON");
-        if let Some(object) = schema.as_object_mut() {
-            object.remove("$schema");
-            object.remove("title");
-        }
-        schema
-    },
+    schema: ValueShape::inline_schema::<RevisitPolicy>,
     examples: || {
         vec![
             json!({ "kind": "never" }),

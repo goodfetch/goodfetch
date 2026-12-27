@@ -983,6 +983,11 @@ class AsyncCommittedReads(Protocol):
     on a live Run whose attempt the handler holds (ADR 0103).
     """
 
+    @property
+    def crawl(self) -> AsyncCrawl | Crawl | None:
+        """The crawl declaring the Labels for single seeds."""
+        ...
+
     def records(
         self, dataset: Dataset[R], after: int | None
     ) -> AsyncSequence[DatasetRecord[R]]:
@@ -1009,21 +1014,6 @@ class AsyncCommittedReads(Protocol):
         """Streams seeds staged with this attempt (`run.add_seeds`)."""
         ...
 
-    def build_seed(
-        self,
-        seed_or_url: RequestSeed | SitemapSeed | SyndicationSeed | str,
-        label: Label[Any] | str | None,
-        payload: object,
-        method: str | None,
-        body: bytes | None,
-        headers: Mapping[str, str] | None,
-        priority: int | None,
-        forefront: bool | None,
-        key: str | None,
-    ) -> RequestSeed | SitemapSeed | SyndicationSeed:
-        """Builds and validates one seed against this crawl."""
-        ...
-
 
 class CommittedReads(Protocol):
     """What an `AttemptRun` reads its Run's committed Records through.
@@ -1031,6 +1021,11 @@ class CommittedReads(Protocol):
     Each read is bounded as `AsyncCommittedReads` says, and read from a
     handler's thread.
     """
+
+    @property
+    def crawl(self) -> AsyncCrawl | Crawl | None:
+        """The crawl declaring the Labels for single seeds."""
+        ...
 
     def records(
         self, dataset: Dataset[R], after: int | None
@@ -1054,21 +1049,6 @@ class CommittedReads(Protocol):
         self, seeds: Iterable[RequestSeed | SitemapSeed | SyndicationSeed]
     ) -> ReadSequence[Enqueued]:
         """Streams seeds staged with this attempt (`run.add_seeds`)."""
-        ...
-
-    def build_seed(
-        self,
-        seed_or_url: RequestSeed | SitemapSeed | SyndicationSeed | str,
-        label: Label[Any] | str | None,
-        payload: object,
-        method: str | None,
-        body: bytes | None,
-        headers: Mapping[str, str] | None,
-        priority: int | None,
-        forefront: bool | None,
-        key: str | None,
-    ) -> RequestSeed | SitemapSeed | SyndicationSeed:
-        """Builds and validates one seed against this crawl."""
         ...
 
 
@@ -1227,7 +1207,8 @@ class AsyncAttemptRun:
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        candidate = self._reads.build_seed(
+        candidate = build_seed_for_crawl(
+            self._reads.crawl,
             seed_or_url,
             label,
             payload,
@@ -1410,7 +1391,8 @@ class AttemptRun:
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        candidate = self._reads.build_seed(
+        candidate = build_seed_for_crawl(
+            self._reads.crawl,
             seed_or_url,
             label,
             payload,

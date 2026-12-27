@@ -7,9 +7,11 @@
 //! those with as few, or at `crawl.domain_order: round_robin` to each ready
 //! domain in turn, one request each (the `order` module): either way a
 //! heavy domain never starves the others, and neither a priority nor
-//! `forefront` crosses domains. A full queue keeps the requests that go
-//! first: one that goes ahead of its last takes that one's place, which
-//! waits in the run file until the queue drains and fills again in order.
+//! `forefront` crosses domains. A Continuous crawl shares the same bound
+//! among first visits, sources and revisits. Each kind keeps its own
+//! prefix because the share cap can change which kind wins the next
+//! turn (ADR 0139). A Run refills a depleted prefix from the run file
+//! before that domain's next admission.
 //! A domain waiting out a `Retry-After` or a backoff is not ready: it keeps
 //! its place, holds no capacity, and the next ready domain goes; so is a
 //! domain the per-user Politeness holds, until its deadline or a wake
@@ -35,7 +37,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use goodfetch_engine::admission::{
-    Admitted, Ended, Gate, Gates, Held, Journal, Keys, QueuedGroup, Waiting,
+    Admitted, Ended, Gate, Gates, Held, Journal, Keys, Placement, QueuedGroup, Waiting,
 };
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::politeness::{Ending, SharedRule, milliseconds};
@@ -64,20 +66,12 @@ pub const LANE_SOURCE: u8 = 1;
 /// Lane index for revisits in [`Waiting::lane`].
 pub const LANE_REVISIT: u8 = 2;
 
-const fn lane_of(kind: RevisitOrderKind) -> usize {
-    match kind {
-        RevisitOrderKind::FirstVisits => LANE_FIRST_VISIT as usize,
-        RevisitOrderKind::Sources => LANE_SOURCE as usize,
-        RevisitOrderKind::Revisits => LANE_REVISIT as usize,
+const fn lane_bit(kind: RevisitOrderKind) -> u8 {
+    1 << match kind {
+        RevisitOrderKind::FirstVisits => LANE_FIRST_VISIT,
+        RevisitOrderKind::Sources => LANE_SOURCE,
+        RevisitOrderKind::Revisits => LANE_REVISIT,
     }
-}
-
-fn rank_of(order: RevisitOrder, lane: usize) -> usize {
-    order
-        .kinds()
-        .iter()
-        .position(|kind| lane_of(*kind) == lane)
-        .unwrap_or(2)
 }
 
 /// How many requests one domain's queue holds at most; the rest wait in
@@ -94,25 +88,29 @@ pub(crate) const TABLES: RunStateTables = RunStateTables {
         ) STRICT"],
 };
 
-/// Where a request stands in its domain's queue (ADRs 0004 and 0005), the
-/// lowest first: a `forefront` one ahead of every other, the later of two
-/// first, so each goes ahead of every request its domain held when it came;
-/// then the highest priority; then the crawl's own order, so a retried
-/// request keeps its place.
+/// A request's rank within its domain and kind (ADRs 0004 and 0005).
+/// Lower ranks go first. The latest `forefront` request precedes the
+/// others, then higher priorities and earlier crawl positions win.
+/// Compare IDs last to resolve any remaining tie.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct Place {
+pub struct Place {
     forefront: Reverse<Option<i64>>,
     priority: Reverse<i64>,
     order: i64,
 }
 
 impl Place {
-    /// The place of `request`.
-    fn of(request: &Waiting) -> Self {
+    /// The rank used both for a run-file refill and for live admission.
+    #[must_use]
+    pub fn of(request: &Waiting) -> Self {
+        Self::new(request.forefront, request.priority, request.order)
+    }
+
+    pub(crate) fn new(forefront: bool, priority: i64, order: i64) -> Self {
         Self {
-            forefront: Reverse(request.forefront.then_some(request.order)),
-            priority: Reverse(request.priority),
-            order: request.order,
+            forefront: Reverse(forefront.then_some(order)),
+            priority: Reverse(priority),
+            order,
         }
     }
 }
@@ -148,11 +146,10 @@ struct Domain {
     /// Continuous-crawl source/revisit lanes and contested start counters;
     /// allocated lazily only when `crawl.continuous` is active.
     revisit: Option<Box<RevisitLanes>>,
-    /// Whether requests of it may wait outside the queue, in the run file,
-    /// since it filled: then a request that does not go ahead of its last
-    /// one waits outside too, until the queue drains and fills again in
-    /// order.
-    outside: bool,
+    /// One bit per kind whose prefix may leave a tail in the run file.
+    /// An arrival after that prefix might skip an unseen request, even
+    /// when a previous admission has made space for it.
+    outside: u8,
     in_flight: usize,
     ready_at: Option<Instant>,
     backoffs: u32,
@@ -185,26 +182,98 @@ impl Domain {
         }
     }
 
-    fn lane_mut(&mut self, kind: RevisitOrderKind) -> Option<&mut BTreeSet<(Place, String)>> {
+    fn lane_mut(&mut self, kind: RevisitOrderKind) -> &mut BTreeSet<(Place, String)> {
         match kind {
-            RevisitOrderKind::FirstVisits => Some(&mut self.first_visits),
-            RevisitOrderKind::Sources => {
-                self.revisit.as_deref_mut().map(|lanes| &mut lanes.sources)
-            }
-            RevisitOrderKind::Revisits => {
-                self.revisit.as_deref_mut().map(|lanes| &mut lanes.revisits)
-            }
+            RevisitOrderKind::FirstVisits => &mut self.first_visits,
+            RevisitOrderKind::Sources => &mut self.revisit.get_or_insert_default().sources,
+            RevisitOrderKind::Revisits => &mut self.revisit.get_or_insert_default().revisits,
         }
     }
 
-    fn insert_lane(&mut self, lane: usize, place: (Place, String)) {
-        if lane == usize::from(LANE_SOURCE) {
-            self.revisit.get_or_insert_default().sources.insert(place);
-        } else if lane == usize::from(LANE_REVISIT) {
-            self.revisit.get_or_insert_default().revisits.insert(place);
-        } else {
-            self.first_visits.insert(place);
+    fn first_visits_waiting(&self) -> bool {
+        !self.first_visits.is_empty() || self.outside & lane_bit(RevisitOrderKind::FirstVisits) != 0
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "contested start counts are bounded well below 2^53"
+    )]
+    fn share_allows_revisit(&self, domain_share: f64) -> bool {
+        let (starts, revisits) = self
+            .revisit
+            .as_deref()
+            .map_or((0, 0), |r| (r.contested_starts, r.contested_revisit_starts));
+        domain_share > 0.0 && (revisits + 1) as f64 <= domain_share * (starts + 1) as f64 + 1e-12
+    }
+
+    /// Trim a longest lane, breaking ties against the later eligible kind.
+    /// With at least three slots no kind loses its head. With fewer slots
+    /// a capped revisit must yield to a kind that can take the next turn.
+    fn longest_after(
+        &self,
+        incoming: RevisitOrderKind,
+        order: RevisitOrder,
+        domain_share: f64,
+    ) -> RevisitOrderKind {
+        order
+            .kinds()
+            .into_iter()
+            .max_by_key(|&kind| {
+                let len = self.lane(kind).map_or(0, BTreeSet::len) + usize::from(kind == incoming);
+                let capped = len == 1
+                    && kind == RevisitOrderKind::Revisits
+                    && (incoming == RevisitOrderKind::FirstVisits || self.first_visits_waiting())
+                    && !self.share_allows_revisit(domain_share);
+                (len, capped)
+            })
+            .unwrap_or(incoming)
+    }
+
+    fn offer(
+        &mut self,
+        request: &Waiting,
+        kind: RevisitOrderKind,
+        trim: Option<RevisitOrderKind>,
+        bound: usize,
+    ) -> Placement {
+        let place = Place::of(request);
+        if (self.outside & lane_bit(kind) != 0 || trim == Some(kind))
+            && self
+                .lane(kind)
+                .and_then(BTreeSet::last)
+                .is_none_or(|(last, id)| (place, &request.id) > (*last, id))
+        {
+            self.outside |= lane_bit(kind);
+            return Placement::Declined;
         }
+        let placement = if let Some(trim) = trim
+            && let Some((_, id)) = self.lane_mut(trim).pop_last()
+        {
+            self.outside |= lane_bit(trim);
+            Placement::Displaced(id)
+        } else {
+            Placement::Queued
+        };
+        let requests = self.lane_mut(kind);
+        requests.insert((place, request.id.clone()));
+        // A reader may stop exactly at the bound without offering a tail.
+        if requests.len() == bound {
+            self.outside |= lane_bit(kind);
+        }
+        placement
+    }
+
+    /// Once the last known request of a truncated kind goes, its unseen
+    /// head must compete before the domain gets another turn.
+    fn take_drained_lanes(&mut self) -> bool {
+        let before = self.outside;
+        for kind in RevisitOrder::DEFAULT.kinds() {
+            if self.outside & lane_bit(kind) != 0 && self.lane(kind).is_none_or(BTreeSet::is_empty)
+            {
+                self.outside &= !lane_bit(kind);
+            }
+        }
+        self.outside != before
     }
 
     fn limits_clear(&self) -> bool {
@@ -286,34 +355,8 @@ fn domain_waiting_empty(domain: &Domain) -> bool {
     domain.first_visits.is_empty() && domain.revisit.as_deref().is_none_or(RevisitLanes::is_empty)
 }
 
-/// The lowest-priority `(rank, &(Place, String))` currently held across
-/// all lanes under `order`.
-fn domain_worst(domain: &Domain, order: RevisitOrder) -> Option<(usize, &(Place, String))> {
-    for (rank, kind) in order.kinds().into_iter().enumerate().rev() {
-        if let Some(last) = domain.lane(kind).and_then(BTreeSet::last) {
-            return Some((rank, last));
-        }
-    }
-    None
-}
-
-/// Evicts and returns the ID of the lowest-priority waiting request under
-/// `order`.
-fn domain_pop_worst(domain: &mut Domain, order: RevisitOrder) -> Option<String> {
-    for kind in order.kinds().into_iter().rev() {
-        if let Some((_, id)) = domain.lane_mut(kind).and_then(BTreeSet::pop_last) {
-            return Some(id);
-        }
-    }
-    None
-}
-
 /// Pops the next request to admit under `order` and `domain_share`
 /// (ADR 0004, ADR 0139).
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "contested start counts are bounded well below 2^53"
-)]
 fn domain_pop_next(
     domain: &mut Domain,
     continuous: bool,
@@ -323,19 +366,12 @@ fn domain_pop_next(
     if !continuous {
         return domain.first_visits.pop_first().map(|(_, id)| id);
     }
-    let first_visits_waiting = !domain.first_visits.is_empty();
+    let first_visits_waiting = domain.first_visits_waiting();
     if !first_visits_waiting && let Some(revisit) = domain.revisit.as_deref_mut() {
         revisit.contested_starts = 0;
         revisit.contested_revisit_starts = 0;
     }
-    let (contested_starts, contested_revisit_starts) = domain
-        .revisit
-        .as_deref()
-        .map_or((0, 0), |r| (r.contested_starts, r.contested_revisit_starts));
-    let revisit_allowed = !first_visits_waiting
-        || (domain_share > 0.0
-            && ((contested_revisit_starts + 1) as f64
-                <= domain_share * (contested_starts + 1) as f64 + 1e-12));
+    let revisit_allowed = !first_visits_waiting || domain.share_allows_revisit(domain_share);
 
     let chosen = order.kinds().into_iter().find(|&kind| {
         if kind == RevisitOrderKind::Revisits && !revisit_allowed {
@@ -343,7 +379,7 @@ fn domain_pop_next(
         }
         domain.lane(kind).is_some_and(|lane| !lane.is_empty())
     })?;
-    let (_, id) = domain.lane_mut(chosen)?.pop_first()?;
+    let (_, id) = domain.lane_mut(chosen).pop_first()?;
     if first_visits_waiting {
         let revisit = domain.revisit.get_or_insert_default();
         revisit.contested_starts = revisit.contested_starts.saturating_add(1);
@@ -460,14 +496,11 @@ impl DomainQueues {
         self
     }
 
-    const fn normalized_lane(&self, raw: u8) -> usize {
-        if !self.continuous {
-            return LANE_FIRST_VISIT as usize;
-        }
-        if raw > LANE_REVISIT {
-            LANE_FIRST_VISIT as usize
-        } else {
-            raw as usize
+    const fn normalized_lane(&self, raw: u8) -> RevisitOrderKind {
+        match raw {
+            LANE_SOURCE if self.continuous => RevisitOrderKind::Sources,
+            LANE_REVISIT if self.continuous => RevisitOrderKind::Revisits,
+            _ => RevisitOrderKind::FirstVisits,
         }
     }
 
@@ -663,22 +696,29 @@ impl Gate for DomainQueues {
         self.bound
     }
 
-    fn enqueue(&mut self, request: Waiting) -> bool {
-        if self.ids.contains(&request.id) {
-            return false;
+    fn enqueue(&mut self, request: Waiting) -> Placement {
+        if self.bound == 0 || self.ids.contains(&request.id) {
+            return Placement::Declined;
         }
         let lane = self.normalized_lane(request.lane);
-        let place = (Place::of(&request), request.id);
         let domain = self.domains.entry(request.key.clone()).or_default();
-        if domain.outside {
-            let new_rank = rank_of(self.revisit_order, lane);
-            let worse_than_last = domain_worst(domain, self.revisit_order)
-                .is_none_or(|(last_rank, last)| (new_rank, &place) > (last_rank, last));
-            if worse_than_last {
-                return false;
-            }
-        }
         let before = domain_waiting_len(domain);
+        let trim = (before == self.bound).then(|| {
+            if self.continuous {
+                domain.longest_after(lane, self.revisit_order, self.revisit_domain_share)
+            } else {
+                lane
+            }
+        });
+        let placement = domain.offer(&request, lane, trim, self.bound);
+        match &placement {
+            Placement::Declined => return placement,
+            Placement::Displaced(id) => {
+                self.ids.remove(id);
+            }
+            Placement::Queued => {}
+        }
+        self.ids.insert(request.id);
         if before == 0 {
             self.idle.remove(&request.key);
             if !self.fenced.contains(&request.key) {
@@ -687,37 +727,33 @@ impl Gate for DomainQueues {
                     .join(&mut domain.turn, &request.key, domain.in_flight, standing);
             }
         }
-        self.ids.insert(place.1.clone());
-        domain.insert_lane(lane, place);
-        if domain_waiting_len(domain) >= self.bound {
-            domain.outside = true;
-        }
-        if domain_waiting_len(domain) > self.bound
-            && let Some(put_out) = domain_pop_worst(domain, self.revisit_order)
-        {
-            self.ids.remove(&put_out);
-        }
         let after = domain_waiting_len(domain);
         self.queue_changed(&request.key, before, after);
-        true
+        placement
     }
 
     fn withdraw(&mut self, key: &str, id: &str) {
-        if !self.ids.remove(id) {
-            return;
-        }
         let Some(domain) = self.domains.get_mut(key) else {
             return;
         };
         let before = domain_waiting_len(domain);
-        domain.first_visits.retain(|(_, waiting)| waiting != id);
-        if let Some(revisit) = domain.revisit.as_deref_mut() {
-            revisit.sources.retain(|(_, waiting)| waiting != id);
-            revisit.revisits.retain(|(_, waiting)| waiting != id);
+        if self.ids.contains(id) {
+            domain.first_visits.retain(|(_, waiting)| waiting != id);
+            if let Some(revisit) = domain.revisit.as_deref_mut() {
+                revisit.sources.retain(|(_, waiting)| waiting != id);
+                revisit.revisits.retain(|(_, waiting)| waiting != id);
+            }
         }
         let after = domain_waiting_len(domain);
+        if self.continuous {
+            domain.take_drained_lanes();
+        }
+        if before == after {
+            return;
+        }
+        self.ids.remove(id);
         if after == 0 {
-            domain.outside = false;
+            domain.outside = 0;
             self.turns.leave(&mut domain.turn);
             if domain.in_flight == 0 {
                 self.idle.insert(key.to_owned());
@@ -763,7 +799,7 @@ impl Gate for DomainQueues {
                 self.ids.remove(&id);
             }
         }
-        domain.outside = false;
+        domain.outside = 0;
         self.turns.leave(&mut domain.turn);
         if domain.in_flight == 0 {
             self.idle.insert(key.to_owned());
@@ -877,15 +913,16 @@ impl Gate for DomainQueues {
             self.revisit_domain_share,
         )?;
         domain.in_flight += 1;
-        let drained = domain_waiting_empty(domain);
-        if drained {
-            domain.outside = false;
+        let drained = if domain_waiting_empty(domain) {
+            domain.outside = 0;
             self.turns.leave(&mut domain.turn);
+            true
         } else {
             let standing = domain_standing(domain);
             self.turns
                 .join(&mut domain.turn, &key, domain.in_flight, standing);
-        }
+            self.continuous && domain.take_drained_lanes()
+        };
         self.queue_changed(&key, before, before - 1);
         self.ids.remove(&id);
         Some(Admitted {

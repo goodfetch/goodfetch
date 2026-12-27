@@ -10,6 +10,7 @@
 
 use goodfetch_engine::run_state::run_row;
 use goodfetch_engine::runs::{CompletenessReason, ReportPart};
+use goodfetch_engine::sqlite_store::has_table;
 use goodfetch_frontier::{completeness_reasons, learned_completeness_reasons};
 use goodfetch_protocol::foxhound::block::BlockCause;
 use goodfetch_protocol::foxhound::continuous::CRAWL_CONTINUOUS;
@@ -18,7 +19,7 @@ use goodfetch_protocol::foxhound::report::{CountOf, FAILED_REQUESTS, MODEL_ALLOW
 use goodfetch_protocol::foxhound::yield_check::SOURCE_FAILED;
 use goodfetch_protocol::run::completeness::STOPPED;
 use goodfetch_protocol::run::{AxisReason, Completeness, Lifecycle, RunKind, RunReport};
-use rusqlite::{Connection, OptionalExtension as _};
+use rusqlite::Connection;
 
 use crate::report;
 use crate::work_items;
@@ -143,31 +144,16 @@ const COUNT_FAILED_SYNDICATION_SQL: &str = concat!(
 /// (spec #4752, #4846).
 fn failed_admitted_sources(connection: &Connection) -> rusqlite::Result<u64> {
     let mut total = 0_u64;
-    let has_sitemap_failures = connection
-        .prepare_cached(
-            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sitemap_failures'",
-        )?
-        .query_row([], |_| Ok(()))
-        .optional()?
-        .is_some();
-    if has_sitemap_failures {
-        let count: i64 = connection
-            .prepare_cached(COUNT_FAILED_SITEMAPS_SQL)?
-            .query_row([], |row| row.get(0))?;
-        total = total.saturating_add(u64::try_from(count).unwrap_or(0));
-    }
-    let has_syndication_failures = connection
-        .prepare_cached(
-            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'syndication_failures'",
-        )?
-        .query_row([], |_| Ok(()))
-        .optional()?
-        .is_some();
-    if has_syndication_failures {
-        let count: i64 = connection
-            .prepare_cached(COUNT_FAILED_SYNDICATION_SQL)?
-            .query_row([], |row| row.get(0))?;
-        total = total.saturating_add(u64::try_from(count).unwrap_or(0));
+    for (table, sql) in [
+        ("sitemap_failures", COUNT_FAILED_SITEMAPS_SQL),
+        ("syndication_failures", COUNT_FAILED_SYNDICATION_SQL),
+    ] {
+        if has_table(connection, table)? {
+            let count: i64 = connection
+                .prepare_cached(sql)?
+                .query_row([], |row| row.get(0))?;
+            total = total.saturating_add(u64::try_from(count).unwrap_or(0));
+        }
     }
     Ok(total)
 }

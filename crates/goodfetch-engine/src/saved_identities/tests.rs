@@ -319,7 +319,8 @@ async fn expiry_after_30_days_unused_and_major_isolation_and_lowest_minor() {
     assert_eq!(after_expiry.len(), 0);
     assert_eq!(expired, vec!["stale"]);
 
-    // Raising lowest_minor past engine 1.0 refuses the older engine.
+    let locked_out = store_v1.locked_out();
+    assert!(!*locked_out.borrow());
     let conn = rusqlite::Connection::open(home.saved_identities(&v1)).unwrap();
     lowest_minor::write_sqlite(
         &conn,
@@ -333,6 +334,10 @@ async fn expiry_after_30_days_unused_and_major_isolation_and_lowest_minor() {
     drop(conn);
 
     let err = store_v1.list(day_30, thirty_days).await.unwrap_err();
+    assert!(locked_out.has_changed().unwrap());
+    assert!(*locked_out.borrow());
+    assert!(*store_v1.locked_out().borrow());
+    assert!(!*store_v2.locked_out().borrow());
     assert!(matches!(
         err,
         StoreError::State(RunStateError::Format {

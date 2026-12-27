@@ -1,22 +1,8 @@
 use std::io::{Cursor, Write};
 
 use cfb::CompoundFile;
-use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipWriter};
 
-pub(super) fn build_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
-    let mut buf = Vec::new();
-    {
-        let mut writer = ZipWriter::new(Cursor::new(&mut buf));
-        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-        for (name, data) in entries {
-            writer.start_file(*name, options).expect("start zip entry");
-            writer.write_all(data).expect("write zip entry");
-        }
-        writer.finish().expect("finish zip");
-    }
-    buf
-}
+use crate::test_fixtures::build_zip;
 
 pub(super) fn build_xls_cfb(stream_name: &str, payload: &[u8]) -> Vec<u8> {
     let mut buf = Cursor::new(Vec::new());

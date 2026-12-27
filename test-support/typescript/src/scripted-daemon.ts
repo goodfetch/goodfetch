@@ -1,13 +1,7 @@
-// The Scripted engine played as a Daemon (ADR 0069), for an SDK's tests of
-// how `connect()` finds one: `socket` publishes it in the runtime file of a
-// Goodfetch home, as a running Daemon is found, `tcp` listens on loopback
-// TCP, and `websocket` serves a WebSocket on loopback TCP, as an Exposed
-// Daemon `GOODFETCH_URL` names does, taking only a handshake with the
-// Daemon's own `Origin` and answering the generated subprotocol
-// `goodfetch.v<major>` when the handshake offers it. It plays one script of
-// the shared corpus to one Client and exits, 0 once every step played, so a
-// test that awaits its exit learns whether the Client sent exactly what the
-// script holds.
+// A Scripted Daemon plays one corpus script to one Client (ADR 0069).
+// It exits 0 only when the Client sent exactly what the script expected.
+// In WebSocket mode, an Exposed Daemon requires its own Origin and answers
+// the generated `goodfetch.v<major>` subprotocol when offered.
 import { fileURLToPath } from "node:url";
 import { WEBSOCKET_SUBPROTOCOL } from "@goodfetch/collie-client/generated";
 import { TestSupportError } from "./errors.ts";
@@ -38,7 +32,7 @@ export interface ScriptedDaemon {
  * `scripted_daemon_failed`, once it is killed, when it exits or prints
  * anything else before saying where it listens.
  */
-export async function startScriptedDaemon(
+export function startScriptedDaemon(
   description: TestEnvDescription,
   processes: ProcessRecord,
   script: string,
@@ -46,6 +40,40 @@ export async function startScriptedDaemon(
   home: string = description.home,
   subprotocol: string = WEBSOCKET_SUBPROTOCOL,
 ): Promise<ScriptedDaemon> {
+  return listen(description, processes, script, { mode, home, subprotocol });
+}
+
+/** Run one Integration scenario behind the Scripted engine's bearer token (ADR 0070). */
+export async function withScriptedHttpEngine(
+  description: TestEnvDescription,
+  processes: ProcessRecord,
+  script: string,
+  token: string,
+  use: (endpoint: { readonly baseUrl: string; readonly token: string }) => Promise<void>,
+): Promise<void> {
+  const daemon = await listen(description, processes, script, { mode: "http", token });
+  try {
+    await use({ baseUrl: `http://${daemon.address}`, token });
+  } finally {
+    await daemon.kill();
+  }
+}
+
+type Listener =
+  | {
+      readonly mode: ScriptedDaemonMode;
+      readonly home: string;
+      readonly subprotocol: string;
+    }
+  | { readonly mode: "http"; readonly token: string };
+
+async function listen(
+  description: TestEnvDescription,
+  processes: ProcessRecord,
+  script: string,
+  listener: Listener,
+): Promise<ScriptedDaemon> {
+  const { mode } = listener;
   const engine = toolPath(description.tools, "scripted_engine");
   const started = processes.spawn(
     engine,
@@ -54,9 +82,13 @@ export async function startScriptedDaemon(
       fileURLToPath(corpusScript(script)),
       "--mode",
       mode,
-      ...(mode === "websocket" ? ["--subprotocol", subprotocol] : []),
+      ...(mode === "websocket" ? ["--subprotocol", listener.subprotocol] : []),
+      ...(mode === "http" ? ["--token", listener.token] : []),
     ],
-    { env: { ...description.env, GOODFETCH_HOME: home } },
+    {
+      env:
+        mode === "http" ? description.env : { ...description.env, GOODFETCH_HOME: listener.home },
+    },
   );
   const { stdout, stderr } = started.child;
   stdout.setEncoding("utf8");
@@ -73,20 +105,18 @@ export async function startScriptedDaemon(
       if (end !== -1) {
         stdout.off("data", read);
         stdout.resume();
-        resolve(addressOf(line.slice(0, end)));
+        resolve(addressOf(line.slice(0, end), listener));
       }
     };
     stdout.on("data", read);
     void started.exit.then(() => resolve(undefined));
   });
   if (address === undefined) {
-    // It exited, or said something else than where it listens: either way
-    // no Client reaches it.
     started.child.kill("SIGKILL");
     const exit = await started.exit;
     throw new TestSupportError(
       "scripted_daemon_failed",
-      `the Scripted engine playing ${script} in ${mode} mode ended (${exit.signal ?? `code ${exit.code}`}) without saying where it listens: ${failure.trim()}`,
+      `the Scripted engine playing ${script} in ${mode} mode ended (${exit.signal ?? `code ${exit.code}`}) without saying where it listens: ${exit.error?.message ?? failure.trim()}`,
     );
   }
   return {
@@ -99,8 +129,7 @@ export async function startScriptedDaemon(
   };
 }
 
-/** The `address` of the line the Scripted engine prints once it listens; `undefined` for any other line. */
-function addressOf(line: string): string | undefined {
+function addressOf(line: string, listener: Listener): string | undefined {
   let announced: unknown;
   try {
     announced = JSON.parse(line);
@@ -110,7 +139,8 @@ function addressOf(line: string): string | undefined {
   return typeof announced === "object" &&
     announced !== null &&
     "address" in announced &&
-    typeof announced.address === "string"
+    typeof announced.address === "string" &&
+    (listener.mode !== "http" || ("token" in announced && announced.token === listener.token))
     ? announced.address
     : undefined;
 }

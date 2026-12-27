@@ -341,9 +341,7 @@ impl Destination<'_> {
                 self.open_bridge_sink(sink_type, mode, secrets, owner, clock)
                     .await?
             }
-            Some(sink_type) if first_party_sink_process(sink_type).is_some() => {
-                let spec = first_party_sink_process(sink_type)
-                    .expect("invariant: matched first-party sink process above");
+            Some(sink_type) => {
                 let resolved_dest = self
                     .resolve_secret(
                         self.settings.destination.as_deref().expect(
@@ -356,34 +354,23 @@ impl Destination<'_> {
                 if let Some(activation) = &activation {
                     activation.ensure_live().map_err(OpenError::Refused)?;
                 }
-                self.open_sink_process(spec, resolved_dest, mode, secrets, owner, clock)
+                if let Some(spec) = first_party_sink_process(sink_type) {
+                    self.open_sink_process(spec, resolved_dest, mode, secrets, owner, clock)
+                        .await?
+                } else {
+                    self.open_built_in(
+                        resolved_dest,
+                        mode,
+                        secrets,
+                        owner,
+                        clock,
+                        &mut run,
+                        &mut throughput,
+                        keep_destination_epoch,
+                        activation,
+                    )
                     .await?
-            }
-            Some(_) => {
-                let resolved_dest = self
-                    .resolve_secret(
-                        self.settings.destination.as_deref().expect(
-                            "invariant: `read_sink_settings` refuses a typed Sink with no `destination`",
-                        ),
-                        "destination",
-                        secrets,
-                    )
-                    .await?;
-                if let Some(activation) = &activation {
-                    activation.ensure_live().map_err(OpenError::Refused)?;
                 }
-                self.open_built_in(
-                    resolved_dest,
-                    mode,
-                    secrets,
-                    owner,
-                    clock,
-                    &mut run,
-                    &mut throughput,
-                    keep_destination_epoch,
-                    activation,
-                )
-                .await?
             }
         };
         let driver = Driver::new(self.name, built_in, run, self.settings.datasets.clone())

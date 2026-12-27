@@ -233,7 +233,7 @@ impl Pages {
         let mut steps: Vec<RecoveryStepRecord> = Vec::new();
         let mut login_error: Option<String> = None;
 
-        // Step 1: declared `session.recovery.refresh` via `page.request` (`browser_fetch`).
+        // Declared `session.recovery.refresh` via `page.request` (`browser_fetch`).
         if let Some(refresh) = &settings.refresh {
             if let Some(attempt) = page
                 .owner
@@ -287,7 +287,7 @@ impl Pages {
             });
         }
 
-        // Step 2: re-import from the Session's source (`state_file`,
+        // Re-import from the Session's source (`state_file`,
         // `cookie_header`, `saved_identity`, or `installed_browser`).
         if self.sessions.has_reimportable_source(&page.session) {
             if let Some(context) = context {
@@ -350,7 +350,7 @@ impl Pages {
             });
         }
 
-        // Step 3: program's scripted `login` function (`session.on_login` / `session.login`).
+        // Program's scripted `login` function (`session.on_login` / `session.login`).
         if let Some(handler) = self.recovery.handler(&page.session) {
             if let Some(attempt) = page
                 .owner
@@ -457,7 +457,6 @@ impl Pages {
             });
         }
 
-        // Step 4: built-in Agent login step.
         if settings.agent {
             steps.push(RecoveryStepRecord {
                 step: RecoveryStep::Agent,
@@ -472,7 +471,6 @@ impl Pages {
             });
         }
 
-        // Step 5: Human pause.
         if !settings.human_pause {
             steps.push(RecoveryStepRecord {
                 step: RecoveryStep::HumanPause,

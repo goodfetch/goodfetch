@@ -39,7 +39,7 @@ use goodfetch_engine::browser_cache::{
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::daemon::files::DaemonFiles;
 use goodfetch_engine::daemon::setup::{self, SetupConfig};
-use goodfetch_engine::daemon::{DaemonEnd, DaemonOptions, Drain, Holds, LiveViewAt, Succession};
+use goodfetch_engine::daemon::{DaemonEnd, DaemonOptions, Drain, Holds, LiveViewAt, NoHandover};
 use goodfetch_engine::endpoint::{Authorities, Exposure, Termination, new_token};
 use goodfetch_engine::ops::{ConfiguredBrowsers, Ops, OpsOptions};
 use goodfetch_engine::secrets::secret_error;
@@ -214,7 +214,7 @@ fn run_inner(
             idle_timeout: configured.idle_timeout,
             keep_alive: true,
             holds: Holds::new(),
-            succession: Arc::new(TheOperatorsChoice),
+            succession: Arc::new(NoHandover),
             drain: Drain {
                 asked: Some(asked.clone()),
                 grace: configured.drain_grace,
@@ -748,20 +748,6 @@ fn parse_address(address: &str, source: &Source, terminated: bool) -> Result<Soc
         )));
     }
     Ok(parsed)
-}
-
-/// The foreground Daemon runs the Product its operator chose: it is its own
-/// pick, and never hands over (ADR 0098).
-struct TheOperatorsChoice;
-
-impl Succession for TheOperatorsChoice {
-    fn is_pick(&self) -> bool {
-        true
-    }
-
-    fn begin_handover(&self) -> Box<dyn Send> {
-        Box::new(())
-    }
 }
 
 /// The signals the foreground Daemon drains on, listened for from its

@@ -55,7 +55,6 @@ fn leased(n: u64, domains: u64) -> Leased {
         source: None,
         trap_link_suspected: false,
         is_revisit: false,
-        revisit_previous: goodfetch_frontier::revisit::PreviousState::default(),
         revisit_row: None,
         revisit_previous_outcome: None,
         initial_interval_ms: None,
@@ -79,6 +78,7 @@ fn kept(budget: u64) -> Kept {
         SharedBudget::new(budget),
         0,
         &goodfetch_counted_work::CountedWork::default(),
+        false,
     )
     .unwrap();
     assert!(
@@ -119,6 +119,32 @@ fn pending_work_items_kept_up_to_the_budget_hold_the_heap_it_names(#[case] domai
     assert!(
         held * 2 >= BUDGET,
         "the pending work items spilled at {held} bytes of the heap, at a budget of {BUDGET}"
+    );
+}
+
+/// Moving the first of twelve requests can leave the old queue split.
+/// Keep the same IDs in the rows table to isolate the queues' growth.
+#[test]
+fn rekeying_the_first_request_keeps_both_domain_queues_charged() {
+    let mut kept = kept(BUDGET);
+    for n in 1..=12 {
+        kept.added(leased(n, 1), 0, || 0);
+    }
+    kept.seen(1);
+    let before = heap::live().unwrap();
+    let charged = kept.bytes();
+
+    // The change is already committed, so only the queues change size.
+    kept.added(leased(1, 2), 0, || 0);
+
+    let growth = heap::live().unwrap().saturating_sub(before);
+    let increase = kept.bytes().saturating_sub(charged);
+    let whole = kept.whole(|| 0).unwrap();
+    assert_eq!(whole.waiting(Some("site-1.test"), 1)[0].order, 1);
+    assert_eq!(whole.waiting(Some("site-0.test"), 1)[0].order, 2);
+    assert!(
+        growth > 0 && growth * 10 <= increase * 11,
+        "charged {increase} more but grew by {growth}"
     );
 }
 

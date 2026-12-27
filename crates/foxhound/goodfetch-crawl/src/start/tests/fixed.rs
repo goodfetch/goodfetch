@@ -6,10 +6,11 @@
 
 use goodfetch_engine::run_state::RunStateOptions;
 use goodfetch_protocol::entries::MODULES;
-use goodfetch_test_support::TestEnv;
+use goodfetch_test_support::{CrashVfs, IoFault, TestEnv};
 use serde_json::{Value, json};
 
-use super::{Reply, answer_all, crawl, default_dependencies, dependencies, seeds};
+use super::progress::first_showing;
+use super::{Reply, answer_all, crawl, default_dependencies, dependencies, run_file, seeds};
 
 /// The cases below are the settings schema's list, so a key marked fixed
 /// for a Run's life has a case once it is marked.
@@ -185,11 +186,99 @@ fn a_resume_that_changes_a_key_fixed_for_the_runs_life_is_refused(
     );
 }
 
-/// Changing `warc.folder` (configuration authority) between start and resume is
-/// refused with `setting_not_applicable` because the folder is fixed for the
-/// Run's life.
+/// The first visit is committed, so only Continuous mode keeps this Run alive.
 ///
-/// Covers: `story:3-172`, `error:setting_not_applicable`, `operation:run.resume`, `setting:warc.folder`
+/// Covers: `story:3-172`, `setting:crawl.continuous.enabled`, `setting:crawl.scope.exclude`, `setting:crawl.retry.max`, `operation:run.resume`, `operation:run.progress`, `operation:config.explain`
+#[test]
+fn a_resume_keeps_the_continuous_crawls_next_visit_without_repeating_its_settings() {
+    let env = TestEnv::new();
+    let run_id = "continuous";
+    let id = json!({ "run_id": run_id });
+    let excluded = json!(["https://shop.test/one%20two%20three/**"]);
+    let idle = |progress: &Value| progress["idle"] == true;
+
+    crawl(
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": run_id,
+                        "seeds": seeds(1),
+                        "labels": { "page": { "settings": { "revisit": {
+                            "policy": { "kind": "every", "interval": 86_400_000 },
+                        } } } },
+                        "settings": { "crawl": {
+                            "continuous": { "enabled": true },
+                            "scope": { "exclude": excluded },
+                            "retry": { "max": 1 },
+                        } },
+                    }),
+                    &mut answer_all,
+                )
+                .await;
+            assert_eq!(outcome(&started), "new", "{started}");
+            let before = first_showing(client, run_id, idle, &mut answer_all).await;
+            assert!(before["next_due_at"].is_string(), "{before}");
+            let paused = client.call("run.pause", id.clone(), &mut answer_all).await;
+            assert_eq!(paused["result"]["stop_reason"]["kind"], "pause");
+
+            let changed = client
+                .call(
+                    "run.resume",
+                    json!({
+                        "run_id": run_id,
+                        "settings": { "crawl": { "continuous": { "enabled": false } } }
+                    }),
+                    &mut answer_all,
+                )
+                .await;
+            assert_eq!(
+                outcome(&changed),
+                json!([
+                    "setting_not_applicable",
+                    "crawl.continuous.enabled",
+                    "a new Run"
+                ])
+            );
+
+            let resumed = client.call("run.resume", id.clone(), &mut answer_all).await;
+            assert_eq!(outcome(&resumed), "resumed", "{resumed}");
+            let after = first_showing(client, run_id, idle, &mut answer_all).await;
+            assert_eq!(after["lifecycle"], "running", "{after}");
+            assert_eq!(after["next_due_at"], before["next_due_at"]);
+            let explained = client
+                .call(
+                    "config.explain",
+                    json!({
+                        "run_id": run_id,
+                        "keys": ["crawl.continuous.enabled", "crawl.scope.exclude", "crawl.retry.max"]
+                    }),
+                    &mut answer_all,
+                )
+                .await;
+            let value = |key: &str| {
+                &explained["result"]["settings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|setting| setting["key"] == key)
+                    .unwrap()["value"]
+            };
+            assert_eq!(value("crawl.continuous.enabled"), &json!(true));
+            assert_eq!(value("crawl.scope.exclude"), &excluded);
+            assert_eq!(value("crawl.retry.max"), &json!(super::POLICY.retry_max));
+            let finished = client.call("run.finish", id, &mut answer_all).await;
+            assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
+        },
+    );
+}
+
+/// The Run cannot change its WARC folder or grant itself access to the
+/// original folder once the configuration stops supplying it.
+///
+/// Covers: `story:3-172`, `error:setting_not_applicable`, `error:setting_locked`, `operation:run.resume`, `setting:warc.folder`
 #[test]
 fn a_resume_that_changes_warc_folder_in_configuration_is_refused() {
     let env = TestEnv::new();
@@ -239,21 +328,134 @@ fn a_resume_that_changes_warc_folder_in_configuration_is_refused() {
         ),
     )
     .unwrap();
-    let refused = crawl(
-        || default_dependencies(&env, RunStateOptions::default()),
+    let resume = || {
+        crawl(
+            || default_dependencies(&env, RunStateOptions::default()),
+            async |client| {
+                let answer = client
+                    .call(
+                        "run.resume",
+                        json!({ "run_id": "warc-folder-fixed", "settings": {} }),
+                        &mut answer_all,
+                    )
+                    .await;
+                outcome(&answer)
+            },
+        )
+    };
+    assert_eq!(
+        resume(),
+        json!(["setting_not_applicable", "warc.folder", "a new Run"])
+    );
+    std::fs::write(config_dir.join("configuration.toml"), "version = \"0.1\"\n").unwrap();
+    let missing = resume();
+    assert_eq!(missing[0], "setting_locked", "{missing}");
+    assert_eq!(missing[1], "warc.folder");
+}
+
+/// Covers: `operation:run.resume`, `error:run_state_unavailable`, `setting:crawl.scope.exclude`
+#[test]
+fn a_failed_preflight_read_leaves_the_run_and_its_fixed_settings_for_the_next_resume() {
+    let env = TestEnv::new();
+    let vfs = CrashVfs::register(&env.unique_name("preflight"), env.seed()).unwrap();
+    let id = json!({ "run_id": "faulted" });
+    let excluded = json!(["https://a.test/private/**"]);
+    crawl(
+        || {
+            dependencies(
+                &env,
+                RunStateOptions {
+                    vfs: Some(vfs.name().to_owned()),
+                    ..RunStateOptions::default()
+                },
+            )
+        },
         async |client| {
-            let answer = client
+            let started = client
                 .call(
-                    "run.resume",
-                    json!({ "run_id": "warc-folder-fixed", "settings": {} }),
+                    "crawl.start",
+                    json!({
+                        "run_id": "faulted", "seeds": seeds(1), "labels": { "page": {} },
+                        "settings": { "crawl": { "keep_alive": true, "scope": { "exclude": excluded } } }
+                    }),
                     &mut answer_all,
                 )
                 .await;
-            outcome(&answer)
+            assert_eq!(started["result"]["started_as"], "new");
+            let paused = client.call("run.pause", id.clone(), &mut answer_all).await;
+            assert_eq!(paused["result"]["stop_reason"]["kind"], "pause", "{paused}");
+
+            // Let SQLite open the file, then fail its first read exactly once.
+            vfs.fail_at(vfs.operations() + 1, IoFault::Error);
+            let refused = client.call("run.resume", id, &mut answer_all).await;
+            assert_eq!(
+                refused["error"]["data"]["code"], "run_state_unavailable",
+                "{refused}"
+            );
+            let resumed = client
+                .call(
+                    "run.resume",
+                    json!({ "run_id": "faulted", "settings": { "crawl": { "keep_alive": true } } }),
+                    &mut answer_all,
+                )
+                .await;
+            assert_eq!(resumed["result"]["started_as"], "resumed", "{resumed}");
+            let progress = client
+                .call(
+                    "run.progress",
+                    json!({ "run_id": "faulted" }),
+                    &mut answer_all,
+                )
+                .await;
+            assert_eq!(progress["result"]["epoch"], 2, "{progress}");
+            let explained = client
+                .call(
+                    "config.explain",
+                    json!({ "run_id": "faulted", "keys": ["crawl.scope.exclude"] }),
+                    &mut answer_all,
+                )
+                .await;
+            assert_eq!(explained["result"]["settings"][0]["value"], excluded);
         },
     );
-    assert_eq!(
-        refused,
-        json!(["setting_not_applicable", "warc.folder", "a new Run"])
-    );
+}
+
+/// Covers: `operation:run.resume`, `error:run_state_unavailable`
+#[rstest::rstest]
+#[case::masked_keys(
+    "UPDATE run SET fixed_settings = ?1",
+    r#"{"plugins":{},"$masked":"plugins"}"#
+)]
+#[case::inputs("UPDATE run SET inputs = ?1", "{")]
+#[case::recipe("UPDATE run SET inputs = ?1", r#"{"recipe":{}}"#)]
+#[case::recording("UPDATE run SET inputs = ?1", r#"{"recording":{}}"#)]
+fn a_resume_refuses_malformed_preflight_data(#[case] update: &str, #[case] damaged: &str) {
+    let env = TestEnv::new();
+    let open = || dependencies(&env, RunStateOptions::default());
+    let id = json!({ "run_id": "damaged" });
+    crawl(open, async |client| {
+        client
+            .call(
+                "crawl.start",
+                json!({
+                    "run_id": "damaged", "seeds": seeds(1), "labels": { "page": {} },
+                    "settings": { "crawl": { "keep_alive": true } }
+                }),
+                &mut answer_all,
+            )
+            .await;
+        let paused = client.call("run.pause", id.clone(), &mut answer_all).await;
+        assert_eq!(paused["result"]["stop_reason"]["kind"], "pause");
+    });
+    run_file(&env, "damaged")
+        .execute(update, [damaged])
+        .unwrap();
+    let refused = crawl(open, async |client| {
+        client.call("run.resume", id, &mut answer_all).await
+    });
+    assert_eq!(refused["error"]["data"]["code"], "run_state_unavailable");
+    let epoch: i64 = run_file(&env, "damaged")
+        .query_row("SELECT epoch FROM run", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(epoch, 1);
 }

@@ -293,6 +293,10 @@ impl ResponseSource {
         matches!(self.cache, Keeping::Off) && self.recording.is_none() && self.capture.is_none()
     }
 
+    pub(super) fn revalidates(&self) -> bool {
+        matches!(self.cache, Keeping::Revalidate(_))
+    }
+
     /// Whether the Run replays a Response recording (ADR 0105): every
     /// unrouted request not mapped to loopback by `network.resolve` is
     /// answered from the recording or refused as `response_not_recorded`.

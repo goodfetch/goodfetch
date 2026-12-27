@@ -19,7 +19,7 @@ use goodfetch_protocol::run::{RecordingSaved, RunId, RunParams};
 use super::Dataset;
 use super::export::{ExportDataset, ExportStatic};
 use super::outcomes::{ReadFailedRequests, ReadOutcomes};
-use super::records::{Reach, ReadRecords, ReadRejectedRecords};
+use super::records::{Reach, ReadRecords, ReadRejectedRecords, RunReads};
 
 /// A read-only view of a crawl's Run named by its Run ID, opened by
 /// [`crate::Foxhound::open_crawl_run`] with no round trip (ADRs 0102 and
@@ -37,6 +37,10 @@ pub struct CrawlRunView {
 }
 
 impl CrawlRunView {
+    fn reads(&self) -> RunReads {
+        RunReads::new(&self.connection, self.id(), Reach::Follows)
+    }
+
     /// Opens a crawl view over `view` and `connection`.
     pub(crate) fn new(view: RunView, connection: ClientConnection) -> Self {
         Self { view, connection }
@@ -113,28 +117,48 @@ impl CrawlRunView {
         self.view.save_recording(path)
     }
 
-    // `CrawlRunView` intentionally mirrors `CrawlRun`'s inherent dataset read/export
-    // façade methods for read-only Run handles (ADRs 0102, 0103, and 0104).
-    // jscpd:ignore-start
     /// Streams committed Records of a Dataset in number order from the start or
     /// after `after` via `$/record` paced by `$/credit`. Follows a live Run
     /// unless bounded by `through`, supports `wall` and `fresh` reads, never
     /// slows the crawl, and fails with `dataset_unknown` or `dataset_gap`.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// ```no_run
+    /// # use goodfetch_foxhound::{CrawlRunView, Dataset, Error};
+    /// # async fn example(view: &CrawlRunView, books: &Dataset<String>) -> Result<(), Error> {
+    /// let mut titles = view.records(books);
+    /// let first = titles.next().await.transpose()?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The stream reports `dataset_unknown` for an undeclared Dataset,
+    /// `dataset_gap` for missing Records, `record_invalid` for a value the
+    /// reader cannot decode, or `closed` after disconnection.
     pub fn records<I>(&self, dataset: &Dataset<I>) -> ReadRecords<I> {
-        ReadRecords::new(
-            self.connection.clone(),
-            self.id().clone(),
-            &dataset.name,
-            Reach::Follows,
-        )
+        self.reads().records(dataset)
     }
 
     /// Reads the committed Records of `dataset` numbered past `after`
     /// (`run.records`, ADR 0103), shorthand for `self.records(dataset).after(after)`.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// ```no_run
+    /// # use goodfetch_foxhound::{CrawlRunView, Dataset, Error};
+    /// # async fn example(view: &CrawlRunView, books: &Dataset<String>) -> Result<(), Error> {
+    /// let mut more = view.records_after(books, 100);
+    /// let next = more.next().await.transpose()?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The stream has the same errors as [`Self::records`].
     pub fn records_after<I>(&self, dataset: &Dataset<I>, after: u64) -> ReadRecords<I> {
         self.records(dataset).after(after)
     }
@@ -145,13 +169,24 @@ impl CrawlRunView {
     /// the Run, and fails with `dataset_unknown`.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// ```no_run
+    /// # use goodfetch_foxhound::{CrawlRunView, Dataset, Error};
+    /// # async fn example(view: &CrawlRunView, books: &Dataset<String>) -> Result<(), Error> {
+    /// let mut rejected = view.rejected_records(books);
+    /// if let Some(row) = rejected.next().await.transpose()? {
+    ///     println!("{}", row.request_id);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The stream reports `dataset_unknown` for an undeclared Dataset,
+    /// `closed` after disconnection, or the engine's error reading a page.
     pub fn rejected_records<I>(&self, dataset: &Dataset<I>) -> ReadRejectedRecords {
-        ReadRejectedRecords::new(
-            self.connection.clone(),
-            self.id().clone(),
-            &dataset.name,
-            Reach::Follows,
-        )
+        self.reads().rejected_records(dataset)
     }
 
     /// Reads `dataset`'s rejection table past entry `after`
@@ -159,6 +194,19 @@ impl CrawlRunView {
     /// `self.rejected_records(dataset).after(after)`.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// ```no_run
+    /// # use goodfetch_foxhound::{CrawlRunView, Dataset, Error};
+    /// # async fn example(view: &CrawlRunView, books: &Dataset<String>) -> Result<(), Error> {
+    /// let mut more = view.rejected_records_after(books, 5);
+    /// let next_rejection = more.next().await.transpose()?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The stream has the same errors as [`Self::rejected_records`].
     pub fn rejected_records_after<I>(
         &self,
         dataset: &Dataset<I>,
@@ -175,13 +223,23 @@ impl CrawlRunView {
     /// `export_selection_changed`, or `csv_header_collision`.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// ```no_run
+    /// # use goodfetch_foxhound::{CrawlRunView, Dataset, Error};
+    /// # async fn example(view: &CrawlRunView, books: &Dataset<String>) -> Result<(), Error> {
+    /// use goodfetch_foxhound::ExportFormat;
+    ///
+    /// let export = view.export(books, ExportFormat::Csv).await?;
+    /// export.save_as(std::path::Path::new("books.csv")).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Awaiting the Export can return the same errors as [`crate::CrawlRun::export`].
     pub fn export<I>(&self, dataset: &Dataset<I>, format: ExportFormat) -> ExportDataset {
-        ExportDataset::new(
-            self.connection.clone(),
-            self.id().clone(),
-            &dataset.name,
-            format,
-        )
+        self.reads().export(dataset, format)
     }
 
     /// Export a crawl Run's captures to a sanitized offline static HTML folder
@@ -208,9 +266,8 @@ impl CrawlRunView {
     /// captures, `path_not_writable`, `file_write_failed`, `closed`, or the
     /// engine's error.
     pub fn export_static(&self) -> ExportStatic {
-        ExportStatic::new(self.connection.clone(), self.id().clone())
+        self.reads().export_static()
     }
-    // jscpd:ignore-end
 
     /// A log of endings, not current state: a re-admitted request's new
     /// outcome supersedes the old by `request.id` (ADRs 0102 and 0117).
@@ -226,8 +283,22 @@ impl CrawlRunView {
     /// supersedes the earlier one by `request.id`.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// ```no_run
+    /// # use goodfetch_foxhound::{CrawlRunView, Error};
+    /// # async fn example(view: &CrawlRunView) -> Result<(), Error> {
+    /// let mut changes = view.outcomes().after(100);
+    /// let next = changes.next().await.transpose()?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The read can fail with `run_not_found` or `run_busy` when the Run
+    /// cannot be opened, or `closed` when the connection has ended.
     pub fn outcomes(&self) -> ReadOutcomes {
-        ReadOutcomes::new(self.connection.clone(), self.id().clone())
+        self.reads().outcomes()
     }
 
     /// Reads from a crawl's committed state the requests whose latest outcome
@@ -236,8 +307,24 @@ impl CrawlRunView {
     /// is a decision and is never listed.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// ```no_run
+    /// # use goodfetch_foxhound::{CrawlRunView, Error};
+    /// # async fn example(view: &CrawlRunView) -> Result<(), Error> {
+    /// let failed = view.failed_requests().blocked(true).await?;
+    /// for outcome in failed {
+    ///     println!("{}", outcome.request.id);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The read can fail with `run_not_found` or `run_busy` when the Run
+    /// cannot be opened, or `closed` when the connection has ended.
     pub fn failed_requests(&self) -> ReadFailedRequests {
-        ReadFailedRequests::new(self.connection.clone(), self.id().clone())
+        self.reads().failed_requests()
     }
 
     /// Closes the view. Frees only the view: the Run goes on.

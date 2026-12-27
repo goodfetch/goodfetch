@@ -22,7 +22,7 @@ use secrecy::ExposeSecret as _;
 pub use secrecy::SecretString;
 use sha2::Sha256;
 use subtle::ConstantTimeEq as _;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use url::Url;
 
 use crate::sync::{AtomicU64, Mutex, Ordering};
@@ -36,26 +36,27 @@ pub struct WebSubHttpResponse {
     pub body: String,
 }
 
-/// Notification delivered to a Run when a `WebSub` callback event occurs.
+/// A callback is only valid for the registration that received it. A feed
+/// can replace its hub while an event for the previous one is still queued.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum WebSubEvent {
-    /// A verified hub push arrived for `topic`; the Run brings the source's
-    /// next read forward without replacing the read.
-    Push {
-        /// The subscribed feed topic URL.
-        topic: String,
-    },
-    /// A push arrived with an invalid `X-Hub-Signature`; ignored and answered
-    /// 2xx, reported as a Run warning.
-    BadSignature {
-        /// The subscribed feed topic URL.
-        topic: String,
-    },
-    /// A hub verified the subscription (`GET` with `hub.challenge`) with the
-    /// granted lease duration in seconds (if provided by the hub).
+pub struct WebSubEvent {
+    /// The subscription's unique callback identifier.
+    pub callback_id: String,
+    /// The subscribed feed topic URL.
+    pub topic: String,
+    /// What the listener received.
+    pub kind: WebSubEventKind,
+}
+
+/// What a registered hub sent the listener.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WebSubEventKind {
+    /// A signed delivery brings the next read forward.
+    Push,
+    /// The listener answered 2xx but the Run should warn about the signature.
+    BadSignature,
+    /// The hub verified the subscription with a challenge.
     Verified {
-        /// The subscribed feed topic URL.
-        topic: String,
         /// Granted lease duration in seconds (`hub.lease_seconds`).
         lease_seconds: Option<u64>,
     },
@@ -64,10 +65,17 @@ pub enum WebSubEvent {
 struct Entry {
     topic: String,
     secret: SecretString,
-    verified: bool,
-    lease_seconds: Option<u64>,
     events: mpsc::Sender<WebSubEvent>,
-    verified_once: Option<oneshot::Sender<Option<u64>>>,
+}
+
+impl Entry {
+    fn notify(&self, id: &str, kind: WebSubEventKind) {
+        let _ = self.events.try_send(WebSubEvent {
+            callback_id: id.to_owned(),
+            topic: self.topic.clone(),
+            kind,
+        });
+    }
 }
 
 /// Active `WebSub` subscriptions served by the Daemon's HTTP listener
@@ -116,46 +124,25 @@ impl WebSubRegistry {
         Self::default()
     }
 
-    /// Registers a subscription for `topic` with its per-subscription `secret`,
-    /// returning a [`SubscriptionGuard`] (with the unique callback id) and a
-    /// oneshot receiver that fires when the hub verifies the subscription via
-    /// `GET` `hub.challenge`.
+    /// Registers a topic until the returned guard is dropped.
     pub fn register(
         self: &Arc<Self>,
         topic: String,
         secret: SecretString,
         events: mpsc::Sender<WebSubEvent>,
-    ) -> (SubscriptionGuard, oneshot::Receiver<Option<u64>>) {
+    ) -> SubscriptionGuard {
         let n = self.seq.fetch_add(1, Ordering::Relaxed);
         let id = format!("ws-{n:016x}-{}", random_hex_16());
-        let (tx, rx) = oneshot::channel();
         let entry = Entry {
             topic,
             secret,
-            verified: false,
-            lease_seconds: None,
             events,
-            verified_once: Some(tx),
         };
         self.entries.lock().insert(id.clone(), entry);
-        (
-            SubscriptionGuard {
-                registry: Arc::clone(self),
-                id,
-            },
-            rx,
-        )
-    }
-
-    /// Removes the subscription `id` from the registry.
-    pub fn unregister(&self, id: &str) {
-        self.entries.lock().remove(id);
-    }
-
-    /// Whether subscription `id` has completed hub verification.
-    #[must_use]
-    pub fn is_verified(&self, id: &str) -> bool {
-        self.entries.lock().get(id).is_some_and(|e| e.verified)
+        SubscriptionGuard {
+            registry: Arc::clone(self),
+            id,
+        }
     }
 
     /// Handles an incoming HTTP request to `/v1/websub/<id>`.
@@ -179,10 +166,7 @@ impl WebSubRegistry {
     }
 
     fn handle_verification(&self, id: &str, query: Option<&str>) -> WebSubHttpResponse {
-        let params: HashMap<String, String> =
-            url::form_urlencoded::parse(query.unwrap_or_default().as_bytes())
-                .into_owned()
-                .collect();
+        let params = parse_form_urlencoded(query.unwrap_or_default().as_bytes());
         let Some(mode) = params.get("hub.mode").map(String::as_str) else {
             return WebSubHttpResponse {
                 status: StatusCode::BAD_REQUEST,
@@ -211,8 +195,8 @@ impl WebSubRegistry {
             .get("hub.lease_seconds")
             .and_then(|v| v.parse::<u64>().ok());
 
-        let mut entries = self.entries.lock();
-        let Some(entry) = entries.get_mut(id) else {
+        let entries = self.entries.lock();
+        let Some(entry) = entries.get(id) else {
             return WebSubHttpResponse {
                 status: StatusCode::NOT_FOUND,
                 body: "unknown subscription".to_owned(),
@@ -224,17 +208,7 @@ impl WebSubRegistry {
                 body: "topic mismatch".to_owned(),
             };
         }
-        if mode == "subscribe" {
-            entry.verified = true;
-            entry.lease_seconds = lease_seconds;
-            if let Some(tx) = entry.verified_once.take() {
-                let _ = tx.send(lease_seconds);
-            }
-            let _ = entry.events.try_send(WebSubEvent::Verified {
-                topic: entry.topic.clone(),
-                lease_seconds,
-            });
-        }
+        entry.notify(id, WebSubEventKind::Verified { lease_seconds });
         WebSubHttpResponse {
             status: StatusCode::OK,
             body: challenge.clone(),
@@ -262,23 +236,17 @@ impl WebSubRegistry {
             };
         };
 
-        if verify_signature(entry.secret.expose_secret(), signature, body) {
-            let _ = entry.events.try_send(WebSubEvent::Push {
-                topic: entry.topic.clone(),
-            });
-            WebSubHttpResponse {
-                status: StatusCode::ACCEPTED,
-                body: String::new(),
-            }
+        // W3C WebSub §7.1.2 allows acknowledging a bad signature without
+        // processing the delivery. The Run records a warning in that case.
+        let kind = if verify_signature(entry.secret.expose_secret(), signature, body) {
+            WebSubEventKind::Push
         } else {
-            // W3C WebSub §7.1.2 / issue 1880: bad signature is ignored and answered 2xx.
-            let _ = entry.events.try_send(WebSubEvent::BadSignature {
-                topic: entry.topic.clone(),
-            });
-            WebSubHttpResponse {
-                status: StatusCode::ACCEPTED,
-                body: String::new(),
-            }
+            WebSubEventKind::BadSignature
+        };
+        entry.notify(id, kind);
+        WebSubHttpResponse {
+            status: StatusCode::ACCEPTED,
+            body: String::new(),
         }
     }
 }
@@ -474,108 +442,124 @@ fn hex_nibble(b: u8) -> Option<u8> {
 mod tests {
     use super::*;
 
-    /// Challenge verification, per-subscription secrets, valid push, bad
-    /// signature (ignored + 2xx), missing signature (rejected 400), and
-    /// private hub detection (issue 1880).
-    ///
+    const TOPIC: &str = "https://news.example/feed.xml";
+    const CHALLENGE: &str = "hub.mode=subscribe&hub.topic=https%3A%2F%2Fnews.example%2Ffeed.xml&hub.challenge=ch-42&hub.lease_seconds=3600";
+
+    fn event(id: &str, kind: WebSubEventKind) -> WebSubEvent {
+        WebSubEvent {
+            callback_id: id.to_owned(),
+            topic: TOPIC.to_owned(),
+            kind,
+        }
+    }
+
+    fn verified(
+        registry: &Arc<WebSubRegistry>,
+        secret: SecretString,
+    ) -> (SubscriptionGuard, mpsc::Receiver<WebSubEvent>) {
+        let (tx, mut rx) = mpsc::channel(2);
+        let guard = registry.register(TOPIC.to_owned(), secret, tx);
+        let id = guard.id();
+        assert_eq!(
+            handle_get_challenge(registry, id, CHALLENGE),
+            (200, "ch-42".to_owned())
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            event(
+                id,
+                WebSubEventKind::Verified {
+                    lease_seconds: Some(3600)
+                }
+            )
+        );
+        (guard, rx)
+    }
+
     /// Covers: `row:CO-102`
     #[test]
     fn websub_registry_verifies_challenges_and_enforces_signatures() {
         let registry = Arc::new(WebSubRegistry::new());
-        let (tx, mut rx) = mpsc::channel(32);
         let secret = generate_secret();
-        let secret_plain = secret.expose_secret().to_owned();
-        let topic = "https://news.example/feed.xml".to_owned();
+        let signature = sign_sha256(secret.expose_secret(), b"<feed/>");
+        let (guard, mut rx) = verified(&registry, secret);
 
-        let (guard, mut verified_rx) = registry.register(topic.clone(), secret, tx);
-        let id = guard.id().to_owned();
-        assert!(!registry.is_verified(&id));
+        let status = handle_post_delivery(&registry, guard.id(), Some(&signature), b"<feed/>");
 
-        // 1. Challenge verification echoes hub.challenge and records lease.
-        let query = format!(
-            "hub.mode=subscribe&hub.topic={}&hub.challenge=ch-42&hub.lease_seconds=3600",
-            url::form_urlencoded::byte_serialize(topic.as_bytes()).collect::<String>()
-        );
-        let resp = registry.handle(&Method::GET, &id, Some(&query), &HeaderMap::new(), &[]);
-        assert_eq!(resp.status, StatusCode::OK);
-        assert_eq!(resp.body, "ch-42");
-        assert!(registry.is_verified(&id));
-        assert_eq!(verified_rx.try_recv().unwrap(), Some(3600));
+        assert_eq!(status, 202);
         assert_eq!(
             rx.try_recv().unwrap(),
-            WebSubEvent::Verified {
-                topic: topic.clone(),
-                lease_seconds: Some(3600),
-            }
+            event(guard.id(), WebSubEventKind::Push)
         );
+    }
 
-        // 1b. Unsolicited hub.mode=unsubscribe must be rejected with 404 (W3C WebSub §5.3).
-        let unsub_query = format!(
-            "hub.mode=unsubscribe&hub.topic={}&hub.challenge=ch-unsub",
-            encode_query_value(&topic)
-        );
-        let unsub_resp = registry.handle(
-            &Method::GET,
-            &id,
-            Some(&unsub_query),
-            &HeaderMap::new(),
-            &[],
-        );
-        assert_eq!(unsub_resp.status, StatusCode::NOT_FOUND);
-        assert!(registry.is_verified(&id));
+    /// Covers: `row:CO-102`
+    #[rstest::rstest]
+    #[case::missing(None, 400, None)]
+    #[case::bad(
+        Some("sha256=0000000000000000000000000000000000000000000000000000000000000000"),
+        202,
+        Some(WebSubEventKind::BadSignature)
+    )]
+    fn a_delivery_without_a_valid_signature_never_signals_a_push(
+        #[case] signature: Option<&str>,
+        #[case] expected_status: u16,
+        #[case] expected_event: Option<WebSubEventKind>,
+    ) {
+        let registry = Arc::new(WebSubRegistry::new());
+        let (guard, mut rx) = verified(&registry, generate_secret());
 
-        // 2. Delivery with NO signature is rejected (400).
-        let no_sig = registry.handle(&Method::POST, &id, None, &HeaderMap::new(), b"<feed/>");
-        assert_eq!(no_sig.status, StatusCode::BAD_REQUEST);
+        let status = handle_post_delivery(&registry, guard.id(), signature, b"<feed/>");
+
+        assert_eq!(status, expected_status);
+        assert_eq!(
+            rx.try_recv().ok(),
+            expected_event.map(|kind| event(guard.id(), kind))
+        );
         assert!(rx.try_recv().is_err());
+    }
 
-        // 3. Delivery with BAD signature is ignored and answered 2xx, emitting BadSignature.
-        let mut bad_headers = HeaderMap::new();
-        bad_headers.insert(
-            "x-hub-signature",
-            "sha256=0000000000000000000000000000000000000000000000000000000000000000"
-                .parse()
-                .unwrap(),
-        );
-        let bad_sig = registry.handle(&Method::POST, &id, None, &bad_headers, b"<feed/>");
-        assert!(bad_sig.status.is_success(), "{bad_sig:?}");
+    /// W3C `WebSub` §5.3 only permits verification of the requested action.
+    /// Covers: `row:CO-102`
+    #[rstest::rstest]
+    #[case::unsubscribe(
+        "hub.mode=unsubscribe&hub.topic=https://news.example/feed.xml&hub.challenge=ch-unsub"
+    )]
+    #[case::wrong_topic(
+        "hub.mode=subscribe&hub.topic=https://other.example/&hub.challenge=ch-other"
+    )]
+    fn an_unrequested_challenge_leaves_the_subscription_intact(#[case] query: &str) {
+        let registry = Arc::new(WebSubRegistry::new());
+        let (guard, mut rx) = verified(&registry, generate_secret());
+
+        assert_eq!(handle_get_challenge(&registry, guard.id(), query).0, 404);
+        assert!(rx.try_recv().is_err());
         assert_eq!(
-            rx.try_recv().unwrap(),
-            WebSubEvent::BadSignature {
-                topic: topic.clone(),
-            }
+            handle_get_challenge(&registry, guard.id(), CHALLENGE).0,
+            200
         );
+    }
 
-        // 4. Delivery with VALID signature emits Push and answers 2xx.
-        let mut good_headers = HeaderMap::new();
-        good_headers.insert(
-            "x-hub-signature",
-            sign_sha256(&secret_plain, b"<feed/>").parse().unwrap(),
-        );
-        let good_sig = registry.handle(&Method::POST, &id, None, &good_headers, b"<feed/>");
-        assert!(good_sig.status.is_success(), "{good_sig:?}");
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            WebSubEvent::Push {
-                topic: topic.clone(),
-            }
-        );
-
-        // 5. Private hub addresses are detected.
-        assert!(is_private_hub_url(
-            &Url::parse("http://127.0.0.1:8080/hub").unwrap()
-        ));
-        assert!(is_private_hub_url(
-            &Url::parse("http://10.0.0.5/hub").unwrap()
-        ));
-        assert!(is_private_hub_url(
-            &Url::parse("http://localhost/hub").unwrap()
-        ));
-        assert!(!is_private_hub_url(
-            &Url::parse("https://hub.example.com/").unwrap()
-        ));
+    /// Covers: `row:CO-102`
+    #[test]
+    fn dropping_the_registration_retires_its_callback() {
+        let registry = Arc::new(WebSubRegistry::new());
+        let (guard, mut rx) = verified(&registry, generate_secret());
+        let id = guard.id().to_owned();
 
         drop(guard);
-        assert!(!registry.is_verified(&id));
+
+        assert_eq!(handle_get_challenge(&registry, &id, CHALLENGE).0, 404);
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// Covers: `row:CO-102`
+    #[rstest::rstest]
+    #[case::loopback("http://127.0.0.1:8080/hub", true)]
+    #[case::private("http://10.0.0.5/hub", true)]
+    #[case::localhost("http://localhost/hub", true)]
+    #[case::public("https://hub.example.com/", false)]
+    fn hub_address_policy(#[case] url: &str, #[case] private: bool) {
+        assert_eq!(is_private_hub_url(&Url::parse(url).unwrap()), private);
     }
 }

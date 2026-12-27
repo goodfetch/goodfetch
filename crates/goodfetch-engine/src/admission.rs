@@ -90,6 +90,17 @@ pub struct Waiting {
     pub lane: u8,
 }
 
+/// What happened when a request competed for a place in a bounded queue.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Placement {
+    /// Already waiting or outside the queue's bound.
+    Declined,
+    /// Accepted without displacing another request.
+    Queued,
+    /// Accepted in place of the request with this ID.
+    Displaced(String),
+}
+
 /// A request a gate admitted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Admitted {
@@ -97,8 +108,9 @@ pub struct Admitted {
     pub id: String,
     /// Its key.
     pub key: String,
-    /// Whether its key's queue holds nothing more, so the Run may give it
-    /// the next requests of that key it keeps.
+    /// Whether the Run must refill this key before its next admission.
+    /// The whole queue may be empty, or one lane may have exhausted the
+    /// requests the gate held while others of that kind still wait outside.
     pub drained: bool,
     /// The time its key's site asked for, when that is further away than
     /// its Run waits: it is not sent, and ends (ADR 0118). Always `None`
@@ -210,10 +222,9 @@ pub trait Gate: Send {
     /// How many requests of one key it holds at most.
     fn bound(&self) -> usize;
 
-    /// Takes `request` into its key's queue; `false` when that queue
-    /// already holds it, or is full, or may leave out requests of its key
-    /// that go ahead of it, so it waits outside until the queue drains.
-    fn enqueue(&mut self, request: Waiting) -> bool;
+    /// Offers `request` to its key's queue, reporting any request that
+    /// now waits outside until the queue drains.
+    fn enqueue(&mut self, request: Waiting) -> Placement;
 
     /// When it next has a request to admit: at or before `now` when one is
     /// ready, and `None` when it holds none.
@@ -279,7 +290,9 @@ pub trait Gate: Send {
 
     /// Takes the waiting request `id` of `key` out of its queue, never to
     /// be admitted: its Run ended it before it was sent, such as a crawl
-    /// request a learned rule merged. Nothing by default.
+    /// request a learned rule merged. A Run with work waiting outside
+    /// the gate must refill this key before its next admission, even
+    /// when other lanes still hold requests. Nothing by default.
     fn withdraw(&mut self, key: &str, id: &str) {
         let _ = (key, id);
     }
@@ -877,9 +890,9 @@ impl Admission {
         self.gate.bound()
     }
 
-    /// Takes `request` into its key's queue; `false` when the gate leaves
-    /// it out (see [`Gate::enqueue`]).
-    pub fn enqueue(&mut self, request: Waiting) -> bool {
+    /// Offers `request` to its key's queue (see [`Gate::enqueue`]).
+    #[must_use = "a displaced request may need to compete again"]
+    pub fn enqueue(&mut self, request: Waiting) -> Placement {
         self.gate.enqueue(request)
     }
 
@@ -905,6 +918,12 @@ impl Admission {
     /// handed off to another Partition (ADR 0054).
     pub fn remove_key(&mut self, key: &str) {
         self.gate.remove_key(key);
+    }
+
+    /// Requests still competing for a turn after a queue needs a refill.
+    #[must_use]
+    pub fn waiting_under(&self, key: &str) -> usize {
+        self.gate.waiting_under(key)
     }
 
     /// Number of currently in-flight requests for `key` tracked by the gate.

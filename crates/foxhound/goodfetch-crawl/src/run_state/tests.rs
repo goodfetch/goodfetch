@@ -2,6 +2,9 @@
 //! counts in memory (ADR 0142), on a real run file's table.
 
 mod model;
+mod pending;
+mod queued_revisits;
+mod revisits;
 
 use std::sync::Arc;
 
@@ -161,10 +164,11 @@ fn the_items_known_pending_merge_in_the_order_the_run_file_reads() {
             .collect::<Vec<String>>()
     };
 
+    let bound = super::PendingBound::PerDomain(3);
     assert_eq!(
         (
-            ids(in_queue_order(merged(), 3, false)),
-            ids(in_queue_order(merged(), 3, true)),
+            ids(in_queue_order(merged(), bound, false)),
+            ids(in_queue_order(merged(), bound, true)),
         ),
         (
             ["a4", "a3", "a2", "b5", "b6", "b7"]
@@ -175,6 +179,65 @@ fn the_items_known_pending_merge_in_the_order_the_run_file_reads() {
                 .to_vec(),
         )
     );
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tests use the deterministic Clock and Entropy (ADR 0059)"
+)]
+async fn stored_run(
+    env: &TestEnv,
+    owner: &TaskOwner,
+    options: &RunStateOptions,
+    metrics: &Metrics,
+) -> (EngineRunState, Stored) {
+    let writer = EngineRunState::open(
+        env.folder().join("run.sqlite"),
+        options,
+        vec![
+            work_items::TABLES,
+            crate::labels::TABLES,
+            goodfetch_session_pool::TABLES,
+            tier_choice::TABLES,
+            goodfetch_frontier::VISITED_TABLES,
+            goodfetch_frontier::SCOPE_TABLES,
+            goodfetch_frontier::BOUNDS_TABLES,
+            goodfetch_frontier::payload::TABLES,
+            fixture::PAGE_DECLARED,
+            goodfetch_frontier::sitemap::TABLES,
+            goodfetch_frontier::syndication::TABLES,
+            goodfetch_frontier::trap_links::TABLES,
+            goodfetch_frontier::RULES_TABLES,
+            goodfetch_frontier::revisit::TABLES,
+        ],
+        1,
+        owner,
+    )
+    .await
+    .unwrap();
+    let invariants = writer
+        .write(|connection| fixture::within(connection, goodfetch_frontier::Scope::default()))
+        .await
+        .unwrap();
+    let egress = Arc::new(goodfetch_engine::egress::Policy::new(&["*"], &[] as &[&str]).unwrap());
+    let intake = Intake::default();
+    let stored = Stored::new(
+        writer.clone(),
+        Within {
+            egress,
+            invariants,
+            staging: Staging::default(),
+            intake,
+            recorder: None,
+        },
+        (
+            Keys::new(|_| KEY.to_owned()),
+            Clock::paused(env.start_time()),
+            Entropy::seeded(env.seed()),
+        ),
+        metrics,
+    );
+    (writer, stored)
 }
 
 /// Learned tier choices stay in memory across `RunState::spill()`: spilling
@@ -194,58 +257,16 @@ fn learned_tier_choices_stay_in_memory_across_spill() {
     let (was_whole, is_whole_after_spill, served_after_spill, writer_reads_delta) =
         goodfetch_test_support::runtime().block_on(async {
             let owner = TaskOwner::root(BlockingPolicy::Inline);
-            let writer = EngineRunState::open(
-                env.folder().join("run.sqlite"),
+            let (writer, stored) = stored_run(
+                &env,
+                &owner,
                 &RunStateOptions {
                     work: work.clone(),
                     ..RunStateOptions::default()
                 },
-                vec![
-                    work_items::TABLES,
-                    crate::labels::TABLES,
-                    goodfetch_session_pool::TABLES,
-                    tier_choice::TABLES,
-                    goodfetch_frontier::VISITED_TABLES,
-                    goodfetch_frontier::SCOPE_TABLES,
-                    goodfetch_frontier::BOUNDS_TABLES,
-                    goodfetch_frontier::payload::TABLES,
-                    fixture::PAGE_DECLARED,
-                    goodfetch_frontier::sitemap::TABLES,
-                    goodfetch_frontier::syndication::TABLES,
-                    goodfetch_frontier::trap_links::TABLES,
-                    goodfetch_frontier::RULES_TABLES,
-                ],
-                1,
-                &owner,
+                &Metrics::none(),
             )
-            .await
-            .unwrap();
-            let invariants = writer
-                .write(|connection| {
-                    fixture::within(connection, goodfetch_frontier::Scope::default())
-                })
-                .await
-                .unwrap();
-            let egress =
-                Arc::new(goodfetch_engine::egress::Policy::new(&["*"], &[] as &[&str]).unwrap());
-            let intake = Intake::default();
-            let metrics = Metrics::none();
-            let stored = Stored::new(
-                writer.clone(),
-                Within {
-                    egress,
-                    invariants,
-                    staging: Staging::default(),
-                    intake,
-                    recorder: None,
-                },
-                (
-                    Keys::new(|_| KEY.to_owned()),
-                    Clock::paused(env.start_time()),
-                    Entropy::seeded(env.seed()),
-                ),
-                &metrics,
-            );
+            .await;
             let (pool, opening) = stored
                 .open(Entropy::seeded(env.seed()), false)
                 .await

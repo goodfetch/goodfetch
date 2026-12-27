@@ -14,11 +14,12 @@
 use std::io::{self, Read as _, Write as _};
 use std::path::Path;
 
-use rusqlite::{Connection, OptionalExtension as _};
+use rusqlite::Connection;
 use sha2::{Digest as _, Sha256};
 
 use super::store::file;
 use crate::durable::sync_folder;
+use crate::sqlite_store::has_table;
 
 /// The most bytes one chunk row holds.
 const CHUNK: usize = 1024 * 1024;
@@ -148,15 +149,6 @@ pub(crate) fn drop_chunks(connection: &Connection) -> rusqlite::Result<()> {
             .execute([])?;
     }
     Ok(())
-}
-
-/// Whether `connection`'s database has the table `name`.
-fn has_table(connection: &Connection, name: &str) -> rusqlite::Result<bool> {
-    Ok(connection
-        .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1")?
-        .query_row([name], |_| Ok(()))
-        .optional()?
-        .is_some())
 }
 
 /// Fills `chunk` from `file` as far as it goes, and answers how many bytes

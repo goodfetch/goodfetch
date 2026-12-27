@@ -15,7 +15,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use goodfetch_engine::daemon::{DaemonOptions, Drain, Holds, Succession};
+use goodfetch_engine::daemon::{DaemonOptions, Drain, Holds, NoHandover};
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::{Home, RunStateLocation};
 use goodfetch_engine::ops::Ops;
@@ -192,18 +192,6 @@ impl<S: tracing::Subscriber> Layer<S> for Capture {
                 .unwrap()
                 .push(format!("{:?} -> {:?}", fields.from, fields.event));
         }
-    }
-}
-
-struct AlwaysPick;
-
-impl Succession for AlwaysPick {
-    fn is_pick(&self) -> bool {
-        true
-    }
-
-    fn begin_handover(&self) -> Box<dyn Send> {
-        Box::new(())
     }
 }
 
@@ -408,7 +396,7 @@ async fn serve_daemon(host: Host, world: World) -> turmoil::Result {
         idle_timeout: Duration::from_secs(60),
         keep_alive: true,
         holds: Holds::new(),
-        succession: Arc::new(AlwaysPick),
+        succession: Arc::new(NoHandover),
         drain: Drain {
             asked: Some(drain_token),
             grace: Duration::from_secs(5),

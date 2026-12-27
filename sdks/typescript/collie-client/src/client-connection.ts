@@ -62,6 +62,7 @@ import { rawCall, type RawCallOptions, type RawParams } from "./raw-call.ts";
 import { warnEntry } from "./markers.ts";
 import { holdInRealm } from "./realm.ts";
 import { timeoutOf } from "./handle.ts";
+import { TIMED_OUT, within } from "./within.ts";
 import { Run, type RunHost } from "./run.ts";
 import { RunView } from "./run-view.ts";
 import { Identities } from "./identities.ts";
@@ -108,7 +109,6 @@ const LOG = "$/log";
 const CLOSED = "this Connection is closed";
 /** What failed for a call a Daemon's dropped Connection ended (ADR 0079's layout). */
 const DROPPED = "the engine ended the Connection before it answered";
-/** The fix of a call on a closed or dropped Connection. */
 const CONNECT_AGAIN = "Connect again: a closed Connection never reopens.";
 
 /** The engine a Connection reached, fixed when it opened (G6). It never holds a Daemon's token. */
@@ -267,7 +267,6 @@ export type WorkerTarget =
   | { readonly kind: "daemon"; readonly address: DaemonEndpoint; readonly token: string }
   | { readonly kind: "remote"; readonly url: string; readonly token: string };
 
-/** What opening a Connection takes. */
 export interface ClientConnectionOptions extends SdkHandlerOptions {
   /** The bytes to the engine. */
   readonly transport: Transport;
@@ -1346,12 +1345,9 @@ export class ClientConnection implements AsyncDisposable {
       return called;
     }
     const { value, limit } = connect;
-    const answered = await within(
-      called.then((answer) => ({ answer })),
-      Math.max(0, startedAt + value - Date.now()),
-    );
-    if (answered !== "late") {
-      return answered.answer;
+    const answer = await within(called, Math.max(0, startedAt + value - Date.now()));
+    if (answer !== TIMED_OUT) {
+      return answer;
     }
     throw phaseExceeded(
       `${TIMEOUT_CONNECT} (${value} ms) passed before the engine answered hello`,
@@ -1371,7 +1367,7 @@ export class ClientConnection implements AsyncDisposable {
   async #close(): Promise<void> {
     const startedAt = Date.now();
     const closed = await within(this.#closeInOrder(), CLOSE_TIMEOUT);
-    if (closed === "late") {
+    if (closed === TIMED_OUT) {
       this.#channel.cancelAll(cancelledByClose());
       this.#engine?.kill();
       this.#closingLink.abort();
@@ -1465,23 +1461,7 @@ export class ClientConnection implements AsyncDisposable {
       return unknown;
     }
     const exit = await within(this.#engine.exited, EXIT_GRACE);
-    return exit === "late" ? unknown : exit;
-  }
-}
-
-/** What `promise` settles to, or `"late"` when it has not within `timeout` milliseconds. */
-async function within<T>(promise: Promise<T>, timeout: number): Promise<T | "late"> {
-  let timer: NodeJS.Timeout | undefined;
-  let resolveLate: ((value: "late") => void) | undefined;
-  const late = new Promise<"late">((resolve) => {
-    resolveLate = resolve;
-    timer = setTimeout(() => resolve("late"), timeout);
-  });
-  try {
-    return await Promise.race([promise, late]);
-  } finally {
-    clearTimeout(timer);
-    resolveLate?.("late");
+    return exit === TIMED_OUT ? unknown : exit;
   }
 }
 

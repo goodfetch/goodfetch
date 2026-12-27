@@ -83,6 +83,9 @@ fn details(value: Value) -> Map<String, Value> {
 /// An error object entering the crawl, a handler's answer, is read once.
 #[rstest]
 #[case::rate_limit("blocked", json!({ "cause": "rate_limit" }), Why::Blocked(BlockCause::RateLimit))]
+#[case::unsolved("challenge_unsolved", json!({ "block_cause": "captcha" }), Why::Blocked(BlockCause::Captcha))]
+#[case::missing("blocked", json!({}), Why::Other)]
+#[case::malformed("challenge_unsolved", json!({ "block_cause": false }), Why::Other)]
 #[case::consent("blocked", json!({ "cause": "consent_required" }), Why::Blocked(BlockCause::ConsentRequired))]
 #[case::unavailable("response_unavailable", json!({ "status": 503 }), Why::Unavailable(Some(503)))]
 #[case::unsent("response_unavailable", json!({ "status": null }), Why::Unavailable(None))]

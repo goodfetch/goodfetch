@@ -6,6 +6,7 @@
 
 use goodfetch_engine::mask::{Masks, Scope};
 use goodfetch_engine::run_state::RunStateTables;
+use goodfetch_engine::sqlite_store::has_table;
 use rusqlite::Connection;
 use serde_json::Value;
 
@@ -64,20 +65,6 @@ pub fn ensure_table(connection: &Connection) -> rusqlite::Result<()> {
         connection.execute_batch(statement)?;
     }
     Ok(())
-}
-
-/// Whether `connection` holds `table`; an older run file written before Sinks
-/// may lack theirs.
-///
-/// # Errors
-///
-/// SQLite's, when the catalog cannot be queried.
-pub(crate) fn has_table(connection: &Connection, table: &str) -> rusqlite::Result<bool> {
-    connection
-        .prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-        )?
-        .query_row([table], |row| row.get(0))
 }
 
 /// Records `entry` in `sink_dead_letters`, masking both its Record JSON

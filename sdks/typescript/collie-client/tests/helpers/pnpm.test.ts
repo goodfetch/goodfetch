@@ -4,6 +4,21 @@ import { describe, expect, test } from "vitest";
 import { resolvePnpmInvocation } from "./pnpm.ts";
 
 describe("resolvePnpmInvocation", { tags: ["hermetic"] }, () => {
+  test("uses the current Node executable when forwarded launch options are undefined", () => {
+    const invocation = resolvePnpmInvocation(["--version"], {
+      platform: undefined,
+      execPath: undefined,
+      env: { npm_execpath: "pnpm.cjs" },
+    });
+
+    expect(invocation).toEqual({
+      command: process.execPath,
+      args: ["pnpm.cjs", "--version"],
+      shell: false,
+      windowsVerbatimArguments: false,
+    });
+  });
+
   test("runs .cjs/.js/.mjs npm_execpath via process.execPath without a shell on win32 and POSIX", () => {
     expect(
       resolvePnpmInvocation(["--dir", "D:\\repo\\pkg", "run", "lint"], {

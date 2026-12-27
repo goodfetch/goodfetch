@@ -73,6 +73,10 @@ impl<F: StoreFile> KeptStore<F> {
         }
     }
 
+    pub(crate) fn file(&self) -> &F {
+        &self.file
+    }
+
     /// Exclusive access to the store's file descriptor before the store is
     /// shared or opened.
     pub(crate) fn file_mut(&mut self) -> Option<&mut F> {

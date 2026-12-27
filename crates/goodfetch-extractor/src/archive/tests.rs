@@ -10,7 +10,8 @@ use zip::{CompressionMethod, ZipWriter};
 
 use super::*;
 use crate::bounded_io::ExpansionLimits;
-use crate::test_fixtures::{build_zip, zip_with_compression};
+use crate::classify_convert_content_type;
+use crate::test_fixtures::{build_zip, nested_archive_origins, zip_with_compression};
 
 impl ArchiveMember {
     const fn is_extracted(&self) -> bool {
@@ -25,70 +26,15 @@ impl ArchiveMember {
     }
 }
 
-pub(crate) fn detect_archive_format(
-    content_type: Option<&str>,
-    filename: Option<&str>,
-    bytes: &[u8],
-) -> Option<ArchiveFormat> {
-    if let Some(format) = content_type.and_then(ArchiveFormat::from_content_type) {
-        return Some(format);
-    }
-    if let Some(name) = filename {
-        let lower = name.to_ascii_lowercase();
-        if lower.ends_with(".tar.gz")
-            || std::path::Path::new(name)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("tgz"))
-        {
-            return Some(ArchiveFormat::TarGz);
-        }
-        if lower.ends_with(".tar.zst")
-            || std::path::Path::new(name)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("tzst"))
-        {
-            return Some(ArchiveFormat::TarZst);
-        }
-        if std::path::Path::new(name)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("tar"))
-        {
-            return Some(ArchiveFormat::Tar);
-        }
-        if std::path::Path::new(name)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
-        {
-            return Some(ArchiveFormat::Zip);
-        }
-    }
-    if bytes.starts_with(b"PK\x03\x04")
-        || bytes.starts_with(b"PK\x05\x06")
-        || bytes.starts_with(b"PK\x07\x08")
-    {
-        return Some(ArchiveFormat::Zip);
-    }
-    if bytes.starts_with(&[0x1F, 0x8B]) {
-        return Some(ArchiveFormat::TarGz);
-    }
-    if bytes.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
-        return Some(ArchiveFormat::TarZst);
-    }
-    if bytes.len() >= 263 && &bytes[257..262] == b"ustar" {
-        return Some(ArchiveFormat::Tar);
-    }
-    None
-}
-
-pub(crate) fn parse_archive(
+fn parse_archive(
     bytes: &[u8],
     format: ArchiveFormat,
     origin: &str,
     budget: &mut ExpansionBudget,
     work: &CountedWork,
 ) -> Result<ParsedArchive, ConvertError> {
-    let mut depth_guard = budget.enter_depth()?;
-    parse_archive_within_depth(bytes, format, origin, &mut depth_guard, work)
+    parse_archive_with_dispatch(bytes, format, origin, budget, work, |_, _| Ok(()))
+        .map(|result| result.archive)
 }
 
 fn make_tar_bytes(build: impl FnOnce(&mut TarBuilder<Vec<u8>>)) -> Vec<u8> {
@@ -132,60 +78,30 @@ fn zstd_compress(bytes: &[u8]) -> Vec<u8> {
     zstd::stream::encode_all(Cursor::new(bytes), 1).expect("zstd compress")
 }
 
-#[test]
-fn detect_archive_format_matches_mime_extension_and_magic() {
-    assert_eq!(
-        detect_archive_format(Some("application/zip"), None, b""),
-        Some(ArchiveFormat::Zip)
-    );
-    assert_eq!(
-        detect_archive_format(Some("application/x-tar"), None, b""),
-        Some(ArchiveFormat::Tar)
-    );
-    assert_eq!(
-        detect_archive_format(Some("application/gzip"), None, b""),
-        Some(ArchiveFormat::TarGz)
-    );
-    assert_eq!(
-        detect_archive_format(Some("application/zstd"), None, b""),
-        Some(ArchiveFormat::TarZst)
-    );
-    assert_eq!(
-        detect_archive_format(None, Some("bundle.tar.gz"), b""),
-        Some(ArchiveFormat::TarGz)
-    );
-    assert_eq!(
-        detect_archive_format(None, Some("bundle.tgz"), b""),
-        Some(ArchiveFormat::TarGz)
-    );
-    assert_eq!(
-        detect_archive_format(None, Some("bundle.tar.zst"), b""),
-        Some(ArchiveFormat::TarZst)
-    );
-    assert_eq!(
-        detect_archive_format(None, Some("bundle.tar"), b""),
-        Some(ArchiveFormat::Tar)
-    );
-    assert_eq!(
-        detect_archive_format(None, Some("bundle.zip"), b""),
-        Some(ArchiveFormat::Zip)
-    );
-    assert_eq!(
-        detect_archive_format(None, None, b"PK\x03\x04rest"),
-        Some(ArchiveFormat::Zip)
-    );
-    assert_eq!(
-        detect_archive_format(None, None, &[0x1F, 0x8B, 0x08, 0x00]),
-        Some(ArchiveFormat::TarGz)
-    );
-    assert_eq!(
-        detect_archive_format(None, None, &[0x28, 0xB5, 0x2F, 0xFD, 0x00]),
-        Some(ArchiveFormat::TarZst)
-    );
-    assert_eq!(
-        detect_archive_format(None, Some("notes.txt"), b"hello"),
-        None
-    );
+#[rstest::rstest]
+#[case::zip_mime(Some("application/zip"), b"", None, Some(ArchiveFormat::Zip))]
+#[case::tar_mime(Some("application/x-tar"), b"", None, Some(ArchiveFormat::Tar))]
+#[case::gzip_mime(Some("application/gzip"), b"", None, Some(ArchiveFormat::TarGz))]
+#[case::zstd_mime(Some("application/zstd"), b"", None, Some(ArchiveFormat::TarZst))]
+#[case::tar_gz(None, b"", Some("bundle.tar.gz"), Some(ArchiveFormat::TarGz))]
+#[case::tgz(None, b"", Some("bundle.tgz"), Some(ArchiveFormat::TarGz))]
+#[case::tar_zst(None, b"", Some("bundle.tar.zst"), Some(ArchiveFormat::TarZst))]
+#[case::tzst(None, b"", Some("bundle.tzst"), Some(ArchiveFormat::TarZst))]
+#[case::tar(None, b"", Some("bundle.tar"), Some(ArchiveFormat::Tar))]
+#[case::zip(None, b"", Some("bundle.zip"), Some(ArchiveFormat::Zip))]
+#[case::zip_magic(None, b"PK\x03\x04rest", None, Some(ArchiveFormat::Zip))]
+#[case::empty_zip_magic(None, b"PK\x05\x06", None, Some(ArchiveFormat::Zip))]
+#[case::gzip_magic(None, b"\x1f\x8b\x08\x00", None, Some(ArchiveFormat::TarGz))]
+#[case::zstd_magic(None, b"\x28\xb5\x2f\xfd\x00", None, Some(ArchiveFormat::TarZst))]
+#[case::plain_text(None, b"hello", Some("notes.txt"), None)]
+fn detect_archive_format_matches_mime_extension_and_magic(
+    #[case] header: Option<&str>,
+    #[case] bytes: &[u8],
+    #[case] filename: Option<&str>,
+    #[case] expected: Option<ArchiveFormat>,
+) {
+    let (essence, _) = classify_convert_content_type(header, bytes, filename);
+    assert_eq!(ArchiveFormat::from_content_type(&essence), expected);
 }
 
 #[test]
@@ -245,42 +161,41 @@ fn zip_archive_preserves_order_identity_mime_and_counts_one_parse() {
     assert_eq!(budget.depth(), 0);
 }
 
-#[test]
-fn tar_tar_gz_and_tar_zst_round_trip_with_order_and_provenance() {
-    let tar_bytes = make_tar_bytes(|builder| {
+fn tar_bundle() -> Vec<u8> {
+    make_tar_bytes(|builder| {
         append_tar_file(builder, "alpha.pdf", b"%PDF-1.4\nalpha");
         append_tar_file(builder, "sub/beta.txt", b"beta text");
-    });
-    let tar_gz_bytes = gzip_compress(&tar_bytes);
-    let tar_zst_bytes = zstd_compress(&tar_bytes);
+    })
+}
 
-    for (format, input, origin) in [
-        (ArchiveFormat::Tar, tar_bytes.as_slice(), "pack.tar"),
-        (ArchiveFormat::TarGz, tar_gz_bytes.as_slice(), "pack.tar.gz"),
-        (
-            ArchiveFormat::TarZst,
-            tar_zst_bytes.as_slice(),
-            "pack.tar.zst",
-        ),
-    ] {
-        let work = CountedWork::default();
-        let mut budget = ExpansionBudget::new(ExpansionLimits::default(), input.len());
-        let parsed = parse_archive(input, format, origin, &mut budget, &work).expect("valid tar");
-        assert_eq!(work.read(Row::PageDocumentParses), 1);
-        assert_eq!(parsed.members.len(), 2);
-        assert_eq!(parsed.members[0].position, 1);
-        assert_eq!(parsed.members[0].origin, format!("{origin}#1:alpha.pdf"));
-        assert_eq!(
-            parsed.members[0].extracted_bytes(),
-            Some(b"%PDF-1.4\nalpha".as_slice())
-        );
-        assert_eq!(parsed.members[1].position, 2);
-        assert_eq!(parsed.members[1].origin, format!("{origin}#2:sub/beta.txt"));
-        assert_eq!(
-            parsed.members[1].extracted_bytes(),
-            Some(b"beta text".as_slice())
-        );
-    }
+#[rstest::rstest]
+#[case::tar(ArchiveFormat::Tar, &tar_bundle(), "pack.tar")]
+#[case::gzip(ArchiveFormat::TarGz, &gzip_compress(&tar_bundle()), "pack.tar.gz")]
+#[case::zstd(ArchiveFormat::TarZst, &zstd_compress(&tar_bundle()), "pack.tar.zst")]
+fn tar_tar_gz_and_tar_zst_round_trip_with_order_and_provenance(
+    #[case] format: ArchiveFormat,
+    #[case] input: &[u8],
+    #[case] origin: &str,
+) {
+    let work = CountedWork::default();
+    let mut budget = ExpansionBudget::new(ExpansionLimits::default(), input.len());
+
+    let parsed = parse_archive(input, format, origin, &mut budget, &work).expect("valid tar");
+
+    assert_eq!(work.read(Row::PageDocumentParses), 1);
+    assert_eq!(parsed.members.len(), 2);
+    assert_eq!(parsed.members[0].position, 1);
+    assert_eq!(parsed.members[0].origin, format!("{origin}#1:alpha.pdf"));
+    assert_eq!(
+        parsed.members[0].extracted_bytes(),
+        Some(b"%PDF-1.4\nalpha".as_slice())
+    );
+    assert_eq!(parsed.members[1].position, 2);
+    assert_eq!(parsed.members[1].origin, format!("{origin}#2:sub/beta.txt"));
+    assert_eq!(
+        parsed.members[1].extracted_bytes(),
+        Some(b"beta text".as_slice())
+    );
 }
 
 #[test]
@@ -386,8 +301,7 @@ fn zip_rejects_traversal_symlinks_special_files_and_normalized_duplicates_withou
     assert_eq!(parsed.omissions().len(), 6);
 }
 
-#[test]
-fn only_unsafe_directories_take_a_member_position() {
+fn zip_with_directories() -> Vec<u8> {
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
     for path in ["safe/", "/escape/"] {
         writer
@@ -398,8 +312,11 @@ fn only_unsafe_directories_take_a_member_position() {
         .start_file("safe/a.txt", SimpleFileOptions::default())
         .expect("zip file");
     writer.write_all(b"kept").expect("zip payload");
-    let zip = writer.finish().expect("finish zip").into_inner();
-    let tar = make_tar_bytes(|builder| {
+    writer.finish().expect("finish zip").into_inner()
+}
+
+fn tar_with_directories() -> Vec<u8> {
+    make_tar_bytes(|builder| {
         for path in ["safe/", "/escape/"] {
             let mut directory = TarHeader::new_gnu();
             directory.set_entry_type(EntryType::Directory);
@@ -407,29 +324,36 @@ fn only_unsafe_directories_take_a_member_position() {
             append_tar_raw_entry(builder, directory, path, b"");
         }
         append_tar_file(builder, "safe/a.txt", b"kept");
-    });
+    })
+}
 
-    for (format, bytes) in [(ArchiveFormat::Zip, zip), (ArchiveFormat::Tar, tar)] {
-        let parsed = parse_archive(
-            &bytes,
-            format,
-            "parent",
-            &mut ExpansionBudget::new(ExpansionLimits::default(), bytes.len()),
-            &CountedWork::default(),
-        )
-        .expect("directories preserve siblings");
-        assert_eq!(parsed.members.len(), 2);
-        assert_eq!(parsed.members[0].origin, "parent#1:/escape/");
-        assert_eq!(
-            parsed.members[0].refusal_reason(),
-            Some(MemberRefusalReason::PathTraversal)
-        );
-        assert_eq!(parsed.members[1].origin, "parent#2:safe/a.txt");
-        assert_eq!(
-            parsed.members[1].extracted_bytes(),
-            Some(b"kept".as_slice())
-        );
-    }
+#[rstest::rstest]
+#[case::zip(ArchiveFormat::Zip, &zip_with_directories())]
+#[case::tar(ArchiveFormat::Tar, &tar_with_directories())]
+fn only_unsafe_directories_take_a_member_position(
+    #[case] format: ArchiveFormat,
+    #[case] bytes: &[u8],
+) {
+    let parsed = parse_archive(
+        bytes,
+        format,
+        "parent",
+        &mut ExpansionBudget::new(ExpansionLimits::default(), bytes.len()),
+        &CountedWork::default(),
+    )
+    .expect("directories preserve siblings");
+
+    assert_eq!(parsed.members.len(), 2);
+    assert_eq!(parsed.members[0].origin, "parent#1:/escape/");
+    assert_eq!(
+        parsed.members[0].refusal_reason(),
+        Some(MemberRefusalReason::PathTraversal)
+    );
+    assert_eq!(parsed.members[1].origin, "parent#2:safe/a.txt");
+    assert_eq!(
+        parsed.members[1].extracted_bytes(),
+        Some(b"kept".as_slice())
+    );
 }
 
 #[test]
@@ -613,67 +537,33 @@ fn tar_rejects_traversal_symlinks_hardlinks_fifos_and_duplicates() {
     );
 }
 
-#[test]
-fn compression_bombs_fail_closed_across_zip_tar_gz_and_tar_zst() {
-    let payload = vec![b'A'; 128 * 1024];
+fn repeated_payload() -> Vec<u8> {
+    vec![b'A'; 128 * 1024]
+}
 
-    // 1. ZIP ratio bomb.
-    let zip_bomb = build_zip(&[("bomb.bin", &payload)]);
-    let work = CountedWork::default();
+fn tar_with_repeated_payload() -> Vec<u8> {
+    make_tar_bytes(|builder| append_tar_file(builder, "bomb.bin", &repeated_payload()))
+}
+
+#[rstest::rstest]
+#[case::zip(ArchiveFormat::Zip, &build_zip(&[("bomb.bin", &repeated_payload())]))]
+#[case::gzip(ArchiveFormat::TarGz, &gzip_compress(&tar_with_repeated_payload()))]
+#[case::zstd(ArchiveFormat::TarZst, &zstd_compress(&tar_with_repeated_payload()))]
+fn compression_bombs_fail_closed_across_zip_tar_gz_and_tar_zst(
+    #[case] format: ArchiveFormat,
+    #[case] bytes: &[u8],
+) {
     let limits = ExpansionLimits {
         max_total_bytes: 64 * 1024 * 1024,
         max_member_bytes: 64 * 1024 * 1024,
         max_ratio: 10,
         ..ExpansionLimits::default()
     };
-    let mut budget = ExpansionBudget::new(limits, zip_bomb.len());
-    let err = parse_archive(
-        &zip_bomb,
-        ArchiveFormat::Zip,
-        "bomb.zip",
-        &mut budget,
-        &work,
-    )
-    .expect_err("zip ratio bomb must fail closed");
-    assert!(matches!(
-        err,
-        ConvertError::Invalid {
-            reason: ConvertInvalidReason::LimitExceeded,
-            ..
-        }
-    ));
+    let mut budget = ExpansionBudget::new(limits, bytes.len());
 
-    // 2. `.tar.gz` bomb.
-    let tar_payload = make_tar_bytes(|b| append_tar_file(b, "bomb.bin", &payload));
-    let tgz_bomb = gzip_compress(&tar_payload);
-    let mut budget = ExpansionBudget::new(limits, tgz_bomb.len());
-    let err = parse_archive(
-        &tgz_bomb,
-        ArchiveFormat::TarGz,
-        "bomb.tar.gz",
-        &mut budget,
-        &work,
-    )
-    .expect_err("tar.gz ratio bomb must fail closed");
-    assert!(matches!(
-        err,
-        ConvertError::Invalid {
-            reason: ConvertInvalidReason::LimitExceeded,
-            ..
-        }
-    ));
+    let err = parse_archive(bytes, format, "bomb", &mut budget, &CountedWork::default())
+        .expect_err("over-limit compression ratio");
 
-    // 3. `.tar.zst` bomb.
-    let tzst_bomb = zstd_compress(&tar_payload);
-    let mut budget = ExpansionBudget::new(limits, tzst_bomb.len());
-    let err = parse_archive(
-        &tzst_bomb,
-        ArchiveFormat::TarZst,
-        "bomb.tar.zst",
-        &mut budget,
-        &work,
-    )
-    .expect_err("tar.zst ratio bomb must fail closed");
     assert!(matches!(
         err,
         ConvertError::Invalid {
@@ -683,82 +573,52 @@ fn compression_bombs_fail_closed_across_zip_tar_gz_and_tar_zst() {
     ));
 }
 
-#[test]
-fn entry_count_and_nested_depth_and_shared_budget_limits_fail_closed() {
-    let many_zip = zip_with_compression(&[
-        ("a.txt", b"1", CompressionMethod::Stored),
-        ("b.txt", b"2", CompressionMethod::Stored),
-        ("c.txt", b"3", CompressionMethod::Stored),
-    ]);
-    let work = CountedWork::default();
-    let mut entry_budget = ExpansionBudget::new(
-        ExpansionLimits {
-            max_entries: 2,
-            ..ExpansionLimits::default()
-        },
-        many_zip.len(),
-    );
-    let err = parse_archive(
-        &many_zip,
-        ArchiveFormat::Zip,
-        "many.zip",
-        &mut entry_budget,
-        &work,
-    )
-    .expect_err("entry count cap must fail closed");
-    assert!(matches!(
-        err,
-        ConvertError::Invalid {
-            reason: ConvertInvalidReason::LimitExceeded,
-            ..
-        }
-    ));
-
-    // Nested archive exceeding `max_depth = 1` via `parse_archive_with_dispatch`.
-    let inner_zip =
-        zip_with_compression(&[("deep.pdf", b"%PDF-1.4\ndeep", CompressionMethod::Stored)]);
-    let outer_zip = zip_with_compression(&[
+fn nested_zip() -> Vec<u8> {
+    let inner = zip_with_compression(&[("deep.pdf", b"%PDF-1.4\ndeep", CompressionMethod::Stored)]);
+    zip_with_compression(&[
         ("one.pdf", b"%PDF-1.4\none", CompressionMethod::Stored),
         ("two.pdf", b"%PDF-1.4\ntwo", CompressionMethod::Stored),
         ("../refused.txt", b"bad", CompressionMethod::Stored),
-        ("nested.zip", &inner_zip, CompressionMethod::Stored),
-    ]);
+        ("nested.zip", &inner, CompressionMethod::Stored),
+    ])
+}
 
-    let work = CountedWork::default();
-    let mut depth_budget = ExpansionBudget::new(
-        ExpansionLimits {
-            max_depth: 1,
-            max_ratio: 0,
-            ..ExpansionLimits::default()
-        },
-        outer_zip.len(),
-    );
-    let err = parse_archive_with_dispatch(
-        &outer_zip,
+fn dispatch_archive(
+    bytes: &[u8],
+    budget: &mut ExpansionBudget,
+    work: &CountedWork,
+) -> Result<DispatchedArchive<Vec<String>>, ConvertError> {
+    parse_archive_with_dispatch(
+        bytes,
         ArchiveFormat::Zip,
         "outer.zip",
-        &mut depth_budget,
-        &work,
-        |member, shared_budget| {
-            if let Some(bytes) = member.extracted_bytes()
-                && detect_archive_format(
-                    member.content_type.as_deref(),
-                    member.normalized_path.as_deref(),
-                    bytes,
-                ) == Some(ArchiveFormat::Zip)
-            {
-                let _ = parse_archive(
-                    bytes,
-                    ArchiveFormat::Zip,
-                    &member.origin,
-                    shared_budget,
-                    &work,
-                )?;
-            }
-            Ok(())
+        budget,
+        work,
+        |member, shared| {
+            nested_archive_origins(
+                member.extracted_bytes(),
+                None,
+                member.normalized_path.as_deref(),
+                &member.origin,
+                shared,
+                work,
+            )
         },
     )
-    .expect_err("nested zip exceeding max_depth must fail closed");
+}
+
+#[rstest::rstest]
+#[case::entry_count(ExpansionLimits { max_entries: 2, ..ExpansionLimits::default() })]
+#[case::nested_depth(ExpansionLimits { max_depth: 1, max_ratio: 0, ..ExpansionLimits::default() })]
+fn entry_count_and_nested_depth_and_shared_budget_limits_fail_closed(
+    #[case] limits: ExpansionLimits,
+) {
+    let bytes = nested_zip();
+    let mut budget = ExpansionBudget::new(limits, bytes.len());
+
+    let err = dispatch_archive(&bytes, &mut budget, &CountedWork::default())
+        .expect_err("over-limit archive must fail closed");
+
     assert!(matches!(
         err,
         ConvertError::Invalid {
@@ -766,56 +626,35 @@ fn entry_count_and_nested_depth_and_shared_budget_limits_fail_closed() {
             ..
         }
     ));
-    assert_eq!(depth_budget.depth(), 0);
+    assert_eq!(budget.depth(), 0);
+}
 
-    // Same nested zip succeeds with `max_depth = 2`, counting 2 envelopes total
-    // and sharing one aggregate byte budget.
-    let work2 = CountedWork::default();
-    let mut ok_budget = ExpansionBudget::new(
+#[test]
+fn nested_archive_dispatch_preserves_origins_and_releases_the_shared_budget() {
+    let bytes = nested_zip();
+    let work = CountedWork::default();
+    let mut budget = ExpansionBudget::new(
         ExpansionLimits {
             max_depth: 2,
             max_ratio: 0,
             ..ExpansionLimits::default()
         },
-        outer_zip.len(),
+        bytes.len(),
     );
-    let mut nested_origins = Vec::new();
-    let dispatched = parse_archive_with_dispatch(
-        &outer_zip,
-        ArchiveFormat::Zip,
-        "outer.zip",
-        &mut ok_budget,
-        &work2,
-        |member, shared_budget| {
-            if let Some(bytes) = member.extracted_bytes()
-                && detect_archive_format(
-                    member.content_type.as_deref(),
-                    member.normalized_path.as_deref(),
-                    bytes,
-                ) == Some(ArchiveFormat::Zip)
-            {
-                let inner = parse_archive(
-                    bytes,
-                    ArchiveFormat::Zip,
-                    &member.origin,
-                    shared_budget,
-                    &work2,
-                )?;
-                for child in &inner.members {
-                    nested_origins.push(child.origin.clone());
-                }
-            }
-            Ok(member.origin.clone())
-        },
-    )
-    .expect("nested zip succeeds within depth 2");
-    assert_eq!(work2.read(Row::PageDocumentParses), 2);
-    assert_eq!(dispatched.dispatched.len(), 4);
+
+    let result = dispatch_archive(&bytes, &mut budget, &work).expect("nested zip within depth 2");
+
+    assert_eq!(work.read(Row::PageDocumentParses), 2);
     assert_eq!(
-        nested_origins,
-        vec!["outer.zip#4:nested.zip#1:deep.pdf".to_owned()]
+        result.dispatched,
+        [
+            vec![],
+            vec![],
+            vec![],
+            vec!["outer.zip#4:nested.zip#1:deep.pdf"]
+        ]
     );
-    assert_eq!(ok_budget.depth(), 0);
+    assert_eq!(budget.depth(), 0);
 }
 
 #[test]

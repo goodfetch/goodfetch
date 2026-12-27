@@ -115,6 +115,7 @@ export {
 } from "./product-env.ts";
 export {
   startScriptedDaemon,
+  withScriptedHttpEngine,
   type ScriptedDaemon,
   type ScriptedDaemonMode,
 } from "./scripted-daemon.ts";

@@ -16,8 +16,7 @@
 // 5. When Docker/Podman is available, loads `dist/` into the pinned n8n
 //    container (`N8N_CUSTOM_EXTENSIONS`, `--network=none`) and runs
 //    `n8n execute --id` against the real Foxhound Daemon.
-import { execFileSync, spawn } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -31,7 +30,7 @@ import {
   judgeTask,
   runN8nWorkflow,
   test,
-  toolPath,
+  withScriptedHttpEngine,
   type ProvingGroundDescription,
 } from "@goodfetch/test-support";
 import { CATALOG_TASK, extractRecordValues, runCatalogCrawlOnDaemon } from "./crawl-fixture.ts";
@@ -348,64 +347,6 @@ async function callDaemonJsonRpc(
   return result;
 }
 
-async function startScriptedHttpEngine(options: {
-  readonly executable: string;
-  readonly scriptPath: string;
-  readonly token: string;
-  readonly env: Readonly<Record<string, string>>;
-}): Promise<{
-  readonly baseUrl: string;
-  readonly token: string;
-  readonly kill: () => void;
-}> {
-  const child = spawn(
-    options.executable,
-    ["--script", options.scriptPath, "--mode", "http", "--token", options.token],
-    { env: { ...options.env }, stdio: ["ignore", "pipe", "pipe"] },
-  );
-  child.stdout.setEncoding("utf8");
-  const announced = await new Promise<{ readonly address: string; readonly token: string }>(
-    (resolveReady, rejectReady) => {
-      let buf = "";
-      const onData = (chunk: string): void => {
-        buf += chunk;
-        const nl = buf.indexOf("\n");
-        if (nl !== -1) {
-          child.stdout.off("data", onData);
-          const parsed: unknown = JSON.parse(buf.slice(0, nl));
-          if (
-            typeof parsed !== "object" ||
-            parsed === null ||
-            Array.isArray(parsed) ||
-            typeof Reflect.get(parsed, "address") !== "string" ||
-            typeof Reflect.get(parsed, "token") !== "string"
-          ) {
-            rejectReady(
-              new TypeError(`unexpected scripted engine announcement: ${buf.slice(0, nl)}`),
-            );
-            return;
-          }
-          resolveReady({
-            address: String(Reflect.get(parsed, "address")),
-            token: String(Reflect.get(parsed, "token")),
-          });
-        }
-      };
-      child.stdout.on("data", onData);
-      child.once("exit", (code) => {
-        rejectReady(new Error(`scripted engine exited (${String(code)}) before ready`));
-      });
-    },
-  );
-  return {
-    baseUrl: `http://${announced.address}`,
-    token: announced.token,
-    kill: () => {
-      child.kill("SIGKILL");
-    },
-  };
-}
-
 describe.skipIf(process.platform !== "linux")(
   "@goodfetch/n8n-nodes-foxhound against real Foxhound Daemon, Scripted engine, and pinned n8n image",
   () => {
@@ -443,7 +384,7 @@ describe.skipIf(process.platform !== "linux")(
         ],
         timeout: 300_000,
       },
-      async ({ daemon, provingGround, testEnv }) => {
+      async ({ daemon, processes, provingGround, testEnv }) => {
         const daemonHttp = daemon.http;
         const httpToken = daemon.http_token;
         if (daemonHttp === undefined || httpToken === undefined) {
@@ -694,63 +635,28 @@ describe.skipIf(process.platform !== "linux")(
           await thinReceiver.close();
         }
 
-        // 3. P13: Scripted engine (`--mode http`) delivers `model_unavailable` -> NodeOperationError.
-        const scriptedBin = toolPath(testEnv.tools, "scripted_engine");
-        const scriptPath = join(testEnv.folder, "n8n-scripted-http.json");
-        writeFileSync(
-          scriptPath,
-          JSON.stringify({
-            description: "Returns model_unavailable to n8n GoodfetchFoxhound action node",
-            steps: [
-              {
-                expect: {
-                  method: "recipe.start",
-                  params: { recipe: "n8n-model-err", detached: true },
-                },
-              },
-              {
-                reply: {
-                  error: {
-                    code: -32006,
-                    message: "model provider unavailable",
-                    data: {
-                      code: "model_unavailable",
-                      retryable: true,
-                      reason: "server_error",
-                      retry_after: null,
-                      fix: "Switch models or retry later.",
-                    },
-                  },
-                },
-              },
-            ],
-          }),
-          "utf8",
+        await withScriptedHttpEngine(
+          testEnv,
+          processes,
+          "integrations/model-unavailable.json",
+          "n8n-scripted-token",
+          async (scripted) => {
+            let scriptedErr: unknown;
+            try {
+              await actionNode.execute.call(
+                makeExecuteCtx(
+                  { ...scripted, protocolVersion: "0.1" },
+                  { operation: "startRecipe", recipe: "scripted-model-err" },
+                ),
+              );
+            } catch (err) {
+              scriptedErr = err;
+            }
+            expect(scriptedErr).toBeInstanceOf(NodeOperationError);
+            expect(readFoxhoundErrorMetadata(scriptedErr)?.code).toBe("model_unavailable");
+            expect(readFoxhoundErrorMetadata(scriptedErr)?.group).toBe("unavailable");
+          },
         );
-        const scripted = await startScriptedHttpEngine({
-          executable: scriptedBin,
-          scriptPath,
-          token: "n8n-scripted-token",
-          env: testEnv.env,
-        });
-        try {
-          let scriptedErr: unknown;
-          try {
-            await actionNode.execute.call(
-              makeExecuteCtx(
-                { baseUrl: scripted.baseUrl, token: scripted.token, protocolVersion: "0.1" },
-                { operation: "startRecipe", recipe: "n8n-model-err" },
-              ),
-            );
-          } catch (err) {
-            scriptedErr = err;
-          }
-          expect(scriptedErr).toBeInstanceOf(NodeOperationError);
-          expect(readFoxhoundErrorMetadata(scriptedErr)?.code).toBe("model_unavailable");
-          expect(readFoxhoundErrorMetadata(scriptedErr)?.group).toBe("unavailable");
-        } finally {
-          scripted.kill();
-        }
 
         // 4. When Docker/Podman is available, run the built `dist/` node inside the pinned n8n image.
         await runPinnedN8nContainerChecks(daemonHttp, httpToken, runId, crawlRunId, provingGround);

@@ -1,0 +1,32 @@
+{
+  "description": "An Integration asks for progress on a Run that reached its currency Limit.",
+  "steps": [
+    {
+      "expect": {
+        "method": "run.progress",
+        "params": {
+          "run_id": "r_budget"
+        }
+      }
+    },
+    {
+      "reply": {
+        "error": {
+          "code": -32002,
+          "message": "run currency limit reached",
+          "data": {
+            "code": "limit_reached",
+            "retryable": false,
+            "scope": {
+              "kind": "run",
+              "id": "r_budget"
+            },
+            "usage_kind": "proxy_bytes",
+            "currency": "USD",
+            "fix": "Raise the Run budget in Operator policy or start a smaller Run."
+          }
+        }
+      }
+    }
+  ]
+}

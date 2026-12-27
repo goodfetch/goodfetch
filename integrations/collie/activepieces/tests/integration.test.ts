@@ -17,7 +17,7 @@
 //    Proving ground cannot cause (`model_unavailable`).
 // 5. When a container engine answers, executes the compiled `goodfetch-collie`
 //    piece inside the pinned Activepieces container (`--network=none`).
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { join, resolve } from "node:path";
@@ -30,7 +30,7 @@ import {
   type TriggerHookContext,
   type TriggerStrategy,
 } from "@activepieces/pieces-framework";
-import { startActivepieces, test, toolPath } from "@goodfetch/test-support";
+import { startActivepieces, test, withScriptedHttpEngine } from "@goodfetch/test-support";
 import { beforeAll, describe, expect } from "vitest";
 import type {
   getRunProgressAction,
@@ -207,64 +207,6 @@ async function expectActivepiecesError(
   return { code, group, fix };
 }
 
-async function startScriptedHttpEngine(options: {
-  readonly executable: string;
-  readonly scriptPath: string;
-  readonly token: string;
-  readonly env: Readonly<Record<string, string>>;
-}): Promise<{
-  readonly baseUrl: string;
-  readonly token: string;
-  readonly kill: () => void;
-}> {
-  const child = spawn(
-    options.executable,
-    ["--script", options.scriptPath, "--mode", "http", "--token", options.token],
-    { env: { ...options.env }, stdio: ["ignore", "pipe", "pipe"] },
-  );
-  child.stdout.setEncoding("utf8");
-  const announced = await new Promise<{ readonly address: string; readonly token: string }>(
-    (resolveReady, rejectReady) => {
-      let buf = "";
-      const onData = (chunk: string): void => {
-        buf += chunk;
-        const nl = buf.indexOf("\n");
-        if (nl !== -1) {
-          child.stdout.off("data", onData);
-          const parsed: unknown = JSON.parse(buf.slice(0, nl));
-          if (
-            typeof parsed !== "object" ||
-            parsed === null ||
-            Array.isArray(parsed) ||
-            typeof Reflect.get(parsed, "address") !== "string" ||
-            typeof Reflect.get(parsed, "token") !== "string"
-          ) {
-            rejectReady(
-              new TypeError(`unexpected scripted engine announcement: ${buf.slice(0, nl)}`),
-            );
-            return;
-          }
-          resolveReady({
-            address: String(Reflect.get(parsed, "address")),
-            token: String(Reflect.get(parsed, "token")),
-          });
-        }
-      };
-      child.stdout.on("data", onData);
-      child.once("exit", (code) => {
-        rejectReady(new Error(`scripted engine exited (${String(code)}) before ready`));
-      });
-    },
-  );
-  return {
-    baseUrl: `http://${announced.address}`,
-    token: announced.token,
-    kill: () => {
-      child.kill("SIGKILL");
-    },
-  };
-}
-
 describe.skipIf(process.platform !== "linux")(
   "goodfetch-collie Activepieces piece against real Collie Daemon and pinned Activepieces image",
   () => {
@@ -291,7 +233,7 @@ describe.skipIf(process.platform !== "linux")(
         ],
         timeout: 300_000,
       },
-      async ({ daemon, testEnv }) => {
+      async ({ daemon, processes, testEnv }) => {
         const daemonHttp = daemon.http;
         const httpToken = daemon.http_token;
         if (daemonHttp === undefined || httpToken === undefined) {
@@ -447,59 +389,25 @@ describe.skipIf(process.platform !== "linux")(
           await receiver.close();
         }
 
-        // 5. P13: Scripted engine (`--mode http`) delivers an unprocurable Error code
-        //    (`model_unavailable`) through the compiled Activepieces action.
-        const scriptedBin = toolPath(testEnv.tools, "scripted_engine");
-        const scriptPath = join(testEnv.folder, "ap-scripted-http.json");
-        writeFileSync(
-          scriptPath,
-          JSON.stringify({
-            description: "Returns model_unavailable to Activepieces compiled action",
-            steps: [
-              {
-                expect: {
-                  method: "recipe.start",
-                  params: { recipe: "ap-model-err", detached: true },
-                },
-              },
-              {
-                reply: {
-                  error: {
-                    code: -32004,
-                    message: "model provider unavailable",
-                    data: {
-                      code: "model_unavailable",
-                      group: "model",
-                      fix: "Switch models or retry later.",
-                    },
-                  },
-                },
-              },
-            ],
-          }),
-          "utf8",
-        );
-        const scripted = await startScriptedHttpEngine({
-          executable: scriptedBin,
-          scriptPath,
-          token: "ap-scripted-token",
-          env: testEnv.env,
-        });
-        try {
-          const scriptedErr = await expectActivepiecesError(
-            compiled.startRecipeAction.run(
-              makeActionCtx(
-                compiled.startRecipeAction,
-                makeAuth(scripted.baseUrl, scripted.token),
-                { recipe: "ap-model-err" },
+        await withScriptedHttpEngine(
+          testEnv,
+          processes,
+          "integrations/model-unavailable.json",
+          "ap-scripted-token",
+          async (scripted) => {
+            const scriptedErr = await expectActivepiecesError(
+              compiled.startRecipeAction.run(
+                makeActionCtx(
+                  compiled.startRecipeAction,
+                  makeAuth(scripted.baseUrl, scripted.token),
+                  { recipe: "scripted-model-err" },
+                ),
               ),
-            ),
-          );
-          expect(scriptedErr.code).toBe("model_unavailable");
-          expect(scriptedErr.group).toBe("model");
-        } finally {
-          scripted.kill();
-        }
+            );
+            expect(scriptedErr.code).toBe("model_unavailable");
+            expect(scriptedErr.group).toBe("unavailable");
+          },
+        );
 
         // 6. P12: When Docker/Podman is available, bundle the compiled `dist/index.js`
         //    piece and execute its actions inside the pinned Activepieces container

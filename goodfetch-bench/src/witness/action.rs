@@ -4,9 +4,6 @@
 //! Produces per-task [`ActionTaskOutcome`] records and reconciled
 //! [`ActionOutcomeTotals`] for use in both comparison reports and release-gate
 //! reviews, preserving which arm was responsible.
-//!
-//! Size: one concern, the independent action witness evaluator, saved-fixture
-//! loader, forced-dispatch contract checker, and unit tests.
 #![expect(
     clippy::disallowed_methods,
     reason = "reads saved positive and negative JSON fixture inputs synchronously from disk (STYLE.md)"

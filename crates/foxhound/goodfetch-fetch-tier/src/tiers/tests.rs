@@ -54,7 +54,13 @@ fn kept_count(sessions: &SessionTransports) -> usize {
 /// builds a new one.
 #[test]
 fn after_the_last_session_for_a_local_source_closes_its_transport_is_dropped_and_rebuilt() {
-    let sessions = SessionTransports::new(config(), None, None);
+    let sessions = SessionTransports::owned(
+        config(),
+        None,
+        None,
+        None,
+        goodfetch_engine::sync::StateOwner::new(|| {}),
+    );
     let local = source(2);
 
     let first = sessions.of(&session("s1"), &local).unwrap().0;
@@ -75,7 +81,13 @@ fn after_the_last_session_for_a_local_source_closes_its_transport_is_dropped_and
 /// Session closes.
 #[test]
 fn a_local_source_keeps_its_transport_while_another_open_session_holds_it() {
-    let sessions = SessionTransports::new(config(), None, None);
+    let sessions = SessionTransports::owned(
+        config(),
+        None,
+        None,
+        None,
+        goodfetch_engine::sync::StateOwner::new(|| {}),
+    );
     let local = source(3);
 
     let first = sessions.of(&session("s1"), &local).unwrap().0;
@@ -1213,9 +1225,11 @@ async fn page_opening_matches_exact_attempt_and_program_page_is_ungated() {
 
     let (attempt_a, attempt_b) = (ho_a.attempt(), ho_b.attempt());
     let looked_a = tiers
+        .served
         .lookup_attempt(&run_id, &attempt_a, false)
         .expect("live attempt A resolves");
     let looked_b = tiers
+        .served
         .lookup_attempt(&run_id, &attempt_b, false)
         .expect("live attempt B resolves");
     assert_eq!(
@@ -1238,7 +1252,12 @@ async fn page_opening_matches_exact_attempt_and_program_page_is_ungated() {
         crawl_request_id: "req-a".to_owned(),
         lease_epoch: 99,
     };
-    assert!(tiers.lookup_attempt(&run_id, &stale, false).is_none());
+    assert!(
+        tiers
+            .served
+            .lookup_attempt(&run_id, &stale, false)
+            .is_none()
+    );
     assert!(
         tiers
             .reader(&run_id, &session_id, PageOpening::Handler(&stale))
@@ -1481,18 +1500,21 @@ async fn own_opening_out_of_order_drop_preserves_newer_hand_over() {
     let opening_1 = OwnOpening::enter(&tiers.served, lookup, Arc::clone(&first));
     let opening_2 = OwnOpening::enter(&tiers.served, lookup, Arc::clone(&second));
     let active_before = tiers
+        .served
         .lookup_attempt(&run_id, &attempt, true)
         .expect("active opening");
     assert!(Arc::ptr_eq(&active_before, &second));
 
     drop(opening_1);
     let active_after_first_drop = tiers
+        .served
         .lookup_attempt(&run_id, &attempt, true)
         .expect("newer opening must survive out-of-order drop of older opening");
     assert!(Arc::ptr_eq(&active_after_first_drop, &second));
 
     drop(opening_2);
     let restored_base = tiers
+        .served
         .lookup_attempt(&run_id, &attempt, true)
         .expect("base hand_over restored once all openings drop");
     assert!(Arc::ptr_eq(&restored_base, &base));
@@ -1502,12 +1524,16 @@ async fn own_opening_out_of_order_drop_preserves_newer_hand_over() {
     let inner = OwnOpening::enter(&tiers.served, lookup, Arc::clone(&second));
     drop(inner);
     let restored_outer = tiers
+        .served
         .lookup_attempt(&run_id, &attempt, true)
         .expect("enclosing opening restored on LIFO drop");
     assert!(Arc::ptr_eq(&restored_outer, &first));
     drop(outer);
     assert!(Arc::ptr_eq(
-        &tiers.lookup_attempt(&run_id, &attempt, true).unwrap(),
+        &tiers
+            .served
+            .lookup_attempt(&run_id, &attempt, true)
+            .unwrap(),
         &base
     ));
 
@@ -1546,6 +1572,7 @@ async fn scoped_hand_over_restores_previous_on_drop() {
     let attempt = base.attempt();
     assert!(
         tiers
+            .served
             .lookup_attempt(&run_id, &attempt, false)
             .unwrap()
             .capture
@@ -1554,12 +1581,18 @@ async fn scoped_hand_over_restores_previous_on_drop() {
 
     {
         let _scope = guard.scoped_hand_over(Arc::clone(&with_capture));
-        let during = tiers.lookup_attempt(&run_id, &attempt, false).unwrap();
+        let during = tiers
+            .served
+            .lookup_attempt(&run_id, &attempt, false)
+            .unwrap();
         assert!(during.capture.is_some());
         assert!(Arc::ptr_eq(&during, &with_capture));
     }
 
-    let after = tiers.lookup_attempt(&run_id, &attempt, false).unwrap();
+    let after = tiers
+        .served
+        .lookup_attempt(&run_id, &attempt, false)
+        .unwrap();
     assert!(after.capture.is_none());
     assert!(Arc::ptr_eq(&after, &base));
 

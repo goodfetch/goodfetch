@@ -122,13 +122,6 @@ impl PresentedBrowser {
         }
     }
 
-    /// The browser identity implied by a Session's `source`: its browser's
-    /// for a source that names one, stock Chrome otherwise.
-    #[cfg(test)]
-    pub(crate) fn of_source(source: Option<&SessionSource>) -> Self {
-        Self::of_source_and_saved(source, None)
-    }
-
     /// Human-readable name for warning messages.
     pub(crate) const fn label(self) -> &'static str {
         match self {

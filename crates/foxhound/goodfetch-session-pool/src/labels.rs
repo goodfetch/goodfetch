@@ -18,8 +18,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use goodfetch_engine::CallError;
-use goodfetch_engine::run::below_registrable;
 use goodfetch_engine::settings::{SettingsError, check_session_source_for_key};
+use goodfetch_engine::settings_error::below_registrable;
 use goodfetch_protocol::foxhound::crawl::LabelDeclaration;
 use goodfetch_protocol::foxhound::session_pool::SESSION_POOL_SOURCES;
 use goodfetch_protocol::settings::session_source::SessionSource;

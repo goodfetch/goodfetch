@@ -10,8 +10,9 @@ import {
   type McpToolSpec,
 } from "@goodfetch/foxhound/mcp-tools";
 import {
+  executeToolCall,
   toRawParams,
-  toToolError,
+  toolMetadataOf,
   type ToolError as FoxhoundToolError,
   type ToolOutput as FoxhoundToolOutput,
 } from "../../../shared/index.ts";
@@ -43,35 +44,21 @@ function createFoxhoundTool(
 ): DynamicStructuredTool {
   return tool(
     async (input: unknown, config): Promise<string> => {
-      try {
-        const result = await callFoxhoundOperation(connection, spec.operation, toRawParams(input), {
-          signal: config.signal,
-          form: "tool",
-        });
-        const payload: FoxhoundToolOutput = { ok: true, result };
-        return JSON.stringify(payload);
-      } catch (error) {
-        if (isGoodfetchError(error)) {
-          const payload: FoxhoundToolOutput = {
-            ok: false,
-            error: toToolError(error, spec.operation),
-          };
-          return JSON.stringify(payload);
-        }
-        throw error;
-      }
+      const payload = await executeToolCall(
+        (operation, params, callOptions) =>
+          callFoxhoundOperation(connection, operation, params, callOptions),
+        spec.operation,
+        toRawParams(input),
+        isGoodfetchError,
+        { signal: config.signal },
+      );
+      return JSON.stringify(payload);
     },
     {
       name: spec.name,
       description: spec.description,
       schema: spec.inputSchema,
-      metadata: {
-        readOnly: spec.readOnly,
-        operationClass: spec.class,
-        destructive: spec.destructive,
-        idempotent: spec.idempotent,
-        openWorld: spec.openWorld,
-      },
+      metadata: toolMetadataOf(spec),
     },
   );
 }

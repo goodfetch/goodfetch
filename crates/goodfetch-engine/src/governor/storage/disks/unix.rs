@@ -6,10 +6,6 @@
     unsafe_code,
     reason = "Unix gives a filesystem's space and inodes only through `statvfs` (ADR 0122)"
 )]
-#![expect(
-    clippy::disallowed_methods,
-    reason = "every read here runs under the governor's blocking policy (STYLE.md)"
-)]
 
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt as _;
@@ -19,6 +15,10 @@ use std::path::Path;
 use super::{FilesystemInodes, FilesystemReading};
 
 /// The device of the filesystem holding `folder`, which exists.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reads filesystem metadata under the governor's blocking policy (STYLE.md)"
+)]
 pub(super) fn device(folder: &Path) -> Option<u64> {
     std::fs::metadata(folder)
         .ok()

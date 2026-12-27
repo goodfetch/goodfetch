@@ -174,8 +174,13 @@ pub fn install_verified(
                 apparmor_profile_for(&target.helper_dest).into_bytes()
             };
 
-            write_atomic(&target.helper_dest, &helper_bytes, 0o755)?;
-            write_atomic(&target.profile_dest, &profile_bytes, 0o644)?;
+            crate::durable::replace_with_mode(&target.helper_dest, &helper_bytes, 0o755).map_err(
+                |error| write_error(&target.helper_dest, &error, "installing verified file"),
+            )?;
+            crate::durable::replace_with_mode(&target.profile_dest, &profile_bytes, 0o644)
+                .map_err(|error| {
+                    write_error(&target.profile_dest, &error, "installing verified file")
+                })?;
 
             let profile_loaded = if target.load_profile {
                 load_apparmor_profile(&target.profile_dest)?
@@ -195,7 +200,9 @@ pub fn install_verified(
             })
         }
         PluginSetupComponent::FilterBroker => {
-            write_atomic(&target.helper_dest, &helper_bytes, 0o755)?;
+            crate::durable::replace_with_mode(&target.helper_dest, &helper_bytes, 0o755).map_err(
+                |error| write_error(&target.helper_dest, &error, "installing verified file"),
+            )?;
             let service_installed = if target.register_service {
                 register_filter_broker_service(&target.helper_dest)?
             } else {
@@ -344,38 +351,6 @@ fn attestation_refusal(
             fix: "Obtain the official release artifact and its matching Sigstore attestation from the Goodfetch release channel, then re-run `plugin setup`.".to_owned(),
         },
     )
-}
-
-fn write_atomic(dest: &Path, bytes: &[u8], mode: u32) -> Result<(), CallError> {
-    use std::io::Write as _;
-
-    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)
-        .map_err(|error| write_error(parent, &error, "creating installation folder"))?;
-    // Strip any setuid/setgid bits defensively (ADR 0033).
-    let safe_mode = mode & 0o0777;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)
-        .map_err(|error| write_error(dest, &error, "creating temporary file"))?;
-    temp.as_file_mut()
-        .write_all(bytes)
-        .map_err(|error| write_error(dest, &error, "writing verified file"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        temp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(safe_mode))
-            .map_err(|error| write_error(dest, &error, "setting verified file permissions"))?;
-    }
-    #[cfg(not(unix))]
-    let _ = safe_mode;
-    temp.as_file()
-        .sync_all()
-        .map_err(|error| write_error(dest, &error, "syncing verified file"))?;
-    crate::durable::persist(temp, dest)
-        .map_err(|error| write_error(dest, &error, "installing verified file"))?;
-    crate::durable::sync_folder(parent)
-        .map_err(|error| write_error(parent, &error, "syncing installation folder"))?;
-    Ok(())
 }
 
 #[cfg_attr(

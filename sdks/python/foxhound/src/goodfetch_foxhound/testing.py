@@ -29,7 +29,6 @@ from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar, cast
 
 import anyio
 import anyio.to_thread
-from goodfetch_collie_client._lifecycle import Opening
 from goodfetch_collie_client.connection import closed_error, prepare_recording_sync
 from goodfetch_collie_client.generated.errors import ValueInvalidError
 from goodfetch_collie_client.generated.models import (
@@ -44,6 +43,7 @@ from goodfetch_collie_client.testing import (
     AsyncProductEngine,
     ProductEngine,
     ReconciliationAnswer,
+    StartingProductEngine,
     TestEngineOptions,
     fake_error,
     start_async_product,
@@ -107,7 +107,7 @@ from goodfetch_foxhound.generated.models import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Mapping
+    from collections.abc import Mapping
     from typing import Unpack
 
     from goodfetch_collie_client.testing import TestEngineParts
@@ -423,7 +423,7 @@ class AsyncTestEngine(AsyncProductEngine[AsyncFoxhound]):
         return HookResult(raw)
 
 
-class StartingTestEngine:
+class StartingTestEngine(StartingProductEngine[AsyncTestEngine]):
     """An `AsyncTestEngine` being started: await it, or open it with `async with`."""
 
     def __init__(self, options: TestEngineOptions) -> None:
@@ -445,19 +445,7 @@ class StartingTestEngine:
             )
             return AsyncTestEngine(connection, home)
 
-        self._opening = Opening(start)
-
-    def __await__(self) -> Generator[object, None, AsyncTestEngine]:
-        """Starts the test engine."""
-        return self._opening.__await__()
-
-    async def __aenter__(self) -> AsyncTestEngine:
-        """Starts the test engine for an `async with` block."""
-        return await self._opening.enter()
-
-    async def __aexit__(self, *_: object) -> None:
-        """Closes the test engine the block started."""
-        await self._opening.close()
+        super().__init__(start)
 
 
 class TestEngine(ProductEngine[Foxhound]):

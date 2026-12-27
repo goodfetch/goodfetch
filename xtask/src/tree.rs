@@ -170,6 +170,39 @@ pub(crate) fn files(root: &Path, folder: &str) -> Result<Vec<String>> {
     walked(root, folder, None, false)
 }
 
+/// Whether `path` is a hand-written `.rs` source file outside generated and
+/// fixture trees, suitable for workspace AST policy scans.
+pub(crate) fn is_scannable_rust(path: &str) -> bool {
+    Path::new(path).extension().is_some_and(|ext| ext == "rs")
+        && !path.contains("/generated/")
+        && !path.contains("/tests/it/fixtures/")
+        && !path.contains("/tests/fixtures/")
+}
+
+/// Walks every existing folder in `scan_roots` under `root`, reads each file
+/// accepted by `should_scan`, and invokes `visit(path, source)`.
+pub(crate) fn visit_sources(
+    root: &Path,
+    scan_roots: &[&str],
+    should_scan: impl Fn(&str) -> bool,
+    mut visit: impl FnMut(&str, &str) -> Result<()>,
+) -> Result<()> {
+    for &scan_root in scan_roots {
+        if !root.join(scan_root).is_dir() {
+            continue;
+        }
+        for path in files(root, scan_root)? {
+            if !should_scan(&path) {
+                continue;
+            }
+            let source = std::fs::read_to_string(root.join(&path))
+                .with_context(|| format!("reading {path}"))?;
+            visit(&path, &source)?;
+        }
+    }
+    Ok(())
+}
+
 /// Every file of the repository at `root` that a walk may enter: in hidden
 /// folders (`.cargo/`, `.config/`, `.github/`) and fixtures folders too, for
 /// a search of what may name a file, which must miss no reader.

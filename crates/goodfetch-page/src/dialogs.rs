@@ -19,16 +19,11 @@
 //! waits for it to close: the reader answers dialogs beside every call, in
 //! no page's turn (ADR 0085). A dialog of an out-of-process frame is its
 //! frame target's, which no reader follows yet.
-#![expect(
-    clippy::disallowed_types,
-    reason = "the dialog number is one atomic counter with no lock ordering to test under loom (ADR 0060)"
-)]
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use crate::sync::{Mutex, MutexGuard};
+use crate::sync::{AtomicU64, Mutex, MutexGuard, Ordering, StaticAtomicU32 as AtomicU32};
 
 use goodfetch_engine::CallError;
 use goodfetch_engine::client::{Client, ClientRequestError, Sent};

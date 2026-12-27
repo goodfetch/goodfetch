@@ -2,21 +2,15 @@
 //! before the build (ADR 0097), and a package README's, which is its
 //! Product's as written.
 //!
-//! Until the generator exists, this is its rendering, and its syntax is the
-//! generator's to keep or replace:
-//! - a page's front matter lists the Products that carry it,
-//!   `products: [foxhound]`; a page that lists none is both Products';
-//! - a part only some Products carry sits between `{/* products: foxhound */}`
-//!   and `{/* end products */}`, each alone on its line;
-//! - a part marked as naming a Product sits between `{/* names: foxhound */}`
-//!   and `{/* end names */}`, and is left as written;
-//! - elsewhere, `{{product}}`, `{{product_full}}`, `{{executable}}`, `{{npm}}`,
-//!   `{{import}}`, `{{connection}}`, `{{engine_path_variable}}`, `{{installer}}`
-//!   and `{{image}}` write the rendering's Product's names (ADR 0090).
+//! Delegates marker parsing, Product filtering, and nine-placeholder
+//! substitution to [`goodfetch_protocol::docs_render`] so `xtask docs-samples`,
+//! `xtask docs-site`, and the embedded MCP docs share one canonical renderer.
 //!
 //! A rendered line keeps its line in the source, so every finding and
 //! manifest entry names the line a writer edits.
 
+use goodfetch_protocol::catalog::Product as ProtocolProduct;
+use goodfetch_protocol::docs_render;
 use serde::Deserialize;
 
 use crate::check::Finding;
@@ -48,18 +42,18 @@ struct FrontMatter {
     products: Option<Vec<Product>>,
 }
 
-/// A part a marker opened, and the line of its marker.
-struct Open<T> {
-    value: T,
-    line: usize,
+const fn to_protocol(product: Product) -> ProtocolProduct {
+    match product {
+        Product::Collie => ProtocolProduct::Collie,
+        Product::Foxhound => ProtocolProduct::Foxhound,
+    }
 }
 
-/// A part marker, alone on its line.
-enum Marker {
-    Products(Vec<Product>),
-    EndProducts,
-    Names(Product),
-    EndNames,
+const fn from_protocol(product: ProtocolProduct) -> Product {
+    match product {
+        ProtocolProduct::Collie => Product::Collie,
+        ProtocolProduct::Foxhound => Product::Foxhound,
+    }
 }
 
 /// A README as written: its package's Product's alone.
@@ -82,88 +76,29 @@ pub(super) fn readme(product: Product, text: &str) -> Rendering {
 pub(crate) fn page(page: &str, text: &str) -> Result<Vec<Rendering>, Vec<Finding>> {
     let source: Vec<&str> = text.lines().collect();
     let (page_products, body_start) = front_matter(page, &source)?;
-    let mut findings = Vec::new();
-    let mut products: Option<Open<Vec<Product>>> = None;
-    let mut names: Option<Open<Product>> = None;
-    let mut lines = Vec::new();
-    for (index, text) in source.iter().enumerate().skip(body_start) {
-        let number = index + 1;
-        let malformed =
-            |message: &str| Finding::new(MALFORMED, format!("{page}:{number}"), message);
-        match marker(text) {
-            Some(Err(message)) => findings.push(malformed(&message)),
-            Some(Ok(Marker::Products(value))) => {
-                if products.is_some() {
-                    findings.push(malformed("a products part opens inside another"));
-                }
-                products = Some(Open {
-                    value,
-                    line: number,
-                });
-            }
-            Some(Ok(Marker::EndProducts)) => {
-                if products.take().is_none() {
-                    findings.push(malformed("`end products` closes no products part"));
-                }
-            }
-            Some(Ok(Marker::Names(value))) => {
-                if names.is_some() {
-                    findings.push(malformed("a names part opens inside another"));
-                }
-                names = Some(Open {
-                    value,
-                    line: number,
-                });
-            }
-            Some(Ok(Marker::EndNames)) => {
-                if names.take().is_none() {
-                    findings.push(malformed("`end names` closes no names part"));
-                }
-            }
-            None => lines.push(Line {
-                text: (*text).to_owned(),
-                source: number,
-                carriers: page_products
-                    .iter()
-                    .copied()
-                    .filter(|product| {
-                        products
-                            .as_ref()
-                            .is_none_or(|part| part.value.contains(product))
-                    })
-                    .collect(),
-                names: names.as_ref().map(|part| part.value),
-            }),
-        }
-    }
-    for line in [products.map(|part| part.line), names.map(|part| part.line)]
+    let protocol_products: Vec<ProtocolProduct> =
+        page_products.iter().copied().map(to_protocol).collect();
+    let renderings =
+        docs_render::render_body(&source, body_start, &protocol_products).map_err(|issues| {
+            issues
+                .into_iter()
+                .map(|issue| {
+                    Finding::new(MALFORMED, format!("{page}:{}", issue.line), issue.message)
+                })
+                .collect::<Vec<_>>()
+        })?;
+    Ok(renderings
         .into_iter()
-        .flatten()
-    {
-        findings.push(Finding::new(
-            MALFORMED,
-            format!("{page}:{line}"),
-            "the part this marker opens is never closed",
-        ));
-    }
-    if !findings.is_empty() {
-        return Err(findings);
-    }
-    Ok(page_products
-        .iter()
-        .map(|&product| Rendering {
-            product,
-            lines: lines
-                .iter()
-                .filter(|line| line.carriers.contains(&product))
+        .map(|rendering| Rendering {
+            product: from_protocol(rendering.product),
+            lines: rendering
+                .lines
+                .into_iter()
                 .map(|line| Line {
-                    text: match line.names {
-                        Some(_) => line.text.clone(),
-                        None => with_names(&line.text, product),
-                    },
+                    text: line.text,
                     source: line.source,
-                    carriers: line.carriers.clone(),
-                    names: line.names,
+                    carriers: line.carriers.into_iter().map(from_protocol).collect(),
+                    names: line.names.map(from_protocol),
                 })
                 .collect(),
         })
@@ -173,14 +108,13 @@ pub(crate) fn page(page: &str, text: &str) -> Result<Vec<Rendering>, Vec<Finding
 /// The Products the page's front matter lists, Collie first, and the index
 /// of the first line after it.
 fn front_matter(page: &str, source: &[&str]) -> Result<(Vec<Product>, usize), Vec<Finding>> {
-    if source.first() != Some(&"---") {
-        return Ok((Product::ALL.to_vec(), 0));
-    }
     let malformed = |message: String| vec![Finding::new(MALFORMED, format!("{page}:1"), message)];
-    let Some(end) = source.iter().skip(1).position(|line| *line == "---") else {
-        return Err(malformed("the front matter is never closed".to_owned()));
+    let Some((body_start, yaml_lines)) =
+        docs_render::split_front_matter(source).map_err(|issue| malformed(issue.message))?
+    else {
+        return Ok((Product::ALL.to_vec(), 0));
     };
-    let yaml = source[1..=end].join("\n");
+    let yaml = yaml_lines.join("\n");
     let products = if yaml.trim().is_empty() {
         None
     } else {
@@ -198,41 +132,10 @@ fn front_matter(page: &str, source: &[&str]) -> Result<(Vec<Product>, usize), Ve
             .filter(|product| listed.contains(product))
             .collect(),
     };
-    Ok((products, end + 2))
-}
-
-/// The part marker `line` is, if it is one, or what is wrong with it.
-fn marker(line: &str) -> Option<Result<Marker, String>> {
-    let comment = line.trim().strip_prefix("{/*")?.strip_suffix("*/}")?.trim();
-    match comment {
-        "end products" => return Some(Ok(Marker::EndProducts)),
-        "end names" => return Some(Ok(Marker::EndNames)),
-        _ => {}
-    }
-    let (kind, value) = comment.split_once(':')?;
-    let products = value
-        .split(',')
-        .map(|word| {
-            Product::named(word.trim()).ok_or_else(|| format!("`{}` is no Product", word.trim()))
-        })
-        .collect::<Result<Vec<_>, _>>();
-    match kind.trim() {
-        "products" => Some(products.map(Marker::Products)),
-        "names" => Some(products.and_then(|products| match products[..] {
-            [product] => Ok(Marker::Names(product)),
-            _ => Err("a names part names one Product".to_owned()),
-        })),
-        _ => None,
-    }
+    Ok((products, body_start))
 }
 
 /// `text` with each name marker written as `product`'s name.
 pub(crate) fn with_names(text: &str, product: Product) -> String {
-    product
-        .names()
-        .by_marker()
-        .into_iter()
-        .fold(text.to_owned(), |text, (marker, name)| {
-            text.replace(&format!("{{{{{marker}}}}}"), name)
-        })
+    docs_render::substitute_names(text, to_protocol(product))
 }

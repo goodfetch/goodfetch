@@ -26,10 +26,7 @@ ALLOWED_RETURN_ANNOTATION_PAIRS: frozenset[tuple[str, str]] = frozenset(
 # (`foxhound.py`, `testing.py`).
 DEFERRED_P6A_DOCSTRING_STUBS: frozenset[tuple[str, str, str]] = frozenset(
     {
-        ("foxhound.py", "Foxhound", "call"),
         ("foxhound.py", "Foxhound", "connect"),
-        ("foxhound.py", "Foxhound", "identities"),
-        ("foxhound.py", "Foxhound", "schedules"),
         ("foxhound.py", "Foxhound", "start_crawl"),
         ("testing.py", "TestEngine", "start"),
     }

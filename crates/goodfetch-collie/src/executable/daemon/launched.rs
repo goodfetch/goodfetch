@@ -6,10 +6,6 @@
 //! lock, listens or takes that socket, publishes its runtime file and
 //! prints it, serves until it stops, and starts the pick when it hands
 //! over, except under a service, whose next connection starts the pick.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the Daemon's process reads the machine's files and starts processes before and outside any async worker (ADR 0060)"
-)]
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -48,6 +44,10 @@ use crate::runtime;
 
 /// Starts the Daemon's process from `executable`, the versioned copy of
 /// build `build`, and waits for the runtime file it prints once ready.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "creates Goodfetch home synchronously on the CLI thread before launching the Daemon (ADR 0060)"
+)]
 pub(super) fn launch(
     executable: &Path,
     build: &str,
@@ -75,6 +75,10 @@ pub(super) fn launch(
 /// Spawns the detached Daemon process and reads its readiness line from its
 /// piped stdout without leaking any other inherited descriptor or handle.
 #[cfg(not(windows))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "spawns the detached Daemon process synchronously on the CLI thread outside any async worker (ADR 0060)"
+)]
 fn launch_reading_ready(
     executable: &Path,
     arguments: &[String],
@@ -892,6 +896,10 @@ impl Succession for OnTheMachine {
 /// starts the pick unless a Daemon runs. `None` when this executable is
 /// the pick, or the logon task has nothing to do but serve.
 #[cfg(unix)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "execs the major's pick in place synchronously before any async runtime starts (ADR 0060)"
+)]
 fn give_place_to_the_pick(machine: &Machine<'_>) -> Option<ExitCode> {
     use std::os::unix::process::CommandExt as _;
     let picked = machine.other_pick()?;

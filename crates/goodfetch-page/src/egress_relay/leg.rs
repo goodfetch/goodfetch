@@ -10,15 +10,18 @@ use std::task::{Context, Poll};
 
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 
 /// A connection the relay opened.
+#[expect(
+    clippy::disallowed_types,
+    reason = "holds the relay's outbound plain or TLS-wrapped TCP stream (ADR 0060)"
+)]
 pub(crate) enum Leg {
     /// Bytes as they go: to a site, or to an `http://` or SOCKS5 proxy.
-    Plain(TcpStream),
+    Plain(tokio::net::TcpStream),
     /// Inside TLS to an `https://` proxy.
-    Tls(Box<TlsStream<TcpStream>>),
+    Tls(Box<TlsStream<tokio::net::TcpStream>>),
 }
 
 impl Leg {
@@ -28,8 +31,12 @@ impl Leg {
     ///
     /// `InvalidInput` for a host no TLS server name can be, or the
     /// handshake's failure, a certificate the Run does not trust among them.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "wraps an outbound relay TcpStream in TLS (ADR 0060)"
+    )]
     pub(crate) async fn tls(
-        tcp: TcpStream,
+        tcp: tokio::net::TcpStream,
         host: &str,
         config: Arc<rustls::ClientConfig>,
     ) -> io::Result<Self> {

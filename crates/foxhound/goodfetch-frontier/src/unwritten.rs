@@ -55,14 +55,9 @@
 //! The identities themselves, and the checks that read them, are
 //! `identity`'s: this module only holds what they decided.
 
-#![expect(
-    clippy::disallowed_types,
-    reason = "the visits a batching writer has not committed, guarded for a duplicate check and its visit, inside one writer job or one reader transaction, never held with another lock or across an await, so there is no lock order to test under loom"
-)]
-
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::Ordering;
 
 use crate::sync::{Mutex, MutexGuard};
 
@@ -131,7 +126,11 @@ struct Held {
     rules: Option<Box<LearnedRules>>,
     /// The lowest ID of a rule the writer changed since memory read them,
     /// or [`i64::MAX`]: told by the writer's connection as it changes one.
-    rules_changed: Arc<AtomicI64>,
+    #[expect(
+        clippy::disallowed_types,
+        reason = "rule-change watermark written from SQLite's synchronous update hook and read under Held's mutex, outside loom (ADR 0060)"
+    )]
+    rules_changed: Arc<std::sync::atomic::AtomicI64>,
     /// What the writer job running now changed here, to take back if its
     /// work fails.
     journal: Journal,

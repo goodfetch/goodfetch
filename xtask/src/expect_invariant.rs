@@ -15,10 +15,6 @@
 //! / `#[cfg(all(test, ...))]` items, and out-of-line modules declared under
 //! them) and flags any `.expect("…")` call whose string literal does not start
 //! with `"invariant: "`.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
-)]
 
 pub(crate) mod debt_ratchets;
 pub(crate) mod disallowed_methods;
@@ -27,49 +23,26 @@ pub(crate) mod tuple_packing;
 
 use std::path::Path;
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use syn::visit::{self, Visit};
 
 use crate::check::Finding;
 use crate::rust_source::{
-    OutOfLineTestMods, has_cfg_test, impl_item_attributes, is_production_rust, item_attributes,
+    has_cfg_test, impl_item_attributes, item_attributes, parse_production_files,
 };
-use crate::tree;
 
 const INVARIANT_PREFIX: &str = "invariant: ";
 
 pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
     let mut findings = Vec::new();
-    if !root.join("crates").is_dir() {
-        return Ok(findings);
-    }
-
-    let mut parsed = Vec::new();
-    let mut out_of_line_tests = OutOfLineTestMods::default();
-
-    for path in tree::files(root, "crates")? {
-        if !is_production_rust(&path) {
-            continue;
-        }
-        let source =
-            std::fs::read_to_string(root.join(&path)).with_context(|| format!("reading {path}"))?;
-        if !source.contains("expect") && !source.contains("mod ") {
-            continue;
-        }
-        let file = syn::parse_file(&source).with_context(|| format!("parsing {path}"))?;
-        out_of_line_tests.collect(&path, &file);
-        parsed.push((path, file));
-    }
-
-    for (path, file) in &parsed {
-        if out_of_line_tests.contains(path) {
-            continue;
-        }
+    for (path, file) in
+        parse_production_files(root, &["crates"], |source| source.contains("expect"))?
+    {
         let mut visitor = Checker {
-            path,
+            path: &path,
             findings: &mut findings,
         };
-        visitor.visit_file(file);
+        visitor.visit_file(&file);
     }
 
     findings.extend(sqlite_result_drops::check(root)?);
@@ -79,6 +52,7 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
 
 #[cfg(test)]
 fn check_file(path: &str, source: &str, findings: &mut Vec<Finding>) -> Result<()> {
+    use anyhow::Context as _;
     let file = syn::parse_file(source).with_context(|| format!("parsing {path}"))?;
     let mut visitor = Checker { path, findings };
     visitor.visit_file(&file);
@@ -170,7 +144,8 @@ impl Checker<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{OutOfLineTestMods, check_file, is_production_rust};
+    use super::check_file;
+    use crate::rust_source::{OutOfLineTestMods, is_production_rust};
 
     #[test]
     fn valid_invariant_prefix_passes() {

@@ -295,32 +295,20 @@ fn bench_schema_prepare(cfg: &Config) -> (f64, usize, usize) {
         ),
     };
     let mut schema = TableSchema::default();
-    let mut applied = BTreeMap::new();
+    let mut applied = std::collections::BTreeSet::new();
     let _ = schema
-        .prepare_batch(
-            &mut applied,
-            &batch,
-            WriteMode::Upsert,
-            SchemaContract::Evolve,
-            false,
-        )
+        .prepare_batch(&mut applied, &batch, true, SchemaContract::Evolve, false)
         .expect("invariant: warm prepare");
     let batches = cfg.records.div_ceil(cfg.batch_size);
     let started = Instant::now();
     let mut last_prepared = 0_usize;
     let mut total_changes = 0_usize;
     for _ in 0..batches {
-        let (prepared, changes) = schema
-            .prepare_batch(
-                &mut applied,
-                &batch,
-                WriteMode::Upsert,
-                SchemaContract::Evolve,
-                false,
-            )
+        let prepared = schema
+            .prepare_batch(&mut applied, &batch, true, SchemaContract::Evolve, false)
             .expect("invariant: steady prepare");
-        last_prepared = prepared.len();
-        total_changes += changes.len();
+        last_prepared = prepared.rows.len();
+        total_changes += prepared.changes.len();
     }
     (
         started.elapsed().as_secs_f64() * 1000.0,

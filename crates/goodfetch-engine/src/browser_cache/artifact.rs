@@ -8,10 +8,6 @@
 //! bytes or of the link's target, and a newline. Folders count only through
 //! what they hold, and permissions not at all, since Windows keeps no
 //! executable bit and one pin's digest must hold wherever its files land.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the digest reads files on the tasks module's blocking policy, never on an async worker"
-)]
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -188,6 +184,10 @@ pub(crate) fn tree_digest(mut entries: Vec<(String, u8, Digest)>) -> Digest {
 /// Walks `folder` recursively, calling `visit(path, relative, is_symlink)` for
 /// every regular file and symbolic link with its `/`-separated UTF-8 relative
 /// path.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "walks cached artifact folder under the caller's blocking policy"
+)]
 pub(super) fn walk_tree(
     folder: &Path,
     prefix: &str,
@@ -233,6 +233,10 @@ fn collect(folder: &Path, prefix: &str, files: &mut Vec<(String, u8, Digest)>) -
 }
 
 /// The digest of the file at `path`'s bytes, read in pieces.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "hashes a cached artifact file under the caller's blocking policy"
+)]
 pub(crate) fn file_digest(path: &Path) -> io::Result<Digest> {
     let mut file = fs::File::open(path)?;
     let mut hasher = Sha256::new();

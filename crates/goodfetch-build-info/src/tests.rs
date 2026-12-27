@@ -90,6 +90,46 @@ fn sha256_matches_fips_180_4_short_and_two_block_vectors() {
 }
 
 #[test]
+fn sha256_matches_reference_digests_across_block_boundaries() {
+    let large: Vec<u8> = (0..100_000u32)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    let cases: [(&[u8], &str); 5] = [
+        (
+            &[b'a'; 55],
+            "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318",
+        ),
+        (
+            &[b'b'; 56],
+            "a5fc6e203a4c2b657d0d153885932414b2ffc6a93f0f8bf8b3183315e5a7212c",
+        ),
+        (
+            &[b'c'; 63],
+            "93378fdea13e1d912d953fedf1155adf0c184626216bf333f9b4f50b704bff63",
+        ),
+        (
+            &[b'd'; 64],
+            "d91323a5298f3b9f814db29efaa271f24fbdccedfdd062491b8abc8e07b7fb69",
+        ),
+        (
+            &large,
+            "cd2df694e424bc7968cc37f47751019e5ca0cd1bdf2e479ea537c3a1c32ee1aa",
+        ),
+    ];
+    for (bytes, expected) in cases {
+        assert_eq!(sha256_reader(Cursor::new(bytes)).unwrap(), expected);
+    }
+
+    let dir = TempDir::new();
+    let profdata = dir.path().join("large.profdata");
+    std::fs::write(&profdata, &large).unwrap();
+    assert_eq!(
+        sha256_file(&profdata).unwrap(),
+        "cd2df694e424bc7968cc37f47751019e5ca0cd1bdf2e479ea537c3a1c32ee1aa"
+    );
+}
+
+#[test]
 fn sha256_matches_fips_180_4_one_million_a_streaming_vector() {
     let million_a = vec![b'a'; 1_000_000];
     let digest = sha256_reader(Cursor::new(&million_a)).unwrap();

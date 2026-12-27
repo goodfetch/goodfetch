@@ -23,8 +23,8 @@
 mod tests;
 
 use goodfetch_engine::request_signing::SignatureProfile;
-use goodfetch_engine::run::settings_error;
 use goodfetch_engine::settings::{Resolved, SettingsError, Values, catalog_value, value_as};
+use goodfetch_engine::settings_error::settings_error;
 use goodfetch_engine::{CallContext, CallError};
 use goodfetch_identity_profile::{
     Constraints, EngineFamily, ExitFacts, IdentityProfile, IdentitySeed, NarrowingError,

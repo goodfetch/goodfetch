@@ -35,8 +35,6 @@ use crate::browser_run::BrowserRun;
 use crate::trace;
 
 pub(crate) use self::recordings::Recordings;
-#[cfg(test)]
-pub(crate) use self::recordings::RecordingsError;
 pub use self::recordings::{CURSORY_NAME, cursory_pin};
 pub(crate) use self::typing::{KeyKind, Keystroke};
 
@@ -433,12 +431,6 @@ impl HumanInput {
             style,
             at: None,
         }
-    }
-
-    /// Where the pointer is, once a path moved it.
-    #[cfg(test)]
-    pub(crate) fn at(&self) -> Option<Point> {
-        self.at
     }
 
     /// Deterministic batch of normalized truncated 2D Gaussian click offset

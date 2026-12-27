@@ -8,20 +8,16 @@
     unsafe_code,
     reason = "a socket the service manager passed is a raw descriptor, which only an unsafe call turns into an owned one; launchd hands it over through its C API (ADR 0031)"
 )]
-#![expect(
-    clippy::disallowed_types,
-    reason = "`TAKEN` is a flag of the process, set once by the Daemon at its start, which no thread synchronizes on and no loom test reaches"
-)]
-
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io;
 use std::os::fd::{FromRawFd as _, OwnedFd};
-use std::sync::atomic::{AtomicBool, Ordering};
+
+use goodfetch_sync::{Ordering, StaticAtomicBool};
 
 /// Whether this process already took its activated socket, which it owns
 /// once.
-static TAKEN: AtomicBool = AtomicBool::new(false);
+static TAKEN: StaticAtomicBool = StaticAtomicBool::new(false);
 
 /// The activated socket's descriptor, owned, or `None` when no service
 /// manager started this process with one.

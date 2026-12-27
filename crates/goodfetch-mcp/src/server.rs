@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use goodfetch_protocol::catalog::Product;
-use goodfetch_protocol::jsonrpc::{ErrorData, ErrorObject, TraceContext};
+use goodfetch_protocol::jsonrpc::{ErrorObject, TraceContext};
 use rmcp::ErrorData as McpError;
 use rmcp::ServerHandler;
 use rmcp::model::{
@@ -30,7 +30,9 @@ use tokio::sync::{OnceCell, mpsc};
 use tokio_util::task::TaskTracker;
 
 use crate::continuation::{ContinuationConfig, ContinuationStore};
-use crate::engine::{CallMeta, EngineLink, ProgressUpdate, SharedEngineConnector};
+use crate::engine::{
+    CallMeta, EngineLink, ProgressUpdate, SharedEngineConnector, invalid_params_error,
+};
 use crate::profiles::{
     CODE_MODE_OPERATION, CONTINUATION_CANCEL_TOOL_NAME, CONTINUATION_READ_TOOL_NAME,
     ResolvedProfile,
@@ -687,23 +689,10 @@ fn validate_crawl_start_args(arguments: &Map<String, Value>) -> Result<(), Error
 }
 
 fn handler_input_refused(message: &str) -> ErrorObject {
-    let mut details = Map::new();
-    details.insert(
-        "fix".to_owned(),
-        Value::String(
-            "Pass a code-free `declaration` or `extraction` without `hooks` or SDK `labels`."
-                .to_owned(),
-        ),
-    );
-    ErrorObject {
-        code: -32001,
-        message: message.to_owned(),
-        data: ErrorData {
-            code: "invalid_params".to_owned(),
-            retryable: false,
-            details,
-        },
-    }
+    invalid_params_error(
+        message,
+        Some("Pass a code-free `declaration` or `extraction` without `hooks` or SDK `labels`."),
+    )
 }
 
 fn parse_export_descriptor(value: &Value) -> Option<(String, RegisteredExport)> {

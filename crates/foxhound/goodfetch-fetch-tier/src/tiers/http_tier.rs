@@ -263,27 +263,7 @@ struct Built {
 type OwnSessionTransport<'a> = (&'a LocalSource, Arc<Reqwest>, Arc<SessionUpstream>);
 
 impl SessionTransports {
-    #[cfg(test)]
-    pub(super) fn new(
-        config: TransportConfig,
-        presents: Option<TransportIdentity>,
-        host_lang: Option<String>,
-    ) -> Self {
-        Self {
-            config,
-            presents,
-            host_lang,
-            resend_trace: None,
-            built: Mutex::new(Built::default()),
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn kept_count(&self) -> usize {
-        self.built.lock().transports.len()
-    }
-
-    fn owned(
+    pub(super) fn owned(
         config: TransportConfig,
         presents: Option<TransportIdentity>,
         host_lang: Option<String>,
@@ -944,52 +924,6 @@ impl HttpTier {
         fetch(transport.as_ref(), hop, &self.config.bounds, clock).await
     }
 
-    #[cfg(test)]
-    pub(super) fn with_config(
-        resolved: &Resolved,
-        cfg: TransportConfig,
-        presents: Option<TransportIdentity>,
-    ) -> (Self, FetchBounds) {
-        let bounds = FetchBounds::of(resolved);
-        let reqwest = Reqwest::new(cfg.clone())
-            .expect("invariant: test loopback transport config is valid")
-            .presenting(presents.clone());
-        let addresses = reqwest.address_check();
-        let bridge_upstream = reqwest.bridge_upstream();
-        let base: Arc<dyn Transport> = Arc::new(reqwest);
-        let tier_config = Arc::new(HttpTierConfig {
-            egress: Arc::new(cfg.egress.clone()),
-            addresses,
-            bridge_upstream,
-            bounds: bounds.clone(),
-            redundant: Redundant::owned(resolved, goodfetch_engine::sync::StateOwner::new(|| {})),
-            following: Following::of(resolved),
-            sessions: SessionTransports::new(cfg, presents, None),
-            jars: Jars::new(Clock::system()),
-            proxies: None,
-        });
-        let tier = Self {
-            config: tier_config,
-            transport: Arc::clone(&base),
-            uncached: Arc::clone(&base),
-            site_transport: base,
-            backend: None,
-            session_upstream: None,
-            session_proxy: None,
-            caching: None,
-            jar: None,
-            warc: None,
-        };
-        (tier, bounds)
-    }
-
-    #[cfg(test)]
-    pub(super) fn with_test_transport(&mut self, transport: Arc<dyn Transport>) {
-        self.transport = Arc::clone(&transport);
-        self.uncached = Arc::clone(&transport);
-        self.site_transport = transport;
-    }
-
     /// The tier as the pool Session `session`, holding the local addresses
     /// `local` and resolved `browser.locale` `locale`, sends on it: its
     /// connections and DNS queries leave from `local` (ADR 0044), from the
@@ -1394,6 +1328,80 @@ impl HttpTier {
                     };
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod test_helpers {
+    use std::sync::Arc;
+
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::settings::Resolved;
+    use goodfetch_engine::sync::StateOwner;
+
+    use super::{HttpTier, HttpTierConfig, SessionTransports};
+    use crate::chain::Following;
+    use crate::cookies::Jars;
+    use crate::driver::{FetchBounds, Transport};
+    use crate::redundant::Redundant;
+    use crate::transports::{Reqwest, TransportConfig, TransportIdentity};
+
+    impl SessionTransports {
+        pub(in crate::tiers) fn kept_count(&self) -> usize {
+            self.built.lock().transports.len()
+        }
+    }
+
+    impl HttpTier {
+        pub(in crate::tiers) fn with_config(
+            resolved: &Resolved,
+            cfg: TransportConfig,
+            presents: Option<TransportIdentity>,
+        ) -> (Self, FetchBounds) {
+            let bounds = FetchBounds::of(resolved);
+            let reqwest = Reqwest::new(cfg.clone())
+                .expect("invariant: test loopback transport config is valid")
+                .presenting(presents.clone());
+            let addresses = reqwest.address_check();
+            let bridge_upstream = reqwest.bridge_upstream();
+            let base: Arc<dyn Transport> = Arc::new(reqwest);
+            let tier_config = Arc::new(HttpTierConfig {
+                egress: Arc::new(cfg.egress.clone()),
+                addresses,
+                bridge_upstream,
+                bounds: bounds.clone(),
+                redundant: Redundant::owned(resolved, StateOwner::new(|| {})),
+                following: Following::of(resolved),
+                sessions: SessionTransports::owned(
+                    cfg,
+                    presents,
+                    None,
+                    None,
+                    StateOwner::new(|| {}),
+                ),
+                jars: Jars::new(Clock::system()),
+                proxies: None,
+            });
+            let tier = Self {
+                config: tier_config,
+                transport: Arc::clone(&base),
+                uncached: Arc::clone(&base),
+                site_transport: base,
+                backend: None,
+                session_upstream: None,
+                session_proxy: None,
+                caching: None,
+                jar: None,
+                warc: None,
+            };
+            (tier, bounds)
+        }
+
+        pub(in crate::tiers) fn with_test_transport(&mut self, transport: Arc<dyn Transport>) {
+            self.transport = Arc::clone(&transport);
+            self.uncached = Arc::clone(&transport);
+            self.site_transport = transport;
         }
     }
 }

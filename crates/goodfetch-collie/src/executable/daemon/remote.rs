@@ -9,8 +9,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 use goodfetch_collie_client::transport::ExposedDaemon;
-use goodfetch_engine::run::local_settings_error;
 use goodfetch_engine::settings::{SettingsError, deployment_variable};
+use goodfetch_engine::settings_error::local_settings_error;
 use goodfetch_protocol::daemon::{DaemonEndpoint, DaemonToken};
 use goodfetch_protocol::jsonrpc::ErrorObject;
 use goodfetch_protocol::settings::{TOKEN_VARIABLE, URL_VARIABLE};

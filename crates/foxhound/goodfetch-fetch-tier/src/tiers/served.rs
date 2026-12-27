@@ -1693,49 +1693,6 @@ impl Served {
             let _ = waiter.answer.send(replayed.clone());
         }
     }
-
-    #[cfg(test)]
-    pub(super) fn insert_test_discovered_api_page(
-        &self,
-        page_id: &PageId,
-        document: Arc<ServedDocument>,
-        http: HttpTier,
-        hand_over: Arc<HandOver>,
-    ) {
-        lock(&self.pages).open.insert(
-            page_id.clone(),
-            Arc::new(ServedPage {
-                document,
-                status: 200,
-                http,
-                choice: TierChoice {
-                    tier: FetchTier::DiscoveredApi,
-                    forced: Some(crate::choice::Forced {
-                        label: None,
-                        strict_http: false,
-                    }),
-                },
-                escalated: None,
-                requests: 0,
-                bodies: BTreeMap::new(),
-                history: vec!["http://127.0.0.1/feed".to_owned()],
-                at: 0,
-                not_document: None,
-                selected_doc: None,
-                read: None,
-                untouched: Arc::new(untouched::Read::default()),
-                classified: Classified::NotRead,
-                own: None,
-                certificate_exception: None,
-                origin: None,
-                observed_at: None,
-                forwarded: false,
-                hand_over,
-                redirects: Arc::from([]),
-                pending_cache: cached::DeferredStores::default(),
-            }),
-        );
-    }
 }
 
 /// Borrowed lookup view for [`AttemptKey`] so read-path `BTreeMap` lookups
@@ -2307,4 +2264,64 @@ pub(in crate::tiers) enum History {
     Pushed,
     /// This entry: `reload`, `goBack` and `goForward`.
     At(usize),
+}
+
+#[cfg(test)]
+mod test_helpers {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use goodfetch_page::page_value::ServedDocument;
+    use goodfetch_protocol::foxhound::fetch::FetchTier;
+    use goodfetch_protocol::page::PageId;
+
+    use super::{Classified, HttpTier, Served, ServedPage, lock};
+    use crate::cached;
+    use crate::choice::TierChoice;
+    use crate::gate::HandOver;
+    use crate::untouched;
+
+    impl Served {
+        pub(in crate::tiers) fn insert_test_discovered_api_page(
+            &self,
+            page_id: &PageId,
+            document: Arc<ServedDocument>,
+            http: HttpTier,
+            hand_over: Arc<HandOver>,
+        ) {
+            lock(&self.pages).open.insert(
+                page_id.clone(),
+                Arc::new(ServedPage {
+                    document,
+                    status: 200,
+                    http,
+                    choice: TierChoice {
+                        tier: FetchTier::DiscoveredApi,
+                        forced: Some(crate::choice::Forced {
+                            label: None,
+                            strict_http: false,
+                        }),
+                    },
+                    escalated: None,
+                    requests: 0,
+                    bodies: BTreeMap::new(),
+                    history: vec!["http://127.0.0.1/feed".to_owned()],
+                    at: 0,
+                    not_document: None,
+                    selected_doc: None,
+                    read: None,
+                    untouched: Arc::new(untouched::Read::default()),
+                    classified: Classified::NotRead,
+                    own: None,
+                    certificate_exception: None,
+                    origin: None,
+                    observed_at: None,
+                    forwarded: false,
+                    hand_over,
+                    redirects: Arc::from([]),
+                    pending_cache: cached::DeferredStores::default(),
+                }),
+            );
+        }
+    }
 }

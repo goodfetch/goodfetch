@@ -226,10 +226,9 @@ export class Foxhound extends BaseConnection<
   readonly #starting = new Set<Promise<CrawlRun>>();
   /** Ephemeral `crawl.run_handler` calls currently in flight on this Connection, keyed by correlation request ID. */
   readonly #pendingRunHandlers = new Map<string, Crawl>();
-  #nextRunHandlerId = 0;
   /** Ephemeral `crawl.run_hook` calls currently in flight on this Connection, keyed by correlation request ID. */
   readonly #pendingRunHooks = new Map<string, Crawl>();
-  #nextRunHookId = 0;
+  #nextEphemeralId = 0;
 
   private constructor(connection: ClientConnection) {
     super(connection);
@@ -516,26 +515,60 @@ export class Foxhound extends BaseConnection<
     return run;
   }
 
+  async #runEphemeral<Result>(
+    prefix: string,
+    pending: Map<string, Crawl>,
+    crawl: Crawl,
+    invoke: (requestId: string) => Promise<Result>,
+  ): Promise<Result> {
+    const requestId = `${prefix}-${++this.#nextEphemeralId}`;
+    pending.set(requestId, crawl);
+    try {
+      return await invoke(requestId);
+    } finally {
+      pending.delete(requestId);
+    }
+  }
+
+  async #resolveCrawlRun(
+    pending: Map<string, Crawl>,
+    requestId: string,
+    runId: string,
+    notFoundMessage: string,
+  ): Promise<CrawlRun> {
+    const pendingCrawl = pending.get(requestId);
+    if (pendingCrawl !== undefined) {
+      pending.delete(requestId);
+      return new CrawlRun(
+        this.#connection.runHost(),
+        { runId, lifecycle: "running", startedAs: "new", needs: "foxhound" },
+        pendingCrawl,
+        this.#crawlHost,
+        true,
+      );
+    }
+    if (!this.#crawlRuns.has(runId)) {
+      await Promise.allSettled(this.#starting);
+    }
+    const run = this.#crawlRuns.get(runId);
+    if (run === undefined) {
+      throw new RunNotFoundError(notFoundMessage, { details: { run_id: runId } });
+    }
+    return run;
+  }
+
   /** Runs one ephemeral `crawl.run_handler` attempt on this Connection (ADR 0105). */
   async #runHandler(crawl: Crawl, params: CrawlRunHandlerParams): Promise<CrawlRunHandlerResult> {
-    const requestId = `run-handler-${++this.#nextRunHandlerId}`;
-    this.#pendingRunHandlers.set(requestId, crawl);
-    try {
-      return await this.#crawlHost.calls.call("crawl.run_handler", { ...params, requestId }, {});
-    } finally {
-      this.#pendingRunHandlers.delete(requestId);
-    }
+    return this.#runEphemeral("run-handler", this.#pendingRunHandlers, crawl, (requestId) =>
+      this.#crawlHost.calls.call("crawl.run_handler", { ...params, requestId }, {}),
+    );
   }
 
   /** Runs one ephemeral `crawl.run_hook` call on this Connection (ADR 0105). */
   async #runHook(crawl: Crawl, params: CrawlRunHookParams): Promise<CrawlRunHookResult> {
-    const requestId = `run-hook-${++this.#nextRunHookId}`;
-    this.#pendingRunHooks.set(requestId, crawl);
-    try {
-      return await this.#crawlHost.calls.call("crawl.run_hook", { ...params, requestId }, {});
-    } finally {
-      this.#pendingRunHooks.delete(requestId);
-    }
+    return this.#runEphemeral("run-hook", this.#pendingRunHooks, crawl, (requestId) =>
+      this.#crawlHost.calls.call("crawl.run_hook", { ...params, requestId }, {}),
+    );
   }
 
   /** Answers a `crawl_request.handle` request with the handler of its crawl's Run. */
@@ -543,28 +576,12 @@ export class Foxhound extends BaseConnection<
     request: CrawlRequestHandleParams,
     signal: AbortSignal,
   ): Promise<CrawlRequestHandled> {
-    const pendingCrawl = this.#pendingRunHandlers.get(request.crawlRequest.id);
-    if (pendingCrawl !== undefined) {
-      this.#pendingRunHandlers.delete(request.crawlRequest.id);
-      const ephemeral = new CrawlRun(
-        this.#connection.runHost(),
-        { runId: request.runId, lifecycle: "running", startedAs: "new", needs: "foxhound" },
-        pendingCrawl,
-        this.#crawlHost,
-        true,
-      );
-      return handleRequest(ephemeral, request, signal);
-    }
-    if (!this.#crawlRuns.has(request.runId)) {
-      await Promise.allSettled(this.#starting);
-    }
-    const run = this.#crawlRuns.get(request.runId);
-    if (run === undefined) {
-      throw new RunNotFoundError(
-        `the crawl request ${request.crawlRequest.id} names the Run ${request.runId}, which no crawl started on this Connection runs`,
-        { details: { run_id: request.runId } },
-      );
-    }
+    const run = await this.#resolveCrawlRun(
+      this.#pendingRunHandlers,
+      request.crawlRequest.id,
+      request.runId,
+      `the crawl request ${request.crawlRequest.id} names the Run ${request.runId}, which no crawl started on this Connection runs`,
+    );
     return handleRequest(run, request, signal);
   }
 
@@ -573,28 +590,12 @@ export class Foxhound extends BaseConnection<
     request: CrawlHookHandleParams,
     signal: AbortSignal,
   ): Promise<CrawlHookHandled> {
-    const pendingCrawl = this.#pendingRunHooks.get(request.crawlRequest.id);
-    if (pendingCrawl !== undefined) {
-      this.#pendingRunHooks.delete(request.crawlRequest.id);
-      const ephemeral = new CrawlRun(
-        this.#connection.runHost(),
-        { runId: request.runId, lifecycle: "running", startedAs: "new", needs: "foxhound" },
-        pendingCrawl,
-        this.#crawlHost,
-        true,
-      );
-      return handleHook(ephemeral, request, signal);
-    }
-    if (!this.#crawlRuns.has(request.runId)) {
-      await Promise.allSettled(this.#starting);
-    }
-    const run = this.#crawlRuns.get(request.runId);
-    if (run === undefined) {
-      throw new RunNotFoundError(
-        `the Hook call \`${request.hook}\` names the Run ${request.runId}, which no crawl started on this Connection runs`,
-        { details: { run_id: request.runId } },
-      );
-    }
+    const run = await this.#resolveCrawlRun(
+      this.#pendingRunHooks,
+      request.crawlRequest.id,
+      request.runId,
+      `the Hook call \`${request.hook}\` names the Run ${request.runId}, which no crawl started on this Connection runs`,
+    );
     return handleHook(run, request, signal);
   }
 }

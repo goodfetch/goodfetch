@@ -799,3 +799,250 @@ fn inspect_and_stop_runs_cover_mixed_outcomes_continuity_cancel_and_no_resend() 
         tasks.wait().await;
     });
 }
+
+#[test]
+fn blocking_inspect_runs_cancels_promptly_mid_report() {
+    use std::pin::Pin;
+    use std::time::Duration;
+
+    use goodfetch_collie_client::blocking::{self, Connection as BlockingConnection};
+    use goodfetch_collie_client::transport::{Dial, ExposedDaemon, Link};
+    use goodfetch_collie_client::{InspectRunOutcome, InspectRunsOptions, SelectionCancel};
+    use goodfetch_protocol::convert::{ConvertParams, ConvertResult};
+    use goodfetch_protocol::run::{CatalogTarget, RunUsage};
+    use goodfetch_protocol::settings::{ConfigExplainParams, SettingsExplanation};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
+    use tokio::sync::{mpsc, oneshot};
+    use tokio_util::task::TaskTracker;
+
+    use crate::connection::{hello, reply, said};
+
+    struct TestDialer(mpsc::Sender<DuplexStream>);
+
+    impl Dial for TestDialer {
+        fn dial(
+            &self,
+        ) -> Pin<Box<dyn std::future::Future<Output = std::io::Result<Link>> + Send + '_>> {
+            let (client, peer) = tokio::io::duplex(32_768);
+            let sent = self.0.try_send(peer).map_err(std::io::Error::other);
+            Box::pin(async move {
+                sent?;
+                let (reader, writer) = tokio::io::split(client);
+                Ok(Link::new(reader, writer))
+            })
+        }
+    }
+
+    struct BlockingTestConn(blocking::ClientConnection);
+
+    impl BlockingConnection for BlockingTestConn {
+        fn start(&self) -> blocking::Start {
+            self.0.start()
+        }
+
+        fn start_recipe(&self, recipe: &str) -> blocking::HandlerlessStart {
+            self.0.start_recipe(recipe)
+        }
+
+        fn start_catalog_run(&self, target: CatalogTarget) -> blocking::HandlerlessStart {
+            self.0.start_catalog_run(target)
+        }
+
+        fn open_run(&self, run_id: &RunId) -> Result<blocking::RunView, Error> {
+            self.0.open_run(run_id)
+        }
+
+        fn schedules(&self) -> blocking::Schedules {
+            unreachable!("unused in blocking::inspect_runs test")
+        }
+
+        fn identities(&self) -> blocking::Identities {
+            unreachable!("unused in blocking::inspect_runs test")
+        }
+
+        fn call(&self, operation: &str) -> blocking::RawCall {
+            self.0.raw_call(operation)
+        }
+
+        fn explain_settings(&self) -> blocking::Query<SettingsExplanation, ConfigExplainParams> {
+            self.0.explain_settings()
+        }
+
+        fn convert(&self, params: &ConvertParams) -> blocking::Call<ConvertResult> {
+            self.0.convert(params)
+        }
+
+        fn close(&self) -> Result<(), Error> {
+            self.0.close()
+        }
+    }
+
+    fn json_reply(id: i64, result: &Value) -> Vec<u8> {
+        let mut bytes =
+            serde_json::to_vec(&json!({ "jsonrpc": "2.0", "id": id, "result": result })).unwrap();
+        bytes.push(b'\n');
+        bytes
+    }
+
+    let runtime = goodfetch_runtime::multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let handle = runtime.handle().clone();
+    let (dial_tx, mut dial_rx) = mpsc::channel::<DuplexStream>(8);
+    let (report_seen_tx, report_seen_rx) = oneshot::channel::<()>();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let tasks = TaskTracker::new();
+
+    let peer = tasks.spawn_on(
+        async move {
+            let p1 = dial_rx.recv().await.expect("link dialed");
+            let (p1_r, mut p1_w) = tokio::io::split(p1);
+            let mut lines = BufReader::new(p1_r).lines();
+
+            let hello_line = lines.next_line().await.unwrap().unwrap();
+            p1_w.write_all(&reply(&hello_line, &said())).await.unwrap();
+
+            let mut report_seen_tx = Some(report_seen_tx);
+            let mut release_rx = Some(release_rx);
+            while let Ok(Some(line)) = lines.next_line().await {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let Some(id) = req.get("id").and_then(Value::as_i64) else {
+                    continue;
+                };
+                let method = req["method"].as_str().unwrap();
+                let response = match method {
+                    "run.list" => json_reply(
+                        id,
+                        &json!({
+                            "runs": [
+                                {
+                                    "run_id": "run-hanging",
+                                    "location": "runs/run-hanging",
+                                    "kind": "collie",
+                                    "needs": "collie",
+                                    "tags": [],
+                                    "lifecycle": "finished",
+                                    "verdict": "verified",
+                                    "completeness": "complete",
+                                    "started_at": "2026-12-16T00:00:00Z",
+                                    "ended_at": "2026-12-16T00:01:00Z",
+                                    "owner": null,
+                                    "presence": "present",
+                                    "progress_message": null,
+                                    "stop_reason": null,
+                                    "replayed": false
+                                },
+                                {
+                                    "run_id": "run-after",
+                                    "location": "runs/run-after",
+                                    "kind": "collie",
+                                    "needs": "collie",
+                                    "tags": [],
+                                    "lifecycle": "finished",
+                                    "verdict": "verified",
+                                    "completeness": "complete",
+                                    "started_at": "2026-12-16T00:00:00Z",
+                                    "ended_at": "2026-12-16T00:01:00Z",
+                                    "owner": null,
+                                    "presence": "present",
+                                    "progress_message": null,
+                                    "stop_reason": null,
+                                    "replayed": false
+                                }
+                            ]
+                        }),
+                    ),
+                    "run.report" => {
+                        let run_id = req["params"]["run_id"].as_str().unwrap();
+                        if run_id == "run-hanging" {
+                            if let Some(tx) = report_seen_tx.take() {
+                                let _ = tx.send(());
+                            }
+                            if let Some(rx) = release_rx.take() {
+                                let _ = tokio::time::timeout(Duration::from_millis(400), rx).await;
+                            }
+                        }
+                        json_reply(
+                            id,
+                            &json!({
+                                "run_id": run_id,
+                                "lifecycle": "finished",
+                                "verdict": "verified",
+                                "completeness": "complete",
+                                "started_at": "2026-12-16T00:00:00Z",
+                                "ended_at": "2026-12-16T00:01:00Z",
+                                "usage": serde_json::to_value(RunUsage::default()).unwrap()
+                            }),
+                        )
+                    }
+                    _ => json_reply(id, &json!({})),
+                };
+                if p1_w.write_all(&response).await.is_err() {
+                    break;
+                }
+            }
+        },
+        &handle,
+    );
+
+    let endpoint = Endpoint::Exposed(ExposedDaemon {
+        host: "127.0.0.1".to_owned(),
+        port: 7878,
+        authority: "127.0.0.1:7878".to_owned(),
+        tls: false,
+        ca_file: None,
+    });
+    let network = Network::in_memory(TestDialer(dial_tx));
+    let (async_conn, _said) = runtime
+        .block_on(ClientConnection::open(
+            ConnectionRuntime::driven(handle.clone()),
+            &network,
+            &endpoint,
+            hello(),
+        ))
+        .expect("connect over in-memory dialer");
+    let blocking_conn = BlockingTestConn(blocking::ClientConnection::from(async_conn));
+
+    let cancel = SelectionCancel::new();
+    let cancel_trigger = cancel.clone();
+    let canceller = tasks.spawn_on(
+        async move {
+            let _ = report_seen_rx.await;
+            cancel_trigger.cancel();
+        },
+        &handle,
+    );
+
+    let r_hanging = RunId::parse("run-hanging").unwrap();
+    let r_after = RunId::parse("run-after").unwrap();
+    let outcomes = blocking::inspect_runs(
+        &blocking_conn,
+        &[r_hanging.clone(), r_after.clone()],
+        InspectRunsOptions::new()
+            .include_report(true)
+            .cancel(cancel),
+    );
+    let _ = release_tx.send(());
+
+    assert_eq!(outcomes.len(), 2);
+    assert!(
+        matches!(&outcomes[0], InspectRunOutcome::Cancelled { run_id } if run_id == &r_hanging),
+        "in-flight run.report must cancel promptly, got {:?}",
+        outcomes[0]
+    );
+    assert!(
+        matches!(&outcomes[1], InspectRunOutcome::Cancelled { run_id } if run_id == &r_after),
+        "subsequent run must cancel without running, got {:?}",
+        outcomes[1]
+    );
+
+    blocking_conn.close().unwrap();
+    peer.abort();
+    runtime.block_on(async {
+        let _ = canceller.await;
+        tasks.close();
+        tasks.wait().await;
+    });
+}

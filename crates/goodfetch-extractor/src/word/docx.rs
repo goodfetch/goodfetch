@@ -7,27 +7,26 @@
 //! packages, and never executes macros or follows `TargetMode="External"` links.
 
 use std::collections::BTreeMap;
-use std::io::Cursor;
 
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
-use zip::ZipArchive;
 
 use crate::bounded_io::cfb::CFB_MAGIC;
+use crate::bounded_io::zip_xml::{
+    BoundedZipPackage, attr_local, push_xml_ref, read_package_metadata,
+};
 use crate::bounded_io::{
-    ExpansionBudget, decode_xml_bounded, limit_exceeded_error, unreadable_document_error,
-    xml_local_name,
+    ExpansionBudget, limit_exceeded_error, unreadable_document_error, xml_local_name,
 };
 use crate::convert_error::ConvertError;
 
 use super::docx_parts::{
-    attr_val, collect_extra_text_parts, detect_cfb_docx_error, parse_core_properties, parse_styles,
-    read_document_internal_rels, resolve_main_document_path,
+    collect_extra_text_parts, detect_cfb_docx_error, parse_styles, read_document_internal_rels,
+    resolve_main_document_path,
 };
 use super::render::{
-    MAX_TABLE_NESTING, MAX_TOTAL_TABLE_CELLS, WordDocumentBuilder, XmlParagraph, XmlTable,
-    enter_xml_depth, heading_level_from_style_name, index_zip_entries, push_xml_general_ref,
-    read_zip_member_bounded,
+    MAX_TABLE_NESTING, MAX_TOTAL_TABLE_CELLS, MAX_WORD_XML_EVENTS, MAX_XML_DEPTH,
+    WordDocumentBuilder, XmlParagraph, XmlTable, enter_xml_depth, heading_level_from_style_name,
 };
 use super::{DOCX_CONTENT_TYPE, ParsedWordDocument};
 
@@ -43,52 +42,48 @@ pub(super) fn parse_docx(
         return Err(detect_cfb_docx_error(bytes, budget));
     }
 
-    let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|err| {
-        unreadable_document_error(format!("DOCX archive could not be opened: {err}"))
-    })?;
-    let entries = index_zip_entries(&mut archive, budget, "DOCX")?;
-
-    let document_path = resolve_main_document_path(&mut archive, &entries, budget)?;
-    let Some(&doc_idx) = entries.get(&document_path) else {
+    let mut package = BoundedZipPackage::open(bytes, budget)?;
+    let document_path = resolve_main_document_path(&mut package, budget)?;
+    if !package.contains(&document_path)? {
         return Err(unreadable_document_error(format!(
             "DOCX archive is missing main document part `{document_path}`"
         )));
-    };
+    }
 
     let mut builder = WordDocumentBuilder::new(DOCX_CONTENT_TYPE, budget);
 
-    if let Some(&core_idx) = entries.get("docProps/core.xml") {
-        let core_bytes = read_zip_member_bounded(&mut archive, core_idx, budget, "DOCX")?;
-        let core_xml = decode_xml_bounded(&core_bytes)?;
-        parse_core_properties(&core_xml.text, &mut builder)?;
-    }
+    let metadata = read_package_metadata(
+        &mut package,
+        "docProps/core.xml",
+        budget,
+        MAX_WORD_XML_EVENTS,
+        MAX_XML_DEPTH,
+    )?;
+    builder.apply_metadata(metadata);
 
-    let style_headings = if let Some(&styles_idx) = entries.get("word/styles.xml") {
-        let styles_bytes = read_zip_member_bounded(&mut archive, styles_idx, budget, "DOCX")?;
-        let styles_xml = decode_xml_bounded(&styles_bytes)?;
-        parse_styles(&styles_xml.text)?
-    } else {
-        BTreeMap::new()
+    let style_headings = match package.read_xml_part("word/styles.xml", budget)? {
+        Some(styles_xml) => parse_styles(&styles_xml)?,
+        None => BTreeMap::new(),
     };
 
-    if let Some(&numbering_idx) = entries.get("word/numbering.xml") {
-        let numbering_bytes = read_zip_member_bounded(&mut archive, numbering_idx, budget, "DOCX")?;
-        let _ = decode_xml_bounded(&numbering_bytes)?;
-    }
+    let _ = package.read_xml_part("word/numbering.xml", budget)?;
 
-    let rel_targets = read_document_internal_rels(&mut archive, &entries, &document_path, budget)?;
+    let rel_targets = read_document_internal_rels(&mut package, &document_path, budget)?;
 
-    let doc_bytes = read_zip_member_bounded(&mut archive, doc_idx, budget, "DOCX")?;
-    let doc_xml = decode_xml_bounded(&doc_bytes)?;
+    let doc_xml = package
+        .read_xml_decoded(&document_path, budget)?
+        .ok_or_else(|| {
+            unreadable_document_error(format!(
+                "DOCX archive is missing main document part `{document_path}`"
+            ))
+        })?;
     builder.set_encoding(doc_xml.resolved.encoding.name(), doc_xml.encoding_source());
     parse_wordprocessing_xml(&doc_xml.text, &style_headings, &mut builder)?;
 
-    let extra_parts = collect_extra_text_parts(&entries, &rel_targets);
+    let extra_parts = collect_extra_text_parts(&package, &rel_targets)?;
     for part_path in extra_parts.into_iter().take(MAX_OPTIONAL_PARTS) {
-        if let Some(&part_idx) = entries.get(&part_path) {
-            let part_bytes = read_zip_member_bounded(&mut archive, part_idx, budget, "DOCX")?;
-            let part_xml = decode_xml_bounded(&part_bytes)?;
-            parse_wordprocessing_xml(&part_xml.text, &style_headings, &mut builder)?;
+        if let Some(part_xml) = package.read_xml_part(&part_path, budget)? {
+            parse_wordprocessing_xml(&part_xml, &style_headings, &mut builder)?;
         }
     }
 
@@ -141,7 +136,7 @@ impl DocxParserState<'_> {
                 self.paragraph.heading = None;
             }
             b"pStyle" if self.in_paragraph => {
-                if let Some(style_id) = attr_val(e, b"val")? {
+                if let Some(style_id) = attr_local(e, b"val")? {
                     let level = self
                         .style_headings
                         .get(&style_id)
@@ -153,7 +148,7 @@ impl DocxParserState<'_> {
                 }
             }
             b"outlineLvl" if self.in_paragraph => {
-                if let Some(val) = attr_val(e, b"val")?
+                if let Some(val) = attr_local(e, b"val")?
                     && let Ok(lvl) = val.trim().parse::<u8>()
                     && lvl < 9
                 {
@@ -314,7 +309,7 @@ fn parse_wordprocessing_xml(
             }
             Ok(Event::GeneralRef(ref r)) => {
                 if state.skip_depth.is_none() && state.in_text {
-                    push_xml_general_ref(&mut state.paragraph.text, r)?;
+                    push_xml_ref(&mut state.paragraph.text, r)?;
                 }
             }
             Ok(Event::End(ref e)) => state.handle_end(e.name().as_ref())?,

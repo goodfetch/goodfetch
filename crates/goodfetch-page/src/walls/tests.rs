@@ -8,10 +8,8 @@ use goodfetch_protocol::page::SessionId;
 use goodfetch_protocol::settings::{SETTING_LOCKED, SettingsLayer, WALL_REFETCH_DOMAINS};
 use serde_json::{Map, Value, json};
 
-use super::{
-    OnWall, RefetchEligibility, RefetchSkipReason, RunWalls, WallPolicy,
-    refuse_refetch_answer_widening,
-};
+use super::{OnWall, RefetchEligibility, WallPolicy, refuse_refetch_answer_widening};
+use crate::wall_state::{RefetchSkipReason, RunWalls};
 
 fn values(layer: SettingsLayer, settings: &Value) -> Values {
     let nested: Map<String, Value> = serde_json::from_value(settings.clone()).expect("an object");

@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 use super::links::mark_suspected;
 use crate::invariants::{Invariants, fixture};
 use crate::labels::Fragments;
-use crate::run_state::admission::enqueue as add;
+use crate::run_state::admission::{AdmissionContext, EnqueueInput, enqueue as add};
 use crate::staging::{Marked, Staging};
 use crate::start::tests::{Reply, crawl_on, dependencies, engine_with, run_file, run_folder};
 use crate::work_items;
@@ -104,13 +104,22 @@ fn an_enqueue_is_measured_against_the_scope_the_run_recorded() {
             "label": "page",
         }))
         .unwrap();
+        let egress = every_host();
+        let work = CountedWork::default();
         add(
             &connection,
             &mut work_items::Positions::of(&connection).unwrap(),
-            (&every_host(), &invariants),
-            (&params, None),
-            (None, None),
-            &CountedWork::default(),
+            AdmissionContext {
+                egress: &egress,
+                invariants: &invariants,
+                work: &work,
+            },
+            EnqueueInput {
+                params: &params,
+                payload: None,
+                document: None,
+                known_from: None,
+            },
         )
         .unwrap()
         .unwrap()
@@ -183,13 +192,21 @@ fn a_staged_enqueue_is_checked_once_and_its_commit_adds_it_with_its_payload() {
 
     let answered = staging
         .admit(&connection, "1", lease_epoch, |connection, positions| {
+            let egress = every_host();
             add(
                 connection,
                 positions,
-                (&every_host(), &invariants),
-                (&params, Some(&payload)),
-                (None, None),
-                &work,
+                AdmissionContext {
+                    egress: &egress,
+                    invariants: &invariants,
+                    work: &work,
+                },
+                EnqueueInput {
+                    params: &params,
+                    payload: Some(&payload),
+                    document: None,
+                    known_from: None,
+                },
             )
         })
         .unwrap()

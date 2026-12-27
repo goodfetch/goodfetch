@@ -99,7 +99,7 @@ use crate::composition::params::{Arrived, Preamble};
 use crate::composition::{
     Answered, CallChannels, CallContext, CallInput, CallNotifier, CallStream, Closing,
     ConnectionContext, DaemonDispatch, DaemonSide, Driver, GuardAnswer, Handler, Handlers,
-    InputSender, RecordsCollector, RunOfCall, TokenAcceptance,
+    InputSender, RunOfCall, TokenAcceptance,
 };
 use crate::crash_report;
 use crate::endpoint::{Authorities, Exposure, Termination, same_token};
@@ -115,13 +115,13 @@ use crate::metrics::Metrics;
 use crate::plugin_kinds::SdkHandlers;
 use crate::plugin_store::PluginStore;
 use crate::product::{Identity, Requested};
-use crate::run::translated;
 use crate::runs::Runs;
 use crate::sdk_handlers;
 use crate::settings::{
     MachineSettings, Opening as SettingsOpening, Resolved, SettingsError, check_client_bounds,
     check_scope, get_or_default,
 };
+use crate::settings_error::{run_origin, translated};
 use crate::staging::AttemptStaging;
 use crate::tasks::{OwnerKind, TaskOwner};
 use crate::tls::ServingCertificate;
@@ -155,7 +155,7 @@ const READ_CHUNK: usize = 8 * 1024;
 pub(super) const MAX_IN_FLIGHT: usize = 256;
 
 /// How many lines wait for the writer before their senders wait.
-const OUTGOING_LINES: usize = 64;
+pub(super) const OUTGOING_LINES: usize = 64;
 
 /// What a dispatch record names a method no catalog holds.
 const UNKNOWN_METHOD: &str = "(unknown)";
@@ -414,7 +414,7 @@ impl Reading {
 
 /// How a Connection's messages leave: as lines, as WebSocket messages, or
 /// as the single JSON-RPC reply to a `POST /v1/rpc` HTTP request.
-enum Writing {
+pub(super) enum Writing {
     Lines(ConnectionWriter),
     Messages(MessageWriter),
     Single(Option<oneshot::Sender<Vec<u8>>>),
@@ -1009,7 +1009,7 @@ async fn sleep_until(clock: Clock, deadline: Option<Instant>) {
 /// encoded for its message counts once on `work`, as the one encode into
 /// bytes it was made by, whoever made it; a `$/events` batch copies events
 /// counted as they were published (ADR 0140's E1).
-async fn write_lines(
+pub(super) async fn write_lines(
     mut writing: Writing,
     mut lines: mpsc::Receiver<Line>,
     masks: Masks,
@@ -1072,7 +1072,7 @@ struct InFlight {
 
 /// A message read from the Connection, by the event of the engine's table
 /// it is.
-enum Message {
+pub(super) enum Message {
     Hello(RequestId, Call),
     Request(RequestId, Call),
     Notification(Call),
@@ -1084,7 +1084,7 @@ enum Message {
 }
 
 impl Message {
-    fn of(incoming: Result<Incoming, DecodeError>) -> Self {
+    pub(super) fn of(incoming: Result<Incoming, DecodeError>) -> Self {
         match incoming {
             Ok(Incoming::Request { id, call }) if call.method() == HELLO => Self::Hello(id, call),
             Ok(Incoming::Request { id, call }) => Self::Request(id, call),
@@ -1094,7 +1094,7 @@ impl Message {
         }
     }
 
-    fn event(&self) -> ConnectionEvent {
+    pub(super) fn event(&self) -> ConnectionEvent {
         match self {
             Self::Hello(..) => ConnectionEvent::Hello,
             Self::Request(..) => ConnectionEvent::Request,
@@ -1106,7 +1106,7 @@ impl Message {
 }
 
 /// What ended, as the Connection's tasks tell its serving loop.
-enum Told {
+pub(super) enum Told {
     /// The call of this id, whose answer is on its way.
     CallEnded(RequestId),
     /// One of the Connection's own tasks, which panicked.
@@ -1114,12 +1114,12 @@ enum Told {
 }
 
 /// Whether the Connection goes on after a message.
-enum Flow {
+pub(super) enum Flow {
     Continue,
     Close,
 }
 
-struct Session<'owner> {
+pub(super) struct Session<'owner> {
     dispatch: Arc<Dispatch>,
     owner: &'owner TaskOwner,
     /// On a Daemon, the count of this Client, held while it is open.
@@ -1188,7 +1188,7 @@ fn stopped_waiting(pending: &mut BTreeMap<RequestId, Pending>) -> impl Future<Ou
     })
 }
 
-impl Session<'_> {
+impl<'owner> Session<'owner> {
     /// Serves the Connection until the Client's input ended and every call
     /// was answered, until one of its own tasks panicked and its calls
     /// were cancelled, or until the engine closed it; answers whether the
@@ -1284,9 +1284,70 @@ impl Session<'_> {
         }
     }
 
+    /// Builds a single-request HTTP RPC [`Session`] (`POST /v1/rpc`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "moves the already-built HTTP session channels and context into Session without exposing private fields"
+    )]
+    pub(super) fn new_http(
+        dispatch: Arc<Dispatch>,
+        owner: &'owner TaskOwner,
+        outgoing: mpsc::Sender<Line>,
+        completed: mpsc::Sender<Told>,
+        completions: mpsc::Receiver<Told>,
+        connection: Arc<ConnectionContext>,
+        opened_client: Box<dyn Send + Sync>,
+        daemon: Arc<dyn DaemonSide>,
+        fallback_trace: Option<TraceContext>,
+    ) -> Self {
+        let closing = Some(daemon.closing().clone());
+        Self {
+            dispatch,
+            owner,
+            outgoing,
+            completed,
+            completions,
+            own_task_panicked: false,
+            in_flight: BTreeMap::new(),
+            state: ConnectionState::Open,
+            connection,
+            requests: mpsc::channel(1).1,
+            pending: BTreeMap::new(),
+            opened_client: Some(opened_client),
+            access: Access::Daemon(daemon),
+            listener: Listener::HttpListener,
+            opening: None,
+            closing,
+            fallback_trace,
+            single_request: true,
+            setup_only: false,
+            named_token: None,
+        }
+    }
+
+    /// Waits until every in-flight call on this single-request session finishes
+    /// or its Daemon closes.
+    pub(super) async fn wait_in_flight(&mut self) {
+        let closing = self.closing.clone();
+        let closed = async {
+            match &closing {
+                Some(closing) => closing.closed().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(closed);
+        while !self.in_flight.is_empty() && !self.own_task_panicked {
+            tokio::select! {
+                biased;
+                Some(told) = self.completions.recv() => self.told(told),
+                () = &mut closed => break,
+            }
+        }
+    }
+
     /// Applies `event` to the Connection's state, as the engine's table
     /// says: its effect, or why it is refused.
-    fn transition(
+    pub(super) fn transition(
         &mut self,
         event: ConnectionEvent,
     ) -> Result<ConnectionEffect, InvalidConnectionTransition> {
@@ -1305,7 +1366,7 @@ impl Session<'_> {
         Ok(effect)
     }
 
-    fn cancel_in_flight(&self) {
+    pub(super) fn cancel_in_flight(&self) {
         for call in self.in_flight.values() {
             if call.cancellable {
                 call.token.cancel();
@@ -1434,7 +1495,7 @@ impl Session<'_> {
     /// Answers a message the engine's table refuses in the Connection's
     /// state: a program's second `hello` with `invalid_request`, the
     /// Connection going on; one only a bug causes, logged, by closing.
-    async fn refuse_transition(
+    pub(super) async fn refuse_transition(
         &mut self,
         refused: InvalidConnectionTransition,
         message: Message,
@@ -1759,7 +1820,7 @@ impl Session<'_> {
                 project: None,
                 recipe: None,
                 settings: own.clone(),
-                origin: Some(crate::run::run_origin(surface)),
+                origin: Some(run_origin(surface)),
                 registered: registered.clone(),
                 acting_for_model: surface.acts_for_model(),
                 exposed: self.connection.exposed,
@@ -1870,7 +1931,7 @@ impl Session<'_> {
         .await
     }
 
-    async fn request(&mut self, mut id: RequestId, call: &Call) -> Flow {
+    pub(super) async fn request(&mut self, mut id: RequestId, call: &Call) -> Flow {
         let method = call.method();
         let refusal = if method == CANCEL {
             Some(CallError::protocol(
@@ -2256,7 +2317,7 @@ impl Session<'_> {
         self.connection.engine.blocking_off().seed(&run_id, domains);
     }
 
-    fn notification(&mut self, notification: Call) {
+    pub(super) fn notification(&mut self, notification: Call) {
         if notification.method() == CREDIT {
             self.credit(&notification);
             return;
@@ -2312,7 +2373,7 @@ impl Session<'_> {
     }
 
     /// Sends a line; `false` once the writer is gone.
-    async fn send(&self, line: Vec<u8>) -> bool {
+    pub(super) async fn send(&self, line: Vec<u8>) -> bool {
         self.outgoing.send(line.into()).await.is_ok()
     }
 }
@@ -2321,7 +2382,7 @@ impl Session<'_> {
     /// The form its Client writes names in (ADR 0099), which a failure's
     /// marked names are spelled in; the catalog's own names before the
     /// `hello` declared one.
-    fn form(&self) -> Form {
+    pub(super) fn form(&self) -> Form {
         self.connection.form.get().copied().unwrap_or(Form::Catalog)
     }
 
@@ -2389,7 +2450,7 @@ fn too_many_calls() -> CallError {
 /// Which Connection supplies the call's channels and Trace context. A peer
 /// has no live Client to cancel a call. HTTP Records use the request owner's
 /// token and a collector instead of a Connection writer.
-enum CallOrigin<'a> {
+pub(super) enum CallOrigin<'a> {
     Client {
         connection: &'a Arc<ConnectionContext>,
         closing: Option<&'a Closing>,
@@ -2471,9 +2532,9 @@ impl<'a> CallOrigin<'a> {
     }
 }
 
-struct Dispatched {
-    answer: CallWatch<tracing::instrument::Instrumented<GuardAnswer>>,
-    span: tracing::Span,
+pub(super) struct Dispatched {
+    pub(super) answer: CallWatch<tracing::instrument::Instrumented<GuardAnswer>>,
+    pub(super) span: tracing::Span,
     cancel_mode: CancelMode,
     form: Option<Form>,
 }
@@ -2492,7 +2553,7 @@ impl Dispatch {
     /// Connection reads the next message (ADR 0080). Only its owned answer
     /// crosses into the task. The handler's one params read also supplies the
     /// preamble.
-    async fn start_call(
+    pub(super) async fn start_call(
         &self,
         handler: &Handler,
         id: &RequestId,
@@ -2574,7 +2635,7 @@ impl Dispatch {
 ///
 /// Hand-written rather than `catch_unwind().map(…)`, whose two layers cost
 /// every call on E1's path (ADR 0140) more than the one catch they hold.
-struct CallWatch<F> {
+pub(super) struct CallWatch<F> {
     answer: F,
     metrics: Metrics,
 }
@@ -2596,7 +2657,7 @@ where
 /// `engine_panicked` for a call whose handler panicked, counted on
 /// `metrics` ([`crash_report::engine_panicked`]). Made where the panic was
 /// caught, on the thread that panicked.
-fn engine_panicked(metrics: &Metrics) -> CallError {
+pub(super) fn engine_panicked(metrics: &Metrics) -> CallError {
     crash_report::engine_panicked(
         metrics,
         PanicEnded::Call,
@@ -2771,7 +2832,7 @@ async fn check_collie_recipe_operation_params(
 
 /// Refuses a Foxhound-only `method` targeting any live Run in `run_ids` whose
 /// Recipe manifest names Collie (ADR 0096).
-async fn collie_recipe_operation_error(
+pub(super) async fn collie_recipe_operation_error(
     runs: &Runs,
     identity: &Identity,
     behind_gateway: bool,
@@ -3188,686 +3249,6 @@ fn setting_value<'a>(
         })
     };
     lookup(run).or_else(|| connection.and_then(lookup))
-}
-
-/// The most Records one `GET /v1/runs/<run>/datasets/<dataset>/records` answer
-/// carries (ADR 0027; spec #611, issue 1525).
-pub(crate) const MAX_RECORDS_PER_ANSWER: u64 = 1_000;
-
-/// One `GET /v1/runs/<run>/datasets/<dataset>/records?from=<n>&to=<m>` request
-/// handed to `rpc` by the Daemon's HTTP listener (ADR 0027; ADR 0140's E1).
-pub(crate) struct HttpRecordsRequest {
-    pub(crate) hello: Option<HelloParams>,
-    pub(crate) run_id: goodfetch_protocol::run::RunId,
-    pub(crate) dataset: String,
-    pub(crate) from: u64,
-    pub(crate) to: Option<u64>,
-    pub(crate) fallback_trace: Option<TraceContext>,
-}
-
-/// One `POST /v1/rpc` request handed to `rpc` by the Daemon's HTTP listener
-/// (ADR 0027; ADR 0140's E1): its `hello` fields from the HTTP headers, its
-/// raw JSON-RPC body, and any W3C Trace Context from HTTP headers.
-pub(crate) struct HttpRequest {
-    pub(crate) hello: HelloParams,
-    pub(crate) body: Vec<u8>,
-    pub(crate) fallback_trace: Option<TraceContext>,
-}
-
-/// What HTTP status category `rpc` answered an HTTP listener request with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum HttpStatus {
-    /// A JSON payload (`result`, application `error`, or Records range) was produced.
-    Ok,
-    /// A JSON-RPC notification was accepted with no reply body.
-    Accepted,
-    /// The `hello` headers, JSON syntax, or JSON-RPC framing were refused.
-    BadRequest,
-    /// The named Run or Dataset was not found.
-    NotFound,
-    /// An internal server error or panic occurred while serving the request.
-    InternalServerError,
-    /// The Daemon is stopping and cannot accept the request.
-    ServiceUnavailable,
-}
-
-/// The single answer to a `POST /v1/rpc` request.
-pub(crate) struct HttpAnswer {
-    pub(crate) status: HttpStatus,
-    pub(crate) body: Option<Vec<u8>>,
-}
-
-/// What a Daemon's HTTP listener hands `rpc` to serve one `POST /v1/rpc`
-/// request.
-pub(crate) struct HttpContext {
-    pub(crate) dispatch: Arc<Dispatch>,
-    pub(crate) runs: Runs,
-    pub(crate) events: Events,
-    pub(crate) daemon: Arc<dyn DaemonSide>,
-    pub(crate) exposed: bool,
-    pub(crate) engine: EngineContext,
-}
-
-/// Encodes `error` as a single JSON-RPC `ErrorResponse` body for an HTTP 4xx
-/// refusal, masked against every live Run's resolved values and counted once
-/// on `work`. If the engine's masks were interrupted (ADR 0148), falls back to
-/// a static `engine_panicked` error with no caller-provided text so neither an
-/// unmasked value nor a secondary panic escapes.
-pub(crate) fn http_error_bytes(
-    error: &CallError,
-    form: Form,
-    masks: &Masks,
-    work: &CountedWork,
-) -> Vec<u8> {
-    work.count(Row::MessageEncodes);
-    let mut bytes = masks
-        .apply_json_line_if_live(failure_line(None, error, form), Scope::Returned)
-        .unwrap_or_else(|| {
-            let safe = CallError::new(
-                &goodfetch_protocol::connection::ENGINE_PANICKED,
-                "The engine stopped on a bug in Goodfetch",
-                &goodfetch_protocol::connection::EnginePanickedDetails {
-                    ended: PanicEnded::Engine,
-                    id: None,
-                    crash_report: None,
-                },
-            );
-            failure_line(None, &safe, form)
-        });
-    if bytes.ends_with(b"\n") {
-        bytes.pop();
-    }
-    bytes
-}
-
-/// Validates `hello` fields carried on HTTP headers through `handshake::answer`
-/// (ADRs 0027, 0030 and 0140), returning the protocol refusal error if rejected.
-pub(crate) async fn check_http_hello(
-    dispatch: &Dispatch,
-    events: &Events,
-    daemon: &dyn DaemonSide,
-    hello: &HelloParams,
-) -> Result<(), CallError> {
-    match handshake::answer(&dispatch.identity, events, hello, handshake::Role::Engine) {
-        Ok(_) => Ok(()),
-        Err(refusal) => {
-            let handover = if refusal.by_product_or_version() {
-                daemon.refusing().await
-            } else {
-                false
-            };
-            let error = refusal.into_error(handover);
-            record(HELLO, Some(error.code()));
-            Err(error)
-        }
-    }
-}
-
-/// Serves one `GET /v1/runs/<run>/datasets/<dataset>/records?from=<n>&to=<m>`
-/// request by dispatching `run.records` ONCE through `composition` with a
-/// direct [`RecordsCollector`] stream so each Record is encoded once straight
-/// into the HTTP response bytes (ADRs 0027 and 0140's E1/F2; spec #611, issue
-/// 1525).
-///
-/// # Cancel safety
-///
-/// Dropping the future leaves the call's task to `owner`, which stops it.
-pub(crate) async fn serve_http_records(
-    context: HttpContext,
-    request: HttpRecordsRequest,
-    owner: &TaskOwner,
-) -> HttpAnswer {
-    let form = request
-        .hello
-        .as_ref()
-        .and_then(|hello| hello.form)
-        .unwrap_or(Surface::HttpListener.form());
-    let metrics = context.dispatch.metrics.clone();
-    let masks = context.dispatch.masks.clone();
-    let work = context.dispatch.work().clone();
-    let serving = serve_http_records_inner(context, request, form, owner);
-    if let Ok(answer) = AssertUnwindSafe(serving).catch_unwind().await {
-        answer
-    } else {
-        metrics.panicked(PanicEnded::Connection);
-        tracing::error!(
-            owner = OwnerKind::Connection.as_str(),
-            crash_report = crash_report::take_written().as_deref(),
-            "the task that serves an HTTP Records request panicked"
-        );
-        HttpAnswer {
-            status: HttpStatus::InternalServerError,
-            body: Some(http_error_bytes(
-                &engine_panicked(&metrics),
-                form,
-                &masks,
-                &work,
-            )),
-        }
-    }
-}
-
-/// Fallback operation name checked against `foxhound_names::OPERATIONS` when
-/// no contribution registers an HTTP Records route operation, so a Collie
-/// engine answers `not_in_product` cleanly (ADR 0096).
-const FALLBACK_HTTP_RECORDS_OPERATION: &str = "run.records";
-
-#[derive(serde::Serialize)]
-struct RecordsQuery<'a> {
-    run_id: &'a goodfetch_protocol::run::RunId,
-    dataset: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    after: Option<u64>,
-    through: u64,
-}
-
-async fn resolve_http_records_setup(
-    context: &HttpContext,
-    hello: Option<&HelloParams>,
-    form: Form,
-) -> Result<(handshake::Accepted, Handler, &'static str), HttpAnswer> {
-    let accepted = match hello {
-        Some(hello) => {
-            match handshake::answer(
-                &context.dispatch.identity,
-                &context.events,
-                hello,
-                handshake::Role::Engine,
-            ) {
-                Ok(accepted) => {
-                    record(HELLO, None);
-                    Some(accepted)
-                }
-                Err(refusal) => {
-                    let handover = if refusal.by_product_or_version() {
-                        context.daemon.refusing().await
-                    } else {
-                        false
-                    };
-                    let error = refusal.into_error(handover);
-                    record(HELLO, Some(error.code()));
-                    return Err(HttpAnswer {
-                        status: HttpStatus::BadRequest,
-                        body: Some(http_error_bytes(
-                            &error,
-                            form,
-                            &context.dispatch.masks,
-                            context.dispatch.work(),
-                        )),
-                    });
-                }
-            }
-        }
-        None => None,
-    };
-
-    let operation = context
-        .dispatch
-        .http_records_operation
-        .unwrap_or(FALLBACK_HTTP_RECORDS_OPERATION);
-    let Some(handler) = context
-        .dispatch
-        .http_records_operation
-        .and_then(|name| context.dispatch.handlers.get(name).cloned())
-    else {
-        let error = if !context
-            .dispatch
-            .identity
-            .product
-            .contains(Product::Foxhound)
-            && foxhound_names::OPERATIONS.contains(&operation)
-        {
-            not_in_product(
-                &context.dispatch.identity,
-                Requested::Name(operation),
-                Product::Foxhound,
-                accepted.as_ref().is_some_and(|a| a.behind_gateway),
-            )
-        } else {
-            CallError::protocol(
-                ProtocolFailure::MethodNotFound,
-                format!("no Product carries the operation `{operation}`"),
-            )
-        };
-        record(operation, Some(error.code()));
-        return Err(HttpAnswer {
-            status: HttpStatus::BadRequest,
-            body: Some(http_error_bytes(
-                &error,
-                form,
-                &context.dispatch.masks,
-                context.dispatch.work(),
-            )),
-        });
-    };
-
-    let accepted = accepted.unwrap_or_else(|| {
-        let default_hello = HelloParams {
-            protocol_version: goodfetch_protocol::catalog::PROTOCOL_VERSION,
-            surface: Surface::HttpListener,
-            client_surface: None,
-            needs: Some(context.dispatch.identity.product),
-            product_version: context.dispatch.identity.product_version.clone(),
-            token: None,
-            form: Some(form),
-            log_level: None,
-            settings: Map::new(),
-            handlers: BTreeMap::new(),
-            keep_daemon_alive: false,
-        };
-        handshake::answer(
-            &context.dispatch.identity,
-            &context.events,
-            &default_hello,
-            handshake::Role::Engine,
-        )
-        .ok()
-        .expect("invariant: default HTTP listener hello matches this engine")
-    });
-    Ok((accepted, handler, operation))
-}
-
-fn finish_http_records_outcome(
-    context: &HttpContext,
-    operation: &'static str,
-    collector: RecordsCollector,
-    requested_to: Option<u64>,
-    form: Form,
-    span: tracing::Span,
-    outcome: Result<crate::composition::Answered, CallError>,
-) -> HttpAnswer {
-    match outcome {
-        Ok(_answered) => {
-            record(operation, None);
-            drop(span);
-            match collector.finish(requested_to) {
-                Ok(bytes) => {
-                    context.dispatch.work().count(Row::MessageEncodes);
-                    let masked = context
-                        .dispatch
-                        .masks
-                        .apply_json_line(bytes, Scope::Returned);
-                    HttpAnswer {
-                        status: HttpStatus::Ok,
-                        body: Some(masked),
-                    }
-                }
-                Err(detail) => {
-                    let error = CallError::protocol(ProtocolFailure::InternalError, detail);
-                    HttpAnswer {
-                        status: HttpStatus::InternalServerError,
-                        body: Some(http_error_bytes(
-                            &error,
-                            form,
-                            &context.dispatch.masks,
-                            context.dispatch.work(),
-                        )),
-                    }
-                }
-            }
-        }
-        Err(error) => {
-            record(operation, Some(error.code()));
-            trace::record_failure(&span, error.code(), error.wire_code());
-            drop(span);
-            let status = match error.code() {
-                "run_not_found" | "dataset_unknown" => HttpStatus::NotFound,
-                "engine_panicked" => HttpStatus::InternalServerError,
-                _ => HttpStatus::BadRequest,
-            };
-            HttpAnswer {
-                status,
-                body: Some(http_error_bytes(
-                    &error,
-                    form,
-                    &context.dispatch.masks,
-                    context.dispatch.work(),
-                )),
-            }
-        }
-    }
-}
-
-fn http_error_answer(
-    context: &HttpContext,
-    status: HttpStatus,
-    error: &CallError,
-    form: Form,
-) -> HttpAnswer {
-    HttpAnswer {
-        status,
-        body: Some(http_error_bytes(
-            error,
-            form,
-            &context.dispatch.masks,
-            context.dispatch.work(),
-        )),
-    }
-}
-
-async fn serve_http_records_inner(
-    context: HttpContext,
-    request: HttpRecordsRequest,
-    form: Form,
-    owner: &TaskOwner,
-) -> HttpAnswer {
-    let (accepted, handler, operation) =
-        match resolve_http_records_setup(&context, request.hello.as_ref(), form).await {
-            Ok(setup) => setup,
-            Err(answer) => return answer,
-        };
-
-    if let Some(error) = collie_recipe_operation_error(
-        &context.runs,
-        &context.dispatch.identity,
-        accepted.behind_gateway,
-        operation,
-        std::slice::from_ref(&request.run_id),
-    )
-    .await
-    {
-        record(operation, Some(error.code()));
-        return http_error_answer(&context, HttpStatus::BadRequest, &error, form);
-    }
-
-    let _opened_client = context.daemon.opened(accepted.surface, accepted.holding);
-    if let Some(error) = context.daemon.closing().error() {
-        record(operation, Some(error.code()));
-        return http_error_answer(&context, HttpStatus::ServiceUnavailable, &error, form);
-    }
-    let connection = http_connection_context(&context, &accepted, form).await;
-
-    let lookahead = request.from.saturating_add(MAX_RECORDS_PER_ANSWER);
-    let through = request.to.map_or(lookahead, |to| to.min(lookahead));
-    let after = (request.from > 1).then_some(request.from - 1);
-    let params_json = serde_json::to_string(&RecordsQuery {
-        run_id: &request.run_id,
-        dataset: &request.dataset,
-        after,
-        through,
-    })
-    .expect("invariant: RecordsQuery always encodes");
-
-    let collector = RecordsCollector::new(&request.dataset, request.from, MAX_RECORDS_PER_ANSWER);
-    let credits = Credits::new();
-    credits.grant(u32::try_from(MAX_RECORDS_PER_ANSWER + 1).unwrap_or(u32::MAX));
-    let id = RequestId::Number(1);
-    let notifier = CallNotifier::for_records(id.clone(), collector.clone());
-    let stream = CallStream::new(notifier, credits);
-    let token = owner.token().child_token();
-    let origin = CallOrigin::HttpRecords {
-        connection,
-        stream,
-        fallback_trace: request.fallback_trace.as_ref(),
-    };
-    let (watch, span) = match context
-        .dispatch
-        .start_call(&handler, &id, &token, Some(&params_json), origin)
-        .await
-    {
-        Ok(started) => (started.answer, started.span),
-        Err(error) => {
-            record(operation, Some(error.code()));
-            return HttpAnswer {
-                status: HttpStatus::BadRequest,
-                body: Some(http_error_bytes(
-                    &error,
-                    form,
-                    &context.dispatch.masks,
-                    context.dispatch.work(),
-                )),
-            };
-        }
-    };
-    let closing = context.daemon.closing().clone();
-    let outcome = tokio::select! {
-        biased;
-        outcome = watch => outcome,
-        () = token.cancelled() => Err(closing.error().unwrap_or_else(cancelled_by_client)),
-        () = closing.closed() => Err(closing.error().unwrap_or_else(cancelled_by_client)),
-    };
-    finish_http_records_outcome(
-        &context, operation, collector, request.to, form, span, outcome,
-    )
-}
-
-/// Serves one `POST /v1/rpc` request as a single-request Connection carriage
-/// (ADR 0027; ADR 0140's E1): checks `hello` through [`handshake::answer`],
-/// decodes the body once through `framing`, dispatches through `composition`,
-/// and encodes the answer once through `write_lines`.
-///
-/// # Cancel safety
-///
-/// Dropping the future leaves the call's task to `owner`, which stops it.
-pub(crate) async fn serve_http_request(
-    context: HttpContext,
-    request: HttpRequest,
-    owner: &TaskOwner,
-) -> HttpAnswer {
-    let form = request.hello.form.unwrap_or(Surface::HttpListener.form());
-    let metrics = context.dispatch.metrics.clone();
-    let masks = context.dispatch.masks.clone();
-    let work = context.dispatch.work().clone();
-    let serving = serve_http_inner(context, request, form, owner);
-    if let Ok(answer) = AssertUnwindSafe(serving).catch_unwind().await {
-        answer
-    } else {
-        metrics.panicked(PanicEnded::Connection);
-        tracing::error!(
-            owner = OwnerKind::Connection.as_str(),
-            crash_report = crash_report::take_written().as_deref(),
-            "the task that serves an HTTP RPC request panicked"
-        );
-        let error = engine_panicked(&metrics);
-        let body = if masks.is_interrupted() {
-            // `engine_panicked` carries only static text and the crash-report
-            // file name (never a Secret or panic payload), and `Masks` cannot
-            // be read after an interrupting panic (ADR 0148).
-            work.count(Row::MessageEncodes);
-            let mut bytes = failure_line(None, &error, form);
-            if bytes.ends_with(b"\n") {
-                bytes.pop();
-            }
-            bytes
-        } else {
-            http_error_bytes(&error, form, &masks, &work)
-        };
-        HttpAnswer {
-            status: HttpStatus::Ok,
-            body: Some(body),
-        }
-    }
-}
-
-async fn serve_http_inner(
-    context: HttpContext,
-    request: HttpRequest,
-    form: Form,
-    owner: &TaskOwner,
-) -> HttpAnswer {
-    let accepted = match handshake::answer(
-        &context.dispatch.identity,
-        &context.events,
-        &request.hello,
-        handshake::Role::Engine,
-    ) {
-        Ok(accepted) => accepted,
-        Err(refusal) => {
-            let handover = if refusal.by_product_or_version() {
-                context.daemon.refusing().await
-            } else {
-                false
-            };
-            let error = refusal.into_error(handover);
-            record(HELLO, Some(error.code()));
-            return http_error_answer(&context, HttpStatus::BadRequest, &error, form);
-        }
-    };
-    record(HELLO, None);
-    if request.body.iter().all(u8::is_ascii_whitespace) {
-        let error = CallError::protocol(ProtocolFailure::ParseError, "the request body is empty");
-        return http_error_answer(&context, HttpStatus::BadRequest, &error, form);
-    }
-    let opened_client = context.daemon.opened(accepted.surface, accepted.holding);
-    if let Some(error) = context.daemon.closing().error() {
-        return http_error_answer(&context, HttpStatus::ServiceUnavailable, &error, form);
-    }
-    let (reply_tx, reply_rx) = oneshot::channel();
-    let (outgoing, lines) = mpsc::channel(OUTGOING_LINES);
-    owner.spawn(write_lines(
-        Writing::Single(Some(reply_tx)),
-        lines,
-        context.dispatch.masks.clone(),
-        context.dispatch.work().clone(),
-    ));
-    let (completed, completions) = mpsc::channel(MAX_IN_FLIGHT);
-    let (panicked, telling) = (owner.panicked(), completed.clone());
-    owner.spawn(async move {
-        tokio::select! {
-            () = panicked => {
-                let _ = telling.send(Told::OwnTaskPanicked).await;
-            }
-            () = telling.closed() => {}
-        }
-    });
-    let connection = http_connection_context(&context, &accepted, form).await;
-    let opened_client = Some(opened_client);
-    let closing = Some(context.daemon.closing().clone());
-    let mut session = Session {
-        dispatch: context.dispatch,
-        owner,
-        outgoing,
-        completed,
-        completions,
-        own_task_panicked: false,
-        in_flight: BTreeMap::new(),
-        state: ConnectionState::Open,
-        connection,
-        requests: mpsc::channel(1).1,
-        pending: BTreeMap::new(),
-        opened_client,
-        access: Access::Daemon(context.daemon),
-        listener: Listener::HttpListener,
-        opening: None,
-        closing,
-        fallback_trace: request.fallback_trace,
-        single_request: true,
-        setup_only: false,
-        named_token: None,
-    };
-    let status = session.run_http_single(request.body).await;
-    session.cancel_in_flight();
-    drop(session);
-    owner.wait().await;
-    HttpAnswer {
-        status,
-        body: reply_rx.await.ok(),
-    }
-}
-
-async fn http_connection_context(
-    context: &HttpContext,
-    accepted: &handshake::Accepted,
-    form: Form,
-) -> Arc<ConnectionContext> {
-    let (client, _requests) = Client::new();
-    let carriage = if context.exposed || accepted.behind_gateway {
-        Carriage::Remote
-    } else {
-        Carriage::Local
-    };
-    let connection = Arc::new(ConnectionContext {
-        identity: Arc::clone(&context.dispatch.identity),
-        client: client.clone(),
-        surface: OnceLock::from(accepted.surface),
-        principal: OnceLock::from(Principal::of(carriage)),
-        form: OnceLock::from(form),
-        behind_gateway: OnceLock::from(accepted.behind_gateway),
-        settings: OnceLock::from(Map::new()),
-        registered: OnceLock::from(Map::new()),
-        sdk_handlers: OnceLock::from(BTreeMap::new()),
-        drivers: Arc::clone(&context.dispatch.drivers),
-        attempt_stagings: Arc::clone(&context.dispatch.attempt_stagings),
-        runs_of_calls: Arc::clone(&context.dispatch.runs_of_calls),
-        runs: context
-            .runs
-            .for_client(client)
-            .with_behind_gateway(accepted.behind_gateway),
-        events: context.events.clone(),
-        engine: context.engine.clone(),
-        daemon: Some(Arc::clone(&context.daemon)),
-        exposed: context.exposed,
-        browser_host: false,
-        log: ConnectionLog::none(),
-    });
-    if accepted.surface.runs_outlive_connection() {
-        connection.runs.outlive_connection().await;
-    }
-    connection
-}
-
-impl Session<'_> {
-    /// Decodes and dispatches one `POST /v1/rpc` body in an already-open
-    /// session, waiting until its single call (if any) finishes or the Daemon
-    /// closes.
-    async fn run_http_single(&mut self, body: Vec<u8>) -> HttpStatus {
-        let incoming = decode(body);
-        let message = Message::of(incoming);
-        let status = match &message {
-            Message::Unreadable(_) | Message::Hello(..) | Message::Reply { .. } => {
-                HttpStatus::BadRequest
-            }
-            Message::Notification(_) => HttpStatus::Accepted,
-            Message::Request(..) => HttpStatus::Ok,
-        };
-        let effect = match self.transition(message.event()) {
-            Ok(effect) => effect,
-            Err(refused) => {
-                let _ = self.refuse_transition(refused, message).await;
-                return status;
-            }
-        };
-        match (effect, message) {
-            (ConnectionEffect::Serve, Message::Request(id, call)) => {
-                let _ = self.request(id, &call).await;
-            }
-            (ConnectionEffect::Serve, Message::Notification(notification)) => {
-                self.notification(notification);
-            }
-            (ConnectionEffect::Serve, Message::Reply { id, .. }) => {
-                let failure = CallError::protocol(
-                    ProtocolFailure::InvalidRequest,
-                    "a JSON-RPC reply is not a request",
-                );
-                let _ = self
-                    .send(failure_line(Some(id), &failure, self.form()))
-                    .await;
-            }
-            (ConnectionEffect::Answer, Message::Unreadable(error)) => {
-                let failure = CallError::protocol(error.failure, error.detail);
-                let _ = self
-                    .send(failure_line(error.id, &failure, self.form()))
-                    .await;
-            }
-            _ => {}
-        }
-        let closing = self.closing.clone();
-        let closed = async {
-            match &closing {
-                Some(closing) => closing.closed().await,
-                None => std::future::pending().await,
-            }
-        };
-        tokio::pin!(closed);
-        while !self.in_flight.is_empty() && !self.own_task_panicked {
-            tokio::select! {
-                biased;
-                Some(told) = self.completions.recv() => self.told(told),
-                () = &mut closed => break,
-            }
-        }
-        status
-    }
 }
 
 #[cfg(test)]
@@ -4537,7 +3918,7 @@ mod tests {
                 .with_http_records_operation(&RECORDS)
                 .with_handler(handler.streaming()),
         );
-        let context = super::HttpContext {
+        let context = super::super::http::HttpContext {
             dispatch: test_dispatch(identity, &composition),
             runs: session.runs.clone(),
             events: session.events.clone(),
@@ -4545,7 +3926,7 @@ mod tests {
             exposed: false,
             engine: session.engine_ctx.clone(),
         };
-        let request = super::HttpRecordsRequest {
+        let request = super::super::http::HttpRecordsRequest {
             hello: None,
             run_id: super::RunId::parse("dispatch").unwrap(),
             dataset: "prices".into(),
@@ -4554,9 +3935,9 @@ mod tests {
             fallback_trace: None,
         };
         let owner = TaskOwner::root(BlockingPolicy::Inline);
-        let answer = super::serve_http_records(context, request, &owner).await;
+        let answer = super::super::http::serve_http_records(context, request, &owner).await;
         owner.stop().await;
-        assert_eq!(answer.status, super::HttpStatus::Ok);
+        assert_eq!(answer.status, super::super::http::HttpStatus::Ok);
         let body: Value = serde_json::from_slice(&answer.body.unwrap()).unwrap();
         body["records"][0].clone()
     }
@@ -4915,8 +4296,8 @@ mod tests {
     fn stopping_http_context(
         dispatch: Arc<Dispatch>,
         session: &SessionParts,
-    ) -> super::HttpContext {
-        super::HttpContext {
+    ) -> super::super::http::HttpContext {
+        super::super::http::HttpContext {
             dispatch,
             runs: session.runs.clone(),
             events: session.events.clone(),
@@ -4999,7 +4380,7 @@ mod tests {
             let session = start_session_parts(&env, &identity).await;
             let dispatch = test_dispatch(identity.clone(), &composition);
 
-            let rpc_request = super::HttpRequest {
+            let rpc_request = super::super::http::HttpRequest {
                 hello: goodfetch_protocol::connection::HelloParams {
                     protocol_version: goodfetch_protocol::catalog::PROTOCOL_VERSION,
                     surface: Surface::HttpListener,
@@ -5022,15 +4403,15 @@ mod tests {
                 fallback_trace: None,
             };
             let owner = TaskOwner::root(BlockingPolicy::Inline);
-            let rpc_answer = super::serve_http_request(
+            let rpc_answer = super::super::http::serve_http_request(
                 stopping_http_context(Arc::clone(&dispatch), &session),
                 rpc_request,
                 &owner,
             )
             .await;
-            let records_answer = super::serve_http_records(
+            let records_answer = super::super::http::serve_http_records(
                 stopping_http_context(dispatch, &session),
-                super::HttpRecordsRequest {
+                super::super::http::HttpRecordsRequest {
                     hello: None,
                     run_id: super::RunId::parse("stopping-run").unwrap(),
                     dataset: "prices".into(),
@@ -5059,8 +4440,11 @@ mod tests {
 
         assert!(!rpc_executed.load(crate::sync::Ordering::SeqCst));
         assert!(!records_executed.load(crate::sync::Ordering::SeqCst));
-        let assert_rejected = |answer: super::HttpAnswer| {
-            assert_eq!(answer.status, super::HttpStatus::ServiceUnavailable);
+        let assert_rejected = |answer: super::super::http::HttpAnswer| {
+            assert_eq!(
+                answer.status,
+                super::super::http::HttpStatus::ServiceUnavailable
+            );
             let body: Value = serde_json::from_slice(&answer.body.unwrap()).unwrap();
             assert_eq!(
                 body["error"]["data"]["code"],

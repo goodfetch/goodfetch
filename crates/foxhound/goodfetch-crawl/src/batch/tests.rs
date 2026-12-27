@@ -976,3 +976,62 @@ fn record_missing_outcomes_skips_already_delivered_correlated_positions() {
     assert_eq!(rows[1].position, InputPosition(1));
     assert!(!rows[1].attempt_superseded);
 }
+
+#[test]
+fn batch_retry_reports_interrupted_before_returning_zero() {
+    let env = TestEnv::new();
+    let run_id = "batch-interrupted-zero";
+
+    crawl(
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let started = client
+                .call(
+                    "batch.start",
+                    json!({
+                        "run_id": run_id,
+                        "inputs": [{ "url": "invalid" }],
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            assert!(started.get("error").is_none(), "{started}");
+            let finished = client
+                .call("run.finish", json!({ "run_id": run_id }), &mut |_| {
+                    Reply::Silent
+                })
+                .await;
+            assert!(finished.get("error").is_none(), "{finished}");
+        },
+    );
+
+    let db = run_folder(&env, run_id).join("run.sqlite");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test mutates persisted run lifecycle to simulate an interrupted batch Run"
+    )]
+    let conn = Connection::open(&db).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test updates persisted run lifecycle directly on its fixture database"
+    )]
+    conn.execute("UPDATE run SET lifecycle = 'running'", [])
+        .unwrap();
+    drop(conn);
+
+    let reply = crawl(
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            client
+                .call("batch.retry", json!({ "run_id": run_id }), &mut |_| {
+                    Reply::Silent
+                })
+                .await
+        },
+    );
+    assert_eq!(
+        reply["error"]["data"]["code"],
+        json!("run_interrupted"),
+        "{reply}"
+    );
+}

@@ -7,10 +7,6 @@
 //! (spec #564), which it sends nowhere. It starts nothing, downloads
 //! nothing and exits `0` whatever it finds; its `--json` output is
 //! `goodfetch-protocol`'s `DoctorReport`.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the CLI checks the machine's files before and outside any async worker (ADR 0060)"
-)]
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -122,6 +118,10 @@ fn fix_of(error: &ErrorObject, otherwise: String) -> String {
 
 /// Whether Goodfetch home at `root` can be written, and its settings read:
 /// `unreadable` is why they cannot be.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "checks Goodfetch home writability synchronously on the CLI thread during `doctor` outside any async worker (ADR 0060)"
+)]
 fn home(root: &Path, unreadable: Option<&ErrorObject>) -> DoctorFinding {
     let writable = std::fs::create_dir_all(root).is_ok()
         && tempfile::Builder::new()

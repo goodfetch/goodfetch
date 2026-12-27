@@ -28,12 +28,15 @@ export { limitList } from "./limits.ts";
 export {
   FileSaving,
   FolderSaving,
+  decodeBase64Chunk,
   saveFile,
   saveFolder,
   writeFileWhole,
   type FileWriteOptions,
   type Saved,
 } from "./file-saving.ts";
+export type { RunCopyConnection } from "./handle.ts";
+export { streamChunks } from "./run-copies.ts";
 export type { Transport } from "./rpc.ts";
 export { holdInRealm } from "./realm.ts";
 export {
@@ -45,7 +48,7 @@ export {
   type NonJSON,
 } from "./json.ts";
 export { parse, type SchemaIssue, wireSchema } from "./schema.ts";
-export { thrownException } from "./thrown.ts";
+export { thrownException, thrownStack } from "./thrown.ts";
 export { alsoInNamespace } from "./raw-call.ts";
 export { type EntryMarkers, warnDeprecated, warnEntry, warnExperimental } from "./markers.ts";
 export { attemptStoreOf, ensureRunOpen, pageOf, responseOf, type RunHost } from "./run.ts";

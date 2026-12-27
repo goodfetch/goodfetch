@@ -272,6 +272,40 @@ fn word_doc_rejects_encrypted_empty_cfb_rho_fat_cycle_and_piece_amplification() 
         } if detail.contains("cycle")
     ));
 
+    // 3b. Adversarial `.doc` CFB with cyclic directory tree (`root.right_sibling -> 0`).
+    let mut dir_cycle_doc = build_synthetic_doc(0x0200, b"hello\r", "", &[], None);
+    let sector_shift = u16::from_le_bytes([dir_cycle_doc[30], dir_cycle_doc[31]]);
+    let sector_size = 1usize << usize::from(sector_shift);
+    let first_dir_sector = u32::from_le_bytes([
+        dir_cycle_doc[48],
+        dir_cycle_doc[49],
+        dir_cycle_doc[50],
+        dir_cycle_doc[51],
+    ]) as usize;
+    let dir_offset = (first_dir_sector + 1) * sector_size;
+    dir_cycle_doc[dir_offset + 72..dir_offset + 76].copy_from_slice(&0u32.to_le_bytes());
+
+    let err = parse_word_document(
+        &dir_cycle_doc,
+        WordFormat::Doc,
+        ExpansionLimits::default(),
+        None,
+        None,
+        &default_work(),
+    )
+    .expect_err("cyclic directory tree in .doc CFB must be rejected before opening");
+    assert!(
+        matches!(
+            &err,
+            ConvertError::Invalid {
+                reason: ConvertInvalidReason::UnreadableDocument,
+                detail,
+                ..
+            } if detail.contains("cycle")
+        ),
+        "expected UnreadableDocument cycle error, got: {err:?}"
+    );
+
     // 4. Piece-table amplification bomb: 200 pieces aliasing the same 512-byte text slice
     let mut word_doc = vec![0u8; 1024];
     word_doc[0..2].copy_from_slice(&0xA5ECu16.to_le_bytes());

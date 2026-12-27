@@ -14,8 +14,8 @@ use goodfetch_protocol::jsonrpc::ProtocolFailure;
 
 use crate::audit::{AuditError, AuditLog};
 use crate::call_error::CallError;
+use crate::call_error::format_refusal;
 use crate::composition::{CallContext, Handler};
-use crate::run::format_refusal;
 
 /// The `audit.*` handlers.
 pub(crate) fn handlers() -> [Handler; 2] {

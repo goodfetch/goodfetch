@@ -133,8 +133,8 @@ path = "crates/foxhound/goodfetch-sink/src/report.rs"
 how = "masked: `sink_state` holds only Sink name, status enum, guarantee class and integer counts; `sink_notifications` holds only Sink name, event kind and reason masked through `Masks` at `Scope::Kept`"
 
 [[writer]]
-path = "crates/foxhound/goodfetch-sink/src/sink_process.rs"
-how = "holds no value: `open_regular_nofollow` opens binaries read-only (`O_NOFOLLOW`), `write_atomic_file` writes only verified first-party Sink process binaries (`0o700`) and their SHA-256 `current.digest` marker (`0o600`); child stderr lines are bounded to 64 KiB and masked through `Masks` at `Scope::Kept` before logging"
+path = "crates/foxhound/goodfetch-sink/src/sink_process/cache/fs_ops.rs"
+how = "holds no value: `open_regular_nofollow` opens binaries read-only (`O_NOFOLLOW`), `write_atomic_file` writes only verified first-party Sink process binaries (`0o700`) and their SHA-256 `current.digest` marker (`0o600`), and `sync_folder` syncs their parent cache directory"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-sink/src/sqlite.rs"
@@ -261,10 +261,6 @@ path = "crates/goodfetch-engine/src/checkpoint.rs"
 how = "masked: a copy of the run file, whose texts were masked as `Scope::Kept` when written"
 
 [[writer]]
-path = "crates/goodfetch-engine/src/checkpoint_storage.rs"
-how = "masked: `write_atomic` writes downloaded Checkpoint SQLite bytes via `durable::replace`; every Checkpoint's text columns were masked at `Scope::Kept` when the Run wrote them"
-
-[[writer]]
 path = "crates/goodfetch-engine/src/crash_report.rs"
 how = "masked: OpenOptions::create_new and write_all write one report masked as `Scope::Kept` (or withheld when masks are interrupted)"
 
@@ -323,10 +319,6 @@ how = "holds no value: `persist` writes the signed Plugin index bundle and last-
 [[writer]]
 path = "crates/goodfetch-engine/src/plugin_lockfile.rs"
 how = "holds no value: `save` and `replace` write the Plugin lockfile pins (names, origins, digests) via `durable::replace`, never a Run's value"
-
-[[writer]]
-path = "crates/goodfetch-engine/src/plugin_setup.rs"
-how = "holds no value: `write_atomic` writes verified first-party Plugin release artifacts via `NamedTempFile::new_in`, never a Run's value"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/politeness.rs"
@@ -425,10 +417,6 @@ path = "crates/goodfetch-engine/src/transport.rs"
 how = "masked: the Attached engine's stdout carries only the lines `rpc` masked"
 
 [[writer]]
-path = "crates/goodfetch-engine/src/upgrade.rs"
-how = "masked: `copy` copies existing per-major data files into the new major's folder via `fs::copy`; every copied run file or store was masked when originally written"
-
-[[writer]]
 path = "crates/goodfetch-extractor/src/mail/msg.rs"
 how = "holds no value: `cfb::OpenOptions::new()` opens an in-memory `Cursor::new(bytes)` read-only with `max_buffer_size` to parse Outlook `.msg` bytes, never opening or writing any file on disk"
 
@@ -443,10 +431,6 @@ how = "holds no value: `cfb::OpenOptions::new()` opens an in-memory `Cursor::new
 [[writer]]
 path = "crates/goodfetch-notification/src/ledger.rs"
 how = "holds no value: each delivery's event ID, channel name, state, attempt, run epoch, next time and failure name (a code, never the party's text)"
-
-[[writer]]
-path = "crates/goodfetch-page/src/clean_up_versions.rs"
-how = "holds no value: downloaded Clean-up rules"
 
 [[writer]]
 path = "crates/goodfetch-page/src/cdp/launch.rs"

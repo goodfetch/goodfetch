@@ -28,10 +28,10 @@ use serde_json::json;
 
 mod ahead;
 
+use goodfetch_engine::durable::create_and_replace as replace;
+
 use super::upstream::Fetches;
-use super::{
-    KEPT_VERSIONS, Kept, Sources, Unobtained, Version, Versions, manifest_file, now_of, replace,
-};
+use super::{KEPT_VERSIONS, Kept, Sources, Unobtained, Version, Versions, manifest_file, now_of};
 
 /// Covers: story:5-97
 #[test]

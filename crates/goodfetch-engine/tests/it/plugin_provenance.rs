@@ -284,18 +284,17 @@ async fn run_add_checked(
         trust,
     };
     let now = Timestamp::from_second(1_764_200_000).unwrap();
-    plugin_add::add_checked(
-        raw_reference,
-        &provenance,
-        &fetching,
-        &blocking,
-        &plugin_store,
+    let env = plugin_add::InstallEnv {
+        provenance: &provenance,
+        fetching: &fetching,
+        blocking: &blocking,
+        store: &plugin_store,
         lockfile,
-        &cache,
-        &catalog,
+        cache: &cache,
+        catalog: &catalog,
         now,
-    )
-    .await
+    };
+    plugin_add::add_checked(raw_reference, &env).await
 }
 
 /// Add a fixture whose exact digest the test Operator policy allows.

@@ -7,6 +7,7 @@
 //! guessing (ADR 0119).
 
 pub(crate) mod cfb;
+pub(crate) mod zip_xml;
 
 use std::io::Read;
 use std::ops::{Deref, DerefMut};

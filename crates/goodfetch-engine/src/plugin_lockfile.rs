@@ -14,8 +14,8 @@ use goodfetch_protocol::settings::ProjectSettings;
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
 
 use crate::call_error::CallError;
+use crate::call_error::format_refusal;
 use crate::durable;
-use crate::run::format_refusal;
 use crate::settings::json_of_table;
 
 /// Project configuration takes precedence over user configuration.

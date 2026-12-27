@@ -33,14 +33,14 @@ const FORMAT_TABLE: &str = "CREATE TABLE IF NOT EXISTS format (name TEXT NOT NUL
 
 /// A store's SQLite file: its path, and the VFS it opens through.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct File<'a> {
+pub struct File<'a> {
     path: &'a Path,
     vfs: Option<&'a str>,
 }
 
 /// What a connection may do to its file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Access {
+pub enum Access {
     /// Read it, taking no write lock.
     ReadOnly,
     /// Read and write it, as it already is.
@@ -51,7 +51,7 @@ pub(crate) enum Access {
 
 /// Whether [`File::open`] makes the file's folder first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Folder {
+pub enum Folder {
     /// Made with its parents when it is not there.
     Make,
     /// Left as it is: its caller made it, or the VFS keeps no folders.
@@ -60,7 +60,7 @@ pub(crate) enum Folder {
 
 /// How long an opening waits while another connection holds the file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Wait {
+pub enum Wait {
     /// Every statement of the connection waits up to this, its switch to
     /// WAL among them.
     Busy(Duration),
@@ -71,7 +71,7 @@ pub(crate) enum Wait {
 
 /// A connection's `synchronous` level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Synchronous {
+pub enum Synchronous {
     /// Nothing synced.
     Off,
     /// In WAL mode, a commit survives a process crash, and an OS crash or a
@@ -83,7 +83,8 @@ pub(crate) enum Synchronous {
 
 impl Synchronous {
     /// The pragma's value.
-    pub(crate) fn pragma(self) -> &'static str {
+    #[must_use]
+    pub fn pragma(self) -> &'static str {
         match self {
             Self::Off => "OFF",
             Self::Normal => "NORMAL",
@@ -95,7 +96,7 @@ impl Synchronous {
 /// Which syncs macOS's `F_FULLFSYNC` backs, which reach the disk's own
 /// cache's contents too: elsewhere a sync is one already.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FullFsync {
+pub enum FullFsync {
     /// None.
     Off,
     /// Its commits' (`fullfsync`).
@@ -107,7 +108,7 @@ pub(crate) enum FullFsync {
 
 /// What a connection does with the write-ahead log as it closes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WalOnClose {
+pub enum WalOnClose {
     /// SQLite's default: the file's last connection copies it into the file,
     /// which syncs both.
     Checkpointed,
@@ -119,23 +120,23 @@ pub(crate) enum WalOnClose {
 /// it opens one: a store's own, or a Run's Durability level for its run
 /// file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Durability {
+pub struct Durability {
     /// The level of its commits.
-    pub(crate) synchronous: Synchronous,
+    pub synchronous: Synchronous,
     /// The level of the commit [`File::open`] creates the store's tables in:
     /// unsynced where the first commit that matters syncs them, with the
     /// WAL's header (#2117).
-    pub(crate) opening: Synchronous,
+    pub opening: Synchronous,
     /// Which of its syncs `F_FULLFSYNC` backs on macOS.
-    pub(crate) full_fsync: FullFsync,
+    pub full_fsync: FullFsync,
     /// What it does with the WAL as it closes.
-    pub(crate) wal_on_close: WalOnClose,
+    pub wal_on_close: WalOnClose,
 }
 
 impl Durability {
     /// A synced per-user store's: each commit synced, through `F_FULLFSYNC`
     /// on macOS, and its WAL left as it is when a connection closes (#2110).
-    pub(crate) const SYNCED: Self = Self {
+    pub const SYNCED: Self = Self {
         synchronous: Synchronous::Full,
         opening: Synchronous::Full,
         full_fsync: FullFsync::Commits,
@@ -148,7 +149,7 @@ impl Durability {
     /// # Errors
     ///
     /// SQLite's error.
-    pub(crate) fn apply(self, connection: &Connection) -> rusqlite::Result<()> {
+    pub fn apply(self, connection: &Connection) -> rusqlite::Result<()> {
         connection.pragma_update(None, "synchronous", self.synchronous.pragma())?;
         if cfg!(target_os = "macos") {
             if self.full_fsync != FullFsync::Off {
@@ -168,18 +169,18 @@ impl Durability {
 /// Where a store counts its connections' work (ADR 0140): beneath every
 /// owner, so a commit beside its own calls' counts too.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Counting<'a> {
+pub struct Counting<'a> {
     /// The counted work.
-    pub(crate) work: &'a CountedWork,
+    pub work: &'a CountedWork,
     /// The row each connection opened counts on, if any.
-    pub(crate) opens: Option<Row>,
+    pub opens: Option<Row>,
     /// The row each commit counts on.
-    pub(crate) transactions: Row,
+    pub transactions: Row,
     /// Whether a new file's switch to WAL, which commits its first page,
     /// counts among its commits, as each store's counter was first measured
     /// (#1881): the Audit log's, the Usage ledger's and the Politeness
     /// file's do, the run file's does not.
-    pub(crate) counts_switch: bool,
+    pub counts_switch: bool,
 }
 
 impl Counting<'_> {
@@ -188,7 +189,7 @@ impl Counting<'_> {
     /// # Errors
     ///
     /// SQLite's error.
-    pub(crate) fn count_commits(&self, connection: &Connection) -> rusqlite::Result<()> {
+    pub fn count_commits(&self, connection: &Connection) -> rusqlite::Result<()> {
         let work = self.work.clone();
         let row = self.transactions;
         connection.commit_hook(Some(move || {
@@ -200,12 +201,12 @@ impl Counting<'_> {
 
 /// A store's format and the statements that create its tables.
 #[derive(Clone, Copy)]
-pub(crate) struct Schema<'a> {
+pub struct Schema<'a> {
     /// Its format, whose name and version the `format` table holds.
-    pub(crate) format: &'static Format,
+    pub format: &'static Format,
     /// The statements run after the `format` table is created, in order:
     /// the store's own tables, then each contribution's.
-    pub(crate) statements: &'a [&'a [&'a str]],
+    pub statements: &'a [&'a [&'a str]],
 }
 
 impl Schema<'_> {
@@ -249,26 +250,26 @@ impl Schema<'_> {
 
 /// How [`File::open`] opens a store's file.
 #[derive(Clone, Copy)]
-pub(crate) struct Opening<'a> {
+pub struct Opening<'a> {
     /// Whether it makes the file's folder first.
-    pub(crate) folder: Folder,
+    pub folder: Folder,
     /// [`Access::Create`], or [`Access::ReadWrite`] for a file that must be
     /// there already.
-    pub(crate) access: Access,
+    pub access: Access,
     /// How long it waits while another connection holds the file.
-    pub(crate) wait: Wait,
+    pub wait: Wait,
     /// How its commits reach the disk.
-    pub(crate) durability: Durability,
+    pub durability: Durability,
     /// Where it counts its work, if anywhere.
-    pub(crate) counting: Option<Counting<'a>>,
+    pub counting: Option<Counting<'a>>,
     /// The tables it creates and the format it checks, for a store that
     /// keeps them in the `format` table; none for one that creates its own.
-    pub(crate) schema: Option<Schema<'a>>,
+    pub schema: Option<Schema<'a>>,
 }
 
 /// Why [`File::open`] did not open a store.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum OpenError {
+pub enum OpenError {
     /// Its folder could not be made.
     #[error(transparent)]
     Folder(std::io::Error),
@@ -285,18 +286,19 @@ pub(crate) enum OpenError {
 
 /// A store whose format version this engine cannot read (ADR 0030).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct FormatRefusal {
+pub struct FormatRefusal {
     /// The format's name.
-    pub(crate) format: &'static str,
+    pub format: &'static str,
     /// The file's version.
-    pub(crate) found: String,
+    pub found: String,
     /// What this engine makes of it.
-    pub(crate) compatibility: Compatibility,
+    pub compatibility: Compatibility,
 }
 
 impl<'a> File<'a> {
     /// The file at `path`, opened through the VFS `vfs`.
-    pub(crate) fn new(path: &'a Path, vfs: Option<&'a str>) -> Self {
+    #[must_use]
+    pub fn new(path: &'a Path, vfs: Option<&'a str>) -> Self {
         Self { path, vfs }
     }
 
@@ -306,7 +308,7 @@ impl<'a> File<'a> {
     ///
     /// SQLite's error, `CannotOpen` for a file not there without
     /// [`Access::Create`].
-    pub(crate) fn connect(&self, access: Access) -> rusqlite::Result<Connection> {
+    pub fn connect(&self, access: Access) -> rusqlite::Result<Connection> {
         let flags = OpenFlags::SQLITE_OPEN_NO_MUTEX
             | match access {
                 Access::ReadOnly => OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -333,7 +335,7 @@ impl<'a> File<'a> {
     /// # Errors
     ///
     /// SQLite's other errors.
-    pub(crate) fn connect_existing(&self, access: Access) -> rusqlite::Result<Option<Connection>> {
+    pub fn connect_existing(&self, access: Access) -> rusqlite::Result<Option<Connection>> {
         match self.connect(access) {
             Ok(connection) => Ok(Some(connection)),
             Err(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::CannotOpen) => {
@@ -353,7 +355,7 @@ impl<'a> File<'a> {
     /// `Folder` when its folder cannot be made, `Unopened` when SQLite
     /// cannot open it, `Sqlite` when it fails after, `Format` for a format
     /// version this engine cannot read.
-    pub(crate) fn open(&self, opening: &Opening<'_>) -> Result<Connection, OpenError> {
+    pub fn open(&self, opening: &Opening<'_>) -> Result<Connection, OpenError> {
         if opening.folder == Folder::Make
             && let Some(folder) = self.path.parent()
         {
@@ -421,7 +423,7 @@ fn set_synchronous(connection: &Connection, level: Synchronous) -> Result<(), Op
 /// # Errors
 ///
 /// The refusal.
-pub(crate) fn check_format(format: &'static Format, found: &str) -> Result<(), FormatRefusal> {
+pub fn check_format(format: &'static Format, found: &str) -> Result<(), FormatRefusal> {
     let refused = |compatibility| FormatRefusal {
         format: format.name,
         found: found.to_owned(),
@@ -440,7 +442,8 @@ pub(crate) fn check_format(format: &'static Format, found: &str) -> Result<(), F
 /// have rolled the whole transaction back (ADR 0122). A read that met an
 /// I/O error (EIO) counts: SQLite's Unix VFS reports it as
 /// `SQLITE_IOERR_CORRUPTFS`, which reaches its caller as `SQLITE_CORRUPT`.
-pub(crate) fn is_storage(error: &rusqlite::Error) -> bool {
+#[must_use]
+pub fn is_storage(error: &rusqlite::Error) -> bool {
     matches!(
         error.sqlite_error_code(),
         Some(
@@ -462,7 +465,7 @@ pub(crate) fn is_storage(error: &rusqlite::Error) -> bool {
 /// # Errors
 ///
 /// SQLite's error.
-pub(crate) fn no_checkpoint_on_close(connection: &Connection) -> rusqlite::Result<()> {
+pub fn no_checkpoint_on_close(connection: &Connection) -> rusqlite::Result<()> {
     connection
         .set_db_config(
             rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
@@ -475,7 +478,7 @@ pub(crate) fn no_checkpoint_on_close(connection: &Connection) -> rusqlite::Resul
 /// cache: a writer's transactions and savepoints prepare once per
 /// connection, not once per group, job or entry, as rusqlite's own
 /// transactions do (ADR 0138).
-pub(crate) fn run_cached(connection: &Connection, statement: &str) -> rusqlite::Result<()> {
+pub fn run_cached(connection: &Connection, statement: &str) -> rusqlite::Result<()> {
     connection.prepare_cached(statement)?.execute([]).map(drop)
 }
 
@@ -494,7 +497,7 @@ const COMMIT: &str = "COMMIT";
 /// # Errors
 ///
 /// `work`'s error, or SQLite's at the `BEGIN` or the `COMMIT`.
-pub(crate) fn immediate<T, E: From<rusqlite::Error>>(
+pub fn immediate<T, E: From<rusqlite::Error>>(
     connection: &Connection,
     work: impl FnOnce(&Connection) -> Result<T, E>,
 ) -> Result<T, E> {
@@ -509,10 +512,7 @@ pub(crate) fn immediate<T, E: From<rusqlite::Error>>(
 /// # Errors
 ///
 /// SQLite's, at a statement it cannot prepare.
-pub(crate) fn prepare_immediate(
-    connection: &Connection,
-    statements: &[&str],
-) -> rusqlite::Result<()> {
+pub fn prepare_immediate(connection: &Connection, statements: &[&str]) -> rusqlite::Result<()> {
     for statement in [BEGIN_IMMEDIATE, COMMIT].iter().chain(statements) {
         connection.prepare_cached(statement)?;
     }
@@ -525,7 +525,7 @@ pub(crate) fn prepare_immediate(
 /// # Errors
 ///
 /// As [`immediate`].
-pub(crate) fn deferred<T, E: From<rusqlite::Error>>(
+pub fn deferred<T, E: From<rusqlite::Error>>(
     connection: &Connection,
     work: impl FnOnce(&Connection) -> Result<T, E>,
 ) -> Result<T, E> {

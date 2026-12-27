@@ -5,10 +5,6 @@
 //! checked through [`PluginFetch::connect`] (the exact same endpoint/target
 //! allowlist and SSRF egress checks as `net.connect`). Each stream's bytes and
 //! duration are accounted once when the stream closes via [`StreamAccountant`].
-#![expect(
-    clippy::disallowed_types,
-    reason = "the `proxy_tcp` proxy accepts loopback TCP and Linux SCM_RIGHTS Unix streams behind the Plugin egress gate (ADRs 0033 and 0060)"
-)]
 
 use std::fmt;
 use std::io;
@@ -20,7 +16,6 @@ use futures_util::future::BoxFuture;
 use serde::Serialize;
 use subtle::ConstantTimeEq as _;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
-use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use url::{Origin, Url};
@@ -242,6 +237,10 @@ impl PluginProxy {
     /// # Errors
     ///
     /// When generating credentials or binding `127.0.0.1:0` fails.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "binds loopback TCP listener for the Plugin egress gate proxy (ADRs 0033 and 0060)"
+    )]
     pub async fn start_loopback(
         owner: &TaskOwner,
         plugin: impl Into<String>,
@@ -251,7 +250,7 @@ impl PluginProxy {
         open_targets: Option<OpenTargets>,
     ) -> io::Result<Self> {
         let credentials = ProxyCredentials::generate().map_err(io::Error::other)?;
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
         let local_addr = listener.local_addr()?;
         let stopping = owner.token().child_token();
         let open_targets = open_targets.unwrap_or_else(|| OpenTargets::new(owner.state_owner()));
@@ -302,6 +301,10 @@ impl PluginProxy {
     /// When generating credentials or creating the `AF_UNIX` control socket
     /// pair fails.
     #[cfg(target_os = "linux")]
+    #[expect(
+        clippy::disallowed_types,
+        reason = "creates Linux SCM_RIGHTS UnixStream socket pairs for the Plugin egress gate proxy (ADRs 0033 and 0060)"
+    )]
     pub fn start_linux_relay(
         owner: &TaskOwner,
         plugin: impl Into<String>,
@@ -812,12 +815,16 @@ async fn serve_plain_http<S>(
 
 /// Dials `(host, port)` through `shared.fetch` for an HTTP proxy request,
 /// observing refusals and writing `502` or `403` to `stream` on error.
+#[expect(
+    clippy::disallowed_types,
+    reason = "returns the upstream TcpStream dialed through PluginFetch::connect (ADRs 0033 and 0060)"
+)]
 async fn connect_http<S: AsyncWrite + Unpin>(
     shared: &Shared,
     stream: &mut S,
     host: &str,
     port: u16,
-) -> Option<TcpStream> {
+) -> Option<tokio::net::TcpStream> {
     let fetch_target = shared.open_targets.matching(host, port);
     match shared
         .fetch
@@ -842,12 +849,16 @@ async fn connect_http<S: AsyncWrite + Unpin>(
 
 /// Copies bytes bidirectionally between `client` and `upstream`, cancelling on
 /// `shared.stopping`, and records bytes and duration once when the stream ends.
+#[expect(
+    clippy::disallowed_types,
+    reason = "relays bytes to an upstream TcpStream opened by PluginFetch::connect (ADRs 0033 and 0060)"
+)]
 async fn relay_and_account<S>(
     shared: &Shared,
     host: &str,
     port: u16,
     mut client: S,
-    mut upstream: TcpStream,
+    mut upstream: tokio::net::TcpStream,
     initial_upstream: &[u8],
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send,

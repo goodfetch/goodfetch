@@ -2,6 +2,10 @@
 //! once, so a large command the engine writes and a large message the
 //! browser sends cross without either waiting on the other, and it ends at
 //! the Run's stop whatever it was writing.
+#![expect(
+    clippy::disallowed_types,
+    reason = "loopback test binds a local TcpListener"
+)]
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -21,9 +25,9 @@ use tokio_tungstenite::tungstenite::protocol::Role;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    CdpUrl, HttpReadError, basic_auth_from_url, bridge, build_ws_request,
-    check_discovered_ws_origin, dial, format_http_observed, http_get, is_supported_browser_product,
-    parse_endpoint, parse_version_json, read_http_response,
+    CdpUrl, HttpReadError, ProbeDeadline, ProbeOrigin, basic_auth_from_url, bridge,
+    build_ws_request, check_discovered_ws_origin, dial, format_http_observed, http_get,
+    is_supported_browser_product, parse_endpoint, parse_version_json, read_http_response,
 };
 
 /// Each side's message: past what either in-memory pipe buffers.
@@ -318,8 +322,15 @@ fn url_embedded_basic_auth_adds_authorization_header_unless_overridden() {
                 &[],
                 basic.as_ref(),
                 &clock,
-                (&deadline, started, deadline_at),
-                ("http://host:9222/", SettingsLayer::Run),
+                ProbeDeadline {
+                    deadline: &deadline,
+                    started,
+                    deadline_at,
+                },
+                ProbeOrigin {
+                    original_address: "http://host:9222/",
+                    layer: SettingsLayer::Run,
+                },
             ),
             server_task
         );
@@ -358,8 +369,15 @@ fn dial_tls_against_plain_tcp_listener_returns_tls_failed() {
                 "localhost",
                 Some(&trust),
                 &clock,
-                (&deadline, started, deadline_at),
-                ("https://localhost/", SettingsLayer::Run),
+                ProbeDeadline {
+                    deadline: &deadline,
+                    started,
+                    deadline_at,
+                },
+                ProbeOrigin {
+                    original_address: "https://localhost/",
+                    layer: SettingsLayer::Run,
+                },
             ),
             server
         );

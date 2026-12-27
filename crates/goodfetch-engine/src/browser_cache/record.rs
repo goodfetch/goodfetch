@@ -7,10 +7,6 @@
 //! because inodes and change times differ on each write while `entry.json`
 //! stays byte-identical for the Compatibility corpus. Deleted automatically
 //! when the entry folder is removed.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the digest record walks and writes cache files on the tasks module's blocking policy, never on an async worker"
-)]
 
 use std::fs;
 use std::io::{self, Write as _};
@@ -135,6 +131,10 @@ pub(super) fn digest_with_stats(root: &Path) -> io::Result<(Digest, Option<Vec<F
 
 /// Reads `digest-record.json` from `folder`, returning `None` if it is
 /// missing, unreadable, malformed, or of an unknown format version.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reads digest-record.json under the caller's blocking policy"
+)]
 pub(super) fn read(folder: &Path) -> Option<DigestRecord> {
     let bytes = fs::read(folder.join(DIGEST_RECORD)).ok()?;
     let record: DigestRecord = serde_json::from_slice(&bytes).ok()?;

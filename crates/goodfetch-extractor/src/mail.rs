@@ -8,7 +8,6 @@
 //! origin provenance, and explicit extraction/refusal outcomes while sharing
 //! one [`ExpansionBudget`] across nested parts and containers.
 
-mod cfb_preflight;
 mod eml;
 mod mbox;
 mod msg;

@@ -13,6 +13,12 @@ use goodfetch_protocol::egress::EgressRule;
 use goodfetch_protocol::foxhound::sink::WriteMode;
 use serde_json::Value;
 
+/// Builds the shared `rustls::ClientConfig` backed by the engine's `ring`
+/// provider and Mozilla `WebPKI` roots for TLS-capable Sinks (`postgres`, `ftp`).
+pub(crate) fn tls_client_config() -> std::io::Result<rustls::ClientConfig> {
+    goodfetch_engine::tls_provider::default_client_config(None)
+}
+
 /// Runs an asynchronous Sink operation on the current runtime from the
 /// driver's blocking thread. Each Sink keeps its own missing-runtime error.
 pub(crate) fn block_on_current<T, E>(

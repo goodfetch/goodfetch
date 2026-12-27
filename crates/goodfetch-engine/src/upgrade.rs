@@ -309,18 +309,10 @@ fn read(path: &Path) -> Result<Vec<u8>, UpgradeError> {
     std::fs::read(path).map_err(|error| io_error(path, &error))
 }
 
-/// Copies `file` to `target` through a temporary file beside it, never
-/// writing `file`.
+/// Copies `file` to `target` through a synced temporary file beside it,
+/// never writing `file`.
 fn copy(file: &Path, target: &Path) -> Result<(), UpgradeError> {
-    let folder = target
-        .parent()
-        .expect("invariant: a file in the new major's folder has a parent");
-    std::fs::create_dir_all(folder).map_err(|error| io_error(folder, &error))?;
-    let mut partial = target.as_os_str().to_owned();
-    partial.push(".upgrade-partial");
-    let partial = PathBuf::from(partial);
-    std::fs::copy(file, &partial).map_err(|error| io_error(&partial, &error))?;
-    std::fs::rename(&partial, target).map_err(|error| io_error(target, &error))
+    crate::durable::copy_atomic(file, target).map_err(|error| io_error(target, &error))
 }
 
 fn io_error(path: &Path, error: &io::Error) -> UpgradeError {

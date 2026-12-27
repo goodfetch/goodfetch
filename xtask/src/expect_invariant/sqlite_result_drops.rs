@@ -17,31 +17,18 @@
 //! visitor, macro-body fallback, and shrink-only ratchet all share one
 //! `Checker` state).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use syn::parse::Parser as _;
 use syn::visit::{self, Visit};
 
 use crate::check::Finding;
 use crate::rust_source::{
-    OutOfLineTestMods, UseAliases, expr_attributes, has_cfg_test, impl_item_attributes,
-    is_production_rust, item_attributes, trait_item_attributes,
+    UseAliases, expr_attributes, has_cfg_test, impl_item_attributes, item_attributes,
+    parse_production_files, skip_cfg_test_visit_methods, trait_item_attributes,
 };
-use crate::tree;
-
-/// Exact shrink-only ratchet for pre-existing `BUG-04` drops still on `main`:
-/// - `browser_host.rs` (2: `run_state.write` / `run.state.write` at L3112, L4010)
-/// - `sessions.rs` (3: `run.state.write` recovery-report upserts at L3569, L3664, L6593)
-///
-/// - Any *new* drop in a listed file (`actual > expected`) fails immediately.
-/// - Once a file's drops are fixed (`actual < expected`), this check emits
-///   `sqlite-result-drop-stale-exemption` so the entry must shrink or be removed.
-const KNOWN_IN_FLIGHT_BUG04: [(&str, usize); 2] = [
-    ("crates/goodfetch-page/src/browser_host.rs", 2),
-    ("crates/goodfetch-page/src/sessions.rs", 3),
-];
 
 const RUSQLITE_WRITE_METHODS: [&str; 8] = [
     "execute",
@@ -72,75 +59,10 @@ const RUN_STATE_CLOSURE_METHODS: [&str; 8] = [
 
 pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
     let mut findings = Vec::new();
-    if !root.join("crates").is_dir() {
-        return Ok(findings);
+    for (path, file) in parse_production_files(root, &["crates"], |_| true)? {
+        check_parsed_file(&path, &file, &mut findings);
     }
-
-    let mut parsed = Vec::new();
-    let mut out_of_line_tests = OutOfLineTestMods::default();
-
-    for path in tree::files(root, "crates")? {
-        if !is_production_rust(&path) {
-            continue;
-        }
-        let source =
-            std::fs::read_to_string(root.join(&path)).with_context(|| format!("reading {path}"))?;
-        let file = syn::parse_file(&source).with_context(|| format!("parsing {path}"))?;
-        out_of_line_tests.collect(&path, &file);
-        parsed.push((path, file));
-    }
-
-    let mut seen_ratchet_paths = BTreeSet::new();
-    for (path, file) in &parsed {
-        if out_of_line_tests.contains(path) {
-            continue;
-        }
-        let mut file_findings = Vec::new();
-        check_parsed_file(path, file, &mut file_findings);
-        if KNOWN_IN_FLIGHT_BUG04
-            .iter()
-            .any(|(entry_path, _)| *entry_path == path.as_str())
-        {
-            seen_ratchet_paths.insert(path.as_str());
-        }
-        apply_in_flight_ratchet(path, file_findings, &KNOWN_IN_FLIGHT_BUG04, &mut findings);
-    }
-
-    for (entry_path, expected) in KNOWN_IN_FLIGHT_BUG04 {
-        if !seen_ratchet_paths.contains(entry_path) {
-            findings.push(stale_exemption_finding(entry_path, expected, 0));
-        }
-    }
-
     Ok(findings)
-}
-
-fn apply_in_flight_ratchet(
-    path: &str,
-    file_findings: Vec<Finding>,
-    ratchet: &[(&str, usize)],
-    out: &mut Vec<Finding>,
-) {
-    let Some((_, expected)) = ratchet.iter().find(|(entry_path, _)| *entry_path == path) else {
-        out.extend(file_findings);
-        return;
-    };
-    let actual = file_findings.len();
-    match actual.cmp(expected) {
-        std::cmp::Ordering::Equal => {}
-        std::cmp::Ordering::Greater => out.extend(file_findings),
-        std::cmp::Ordering::Less => out.push(stale_exemption_finding(path, *expected, actual)),
-    }
-}
-
-fn stale_exemption_finding(path: &str, expected: usize, actual: usize) -> Finding {
-    Finding::new(
-        "sqlite-result-drop-stale-exemption",
-        path,
-        format!(
-            "in-flight BUG-04 ratchet expects {expected} drop(s) in `{path}` but found {actual}: lower or remove the entry in `KNOWN_IN_FLIGHT_BUG04`"
-        ),
-    )
 }
 
 fn check_parsed_file(path: &str, file: &syn::File, findings: &mut Vec<Finding>) {
@@ -175,54 +97,7 @@ fn scan_file_signals(file: &syn::File) -> FileSignals {
     impl<'ast> Visit<'ast> for SignalFinder {
         fn visit_attribute(&mut self, _: &'ast syn::Attribute) {}
 
-        fn visit_item(&mut self, item: &'ast syn::Item) {
-            if has_cfg_test(item_attributes(item)) {
-                return;
-            }
-            visit::visit_item(self, item);
-        }
-
-        fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
-            if has_cfg_test(impl_item_attributes(item)) {
-                return;
-            }
-            visit::visit_impl_item(self, item);
-        }
-
-        fn visit_trait_item(&mut self, item: &'ast syn::TraitItem) {
-            if has_cfg_test(trait_item_attributes(item)) {
-                return;
-            }
-            visit::visit_trait_item(self, item);
-        }
-
-        fn visit_local(&mut self, local: &'ast syn::Local) {
-            if has_cfg_test(&local.attrs) {
-                return;
-            }
-            visit::visit_local(self, local);
-        }
-
-        fn visit_stmt_macro(&mut self, mac: &'ast syn::StmtMacro) {
-            if has_cfg_test(&mac.attrs) {
-                return;
-            }
-            visit::visit_stmt_macro(self, mac);
-        }
-
-        fn visit_arm(&mut self, arm: &'ast syn::Arm) {
-            if has_cfg_test(&arm.attrs) {
-                return;
-            }
-            visit::visit_arm(self, arm);
-        }
-
-        fn visit_expr(&mut self, expr: &'ast syn::Expr) {
-            if has_cfg_test(expr_attributes(expr)) {
-                return;
-            }
-            visit::visit_expr(self, expr);
-        }
+        skip_cfg_test_visit_methods!(full);
 
         fn visit_use_path(&mut self, path: &'ast syn::UsePath) {
             if path.ident == "rusqlite" {
@@ -1206,10 +1081,14 @@ fn find_statement_end(trees: &[proc_macro2::TokenTree], start: usize) -> usize {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit tests create temporary fixture trees with blocking std::fs"
+)]
 mod tests {
     use anyhow::{Context as _, Result};
 
-    use super::{Finding, apply_in_flight_ratchet, check_parsed_file};
+    use super::{Finding, check_parsed_file};
 
     fn check_file(path: &str, source: &str, findings: &mut Vec<Finding>) -> Result<()> {
         let file = syn::parse_file(source).with_context(|| format!("parsing {path}"))?;
@@ -1452,23 +1331,32 @@ mod tests {
     }
 
     #[test]
-    fn ratchet_passes_at_exact_count_and_fails_on_growth_or_staleness() {
-        let path = "crates/example/src/forwarder.rs";
-        let ratchet = [(path, 2)];
-        let mk = |n| Finding::new("sqlite-result-drop", format!("{path}:{n}"), "drop");
-
-        let mut at_exact = Vec::new();
-        apply_in_flight_ratchet(path, vec![mk(1), mk(2)], &ratchet, &mut at_exact);
-        assert!(at_exact.is_empty());
-
-        let mut grew = Vec::new();
-        apply_in_flight_ratchet(path, vec![mk(1), mk(2), mk(3)], &ratchet, &mut grew);
-        assert_eq!(grew.len(), 3);
-
-        let mut stale = Vec::new();
-        apply_in_flight_ratchet(path, Vec::new(), &ratchet, &mut stale);
-        assert_eq!(stale.len(), 1);
-        assert_eq!(stale[0].kind, "sqlite-result-drop-stale-exemption");
+    fn zero_exemptions_flags_every_drop_in_formerly_exempted_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for rel in [
+            "crates/goodfetch-page/src/browser_host.rs",
+            "crates/goodfetch-page/src/sessions.rs",
+        ] {
+            let path = dir.path().join(rel);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(
+                &path,
+                r"
+                async fn drop_write(run: &BrowserRun) {
+                    let _ = run.state.write(|conn| Ok(())).await;
+                }
+                ",
+            )
+            .expect("write");
+        }
+        let findings = super::check(dir.path()).expect("check");
+        assert_eq!(
+            findings.len(),
+            2,
+            "unexpected findings: {:?}",
+            subjects(&findings)
+        );
+        assert!(findings.iter().all(|f| f.kind == "sqlite-result-drop"));
     }
 
     #[test]

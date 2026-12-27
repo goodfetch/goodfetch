@@ -90,7 +90,7 @@ use goodfetch_protocol::daemon::DRAIN_GRACE;
 use goodfetch_protocol::governor::HUGE_PAGES;
 use identity::{Refused, identity, refuse};
 use output::{ColourChoice, ColourFlag, Human};
-use settings_flags::SettingsFlags;
+pub use settings_flags::SettingsFlags;
 
 pub use crate::deploy_templates::{DeployFile, DeployTemplateError, DeployTemplates};
 pub use crate::plugin_suites::{EmbeddedPluginSuite, PluginSuiteLoadError, PluginSuites};

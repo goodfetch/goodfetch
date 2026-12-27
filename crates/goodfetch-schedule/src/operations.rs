@@ -280,7 +280,7 @@ fn settings_refusal(
     context: &CallContext,
 ) -> CallError {
     let named = context.engine().settings().files().named_in(error.clone());
-    goodfetch_engine::run::settings_error(&named, context)
+    goodfetch_engine::settings_error::settings_error(&named, context)
 }
 
 /// The error a call answers when the store fails it.
@@ -290,7 +290,11 @@ fn store_failed(error: &UserStoreError) -> CallError {
             found,
             compatibility,
             ..
-        } => goodfetch_engine::run::format_refusal(&store::SCHEDULE_STORE, found, *compatibility),
+        } => goodfetch_engine::call_error::format_refusal(
+            &store::SCHEDULE_STORE,
+            found,
+            *compatibility,
+        ),
         UserStoreError::Sqlite { .. } | UserStoreError::NotRunning { .. } => {
             CallError::protocol(ProtocolFailure::InternalError, error.to_string())
         }

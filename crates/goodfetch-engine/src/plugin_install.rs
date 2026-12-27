@@ -18,10 +18,6 @@
 //! carries as its [`DownloadFailure`]; a status it does not name becomes
 //! [`PullFailure::Unrecognized`], which keeps the answer's text and is
 //! logged at `warn`.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the bundle is unpacked and moved on the tasks module's blocking policy, never on an async worker"
-)]
 
 use std::fs;
 use std::io::{self, BufReader};
@@ -298,7 +294,15 @@ pub async fn stage(
     blocking
         .run(move || {
             let bundle = staging.path().join("bundle");
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "unpacks staged Plugin archive inside BlockingThreads::run"
+            )]
             fs::create_dir(&bundle).map_err(InstallError::Staging)?;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "opens staged Plugin archive inside BlockingThreads::run"
+            )]
             let file = fs::File::open(&archive).map_err(InstallError::Staging)?;
             plugin_bundle::unpack(BufReader::new(file), layer.compression, &bundle)
                 .map_err(InstallError::Bundle)?;

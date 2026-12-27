@@ -49,10 +49,9 @@ use std::sync::Arc;
 use bytes::Bytes;
 use goodfetch_engine::ledger::RunCharging;
 use goodfetch_engine::run_trace::RequestLog;
-use goodfetch_engine::secrets::secret_error;
 use goodfetch_engine::tls::{
-    ClientCertificateFailure, ClientCertificates, Decision, Examiner, IdentityFiles, Presented,
-    SharedTrust, Verdict,
+    ClientCertificateFailure, ClientCertificates, Examiner, IdentityFiles, Presented, SharedTrust,
+    Verdict,
 };
 use goodfetch_protocol::tls::CertificateFailure;
 use http_body_util::BodyExt as _;
@@ -61,12 +60,10 @@ use url::Url;
 
 use super::{
     AddressCheck, DECISIONS, Http1Origins, MarkConnects, OriginPoolState, PoolCheckout,
-    ResendAccounting, Resolver, TransportConfig, TransportUnavailable, is_keep_alive_http1,
-    protocol_name,
+    ResendAccounting, Resolver, SentHead, TransportConfig, TransportUnavailable,
+    apply_tls_decision, finish_sent_head, map_pool_failure,
 };
-use crate::driver::{
-    Body, CallFailure, Finishing, Hop, Reuse, Sending, Sent, Transport, TransportFailure,
-};
+use crate::driver::{Body, Finishing, Hop, Reuse, Sending, Sent, Transport, TransportFailure};
 use crate::http_profile::HttpProfile;
 
 /// `wreq`, the transport of HTTP-only `stealth` Sessions.
@@ -518,27 +515,11 @@ impl Wreq {
                 Err((failure, None)) => return Err(failure),
                 Err((_, Some(presented))) => presented,
             };
-            match self
+            let decision = self
                 .decision
                 .decide_presented(host, *presented, presenting.is_some())
-                .await
-            {
-                Decision::Again => {}
-                Decision::Changed(changed) => {
-                    return Err(TransportFailure::CertificateChanged(changed));
-                }
-                // A client certificate never goes to a host reached
-                // through its exception.
-                Decision::Excepted => {
-                    return Err(self
-                        .client_certificates
-                        .as_ref()
-                        .and_then(|certificates| certificates.refused(host))
-                        .map_or(TransportFailure::Tls, |refused| {
-                            TransportFailure::ClientCertificate(CallFailure(secret_error(&refused)))
-                        }));
-                }
-            }
+                .await;
+            apply_tls_decision(decision, host, self.client_certificates.as_ref())?;
         }
         Err(TransportFailure::Tls)
     }
@@ -597,69 +578,55 @@ impl Wreq {
                 .map(|origin| group.pool.checkout(Arc::clone(origin)));
             let response = request.send().await;
             let head = checkout.map(PoolCheckout::finish_head).unwrap_or_default();
-            let response = response.map_err(|error| match failure_of(&error, &hop.url) {
-                // Every connection a proxied transport opens goes to its
-                // proxy, so one that could not open is the proxy's, never
-                // the site's: a tunnel's says so itself, an `http:` hop's
-                // does not.
-                TransportFailure::ConnectionRefused | TransportFailure::ConnectionTimedOut
-                    if self.builder.proxy.is_some()
-                        && (error.is_connect() || error.is_proxy_connect()) =>
-                {
-                    undecided(TransportFailure::ProxyUnreachable)
-                }
-                TransportFailure::ConnectionClosed | TransportFailure::ConnectionReset
-                    if head.reused_idle && head.zero_response_bytes =>
-                {
-                    undecided(TransportFailure::ClosedAtReuse)
-                }
-                TransportFailure::Http11Required => {
-                    self.http1_origins.insert(&hop.url);
-                    undecided(TransportFailure::Http11Required)
-                }
-                // The custom verification refused the certificate, and
-                // left its verdict.
-                TransportFailure::CertificateInvalid(failure) => match self.verdicts.take(&host) {
-                    Some(Verdict::Rejected(failure)) => {
-                        undecided(TransportFailure::CertificateInvalid(failure))
+            let response = response.map_err(|error| {
+                let failure = map_pool_failure(
+                    failure_of(&error, &hop.url),
+                    self.builder.proxy.is_some(),
+                    error.is_connect() || error.is_proxy_connect(),
+                    head,
+                    &self.http1_origins,
+                    &hop.url,
+                );
+                match failure {
+                    // The custom verification refused the certificate, and
+                    // left its verdict.
+                    TransportFailure::CertificateInvalid(failure) => {
+                        match self.verdicts.take(&host) {
+                            Some(Verdict::Rejected(failure)) => {
+                                undecided(TransportFailure::CertificateInvalid(failure))
+                            }
+                            Some(Verdict::Undecided(presented)) => (
+                                TransportFailure::CertificateInvalid(failure),
+                                Some(Box::new(presented)),
+                            ),
+                            Some(Verdict::Passes) | None => {
+                                undecided(TransportFailure::CertificateInvalid(failure))
+                            }
+                        }
                     }
-                    Some(Verdict::Undecided(presented)) => (
-                        TransportFailure::CertificateInvalid(failure),
-                        Some(Box::new(presented)),
-                    ),
-                    Some(Verdict::Passes) | None => {
-                        undecided(TransportFailure::CertificateInvalid(failure))
-                    }
-                },
-                failure => undecided(failure),
+                    other => undecided(other),
+                }
             })?;
-            let status = response.status().as_u16();
-            let version = response.version();
-            let protocol = protocol_name(version);
-            let headers = super::headers_from_map(response.headers());
-            // Only an HTTP/1.1 response on a positively proven idle reused
-            // connection qualifies for 408 resend (ADR 0118).
-            let reused = head.reused_idle && version == http::Version::HTTP_11;
-            let idle_on_finish = origin.and_then(|origin| {
-                is_keep_alive_http1(&hop.method, &hop.headers, status, version, &headers)
-                    .then(|| (group.pool.clone(), origin))
-            });
-            Ok(Sent {
-                status,
-                headers,
-                body: Box::new(WreqBody {
-                    response,
-                    url: hop.url.clone(),
-                    protocol,
-                    idle_on_finish,
-                }),
-                reused,
-                decoded: false,
-                certificate_exception: None,
-                custom_tls: false,
-                origin: None,
+            let sent_head = SentHead {
+                status: response.status().as_u16(),
+                version: response.version(),
+                headers: super::headers_from_map(response.headers()),
+                head,
                 forwarded: self.proxy().is_some() && hop.url.scheme() == "http",
-            })
+            };
+            Ok(finish_sent_head(
+                hop,
+                sent_head,
+                origin.map(|origin| (&group.pool, origin)),
+                |protocol, idle_on_finish| {
+                    Box::new(WreqBody {
+                        response,
+                        url: hop.url.clone(),
+                        protocol,
+                        idle_on_finish,
+                    })
+                },
+            ))
         }
     }
 }

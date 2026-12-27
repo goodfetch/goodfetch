@@ -8,6 +8,8 @@
 
 mod progress;
 
+pub(crate) use progress::Following;
+
 use std::future::{Future, IntoFuture};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;

@@ -51,7 +51,7 @@ profile_directory = []
 proxy = ["blocks", "browser_run", "egress_relay", "proxy_provider", "proxy_status", "sync"]
 proxy_provider = ["proxy_status", "sync"]
 proxy_status = []
-recovery = ["blocks", "browser_run", "cdp", "interception", "navigation_provenance", "noindex", "page_owner", "page_reads", "trace", "wall_state", "walls"]
+recovery = ["blocks", "browser_run", "cdp", "interception", "navigation_provenance", "noindex", "page_owner", "page_reads", "sync", "trace", "wall_state", "walls"]
 saved_identity = ["access_mode", "approvals", "cdp", "state_import"]
 sessions = ["access_mode", "approvals", "browser_fetch", "browser_run", "cdp", "consent", "consent_walls", "dialogs", "document_request", "egress_relay", "emulation", "errors", "fingerprint_method", "gesture_order", "hiding", "human_input", "init_scripts", "interception", "page_children", "page_events", "page_functions", "page_owner", "page_value", "pool", "profile_directory", "proxy", "recovery", "robots_txt", "saved_identity", "state_import", "sync", "trace", "wall_state"]
 state_import = []
@@ -69,7 +69,12 @@ walls = ["blocks", "browser_run", "cdp", "interception", "page_owner", "page_rea
 # benches and test harnesses can drive a fake browser end below `Page`
 # without adding test-only seams to production code.
 [crates]
+btls = ["bench_api", "egress_relay"]
+btls_sys = ["egress_relay"]
 goodfetch_cdp = ["cdp", "bench_api"]
+rcgen = ["bench_api", "egress_relay"]
+tokio_btls = ["bench_api", "egress_relay"]
+tokio_tungstenite = ["cdp", "lending"]
 
 # Which of `cdp`'s own modules may import which.
 [submodules.cdp]
@@ -163,7 +168,9 @@ deadlines = []
 head = []
 leg = []
 message = ["head"]
+outcomes = ["head", "serve"]
 serve = ["answers", "client_hello", "deadlines", "head", "message", "terminate"]
+tcp = ["leg", "serve"]
 terminate = ["application_settings", "authority", "client_hello", "cookies"]
 
 # Which of `proxy`'s own modules may import which.

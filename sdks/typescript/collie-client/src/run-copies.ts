@@ -4,8 +4,7 @@
 // file is whole. `saveAs(path)` writes the file on the program's machine whole
 // or not at all through a hidden temporary file, and `stream()` yields its
 // bytes in order.
-import { Buffer } from "node:buffer";
-import { saveFileOver } from "./file-saving.ts";
+import { chunkOf, saveFile } from "./file-saving.ts";
 import type { RunCopyConnection } from "./handle.ts";
 import {
   collieOperations,
@@ -48,13 +47,20 @@ export interface RunTraceStreamOptions {
   readonly signal?: AbortSignal | undefined;
 }
 
-/** One `$/chunk` notification's bytes, or none when the params are no chunk. */
-function chunkOf(params: unknown): Uint8Array | undefined {
-  if (typeof params !== "object" || params === null || !("data" in params)) {
-    return undefined;
-  }
-  const { data } = params;
-  return typeof data === "string" ? new Uint8Array(Buffer.from(data, "base64")) : undefined;
+/** Opens a credit-paced zero-copy `$/chunk` byte stream for `operation`. */
+export function streamChunks(
+  connection: RunCopyConnection,
+  operation: string,
+  params: Readonly<Record<string, unknown>>,
+  options: { readonly signal?: AbortSignal | undefined } = {},
+): Sequence<Uint8Array> {
+  return new Sequence({
+    open: (opened) => connection.stream(operation, params, opened),
+    itemOf: (method, notification) => (method === "$/chunk" ? chunkOf(notification) : undefined),
+    credits: CHUNK_CREDITS,
+    regrant: CHUNK_REGRANT,
+    signal: options.signal,
+  });
 }
 
 /**
@@ -111,7 +117,7 @@ export class Checkpoint {
    */
   async saveAs(path: string, options: CheckpointSaveOptions = {}): Promise<CheckpointSaved> {
     warnEntry(collieOperations, "checkpoint.save_as");
-    const raw = await saveFileOver<{ readonly written: boolean }>(
+    const raw = await saveFile<{ readonly written: boolean }>(
       this.#connection,
       "checkpoint.save_as",
       { run_id: this.runId, location: this.location },
@@ -138,15 +144,12 @@ export class Checkpoint {
    */
   stream(options: CheckpointStreamOptions = {}): Sequence<Uint8Array> {
     warnEntry(collieOperations, "checkpoint.stream");
-    const connection = this.#connection;
-    const params = { run_id: this.runId, location: this.location };
-    return new Sequence({
-      open: (opened) => connection.stream("checkpoint.stream", params, opened),
-      itemOf: (method, notification) => (method === "$/chunk" ? chunkOf(notification) : undefined),
-      credits: CHUNK_CREDITS,
-      regrant: CHUNK_REGRANT,
-      signal: options.signal,
-    });
+    return streamChunks(
+      this.#connection,
+      "checkpoint.stream",
+      { run_id: this.runId, location: this.location },
+      options,
+    );
   }
 }
 
@@ -194,7 +197,7 @@ export class RunTrace {
    */
   async saveAs(path: string, options: RunTraceSaveOptions = {}): Promise<TraceSaved> {
     warnEntry(collieOperations, "trace.save_as");
-    const raw = await saveFileOver<TraceSaved>(
+    const raw = await saveFile<TraceSaved>(
       this.#connection,
       "trace.save_as",
       { run_id: this.runId, location: this.location },
@@ -215,14 +218,11 @@ export class RunTrace {
    */
   stream(options: RunTraceStreamOptions = {}): Sequence<Uint8Array> {
     warnEntry(collieOperations, "trace.stream");
-    const connection = this.#connection;
-    const params = { run_id: this.runId, location: this.location };
-    return new Sequence({
-      open: (opened) => connection.stream("trace.stream", params, opened),
-      itemOf: (method, notification) => (method === "$/chunk" ? chunkOf(notification) : undefined),
-      credits: CHUNK_CREDITS,
-      regrant: CHUNK_REGRANT,
-      signal: options.signal,
-    });
+    return streamChunks(
+      this.#connection,
+      "trace.stream",
+      { run_id: this.runId, location: this.location },
+      options,
+    );
   }
 }

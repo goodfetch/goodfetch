@@ -31,6 +31,7 @@ use syn::{ImplItemFn, ItemFn, ItemImpl, ItemTrait, TraitItem, TraitItemFn, Visib
 use crate::check::Finding;
 use crate::rust_source::{
     OutOfLineTestMods, has_cfg_test, impl_item_attributes, is_production_rust, item_attributes,
+    skip_cfg_test_visit_methods, trait_item_attributes,
 };
 use crate::tree;
 
@@ -328,16 +329,6 @@ fn token_stream_has_scripted(tokens: proc_macro2::TokenStream) -> bool {
     false
 }
 
-fn trait_item_attributes(item: &TraitItem) -> &[syn::Attribute] {
-    match item {
-        TraitItem::Const(item) => &item.attrs,
-        TraitItem::Fn(item) => &item.attrs,
-        TraitItem::Type(item) => &item.attrs,
-        TraitItem::Macro(item) => &item.attrs,
-        _ => &[],
-    }
-}
-
 struct ForTestFinder {
     found: Vec<(String, usize)>,
 }
@@ -367,26 +358,7 @@ impl<'ast> Visit<'ast> for ForTestFinder {
         visit::visit_file(self, file);
     }
 
-    fn visit_item(&mut self, item: &'ast syn::Item) {
-        if has_cfg_test(item_attributes(item)) {
-            return;
-        }
-        visit::visit_item(self, item);
-    }
-
-    fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
-        if has_cfg_test(impl_item_attributes(item)) {
-            return;
-        }
-        visit::visit_impl_item(self, item);
-    }
-
-    fn visit_trait_item(&mut self, item: &'ast TraitItem) {
-        if has_cfg_test(trait_item_attributes(item)) {
-            return;
-        }
-        visit::visit_trait_item(self, item);
-    }
+    skip_cfg_test_visit_methods!(items);
 
     fn visit_item_trait(&mut self, item: &'ast ItemTrait) {
         if !matches!(item.vis, Visibility::Inherited) {

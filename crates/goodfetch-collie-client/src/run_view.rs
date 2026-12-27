@@ -5,10 +5,9 @@
 //! `get_bytes`, `keys`), and closing it frees only the view: the Run goes on.
 //! Python's `run_view.py` and TypeScript's `run-view.ts` are its twins.
 
-use std::future::IntoFuture as _;
 use std::path::Path;
 use std::pin::Pin;
-use std::task::{Context, Poll, ready};
+use std::task::{Context, Poll};
 
 use goodfetch_protocol::key_value_store::{
     KEY_VALUE_STORE_GET, KEY_VALUE_STORE_GET_BYTES, KEY_VALUE_STORE_KEYS, KeyValueStoreBytesValue,
@@ -17,7 +16,7 @@ use goodfetch_protocol::key_value_store::{
 };
 use goodfetch_protocol::run::{
     RECORDING_SAVE_AS, RUN_PROGRESS_READ, RUN_REPORT, RUN_STOP, RecordingSaveAsParams,
-    RecordingSaved, RunId, RunParams, RunProgress, RunProgressParams, RunReport, RunStopParams,
+    RecordingSaved, RunId, RunParams, RunProgress, RunReport, RunStopParams,
 };
 use goodfetch_protocol::run_trace::{RUN_TRACE, RunTraceResult};
 use goodfetch_protocol::schema_validator::{SCHEMA_VALIDATOR_FAILED, SchemaValidatorFailedDetails};
@@ -26,14 +25,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::answer::Answer;
-use crate::call::{Call, Reply};
+use crate::call::Call;
 use crate::connection::{BlockingRuntime, ClientConnection, Core, SaveFile};
 use crate::error::Error;
 use crate::event_stream::EventStream;
 use crate::markers::warn_operation;
+use crate::run::Following;
 use crate::run_copies::RunTrace;
 use crate::schema::{self, Schema, SchemaError, ValidateError};
-use crate::sync::Mutex;
 
 /// The notification carrying one key from `key_value_store.keys`.
 pub(crate) const KEY_NOTIFICATION: &str = "$/key";
@@ -80,21 +79,6 @@ impl StoredBytes {
     }
 }
 
-impl Core {
-    fn view_call<T, P>(&self, method: &'static str, params: P) -> Call<T, P>
-    where
-        T: DeserializeOwned + Send + 'static,
-        P: Serialize + Send + 'static,
-    {
-        let params = if self.is_closed() {
-            Err(Error::closed())
-        } else {
-            Ok(params)
-        };
-        Call::new(self.sender(), self.redirect_slot(), method, params)
-    }
-}
-
 /// A Run named by its Run ID, opened as a view: one another program
 /// started, such as a detached Run. It takes no writer role.
 #[derive(Debug, Clone)]
@@ -129,13 +113,7 @@ impl RunView {
     /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn progress(&self) -> EventStream<Answer<RunProgress>> {
         warn_operation(RUN_PROGRESS_READ.name);
-        EventStream::from_items(ViewProgress {
-            core: self.core.clone(),
-            run_id: self.run_id.clone(),
-            after: None,
-            read: None,
-            ended: false,
-        })
+        EventStream::from_items(Following::for_view(self.core.clone(), self.run_id.clone()))
     }
 
     /// Reads a Run's report: at once for a Run that ended, and at its end for
@@ -256,46 +234,6 @@ impl RunView {
 
     /// Closes the view. Frees only the view: the Run goes on.
     pub fn close(self) {}
-}
-
-struct ViewProgress {
-    core: Core,
-    run_id: RunId,
-    after: Option<u64>,
-    read: Option<Mutex<Reply<Answer<RunProgress>>>>,
-    ended: bool,
-}
-
-impl futures_core::Stream for ViewProgress {
-    type Item = Result<Answer<RunProgress>, Error>;
-
-    fn poll_next(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let following = self.get_mut();
-        if following.ended {
-            return Poll::Ready(None);
-        }
-        let read = following.read.get_or_insert_with(|| {
-            Mutex::new(
-                following
-                    .core
-                    .view_call(
-                        RUN_PROGRESS_READ.name,
-                        RunProgressParams {
-                            run_id: following.run_id.clone(),
-                            after: following.after,
-                        },
-                    )
-                    .into_future(),
-            )
-        });
-        let answer = ready!(read.get_mut().as_mut().poll(context));
-        following.read = None;
-        match &answer {
-            Ok(value) if !value.last => following.after = Some(value.position),
-            _ => following.ended = true,
-        }
-        Poll::Ready(Some(answer))
-    }
 }
 
 /// A read-only view of a Run's Key-value store, reached through

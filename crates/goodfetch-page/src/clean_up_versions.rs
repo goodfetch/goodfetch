@@ -29,10 +29,6 @@
 //! attached `filter_lists.extra` sets held by live Runs (selection at
 //! start/resume, Browser-cache artifact holding, compilation sharing, and
 //! Safe-point version switching under `clean_up.follow_latest`).
-#![expect(
-    clippy::disallowed_methods,
-    reason = "a version's files are read on the tasks module's blocking policy, never on an async worker"
-)]
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -374,6 +370,10 @@ impl Kept {
                         build: parsed.hex(),
                     };
                     let held = cache.find(&id, parsed, now).ok()??;
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "reads cached Clean-up rules manifest inside owner.blocking"
+                    )]
                     let bytes = std::fs::read(held.files().join(MANIFEST_FILE)).ok()?;
                     Some((manifest_of(&bytes).ok()?, held))
                 })
@@ -565,6 +565,10 @@ impl Sources {
     /// read, so the sources fetch again.
     pub(crate) async fn read_state(&self) -> Value {
         let path = self.state.clone();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "reads Clean-up rules state file inside self.kept.blocking"
+        )]
         let read = self.kept.blocking(move || std::fs::read(path)).await;
         match read.map(|bytes| serde_json::from_slice::<Value>(&bytes)) {
             Ok(Ok(state)) => state,
@@ -584,34 +588,14 @@ impl Sources {
         let path = self.state.clone();
         let written = self
             .kept
-            .blocking(move || replace(&path, state.to_string().as_bytes()))
+            .blocking(move || {
+                goodfetch_engine::durable::create_and_replace(&path, state.to_string().as_bytes())
+            })
             .await;
         if let Err(error) = written {
             tracing::warn!(%error, "the Clean-up rules' sources cannot record their state");
         }
     }
-}
-
-/// Replaces `path`'s content with `bytes`: written to a hidden partial file
-/// beside it, synced, renamed over it, and its folder synced.
-fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let folder = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(folder)?;
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let partial = folder.join(format!(".{name}.partial"));
-    let mut file = std::fs::File::create(&partial)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&partial, path)?;
-    if let Ok(folder) = std::fs::File::open(folder) {
-        let _ = folder.sync_all();
-    }
-    Ok(())
 }
 
 /// The `manifest.json` of a version of the Clean-up rules, as the engine
@@ -1275,9 +1259,17 @@ impl Versions {
         let files = found.ok_or(Unobtained::NotLoaded("it is gone".to_owned()))?;
         owner
             .blocking(move || -> std::io::Result<FilterLists> {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "reads cached Clean-up rules manifest and lists inside owner.blocking"
+                )]
                 let manifest = manifest_of(&std::fs::read(files.join(MANIFEST_FILE))?)
                     .map_err(|failure| std::io::Error::other(failure.to_string()))?;
                 let lists = manifest.lists;
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "reads cached Clean-up rules list file inside owner.blocking"
+                )]
                 let read = |file: &str| std::fs::read_to_string(files.join(file));
                 let (ads, trackers, annoyances, unbreak) = (
                     read(&lists.ads)?,

@@ -63,7 +63,7 @@ pub struct DuckDbSink {
     contract: SchemaContract,
     flatten: bool,
     schema: Option<TableSchema>,
-    schema_applied_for: BTreeMap<String, bool>,
+    schema_applied_for: BTreeSet<String>,
 }
 
 impl std::fmt::Debug for DuckDbSink {
@@ -118,7 +118,7 @@ impl DuckDbSink {
             contract,
             flatten,
             schema: None,
-            schema_applied_for: BTreeMap::new(),
+            schema_applied_for: BTreeSet::new(),
         };
         sink.ensure_tables()?;
         Ok(sink)
@@ -353,11 +353,15 @@ impl Primitives for DuckDbSink {
             .expect("invariant: schema loaded")
             .clone();
         let mut working_applied = self.schema_applied_for.clone();
-        let (prepared, pending_changes) = working_schema
+        let crate::schema::PreparedBatch {
+            rows: prepared,
+            changes: pending_changes,
+            ..
+        } = working_schema
             .prepare_batch(
                 &mut working_applied,
                 batch,
-                self.mode,
+                self.mode != WriteMode::Append,
                 self.contract,
                 self.flatten,
             )

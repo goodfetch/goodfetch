@@ -797,6 +797,44 @@ pub fn parse_part_key(
     })
 }
 
+/// Builds the relative root `{prefix}/{run_id}/{sink_name}` (or
+/// `{run_id}/{sink_name}` when `prefix` is empty) shared by remote file Sinks.
+#[must_use]
+pub(crate) fn relative_run_root(prefix: &str, run_id: &str, sink_name: &str) -> String {
+    if prefix.is_empty() {
+        format!("{run_id}/{sink_name}")
+    } else {
+        format!("{prefix}/{run_id}/{sink_name}")
+    }
+}
+
+/// Resolves a relative part `key` beneath `base_dir` for remote directory-tree
+/// Sinks (`ftp`, `sftp`).
+#[must_use]
+pub(crate) fn remote_path(base_dir: &str, key: &str) -> String {
+    let trimmed = key.trim_start_matches('/');
+    if base_dir.is_empty() {
+        trimmed.to_owned()
+    } else {
+        format!("{base_dir}/{trimmed}")
+    }
+}
+
+/// Splits `final_path` into its parent directory and constructs a sibling
+/// `.tmp-<filename>-<nonce>` staging path for atomic upload-then-rename.
+#[must_use]
+pub(crate) fn temp_upload_path(final_path: &str, nonce: u64) -> (&str, String) {
+    let (parent, filename) = final_path
+        .rsplit_once('/')
+        .map_or(("", final_path), |(parent, file)| (parent, file));
+    let tmp_path = if parent.is_empty() {
+        format!(".tmp-{filename}-{nonce}")
+    } else {
+        format!("{parent}/.tmp-{filename}-{nonce}")
+    };
+    (parent, tmp_path)
+}
+
 /// Builds a [`GuaranteeClass::Keyed`] [`FileProbe`] from the listed relative
 /// part keys under `{prefix}/{run_id}/{sink_name}/`.
 #[must_use]

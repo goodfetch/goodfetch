@@ -16,7 +16,7 @@ import {
   type SdkHandlerOptions,
   type SdkHandlerSpec,
 } from "./generated/index.ts";
-import { thrownException } from "./thrown.ts";
+import { thrownException, thrownStack } from "./thrown.ts";
 import { extractTraceContext, type TraceContextRunner } from "./trace-context.ts";
 import { fromWire, toWire, type WireTypes } from "./wire.ts";
 
@@ -198,7 +198,7 @@ function serveKind(
           throw error;
         }
         const thrown = thrownException(error);
-        const stack = error instanceof Error ? (error.stack ?? "") : "";
+        const stack = thrownStack(error);
         const details: Record<string, unknown> = {
           handler: handlerName,
           exception_type: thrown.type,

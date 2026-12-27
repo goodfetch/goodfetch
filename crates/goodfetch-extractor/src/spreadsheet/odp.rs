@@ -13,11 +13,11 @@ use quick_xml::events::{BytesStart, Event};
 use super::table_render::{
     OutputBudget, SectionItem, SheetLimits, build_dense_table, render_section_items,
 };
-use super::zip_xml::{
+use super::{RawDocument, RawSection};
+use crate::bounded_io::zip_xml::{
     BoundedZipPackage, XmlGuard, append_opendocument_spaces, append_xml_text_event, attr_local,
     next_xml_event, read_package_metadata, reject_opendocument_encryption, xml_reader,
 };
-use super::{RawDocument, RawSection};
 use crate::bounded_io::{ExpansionBudget, limit_exceeded_error, unreadable_document_error};
 use crate::convert_error::ConvertError;
 

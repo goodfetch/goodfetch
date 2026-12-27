@@ -176,25 +176,13 @@ impl FtpDestination {
     }
 
     fn remote_path(&self, key: &str) -> String {
-        let trimmed = key.trim_start_matches('/');
-        if self.base_dir.is_empty() {
-            trimmed.to_owned()
-        } else {
-            format!("{}/{trimmed}", self.base_dir)
-        }
+        crate::files::remote_path(&self.base_dir, key)
     }
 
     fn connect(&self) -> Result<FtpConn, FtpSinkError> {
         if self.secure {
-            let tls_config = suppaftp::rustls::ClientConfig::builder_with_provider(Arc::new(
-                goodfetch_engine::tls::ring_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .map_err(|err| FtpSinkError::Config(format!("TLS config error: {err}")))?
-            .with_root_certificates(suppaftp::rustls::RootCertStore::from_iter(
-                webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
-            ))
-            .with_no_client_auth();
+            let tls_config = crate::contract::tls_client_config()
+                .map_err(|err| FtpSinkError::Config(format!("TLS config error: {err}")))?;
             let stream = RustlsFtpStream::connect((self.host.as_str(), self.port))?;
             let mut secure =
                 stream.into_secure(RustlsConnector::from(Arc::new(tls_config)), &self.host)?;
@@ -287,11 +275,7 @@ impl FileDestination for FtpDestination {
 
     fn probe(&mut self, run: &RunCopy) -> Result<FileProbe, Self::Error> {
         let mut ftp = self.connect()?;
-        let rel_root = if self.prefix.is_empty() {
-            format!("{}/{}", run.run_id, self.sink_name)
-        } else {
-            format!("{}/{}/{}", self.prefix, run.run_id, self.sink_name)
-        };
+        let rel_root = crate::files::relative_run_root(&self.prefix, &run.run_id, &self.sink_name);
         let remote_root = self.remote_path(&rel_root);
         let mut files = Vec::new();
         list_ftp_parts(&mut ftp, &remote_root, &rel_root, run.run_epoch, &mut files);
@@ -307,19 +291,12 @@ impl FileDestination for FtpDestination {
     ) -> Result<PutOutcome, Self::Error> {
         let mut ftp = self.connect()?;
         let final_path = self.remote_path(key);
-        let (parent, filename) = final_path
-            .rsplit_once('/')
-            .map_or(("", final_path.as_str()), |(p, f)| (p, f));
+        let nonce = self.next_tmp;
+        self.next_tmp = self.next_tmp.wrapping_add(1);
+        let (parent, tmp_path) = crate::files::temp_upload_path(&final_path, nonce);
         if !parent.is_empty() {
             ensure_ftp_dirs(&mut ftp, parent);
         }
-        let nonce = self.next_tmp;
-        self.next_tmp = self.next_tmp.wrapping_add(1);
-        let tmp_path = if parent.is_empty() {
-            format!(".tmp-{filename}-{nonce}")
-        } else {
-            format!("{parent}/.tmp-{filename}-{nonce}")
-        };
         let mut reader = ChunksReader {
             chunks,
             index: 0,

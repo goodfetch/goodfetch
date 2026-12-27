@@ -15,15 +15,14 @@ use goodfetch_protocol::convert::{
     ConvertFormats, ConvertParams, ConvertResult, ConvertUnsupportedReason,
 };
 use goodfetch_protocol::page::Metadata;
+use goodfetch_protocol::plugin::NetworkLevel;
 use goodfetch_protocol::plugin::approvals::{Origin, Permission};
 use goodfetch_protocol::plugin::extractor::{ExtractContentParams, ExtractContentResult};
-use goodfetch_protocol::plugin::{NetworkLevel, Runtime};
 use goodfetch_protocol::run::PluginConfinement;
-use goodfetch_protocol::settings::{SettingsLayer, TIMEOUT_PLUGIN};
+use goodfetch_protocol::settings::TIMEOUT_PLUGIN;
 use serde_json::Map;
 use url::Url;
 
-use crate::browser_cache::{BrowserCache, CacheLocation, HeldArtifact, VerifyMode};
 use crate::call_error::CallError;
 use crate::composition::CallContext;
 use crate::deadline::Deadline;
@@ -31,13 +30,11 @@ use crate::engine_context::EngineContext;
 use crate::plugin_gate::{PluginFetch, permission_denied};
 use crate::plugin_host::instance::{self, InstanceHooks, PluginInstance, Scope};
 use crate::plugin_host::settings::{self as plugin_settings, EnvironmentError, PluginSettings};
-use crate::plugin_index::{self, LoadRefusal, PluginIndexStore};
-use crate::plugin_kinds::content_type_extractor::{ContentTypeExtractors, extractor_unsupported};
+use crate::plugin_kinds::content_type_extractor::extractor_unsupported;
 use crate::plugin_kinds::extractor::{ExtractorDriver, ProcessExtractor, unavailable};
+use crate::plugin_kinds::prepare::{self, ConfinementPolicy, HeldPluginArtifacts, Installed};
 use crate::plugin_kinds::run_plugins::{SetUp, StartError, admitted, set_up};
 use crate::plugin_kinds::{Accounts, PluginCall};
-use crate::plugin_runtime::{self, RuntimeCatalog};
-use crate::plugin_store::{Installed, PluginStore};
 use crate::settings::{Layers, Resolved, resolve};
 use crate::tasks::TaskOwner;
 
@@ -86,19 +83,16 @@ pub async fn try_convert_with_plugin(
     request: OfflineConvertRequest<'_>,
 ) -> Result<Option<ConvertResult>, CallError> {
     let engine = context.engine();
-    let extractors = ContentTypeExtractors {
-        owner: engine.owner(),
-        store: &PluginStore::new(engine.home().plugins()),
-        sdk_handlers: Some(context.sdk_handlers()),
-        settings: resolved,
-    };
-    let Some(installed) = extractors
-        .select(
-            request.essence,
-            request.params.extractor.as_deref(),
-            request.is_builtin,
-        )
-        .await?
+    let Some(installed) = prepare::select_offline_extractor(
+        engine.owner(),
+        engine.home().plugins(),
+        Some(context.sdk_handlers()),
+        resolved,
+        request.essence,
+        request.params.extractor.as_deref(),
+        request.is_builtin,
+    )
+    .await?
     else {
         return Ok(None);
     };
@@ -155,7 +149,7 @@ struct PreparedOfflinePlugin {
     name: String,
     setup: SetUp,
     fetch: PluginFetch,
-    held_artifacts: Vec<HeldArtifact>,
+    held_artifacts: HeldPluginArtifacts,
 }
 
 async fn cleanup_offline_folder(engine: &EngineContext, folder: PathBuf) {
@@ -173,14 +167,13 @@ fn remove_offline_folder(folder: &Path) {
     let _ = std::fs::remove_dir_all(folder);
 }
 
-async fn prepare_offline_plugin(
+async fn verify_offline_policy(
     engine: &EngineContext,
-    installed: Installed,
+    installed: &Installed,
+    name: &str,
     essence: &str,
-    explicit_settings: Option<&Resolved>,
     resolved: &Resolved,
-) -> Result<PreparedOfflinePlugin, CallError> {
-    let name = installed.manifest.name.clone();
+) -> Result<(), CallError> {
     if installed.manifest.network_level != NetworkLevel::None {
         return Err(extractor_unsupported(
             Some(essence),
@@ -192,18 +185,65 @@ async fn prepare_offline_plugin(
         ));
     }
 
-    let origin = check_offline_index(engine, &name, &installed).await?;
-    let entry = admitted(origin, resolved, &name, &installed, &unavailable).map_err(start_error)?;
+    let (origin, _) = prepare::check_index_at(
+        engine.home().plugin_index(),
+        prepare::IndexCheck {
+            owner: engine.owner(),
+            audit: Some(engine.audit()),
+            run_id: None,
+            now: engine.clock().timestamp(),
+            name,
+            digest: installed.digest.as_deref(),
+            signer: installed.signer.as_ref(),
+        },
+        &unavailable,
+    )
+    .await?;
+    let entry = admitted(origin, resolved, name, installed, &unavailable).map_err(start_error)?;
 
     if origin != Origin::FirstParty {
         for permission in Permission::needed_by(&installed.manifest) {
             if !entry.approved.covers(&permission) {
-                return Err(permission_denied(&name, permission));
+                return Err(permission_denied(name, permission));
             }
         }
     }
 
-    verify_full_confinement(engine, &name, essence, entry.reduced_confinement).await?;
+    if engine.places().is_none() {
+        return Err(extractor_unsupported(
+            Some(essence),
+            ConvertUnsupportedReason::ExtractorUnconfined,
+            format!(
+                "Cannot verify confinement for offline Extractor Plugin `{name}` because the engine environment has no home folder."
+            ),
+        ));
+    }
+    let reduced_prefix =
+        format!("Offline conversion refuses reduced confinement for Extractor Plugin `{name}`");
+    prepare::verify_confinement(
+        engine.owner(),
+        engine.sandbox_probe(),
+        NetworkLevel::None,
+        name,
+        ConfinementPolicy::FullOnly {
+            content_type: Some(essence),
+            reduced_allowed: entry.reduced_confinement,
+            reduced_message_prefix: &reduced_prefix,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+async fn prepare_offline_plugin(
+    engine: &EngineContext,
+    installed: Installed,
+    essence: &str,
+    explicit_settings: Option<&Resolved>,
+    resolved: &Resolved,
+) -> Result<PreparedOfflinePlugin, CallError> {
+    let name = installed.manifest.name.clone();
+    verify_offline_policy(engine, &installed, &name, essence, resolved).await?;
 
     let (given, layer) = plugin_settings::given(explicit_settings, &name);
     let checked_settings = PluginSettings::checked(&name, &installed.manifest, given, layer)
@@ -222,28 +262,28 @@ async fn prepare_offline_plugin(
         unavailable(&name)
     })?;
 
-    let cache_location = CacheLocation::new(
-        engine.home().root(),
-        engine.home().browsers_path().map(Path::to_path_buf),
-    );
-    let cache = BrowserCache::new(&cache_location, engine.blocking_threads()).with_verify(
-        VerifyMode::of(resolved.get(&goodfetch_protocol::browser_cache::VERIFY)),
-    );
-
-    let mut held_artifacts = Vec::new();
-    let (launcher, is_helper) =
-        resolve_offline_launcher(engine, &cache, &mut held_artifacts).await?;
-    let resolved_runtime = resolve_offline_runtime(
-        engine,
-        &name,
-        &installed.manifest.runtime,
-        &cache,
-        &mut held_artifacts,
+    let launch_deps = prepare::resolve_offline_launch_deps(
+        prepare::OfflineLaunchRequest {
+            owner: engine.owner(),
+            home_root: engine.home().root(),
+            browsers_path: engine.home().browsers_path(),
+            plugins_dir: engine.home().plugins(),
+            probe: engine.sandbox_probe(),
+            shim: engine.plugin_shim(),
+            resolved,
+            now: engine.clock().timestamp(),
+            name: &name,
+            runtime: &installed.manifest.runtime,
+        },
+        &unavailable,
     )
     .await?;
 
     let places = engine.places().cloned();
-    let cache_root = cache_location.root().to_path_buf();
+    let cache_root = launch_deps.cache_root;
+    let launcher = launch_deps.launcher;
+    let is_helper = launch_deps.is_helper;
+    let resolved_runtime = launch_deps.resolved_runtime;
     let folder = engine
         .home()
         .plugin_instances()
@@ -274,153 +314,8 @@ async fn prepare_offline_plugin(
         name,
         setup,
         fetch,
-        held_artifacts,
+        held_artifacts: launch_deps.held_artifacts,
     })
-}
-
-async fn check_offline_index(
-    engine: &EngineContext,
-    name: &str,
-    installed: &Installed,
-) -> Result<Origin, CallError> {
-    let index_store = PluginIndexStore::new(engine.home().plugin_index());
-    let now = engine.clock().timestamp();
-    let status = engine
-        .owner()
-        .blocking(move || index_store.status(now))
-        .await
-        .map_err(|error| {
-            tracing::warn!(extractor = name, %error, "the Plugin index could not be read");
-            unavailable(name)
-        })?;
-    match plugin_index::check_load(
-        &status,
-        name,
-        installed.digest.as_deref(),
-        installed.signer.as_ref(),
-    ) {
-        Ok(origin) => Ok(origin),
-        Err(LoadRefusal::Revoked { revocation, error }) => {
-            plugin_index::audit_revocation(
-                engine.audit(),
-                name,
-                installed.digest.as_deref(),
-                &revocation,
-                None,
-                false,
-                now,
-            )
-            .await;
-            Err(*error)
-        }
-        Err(LoadRefusal::ExpiredIndex(error)) => Err(*error),
-    }
-}
-
-async fn verify_full_confinement(
-    engine: &EngineContext,
-    name: &str,
-    essence: &str,
-    reduced_confinement: bool,
-) -> Result<(), CallError> {
-    if engine.places().is_none() {
-        return Err(extractor_unsupported(
-            Some(essence),
-            ConvertUnsupportedReason::ExtractorUnconfined,
-            format!(
-                "Cannot verify confinement for offline Extractor Plugin `{name}` because the engine environment has no home folder."
-            ),
-        ));
-    }
-    let probe = engine.sandbox_probe().clone();
-    match engine
-        .owner()
-        .blocking(move || probe.plugin_confinement(NetworkLevel::None))
-        .await
-    {
-        Ok(()) => Ok(()),
-        Err((_missing, refusal)) => {
-            if reduced_confinement {
-                Err(extractor_unsupported(
-                    Some(essence),
-                    ConvertUnsupportedReason::ExtractorUnconfined,
-                    format!(
-                        "Offline conversion refuses reduced confinement for Extractor Plugin `{name}`: {}",
-                        refusal.message()
-                    ),
-                ))
-            } else {
-                Err(refusal)
-            }
-        }
-    }
-}
-
-async fn resolve_offline_launcher(
-    engine: &EngineContext,
-    cache: &BrowserCache,
-    held_artifacts: &mut Vec<HeldArtifact>,
-) -> Result<(PathBuf, bool), CallError> {
-    let probe = engine.sandbox_probe().clone();
-    let helper = engine
-        .owner()
-        .blocking(move || {
-            probe
-                .needs_sandbox_helper(NetworkLevel::None)
-                .then(|| probe.sandbox_helper_path().to_path_buf())
-        })
-        .await;
-    if let Some(helper) = helper {
-        return Ok((helper, true));
-    }
-    let resolved_shim = engine
-        .plugin_shim()
-        .resolve(
-            cache,
-            None,
-            engine.clock().timestamp(),
-            &engine.blocking_threads(),
-        )
-        .await?;
-    if let Some(held) = resolved_shim.held {
-        held_artifacts.push(held);
-    }
-    Ok((resolved_shim.launcher, false))
-}
-
-async fn resolve_offline_runtime(
-    engine: &EngineContext,
-    name: &str,
-    runtime: &Runtime,
-    cache: &BrowserCache,
-    held_artifacts: &mut Vec<HeldArtifact>,
-) -> Result<Option<(PathBuf, PathBuf)>, CallError> {
-    if *runtime == Runtime::None {
-        return Ok(None);
-    }
-    let store = PluginStore::new(engine.home().plugins());
-    let catalog = RuntimeCatalog::built_in();
-    let resolved_rt = plugin_runtime::resolve_for_start(
-        runtime,
-        &store,
-        cache,
-        &catalog,
-        Some(SettingsLayer::Run),
-        &engine.blocking_threads(),
-        engine.clock().timestamp(),
-    )
-    .await?;
-    if let Some((held, executable)) = resolved_rt {
-        let files = held.files();
-        held_artifacts.push(held);
-        Ok(Some((files, executable)))
-    } else {
-        tracing::warn!(
-            plugin = name,
-            "an Extractor Plugin's declared language runtime is not cached for offline conversion"
-        );
-        Err(unavailable(name))
-    }
 }
 
 async fn run_offline_extractor(

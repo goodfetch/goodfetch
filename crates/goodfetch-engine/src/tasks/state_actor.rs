@@ -9,16 +9,10 @@
 //! told to the owner's parent, which ends the owner, and nothing is
 //! restarted in place (ADR 0148).
 
-#![expect(
-    clippy::disallowed_types,
-    reason = "the panic flag is set or read in one atomic step, so there is no lock order for loom to test (ADR 0060)"
-)]
-
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::TaskOwner;
-use crate::sync::Mutex;
+use crate::sync::{AtomicBool, Mutex, Ordering};
 
 mod mailbox;
 

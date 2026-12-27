@@ -13,11 +13,11 @@ use goodfetch_protocol::page::Metadata;
 use quick_xml::events::{BytesStart, Event};
 
 use super::table_render::{OutputBudget, SheetLimits, SparseGrid, materialize_sheet_section};
-use super::zip_xml::{
+use super::{RawDocument, RawSection};
+use crate::bounded_io::zip_xml::{
     BoundedZipPackage, OoxmlRel, XmlGuard, append_xml_text_event, attr_local, attr_rel_id,
     next_xml_event, parse_ooxml_relationships, read_package_metadata, xml_reader,
 };
-use super::{RawDocument, RawSection};
 use crate::bounded_io::{ExpansionBudget, limit_exceeded_error, unreadable_document_error};
 use crate::convert_error::ConvertError;
 

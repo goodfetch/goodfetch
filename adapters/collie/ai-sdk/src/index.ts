@@ -4,8 +4,9 @@
 import { isGoodfetchError, type Connection, type RawParams } from "@goodfetch/collie";
 import {
   errorToJsonObject,
+  executeToolCall,
   toJsonValue,
-  toToolError,
+  toolMetadataOf,
   type ToolError as CollieToolError,
   type ToolOutput as CollieToolOutput,
 } from "../../../shared/index.ts";
@@ -35,27 +36,15 @@ function createCollieTool(
   return tool({
     description: spec.description,
     inputSchema: jsonSchema<RawParams>(spec.inputSchema),
-    metadata: {
-      readOnly: spec.readOnly,
-      operationClass: spec.class,
-      destructive: spec.destructive,
-      idempotent: spec.idempotent,
-      openWorld: spec.openWorld,
-    },
-    execute: async (input, options): Promise<CollieToolOutput> => {
-      try {
-        const result = await connection.call(spec.operation, input, {
-          signal: options.abortSignal,
-          form: "tool",
-        });
-        return { ok: true, result };
-      } catch (error) {
-        if (isGoodfetchError(error)) {
-          return { ok: false, error: toToolError(error, spec.operation) };
-        }
-        throw error;
-      }
-    },
+    metadata: toolMetadataOf(spec),
+    execute: (input, options): Promise<CollieToolOutput> =>
+      executeToolCall(
+        (operation, params, callOptions) => connection.call(operation, params, callOptions),
+        spec.operation,
+        input,
+        isGoodfetchError,
+        { signal: options.abortSignal },
+      ),
     toModelOutput: ({ output }) => {
       if (!output.ok) {
         return { type: "error-json", value: errorToJsonObject(output.error) };

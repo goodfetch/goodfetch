@@ -18,6 +18,7 @@ use goodfetch_protocol::convert::{
 };
 use goodfetch_protocol::page::Table;
 
+use crate::bounded_io::cfb::{CfbPreflightPolicy, preflight_cfb};
 use crate::bounded_io::{
     ExpansionBudget, checked_capacity, limit_exceeded_error, read_bounded,
     unreadable_document_error,
@@ -27,7 +28,6 @@ use crate::whitespace::collapsed;
 
 use super::doc_cfb::{
     PapxRun, le_u16, le_u32, lookup_papx, parse_papx_runs, parse_summary_information,
-    preflight_cfb_chains,
 };
 use super::render::{MAX_TOTAL_TABLE_CELLS, WordDocumentBuilder};
 use super::{DOC_CONTENT_TYPE, ParsedWordDocument};
@@ -53,7 +53,10 @@ pub(super) fn parse_doc(
     bytes: &[u8],
     budget: &mut ExpansionBudget,
 ) -> Result<ParsedWordDocument, ConvertError> {
-    preflight_cfb_chains(bytes, budget)?;
+    preflight_cfb(
+        bytes,
+        CfbPreflightPolicy::cfb_permissive(budget.limits().max_entries),
+    )?;
 
     let mut comp = cfb::OpenOptions::new()
         .max_buffer_size(64 * 1024)

@@ -178,14 +178,21 @@ pub fn inspect_runs(
                 continue;
             }
         };
-        let report_result = view.report().send();
+        let async_view = view.into_inner();
+        let runtime = async_view.runtime();
+        let report_call = async_view.report();
+        let cancel_cloned = options.cancel.clone();
+        let report_result = runtime.wait(async move {
+            let result = race_cancel(cancel_cloned.as_ref(), report_call).await;
+            async_view.close();
+            result
+        });
         outcomes.push(classify_inspect_report(
             run_id.clone(),
             row,
             cancel,
             report_result,
         ));
-        view.close();
     }
     outcomes
 }

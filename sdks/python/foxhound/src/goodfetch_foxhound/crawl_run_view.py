@@ -10,16 +10,12 @@ from __future__ import annotations
 
 import functools
 import os
-from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from goodfetch_collie_client._followed import PagedReading
 from goodfetch_collie_client.caller import result_of
 from goodfetch_collie_client.connection import closed_error
-from goodfetch_collie_client.generated.models import (
-    RunId,
-    RunParams,
-    RunProgressParams,
-)
+from goodfetch_collie_client.generated.models import RunId
 from goodfetch_collie_client.listeners import CREDITS, REGRANT, Order, spawner
 from goodfetch_collie_client.markers import warn_entry
 from goodfetch_collie_client.portal import LoopStopped
@@ -28,7 +24,7 @@ from goodfetch_collie_client.sequence import AsyncSequence, Reading, Sequence
 from goodfetch_collie_client.settings import settings_on_wire
 
 from goodfetch_foxhound.crawl import Dataset, DatasetRecord, Label, read_record
-from goodfetch_foxhound.crawl_run import RECORD
+from goodfetch_foxhound.crawl_run import record_of
 from goodfetch_foxhound.export import (
     AsyncExport,
     AsyncStaticExport,
@@ -80,13 +76,6 @@ R = TypeVar("R")
 _Item = TypeVar("_Item")
 
 
-def _record_of(method: str, notified: object) -> DatasetRecord[Any] | None:
-    if method != RECORD or not isinstance(notified, dict):
-        return None
-    record = cast("dict[str, object]", notified).get("record")
-    return None if record is None else result_of(DatasetRecord[Any], record)
-
-
 class AsyncCrawlRunView(AsyncRunView):
     """A read-only view of a crawl's Run opened by `AsyncFoxhound.open_crawl_run`."""
 
@@ -122,28 +111,7 @@ class AsyncCrawlRunView(AsyncRunView):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_entry("run.progress", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        self._ensure_open("run.progress")
-        run_id = RunId(self._id)
-
-        async def read(after: int | None) -> CrawlRunProgress:
-            self._ensure_open("run.progress")
-            params = RunProgressParams(run_id=run_id)
-            if after is not None:
-                params.after = after
-            return result_of(
-                CrawlRunProgress, await self._connection.call("run.progress", params)
-            )
-
-        reading = PagedReading(
-            read,
-            items=lambda value: (value,),
-            position=lambda value: value.position,
-            last=lambda value: value.last,
-            credits=1,
-            regrant=1,
-        )
-        spawner()(reading.run)
-        return AsyncSequence(reading)
+        return self._progress(CrawlRunProgress)
 
     async def report(self) -> CrawlRunReport:
         """Reads the crawl Run's report (`run.report`, ADRs 0102, 0120).
@@ -159,11 +127,7 @@ class AsyncCrawlRunView(AsyncRunView):
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_entry("run.report", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        self._ensure_open("run.report")
-        raw = await self._connection.call(
-            "run.report", RunParams(run_id=RunId(self._id))
-        )
-        return result_of(CrawlRunReport, raw)
+        return await self._report(CrawlRunReport)
 
     def records(
         self,
@@ -195,7 +159,7 @@ class AsyncCrawlRunView(AsyncRunView):
             params["fresh"] = True
 
         def item_of(method: str, notified: object) -> DatasetRecord[R] | None:
-            record = _record_of(method, notified)
+            record = record_of(method, notified)
             return None if record is None else read_record(dataset, record)
 
         return self._read("run.records", params, item_of)
@@ -427,16 +391,7 @@ class CrawlRunView(RunView):
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        view = self._crawl_view
-
-        async def reading() -> AsyncSequence[CrawlRunProgress]:
-            return view.progress()
-
-        try:
-            sequence = self._loop.call(reading)
-        except LoopStopped:
-            raise closed_error("run.progress") from None
-        return Sequence(self._loop, sequence, lambda: closed_error("run.progress"))
+        return self._progress(self._crawl_view.progress)
 
     def report(self) -> CrawlRunReport:
         """Reads the crawl Run's report (`run.report`, ADRs 0102, 0120).
@@ -451,10 +406,7 @@ class CrawlRunView(RunView):
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        try:
-            return self._loop.call(self._crawl_view.report)
-        except LoopStopped:
-            raise closed_error("run.report") from None
+        return self._report(self._crawl_view.report)
 
     def records(
         self,

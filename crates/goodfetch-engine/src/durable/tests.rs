@@ -5,9 +5,9 @@
 
 use std::io::{self, Read as _, Write as _};
 
+use super::{copy_atomic, create_and_replace, create_folder, persist, replace};
 #[cfg(unix)]
-use super::sync_folder;
-use super::{create_folder, persist, replace};
+use super::{replace_with_mode, sync_folder};
 
 #[test]
 fn a_folder_is_created_with_each_missing_folder_above_it_and_an_existing_one_is_kept() {
@@ -169,4 +169,53 @@ fn replace_preserves_owner_only_permissions_on_unix() {
     let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
     assert_eq!(std::fs::read(&path).unwrap(), b"new");
+}
+
+#[test]
+fn create_and_replace_creates_missing_parents_and_replaces_atomically() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("nested").join("dir").join("state.json");
+
+    create_and_replace(&path, b"first").unwrap();
+    create_and_replace(&path, b"second").unwrap();
+
+    assert_eq!(std::fs::read(&path).unwrap(), b"second");
+    let entries: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, vec![path.file_name().unwrap().to_owned()]);
+}
+
+#[cfg(unix)]
+#[test]
+fn replace_with_mode_strips_setuid_and_setgid_bits() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("bin").join("helper");
+
+    replace_with_mode(&path, b"elf", 0o6755).unwrap();
+
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o755);
+    assert_eq!(std::fs::read(&path).unwrap(), b"elf");
+}
+
+#[test]
+fn copy_atomic_copies_bytes_and_leaves_no_partial_file() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("old.toml");
+    let target = root.path().join("next").join("new.toml");
+    std::fs::write(&source, b"payload").unwrap();
+
+    copy_atomic(&source, &target).unwrap();
+
+    assert_eq!(std::fs::read(&source).unwrap(), b"payload");
+    assert_eq!(std::fs::read(&target).unwrap(), b"payload");
+    let entries: Vec<_> = std::fs::read_dir(target.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, vec![target.file_name().unwrap().to_owned()]);
 }

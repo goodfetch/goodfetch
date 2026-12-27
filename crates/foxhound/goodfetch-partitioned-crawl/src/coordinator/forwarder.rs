@@ -18,9 +18,11 @@ use goodfetch_crawl::partition::{ForwardedItem, PartitionRouter};
 use goodfetch_engine::GroupPeer;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::run_identity::RunIdentity;
-use goodfetch_engine::settings::Resolved;
+use goodfetch_engine::settings::{Resolved, Values};
+use goodfetch_engine::sqlite_store;
 use goodfetch_engine::tasks::{BlockingThreads, TaskStarter};
 use goodfetch_frontier::{DomainKeys, host_of};
+use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::StoppedBy;
 use goodfetch_protocol::foxhound::crawl::{
     CRAWL_FORWARDING_MAX_REPORT_DOMAIN_BYTES, DEFAULT_REPORT_DOMAIN_BYTES, MAX_REPORT_DOMAIN_BYTES,
@@ -32,7 +34,8 @@ use goodfetch_protocol::run::durability::{
     RUN_STATE_DURABILITY, RUN_STATE_MEMORY_BUDGET,
 };
 use goodfetch_protocol::run::{RunId, StopReason};
-use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use goodfetch_protocol::settings::SettingsLayer;
+use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{Map, Value};
 use tokio::sync::{Notify, mpsc, watch};
 
@@ -151,26 +154,28 @@ impl ForwardDurabilityPolicy {
     }
 
     pub(super) fn with_settings(mut self, settings: &Map<String, Value>) -> Self {
-        let run_state = settings.get("run_state").and_then(Value::as_object);
-        if let Some(durability) = run_state
-            .and_then(|rs| rs.get("durability"))
+        if settings.is_empty() {
+            return self;
+        }
+        let Ok(values) = Values::read(SettingsLayer::Run, settings, Product::Foxhound) else {
+            return self;
+        };
+        if let Some(durability) = values
+            .get(RUN_STATE_DURABILITY.name)
             .and_then(Value::as_str)
         {
             let policy = Self::from_durability_and_budget(durability, MEMORY_BUDGET);
             self.sync_writes = policy.sync_writes;
             self.persist_pending = policy.persist_pending;
         }
-        if let Some(memory_budget) = run_state
-            .and_then(|rs| rs.get("memory"))
-            .and_then(|mem| mem.get("budget"))
+        if let Some(memory_budget) = values
+            .get(RUN_STATE_MEMORY_BUDGET.name)
             .and_then(Value::as_u64)
         {
             self.memory_budget_bytes = usize::try_from(memory_budget).unwrap_or(usize::MAX);
         }
-        if let Some(bytes) = settings
-            .get("crawl")
-            .and_then(|crawl| crawl.get("forwarding"))
-            .and_then(|forwarding| forwarding.get("max_report_domain_bytes"))
+        if let Some(bytes) = values
+            .get(CRAWL_FORWARDING_MAX_REPORT_DOMAIN_BYTES.name)
             .and_then(Value::as_u64)
         {
             self.report_domain_bytes = bytes.min(MAX_REPORT_DOMAIN_BYTES);
@@ -1217,22 +1222,31 @@ impl OutboxDb {
     }
 
     fn open_existing(&self) -> Result<Connection, String> {
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "canonical opener for the partitioned-crawl forwarder outbox SQLite store; applies busy timeout, sqlite_wal::enter, and synchronous pragma"
-        )]
-        let conn = Connection::open_with_flags(&self.path, flags)
-            .map_err(|e| format!("open forward outbox: {e}"))?;
-        let busy_timeout = Duration::from_secs(5);
-        conn.busy_timeout(busy_timeout)
-            .map_err(|e| format!("configure forward outbox timeout: {e}"))?;
-        goodfetch_engine::sqlite_wal::enter(&conn, busy_timeout)
-            .map_err(|e| format!("enter forward outbox WAL: {e}"))?;
-        let sync_level = if self.sync_writes { "FULL" } else { "NORMAL" };
-        conn.pragma_update(None, "synchronous", sync_level)
-            .map_err(|e| format!("configure forward outbox: {e}"))?;
-        Ok(conn)
+        let sync = if self.sync_writes {
+            sqlite_store::Synchronous::Full
+        } else {
+            sqlite_store::Synchronous::Normal
+        };
+        let opening = sqlite_store::Opening {
+            folder: sqlite_store::Folder::Exists,
+            access: sqlite_store::Access::ReadWrite,
+            wait: sqlite_store::Wait::Busy(Duration::from_secs(5)),
+            durability: sqlite_store::Durability {
+                synchronous: sync,
+                opening: sync,
+                full_fsync: if self.sync_writes {
+                    sqlite_store::FullFsync::Commits
+                } else {
+                    sqlite_store::FullFsync::Off
+                },
+                wal_on_close: sqlite_store::WalOnClose::Kept,
+            },
+            counting: None,
+            schema: None,
+        };
+        sqlite_store::File::new(&self.path, None)
+            .open(&opening)
+            .map_err(|e| format!("open forward outbox: {e}"))
     }
 
     fn open_for_write(&self) -> Result<Connection, String> {
@@ -8050,5 +8064,32 @@ mod tests {
             assert_eq!(outcome, UnregisterOutcome::Deleted);
         })
         .await;
+    }
+
+    #[test]
+    fn durability_policy_from_settings_map_matches_nested_and_dotted_keys() {
+        let nested = json!({
+            "run_state": { "durability": "off", "memory": { "budget": 0 } },
+            "crawl": { "forwarding": { "max_report_domain_bytes": 13 } },
+        });
+        let dotted = json!({
+            "run_state.durability": "off",
+            "run_state.memory.budget": 0,
+            "crawl.forwarding.max_report_domain_bytes": 13,
+        });
+
+        let from_nested = ForwardDurabilityPolicy::from_settings_map(nested.as_object().unwrap());
+        let from_dotted = ForwardDurabilityPolicy::from_settings_map(dotted.as_object().unwrap());
+
+        assert_eq!(
+            from_nested,
+            ForwardDurabilityPolicy {
+                persist_pending: false,
+                sync_writes: false,
+                memory_budget_bytes: 0,
+                report_domain_bytes: 13,
+            }
+        );
+        assert_eq!(from_dotted, from_nested);
     }
 }

@@ -6,6 +6,7 @@
 import { brotliCompressSync, constants as zlibConstants } from "node:zlib";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { basename, join, relative, resolve, sep } from "node:path";
+import { isRecord } from "./twoslash-hovers.ts";
 
 /** ADR 0071: a size-limit JS/CSS entry trips at +5 kB (5,000 bytes) Brotli over base. */
 export const BUNDLE_DELTA_LIMIT_BYTES: number = 5_000;
@@ -53,10 +54,6 @@ export interface SizeLimitFailure {
 export interface SizeLimitEvaluation {
   readonly passed: boolean;
   readonly failures: readonly SizeLimitFailure[];
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function parseJsonRecord(text: string, label: string): Record<string, unknown> {

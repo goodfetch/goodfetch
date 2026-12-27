@@ -13,21 +13,13 @@
 //! the disk refuses, is dropped and counted, and the next line written is
 //! preceded by one that says how many were dropped. Logs are telemetry,
 //! never slowing a run (ADR 0078).
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the log files are written on the log writer's own thread, never on an async worker, which starts before the runtime and outlives it as the OTLP export's batch thread does (ADR 0122)"
-)]
-#![expect(
-    clippy::disallowed_types,
-    reason = "one counter of dropped lines, which writers add to as they drop and the writer's thread takes, with nothing else under it: no lock order for loom to test (ADR 0060)"
-)]
 
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::time::{Duration, SystemTime};
 
@@ -58,9 +50,13 @@ enum Message {
 
 /// A process's log file, which any `tracing` layer writes through.
 #[derive(Clone, Debug)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "one counter of dropped lines, which writers add to as they drop and the writer's thread takes, with nothing else under it: no lock order for loom to test (ADR 0060)"
+)]
 pub(super) struct LogFile {
     queue: SyncSender<Message>,
-    dropped: Arc<AtomicU64>,
+    dropped: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl LogFile {
@@ -72,6 +68,14 @@ impl LogFile {
     ///
     /// When the folder or the file cannot be made or opened, or the thread
     /// cannot start.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "spawns the dedicated lossy log-writer thread before the async runtime starts and outliving it (ADR 0122)"
+    )]
+    #[expect(
+        clippy::disallowed_types,
+        reason = "one counter of dropped lines shared between tracing writers and the dedicated log-writer thread (ADR 0060)"
+    )]
     pub(super) fn open(
         folder: &Path,
         stem: &str,
@@ -80,7 +84,7 @@ impl LogFile {
     ) -> io::Result<Self> {
         let mut files = Files::open(folder, stem, rotation)?;
         let (queue, lines) = mpsc::sync_channel(QUEUE);
-        let dropped = Arc::new(AtomicU64::new(0));
+        let dropped = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let counted = Arc::clone(&dropped);
         std::thread::Builder::new()
             .name("log-file".to_owned())
@@ -169,6 +173,10 @@ struct Files {
 }
 
 impl Files {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "opens the log folder and file synchronously before spawning the dedicated log-writer thread (ADR 0122)"
+    )]
     fn open(folder: &Path, stem: &str, rotation: Rotation) -> io::Result<Self> {
         std::fs::create_dir_all(folder)?;
         let mut files = Self {
@@ -195,7 +203,16 @@ impl Files {
 
     /// Writes `line`, first saying how many lines `dropped` counted; a line
     /// the disk refuses is counted there instead.
-    fn write_counting(&mut self, line: &[u8], dropped: &AtomicU64, clock: Clock) {
+    #[expect(
+        clippy::disallowed_types,
+        reason = "reads and resets the dropped-lines counter on the dedicated log-writer thread (ADR 0060)"
+    )]
+    fn write_counting(
+        &mut self,
+        line: &[u8],
+        dropped: &std::sync::atomic::AtomicU64,
+        clock: Clock,
+    ) {
         let lost = dropped.swap(0, Ordering::Relaxed);
         if lost > 0 && self.write(&notice(lost, clock)).is_err() {
             dropped.fetch_add(lost + 1, Ordering::Relaxed);
@@ -228,6 +245,10 @@ impl Files {
 
     /// Moves each file one number up, the last kept one's away, and starts
     /// the file of the plain name again.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "rotates log files synchronously on the dedicated log-writer thread, never on an async worker (ADR 0122)"
+    )]
     fn rotate(&mut self) -> io::Result<()> {
         let kept = self.rotation.max_files.max(1);
         let _ = std::fs::remove_file(self.path(kept - 1));
@@ -249,6 +270,10 @@ impl Files {
 /// Keeps the newest `keep` sets of `executable`'s per-process files in
 /// `folder`, `own` included whenever it was written, and removes the
 /// files of the others; a set is as new as its last written file.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "prunes old per-process log sets synchronously on process startup before any async worker (ADR 0122)"
+)]
 fn keep_newest_sets(folder: &Path, executable: &str, own: &str, keep: u64) {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return;

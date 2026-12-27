@@ -845,3 +845,78 @@ fn resolve_recording_path_resolves_relative_and_leaves_empty_and_absolute_untouc
         json!(absolute_path.to_string_lossy().as_ref())
     );
 }
+
+#[test]
+fn standalone_read_and_map_settings_match_crawl_commands() {
+    let cli = command(Product::Foxhound, COMMANDS);
+    let read_matches = cli
+        .clone()
+        .try_get_matches_from([
+            "goodfetch-foxhound",
+            "read",
+            "https://example.test/",
+            "--set",
+            "timeout.run=45s",
+            "--set",
+            "plugins.alpha.settings.mode=fast",
+        ])
+        .unwrap();
+    let (_, read_sub) = read_matches.subcommand().unwrap();
+    let standalone_read = Value::Object(super::read::standalone_params(read_sub));
+    let crawl_read = asked(
+        Product::Foxhound,
+        &[
+            "crawl",
+            "read",
+            "https://example.test/",
+            "--set",
+            "timeout.run=45s",
+            "--set",
+            "plugins.alpha.settings.mode=fast",
+        ],
+    )
+    .unwrap()
+    .params_value();
+    assert_eq!(standalone_read, crawl_read);
+    assert_eq!(standalone_read["settings"]["timeout.run"], json!(45_000));
+
+    let nested_file = command_input(
+        &json!({
+            "timeout": { "run": "45s" },
+            "run_state": { "durability": "off", "memory": { "budget": 0 } },
+        })
+        .to_string(),
+    );
+    let map_matches = cli
+        .try_get_matches_from([
+            "goodfetch-foxhound",
+            "map",
+            "https://example.test/",
+            "--settings",
+            nested_file.to_str().unwrap(),
+        ])
+        .unwrap();
+    let (_, map_sub) = map_matches.subcommand().unwrap();
+    let standalone_map = Value::Object(super::map::standalone_params(map_sub));
+    let crawl_map = asked(
+        Product::Foxhound,
+        &[
+            "crawl",
+            "map",
+            "https://example.test/",
+            "--settings",
+            nested_file.to_str().unwrap(),
+        ],
+    )
+    .unwrap()
+    .params_value();
+    assert_eq!(standalone_map, crawl_map);
+    assert_eq!(
+        standalone_map["settings"],
+        json!({
+            "timeout.run": 45_000,
+            "run_state.durability": "off",
+            "run_state.memory.budget": 0,
+        })
+    );
+}

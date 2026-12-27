@@ -26,7 +26,8 @@ use rstest::rstest;
 use serde_json::json;
 
 use super::super::loopback::{clock_at, identity, name, now};
-use super::super::{PeerServices, Peering, ask_peer};
+use super::super::wire::ask_peer;
+use super::super::{PeerServices, Peering};
 use super::{replicate_control_state, sync_control_state};
 use crate::control_state::{STORE_OPERATOR_POLICY, STORE_USAGE_LIMITS, STORE_USER_CONFIGURATION};
 use crate::group::identity::KeptIdentity;

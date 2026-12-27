@@ -4,21 +4,25 @@
 //! now, so the two together stay within it.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
 /// The Run's memory budget, shared by the Frontier's visits and the Run
 /// state's pending work items. Clones share the bytes the pending work
 /// items hold and whether the Resource governor currently reports memory
 /// pressure.
 #[derive(Clone, Debug)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "relaxed memory-budget telemetry counters shared between Frontier and RunState without lock ordering, outside loom (ADR 0060)"
+)]
 pub struct SharedBudget {
     /// The budget's bytes.
     bytes: u64,
     /// The bytes the Run state's pending work items hold now.
-    pending: Arc<AtomicU64>,
+    pending: Arc<std::sync::atomic::AtomicU64>,
     /// Whether memory pressure from the Resource governor currently caps
     /// retained committed state to 0 bytes (ADR 0142).
-    pressure: Arc<AtomicBool>,
+    pressure: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SharedBudget {

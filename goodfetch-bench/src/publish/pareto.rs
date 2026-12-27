@@ -1,10 +1,6 @@
 //! Level 4 six-dimensional Pareto frontier and exact deterministic Hypervolume
 //! indicator (ADR 0025, Spec #4667, ticket #4674).
 //!
-//! Size: one concern — Level 4 6D Pareto dominance, hard `>= 95%` verified
-//! validity floor, exact Hypervolume by Slicing Objectives (HSO), and
-//! rejection of linear weighted composite scoring.
-//!
 //! Enforces a hard `>= 95%` verified validity feasibility floor so fast-failing
 //! or partial-fidelity arms can never dominate valid engines, computes exact
 //! deterministic 6D Hypervolume (`HV`) via Hypervolume by Slicing Objectives

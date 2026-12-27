@@ -82,7 +82,7 @@ pub(super) fn store_failed(error: &UserStoreError) -> CallError {
             found,
             compatibility,
             ..
-        } => crate::run::format_refusal(&store::GROUP_STORE, found, *compatibility),
+        } => crate::call_error::format_refusal(&store::GROUP_STORE, found, *compatibility),
         _ => CallError::protocol(ProtocolFailure::InternalError, error.to_string()),
     }
 }

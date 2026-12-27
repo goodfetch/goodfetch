@@ -22,22 +22,13 @@ use goodfetch_dataset::Query;
 use goodfetch_engine::StoredTime;
 use goodfetch_engine::run_state::install::{INSTALL_FILE, InstallDatabase};
 use goodfetch_engine::run_state::{RunStateError, RunStateOptions, run_row};
-use goodfetch_engine::runs::{Writer, test_writer};
+use goodfetch_engine::runs::{Writer, read_usage_from_connection, test_writer};
+use goodfetch_engine::sqlite_store;
 use goodfetch_engine::sync::StaticMutex;
 use goodfetch_protocol::foxhound::dataset::DatasetRecord;
-use goodfetch_protocol::foxhound::usage::PAID_FETCH;
 use goodfetch_protocol::home::{RUN_FILE, RUN_INDEX};
-use goodfetch_protocol::page::proxy::PROXY_KINDS;
-use goodfetch_protocol::run::{
-    Completeness, KindUsage, Lifecycle, PluginStreamUsage, PluginUnitUsage, PluginUsage,
-    ProxyKindBytes, RunId, RunReport, RunUsage, UsageAmount,
-};
-use goodfetch_protocol::usage::{
-    BROWSER_TIME, CACHE_HITS, MODEL_CALLS, MODEL_TOKENS, PAID_SOLVES, PLUGIN_CALLS,
-    PLUGIN_STREAM_BYTES, PLUGIN_STREAM_TIME, PLUGIN_TIME, PLUGIN_UNITS, PROXY_BYTES, REQUESTS,
-};
-use rusqlite::config::DbConfig;
-use rusqlite::{Connection, OpenFlags, OptionalExtension as _};
+use goodfetch_protocol::run::{Completeness, Lifecycle, RunId, RunReport};
+use rusqlite::{Connection, OptionalExtension as _};
 use serde_json::Value;
 
 use super::{TransferredRefetchStop, has_sqlite_table};
@@ -358,19 +349,7 @@ where
 }
 
 fn open_read_only(run_file: &Path, vfs: Option<&str>) -> rusqlite::Result<Connection> {
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = match vfs {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "canonical read-only VFS opener for offline partition handoff stores; applies BUSY_TIMEOUT"
-        )]
-        Some(vfs) => Connection::open_with_flags_and_vfs(run_file, flags, vfs)?,
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "canonical read-only opener for offline partition handoff stores; applies BUSY_TIMEOUT"
-        )]
-        None => Connection::open_with_flags(run_file, flags)?,
-    };
+    let conn = sqlite_store::File::new(run_file, vfs).connect(sqlite_store::Access::ReadOnly)?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
     Ok(conn)
 }
@@ -379,20 +358,8 @@ pub(super) fn open_read_write_no_create(
     run_file: &Path,
     vfs: Option<&str>,
 ) -> rusqlite::Result<Connection> {
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = match vfs {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "canonical read-write VFS opener for offline partition handoff stores; applies NO_CKPT_ON_CLOSE and BUSY_TIMEOUT"
-        )]
-        Some(vfs) => Connection::open_with_flags_and_vfs(run_file, flags, vfs)?,
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "canonical read-write opener for offline partition handoff stores; applies NO_CKPT_ON_CLOSE and BUSY_TIMEOUT"
-        )]
-        None => Connection::open_with_flags(run_file, flags)?,
-    };
-    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    let conn = sqlite_store::File::new(run_file, vfs).connect(sqlite_store::Access::ReadWrite)?;
+    sqlite_store::no_checkpoint_on_close(&conn)?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
     Ok(conn)
 }
@@ -773,159 +740,6 @@ fn read_offline_report(conn: &Connection) -> rusqlite::Result<Option<RunReport>>
     .transpose()
 }
 
-fn read_offline_usage(conn: &Connection) -> rusqlite::Result<RunUsage> {
-    let mut usage = RunUsage::default();
-    if has_sqlite_table(conn, "run")? && has_sqlite_column(conn, "run", "uncapped")? {
-        usage.uncapped = conn
-            .prepare_cached("SELECT uncapped FROM run")?
-            .query_row([], |row| row.get(0))
-            .optional()?
-            .unwrap_or(false);
-    }
-    if has_sqlite_table(conn, "usage_parts")? {
-        populate_usage_parts(conn, &mut usage)?;
-    }
-    if !has_sqlite_table(conn, "usage_totals")? {
-        return Ok(usage);
-    }
-    let rows: Vec<(String, Option<String>, u64)> = conn
-        .prepare_cached(
-            "SELECT usage_kind, currency, amount FROM usage_totals ORDER BY usage_kind, currency",
-        )?
-        .query_map([], |row| {
-            let currency: String = row.get(1)?;
-            let amount: i64 = row.get(2)?;
-            Ok((
-                row.get::<_, String>(0)?,
-                (!currency.is_empty()).then_some(currency),
-                u64::try_from(amount).unwrap_or(0),
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (usage_kind, currency, amount) in rows {
-        match (usage_kind.as_str(), currency) {
-            (MODEL_CALLS, None) => usage.model.counts.calls = amount,
-            (MODEL_TOKENS, None) => usage.model.counts.tokens = amount,
-            (BROWSER_TIME, None) => usage.browser_time = Duration::from_millis(amount),
-            (PROXY_BYTES, None) => usage.proxy_bytes = amount,
-            (PROXY_BYTES, Some(currency)) => usage.proxy_price.push(UsageAmount {
-                currency: Some(currency),
-                amount,
-            }),
-            (REQUESTS, None) => usage.requests = amount,
-            (CACHE_HITS, None) => usage.cache_hits = amount,
-            (PAID_SOLVES, currency) => usage.paid_solves.push(UsageAmount { currency, amount }),
-            (PAID_FETCH, currency) => usage.paid_fetches.push(UsageAmount { currency, amount }),
-            (PLUGIN_CALLS | PLUGIN_TIME | PLUGIN_STREAM_BYTES | PLUGIN_STREAM_TIME, None)
-            | (PLUGIN_UNITS, _) => {}
-            (_, currency) => usage.other.push(KindUsage {
-                usage_kind,
-                currency,
-                amount,
-            }),
-        }
-    }
-    Ok(usage)
-}
-
-fn populate_usage_parts(conn: &Connection, usage: &mut RunUsage) -> rusqlite::Result<()> {
-    let rows: Vec<(String, String, u64)> = conn
-        .prepare_cached("SELECT usage_kind, part, amount FROM usage_parts ORDER BY part")?
-        .query_map([], |row| {
-            let amount: i64 = row.get(2)?;
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                u64::try_from(amount).unwrap_or(0),
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut proxy_by_kind: Vec<ProxyKindBytes> = Vec::new();
-    let mut plugin_totals: BTreeMap<String, (u64, u64)> = BTreeMap::new();
-    let mut stream_totals: BTreeMap<String, (u64, u64)> = BTreeMap::new();
-    let mut unit_totals: BTreeMap<(String, String), PluginUnitUsage> = BTreeMap::new();
-
-    for (kind, part, amount) in rows {
-        match kind.as_str() {
-            PROXY_BYTES => proxy_by_kind.push(ProxyKindBytes {
-                kind: part,
-                bytes: amount,
-            }),
-            PLUGIN_CALLS => plugin_totals.entry(part).or_default().0 = amount,
-            PLUGIN_TIME => plugin_totals.entry(part).or_default().1 = amount,
-            PLUGIN_STREAM_BYTES => stream_totals.entry(part).or_default().0 = amount,
-            PLUGIN_STREAM_TIME => stream_totals.entry(part).or_default().1 = amount,
-            PLUGIN_UNITS => record_plugin_unit_part(&mut unit_totals, &part, amount),
-            _ => {}
-        }
-    }
-    proxy_by_kind.sort_by_key(|entry| {
-        let rank = PROXY_KINDS.iter().position(|known| *known == entry.kind);
-        (rank.is_none(), rank, entry.kind.clone())
-    });
-    usage.proxy_bytes_by_kind = proxy_by_kind;
-    usage.plugins = plugin_totals
-        .into_iter()
-        .map(|(plugin, (calls, time))| PluginUsage {
-            plugin,
-            calls,
-            time,
-        })
-        .collect();
-    usage.plugin_streams = stream_totals
-        .into_iter()
-        .map(|(destination, (bytes, time))| PluginStreamUsage {
-            destination,
-            bytes,
-            time,
-        })
-        .collect();
-    usage.plugin_units = unit_totals
-        .into_values()
-        .filter(|entry| entry.quantity > 0 || entry.price.as_ref().is_some_and(|p| p.amount > 0))
-        .collect();
-    Ok(())
-}
-
-fn record_plugin_unit_part(
-    units: &mut BTreeMap<(String, String), PluginUnitUsage>,
-    part: &str,
-    amount: u64,
-) {
-    let parsed = if let Some((plugin, unit)) =
-        part.strip_prefix("qty:").and_then(|s| s.split_once(':'))
-    {
-        Some((plugin, unit, None))
-    } else if let Some((plugin, tail)) = part.strip_prefix("price:").and_then(|s| s.split_once(':'))
-        && let Some((currency, unit)) = tail.split_once(':')
-    {
-        Some((plugin, unit, Some(currency)))
-    } else {
-        None
-    };
-    let Some((plugin, unit, currency)) = parsed else {
-        return;
-    };
-    let entry = units
-        .entry((plugin.to_owned(), unit.to_owned()))
-        .or_insert_with(|| PluginUnitUsage {
-            plugin: plugin.to_owned(),
-            unit: unit.to_owned(),
-            quantity: 0,
-            price: None,
-            from_plugin: true,
-        });
-    match currency {
-        None => entry.quantity = entry.quantity.saturating_add(amount),
-        Some(currency) => {
-            entry.price = Some(UsageAmount {
-                currency: Some(currency.to_owned()),
-                amount,
-            });
-        }
-    }
-}
-
 fn read_dataset_pages_on_conn(
     conn: &Connection,
     dataset: &str,
@@ -1097,7 +911,7 @@ pub(super) fn read_kept_partition_archive(
                 let report = read_offline_report(conn)?.map(normalize_adopted_report);
                 let usage = match report.as_ref() {
                     Some(parsed) => parsed.usage.clone(),
-                    None => read_offline_usage(conn)?,
+                    None => read_usage_from_connection(conn, Vec::new())?,
                 };
                 let datasets = if has_sqlite_table(conn, "datasets")?
                     && has_sqlite_table(conn, "request_counts")?

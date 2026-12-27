@@ -10,6 +10,10 @@
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
 )]
 
+mod scan;
+
+pub(crate) use scan::{parse_production_files, skip_cfg_test_visit_methods};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 

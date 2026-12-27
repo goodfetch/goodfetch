@@ -14,10 +14,6 @@
 //! Product version. A new major that finds an Operator policy only for an
 //! older major refuses until `upgrade-files` has given it its copy (ADR
 //! 0030).
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the files are read on the tasks module's blocking policy, never on an async worker"
-)]
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -147,11 +143,9 @@ impl SettingsFiles {
         if !path.is_file() {
             return None;
         }
-        let connection = rusqlite::Connection::open_with_flags(
-            &path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .ok()?;
+        let connection = crate::sqlite_store::File::new(&path, None)
+            .connect_existing(crate::sqlite_store::Access::ReadOnly)
+            .ok()??;
         let mut statement = connection
             .prepare_cached("SELECT name FROM identity LIMIT 1")
             .ok()?;
@@ -261,6 +255,10 @@ impl SettingsFiles {
 
     /// The Operator policy of the newest `0.y` preview in Goodfetch home, if
     /// any, found by listing it.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "scans Goodfetch home under the caller's blocking policy"
+    )]
     fn newest_preview_operator_policy(&self) -> Option<PathBuf> {
         let entries = std::fs::read_dir(&self.root).ok()?;
         entries
@@ -432,6 +430,10 @@ pub fn project_settings(path: &Path) -> Result<Option<Map<String, Value>>, Setti
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reads a machine settings file under the caller's blocking policy"
+)]
 fn read(path: &Path, layer: SettingsLayer) -> Result<Option<String>, SettingsError> {
     match std::fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),

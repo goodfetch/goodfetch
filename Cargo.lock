@@ -3005,6 +3005,7 @@ dependencies = [
  "data-encoding",
  "dirs",
  "ed25519-dalek 2.2.0",
+ "goodfetch-build-info",
  "goodfetch-clean-up-rules",
  "goodfetch-collie",
  "goodfetch-collie-client",
@@ -3088,6 +3089,7 @@ dependencies = [
  "goodfetch-protocol",
  "goodfetch-runtime",
  "goodfetch-saved-file",
+ "goodfetch-sync",
  "goodfetch-test-support",
  "goodfetch-workspace-hack",
  "gungraun",
@@ -4322,6 +4324,7 @@ dependencies = [
  "goodfetch-notification",
  "goodfetch-protocol",
  "goodfetch-runtime",
+ "goodfetch-saved-file",
  "goodfetch-simulation",
  "goodfetch-sync",
  "goodfetch-test-support",
@@ -4360,7 +4363,6 @@ dependencies = [
  "toml 1.1.8+spec-1.1.0",
  "tracing",
  "url",
- "webpki-roots",
  "zstd",
 ]
 

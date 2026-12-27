@@ -29,9 +29,9 @@ use crate::call_error::CallError;
 use crate::composition::CallContext;
 use crate::host_name::lookup_key;
 use crate::needs_you::refetch::{coverage, machine_listing};
-use crate::run::settings_error;
 use crate::settings::SettingsError;
 use crate::settings_editor::{Change, Draft, SettingsEditor};
+use crate::settings_error::settings_error;
 
 /// A registrable domain, never `*`, as `wall.refetch_domains` and
 /// `wall.denied_domains` list it.

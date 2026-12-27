@@ -5,9 +5,8 @@ use goodfetch_protocol::run::RunId;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
-use super::{
-    MatchCriteria, domain_target, erase_database, scrub_json_value, scrub_run_folder_files,
-};
+use super::scrub::scrub_json_value;
+use super::{MatchCriteria, domain_target, erase_database, scrub_run_folder_files};
 
 #[test]
 fn match_criteria_requires_non_empty_value_or_key() {

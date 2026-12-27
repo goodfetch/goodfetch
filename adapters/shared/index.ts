@@ -64,8 +64,120 @@ export type ToolOutput =
   | { readonly ok: true; readonly result: ReadonlyJsonValue }
   | { readonly ok: false; readonly error: ToolError };
 
+/** Structural subset of an MCP tool specification shared across adapters. */
+export interface McpToolSpecLike {
+  readonly readOnly: boolean;
+  readonly class: string;
+  readonly destructive: boolean;
+  readonly idempotent: boolean;
+  readonly openWorld: boolean;
+}
+
+/** Standard tool metadata projected onto AI SDK and LangChain tools. */
+export type ToolMetadata = {
+  readonly readOnly: boolean;
+  readonly operationClass: string;
+  readonly destructive: boolean;
+  readonly idempotent: boolean;
+  readonly openWorld: boolean;
+};
+
+/** MCP tool annotations projected onto Mastra tools. */
+export type McpAnnotations = {
+  readonly readOnlyHint: boolean;
+  readonly destructiveHint: boolean;
+  readonly idempotentHint: boolean;
+  readonly openWorldHint: boolean;
+};
+
+/** Standard Schema v1 + Standard JSON Schema wrapper for raw JSON Schema inputs. */
+export interface StandardJsonSchema<Value = Readonly<Record<string, ReadonlyJsonValue>>> {
+  readonly "~standard": {
+    readonly version: 1;
+    readonly vendor: "goodfetch";
+    readonly validate: (value: unknown) => { readonly value: Value };
+    readonly jsonSchema: {
+      readonly input: () => Record<string, unknown>;
+      readonly output: () => Record<string, unknown>;
+    };
+  };
+}
+
+/** Raw operation invoker called by {@link executeToolCall}. */
+export type ToolCallInvoker = (
+  operation: string,
+  params: Readonly<Record<string, ReadonlyJsonValue>>,
+  options: {
+    readonly signal?: AbortSignal | undefined;
+    readonly form?: "tool" | undefined;
+  },
+) => Promise<ReadonlyJsonValue>;
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Projects canonical MCP tool metadata fields for AI SDK and LangChain. */
+export function toolMetadataOf(spec: McpToolSpecLike): ToolMetadata {
+  return {
+    readOnly: spec.readOnly,
+    operationClass: spec.class,
+    destructive: spec.destructive,
+    idempotent: spec.idempotent,
+    openWorld: spec.openWorld,
+  };
+}
+
+/** Projects canonical MCP annotation hints for Mastra tools. */
+export function mcpAnnotationsOf(spec: McpToolSpecLike): McpAnnotations {
+  return {
+    readOnlyHint: spec.readOnly,
+    destructiveHint: spec.destructive,
+    idempotentHint: spec.idempotent,
+    openWorldHint: spec.openWorld,
+  };
+}
+
+/** Wraps a raw JSON Schema object as a Standard Schema v1 + Standard JSON Schema object. */
+export function standardJsonSchema(schema: Readonly<Record<string, unknown>>): StandardJsonSchema {
+  const copy = (): Record<string, unknown> => ({ ...schema });
+  return {
+    "~standard": {
+      version: 1,
+      vendor: "goodfetch",
+      validate: (value: unknown) => ({ value: toRawParams(value) }),
+      jsonSchema: {
+        input: copy,
+        output: copy,
+      },
+    },
+  };
+}
+
+/**
+ * Executes one catalog tool call in `"tool"` form, mapping Goodfetch errors
+ * onto structured `{ ok: false, error }` outputs while rethrowing unexpected
+ * errors.
+ */
+export async function executeToolCall(
+  invoke: ToolCallInvoker,
+  operation: string,
+  params: Readonly<Record<string, ReadonlyJsonValue>>,
+  isError: (error: unknown) => error is GoodfetchErrorLike,
+  options: { readonly signal?: AbortSignal | undefined } = {},
+): Promise<ToolOutput> {
+  try {
+    const result = await invoke(operation, params, {
+      signal: options.signal,
+      form: "tool",
+    });
+    return { ok: true, result };
+  } catch (error) {
+    if (isError(error)) {
+      return { ok: false, error: toToolError(error, operation) };
+    }
+    throw error;
+  }
 }
 
 /** Recursively converts an arbitrary runtime value into a plain {@link MutableJsonValue}. */

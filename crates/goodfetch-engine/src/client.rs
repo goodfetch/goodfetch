@@ -13,14 +13,10 @@
 //! the sender's span, whose Trace context its params' `_meta` carries while
 //! the engine exports its spans (ADR 0132).
 
-#![expect(
-    clippy::disallowed_types,
-    reason = "the next request id is taken in one step, never across an `.await` or under a lock, so there is no lock order for loom to test (ADR 0060)"
-)]
-
 use std::marker::PhantomData;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+
+use crate::sync::{Ordering, StaticAtomicBool as AtomicBool, StaticAtomicI64};
 
 use goodfetch_protocol::catalog::HandlerRequest;
 use goodfetch_protocol::jsonrpc::{ErrorObject, RequestId, TraceContext};
@@ -59,7 +55,7 @@ pub(crate) enum Outgoing {
 pub struct Client {
     requests: mpsc::Sender<Outgoing>,
     /// The id the next request is sent under.
-    next_id: Arc<AtomicI64>,
+    next_id: Arc<StaticAtomicI64>,
 }
 
 /// Why a handler request got no answer.
@@ -168,7 +164,7 @@ impl Client {
     /// server reads them from.
     pub(crate) fn new() -> (Self, mpsc::Receiver<Outgoing>) {
         let (requests, outgoing) = mpsc::channel(OUTGOING_REQUESTS);
-        let next_id = Arc::new(AtomicI64::new(0));
+        let next_id = Arc::new(StaticAtomicI64::new(0));
         (Self { requests, next_id }, outgoing)
     }
 

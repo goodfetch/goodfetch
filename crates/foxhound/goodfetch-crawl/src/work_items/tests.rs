@@ -252,7 +252,7 @@ impl Subject {
                     declared,
                 },
                 |request| {
-                    super::add(
+                    super::admission::add(
                         connection,
                         &mut super::Positions::of(connection)?,
                         request,
@@ -420,8 +420,13 @@ fn sitemap_read() -> SitemapRead {
         };
         invariants.know_sitemap_rules(&seed.rules).unwrap();
         let mut positions = super::Positions::keying(connection, keys.clone())?;
-        let added =
-            super::admit_sitemap_seed(connection, &mut positions, &invariants, &policy, &seed)?;
+        let added = super::admission::admit_sitemap_seed(
+            connection,
+            &mut positions,
+            &invariants,
+            &policy,
+            &seed,
+        )?;
         let Enqueued::Added { id: fetch, .. } = added else {
             panic!("the sitemap seed was not added: {added:?}");
         };
@@ -430,11 +435,17 @@ fn sitemap_read() -> SitemapRead {
         let seeded = seeded.with_sitemaps(connection)?;
         let leased = super::lease(connection, std::slice::from_ref(&fetch))?;
         let mut read = Changed::default();
+        let work = CountedWork::default();
         let (keyed, _outcome) = super::read_sitemap(
             connection,
-            &invariants,
-            &policy,
-            (&fetch, leased[0].lease_epoch),
+            super::SourceReadContext {
+                invariants: &invariants,
+                policy: &policy,
+                attempt: super::AttemptKey::new(fetch.as_str(), leased[0].lease_epoch),
+                options: goodfetch_frontier::sitemap::ReadOptions::default(),
+                keys: &keys,
+                work: &work,
+            },
             &Document::Entries {
                 entries: vec![
                     goodfetch_frontier::sitemap::SitemapEntry::loc("https://shop.test/a"),
@@ -442,11 +453,8 @@ fn sitemap_read() -> SitemapRead {
                 ],
                 is_news: false,
             },
-            (
-                goodfetch_frontier::sitemap::ReadOptions::default(),
-                &super::SitemapHintPolicy::default(),
-            ),
-            (&keys, &CountedWork::default(), &mut read),
+            &super::SitemapHintPolicy::default(),
+            &mut read,
         )?
         .expect("the fetch's lease holds");
         let unkeyed: Vec<String> = super::unkeyed(connection, usize::MAX)?
@@ -636,7 +644,7 @@ fn handoff_preserves_request_counts_canonical_identity_and_evicts_unwritten_visi
     // Add 1 skipped (`duplicate`) on moving.test, 1 skipped (`handler`) on
     // kept.test, and 1 blocked (`challenge`) on kept.test.
     let moving_skip_url = goodfetch_frontier::Url::parse("https://moving.test/dup").unwrap();
-    let moving_skip_id = super::add(
+    let moving_skip_id = super::admission::add(
         &conn,
         &mut positions,
         &moving_skip_url,
@@ -673,7 +681,7 @@ fn handoff_preserves_request_counts_canonical_identity_and_evicts_unwritten_visi
     .unwrap();
 
     let kept_skip_url = goodfetch_frontier::Url::parse("https://kept.test/skip").unwrap();
-    let kept_skip_id = super::add(
+    let kept_skip_id = super::admission::add(
         &conn,
         &mut positions,
         &kept_skip_url,
@@ -710,7 +718,7 @@ fn handoff_preserves_request_counts_canonical_identity_and_evicts_unwritten_visi
     .unwrap();
 
     let kept_block_url = goodfetch_frontier::Url::parse("https://kept.test/wall").unwrap();
-    let kept_block_id = super::add(
+    let kept_block_id = super::admission::add(
         &conn,
         &mut positions,
         &kept_block_url,
@@ -748,7 +756,7 @@ fn handoff_preserves_request_counts_canonical_identity_and_evicts_unwritten_visi
     let post_url = goodfetch_frontier::Url::parse("https://moving.test/submit#frag").unwrap();
     let post_body = HttpBody::new(b"hello=world".to_vec());
     let post_method = HttpMethod::parse("POST").unwrap();
-    let post_id = super::add(
+    let post_id = super::admission::add(
         &conn,
         &mut positions,
         &post_url,
@@ -787,7 +795,7 @@ fn handoff_preserves_request_counts_canonical_identity_and_evicts_unwritten_visi
     .unwrap();
 
     let keyed_url = goodfetch_frontier::Url::parse("https://moving.test/custom").unwrap();
-    let keyed_id = super::add(
+    let keyed_id = super::admission::add(
         &conn,
         &mut positions,
         &keyed_url,
@@ -1201,7 +1209,7 @@ fn add_pending_for_purge(
     visited_identity: Option<&str>,
 ) -> String {
     let parsed = goodfetch_frontier::Url::parse(url_str).unwrap();
-    let id = super::add(
+    let id = super::admission::add(
         conn,
         positions,
         &parsed,
@@ -1815,7 +1823,7 @@ fn leasable_counts_sqlite_fallback_parse_while_leasable_added_reuses_known_url_a
                 &policy,
                 Candidate::Seed { url, declared },
                 |request| {
-                    super::add(
+                    super::admission::add(
                         connection,
                         &mut positions,
                         request,
@@ -1910,7 +1918,7 @@ fn rate_limit_retry_consumes_once_and_rejects_second_429_and_effect() {
                 &policy,
                 Candidate::Seed { url, declared },
                 |request| {
-                    super::add(
+                    super::admission::add(
                         connection,
                         &mut positions,
                         request,
@@ -2052,7 +2060,7 @@ fn finalize_unproved_and_recover_leases_grant_no_replacement_on_crash() {
                 &policy,
                 Candidate::Seed { url, declared },
                 |request| {
-                    super::add(
+                    super::admission::add(
                         connection,
                         &mut positions,
                         request,

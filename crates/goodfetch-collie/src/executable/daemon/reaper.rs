@@ -15,10 +15,6 @@
     unsafe_code,
     reason = "the subreaper, the parent-death signal, `waitpid` and `kill` are only reached through the OS's C calls (ADR 0049)"
 )]
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the reaper starts the Daemon's process and builds its runtime outside any async worker (ADR 0060)"
-)]
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -45,6 +41,10 @@ pub(in crate::executable) fn reap_around(
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "spawns the reaped Daemon child process from the synchronous Linux subreaper process (ADR 0049, ADR 0060)"
+)]
 fn reap(
     executable: &Path,
     environment: &BTreeMap<OsString, OsString>,

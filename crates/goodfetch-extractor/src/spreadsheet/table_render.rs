@@ -13,6 +13,7 @@ use goodfetch_protocol::page::Table;
 use super::RawSection;
 use crate::bounded_io::limit_exceeded_error;
 use crate::convert_error::ConvertError;
+use crate::doc_formats::{TableCaption, render_table_markdown, render_table_text};
 
 /// Maximum number of sheets or slides accepted in one document.
 pub(crate) const DEFAULT_MAX_SHEETS_OR_SLIDES: usize = 256;
@@ -426,94 +427,6 @@ pub(super) fn build_dense_table(
     }))
 }
 
-/// Renders one [`Table`] as a GFM Markdown pipe table, escaping pipes and
-/// keeping empty cells intact.
-pub(super) fn render_table_markdown(table: &Table) -> String {
-    let col_count = table
-        .header_rows
-        .iter()
-        .chain(&table.body_rows)
-        .map(Vec::len)
-        .max()
-        .unwrap_or(0);
-    if col_count == 0 {
-        return String::new();
-    }
-
-    let mut all_rows: Vec<&[String]> =
-        Vec::with_capacity(table.header_rows.len() + table.body_rows.len());
-    for row in &table.header_rows {
-        all_rows.push(row.as_slice());
-    }
-    for row in &table.body_rows {
-        all_rows.push(row.as_slice());
-    }
-    let Some((first_row, rest_rows)) = all_rows.split_first() else {
-        return String::new();
-    };
-
-    let mut out = String::new();
-    write_markdown_row(&mut out, first_row, col_count);
-    out.push('\n');
-    out.push('|');
-    for _ in 0..col_count {
-        out.push_str(" --- |");
-    }
-    for row in rest_rows {
-        out.push('\n');
-        write_markdown_row(&mut out, row, col_count);
-    }
-    out
-}
-
-fn write_markdown_row(out: &mut String, row: &[String], col_count: usize) {
-    out.push('|');
-    for col in 0..col_count {
-        out.push(' ');
-        if let Some(cell) = row.get(col) {
-            write_escaped_md_cell(out, cell);
-        }
-        out.push_str(" |");
-    }
-}
-
-fn write_escaped_md_cell(out: &mut String, cell: &str) {
-    let mut prev_space = false;
-    let trimmed = cell.trim();
-    for ch in trimmed.chars() {
-        match ch {
-            '|' => {
-                out.push_str("\\|");
-                prev_space = false;
-            }
-            '\r' | '\n' | '\t' => {
-                if !prev_space {
-                    out.push(' ');
-                    prev_space = true;
-                }
-            }
-            c => {
-                out.push(c);
-                prev_space = c == ' ';
-            }
-        }
-    }
-}
-
-/// Renders one [`Table`] as plain text with `\t`-separated cells so empty
-/// cells remain distinguishable from adjacent populated values.
-pub(super) fn render_table_text(table: &Table) -> String {
-    let mut lines = Vec::with_capacity(table.header_rows.len() + table.body_rows.len());
-    for row in table.header_rows.iter().chain(&table.body_rows) {
-        let formatted: Vec<String> = row
-            .iter()
-            .map(|cell| cell.replace(['\r', '\n', '\t'], " ").trim().to_owned())
-            .collect();
-        lines.push(formatted.join("\t"));
-    }
-    lines.join("\n")
-}
-
 /// Ordered content items within one slide or sheet section.
 #[derive(Clone, Debug)]
 pub(super) enum SectionItem {
@@ -566,8 +479,8 @@ pub(super) fn render_section_items(
                 md_blocks.push(text.clone());
             }
             SectionItem::Table(table) => {
-                let table_text = render_table_text(table);
-                let table_md = render_table_markdown(table);
+                let table_text = render_table_text(table, TableCaption::Omit);
+                let table_md = render_table_markdown(table, TableCaption::Omit);
                 if !table_text.is_empty() {
                     text_blocks.push(table_text);
                 }

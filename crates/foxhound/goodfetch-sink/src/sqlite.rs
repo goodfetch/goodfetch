@@ -31,7 +31,7 @@ use crate::contract::{
     Written,
 };
 use crate::schema::{
-    ColumnType, ColumnValue, PreparedRow, RowOutcome, SchemaChange, SchemaCounters, TableSchema,
+    ColumnType, ColumnValue, PreparedRow, SchemaChange, SchemaCounters, TableSchema,
     quote_ident as quoted, write_table,
 };
 
@@ -547,14 +547,6 @@ fn row_params(
     params
 }
 
-struct PreparedBatch {
-    working_schema: TableSchema,
-    changes: Vec<SchemaChange>,
-    counters: SchemaCounters,
-    applied_declared: bool,
-    rows: Vec<Option<PreparedRow>>,
-}
-
 /// The columns that identify a Record among the written table's rows
 /// under `mode`: its Dataset and key, and under `replace` its Run too,
 /// since the staging table holds each Run's Records apart until its finish.
@@ -595,42 +587,6 @@ fn superseded(fence: Option<i64>, run_epoch: i64) -> Option<Written> {
         .map(|later| Written::Superseded {
             run_epoch: u64::try_from(later).unwrap_or_default(),
         })
-}
-
-impl SqliteSink {
-    fn prepare_batch(&self, batch: &Batch) -> Result<PreparedBatch, SqliteError> {
-        let contract = self.contract();
-        let flatten = self.flatten();
-        let mut working_schema = self.schema.clone();
-        let mut changes = Vec::new();
-        let mut counters = SchemaCounters::default();
-        let mut applied_declared = false;
-        if let Some(declared) = &batch.declared_schema
-            && !self.declared_applied.contains(&batch.dataset)
-        {
-            changes.extend(working_schema.apply_declared_schema(declared, flatten));
-            applied_declared = true;
-        }
-        let mut rows = Vec::with_capacity(batch.records.len());
-        for record in batch.records.iter() {
-            let (outcome, record_changes, record_counters) =
-                working_schema.prepare_record(&record.value, contract, flatten);
-            changes.extend(record_changes);
-            counters.add(record_counters);
-            match outcome {
-                RowOutcome::Write(row) => rows.push(Some(row)),
-                RowOutcome::DiscardRow => rows.push(None),
-                RowOutcome::Refuse(reason) => return Err(SqliteError::SchemaFrozen(reason)),
-            }
-        }
-        Ok(PreparedBatch {
-            working_schema,
-            changes,
-            counters,
-            applied_declared,
-            rows,
-        })
-    }
 }
 
 impl Primitives for SqliteSink {
@@ -697,9 +653,19 @@ impl Primitives for SqliteSink {
         };
         let run_epoch = integer(batch.run.run_epoch);
         let keyed = self.mode != WriteMode::Append;
-        let prepared = self.prepare_batch(batch)?;
+        let mut working_schema = self.schema.clone();
+        let mut working_applied = self.declared_applied.clone();
+        let prepared = working_schema
+            .prepare_batch(
+                &mut working_applied,
+                batch,
+                false,
+                self.contract(),
+                self.flatten(),
+            )
+            .map_err(SqliteError::SchemaFrozen)?;
 
-        let user_columns = prepared.working_schema.columns();
+        let user_columns = working_schema.columns();
         let insert_sql = self.insert_sql(&user_columns);
         let transaction = self
             .connection
@@ -744,7 +710,7 @@ impl Primitives for SqliteSink {
                 None => None,
             };
             let mut insert = transaction.prepare_cached(&insert_sql)?;
-            for (record, row) in batch.records.iter().zip(&prepared.rows) {
+            for (record, row) in &prepared.rows {
                 let Some(row) = row else {
                     continue;
                 };
@@ -773,10 +739,8 @@ impl Primitives for SqliteSink {
                 ))?;
         }
         transaction.commit()?;
-        self.schema = prepared.working_schema;
-        if prepared.applied_declared {
-            self.declared_applied.insert(batch.dataset.clone());
-        }
+        self.schema = working_schema;
+        self.declared_applied = working_applied;
         self.schema_changes.extend(prepared.changes);
         self.schema_counters.add(prepared.counters);
         Ok(Written::Delivered)

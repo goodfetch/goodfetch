@@ -54,9 +54,10 @@ use goodfetch_engine::egress::{self, Navigator};
 use goodfetch_engine::hostile_input::check_headers;
 use goodfetch_engine::ledger::{ChargeError, Refusal as LedgerRefusal};
 use goodfetch_engine::response_limits::Limits;
-use goodfetch_engine::run::{limit_not_understood, limit_reached, settings_error};
+use goodfetch_engine::run::{limit_not_understood, limit_reached};
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::{RunSettings, SettingsError};
+use goodfetch_engine::settings_error::settings_error;
 use goodfetch_engine::{
     CallContext, CallError, Contribution, Enclose, Guard, Handler, RunOfCall,
     SessionSettingsAnswer, named,
@@ -400,12 +401,8 @@ pub fn contribution_with(
     let contribution = cdp_session::with_cdp_session_handlers(contribution, &pages);
     let contribution = lend::with_lend_handlers(contribution, &pages);
     let contribution = borrow::with_borrow_handlers(contribution, &pages);
-    let contribution = identity::with_identity_handlers(
-        contribution,
-        pages.sessions.launcher().clone(),
-        identity_pins,
-        pages.approvals.clone(),
-    );
+    let contribution =
+        identity::with_identity_handlers(contribution, identity_pins, pages.approvals.clone());
     let contribution = scroll_collect::with_scroll_collect_handler(contribution, &pages);
     let contribution = with_request_handler(contribution, &pages);
     pages.product.opened(Arc::new(Opener {

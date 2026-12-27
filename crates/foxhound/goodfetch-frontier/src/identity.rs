@@ -28,13 +28,11 @@ use crate::unwritten::{Holding, LearnedRules, Lookup, UnwrittenVisits};
 
 mod chain_end;
 mod key;
-mod merging;
+pub(crate) mod merging;
 
 pub use chain_end::{PendingVisit, Reached};
 pub use key::{Declared, canonical_identity, declared_key_of, fuzz_url_key, url_key};
 pub(crate) use key::{Fixed, Identities, Seen, keyed, keyed_ref};
-#[cfg(test)]
-pub(crate) use merging::SLICE;
 pub(crate) use merging::{FIRST_VISITED, keep_learned, rekey_learned};
 
 /// The Frontier's visited set: each identity admitted, with the ID of the

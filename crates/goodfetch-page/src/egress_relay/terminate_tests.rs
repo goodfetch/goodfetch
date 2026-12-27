@@ -6,7 +6,8 @@
 
 #![expect(
     clippy::disallowed_methods,
-    reason = "a test's own statements, on no Shared path (ADR 0140)"
+    clippy::disallowed_types,
+    reason = "a test's own statements and in-memory test fixtures, on no Shared path (ADR 0140)"
 )]
 
 use std::io;

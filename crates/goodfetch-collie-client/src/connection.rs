@@ -8,46 +8,42 @@
 //! engine the path, or writes the bytes the engine streams. A remote
 //! Daemon's Connection reaches its engine again by itself once the link
 //! drops, within `timeout.connect` (spec 606; see `relink`).
-//!
-//! Size: one concern, the Connection lifecycle (opening, `hello`, relink,
-//! closing, file saving, handler request streams and call/stream dispatch),
-//! kept in one module so its private `Inner` state stays encapsulated behind
-//! `ClientConnection`.
+
+mod runtime;
+mod save;
 
 use std::fmt::Debug;
-use std::future::{Future, IntoFuture};
-use std::io;
-use std::marker::PhantomData;
-use std::panic;
-use std::path::{Path, PathBuf};
-use std::pin::{Pin, pin};
+use std::future::Future;
+use std::path::Path;
+use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
-use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use data_encoding::BASE64;
 use goodfetch_protocol::connection::{HELLO, HelloParams, HelloResult};
 use goodfetch_protocol::convert::{ConvertParams, ConvertResult, DOCUMENT_CONVERT};
 use goodfetch_protocol::error_code::ErrorCode;
 use goodfetch_protocol::jsonrpc::META;
 use goodfetch_protocol::log::{CONNECTION_SET_LOG_LEVEL, LogLevel, LogLevelSet, SetLogLevelParams};
-use goodfetch_protocol::page::{BodyHandle, CHUNK, Chunk};
+use goodfetch_protocol::page::CHUNK;
 use goodfetch_protocol::settings::{ProjectSettings, TIMEOUT_CLOSE};
 use serde::Serialize;
-use serde::de::{DeserializeOwned, Error as _};
-use serde_json::Value;
-use tokio::runtime::{Handle, Runtime};
-use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinError;
+use serde::de::DeserializeOwned;
+use tokio::runtime::Handle;
+use tokio::sync::oneshot;
 use tokio_util::task::TaskTracker;
 
-use crate::call::{self, Call, Query, Reply};
+pub(crate) use runtime::BlockingRuntime;
+pub use runtime::ConnectionRuntime;
+use runtime::{HandleTimerExt as _, Owned, joined, open_transport, timeout_on};
+pub use save::SaveFile;
+use save::decode_chunk;
+
+use crate::call::{Call, Query};
 use crate::call_bounds::CallBounds;
 use crate::connect_timeout::{self, ConnectTimeout};
 use crate::error::Error;
 use crate::event_stream::EventStream;
-use crate::file_saving::{self, FileSaving, FolderSaving};
 use crate::handler::{HandlerCall, HandlerRequests, Streams};
 use crate::listener_queue::ListenerQueue;
 use crate::logging;
@@ -55,105 +51,10 @@ use crate::published::Published;
 use crate::raw_call::RawCall;
 use crate::redirect::{RedirectConfig, RedirectSlot};
 use crate::relink::Relinking;
-use crate::rpc::{self, CallId, Heard, Outgoing, OutgoingParams, Sender};
+use crate::rpc::{self, Outgoing, OutgoingParams, Sender};
 use crate::sync::{AtomicBool, Mutex, MutexGuard};
 use crate::trace_context::{self, TraceContextSource};
-use crate::transport::{self, Endpoint, Network};
-
-/// How many `$/chunk` notifications a save takes ahead of those it has
-/// written: the credits it grants when its call is sent, then one more for
-/// each chunk written.
-const CHUNKS_AHEAD: u32 = 16;
-
-/// Bounds `future` to `expiry` on `handle`'s timer so it runs on any
-/// executor (ADR 0081).
-fn timeout_on<F: IntoFuture>(
-    handle: &Handle,
-    expiry: tokio::time::Instant,
-    future: F,
-) -> tokio::time::Timeout<F::IntoFuture> {
-    let _entered = handle.enter();
-    tokio::time::timeout_at(expiry, future.into_future())
-}
-
-/// Extension on `tokio::runtime::Handle` to compute a sleep deadline under
-/// `handle`'s reactor from any executor.
-trait HandleTimerExt {
-    fn enter_sleep_deadline(&self, after: Duration) -> tokio::time::Instant;
-}
-
-impl HandleTimerExt for Handle {
-    fn enter_sleep_deadline(&self, after: Duration) -> tokio::time::Instant {
-        let _entered = self.enter();
-        tokio::time::sleep(after).deadline()
-    }
-}
-
-/// The runtime a Connection's tasks run on. Cloning it shares the runtime:
-/// one the Connection owns shuts down once every clone, and every
-/// Connection opened on it, is dropped, so an opening that failed can open
-/// another Connection on the same runtime.
-#[derive(Clone, Debug)]
-pub struct ConnectionRuntime(Kind);
-
-#[derive(Clone, Debug)]
-enum Kind {
-    /// One the Connection owns and shuts down with its last handle.
-    Owned(Arc<Owned>),
-    /// One the program drives, which outlives the Connection.
-    Driven(Handle),
-}
-
-impl ConnectionRuntime {
-    /// A runtime the Connection owns, which `goodfetch-runtime` builds. It
-    /// runs its tasks on its own worker threads, so it must be a
-    /// multi-thread one: nothing drives a current-thread runtime the
-    /// Connection owns. Dropping the Connection's last handle, and this
-    /// value's last clone, shuts it down in the background.
-    pub fn owned(runtime: Runtime) -> Self {
-        Self(Kind::Owned(Arc::new(Owned(Some(runtime)))))
-    }
-
-    /// The runtime behind `handle`, which the program drives and which
-    /// outlives the Connection: an executable's own, or the test helper's
-    /// paused current-thread runtime, whose `block_on` drives the
-    /// Connection's tasks with the test's.
-    pub fn driven(handle: Handle) -> Self {
-        Self(Kind::Driven(handle))
-    }
-
-    /// Its handle, and the runtime itself when the Connection owns it.
-    fn split(self) -> (Handle, Option<Arc<Owned>>) {
-        match self.0 {
-            Kind::Owned(owned) => (owned.handle(), Some(owned)),
-            Kind::Driven(handle) => (handle, None),
-        }
-    }
-}
-
-/// The runtime a Connection owns, if any, shut down in the background
-/// when it is dropped: dropping a runtime on an async worker would panic.
-#[derive(Debug)]
-struct Owned(Option<Runtime>);
-
-impl Owned {
-    /// The runtime's handle.
-    fn handle(&self) -> Handle {
-        self.0
-            .as_ref()
-            .expect("invariant: an owned runtime is taken only when it is dropped")
-            .handle()
-            .clone()
-    }
-}
-
-impl Drop for Owned {
-    fn drop(&mut self) {
-        if let Some(runtime) = self.0.take() {
-            runtime.shutdown_background();
-        }
-    }
-}
+use crate::transport::{Endpoint, Network};
 
 /// The crate-internal core of a [`ClientConnection`]: holds the transport,
 /// runtime, tasks, subscriptions and file-saving machinery without referencing
@@ -929,44 +830,19 @@ impl Core {
         &self.0.published
     }
 
-    pub(crate) fn save_file<T>(
-        &self,
-        method: &str,
-        params: &impl Serialize,
-        path: &Path,
-        call: &str,
-    ) -> SaveFile<T> {
-        self.save_with_kind(method, params, path, call, SaveKind::File)
-    }
-
-    pub(crate) fn save_folder<T>(
-        &self,
-        method: &str,
-        params: &impl Serialize,
-        path: &Path,
-        call: &str,
-    ) -> SaveFile<T> {
-        self.save_with_kind(method, params, path, call, SaveKind::Folder)
-    }
-
-    fn save_with_kind<T>(
-        &self,
-        method: &str,
-        params: &impl Serialize,
-        path: &Path,
-        call: &str,
-        kind: SaveKind,
-    ) -> SaveFile<T> {
-        SaveFile {
-            core: self.clone(),
-            method: method.to_owned(),
-            params: typed_params(method, params),
-            path: path.to_owned(),
-            call: call.to_owned(),
-            kind,
-            timeout: None,
-            reply: PhantomData,
-        }
+    /// Sends a typed view call on `method` with `params`, failing with
+    /// `closed` once the Connection has ended.
+    pub(crate) fn view_call<T, P>(&self, method: &'static str, params: P) -> Call<T, P>
+    where
+        T: DeserializeOwned + Send + 'static,
+        P: Serialize + Send + 'static,
+    {
+        let params = if self.is_closed() {
+            Err(Error::closed())
+        } else {
+            Ok(params)
+        };
+        Call::new(self.sender(), self.redirect_slot(), method, params)
     }
 
     /// Tells the engine `level` when it differs from the last one told.
@@ -1001,174 +877,6 @@ impl Core {
         }
     }
 
-    async fn saved(
-        &self,
-        method: String,
-        params: Value,
-        timeout: Option<Duration>,
-        mut saving: Saving,
-    ) -> Result<Value, Error> {
-        let method_arc: Arc<str> = Arc::from(method);
-        let deadline = timeout.map(call::kept_by_client);
-        let (call_params, redirect_saved) = if self.0.redirect.is_enabled() {
-            let shared = Arc::new(params);
-            (
-                OutgoingParams::Shared(Arc::clone(&shared)),
-                Some((Arc::clone(&method_arc), shared)),
-            )
-        } else {
-            (OutgoingParams::Owned(params), None)
-        };
-        let (notified, mut heard) = mpsc::channel(CHUNKS_AHEAD as usize + 1);
-        let (reply, mut replied) = oneshot::channel();
-        saving.id = self.0.sender.stream(Outgoing {
-            method: method_arc,
-            params: call_params,
-            timeout: deadline,
-            reply,
-            notified: Some(notified),
-            on_sent: None,
-            streams_itself: true,
-            resend: true,
-        });
-        let result = loop {
-            tokio::select! {
-                biased;
-                Some(heard) = heard.recv() => self.hear(heard, &mut saving).await?,
-                result = &mut replied => break result.map_err(|_| Error::closed()),
-            }
-        };
-        let result = match result? {
-            Ok(value) => value,
-            Err(error)
-                if saving.sink.is_none()
-                    && error.code() == ErrorCode::RUN_MOVED
-                    && let Some(advertise_url) =
-                        error.detail_text("advertise_url").map(str::to_owned)
-                    && let Some((redir_method, shared)) = redirect_saved =>
-            {
-                let guard = self
-                    .0
-                    .redirect
-                    .open_channel(&advertise_url, deadline, error)
-                    .await?;
-                saving.sender = guard.sender().clone();
-                let (notified, mut redir_heard) = mpsc::channel(CHUNKS_AHEAD as usize + 1);
-                let (reply, mut redir_replied) = oneshot::channel();
-                saving.id = guard.sender().stream(Outgoing {
-                    method: redir_method,
-                    params: OutgoingParams::Shared(shared),
-                    timeout: deadline,
-                    reply,
-                    notified: Some(notified),
-                    on_sent: None,
-                    streams_itself: true,
-                    resend: true,
-                });
-                let redir_result = loop {
-                    tokio::select! {
-                        biased;
-                        Some(heard) = redir_heard.recv() => self.hear(heard, &mut saving).await?,
-                        result = &mut redir_replied => break result.map_err(|_| Error::closed()),
-                    }
-                };
-                let value = redir_result??;
-                while let Ok(heard) = redir_heard.try_recv() {
-                    self.hear(heard, &mut saving).await?;
-                }
-                if value.get("written").and_then(Value::as_bool) != Some(true) {
-                    self.finish(saving).await?;
-                }
-                return Ok(value);
-            }
-            Err(error) => return Err(error),
-        };
-        while let Ok(heard) = heard.try_recv() {
-            self.hear(heard, &mut saving).await?;
-        }
-        if result.get("written").and_then(Value::as_bool) != Some(true) {
-            self.finish(saving).await?;
-        }
-        Ok(result)
-    }
-
-    async fn hear(&self, heard: Heard, saving: &mut Saving) -> Result<(), Error> {
-        match heard {
-            Heard::Sent(id) => {
-                saving.sender.credit(id, CHUNKS_AHEAD);
-                Ok(())
-            }
-            Heard::Notified { method, params } if method == CHUNK => {
-                let bytes = decode_chunk(params)?;
-                let (given, path, call, kind, sink) = (
-                    saving.given.clone(),
-                    saving.path.clone(),
-                    saving.call.clone(),
-                    saving.kind,
-                    saving.sink.take(),
-                );
-                let sink = self
-                    .run_blocking(move || {
-                        let mut sink = match sink {
-                            Some(sink) => sink,
-                            None => SavingSink::create_at(kind, &given, path, &call)?,
-                        };
-                        sink.write(&bytes)?;
-                        Ok(sink)
-                    })
-                    .await?;
-                saving.sink = Some(sink);
-                if let Some(id) = saving.id.get() {
-                    saving.sender.credit(id, 1);
-                }
-                Ok(())
-            }
-            Heard::Notified { .. } => Ok(()),
-        }
-    }
-
-    async fn finish(&self, mut saving: Saving) -> Result<(), Error> {
-        let (given, path, call, kind, sink) = (
-            saving.given.clone(),
-            saving.path.clone(),
-            saving.call.clone(),
-            saving.kind,
-            saving.sink.take(),
-        );
-        self.run_blocking(move || {
-            let sink = match sink {
-                Some(sink) => sink,
-                None => SavingSink::create_at(kind, &given, path, &call)?,
-            };
-            sink.finish()
-        })
-        .await
-    }
-
-    pub(crate) async fn read_body(&self, handle: BodyHandle) -> Result<Vec<u8>, Error> {
-        self.run_blocking(move || {
-            let path = PathBuf::from(handle.path);
-            let unreadable = |source| Error::body_unreadable(&path, source);
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "a blocking task on the Connection's tracker reads the file"
-            )]
-            let bytes = std::fs::read(&path).map_err(unreadable)?;
-            if u64::try_from(bytes.len()).ok() != Some(handle.size) {
-                return Err(unreadable(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "the file holds {} bytes where the body has {}",
-                        bytes.len(),
-                        handle.size
-                    ),
-                )));
-            }
-            Ok(bytes)
-        })
-        .await
-    }
-
     pub(crate) async fn run_blocking<T: Send + 'static>(
         &self,
         work: impl FnOnce() -> Result<T, Error> + Send + 'static,
@@ -1201,42 +909,6 @@ impl Core {
             resend: true,
         });
     }
-}
-
-/// The narrow handle `blocking` needs to drive a future on a Connection's
-/// runtime without holding the full Connection core.
-#[derive(Clone, Debug)]
-pub(crate) struct BlockingRuntime {
-    handle: Handle,
-    handed: TaskTracker,
-    sender: Sender,
-}
-
-impl BlockingRuntime {
-    pub(crate) fn wait<T: Send + 'static>(
-        &self,
-        future: impl Future<Output = Result<T, Error>> + Send + 'static,
-    ) -> Result<T, Error> {
-        if !self.sender.in_opener() {
-            let mut context = Context::from_waker(Waker::noop());
-            return match pin!(future).poll(&mut context) {
-                Poll::Ready(answer) => answer,
-                Poll::Pending => Err(Error::connection_forked()),
-            };
-        }
-        let (done, ended) = std::sync::mpsc::sync_channel(1);
-        let callers = self.sender.trace_context();
-        self.handed.spawn_on(
-            trace_context::as_callers(callers, async move {
-                let _gone = done.send(future.await);
-            }),
-            &self.handle,
-        );
-        ended.recv().unwrap_or_else(|_| Err(Error::closed()))
-    }
-}
-
-impl Core {
     pub(crate) fn runtime(&self) -> BlockingRuntime {
         BlockingRuntime {
             handle: self.0.handle.clone(),
@@ -1258,190 +930,6 @@ impl Core {
 
     fn runs(&self) -> MutexGuard<'_, Vec<Weak<dyn Closes>>> {
         self.0.runs.lock()
-    }
-}
-
-/// Opens the transport on `handle` under `tasks`, bounding it by `expiry`.
-async fn open_transport(
-    tasks: &TaskTracker,
-    handle: &Handle,
-    network: &Network,
-    endpoint: &Endpoint,
-    expiry: Option<tokio::time::Instant>,
-    deadline: Option<&(Duration, goodfetch_protocol::settings::SettingLimit)>,
-) -> Result<transport::Opened, Error> {
-    let (opened_network, opened_endpoint) = (network.clone(), endpoint.clone());
-    let deadline_owned = deadline.cloned();
-    let opening = tasks.spawn_on(
-        async move {
-            let fut = transport::open(&opened_network, &opened_endpoint);
-            match (expiry, deadline_owned) {
-                (Some(expiry), Some((after, limit))) => {
-                    let Ok(opened) = tokio::time::timeout_at(expiry, fut).await else {
-                        return Err(connect_timeout::exceeded(after, limit));
-                    };
-                    opened.map_err(Error::unreachable)
-                }
-                _ => fut.await.map_err(Error::unreachable),
-            }
-        },
-        handle,
-    );
-    joined(opening.await)?
-}
-
-#[derive(Clone, Copy, Debug)]
-enum SaveKind {
-    File,
-    Folder,
-}
-
-#[derive(Debug)]
-enum SavingSink {
-    File(FileSaving),
-    Folder(FolderSaving),
-}
-
-impl SavingSink {
-    fn create_at(kind: SaveKind, given: &Path, path: PathBuf, call: &str) -> Result<Self, Error> {
-        match kind {
-            SaveKind::File => FileSaving::create_at(given, path, call).map(Self::File),
-            SaveKind::Folder => FolderSaving::create_at(given, &path, call).map(Self::Folder),
-        }
-    }
-
-    fn write(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        match self {
-            Self::File(file) => file.write(bytes),
-            Self::Folder(folder) => folder.write(bytes),
-        }
-    }
-
-    fn finish(self) -> Result<(), Error> {
-        match self {
-            Self::File(file) => file.finish(),
-            Self::Folder(folder) => folder.finish(),
-        }
-    }
-}
-
-/// The save of a file or folder to the program's path, whose reply reads as
-/// `T`. Nothing is sent until it is awaited.
-///
-/// Awaiting it fails with `path_not_writable` or
-/// `file_write_failed` when the Connection cannot write the path,
-/// and with whatever the call fails with; none leaves a partial beside the
-/// path or changes it before replacement.
-///
-/// # Cancel safety
-///
-/// Dropping the future removes the partial it was writing and stops the
-/// engine's call with `$/cancel`; the path holds what it held before.
-#[must_use = "a save is sent only when it is awaited"]
-pub struct SaveFile<T> {
-    core: Core,
-    method: String,
-    params: Result<Value, Error>,
-    path: PathBuf,
-    call: String,
-    kind: SaveKind,
-    timeout: Option<Duration>,
-    reply: PhantomData<fn() -> T>,
-}
-
-impl<T> SaveFile<T> {
-    /// Fails the save with `deadline_exceeded` if its reply has not come
-    /// within `timeout`, the file it was writing removed.
-    pub fn timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = Some(timeout);
-        self
-    }
-
-    /// Waits for the reply as long as the Connection lasts.
-    pub fn no_timeout(mut self) -> Self {
-        self.timeout = None;
-        self
-    }
-}
-
-impl<T: DeserializeOwned + Send + 'static> SaveFile<T> {
-    /// Sends the save on the Connection's runtime and blocks the calling
-    /// thread until the file is saved.
-    pub(crate) fn send_blocking(self) -> Result<T, Error> {
-        let core = self.core.clone();
-        core.wait(self.into_future())
-    }
-}
-
-impl<T: DeserializeOwned + Send + 'static> IntoFuture for SaveFile<T> {
-    type Output = Result<T, Error>;
-    type IntoFuture = Reply<T>;
-
-    fn into_future(self) -> Self::IntoFuture {
-        let Self {
-            core,
-            method,
-            params,
-            path: given,
-            call,
-            kind,
-            timeout,
-            reply: _,
-        } = self;
-        let trace_context = core.0.sender.trace_context();
-        Box::pin(async move {
-            let path = file_saving::absolute(&given, &call)?;
-            let mut params = params?;
-            let Value::Object(fields) = &mut params else {
-                return Err(Error::shape(serde_json::Error::custom(
-                    "a save's params are an object",
-                )));
-            };
-            if !core.is_daemon() {
-                fields.insert("path".to_owned(), to_value(&path)?);
-            }
-            trace_context::carry(&mut params, trace_context);
-            let saving = Saving {
-                given,
-                path,
-                call,
-                kind,
-                id: CallId::default(),
-                sink: None,
-                sender: core.0.sender.clone(),
-            };
-            let result = core.saved(method, params, timeout, saving).await?;
-            serde_json::from_value(result).map_err(Error::shape)
-        })
-    }
-}
-
-/// Decodes one `$/chunk` notification's Base64 payload into its bytes.
-fn decode_chunk(params: Value) -> Result<Vec<u8>, Error> {
-    let chunk: Chunk = serde_json::from_value(params).map_err(Error::shape)?;
-    BASE64.decode(chunk.data.as_bytes()).map_err(|error| {
-        Error::shape(serde_json::Error::custom(format!(
-            "a chunk's data is no Base64: {error}"
-        )))
-    })
-}
-
-/// A save under way: the path as given and resolved, the call that writes
-/// it, its target kind, its id once admitted and the partial it has started,
-/// if any chunk came. The Connection retires the id before delivering a reply.
-struct Saving {
-    given: PathBuf,
-    path: PathBuf,
-    call: String,
-    kind: SaveKind,
-    id: CallId,
-    sink: Option<SavingSink>,
-    sender: Sender,
-}
-
-impl Drop for Saving {
-    fn drop(&mut self) {
-        self.sender.cancel_call(&self.id);
     }
 }
 
@@ -1493,18 +981,6 @@ fn typed_params(method: &str, params: &impl Serialize) -> Result<serde_json::Val
         return Err(Error::own_meta(method));
     }
     Ok(params)
-}
-
-/// What a task on the Connection's runtime returned. A panic in it carries
-/// on in the caller; a task cancelled because its runtime shut down means
-/// the Connection is closed.
-fn joined<T>(result: Result<T, JoinError>) -> Result<T, Error> {
-    result.map_err(|error| {
-        if error.is_panic() {
-            panic::resume_unwind(error.into_panic());
-        }
-        Error::closed()
-    })
 }
 
 /// C-SEND-SYNC: a Connection's handles move between threads, are shared

@@ -163,12 +163,7 @@ impl SftpDestination {
     }
 
     fn remote_path(&self, key: &str) -> String {
-        let trimmed = key.trim_start_matches('/');
-        if self.base_dir.is_empty() {
-            trimmed.to_owned()
-        } else {
-            format!("{}/{trimmed}", self.base_dir)
-        }
+        crate::files::remote_path(&self.base_dir, key)
     }
 
     async fn connect(&self) -> Result<(Handle<SftpHandler>, SftpSession), SftpError> {
@@ -195,11 +190,7 @@ impl SftpDestination {
 
     async fn probe_async(&self, run: &RunCopy) -> Result<FileProbe, SftpError> {
         let (_handle, session) = self.connect().await?;
-        let rel_root = if self.prefix.is_empty() {
-            format!("{}/{}", run.run_id, self.sink_name)
-        } else {
-            format!("{}/{}/{}", self.prefix, run.run_id, self.sink_name)
-        };
+        let rel_root = crate::files::relative_run_root(&self.prefix, &run.run_id, &self.sink_name);
         let remote_root = self.remote_path(&rel_root);
         let mut files = Vec::new();
         collect_sftp_files(&session, &remote_root, &rel_root, &mut files).await?;
@@ -216,17 +207,12 @@ impl SftpDestination {
 
         let (_handle, session) = self.connect().await?;
         let final_path = self.remote_path(key);
-        let (parent, filename) = split_parent_file(&final_path);
+        let nonce = self.next_tmp;
+        self.next_tmp = self.next_tmp.wrapping_add(1);
+        let (parent, tmp_path) = crate::files::temp_upload_path(&final_path, nonce);
         if !parent.is_empty() {
             ensure_sftp_dirs(&session, parent).await?;
         }
-        let nonce = self.next_tmp;
-        self.next_tmp = self.next_tmp.wrapping_add(1);
-        let tmp_path = if parent.is_empty() {
-            format!(".tmp-{filename}-{nonce}")
-        } else {
-            format!("{parent}/.tmp-{filename}-{nonce}")
-        };
         let mut remote = match session.create(&tmp_path).await {
             Ok(file) => file,
             Err(err) => {
@@ -270,10 +256,6 @@ impl SftpDestination {
         let _ = session.close().await;
         Ok(PutOutcome::Written)
     }
-}
-
-fn split_parent_file(path: &str) -> (&str, &str) {
-    path.rsplit_once('/').map_or(("", path), |(p, f)| (p, f))
 }
 
 async fn ensure_sftp_dirs(session: &SftpSession, dir: &str) -> Result<(), SftpError> {

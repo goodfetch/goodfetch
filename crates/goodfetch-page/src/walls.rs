@@ -40,8 +40,6 @@ use crate::page_reads::Reads;
 use crate::proxy;
 use crate::trace;
 pub(crate) use crate::wall_state::{RefetchEligibility, WallAsk};
-#[cfg(test)]
-pub(crate) use crate::wall_state::{RefetchSkipReason, RunWalls};
 
 /// Marker-matching script shared with `pages::blocked` for classifying a
 /// reloaded page after a Wall refetch without creating a module cycle.

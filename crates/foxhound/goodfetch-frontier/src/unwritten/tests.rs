@@ -7,6 +7,10 @@
     clippy::disallowed_methods,
     reason = "a test's own statements, on no Shared path (ADR 0140)"
 )]
+#![expect(
+    clippy::disallowed_types,
+    reason = "tests use std::sync::atomic::AtomicU64 as a deterministic commit counter outside loom (ADR 0060)"
+)]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

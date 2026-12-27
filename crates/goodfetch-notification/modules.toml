@@ -19,3 +19,7 @@ sns = ["api", "driver", "failure", "message", "webhook"]
 subscriptions = ["channels", "dispatch", "driver", "ledger", "message", "rate_limit", "sync", "webhook"]
 sync = []
 webhook = ["api", "driver", "failure", "message"]
+
+# External crate confinement walls (ADR 0146).
+[crates]
+mail_send = ["email"]

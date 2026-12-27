@@ -8,6 +8,7 @@
     reason = "a pure rule's readings may start from any moment (ADR 0059)"
 )]
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -23,8 +24,24 @@ use goodfetch_protocol::catalog::Product;
 
 use super::{
     Admission, Admitted, BesideShared, Ended, Gate, Held, Journal, Keys, PermitAnswer, RateCap,
-    Room, SecondCopies, Waiting,
+    Room, SecondCopies, Waiting, rate_cap_of,
 };
+
+impl Admission {
+    /// Admission through `gate` under the rate cap `settings` give.
+    fn new(gate: Box<dyn Gate>, settings: &Resolved) -> Self {
+        Self {
+            gate,
+            rate: Arc::new(Mutex::new(rate_cap_of(settings).map(RateCap::per_minute))),
+            effective_settings: settings.clone(),
+            reclaim_check: settings.waits().politeness_reclaim_check,
+            permit_after_hooks: false,
+            shared: None,
+            deferred_sharing: None,
+            refused: BTreeMap::new(),
+        }
+    }
+}
 use crate::clock::Clock;
 use crate::politeness::{
     Ending, Hold, Holder, KeyState, MemoryTables, PermitRule, Politeness, PolitenessOptions,

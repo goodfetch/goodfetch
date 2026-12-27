@@ -4,15 +4,14 @@
 executable, start it as an Attached engine with exactly the program's
 environment map, finish `hello`, naming Collie, and set the Connection's
 Limits before they return.
-Everything else is the client package's common Connection. The sync
-`Collie` runs it on a private thread of its own, which `close()` joins.
-TypeScript's `collie.ts` is its twin.
+Everything else is the client package's common Connection (`AsyncConnection` /
+`Connection`). The sync `Collie` runs it on a private thread of its own, which
+`close()` joins. TypeScript's `collie.ts` is its twin.
 """
 
 from __future__ import annotations
 
 import functools
-import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Unpack
 
@@ -22,62 +21,40 @@ from goodfetch_collie_client._sdk_handlers import (
     serve_async_handlers,
     serve_sync_handlers,
 )
-from goodfetch_collie_client.connection import ClientConnection, closed_error
 from goodfetch_collie_client.connection_type import AsyncConnection, Connection
 from goodfetch_collie_client.generated.connection import (
     COLLIE_ENGINE_PATH_VARIABLE,
     COLLIE_EXECUTABLE,
 )
 from goodfetch_collie_client.generated.errors import ERROR_CLASSES
-from goodfetch_collie_client.generated.operations import (
-    DEPRECATED_OPERATIONS,
-    EXPERIMENTAL_OPERATIONS,
-    OPERATION_CLASSES,
-)
-from goodfetch_collie_client.generated.settings import DEPRECATED_SETTINGS
+from goodfetch_collie_client.generated.operations import OPERATION_CLASSES
 from goodfetch_collie_client.handle import NotGiven, not_given
-from goodfetch_collie_client.identities import AsyncIdentities, Identities
 from goodfetch_collie_client.listeners import MAX_LISTENER_QUEUE
-from goodfetch_collie_client.markers import warn_deprecated_settings, warn_entry
-from goodfetch_collie_client.portal import LoopStopped, PrivateLoop
 from goodfetch_collie_client.product_connection import (
     ProductPackage,
     open_engine,
     open_over,
 )
-from goodfetch_collie_client.raw_call import raw_params
-from goodfetch_collie_client.run import AsyncRun, Run
-from goodfetch_collie_client.run_view import RunView
-from goodfetch_collie_client.schedules import AsyncSchedules, Schedules
 from goodfetch_collie_client.secrets import sync_secret_resolver
 
 from goodfetch_collie._internal import register_connection
 
 if TYPE_CHECKING:
     import os
-    from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping
+    from collections.abc import Awaitable, Callable, Generator, Mapping
     from datetime import timedelta
 
     from anyio.abc import ByteStream
-    from goodfetch_collie_client.connection import EngineInfo
+    from goodfetch_collie_client.connection import ClientConnection
     from goodfetch_collie_client.engine_choice import EngineChoice
-    from goodfetch_collie_client.generated.models import (
-        ConvertParams,
-        ConvertResult,
-        Form,
-        Recording,
-        SettingsExplanation,
-    )
     from goodfetch_collie_client.generated.plugins import (
         AsyncSdkHandlerOptions,
         SdkHandlerOptions,
     )
-    from goodfetch_collie_client.generated.settings import RunSettings, Settings
-    from goodfetch_collie_client.handlerless import CatalogTarget
+    from goodfetch_collie_client.generated.settings import Settings
     from goodfetch_collie_client.limits import Limits
-    from goodfetch_collie_client.run_view import AsyncRunView
+    from goodfetch_collie_client.portal import PrivateLoop
     from goodfetch_collie_client.secrets import AsyncSecretResolver, SecretResolver
-    from pydantic import JsonValue
 
 __all__ = ["AsyncCollie", "Collie", "Connecting", "async_connect_over", "connect_over"]
 
@@ -107,26 +84,8 @@ class AsyncCollie(AsyncConnection):
 
     def __init__(self, connection: ClientConnection) -> None:
         """Wraps an open Connection."""
-        self._connection = connection
-        self._schedules = AsyncSchedules(connection)
-        self._identities = AsyncIdentities(connection)
+        super().__init__(connection)
         register_connection(self, connection)
-
-    @property
-    def schedules(self) -> AsyncSchedules:
-        """The Schedules of the engine's major: create, list and get each one.
-
-        Spec 589. Reached without a round trip.
-        """
-        return self._schedules
-
-    @property
-    def identities(self) -> AsyncIdentities:
-        """The Saved identities of the engine's major: list, import, delete and export.
-
-        ADRs 0035 and 0056. Reached without a round trip.
-        """
-        return self._identities
 
     @staticmethod
     def connect(
@@ -219,312 +178,6 @@ class AsyncCollie(AsyncConnection):
             )
         )
 
-    @property
-    def engine(self) -> EngineInfo:
-        """The engine reached, read without a round trip.
-
-        How it was reached, its Product, Product version and protocol
-        version, its home, the executable started and a Daemon's address.
-        """
-        return self._connection.engine
-
-    async def start(
-        self,
-        *,
-        run_id: str | None = None,
-        tags: Iterable[str] | None = None,
-        limits: Limits | None = None,
-        settings: RunSettings | None = None,
-        timeout: timedelta | NotGiven | None = not_given,
-        plan: str | None = None,
-        recording: Recording | None = None,
-        accept_plugin_change: Iterable[str] | None = None,
-        group_member: str | None = None,
-        resend: bool = True,
-        dispatch_timeout: timedelta | None = None,
-        on_dispatch: Callable[[], None] | None = None,
-    ) -> AsyncRun:
-        """Leaving the scope or `close()` stops the Run with a Checkpoint.
-
-        `finish()` ends it.
-
-        In a service, close the Run on `SIGINT` and `SIGTERM`: the SDK installs
-        no signal handler, and a signal the program does not handle ends it as
-        a crash would (ADRs 0078, 0093). Python's `KeyboardInterrupt` unwinds
-        into `close()`; `SIGTERM` does not.
-
-        Starts a Run its program drives, and answers once it is started. A Run ID
-        names the Run for good, and a start under one acts on what the Run index
-        holds (ADR 0102): no such Run begins it, `new`; an interrupted Run, stopped,
-        failed, or running with no live writer, resumes from its committed state at
-        the next run epoch, `resumed`, as `run.resume` does; a finished Run is
-        answered as it ended with no handler called, `ended`. A Run live with a
-        writer, in this engine or another, fails with `run_in_use`; a Run started
-        with other inputs or by another caller with `run_conflict` listing each
-        difference; a Run the Run index lists whose state is missing or unreadable
-        with `run_state_unavailable`, never starting afresh.
-
-        Experimental: outside semver until it is promoted (ADR 0030).
-
-        A start that resumed its Run is logged at info, and one that found it
-        ended at warning, on the `goodfetch.client.run` logger. It tells the
-        engine the effective level of `goodfetch.engine` first when that
-        changed since the engine was last told.
-
-        Args:
-            run_id: Names the Run for good: a start with an existing Run ID
-                resumes the Run if it was interrupted, or returns it as it
-                ended (`started_as` says which); the engine generates one
-                when it is left out. A Run another engine writes fails with
-                `run_in_use`, one begun with other inputs with
-                `run_conflict`, and an ID off its pattern with
-                `run_id_invalid`.
-            tags: Its tags: at most 16, each at most 64 characters
-                (ADR 0036).
-            limits: Caps the Run: a start that names it again lowers its
-                Limits, never raises them (`limit_raise_refused`).
-            settings: The Run's own settings, over the Connection's, which
-                its Sessions and pages inherit (ADR 0083): a key left out
-                inherits, `None` clears one that can be cleared, and a
-                duration is a `timedelta`, sent in whole milliseconds.
-            timeout: How long the Run may last, as `timeout.run` for this
-                Run: its setting's value when left out, none for `None`; a
-                `timedelta` of zero or less raises `SettingInvalidError`
-                before anything is sent.
-            plan: The Plan file the Run follows, an input of the Run: a
-                start that names the Run again with another fails with
-                `run_conflict`.
-            recording: The Response recording the Run replays or records
-                (ADR 0105), an input of the Run, never a setting.
-            accept_plugin_change: Each Plugin whose change since the Run
-                last ran a resume accepts (ADR 0033).
-            group_member: Optional Group member pin in a Daemon group
-                (ADR 0055).
-            resend: When False, suppresses automatic transport resend on
-                reconnect (ADR 0081).
-            dispatch_timeout: Optional client-side wait/dispatch timeout for
-                the start RPC call without rewriting `timeout.run`.
-            on_dispatch: Invoked once the start request is written to the wire.
-
-        A start whose task is cancelled once it is sent sends `$/cancel`
-        naming it, and the cancellation propagates.
-        """
-        warn_entry("run.start", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        warn_deprecated_settings(settings, DEPRECATED_SETTINGS)
-        return await self._connection.start(
-            run_id=run_id,
-            tags=tags,
-            limits=limits,
-            settings=settings,
-            timeout=timeout,
-            plan=plan,
-            recording=recording,
-            accept_plugin_change=accept_plugin_change,
-            group_member=group_member,
-            resend=resend,
-            dispatch_timeout=dispatch_timeout,
-            on_dispatch=on_dispatch,
-        )
-
-    async def start_recipe(
-        self,
-        recipe: str,
-        *,
-        run_id: str | None = None,
-        tags: Iterable[str] | None = None,
-        limits: Limits | None = None,
-        settings: RunSettings | None = None,
-        recording: Recording | None = None,
-        timeout: timedelta | NotGiven | None = not_given,
-        detached: bool = False,
-        group_member: str | None = None,
-        resend: bool = True,
-        dispatch_timeout: timedelta | None = None,
-        on_dispatch: Callable[[], None] | None = None,
-    ) -> AsyncRun:
-        """Starts a Recipe's run and returns once it is started (ADR 0102).
-
-        Starts a Recipe's run, a Run with no handler in the program, and answers once
-        it is started. Its Run ID works as `run.start`'s. With `detached`, the Run
-        outlives the program that started it: closing its value frees only the
-        value, `run.finish` waits for its end and `run.stop` stops it.
-
-        Experimental: outside semver until it is promoted (ADR 0030).
-
-        Args:
-            recipe: An installed Recipe's name, or the path to its manifest.
-            run_id: Names the Run for good, as `start`'s.
-            tags: Its tags, as `start`'s.
-            limits: Caps the Run, as `start`'s.
-            settings: The Run's own settings, as `start`'s.
-            recording: The Response recording the Run replays or records
-                (ADR 0105), an input of the Run, never a setting.
-            timeout: How long the Run may last, as `timeout.run` for this
-                Run: its setting's value when left out, none for `None`; a
-                `timedelta` of zero or less raises `SettingInvalidError`
-                before anything is sent.
-            detached: Whether the Run outlives the program: closing its
-                value, or the Connection, then sends no `run.abort`.
-            group_member: Optional Group member pin in a Daemon group
-                (ADR 0055).
-            resend: When False, suppresses automatic transport resend on
-                reconnect (ADR 0081).
-            dispatch_timeout: Optional client-side wait/dispatch timeout for
-                the start RPC call without rewriting `timeout.run`.
-            on_dispatch: Invoked once the start request is written to the wire.
-        """
-        warn_entry("recipe.start", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        warn_deprecated_settings(settings, DEPRECATED_SETTINGS)
-        return await self._connection.start_recipe(
-            recipe,
-            run_id=run_id,
-            tags=tags,
-            limits=limits,
-            settings=settings,
-            recording=recording,
-            timeout=timeout,
-            detached=detached,
-            group_member=group_member,
-            resend=resend,
-            dispatch_timeout=dispatch_timeout,
-            on_dispatch=on_dispatch,
-        )
-
-    async def start_catalog_run(
-        self,
-        target: CatalogTarget,
-        *,
-        run_id: str | None = None,
-        tags: Iterable[str] | None = None,
-        limits: Limits | None = None,
-        settings: RunSettings | None = None,
-        recording: Recording | None = None,
-        timeout: timedelta | NotGiven | None = not_given,
-        detached: bool = False,
-        group_member: str | None = None,
-        resend: bool = True,
-        dispatch_timeout: timedelta | None = None,
-        on_dispatch: Callable[[], None] | None = None,
-    ) -> AsyncRun:
-        """Starts a code-free catalog run and returns once it is started (ADR 0036).
-
-        Starts a code-free catalog run, a Run with no handler in the program whose
-        verbs come from the catalog (ADR 0036): an Extraction of a page by a schema,
-        `extract`, an Agent task, `agent`, or a Plan replayed with no model call,
-        `plan_replay`; and answers once it is started. Its Run ID works as
-        `run.start`'s. With `detached`, the Run outlives the program that started
-        it: closing its value frees only the value, `run.finish` waits for its end
-        and `run.stop` stops it.
-
-        Experimental: outside semver until it is promoted (ADR 0030).
-
-        Args:
-            target: What the Run does: an `ExtractTarget`, an `AgentTarget`
-                or a `PlanReplayTarget`.
-            run_id: Names the Run for good, as `start`'s.
-            tags: Its tags, as `start`'s.
-            limits: Caps the Run, as `start`'s.
-            settings: The Run's own settings, as `start`'s.
-            recording: The Response recording, as `start_recipe`'s.
-            timeout: How long the Run may last, as `start_recipe`'s.
-            detached: Whether the Run outlives the program, as
-                `start_recipe`'s.
-            group_member: Optional Group member pin in a Daemon group,
-                as `start_recipe`'s.
-            resend: When False, suppresses automatic transport resend on
-                reconnect (ADR 0081).
-            dispatch_timeout: Optional client-side wait/dispatch timeout for
-                the start RPC call.
-            on_dispatch: Invoked once the start request is written to the wire.
-        """
-        warn_entry("catalog_run.start", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        warn_deprecated_settings(settings, DEPRECATED_SETTINGS)
-        return await self._connection.start_catalog_run(
-            target,
-            run_id=run_id,
-            tags=tags,
-            limits=limits,
-            settings=settings,
-            recording=recording,
-            timeout=timeout,
-            detached=detached,
-            group_member=group_member,
-            resend=resend,
-            dispatch_timeout=dispatch_timeout,
-            on_dispatch=on_dispatch,
-        )
-
-    async def open_run(self, run_id: str) -> AsyncRunView:
-        """Opens a view of the Run `run_id` names, with no round trip (ADR 0102).
-
-        The Run is one another program started, such as a detached Run. The
-        view takes no writer role, and closing it frees only the view.
-        Raises `ClosedError` once the Connection is closed.
-        """
-        return await self._connection.open_run(run_id)
-
-    async def call(
-        self,
-        operation: str,
-        params: Mapping[str, JsonValue] | None = None,
-        *,
-        timeout: timedelta | NotGiven | None = not_given,
-        form: Form | str | None = None,
-    ) -> JsonValue:
-        """Sends `operation`, one acting on no value, as the wire's JSON (ADR 0099).
-
-        The way down to an operation the SDK does not generate, such as
-        Foxhound's `run.list` on a Foxhound engine. `params` are sent and
-        the result answered as on the wire, in snake_case. `timeout` is
-        sent as the operation's own; cancelling the task cancels the call.
-        `form` optionally overrides the naming form the engine renders error
-        messages and `fix` hints in (e.g. `"tool"` for Framework adapters).
-        It is never retried, and raises `closed` once the Connection is
-        closed.
-        """
-        sent = raw_params(operation, params, timeout, form=form)
-        return await self._connection.raw(operation, sent)
-
-    async def explain_settings(
-        self, keys: Iterable[str] | None = None
-    ) -> SettingsExplanation:
-        """What the Connection runs with (ADR 0083), as `config explain` shows it.
-
-        Shows each setting's effective value, the layer that set it and the
-        layer that locked it, from the built-in defaults, the Operator policy,
-        user configuration, the project configuration given and the run layer:
-        the Connection's own settings with the run values given over them, a
-        live Run's as it opened when `run_id` names one, or an open Session's
-        over its Run's and Connection's when `session_id` names one; and lists
-        the keys only the other Product honours as that Product's.
-
-        It explains each setting under `keys`, each a key or a prefix of keys
-        such as `timeout`, every one when left out, with the origin that set
-        it too. The Connection's own `settings` are what each Run it starts
-        inherits. Raises `closed` once the Connection is closed.
-        """
-        return await self._connection.explain_settings(keys)
-
-    async def convert(self, params: ConvertParams) -> ConvertResult:
-        """Converts caller-supplied Base64 bytes (HTML or PDF) offline.
-
-        Converts caller-supplied Base64 bytes (HTML or PDF) offline into text,
-        Markdown, fields, or per-page/layout views with zero network, browser,
-        Run, or persistence.
-
-        Experimental: outside semver until it is promoted (ADR 0030).
-        """
-        return await self._connection.convert(params)
-
-    async def close(self) -> None:
-        """Closes the Connection; idempotent.
-
-        Closes every Run it opened first, stopping one still running, cancels
-        the calls in flight, then stops an Attached engine and waits for it;
-        a Daemon is only disconnected. Any later call fails with `closed`.
-        """
-        await self._connection.close()
-
 
 class Connecting:
     """An `AsyncCollie` being opened: await it, or open it with `async with`."""
@@ -564,30 +217,8 @@ class Collie(Connection):
 
     def __init__(self, loop: PrivateLoop, connection: ClientConnection) -> None:
         """Takes the private loop and the open Connection it drives there."""
-        self._loop = loop
-        self._connection = connection
-        self._schedules = Schedules(loop, connection)
-        self._identities = Identities(loop, connection)
-        self._close_lock = threading.Lock()
-        self._closed = False
-        self._close_failure: Exception | None = None
+        super().__init__(loop, connection)
         register_connection(self, connection)
-
-    @property
-    def schedules(self) -> Schedules:
-        """The Schedules of the engine's major, as `AsyncCollie.schedules` are.
-
-        Reached without a round trip.
-        """
-        return self._schedules
-
-    @property
-    def identities(self) -> Identities:
-        """The Saved identities of the engine's major, as `AsyncCollie.identities` are.
-
-        Reached without a round trip.
-        """
-        return self._identities
 
     @staticmethod
     def connect(
@@ -673,297 +304,6 @@ class Collie(Connection):
             ),
             Collie,
         )
-
-    @property
-    def engine(self) -> EngineInfo:
-        """The engine reached, read without a round trip.
-
-        How it was reached, its Product, Product version and protocol
-        version, its home, the executable started and a Daemon's address.
-        """
-        return self._connection.engine
-
-    def start(
-        self,
-        *,
-        run_id: str | None = None,
-        tags: Iterable[str] | None = None,
-        limits: Limits | None = None,
-        settings: RunSettings | None = None,
-        timeout: timedelta | NotGiven | None = not_given,
-        plan: str | None = None,
-        recording: Recording | None = None,
-        accept_plugin_change: Iterable[str] | None = None,
-        group_member: str | None = None,
-        resend: bool = True,
-        dispatch_timeout: timedelta | None = None,
-        on_dispatch: Callable[[], None] | None = None,
-    ) -> Run:
-        """Leaving the scope or `close()` stops the Run with a Checkpoint.
-
-        `finish()` ends it.
-
-        In a service, close the Run on `SIGINT` and `SIGTERM`: the SDK installs
-        no signal handler, and a signal the program does not handle ends it as
-        a crash would (ADRs 0078, 0093). Python's `KeyboardInterrupt` unwinds
-        into `close()`; `SIGTERM` does not.
-
-        Starts a Run its program drives, and answers once it is started. A Run ID
-        names the Run for good, and a start under one acts on what the Run index
-        holds (ADR 0102): no such Run begins it, `new`; an interrupted Run, stopped,
-        failed, or running with no live writer, resumes from its committed state at
-        the next run epoch, `resumed`, as `run.resume` does; a finished Run is
-        answered as it ended with no handler called, `ended`. A Run live with a
-        writer, in this engine or another, fails with `run_in_use`; a Run started
-        with other inputs or by another caller with `run_conflict` listing each
-        difference; a Run the Run index lists whose state is missing or unreadable
-        with `run_state_unavailable`, never starting afresh.
-
-        Experimental: outside semver until it is promoted (ADR 0030).
-
-        A start that resumed its Run is logged at info, and one that found it
-        ended at warning, on the `goodfetch.client.run` logger. It tells the
-        engine the effective level of `goodfetch.engine` first when that
-        changed since the engine was last told.
-
-        Args:
-            run_id: Names the Run for good: a start with an existing Run ID
-                resumes the Run if it was interrupted, or returns it as it
-                ended (`started_as` says which); the engine generates one
-                when it is left out. A Run another engine writes fails with
-                `run_in_use`, one begun with other inputs with
-                `run_conflict`, and an ID off its pattern with
-                `run_id_invalid`.
-            tags: Its tags: at most 16, each at most 64 characters
-                (ADR 0036).
-            limits: Caps the Run: a start that names it again lowers its
-                Limits, never raises them (`limit_raise_refused`).
-            settings: The Run's own settings, over the Connection's, which
-                its Sessions and pages inherit (ADR 0083): a key left out
-                inherits, `None` clears one that can be cleared, and a
-                duration is a `timedelta`, sent in whole milliseconds.
-            timeout: How long the Run may last, as `AsyncCollie.start`'s.
-            plan: The Plan file the Run follows, as `AsyncCollie.start`'s.
-            recording: The Response recording the Run replays or records,
-                as `AsyncCollie.start`'s.
-            accept_plugin_change: Each Plugin whose change a resume
-                accepts, as `AsyncCollie.start`'s.
-            group_member: Optional Group member pin in a Daemon group,
-                as `AsyncCollie.start`'s.
-            resend: When False, suppresses automatic transport resend on
-                reconnect, as `AsyncCollie.start`'s.
-            dispatch_timeout: Optional client-side wait/dispatch timeout for
-                the start RPC call, as `AsyncCollie.start`'s.
-            on_dispatch: Invoked once the start request is written to the wire,
-                as `AsyncCollie.start`'s.
-        """
-        warn_entry("run.start", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        warn_deprecated_settings(settings, DEPRECATED_SETTINGS)
-        starting = functools.partial(
-            self._connection.start,
-            run_id=run_id,
-            tags=None if tags is None else list(tags),
-            limits=limits,
-            settings=settings,
-            timeout=timeout,
-            plan=plan,
-            recording=recording,
-            accept_plugin_change=(
-                None if accept_plugin_change is None else list(accept_plugin_change)
-            ),
-            group_member=group_member,
-            resend=resend,
-            dispatch_timeout=dispatch_timeout,
-            on_dispatch=on_dispatch,
-        )
-        try:
-            run = self._loop.call(starting)
-        except LoopStopped:
-            raise closed_error("run.start") from None
-        return Run(self._loop, run)
-
-    def start_recipe(
-        self,
-        recipe: str,
-        *,
-        run_id: str | None = None,
-        tags: Iterable[str] | None = None,
-        limits: Limits | None = None,
-        settings: RunSettings | None = None,
-        recording: Recording | None = None,
-        timeout: timedelta | NotGiven | None = not_given,
-        detached: bool = False,
-        group_member: str | None = None,
-        resend: bool = True,
-        dispatch_timeout: timedelta | None = None,
-        on_dispatch: Callable[[], None] | None = None,
-    ) -> Run:
-        """Starts a Recipe's run, as `AsyncCollie.start_recipe` says.
-
-        Starts a Recipe's run, a Run with no handler in the program, and answers once
-        it is started. Its Run ID works as `run.start`'s. With `detached`, the Run
-        outlives the program that started it: closing its value frees only the
-        value, `run.finish` waits for its end and `run.stop` stops it.
-
-        Experimental: outside semver until it is promoted (ADR 0030).
-        """
-        warn_entry("recipe.start", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        warn_deprecated_settings(settings, DEPRECATED_SETTINGS)
-        starting = functools.partial(
-            self._connection.start_recipe,
-            recipe,
-            run_id=run_id,
-            tags=None if tags is None else list(tags),
-            limits=limits,
-            settings=settings,
-            recording=recording,
-            timeout=timeout,
-            detached=detached,
-            group_member=group_member,
-            resend=resend,
-            dispatch_timeout=dispatch_timeout,
-            on_dispatch=on_dispatch,
-        )
-        try:
-            run = self._loop.call(starting)
-        except LoopStopped:
-            raise closed_error("recipe.start") from None
-        return Run(self._loop, run)
-
-    def start_catalog_run(
-        self,
-        target: CatalogTarget,
-        *,
-        run_id: str | None = None,
-        tags: Iterable[str] | None = None,
-        limits: Limits | None = None,
-        settings: RunSettings | None = None,
-        recording: Recording | None = None,
-        timeout: timedelta | NotGiven | None = not_given,
-        detached: bool = False,
-        group_member: str | None = None,
-        resend: bool = True,
-        dispatch_timeout: timedelta | None = None,
-        on_dispatch: Callable[[], None] | None = None,
-    ) -> Run:
-        """Starts a code-free catalog run, as `AsyncCollie.start_catalog_run` says.
-
-        Starts a code-free catalog run, a Run with no handler in the program whose
-        verbs come from the catalog (ADR 0036): an Extraction of a page by a schema,
-        `extract`, an Agent task, `agent`, or a Plan replayed with no model call,
-        `plan_replay`; and answers once it is started. Its Run ID works as
-        `run.start`'s. With `detached`, the Run outlives the program that started
-        it: closing its value frees only the value, `run.finish` waits for its end
-        and `run.stop` stops it.
-
-        Experimental: outside semver until it is promoted (ADR 0030).
-        """
-        warn_entry("catalog_run.start", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        warn_deprecated_settings(settings, DEPRECATED_SETTINGS)
-        starting = functools.partial(
-            self._connection.start_catalog_run,
-            target,
-            run_id=run_id,
-            tags=None if tags is None else list(tags),
-            limits=limits,
-            settings=settings,
-            recording=recording,
-            timeout=timeout,
-            detached=detached,
-            group_member=group_member,
-            resend=resend,
-            dispatch_timeout=dispatch_timeout,
-            on_dispatch=on_dispatch,
-        )
-        try:
-            run = self._loop.call(starting)
-        except LoopStopped:
-            raise closed_error("catalog_run.start") from None
-        return Run(self._loop, run)
-
-    def open_run(self, run_id: str) -> RunView:
-        """Opens a view of a Run by its ID, as `AsyncCollie.open_run` says."""
-        opening = functools.partial(self._connection.open_run, run_id)
-        try:
-            view = self._loop.call(opening)
-        except LoopStopped:
-            raise closed_error("open_run") from None
-        return RunView(self._loop, view)
-
-    def call(
-        self,
-        operation: str,
-        params: Mapping[str, JsonValue] | None = None,
-        *,
-        timeout: timedelta | NotGiven | None = not_given,
-        form: Form | str | None = None,
-    ) -> JsonValue:
-        """Sends `operation`, as `AsyncCollie.call` does, and waits for its result."""
-        sent = raw_params(operation, params, timeout, form=form)
-        try:
-            return self._loop.call(
-                functools.partial(self._connection.raw, operation, sent)
-            )
-        except LoopStopped:
-            raise closed_error(operation) from None
-
-    def explain_settings(
-        self, keys: Iterable[str] | None = None
-    ) -> SettingsExplanation:
-        """What the Connection runs with, as `AsyncCollie.explain_settings` says.
-
-        Shows each setting's effective value, the layer that set it and the
-        layer that locked it, from the built-in defaults, the Operator policy,
-        user configuration, the project configuration given and the run layer:
-        the Connection's own settings with the run values given over them, a
-        live Run's as it opened when `run_id` names one, or an open Session's
-        over its Run's and Connection's when `session_id` names one; and lists
-        the keys only the other Product honours as that Product's.
-        """
-        explaining = functools.partial(
-            self._connection.explain_settings, None if keys is None else list(keys)
-        )
-        try:
-            return self._loop.call(explaining)
-        except LoopStopped:
-            raise closed_error("config.explain") from None
-
-    def convert(self, params: ConvertParams) -> ConvertResult:
-        """Converts caller-supplied Base64 bytes (HTML or PDF) offline.
-
-        Converts caller-supplied Base64 bytes (HTML or PDF) offline into text,
-        Markdown, fields, or per-page/layout views with zero network, browser,
-        Run, or persistence.
-
-        Experimental: outside semver until it is promoted (ADR 0030).
-        """
-        try:
-            return self._loop.call(functools.partial(self._connection.convert, params))
-        except LoopStopped:
-            raise closed_error("document.convert") from None
-
-    def close(self) -> None:
-        """Closes the Connection and joins its thread; idempotent, from any thread.
-
-        Closes every Run it opened first, stopping one still running, cancels
-        the calls in flight, then stops an Attached engine and waits for it;
-        a Daemon is only disconnected. Any later call fails with `closed`; a
-        later close raises the first one's failure.
-        """
-        with self._close_lock:
-            if not self._closed:
-                try:
-                    self._loop.call(self._connection.close)
-                except LoopStopped:
-                    # An interrupted close stopped the loop after the close ended.
-                    pass
-                except Exception as failure:
-                    self._close_failure = failure
-                finally:
-                    self._closed = True
-                    self._loop.stop()
-        if self._close_failure is not None:
-            raise self._close_failure
 
 
 def async_connect_over(

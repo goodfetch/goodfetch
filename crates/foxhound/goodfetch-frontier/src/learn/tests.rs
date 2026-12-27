@@ -29,7 +29,8 @@ use super::{EndMerged, Ended, PageSeen, Redirect, completeness_reasons, learn, l
 use crate::admit::{Candidate, Entering, Keyed, Link, admit, admit_keyed, key_link};
 use crate::bounds::{self, Bounds};
 use crate::identity;
-use crate::identity::{Declared, SLICE};
+use crate::identity::Declared;
+use crate::identity::merging::SLICE;
 use crate::invariants::Invariants;
 use crate::rules::{self, learned_rules};
 use crate::scope::{self, Narrowing, Patterns, Scope, Strategy};

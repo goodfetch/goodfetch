@@ -245,6 +245,9 @@ M = TypeVar("M", bound=BaseModel)
 _Item = TypeVar("_Item")
 """What a read hands the program, one at a time."""
 
+_EphemeralParams = TypeVar("_EphemeralParams", bound=BaseModel)
+_EphemeralResult = TypeVar("_EphemeralResult")
+
 
 class _Served(Protocol):
     """A request the engine sent, which the Client answers once."""
@@ -533,7 +536,7 @@ class AsyncCrawlRun(AsyncRun):
             params["fresh"] = True
 
         def item_of(method: str, notified: object) -> DatasetRecord[R] | None:
-            record = _record_of(method, notified)
+            record = record_of(method, notified)
             return None if record is None else read_record(dataset, record)
 
         return self._read("run.records", params, item_of)
@@ -2323,15 +2326,37 @@ class CrawlRuns:
         self._pending_run_handlers: dict[
             str, tuple[AsyncCrawl | Crawl, PrivateLoop | None]
         ] = {}
-        self._next_run_handler_id = 0
         self._pending_run_hooks: dict[
             str, tuple[AsyncCrawl | Crawl, PrivateLoop | None]
         ] = {}
-        self._next_run_hook_id = 0
+        self._next_ephemeral_id = 0
         self._reading: tuple[anyio.CancelScope, anyio.Event] | None = None
         """What stops the read its crawls' Runs hold, and when it stopped."""
         connection.serve("crawl_request.handle", self._served)
         connection.serve("crawl_hook.handle", self._served_hook)
+
+    async def _run_ephemeral(
+        self,
+        prefix: str,
+        pending: dict[str, tuple[AsyncCrawl | Crawl, PrivateLoop | None]],
+        crawl: AsyncCrawl | Crawl,
+        params: _EphemeralParams,
+        invoke: Callable[
+            [AsyncFoxhoundOperations, _EphemeralParams],
+            Awaitable[_EphemeralResult],
+        ],
+        *,
+        loop: PrivateLoop | None = None,
+    ) -> _EphemeralResult:
+        self._next_ephemeral_id += 1
+        request_id = f"{prefix}-{self._next_ephemeral_id}"
+        wire_params = params.model_copy(update={"request_id": request_id})
+        pending[request_id] = (crawl, loop)
+        try:
+            operations = AsyncFoxhoundOperations(self._connection)
+            return await invoke(operations, wire_params)
+        finally:
+            pending.pop(request_id, None)
 
     async def run_handler(
         self,
@@ -2341,15 +2366,14 @@ class CrawlRuns:
         loop: PrivateLoop | None = None,
     ) -> CrawlRunHandlerResult:
         """Runs one ephemeral `crawl.run_handler` attempt on this Connection."""
-        self._next_run_handler_id += 1
-        request_id = f"run-handler-{self._next_run_handler_id}"
-        wire_params = params.model_copy(update={"request_id": request_id})
-        self._pending_run_handlers[request_id] = (crawl, loop)
-        try:
-            operations = AsyncFoxhoundOperations(self._connection)
-            return await operations.crawl_run_handler(wire_params)
-        finally:
-            self._pending_run_handlers.pop(request_id, None)
+        return await self._run_ephemeral(
+            "run-handler",
+            self._pending_run_handlers,
+            crawl,
+            params,
+            lambda ops, wire: ops.crawl_run_handler(wire),
+            loop=loop,
+        )
 
     async def run_hook(
         self,
@@ -2359,15 +2383,14 @@ class CrawlRuns:
         loop: PrivateLoop | None = None,
     ) -> CrawlRunHookResult:
         """Runs one ephemeral `crawl.run_hook` call on this Connection."""
-        self._next_run_hook_id += 1
-        request_id = f"run-hook-{self._next_run_hook_id}"
-        wire_params = params.model_copy(update={"request_id": request_id})
-        self._pending_run_hooks[request_id] = (crawl, loop)
-        try:
-            operations = AsyncFoxhoundOperations(self._connection)
-            return await operations.crawl_run_hook(wire_params)
-        finally:
-            self._pending_run_hooks.pop(request_id, None)
+        return await self._run_ephemeral(
+            "run-hook",
+            self._pending_run_hooks,
+            crawl,
+            params,
+            lambda ops, wire: ops.crawl_run_hook(wire),
+            loop=loop,
+        )
 
     async def start(
         self,
@@ -2696,18 +2719,24 @@ class CrawlRuns:
         finally:
             attempt.end()
 
-    async def _handle(self, params: object, attempt: _Attempt) -> dict[str, object]:
-        """Hands the request to the Run it names, once its start is answered.
-
-        Raises:
-            RunNotFoundError: No crawl started on this Connection runs it.
-        """
-        request = result_of(CrawlRequestHandleParams, params)
-        pending = self._pending_run_handlers.pop(request.crawl_request.id, None)
+    async def _resolve_or_ephemeral_run(
+        self,
+        *,
+        pending_map: dict[str, tuple[AsyncCrawl | Crawl, PrivateLoop | None]],
+        request_id: str,
+        run_id: RunId,
+        not_found_message: str,
+        run_ephemeral: Callable[[AsyncCrawlRun], Awaitable[dict[str, object]]],
+        run_held: Callable[
+            [tuple[AsyncCrawlRun, _Handle, _HandleHook]],
+            Awaitable[dict[str, object]],
+        ],
+    ) -> dict[str, object]:
+        pending = pending_map.pop(request_id, None)
         if pending is not None:
             crawl, loop = pending
             started = RunStarted(
-                run_id=request.run_id,
+                run_id=run_id,
                 started_as=StartedAs.new,
                 lifecycle=Lifecycle.running,
                 needs=Product.foxhound,
@@ -2722,72 +2751,63 @@ class CrawlRuns:
                 hold=False,
             )
             # Keep a reference to the sync CrawlRun wrapper while the
-            # handler runs so `_threaded[ephemeral]` stays alive.
+            # handler or Hook runs so `_threaded[ephemeral]` stays alive.
             sync_wrapper = CrawlRun(loop, ephemeral) if loop is not None else None
             try:
-                return await crawl_run_internals(ephemeral).handle(
-                    ephemeral, request, attempt
-                )
+                return await run_ephemeral(ephemeral)
             finally:
                 del sync_wrapper
-        run_id = request.run_id.root
-        if run_id not in self._runs:
+        key = run_id.root
+        if key not in self._runs:
             # Its start's answer may not be read yet.
             for starting in list(self._starting):
                 await starting.wait()
-        held = self._runs.get(run_id)
+        held = self._runs.get(key)
         if held is None:
-            message = (
+            raise RunNotFoundError(not_found_message, details={"run_id": key})
+        return await run_held(held)
+
+    async def _handle(self, params: object, attempt: _Attempt) -> dict[str, object]:
+        """Hands the request to the Run it names, once its start is answered.
+
+        Raises:
+            RunNotFoundError: No crawl started on this Connection runs it.
+        """
+        request = result_of(CrawlRequestHandleParams, params)
+        run_id = request.run_id.root
+        return await self._resolve_or_ephemeral_run(
+            pending_map=self._pending_run_handlers,
+            request_id=request.crawl_request.id,
+            run_id=request.run_id,
+            not_found_message=(
                 f"the crawl request {request.crawl_request.id} names the Run "
                 f"{run_id}, which no crawl started on this Connection runs"
-            )
-            raise RunNotFoundError(message, details={"run_id": run_id})
-        _, handle, _ = held
-        return await handle(request, attempt)
+            ),
+            run_ephemeral=lambda ephemeral: crawl_run_internals(ephemeral).handle(
+                ephemeral, request, attempt
+            ),
+            run_held=lambda held: held[1](request, attempt),
+        )
 
     async def _handle_hook(
         self, params: object, attempt: _Attempt
     ) -> dict[str, object]:
         """Hands a `crawl_hook.handle` call to the Run it names."""
         request = result_of(CrawlHookHandleParams, params)
-        pending = self._pending_run_hooks.pop(request.crawl_request.id, None)
-        if pending is not None:
-            crawl, loop = pending
-            started = RunStarted(
-                run_id=request.run_id,
-                started_as=StartedAs.new,
-                lifecycle=Lifecycle.running,
-                needs=Product.foxhound,
-            )
-            ephemeral = AsyncCrawlRun(
-                self._connection,
-                started,
-                crawl,
-                self,
-                seeds=[],
-                detached=True,
-                hold=False,
-            )
-            sync_wrapper = CrawlRun(loop, ephemeral) if loop is not None else None
-            try:
-                return await crawl_run_internals(ephemeral).handle_hook(
-                    ephemeral, request, attempt
-                )
-            finally:
-                del sync_wrapper
         run_id = request.run_id.root
-        if run_id not in self._runs:
-            for starting in list(self._starting):
-                await starting.wait()
-        held = self._runs.get(run_id)
-        if held is None:
-            message = (
+        return await self._resolve_or_ephemeral_run(
+            pending_map=self._pending_run_hooks,
+            request_id=request.crawl_request.id,
+            run_id=request.run_id,
+            not_found_message=(
                 f"the Hook call `{request.hook}` names the Run {run_id}, "
                 "which no crawl started on this Connection runs"
-            )
-            raise RunNotFoundError(message, details={"run_id": run_id})
-        _, _, handle_hook = held
-        return await handle_hook(request, attempt)
+            ),
+            run_ephemeral=lambda ephemeral: crawl_run_internals(ephemeral).handle_hook(
+                ephemeral, request, attempt
+            ),
+            run_held=lambda held: held[2](request, attempt),
+        )
 
 
 def _require_hook_page(request: CrawlHookHandleParams) -> HookPageRef:
@@ -2892,7 +2912,7 @@ def _stop_params(
     return params
 
 
-def _record_of(method: str, params: object) -> DatasetRecord[Any] | None:
+def record_of(method: str, params: object) -> DatasetRecord[Any] | None:
     """The Record a `$/record` notification carries, unparsed; none for another."""
     if method != RECORD or not isinstance(params, dict):
         return None

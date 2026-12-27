@@ -7,7 +7,6 @@
 //! Preserves sheet and slide order, declared headings, table order, empty
 //! cells, and explicit partial/blank/unreadable omissions.
 
-mod cfb_preflight;
 mod odp;
 mod ods;
 mod pptx;
@@ -15,7 +14,6 @@ mod table_render;
 mod xls;
 mod xls_codec;
 mod xlsx;
-mod zip_xml;
 
 #[cfg(test)]
 mod tests;

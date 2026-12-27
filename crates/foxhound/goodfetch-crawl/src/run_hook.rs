@@ -53,7 +53,7 @@ use crate::delivery::{
 use crate::ephemeral::{
     EphemeralHandOver, EphemeralRunArgs, EphemeralSetup, PageGuard, RequestIds,
     SYNTHETIC_LEASE_EPOCH, StartedEphemeral, build_ephemeral_hand_over, decode_saved_response,
-    handle_ask, open_handler_replay, prepare_ephemeral_setup, start_ephemeral_run,
+    drive_ignoring_asks, open_handler_replay, prepare_ephemeral_setup, start_ephemeral_run,
 };
 use crate::serving::{Crawls, Opened};
 
@@ -373,33 +373,6 @@ fn hook_deadline_for(
     Deadline::of(resolved, &TIMEOUT_HOOK)
 }
 
-/// Polls `future` to completion while draining `opened.asked` through
-/// [`handle_ask`] so `ctx.run.addSeed`/`addSeeds` and `Ask::Hop` during replay
-/// or browser navigation never deadlock.
-async fn drive_with_asks<T>(
-    run: &Arc<CrawlRun>,
-    opened: &mut Opened,
-    request_id: &str,
-    session_id: &SessionId,
-    future: impl std::future::Future<Output = T>,
-) -> T {
-    let mut enqueued_log = Vec::new();
-    let mut seeds_log = Vec::new();
-    let mut fut = std::pin::pin!(future);
-    loop {
-        tokio::select! {
-            biased;
-            output = &mut fut => return output,
-            maybe_msg = opened.asked.next() => {
-                let Some(msg) = maybe_msg else {
-                    return fut.await;
-                };
-                handle_ask(run, opened, request_id, session_id, msg, &mut enqueued_log, &mut seeds_log).await;
-            }
-        }
-    }
-}
-
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -509,7 +482,7 @@ async fn execute_hook(
                 session_id.clone(),
                 context.clone(),
             );
-            let (page_id, navigated) = match drive_with_asks(
+            let (page_id, navigated) = match drive_ignoring_asks(
                 run,
                 opened,
                 request_id,
@@ -612,11 +585,11 @@ async fn execute_hook(
                     .within(
                         &clock,
                         hook_decl.stage.waited_for(),
-                        drive_with_asks(run, opened, request_id, &session_id, sent.answer()),
+                        drive_ignoring_asks(run, opened, request_id, &session_id, sent.answer()),
                     )
                     .await
             } else {
-                Ok(drive_with_asks(run, opened, request_id, &session_id, sent.answer()).await)
+                Ok(drive_ignoring_asks(run, opened, request_id, &session_id, sent.answer()).await)
             };
             match outcome {
                 Ok(answer) => {
@@ -887,7 +860,7 @@ async fn execute_before_navigation_browser(
     let before_nav_arg: Option<goodfetch_fetch_tier::BeforeNavigate<'_>> =
         Some(&before_nav_cb as goodfetch_fetch_tier::BeforeNavigate<'_>);
 
-    let open_result = drive_with_asks(
+    let open_result = drive_ignoring_asks(
         run,
         opened,
         &crawl_request.id,

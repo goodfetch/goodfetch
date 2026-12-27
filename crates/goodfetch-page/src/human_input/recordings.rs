@@ -6,10 +6,6 @@
 //! its ends land on the move's, its inner points shifted by up to a pixel,
 //! and its timing stretched with the square root of the scale. Cursory
 //! publishes the method's outline only, so the step is Goodfetch's design.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "recordings are read from the Browser cache on the tasks module's blocking policy, never on an async worker"
-)]
 
 use std::collections::BTreeMap;
 use std::io::Read as _;
@@ -166,6 +162,10 @@ pub(crate) async fn load(home: &Home, run: &RunIdentity, pinned_by: &PinnedBy) -
 
 /// Reads and parses a recordings file on `blocking`, returning `None` if
 /// absent, oversized or unreadable.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "reads human-input recordings file inside BlockingThreads::run"
+)]
 async fn read_file(
     blocking: &goodfetch_engine::tasks::BlockingThreads,
     path: PathBuf,

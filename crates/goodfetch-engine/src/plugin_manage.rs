@@ -32,9 +32,9 @@ use crate::config;
 use crate::plugin_index::PluginIndexStore;
 use crate::plugin_lockfile;
 use crate::plugin_store::{PluginStore, StoreError};
-use crate::run::settings_error;
 use crate::settings::{Opening, Resolved};
 use crate::settings_editor::{self, Change, SettingsEditor};
+use crate::settings_error::settings_error;
 
 /// The `plugin.list` and `plugin.remove` handlers.
 pub(crate) fn handlers() -> [Handler; 2] {

@@ -528,6 +528,63 @@ pub(super) fn usage(
         plugin_streams: plugin_streams(connection)?,
         ..RunUsage::default()
     };
+    read_usage_totals(connection, &mut usage)?;
+    Ok(usage)
+}
+
+/// Reads a Run's usage counters from an arbitrary or partial SQLite run-state
+/// `connection` (for example an offline/ended run file opened outside a live
+/// engine), tolerating absent `run` / `run.uncapped`, `usage_parts`, or
+/// `usage_totals` tables while applying the exact same usage aggregation as
+/// [`usage`].
+///
+/// # Errors
+///
+/// When a present usage table cannot be read.
+pub fn read_usage_from_connection(
+    connection: &Connection,
+    limits: Vec<AppliedLimit>,
+) -> rusqlite::Result<RunUsage> {
+    let mut usage = RunUsage {
+        limits,
+        ..RunUsage::default()
+    };
+    if has_sqlite_table(connection, "run")? && has_run_column(connection, "uncapped")? {
+        usage.uncapped = connection
+            .prepare_cached("SELECT uncapped FROM run")
+            .and_then(|mut cached| cached.query_row([], |row| row.get(0)))
+            .optional()?
+            .unwrap_or(false);
+    }
+    if has_sqlite_table(connection, "usage_parts")? {
+        usage.proxy_bytes_by_kind = proxy_bytes_by_kind(connection)?;
+        usage.plugins = plugins(connection)?;
+        usage.plugin_units = plugin_units(connection)?;
+        usage.plugin_streams = plugin_streams(connection)?;
+    }
+    if has_sqlite_table(connection, "usage_totals")? {
+        read_usage_totals(connection, &mut usage)?;
+    }
+    Ok(usage)
+}
+
+fn has_sqlite_table(connection: &Connection, table: &str) -> rusqlite::Result<bool> {
+    Ok(connection
+        .prepare_cached("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1")?
+        .query_row([table], |row| row.get::<_, i64>(0))
+        .optional()?
+        .is_some())
+}
+
+fn has_run_column(connection: &Connection, column: &str) -> rusqlite::Result<bool> {
+    Ok(connection
+        .prepare_cached("SELECT 1 FROM pragma_table_info('run') WHERE name = ?1 LIMIT 1")?
+        .query_row([column], |row| row.get::<_, i64>(0))
+        .optional()?
+        .is_some())
+}
+
+fn read_usage_totals(connection: &Connection, usage: &mut RunUsage) -> rusqlite::Result<()> {
     let mut statement = connection.prepare_cached(
         "SELECT usage_kind, currency, amount FROM usage_totals ORDER BY usage_kind, currency",
     )?;
@@ -565,7 +622,7 @@ pub(super) fn usage(
             }),
         }
     }
-    Ok(usage)
+    Ok(())
 }
 
 /// What the Run sent and received through each proxy kind, cheapest kind
@@ -1564,5 +1621,152 @@ mod tests {
             .query_row([], |row| row.get(0))
             .unwrap();
         assert!(!raw_report.contains("unmasked-secret-value"));
+    }
+
+    #[test]
+    fn read_usage_from_connection_tolerates_missing_tables_and_reads_full_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = crate::sqlite_store::File::new(&dir.path().join("empty.sqlite"), None)
+            .connect(crate::sqlite_store::Access::Create)
+            .unwrap();
+        let usage = super::read_usage_from_connection(&empty, Vec::new()).unwrap();
+        assert_eq!(usage, goodfetch_protocol::run::RunUsage::default());
+
+        // Partial schema: `run` table exists without `uncapped` column or usage tables.
+        let (partial, _) = ended_warning_db(dir.path());
+        assert_eq!(
+            super::read_usage_from_connection(&partial, Vec::new()).unwrap(),
+            goodfetch_protocol::run::RunUsage::default()
+        );
+
+        let connection = crate::sqlite_store::File::new(&dir.path().join("full.sqlite"), None)
+            .connect(crate::sqlite_store::Access::Create)
+            .unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE run (uncapped INTEGER NOT NULL) STRICT;
+                INSERT INTO run (uncapped) VALUES (1);
+                CREATE TABLE usage_totals (
+                    usage_kind TEXT NOT NULL,
+                    currency TEXT NOT NULL,
+                    amount INTEGER NOT NULL,
+                    PRIMARY KEY (usage_kind, currency)
+                ) STRICT;
+                CREATE TABLE usage_parts (
+                    usage_kind TEXT NOT NULL,
+                    part TEXT NOT NULL,
+                    amount INTEGER NOT NULL,
+                    PRIMARY KEY (usage_kind, part)
+                ) STRICT;",
+            )
+            .unwrap();
+        super::count(&connection, goodfetch_protocol::usage::REQUESTS, None, 7).unwrap();
+        super::count(&connection, goodfetch_protocol::usage::CACHE_HITS, None, 2).unwrap();
+        super::count(&connection, goodfetch_protocol::usage::MODEL_CALLS, None, 3).unwrap();
+        super::count(
+            &connection,
+            goodfetch_protocol::usage::MODEL_TOKENS,
+            None,
+            450,
+        )
+        .unwrap();
+        super::count(
+            &connection,
+            goodfetch_protocol::usage::BROWSER_TIME,
+            None,
+            1250,
+        )
+        .unwrap();
+        super::count(
+            &connection,
+            goodfetch_protocol::usage::PROXY_BYTES,
+            None,
+            512,
+        )
+        .unwrap();
+        super::count(
+            &connection,
+            goodfetch_protocol::usage::PROXY_BYTES,
+            Some("usd"),
+            15,
+        )
+        .unwrap();
+        super::count(&connection, super::PAID_FETCH, Some("usd"), 4).unwrap();
+        super::count(&connection, "custom_kind", None, 9).unwrap();
+        super::count_part(
+            &connection,
+            goodfetch_protocol::usage::PROXY_BYTES,
+            "residential",
+            300,
+        )
+        .unwrap();
+        super::count_part(
+            &connection,
+            goodfetch_protocol::usage::PROXY_BYTES,
+            "datacenter",
+            212,
+        )
+        .unwrap();
+        super::count_part(
+            &connection,
+            goodfetch_protocol::usage::PLUGIN_CALLS,
+            "acme.extract",
+            5,
+        )
+        .unwrap();
+        super::count_part(
+            &connection,
+            goodfetch_protocol::usage::PLUGIN_TIME,
+            "acme.extract",
+            80,
+        )
+        .unwrap();
+        super::count_part(
+            &connection,
+            goodfetch_protocol::usage::PLUGIN_STREAM_BYTES,
+            "api.example:443",
+            1024,
+        )
+        .unwrap();
+        super::count_part(
+            &connection,
+            goodfetch_protocol::usage::PLUGIN_STREAM_TIME,
+            "api.example:443",
+            40,
+        )
+        .unwrap();
+        super::count_part(
+            &connection,
+            goodfetch_protocol::usage::PLUGIN_UNITS,
+            "qty:acme.extract:pages",
+            3,
+        )
+        .unwrap();
+        super::count_part(
+            &connection,
+            goodfetch_protocol::usage::PLUGIN_UNITS,
+            "price:acme.extract:usd:pages",
+            12,
+        )
+        .unwrap();
+
+        let offline = super::read_usage_from_connection(&connection, Vec::new()).unwrap();
+        let live = super::usage(&connection, Vec::new()).unwrap();
+        assert_eq!(offline, live);
+        assert!(offline.uncapped);
+        assert_eq!(offline.requests, 7);
+        assert_eq!(offline.cache_hits, 2);
+        assert_eq!(offline.model.counts.calls, 3);
+        assert_eq!(offline.model.counts.tokens, 450);
+        assert_eq!(offline.browser_time, std::time::Duration::from_millis(1250));
+        assert_eq!(offline.proxy_bytes, 512);
+        assert_eq!(offline.proxy_bytes_by_kind.len(), 2);
+        assert_eq!(offline.proxy_bytes_by_kind[0].kind, "datacenter");
+        assert_eq!(offline.proxy_bytes_by_kind[1].kind, "residential");
+        assert_eq!(offline.plugins.len(), 1);
+        assert_eq!(offline.plugin_streams.len(), 1);
+        assert_eq!(offline.plugin_units.len(), 1);
+        assert_eq!(offline.paid_fetches.len(), 1);
+        assert_eq!(offline.other.len(), 1);
     }
 }

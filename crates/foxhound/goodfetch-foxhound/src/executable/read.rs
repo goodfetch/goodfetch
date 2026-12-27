@@ -130,7 +130,7 @@ impl OwnCall for OwnReadCall {
     }
 }
 
-fn read_standalone(matches: &ArgMatches) -> Box<dyn StandaloneCall> {
+pub(super) fn standalone_params(matches: &ArgMatches) -> Map<String, Value> {
     let mut params = Map::new();
     fill_common_params(matches, &mut params);
     if let Some(run_id) = matches.get_one::<String>(RUN_ID) {
@@ -147,7 +147,11 @@ fn read_standalone(matches: &ArgMatches) -> Box<dyn StandaloneCall> {
     }
     fill_settings(matches, &mut params);
     resolve_recording_path(&mut params);
-    make_standalone_call(matches, params, execute)
+    params
+}
+
+fn read_standalone(matches: &ArgMatches) -> Box<dyn StandaloneCall> {
+    make_standalone_call(matches, standalone_params(matches), execute)
 }
 
 fn execute(

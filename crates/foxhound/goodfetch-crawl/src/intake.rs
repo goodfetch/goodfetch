@@ -7,13 +7,9 @@
 //! then finds it pending and goes on delivering, or finds the intake
 //! closed and commits nothing: work is never answered and then left
 //! pending in a Run that ended.
-#![expect(
-    clippy::disallowed_types,
-    reason = "the flag is read and set only inside the Run state's writer jobs, which that writer runs one after another, so the writer orders every access and there is no interleaving for loom to explore (ADR 0060)"
-)]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use rusqlite::Connection;
 
@@ -23,7 +19,11 @@ use crate::work_items;
 /// it work; each of them reads or changes it only inside a job of the
 /// crawl's Run state writer.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Intake(Arc<AtomicBool>);
+#[expect(
+    clippy::disallowed_types,
+    reason = "the flag is read and set only inside the Run state's writer jobs, which that writer runs one after another, so the writer orders every access and there is no interleaving for loom to explore (ADR 0060)"
+)]
+pub(crate) struct Intake(Arc<std::sync::atomic::AtomicBool>);
 
 impl Intake {
     /// Closes the intake when the run file `connection` holds no work item

@@ -44,6 +44,24 @@ impl Browser {
 
 type Pipe = Driver<ReadHalf<DuplexStream>, WriteHalf<DuplexStream>>;
 
+impl<R, W> Driver<R, W> {
+    /// The driver, reading messages of at most `limit` bytes.
+    /// Kept for its test: the framer holds a message past the real
+    /// `MAX_FRAME` (256 MiB) before it drops it, too much for the Quick suite.
+    fn with_frame_limit(mut self, limit: usize) -> Self {
+        self.frame_limit = limit;
+        self
+    }
+
+    /// The driver, letting each subscriber leave `quota` bytes untaken.
+    /// Kept for its tests: the real `EVENT_BYTES` (64 MiB) is too much to
+    /// send through the Quick suite.
+    fn with_event_bytes(mut self, quota: usize) -> Self {
+        self.event_bytes = quota;
+        self
+    }
+}
+
 fn connected() -> (Connection, Pipe, Browser) {
     let (client, browser) = tokio::io::duplex(1 << 16);
     let (reader, writer) = tokio::io::split(client);

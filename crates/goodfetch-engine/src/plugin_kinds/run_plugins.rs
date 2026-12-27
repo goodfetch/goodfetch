@@ -65,14 +65,15 @@ use crate::plugin_host::instance::{
 };
 use crate::plugin_host::settings::{self as plugin_settings, EnvironmentError, PluginSettings};
 use crate::plugin_host::spend::{PluginSpend, SpendAccountant};
-use crate::plugin_index::{self, LoadRefusal, PluginIndexStore};
-use crate::plugin_runtime::{self, RuntimeCatalog};
+use crate::plugin_index::{self, PluginIndexStore};
 use crate::plugin_shim::PluginShim;
 use crate::plugin_store::{Installed, PluginStore, StoreError};
 use crate::sandbox_probe::SandboxProbe;
 use crate::secrets::{RunSecrets, SecretError};
 use crate::settings::{Layers, Resolved, RunRecipe, resolve};
 use crate::tasks::TaskOwner;
+
+use super::prepare::{self, ConfinementPolicy};
 
 /// Inputs for [`RunPlugins::prepare_gate_and_environment`].
 struct PluginGateInput<'a> {
@@ -1669,9 +1670,6 @@ impl RunPlugins {
         network_level: NetworkLevel,
         resolved: &Resolved,
     ) -> Result<(PathBuf, bool), StartError> {
-        if let Some(helper) = self.sandbox_helper_for(probe, network_level).await {
-            return Ok((helper, true));
-        }
         let cache = BrowserCache::new(&self.cache, self.owner.blocking_threads()).with_verify(
             VerifyMode::of(resolved.get(&goodfetch_protocol::browser_cache::VERIFY)),
         );
@@ -1685,38 +1683,21 @@ impl RunPlugins {
         } else {
             None
         };
-        let resolved_shim = self
-            .shim
-            .resolve(
-                &cache,
-                fetching.as_ref(),
-                self.clock.timestamp(),
-                &self.owner.blocking_threads(),
-            )
-            .await
-            .map_err(StartError::Refused)?;
-        if let Some(held) = resolved_shim.held {
+        let (launcher, is_helper, held) = prepare::resolve_launcher(
+            &self.owner,
+            probe,
+            &self.shim,
+            &cache,
+            fetching.as_ref(),
+            self.clock.timestamp(),
+            network_level,
+        )
+        .await
+        .map_err(StartError::Refused)?;
+        if let Some(held) = held {
             self.held_runtimes.lock().await.push(held);
         }
-        Ok((resolved_shim.launcher, false))
-    }
-
-    /// Returns the configured `goodfetch-sandbox` helper path when this host
-    /// needs it to confine a process Plugin at `network_level` (ADR 0033,
-    /// issue 884).
-    async fn sandbox_helper_for(
-        &self,
-        probe: &SandboxProbe,
-        network_level: NetworkLevel,
-    ) -> Option<PathBuf> {
-        let probe = probe.clone();
-        self.owner
-            .blocking(move || {
-                probe
-                    .needs_sandbox_helper(network_level)
-                    .then(|| probe.sandbox_helper_path().to_path_buf())
-            })
-            .await
+        Ok((launcher, is_helper))
     }
 
     /// Checks host confinement for `network_level`, permitting reduced
@@ -1732,40 +1713,25 @@ impl RunPlugins {
         probe: &SandboxProbe,
         options: StartOptions<'_>,
     ) -> Result<(PluginConfinement, Vec<String>, bool), StartError> {
-        let probe = probe.clone();
-        match self
-            .owner
-            .blocking(move || probe.plugin_confinement(network_level))
-            .await
-        {
-            Ok(()) => Ok((PluginConfinement::Full, Vec::new(), false)),
-            Err((missing, refusal)) => {
-                if options.require_full_confinement {
-                    tracing::warn!(
-                        plugin = %name,
-                        %refusal,
-                        "content-type extraction requires full host confinement"
-                    );
-                    if entry.reduced_confinement {
-                        return Err(StartError::Refused(extractor_unsupported(
-                            options.content_type_for_unconfined,
-                            goodfetch_protocol::convert::ConvertUnsupportedReason::ExtractorUnconfined,
-                            format!(
-                                "Extractor Plugin `{name}` cannot run under reduced confinement for content-type extraction: {}",
-                                refusal.message()
-                            ),
-                        )));
-                    }
-                    return Err(StartError::Refused(refusal));
-                }
-                if origin == Origin::FirstParty && entry.reduced_confinement {
-                    Ok((PluginConfinement::Reduced, missing, true))
-                } else {
-                    tracing::warn!(plugin = %name, %refusal, "this host cannot confine a Plugin");
-                    Err(StartError::Refused(refusal))
-                }
+        let reduced_prefix;
+        let policy = if options.require_full_confinement {
+            reduced_prefix = format!(
+                "Extractor Plugin `{name}` cannot run under reduced confinement for content-type extraction"
+            );
+            ConfinementPolicy::FullOnly {
+                content_type: options.content_type_for_unconfined,
+                reduced_allowed: entry.reduced_confinement,
+                reduced_message_prefix: &reduced_prefix,
             }
-        }
+        } else {
+            ConfinementPolicy::RunPolicy {
+                origin,
+                reduced_allowed: entry.reduced_confinement,
+            }
+        };
+        prepare::verify_confinement(&self.owner, probe, network_level, name, policy)
+            .await
+            .map_err(StartError::Refused)
     }
 
     /// Audits a `direct` or reduced-confinement Plugin start, records the
@@ -2073,36 +2039,21 @@ impl RunPlugins {
         digest: Option<&str>,
         signer: Option<&SignerIdentity>,
     ) -> Result<(Origin, Option<SignerIdentity>), StartError> {
-        let index_store = self.index_store.clone();
-        let now = self.clock.timestamp();
-        let status = self
-            .owner
-            .blocking(move || index_store.status(now))
-            .await
-            .map_err(|error| {
-                tracing::warn!(extractor = name, %error, "the Plugin index could not be read");
-                StartError::Refused(unavailable(name))
-            })?;
-        let signer = plugin_index::effective_signer(status.index(), name, digest, signer);
-        match plugin_index::check_load(&status, name, digest, signer) {
-            Ok(origin) => Ok((origin, signer.cloned())),
-            Err(LoadRefusal::Revoked { revocation, error }) => {
-                if let Some(audit) = &self.audit {
-                    plugin_index::audit_revocation(
-                        audit,
-                        name,
-                        digest,
-                        &revocation,
-                        Some(self.run_id.clone()),
-                        false,
-                        now,
-                    )
-                    .await;
-                }
-                Err(StartError::Refused(*error))
-            }
-            Err(LoadRefusal::ExpiredIndex(error)) => Err(StartError::Refused(*error)),
-        }
+        prepare::check_index(
+            self.index_store.clone(),
+            prepare::IndexCheck {
+                owner: &self.owner,
+                audit: self.audit.as_ref(),
+                run_id: Some(self.run_id.clone()),
+                now: self.clock.timestamp(),
+                name,
+                digest,
+                signer,
+            },
+            &unavailable,
+        )
+        .await
+        .map_err(StartError::Refused)
     }
 
     /// Resolves and locks a Plugin's declared language runtime from the shared
@@ -2115,9 +2066,6 @@ impl RunPlugins {
         resolved: &Resolved,
         unavailable_error: &impl Fn(&str) -> CallError,
     ) -> Result<Option<(PathBuf, PathBuf)>, StartError> {
-        if *runtime == Runtime::None {
-            return Ok(None);
-        }
         let offline = resolved
             .effective(&EGRESS_OFFLINE)
             .filter(|effective| effective.value == Value::Bool(true))
@@ -2125,28 +2073,26 @@ impl RunPlugins {
         let cache = BrowserCache::new(&self.cache, self.owner.blocking_threads()).with_verify(
             VerifyMode::of(resolved.get(&goodfetch_protocol::browser_cache::VERIFY)),
         );
-        let catalog = RuntimeCatalog::built_in();
-        let resolved_rt = plugin_runtime::resolve_for_start(
-            runtime,
-            &self.store,
-            &cache,
-            &catalog,
-            offline,
-            &self.owner.blocking_threads(),
-            self.clock.timestamp(),
+        let resolved_rt = prepare::resolve_runtime(
+            prepare::RuntimeRequest {
+                owner: &self.owner,
+                store: &self.store,
+                cache: &cache,
+                now: self.clock.timestamp(),
+                name,
+                runtime,
+                offline,
+                missing_log: "a Plugin's declared language runtime is not in the runtime cache; run `plugin add` first",
+            },
+            unavailable_error,
         )
         .await
         .map_err(StartError::Refused)?;
-        if let Some((held, executable)) = resolved_rt {
-            let files = held.files();
+        if let Some((held, files, executable)) = resolved_rt {
             self.held_runtimes.lock().await.push(held);
             Ok(Some((files, executable)))
         } else {
-            tracing::warn!(
-                plugin = name,
-                "a Plugin's declared language runtime is not in the runtime cache; run `plugin add` first",
-            );
-            Err(StartError::Refused(unavailable_error(name)))
+            Ok(None)
         }
     }
 

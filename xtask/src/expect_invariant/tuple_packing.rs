@@ -18,24 +18,16 @@
 //! [`BASELINE_OFFENDERS`] ratchet: any unlisted file, any count increase, or
 //! any stale entry whose actual count dropped below the baseline fails the
 //! check.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
-)]
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use syn::visit::{self, Visit};
 
 use crate::check::Finding;
-use crate::rust_source::{
-    OutOfLineTestMods, expr_attributes, has_cfg_test, impl_item_attributes, is_production_rust,
-    item_attributes, trait_item_attributes,
-};
-use crate::tree;
+use crate::rust_source::{has_cfg_test, parse_production_files, skip_cfg_test_visit_methods};
 
 const CHECK_KIND: &str = "tuple-packing";
 const STALE_RATCHET_KIND: &str = "tuple-packing-stale-ratchet";
@@ -53,7 +45,7 @@ const MIN_WIDE_TUPLE_ARITY: usize = 3;
 /// - Any listed file whose finding count decreases (`actual < expected`,
 ///   including `0` or deleted files) emits `tuple-packing-stale-ratchet` so the
 ///   entry must be lowered or removed in the same change.
-const BASELINE_OFFENDERS: [(&str, usize); 24] = [
+const BASELINE_OFFENDERS: [(&str, usize); 16] = [
     ("crates/foxhound/goodfetch-crawl/src/crawl_run.rs", 1),
     (
         "crates/foxhound/goodfetch-crawl/src/delivery/attempt/race.rs",
@@ -61,15 +53,7 @@ const BASELINE_OFFENDERS: [(&str, usize); 24] = [
     ),
     ("crates/foxhound/goodfetch-crawl/src/labels.rs", 1),
     ("crates/foxhound/goodfetch-crawl/src/progress.rs", 1),
-    (
-        "crates/foxhound/goodfetch-crawl/src/run_state/admission.rs",
-        4,
-    ),
     ("crates/foxhound/goodfetch-crawl/src/run_state/stored.rs", 1),
-    (
-        "crates/foxhound/goodfetch-crawl/src/work_items/admission.rs",
-        3,
-    ),
     (
         "crates/foxhound/goodfetch-fetch-tier/src/tiers/decoding.rs",
         2,
@@ -79,22 +63,16 @@ const BASELINE_OFFENDERS: [(&str, usize); 24] = [
         1,
     ),
     ("crates/goodfetch-engine/src/engine_context.rs", 1),
-    ("crates/goodfetch-engine/src/plugin_add.rs", 1),
     ("crates/goodfetch-engine/src/plugin_kinds.rs", 1),
-    ("crates/goodfetch-engine/src/plugin_update.rs", 1),
     ("crates/goodfetch-page/src/access_mode.rs", 1),
-    ("crates/goodfetch-page/src/cdp/borrowed.rs", 4),
     ("crates/goodfetch-page/src/fingerprint_method.rs", 2),
     ("crates/goodfetch-page/src/guard/check.rs", 1),
     ("crates/goodfetch-page/src/guard/human.rs", 1),
-    ("crates/goodfetch-page/src/interception.rs", 5),
     (
         "crates/goodfetch-page/src/interception/pipeline/cached.rs",
         1,
     ),
     ("crates/goodfetch-page/src/page_children.rs", 1),
-    ("crates/goodfetch-page/src/pool.rs", 2),
-    ("crates/goodfetch-page/src/sessions.rs", 8),
     ("xtask/src/gate.rs", 1),
 ];
 
@@ -104,42 +82,10 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
 
 fn check_with_ratchet(root: &Path, ratchet: &[(&str, usize)]) -> Result<Vec<Finding>> {
     let mut findings = Vec::new();
-    let existing_roots: Vec<&str> = SCAN_ROOTS
-        .iter()
-        .copied()
-        .filter(|dir| root.join(dir).is_dir())
-        .collect();
-    if existing_roots.is_empty() {
-        return Ok(findings);
-    }
-
-    let mut parsed = Vec::new();
-    let mut out_of_line_tests = OutOfLineTestMods::default();
-
-    for scan_root in existing_roots {
-        for path in tree::files(root, scan_root)? {
-            if !is_production_rust(&path) {
-                continue;
-            }
-            let source = std::fs::read_to_string(root.join(&path))
-                .with_context(|| format!("reading {path}"))?;
-            let has_fn = source.contains("fn");
-            if !has_fn && !source.contains("mod") {
-                continue;
-            }
-            let file = syn::parse_file(&source).with_context(|| format!("parsing {path}"))?;
-            out_of_line_tests.collect(&path, &file);
-            if has_fn {
-                parsed.push((path, file));
-            }
-        }
-    }
+    let parsed = parse_production_files(root, &SCAN_ROOTS, |source| source.contains("fn"))?;
 
     let mut seen_ratchet_paths = BTreeSet::new();
     for (path, file) in &parsed {
-        if out_of_line_tests.contains(path) {
-            continue;
-        }
         let mut file_findings = Vec::new();
         let mut visitor = Checker {
             path,
@@ -206,54 +152,7 @@ impl<'ast> Visit<'ast> for Checker<'_> {
         visit::visit_file(self, file);
     }
 
-    fn visit_item(&mut self, item: &'ast syn::Item) {
-        if has_cfg_test(item_attributes(item)) {
-            return;
-        }
-        visit::visit_item(self, item);
-    }
-
-    fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
-        if has_cfg_test(impl_item_attributes(item)) {
-            return;
-        }
-        visit::visit_impl_item(self, item);
-    }
-
-    fn visit_trait_item(&mut self, item: &'ast syn::TraitItem) {
-        if has_cfg_test(trait_item_attributes(item)) {
-            return;
-        }
-        visit::visit_trait_item(self, item);
-    }
-
-    fn visit_local(&mut self, local: &'ast syn::Local) {
-        if has_cfg_test(&local.attrs) {
-            return;
-        }
-        visit::visit_local(self, local);
-    }
-
-    fn visit_stmt_macro(&mut self, mac: &'ast syn::StmtMacro) {
-        if has_cfg_test(&mac.attrs) {
-            return;
-        }
-        visit::visit_stmt_macro(self, mac);
-    }
-
-    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
-        if has_cfg_test(&arm.attrs) {
-            return;
-        }
-        visit::visit_arm(self, arm);
-    }
-
-    fn visit_expr(&mut self, expr: &'ast syn::Expr) {
-        if has_cfg_test(expr_attributes(expr)) {
-            return;
-        }
-        visit::visit_expr(self, expr);
-    }
+    skip_cfg_test_visit_methods!(full);
 
     fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
         if item.trait_.is_some() {
@@ -381,6 +280,10 @@ fn flattened_arity(ty: &syn::Type) -> usize {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit tests create temporary fixture trees with blocking std::fs"
+)]
 mod tests {
     use std::fs;
     use std::path::Path;

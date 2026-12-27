@@ -19,10 +19,6 @@
 //! 3660).
 //!
 //! A platform with no pinned build (Windows, musl) cannot take the tier.
-#![expect(
-    clippy::disallowed_types,
-    reason = "light_browser binds one loopback port to pick a free port for `lightpanda serve` and connects to loopback to wait until the CDP server listens; the session table lock is held for one map operation outside `.await` (ADR 0060)"
-)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
@@ -50,7 +46,6 @@ use goodfetch_protocol::foxhound::crawl::CrawlRequest;
 use goodfetch_protocol::page::{NAVIGATION_FAILED, NavigationFailedDetails, SessionId};
 use goodfetch_protocol::run::RunId;
 use serde_json::Value;
-use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::transports::{BridgeTlsFailure, BridgeUpstream};
@@ -444,6 +439,10 @@ pub(crate) fn serve_arguments(port: u16, proxy: &str) -> Vec<String> {
 
 /// Starts one `lightpanda serve` process behind its loopback bridge and waits
 /// until its loopback CDP port accepts connections.
+#[expect(
+    clippy::disallowed_types,
+    reason = "light_browser binds one loopback port to pick a free port for `lightpanda serve` and connects to loopback to wait until the CDP server listens (ADR 0060)"
+)]
 async fn spawn_serve(
     run: &RunIdentity,
     executable: &Path,
@@ -463,7 +462,7 @@ async fn spawn_serve(
         .await
         .map_err(|error| failed(error.to_string()))?;
     let port = {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .map_err(|error| failed(error.to_string()))?;
         listener
@@ -488,7 +487,7 @@ async fn spawn_serve(
     })?;
     let deadline = run.clock().now() + STARTUP_WAIT;
     loop {
-        if let Ok(stream) = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await {
+        if let Ok(stream) = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await {
             drop(stream);
             break;
         }

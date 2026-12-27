@@ -4,79 +4,45 @@
 use std::process::ExitCode;
 
 use clap::{Arg, ArgAction, ArgMatches, Args as _, Command, FromArgMatches as _};
-use goodfetch_collie::executable::Machine;
 use goodfetch_collie::executable::catalog_commands::StandaloneCall;
 use goodfetch_collie::executable::engine_choice::{Choice, EngineChoice, EngineFlags};
 use goodfetch_collie::executable::output::{ColourFlag, Human};
+use goodfetch_collie::executable::{Machine, SettingsFlags};
 use goodfetch_engine::{Dependencies, Engine};
 use serde_json::{Map, Value};
 
-use super::input::json_object;
-
-pub(super) const SET: &str = "set";
-pub(super) const SETTINGS: &str = "settings";
 pub(super) const JSON: &str = "json";
 
 /// Adds `--set`, `--settings`, `--json`, engine flags, and colour flags to a
 /// standalone Foxhound command.
 pub(super) fn add_standalone_flags(command: Command, json_help: &'static str) -> Command {
-    let command = command
-        .arg(
-            Arg::new(SET)
-                .long(SET)
-                .value_name("KEY=VALUE")
-                .action(ArgAction::Append)
-                .value_parser(parse_setting)
-                .help("Sets a Run setting (`key=value`, parsed as JSON or string); repeatable"),
-        )
-        .arg(
-            Arg::new(SETTINGS)
-                .long(SETTINGS)
-                .value_name("FILE|-")
-                .value_parser(parse_settings_file)
-                .help("Reads Run settings as one JSON object from FILE or `-`"),
-        )
-        .arg(
-            Arg::new(JSON)
-                .long(JSON)
-                .action(ArgAction::SetTrue)
-                .help(json_help),
-        );
+    let about = command.get_about().cloned();
+    let long_about = command.get_long_about().cloned();
+    let command = SettingsFlags::augment_args(command).arg(
+        Arg::new(JSON)
+            .long(JSON)
+            .action(ArgAction::SetTrue)
+            .help(json_help),
+    );
     let command = EngineFlags::augment_args(command);
-    ColourFlag::augment_args(command)
-}
-
-fn parse_setting(text: &str) -> Result<(String, Value), String> {
-    let (key, raw) = text
-        .split_once('=')
-        .ok_or_else(|| "expected `key=value`, such as `dataset.records=false`".to_owned())?;
-    if key.is_empty() {
-        return Err("a setting needs a key before `=`".to_owned());
+    let mut command = ColourFlag::augment_args(command);
+    if let Some(about) = about {
+        command = command.about(about);
     }
-    let value = serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_owned()));
-    Ok((key.to_owned(), value))
-}
-
-fn parse_settings_file(source: &str) -> Result<Map<String, Value>, String> {
-    json_object(source, "expected a JSON object of Run settings")
+    if let Some(long_about) = long_about {
+        command = command.long_about(long_about);
+    }
+    command
 }
 
 /// Inserts merged `--settings` and `--set` entries into `params["settings"]`
 /// when non-empty.
 pub(super) fn fill_settings(matches: &ArgMatches, params: &mut Map<String, Value>) {
-    let mut settings = matches
-        .get_one::<Map<String, Value>>(SETTINGS)
-        .cloned()
-        .unwrap_or_default();
-    for (key, value) in matches
-        .get_many::<(String, Value)>(SET)
-        .into_iter()
-        .flatten()
-    {
-        settings.insert(key.clone(), value.clone());
-    }
-    if !settings.is_empty() {
-        params.insert("settings".to_owned(), Value::Object(settings));
+    if let Ok(flags) = SettingsFlags::from_arg_matches(matches) {
+        let settings = flags.run_layer();
+        if !settings.is_empty() {
+            params.insert("settings".to_owned(), Value::Object(settings));
+        }
     }
 }
 

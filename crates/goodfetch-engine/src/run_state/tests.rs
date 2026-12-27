@@ -870,7 +870,7 @@ fn each_generated_refusal_of_a_run_file_is_refused(
         panic!("{case:#?} was not refused: {reopened:?}");
     };
     assert_eq!(compatibility, case.compatibility, "{case:#?}");
-    let refusal = crate::run::format_refusal(
+    let refusal = crate::call_error::format_refusal(
         &goodfetch_protocol::formats::RUN_STATE,
         &found,
         compatibility,

@@ -41,6 +41,7 @@ import {
   fromWire,
   type RunHost,
   thrownException,
+  thrownStack,
   warnEntry,
   type WireField,
   type WirePath,
@@ -1549,14 +1550,7 @@ function hookFailed(stage: string, hook: string, label: string, thrown: unknown)
       ? thrown.code
       : null;
   const { type, message } = thrownException(thrown);
-  const stack = thrown instanceof Error ? (thrown.stack ?? "") : "";
-  const header = message === "" ? type : `${type}: ${message}`;
-  const frames =
-    stack === header
-      ? ""
-      : stack.startsWith(`${header}\n`)
-        ? stack.slice(header.length + 1)
-        : stack;
+  const frames = thrownStack(thrown, { stripHeader: true });
   const formatted = `the \`${stage}\` Hook \`${hook}\` failed with ${type}: ${message}`;
   const details = {
     stage,
@@ -1587,15 +1581,7 @@ function hookFailed(stage: string, hook: string, label: string, thrown: unknown)
  */
 function handlerFailed(label: string, thrown: unknown): HandlerFailedError {
   const { type, message } = thrownException(thrown);
-  const stack = thrown instanceof Error ? (thrown.stack ?? "") : "";
-  // V8's header line: the type alone when the message is empty.
-  const header = message === "" ? type : `${type}: ${message}`;
-  const frames =
-    stack === header
-      ? ""
-      : stack.startsWith(`${header}\n`)
-        ? stack.slice(header.length + 1)
-        : stack;
+  const frames = thrownStack(thrown, { stripHeader: true });
   return new HandlerFailedError(
     `the handler of the Label ${label} failed with ${type}: ${message}`,
     {

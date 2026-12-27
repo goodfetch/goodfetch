@@ -34,7 +34,7 @@ from goodfetch_collie_client.run_copies import AsyncRunTrace, RunTrace, closed_e
 from goodfetch_collie_client.sequence import AsyncSequence, Reading, Sequence
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Awaitable, Callable, Mapping
     from typing import Self
 
     from pydantic import BaseModel
@@ -54,6 +54,8 @@ if TYPE_CHECKING:
 __all__ = ["AsyncRunView", "RunView"]
 
 _T = TypeVar("_T")
+_Progress = TypeVar("_Progress", bound="RunProgress")
+_Report = TypeVar("_Report", bound="RunReport")
 
 
 class _AsyncViewStoreHost:
@@ -172,6 +174,47 @@ class AsyncRunView:
         """Read-only view of the Run's Key-value store (ADRs 0102 and 0103)."""
         return self._key_value_store
 
+    def _progress(self, model: type[_Progress]) -> AsyncSequence[_Progress]:
+        """Follows `run.progress`, decoding each value as `model`."""
+        self._ensure_open("run.progress")
+        from goodfetch_collie_client.generated.models import (
+            RunId,
+            RunProgressParams,
+        )
+
+        run_id = RunId(self._id)
+
+        async def read(after: int | None) -> _Progress:
+            self._ensure_open("run.progress")
+            params = RunProgressParams(run_id=run_id)
+            if after is not None:
+                params.after = after
+            return result_of(model, await self._connection.call("run.progress", params))
+
+        reading = PagedReading(
+            read,
+            items=lambda value: (value,),
+            position=lambda value: value.position,
+            last=lambda value: value.last,
+            credits=1,
+            regrant=1,
+        )
+        spawner()(reading.run)
+        return AsyncSequence(reading)
+
+    async def _report(self, model: type[_Report]) -> _Report:
+        """Reads `run.report`, decoding the result as `model`."""
+        self._ensure_open("run.report")
+        from goodfetch_collie_client.generated.models import (
+            RunId,
+            RunParams,
+        )
+
+        raw = await self._connection.call(
+            "run.report", RunParams(run_id=RunId(self._id))
+        )
+        return result_of(model, raw)
+
     def progress(self) -> AsyncSequence[RunProgress]:
         """The Run's progress (`run.progress`, ADR 0102), read with `async for`.
 
@@ -189,34 +232,9 @@ class AsyncRunView:
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_entry("run.progress", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        self._ensure_open("run.progress")
-        from goodfetch_collie_client.generated.models import (
-            RunId,
-            RunProgress,
-            RunProgressParams,
-        )
+        from goodfetch_collie_client.generated.models import RunProgress
 
-        run_id = RunId(self._id)
-
-        async def read(after: int | None) -> RunProgress:
-            self._ensure_open("run.progress")
-            params = RunProgressParams(run_id=run_id)
-            if after is not None:
-                params.after = after
-            return result_of(
-                RunProgress, await self._connection.call("run.progress", params)
-            )
-
-        reading = PagedReading(
-            read,
-            items=lambda value: (value,),
-            position=lambda value: value.position,
-            last=lambda value: value.last,
-            credits=1,
-            regrant=1,
-        )
-        spawner()(reading.run)
-        return AsyncSequence(reading)
+        return self._progress(RunProgress)
 
     async def report(self) -> RunReport:
         """Reads the Run's report (`run.report`, ADR 0102).
@@ -232,17 +250,9 @@ class AsyncRunView:
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_entry("run.report", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        self._ensure_open("run.report")
-        from goodfetch_collie_client.generated.models import (
-            RunId,
-            RunParams,
-            RunReport,
-        )
+        from goodfetch_collie_client.generated.models import RunReport
 
-        raw = await self._connection.call(
-            "run.report", RunParams(run_id=RunId(self._id))
-        )
-        return result_of(RunReport, raw)
+        return await self._report(RunReport)
 
     async def stop(
         self,
@@ -387,6 +397,24 @@ class RunView:
         """Read-only view of the Run's Key-value store (ADRs 0102 and 0103)."""
         return self._key_value_store
 
+    def _progress(
+        self, read: Callable[[], AsyncSequence[_Progress]]
+    ) -> Sequence[_Progress]:
+        async def reading() -> AsyncSequence[_Progress]:
+            return read()
+
+        try:
+            sequence = self._loop.call(reading)
+        except LoopStopped:
+            raise closed_error("run.progress") from None
+        return Sequence(self._loop, sequence, lambda: closed_error("run.progress"))
+
+    def _report(self, read: Callable[[], Awaitable[_Report]]) -> _Report:
+        try:
+            return self._loop.call(read)
+        except LoopStopped:
+            raise closed_error("run.report") from None
+
     def progress(self) -> Sequence[RunProgress]:
         """The Run's progress (`run.progress`, ADR 0102), read with `for`.
 
@@ -403,16 +431,7 @@ class RunView:
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        view = self._view
-
-        async def reading() -> AsyncSequence[RunProgress]:
-            return view.progress()
-
-        try:
-            sequence = self._loop.call(reading)
-        except LoopStopped:
-            raise closed_error("run.progress") from None
-        return Sequence(self._loop, sequence, lambda: closed_error("run.progress"))
+        return self._progress(self._view.progress)
 
     def report(self) -> RunReport:
         """Reads the Run's report (`run.report`, ADR 0102).
@@ -427,10 +446,7 @@ class RunView:
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
-        try:
-            return self._loop.call(self._view.report)
-        except LoopStopped:
-            raise closed_error("run.report") from None
+        return self._report(self._view.report)
 
     def stop(
         self,

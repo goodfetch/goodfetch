@@ -99,42 +99,42 @@ fn is_python_test_file(name: &str) -> bool {
     name == "conftest.py" || (is_py && (name.starts_with("test_") || name.ends_with("_test.py")))
 }
 
+/// Skips a JS/TS line comment, block comment, string literal, or template
+/// literal starting at `bytes[i]`, returning the next index when matched.
+fn skip_js_trivia(bytes: &[u8], i: usize) -> Option<usize> {
+    match bytes[i] {
+        b'/' if bytes.get(i + 1) == Some(&b'/') => Some(skip_line(bytes, i + 2)),
+        b'/' if bytes.get(i + 1) == Some(&b'*') => Some(skip_block_comment(bytes, i + 2)),
+        b'"' | b'\'' => Some(read_string(bytes, i).1),
+        b'`' => Some(skip_template_literal(bytes, i + 1)),
+        _ => None,
+    }
+}
+
 /// Scans Vitest test source (`*.test.*`) for `tags: ["kind:name", ...]` arrays
 /// (strings containing `:`).
 pub(crate) fn scan_vitest(source: &str, out: &mut BTreeSet<String>) {
     let bytes = source.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        match bytes[i] {
-            b'/' if bytes.get(i + 1) == Some(&b'/') => {
-                i = skip_line(bytes, i + 2);
+        if let Some(next) = skip_js_trivia(bytes, i) {
+            i = next;
+        } else if is_ident_start(bytes[i]) {
+            let start = i;
+            while i < bytes.len() && is_ident_continue(bytes[i]) {
+                i += 1;
             }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i = skip_block_comment(bytes, i + 2);
-            }
-            b'"' | b'\'' => {
-                let (_, next) = read_string(bytes, i);
-                i = next;
-            }
-            b'`' => {
-                i = skip_template_literal(bytes, i + 1);
-            }
-            b if is_ident_start(b) => {
-                let start = i;
-                while i < bytes.len() && is_ident_continue(bytes[i]) {
-                    i += 1;
-                }
-                if &source[start..i] == "tags" {
-                    let after_ws = skip_ts_ws(bytes, i);
-                    if bytes.get(after_ws) == Some(&b':') {
-                        let after_colon = skip_ts_ws(bytes, after_ws + 1);
-                        if bytes.get(after_colon) == Some(&b'[') {
-                            i = read_ts_string_array(bytes, after_colon + 1, out);
-                        }
+            if &source[start..i] == "tags" {
+                let after_ws = skip_ts_ws(bytes, i);
+                if bytes.get(after_ws) == Some(&b':') {
+                    let after_colon = skip_ts_ws(bytes, after_ws + 1);
+                    if bytes.get(after_colon) == Some(&b'[') {
+                        i = read_ts_string_array(bytes, after_colon + 1, out);
                     }
                 }
             }
-            _ => i += 1,
+        } else {
+            i += 1;
         }
     }
 }
@@ -145,29 +145,17 @@ pub(crate) fn scan_playwright(source: &str, out: &mut BTreeSet<String>) {
     let bytes = source.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        match bytes[i] {
-            b'/' if bytes.get(i + 1) == Some(&b'/') => {
-                i = skip_line(bytes, i + 2);
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i = skip_block_comment(bytes, i + 2);
-            }
-            b'"' | b'\'' => {
-                let (_, next) = read_string(bytes, i);
+        if let Some(next) = skip_js_trivia(bytes, i) {
+            i = next;
+        } else if bytes[i] == b'{' {
+            if let Some((feature, next)) = try_read_playwright_covers(bytes, i) {
+                out.insert(feature);
                 i = next;
+            } else {
+                i += 1;
             }
-            b'`' => {
-                i = skip_template_literal(bytes, i + 1);
-            }
-            b'{' => {
-                if let Some((feature, next)) = try_read_playwright_covers(bytes, i) {
-                    out.insert(feature);
-                    i = next;
-                } else {
-                    i += 1;
-                }
-            }
-            _ => i += 1,
+        } else {
+            i += 1;
         }
     }
 }

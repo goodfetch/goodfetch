@@ -10,8 +10,10 @@ import {
   type McpToolSpec,
 } from "@goodfetch/foxhound/mcp-tools";
 import {
+  executeToolCall,
+  mcpAnnotationsOf,
+  standardJsonSchema,
   toRawParams,
-  toToolError,
   type ToolError as FoxhoundToolError,
   type ToolOutput as FoxhoundToolOutput,
 } from "../../../shared/index.ts";
@@ -35,21 +37,6 @@ export interface FoxhoundToolsOptions {
 /** Map of MCP tool names to executable Mastra tools. */
 export type FoxhoundToolSet = Record<string, Tool<RawParams>>;
 
-function standardJsonSchema(schema: Readonly<Record<string, unknown>>) {
-  const copy = (): Record<string, unknown> => ({ ...schema });
-  return {
-    "~standard": {
-      version: 1 as const,
-      vendor: "goodfetch",
-      validate: (value: unknown) => ({ value: toRawParams(value) }),
-      jsonSchema: {
-        input: copy,
-        output: copy,
-      },
-    },
-  };
-}
-
 function createFoxhoundTool(
   connection: FoxhoundToolConnection,
   spec: McpToolSpec,
@@ -59,27 +46,17 @@ function createFoxhoundTool(
     description: spec.description,
     inputSchema: standardJsonSchema(spec.inputSchema),
     mcp: {
-      annotations: {
-        readOnlyHint: spec.readOnly,
-        destructiveHint: spec.destructive,
-        idempotentHint: spec.idempotent,
-        openWorldHint: spec.openWorld,
-      },
+      annotations: mcpAnnotationsOf(spec),
     },
-    execute: async (input, context): Promise<FoxhoundToolOutput> => {
-      try {
-        const result = await callFoxhoundOperation(connection, spec.operation, toRawParams(input), {
-          signal: context.abortSignal,
-          form: "tool",
-        });
-        return { ok: true, result };
-      } catch (error) {
-        if (isGoodfetchError(error)) {
-          return { ok: false, error: toToolError(error, spec.operation) };
-        }
-        throw error;
-      }
-    },
+    execute: (input, context): Promise<FoxhoundToolOutput> =>
+      executeToolCall(
+        (operation, params, callOptions) =>
+          callFoxhoundOperation(connection, operation, params, callOptions),
+        spec.operation,
+        toRawParams(input),
+        isGoodfetchError,
+        { signal: context.abortSignal },
+      ),
   });
 }
 

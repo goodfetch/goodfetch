@@ -12,17 +12,8 @@
 //!   renewed heartbeat. An older engine that cannot evaluate `group_redirect`
 //!   refuses runs with `limit_not_understood`; a stale heartbeat or dead Group
 //!   member makes new slices fail closed with `lead_unreachable`.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "RedirectClient runs inside the ledger's blocking policy, never on an async worker"
-)]
-#![expect(
-    clippy::disallowed_types,
-    reason = "RedirectClient dials the machine-local redirect loopback socket inside blocking ledger calls (ADR 0060)"
-)]
 
 use std::io::{BufRead as _, BufReader, Write as _};
-use std::net::TcpStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -307,6 +298,14 @@ impl RedirectClient {
         }
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "RedirectClient reads its token file inside the ledger's blocking policy"
+    )]
+    #[expect(
+        clippy::disallowed_types,
+        reason = "RedirectClient dials the machine-local redirect loopback TcpStream inside blocking ledger calls (ADR 0060)"
+    )]
     fn exchange(&self, action: RedirectAction) -> Result<RedirectReply, Refusal> {
         let token = std::fs::read_to_string(&self.row.token_file)
             .map(|value| value.trim().to_owned())
@@ -316,7 +315,7 @@ impl RedirectClient {
                     self.row.token_file, self.row.member_name
                 ))
             })?;
-        let mut stream = TcpStream::connect(&self.row.endpoint).map_err(|error| {
+        let mut stream = std::net::TcpStream::connect(&self.row.endpoint).map_err(|error| {
             Refusal::LeadUnreachable(format!(
                 "cannot reach local Group member `{}` at `{}`: {error}",
                 self.row.member_name, self.row.endpoint

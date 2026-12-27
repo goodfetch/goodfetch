@@ -4,12 +4,13 @@
 // the program's machine whole or not at all through a hidden temporary file,
 // and `stream()` yields its bytes in order.
 import {
-  Sequence,
   fromWire,
   saveFile,
   saveFolder,
+  streamChunks,
   warnEntry,
   type ClientConnection,
+  type Sequence,
 } from "@goodfetch/collie-client/runtime";
 import {
   foxhoundOperations,
@@ -25,11 +26,6 @@ import {
   type StaticMissingResource,
 } from "./generated/index.ts";
 import { foxhoundWire, type FoxhoundWireType } from "./generated/wire.ts";
-
-/** How many 64 KiB chunks `stream()` lets the engine send ahead. */
-const CHUNK_CREDITS = 8;
-/** How many chunks `stream()` reads before granting as many credits again. */
-const CHUNK_REGRANT = 4;
 
 /** What `CrawlRun.export()` takes. */
 export interface ExportOptions {
@@ -55,15 +51,6 @@ export interface ExportSaveOptions {
 export interface ExportStreamOptions {
   /** Cancels `export.stream` and ends the iteration with the signal's reason. */
   readonly signal?: AbortSignal | undefined;
-}
-
-/** One `$/chunk` notification's bytes, or none when the params are no chunk. */
-function chunkOf(params: unknown): Uint8Array | undefined {
-  if (typeof params !== "object" || params === null || !("data" in params)) {
-    return undefined;
-  }
-  const { data } = params;
-  return typeof data === "string" ? new Uint8Array(Buffer.from(data, "base64")) : undefined;
 }
 
 let createExport: (connection: ClientConnection, descriptor: WireExport) => Export;
@@ -158,15 +145,7 @@ export class Export {
    */
   stream(options: ExportStreamOptions = {}): Sequence<Uint8Array> {
     warnEntry(foxhoundOperations, "export.stream");
-    const connection = this.#connection;
-    const exportId = this.id;
-    return new Sequence({
-      open: (opened) => connection.stream("export.stream", { export_id: exportId }, opened),
-      itemOf: (method, notification) => (method === "$/chunk" ? chunkOf(notification) : undefined),
-      credits: CHUNK_CREDITS,
-      regrant: CHUNK_REGRANT,
-      signal: options.signal,
-    });
+    return streamChunks(this.#connection, "export.stream", { export_id: this.id }, options);
   }
 }
 

@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use data_encoding::BASE64;
-use goodfetch_engine::client::{ClientRequestError, Sent};
+use goodfetch_engine::client::ClientRequestError;
 use goodfetch_engine::runs::RunSendWindow;
 use goodfetch_engine::settings::RunSettings;
 use goodfetch_engine::staging::StagedWrite;
@@ -47,7 +47,7 @@ use crate::delivery;
 use crate::ephemeral::{
     EphemeralHandOver, EphemeralRunArgs, EphemeralSetup, PageGuard, RequestIds,
     SYNTHETIC_LEASE_EPOCH, StartedEphemeral, build_ephemeral_hand_over, decode_saved_response,
-    handle_ask, open_handler_replay, prepare_ephemeral_setup, start_ephemeral_run,
+    drive_with_asks, open_handler_replay, prepare_ephemeral_setup, start_ephemeral_run,
 };
 use crate::serving::{Crawls, Opened};
 
@@ -423,13 +423,13 @@ async fn execute_attempt(args: AttemptExecution<'_>) -> Result<CrawlRunHandlerRe
             .send_noted::<CrawlRequestHandled>(&CRAWL_REQUEST_HANDLE, &handle_params, |_| {})
             .await
         {
-            Ok(sent) => {
-                let answer = drive_handler_and_asks(
+            Ok(mut sent) => {
+                let answer = drive_with_asks(
                     run,
                     opened,
                     request_id,
                     &page_guard.session_id,
-                    sent,
+                    sent.answer(),
                     &mut enqueued_log,
                     &mut seeds_log,
                 )
@@ -627,32 +627,6 @@ async fn check_document_before_handler(
         }
     }
     None
-}
-
-async fn drive_handler_and_asks(
-    run: &Arc<CrawlRun>,
-    opened: &mut Opened,
-    request_id: &str,
-    session_id: &SessionId,
-    mut sent: Sent<CrawlRequestHandled>,
-    enqueued_log: &mut Vec<StagedEnqueue>,
-    seeds_log: &mut Vec<StagedSeed>,
-) -> Result<CrawlRequestHandled, ClientRequestError> {
-    let mut answer_fut = std::pin::pin!(sent.answer());
-    loop {
-        tokio::select! {
-            biased;
-            answer = &mut answer_fut => {
-                return answer;
-            }
-            maybe_msg = opened.asked.next() => {
-                let Some(msg) = maybe_msg else {
-                    return answer_fut.await;
-                };
-                handle_ask(run, opened, request_id, session_id, msg, enqueued_log, seeds_log).await;
-            }
-        }
-    }
 }
 
 fn classify_handler_answer(

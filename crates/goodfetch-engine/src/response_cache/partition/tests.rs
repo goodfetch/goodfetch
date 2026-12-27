@@ -9,8 +9,35 @@ use goodfetch_protocol::run::RunId;
 use proptest::prelude::*;
 use rstest::rstest;
 
-use super::{Keeper, kept_in, read_from, shares};
+use super::{Keeper, kept_in, read_from};
 use crate::response_cache::{CacheRequest, Partition, ResponseHead};
+
+/// Whether a response with `head` stored for `stored_request` under `stored`
+/// would be read by `asked_request` under `asked` (ADR 0046): both partitions
+/// must match in person, proxy exit country, language and device class, and
+/// the partition the response was kept in must be one `asked` reads.
+fn shares(
+    stored: &Partition,
+    stored_request: &CacheRequest,
+    head: &ResponseHead,
+    asked: &Partition,
+    asked_request: &CacheRequest,
+) -> bool {
+    if stored.person != asked.person
+        || stored.country != asked.country
+        || stored.language != asked.language
+        || stored.device != asked.device
+    {
+        return false;
+    }
+    let Some(kept) = kept_in(stored.keeper.as_ref(), stored_request, head) else {
+        return false;
+    };
+    let Some(read) = read_from(asked.keeper.as_ref(), asked_request) else {
+        return false;
+    };
+    read.iter().any(|name| name == &kept)
+}
 
 fn pairs(headers: &[(&str, &str)]) -> Vec<(String, String)> {
     headers

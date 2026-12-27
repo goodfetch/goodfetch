@@ -29,14 +29,11 @@
 //! A page reached by anything else, such as a click, a form, a script, a
 //! popup's opener or a redirect, is judged the same way by the call that
 //! waited for its navigation, or by the page's next call.
-#![expect(
-    clippy::disallowed_types,
-    reason = "the login state is one atomic state machine per Session guarding no data and no lock, so there is no ordering to test under loom (ADR 0060)"
-)]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
+
+use crate::sync::{Ordering, StaticAtomicU8 as AtomicU8};
 
 use goodfetch_counted_work::Row;
 use goodfetch_engine::CallError;

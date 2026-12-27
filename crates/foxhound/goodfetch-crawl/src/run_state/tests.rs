@@ -264,7 +264,7 @@ fn learned_tier_choices_stay_in_memory_across_spill() {
                 choices.classify(&sampled, Weighed::Matched, false, NOW);
             }
 
-            let mut state = RunState::new(pool, choices, opening, stored);
+            let mut state = RunState::owned(pool, choices, opening, stored, owner.state_owner());
             let was_whole = state.kept.whole(|| 0).is_some();
 
             state.spill();

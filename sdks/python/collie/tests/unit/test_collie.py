@@ -120,7 +120,7 @@ def test_extends_the_connection_both_products_share_with_each_of_its_members(
     declared = {
         name
         for name, member in vars(base).items()
-        if callable(member) or isinstance(member, property)
+        if (callable(member) or isinstance(member, property)) and name != "__init__"
     }
     carried = {name for name in listed if hasattr(product, name)}
 

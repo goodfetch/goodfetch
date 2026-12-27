@@ -173,13 +173,20 @@ impl RemoteSessions {
                         .insert(link.run_id.clone(), DefaultSession::Closed(sid.clone()));
                 }
             }
-            if let Some(position) = session_position(sid) {
-                let _ = link
+            if let Some(position) = session_position(sid)
+                && let Err(error) = link
                     .run_state
                     .write(move |connection| {
                         crate::sessions::mark_session_closed(connection, position)
                     })
-                    .await;
+                    .await
+            {
+                tracing::warn!(
+                    run_id = %link.run_id,
+                    session_id = %sid.0,
+                    %error,
+                    "remote Session close could not be persisted to run state"
+                );
             }
             link.finish_and_close().await;
             self.lock_state()
@@ -491,12 +498,20 @@ pub(crate) async fn maybe_open_remote(
     }
     if let Some(position) = new_position {
         let is_default = operation.name == RUN_NEW_PAGE.name;
-        let _ = run
+        if let Err(error) = run
             .state
             .write(move |connection| {
                 crate::sessions::insert_remote_session(connection, position, is_default)
             })
-            .await;
+            .await
+        {
+            tracing::warn!(
+                run_id = %run.identity.id(),
+                position,
+                %error,
+                "remote Session registration could not be persisted to run state"
+            );
+        }
     }
     Ok(Some(result))
 }

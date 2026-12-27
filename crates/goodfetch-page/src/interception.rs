@@ -74,10 +74,6 @@
 //! side and each worker's, and how each is put under it; the pipeline, its steps, routes,
 //! answers, hops, pending navigations and the lookups of a browser no
 //! relay is under are in their own modules.
-#![expect(
-    clippy::disallowed_types,
-    reason = "routes are armed and answers delivered as their call arrives, before any `.await`: each lock guards one table or map for one operation, never across another lock or an `.await`, so there is no lock order to test under loom (ADR 0060)"
-)]
 
 mod answers;
 pub(crate) mod authentication;
@@ -95,10 +91,11 @@ pub(crate) mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
-use crate::sync::{Mutex, MutexGuard};
+use crate::sync::{
+    AtomicBool, AtomicU64, AtomicUsize, Mutex, MutexGuard, Ordering, StaticAtomicU16 as AtomicU16,
+};
 
 use data_encoding::BASE64;
 use goodfetch_clean_up_rules::matching::{Choices, ResourceKind};
@@ -259,6 +256,43 @@ pub(crate) struct Interception {
     shared: Arc<Shared>,
 }
 
+/// The Run powers and page-scoped task owner a started page's interception runs under.
+#[derive(Clone, Copy)]
+pub(crate) struct PageRun<'a> {
+    pub(crate) run: &'a RunPowers,
+    pub(crate) page_tasks: &'a RunIdentity,
+}
+
+struct WorkerTarget {
+    driver: PageDriver,
+    sender: Sender,
+}
+
+#[derive(Clone)]
+struct InterceptionRules {
+    policy: Policy,
+    blocking: steps::Blocking,
+    lookups: Option<Arc<Lookups>>,
+}
+
+struct PageStateRules<'a> {
+    policy: &'a Policy,
+    blocking: &'a steps::Blocking,
+    lists_version: Option<String>,
+    scriptlets: Option<ScriptletsState>,
+}
+
+struct ChildWiring<'a> {
+    state: &'a Arc<PageState>,
+    answers: Answers,
+}
+
+#[derive(Clone, Copy)]
+struct WorkerBinding<'a> {
+    session: &'a Arc<SessionInterception>,
+    worker: Worker,
+}
+
 impl Interception {
     /// An interception whose Response cache pipeline classifies documents with
     /// `blocks` so blocked pages never enter the cache (ADR 0046, #871).
@@ -366,23 +400,23 @@ impl Shared {
     /// Builds a [`PageContext`] for a service or shared worker target.
     fn worker_context(
         &self,
-        (driver, sender): (PageDriver, Sender),
+        target: WorkerTarget,
         state: Arc<PageState>,
-        (policy, blocking, lookups): (Policy, steps::Blocking, Option<Arc<Lookups>>),
+        rules: InterceptionRules,
         run: RunPowers,
     ) -> Arc<PageContext> {
         Arc::new(
             PageContext::new(
-                driver,
-                sender,
+                target.driver,
+                target.sender,
                 state,
                 self.answers.clone(),
-                policy,
-                blocking,
+                rules.policy,
+                rules.blocking,
                 Refusals::default(),
                 run,
             )
-            .with_lookups(lookups),
+            .with_lookups(rules.lookups),
         )
     }
 
@@ -1899,7 +1933,7 @@ impl Interception {
         page_id: &watch::Receiver<PageId>,
         session: &Arc<SessionInterception>,
         driver: &PageDriver,
-        (run, page_tasks): (&RunPowers, &RunIdentity),
+        PageRun { run, page_tasks }: PageRun<'_>,
         own: &Values,
         hooks: PageHooks,
     ) -> Result<HeldPage, CallError> {
@@ -1922,9 +1956,15 @@ impl Interception {
             Self::warn_of_page_scriptlets(session, run).await;
         }
         let scriptlets = scriptlets_state(resolved, session, extra_layer, page_scriptlets);
-        let refusals = hooks.refusals.clone();
-        let on_source_changed = hooks.on_source_changed.clone();
+        let (refusals, on_source_changed) =
+            (hooks.refusals.clone(), hooks.on_source_changed.clone());
         let needs_fetch = page_needs_fetch(session, driver, &blocking, page_scriptlets, &hooks);
+        let state_rules = PageStateRules {
+            policy: &policy,
+            blocking: &blocking,
+            lists_version: version,
+            scriptlets,
+        };
         let (state, lookups) = self.page_state(
             session,
             NavigatingPage {
@@ -1932,7 +1972,7 @@ impl Interception {
                 refusals: refusals.clone(),
             },
             run,
-            (&policy, &blocking, version, scriptlets),
+            state_rules,
             clean_up.cosmetic.clone(),
             hooks,
             needs_fetch,
@@ -1952,27 +1992,21 @@ impl Interception {
             // through the relay with zero CDP Fetch messages (#1895, #2337).
             driver.prime_relay_auth().await?;
         }
-        self.configure_workers(
-            resolved,
-            own,
-            session,
-            driver,
-            run,
-            (policy.clone(), lookups.clone()),
-            blocking.clone(),
-        )
-        .await?;
+        let rules = InterceptionRules {
+            policy: policy.clone(),
+            blocking: blocking.clone(),
+            lookups: lookups.clone(),
+        };
+        self.configure_workers(resolved, own, session, driver, run, rules.clone())
+            .await?;
         let routed = Arc::new(watch::Sender::new(0));
         let answers = self.shared.counting_answers(Arc::clone(&routed));
         let run = &run.of_page(page_tasks);
-        let children = Self::children_of(
-            page_id,
-            (&state, answers.clone()),
-            driver,
-            run,
-            (policy.clone(), lookups.clone()),
-            blocking.clone(),
-        );
+        let wiring = ChildWiring {
+            state: &state,
+            answers: answers.clone(),
+        };
+        let children = Self::children_of(page_id, wiring, driver, run, rules);
         let context = Arc::new(
             PageContext::new(
                 driver.clone(),
@@ -2011,10 +2045,6 @@ impl Interception {
     }
 
     /// Configures service and shared worker interception before the page loads.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "forwards start()'s worker-wiring handles without an extra struct"
-    )]
     async fn configure_workers(
         &self,
         resolved: Option<&goodfetch_engine::settings::Resolved>,
@@ -2022,8 +2052,7 @@ impl Interception {
         session: &Arc<SessionInterception>,
         driver: &PageDriver,
         run: &RunPowers,
-        (policy, lookups): (Policy, Option<Arc<Lookups>>),
-        blocking: steps::Blocking,
+        rules: InterceptionRules,
     ) -> Result<(), CallError> {
         session.replace_worker_value(crate::page_value::PageValue::clone(&driver.value()));
         session
@@ -2032,19 +2061,23 @@ impl Interception {
         let workers = match clean_up::effective(resolved, own, &BROWSER_SERVICE_WORKERS).as_str() {
             Some(BLOCK) => ServiceWorkers::Block,
             _ => ServiceWorkers::Allow(self.workers_of(
-                (session, Worker::Service),
+                WorkerBinding {
+                    session,
+                    worker: Worker::Service,
+                },
                 driver,
                 run,
-                (policy.clone(), lookups.clone()),
-                blocking.clone(),
+                rules.clone(),
             )),
         };
         driver.shared_workers(self.workers_of(
-            (session, Worker::Shared),
+            WorkerBinding {
+                session,
+                worker: Worker::Shared,
+            },
             driver,
             run,
-            (policy, lookups),
-            blocking,
+            rules,
         ));
         driver.service_workers(workers).await
     }
@@ -2063,16 +2096,17 @@ impl Interception {
         session: &SessionInterception,
         navigating: NavigatingPage,
         run: &RunPowers,
-        (policy, blocking, lists_version, scriptlets): (
-            &Policy,
-            &steps::Blocking,
-            Option<String>,
-            Option<ScriptletsState>,
-        ),
+        rules: PageStateRules<'_>,
         cosmetic: Option<Cosmetic>,
         hooks: PageHooks,
         needs_fetch: bool,
     ) -> (Arc<PageState>, Option<Arc<Lookups>>) {
+        let PageStateRules {
+            policy,
+            blocking,
+            lists_version,
+            scriptlets,
+        } = rules;
         let PageHooks {
             refusals: _,
             bodies,
@@ -2150,12 +2184,17 @@ impl Interception {
     /// own pipeline already.
     fn children_of(
         page_id: &watch::Receiver<PageId>,
-        (state, answers): (&Arc<PageState>, Answers),
+        wiring: ChildWiring<'_>,
         page: &PageDriver,
         run: &RunPowers,
-        (policy, lookups): (Policy, Option<Arc<Lookups>>),
-        blocking: steps::Blocking,
+        rules: InterceptionRules,
     ) -> OnChild {
+        let ChildWiring { state, answers } = wiring;
+        let InterceptionRules {
+            policy,
+            blocking,
+            lookups,
+        } = rules;
         let (page_id, state, page, run) = (
             page_id.clone(),
             Arc::clone(state),
@@ -2227,12 +2266,17 @@ impl Interception {
     /// browser that attached it (ADR 0146).
     fn workers_of(
         &self,
-        (session, worker): (&Arc<SessionInterception>, Worker),
+        binding: WorkerBinding<'_>,
         page: &PageDriver,
         run: &RunPowers,
-        (policy, lookups): (Policy, Option<Arc<Lookups>>),
-        blocking: steps::Blocking,
+        rules: InterceptionRules,
     ) -> OnWorker {
+        let WorkerBinding { session, worker } = binding;
+        let InterceptionRules {
+            policy,
+            blocking,
+            lookups,
+        } = rules;
         // The browser keeps this choice, so it holds no driver of the
         // browser and nothing that must end with the Run before the
         // browser does, nor the Session's side, which goes with it.
@@ -2281,9 +2325,13 @@ impl Interception {
                         Worker::Shared => Sender::SharedWorker,
                     };
                     let context = shared.worker_context(
-                        (driver, sender),
+                        WorkerTarget { driver, sender },
                         state,
-                        (policy, blocking, lookups),
+                        InterceptionRules {
+                            policy,
+                            blocking,
+                            lookups,
+                        },
                         run.clone(),
                     );
                     let cleanup = Arc::clone(&context);

@@ -1354,11 +1354,12 @@ impl Subject {
             }
             let (pool, opening) = stored.open(Entropy::seeded(seed), false).await.unwrap();
             let (asking, asked) = mailbox(CountedWork::default());
+            let state_owner = owner.state_owner();
             Crawl {
                 owner,
                 writer,
                 stored: stored.clone(),
-                state: RunState::new(pool, TierChoices::default(), opening, stored),
+                state: RunState::owned(pool, TierChoices::default(), opening, stored, state_owner),
                 asking,
                 asked,
                 leases: Leases::new(Clock::paused(start_time), "model", 1)
@@ -2321,7 +2322,12 @@ proptest! {
                 bool,
             );
             let pending = goodfetch_fetch_tier::PendingBytes::untracked();
-            let gate = crate::run_state::AnalysisBudget::new(budget, pending.clone());
+            let gate = crate::run_state::AnalysisBudget::of(
+                goodfetch_fetch_tier::BudgetScope::Waiting,
+                budget,
+                0,
+                pending.clone(),
+            );
             let mut in_flight: Vec<(goodfetch_fetch_tier::AttemptBytes, Vec<goodfetch_fetch_tier::PendingBytesGuard>)> = Vec::new();
             let mut late_guards: Vec<goodfetch_fetch_tier::PendingBytesGuard> = Vec::new();
             let mut held_wake: Option<HeldWake> = None;
@@ -2354,7 +2360,7 @@ proptest! {
                         }
                         if allowed == 0 {
                             gate.arm_wake();
-                            if !gate.allows_lease(in_flight.len()) {
+                            if !gate.allows_plan(in_flight.len(), 1) {
                                 let armed_with_bytes = pending.read() > 0;
                                 let g = gate.clone();
                                 held_wake = Some((
@@ -2415,7 +2421,7 @@ proptest! {
                     "liveness violation: actor remained parked after pending bytes returned to 0"
                 );
             }
-            prop_assert!(gate.allows_lease(0), "next Lease must be issued once pending bytes == 0");
+            prop_assert!(gate.allows_plan(0, 1), "next Lease must be issued once pending bytes == 0");
             Ok(())
         })?;
     }

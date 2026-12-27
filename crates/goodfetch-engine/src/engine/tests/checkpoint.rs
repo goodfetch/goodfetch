@@ -33,9 +33,9 @@ use tokio::io::{AsyncBufReadExt as _, BufReader};
 
 use super::{Client, attached_on, dependencies, engine_with, hello, pretty};
 use crate::call_error::CallError;
+use crate::call_error::format_refusal;
 use crate::composition::{CallContext, Contribution, Handler};
 use crate::engine::Engine;
-use crate::run::format_refusal;
 use crate::run_state::RunStateTables;
 use crate::runs::{EndedBy, RunParts, Start, Started};
 use crate::transport::{self, Network};

@@ -11,7 +11,8 @@ use std::fmt::Write as _;
 use goodfetch_counted_work::{CountedWork, Row};
 use proptest::prelude::*;
 
-use crate::stream::{DIFF_SELECTORS, Query, StreamSelector, Streaming, on_the_tree};
+use crate::stream::differential::{DIFF_SELECTORS, on_the_tree};
+use crate::stream::{Query, StreamSelector, Streaming};
 
 // `MR-1`: chunk-boundary invariance across arbitrary byte-level chunk splits
 // (including mid-UTF-8, mid-tag, and mid-character-reference boundaries) with

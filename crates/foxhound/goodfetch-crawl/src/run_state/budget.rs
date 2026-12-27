@@ -30,13 +30,6 @@ impl AnalysisBudget {
         }
     }
 
-    /// A `waiting`-scope budget capping pending bytes at `max_pending_bytes`,
-    /// reading the Run's shared [`PendingBytes`] counter.
-    #[cfg(test)]
-    pub(crate) fn new(max_pending_bytes: Option<u64>, pending: PendingBytes) -> Self {
-        Self::of(BudgetScope::Waiting, max_pending_bytes, 0, pending)
-    }
-
     /// Budget configured with the Run's scope, byte cap, per-body limit, and
     /// shared [`PendingBytes`] counter.
     pub(crate) fn of(
@@ -101,12 +94,6 @@ impl AnalysisBudget {
     /// `bodies` together.
     pub(crate) fn allows_plan(&self, in_flight: usize, bodies: u64) -> bool {
         self.max_leases(in_flight, 1, bodies) > 0
-    }
-
-    /// Whether the Run state may issue at least one single-body Lease now.
-    #[cfg(test)]
-    pub(crate) fn allows_lease(&self, in_flight: usize) -> bool {
-        self.allows_plan(in_flight, 1)
     }
 
     /// Atomically reserves `bodies * max_body_size` for one attempt under

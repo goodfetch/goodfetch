@@ -3,7 +3,7 @@
 // a setting such as `fetch.backend` chooses, and a Sink that serves the
 // `sinks.<name>` entry of its name.
 import { GoodfetchError, type CallOptions } from "@goodfetch/collie-client";
-import { thrownException, type Served } from "@goodfetch/collie-client/runtime";
+import { thrownException, thrownStack, type Served } from "@goodfetch/collie-client/runtime";
 import {
   FetchBackendUnavailableError,
   FetchHandlerFailedError,
@@ -171,7 +171,7 @@ function serveFetchBackends(backends: Readonly<Record<string, FetchBackendHandle
         throw error;
       }
       const thrown = thrownException(error);
-      const stack = error instanceof Error ? (error.stack ?? "") : "";
+      const stack = thrownStack(error);
       throw new FetchHandlerFailedError(
         `Fetch backend SDK handler \`${handlerName}\` failed with ${thrown.type}: ${thrown.message}`,
         {
@@ -282,7 +282,7 @@ function serveSinkDeliver(sinks: Readonly<Record<string, SinkHandler>>): Served 
         throw error;
       }
       const thrown = thrownException(error);
-      const stack = error instanceof Error ? (error.stack ?? "") : "";
+      const stack = thrownStack(error);
       throw new SinkHandlerFailedError(
         `Sink SDK handler \`${handlerName}\` failed with ${thrown.type}: ${thrown.message}`,
         {

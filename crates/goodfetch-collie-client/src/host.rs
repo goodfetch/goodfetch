@@ -928,7 +928,7 @@ impl Closes for HeldRun {
 
 impl Drop for HeldRun {
     fn drop(&mut self) {
-        let Some(&state) = self.state.get_mut_on_drop().as_deref() else {
+        let Some(state) = self.state.lock_on_drop().map(|guard| *guard) else {
             return;
         };
         // In another process, such as the child of a `fork`, nothing

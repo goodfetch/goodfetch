@@ -27,6 +27,8 @@ goodfetch-engine.workspace = true
 goodfetch-notification.workspace = true
 # The Guarantee class a probe reports, the protocol's own (ADR 0026).
 goodfetch-protocol.workspace = true
+# Durable parent-directory sync after atomic Sink process cache renames (ADR 0116).
+goodfetch-saved-file.workspace = true
 # Webhook Sink HTTP requests sent through the engine's NotificationEndpoint.
 hyper.workspace = true
 # A Record's commit time, written RFC 3339 into the destination.
@@ -60,7 +62,6 @@ tokio-postgres.workspace = true
 tokio-postgres-rustls.workspace = true
 tracing.workspace = true
 url.workspace = true
-webpki-roots.workspace = true
 goodfetch-sync.workspace = true
 goodfetch-workspace-hack.workspace = true
 

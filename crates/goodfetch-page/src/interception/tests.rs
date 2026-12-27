@@ -2,11 +2,9 @@
 //! out of its Session's, what a replacement of its request part ends, and
 //! where a handler's failure waits; and the headers step 7 sends a request
 //! on with when its Session signs.
-
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::sync::Mutex;
+use crate::sync::{AtomicBool, AtomicU64, Mutex, Ordering, StaticAtomicU16};
 
 use futures_util::FutureExt as _;
 use goodfetch_clean_up_rules::matching::ResourceKind;
@@ -69,9 +67,9 @@ pub(crate) fn state_of(session: &SessionInterception, failure: Option<LeftFailur
         retrying: AtomicBool::new(false),
         navigation_cache_hit: AtomicBool::new(false),
         navigation_observations: Mutex::new(std::collections::VecDeque::new()),
-        lists_blocked: std::sync::atomic::AtomicU64::new(0),
-        lists_blocked_wall: std::sync::atomic::AtomicU64::new(0),
-        removed_fields: std::sync::atomic::AtomicU16::new(0),
+        lists_blocked: AtomicU64::new(0),
+        lists_blocked_wall: AtomicU64::new(0),
+        removed_fields: StaticAtomicU16::new(0),
         learned: Arc::new(Learned::default()),
         hook_blocked: Mutex::new(Vec::new()),
         has_hook_blocks: AtomicBool::new(false),

@@ -35,3 +35,10 @@ untouched = ["canonical", "document", "expected_page", "refresh", "use_signals"]
 use_signals = ["headers", "sync"]
 warc = ["driver", "sync"]
 xpath = []
+
+# External crate confinement walls (ADR 0146).
+[crates]
+btls = ["transports"]
+rcgen = ["light_browser"]
+rustls = ["light_browser", "transports"]
+tokio_rustls = ["light_browser", "transports"]

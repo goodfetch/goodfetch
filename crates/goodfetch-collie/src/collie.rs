@@ -342,26 +342,6 @@ impl Collie {
     pub async fn close(&self) -> Result<(), Error> {
         self.linked.close().await
     }
-
-    /// A connection to a linked engine that runs on `handle`'s runtime,
-    /// which the program drives, with `dependencies`.
-    #[cfg(test)]
-    pub(crate) async fn open(
-        handle: tokio::runtime::Handle,
-        dependencies: goodfetch_engine::Dependencies,
-    ) -> Result<Self, Error> {
-        let linked = ProductConnection::open(
-            goodfetch_collie_client::ConnectionRuntime::driven(handle.clone()),
-            handle,
-            Composed::COLLIE,
-            crate::linked::hello_params(Composed::COLLIE.product),
-            dependencies,
-            crate::linked::Asked::default(),
-            None,
-        )
-        .await?;
-        Ok(Self { linked })
-    }
 }
 
 goodfetch_collie_client::impl_collie_plugin_streams!(Collie);

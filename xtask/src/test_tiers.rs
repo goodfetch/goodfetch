@@ -1729,10 +1729,17 @@ fn is_closing_regex_class(bytes: &[u8], i: usize, class_start: usize) -> bool {
         && !(i == class_start + 2 && bytes[class_start + 1] == b'^')
 }
 
-/// Verifies balanced parentheses/character classes and rejects top-level `|`
-/// alternation (`^a::x|b::y` leaves `b::y` unanchored in Rust regex).
-fn validate_anchored_regex_structure(anchored: &str, raw: &str) -> Result<()> {
-    let bytes = anchored.as_bytes();
+/// Walks `text` outside regex character classes `[...]` and `\` escapes,
+/// tracking parenthesis nesting depth and invoking `on_byte(index, byte, depth)`
+/// for each unescaped byte outside a character class. Returns the final
+/// `(depth, in_class)` state if `on_byte` never breaks early.
+fn scan_regex_delimiters<T>(
+    text: &str,
+    raw: &str,
+    check_dangling_escape: bool,
+    mut on_byte: impl FnMut(usize, u8, usize) -> Result<std::ops::ControlFlow<T>>,
+) -> Result<std::ops::ControlFlow<T, (usize, bool)>> {
+    let bytes = text.as_bytes();
     let mut depth: usize = 0;
     let mut in_class = false;
     let mut class_start = 0;
@@ -1740,7 +1747,7 @@ fn validate_anchored_regex_structure(anchored: &str, raw: &str) -> Result<()> {
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'\\' {
-            if i + 1 == bytes.len() {
+            if check_dangling_escape && i + 1 == bytes.len() {
                 bail!("dangling escape in `{raw}`");
             }
             i += 2;
@@ -1762,14 +1769,30 @@ fn validate_anchored_regex_structure(anchored: &str, raw: &str) -> Result<()> {
                         .checked_sub(1)
                         .with_context(|| format!("unmatched `)` in `{raw}`"))?;
                 }
-                b'|' if depth == 0 => {
-                    bail!("unanchored top-level `|` alternation in `{raw}`");
-                }
                 _ => {}
+            }
+            if let std::ops::ControlFlow::Break(found) = on_byte(i, b, depth)? {
+                return Ok(std::ops::ControlFlow::Break(found));
             }
         }
         i += 1;
     }
+    Ok(std::ops::ControlFlow::Continue((depth, in_class)))
+}
+
+/// Verifies balanced parentheses/character classes and rejects top-level `|`
+/// alternation (`^a::x|b::y` leaves `b::y` unanchored in Rust regex).
+fn validate_anchored_regex_structure(anchored: &str, raw: &str) -> Result<()> {
+    let std::ops::ControlFlow::Continue((depth, in_class)) =
+        scan_regex_delimiters::<()>(anchored, raw, true, |_, b, depth| {
+            if b == b'|' && depth == 0 {
+                bail!("unanchored top-level `|` alternation in `{raw}`");
+            }
+            Ok(std::ops::ControlFlow::Continue(()))
+        })?
+    else {
+        return Ok(());
+    };
     if depth != 0 || in_class {
         bail!("unbalanced regex delimiters in `{raw}`");
     }
@@ -1777,83 +1800,30 @@ fn validate_anchored_regex_structure(anchored: &str, raw: &str) -> Result<()> {
 }
 
 fn split_leading_regex_group<'a>(anchored: &'a str, raw: &str) -> Result<(&'a str, &'a str)> {
-    let bytes = anchored.as_bytes();
-    let mut depth: usize = 0;
-    let mut in_class = false;
-    let mut class_start = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' {
-            i += 2;
-            continue;
+    match scan_regex_delimiters(anchored, raw, false, |i, b, depth| {
+        if b == b')' && depth == 0 {
+            return Ok(std::ops::ControlFlow::Break((
+                &anchored[1..i],
+                &anchored[i + 1..],
+            )));
         }
-        if in_class {
-            if is_closing_regex_class(bytes, i, class_start) {
-                in_class = false;
-            }
-        } else {
-            match b {
-                b'[' => {
-                    in_class = true;
-                    class_start = i;
-                }
-                b'(' => depth += 1,
-                b')' => {
-                    depth = depth
-                        .checked_sub(1)
-                        .with_context(|| format!("unmatched `)` in `{raw}`"))?;
-                    if depth == 0 {
-                        return Ok((&anchored[1..i], &anchored[i + 1..]));
-                    }
-                }
-                _ => {}
-            }
-        }
-        i += 1;
+        Ok(std::ops::ControlFlow::Continue(()))
+    })? {
+        std::ops::ControlFlow::Break(split) => Ok(split),
+        std::ops::ControlFlow::Continue(_) => bail!("unclosed group in `{raw}`"),
     }
-    bail!("unclosed group in `{raw}`")
 }
 
 fn split_regex_top_level_alternation<'a>(group_body: &'a str, raw: &str) -> Result<Vec<&'a str>> {
-    let bytes = group_body.as_bytes();
     let mut branches = Vec::new();
-    let mut depth: usize = 0;
-    let mut in_class = false;
-    let mut class_start = 0;
     let mut start = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' {
-            i += 2;
-            continue;
+    let _ = scan_regex_delimiters::<()>(group_body, raw, false, |i, b, depth| {
+        if b == b'|' && depth == 0 {
+            branches.push(&group_body[start..i]);
+            start = i + 1;
         }
-        if in_class {
-            if is_closing_regex_class(bytes, i, class_start) {
-                in_class = false;
-            }
-        } else {
-            match b {
-                b'[' => {
-                    in_class = true;
-                    class_start = i;
-                }
-                b'(' => depth += 1,
-                b')' => {
-                    depth = depth
-                        .checked_sub(1)
-                        .with_context(|| format!("unmatched `)` in `{raw}`"))?;
-                }
-                b'|' if depth == 0 => {
-                    branches.push(&group_body[start..i]);
-                    start = i + 1;
-                }
-                _ => {}
-            }
-        }
-        i += 1;
-    }
+        Ok(std::ops::ControlFlow::Continue(()))
+    })?;
     branches.push(&group_body[start..]);
     Ok(branches)
 }

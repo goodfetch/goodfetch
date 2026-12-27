@@ -20,6 +20,7 @@
 
 mod connection;
 mod handshake;
+mod http;
 mod raw_call;
 mod stream;
 mod websocket;
@@ -44,12 +45,12 @@ use crate::wire;
 
 pub(crate) use crate::wire::{Line, notification_line, success_line};
 
-pub(crate) use connection::{
-    Access, Dispatch, HttpAnswer, HttpContext, HttpRecordsRequest, HttpRequest, HttpStatus,
-    check_http_hello, http_error_bytes, local_dispatcher, serve, serve_http_records,
-    serve_http_request, terminate_tls,
-};
+pub(crate) use connection::{Access, Dispatch, local_dispatcher, serve, terminate_tls};
 pub use handshake::version_refusal;
+pub(crate) use http::{
+    HttpAnswer, HttpContext, HttpRecordsRequest, HttpRequest, HttpStatus, check_http_hello,
+    http_error_bytes, serve_http_records, serve_http_request,
+};
 
 /// How many calls the engine keeps in flight on one Connection, as
 /// `hello`'s result advertises it (issue 2529): one more is refused with

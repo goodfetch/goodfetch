@@ -59,7 +59,7 @@ CHUNK = "$/chunk"
 """The notification each byte chunk `checkpoint.stream` or `trace.stream` sends."""
 
 
-def _chunk_of(method: str, params: object) -> bytes | None:
+def chunk_of(method: str, params: object) -> bytes | None:
     """One `$/chunk` notification's bytes, or None for any other notification."""
     if method != CHUNK or not isinstance(params, Mapping):
         return None
@@ -68,7 +68,7 @@ def _chunk_of(method: str, params: object) -> bytes | None:
     return base64.b64decode(data) if isinstance(data, str) else None
 
 
-def _stream_chunks(
+def stream_chunks(
     connection: ClientConnection,
     operation: str,
     params: Mapping[str, object],
@@ -76,7 +76,7 @@ def _stream_chunks(
     """Opens a credit-controlled `$/chunk` byte stream for `operation`."""
     connection.ensure_open(operation)
     spawn = spawner()
-    reading = Reading(connection, operation, params, _chunk_of, Order())
+    reading = Reading(connection, operation, params, chunk_of, Order())
     spawn(reading.run)
     return AsyncSequence(reading)
 
@@ -178,7 +178,7 @@ class AsyncCheckpoint:
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_entry("checkpoint.stream", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        return _stream_chunks(
+        return stream_chunks(
             self._connection,
             "checkpoint.stream",
             {
@@ -361,7 +361,7 @@ class AsyncRunTrace:
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_entry("trace.stream", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-        return _stream_chunks(
+        return stream_chunks(
             self._connection,
             "trace.stream",
             {

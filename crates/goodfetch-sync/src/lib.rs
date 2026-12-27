@@ -12,6 +12,7 @@ mod sync;
 pub use sync::{
     Arc, AsyncMutex, AsyncMutexGuard, AsyncRwLock, AsyncRwLockReadGuard, AsyncRwLockWriteGuard,
     AtomicBool, AtomicU64, AtomicUsize, Condvar, Mutex, MutexGuard, Ordering, OwnerSlot, RwLock,
-    RwLockReadGuard, RwLockWriteGuard, StateOwner, StaticAtomicBool, StaticAtomicU64, StaticMutex,
-    WaitTimeoutResult,
+    RwLockReadGuard, RwLockWriteGuard, StateOwner, StaticAtomicBool, StaticAtomicI64,
+    StaticAtomicU8, StaticAtomicU16, StaticAtomicU32, StaticAtomicU64, StaticAtomicUsize,
+    StaticMutex, WaitTimeoutResult,
 };

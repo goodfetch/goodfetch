@@ -1,6 +1,10 @@
 //! The start of the major's pick on the machine (ADR 0098), from
 //! fabricated versions: the Products' own are `0.y` previews, which never
 //! raise a store's lowest minor.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "unit tests drive synchronous filesystem, SQLite, clock, and thread setup"
+)]
 
 use std::collections::BTreeMap;
 use std::io::{BufRead as _, BufReader, Write as _};

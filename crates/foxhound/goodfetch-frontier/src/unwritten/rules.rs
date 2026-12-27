@@ -19,7 +19,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::Ordering;
 
 use rusqlite::Connection;
 use rusqlite::hooks::Action;
@@ -103,8 +103,12 @@ impl LearnedRules {
 
 /// The lowest ID of a rule the writer changed since memory last read the
 /// rules, or none, [`i64::MAX`].
-pub(super) fn unchanged() -> Arc<AtomicI64> {
-    Arc::new(AtomicI64::new(i64::MAX))
+#[expect(
+    clippy::disallowed_types,
+    reason = "rule-change watermark shared with SQLite's synchronous update hook, outside loom (ADR 0060)"
+)]
+pub(super) fn unchanged() -> Arc<std::sync::atomic::AtomicI64> {
+    Arc::new(std::sync::atomic::AtomicI64::new(i64::MAX))
 }
 
 impl Holding<'_> {

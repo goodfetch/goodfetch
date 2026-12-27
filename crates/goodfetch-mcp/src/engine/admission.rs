@@ -13,7 +13,7 @@ use goodfetch_protocol::connection::{
     CONNECTION_OVERLOADED, CancelledBy, ConnectionOverloadedDetails, DEADLINE_EXCEEDED,
     DeadlineExceededDetails, OverloadedBound, WaitedFor, cancelled_call,
 };
-use goodfetch_protocol::jsonrpc::{ErrorObject, META, RequestMeta, TraceContext};
+use goodfetch_protocol::jsonrpc::{ErrorData, ErrorObject, META, RequestMeta, TraceContext};
 use goodfetch_protocol::settings::{
     RunOrigin, SETTING_INVALID, SettingInvalidDetails, SettingLimit, SettingsLayer,
 };
@@ -656,6 +656,24 @@ pub(super) fn connection_closed_error(message: &str) -> ErrorObject {
     .cloned()
     .unwrap_or_default();
     error_from_definition(&CONNECTION_LOST, message.to_owned(), details)
+}
+
+/// Builds a canonical `invalid_params` [`ErrorObject`] (`-32001`), optionally
+/// carrying `fix` guidance in `data.details`.
+pub(crate) fn invalid_params_error(message: impl Into<String>, fix: Option<&str>) -> ErrorObject {
+    let mut details = Map::new();
+    if let Some(fix) = fix {
+        details.insert("fix".to_owned(), Value::String(fix.to_owned()));
+    }
+    ErrorObject {
+        code: -32001,
+        message: message.into(),
+        data: ErrorData {
+            code: "invalid_params".to_owned(),
+            retryable: false,
+            details,
+        },
+    }
 }
 
 /// Builds a canonical `connection_overloaded` [`ErrorObject`] with `bound`,

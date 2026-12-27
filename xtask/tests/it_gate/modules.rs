@@ -1143,6 +1143,7 @@ fn crate_table_naming_no_module_fails() {
         MODULES_FILE,
         modules_file_with_wire_crate("\"clock\", \"nowhere\"").as_bytes(),
     );
+    workspace.write(CLOCK, clock_with("use wire::Frame;").as_bytes());
 
     let outcome = workspace.xtask(&["modules"]);
 
@@ -1442,6 +1443,41 @@ fn unused_import_edge_at_submodule_level_fails() {
             "unused-import-edge",
             "goodfetch-engine/retry::extra->policy"
         )]
+    );
+    assert_eq!(outcome.code, 1);
+}
+
+#[test]
+fn stale_size_header_at_or_under_1000_lines_fails() {
+    let workspace = Workspace::from_fixture("modules");
+    workspace.write(
+        CLOCK,
+        module_of(995, "//! Size: shrunk below 1,000 lines.").as_bytes(),
+    );
+
+    let outcome = workspace.xtask(&["modules"]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding("stale-size-header", CLOCK)]
+    );
+    assert_eq!(outcome.code, 1);
+}
+
+#[test]
+fn unused_crate_wall_entry_fails() {
+    let workspace = Workspace::from_fixture("modules");
+    workspace.write(
+        MODULES_FILE,
+        modules_file_with_wire_crate("\"clock\", \"retry\"").as_bytes(),
+    );
+    workspace.write(CLOCK, clock_with("use wire::Frame;").as_bytes());
+
+    let outcome = workspace.xtask(&["modules"]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding("unused-crate-wall", "goodfetch-engine/retry->wire")]
     );
     assert_eq!(outcome.code, 1);
 }

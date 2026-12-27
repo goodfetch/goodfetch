@@ -22,29 +22,55 @@
 //! declared them again, else the call is refused with `hook_undeclared`
 //! before it reopens (ADR 0104's note of #2912).
 
+use std::future::Future;
+
 use goodfetch_engine::run::{
-    checkpoint_interval, prepare_resumed_driver, run_error, run_layer, settings_error,
-    through_owner, verify_strict_replay_resume,
+    checkpoint_interval, prepare_resumed_driver, run_error, run_layer, through_owner,
+    verify_strict_replay_resume,
 };
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_state::RunState;
 use goodfetch_engine::runs::{Resume, Resumed, RunError};
 use goodfetch_engine::settings::Opening;
+use goodfetch_engine::settings_error::settings_error;
 use goodfetch_engine::{CallContext, CallError, Handler};
 use goodfetch_frontier::payload::PayloadRules;
+use goodfetch_protocol::catalog::Operation;
 use goodfetch_protocol::foxhound::outcomes::{
     RUN_RETRY_FAILED, RetriedFailed, RunRetryFailedParams,
 };
 use goodfetch_protocol::run::{
     Lifecycle, RUN_INTERRUPTED, RUN_STATE_UNAVAILABLE, RunDetails, RunId,
 };
-use goodfetch_protocol::settings::{RunOrigin, TIMEOUT_RUN};
+use goodfetch_protocol::settings::{ProjectSettings, RunOrigin, TIMEOUT_RUN};
 use rusqlite::Connection;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value};
 
 use crate::redeclare::Redeclared;
-use crate::run_state::StateError;
+use crate::run_state::{Asking, StateError};
 use crate::serving::{Crawls, LiveCrawl};
 use crate::work_items::{self, Changed};
+
+/// Common routing and ownership context shared by `run.retry_failed` and
+/// `batch.retry`.
+pub(crate) struct RetryContext<'a> {
+    pub(crate) operation: &'static Operation,
+    pub(crate) run_id: RunId,
+    pub(crate) context: CallContext,
+    pub(crate) crawls: &'a Crawls,
+    pub(crate) redeclared: &'a Redeclared,
+}
+
+/// Operation-specific hooks executed by [`retry_or_reopen`].
+pub(crate) struct RetrySteps<Live, Authorize, PlanCheck, Readmit, Empty> {
+    pub(crate) ask_live: Live,
+    pub(crate) authorize_ended: Authorize,
+    pub(crate) check_ended: PlanCheck,
+    pub(crate) readmit_reopened: Readmit,
+    pub(crate) empty: Empty,
+}
 
 /// The handler of `run.retry_failed` on the crawls of `crawls`, the
 /// declarations a start kept in `redeclared`.
@@ -54,41 +80,78 @@ pub(crate) fn handler(crawls: Crawls, redeclared: Redeclared) -> Handler {
     })
 }
 
-async fn retry_failed(
-    params: RunRetryFailedParams,
-    context: CallContext,
-    crawls: Crawls,
-    redeclared: Redeclared,
-) -> Result<RetriedFailed, CallError> {
-    if let Some(LiveCrawl { run, asking, .. }) = crawls.live(&params.run_id).await {
-        match asking.readmit(params.blocked).await {
-            Ok(Some(readmitted)) => {
-                return readmitted.map(|readmitted| RetriedFailed { readmitted });
-            }
+/// Shared orchestration for `run.retry_failed` and `batch.retry`: asks a live
+/// crawl first (waiting for its end if its intake closed), forwards to a
+/// remote Run owner via `through_owner`, authorizes and checks for an
+/// interrupted Run (`Lifecycle::Running` with no live writer ->
+/// `run_interrupted`, spec #4752/#4846), checks ended-run eligibility, and
+/// reopens with readmission when eligible items exist.
+pub(crate) async fn retry_or_reopen<
+    P,
+    R,
+    Plan,
+    Live,
+    LiveFut,
+    Authorize,
+    PlanCheck,
+    Readmit,
+    ReadmitFut,
+    Empty,
+>(
+    target: RetryContext<'_>,
+    params: P,
+    reopen_config: impl FnOnce(P) -> (Map<String, Value>, Option<ProjectSettings>),
+    steps: RetrySteps<Live, Authorize, PlanCheck, Readmit, Empty>,
+) -> Result<R, CallError>
+where
+    P: Serialize,
+    R: DeserializeOwned,
+    Plan: Send + 'static,
+    Live: FnOnce(Asking) -> LiveFut,
+    LiveFut: Future<Output = Result<Option<Result<R, CallError>>, StateError>>,
+    Authorize: FnOnce(&Connection) -> rusqlite::Result<Result<(), CallError>> + Send + 'static,
+    PlanCheck:
+        FnOnce(&Connection) -> rusqlite::Result<Result<Option<Plan>, CallError>> + Send + 'static,
+    Readmit: FnOnce(RunIdentity, RunState, Plan) -> ReadmitFut,
+    ReadmitFut: Future<Output = Result<R, CallError>>,
+    Empty: FnOnce() -> R,
+{
+    if let Some(LiveCrawl { run, asking, .. }) = target.crawls.live(&target.run_id).await {
+        match (steps.ask_live)(asking).await {
+            Ok(Some(result)) => return result,
             // Its intake closed, or it ended since.
             Ok(None) | Err(StateError::Closed) => {}
             Err(error) => return Err(unwritten(run.identity(), &error)),
         }
         // The crawl is ending its Run: once it ended, its failures are
         // re-admitted as an ended Run's are.
-        if let Err(error) = context.runs().ended(params.run_id.clone()).await {
-            tracing::debug!(%error, run_id = %params.run_id, "the ending crawl's report could not be read");
+        if let Err(error) = target.context.runs().ended(target.run_id.clone()).await {
+            tracing::debug!(
+                %error,
+                run_id = %target.run_id,
+                "the ending crawl's report could not be read"
+            );
         }
     }
     if let Some(answer) =
-        through_owner(&context, &RUN_RETRY_FAILED, &params.run_id, &params).await?
+        through_owner(&target.context, target.operation, &target.run_id, &params).await?
     {
         return Ok(answer);
     }
-    let failed = |error: RunError| run_error(error, &context);
-    let blocked = params.blocked;
-    let run_id_for_check = params.run_id.clone();
-    let waiting = context
+    let failed = |error: RunError| run_error(error, &target.context);
+    let run_id_for_check = target.run_id.clone();
+    let authorize_ended = steps.authorize_ended;
+    let check_ended = steps.check_ended;
+    let plan = target
+        .context
         .runs()
-        .reader(params.run_id.clone())
+        .reader(target.run_id.clone())
         .await
         .map_err(failed)?
         .read(move |connection| {
+            if let Err(err) = authorize_ended(connection)? {
+                return Ok(Err(err));
+            }
             // Check interruption before returning a zero count (spec #4752, #4846):
             // a Run whose state still says `running` with no live owner must be
             // resumed before any retry check can claim 0 failures.
@@ -98,14 +161,64 @@ async fn retry_failed(
             ) {
                 return Ok(Err(interrupted(&run_id_for_check)));
             }
-            readmittable(connection, blocked)
+            check_ended(connection)
         })
         .await
         .map_err(failed)??;
-    if waiting == 0 {
-        return Ok(RetriedFailed { readmitted: 0 });
-    }
-    reopened(params, context, &redeclared).await
+    let Some(plan) = plan else {
+        return Ok((steps.empty)());
+    };
+    let (settings, project) = reopen_config(params);
+    Ok(reopen_with_readmit(
+        target.run_id,
+        settings,
+        project,
+        target.context,
+        target.redeclared,
+        |identity, state| (steps.readmit_reopened)(identity, state, plan),
+    )
+    .await?
+    .unwrap_or_else(steps.empty))
+}
+
+async fn retry_failed(
+    params: RunRetryFailedParams,
+    context: CallContext,
+    crawls: Crawls,
+    redeclared: Redeclared,
+) -> Result<RetriedFailed, CallError> {
+    let run_id = params.run_id.clone();
+    let blocked = params.blocked;
+    retry_or_reopen(
+        RetryContext {
+            operation: &RUN_RETRY_FAILED,
+            run_id,
+            context,
+            crawls: &crawls,
+            redeclared: &redeclared,
+        },
+        params,
+        |p| (p.settings, p.project),
+        RetrySteps {
+            ask_live: move |asking: Asking| async move {
+                asking
+                    .readmit(blocked)
+                    .await
+                    .map(|opt| opt.map(|res| res.map(|readmitted| RetriedFailed { readmitted })))
+            },
+            authorize_ended: |_: &Connection| Ok(Ok(())),
+            check_ended: move |connection: &Connection| {
+                Ok(readmittable(connection, blocked)?.map(|waiting| (waiting > 0).then_some(())))
+            },
+            readmit_reopened: move |identity, state, ()| async move {
+                Ok(RetriedFailed {
+                    readmitted: readmit(&identity, &state, blocked).await?,
+                })
+            },
+            empty: || RetriedFailed { readmitted: 0 },
+        },
+    )
+    .await
 }
 
 /// How many work items of the ended Run `connection` reads a retry with
@@ -126,12 +239,10 @@ fn readmittable(
         .map(|()| waiting))
 }
 
-/// Reopens the ended crawl `params` names under the Run's event
-/// `RetryFailed`, re-admits its failures and starts its driver again, with
-/// the calling Connection as its server; its Hooks in code are checked as
-/// Reopens an ended Run for retry, runs `readmit` against its `RunState` before
-/// launching the resumed driver, and returns `None` if the Run remained ended.
-pub(crate) async fn reopen_with_readmit<T, F, Fut>(
+/// Reopens an ended Run for retry, runs `readmit_fn` against its `RunState`
+/// before launching the resumed driver, and returns `None` if the Run remained
+/// ended.
+async fn reopen_with_readmit<T, F, Fut>(
     run_id: RunId,
     settings: serde_json::Map<String, serde_json::Value>,
     project: Option<goodfetch_protocol::settings::ProjectSettings>,
@@ -141,7 +252,7 @@ pub(crate) async fn reopen_with_readmit<T, F, Fut>(
 ) -> Result<Option<T>, CallError>
 where
     F: FnOnce(RunIdentity, RunState) -> Fut,
-    Fut: std::future::Future<Output = Result<T, CallError>>,
+    Fut: Future<Output = Result<T, CallError>>,
 {
     let (settings, _) = context
         .engine()
@@ -245,32 +356,6 @@ where
             Ok(None)
         }
     }
-}
-
-/// declared again when `redeclared` holds a start's declarations, read
-/// last, just before the reopen.
-async fn reopened(
-    params: RunRetryFailedParams,
-    context: CallContext,
-    redeclared: &Redeclared,
-) -> Result<RetriedFailed, CallError> {
-    let RunRetryFailedParams {
-        run_id,
-        blocked,
-        settings,
-        project,
-    } = params;
-    let readmitted = reopen_with_readmit(
-        run_id,
-        settings,
-        project,
-        context,
-        redeclared,
-        |identity, state| async move { readmit(&identity, &state, blocked).await },
-    )
-    .await?
-    .unwrap_or(0);
-    Ok(RetriedFailed { readmitted })
 }
 
 /// Re-admits the failures of `run`, reopened and not driven yet, and with

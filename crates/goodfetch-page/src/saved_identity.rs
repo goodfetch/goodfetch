@@ -12,7 +12,6 @@ use std::time::SystemTime;
 
 use data_encoding::HEXLOWER;
 use goodfetch_engine::audit::Origin;
-use goodfetch_engine::run::settings_error;
 use goodfetch_engine::run_key::KeyError;
 use goodfetch_engine::run_state::RunStateError;
 use goodfetch_engine::saved_identities::{
@@ -22,6 +21,7 @@ use goodfetch_engine::secrets::secret_error;
 use goodfetch_engine::session_bundle::{EXPORT_WORK_FACTOR, IMPORT_LIMITS, PublicKey};
 use goodfetch_engine::session_transfer::{Recipient, TransferError, export, import};
 use goodfetch_engine::settings::check_session_source;
+use goodfetch_engine::settings_error::settings_error;
 use goodfetch_engine::{CallContext, CallError};
 use goodfetch_identity_profile::IdentitySeed;
 use goodfetch_protocol::audit::Actor;
@@ -583,7 +583,6 @@ pub(crate) async fn delete(
 /// and `profile_directory`, ADRs 0035, 0056).
 pub(crate) async fn import_identity(
     params: IdentityImportParams,
-    launcher: &crate::cdp::launch::Launcher,
     pins: &[goodfetch_engine::browser_cache::PinnedArtifact],
     approvals: &Approvals,
     context: &CallContext,
@@ -607,7 +606,7 @@ pub(crate) async fn import_identity(
         },
     )
     .await?;
-    let read = read_import_source(params.source, launcher, pins, context).await?;
+    let read = read_import_source(params.source, pins, context).await?;
 
     let carried = Carried::from_imported(read.state);
     let (cookie_count, origin_count) = carried.counts();
@@ -795,7 +794,6 @@ async fn resolve_import_meta(
 
 async fn read_import_source(
     source: SessionSource,
-    launcher: &crate::cdp::launch::Launcher,
     pins: &[goodfetch_engine::browser_cache::PinnedArtifact],
     context: &CallContext,
 ) -> Result<ReadImportSource, CallError> {
@@ -836,7 +834,6 @@ async fn read_import_source(
                     domains,
                     layer: SettingsLayer::Run,
                 },
-                launcher,
                 pins,
                 context,
             )
@@ -857,7 +854,6 @@ async fn read_import_source(
                     domains,
                     layer: SettingsLayer::Run,
                 },
-                launcher,
                 pins,
                 context,
             )
@@ -940,13 +936,11 @@ async fn read_state_file_source(
 
 async fn read_chromium_import_source(
     request: crate::cdp::import::ChromiumImportRequest,
-    launcher: &crate::cdp::launch::Launcher,
     pins: &[goodfetch_engine::browser_cache::PinnedArtifact],
     context: &CallContext,
 ) -> Result<ReadImportSource, CallError> {
     let outcome = crate::cdp::import::read_chromium_browser(
         request,
-        launcher,
         context.engine().tasks(),
         goodfetch_counted_work::CountedWork::default(),
         context.engine(),

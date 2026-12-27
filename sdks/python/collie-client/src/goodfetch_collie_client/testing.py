@@ -23,19 +23,20 @@ import tempfile
 import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Generic, Literal, Protocol, TypedDict, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypedDict, TypeVar
 
 import anyio
 import anyio.to_thread
 from pydantic import BaseModel
 
 from goodfetch_collie_client._installed_executables import BROWSERS_PATH_VARIABLE
+from goodfetch_collie_client._lifecycle import Opening
 from goodfetch_collie_client.engine_choice import HOME_VARIABLE, home_of, line_of
 from goodfetch_collie_client.generated.errors import RunNotFoundError, ValueInvalidError
 from goodfetch_collie_client.goodfetch_error import BaseGoodfetchError
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
     from typing import Self, Unpack
 
     from goodfetch_collie_client.connection_type import AsyncConnection, Connection
@@ -185,6 +186,37 @@ class TestEngineParts:
 
 AsyncProductT = TypeVar("AsyncProductT", bound="AsyncConnection")
 ProductT = TypeVar("ProductT", bound="Connection")
+_EngineT = TypeVar("_EngineT", bound="AsyncProductEngine[Any]")
+
+
+class EmptyReplayCapable(Protocol):
+    """Underlying client connection supporting default empty replay in tests."""
+
+    def enable_empty_replay_by_default(self) -> None:
+        """Enables empty replay when no recording is configured."""
+        ...
+
+
+class StartingProductEngine(Generic[_EngineT]):
+    """An async test engine being started: await it, or open it with `async with`."""
+
+    __test__ = False
+
+    def __init__(self, start: Callable[[], Awaitable[_EngineT]]) -> None:
+        """Takes what starts the test engine, run once it is awaited or entered."""
+        self._opening = Opening(start)
+
+    def __await__(self) -> Generator[object, None, _EngineT]:
+        """Starts the test engine."""
+        return self._opening.__await__()
+
+    async def __aenter__(self) -> _EngineT:
+        """Starts the test engine for an `async with` block."""
+        return await self._opening.enter()
+
+    async def __aexit__(self, *_: object) -> None:
+        """Closes the test engine the block started."""
+        await self._opening.close()
 
 
 def start_product(

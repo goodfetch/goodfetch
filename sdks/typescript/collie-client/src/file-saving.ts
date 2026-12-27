@@ -455,6 +455,81 @@ async function rejectNonDirectoryTarget(
   }
 }
 
+async function prepareStagingPath(
+  kind: SaveKind,
+  path: string,
+  call: string,
+): Promise<{ readonly target: string; readonly partial: string }> {
+  assertSavePath(kind, path, call);
+  const target = resolve(path);
+  const name = basename(target);
+  const folder = dirname(target);
+  if (name === "" || /[\\/]$/u.test(path)) {
+    throw errorOf(
+      kind,
+      found("invalid_filename", null, `\`${path}\` names no ${kind}`),
+      path,
+      call,
+    );
+  }
+  if (kind === "folder") {
+    await rejectNonDirectoryTarget(target, path, call);
+  } else {
+    const existing = await stat(target).catch(() => undefined);
+    if (existing?.isDirectory() === true) {
+      throw errorOf(
+        "file",
+        found("is_a_directory", unixCode("EISDIR"), `\`${path}\` is a folder`),
+        path,
+        call,
+      );
+    }
+  }
+  const folderLabel = kind === "folder" ? "the parent folder" : "the folder";
+  const mkdirAction = kind === "folder" ? "make the parent folder" : "make its folder";
+  try {
+    await mkdir(folder, { recursive: true });
+  } catch (error) {
+    if (codeOf(error) === "EEXIST") {
+      throw errorOf(
+        kind,
+        {
+          ...found(
+            "not_a_directory",
+            unixCode("ENOTDIR"),
+            `a file is where ${folderLabel} \`${folder}\` should be`,
+          ),
+          cause: error,
+        },
+        path,
+        call,
+      );
+    }
+    throw errorOf(kind, failureOf(error, mkdirAction), path, call);
+  }
+  return {
+    target,
+    partial: join(folder, `.${name}.${randomBytes(6).toString("hex")}.partial`),
+  };
+}
+
+async function hideStaging<T extends { abort(): Promise<void> }>(
+  kind: SaveKind,
+  saving: T,
+  partial: string,
+  path: string,
+  call: string,
+): Promise<T> {
+  const action = kind === "folder" ? "hide the staging folder" : "hide the temporary file";
+  try {
+    await setHidden(partial, true);
+  } catch (error) {
+    await saving.abort();
+    throw errorOf(kind, failureOf(error, action), path, call);
+  }
+  return saving;
+}
+
 /**
  * A folder being staged from a streamed `GFSE` framed bundle under ADR 0116's
  * whole-folder switch rule: files are written and synced into a hidden sibling
@@ -482,53 +557,14 @@ export class FolderSaving {
    * or modifying anything there.
    */
   static async create(path: string, options: FileWriteOptions): Promise<FolderSaving> {
-    assertSavePath("folder", path, options.call);
-    const target = resolve(path);
-    const name = basename(target);
-    const folder = dirname(target);
-    if (name === "" || /[\\/]$/u.test(path)) {
-      throw errorOf(
-        "folder",
-        found("invalid_filename", null, `\`${path}\` names no folder`),
-        path,
-        options.call,
-      );
-    }
-    await rejectNonDirectoryTarget(target, path, options.call);
-    try {
-      await mkdir(folder, { recursive: true });
-    } catch (error) {
-      if (codeOf(error) === "EEXIST") {
-        throw errorOf(
-          "folder",
-          {
-            ...found(
-              "not_a_directory",
-              unixCode("ENOTDIR"),
-              `a file is where the parent folder \`${folder}\` should be`,
-            ),
-            cause: error,
-          },
-          path,
-          options.call,
-        );
-      }
-      throw errorOf("folder", failureOf(error, "make the parent folder"), path, options.call);
-    }
-    const partial = join(folder, `.${name}.${randomBytes(6).toString("hex")}.partial`);
+    const { target, partial } = await prepareStagingPath("folder", path, options.call);
     try {
       await mkdir(partial);
     } catch (error) {
       throw errorOf("folder", failureOf(error, "create the staging folder"), path, options.call);
     }
     const saving = new FolderSaving(path, target, partial, options.call);
-    try {
-      await setHidden(partial, true);
-    } catch (error) {
-      await saving.abort();
-      throw errorOf("folder", failureOf(error, "hide the staging folder"), path, options.call);
-    }
-    return saving;
+    return hideStaging("folder", saving, partial, path, options.call);
   }
 
   /** Consumes the next chunk of `GFSE` framed folder bundle bytes. */
@@ -940,48 +976,15 @@ export class FileSaving {
    * @throws {FileWriteFailedError} when its storage fails.
    */
   static async create(path: string, options: FileWriteOptions): Promise<FileSaving> {
-    assertSavePath("file", path, options.call);
-    const target = resolve(path);
-    const name = basename(target);
-    const folder = dirname(target);
-    const fail = (failure: Failure): Error => errorOf("file", failure, path, options.call);
-    if (name === "" || /[\\/]$/u.test(path)) {
-      throw fail(found("invalid_filename", null, `\`${path}\` names no file`));
-    }
-    const existing = await stat(target).catch(() => undefined);
-    if (existing?.isDirectory() === true) {
-      throw fail(found("is_a_directory", unixCode("EISDIR"), `\`${path}\` is a folder`));
-    }
-    try {
-      await mkdir(folder, { recursive: true });
-    } catch (error) {
-      if (codeOf(error) === "EEXIST") {
-        throw fail({
-          ...found(
-            "not_a_directory",
-            unixCode("ENOTDIR"),
-            `a file is where the folder \`${folder}\` should be`,
-          ),
-          cause: error,
-        });
-      }
-      throw fail(failureOf(error, "make its folder"));
-    }
-    const partial = join(folder, `.${name}.${randomBytes(6).toString("hex")}.partial`);
+    const { target, partial } = await prepareStagingPath("file", path, options.call);
     let handle: FileHandle;
     try {
       handle = await open(partial, "wx");
     } catch (error) {
-      throw fail(failureOf(error, "create the temporary file"));
+      throw errorOf("file", failureOf(error, "create the temporary file"), path, options.call);
     }
     const saving = new FileSaving(path, target, partial, handle, options.call);
-    try {
-      await setHidden(partial, true);
-    } catch (error) {
-      await saving.abort();
-      throw fail(failureOf(error, "hide the temporary file"));
-    }
-    return saving;
+    return hideStaging("file", saving, partial, path, options.call);
   }
 
   /**
@@ -1112,7 +1115,7 @@ export function decodeBase64Chunk(data: string): Uint8Array {
 }
 
 /** One `$/chunk` notification's bytes, or none when the params are no chunk. */
-function chunkOf(params: unknown): Uint8Array | undefined {
+export function chunkOf(params: unknown): Uint8Array | undefined {
   if (typeof params !== "object" || params === null || !("data" in params)) {
     return undefined;
   }
@@ -1135,13 +1138,13 @@ function chunkOf(params: unknown): Uint8Array | undefined {
  * @throws {PathNotWritableError} or {FileWriteFailedError} from the engine's write or this one's.
  */
 export async function saveFile<Result extends Saved>(
-  connection: ClientConnection,
+  connection: RunCopyConnection,
   method: string,
   params: Readonly<Record<string, unknown>>,
   path: string,
   options: FileWriteOptions,
 ): Promise<Result> {
-  return saveFileOver(connection, method, params, path, options);
+  return saveStreamOver(connection, method, params, path, options, "file");
 }
 
 /**
@@ -1207,17 +1210,6 @@ export class ChunkQueue {
     this.count -= 1;
     return item;
   }
-}
-
-/** Internal file-saving helper accepting the narrow `RunCopyConnection` interface. */
-export async function saveFileOver<Result extends Saved>(
-  connection: RunCopyConnection,
-  method: string,
-  params: Readonly<Record<string, unknown>>,
-  path: string,
-  options: FileWriteOptions,
-): Promise<Result> {
-  return saveStreamOver(connection, method, params, path, options, "file");
 }
 
 /** Shared `$/chunk` + `$/credit` save driver for both file and folder saves. */

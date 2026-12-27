@@ -64,23 +64,6 @@ impl NegotiatedProtocol {
         })
     }
 
-    /// Builds a table with explicit operation, field, and setting minors (used
-    /// by unit tests to verify older-minor refusal across synthetic minor bumps).
-    #[cfg(test)]
-    fn with_tables(
-        engine: ProtocolVersion,
-        host: ProtocolVersion,
-        operations: BTreeMap<String, ProtocolVersion>,
-        fields: BTreeMap<String, BTreeMap<String, ProtocolVersion>>,
-        settings: BTreeMap<String, ProtocolVersion>,
-    ) -> Result<Self, String> {
-        let mut table = Self::settle(engine, host)?;
-        table.operations = operations;
-        table.fields = fields;
-        table.settings = settings;
-        Ok(table)
-    }
-
     /// Checks whether `operation`, every present parameter field (including
     /// nested objects and array items), and any forwarded settings in
     /// `run.start` / `run.new_session` fit within the settled minor; fails
@@ -244,6 +227,25 @@ fn build_minor_tables() -> MinorTables {
 mod tests {
     use super::*;
     use goodfetch_protocol::catalog::ErrorGroup;
+
+    impl NegotiatedProtocol {
+        /// Builds a table with explicit operation, field, and setting minors
+        /// (used by unit tests to verify older-minor refusal across synthetic
+        /// minor bumps).
+        fn with_tables(
+            engine: ProtocolVersion,
+            host: ProtocolVersion,
+            operations: BTreeMap<String, ProtocolVersion>,
+            fields: BTreeMap<String, BTreeMap<String, ProtocolVersion>>,
+            settings: BTreeMap<String, ProtocolVersion>,
+        ) -> Result<Self, String> {
+            let mut table = Self::settle(engine, host)?;
+            table.operations = operations;
+            table.fields = fields;
+            table.settings = settings;
+            Ok(table)
+        }
+    }
 
     /// Covers: `story:5-110`, `error:browser_host_outdated`
     #[test]

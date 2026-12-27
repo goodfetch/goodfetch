@@ -22,6 +22,7 @@ pub mod convert;
 pub mod daemon;
 pub mod deploy;
 pub mod dns;
+pub mod docs_render;
 pub mod doctor;
 pub mod download;
 pub mod effect;

@@ -12,13 +12,19 @@ use goodfetch_protocol::run::{RUN_PROGRESS_READ, RunId, RunProgress, RunProgress
 
 use crate::answer::Answer;
 use crate::call::Reply;
+use crate::connection::Core;
 use crate::error::Error;
 use crate::host::Host;
 use crate::sync::Mutex;
 
+enum ProgressSource {
+    Host(Host<RunId>),
+    View { core: Core, run_id: RunId },
+}
+
 /// The reads of a Run's progress, which an [`crate::EventStream`] hands.
 pub(crate) struct Following {
-    host: Host<RunId>,
+    source: ProgressSource,
     /// The position of the value read last, the next read's `after`.
     after: Option<u64>,
     /// The read in flight, once one was asked for. The lock only makes the
@@ -31,7 +37,17 @@ impl Following {
     /// The reads of the Run `host` names, from its progress now.
     pub(crate) fn new(host: Host<RunId>) -> Self {
         Self {
-            host,
+            source: ProgressSource::Host(host),
+            after: None,
+            read: None,
+            ended: false,
+        }
+    }
+
+    /// The reads of the Run `run_id` names through a read-only view on `core`.
+    pub(crate) fn for_view(core: Core, run_id: RunId) -> Self {
+        Self {
+            source: ProgressSource::View { core, run_id },
             after: None,
             read: None,
             ended: false,
@@ -48,16 +64,27 @@ impl futures_core::Stream for Following {
             return Poll::Ready(None);
         }
         let read = following.read.get_or_insert_with(|| {
-            let params = RunProgressParams {
-                run_id: following.host.id().clone(),
-                after: following.after,
-            };
-            Mutex::new(
-                following
-                    .host
-                    .call(RUN_PROGRESS_READ.name, params)
+            let reply = match &following.source {
+                ProgressSource::Host(host) => host
+                    .call(
+                        RUN_PROGRESS_READ.name,
+                        RunProgressParams {
+                            run_id: host.id().clone(),
+                            after: following.after,
+                        },
+                    )
                     .into_future(),
-            )
+                ProgressSource::View { core, run_id } => core
+                    .view_call(
+                        RUN_PROGRESS_READ.name,
+                        RunProgressParams {
+                            run_id: run_id.clone(),
+                            after: following.after,
+                        },
+                    )
+                    .into_future(),
+            };
+            Mutex::new(reply)
         });
         let answer = ready!(read.get_mut().as_mut().poll(context));
         following.read = None;

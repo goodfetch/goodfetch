@@ -100,6 +100,10 @@ fn a_recent_executable_prints_no_notice() {
 ///
 /// Covers: `story:3-97`, `setting:version.age_notice`
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous unit test writes a temporary configuration.toml fixture"
+)]
 fn the_age_notice_setting_turns_it_off() {
     let env = TestEnv::new();
     let home = Home::new(env.folder().join("notice home"));

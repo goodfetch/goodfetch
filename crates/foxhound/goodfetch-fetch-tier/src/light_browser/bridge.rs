@@ -12,10 +12,6 @@
 //! that sends no request head within [`HEAD_DEADLINE`] is given up, and
 //! each connection the bridge opens waits at most [`CONNECT_DEADLINE`], both
 //! on the Run's clock, as the egress relay's (deep review finding 577-8).
-#![expect(
-    clippy::disallowed_types,
-    reason = "the light-browser bridge opens its own loopback listener and its connections out, in this module only (ADR 0060)"
-)]
 
 use std::fmt::Write as _;
 use std::io;
@@ -36,7 +32,6 @@ use goodfetch_page::relay_deadlines::{HEAD_DEADLINE, within, within_or_none};
 use rustls::ServerConfig;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
-use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -79,8 +74,12 @@ impl Bridge {
     ///
     /// When no loopback port can be bound, no token drawn, or no ephemeral
     /// loopback TLS server configuration built.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the light-browser bridge binds its own loopback listener (ADR 0060)"
+    )]
     pub(crate) async fn open(run: &RunIdentity, upstream: BridgeUpstream) -> io::Result<Self> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let address = listener.local_addr()?;
         let token = goodfetch_engine::endpoint::new_token().map_err(io::Error::other)?;
         let acceptor = loopback_acceptor()?;
@@ -165,7 +164,11 @@ impl Accepting {
     /// Accepts until the bridge or the Run ends, an accept failing for a
     /// while, as with too many open files, waited out as every relay does
     /// ([`relay_accepting`]).
-    async fn accept(self, listener: TcpListener) {
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the light-browser bridge accepts connections on its own loopback listener (ADR 0060)"
+    )]
+    async fn accept(self, listener: tokio::net::TcpListener) {
         let clock = self.run.clock();
         let ending = self.run.owner().child_token();
         relay_accepting(

@@ -17,3 +17,25 @@ export function thrownException(thrown: unknown): ThrownException {
   }
   return { type: thrown === null ? "null" : typeof thrown, message: String(thrown) };
 }
+
+/**
+ * The stack trace of `thrown`, or `""` for non-`Error` values. When
+ * `stripHeader` is true, drops V8's leading `Type: message` header line so
+ * only stack frames remain (ADRs 0079 and 0109).
+ */
+export function thrownStack(
+  thrown: unknown,
+  options?: { readonly stripHeader?: boolean | undefined },
+): string {
+  const stack = thrown instanceof Error ? (thrown.stack ?? "") : "";
+  if (!options?.stripHeader) {
+    return stack;
+  }
+  const { type, message } = thrownException(thrown);
+  const header = message === "" ? type : `${type}: ${message}`;
+  return stack === header
+    ? ""
+    : stack.startsWith(`${header}\n`)
+      ? stack.slice(header.length + 1)
+      : stack;
+}

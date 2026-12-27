@@ -303,16 +303,45 @@ impl Demux {
     }
 
     async fn next(&self, run_id: &RunId) -> Option<HandlerCall> {
+        self.next_matching(
+            |state| {
+                state
+                    .kept
+                    .get_mut(run_id.as_str())
+                    .and_then(VecDeque::pop_front)
+            },
+            |call| {
+                #[cfg(feature = "test-util")]
+                if let Some(req_id) = request_id_of(&call).map(str::to_owned) {
+                    let mut state = self.state();
+                    if state.run_handler_ids.contains(&req_id) {
+                        state.run_handler_kept.insert(req_id, call);
+                        drop(state);
+                        self.changed.notify_waiters();
+                        return IncomingAction::Handled;
+                    }
+                }
+                if run_of(&call) == Some(run_id.as_str()) {
+                    IncomingAction::Return(call)
+                } else {
+                    IncomingAction::Route(call)
+                }
+            },
+        )
+        .await
+    }
+
+    async fn next_matching(
+        &self,
+        mut take_kept: impl FnMut(&mut State) -> Option<HandlerCall>,
+        mut classify: impl FnMut(HandlerCall) -> IncomingAction,
+    ) -> Option<HandlerCall> {
         loop {
             let mut changed = pin!(self.changed.notified());
             changed.as_mut().enable();
             let taken = {
                 let mut state = self.state();
-                if let Some(call) = state
-                    .kept
-                    .get_mut(run_id.as_str())
-                    .and_then(VecDeque::pop_front)
-                {
+                if let Some(call) = take_kept(&mut state) {
                     return Some(call);
                 }
                 match mem::replace(&mut state.stream, Stream::Reading) {
@@ -330,7 +359,7 @@ impl Demux {
                         requests: Some(requests),
                         owner: self,
                     };
-                    if let Some(call) = reader.read_until(run_id).await {
+                    if let Some(call) = reader.read_until_matching(&mut classify).await {
                         return Some(call);
                     }
                 }
@@ -424,41 +453,29 @@ impl Demux {
 
     #[cfg(feature = "test-util")]
     async fn next_run_handler(&self, request_id: &str) -> Option<HandlerCall> {
-        loop {
-            let mut changed = pin!(self.changed.notified());
-            changed.as_mut().enable();
-            let taken = {
-                let mut state = self.state();
-                if let Some(call) = state.run_handler_kept.remove(request_id) {
-                    return Some(call);
+        self.next_matching(
+            |state| state.run_handler_kept.remove(request_id),
+            |call| {
+                if request_id_of(&call) == Some(request_id) {
+                    IncomingAction::Return(call)
+                } else {
+                    IncomingAction::Route(call)
                 }
-                match mem::replace(&mut state.stream, Stream::Reading) {
-                    Stream::Idle(requests) => Some(requests),
-                    Stream::Reading => None,
-                    ended @ (Stream::Unopened | Stream::Ended) => {
-                        state.stream = ended;
-                        return None;
-                    }
-                }
-            };
-            match taken {
-                Some(requests) => {
-                    let reader = Reader {
-                        requests: Some(requests),
-                        owner: self,
-                    };
-                    if let Some(call) = reader.read_until_run_handler(request_id).await {
-                        return Some(call);
-                    }
-                }
-                None => changed.await,
-            }
-        }
+            },
+        )
+        .await
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock()
     }
+}
+
+enum IncomingAction {
+    Return(HandlerCall),
+    Route(HandlerCall),
+    #[cfg(feature = "test-util")]
+    Handled,
 }
 
 /// A reader's hold on the stream, which it gives back when dropped.
@@ -468,10 +485,13 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
-    /// Reads until a request of `run_id`, keeping the others aside for
-    /// their Runs (or dropping those of unserved stopping Runs): `None` once
-    /// the stream ended.
-    async fn read_until(mut self, run_id: &RunId) -> Option<HandlerCall> {
+    /// Reads until `classify` selects a request to return, keeping other
+    /// requests aside for their Runs (or dropping those of unserved stopping
+    /// Runs): `None` once the stream ended.
+    async fn read_until_matching(
+        mut self,
+        classify: &mut impl FnMut(HandlerCall) -> IncomingAction,
+    ) -> Option<HandlerCall> {
         loop {
             let requests = self.requests.as_mut()?;
             let Some(call) = requests.next().await else {
@@ -479,46 +499,18 @@ impl Reader<'_> {
                 self.owner.state().stream = Stream::Ended;
                 return None;
             };
-            #[cfg(feature = "test-util")]
-            if let Some(req_id) = request_id_of(&call).map(str::to_owned) {
-                let mut state = self.owner.state();
-                if state.run_handler_ids.contains(&req_id) {
-                    state.run_handler_kept.insert(req_id, call);
-                    drop(state);
-                    self.owner.changed.notify_waiters();
-                    continue;
+            match classify(call) {
+                IncomingAction::Return(call) => return Some(call),
+                #[cfg(feature = "test-util")]
+                IncomingAction::Handled => {}
+                IncomingAction::Route(call) => {
+                    let dropped = self.owner.state().route(call);
+                    if dropped.is_none() {
+                        self.owner.changed.notify_waiters();
+                    }
+                    drop(dropped);
                 }
             }
-            if run_of(&call) == Some(run_id.as_str()) {
-                return Some(call);
-            }
-            let dropped = self.owner.state().route(call);
-            if dropped.is_none() {
-                self.owner.changed.notify_waiters();
-            }
-            drop(dropped);
-        }
-    }
-
-    /// Reads until a `crawl.run_handler` request matching `target_request_id`,
-    /// keeping other requests aside for their Runs or `run_handler` callers.
-    #[cfg(feature = "test-util")]
-    async fn read_until_run_handler(mut self, target_request_id: &str) -> Option<HandlerCall> {
-        loop {
-            let requests = self.requests.as_mut()?;
-            let Some(call) = requests.next().await else {
-                self.requests = None;
-                self.owner.state().stream = Stream::Ended;
-                return None;
-            };
-            if request_id_of(&call) == Some(target_request_id) {
-                return Some(call);
-            }
-            let dropped = self.owner.state().route(call);
-            if dropped.is_none() {
-                self.owner.changed.notify_waiters();
-            }
-            drop(dropped);
         }
     }
 }

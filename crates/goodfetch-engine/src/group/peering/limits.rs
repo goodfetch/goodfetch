@@ -1,10 +1,6 @@
 //! Group-wide Usage ledger slices, local *group redirect* server, heartbeat
 //! renewal, Lead Daemon reachability metric/event and 10-minute token check
 //! cache (ADRs 0041 and 0055, issue 258).
-#![expect(
-    clippy::disallowed_types,
-    reason = "machine-local redirect endpoint binds 127.0.0.1:0 for Attached engines on the same host (ADR 0060)"
-)]
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -29,7 +25,6 @@ use jiff::Timestamp;
 use rustls::pki_types::CertificateDer;
 use secrecy::{ExposeSecret as _, SecretString};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
 use super::{Asked, Peering, presented_name};
@@ -727,8 +722,12 @@ impl PeerLedgerClient for GroupMemberLedger {
 }
 
 /// Active local redirect endpoint resources started for a Group member.
+#[expect(
+    clippy::disallowed_types,
+    reason = "holds the loopback TcpListener for the machine-local group redirect server (ADR 0060)"
+)]
 pub(super) struct LocalRedirect {
-    listener: TcpListener,
+    listener: tokio::net::TcpListener,
     token: SecretString,
     row: GroupRedirectRow,
 }
@@ -741,6 +740,10 @@ pub(super) async fn start_local_redirect(peering: &Peering) -> Option<LocalRedir
 }
 
 impl Peering {
+    #[expect(
+        clippy::disallowed_types,
+        reason = "binds 127.0.0.1:0 for the machine-local group redirect server (ADR 0060)"
+    )]
     async fn start_local_redirect_server(&self) -> Option<LocalRedirect> {
         let Some(ledger) = self.services.ledger.clone() else {
             tracing::warn!("group redirect server skipped: usage ledger unavailable");
@@ -750,7 +753,7 @@ impl Peering {
             tracing::warn!("group redirect server skipped: home directory unavailable");
             return None;
         };
-        let listener = match TcpListener::bind("127.0.0.1:0").await {
+        let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
             Ok(listener) => listener,
             Err(error) => {
                 tracing::warn!(%error, "failed to bind group redirect listener");
@@ -904,6 +907,10 @@ impl Peering {
 }
 
 impl Peering {
+    #[expect(
+        clippy::disallowed_types,
+        reason = "serves an accepted loopback TcpStream on the machine-local group redirect server (ADR 0060)"
+    )]
     async fn handle_redirect_connection(
         self: Arc<Self>,
         expected_token: Arc<SecretString>,

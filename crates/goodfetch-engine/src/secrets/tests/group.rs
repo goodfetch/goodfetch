@@ -127,6 +127,17 @@ fn daemon_group_refuses_local_only_rotating_credential(#[case] raw: &str, #[case
                 "resolve_each_use": [raw, "vault:secret/oauth#refresh"]
             }
         }));
+        let driver_err = secrets.check_rotating_providers(&settings).unwrap_err();
+        let driver_wire = secret_error(&driver_err);
+        assert_eq!(driver_wire.code(), SECRET_PROVIDER_NOT_SHARED.name);
+        let driver_details = driver_wire.details().expect("details present");
+        assert_eq!(
+            driver_details["placeholder"],
+            json!(SECRETS_RESOLVE_EACH_USE.name)
+        );
+        assert_eq!(driver_details["provider"], json!(provider));
+        assert_eq!(driver_details["reference"], json!(raw));
+
         let run = run_under(&secrets, &settings);
 
         let startup_err = run.check_rotating_providers().unwrap_err();
@@ -192,6 +203,9 @@ fn single_machine_accepts_local_only_providers_for_key_and_rotating_credentials(
                 "resolve_each_use": ["keychain:goodfetch/run-state-key"]
             }
         }));
+        secrets
+            .check_rotating_providers(&settings)
+            .expect("single machine allows local-only rotating credential on Secrets");
         let run = run_under(&secrets, &settings);
         run.check_rotating_providers()
             .expect("single machine allows local-only rotating credential");

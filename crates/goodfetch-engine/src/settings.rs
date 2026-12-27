@@ -243,6 +243,7 @@ impl HostSearch {
 }
 
 /// What the Run keeps across resumes (ADRs 0096 and 0102).
+#[derive(Default)]
 pub(crate) struct ResumeSettings {
     pub(crate) recipe: Option<RunRecipe>,
     pub(crate) fixed: BTreeMap<String, SavedFixed>,

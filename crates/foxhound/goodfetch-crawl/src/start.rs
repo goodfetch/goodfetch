@@ -1438,44 +1438,26 @@ async fn start_with_options(
         &context,
     )
     .await?;
+    if let Some(checkpoint) = prep.checkpoint {
+        let run_id = prep
+            .run_id
+            .expect("invariant: checkpoint requires run_id, checked above");
+        return Box::pin(start_from_checkpoint(
+            &context,
+            checkpoint,
+            run_id,
+            setup,
+            prep.budget,
+            runtime,
+        ))
+        .await;
+    }
     let seeds = override_seeds.unwrap_or(setup.param_seeds);
     let inputs = seed_inputs(
         &seeds,
         rec_param.as_ref(),
         setup.recording.strict_input.as_ref(),
     );
-    if let Some(checkpoint) = prep.checkpoint {
-        let run_id = prep
-            .run_id
-            .expect("invariant: checkpoint requires run_id, checked above");
-        let recorded = context
-            .runs()
-            .recorded_start(&run_id, Some(&checkpoint))
-            .await
-            .map_err(|error| run_error(error, &context))?;
-        verify_strict_replay_checkpoint(
-            &run_id,
-            recorded.as_ref().and_then(RecordedResume::recording),
-            setup.recording.strict_input.as_ref(),
-        )?;
-        let target = ResumeTarget {
-            context: &context,
-            run_id,
-            checkpoint: Some(checkpoint),
-            recorded: recorded.map(Box::new),
-            detached: setup.detached,
-        };
-        return resume_from_checkpoint(
-            target,
-            setup.recording,
-            prep.budget,
-            runtime.redeclared,
-            &runtime.crawls,
-            setup.declarations,
-            setup.existing_seeds,
-        )
-        .await;
-    }
     let admitted = match batch_start {
         Some(_) => Vec::new(),
         None => admitted_seeds(
@@ -1506,6 +1488,47 @@ async fn start_with_options(
         existing_seeds: setup.existing_seeds,
         batch_start,
     })
+    .await
+}
+
+async fn start_from_checkpoint(
+    context: &CallContext,
+    checkpoint: PathBuf,
+    run_id: RunId,
+    setup: StartSetup,
+    budget: StartBudget,
+    runtime: CrawlRuntime,
+) -> Result<CrawlStarted, CallError> {
+    context
+        .runs()
+        .check_rotating_providers(budget.settings.resolved())
+        .map_err(|error| goodfetch_engine::secrets::secret_error(&error))?;
+    let recorded = context
+        .runs()
+        .recorded_start(&run_id, Some(&checkpoint))
+        .await
+        .map_err(|error| run_error(error, context))?;
+    verify_strict_replay_checkpoint(
+        &run_id,
+        recorded.as_ref().and_then(RecordedResume::recording),
+        setup.recording.strict_input.as_ref(),
+    )?;
+    let target = ResumeTarget {
+        context,
+        run_id,
+        checkpoint: Some(checkpoint),
+        recorded: recorded.map(Box::new),
+        detached: setup.detached,
+    };
+    resume_from_checkpoint(
+        target,
+        setup.recording,
+        budget,
+        runtime.redeclared,
+        &runtime.crawls,
+        setup.declarations,
+        setup.existing_seeds,
+    )
     .await
 }
 

@@ -2974,6 +2974,18 @@ impl Runs {
         answered.await.map_err(|_| RunError::Stopped)?
     }
 
+    /// Checks that no rotating credential listed in
+    /// `secrets.resolve_each_use` uses a local-only provider (`keychain:` or
+    /// `secretfile:`) when this engine belongs to a Daemon group (ADR 0055).
+    ///
+    /// # Errors
+    ///
+    /// [`SecretError::ProviderNotShared`] naming the first local-only
+    /// rotating reference and a shared Secret provider as the fix.
+    pub fn check_rotating_providers(&self, settings: &Resolved) -> Result<(), SecretError> {
+        self.secrets.check_rotating_providers(settings)
+    }
+
     /// Begins a Run, or returns the one its Run ID names. A new Run's span
     /// is a root linked to the current span, the starting request's.
     ///

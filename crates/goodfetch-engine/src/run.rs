@@ -84,7 +84,7 @@ use crate::runs::{
 };
 use crate::secrets::secret_error;
 use crate::settings::{
-    Opening, Resolved, RunRecipe, RunSettings, SettingsError, beneath_connection,
+    Opening, Resolved, ResumeSettings, RunRecipe, RunSettings, SettingsError, beneath_connection,
     beneath_connection_for_run, beneath_connection_for_staging, check_scope,
 };
 use crate::settings_error::{run_origin, settings_error, settings_error_for_recipe};
@@ -1981,13 +1981,17 @@ pub async fn prepare_resume(
     origin: RunOrigin,
 ) -> Result<(RunSettings, ResumePreflight), CallError> {
     let (path, raw) = checkpoint.unzip();
-    let mut recorded = context
-        .runs()
-        .recorded_for_resume(run_id, path)
-        .await
-        .map_err(|error| run_error(error, context))?;
+    let recorded = match context.runs().recorded_for_resume(run_id, path).await {
+        Ok(recorded) => Ok(recorded),
+        Err(error @ RunError::NotFound(_)) => Err(error),
+        Err(error) => return Err(run_error(error, context)),
+    };
+    let default_settings = ResumeSettings::default();
+    let resume_settings = recorded
+        .as_ref()
+        .map_or(&default_settings, |recorded| &recorded.settings);
     let engine = context.identity().product;
-    let recorded_recipe = recorded.settings.recipe.as_ref();
+    let recorded_recipe = resume_settings.recipe.as_ref();
     let refused =
         |error: SettingsError| settings_error_for_recipe(&error, recorded_recipe, context);
     let (run_settings_map, inherited_unapplied) = match recorded_recipe {
@@ -2017,7 +2021,7 @@ pub async fn prepare_resume(
                 acting_for_model: context.surface().acts_for_model(),
                 exposed: context.exposed(),
             },
-            &recorded.settings,
+            resume_settings,
         )
         .await
         .map_err(refused)?;
@@ -2025,7 +2029,13 @@ pub async fn prepare_resume(
     check_run_plugins_in_product(settings.resolved(), recorded_recipe, context).await?;
     crate::response_limits::check_analysis_budget(settings.resolved())?;
     refuse_strict_http_run_conflicts(settings.resolved())?;
-    recorded.ready = required.map_err(refused);
+    context
+        .runs()
+        .check_rotating_providers(settings.resolved())
+        .map_err(|error| secret_error(&error))?;
+    let ready = required.map_err(refused);
+    let mut recorded = recorded.map_err(|error| run_error(error, context))?;
+    recorded.ready = ready;
     let replayed = match (&recorded.ready, recorded.recording.as_ref()) {
         (Ok(()), Some(value)) => {
             verify_strict_replay_resume(run_id, value, settings.resolved(), raw, context).await?

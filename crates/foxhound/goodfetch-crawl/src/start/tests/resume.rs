@@ -7,13 +7,17 @@
 //! not, so each Record is committed once.
 
 use goodfetch_engine::run_state::RunStateOptions;
+use goodfetch_engine::{Channel, Composition, Engine, Identity};
+use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::connection::ProductVersion;
+use goodfetch_protocol::secrets::{SECRET_PROVIDER_NOT_SHARED, SECRETS_RESOLVE_EACH_USE};
 use goodfetch_test_support::TestEnv;
 use rstest::rstest;
 use serde_json::{Value, json};
 
 use super::{
-    POLICY, Reply, answer_all, configure, crawl, crawl_connected, default_dependencies, delivered,
-    page_of, paused_after_its_first_page, records, run_file, seeds, work_items,
+    POLICY, Reply, answer_all, configure, crawl, crawl_connected, crawl_on, default_dependencies,
+    delivered, page_of, paused_after_its_first_page, records, run_file, seeds, tiers, work_items,
 };
 use crate::policy::CrawlPolicy;
 
@@ -259,4 +263,169 @@ fn a_crawl_its_timeout_stopped_checkpoints_then_resumes_only_its_pending_work() 
             ],
         )
     );
+}
+
+fn group_engine() -> Engine {
+    let identity = Identity {
+        product: Product::Foxhound,
+        product_version: ProductVersion::parse("1.4.0").unwrap(),
+        channel: Channel::CratesIo,
+    };
+    let composition = Composition::default()
+        .with(goodfetch_engine::contribution())
+        .with(goodfetch_engine::group::contribution())
+        .with(goodfetch_frontier::contribution())
+        .with(goodfetch_session_pool::contribution())
+        .with(goodfetch_dataset::contribution(crate::url_of))
+        .with(crate::start::contribution(
+            tiers(),
+            goodfetch_sink::Sinks::new(),
+        ));
+    Engine::new(identity, &composition).unwrap()
+}
+
+/// In a Daemon group, `crawl.start` with a local `checkpoint` and a
+/// local-only rotating credential (`secrets.resolve_each_use`) fails with
+/// `secret_provider_not_shared` before trying to open the Checkpoint file.
+///
+/// Covers: `operation:crawl.start`, `error:secret_provider_not_shared`, `setting:secrets.resolve_each_use`
+#[rstest]
+#[case::keychain("keychain:oauth/refresh", "keychain")]
+#[case::secretfile("secretfile:oauth-refresh", "secretfile")]
+fn crawl_start_with_local_checkpoint_refuses_local_only_rotating_secret_provider_in_daemon_group(
+    #[case] raw: &str,
+    #[case] expected_provider: &str,
+) {
+    let env = TestEnv::new();
+    let missing_checkpoint = env.folder().join("missing.sqlite").display().to_string();
+    let engine = group_engine();
+
+    let (refused, _) = crawl_on(
+        &engine,
+        || default_dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let formed = client
+                .call(
+                    "group.init",
+                    json!({ "name": "lead", "peer_address": "127.0.0.1:0" }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            assert!(formed.get("result").is_some(), "group.init: {formed}");
+            client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": format!("refused-crawl-ckpt-{expected_provider}"),
+                        "checkpoint": missing_checkpoint,
+                        "seeds": seeds(1),
+                        "labels": { "page": {} },
+                        "settings": {
+                            "secrets": { "resolve_each_use": [raw] }
+                        }
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await
+        },
+    );
+
+    assert_eq!(
+        refused["error"]["data"]["code"],
+        json!(SECRET_PROVIDER_NOT_SHARED.name),
+        "crawl.start with local checkpoint and {raw} must be refused with secret_provider_not_shared: {refused}"
+    );
+    assert_eq!(
+        refused["error"]["data"]["provider"],
+        json!(expected_provider)
+    );
+    assert_eq!(
+        refused["error"]["data"]["placeholder"],
+        json!(SECRETS_RESOLVE_EACH_USE.name)
+    );
+    assert_eq!(refused["error"]["data"]["reference"], json!(raw));
+}
+
+/// In a Daemon group, `run.resume` of an existing paused crawl with a
+/// local-only rotating credential (`secrets.resolve_each_use`) fails with
+/// `secret_provider_not_shared` before reopening the Run.
+///
+/// Covers: `operation:run.resume`, `error:secret_provider_not_shared`, `setting:secrets.resolve_each_use`
+#[rstest]
+#[case::keychain("keychain:oauth/refresh", "keychain")]
+#[case::secretfile("secretfile:oauth-refresh", "secretfile")]
+fn run_resume_of_paused_crawl_refuses_local_only_rotating_secret_provider_in_daemon_group(
+    #[case] raw: &str,
+    #[case] expected_provider: &str,
+) {
+    let env = TestEnv::new();
+    let run_id = format!("paused-group-rot-{expected_provider}");
+    let engine = group_engine();
+
+    let (refused, _) = crawl_on(
+        &engine,
+        || {
+            configure(&env, ONE_AT_A_TIME);
+            default_dependencies(&env, RunStateOptions::default())
+        },
+        async |client| {
+            let formed = client
+                .call(
+                    "group.init",
+                    json!({ "name": "lead", "peer_address": "127.0.0.1:0" }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            assert!(formed.get("result").is_some(), "group.init: {formed}");
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": run_id,
+                        "seeds": seeds(1),
+                        "labels": { "page": {} },
+                        "settings": { "crawl": { "keep_alive": true } }
+                    }),
+                    &mut answer_all,
+                )
+                .await;
+            assert_eq!(started["result"]["started_as"], "new", "{started}");
+            let paused = client
+                .call("run.pause", json!({ "run_id": run_id }), &mut answer_all)
+                .await;
+            assert_eq!(paused["result"]["stop_reason"]["kind"], "pause", "{paused}");
+
+            client
+                .call(
+                    "run.resume",
+                    json!({
+                        "run_id": run_id,
+                        "settings": {
+                            "secrets": { "resolve_each_use": [raw] }
+                        }
+                    }),
+                    &mut answer_all,
+                )
+                .await
+        },
+    );
+
+    assert_eq!(
+        refused["error"]["data"]["code"],
+        json!(SECRET_PROVIDER_NOT_SHARED.name),
+        "run.resume of paused crawl with {raw} must be refused with secret_provider_not_shared: {refused}"
+    );
+    assert_eq!(
+        refused["error"]["data"]["provider"],
+        json!(expected_provider)
+    );
+    assert_eq!(
+        refused["error"]["data"]["placeholder"],
+        json!(SECRETS_RESOLVE_EACH_USE.name)
+    );
+    assert_eq!(refused["error"]["data"]["reference"], json!(raw));
+    let epoch: i64 = run_file(&env, &run_id)
+        .query_row("SELECT epoch FROM run", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(epoch, 1, "refused resume must not advance the Run's epoch");
 }

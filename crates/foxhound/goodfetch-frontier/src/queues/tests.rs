@@ -27,6 +27,8 @@ use super::{
 };
 use crate::domain_key::DomainKeys;
 
+mod continuous;
+
 fn queues() -> DomainQueues {
     DomainQueues::new(DomainKeys::default(), BOUND, Entropy::seeded(1))
 }

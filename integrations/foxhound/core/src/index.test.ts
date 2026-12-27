@@ -13,6 +13,7 @@ import {
   INTEGRATION_PRODUCT,
   INTEGRATION_TRIGGERS,
   IntegrationToolError,
+  parseRecordsAvailablePayload,
   parseRpcError,
   rangePageParams,
   recordsAnswer,
@@ -21,7 +22,6 @@ import {
   mapCatalogError,
   verifyNotificationDelivery,
   verifyRecordsAvailableDelivery,
-  type ExportFormat,
 } from "./index.ts";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL("../../../..", import.meta.url)));
@@ -234,31 +234,22 @@ describe("@goodfetch/foxhound-integrations-core", () => {
   );
 
   test(
-    "a range reads as dataset.page params capped at 1,000 Records, and its answer names the last returned number and next",
+    "dataset.page omits the cursor when reading from the first Record",
     { tags: ["story:11-1139"] },
     () => {
-      const allFormats: readonly ExportFormat[] = [
-        "json",
-        "jsonl",
-        "csv",
-        "xlsx",
-        "html_table",
-        "markdown",
-        "xml",
-        "parquet",
-        "avro",
-        "arrow_ipc",
-        "rss",
-        "atom",
-      ];
-      expect(allFormats).toContain("atom");
-
       expect(rangePageParams("r_1", "products", { from: 1, to: 10 })).toEqual({
         run_id: "r_1",
         dataset: "products",
         through: 10,
         limit: 10,
       });
+    },
+  );
+
+  test(
+    "dataset.page caps the page at 1,000 Records and keeps the requested upper bound",
+    { tags: ["story:11-1139"] },
+    () => {
       expect(rangePageParams("r_1", "products", { from: 501, to: 5000 })).toEqual({
         run_id: "r_1",
         dataset: "products",
@@ -266,31 +257,77 @@ describe("@goodfetch/foxhound-integrations-core", () => {
         through: 5000,
         limit: 1000,
       });
-      for (const range of [
-        { from: 0, to: 1 },
-        { from: 3, to: 2 },
-        { from: 1.5, to: 2 },
-      ]) {
-        expect(() => rangePageParams("r_1", "products", range)).toThrow(IntegrationToolError);
-      }
-      const range = { from: 501, to: 5000 };
-      const capped = recordsAnswer("products", range, {
-        records: [{ number: 501 }, { number: 1500 }],
-        next: 1500,
-      });
-      expect(capped.to).toBe(1500);
-      expect(capped.next).toBe(1501);
-      expect(
-        recordsAnswer("products", range, { records: [{ number: 5000 }], next: 5000 }).next,
-      ).toBeNull();
-      const exactEnd = recordsAnswer("products", range, { records: [{ number: 1500 }] });
-      expect(exactEnd.to).toBe(1500);
-      expect(exactEnd.next).toBeNull();
-      const empty = recordsAnswer("products", range, { records: [], next: 900 });
-      expect(empty.to).toBe(5000);
-      expect(empty.next).toBeNull();
     },
   );
+
+  test.for([
+    { from: 0, to: 1 },
+    { from: 3, to: 2 },
+    { from: 1.5, to: 2 },
+    { from: 1, to: Number.MAX_SAFE_INTEGER + 1 },
+  ])("rejects the Record range $from to $to", { tags: ["story:11-1139"] }, (range) => {
+    let rangeError: unknown;
+    try {
+      rangePageParams("r_1", "products", range);
+    } catch (error) {
+      rangeError = error;
+    }
+    expect(rangeError).toBeInstanceOf(IntegrationToolError);
+    expect(rangeError).toMatchObject({ code: "invalid_params" });
+  });
+
+  test.for([
+    {
+      name: "more Records",
+      page: { records: [{ number: 501 }, { number: 1500 }], next: 1500 },
+      to: 1500,
+      next: 1501,
+    },
+    {
+      name: "range exhausted",
+      page: { records: [{ number: 5000 }], next: 5000 },
+      to: 5000,
+      next: null,
+    },
+    { name: "no cursor", page: { records: [{ number: 1500 }] }, to: 1500, next: null },
+    { name: "empty page", page: { records: [], next: 900 }, to: 5000, next: null },
+  ])("get-records continuation with $name", { tags: ["story:11-1139"] }, ({ page, to, next }) => {
+    expect(recordsAnswer("products", { from: 501, to: 5000 }, page)).toMatchObject({ to, next });
+  });
+
+  const committedRange = {
+    type: "records.available",
+    run_id: "r_1",
+    dataset: "products",
+    from: 2,
+    to: 5,
+    count: 3,
+    fetch_url: "/records",
+  };
+  test.for([
+    {
+      name: "ignores an invalid optional epoch on a direct payload",
+      input: { ...committedRange, run_epoch: 1.5 },
+      expected: committedRange,
+    },
+    {
+      name: "rejects a reversed range in the Sink envelope",
+      input: { data: { ...committedRange, to: 1 } },
+      expected: undefined,
+    },
+    {
+      name: "rejects an empty range",
+      input: { ...committedRange, count: 0 },
+      expected: undefined,
+    },
+    {
+      name: "rejects a missing fetch URL",
+      input: { ...committedRange, fetch_url: "" },
+      expected: undefined,
+    },
+  ])("records.available $name", { tags: ["story:11-1140"] }, ({ input, expected }) => {
+    expect(parseRecordsAvailablePayload(input)).toStrictEqual(expected);
+  });
 
   test(
     "verifies signed records.available thin-webhook deliveries and deduplicates on (run_id, dataset, from)",
@@ -333,11 +370,7 @@ describe("@goodfetch/foxhound-integrations-core", () => {
         run_epoch: 1,
       });
       expect(recordsAvailableDedupKey(verified)).toBe(
-        recordsAvailableDedupKey({
-          run_id: "r_01JTHINWEBHOOK000000000001",
-          dataset: "products",
-          from: 1,
-        }),
+        "r_01JTHINWEBHOOK000000000001\u0000products\u00001",
       );
       expect(recordsAvailableDedupKey(verified)).not.toBe(
         recordsAvailableDedupKey({

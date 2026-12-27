@@ -175,17 +175,18 @@ const PACKAGES: [Package; 4] = [
     },
 ];
 
-/// Each Product's Integration core and standalone n8n node share the RPC error
-/// projection. Verified nodes cannot depend on the core or the SDK (ADR 0027).
+const FOXHOUND_INTEGRATION_FOLDERS: [&str; 2] = [
+    "integrations/foxhound/core/src/generated",
+    "integrations/foxhound/n8n/nodes/GoodfetchFoxhound/generated",
+];
+
+/// Verified nodes cannot depend on the core or the SDK (ADR 0027).
 const INTEGRATION_FOLDERS: [[&str; 2]; 2] = [
     [
         "integrations/collie/core/src/generated",
         "integrations/collie/n8n/nodes/GoodfetchCollie/generated",
     ],
-    [
-        "integrations/foxhound/core/src/generated",
-        "integrations/foxhound/n8n/nodes/GoodfetchFoxhound/generated",
-    ],
+    FOXHOUND_INTEGRATION_FOLDERS,
 ];
 
 /// The outside generators, as paths to their executables.
@@ -552,6 +553,12 @@ fn sdk_packages(
         files.insert(
             format!("{n8n}/standard-webhook.ts"),
             typescript::N8N_WEBHOOK.to_vec(),
+        );
+    }
+    for folder in FOXHOUND_INTEGRATION_FOLDERS {
+        files.insert(
+            format!("{folder}/records.ts"),
+            typescript::FOXHOUND_RECORDS.to_vec(),
         );
     }
     let mut externals = Vec::new();

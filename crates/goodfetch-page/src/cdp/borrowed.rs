@@ -335,6 +335,12 @@ pub(crate) async fn connect(
         .map_err(ConnectError::Other)?;
     let mut trust_cache: Option<Trust> = None;
 
+    let deadline_ctx = ProbeDeadline {
+        deadline: &deadline,
+        started,
+        deadline_at,
+    };
+
     let (ws_url, ws_endpoint, ws_addresses, same_origin) = if endpoint.is_http {
         let (ws_url, ws_ep, ws_addrs) = discover_http_ws(
             run,
@@ -345,7 +351,7 @@ pub(crate) async fn connect(
             &mut trust_cache,
             settings,
             &clock,
-            (&deadline, started, deadline_at),
+            deadline_ctx,
         )
         .await?;
         let same_origin =
@@ -391,7 +397,7 @@ pub(crate) async fn connect(
         ws_trust.as_ref(),
         &probe_target,
         &clock,
-        (&deadline, started, deadline_at),
+        deadline_ctx,
     )
     .await?;
 
@@ -408,6 +414,19 @@ pub(crate) async fn connect(
     })
 }
 
+#[derive(Clone, Copy)]
+struct ProbeDeadline<'a> {
+    deadline: &'a Deadline,
+    started: Instant,
+    deadline_at: Instant,
+}
+
+#[derive(Clone, Copy)]
+struct ProbeOrigin<'a> {
+    original_address: &'a str,
+    layer: SettingsLayer,
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal HTTP `/json/version` discovery step sharing probe context"
@@ -421,10 +440,14 @@ async fn discover_http_ws(
     trust_cache: &mut Option<Trust>,
     settings: Option<&Resolved>,
     clock: &Clock,
-    (deadline, started, deadline_at): (&Deadline, Instant, Instant),
+    deadline: ProbeDeadline<'_>,
 ) -> Result<(String, ParsedEndpoint, Vec<SocketAddr>), ConnectError> {
     let original_address = cdp_url.address();
     let layer = cdp_url.origin.layer;
+    let origin = ProbeOrigin {
+        original_address: &original_address,
+        layer,
+    };
     let trust = if endpoint.tls {
         Some(get_or_load_trust(trust_cache, run, settings).await)
     } else {
@@ -446,8 +469,8 @@ async fn discover_http_ws(
         &endpoint.host,
         trust.as_ref(),
         clock,
-        (deadline, started, deadline_at),
-        (&original_address, layer),
+        deadline,
+        origin,
     )
     .await
     .map_err(ConnectError::Other)?;
@@ -459,8 +482,8 @@ async fn discover_http_ws(
         resolved_headers,
         url_basic_auth.as_ref(),
         clock,
-        (deadline, started, deadline_at),
-        (&original_address, layer),
+        deadline,
+        origin,
     )
     .await
     .map_err(ConnectError::Other)?;
@@ -496,7 +519,7 @@ async fn discover_http_ws(
                 host_header: endpoint.host_header.clone(),
                 resolved_headers: probe_headers,
                 trust,
-                deadline_at,
+                deadline_at: deadline.deadline_at,
             };
             probe_browser_url(&probe, clock).await
         };
@@ -596,17 +619,21 @@ async fn upgrade_websocket(
     ws_trust: Option<&Trust>,
     probe_target: &VersionProbeTarget,
     clock: &Clock,
-    (deadline, started, deadline_at): (&Deadline, Instant, Instant),
+    deadline: ProbeDeadline<'_>,
 ) -> Result<WebSocketStream<Transport>, ConnectError> {
     let original_address = cdp_url.address();
     let layer = cdp_url.origin.layer;
+    let origin = ProbeOrigin {
+        original_address: &original_address,
+        layer,
+    };
     let transport = dial(
         ws_addresses,
         &ws_endpoint.host,
         ws_trust,
         clock,
-        (deadline, started, deadline_at),
-        (&original_address, layer),
+        deadline,
+        origin,
     )
     .await
     .map_err(ConnectError::Other)?;
@@ -620,10 +647,10 @@ async fn upgrade_websocket(
             transport,
             Some(websocket_config()),
         ) => result,
-        () = clock.sleep_until(deadline_at) => {
+        () = clock.sleep_until(deadline.deadline_at) => {
             return Err(ConnectError::Other(cdp_deadline_exceeded(
-                deadline,
-                clock.now() - started,
+                deadline.deadline,
+                clock.now() - deadline.started,
                 &original_address,
             )));
         }
@@ -856,9 +883,18 @@ async fn dial(
     host: &str,
     trust: Option<&Trust>,
     clock: &Clock,
-    (deadline, started, deadline_at): (&Deadline, Instant, Instant),
-    (original_address, layer): (&str, SettingsLayer),
+    deadline: ProbeDeadline<'_>,
+    origin: ProbeOrigin<'_>,
 ) -> Result<Transport, CallError> {
+    let ProbeDeadline {
+        deadline,
+        started,
+        deadline_at,
+    } = deadline;
+    let ProbeOrigin {
+        original_address,
+        layer,
+    } = origin;
     let tcp = tokio::select! {
         biased;
         connected = tokio::net::TcpStream::connect(addresses) => {
@@ -942,9 +978,18 @@ async fn http_get<S: AsyncRead + AsyncWrite + Unpin>(
     headers: &[(String, SecretString)],
     url_basic_auth: Option<&SecretString>,
     clock: &Clock,
-    (deadline, started, deadline_at): (&Deadline, Instant, Instant),
-    (original_address, layer): (&str, SettingsLayer),
+    deadline: ProbeDeadline<'_>,
+    origin: ProbeOrigin<'_>,
 ) -> Result<HttpAnswer, CallError> {
+    let ProbeDeadline {
+        deadline,
+        started,
+        deadline_at,
+    } = deadline;
+    let ProbeOrigin {
+        original_address,
+        layer,
+    } = origin;
     let mut head = Zeroizing::new(format!(
         "GET {path_and_query} HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/json\r\nConnection: close\r\n"
     ));
@@ -1239,13 +1284,22 @@ pub(crate) async fn probe_browser_url(
     }
     let dummy_deadline = Deadline::declared(&TIMEOUT_LAUNCH);
     let started = clock.now();
+    let deadline = ProbeDeadline {
+        deadline: &dummy_deadline,
+        started,
+        deadline_at: target.deadline_at,
+    };
+    let origin = ProbeOrigin {
+        original_address: "",
+        layer: SettingsLayer::Run,
+    };
     let transport = dial(
         &target.addresses,
         &target.host,
         target.trust.as_ref(),
         clock,
-        (&dummy_deadline, started, target.deadline_at),
-        ("", SettingsLayer::Run),
+        deadline,
+        origin,
     )
     .await
     .ok()?;
@@ -1256,8 +1310,8 @@ pub(crate) async fn probe_browser_url(
         &target.resolved_headers,
         None,
         clock,
-        (&dummy_deadline, started, target.deadline_at),
-        ("", SettingsLayer::Run),
+        deadline,
+        origin,
     )
     .await
     .ok()?;

@@ -174,7 +174,9 @@ use crate::page_value::{
     HandlerPages, HeldPlace, Observer, PageOpening, PageValue, PooledSession, Reader,
     ReleaseOptions,
 };
-use crate::pool::{BrowserPlacement, InBrowser, LocalFailure, OpenBudget, Placement, Pool, Seat};
+use crate::pool::{
+    BrowserPlacement, InBrowser, LocalFailure, OpenBudget, Placement, Pool, Seat, SeatPlacement,
+};
 use crate::proxy::{self, Opening, SessionProxy};
 use crate::recovery::{Checking, Declared};
 use crate::trace;
@@ -2092,7 +2094,10 @@ impl Sessions {
             crate::saved_identity::audit_reused(saved, run.identity.id(), context).await?;
         }
         let relay = open_relay(
-            (&run, &owner),
+            RelayOwner {
+                run: &run,
+                tasks: &owner,
+            },
             &settings,
             proxy.as_ref(),
             borrowed.is_some(),
@@ -2136,32 +2141,36 @@ impl Sessions {
                 None => None,
             };
             let runs = reached(&mut state, &run.identity)?;
-            let (browser_placement, window, mode) =
+            let seat_placement =
                 placement(&run, &settings, fingerprint.as_ref(), gpc, opened.profile());
+            let window = seat_placement.window;
             let seat = open_seat(
                 &runs.pool,
                 borrowed,
                 carried,
-                (browser_placement, window, mode),
+                seat_placement,
                 egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
                 emulation.clone(),
                 TaskStarter::clone(&owner),
             );
             let session = session_id(run.identity.id(), position);
             let life = SessionLife::new(session.clone(), attributes, SessionState::Opening);
-            let interception = Arc::new(session_interception(
-                (&session, &run),
+            let interception = Arc::new(session_interception(SessionInterceptionParams {
+                session: &session,
+                run: &run,
                 borrowed,
-                (relay.is_some(), proxy.is_some()),
+                relayed: relay.is_some(),
                 signing,
-                gpc.header_only(),
-                identity.mode == crate::access_mode::AccessMode::Identified,
-                settings.clone(),
-                resolved_source.source_domains.clone(),
-                saved_identity_name.as_deref(),
-                Some((&self.approvals, context)),
-                (proxy.as_deref(), fingerprint.as_ref(), &emulation),
-            ));
+                send_gpc_header: gpc.header_only(),
+                identified: identity.mode == crate::access_mode::AccessMode::Identified,
+                own_settings: settings.clone(),
+                source_domains: resolved_source.source_domains.clone(),
+                saved_identity_name: saved_identity_name.as_deref(),
+                approvals: Some((&self.approvals, context)),
+                proxy: proxy.as_deref(),
+                fingerprint: fingerprint.as_ref(),
+                emulation: &emulation,
+            }));
             let saved_state = carried.map_or_else(Arc::default, |carried| {
                 Arc::new(Mutex::new(SavedState::seeded(carried.clone())))
             });
@@ -2228,14 +2237,16 @@ impl Sessions {
             (session, life, open)
         };
         self.seat_and_record(
-            (&run, &open),
-            (&session, &life),
-            (
-                SessionRow::opened(position, seed),
-                &settings,
-                &resolved_source,
+            OpenedSeat {
+                run: &run,
+                open: &open,
+                session: &session,
+                life: &life,
+                row: SessionRow::opened(position, seed),
+                settings: &settings,
+                resolved: &resolved_source,
                 gpc,
-            ),
+            },
             context,
         )
         .await
@@ -2327,11 +2338,19 @@ impl Sessions {
     /// warnings.
     async fn seat_and_record(
         &self,
-        (run, open): (&Arc<BrowserRun>, &Arc<Session>),
-        (session, life): (&SessionId, &SessionLife),
-        (row, settings, resolved, gpc): (SessionRow, &Values, &ResolvedSource, GpcPlan),
+        seat: OpenedSeat<'_>,
         context: &CallContext,
     ) -> Result<SessionOpened, CallError> {
+        let OpenedSeat {
+            run,
+            open,
+            session,
+            life,
+            row,
+            settings,
+            resolved,
+            gpc,
+        } = seat;
         if let Err(error) = open.seat.open().await {
             life.open_failed(error.clone())?;
             self.release_borrowed_browser_key(open).await;
@@ -2372,7 +2391,10 @@ impl Sessions {
             .record(
                 run,
                 row,
-                (settings, open.own_source.as_ref()),
+                RecordedSettings {
+                    settings,
+                    own_source: open.own_source.as_ref(),
+                },
                 resolved,
                 open.machine_binding.as_deref(),
                 context,
@@ -2501,8 +2523,14 @@ impl Sessions {
         self.open_held_with_settings(
             run,
             resolved,
-            plans,
-            (&Values::default(), None),
+            SessionPlans {
+                identity: plans.0,
+                emulation: plans.1,
+            },
+            HeldSettings {
+                own: &Values::default(),
+                own_source: None,
+            },
             opener,
             context,
         )
@@ -2516,19 +2544,20 @@ impl Sessions {
         clippy::too_many_lines,
         reason = "opens a held default or pool Session across identity, egress, proxy, relay, and pool seating"
     )]
-    #[expect(
-        clippy::option_option,
-        reason = "a setting's three states (ADR 0083): left out inherits, `null` clears, a value sets"
-    )]
     async fn open_held_with_settings(
         &self,
         run: &Arc<BrowserRun>,
         resolved: &ResolvedSource,
-        (identity, emulation): (&SessionIdentityPlan, &SessionEmulation),
-        (own, own_source): (&Values, Option<Option<SessionSource>>),
+        plans: SessionPlans<'_>,
+        held_settings: HeldSettings<'_>,
         opener: Opener,
         context: &CallContext,
     ) -> Result<u32, CallError> {
+        let SessionPlans {
+            identity,
+            emulation,
+        } = plans;
+        let HeldSettings { own, own_source } = held_settings;
         let own_source = own_source.map(|inner| inner.map(|source| source.redacted()));
         let source = &resolved.opened;
         let borrowed = source.borrowed();
@@ -2598,7 +2627,7 @@ impl Sessions {
         let address_ordinal = opener.address_ordinal(position);
         let local_cdp = opener.local_cdp().map(str::to_owned);
         let relay = open_relay(
-            (run, &owner),
+            RelayOwner { run, tasks: &owner },
             own,
             proxy.as_ref(),
             borrowed.is_some() || local_cdp.is_some(),
@@ -2624,15 +2653,15 @@ impl Sessions {
         } else {
             None
         };
-        let (browser_placement, window, mode) =
-            placement(run, own, fingerprint.as_ref(), gpc, source.profile());
+        let seat_placement = placement(run, own, fingerprint.as_ref(), gpc, source.profile());
+        let window = seat_placement.window;
         let seat = match (borrowed, local_cdp) {
             (None, Some(ws_url)) => Seat::local_cdp(&pool, ws_url, TaskStarter::clone(&owner)),
             _ => open_seat(
                 &pool,
                 borrowed,
                 carried,
-                (browser_placement, window, mode),
+                seat_placement,
                 egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
                 emulation.clone(),
                 TaskStarter::clone(&owner),
@@ -2642,7 +2671,10 @@ impl Sessions {
             self.record(
                 run,
                 SessionRow::the_default(position, seed),
-                (own, own_source.as_ref()),
+                RecordedSettings {
+                    settings: own,
+                    own_source: own_source.as_ref(),
+                },
                 resolved,
                 machine_binding.as_deref(),
                 context,
@@ -2663,19 +2695,22 @@ impl Sessions {
         // its clean-up takes it out under (#1763).
         let suppress_favicon = pool_suppresses_favicon(&opener, own, run, identity.mode, borrowed);
         let interception = Arc::new(
-            session_interception(
-                (&session, run),
+            session_interception(SessionInterceptionParams {
+                session: &session,
+                run,
                 borrowed,
-                (relay.is_some(), proxy.is_some()),
+                relayed: relay.is_some(),
                 signing,
-                gpc.header_only(),
-                identity.mode == crate::access_mode::AccessMode::Identified,
-                own.clone(),
-                resolved.source_domains.clone(),
-                saved_identity_name.as_deref(),
-                Some((&self.approvals, context)),
-                (proxy.as_deref(), fingerprint.as_ref(), &emulation),
-            )
+                send_gpc_header: gpc.header_only(),
+                identified: identity.mode == crate::access_mode::AccessMode::Identified,
+                own_settings: own.clone(),
+                source_domains: resolved.source_domains.clone(),
+                saved_identity_name: saved_identity_name.as_deref(),
+                approvals: Some((&self.approvals, context)),
+                proxy: proxy.as_deref(),
+                fingerprint: fingerprint.as_ref(),
+                emulation: &emulation,
+            })
             .with_suppress_favicon(suppress_favicon),
         );
         let saved_state = carried.map_or_else(Arc::default, |carried| {
@@ -2998,19 +3033,22 @@ impl Sessions {
                 TaskStarter::clone(&owner),
             );
             let life = SessionLife::new(session.clone(), BORROWED, SessionState::Opening);
-            let interception = Arc::new(session_interception(
-                (&session, &run),
-                None,
-                (false, false),
-                None,
-                false,
-                false,
-                settings.clone(),
-                None,
-                None,
-                Some((&self.approvals, context)),
-                (None, None, &SessionEmulation::borrowed()),
-            ));
+            let interception = Arc::new(session_interception(SessionInterceptionParams {
+                session: &session,
+                run: &run,
+                borrowed: None,
+                relayed: false,
+                signing: None,
+                send_gpc_header: false,
+                identified: false,
+                own_settings: settings.clone(),
+                source_domains: None,
+                saved_identity_name: None,
+                approvals: Some((&self.approvals, context)),
+                proxy: None,
+                fingerprint: None,
+                emulation: &SessionEmulation::borrowed(),
+            }));
             let state_owner = owner.state_owner();
             let open = Arc::new(Session {
                 owner,
@@ -3368,7 +3406,12 @@ impl Sessions {
             .build_new_saved_identity(
                 open,
                 name.to_owned(),
-                (domains, domain_expiries, cookie_count, origin_count),
+                SavedIdentityInventory {
+                    domains,
+                    domain_expiries,
+                    cookie_count,
+                    origin_count,
+                },
                 payload_bytes,
             )
             .await;
@@ -3407,14 +3450,15 @@ impl Sessions {
         &self,
         open: &Session,
         name: String,
-        (domains, domain_expiries, cookie_count, origin_count): (
-            BTreeSet<String>,
-            Vec<goodfetch_protocol::page::identity::DomainCookieExpiry>,
-            u64,
-            u64,
-        ),
+        inventory: SavedIdentityInventory,
         payload_bytes: Vec<u8>,
     ) -> goodfetch_engine::saved_identities::NewSavedIdentity {
+        let SavedIdentityInventory {
+            domains,
+            domain_expiries,
+            cookie_count,
+            origin_count,
+        } = inventory;
         let user_agent = match open.effective_user_agent.clone() {
             Some(ua) => Some(ua),
             None => self
@@ -4286,8 +4330,14 @@ impl Sessions {
                 self.open_held_with_settings(
                     &run,
                     &source,
-                    (&identity, &emulation),
-                    (&own, pooled.source.clone()),
+                    SessionPlans {
+                        identity: &identity,
+                        emulation: &emulation,
+                    },
+                    HeldSettings {
+                        own: &own,
+                        own_source: pooled.source.clone(),
+                    },
                     Opener::Pool {
                         id: pooled.id.clone(),
                         address_ordinal: pooled.address_ordinal,
@@ -5638,11 +5688,15 @@ impl Sessions {
             is_default,
             seed,
         }: SessionRow,
-        (settings, own_source): (&Values, Option<&Option<SessionSource>>),
+        recorded: RecordedSettings<'_>,
         resolved: &ResolvedSource,
         machine_binding: Option<&str>,
         context: &CallContext,
     ) -> Result<(), CallError> {
+        let RecordedSettings {
+            settings,
+            own_source,
+        } = recorded;
         let opened = &resolved.opened;
         // A fresh Session with no source argument has no metadata to seal
         // (ADR 0015). An explicit `source: null` still records the clear.
@@ -6962,26 +7016,30 @@ async fn reopened_session(
     } else {
         crate::access_mode::AccessMode::Standard
     };
-    let interception = Arc::new(session_interception(
-        (&session, run),
-        borrowed.as_ref(),
-        (relay.is_some(), proxy.is_some()),
+    let interception = Arc::new(session_interception(SessionInterceptionParams {
+        session: &session,
+        run,
+        borrowed: borrowed.as_ref(),
+        relayed: relay.is_some(),
         signing,
-        gpc.header_only(),
+        send_gpc_header: gpc.header_only(),
         identified,
-        settings.clone(),
-        reopened_source.source_domains.clone(),
-        reopened_source.saved_identity_name.as_deref(),
-        Some((approvals, context)),
-        (proxy.as_deref(), fingerprint.as_ref(), &emulation),
-    ));
-    let (browser_placement, window, mode) = placement(
+        own_settings: settings.clone(),
+        source_domains: reopened_source.source_domains.clone(),
+        saved_identity_name: reopened_source.saved_identity_name.as_deref(),
+        approvals: Some((approvals, context)),
+        proxy: proxy.as_deref(),
+        fingerprint: fingerprint.as_ref(),
+        emulation: &emulation,
+    }));
+    let seat_placement = placement(
         run,
         &settings,
         fingerprint.as_ref(),
         gpc,
         reopened_profile.as_ref(),
     );
+    let window = seat_placement.window;
     let (seat, attributes) = match &borrowed {
         Some(target) => (
             match &target.running_browser_key {
@@ -7005,7 +7063,7 @@ async fn reopened_session(
             if reopened_source.is_profile_directory {
                 Seat::new(
                     pool,
-                    (browser_placement, window, mode),
+                    seat_placement,
                     egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
                     emulation,
                     TaskStarter::clone(&owner),
@@ -7013,7 +7071,7 @@ async fn reopened_session(
             } else {
                 Seat::with_carried(
                     pool,
-                    (browser_placement, window, mode),
+                    seat_placement,
                     egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
                     emulation,
                     carried,
@@ -7627,8 +7685,18 @@ async fn open_validated_source(
             key,
             domains,
         } => {
-            let carried =
-                import_state_file(run, (path, format, key, domains), layer, context).await?;
+            let carried = import_state_file(
+                run,
+                StateFileSource {
+                    path,
+                    format,
+                    key,
+                    domains,
+                },
+                layer,
+                context,
+            )
+            .await?;
             Ok(OpenedSource::Carried(carried))
         }
         SessionSource::CookieHeader { header, domain } => {
@@ -7665,33 +7733,42 @@ async fn open_validated_source(
             browser,
             chromium_profile,
             ..
-        } => {
-            let roots = run.engine.browser_roots();
-            let browser_major = crate::cdp::import::profile_browser_major(
-                pins,
-                browser,
-                Arc::clone(&roots),
-                run.identity.owner(),
-                &run.identity.clock(),
-            )
-            .await;
-            let profile = run
-                .identity
-                .owner()
-                .blocking(move || {
-                    crate::profile_directory::inspect(
-                        &roots,
-                        std::path::Path::new(&path),
-                        browser,
-                        chromium_profile.as_deref(),
-                        browser_major,
-                        layer,
-                    )
-                })
-                .await?;
-            Ok(OpenedSource::ProfileDirectory(profile))
-        }
+        } => open_profile_directory(run, path, browser, chromium_profile, layer, pins).await,
     }
+}
+
+async fn open_profile_directory(
+    run: &Arc<BrowserRun>,
+    path: String,
+    browser: goodfetch_protocol::settings::session_source::BrowserName,
+    chromium_profile: Option<String>,
+    layer: SettingsLayer,
+    pins: &[PinnedArtifact],
+) -> Result<OpenedSource, CallError> {
+    let roots = run.engine.browser_roots();
+    let browser_major = crate::cdp::import::profile_browser_major(
+        pins,
+        browser,
+        Arc::clone(&roots),
+        run.identity.owner(),
+        &run.identity.clock(),
+    )
+    .await;
+    let profile = run
+        .identity
+        .owner()
+        .blocking(move || {
+            crate::profile_directory::inspect(
+                &roots,
+                std::path::Path::new(&path),
+                browser,
+                chromium_profile.as_deref(),
+                browser_major,
+                layer,
+            )
+        })
+        .await?;
+    Ok(OpenedSource::ProfileDirectory(profile))
 }
 
 fn open_cdp_url_source(
@@ -7819,16 +7896,82 @@ fn read_state_file_blocking(path: &str) -> Result<Vec<u8>, String> {
     )
 }
 
+struct OpenedSeat<'a> {
+    run: &'a Arc<BrowserRun>,
+    open: &'a Arc<Session>,
+    session: &'a SessionId,
+    life: &'a SessionLife,
+    row: SessionRow,
+    settings: &'a Values,
+    resolved: &'a ResolvedSource,
+    gpc: GpcPlan,
+}
+
+struct SessionPlans<'a> {
+    identity: &'a SessionIdentityPlan,
+    emulation: &'a SessionEmulation,
+}
+
+struct HeldSettings<'a> {
+    own: &'a Values,
+    #[expect(
+        clippy::option_option,
+        reason = "a setting's three states (ADR 0083): left out inherits, `null` clears, a value sets"
+    )]
+    own_source: Option<Option<SessionSource>>,
+}
+
+struct SavedIdentityInventory {
+    domains: BTreeSet<String>,
+    domain_expiries: Vec<goodfetch_protocol::page::identity::DomainCookieExpiry>,
+    cookie_count: u64,
+    origin_count: u64,
+}
+
+struct RecordedSettings<'a> {
+    settings: &'a Values,
+    own_source: Option<&'a Option<SessionSource>>,
+}
+
+struct StateFileSource {
+    path: String,
+    format: Option<goodfetch_protocol::settings::session_source::StateFileFormat>,
+    key: Option<String>,
+    domains: Option<Vec<String>>,
+}
+
+struct SessionInterceptionParams<'a> {
+    session: &'a SessionId,
+    run: &'a Arc<BrowserRun>,
+    borrowed: Option<&'a BorrowedTarget>,
+    relayed: bool,
+    signing: Option<Arc<RequestSigner>>,
+    send_gpc_header: bool,
+    identified: bool,
+    own_settings: Values,
+    source_domains: Option<Arc<SourceDomains>>,
+    saved_identity_name: Option<&'a str>,
+    approvals: Option<(&'a Approvals, &'a CallContext)>,
+    proxy: Option<&'a SessionProxy>,
+    fingerprint: Option<&'a FingerprintPlan>,
+    emulation: &'a SessionEmulation,
+}
+
+struct RelayOwner<'a> {
+    run: &'a Arc<BrowserRun>,
+    tasks: &'a TaskStarter,
+}
+
 /// Reads and imports a `state_file` Session source into [`Carried`] without
 /// keeping any copy of the source file on disk (ADR 0056; ticket #735).
 async fn import_state_file(
     run: &Arc<BrowserRun>,
-    (path, format, key, domains): (
-        String,
-        Option<goodfetch_protocol::settings::session_source::StateFileFormat>,
-        Option<String>,
-        Option<Vec<String>>,
-    ),
+    StateFileSource {
+        path,
+        format,
+        key,
+        domains,
+    }: StateFileSource,
     layer: SettingsLayer,
     context: &CallContext,
 ) -> Result<Carried, CallError> {
@@ -8024,7 +8167,7 @@ async fn reopened_egress(
         Err(error) => return (None, None, Some(error)),
     };
     match open_relay(
-        (run, tasks),
+        RelayOwner { run, tasks },
         settings,
         proxy.as_ref(),
         false,
@@ -8133,7 +8276,7 @@ fn open_seat(
     pool: &Pool,
     borrowed: Option<&BorrowedTarget>,
     carried: Option<&Carried>,
-    placement: (BrowserPlacement, Window, LaunchMode),
+    placement: SeatPlacement,
     egress: SessionEgress,
     emulation: SessionEmulation,
     tasks: TaskStarter,
@@ -8171,7 +8314,7 @@ fn placement(
     fingerprint: Option<&FingerprintPlan>,
     gpc: GpcPlan,
     profile: Option<&crate::profile_directory::ProfileDirectory>,
-) -> (BrowserPlacement, Window, LaunchMode) {
+) -> SeatPlacement {
     let mode = if fingerprint.is_some() {
         LaunchMode::Stealth
     } else {
@@ -8209,7 +8352,11 @@ fn placement(
     } else {
         BrowserPlacement::Shared
     };
-    (browser_placement, window, mode)
+    SeatPlacement {
+        placement: browser_placement,
+        window,
+        mode,
+    }
 }
 
 /// Resolves `named` into a Borrowed browser URL (if any) and the Session's
@@ -8299,27 +8446,24 @@ async fn warn_gpc(run: &BrowserRun, session: &SessionId, gpc: GpcPlan) {
 /// cannot resolve judged by where it would be resolved (ADR 0056; #2435);
 /// its requests are signed by `signing` when it is `identified`, and carry
 /// `Sec-GPC: 1` when `send_gpc_header` is set (ADR 0048).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "wires all Session-level interception policies, lookups, caching, and source-domain approvals once per Session"
-)]
-fn session_interception(
-    (session, run): (&SessionId, &Arc<BrowserRun>),
-    borrowed: Option<&BorrowedTarget>,
-    (relayed, proxied): (bool, bool),
-    signing: Option<Arc<RequestSigner>>,
-    send_gpc_header: bool,
-    identified: bool,
-    own_settings: Values,
-    source_domains: Option<Arc<SourceDomains>>,
-    saved_identity_name: Option<&str>,
-    approvals: Option<(&Approvals, &CallContext)>,
-    (proxy, fingerprint, emulation): (
-        Option<&SessionProxy>,
-        Option<&FingerprintPlan>,
-        &SessionEmulation,
-    ),
-) -> SessionInterception {
+fn session_interception(params: SessionInterceptionParams<'_>) -> SessionInterception {
+    let SessionInterceptionParams {
+        session,
+        run,
+        borrowed,
+        relayed,
+        signing,
+        send_gpc_header,
+        identified,
+        own_settings,
+        source_domains,
+        saved_identity_name,
+        approvals,
+        proxy,
+        fingerprint,
+        emulation,
+    } = params;
+    let proxied = proxy.is_some();
     let resolve = resolve_of(run.identity.settings().map(RunSettings::resolved));
     let replay_script = run
         .engine
@@ -8472,7 +8616,7 @@ fn egress(
 /// `local_address_unavailable` when the Session's local addresses give
 /// none now; the relay's bind failing.
 async fn open_relay(
-    (run, tasks): (&Arc<BrowserRun>, &TaskStarter),
+    owner: RelayOwner<'_>,
     settings: &Values,
     proxy: Option<&Arc<SessionProxy>>,
     borrowed: bool,
@@ -8480,6 +8624,7 @@ async fn open_relay(
     address_ordinal: u64,
     context: &CallContext,
 ) -> Result<Option<Arc<EgressRelay>>, CallError> {
+    let RelayOwner { run, tasks } = owner;
     if borrowed {
         return Ok(None);
     }

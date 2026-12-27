@@ -1355,8 +1355,14 @@ async fn unsupported_page_check_open(
         .open_held_with_settings(
             &browser,
             &borrowed_source,
-            (&STANDARD, &super::SessionEmulation::default()),
-            (&bad_regex_own, None),
+            super::SessionPlans {
+                identity: &STANDARD,
+                emulation: &super::SessionEmulation::default(),
+            },
+            super::HeldSettings {
+                own: &bad_regex_own,
+                own_source: None,
+            },
             Opener::Default,
             &context,
         )
@@ -1371,8 +1377,14 @@ async fn unsupported_page_check_open(
         .open_held_with_settings(
             &browser,
             &borrowed_source,
-            (&STANDARD, &super::SessionEmulation::default()),
-            (&valid_glob_own, None),
+            super::SessionPlans {
+                identity: &STANDARD,
+                emulation: &super::SessionEmulation::default(),
+            },
+            super::HeldSettings {
+                own: &valid_glob_own,
+                own_source: None,
+            },
             Opener::Default,
             &context,
         )
@@ -4098,7 +4110,10 @@ async fn source_identity_and_borrowed_egress_reopen(
         .record(
             &browser,
             super::SessionRow::opened(1, super::IdentitySeed(7)),
-            (&super::Values::default(), None),
+            super::RecordedSettings {
+                settings: &super::Values::default(),
+                own_source: None,
+            },
             &saved_resolved,
             None,
             &context,
@@ -4108,7 +4123,10 @@ async fn source_identity_and_borrowed_egress_reopen(
         .record(
             &browser,
             super::SessionRow::opened(2, super::IdentitySeed(8)),
-            (&super::Values::default(), None),
+            super::RecordedSettings {
+                settings: &super::Values::default(),
+                own_source: None,
+            },
             &imported_resolved,
             Some("m1"),
             &context,
@@ -4177,7 +4195,10 @@ async fn source_identity_and_borrowed_egress_reopen(
         .record(
             &browser2,
             super::SessionRow::opened(1, super::IdentitySeed(9)),
-            (&super::Values::default(), None),
+            super::RecordedSettings {
+                settings: &super::Values::default(),
+                own_source: None,
+            },
             &exclusive_borrowed_source(),
             None,
             &context,
@@ -4340,7 +4361,10 @@ async fn borrowed_browser_reopen_conflict(
         .record(
             &browser1,
             super::SessionRow::opened(1, super::IdentitySeed(11)),
-            (&super::Values::default(), None),
+            super::RecordedSettings {
+                settings: &super::Values::default(),
+                own_source: None,
+            },
             &borrowed_resolved(shared_url, false),
             None,
             &context,
@@ -4350,7 +4374,10 @@ async fn borrowed_browser_reopen_conflict(
         .record(
             &browser2,
             super::SessionRow::opened(1, super::IdentitySeed(12)),
-            (&super::Values::default(), None),
+            super::RecordedSettings {
+                settings: &super::Values::default(),
+                own_source: None,
+            },
             &borrowed_resolved(shared_url, false),
             None,
             &context,
@@ -4360,7 +4387,10 @@ async fn borrowed_browser_reopen_conflict(
         .record(
             &browser3,
             super::SessionRow::opened(1, super::IdentitySeed(13)),
-            (&super::Values::default(), None),
+            super::RecordedSettings {
+                settings: &super::Values::default(),
+                own_source: None,
+            },
             &borrowed_resolved(exclusive_url, true),
             None,
             &context,
@@ -4370,7 +4400,10 @@ async fn borrowed_browser_reopen_conflict(
         .record(
             &browser4,
             super::SessionRow::opened(1, super::IdentitySeed(14)),
-            (&super::Values::default(), None),
+            super::RecordedSettings {
+                settings: &super::Values::default(),
+                own_source: None,
+            },
             &borrowed_resolved(failed_url, false),
             None,
             &context,
@@ -5076,7 +5109,10 @@ async fn borrowed_reopen_reject_effect_journal(
         .record(
             &browser1,
             super::SessionRow::opened(1, super::IdentitySeed(21)),
-            (&super::Values::default(), None),
+            super::RecordedSettings {
+                settings: &super::Values::default(),
+                own_source: None,
+            },
             &borrowed_resolved(),
             None,
             &context,
@@ -5086,7 +5122,10 @@ async fn borrowed_reopen_reject_effect_journal(
         .record(
             &browser2,
             super::SessionRow::opened(1, super::IdentitySeed(22)),
-            (&super::Values::default(), None),
+            super::RecordedSettings {
+                settings: &super::Values::default(),
+                own_source: None,
+            },
             &borrowed_resolved(),
             None,
             &context,
@@ -5311,7 +5350,10 @@ async fn borrowed_http_discovery_reopen_ops(
         .record(
             &browser1,
             super::SessionRow::opened(1, super::IdentitySeed(31)),
-            (&super::Values::default(), None),
+            super::RecordedSettings {
+                settings: &super::Values::default(),
+                own_source: None,
+            },
             &make_resolved(fake_conflict.url()),
             None,
             &context,
@@ -5321,7 +5363,10 @@ async fn borrowed_http_discovery_reopen_ops(
         .record(
             &browser2,
             super::SessionRow::opened(1, super::IdentitySeed(32)),
-            (&super::Values::default(), None),
+            super::RecordedSettings {
+                settings: &super::Values::default(),
+                own_source: None,
+            },
             &make_resolved(&http_conflict_url),
             None,
             &context,
@@ -5331,7 +5376,10 @@ async fn borrowed_http_discovery_reopen_ops(
         .record(
             &browser3,
             super::SessionRow::opened(1, super::IdentitySeed(33)),
-            (&super::Values::default(), None),
+            super::RecordedSettings {
+                settings: &super::Values::default(),
+                own_source: None,
+            },
             &make_resolved(&http_free_url),
             None,
             &context,
@@ -5589,7 +5637,10 @@ async fn borrowed_http_discovery_reopen_concurrent_race(
         .record(
             &browser1,
             super::SessionRow::opened(1, super::IdentitySeed(41)),
-            (&super::Values::default(), None),
+            super::RecordedSettings {
+                settings: &super::Values::default(),
+                own_source: None,
+            },
             &borrowed_resolved_for(fake.url(), false),
             None,
             &context,
@@ -5599,7 +5650,10 @@ async fn borrowed_http_discovery_reopen_concurrent_race(
         .record(
             &browser2,
             super::SessionRow::opened(1, super::IdentitySeed(42)),
-            (&super::Values::default(), None),
+            super::RecordedSettings {
+                settings: &super::Values::default(),
+                own_source: None,
+            },
             &borrowed_resolved_for(&http_url, false),
             None,
             &context,
@@ -5609,7 +5663,10 @@ async fn borrowed_http_discovery_reopen_concurrent_race(
         .record(
             &browser3,
             super::SessionRow::opened(1, super::IdentitySeed(43)),
-            (&super::Values::default(), None),
+            super::RecordedSettings {
+                settings: &super::Values::default(),
+                own_source: None,
+            },
             &borrowed_resolved_for(&http_url, false),
             None,
             &context,
@@ -6794,7 +6851,10 @@ async fn seat_and_record_clean_run_stop(
         .record(
             &fixture.browser1,
             super::SessionRow::opened(99, super::IdentitySeed(1)),
-            (&super::Values::default(), None),
+            super::RecordedSettings {
+                settings: &super::Values::default(),
+                own_source: None,
+            },
             &fresh_source(),
             None,
             &context,
@@ -6915,7 +6975,10 @@ async fn writer_panic_still_unavailable_and_cleans_up(
         .record(
             &fixture.browser1,
             super::SessionRow::opened(99, super::IdentitySeed(1)),
-            (&super::Values::default(), None),
+            super::RecordedSettings {
+                settings: &super::Values::default(),
+                own_source: None,
+            },
             &fresh_source(),
             None,
             &context,

@@ -2992,6 +2992,7 @@ dependencies = [
  "goodfetch-engine",
  "goodfetch-notification",
  "goodfetch-protocol",
+ "goodfetch-saved-file",
  "goodfetch-sync",
  "goodfetch-workspace-hack",
  "hyper",
@@ -3017,7 +3018,6 @@ dependencies = [
  "tokio-postgres-rustls",
  "tracing",
  "url",
- "webpki-roots",
 ]
 
 [[package]]

@@ -45,7 +45,7 @@ const MIN_WIDE_TUPLE_ARITY: usize = 3;
 /// - Any listed file whose finding count decreases (`actual < expected`,
 ///   including `0` or deleted files) emits `tuple-packing-stale-ratchet` so the
 ///   entry must be lowered or removed in the same change.
-const BASELINE_OFFENDERS: [(&str, usize); 22] = [
+const BASELINE_OFFENDERS: [(&str, usize); 16] = [
     ("crates/foxhound/goodfetch-crawl/src/crawl_run.rs", 1),
     (
         "crates/foxhound/goodfetch-crawl/src/delivery/attempt/race.rs",
@@ -53,15 +53,7 @@ const BASELINE_OFFENDERS: [(&str, usize); 22] = [
     ),
     ("crates/foxhound/goodfetch-crawl/src/labels.rs", 1),
     ("crates/foxhound/goodfetch-crawl/src/progress.rs", 1),
-    (
-        "crates/foxhound/goodfetch-crawl/src/run_state/admission.rs",
-        4,
-    ),
     ("crates/foxhound/goodfetch-crawl/src/run_state/stored.rs", 1),
-    (
-        "crates/foxhound/goodfetch-crawl/src/work_items/admission.rs",
-        3,
-    ),
     (
         "crates/foxhound/goodfetch-fetch-tier/src/tiers/decoding.rs",
         2,
@@ -73,18 +65,14 @@ const BASELINE_OFFENDERS: [(&str, usize); 22] = [
     ("crates/goodfetch-engine/src/engine_context.rs", 1),
     ("crates/goodfetch-engine/src/plugin_kinds.rs", 1),
     ("crates/goodfetch-page/src/access_mode.rs", 1),
-    ("crates/goodfetch-page/src/cdp/borrowed.rs", 4),
     ("crates/goodfetch-page/src/fingerprint_method.rs", 2),
     ("crates/goodfetch-page/src/guard/check.rs", 1),
     ("crates/goodfetch-page/src/guard/human.rs", 1),
-    ("crates/goodfetch-page/src/interception.rs", 5),
     (
         "crates/goodfetch-page/src/interception/pipeline/cached.rs",
         1,
     ),
     ("crates/goodfetch-page/src/page_children.rs", 1),
-    ("crates/goodfetch-page/src/pool.rs", 2),
-    ("crates/goodfetch-page/src/sessions.rs", 8),
     ("xtask/src/gate.rs", 1),
 ];
 

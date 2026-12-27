@@ -1510,6 +1510,13 @@ fn place_closed() -> CallError {
     )
 }
 
+/// Pool placement, window mode, and launch mode for a launched browser seat.
+pub(crate) struct SeatPlacement {
+    pub(crate) placement: BrowserPlacement,
+    pub(crate) window: Window,
+    pub(crate) mode: LaunchMode,
+}
+
 /// Placement, egress, and emulation configuration for [`Seat::of`].
 struct SeatSpec {
     placement: BrowserPlacement,
@@ -1527,12 +1534,16 @@ impl Seat {
     /// and its pages' readers are tasks of `tasks`, its Session's owner.
     pub(crate) fn new(
         pool: &Pool,
-        placement: (BrowserPlacement, Window, LaunchMode),
+        placement: SeatPlacement,
         egress: SessionEgress,
         emulation: SessionEmulation,
         tasks: TaskStarter,
     ) -> Self {
-        let (placement, window, mode) = placement;
+        let SeatPlacement {
+            placement,
+            window,
+            mode,
+        } = placement;
         Self::of(
             pool,
             SeatSpec {
@@ -1553,13 +1564,17 @@ impl Seat {
     /// (ADRs 0092, 0102).
     pub(crate) fn with_carried(
         pool: &Pool,
-        placement: (BrowserPlacement, Window, LaunchMode),
+        placement: SeatPlacement,
         egress: SessionEgress,
         emulation: SessionEmulation,
         carried: Carried,
         tasks: TaskStarter,
     ) -> Self {
-        let (placement, window, mode) = placement;
+        let SeatPlacement {
+            placement,
+            window,
+            mode,
+        } = placement;
         Self::of(
             pool,
             SeatSpec {

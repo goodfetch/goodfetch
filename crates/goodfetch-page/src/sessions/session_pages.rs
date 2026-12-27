@@ -57,7 +57,7 @@ use crate::gesture_order::{GestureOrder, PointerAsks};
 use crate::hiding::{Hiding, PageHiding, Sheets, StartHiding};
 use crate::init_scripts::InitScripts;
 use crate::interception::{
-    CharsetRefetch, ConsentHandling, OnDocument, PageHooks, PageInterception,
+    CharsetRefetch, ConsentHandling, OnDocument, PageHooks, PageInterception, PageRun,
 };
 use crate::page_children::{self, OnChild};
 use crate::page_events::{self, PageEvents, Refusals};
@@ -675,7 +675,10 @@ impl Sessions {
                 &taken_in.served.subscribe(),
                 &open.interception,
                 driver,
-                (&interception_run(run), starting),
+                PageRun {
+                    run: &interception_run(run),
+                    page_tasks: starting,
+                },
                 settings,
                 hooks,
             )

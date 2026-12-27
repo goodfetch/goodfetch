@@ -18,30 +18,44 @@ use rusqlite::Connection;
 use super::{EngineRunState, KEY, NOW, RunState, TierChoices, stored_run};
 use crate::work_items::{Changed, Leased};
 
+fn due(id: &str) -> RevisitRow {
+    RevisitRow {
+        work_item: id.to_owned(),
+        identity: format!("https://{KEY}/{id}"),
+        domain_key: KEY.to_owned(),
+        next_visit_at: Some(NOW),
+        visits: 1,
+        ..RevisitRow::default()
+    }
+}
+
 fn seed(connection: &Connection) -> rusqlite::Result<()> {
-    connection.execute(
-        "INSERT INTO work_items
+    connection
+        .prepare_cached(
+            "INSERT INTO work_items
          (id, position, url, method, label, depth, status, attempts, retried_from,
           lease_epoch, domain_key, priority)
          VALUES ('first', 1, ?1, 'GET', 'page', 0, 'pending', 0, 0, 0, ?3, 10),
                 ('page', 2, ?2, 'GET', 'page', 0, 'succeeded', 1, 0, 1, ?3, 0)",
-        [
+        )?
+        .execute([
             format!("https://{KEY}/first"),
             format!("https://{KEY}/page"),
             KEY.to_owned(),
-        ],
-    )?;
-    revisit::upsert(
-        connection,
-        &RevisitRow {
-            work_item: "page".to_owned(),
-            identity: format!("https://{KEY}/page"),
-            domain_key: KEY.to_owned(),
-            next_visit_at: Some(NOW),
-            visits: 1,
-            ..RevisitRow::default()
-        },
-    )
+        ])?;
+    revisit::upsert(connection, &due("page"))
+}
+
+fn page_status(connection: &Connection, status: &str) -> rusqlite::Result<usize> {
+    connection
+        .prepare_cached("UPDATE work_items SET status=?1 WHERE id='page'")?
+        .execute([status])
+}
+
+async fn claim(state: &mut RunState, writer: &EngineRunState, page: &Leased) {
+    let claims = state.claim(std::slice::from_ref(page));
+    let lost = writer.write_deferred(claims).await.unwrap();
+    assert_eq!(lost, Vec::<String>::new());
 }
 
 #[expect(
@@ -146,17 +160,17 @@ fn a_revisit_outside_a_full_domain_queue_returns_after_drain(
 fn a_higher_priority_revisit_displaces_a_page_for_one_turn() {
     with_queue(0, async |state, writer, gate, clock| {
         offer_due(state, gate).await;
-        writer.write(|db| {
-            db.execute("UPDATE work_items SET status='succeeded', attempts=1, lease_epoch=1 WHERE id='first'", [])?;
-            revisit::upsert(db, &RevisitRow {
-                work_item: "first".to_owned(),
-                identity: format!("https://{KEY}/first"),
-                domain_key: KEY.to_owned(),
-                next_visit_at: Some(NOW),
-                visits: 1,
-                ..RevisitRow::default()
+        writer
+            .write(|db| {
+                db.prepare_cached(
+                    "UPDATE work_items SET status='succeeded', attempts=1, lease_epoch=1
+                 WHERE id='first'",
+                )?
+                .execute([])?;
+                revisit::upsert(db, &due("first"))
             })
-        }).await.unwrap();
+            .await
+            .unwrap();
 
         offer_due(state, gate).await;
         let first = lease(state, gate, clock).await.unwrap();
@@ -183,19 +197,11 @@ fn a_higher_priority_revisit_displaces_a_page_for_one_turn() {
 fn a_missing_lease_leaves_the_revisit_available_to_the_next_fill() {
     with_queue(0, async |state, writer, gate, clock| {
         offer_due(state, gate).await;
-        writer
-            .write(|db| db.execute("UPDATE work_items SET status='leased' WHERE id='page'", []))
-            .await
-            .unwrap();
+        writer.write(|db| page_status(db, "leased")).await.unwrap();
         assert!(lease(state, gate, clock).await.is_none());
         gate.ended(KEY, clock.now(), Ended::Done);
         writer
-            .write(|db| {
-                db.execute(
-                    "UPDATE work_items SET status='succeeded' WHERE id='page'",
-                    [],
-                )
-            })
+            .write(|db| page_status(db, "succeeded"))
             .await
             .unwrap();
 
@@ -217,8 +223,7 @@ fn a_hint_after_spill_reopens_the_unwritten_visit(#[case] budget: u64) {
         offer_due(state, gate).await;
         let page = lease(state, gate, clock).await.unwrap();
         let committed = state.stored.commits();
-        let claims = state.claim(std::slice::from_ref(&page));
-        assert!(writer.write_deferred(claims).await.unwrap().is_empty());
+        claim(state, writer, &page).await;
         gate.ended(KEY, clock.now(), Ended::Done);
         let mut row = page.revisit_row.clone().unwrap();
         row.visits += 1;
@@ -226,10 +231,7 @@ fn a_hint_after_spill_reopens_the_unwritten_visit(#[case] budget: u64) {
         let written = row.clone();
         writer
             .write_deferred(move |db| {
-                db.execute(
-                    "UPDATE work_items SET status='unchanged' WHERE id='page'",
-                    [],
-                )?;
+                page_status(db, "unchanged")?;
                 revisit::upsert(db, &written)
             })
             .await
@@ -253,8 +255,7 @@ fn a_hint_after_spill_reopens_the_unwritten_visit(#[case] budget: u64) {
         offer_due(state, gate).await;
         let page = lease(state, gate, clock).await.unwrap();
         assert_eq!(page.lease_epoch, 3);
-        let claims = state.claim(std::slice::from_ref(&page));
-        assert!(writer.write_deferred(claims).await.unwrap().is_empty());
+        claim(state, writer, &page).await;
         assert_eq!(page.revisit_row.unwrap().visits, 2);
         assert_eq!(state.tally.ended(&OutcomeKind::Unchanged).next(), None);
         assert_eq!(state.stored.commits(), committed);

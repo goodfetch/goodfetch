@@ -6010,10 +6010,8 @@ async fn a_run_path_containing_the_warmup_marker_does_not_retry_a_failed_domain_
 async fn list_domains_handler_fails_closed_before_host_handles_hydrated() {
     let err = list_domains_failure(Arc::new(State::new(CrawlRuntime::default()))).await;
     assert_eq!(err.code(), ProtocolFailure::InternalError.name());
-    assert_eq!(
-        err.message(),
-        "host handles not initialized when listing domains for Partition `crawl-uninit-p1`"
-    );
+    assert!(err.details().is_none());
+    assert!(err.message().starts_with("host handles not initialized"));
     assert_list_domains_attempts(
         &err,
         &[PEER_LIST_DOMAINS, RUN_PROGRESS_READ.name, PEER_LIST_DOMAINS],

@@ -6,6 +6,8 @@
 //! attempt ended together with every Record, enqueue, seed, Key-value store
 //! write, Effect and Usage it staged, kept even when it ended early.
 
+mod opening;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -16,11 +18,8 @@ use goodfetch_engine::runs::RunSendWindow;
 use goodfetch_engine::settings::RunSettings;
 use goodfetch_engine::staging::StagedWrite;
 use goodfetch_engine::{CallContext, CallError, Handler};
-use goodfetch_fetch_tier::{FetchTiers, HeldPlace, LabelSettings, PooledSession, Stop, TierChoice};
+use goodfetch_fetch_tier::{FetchTiers, HeldPlace, LabelSettings, PooledSession, TierChoice};
 use goodfetch_frontier::Url;
-use goodfetch_protocol::browser_cache::ARTIFACT_UNAVAILABLE_OFFLINE;
-use goodfetch_protocol::connection::{CALL_CANCELLED, CLOSED};
-use goodfetch_protocol::egress::EGRESS_REFUSED;
 use goodfetch_protocol::foxhound::block::BlockCause;
 use goodfetch_protocol::foxhound::crawl::{
     CRAWL_REQUEST_HANDLE, CrawlRequest, CrawlRequestHandleParams, CrawlRequestHandled,
@@ -37,16 +36,15 @@ use goodfetch_protocol::foxhound::run_handler::{
 use goodfetch_protocol::foxhound::session_pool::{ProxyTier, ServingSession};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::{PageId, PageResponse, SITE_PREFERENCES_REFUSED, SessionId};
-use goodfetch_protocol::run::{RECORDING_INVALID, RESPONSE_NOT_RECORDED, RunUsage};
+use goodfetch_protocol::run::RunUsage;
 use serde_json::{Map, Value};
 
 use crate::crawl_run::CrawlRun;
 use crate::delivery;
 use crate::ephemeral::{
     EphemeralHandOver, EphemeralRunArgs, EphemeralSetup, PageGuard, RequestIds,
-    SYNTHETIC_LEASE_EPOCH, StartedEphemeral, attempt_end_error, build_ephemeral_hand_over,
-    decode_saved_response, drive_with_asks, open_handler_replay, prepare_ephemeral_setup,
-    start_ephemeral_run,
+    SYNTHETIC_LEASE_EPOCH, StartedEphemeral, build_ephemeral_hand_over, decode_saved_response,
+    drive_with_asks, open_handler_replay, prepare_ephemeral_setup, start_ephemeral_run,
 };
 use crate::serving::{Crawls, Opened};
 
@@ -317,17 +315,7 @@ async fn execute_attempt(args: AttemptExecution<'_>) -> Result<CrawlRunHandlerRe
             Ok(opened) => opened,
             Err(error) => {
                 let _ = tiers.retire_browser(&run_id, &session_id, context).await;
-                let ended = classify_browser_open_error(hand_over.browser_stop.take(), error)?;
-                return Ok(CrawlRunHandlerResult {
-                    ended,
-                    tier: effective_tier,
-                    records: BTreeMap::new(),
-                    enqueued: Vec::new(),
-                    seeds: Vec::new(),
-                    key_value_writes: Vec::new(),
-                    effects: Vec::new(),
-                    usage: RunUsage::default(),
-                });
+                return opening::browser_error(&hand_over.browser_stop, error);
             }
         };
         (page_id, navigated.response, None, true)
@@ -347,19 +335,7 @@ async fn execute_attempt(args: AttemptExecution<'_>) -> Result<CrawlRunHandlerRe
             .await
         {
             Ok(page_id) => page_id,
-            Err(stop) => {
-                let ended = stop_to_attempt_end(stop);
-                return Ok(CrawlRunHandlerResult {
-                    ended,
-                    tier: effective_tier,
-                    records: BTreeMap::new(),
-                    enqueued: Vec::new(),
-                    seeds: Vec::new(),
-                    key_value_writes: Vec::new(),
-                    effects: Vec::new(),
-                    usage: RunUsage::default(),
-                });
-            }
+            Err(stop) => return Ok(opening::stopped(effective_tier, stop)),
         };
         let facts = tiers.facts(&page_id);
         let initial_escalated = facts.as_ref().and_then(|f| f.escalated);
@@ -512,51 +488,6 @@ fn classify_attempt_error(error: AttemptEndError) -> AttemptEnd {
     AttemptEnd::Failed { error }
 }
 
-/// Classifies a `tiers.browser(...)` error into an `AttemptEnd`, propagating
-/// only setup/unrunnable/cancellation errors as RPC errors (ADR 0105).
-fn classify_browser_open_error(
-    browser_stop: Option<Stop>,
-    error: CallError,
-) -> Result<AttemptEnd, CallError> {
-    if let Some(stop) = browser_stop {
-        return Ok(stop_to_attempt_end(stop));
-    }
-    let code = error.code();
-    if code == EGRESS_REFUSED.name {
-        return Ok(AttemptEnd::Skipped {
-            reason: SkipReason::DomainPolicy,
-            message: Some(error.message().to_owned()),
-        });
-    }
-    if error.details().is_none()
-        || code == RESPONSE_NOT_RECORDED.name
-        || code == ARTIFACT_UNAVAILABLE_OFFLINE.name
-        || code == RECORDING_INVALID.name
-        || code == CALL_CANCELLED.name
-        || code == CLOSED.name
-    {
-        return Err(error);
-    }
-    Ok(classify_attempt_error(attempt_end_error(&error)))
-}
-
-fn stop_to_attempt_end(stop: Stop) -> AttemptEnd {
-    match stop {
-        Stop::Failed(failure) => AttemptEnd::Failed {
-            error: attempt_end_error(&failure.into_error()),
-        },
-        Stop::Skipped(skip) => AttemptEnd::Skipped {
-            reason: skip.reason,
-            message: None,
-        },
-        Stop::RobotsTxtUnreachable { message, .. } => AttemptEnd::Skipped {
-            reason: SkipReason::RobotsTxt,
-            message: Some(message),
-        },
-        Stop::NotModified { .. } => AttemptEnd::Returned,
-    }
-}
-
 async fn check_document_before_handler(
     run: &Arc<CrawlRun>,
     tiers: &FetchTiers,
@@ -686,25 +617,39 @@ fn convert_staged_write(write: &StagedWrite) -> StagedKeyValueWrite {
 
 #[cfg(test)]
 mod tests {
+    use goodfetch_engine::CallError;
+    use goodfetch_fetch_tier::{BrowserStop, Stop};
+    use goodfetch_protocol::browser_cache::ARTIFACT_UNAVAILABLE_OFFLINE;
     use goodfetch_protocol::catalog::ErrorCodeDefinition;
+    use goodfetch_protocol::connection::{CALL_CANCELLED, CLOSED};
+    use goodfetch_protocol::egress::EGRESS_REFUSED;
+    use goodfetch_protocol::foxhound::block::BlockCause;
+    use goodfetch_protocol::foxhound::fetch::FetchTier;
+    use goodfetch_protocol::foxhound::outcomes::SkipReason;
+    use goodfetch_protocol::foxhound::run_handler::AttemptEnd;
     use goodfetch_protocol::jsonrpc::ProtocolFailure;
-    use goodfetch_protocol::page::{BLOCKED, CHALLENGE_UNSOLVED, NAVIGATION_FAILED};
-    use serde_json::json;
+    use goodfetch_protocol::page::{
+        BLOCKED, CHALLENGE_UNSOLVED, NAVIGATION_FAILED, SITE_PREFERENCES_REFUSED,
+    };
+    use goodfetch_protocol::run::{RECORDING_INVALID, RESPONSE_NOT_RECORDED};
+    use serde_json::{Value, json};
 
-    use super::*;
+    use super::opening;
 
     #[rstest::rstest]
     #[case::rate_limit(CallError::new(&BLOCKED, "rate limited", &json!({ "cause": "rate_limit" })), Ok(AttemptEnd::Blocked { cause: BlockCause::RateLimit }))]
     #[case::missing_cause(CallError::new(&BLOCKED, "challenge", &json!({})), Ok(AttemptEnd::Blocked { cause: BlockCause::Challenge }))]
     #[case::protocol(
         CallError::protocol(ProtocolFailure::InvalidParams, "bad input"),
-        Err("invalid_params")
+        Err(ProtocolFailure::InvalidParams.name())
     )]
     fn classify_browser_open_error_maps_attempt_outcomes_and_propagates_setup_errors(
         #[case] error: CallError,
         #[case] expected: Result<AttemptEnd, &'static str>,
     ) {
-        let result = classify_browser_open_error(None, error).map_err(|error| error.code());
+        let result = opening::browser_error(&BrowserStop::default(), error)
+            .map(|result| result.ended)
+            .map_err(|error| error.code());
         assert_eq!(result, expected);
     }
 
@@ -718,8 +663,9 @@ mod tests {
         #[case] reason: SkipReason,
     ) {
         let error = CallError::new(code, "blocked by site", &details);
+        let result = opening::browser_error(&BrowserStop::default(), error).unwrap();
         assert_eq!(
-            classify_browser_open_error(None, error).unwrap(),
+            result.ended,
             AttemptEnd::Skipped {
                 reason,
                 message: Some("blocked by site".to_owned())
@@ -737,7 +683,7 @@ mod tests {
         #[case] code: &'static ErrorCodeDefinition,
     ) {
         let error = CallError::new(code, "setup failed", &json!({ "path": "a.warc" }));
-        let returned = classify_browser_open_error(None, error).unwrap_err();
+        let returned = opening::browser_error(&BrowserStop::default(), error).unwrap_err();
         assert_eq!(returned.code(), code.name);
         assert_eq!(returned.details().unwrap()["path"], "a.warc");
     }
@@ -750,7 +696,8 @@ mod tests {
             &json!({ "url": "https://example.test/" }),
         )
         .non_retryable();
-        let AttemptEnd::Failed { error } = classify_browser_open_error(None, nav).unwrap() else {
+        let result = opening::browser_error(&BrowserStop::default(), nav).unwrap();
+        let AttemptEnd::Failed { error } = result.ended else {
             panic!("expected a failed attempt");
         };
         assert_eq!(error.code, NAVIGATION_FAILED.name);
@@ -761,14 +708,21 @@ mod tests {
 
     #[test]
     fn a_recorded_browser_stop_wins_over_a_later_error() {
-        let stop = Stop::NotModified {
+        let recorded = BrowserStop::default();
+        recorded.record(Stop::NotModified {
             headers: Vec::new(),
-        };
+        });
         let later = CallError::protocol(ProtocolFailure::InvalidParams, "ignored");
-        assert_eq!(
-            classify_browser_open_error(Some(stop), later).unwrap(),
-            AttemptEnd::Returned
-        );
+
+        let result = opening::browser_error(&recorded, later).unwrap();
+
+        assert_eq!(result.ended, AttemptEnd::Returned);
+        assert_eq!(result.tier, FetchTier::Browser);
+        assert!(result.records.is_empty());
+        assert_eq!(result.enqueued, []);
+        assert_eq!(result.seeds, []);
+        assert_eq!(result.key_value_writes, []);
+        assert_eq!(result.effects, []);
     }
 
     #[rstest::rstest]
@@ -781,8 +735,8 @@ mod tests {
         #[case] expected: &str,
     ) {
         let error = CallError::new(&CHALLENGE_UNSOLVED, "challenge unsolved", &details);
-        let AttemptEnd::Blocked { cause } = classify_browser_open_error(None, error).unwrap()
-        else {
+        let result = opening::browser_error(&BrowserStop::default(), error).unwrap();
+        let AttemptEnd::Blocked { cause } = result.ended else {
             panic!("expected a blocked attempt");
         };
         assert_eq!(cause.as_str(), expected);

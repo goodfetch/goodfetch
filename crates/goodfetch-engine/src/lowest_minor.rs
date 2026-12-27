@@ -29,6 +29,9 @@
 use goodfetch_protocol::catalog::ProtocolVersion;
 use goodfetch_protocol::formats::{Compatibility, Format, line_minor};
 use rusqlite::{Connection, OptionalExtension as _};
+use tokio::sync::watch;
+
+use crate::sqlite_store;
 
 /// What a shared store records of its version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,6 +156,94 @@ fn line(version: ProtocolVersion) -> (u16, u16) {
         (0, version.minor)
     } else {
         (version.major, 0)
+    }
+}
+
+/// Opens a shared SQLite store and signals the first transaction that
+/// discovers a lowest minor above the running engine (ADR 0098).
+#[derive(Debug)]
+pub(crate) struct SqliteOpener {
+    opener: Opener,
+    locked_out: watch::Sender<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Transaction {
+    Read,
+    Write,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum TransactionError {
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("the shared store refused this engine: {0:?}")]
+    Refused(Refusal),
+}
+
+impl SqliteOpener {
+    pub(crate) fn new(opener: Opener) -> Self {
+        Self {
+            opener,
+            locked_out: watch::Sender::new(false),
+        }
+    }
+
+    pub(crate) fn locked_out(&self) -> watch::Receiver<bool> {
+        self.locked_out.subscribe()
+    }
+
+    /// Avoid taking a write lock on an existing store. If another engine
+    /// creates the marker between the read and insert, its marker wins.
+    pub(crate) fn initialize(&self, connection: &Connection) -> rusqlite::Result<()> {
+        let name = self.opener.format.name;
+        if read_sqlite(connection, name)?.is_none() {
+            let created = self.opener.created();
+            connection
+                .prepare_cached(
+                    "INSERT INTO format (name, version, lowest_minor) VALUES (?1, ?2, ?3) \
+                     ON CONFLICT (name) DO NOTHING",
+                )?
+                .execute((
+                    name,
+                    created.version.to_string(),
+                    i64::from(created.lowest_minor),
+                ))?;
+        }
+        Ok(())
+    }
+
+    /// Check the marker in the same transaction as the caller's work so a
+    /// concurrent writer cannot raise the lowest minor between the two.
+    pub(crate) fn transaction<T>(
+        &self,
+        connection: &Connection,
+        mode: Transaction,
+        work: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, TransactionError> {
+        let checked = |connection: &Connection| {
+            let name = self.opener.format.name;
+            let found = read_sqlite(connection, name)?.unwrap_or_else(|| self.opener.created());
+            if let Err(refusal) = self.opener.check(&found) {
+                if refusal.compatibility == Compatibility::NewerMinor {
+                    self.locked_out
+                        .send_if_modified(|locked_out| !std::mem::replace(locked_out, true));
+                }
+                return Err(TransactionError::Refused(refusal));
+            }
+            let answer = work(connection)?;
+            if mode == Transaction::Write {
+                let marked = self.opener.written(found, None);
+                if marked != found {
+                    write_sqlite(connection, name, marked)?;
+                }
+            }
+            Ok(answer)
+        };
+        match mode {
+            Transaction::Read => sqlite_store::deferred(connection, checked),
+            Transaction::Write => sqlite_store::immediate(connection, checked),
+        }
     }
 }
 

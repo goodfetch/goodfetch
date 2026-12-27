@@ -33,13 +33,13 @@ use std::time::{Duration, SystemTime};
 
 use goodfetch_protocol::catalog::ProtocolVersion;
 use goodfetch_protocol::connection::ProductVersion;
-use goodfetch_protocol::formats::{Compatibility, RUN_INDEX};
+use goodfetch_protocol::formats::RUN_INDEX;
 use goodfetch_protocol::run::{Completeness, Lifecycle, Presence, RunId, RunIndexRow, Verdict};
 use goodfetch_protocol::settings::WALL_REFETCH_DOMAINS;
 use rusqlite::{Connection, OptionalExtension as _, Row};
 use tokio::sync::{broadcast, watch};
 
-use crate::lowest_minor::{self, Opener};
+use crate::lowest_minor::{self, Opener, SqliteOpener, Transaction, TransactionError};
 use crate::run_identity::RunIdentity;
 use crate::run_state::RunStateError;
 use crate::sqlite_store::{
@@ -163,9 +163,6 @@ pub const CONSENT_WALL_NOTIFICATION: &str = "$/consent_wall";
 #[derive(Clone, Debug)]
 pub struct RunIndex {
     store: Arc<KeptStore<IndexFile>>,
-    /// Whether a call found the index's lowest minor raised past this
-    /// engine, which never lowers again.
-    locked_out: Arc<watch::Sender<bool>>,
     /// Live stream of rows written to this index.
     written: broadcast::Sender<RunIndexRow>,
     /// Optional Browser-host outgoing mirror for consent walls.
@@ -183,12 +180,10 @@ impl RunIndex {
         vfs: Option<String>,
         owner: Arc<TaskOwner>,
     ) -> Self {
-        let locked_out = Arc::new(watch::Sender::new(false));
-        let file = IndexFile::with_locked_out(path, opener(engine), vfs, Arc::clone(&locked_out));
+        let file = IndexFile::new(path, opener(engine), vfs);
         let (written, _) = broadcast::channel(WRITE_FEED_CAPACITY);
         Self {
             store: Arc::new(KeptStore::of(file, "run-index-writer", owner)),
-            locked_out,
             written,
             mirror: Arc::new(crate::sync::Mutex::new(None)),
         }
@@ -225,7 +220,7 @@ impl RunIndex {
     /// Whether a call found the index's lowest minor raised past this
     /// engine (ADR 0098), told as it changes: it then never changes again.
     pub(crate) fn locked_out(&self) -> watch::Receiver<bool> {
-        self.locked_out.subscribe()
+        self.store.file().opener.locked_out()
     }
 
     /// Writes `row`, replacing the Run's earlier row.
@@ -334,7 +329,7 @@ impl RunIndex {
     pub(crate) async fn dismissed(&self) -> Result<BTreeSet<String>, RunStateError> {
         self.store
             .read(Some(BTreeSet::new()), |file, connection| {
-                file.in_transaction(connection, false, |connection| {
+                file.in_transaction(connection, Transaction::Read, |connection| {
                     connection
                         .prepare_cached("SELECT item FROM needs_you_dismissed")?
                         .query_map([], |row| row.get(0))?
@@ -353,7 +348,7 @@ impl RunIndex {
     pub(crate) async fn dismiss(&self, item: String, at: SystemTime) -> Result<(), RunStateError> {
         self.store
             .write(None, move |file, connection| {
-                file.in_transaction(connection, true, |connection| {
+                file.in_transaction(connection, Transaction::Write, |connection| {
                     connection
                         .prepare_cached(
                             "INSERT INTO needs_you_dismissed (item, dismissed_at) VALUES (?1, ?2)
@@ -374,7 +369,7 @@ impl RunIndex {
     pub(crate) async fn forget_dismissed(&self, items: Vec<String>) -> Result<(), RunStateError> {
         self.store
             .write(None, move |file, connection| {
-                file.in_transaction(connection, true, |connection| {
+                file.in_transaction(connection, Transaction::Write, |connection| {
                     let mut forget = connection
                         .prepare_cached("DELETE FROM needs_you_dismissed WHERE item = ?1")?;
                     for item in &items {
@@ -408,7 +403,7 @@ impl RunIndex {
         let mirrored_run = run_id.clone();
         self.store
             .write(None, move |file, connection| {
-                file.in_transaction(connection, true, |connection| {
+                file.in_transaction(connection, Transaction::Write, |connection| {
                     connection
                         .prepare_cached(
                             "INSERT INTO consent_walls (domain, run_id, seen_at) VALUES (?1, ?2, ?3)
@@ -441,7 +436,7 @@ impl RunIndex {
     pub(crate) async fn consent_walls(&self) -> Result<Vec<ConsentWallSeen>, RunStateError> {
         self.store
             .read(Some(Vec::new()), |file, connection| {
-                file.in_transaction(connection, false, consent_walls_in)
+                file.in_transaction(connection, Transaction::Read, consent_walls_in)
             })
             .await
     }
@@ -477,7 +472,7 @@ impl RunIndex {
         };
         self.store
             .write(None, move |file, connection| {
-                file.in_transaction(connection, true, |connection| {
+                file.in_transaction(connection, Transaction::Write, |connection| {
                     connection
                         .prepare_cached(
                             "INSERT INTO refetch_stops (domain, run_id, cause, project_file, stopped_at)
@@ -508,7 +503,7 @@ impl RunIndex {
     pub(crate) async fn refetch_stops(&self) -> Result<Vec<RefetchStopped>, RunStateError> {
         self.store
             .read(Some(Vec::new()), |file, connection| {
-                file.in_transaction(connection, false, refetch_stops_in)
+                file.in_transaction(connection, Transaction::Read, refetch_stops_in)
             })
             .await
     }
@@ -532,7 +527,7 @@ impl RunIndex {
         let domain_str = domain.to_owned();
         self.store
             .read(Some(Vec::new()), move |file, connection| {
-                file.in_transaction(connection, false, |connection| {
+                file.in_transaction(connection, Transaction::Read, |connection| {
                     refetch_stops_for_run_domain_in(connection, &run_id_str, &domain_str)
                 })
             })
@@ -556,7 +551,7 @@ impl RunIndex {
     ) -> Result<(), RunStateError> {
         self.store
             .write(None, move |file, connection| {
-                file.in_transaction(connection, true, |connection| {
+                file.in_transaction(connection, Transaction::Write, |connection| {
                     connection
                         .prepare_cached(
                             "INSERT INTO refetch_stops (domain, run_id, cause, project_file, stopped_at)
@@ -596,7 +591,7 @@ impl RunIndex {
         let domain_str = domain.to_owned();
         self.store
             .write(None, move |file, connection| {
-                file.in_transaction(connection, true, |connection| {
+                file.in_transaction(connection, Transaction::Write, |connection| {
                     connection
                         .prepare_cached(
                             "DELETE FROM refetch_stops WHERE run_id = ?1 AND domain = ?2",
@@ -639,25 +634,9 @@ impl RunIndex {
 #[derive(Debug)]
 pub(crate) struct IndexFile {
     path: PathBuf,
-    opener: Opener,
+    opener: SqliteOpener,
     vfs: Option<String>,
-    /// Set once a transaction finds the lowest minor raised past the
-    /// engine.
-    locked_out: Arc<watch::Sender<bool>>,
     settings: Option<crate::settings::Settings>,
-}
-
-/// What a transaction of the index fails with: SQLite's error, or its
-/// marker's refusal of this engine.
-enum Failure {
-    Sqlite(rusqlite::Error),
-    Refused(RunStateError),
-}
-
-impl From<rusqlite::Error> for Failure {
-    fn from(error: rusqlite::Error) -> Self {
-        Self::Sqlite(error)
-    }
 }
 
 impl StoreFile for IndexFile {
@@ -687,24 +666,8 @@ impl StoreFile for IndexFile {
             sqlite_store::run_cached(&connection, statement).map_err(|error| failed(&error))?;
         }
         ensure_run_instance_column(&connection).map_err(|error| failed(&error))?;
-        let marked = lowest_minor::read_sqlite(&connection, RUN_INDEX.name)
-            .map_err(|error| failed(&error))?;
-        if marked.is_some() {
-            return Ok(connection);
-        }
-        let created = self.opener.created();
-        connection
-            .prepare_cached(
-                "INSERT INTO format (name, version, lowest_minor) VALUES (?1, ?2, ?3) \
-                 ON CONFLICT (name) DO NOTHING",
-            )
-            .and_then(|mut statement| {
-                statement.execute((
-                    RUN_INDEX.name,
-                    created.version.to_string(),
-                    i64::from(created.lowest_minor),
-                ))
-            })
+        self.opener
+            .initialize(&connection)
             .map_err(|error| failed(&error))?;
         Ok(connection)
     }
@@ -728,20 +691,10 @@ impl IndexFile {
     }
 
     fn new(path: PathBuf, opener: Opener, vfs: Option<String>) -> Self {
-        Self::with_locked_out(path, opener, vfs, Arc::new(watch::Sender::new(false)))
-    }
-
-    fn with_locked_out(
-        path: PathBuf,
-        opener: Opener,
-        vfs: Option<String>,
-        locked_out: Arc<watch::Sender<bool>>,
-    ) -> Self {
         Self {
             path,
-            opener,
+            opener: SqliteOpener::new(opener),
             vfs,
-            locked_out,
             settings: None,
         }
     }
@@ -753,43 +706,18 @@ impl IndexFile {
         )
     }
 
-    /// Runs `work` in one transaction of `connection`, after checking the
-    /// marker in that transaction (ADR 0098); a write records this engine's
-    /// format version in the marker.
     fn in_transaction<T>(
         &self,
         connection: &Connection,
-        writes: bool,
+        mode: Transaction,
         work: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> Result<T, RunStateError> {
-        let checked = |connection: &Connection| -> Result<T, Failure> {
-            let found = lowest_minor::read_sqlite(connection, RUN_INDEX.name)?
-                .unwrap_or_else(|| self.opener.created());
-            self.opener.check(&found).map_err(|refusal| {
-                if matches!(refusal.compatibility, Compatibility::NewerMinor) {
-                    self.locked_out
-                        .send_if_modified(|locked_out| !std::mem::replace(locked_out, true));
-                }
-                Failure::Refused(RunStateError::refused(refusal))
-            })?;
-            let answer = work(connection)?;
-            if writes {
-                let marked = self.opener.written(found, None);
-                if marked != found {
-                    lowest_minor::write_sqlite(connection, RUN_INDEX.name, marked)?;
-                }
-            }
-            Ok(answer)
-        };
-        let done = if writes {
-            sqlite_store::immediate(connection, checked)
-        } else {
-            sqlite_store::deferred(connection, checked)
-        };
-        done.map_err(|failure| match failure {
-            Failure::Sqlite(error) => failed(&self.path, &error),
-            Failure::Refused(refused) => refused,
-        })
+        self.opener
+            .transaction(connection, mode, work)
+            .map_err(|error| match error {
+                TransactionError::Sqlite(error) => failed(&self.path, &error),
+                TransactionError::Refused(refusal) => RunStateError::refused(refusal),
+            })
     }
 
     /// Writes `row` through `connection`, replacing the Run's earlier row.
@@ -803,7 +731,9 @@ impl IndexFile {
         connection: &Connection,
         row: &RunIndexRow,
     ) -> Result<(), RunStateError> {
-        self.in_transaction(connection, true, |connection| insert(connection, row))
+        self.in_transaction(connection, Transaction::Write, |connection| {
+            insert(connection, row)
+        })
     }
 
     /// The row of `run_id`, read through `connection`.
@@ -812,7 +742,7 @@ impl IndexFile {
         connection: &Connection,
         run_id: &RunId,
     ) -> Result<Option<RunIndexRow>, RunStateError> {
-        self.in_transaction(connection, false, |connection| {
+        self.in_transaction(connection, Transaction::Read, |connection| {
             connection
                 .prepare_cached(SELECT_ONE)?
                 .query_row([run_id.as_str()], row_of)
@@ -826,7 +756,7 @@ impl IndexFile {
     ///
     /// As [`Self::write`], when the index cannot be read.
     pub(crate) fn rows(&self, connection: &Connection) -> Result<Vec<RunIndexRow>, RunStateError> {
-        self.in_transaction(connection, false, |connection| {
+        self.in_transaction(connection, Transaction::Read, |connection| {
             connection
                 .prepare_cached(SELECT_ALL)?
                 .query_map([], row_of)?
@@ -835,7 +765,7 @@ impl IndexFile {
     }
 
     fn check(&self, connection: &Connection) -> Result<(), RunStateError> {
-        self.in_transaction(connection, false, |_| Ok(()))
+        self.in_transaction(connection, Transaction::Read, |_| Ok(()))
     }
 
     /// Replaces every row with `rows`, in one transaction.
@@ -848,7 +778,7 @@ impl IndexFile {
         connection: &Connection,
         rows: &[RunIndexRow],
     ) -> Result<(), RunStateError> {
-        self.in_transaction(connection, true, |connection| {
+        self.in_transaction(connection, Transaction::Write, |connection| {
             connection.prepare_cached("DELETE FROM runs")?.execute([])?;
             for row in rows {
                 insert(connection, row)?;
@@ -869,7 +799,7 @@ impl IndexFile {
     /// As [`Self::write`], and `Sqlite` when another engine's reader held
     /// the WAL through the busy timeout.
     fn erase(&self, connection: &Connection, run_id: &RunId) -> Result<bool, RunStateError> {
-        let listed = self.in_transaction(connection, true, |connection| {
+        let listed = self.in_transaction(connection, Transaction::Write, |connection| {
             connection
                 .prepare_cached("DELETE FROM consent_walls WHERE run_id = ?1")?
                 .execute([run_id.as_str()])?;
@@ -904,7 +834,7 @@ impl IndexFile {
         connection: &Connection,
         select: &str,
     ) -> Result<Vec<RunIndexRow>, RunStateError> {
-        self.in_transaction(connection, false, |connection| {
+        self.in_transaction(connection, Transaction::Read, |connection| {
             connection
                 .prepare_cached(select)?
                 .query_map(
@@ -923,7 +853,7 @@ impl IndexFile {
     ///
     /// As [`Self::write`], when the index cannot be read.
     pub(crate) fn owned(&self, connection: &Connection) -> Result<Vec<RunIndexRow>, RunStateError> {
-        self.in_transaction(connection, false, |connection| {
+        self.in_transaction(connection, Transaction::Read, |connection| {
             connection
                 .prepare_cached(OWNED)?
                 .query_map([Presence::Present.as_str()], row_of)?

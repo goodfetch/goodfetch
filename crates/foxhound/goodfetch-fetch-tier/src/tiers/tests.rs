@@ -2999,16 +2999,14 @@ fn scripted_fetch_routes() -> std::collections::BTreeMap<String, ScriptedRespons
             body: Bytes::from_static(b"<html><body><main>Final page</main></body></html>"),
         },
     );
-    for feed in ["http://shop.test/first", "http://shop.test/revisit"] {
-        routes.insert(
-            feed.to_owned(),
-            ScriptedResponse {
-                status: 304,
-                headers: vec![("ETag".to_owned(), "\"updated\"".to_owned())],
-                body: Bytes::new(),
-            },
-        );
-    }
+    routes.insert(
+        "http://shop.test/revisit".to_owned(),
+        ScriptedResponse {
+            status: 304,
+            headers: vec![("ETag".to_owned(), "\"updated\"".to_owned())],
+            body: Bytes::new(),
+        },
+    );
     routes
 }
 
@@ -3168,10 +3166,33 @@ impl ServeFixture {
     }
 }
 
-/// Behavioral coverage for spec #4974 / #4978: read-ahead unblocked pages,
-/// read-ahead blocked pages, fallback-classified blocked pages, and
-/// `fetch.block_classification: false` preserve `PageResponse`, `Block`,
-/// `CallError` details, and Response cache inclusion/exclusion.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives the in-memory HTTP tier and Run"
+)]
+#[tokio::test]
+async fn a_first_feed_read_rejects_an_unsolicited_304() {
+    let fx = ServeFixture::start(false).await;
+    let url = url::Url::parse("http://shop.test/revisit").unwrap();
+    let first = fx.hand_over(
+        "first",
+        false,
+        crate::content_types::ContentTypes::default(),
+    );
+
+    let answer = fx
+        .http
+        .fetch_source(crate::SourceKind::Syndication, &url, &first)
+        .await;
+    fx.live.finish().await;
+
+    let requests = fx.hits.lock();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].headers.get("if-none-match"), None);
+    assert_eq!(requests[0].headers.get("if-modified-since"), None);
+    assert_eq!(answer.unwrap_err().error().code(), "response_not_ok");
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "tokio::test drives the in-memory HTTP tier and Run"
@@ -3181,19 +3202,7 @@ async fn only_a_conditional_feed_read_accepts_a_304_and_refreshes_validators() {
     use crate::{ConditionalRevisit, SourceFetched, SourceKind};
 
     let fx = ServeFixture::start(false).await;
-    // The fixture replays previously read URLs from its Response cache.
-    let first_url = url::Url::parse("http://shop.test/first").unwrap();
     let url = url::Url::parse("http://shop.test/revisit").unwrap();
-    let first = fx.hand_over(
-        "first",
-        false,
-        crate::content_types::ContentTypes::default(),
-    );
-    let unexpected = fx
-        .http
-        .fetch_source(SourceKind::Syndication, &first_url, &first)
-        .await;
-
     let mut revisit = fx.hand_over("next", false, crate::content_types::ContentTypes::default());
     let validators = ConditionalRevisit {
         etag: Some("\"old\"".to_owned()),
@@ -3207,10 +3216,8 @@ async fn only_a_conditional_feed_read_accepts_a_304_and_refreshes_validators() {
     fx.live.finish().await;
 
     let requests = fx.hits.lock();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0].headers.get("if-none-match"), None);
-    assert_eq!(unexpected.unwrap_err().error().code(), "response_not_ok");
-    let headers = &requests[1].headers;
+    assert_eq!(requests.len(), 1);
+    let headers = &requests[0].headers;
     assert_eq!(headers.get("if-none-match"), validators.etag.as_deref());
     assert_eq!(
         headers.get("if-modified-since"),
@@ -3222,6 +3229,10 @@ async fn only_a_conditional_feed_read_accepts_a_304_and_refreshes_validators() {
     assert_eq!(headers.etag.as_deref(), Some("\"updated\""));
 }
 
+/// Behavioral coverage for spec #4974 / #4978: read-ahead unblocked pages,
+/// read-ahead blocked pages, fallback-classified blocked pages, and
+/// `fetch.block_classification: false` preserve `PageResponse`, `Block`,
+/// `CallError` details, and Response cache inclusion/exclusion.
 #[expect(
     clippy::disallowed_methods,
     reason = "tokio::test drives in-memory FetchTiers serve/block behavioral tests"

@@ -300,7 +300,10 @@ fn burst(connection: &Connection) -> rusqlite::Result<()> {
     clippy::disallowed_methods,
     reason = "use the test's paused clock and seeded Entropy (ADR 0059)"
 )]
-fn with_burst(budget: u64, test: impl AsyncFnOnce(&mut RunState, &mut DomainQueues, &Clock)) {
+fn with_burst(
+    budget: u64,
+    test: impl AsyncFnOnce(&mut RunState, &mut DomainQueues, &Clock),
+) -> u64 {
     let env = TestEnv::new();
     let metrics = Metrics::none();
     goodfetch_test_support::runtime().block_on(async {
@@ -313,6 +316,7 @@ fn with_burst(budget: u64, test: impl AsyncFnOnce(&mut RunState, &mut DomainQueu
         drop(writer);
         owner.wait().await;
     });
+    metrics.counted_work().read(Row::RevisitsDueWindowReads)
 }
 
 /// Covers: `setting:crawl.revisit.order`
@@ -369,4 +373,50 @@ fn a_held_domain_cannot_hide_a_smaller_ready_domain_or_its_next_wake(#[case] bud
             .unwrap();
         assert_eq!(gate.admit(clock.now()).unwrap().id, "page-146");
     });
+}
+
+/// Covers: `setting:crawl.revisit.order`, `setting:run_state.memory.budget`
+#[rstest]
+#[case::resident(1_000_000, 0)]
+#[case::spilled(0, 5)]
+fn a_burst_drains_in_order_without_rereading_earlier_windows(
+    #[case] budget: u64,
+    #[case] max_fills: u64,
+) {
+    let fills = with_burst(budget, async |state, gate, clock| {
+        state
+            .enqueue_due_revisits(NOW, |item| gate.enqueue(item))
+            .await
+            .unwrap();
+        let mut order = Vec::new();
+        while let Some(item) = gate.admit(clock.now()) {
+            let leases = state
+                .leasable(vec![(item.id.clone(), item.key.clone())])
+                .await
+                .unwrap();
+            assert_eq!(leases.len(), 1);
+            assert!(leases[0].is_revisit);
+            assert_eq!(leases[0].crawl_request.id, item.id);
+            gate.ended(&item.key, clock.now(), Ended::Done);
+            if item.drained {
+                state
+                    .refill_revisits(&item.key, NOW, |item| gate.enqueue(item))
+                    .await
+                    .unwrap();
+            }
+            if item.key == KEY {
+                order.push(item.id);
+            }
+        }
+        let expected = ["sitemap", "feed", "latest", "front", "priority", "z", "a"]
+            .map(str::to_owned)
+            .into_iter()
+            .chain((10..=144).map(|id| format!("page-{id}")))
+            .collect::<Vec<_>>();
+        assert_eq!(order, expected);
+        assert_eq!(state.next_revisit_due_at(), Some(NOW + 100));
+    });
+    // 143 due items in three initial windows. Two refills supply the tail
+    // of the large domain even when its earlier claims are still in flight.
+    assert!(fills <= max_fills, "the burst took {fills} reader fills");
 }

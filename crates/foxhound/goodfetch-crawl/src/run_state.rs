@@ -460,7 +460,9 @@ const fn tree_bytes<Entry>(len: usize) -> usize {
         .next_multiple_of(align_of::<Entry>());
     match len {
         0 => 0,
-        1..=11 => leaf,
+        // Deleting from a split tree can leave eleven entries in two
+        // leaves of five and their parent's separator.
+        1..=10 => leaf,
         _ => {
             let leaves = len.div_ceil(6);
             let inner = leaf + 12 * size_of::<usize>();

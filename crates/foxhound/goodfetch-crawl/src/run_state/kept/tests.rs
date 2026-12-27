@@ -122,6 +122,32 @@ fn pending_work_items_kept_up_to_the_budget_hold_the_heap_it_names(#[case] domai
     );
 }
 
+/// Moving the first of twelve requests can leave the old queue split.
+/// Keep the same IDs in the rows table to isolate the queues' growth.
+#[test]
+fn rekeying_the_first_request_keeps_both_domain_queues_charged() {
+    let mut kept = kept(BUDGET);
+    for n in 1..=12 {
+        kept.added(leased(n, 1), 0, || 0);
+    }
+    kept.seen(1);
+    let before = heap::live().unwrap();
+    let charged = kept.bytes();
+
+    // The change is already committed, so only the queues change size.
+    kept.added(leased(1, 2), 0, || 0);
+
+    let growth = heap::live().unwrap().saturating_sub(before);
+    let increase = kept.bytes().saturating_sub(charged);
+    let whole = kept.whole(|| 0).unwrap();
+    assert_eq!(whole.waiting(Some("site-1.test"), 1)[0].order, 1);
+    assert_eq!(whole.waiting(Some("site-0.test"), 1)[0].order, 2);
+    assert!(
+        growth > 0 && growth * 10 <= increase * 11,
+        "charged {increase} more but grew by {growth}"
+    );
+}
+
 /// Adds `leased` pending, beside Frontier's visits holding `beside` bytes.
 fn add(kept: &mut Kept, leased: Leased, beside: u64) {
     kept.added(leased, 0, || beside);

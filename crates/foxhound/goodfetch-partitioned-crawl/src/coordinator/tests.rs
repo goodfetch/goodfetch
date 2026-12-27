@@ -368,10 +368,8 @@ async fn verify_reroute_after_concurrent_bump(from_member: Option<&str>) {
     owner.stop().await;
 }
 
-/// Regression for #4504 (Disprove #6b): `ReadRecordsHandler` on a freshly
-/// booted Worker whose `HostHandles` have not yet been hydrated must fail
-/// closed with an error (`HOST_HANDLES_UNINITIALIZED`) rather than silently
-/// returning `records: []` and dropping committed records.
+/// On a restarted Worker an empty result would silently drop committed
+/// records before the first local RPC binds the handles (#4504).
 #[tokio::test]
 async fn read_records_handler_fails_closed_before_host_handles_hydrated() {
     use goodfetch_engine::PeerExtensionHandler as _;
@@ -395,10 +393,10 @@ async fn read_records_handler_fails_closed_before_host_handles_hydrated() {
         )
         .await
         .expect_err("uninitialized worker must fail closed instead of returning empty records");
-    let text = format!("{err:?}");
-    assert!(
-        text.contains(HOST_HANDLES_UNINITIALIZED),
-        "expected HOST_HANDLES_UNINITIALIZED marker in error, got: {text}"
+    assert_eq!(err.code(), ProtocolFailure::InternalError.name());
+    assert_eq!(
+        err.message(),
+        "host handles not initialized when reading records for Partition `crawl-uninit-p1`"
     );
 }
 

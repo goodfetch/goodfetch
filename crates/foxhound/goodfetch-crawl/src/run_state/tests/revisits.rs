@@ -565,9 +565,8 @@ fn due_feeds(db: &Connection) -> rusqlite::Result<()> {
 fn finish_restores_the_first_pending_feed_before_admitting_a_page(#[case] budget: u64) {
     with_gate(budget, due_feeds, async |state, _, gate, clock| {
         let site = super::pending::FEEDS;
-        for item in state.waiting(Some(site), gate.bound()).await.unwrap() {
-            state.enqueued(gate.enqueue(item));
-        }
+        let pending = state.waiting(Some(site), gate.bound()).await.unwrap();
+        state.enqueue_pending(pending, |item| gate.enqueue(item));
         state
             .enqueue_due_revisits(NOW, |item| gate.enqueue(item))
             .await
@@ -575,9 +574,8 @@ fn finish_restores_the_first_pending_feed_before_admitting_a_page(#[case] budget
         assert_eq!(gate.waiting_under(site), gate.bound());
 
         for key in state.drop_unleased_revisits(|key, id| gate.withdraw(key, id)) {
-            for item in state.waiting(Some(&key), gate.bound()).await.unwrap() {
-                state.enqueued(gate.enqueue(item));
-            }
+            let pending = state.waiting(Some(&key), gate.bound()).await.unwrap();
+            state.enqueue_pending(pending, |item| gate.enqueue(item));
         }
         assert_eq!(gate.admit(clock.now()).unwrap().id, "128");
     });

@@ -569,8 +569,16 @@ impl RunState {
             });
     }
 
-    pub(crate) fn enqueued(&mut self, placement: Placement) {
-        self.revisits.enqueued(placement);
+    /// A pending request can displace an accepted revisit. Save its place
+    /// for the next refill before offering another request to the gate.
+    pub(crate) fn enqueue_pending(
+        &mut self,
+        items: impl IntoIterator<Item = Waiting>,
+        mut place: impl FnMut(Waiting) -> Placement,
+    ) {
+        for item in items {
+            self.revisits.enqueued(place(item));
+        }
     }
 
     /// A due source can displace a pending one. Restore each affected

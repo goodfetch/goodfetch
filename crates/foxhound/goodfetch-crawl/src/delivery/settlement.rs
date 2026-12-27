@@ -303,9 +303,7 @@ pub(super) async fn completed(args: CompletedArgs<'_>) {
         .map(|(settling, _)| settling.waiting.id.as_str());
     show_counted(run, state, &fetching.in_flight, ended).await;
     returned(run, admission, state, returning.into_iter()).await;
-    for waiting in keyed {
-        state.enqueued(admission.enqueue(waiting));
-    }
+    state.enqueue_pending(keyed, |item| admission.enqueue(item));
     journal(run, state, admission).await;
 }
 
@@ -495,7 +493,7 @@ async fn returned(
             count_retry(run.identity());
         }
         if !matches!(again, Again::Not) {
-            state.enqueued(admission.enqueue(waiting));
+            state.enqueue_pending([waiting], |item| admission.enqueue(item));
         }
     }
 }
@@ -540,7 +538,7 @@ pub(super) async fn resolve_pending_rate_limit(args: ResolvePendingRateLimitArgs
             state.settled(item.leased, Again::Retried, item.written_commits);
             if !halting {
                 count_retry(run.identity());
-                state.enqueued(admission.enqueue(item.waiting));
+                state.enqueue_pending([item.waiting], |waiting| admission.enqueue(waiting));
             }
             continue;
         }

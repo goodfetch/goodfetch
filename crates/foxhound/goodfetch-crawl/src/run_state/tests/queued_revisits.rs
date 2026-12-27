@@ -148,7 +148,7 @@ fn a_revisit_outside_a_full_domain_queue_returns_after_drain(
             offer_due(state, gate).await;
         }
         let first = state.waiting(None, 1).await.unwrap().pop().unwrap();
-        state.enqueued(gate.enqueue(first));
+        state.enqueue_pending([first], |item| gate.enqueue(item));
         if !revisit_first {
             offer_due(state, gate).await;
         }
@@ -373,7 +373,7 @@ async fn queue_retry(state: &mut RunState, gate: &mut DomainQueues) {
         .into_iter()
         .find(|item| item.id == "page")
         .unwrap();
-    state.enqueued(gate.enqueue(item));
+    state.enqueue_pending([item], |waiting| gate.enqueue(waiting));
 }
 
 #[rstest]

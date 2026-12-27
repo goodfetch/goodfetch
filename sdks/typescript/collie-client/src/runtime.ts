@@ -25,16 +25,6 @@ export { refuseHandlersOnEdge } from "./edge-runtime.ts";
 export { editDistance } from "./edit-distance.ts";
 export { timeoutOf } from "./handle.ts";
 export { limitList } from "./limits.ts";
-import {
-  FileSaving,
-  FolderSaving,
-  decodeBase64Chunk,
-  saveFile,
-  saveFolder,
-  writeFileWhole,
-  type FileWriteOptions,
-  type Saved,
-} from "./file-saving.ts";
 export {
   FileSaving,
   FolderSaving,
@@ -44,7 +34,7 @@ export {
   writeFileWhole,
   type FileWriteOptions,
   type Saved,
-};
+} from "./file-saving.ts";
 export type { RunCopyConnection } from "./handle.ts";
 export { streamChunks } from "./run-copies.ts";
 export type { Transport } from "./rpc.ts";

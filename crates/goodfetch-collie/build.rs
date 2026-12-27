@@ -1,6 +1,6 @@
 //! Build script for `goodfetch-collie`:
 //! - Delegates `OUT_DIR/docs_samples.rs` and `OUT_DIR/build_info.json`
-//!   generation to `goodfetch-build-info` (`CH-06` / `CD-02`).
+//!   generation to `goodfetch-build-info` (ADRs 0068 and 0097; spec #4660).
 //! - Reads `GOODFETCH_PROVING_GROUND_DIGESTS` during release builds (#141;
 //!   ADRs 0033 and 0039) and exposes the current target's signed Proving ground
 //!   binary SHA-256 as `GOODFETCH_PROVING_GROUND_BINARY_DIGEST`.

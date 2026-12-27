@@ -1,13 +1,9 @@
 //! Pipeline response-stage staging, single-read reuse, limit enforcement,
 //! document-reader staging, and fulfilled-path staging without a real browser
 //! (ADRs 0118 and 0119, issue #2919).
-#![expect(
-    clippy::disallowed_types,
-    reason = "unit tests use standard atomics directly in test fixtures"
-)]
-
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+
+use crate::sync::{AtomicBool, AtomicU64, AtomicUsize, StaticAtomicU16};
 
 use bytes::Bytes;
 use data_encoding::BASE64;
@@ -259,7 +255,7 @@ fn page_context_with_options(
         navigation_observations: Mutex::new(std::collections::VecDeque::new()),
         lists_blocked: AtomicU64::new(0),
         lists_blocked_wall: AtomicU64::new(0),
-        removed_fields: std::sync::atomic::AtomicU16::new(0),
+        removed_fields: StaticAtomicU16::new(0),
         learned: Arc::new(Learned::default()),
         hook_blocked: Mutex::new(Vec::new()),
         has_hook_blocks: AtomicBool::new(false),
@@ -1288,7 +1284,7 @@ fn clean_non_fetch_state(
         navigation_observations: Mutex::new(std::collections::VecDeque::new()),
         lists_blocked: AtomicU64::new(0),
         lists_blocked_wall: AtomicU64::new(0),
-        removed_fields: std::sync::atomic::AtomicU16::new(0),
+        removed_fields: StaticAtomicU16::new(0),
         learned: Arc::new(Learned::default()),
         hook_blocked: Mutex::new(Vec::new()),
         has_hook_blocks: AtomicBool::new(false),
@@ -2391,8 +2387,8 @@ fn runtime_approved_source_domain_triggers_source_persistence() {
 /// live charset verification GET (`C5.charset_refetches == 0`, #4915).
 #[test]
 fn verify_charset_body_skips_live_refetch_during_replay() {
+    use crate::sync::Ordering;
     use std::pin::Pin;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use goodfetch_engine::mask::Masks;
     use goodfetch_engine::response_cache::ResponseSource;
@@ -2962,8 +2958,7 @@ fn verify_charset_body_passes_expected_and_withholds_fulfill_cache_and_recording
 fn request_stage_navigation_guard_aborts_abandoned_and_superseded_charset_verification() {
     use crate::interception::{CharsetExpected, CharsetRefetch, CharsetVerification};
 
-    #[derive(Default)]
-    struct CountingRefetch(std::sync::atomic::AtomicUsize);
+    struct CountingRefetch(AtomicUsize);
 
     impl CharsetRefetch for CountingRefetch {
         fn verify<'a>(
@@ -2978,7 +2973,7 @@ fn request_stage_navigation_guard_aborts_abandoned_and_superseded_charset_verifi
         }
     }
 
-    let refetch_calls = Arc::new(CountingRefetch::default());
+    let refetch_calls = Arc::new(CountingRefetch(AtomicUsize::new(0)));
     let refetch_ref = Arc::clone(&refetch_calls);
     let mut left_after_abandoned: Option<CallError> = None;
     let mut left_after_superseded: Option<CallError> = None;
@@ -4012,7 +4007,7 @@ fn proxy_permit_service_worker_carried_navigation_withholds_without_gate() {
             navigation_observations: Mutex::new(std::collections::VecDeque::new()),
             lists_blocked: AtomicU64::new(0),
             lists_blocked_wall: AtomicU64::new(0),
-            removed_fields: std::sync::atomic::AtomicU16::new(0),
+            removed_fields: StaticAtomicU16::new(0),
             learned: Arc::new(Learned::default()),
             hook_blocked: Mutex::new(Vec::new()),
             has_hook_blocks: AtomicBool::new(false),
@@ -4281,7 +4276,7 @@ fn build_sw_carried_fixture(
         navigation_observations: Mutex::new(std::collections::VecDeque::new()),
         lists_blocked: AtomicU64::new(0),
         lists_blocked_wall: AtomicU64::new(0),
-        removed_fields: std::sync::atomic::AtomicU16::new(0),
+        removed_fields: StaticAtomicU16::new(0),
         learned: Arc::new(Learned::default()),
         hook_blocked: Mutex::new(Vec::new()),
         has_hook_blocks: AtomicBool::new(false),

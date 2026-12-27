@@ -7,20 +7,16 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Read as _;
 use std::io::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::Ordering;
 #[cfg(windows)]
 use std::time::Duration;
 
 use super::super::SinkProcessError;
+use crate::sync::{Ordering, StaticAtomicU64};
 
 /// Maximum retries when allocating a unique temporary filename or work dir.
 const MAX_UNIQUE_ATTEMPTS: usize = 32;
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "monotonic temp-file and work-dir suffix counter never participates in lock ordering (ADR 0060)"
-)]
-static UNIQUE_PATH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static UNIQUE_PATH_SEQ: StaticAtomicU64 = StaticAtomicU64::new(1);
 
 pub(super) fn invalid_path_error(
     context: impl Into<String>,

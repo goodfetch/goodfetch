@@ -29,9 +29,9 @@ use crate::call_error::CallError;
 use crate::composition::{CallContext, Handler};
 use crate::host_name;
 use crate::needs_you::{NeedsYouError, consent};
-use crate::run::settings_error;
 use crate::settings::SettingsError;
 use crate::settings_editor::{self, Change, SettingsEditor};
+use crate::settings_error::settings_error;
 
 mod refetch;
 

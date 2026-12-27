@@ -6,10 +6,11 @@ use goodfetch_protocol::run::{RUN_STATE_LOCATION, RunId, RunStateFilesystem};
 use goodfetch_protocol::settings::SettingsLayer;
 use rstest::rstest;
 
-use super::{start_error, translated};
+use super::start_error;
 use crate::product::{Channel, Identity};
 use crate::runs::{StartError, UnsupportedFolder};
 use crate::settings::SettingsError;
+use crate::settings_error::translated;
 
 /// A refused key reads in its Client's form where the message names what
 /// the Client set, and by its canonical name where a file set it, as does

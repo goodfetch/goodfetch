@@ -19,11 +19,11 @@ use serde_json::json;
 
 use crate::audit::{AuditError, Origin};
 use crate::call_error::CallError;
+use crate::call_error::format_refusal;
 use crate::composition::{CallContext, Handler};
 use crate::engine_context::CALLER;
 use crate::host_name;
 use crate::known_certificates::{Found, KeyHash, KnownCertificatesError};
-use crate::run::format_refusal;
 
 /// The `certs.*` handlers.
 pub(crate) fn handlers() -> [Handler; 3] {

@@ -54,9 +54,10 @@ use goodfetch_engine::egress::{self, Navigator};
 use goodfetch_engine::hostile_input::check_headers;
 use goodfetch_engine::ledger::{ChargeError, Refusal as LedgerRefusal};
 use goodfetch_engine::response_limits::Limits;
-use goodfetch_engine::run::{limit_not_understood, limit_reached, settings_error};
+use goodfetch_engine::run::{limit_not_understood, limit_reached};
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::{RunSettings, SettingsError};
+use goodfetch_engine::settings_error::settings_error;
 use goodfetch_engine::{
     CallContext, CallError, Contribution, Enclose, Guard, Handler, RunOfCall,
     SessionSettingsAnswer, named,

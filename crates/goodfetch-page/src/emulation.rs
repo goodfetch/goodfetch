@@ -25,8 +25,8 @@
 #[cfg(test)]
 mod tests;
 
-use goodfetch_engine::run::settings_error;
 use goodfetch_engine::settings::{SettingsError, value_as};
+use goodfetch_engine::settings_error::settings_error;
 use goodfetch_engine::{CallContext, CallError};
 use goodfetch_protocol::catalog::Setting;
 use goodfetch_protocol::page::BROWSER_HEADLESS;

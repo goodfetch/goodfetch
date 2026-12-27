@@ -204,8 +204,8 @@ fn each_generated_refusal_of_the_run_index_gets_its_verdict(
         }
         (compatibility, Err(RunStateError::Format { found, install, .. })) => {
             let refusal = match install {
-                Some(install) => crate::run::store_refusal(&RUN_INDEX, &found, &install),
-                None => crate::run::format_refusal(&RUN_INDEX, &found, compatibility),
+                Some(install) => crate::call_error::store_refusal(&RUN_INDEX, &found, &install),
+                None => crate::call_error::format_refusal(&RUN_INDEX, &found, compatibility),
             };
             insta::assert_snapshot!(
                 format!("run-index_{found}_{}", case.lowest_minor.unwrap_or(0)),

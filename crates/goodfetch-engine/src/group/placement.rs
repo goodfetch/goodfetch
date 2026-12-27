@@ -24,7 +24,7 @@ use goodfetch_protocol::settings::{
 };
 
 use crate::call_error::CallError;
-use crate::run::format_refusal;
+use crate::call_error::format_refusal;
 
 /// Snapshot of one Group member's placement metadata held by the Lead Daemon.
 #[derive(Clone, Debug, PartialEq, Eq)]

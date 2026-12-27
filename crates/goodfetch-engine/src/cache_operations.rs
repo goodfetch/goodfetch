@@ -14,11 +14,11 @@ use goodfetch_protocol::response_cache::{
 };
 
 use crate::call_error::CallError;
+use crate::call_error::format_refusal;
 use crate::composition::{CallContext, Handler};
 use crate::engine_context::CALLER;
 use crate::host_name;
 use crate::response_cache::{Clearing, ResponseCacheError};
-use crate::run::format_refusal;
 
 /// The `cache.*` handlers.
 pub(crate) fn handlers() -> [Handler; 3] {

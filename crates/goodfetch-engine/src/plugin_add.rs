@@ -37,7 +37,7 @@ use goodfetch_protocol::plugin::approvals::{
     Approvals, Origin, PLUGIN_APPROVED, Permission, StatedPermission, stated,
 };
 use goodfetch_protocol::plugin::index::{PluginIndex, SignerIdentity};
-use goodfetch_protocol::plugin::lockfile::LockedPlugin;
+use goodfetch_protocol::plugin::lockfile::{LockedPlugin, PluginLockfile};
 use goodfetch_protocol::plugin::settings::{PLUGINS, PluginEntry};
 use goodfetch_protocol::settings::{SettingLimit, SettingsLayer};
 use goodfetch_saved_file::{os_code, reason_of};
@@ -56,11 +56,51 @@ use crate::plugin_oci::Reference;
 use crate::plugin_provenance::{self, AttestationTrustRoot, AttestationVerdict, ResolveError};
 use crate::plugin_runtime::{self, RuntimeCatalog};
 use crate::plugin_store::{Installed, PluginStore, StoreError};
-use crate::run::settings_error;
 use crate::secrets;
 use crate::settings::{Opening, Resolved, rewrite};
 use crate::settings_editor::{self, Change, SettingsEditor};
+use crate::settings_error::settings_error;
 use crate::tasks::BlockingThreads;
+
+/// Shared dependencies injected into [`add_checked`] and
+/// [`crate::plugin_update::update_checked`] for Plugin installation and update
+/// transactions (ADRs 0033 and 0059).
+pub struct InstallEnv<'a> {
+    /// Provenance policy and trust root.
+    pub provenance: &'a ProvenancePolicy<'a>,
+    /// Outbound artifact downloader.
+    pub fetching: &'a Fetching,
+    /// Blocking pool handle.
+    pub blocking: &'a BlockingThreads,
+    /// Installed Plugin store.
+    pub store: &'a PluginStore,
+    /// Project lockfile path.
+    pub lockfile: &'a Path,
+    /// Shared runtime/browser artifact cache.
+    pub cache: &'a BrowserCache,
+    /// Language runtime catalog.
+    pub catalog: &'a RuntimeCatalog,
+    /// Clock timestamp for cache and index checks.
+    pub now: jiff::Timestamp,
+}
+
+/// How [`commit_staged`] installs a staged Plugin and updates its lockfile.
+pub(crate) enum CommitMode {
+    /// Fresh install via `plugin.add`; skips rewriting the lockfile if the
+    /// digest was already pinned.
+    Add { pinned: bool },
+    /// In-place replacement via `plugin.update`.
+    Replace,
+}
+
+/// Verified metadata for committing one staged Plugin release.
+pub(crate) struct StagedCommit<'a> {
+    pub(crate) reference: &'a Reference,
+    pub(crate) name: &'a str,
+    pub(crate) digest: &'a str,
+    pub(crate) verified_signer: Option<&'a SignerIdentity>,
+    pub(crate) mode: CommitMode,
+}
 
 /// Provenance and index inputs used by `plugin.add` and `plugin.update` for look-alike
 /// name protection and provenance attestation verification (ADR 0033,
@@ -166,18 +206,17 @@ async fn add_operation(
         settings: Some(&ctx.resolved),
         trust: context.engine().plugin_attestation_trust_root(),
     };
-    let mut added = add_checked(
-        &params.reference,
-        &provenance,
-        &ctx.fetching,
-        &ctx.blocking,
-        &ctx.store,
-        &ctx.lockfile,
-        &ctx.cache,
-        &ctx.catalog,
-        ctx.now,
-    )
-    .await?;
+    let env = InstallEnv {
+        provenance: &provenance,
+        fetching: &ctx.fetching,
+        blocking: &ctx.blocking,
+        store: &ctx.store,
+        lockfile: &ctx.lockfile,
+        cache: &ctx.cache,
+        catalog: &ctx.catalog,
+        now: ctx.now,
+    };
+    let mut added = add_checked(&params.reference, &env).await?;
     if params.approve {
         added.approval = approve(&added, &context).await?;
     }
@@ -383,116 +422,161 @@ pub(crate) async fn approve_permissions(
 /// Dropping the future before the bundle's unpack leaves the store and
 /// the lockfile as they were. Past it, the Plugin may be in the store and
 /// not pinned, which a later `plugin.add` refuses with `plugin_installed`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each dependency (provenance policy, registry, runtime cache, catalog, lockfile, clock timestamp) is injected explicitly for testing (ADR 0059)"
-)]
 pub async fn add_checked(
     raw_reference: &str,
-    provenance: &ProvenancePolicy<'_>,
-    fetching: &Fetching,
-    blocking: &BlockingThreads,
-    store: &PluginStore,
-    lockfile: &Path,
-    cache: &BrowserCache,
-    catalog: &RuntimeCatalog,
-    now: jiff::Timestamp,
+    env: &InstallEnv<'_>,
 ) -> Result<PluginAdded, CallError> {
-    let resolved_ref = provenance.resolve(raw_reference)?;
+    let resolved_ref = env.provenance.resolve(raw_reference)?;
     let reference = resolved_ref.reference();
     let name = reference.plugin().to_owned();
     let digest = reference.index().to_string();
     let mut pins = {
-        let path = lockfile.to_owned();
-        blocking.run(move || plugin_lockfile::load(&path)).await?
+        let path = env.lockfile.to_owned();
+        env.blocking
+            .run(move || plugin_lockfile::load(&path))
+            .await?
     };
     let pinned_signer = match pins.locked(&name) {
         Some(locked) if locked.digest != digest => {
-            return Err(mismatch(&name, &locked.digest, &digest, lockfile));
+            return Err(mismatch(&name, &locked.digest, &digest, env.lockfile));
         }
         Some(locked) => Some(locked.signer.clone()),
         None => None,
     };
     let pinned = pinned_signer.is_some();
     if let Some(existing) = check_existing_install(
-        blocking,
-        store,
-        (&name, &digest, lockfile),
-        (pinned, pinned_signer.flatten(), provenance.index),
+        env,
+        ExistingInstallCheck {
+            name: &name,
+            digest: &digest,
+            pinned,
+            recorded_signer: pinned_signer.flatten(),
+        },
     )
     .await?
     {
         return Ok(existing);
     }
-    let (staged, verified_signer) = provenance
-        .stage_checked(reference, fetching, blocking, store)
+    let (staged, verified_signer) = env
+        .provenance
+        .stage_checked(reference, env.fetching, env.blocking, env.store)
         .await?;
+    let held = commit_staged(
+        staged,
+        StagedCommit {
+            reference,
+            name: &name,
+            digest: &digest,
+            verified_signer: verified_signer.as_ref(),
+            mode: CommitMode::Add { pinned },
+        },
+        &mut pins,
+        env,
+    )
+    .await?;
+    Ok(added(held, digest, env.lockfile, verified_signer))
+}
+
+/// Ensures any declared language runtime is cached, commits `staged` to the
+/// store (install or replace), records any verified signer identity, and
+/// updates + saves `pins` when required.
+pub(crate) async fn commit_staged(
+    staged: plugin_install::StagedPlugin,
+    commit: StagedCommit<'_>,
+    pins: &mut PluginLockfile,
+    env: &InstallEnv<'_>,
+) -> Result<Installed, CallError> {
     let runtime = staged.manifest().runtime.clone();
     let version = staged.manifest().version.clone();
     let _held_runtime = plugin_runtime::ensure_installed(
         &runtime,
-        (&name, &version),
-        store,
+        (commit.name, &version),
+        env.store,
         plugin_runtime::RuntimeTarget {
-            cache,
-            catalog,
-            now,
+            cache: env.cache,
+            catalog: env.catalog,
+            now: env.now,
         },
-        fetching,
-        blocking,
+        env.fetching,
+        env.blocking,
     )
     .await?;
-    let held = staged
-        .commit(blocking, store)
-        .await
-        .map_err(|error| refusal(error, reference, store))?;
+    let held = match commit.mode {
+        CommitMode::Add { .. } => staged.commit(env.blocking, env.store).await,
+        CommitMode::Replace => staged.commit_replace(env.blocking, env.store).await,
+    }
+    .map_err(|error| refusal(error, commit.reference, env.store))?;
     persist_verified_signer(
-        blocking,
-        store,
-        &name,
+        env.blocking,
+        env.store,
+        commit.name,
         &held.bundle,
-        verified_signer.as_ref(),
+        commit.verified_signer,
     )
     .await;
-    if !pinned {
-        pins.lock(LockedPlugin {
-            name: name.clone(),
-            version: held.manifest.version.clone(),
-            digest: digest.clone(),
-            signer: verified_signer.as_ref().map(ToString::to_string),
-            approvals: None,
-        })
-        .map_err(|found| mismatch(&name, &found.locked, &digest, lockfile))?;
-        let path = lockfile.to_owned();
-        blocking
-            .run(move || plugin_lockfile::save(&path, &pins))
+    let locked_entry = LockedPlugin {
+        name: commit.name.to_owned(),
+        version: held.manifest.version.clone(),
+        digest: commit.digest.to_owned(),
+        signer: commit.verified_signer.map(ToString::to_string),
+        approvals: None,
+    };
+    let should_save = match commit.mode {
+        CommitMode::Add { pinned: true } => false,
+        CommitMode::Add { pinned: false } => {
+            pins.lock(locked_entry).map_err(|found| {
+                mismatch(commit.name, &found.locked, commit.digest, env.lockfile)
+            })?;
+            true
+        }
+        CommitMode::Replace => {
+            pins.replace(locked_entry);
+            true
+        }
+    };
+    if should_save {
+        let path = env.lockfile.to_owned();
+        let to_save = pins.clone();
+        env.blocking
+            .run(move || plugin_lockfile::save(&path, &to_save))
             .await
-            .map_err(|error| unwritten(&error, lockfile, &name))?;
+            .map_err(|error| unwritten(&error, env.lockfile, commit.name))?;
     }
-    Ok(added(held, digest, lockfile, verified_signer))
+    Ok(held)
 }
 
-/// Checks whether `name` is already in `store`: returns `Ok(Some(_))` when
-/// pinned to the same digest, `Err(plugin_installed)` when unpinned, or
+struct ExistingInstallCheck<'a> {
+    name: &'a str,
+    digest: &'a str,
+    pinned: bool,
+    recorded_signer: Option<String>,
+}
+
+/// Checks whether `check.name` is already in `env.store`: returns `Ok(Some(_))`
+/// when pinned to the same digest, `Err(plugin_installed)` when unpinned, or
 /// `Ok(None)` when absent.
 async fn check_existing_install(
-    blocking: &BlockingThreads,
-    store: &PluginStore,
-    (name, digest, lockfile): (&str, &str, &Path),
-    (pinned, recorded_signer, index): (bool, Option<String>, Option<&PluginIndex>),
+    env: &InstallEnv<'_>,
+    check: ExistingInstallCheck<'_>,
 ) -> Result<Option<PluginAdded>, CallError> {
-    let (store, owned_name) = (store.clone(), name.to_owned());
-    match blocking.run(move || store.installed(&owned_name)).await {
-        Ok(held) if pinned => {
-            let signer = recorded_signer.and_then(|recorded| {
-                index
-                    .and_then(|idx| idx.entry(name))
+    let (store, owned_name) = (env.store.clone(), check.name.to_owned());
+    match env.blocking.run(move || store.installed(&owned_name)).await {
+        Ok(held) if check.pinned => {
+            let signer = check.recorded_signer.and_then(|recorded| {
+                env.provenance
+                    .index
+                    .and_then(|idx| idx.entry(check.name))
                     .filter(|entry| entry.signer.to_string() == recorded)
                     .map(|entry| entry.signer.clone())
             });
-            Ok(Some(added(held, digest.to_owned(), lockfile, signer)))
+            Ok(Some(added(
+                held,
+                check.digest.to_owned(),
+                env.lockfile,
+                signer,
+            )))
         }
-        Ok(held) => Err(installed(name, &held.manifest.version)),
+        Ok(held) => Err(installed(check.name, &held.manifest.version)),
         Err(StoreError::NotInstalled(_) | StoreError::Versions { versions: 0, .. }) => Ok(None),
         Err(error) => Err(CallError::protocol(
             ProtocolFailure::InternalError,

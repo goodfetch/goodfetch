@@ -17,7 +17,6 @@
 //!   Plugin index refresh.
 
 use std::collections::BTreeSet;
-use std::path::Path;
 
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::plugin::approvals::{
@@ -25,21 +24,15 @@ use goodfetch_protocol::plugin::approvals::{
     stated,
 };
 use goodfetch_protocol::plugin::index::SignerIdentity;
-use goodfetch_protocol::plugin::lockfile::{LockedPlugin, PluginLockfile};
 use goodfetch_protocol::plugin::update::{
     PLUGIN_SIGNER_CHANGED, PLUGIN_UPDATE, PermissionDiff, PluginSignerChangedDetails,
     PluginUpdateParams, PluginUpdated,
 };
 
-use crate::browser_cache::BrowserCache;
 use crate::call_error::CallError;
 use crate::composition::{CallContext, Handler};
-use crate::pinned_download::Fetching;
-use crate::plugin_add::{self, ProvenancePolicy};
-use crate::plugin_install;
+use crate::plugin_add::{self, CommitMode, InstallEnv, ProvenancePolicy, StagedCommit};
 use crate::plugin_lockfile;
-use crate::plugin_oci::Reference;
-use crate::plugin_runtime::{self, RuntimeCatalog};
 use crate::plugin_store::{Installed, PluginStore, StoreError};
 use crate::tasks::BlockingThreads;
 
@@ -75,19 +68,18 @@ async fn update_operation(
         approve: params.approve,
         approve_signer_change: params.approve_signer_change,
     };
-    let (mut updated, target_permissions) = update_checked(
-        &params.reference,
-        options,
-        &provenance,
-        &ctx.fetching,
-        &ctx.blocking,
-        &ctx.store,
-        &ctx.lockfile,
-        &ctx.cache,
-        &ctx.catalog,
-        ctx.now,
-    )
-    .await?;
+    let env = InstallEnv {
+        provenance: &provenance,
+        fetching: &ctx.fetching,
+        blocking: &ctx.blocking,
+        store: &ctx.store,
+        lockfile: &ctx.lockfile,
+        cache: &ctx.cache,
+        catalog: &ctx.catalog,
+        now: ctx.now,
+    };
+    let (mut updated, target_permissions) =
+        update_checked(&params.reference, options, &env).await?;
     if updated.applied {
         // The CLI confirms even an empty diff. Only statements in an
         // approved addition or widening can authorize a new grant.
@@ -141,38 +133,31 @@ async fn update_operation(
 /// and the Plugin replaced in the store while the lockfile still holds
 /// the old pin. Once the lockfile is renamed, the new pin may be visible
 /// even if syncing its parent folder fails.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each dependency (provenance policy, registry, runtime cache, catalog, lockfile, clock timestamp) is injected explicitly for testing (ADR 0059)"
-)]
 pub async fn update_checked(
     raw_reference: &str,
     options: UpdateOptions,
-    provenance: &ProvenancePolicy<'_>,
-    fetching: &Fetching,
-    blocking: &BlockingThreads,
-    store: &PluginStore,
-    lockfile: &Path,
-    cache: &BrowserCache,
-    catalog: &RuntimeCatalog,
-    now: jiff::Timestamp,
+    env: &InstallEnv<'_>,
 ) -> Result<(PluginUpdated, Vec<StatedPermission>), CallError> {
-    let resolved_ref = provenance.resolve(raw_reference)?;
+    let resolved_ref = env.provenance.resolve(raw_reference)?;
     let reference = resolved_ref.reference();
     let name = reference.plugin().to_owned();
     let digest = reference.index().to_string();
 
-    let installed = read_installed(store, &name, blocking).await?;
-    let path = lockfile.to_owned();
-    let pins = blocking.run(move || plugin_lockfile::load(&path)).await?;
+    let installed = read_installed(env.store, &name, env.blocking).await?;
+    let path = env.lockfile.to_owned();
+    let mut pins = env
+        .blocking
+        .run(move || plugin_lockfile::load(&path))
+        .await?;
     let previous_signer = pins.locked(&name).and_then(|locked| locked.signer.clone());
     let previous_digest = installed
         .digest
         .clone()
         .or_else(|| pins.locked(&name).map(|locked| locked.digest.clone()));
 
-    let (staged, verified_signer) = provenance
-        .stage_checked(reference, fetching, blocking, store)
+    let (staged, verified_signer) = env
+        .provenance
+        .stage_checked(reference, env.fetching, env.blocking, env.store)
         .await?;
     let rotation = previous_signer
         .as_deref()
@@ -187,40 +172,42 @@ pub async fn update_checked(
         .map(stated)
         .collect();
 
-    let (version, updated) = if options.preview {
+    let (version, applied) = if options.preview {
         drop(staged);
         (new_manifest.version, false)
     } else {
         check_update_approvals(&name, &digest, options, rotation, &diff)?;
-        let held = commit_staged_update(
+        let held = plugin_add::commit_staged(
             staged,
-            reference,
-            &name,
-            &digest,
-            verified_signer.as_ref(),
-            pins,
-            store,
-            lockfile,
-            (cache, catalog, now),
-            (fetching, blocking),
+            StagedCommit {
+                reference,
+                name: &name,
+                digest: &digest,
+                verified_signer: verified_signer.as_ref(),
+                mode: CommitMode::Replace,
+            },
+            &mut pins,
+            env,
         )
         .await?;
         (held.manifest.version, true)
     };
 
     Ok((
-        build_answer(
-            &installed,
-            &version,
+        PluginUpdated {
+            name: installed.manifest.name,
+            previous_version: installed.manifest.version,
+            version,
             previous_digest,
             digest,
-            lockfile,
+            lockfile: env.lockfile.display().to_string(),
             previous_signer,
-            verified_signer,
+            signer: verified_signer,
             signer_changed,
             diff,
-            updated,
-        ),
+            applied,
+            approval: None,
+        },
         target_permissions,
     ))
 }
@@ -241,89 +228,6 @@ fn check_update_approvals(
         return Err(permission_approval_required(name, diff));
     }
     Ok(())
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "commits runtime, store replacement and lockfile update as one step"
-)]
-async fn commit_staged_update(
-    staged: plugin_install::StagedPlugin,
-    reference: &Reference,
-    name: &str,
-    digest: &str,
-    verified_signer: Option<&SignerIdentity>,
-    mut pins: PluginLockfile,
-    store: &PluginStore,
-    lockfile: &Path,
-    (cache, catalog, now): (&BrowserCache, &RuntimeCatalog, jiff::Timestamp),
-    (fetching, blocking): (&Fetching, &BlockingThreads),
-) -> Result<Installed, CallError> {
-    let runtime = staged.manifest().runtime.clone();
-    let version = staged.manifest().version.clone();
-    let _held_runtime = plugin_runtime::ensure_installed(
-        &runtime,
-        (name, &version),
-        store,
-        plugin_runtime::RuntimeTarget {
-            cache,
-            catalog,
-            now,
-        },
-        fetching,
-        blocking,
-    )
-    .await?;
-    let held = staged
-        .commit_replace(blocking, store)
-        .await
-        .map_err(|error| plugin_add::refusal(error, reference, store))?;
-    plugin_add::persist_verified_signer(blocking, store, name, &held.bundle, verified_signer).await;
-    pins.replace(LockedPlugin {
-        name: name.to_owned(),
-        version: held.manifest.version.clone(),
-        digest: digest.to_owned(),
-        signer: verified_signer.map(ToString::to_string),
-        approvals: None,
-    });
-    let path = lockfile.to_owned();
-    blocking
-        .run(move || plugin_lockfile::save(&path, &pins))
-        .await
-        .map_err(|error| plugin_add::unwritten(&error, lockfile, name))?;
-    Ok(held)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "packs the fields of PluginUpdated from the update stages"
-)]
-fn build_answer(
-    installed: &Installed,
-    new_version: &str,
-    previous_digest: Option<String>,
-    digest: String,
-    lockfile: &Path,
-    previous_signer: Option<String>,
-    signer: Option<SignerIdentity>,
-    signer_changed: bool,
-    diff: PermissionDiff,
-    applied: bool,
-) -> PluginUpdated {
-    PluginUpdated {
-        name: installed.manifest.name.clone(),
-        previous_version: installed.manifest.version.clone(),
-        version: new_version.to_owned(),
-        previous_digest,
-        digest,
-        lockfile: lockfile.display().to_string(),
-        previous_signer,
-        signer,
-        signer_changed,
-        diff,
-        applied,
-        approval: None,
-    }
 }
 
 async fn read_installed(

@@ -124,18 +124,18 @@ async fn add_runtime_plugin(
         settings: Some(&policy),
         trust: &AttestationTrustRoot::bundled(),
     };
-    plugin_add::add_checked(
-        &reference.to_string(),
-        &provenance,
-        &registry.fetching(),
+    let fetching = registry.fetching();
+    let env = plugin_add::InstallEnv {
+        provenance: &provenance,
+        fetching: &fetching,
         blocking,
         store,
         lockfile,
-        runtime.cache,
-        runtime.catalog,
-        runtime.now,
-    )
-    .await
+        cache: runtime.cache,
+        catalog: runtime.catalog,
+        now: runtime.now,
+    };
+    plugin_add::add_checked(&reference.to_string(), &env).await
 }
 
 /// `plugin add` of a Plugin declaring a runtime downloads it by digest from

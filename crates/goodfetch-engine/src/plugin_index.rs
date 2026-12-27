@@ -331,24 +331,25 @@ pub(crate) fn effective_signer<'a>(
 
 /// Evaluates whether a Plugin (`name`, `digest`, `signer`) may start under
 /// `status`: returns its resolved [`Origin`] (`FirstParty`, `ThirdParty` or
-/// `Private`), or a protocol [`CallError`] (`plugin_revoked` when revoked,
-/// or `plugin_index_stale` when an expired index blocks third-party
-/// loading).
+/// `Private`) together with its effective [`SignerIdentity`] (from `signer` or
+/// the matching index entry), or a protocol [`CallError`] (`plugin_revoked`
+/// when revoked, or `plugin_index_stale` when an expired index blocks
+/// third-party loading).
 ///
 /// # Errors
 ///
 /// `plugin_revoked` if the Plugin's digest or signer is on the revocation
 /// list (even when the index is expired), or `plugin_index_stale` if the
 /// index is expired and the Plugin is not first-party.
-pub fn check_load(
+pub(crate) fn check_load_with_signer(
     status: &IndexStatus,
     name: &str,
     digest: Option<&str>,
     signer: Option<&SignerIdentity>,
-) -> Result<Origin, LoadRefusal> {
+) -> Result<(Origin, Option<SignerIdentity>), LoadRefusal> {
+    let resolved_signer = effective_signer(status.index(), name, digest, signer);
     if let Some(index) = status.index()
-        && let Some(revocation) =
-            index.revocation_for(digest, effective_signer(Some(index), name, digest, signer))
+        && let Some(revocation) = index.revocation_for(digest, resolved_signer)
     {
         return Err(LoadRefusal::Revoked {
             revocation: Box::new(revocation.clone()),
@@ -365,7 +366,27 @@ pub fn check_load(
             name, index,
         ))));
     }
-    Ok(origin)
+    Ok((origin, resolved_signer.cloned()))
+}
+
+/// Evaluates whether a Plugin (`name`, `digest`, `signer`) may start under
+/// `status`: returns its resolved [`Origin`] (`FirstParty`, `ThirdParty` or
+/// `Private`), or a protocol [`CallError`] (`plugin_revoked` when revoked,
+/// or `plugin_index_stale` when an expired index blocks third-party
+/// loading).
+///
+/// # Errors
+///
+/// `plugin_revoked` if the Plugin's digest or signer is on the revocation
+/// list (even when the index is expired), or `plugin_index_stale` if the
+/// index is expired and the Plugin is not first-party.
+pub fn check_load(
+    status: &IndexStatus,
+    name: &str,
+    digest: Option<&str>,
+    signer: Option<&SignerIdentity>,
+) -> Result<Origin, LoadRefusal> {
+    check_load_with_signer(status, name, digest, signer).map(|(origin, _)| origin)
 }
 
 /// Why the Plugin index refused loading a Plugin.

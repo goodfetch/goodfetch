@@ -28,9 +28,8 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use toml_edit::DocumentMut;
 
 use crate::browser_cache::{FILE, file_digest, tree_digest};
-use crate::call_error::CallError;
+use crate::call_error::{CallError, format_refusal};
 use crate::pinned_download::Digest;
-use crate::run::{format_refusal, recipe_invalid, validate_recipe_manifest};
 use crate::settings::json_of_table;
 
 /// A Recipe's package: its manifest, the files it holds and its digest.
@@ -219,7 +218,17 @@ pub fn manifest(text: &str) -> Result<RecipeManifest, CallError> {
 /// `format_version_unsupported` for a manifest of a version this engine does
 /// not read; `recipe_invalid` for any invalid field or cross-field rule.
 pub fn validate_manifest(manifest: &RecipeManifest) -> Result<(), CallError> {
-    validate_recipe_manifest(manifest)
+    match RECIPE_MANIFEST
+        .rule
+        .compatibility(RECIPE_MANIFEST.version, manifest.version)
+    {
+        Compatibility::Compatible => recipe::check(manifest).map_err(|details| invalid(&details)),
+        refused => Err(format_refusal(
+            &RECIPE_MANIFEST,
+            &manifest.version.to_string(),
+            refused,
+        )),
+    }
 }
 
 /// The files of the package whose root is `root`, in byte order.
@@ -297,6 +306,19 @@ fn package_path(relative: &Path) -> Result<String, CallError> {
             })
         })?;
     Ok(parts.join("/"))
+}
+
+/// Turns [`RecipeInvalidDetails`] into a `recipe_invalid` [`CallError`].
+pub(crate) fn recipe_invalid(details: &RecipeInvalidDetails) -> CallError {
+    let message = format!(
+        "The Recipe is not valid: `{}`: {}. Fix: {}.",
+        details.field, details.reason, details.fix
+    );
+    CallError::new(
+        &goodfetch_protocol::recipe::RECIPE_INVALID,
+        message,
+        details,
+    )
 }
 
 fn invalid(details: &RecipeInvalidDetails) -> CallError {

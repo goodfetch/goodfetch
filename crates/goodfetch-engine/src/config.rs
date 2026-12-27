@@ -42,13 +42,14 @@ use crate::call_error::CallError;
 use crate::composition::{CallContext, Handler};
 use crate::plugin_host::settings::{InvalidSettings, PluginSettings};
 use crate::plugin_store::PluginStore;
-use crate::run::{run_error, run_id, settings_error};
+use crate::run::{run_error, run_id};
 use crate::settings::{
     Opening, Policy, SettingsError, Values, beneath_connection, operator_policy, policy_version,
 };
 use crate::settings_editor::{
     self, PolicyPublicationStatus, SettingsEditor, TrackedChange, TrackedRefused,
 };
+use crate::settings_error::{run_origin, settings_error};
 
 /// The `config.*` handlers.
 pub(crate) fn handlers() -> [Handler; 4] {
@@ -115,7 +116,7 @@ async fn explain(
             origin: Some(
                 params
                     .origin
-                    .unwrap_or_else(|| crate::run::run_origin(context.surface())),
+                    .unwrap_or_else(|| run_origin(context.surface())),
             ),
             registered: context.registered_settings().clone(),
             acting_for_model: context.surface().acts_for_model(),

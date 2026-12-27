@@ -22,15 +22,15 @@ use goodfetch_protocol::catalog::Operation;
 use goodfetch_protocol::catalog::{Product, Setting, SettingScope};
 use goodfetch_protocol::checkpoint::{
     CHECKPOINT_BEHIND, CHECKPOINT_INTERVAL, CheckpointBehindDetails, FILE_WRITE_FAILED,
-    FORMAT_VERSION_UNSUPPORTED, FileWriteFailedDetails, FormatVersionUnsupportedDetails,
-    RUN_CHECKPOINT, RUN_MIGRATE, RUN_PAUSE, RUN_RESUME, RunCheckpointParams, RunMigrateParams,
-    RunResumeParams, SESSION_BOUND_TO_MACHINE, SessionBoundToMachineDetails, WriteSide,
+    FileWriteFailedDetails, RUN_CHECKPOINT, RUN_MIGRATE, RUN_PAUSE, RUN_RESUME,
+    RunCheckpointParams, RunMigrateParams, RunResumeParams, SESSION_BOUND_TO_MACHINE,
+    SessionBoundToMachineDetails, WriteSide,
 };
 use goodfetch_protocol::connection::{StoppedBy, WaitedFor};
 use goodfetch_protocol::entries::{
     STRICT_HTTP_RULE, operations_of, strict_http_browser_required_details,
 };
-use goodfetch_protocol::formats::{Compatibility, Format};
+use goodfetch_protocol::formats::Compatibility;
 use goodfetch_protocol::group::{ErasureTarget, LEAD_UNREACHABLE};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::{
@@ -66,16 +66,15 @@ use goodfetch_protocol::secrets::{
 };
 use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{
-    CAPABILITY_UNAVAILABLE, CONSENT_HANDLING, CONSENT_ON_WALL, CapabilityUnavailableDetails,
-    RunOrigin, SESSION_SOURCE, SETTING_INVALID, SETTING_LOCKED, SETTING_NOT_APPLICABLE,
-    SETTING_UNKNOWN, SettingInvalidDetails, SettingLockedDetails, SettingNotApplicableDetails,
-    SettingUnknownDetails, SettingsLayer, TIMEOUT_CLOSE, TIMEOUT_RUN,
+    CONSENT_HANDLING, CONSENT_ON_WALL, RunOrigin, SESSION_SOURCE, SETTING_NOT_APPLICABLE,
+    SettingNotApplicableDetails, SettingsLayer, TIMEOUT_CLOSE, TIMEOUT_RUN,
 };
 
-use crate::call_error::{CallError, named};
+use crate::call_error::CallError;
 use crate::composition::{CallContext, Handler};
 use crate::deadline::Deadline;
-use crate::product::{Identity, Requested};
+use crate::product::Requested;
+use crate::recipe::validate_manifest as validate_recipe_manifest;
 use crate::run_identity::RunIdentity;
 use crate::run_state::RunStateError;
 use crate::runs::{
@@ -85,8 +84,17 @@ use crate::runs::{
 };
 use crate::secrets::secret_error;
 use crate::settings::{
-    self, Opening, Resolved, RunRecipe, RunSettings, SettingsError, beneath_connection,
+    Opening, Resolved, RunRecipe, RunSettings, SettingsError, beneath_connection,
     beneath_connection_for_run, beneath_connection_for_staging, check_scope,
+};
+use crate::settings_error::run_origin;
+
+// Temporary Wave 3 re-exports for external crates outside Pack C
+// (`crates/foxhound/**`, `crates/goodfetch-collie/**`); Wave 4 updates those
+// callers and drops these.
+pub use crate::call_error::{format_refusal, store_refusal};
+pub use crate::settings_error::{
+    below_registrable, local_settings_error, settings_error, settings_error_for_recipe,
 };
 
 pub mod accounts;
@@ -134,103 +142,6 @@ pub(crate) fn handlers() -> [Handler; 16] {
 /// Checkpoint, from `checkpoint.interval`.
 pub fn checkpoint_interval(resolved: &Resolved) -> Option<std::time::Duration> {
     resolved.get(&CHECKPOINT_INTERVAL)
-}
-
-/// The refusal of a file of `format` at the version `found`, which this
-/// engine, reading `format`'s own version, makes `compatibility` of: what
-/// to upgrade, or `upgrade-files` for an older major (ADRs 0030 and 0066).
-pub fn format_refusal(format: &Format, found: &str, compatibility: Compatibility) -> CallError {
-    let supported = format.version.to_string();
-    let (message, fix) = match compatibility {
-        Compatibility::OlderMajor => (
-            format!(
-                "The file is {} {found}, of an older major than this engine's {supported}; run `upgrade-files` to upgrade it.",
-                format.name
-            ),
-            "Run `upgrade-files`, then try again.".to_owned(),
-        ),
-        Compatibility::NewerMinor | Compatibility::NewerMajor | Compatibility::Compatible => (
-            format!(
-                "The file is {} {found}, newer than this engine's {supported}; upgrade Goodfetch to read it.",
-                format.name
-            ),
-            format!(
-                "Upgrade Goodfetch to a version that reads {} {found}.",
-                format.name
-            ),
-        ),
-    };
-    CallError::new(
-        &FORMAT_VERSION_UNSUPPORTED,
-        message,
-        &FormatVersionUnsupportedDetails {
-            format: format.name.to_owned(),
-            found: found.to_owned(),
-            supported,
-            fix,
-        },
-    )
-}
-
-/// Turns [`goodfetch_protocol::recipe::RecipeInvalidDetails`] into a
-/// `recipe_invalid` [`CallError`].
-pub(crate) fn recipe_invalid(
-    details: &goodfetch_protocol::recipe::RecipeInvalidDetails,
-) -> CallError {
-    let message = format!(
-        "The Recipe is not valid: `{}`: {}. Fix: {}.",
-        details.field, details.reason, details.fix
-    );
-    CallError::new(
-        &goodfetch_protocol::recipe::RECIPE_INVALID,
-        message,
-        details,
-    )
-}
-
-/// Validates an already-deserialized
-/// [`goodfetch_protocol::recipe::RecipeManifest`] (such as one passed inline
-/// to `run.start`): checks its format version under the registry's rule for
-/// `recipe-manifest` (ADR 0030), then its name, entry, runtime, and Product
-/// invariants via [`goodfetch_protocol::recipe::check`].
-///
-/// # Errors
-///
-/// `format_version_unsupported` for a manifest of a version this engine does
-/// not read; `recipe_invalid` for any invalid field or cross-field rule.
-pub(crate) fn validate_recipe_manifest(
-    manifest: &goodfetch_protocol::recipe::RecipeManifest,
-) -> Result<(), CallError> {
-    let format = &goodfetch_protocol::formats::RECIPE_MANIFEST;
-    match format.rule.compatibility(format.version, manifest.version) {
-        Compatibility::Compatible => {
-            goodfetch_protocol::recipe::check(manifest).map_err(|details| recipe_invalid(&details))
-        }
-        refused => Err(format_refusal(
-            format,
-            &manifest.version.to_string(),
-            refused,
-        )),
-    }
-}
-
-/// The refusal of a shared store of `format` at the version `found` whose
-/// lowest minor is newer than this engine (ADR 0098): the Product version
-/// `install` and newer can use it.
-pub fn store_refusal(format: &Format, found: &str, install: &str) -> CallError {
-    CallError::new(
-        &FORMAT_VERSION_UNSUPPORTED,
-        format!(
-            "The {} ({found}) was last written by a newer engine and can be used from Goodfetch {install} on, newer than this engine; install Goodfetch {install} or newer to use it.",
-            format.name
-        ),
-        &FormatVersionUnsupportedDetails {
-            format: format.name.to_owned(),
-            found: found.to_owned(),
-            supported: format.version.to_string(),
-            fix: format!("Install Goodfetch {install} or newer, then try again."),
-        },
-    )
 }
 
 /// Reads a start's Run ID, refusing one that is not with `run_id_invalid`.
@@ -398,41 +309,6 @@ fn draining(run_id: Option<RunId>) -> CallError {
     )
 }
 
-/// The failure a call on `context`'s Connection answers with for a refused
-/// setting: the one translation of each refusal into its Error code. A
-/// setting the engine's Product lacks is worded for Goodfetch Cloud's
-/// gateway when the Connection's `hello` came from it, naming the run's
-/// Product rather than an install that would not help there (ADR 0096).
-pub fn settings_error(error: &SettingsError, context: &CallContext) -> CallError {
-    translated(error, context.identity(), context.behind_gateway())
-}
-
-/// The failure a call on `context`'s Connection answers with for a refused
-/// setting during a Recipe's run (ADR 0096): a `not_in_product` refusal whose
-/// needed Product is outside `recipe`'s declared Product names the Recipe and
-/// tells the author to name that Product in the manifest (adding the install
-/// command only on a local engine that lacks it). A Recipe that names Foxhound
-/// on a local Collie engine keeps ADR 0087's `fix`.
-pub fn settings_error_for_recipe(
-    error: &SettingsError,
-    recipe: Option<&RunRecipe>,
-    context: &CallContext,
-) -> CallError {
-    if let (SettingsError::NotInProduct { key, needs }, Some(recipe)) = (error, recipe)
-        && !recipe.product.contains(*needs)
-    {
-        let (message, details) = context.identity().not_in_product_for_recipe(
-            &recipe.name,
-            recipe.product,
-            key,
-            *needs,
-            context.behind_gateway(),
-        );
-        return CallError::new(&NOT_IN_PRODUCT, message, &details);
-    }
-    settings_error(error, context)
-}
-
 /// The run layer of a Run that `context`'s Connection starts or resumes,
 /// from `own`, the settings its call gives: refused when one sets a key
 /// the Run scope does not take, such as `timeout.run`, which only the
@@ -488,219 +364,6 @@ pub async fn open_run_settings(
     Ok(opened)
 }
 
-/// The failure a command of the executable itself answers with for a
-/// refused setting, outside any Connection: no gateway relays it, so a
-/// setting the engine's Product lacks names the install that carries it.
-pub fn local_settings_error(error: &SettingsError, identity: &Identity) -> CallError {
-    translated(error, identity, false)
-}
-
-/// `setting_invalid` for the setting `key`, set in `layer`, that lists
-/// `domain` in its `domains`, below its `registrable` domain, which the
-/// `fix` gives instead.
-pub fn below_registrable(
-    message: String,
-    (key, layer): (&str, Option<SettingsLayer>),
-    domain: &str,
-    registrable: &str,
-) -> CallError {
-    CallError::new(
-        &SETTING_INVALID,
-        message,
-        &SettingInvalidDetails {
-            key: key.to_owned(),
-            layer,
-            reason: settings::not_registrable(domain, registrable),
-            limit: None,
-            fix: Some(format!("Give `{registrable}` in `domains`")),
-        },
-    )
-}
-
-/// `capability_unavailable` for the setting `key`, set in `layer`, whose
-/// `feature` the engine does not build yet, with its default as the `fix`.
-fn unbuilt(
-    message: String,
-    (key, layer): (&str, SettingsLayer),
-    feature: &str,
-    fix: &str,
-) -> CallError {
-    CallError::new(
-        &CAPABILITY_UNAVAILABLE,
-        message,
-        &CapabilityUnavailableDetails {
-            key: key.to_owned(),
-            layer,
-            kind: feature.to_owned(),
-            fix: fix.to_owned(),
-        },
-    )
-}
-
-/// `error`'s message with the setting keys the Client set marked, which the
-/// Client reads in its own form (ADR 0099): the key refused at the Run's
-/// layer where the message first names it, and the closest one an unknown
-/// key gets. A key read from a file or the environment reads as written
-/// there, canonically, as does a key a `fix` names in a file to edit, and
-/// one the catalog lacks, as a Client may write one, as written.
-fn keys_marked(error: &SettingsError) -> String {
-    let message = error.to_string();
-    let (layer, keys) = match error {
-        SettingsError::Unknown {
-            key,
-            layer,
-            closest,
-        } => (*layer, [Some(key.as_str()), closest.as_deref()]),
-        SettingsError::Invalid { key, layer, .. }
-        | SettingsError::NotRegistrable { key, layer, .. } => (*layer, [Some(key.as_str()), None]),
-        SettingsError::NotApplicable { key, layer, .. }
-        | SettingsError::Locked { key, layer, .. }
-        | SettingsError::Unavailable { key, layer, .. } => {
-            (Some(*layer), [Some(key.as_str()), None])
-        }
-        SettingsError::NotInProduct { .. }
-        | SettingsError::HookDuplicate { .. }
-        | SettingsError::Format { .. }
-        | SettingsError::OlderMajorPolicy { .. } => (None, [None, None]),
-    };
-    if layer != Some(SettingsLayer::Run) {
-        return message;
-    }
-    keys.into_iter()
-        .flatten()
-        .filter(|key| settings::setting(key).is_some())
-        .fold(message, |message, key| {
-            message.replacen(
-                &format!("`{key}`"),
-                &format!("`{}`", named::setting(key)),
-                1,
-            )
-        })
-}
-
-/// [`settings_error`]'s translation, for the engine `identity` names,
-/// behind Goodfetch Cloud's gateway or not: the setting its message names,
-/// and the closest one an unknown key gets, in its Client's form (ADR 0099).
-pub(crate) fn translated(
-    error: &SettingsError,
-    identity: &Identity,
-    behind_gateway: bool,
-) -> CallError {
-    let message = keys_marked(error);
-    match error {
-        SettingsError::Unknown {
-            key,
-            layer,
-            closest,
-        } => CallError::new(
-            &SETTING_UNKNOWN,
-            message,
-            &SettingUnknownDetails {
-                key: key.clone(),
-                layer: *layer,
-                closest: closest.clone(),
-            },
-        ),
-        SettingsError::Invalid { key, layer, reason } => CallError::new(
-            &SETTING_INVALID,
-            message,
-            &SettingInvalidDetails {
-                key: key.clone(),
-                layer: *layer,
-                reason: reason.clone(),
-                limit: None,
-                fix: None,
-            },
-        ),
-        SettingsError::NotRegistrable {
-            key,
-            layer,
-            domain,
-            registrable,
-        } => below_registrable(message, (key, *layer), domain, registrable),
-        SettingsError::NotApplicable { key, layer, fix } => CallError::new(
-            &SETTING_NOT_APPLICABLE,
-            message,
-            &SettingNotApplicableDetails {
-                key: key.clone(),
-                layer: *layer,
-                fix: fix.clone(),
-            },
-        ),
-        SettingsError::Locked {
-            key,
-            layer,
-            limit,
-            fix,
-        } => CallError::new(
-            &SETTING_LOCKED,
-            message,
-            &SettingLockedDetails {
-                key: key.clone(),
-                layer: *layer,
-                limit: limit.clone(),
-                fix: fix.clone(),
-            },
-        ),
-        SettingsError::Unavailable {
-            key,
-            layer,
-            feature,
-            fix,
-        } => unbuilt(message, (key, *layer), feature, fix),
-        SettingsError::NotInProduct { key, needs } => {
-            let (message, details) =
-                identity.not_in_product(Requested::Name(key), *needs, behind_gateway);
-            CallError::new(&NOT_IN_PRODUCT, message, &details)
-        }
-        SettingsError::HookDuplicate { hook, stage } => CallError::new(
-            &goodfetch_protocol::hook::HOOK_DUPLICATE,
-            message,
-            &goodfetch_protocol::hook::HookDuplicateDetails {
-                hook: hook.clone(),
-                stage: stage.clone(),
-            },
-        ),
-        SettingsError::Format {
-            format,
-            found,
-            supported,
-            install,
-            ..
-        } => format_unsupported(error, message, format, found, supported, install.as_deref()),
-        SettingsError::OlderMajorPolicy { major, current, .. } => CallError::new(
-            &FORMAT_VERSION_UNSUPPORTED,
-            message,
-            &FormatVersionUnsupportedDetails {
-                format: goodfetch_protocol::formats::OPERATOR_POLICY.name.to_owned(),
-                found: major.clone(),
-                supported: current.clone(),
-                fix: "Run `upgrade-files` with this Goodfetch, then try again.".to_owned(),
-            },
-        ),
-    }
-}
-
-fn format_unsupported(
-    error: &SettingsError,
-    message: String,
-    format: &'static str,
-    found: &str,
-    supported: &str,
-    install: Option<&str>,
-) -> CallError {
-    CallError::new(
-        &FORMAT_VERSION_UNSUPPORTED,
-        message,
-        &FormatVersionUnsupportedDetails {
-            format: format.to_owned(),
-            found: found.to_owned(),
-            supported: supported.to_owned(),
-            fix: format_fix(error, install, format, found),
-        },
-    )
-}
-
 /// `setting_not_applicable` for a start or a resume that changes a key
 /// fixed for the Run's life (ADRs 0102 and 0120): only a new Run takes the
 /// value.
@@ -753,27 +416,6 @@ fn internal(message: String) -> CallError {
     CallError::protocol(
         goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
         message,
-    )
-}
-
-/// What a settings file of the `format` version `found`, which `error`
-/// refuses, asks of its user: the Product version to `install`, the upgrade
-/// of an older major's file, or a Goodfetch that reads it.
-fn format_fix(error: &SettingsError, install: Option<&str>, format: &str, found: &str) -> String {
-    match install {
-        Some(install) => format!("Install Goodfetch {install} or newer, then try again."),
-        None if error_is_older_major(error) => "Run `upgrade-files`, then try again.".to_owned(),
-        None => format!("Upgrade Goodfetch to a version that reads {format} {found}."),
-    }
-}
-
-fn error_is_older_major(error: &SettingsError) -> bool {
-    matches!(
-        error,
-        SettingsError::Format {
-            compatibility: Compatibility::OlderMajor,
-            ..
-        }
     )
 }
 
@@ -1358,24 +1000,6 @@ async fn check_run_extractor_known(
         .owner()
         .blocking(move || crate::sdk_handlers::check_extractor_known(&resolved, &handlers, &store))
         .await
-}
-
-/// Where run-layer values from `surface` come from (ADR 0083; issue 1403):
-/// an Integration reaching the HTTP listener supplies values from its form;
-/// every other surface supplies values from its `settings` option.
-pub(crate) fn run_origin(surface: goodfetch_protocol::connection::Surface) -> RunOrigin {
-    match surface {
-        goodfetch_protocol::connection::Surface::HttpListener => RunOrigin::Form,
-        goodfetch_protocol::connection::Surface::SdkTypescript
-        | goodfetch_protocol::connection::Surface::SdkPython
-        | goodfetch_protocol::connection::Surface::Rust
-        | goodfetch_protocol::connection::Surface::Cli
-        | goodfetch_protocol::connection::Surface::Mcp
-        | goodfetch_protocol::connection::Surface::Kennel
-        | goodfetch_protocol::connection::Surface::Cloud
-        | goodfetch_protocol::connection::Surface::BrowserHost
-        | goodfetch_protocol::connection::Surface::Worker => RunOrigin::Settings,
-    }
 }
 
 fn check_accept_plugin_change_surface(

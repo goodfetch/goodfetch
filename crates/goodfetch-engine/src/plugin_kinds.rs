@@ -104,6 +104,7 @@ pub mod content_type_extractor;
 pub mod extractor;
 pub mod hook;
 pub mod notification;
+pub(crate) mod prepare;
 pub mod run_plugins;
 pub mod secret;
 

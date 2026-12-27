@@ -160,7 +160,7 @@ fn test_operations() -> Contribution {
         .with_handler(Handler::new(
             &CRAWL_SETTING,
             |_: Value, context: CallContext| async move {
-                Err::<Value, CallError>(crate::run::settings_error(
+                Err::<Value, CallError>(crate::settings_error::settings_error(
                     &crate::settings::SettingsError::NotInProduct {
                         key: "crawl.max_requests".to_owned(),
                         needs: Product::Foxhound,

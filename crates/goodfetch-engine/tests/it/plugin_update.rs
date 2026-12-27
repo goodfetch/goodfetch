@@ -746,19 +746,19 @@ impl UpdateHarness {
             settings: self.policy.as_ref(),
             trust,
         };
+        let env = plugin_add::InstallEnv {
+            provenance: &prov,
+            fetching: &fetching,
+            blocking: &self.blocking,
+            store: &self.plugin_store,
+            lockfile: &self.lockfile,
+            cache: &self.cache,
+            catalog: &self.catalog,
+            now: self.now,
+        };
         let out = self
             .rt
-            .block_on(plugin_add::add_checked(
-                "kettle",
-                &prov,
-                &fetching,
-                &self.blocking,
-                &self.plugin_store,
-                &self.lockfile,
-                &self.cache,
-                &self.catalog,
-                self.now,
-            ))
+            .block_on(plugin_add::add_checked("kettle", &env))
             .unwrap();
         let _ = self.server.requests();
         out
@@ -777,20 +777,19 @@ impl UpdateHarness {
             settings: self.policy.as_ref(),
             trust,
         };
+        let env = plugin_add::InstallEnv {
+            provenance: &prov,
+            fetching: &fetching,
+            blocking: &self.blocking,
+            store: &self.plugin_store,
+            lockfile: &self.lockfile,
+            cache: &self.cache,
+            catalog: &self.catalog,
+            now: self.now,
+        };
         let out = self
             .rt
-            .block_on(plugin_update::update_checked(
-                "kettle",
-                options,
-                &prov,
-                &fetching,
-                &self.blocking,
-                &self.plugin_store,
-                &self.lockfile,
-                &self.cache,
-                &self.catalog,
-                self.now,
-            ))
+            .block_on(plugin_update::update_checked("kettle", options, &env))
             .map(|(updated, _)| updated);
         let _ = self.server.requests();
         out

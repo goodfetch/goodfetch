@@ -3216,6 +3216,7 @@ dependencies = [
  "goodfetch-sync",
  "goodfetch-test-support",
  "goodfetch-workspace-hack",
+ "hashbrown 0.17.1",
  "html5ever",
  "icu_normalizer",
  "opentelemetry",

@@ -19,11 +19,12 @@ use goodfetch_frontier::queue_position::QueuePosition;
 use goodfetch_frontier::revisit::{
     self, DUE_WINDOW_LIMIT, DueEntry, DueKey, DueWindow, RevisitRow, ScheduledRevisit,
 };
-use goodfetch_frontier::{Place, SharedBudget, hash_table_bytes};
+use goodfetch_frontier::{Place, SharedBudget};
 use rusqlite::Connection;
 
 use super::{
-    ResidentBytes, RunState, StateError, lease_heap_bytes, revisit_text_bytes, tree_bytes,
+    ResidentBytes, ResidentMap, RunState, StateError, lease_heap_bytes, revisit_text_bytes,
+    tree_bytes,
 };
 use crate::work_items::{CountedAs, Failure, Leased};
 
@@ -125,7 +126,7 @@ struct WholeRevisits {
     /// Visits, index text and per-domain trees. The sizes of the three
     /// top-level collections are available directly when reporting.
     held: u64,
-    rows: HashMap<Arc<str>, Arc<Visit>>,
+    rows: ResidentMap<Arc<str>, Arc<Visit>>,
     /// Global due index: `(next_visit_at_ms, domain_key, work_item_id)`.
     due_global: BTreeSet<DueKey>,
     /// A refill competes by lane and place, independent of the order of expiry.
@@ -137,7 +138,7 @@ impl WholeRevisits {
         Self {
             resident: ResidentBytes::new(budget),
             held: 0,
-            rows: HashMap::new(),
+            rows: ResidentMap::default(),
             due_global: BTreeSet::new(),
             by_place: BTreeMap::new(),
         }
@@ -152,7 +153,7 @@ impl WholeRevisits {
     }
 
     fn report(&mut self) {
-        let tables = hash_table_bytes::<(Arc<str>, Arc<Visit>)>(self.rows.capacity())
+        let tables = self.rows.allocation_size()
             + tree_bytes::<DueKey>(self.due_global.len())
             + tree_bytes::<(String, BTreeSet<ByPlace>)>(self.by_place.len());
         self.resident.set(self.held.saturating_add(tables as u64));

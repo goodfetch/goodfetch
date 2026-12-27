@@ -27,6 +27,7 @@ goodfetch-saved-file.workspace = true
 goodfetch-session-pool.workspace = true
 # The Sinks a crawl's Run delivers its Records to (ADR 0026).
 goodfetch-sink.workspace = true
+hashbrown.workspace = true
 html5ever.workspace = true
 icu_normalizer.workspace = true
 quick-xml.workspace = true

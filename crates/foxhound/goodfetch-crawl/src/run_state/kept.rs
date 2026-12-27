@@ -8,13 +8,14 @@
 //! keeps, which it went on keeping all along.
 
 use std::collections::{BTreeSet, HashMap};
+use std::hash::RandomState;
 
 use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::admission::Waiting;
-use goodfetch_frontier::{LANE_SOURCE, Place, SharedBudget, hash_table_bytes};
+use goodfetch_frontier::{LANE_SOURCE, Place, SharedBudget};
 use rusqlite::Connection;
 
-use super::{ResidentBytes, lease_heap_bytes, parsed_url_bytes, tree_bytes};
+use super::{ResidentBytes, ResidentMap, lease_heap_bytes, parsed_url_bytes, tree_bytes};
 use crate::work_items::{self, Again, Leased};
 
 /// A work item, as its lease reads what the crawl kept of it.
@@ -56,7 +57,7 @@ const KNOWN_SHRINK_FLOOR: usize = 256;
 /// commits were acknowledged is in a batch that commits after them, so a
 /// read that starts once more have been acknowledged sees it.
 pub(super) struct Kept {
-    known: HashMap<String, Known>,
+    known: ResidentMap<String, Known>,
     whole: Option<Whole>,
     /// Highest acknowledged commit count observed so far: any non-in-flight
     /// change answered before it is already visible to readers.
@@ -68,7 +69,7 @@ impl Kept {
     /// with them all in memory.
     pub(super) fn new(whole: Option<Whole>) -> Self {
         Self {
-            known: HashMap::new(),
+            known: ResidentMap::default(),
             whole,
             seen_commits: 0,
         }
@@ -233,7 +234,7 @@ impl Kept {
     /// uncommitted overlay `known`).
     pub(super) fn bytes(&self) -> u64 {
         let whole = self.whole.as_ref().map_or(0, Whole::bytes);
-        let known_table = hash_table_bytes::<(String, Known)>(self.known.capacity());
+        let known_table = self.known.allocation_size();
         let known_entries: usize = self
             .known
             .iter()
@@ -299,7 +300,7 @@ impl Kept {
 }
 
 type Ranked = (Place, String);
-type Queues = HashMap<String, BTreeSet<Ranked>>;
+type Queues = ResidentMap<String, BTreeSet<Ranked>>;
 
 fn place(waiting: &Waiting) -> Ranked {
     (Place::of(waiting), waiting.id.clone())
@@ -317,11 +318,9 @@ const ROW_BYTES: usize = size_of::<(String, Leased)>() + size_of::<Ranked>();
 /// Every pending work item that is not leased, as its next lease takes it,
 /// each in its domain's queue, within the Run's memory budget, which it
 /// shares with the Frontier's visits: it tells the budget the bytes it
-/// holds as they change, and none once it is dropped. Like the Frontier's
-/// ([`hash_table_bytes`]), it counts its maps by their room, not by their
-/// entries.
+/// holds as they change, and none once it is dropped.
 pub(crate) struct Whole {
-    rows: HashMap<String, Leased>,
+    rows: ResidentMap<String, Leased>,
     queues: Queues,
     /// Only Continuous crawls need a separate prefix for sources.
     sources: Option<Queues>,
@@ -358,9 +357,9 @@ impl Whole {
             return Ok(None);
         }
         let mut whole = Self {
-            rows: HashMap::with_capacity(ids.len()),
-            queues: HashMap::new(),
-            sources: continuous.then(HashMap::new),
+            rows: ResidentMap::with_capacity_and_hasher(ids.len(), RandomState::new()),
+            queues: Queues::default(),
+            sources: continuous.then(Queues::default),
             held: 0,
             resident: ResidentBytes::new(budget),
         };
@@ -440,13 +439,11 @@ impl Whole {
         self.resident.set(self.bytes());
     }
 
-    /// Count map capacity as well as text and queue trees.
+    /// Count allocated tables as well as row data and queue trees.
     fn bytes(&self) -> u64 {
-        let queue_bytes =
-            |queues: &Queues| hash_table_bytes::<(String, BTreeSet<Ranked>)>(queues.capacity());
-        let tables = hash_table_bytes::<(String, Leased)>(self.rows.capacity())
-            + queue_bytes(&self.queues)
-            + self.sources.as_ref().map_or(0, queue_bytes);
+        let tables = self.rows.allocation_size()
+            + self.queues.allocation_size()
+            + self.sources.as_ref().map_or(0, Queues::allocation_size);
         u64::try_from(self.held + tables).unwrap_or(u64::MAX)
     }
 

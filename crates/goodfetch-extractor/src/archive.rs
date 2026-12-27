@@ -657,4 +657,4 @@ pub(crate) fn archive_page_formats(
 }
 
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;

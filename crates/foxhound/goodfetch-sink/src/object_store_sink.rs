@@ -53,6 +53,8 @@ pub enum ObjectStoreError {
     NoRuntime,
 }
 
+const FENCE_NAME: &str = "_goodfetch_fence.json";
+
 #[derive(Serialize, Deserialize)]
 struct FenceRecord {
     run_epoch: u64,
@@ -175,10 +177,6 @@ impl ObjectStoreDestination {
         ))
     }
 
-    fn fence_path(&self, run: &RunCopy) -> ObjectPath {
-        self.run_prefix(run).join("_goodfetch_fence.json")
-    }
-
     async fn read_fence(
         &self,
         path: &ObjectPath,
@@ -201,23 +199,22 @@ impl ObjectStoreDestination {
 
     async fn ensure_fence(
         &mut self,
-        run: &RunCopy,
+        root: &ObjectPath,
+        run_epoch: u64,
     ) -> Result<(GuaranteeClass, Option<u64>), ObjectStoreError> {
-        let path = self.fence_path(run);
-        let payload = serde_json::to_vec(&FenceRecord {
-            run_epoch: run.run_epoch,
-        })
-        .map(PutPayload::from)
-        .map_err(|err| ObjectStoreError::FenceJson(err.to_string()))?;
+        let path = root.clone().join(FENCE_NAME);
+        let payload = serde_json::to_vec(&FenceRecord { run_epoch })
+            .map(PutPayload::from)
+            .map_err(|err| ObjectStoreError::FenceJson(err.to_string()))?;
 
         for _ in 0..3 {
             let mode = match self.read_fence(&path).await? {
-                Some((epoch, _)) if epoch > run.run_epoch => {
+                Some((epoch, _)) if epoch > run_epoch => {
                     self.fence_supported = Some(true);
                     return Ok((GuaranteeClass::Fenced, Some(epoch)));
                 }
                 Some((epoch, version)) => {
-                    if epoch == run.run_epoch
+                    if epoch == run_epoch
                         && let Some(supported) = self.fence_supported
                     {
                         let class = if supported {
@@ -256,7 +253,7 @@ impl ObjectStoreDestination {
         }
 
         if let Some((epoch, _)) = self.read_fence(&path).await?
-            && epoch > run.run_epoch
+            && epoch > run_epoch
         {
             self.fence_supported = Some(true);
             return Ok((GuaranteeClass::Fenced, Some(epoch)));
@@ -270,7 +267,7 @@ impl ObjectStoreDestination {
         if self.fence_supported != Some(true) {
             return Ok(None);
         }
-        let path = self.fence_path(run);
+        let path = self.run_prefix(run).join(FENCE_NAME);
         if let Some((epoch, _)) = self.read_fence(&path).await?
             && epoch > run.run_epoch
         {
@@ -285,13 +282,13 @@ impl FileDestination for ObjectStoreDestination {
 
     fn probe(&mut self, run: &RunCopy) -> Result<FileProbe, Self::Error> {
         crate::contract::block_on_current(ObjectStoreError::NoRuntime, async {
-            let (class, superseded_by) = self.ensure_fence(run).await?;
+            let root = self.run_prefix(run);
+            let (class, superseded_by) = self.ensure_fence(&root, run.run_epoch).await?;
             let mut probe = FileProbe::new(class, superseded_by);
             if superseded_by.is_none() {
-                let list_prefix = self.run_prefix(run);
-                let mut stream = self.store.list(Some(&list_prefix));
+                let mut stream = self.store.list(Some(&root));
                 while let Some(meta) = stream.try_next().await? {
-                    probe.observe_key(&self.prefix, run, &self.sink_name, meta.location.as_ref());
+                    probe.observe_key(root.as_ref(), run.run_epoch, meta.location.as_ref());
                 }
             }
             Ok(probe)
@@ -470,22 +467,101 @@ fn map_object_store_error(error: &object_store::Error) -> Failure {
 
 #[cfg(test)]
 mod tests {
+    use goodfetch_engine::clock::Clock;
     use object_store::memory::InMemory;
 
     use super::*;
+    use crate::{Batch, Delivered, FilesConfig, FilesError, FilesSink, Primitives};
 
-    #[test]
-    fn a_reopened_store_recovers_each_dataset_and_fences_the_previous_copy() {
-        let runtime = goodfetch_runtime::current_thread().build().unwrap();
-        let _entered = runtime.enter();
+    fn store_with_part(prefix: &str, key: &str) -> (RunCopy, ObjectStoreDestination) {
         let run = RunCopy {
             run_id: "run".to_owned(),
             run_epoch: 2,
         };
-        let mut first = ObjectStoreDestination::from_store(Arc::new(InMemory::new()), "sink", "p");
-        assert_eq!(first.probe(&run).unwrap().class, GuaranteeClass::Fenced);
+        let mut store =
+            ObjectStoreDestination::from_store(Arc::new(InMemory::new()), "sink", prefix);
+        assert_eq!(
+            store.put_part(key, b"part".to_vec(), &run).unwrap(),
+            PutOutcome::Written
+        );
+        (run, store)
+    }
+
+    #[test]
+    fn a_probe_recovers_parts_under_an_encoded_object_store_prefix() {
+        let runtime = goodfetch_runtime::current_thread().build().unwrap();
+        let _entered = runtime.enter();
+        let (run, mut store) =
+            store_with_part("100%", "100%/run/sink/a/epoch-2/part-00003-id-r11-16.jsonl");
+
+        let recovered = store.probe(&run).unwrap();
+
+        assert_eq!(recovered.delivered, BTreeMap::from([("a".to_owned(), 16)]));
+        assert_eq!(recovered.next_parts, BTreeMap::from([("a".to_owned(), 4)]));
+    }
+
+    #[test]
+    fn a_part_without_a_successor_advances_neither_recovery_position() {
+        let runtime = goodfetch_runtime::current_thread().build().unwrap();
+        let _entered = runtime.enter();
+        let (run, mut store) = store_with_part(
+            "p",
+            "p/run/sink/a/epoch-2/part-18446744073709551615-id-r1-4.jsonl",
+        );
+
+        let recovered = store.probe(&run).unwrap();
+
+        assert!(recovered.delivered.is_empty());
+        assert!(recovered.next_parts.is_empty());
+    }
+
+    #[test]
+    fn exhausted_part_numbers_fail_before_publishing_or_acknowledging_a_record() {
+        let runtime = goodfetch_runtime::current_thread().build().unwrap();
+        let _entered = runtime.enter();
+        let key = "p/run/sink/a/epoch-2/part-18446744073709551614-id-r1-4.jsonl";
+        let (run, store) = store_with_part("p", key);
+        let config = FilesConfig {
+            max_records: 1,
+            ..FilesConfig::default()
+        };
+        let mut sink = FilesSink::new("sink", "p", config, Clock::system(), store);
+        assert_eq!(sink.probe(&run).unwrap().delivered["a"], 4);
+        let record = Delivered::new(
+            &run.run_id,
+            "sink",
+            "a",
+            5,
+            std::time::UNIX_EPOCH,
+            serde_json::json!({"n": 5}),
+        );
+        let batch = Batch {
+            run,
+            dataset: "a".to_owned(),
+            declared_schema: None,
+            records: Arc::from([record]),
+        };
+
+        let error = sink.write(&batch).unwrap_err();
+
+        assert!(matches!(error, FilesError::PartNumberExhausted));
+        assert_eq!(sink.map_failure(error).kind(), FailureKind::Permanent);
+        assert_eq!(sink.unacknowledged_from("a"), Some(5));
+        assert_eq!(sink.published_records(), Some(0));
+        let prefix = ObjectPath::from("p/run/sink/a");
+        let parts = sink.destination().store().list(Some(&prefix));
+        let parts = runtime.block_on(parts.try_collect::<Vec<_>>()).unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].location.as_ref(), key);
+    }
+
+    #[test]
+    fn a_reopened_store_recovers_each_dataset_for_the_requested_epoch() {
+        let runtime = goodfetch_runtime::current_thread().build().unwrap();
+        let _entered = runtime.enter();
+        let (run, mut first) =
+            store_with_part("p", "p/run/sink/a/epoch-2/part-00003-id-r11-16.jsonl");
         for key in [
-            "p/run/sink/a/epoch-2/part-00003-id-r11-16.jsonl",
             "p/run/sink/a/epoch-2/part-00002-id-r6-10.jsonl",
             "p/run/sink/b/epoch-2/part-00001-id-r1-4.jsonl",
             "p/run/sink/b/epoch-1/part-00005-id-r40-50.jsonl",
@@ -498,6 +574,7 @@ mod tests {
 
         let mut reopened = ObjectStoreDestination::from_store(first.store(), "sink", "p");
         let recovered = reopened.probe(&run).unwrap();
+        assert_eq!(recovered.class, GuaranteeClass::Fenced);
         assert_eq!(
             recovered.delivered,
             BTreeMap::from([("a".to_owned(), 16), ("b".to_owned(), 4)])
@@ -506,17 +583,61 @@ mod tests {
             recovered.next_parts,
             BTreeMap::from([("a".to_owned(), 4), ("b".to_owned(), 2)])
         );
+    }
 
+    fn fenced_store() -> (RunCopy, ObjectStoreDestination) {
+        let (run, mut first) =
+            store_with_part("p", "p/run/sink/a/epoch-2/part-00003-id-r11-16.jsonl");
+        assert_eq!(first.probe(&run).unwrap().class, GuaranteeClass::Fenced);
+        (run, first)
+    }
+
+    #[test]
+    fn advancing_the_epoch_starts_without_delivered_records() {
+        let runtime = goodfetch_runtime::current_thread().build().unwrap();
+        let _entered = runtime.enter();
+        let (mut run, mut store) = fenced_store();
+        run.run_epoch = 3;
+
+        let newer = store.probe(&run).unwrap();
+
+        assert!(newer.delivered.is_empty() && newer.next_parts.is_empty());
+    }
+
+    fn superseded_store() -> (RunCopy, ObjectStoreDestination) {
+        let (run, first) = fenced_store();
+        let mut reopened = ObjectStoreDestination::from_store(first.store(), "sink", "p");
         let newer = RunCopy {
             run_epoch: 3,
             ..run.clone()
         };
-        assert!(reopened.probe(&newer).unwrap().delivered.is_empty());
-        assert_eq!(
-            first.put_part("late", Vec::new(), &run).unwrap(),
-            PutOutcome::Superseded { run_epoch: 3 }
-        );
+        reopened.probe(&newer).unwrap();
+        (run, first)
+    }
+
+    #[test]
+    fn a_superseded_copy_cannot_publish_a_part() {
+        let runtime = goodfetch_runtime::current_thread().build().unwrap();
+        let _entered = runtime.enter();
+        let (run, mut first) = superseded_store();
+
+        let outcome = first.put_part("late", Vec::new(), &run).unwrap();
+
+        assert_eq!(outcome, PutOutcome::Superseded { run_epoch: 3 });
+        assert!(matches!(
+            runtime.block_on(first.store().head(&ObjectPath::from("late"))),
+            Err(object_store::Error::NotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn a_superseded_copy_reports_the_new_epoch_without_recovery_positions() {
+        let runtime = goodfetch_runtime::current_thread().build().unwrap();
+        let _entered = runtime.enter();
+        let (run, mut first) = superseded_store();
+
         let stale = first.probe(&run).unwrap();
+
         assert_eq!(stale.superseded_by, Some(3));
         assert!(stale.delivered.is_empty() && stale.next_parts.is_empty());
     }

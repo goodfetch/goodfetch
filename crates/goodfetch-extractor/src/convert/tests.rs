@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
-use std::io::{Cursor, Write as _};
 
+use data_encoding::BASE64;
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::convert::{
     ConvertEncodingSource, ConvertFormats, ConvertInvalidReason, ConvertUnsupportedReason,
@@ -8,14 +8,13 @@ use goodfetch_protocol::convert::{
 };
 use goodfetch_protocol::page::{Asked, FormatsRequest, HtmlKind, MarkdownFormat};
 use serde_json::json;
-use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipWriter};
 
 use super::{
     ConvertError, ConvertInput, DocumentParseOptions, classify_convert_content_type, convert_bytes,
     document_page_formats, is_builtin_document_content_type, parse_document,
     validate_document_page_formats,
 };
+use crate::test_fixtures::{build_zip, mobipocket_header};
 
 fn default_input<'a>(bytes: &'a [u8], fields: &'a BTreeMap<String, String>) -> ConvertInput<'a> {
     ConvertInput {
@@ -304,94 +303,51 @@ fn minimal_pdf(text: &str) -> Vec<u8> {
     out
 }
 
-fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
-    let mut cursor = Cursor::new(Vec::new());
-    {
-        let mut writer = ZipWriter::new(&mut cursor);
-        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-        for (name, data) in entries {
-            writer.start_file(*name, opts).expect("start zip file");
-            writer.write_all(data).expect("write zip data");
-        }
-        writer.finish().expect("finish zip");
-    }
-    cursor.into_inner()
+#[rstest::rstest]
+#[case::html("text/html", false)]
+#[case::xhtml("application/xhtml+xml", false)]
+#[case::image("image/png", false)]
+#[case::binary("application/octet-stream", false)]
+#[case::mobi("application/x-mobipocket-ebook", false)]
+#[case::pdf("application/pdf", true)]
+#[case::docx(
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    true
+)]
+#[case::rtf("application/rtf", true)]
+#[case::xlsx(
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    true
+)]
+#[case::csv("text/csv", true)]
+#[case::rss("application/rss+xml", true)]
+#[case::zip("application/zip", true)]
+#[case::email("message/rfc822", true)]
+#[case::epub("application/epub+zip", true)]
+#[case::fictionbook("application/x-fictionbook+xml", true)]
+#[case::markdown("text/markdown", true)]
+#[case::rust("text/x-rust", true)]
+fn unified_classifier_and_builtin_document_registry_cover_all_families(
+    #[case] essence: &str,
+    #[case] supported: bool,
+) {
+    assert_eq!(is_builtin_document_content_type(essence), supported);
 }
 
-fn encode_base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = *chunk.get(1).unwrap_or(&0);
-        let b2 = *chunk.get(2).unwrap_or(&0);
-        out.push(TABLE[(b0 >> 2) as usize] as char);
-        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(b2 & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-#[test]
-fn unified_classifier_and_builtin_document_registry_cover_all_families() {
-    assert!(!is_builtin_document_content_type("text/html"));
-    assert!(!is_builtin_document_content_type("application/xhtml+xml"));
-    assert!(!is_builtin_document_content_type("image/png"));
-    assert!(!is_builtin_document_content_type(
-        "application/octet-stream"
-    ));
-    assert!(!is_builtin_document_content_type(
-        "application/x-mobipocket-ebook"
-    ));
-
-    for ct in [
-        "application/pdf",
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "application/rtf",
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "text/csv",
-        "application/rss+xml",
-        "application/zip",
-        "message/rfc822",
-        "application/epub+zip",
-        "application/x-fictionbook+xml",
-        "text/markdown",
-        "text/x-rust",
-    ] {
-        assert!(
-            is_builtin_document_content_type(ct),
-            "expected built-in document support for `{ct}`"
-        );
-    }
-
+#[rstest::rstest]
+#[case::rtf(br"{\rtf1\ansi Hello}", None, "application/rtf")]
+#[case::csv(b"a,b\n1,2\n", Some("data.csv"), "text/csv")]
+#[case::markdown(b"# Title\nBody\n", Some("README.md"), "text/markdown")]
+#[case::rust(b"fn main() {}\n", Some("main.rs"), "text/x-rust")]
+#[case::fictionbook(b"<FictionBook></FictionBook>", None, "application/x-fictionbook+xml")]
+fn untyped_documents_are_identified_by_bytes_and_filename(
+    #[case] bytes: &[u8],
+    #[case] filename: Option<&str>,
+    #[case] expected: &str,
+) {
     assert_eq!(
-        classify_convert_content_type(None, b"{\\rtf1\\ansi Hello}", None).0,
-        "application/rtf"
-    );
-    assert_eq!(
-        classify_convert_content_type(None, b"a,b\n1,2\n", Some("data.csv")).0,
-        "text/csv"
-    );
-    assert_eq!(
-        classify_convert_content_type(None, b"# Title\nBody\n", Some("README.md")).0,
-        "text/markdown"
-    );
-    assert_eq!(
-        classify_convert_content_type(None, b"fn main() {}\n", Some("main.rs")).0,
-        "text/x-rust"
-    );
-    assert_eq!(
-        classify_convert_content_type(None, b"<FictionBook></FictionBook>", None).0,
-        "application/x-fictionbook+xml"
+        classify_convert_content_type(None, bytes, filename).0,
+        expected
     );
 }
 
@@ -455,7 +411,7 @@ fn convert_bytes_dispatches_all_five_new_families_with_single_document_parse() {
     assert_eq!(work.read(Row::PageParses), 0);
 
     // 2. Spreadsheet (#4855): XLSX
-    let xlsx_bytes = make_zip(&[
+    let xlsx_bytes = build_zip(&[
         (
             "xl/workbook.xml",
             br#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Q1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
@@ -570,7 +526,7 @@ fn archive_and_mail_recursive_dispatch_handles_pdfs_refusals_and_overlimit_nesti
     });
 
     // 1. Archive with 2 admitted nested PDFs, 1 nested HTML page, + 1 refused path-traversal entry.
-    let zip_bytes = make_zip(&[
+    let zip_bytes = build_zip(&[
         ("docs/alpha.pdf", &pdf_a),
         ("../escape.pdf", b"blocked"),
         (
@@ -622,9 +578,9 @@ fn archive_and_mail_recursive_dispatch_handles_pdfs_refusals_and_overlimit_nesti
          Content-Transfer-Encoding: base64\r\n\r\n\
          {}\r\n\
          --BOUND--\r\n",
-        encode_base64(&pdf_a),
-        encode_base64(b"blocked"),
-        encode_base64(&pdf_b),
+        BASE64.encode(&pdf_a),
+        BASE64.encode(b"blocked"),
+        BASE64.encode(&pdf_b),
     );
     let eml_work = CountedWork::default();
     let mut eml_in = default_input(eml.as_bytes(), &fields);
@@ -646,9 +602,9 @@ fn archive_and_mail_recursive_dispatch_handles_pdfs_refusals_and_overlimit_nesti
     assert_eq!(eml_work.read(Row::PageParses), 0);
 
     // 3. Nested over-limit archive (9 nested ZIP levels > DEFAULT_MAX_DEPTH=8) fails closed.
-    let mut nested = make_zip(&[("leaf.txt", b"too deep")]);
+    let mut nested = build_zip(&[("leaf.txt", b"too deep")]);
     for level in 0..8 {
-        nested = make_zip(&[(&format!("layer_{level}.zip"), &nested)]);
+        nested = build_zip(&[(&format!("layer_{level}.zip"), &nested)]);
     }
     let deep_work = CountedWork::default();
     let mut deep_in = default_input(&nested, &fields);
@@ -667,9 +623,7 @@ fn unsupported_encrypted_and_malformed_inputs_fail_closed() {
     let fields = BTreeMap::new();
     let work = CountedWork::default();
 
-    // Unsupported e-book (.mobi) fails closed with UnsupportedContentType.
-    let mut mobi_bytes = vec![0u8; 72];
-    mobi_bytes[60..68].copy_from_slice(b"BOOKMOBI");
+    let mobi_bytes = mobipocket_header();
     let mut mobi_in = default_input(&mobi_bytes, &fields);
     mobi_in.filename = Some("book.mobi");
     assert!(matches!(
@@ -692,7 +646,7 @@ fn unsupported_encrypted_and_malformed_inputs_fail_closed() {
     ));
 
     // Encrypted EPUB fails closed with UnreadableDocument.
-    let encrypted_epub = make_zip(&[
+    let encrypted_epub = build_zip(&[
         ("mimetype", b"application/epub+zip"),
         (
             "META-INF/encryption.xml",

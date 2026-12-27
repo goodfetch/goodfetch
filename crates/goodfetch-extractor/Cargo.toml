@@ -49,6 +49,7 @@ goodfetch-sync.workspace = true
 goodfetch-workspace-hack.workspace = true
 
 [dev-dependencies]
+data-encoding.workspace = true
 goodfetch-test-support.workspace = true
 gungraun.workspace = true
 mimalloc.workspace = true

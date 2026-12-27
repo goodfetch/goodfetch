@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::io::{Cursor, Write};
 
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::convert::{
@@ -10,13 +9,11 @@ use goodfetch_protocol::page::{
     Asked, FormatsRequest, HtmlFormat, HtmlKind, HtmlOptions, MarkdownFormat,
 };
 use zip::CompressionMethod;
-use zip::ZipWriter;
-use zip::write::SimpleFileOptions;
 
 use super::*;
 use crate::bounded_io::ExpansionLimits;
-
-const SUPPORTED_EBOOK_EXTENSIONS: &[&str] = &[".epub", ".fb2"];
+use crate::test_fixtures::{mobipocket_header, zip_with_compression};
+use crate::{classify_convert_content_type, is_builtin_document_content_type};
 
 fn parse_ebook_document(
     bytes: &[u8],
@@ -44,20 +41,6 @@ fn parse_fb2_document(
     parse_ebook_document(bytes, FB2_CONTENT_TYPE, limits, work)
 }
 
-fn build_zip(entries: &[(&str, &[u8], CompressionMethod)]) -> Vec<u8> {
-    let mut buf = Cursor::new(Vec::new());
-    {
-        let mut writer = ZipWriter::new(&mut buf);
-        for (name, data, method) in entries {
-            let options = SimpleFileOptions::default().compression_method(*method);
-            writer.start_file(*name, options).expect("start zip entry");
-            writer.write_all(data).expect("write zip entry");
-        }
-        writer.finish().expect("finish zip");
-    }
-    buf.into_inner()
-}
-
 fn container_xml(opf_path: &str) -> Vec<u8> {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -70,47 +53,41 @@ fn container_xml(opf_path: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-#[test]
-fn declared_ebook_types_and_sniffing_cover_supported_and_unsupported() {
-    assert!(is_supported_ebook_content_type(EPUB_CONTENT_TYPE));
-    assert!(is_supported_ebook_content_type(FB2_CONTENT_TYPE));
-    assert!(!is_supported_ebook_content_type(
-        "application/x-mobipocket-ebook"
-    ));
-    assert!(is_unsupported_ebook_content_type(
-        "application/x-mobipocket-ebook"
-    ));
-    assert!(is_unsupported_ebook_content_type(
-        "application/vnd.amazon.mobi8-ebook"
-    ));
-    assert!(SUPPORTED_EBOOK_EXTENSIONS.contains(&".epub"));
-    assert!(UNSUPPORTED_EBOOK_EXTENSIONS.contains(&".mobi"));
-    assert!(UNSUPPORTED_EBOOK_EXTENSIONS.contains(&".azw3"));
+#[rstest::rstest]
+#[case::epub_mimetype(
+    &zip_with_compression(&[("mimetype", b"application/epub+zip", CompressionMethod::Stored)]),
+    None,
+    "application/epub+zip",
+    true
+)]
+#[case::epub_extension(b"PK\x03\x04", Some("book.epub"), "application/epub+zip", true)]
+#[case::fictionbook_xml(
+    b"<FictionBook><body/></FictionBook>",
+    None,
+    "application/x-fictionbook+xml",
+    true
+)]
+#[case::fictionbook_extension(b"<?xml?>", Some("book.fb2"), "application/x-fictionbook+xml", true)]
+#[case::mobipocket_signature(&mobipocket_header(), None, "application/x-mobipocket-ebook", false)]
+#[case::mobi_extension(b"opaque", Some("book.mobi"), "application/x-mobipocket-ebook", false)]
+#[case::azw3_extension(
+    b"opaque",
+    Some("book.azw3"),
+    "application/vnd.amazon.mobi8-ebook",
+    false
+)]
+fn declared_ebook_types_and_sniffing_cover_supported_and_unsupported(
+    #[case] bytes: &[u8],
+    #[case] filename: Option<&str>,
+    #[case] expected: &str,
+    #[case] supported: bool,
+) {
+    let (essence, _) = classify_convert_content_type(None, bytes, filename);
 
-    let epub_bytes = build_zip(&[(
-        "mimetype",
-        EPUB_CONTENT_TYPE.as_bytes(),
-        CompressionMethod::Stored,
-    )]);
-    assert_eq!(
-        sniff_ebook_content_type(&epub_bytes, None),
-        Some(EPUB_CONTENT_TYPE)
-    );
-    assert_eq!(
-        sniff_ebook_content_type(b"<FictionBook><body/></FictionBook>", None),
-        Some(FB2_CONTENT_TYPE)
-    );
-
-    let mut mobi = vec![0_u8; 80];
-    mobi[60..68].copy_from_slice(b"BOOKMOBI");
-    assert_eq!(
-        sniff_ebook_content_type(&mobi, Some("novel.mobi")),
-        Some("application/x-mobipocket-ebook")
-    );
-    assert_eq!(
-        sniff_ebook_content_type(b"opaque", Some("book.azw3")),
-        Some("application/vnd.amazon.mobi8-ebook")
-    );
+    assert_eq!(essence, expected);
+    assert_eq!(is_builtin_document_content_type(&essence), supported);
+    assert_eq!(is_supported_ebook_content_type(&essence), supported);
+    assert_eq!(is_unsupported_ebook_content_type(&essence), !supported);
 }
 
 #[test]
@@ -165,7 +142,7 @@ fn epub3_multi_chapter_strict_spine_order_headings_code_and_sanitization() {
 </html>"#;
 
     // Deliberately store ZIP entries out of spine order (`ch3`, `ch1`, `ch2`).
-    let bytes = build_zip(&[
+    let bytes = zip_with_compression(&[
         (
             "mimetype",
             EPUB_CONTENT_TYPE.as_bytes(),
@@ -343,7 +320,7 @@ fn epub2_parses_metadata_and_percent_encoded_href() {
     let ch1 = r#"<?xml version="1.0" encoding="UTF-8"?>
 <html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Intro</h1><p>Hello &amp; welcome.</p></body></html>"#;
 
-    let bytes = build_zip(&[
+    let bytes = zip_with_compression(&[
         (
             "META-INF/container.xml",
             &container_xml("content.opf"),
@@ -386,7 +363,7 @@ fn epub_missing_manifest_item_and_missing_member_preserve_positions_and_record_o
   </spine>
 </package>"#;
 
-    let bytes = build_zip(&[
+    let bytes = zip_with_compression(&[
         (
             "META-INF/container.xml",
             &container_xml("content.opf"),
@@ -434,7 +411,7 @@ fn epub_missing_manifest_item_and_missing_member_preserve_positions_and_record_o
 fn epub_refuses_drm_and_encrypted_packages() {
     let opf = r#"<package version="3.0"><metadata/><manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#;
 
-    let encrypted = build_zip(&[
+    let encrypted = zip_with_compression(&[
         (
             "META-INF/container.xml",
             &container_xml("content.opf"),
@@ -463,7 +440,7 @@ fn epub_refuses_drm_and_encrypted_packages() {
         }
     ));
 
-    let drm = build_zip(&[
+    let drm = zip_with_compression(&[
         (
             "META-INF/container.xml",
             &container_xml("content.opf"),
@@ -497,7 +474,7 @@ fn epub_rejects_path_traversal_and_external_references_in_container_and_opf() {
     let work = CountedWork::default();
 
     // 1. Traversal in container.xml full-path.
-    let bad_container = build_zip(&[(
+    let bad_container = zip_with_compression(&[(
         "META-INF/container.xml",
         &container_xml("../outside.opf"),
         CompressionMethod::Deflated,
@@ -522,7 +499,7 @@ fn epub_rejects_path_traversal_and_external_references_in_container_and_opf() {
         let opf = format!(
             r#"<package version="3.0"><metadata/><manifest><item id="c" href="{malicious_href}" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#
         );
-        let bytes = build_zip(&[
+        let bytes = zip_with_compression(&[
             (
                 "META-INF/container.xml",
                 &container_xml("OEBPS/content.opf"),
@@ -546,7 +523,7 @@ fn epub_rejects_path_traversal_and_external_references_in_container_and_opf() {
     }
 
     // 3. Traversal entry directly in ZIP central directory.
-    let zip_slip = build_zip(&[
+    let zip_slip = zip_with_compression(&[
         (
             "META-INF/container.xml",
             &container_xml("content.opf"),
@@ -572,7 +549,7 @@ fn epub_rejects_xxe_dtd_in_container_opf_and_chapter() {
     let work = CountedWork::default();
 
     // XXE in container.xml
-    let xxe_container = build_zip(&[(
+    let xxe_container = zip_with_compression(&[(
         "META-INF/container.xml",
         br#"<?xml version="1.0"?><!DOCTYPE container SYSTEM "http://evil.test/xxe.dtd"><container/>"#,
         CompressionMethod::Deflated,
@@ -586,7 +563,7 @@ fn epub_rejects_xxe_dtd_in_container_opf_and_chapter() {
     ));
 
     // XXE in OPF
-    let xxe_opf = build_zip(&[
+    let xxe_opf = zip_with_compression(&[
         ("META-INF/container.xml", &container_xml("content.opf"), CompressionMethod::Deflated),
         (
             "content.opf",
@@ -604,7 +581,7 @@ fn epub_rejects_xxe_dtd_in_container_opf_and_chapter() {
 
     // XXE in XHTML chapter
     let opf = r#"<package version="3.0"><metadata/><manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c"/></spine></package>"#;
-    let xxe_chapter = build_zip(&[
+    let xxe_chapter = zip_with_compression(&[
         ("META-INF/container.xml", &container_xml("content.opf"), CompressionMethod::Deflated),
         ("content.opf", opf.as_bytes(), CompressionMethod::Deflated),
         (
@@ -631,7 +608,7 @@ fn epub_enforces_single_shared_expansion_budget_against_zip_bomb() {
 
     // Highly compressible chapters that explode far beyond a tight ratio/total cap.
     let big_body = format!("<html><body><p>{}</p></body></html>", "A".repeat(40_000));
-    let bytes = build_zip(&[
+    let bytes = zip_with_compression(&[
         (
             "META-INF/container.xml",
             &container_xml("content.opf"),
@@ -659,31 +636,19 @@ fn epub_enforces_single_shared_expansion_budget_against_zip_bomb() {
     ));
 }
 
-#[test]
-fn unsupported_ebook_formats_are_refused_explicitly() {
+#[rstest::rstest]
+#[case::mobi("application/x-mobipocket-ebook", b"fake-mobi")]
+#[case::azw3("application/vnd.amazon.mobi8-ebook", b"fake-mobi")]
+#[case::azw("application/vnd.amazon.ebook", b"fake-mobi")]
+#[case::mislabeled_epub("application/epub+zip", &mobipocket_header())]
+fn unsupported_ebook_formats_are_refused_explicitly(
+    #[case] content_type: &str,
+    #[case] bytes: &[u8],
+) {
     let work = CountedWork::default();
-    for unsupported in [
-        "application/x-mobipocket-ebook",
-        "application/vnd.amazon.mobi8-ebook",
-        "application/vnd.amazon.ebook",
-    ] {
-        let err =
-            parse_ebook_document(b"fake-mobi", unsupported, ExpansionLimits::default(), &work)
-                .expect_err(unsupported);
-        assert!(matches!(
-            err,
-            ConvertError::Unsupported {
-                reason: ConvertUnsupportedReason::UnsupportedContentType,
-                ..
-            }
-        ));
-    }
+    let err = parse_ebook_document(bytes, content_type, ExpansionLimits::default(), &work)
+        .expect_err("unsupported e-book");
 
-    // Even if mislabeled as EPUB, Mobipocket magic is refused explicitly.
-    let mut mobi = vec![0_u8; 80];
-    mobi[60..68].copy_from_slice(b"BOOKMOBI");
-    let err = parse_ebook_document(&mobi, EPUB_CONTENT_TYPE, ExpansionLimits::default(), &work)
-        .expect_err("mislabeled mobi refused");
     assert!(matches!(
         err,
         ConvertError::Unsupported {
@@ -691,6 +656,7 @@ fn unsupported_ebook_formats_are_refused_explicitly() {
             ..
         }
     ));
+    assert_eq!(work.read(Row::PageDocumentParses), 0);
 }
 
 #[test]
@@ -791,7 +757,7 @@ fn fb2_and_opf_decode_xml_entities_cdata_multi_title_and_html5_void_tags() {
     );
     let d = CompressionMethod::Deflated;
     let cxml = container_xml("content.opf");
-    let epub = build_zip(&[
+    let epub = zip_with_compression(&[
         ("META-INF/container.xml", &cxml, d),
         ("content.opf", opf.as_bytes(), d),
         ("c1.html", html_ch.as_bytes(), d),

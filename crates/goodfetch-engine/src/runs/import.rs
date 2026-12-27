@@ -32,13 +32,12 @@ pub fn fuzz_run_state_import(data: &[u8]) {
     let Ok(reader) = checkpoint::open_checkpoint(&imported) else {
         return;
     };
-    let held = checkpoint::read(&reader, &imported);
-    drop(reader);
-    if held.is_err() {
+    let Ok(held) = checkpoint::read(&reader, &imported) else {
         return;
-    }
+    };
+    drop(reader);
     let run_file = folder.path().join("run").join(RUN_FILE);
-    if checkpoint::install(&imported, &run_file, None).is_err() {
+    if checkpoint::install(&imported, &run_file, None, &held).is_err() {
         return;
     }
     if run_state::next_epoch(&run_file, &RunStateOptions::default(), &[], 0).is_err() {

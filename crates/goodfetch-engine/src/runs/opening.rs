@@ -47,7 +47,6 @@ use crate::ledger::{Charging, Refusal};
 use crate::plugin_kinds::SdkHandlers;
 use crate::response_cache::ResponseCache;
 use crate::run_index::RunIndex;
-use crate::run_key::StoredKey;
 use crate::run_state::install::InstallDatabase;
 use crate::run_state::{
     self, Durability, RUN_FILE, RunState, RunStateError, RunStateOptions, RunStateTables, Syncing,
@@ -543,49 +542,30 @@ impl Disk {
             self.owner
                 .blocking(move || checkpoint::read(&checkpoint::open_checkpoint(&path)?, &path))
                 .await
+                .map_err(|error| RunError::of_state(run_id, folder, error))?
         } else {
-            let found = self
-                .existing()
-                .await
-                .map_err(|error| RunError::Unavailable {
-                    run_id: run_id.clone(),
-                    folder: folder.clone(),
-                    error,
-                })?;
-            if found.is_none() {
-                return Err(RunError::NotFound(run_id.clone()));
-            }
             let (path, vfs) = (folder.join(RUN_FILE), self.vfs.clone());
             self.owner
                 .blocking(move || {
-                    checkpoint::read(&run_state::open_reader(&path, vfs.as_deref())?, &path)
+                    let reader = folder::open_reader(&path, vfs.as_deref()).map_err(|error| {
+                        RunStateError::Sqlite {
+                            path: path.clone(),
+                            message: error.to_string(),
+                        }
+                    })?;
+                    reader
+                        .map(|connection| checkpoint::read(&connection, &path))
+                        .transpose()
                 })
                 .await
-        }
-        .map_err(|error| RunError::of_state(run_id, folder, error))?;
+                .map_err(|error| RunError::of_state(run_id, folder, error))?
+                .ok_or_else(|| RunError::NotFound(run_id.clone()))?
+        };
         if held.run_id != run_id.as_str() {
             return Err(RunError::Unavailable {
                 run_id: run_id.clone(),
                 folder: folder.clone(),
                 error: format!("the Checkpoint holds the Run `{}`", held.run_id),
-            });
-        }
-        Ok(held)
-    }
-
-    /// What [`Self::held`] reads, refused when its wrapped data key is not
-    /// `stored`, the one a resume unwrapped before the registry took it.
-    async fn held_with_key(
-        &self,
-        checkpoint: Option<&Path>,
-        stored: Option<StoredKey>,
-    ) -> Result<checkpoint::Held, RunError> {
-        let held = self.held(checkpoint).await?;
-        if held.key != stored {
-            return Err(RunError::Unavailable {
-                run_id: self.run_id.clone(),
-                folder: self.folder.clone(),
-                error: "its data key changed while it resumed; resume it again".to_owned(),
             });
         }
         Ok(held)
@@ -638,10 +618,11 @@ impl Disk {
     }
 
     /// Makes the Checkpoint at `path` the Run's run file.
-    async fn install(&self, path: PathBuf) -> Result<(), RunError> {
+    async fn install(&self, path: PathBuf, expected: &checkpoint::Held) -> Result<(), RunError> {
         let (into, vfs) = (self.folder.join(RUN_FILE), self.vfs.clone());
+        let expected = expected.clone();
         self.owner
-            .blocking(move || checkpoint::install(&path, &into, vfs.as_deref()))
+            .blocking(move || checkpoint::install(&path, &into, vfs.as_deref(), &expected))
             .await
             .map_err(|error| RunError::of_write(&self.run_id, &self.folder, error))
     }
@@ -1006,16 +987,14 @@ impl Opening {
         Ok(Started::New(run))
     }
 
-    /// Whether the resume of this Opening's Run may go on, read with
-    /// `checkpoint`, the data key `stored` and its `fixed` settings for
-    /// `event`: the Lifecycle it takes the Run to, none when it leaves it
-    /// as it is, with what its file holds. A run file a crash left at
-    /// `off`, under `durability`, is discarded first, never read: the Run
-    /// is then not found, and starts again (ADR 0138).
+    /// The Lifecycle for `event` given the state read during preflight, or
+    /// none when the Run stays as it is. A crash at `off` discards the
+    /// local run file first (ADR 0138). A Checkpoint can still replace it.
     async fn may_resume(
         &mut self,
-        checkpoint: Option<&Path>,
-        (fixed, stored): (FixedSettings, Option<StoredKey>),
+        checkpoint: Option<&FromCheckpoint>,
+        held: checkpoint::Held,
+        fixed: FixedSettings,
         durability: Durability,
         event: RunEvent,
     ) -> Result<(Option<Lifecycle>, checkpoint::Held), RunError> {
@@ -1026,8 +1005,10 @@ impl Opening {
             .await?
         {
             self.host.forget(run_id.clone()).await?;
+            if checkpoint.is_none() {
+                return Err(RunError::NotFound(run_id));
+            }
         }
-        let held = self.disk.held_with_key(checkpoint, stored).await?;
         let machine = match &held.binding {
             Some(RunBinding::Machine { .. }) => Some(self.host.machine().await?),
             _ => None,
@@ -1057,7 +1038,7 @@ impl Opening {
         &mut self,
         held: &checkpoint::Held,
         checkpoint: Option<FromCheckpoint>,
-        settings: Option<crate::settings::Resolved>,
+        settings: Result<Option<crate::settings::Resolved>, crate::CallError>,
         redeclared: ReopenRedeclared,
     ) -> Result<(File, RunState), RunError> {
         let run_id = self.run_id.clone();
@@ -1066,6 +1047,7 @@ impl Opening {
             .lock(&mut self.entropy)
             .await
             .map_err(|error| writer_found(&run_id, error, held.lifecycle))?;
+        let settings = settings.map_err(|error| RunError::ReopenRefused(Box::new(error)))?;
         let check = self.host.reopen_check(held.kind).await?;
         if let Some(check) = check {
             self.disk
@@ -1079,6 +1061,15 @@ impl Opening {
         }
         let after = match checkpoint {
             Some(from) => self.install_checkpoint(held, from).await?,
+            // A writer could have advanced or replaced a local Run during
+            // preflight. Check it again while holding its writer lock.
+            None if &self.disk.held(None).await? != held => {
+                return Err(RunError::Unavailable {
+                    run_id,
+                    folder: self.folder.clone(),
+                    error: "the Run changed during preflight. Resume it again".to_owned(),
+                });
+            }
             None => 0,
         };
         let state = self
@@ -1116,7 +1107,7 @@ impl Opening {
                 after
             }
         };
-        self.disk.install(from.path).await?;
+        self.disk.install(from.path, held).await?;
         Ok(after)
     }
 
@@ -1166,13 +1157,14 @@ impl Opening {
 
     /// The resume `resume` of an interrupted Run, its `fixed` settings
     /// compared, its Secret references and data key resolved as `unlocked`
-    /// holds them, the data key its file holds being `stored`.
+    /// holds them, after the preflight of `expected`.
     pub(super) async fn resume(
         mut self,
         resume: Resume,
         fixed: FixedSettings,
         unlocked: Unlocked,
-        stored: Option<StoredKey>,
+        expected: checkpoint::Held,
+        ready: Result<(), crate::CallError>,
     ) -> Result<Resumed, RunError> {
         let Resume {
             run_id,
@@ -1188,8 +1180,9 @@ impl Opening {
         } = resume;
         let (decided, held) = self
             .may_resume(
-                checkpoint.as_ref().map(|from| from.path.as_path()),
-                (fixed, stored),
+                checkpoint.as_ref(),
+                expected,
+                fixed,
                 durability_of(settings.as_ref()),
                 Resume::event(retry_failed),
             )
@@ -1202,7 +1195,7 @@ impl Opening {
             .reopen_checked(
                 &held,
                 checkpoint,
-                settings.as_ref().map(|s| s.resolved().clone()),
+                ready.map(|()| settings.as_ref().map(|s| s.resolved().clone())),
                 redeclared,
                 acceptance,
             )
@@ -1331,7 +1324,7 @@ impl Opening {
         &mut self,
         held: &checkpoint::Held,
         checkpoint: Option<FromCheckpoint>,
-        settings: Option<crate::settings::Resolved>,
+        settings: Result<Option<crate::settings::Resolved>, crate::CallError>,
         redeclared: ReopenRedeclared,
         (accept_plugin_change, accepted_by): (&[String], Option<&super::RollbackBy>),
     ) -> Result<(File, RunState), RunError> {

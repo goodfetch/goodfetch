@@ -6,7 +6,7 @@
 
 use goodfetch_engine::run_state::RunStateOptions;
 use goodfetch_protocol::entries::MODULES;
-use goodfetch_test_support::TestEnv;
+use goodfetch_test_support::{CrashVfs, IoFault, TestEnv};
 use serde_json::{Value, json};
 
 use super::progress::first_showing;
@@ -353,9 +353,83 @@ fn a_resume_that_changes_warc_folder_in_configuration_is_refused() {
     assert_eq!(missing[1], "warc.folder");
 }
 
-/// Covers: `operation:run.resume`, `error:run_state_unavailable`
+/// Covers: `operation:run.resume`, `error:run_state_unavailable`, `setting:crawl.scope.exclude`
 #[test]
-fn a_resume_refuses_a_malformed_list_of_masked_fixed_keys() {
+fn a_failed_preflight_read_leaves_the_run_and_its_fixed_settings_for_the_next_resume() {
+    let env = TestEnv::new();
+    let vfs = CrashVfs::register(&env.unique_name("preflight"), env.seed()).unwrap();
+    let id = json!({ "run_id": "faulted" });
+    let excluded = json!(["https://a.test/private/**"]);
+    crawl(
+        || {
+            dependencies(
+                &env,
+                RunStateOptions {
+                    vfs: Some(vfs.name().to_owned()),
+                    ..RunStateOptions::default()
+                },
+            )
+        },
+        async |client| {
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "faulted", "seeds": seeds(1), "labels": { "page": {} },
+                        "settings": { "crawl": { "keep_alive": true, "scope": { "exclude": excluded } } }
+                    }),
+                    &mut answer_all,
+                )
+                .await;
+            assert_eq!(started["result"]["started_as"], "new");
+            let paused = client.call("run.pause", id.clone(), &mut answer_all).await;
+            assert_eq!(paused["result"]["stop_reason"]["kind"], "pause", "{paused}");
+
+            // Let SQLite open the file, then fail its first read exactly once.
+            vfs.fail_at(vfs.operations() + 1, IoFault::Error);
+            let refused = client.call("run.resume", id, &mut answer_all).await;
+            assert_eq!(
+                refused["error"]["data"]["code"], "run_state_unavailable",
+                "{refused}"
+            );
+            let resumed = client
+                .call(
+                    "run.resume",
+                    json!({ "run_id": "faulted", "settings": { "crawl": { "keep_alive": true } } }),
+                    &mut answer_all,
+                )
+                .await;
+            assert_eq!(resumed["result"]["started_as"], "resumed", "{resumed}");
+            let progress = client
+                .call(
+                    "run.progress",
+                    json!({ "run_id": "faulted" }),
+                    &mut answer_all,
+                )
+                .await;
+            assert_eq!(progress["result"]["epoch"], 2, "{progress}");
+            let explained = client
+                .call(
+                    "config.explain",
+                    json!({ "run_id": "faulted", "keys": ["crawl.scope.exclude"] }),
+                    &mut answer_all,
+                )
+                .await;
+            assert_eq!(explained["result"]["settings"][0]["value"], excluded);
+        },
+    );
+}
+
+/// Covers: `operation:run.resume`, `error:run_state_unavailable`
+#[rstest::rstest]
+#[case::masked_keys(
+    "UPDATE run SET fixed_settings = ?1",
+    r#"{"plugins":{},"$masked":"plugins"}"#
+)]
+#[case::inputs("UPDATE run SET inputs = ?1", "{")]
+#[case::recipe("UPDATE run SET inputs = ?1", r#"{"recipe":{}}"#)]
+#[case::recording("UPDATE run SET inputs = ?1", r#"{"recording":{}}"#)]
+fn a_resume_refuses_malformed_preflight_data(#[case] update: &str, #[case] damaged: &str) {
     let env = TestEnv::new();
     let open = || dependencies(&env, RunStateOptions::default());
     let id = json!({ "run_id": "damaged" });
@@ -374,13 +448,14 @@ fn a_resume_refuses_a_malformed_list_of_masked_fixed_keys() {
         assert_eq!(paused["result"]["stop_reason"]["kind"], "pause");
     });
     run_file(&env, "damaged")
-        .execute(
-            "UPDATE run SET fixed_settings = ?1",
-            [json!({"plugins": {}, "$masked": "plugins"}).to_string()],
-        )
+        .execute(update, [damaged])
         .unwrap();
     let refused = crawl(open, async |client| {
         client.call("run.resume", id, &mut answer_all).await
     });
     assert_eq!(refused["error"]["data"]["code"], "run_state_unavailable");
+    let epoch: i64 = run_file(&env, "damaged")
+        .query_row("SELECT epoch FROM run", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(epoch, 1);
 }

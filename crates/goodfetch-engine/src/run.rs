@@ -79,12 +79,12 @@ use crate::run_identity::RunIdentity;
 use crate::run_state::RunStateError;
 use crate::runs::{
     Aborter, Behind, EndedBy, FixedSettingChanged, Forwarded, FromCheckpoint, ListError,
-    ReopenRedeclared, Resume, Resumed, RollbackBy, RunError, SafeStop, Start, StartError, Started,
-    StopTimeout, StorageExhausted, UnsupportedFolder,
+    RecordedResume, ReopenRedeclared, Resume, Resumed, RollbackBy, RunError, SafeStop, Start,
+    StartError, Started, StopTimeout, StorageExhausted, UnsupportedFolder,
 };
 use crate::secrets::secret_error;
 use crate::settings::{
-    Opening, Resolved, ResumeSettings, RunRecipe, RunSettings, SettingsError, beneath_connection,
+    Opening, Resolved, RunRecipe, RunSettings, SettingsError, beneath_connection,
     beneath_connection_for_run, beneath_connection_for_staging, check_scope,
 };
 use crate::settings_error::{run_origin, settings_error, settings_error_for_recipe};
@@ -1318,6 +1318,7 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
                 ResumeSource::Start {
                     redeclared: ReopenRedeclared::ALL,
                     detached: false,
+                    recorded: None,
                 },
                 params.accept_plugin_change,
             )
@@ -1456,50 +1457,6 @@ fn strict_recording_conflict(run_id: &RunId, message: &str) -> CallError {
             reason: None,
         },
     )
-}
-
-async fn restore_recording(
-    run: &crate::runs::RunParts,
-    settings: &crate::settings::Resolved,
-    context: &CallContext,
-) -> Result<(), CallError> {
-    let inputs_json: Option<String> = run
-        .state
-        .read(|connection| {
-            use rusqlite::OptionalExtension as _;
-            connection
-                .prepare_cached("SELECT inputs FROM run")?
-                .query_row([], |row| row.get(0))
-                .optional()
-        })
-        .await
-        .ok()
-        .flatten();
-    let Some(inputs_json) = inputs_json else {
-        return Ok(());
-    };
-    let Ok(inputs) = serde_json::from_str::<BTreeMap<StartInput, Value>>(&inputs_json) else {
-        return Ok(());
-    };
-    let Some(recording_val) = inputs.get(&StartInput::Recording) else {
-        return Ok(());
-    };
-    if let Some(replayed) =
-        verify_strict_replay_resume(run.identity.id(), recording_val, settings, None, context)
-            .await?
-    {
-        context
-            .engine()
-            .recordings()
-            .attach(run.identity.id().clone(), replayed);
-        return Ok(());
-    }
-    let Ok(recording) = serde_json::from_value::<Recording>(recording_val.clone()) else {
-        return Ok(());
-    };
-    let prepared = prepare_recording(Some(recording), None, settings, None, context).await?;
-    prepared.attach(context, run.identity.id(), Some(run.state.clone()));
-    Ok(())
 }
 
 async fn prepare_recording(
@@ -1889,9 +1846,11 @@ async fn resume(params: RunResumeParams, context: CallContext) -> Result<RunStar
         && crate::runs::is_remote_checkpoint(raw)
         && context
             .runs()
-            .recorded_recording(&params.run_id, None)
+            .recorded_start(&params.run_id, None)
             .await
+            .map_err(|error| run_error(error, &context))?
             .as_ref()
+            .and_then(RecordedResume::recording)
             .and_then(|value| value.get("mode"))
             .and_then(Value::as_str)
             == Some("strict_replay")
@@ -1945,18 +1904,11 @@ async fn resume(params: RunResumeParams, context: CallContext) -> Result<RunStar
         .as_ref()
         .map(|staged| staged.path().to_path_buf())
         .or_else(|| params.checkpoint.as_ref().map(PathBuf::from));
-    let (recorded, recorded_recording) = context
-        .runs()
-        .recorded_for_resume(&params.run_id, effective_checkpoint.as_deref())
-        .await
-        .map_err(|error| run_error(error, &context))?;
     let result = Box::pin(resume_with_recipe(
         params,
         context.clone(),
         effective_checkpoint,
         raw_checkpoint,
-        recorded,
-        recorded_recording,
     ))
     .await;
     if let Some(staged) = staged_checkpoint {
@@ -1972,61 +1924,16 @@ async fn resume_with_recipe(
     context: CallContext,
     checkpoint_path: Option<PathBuf>,
     raw_checkpoint: Option<String>,
-    recorded: ResumeSettings,
-    recorded_recording: Option<Value>,
 ) -> Result<RunStarted, CallError> {
-    let engine = context.identity().product;
-    let recorded_recipe = recorded.recipe.as_ref();
-    let refused =
-        |error: SettingsError| settings_error_for_recipe(&error, recorded_recipe, &context);
-    let (run_settings_map, inherited_unapplied) = match recorded_recipe {
-        Some(recipe) if !recipe.product.contains(Product::Foxhound) => {
-            check_scope(&params.settings, SettingScope::Run, engine).map_err(refused)?;
-            beneath_connection_for_run(
-                context.connection_settings(),
-                &params.settings,
-                engine,
-                recipe.product,
-            )
-            .map_err(refused)?
-        }
-        _ => (run_layer(&params.settings, &context)?, Vec::new()),
-    };
-    let (settings, _) = context
-        .engine()
-        .settings()
-        .open_resumed(
-            Opening {
-                run: recorded_recipe.map(|recipe| recipe.product),
-                project: params.project,
-                recipe: None,
-                settings: run_settings_map,
-                origin: Some(run_origin(context.surface())),
-                registered: context.registered_settings().clone(),
-                acting_for_model: context.surface().acts_for_model(),
-                exposed: context.exposed(),
-            },
-            &recorded,
-        )
-        .await
-        .map_err(refused)?;
-    let settings = settings.with_unapplied(inherited_unapplied);
-    check_run_plugins_in_product(settings.resolved(), recorded_recipe, &context).await?;
-    crate::response_limits::check_analysis_budget(settings.resolved())?;
-    refuse_strict_http_run_conflicts(settings.resolved())?;
-    let preverified_recording = match recorded_recording.as_ref() {
-        Some(recording_val) => {
-            verify_strict_replay_resume(
-                &params.run_id,
-                recording_val,
-                settings.resolved(),
-                raw_checkpoint.as_deref(),
-                &context,
-            )
-            .await?
-        }
-        None => None,
-    };
+    let (settings, checked) = prepare_resume(
+        &context,
+        &params.run_id,
+        &params.settings,
+        params.project,
+        checkpoint_path.as_deref().zip(raw_checkpoint.as_deref()),
+        run_origin(context.surface()),
+    )
+    .await?;
     // A roll-back is recorded as the caller's (ADR 0002's note of #2322).
     let rollback = params.rollback.then(|| RollbackBy {
         actor: Actor::Person {
@@ -2036,17 +1943,140 @@ async fn resume_with_recipe(
     });
     let checkpoint = checkpoint_path.map(|path| FromCheckpoint { path, rollback });
     let timeout = settings.resolved().get(&TIMEOUT_RUN);
-    resume_run_with_recording(
+    resume_run(
         &context,
         params.run_id,
         checkpoint,
         settings,
         timeout,
-        ResumeSource::Resume,
+        ResumeSource::Resume(Box::new(checked)),
         Vec::new(),
-        preverified_recording,
     )
     .await
+}
+
+/// The preflight that checked the state a resume or retry must still find.
+pub struct ResumePreflight {
+    recorded: RecordedResume,
+    replayed: Option<crate::response_recording::Replayed>,
+}
+
+/// Resolve and validate the settings and recording before reopening or
+/// claiming a crawl's declarations. A staged Checkpoint still has its
+/// original location for the strict replay policy.
+///
+/// # Errors
+///
+/// The Run's read error or the refusal of its settings or recording.
+///
+/// # Cancel safety
+///
+/// Dropping the future takes no writer role.
+pub async fn prepare_resume(
+    context: &CallContext,
+    run_id: &RunId,
+    requested: &Map<String, Value>,
+    project: Option<goodfetch_protocol::settings::ProjectSettings>,
+    checkpoint: Option<(&std::path::Path, &str)>,
+    origin: RunOrigin,
+) -> Result<(RunSettings, ResumePreflight), CallError> {
+    let (path, raw) = checkpoint.unzip();
+    let mut recorded = context
+        .runs()
+        .recorded_for_resume(run_id, path)
+        .await
+        .map_err(|error| run_error(error, context))?;
+    let engine = context.identity().product;
+    let recorded_recipe = recorded.settings.recipe.as_ref();
+    let refused =
+        |error: SettingsError| settings_error_for_recipe(&error, recorded_recipe, context);
+    let (run_settings_map, inherited_unapplied) = match recorded_recipe {
+        Some(recipe) if !recipe.product.contains(Product::Foxhound) => {
+            check_scope(requested, SettingScope::Run, engine).map_err(refused)?;
+            beneath_connection_for_run(
+                context.connection_settings(),
+                requested,
+                engine,
+                recipe.product,
+            )
+            .map_err(refused)?
+        }
+        _ => (run_layer(requested, context)?, Vec::new()),
+    };
+    let (settings, required) = context
+        .engine()
+        .settings()
+        .open_resumed(
+            Opening {
+                run: recorded_recipe.map(|recipe| recipe.product),
+                project,
+                recipe: None,
+                settings: run_settings_map,
+                origin: Some(origin),
+                registered: context.registered_settings().clone(),
+                acting_for_model: context.surface().acts_for_model(),
+                exposed: context.exposed(),
+            },
+            &recorded.settings,
+        )
+        .await
+        .map_err(refused)?;
+    let settings = settings.with_unapplied(inherited_unapplied);
+    check_run_plugins_in_product(settings.resolved(), recorded_recipe, context).await?;
+    crate::response_limits::check_analysis_budget(settings.resolved())?;
+    refuse_strict_http_run_conflicts(settings.resolved())?;
+    recorded.ready = required.map_err(refused);
+    let replayed = match (&recorded.ready, recorded.recording.as_ref()) {
+        (Ok(()), Some(value)) => {
+            verify_strict_replay_resume(run_id, value, settings.resolved(), raw, context).await?
+        }
+        _ => None,
+    };
+    Ok((settings, ResumePreflight { recorded, replayed }))
+}
+
+impl ResumePreflight {
+    /// Reopen only the checked state, attaching the recording to a new writer.
+    ///
+    /// # Errors
+    ///
+    /// The resume or recording's refusal.
+    ///
+    /// # Cancel safety
+    ///
+    /// Called only from non-cancellable openers. Once sent, the resume may
+    /// take the writer role even if the caller stops waiting.
+    pub async fn reopen(
+        mut self,
+        context: &CallContext,
+        settings: &RunSettings,
+        resume: Resume,
+    ) -> Result<Resumed, CallError> {
+        let retry = resume.retry_failed;
+        let recording = self.recorded.recording.take();
+        let resumed = context
+            .runs()
+            .resume_checked(resume, Some(self.recorded))
+            .await
+            .map_err(|error| run_error(error, context))?;
+        if let Resumed::New { run, .. } = &resumed {
+            if let Some(replayed) = self.replayed {
+                context
+                    .engine()
+                    .recordings()
+                    .attach(run.identity.id().clone(), replayed);
+            } else if !retry
+                && let Some(value) = recording
+                && let Ok(recording) = serde_json::from_value::<Recording>(value)
+            {
+                let prepared =
+                    prepare_recording(Some(recording), None, settings.resolved(), None, context)
+                        .await?;
+                prepared.attach(context, run.identity.id(), Some(run.state.clone()));
+            }
+        }
+        Ok(resumed)
+    }
 }
 
 /// How [`resume_run`] was reached: directly from `run.resume` (which runs
@@ -2054,10 +2084,9 @@ async fn resume_with_recipe(
 /// any persisted Response recording), or from a `*.start` operation (which
 /// owns its own Response recording and skips `reopen_check` only when
 /// `redeclared` is `true`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResumeSource {
-    /// `run.resume`: runs `reopen_check` and restores any persisted recording.
-    Resume,
+    /// `run.resume` uses the settings and recording from its preflight.
+    Resume(Box<ResumePreflight>),
     /// `run.start` or `crawl.start`: owns its own recording; skips individual
     /// persisted checks in `reopen_check` according to `redeclared`, and
     /// detaches the resumed Run from its Connection when `detached` is `true`.
@@ -2066,6 +2095,8 @@ pub enum ResumeSource {
         redeclared: ReopenRedeclared,
         /// Whether the resumed Run outlives the Connection that started it.
         detached: bool,
+        /// A local Checkpoint already checked against the start's recording.
+        recorded: Option<Box<RecordedResume>>,
     },
 }
 
@@ -2091,39 +2122,13 @@ pub async fn resume_run(
     source: ResumeSource,
     accept_plugin_change: Vec<String>,
 ) -> Result<RunStarted, CallError> {
-    resume_run_with_recording(
-        context,
-        run_id,
-        checkpoint,
-        settings,
-        timeout,
-        source,
-        accept_plugin_change,
-        None,
-    )
-    .await
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper extending resume_run with an already-verified strict replay recording"
-)]
-async fn resume_run_with_recording(
-    context: &CallContext,
-    run_id: RunId,
-    checkpoint: Option<FromCheckpoint>,
-    settings: RunSettings,
-    timeout: Option<std::time::Duration>,
-    source: ResumeSource,
-    accept_plugin_change: Vec<String>,
-    preverified_recording: Option<crate::response_recording::Replayed>,
-) -> Result<RunStarted, CallError> {
-    let (redeclared, detached) = match source {
-        ResumeSource::Resume => (ReopenRedeclared::NONE, false),
+    let (redeclared, detached) = match &source {
+        ResumeSource::Resume(_) => (ReopenRedeclared::NONE, false),
         ResumeSource::Start {
             redeclared,
             detached,
-        } => (redeclared, detached),
+            ..
+        } => (*redeclared, *detached),
     };
     let accepted_by = (!accept_plugin_change.is_empty()).then(|| RollbackBy {
         actor: if context.answers_as_a_person() {
@@ -2137,34 +2142,30 @@ async fn resume_run_with_recording(
         },
         surface: context.surface(),
     });
-    let resumed = context
-        .runs()
-        .resume(Resume {
-            run_id,
-            checkpoint,
-            checkpoint_interval: checkpoint_interval(settings.resolved()),
-            timeout,
-            settings: Some(settings.clone()),
-            retry_failed: false,
-            redeclared,
-            detached,
-            accept_plugin_change,
-            accepted_by,
-        })
-        .await
-        .map_err(|error| run_error(error, context))?;
+    let request = Resume {
+        run_id,
+        checkpoint,
+        checkpoint_interval: checkpoint_interval(settings.resolved()),
+        timeout,
+        settings: Some(settings.clone()),
+        retry_failed: false,
+        redeclared,
+        detached,
+        accept_plugin_change,
+        accepted_by,
+    };
+    let resumed = match source {
+        ResumeSource::Resume(checked) => checked.reopen(context, &settings, request).await?,
+        ResumeSource::Start { recorded, .. } => context
+            .runs()
+            .resume_checked(request, recorded.map(|recorded| *recorded))
+            .await
+            .map_err(|error| run_error(error, context))?,
+    };
     match resumed {
         Resumed::New {
             run, kind, needs, ..
         } => {
-            if let Some(replayed) = preverified_recording {
-                context
-                    .engine()
-                    .recordings()
-                    .attach(run.identity.id().clone(), replayed);
-            } else if matches!(source, ResumeSource::Resume) {
-                restore_recording(&run, settings.resolved(), context).await?;
-            }
             let identity = &run.identity;
             let started = RunStarted {
                 run_id: identity.id().clone(),

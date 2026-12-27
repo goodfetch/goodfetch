@@ -156,6 +156,8 @@ fn reading_a_checkpoint_gives_its_run_its_product_lifecycle_and_binding() {
         Held {
             run_state_version: "0.1".to_owned(),
             run_id: "kept".to_owned(),
+            instance_id: None,
+            inputs: "{}".to_owned(),
             kind: RunKind::Collie,
             needs: Product::Collie,
             lifecycle: Lifecycle::Running,
@@ -234,7 +236,8 @@ fn an_installed_checkpoint_replaces_the_run_file_whole() {
         )
         .unwrap();
 
-    install(&checkpoint, &run_file, None).unwrap();
+    let held = read(&open_checkpoint(&checkpoint).unwrap(), &checkpoint).unwrap();
+    install(&checkpoint, &run_file, None, &held).unwrap();
 
     drop(earlier);
     let installed = Connection::open(&run_file).unwrap();
@@ -268,7 +271,8 @@ fn a_checkpoint_whose_kept_files_cannot_be_carried_leaves_the_run_file_as_it_was
     drop(damaged);
     let run_file = with_run(&other, 1, None, &[9], Path::to_owned);
 
-    let installed = install(&checkpoint, &run_file, None);
+    let held = read(&open_checkpoint(&checkpoint).unwrap(), &checkpoint).unwrap();
+    let installed = install(&checkpoint, &run_file, None, &held);
 
     let kept = Connection::open(&run_file).unwrap();
     let chunks: i64 = kept

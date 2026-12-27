@@ -47,14 +47,15 @@ use goodfetch_engine::admission::Keys;
 use goodfetch_engine::audit::Origin;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::egress::Policy;
+use goodfetch_engine::response_limits::check_analysis_budget;
 use goodfetch_engine::run::{
     InProgram, ResumeSource, StartLimits, check_detached_resolved, checkpoint_interval,
     client_start_preflight, resume_run, run_error, run_id, run_layer, start_error,
 };
 use goodfetch_engine::run_state::run_row;
 use goodfetch_engine::runs::{
-    CheckpointRead, Driving, EndedBy, FromCheckpoint, Initialize, ReopenRedeclared, RunError,
-    Start, StartError, Started,
+    CheckpointRead, Driving, EndedBy, FromCheckpoint, Initialize, RecordedResume, ReopenRedeclared,
+    RunError, Start, StartError, Started,
 };
 use goodfetch_engine::settings::{Opening, Resolved, RunSettings};
 use goodfetch_engine::settings_error::settings_error;
@@ -1447,14 +1448,23 @@ async fn start_with_options(
         let run_id = prep
             .run_id
             .expect("invariant: checkpoint requires run_id, checked above");
+        let recorded = context
+            .runs()
+            .recorded_start(&run_id, Some(&checkpoint))
+            .await
+            .map_err(|error| run_error(error, &context))?;
         verify_strict_replay_checkpoint(
-            &context,
             &run_id,
-            &checkpoint,
+            recorded.as_ref().and_then(RecordedResume::recording),
             setup.recording.strict_input.as_ref(),
-        )
-        .await?;
-        let target = ResumeTarget::new(&context, run_id, Some(checkpoint), setup.detached);
+        )?;
+        let target = ResumeTarget {
+            context: &context,
+            run_id,
+            checkpoint: Some(checkpoint),
+            recorded: recorded.map(Box::new),
+            detached: setup.detached,
+        };
         return resume_from_checkpoint(
             target,
             setup.recording,
@@ -1499,17 +1509,12 @@ async fn start_with_options(
     .await
 }
 
-async fn verify_strict_replay_checkpoint(
-    context: &CallContext,
+fn verify_strict_replay_checkpoint(
     run_id: &RunId,
-    checkpoint: &Path,
+    stored_recording: Option<&serde_json::Value>,
     strict_input: Option<&goodfetch_engine::response_recording::StrictRecordingInput>,
 ) -> Result<(), CallError> {
-    let Some(stored_recording) = context
-        .runs()
-        .recorded_recording(run_id, Some(checkpoint))
-        .await
-    else {
+    let Some(stored_recording) = stored_recording else {
         return Ok(());
     };
     if stored_recording
@@ -1522,7 +1527,7 @@ async fn verify_strict_replay_checkpoint(
     let expected = strict_input.map(|strict| {
         serde_json::to_value(strict).expect("invariant: strict recording input encodes")
     });
-    if expected.as_ref() != Some(&stored_recording) {
+    if expected.as_ref() != Some(stored_recording) {
         return Err(CallError::new(
             &goodfetch_protocol::run::RUN_CONFLICT,
             format!(
@@ -2193,6 +2198,7 @@ async fn finish_started(args: FinishStartedArgs) -> Result<CrawlStarted, CallErr
                     context: &context,
                     run_id,
                     checkpoint: None,
+                    recorded: None,
                     detached,
                 },
                 recording,
@@ -2507,14 +2513,6 @@ fn check_websub_listener(resolved: &goodfetch_engine::settings::Resolved) -> Res
     Ok(())
 }
 
-/// Refuses `crawl.analysis.budget_scope: all_bodies` when
-/// `crawl.analysis.max_pending_bytes` is unset or smaller than
-/// `network.max_body_size`, naming both settings and their layers (spec #2194;
-/// #3247).
-fn check_analysis_budget(resolved: &goodfetch_engine::settings::Resolved) -> Result<(), CallError> {
-    goodfetch_engine::response_limits::check_analysis_budget(resolved)
-}
-
 /// Marks a newly started keep-alive crawl `idle: true` before its delivery task
 /// runs when every initial seed was refused, so an immediate `run.progress()`
 /// read sees `idle: true`.
@@ -2533,23 +2531,8 @@ struct ResumeTarget<'a> {
     context: &'a CallContext,
     run_id: RunId,
     checkpoint: Option<PathBuf>,
+    recorded: Option<Box<RecordedResume>>,
     detached: bool,
-}
-
-impl<'a> ResumeTarget<'a> {
-    fn new(
-        context: &'a CallContext,
-        run_id: RunId,
-        checkpoint: Option<PathBuf>,
-        detached: bool,
-    ) -> Self {
-        Self {
-            context,
-            run_id,
-            checkpoint,
-            detached,
-        }
-    }
 }
 
 struct ResumeFromStartArgs<'a> {
@@ -2636,6 +2619,7 @@ async fn resume_started(args: ResumeStartedArgs<'_>) -> Result<CrawlStarted, Cal
                 context,
                 run_id,
                 checkpoint,
+                recorded,
                 detached,
             },
         budget:
@@ -2682,6 +2666,7 @@ async fn resume_started(args: ResumeStartedArgs<'_>) -> Result<CrawlStarted, Cal
         ResumeSource::Start {
             redeclared,
             detached,
+            recorded,
         },
         Vec::new(),
     )

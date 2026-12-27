@@ -16,7 +16,7 @@ use tokio::time::Instant;
 
 use super::fetching::Read;
 use super::websub;
-use super::{end, failed, now_ms_of, wall_ms};
+use super::{end, failed, fill, now_ms_of, wall_ms};
 use crate::crawl_run::CrawlRun;
 use crate::run_state::{RunState, StateError};
 
@@ -261,7 +261,13 @@ pub(super) async fn advance_revisits(
         return true;
     }
     if run.is_let_finish() {
-        state.drop_unleased_revisits(admission);
+        let keys = state.drop_unleased_revisits(|key, id| admission.withdraw(key, id));
+        for key in keys {
+            if let Err(error) = fill(run, state, admission, Some(&key)).await {
+                end(run, admission, failed(run.identity(), &error)).await;
+                return false;
+            }
+        }
     } else if !stopping && let Err(error) = enqueue_due_revisits(run, admission, state).await {
         tracing::error!(%error, run_id = %run.identity().id(), "the crawl's due revisits could not be read");
         end(run, admission, failed(run.identity(), &error)).await;

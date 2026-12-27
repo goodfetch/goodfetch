@@ -10,7 +10,7 @@ use goodfetch_protocol::run::{RUN_BUSY, RunDetails};
 use tokio::sync::oneshot;
 
 use super::continuous::{forget_stale_identities, stamp_unseen_visits};
-use super::{DeliveryState, show_counted};
+use super::{DeliveryState, fill, show_counted};
 use crate::crawl_run::CrawlRun;
 use crate::partition::DomainHandoffSnapshot;
 use crate::progress::SharedInFlight;
@@ -224,6 +224,14 @@ async fn handle_partition_command(
             install_handoff_command(run, delivery, in_flight, *snapshot, answer).await
         }
         PartitionCommand::Unfence { domains, answer } => {
+            // Installation can purge the whole visible prefix as already
+            // seen. Restore its successors while the gate is still fenced.
+            for key in &domains {
+                if let Err(error) = fill(run, delivery.state, delivery.admission, Some(key)).await {
+                    let _ = answer.send(Err(error));
+                    return false;
+                }
+            }
             for d in &domains {
                 delivery.handoffs.held_incoming.remove(d);
                 delivery.admission.unfence_key(d);

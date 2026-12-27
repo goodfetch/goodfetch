@@ -295,7 +295,7 @@ fn retry(db: &Connection) -> rusqlite::Result<()> {
         key: work_items::AttemptKey::new("page".to_owned(), 2),
         revisit: true,
     };
-    assert!(work_items::claim(db, &[claim])?.is_empty());
+    assert_eq!(work_items::claim(db, &[claim])?, Vec::<String>::new());
     assert!(work_items::end(
         db,
         "page",

@@ -148,10 +148,13 @@ macro_rules! by_place {
     };
 }
 
-const FOREMOST: &str = by_place!("w.forefront <= ?4");
-const SAME_PRIORITY: &str =
+pub(super) const BEYOND_WINDOW: &str =
+    "SELECT 1 FROM revisits WHERE domain_key = ?1 AND next_visit_at <= ?2
+     ORDER BY next_visit_at, work_item LIMIT 1 OFFSET ?3";
+pub(super) const FOREMOST: &str = by_place!("w.forefront <= ?4");
+pub(super) const SAME_PRIORITY: &str =
     by_place!("w.forefront IS NULL AND w.priority = ?4 AND w.position >= ?5");
-const LOWER_PRIORITY: &str = by_place!("w.forefront IS NULL AND w.priority < ?4");
+pub(super) const LOWER_PRIORITY: &str = by_place!("w.forefront IS NULL AND w.priority < ?4");
 
 /// A domain lane that exhausted its resident requests. Start at its first
 /// excluded position, even while earlier claims await the writer.
@@ -167,9 +170,14 @@ pub fn refill_window(
 ) -> rusqlite::Result<DueWindow<QueuePosition>> {
     // When only a few dates have elapsed, selecting by date also avoids
     // walking past an arbitrary number of sleeping higher-priority rows.
-    let by_date = due_window(connection, Some(key), &DueKey::default(), now_ms, BOUND)?;
-    if by_date.next.is_none_or(|(due, _, _)| due > now_ms) {
-        let mut entries = by_date.entries;
+    let dense = connection.prepare_cached(BEYOND_WINDOW)?.exists(params![
+        key,
+        u64_to_i64(now_ms),
+        i64::try_from(BOUND).unwrap_or(i64::MAX)
+    ])?;
+    if !dense {
+        let mut entries =
+            due_window(connection, Some(key), &DueKey::default(), now_ms, BOUND)?.entries;
         entries.retain(|entry| {
             entry.position.source == from.source && entry.position.place() >= from.place()
         });

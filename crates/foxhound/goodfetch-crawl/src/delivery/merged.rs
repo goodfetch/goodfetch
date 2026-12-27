@@ -9,8 +9,8 @@ use goodfetch_engine::admission::Admission;
 use super::{fill, journal, show_counted};
 use crate::crawl_run::CrawlRun;
 use crate::progress::SharedInFlight;
-use crate::run_state::RunState;
 use crate::run_state::teacher::{Move, Moved};
+use crate::run_state::{RunState, StateError};
 
 /// Takes what the end of a batch `moved` of the crawl's pending requests
 /// (#2169): counts what it changed of the crawl's requests by state and
@@ -23,7 +23,7 @@ pub(super) async fn merged(
     (admission, state): (&mut Admission, &mut RunState),
     in_flight: &SharedInFlight,
     (moved, changed): Moved,
-) {
+) -> Result<(), StateError> {
     let mut keys = BTreeSet::new();
     // Each change is in a batch a read may not see yet (ADR 0142).
     for (moving, commits) in moved {
@@ -45,9 +45,8 @@ pub(super) async fn merged(
     state.changed(changed);
     show_counted(run, state, in_flight, []).await;
     for key in keys {
-        if let Err(error) = fill(run, state, admission, Some(key)).await {
-            tracing::warn!(%error, run_id = %run.identity().id(), "a queue a learned rule thinned was not filled again");
-        }
+        fill(run, state, admission, Some(&key)).await?;
     }
     journal(run, state, admission).await;
+    Ok(())
 }

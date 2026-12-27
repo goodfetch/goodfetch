@@ -131,7 +131,7 @@ fn admitted(env: &TestEnv, due: Vec<Waiting>) -> Vec<String> {
 #[case::resident(1_000_000, false, 0)]
 #[case::spilled(0, false, 1)]
 #[case::over_budget(512, false, 1)]
-#[case::one_domain(1_000_000, true, 1)]
+#[case::pressure_spill(1_000_000, true, 1)]
 fn resumed_turn_preserves_source_priority_forefront_and_position(
     #[case] budget: u64,
     #[case] spill_on_pressure: bool,
@@ -303,18 +303,25 @@ fn burst(connection: &Connection) -> rusqlite::Result<()> {
     clippy::disallowed_methods,
     reason = "use the test's paused clock and seeded Entropy (ADR 0059)"
 )]
-fn with_burst(
+fn with_gate(
     budget: u64,
-    test: impl AsyncFnOnce(&mut RunState, &mut DomainQueues, &Clock),
+    seed: fn(&Connection) -> rusqlite::Result<()>,
+    test: impl AsyncFnOnce(&mut RunState, &EngineRunState, &mut DomainQueues, &Clock),
 ) -> u64 {
     let env = TestEnv::new();
     let metrics = Metrics::none();
     goodfetch_test_support::runtime().block_on(async {
         let owner = TaskOwner::root(BlockingPolicy::Inline);
-        let (mut state, writer) = reopened(&env, &owner, budget, &metrics, burst).await;
+        let (mut state, writer) = reopened(&env, &owner, budget, &metrics, seed).await;
         let mut gate = DomainQueues::new(DomainKeys::default(), 64, Entropy::seeded(env.seed()))
             .with_revisit_turn(RevisitOrder::DEFAULT, RevisitDomainShare::DEFAULT.get());
-        test(&mut state, &mut gate, &Clock::paused(env.start_time())).await;
+        test(
+            &mut state,
+            &writer,
+            &mut gate,
+            &Clock::paused(env.start_time()),
+        )
+        .await;
         drop(state);
         drop(writer);
         owner.wait().await;
@@ -327,7 +334,7 @@ fn with_burst(
 #[case::resident(1_000_000)]
 #[case::spilled(0)]
 fn a_later_due_source_and_forefront_page_compete_before_the_domain_turn(#[case] budget: u64) {
-    with_burst(budget, async |state, gate, clock| {
+    with_gate(budget, burst, async |state, _, gate, clock| {
         assert_eq!(gate.enqueue(first_visit()), Placement::Queued);
         state
             .enqueue_due_revisits(NOW, |item| gate.enqueue(item))
@@ -354,7 +361,7 @@ fn a_later_due_source_and_forefront_page_compete_before_the_domain_turn(#[case] 
 #[case::resident(1_000_000)]
 #[case::spilled(0)]
 fn a_held_domain_cannot_hide_a_smaller_ready_domain_or_its_next_wake(#[case] budget: u64) {
-    with_burst(budget, async |state, gate, clock| {
+    with_gate(budget, burst, async |state, _, gate, clock| {
         state
             .enqueue_due_revisits(NOW, |item| gate.enqueue(item))
             .await
@@ -386,7 +393,7 @@ fn a_burst_drains_in_order_without_rereading_earlier_windows(
     #[case] budget: u64,
     #[case] max_fills: u64,
 ) {
-    let fills = with_burst(budget, async |state, gate, clock| {
+    let fills = with_gate(budget, burst, async |state, _, gate, clock| {
         state
             .enqueue_due_revisits(NOW, |item| gate.enqueue(item))
             .await
@@ -422,4 +429,73 @@ fn a_burst_drains_in_order_without_rereading_earlier_windows(
     // 143 due items in three initial windows. Two refills supply the tail
     // of the large domain even when its earlier claims are still in flight.
     assert!(fills <= max_fills, "the burst took {fills} reader fills");
+}
+
+fn due_feeds(db: &Connection) -> rusqlite::Result<()> {
+    super::pending::seed(db)?;
+    let site = super::pending::FEEDS;
+    db.prepare_cached(
+        "UPDATE work_items SET status='succeeded', attempts=1, lease_epoch=1
+         WHERE domain_key=?1 AND position<=126",
+    )?
+    .execute([site])?;
+    for position in (2..=126).step_by(2) {
+        revisit::upsert(
+            db,
+            &RevisitRow {
+                work_item: position.to_string(),
+                identity: format!("https://{site}/{position}"),
+                domain_key: site.to_owned(),
+                next_visit_at: Some(NOW),
+                visits: 1,
+                ..RevisitRow::default()
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Covers: `operation:run.finish`, `setting:crawl.revisit.order`
+#[rstest]
+#[case::resident(1_000_000)]
+#[case::spilled(0)]
+fn finish_restores_the_first_pending_feed_before_admitting_a_page(#[case] budget: u64) {
+    with_gate(budget, due_feeds, async |state, _, gate, clock| {
+        let site = super::pending::FEEDS;
+        for item in state.waiting(Some(site), gate.bound()).await.unwrap() {
+            state.enqueued(gate.enqueue(item));
+        }
+        state
+            .enqueue_due_revisits(NOW, |item| gate.enqueue(item))
+            .await
+            .unwrap();
+        assert_eq!(gate.waiting_under(site), gate.bound());
+
+        for key in state.drop_unleased_revisits(|key, id| gate.withdraw(key, id)) {
+            for item in state.waiting(Some(&key), gate.bound()).await.unwrap() {
+                state.enqueued(gate.enqueue(item));
+            }
+        }
+        assert_eq!(gate.admit(clock.now()).unwrap().id, "128");
+    });
+}
+
+#[rstest]
+#[case::resident(1_000_000)]
+#[case::spilled(0)]
+fn a_hint_in_the_open_batch_gets_the_same_first_turn_after_spill(#[case] budget: u64) {
+    with_gate(budget, burst, async |state, writer, gate, clock| {
+        let mut earlier = writer
+            .read(|db| revisit::get(db, "page-146"))
+            .await
+            .unwrap()
+            .unwrap();
+        earlier.row.next_visit_at = Some(NOW - 2);
+        state.bring_revisit_forward(earlier, state.stored.commits());
+        state
+            .enqueue_due_revisits(NOW, |item| gate.enqueue(item))
+            .await
+            .unwrap();
+        assert_eq!(gate.admit(clock.now()).unwrap().id, "page-146");
+    });
 }

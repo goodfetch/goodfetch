@@ -223,16 +223,9 @@ struct ContinuousHandles<'a> {
     pressure: &'a mut PressureWatch,
 }
 
-/// The delivery's loop, which returns once the Run ended or stopped, each
-/// attempt it starts handing over `handing` with its own part. It owns the
-/// crawl's Run state, which starts from the Session pool the run file
-/// holds and from `choices`, and answers what every other task asks of it
-/// Current wall-clock time of `run` in milliseconds since the Unix epoch.
+/// Persisted Run times are rounded to the millisecond (ADR 0102).
 fn now_ms_of(run: &CrawlRun) -> u64 {
-    run.identity()
-        .point_in_time()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    goodfetch_frontier::revisit::timestamp_ms(run.identity().point_in_time())
 }
 
 struct DeliverArgs<'a> {
@@ -246,7 +239,8 @@ struct DeliverArgs<'a> {
     yield_policy: Option<crate::yield_check::YieldPolicy>,
 }
 
-/// (ADR 0142).
+/// The delivery loop owns the Run's Session pool, choices and pending
+/// work. Other tasks ask it for state through the Run's inbox (ADR 0142).
 #[expect(
     clippy::too_many_lines,
     reason = "central select! loop coordinating delivery, politeness, settlements, revisits, and WebSub"
@@ -540,7 +534,12 @@ async fn deliver(args: DeliverArgs<'_>) {
                 let (level, source) = *pressure.borrow_and_update();
                 apply_memory_pressure(run, &mut state, is_memory_pressure(level, source)).await;
             }
-            moved = taught.taken() => merged(run, (&mut admission, &mut state), in_flight, moved).await,
+            moved = taught.taken() => {
+                if let Err(error) = merged(run, (&mut admission, &mut state), in_flight, moved).await {
+                    end(run, &mut admission, failed(run.identity(), &error)).await;
+                    return;
+                }
+            }
             ended = pages.ended(), if !run.has_warc() || settling.is_empty() => {
                 refresh_tightened_caps(
                     settings,
@@ -767,18 +766,17 @@ async fn fill(
     run: &CrawlRun,
     state: &mut RunState,
     admission: &mut Admission,
-    key: Option<String>,
+    key: Option<&str>,
 ) -> Result<(), StateError> {
-    for waiting in state.waiting(key.clone(), admission.bound()).await? {
+    for waiting in state.waiting(key, admission.bound()).await? {
         state.enqueued(admission.enqueue(waiting));
     }
     if let Some(key) = key
         && !run.is_let_finish()
+        && state.has_deferred_revisits(key)
     {
         state
-            .refill_revisits(&key, wall_ms(run.identity()), |item| {
-                admission.enqueue(item)
-            })
+            .refill_revisits(key, wall_ms(run.identity()), |item| admission.enqueue(item))
             .await?;
     }
     Ok(())

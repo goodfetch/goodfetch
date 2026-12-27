@@ -16,12 +16,12 @@ use rusqlite::Connection;
 use super::{EngineRunState, KEY, RunState, TierChoices, stored_run};
 use crate::work_items;
 
-const FEEDS: &str = "feeds.test";
+pub(super) const FEEDS: &str = "feeds.test";
 const BOUND: usize = 64;
 
 /// The 65th item at the first site is its only sitemap. At the second
 /// site it is the only page among feeds. Both sites allow an empty Label.
-fn seed(db: &Connection) -> rusqlite::Result<()> {
+pub(super) fn seed(db: &Connection) -> rusqlite::Result<()> {
     db.prepare_cached(
         "WITH RECURSIVE items(position) AS (
              VALUES(1) UNION ALL SELECT position + 1 FROM items WHERE position < 132
@@ -117,7 +117,7 @@ fn a_mixed_prefix_fills_both_lanes_in_priority_order_without_repeating_the_foref
             })
             .await
             .unwrap();
-        let waiting = state.waiting(Some(KEY.to_owned()), 2).await.unwrap();
+        let waiting = state.waiting(Some(KEY), 2).await.unwrap();
         assert_eq!(positions(&waiting), [129, 127, 125, 131]);
     });
 }
@@ -164,8 +164,8 @@ fn a_refill_merges_claims_and_new_arrivals_before_limiting_each_kind(#[case] bud
         state.kept.claimed("2".to_owned());
         state.added(added, committed);
 
-        let pages = state.waiting(Some(KEY.to_owned()), BOUND).await.unwrap();
-        let feeds = state.waiting(Some(FEEDS.to_owned()), BOUND).await.unwrap();
+        let pages = state.waiting(Some(KEY), BOUND).await.unwrap();
+        let feeds = state.waiting(Some(FEEDS), BOUND).await.unwrap();
         let expected = std::iter::once(133)
             .chain((3..=129).step_by(2))
             .collect::<Vec<_>>();

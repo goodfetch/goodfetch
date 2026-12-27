@@ -49,7 +49,7 @@ use futures_util::FutureExt as _;
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
 
-use goodfetch_engine::admission::{Admission, Journal, Placement, Waiting};
+use goodfetch_engine::admission::{Admission, Journal, Waiting};
 use goodfetch_engine::governor::RunShare;
 use goodfetch_engine::ledger::{ChargeError, RunCharging, UnjournaledCharges};
 use goodfetch_engine::local_addresses::{SessionAddresses, Unavailable};
@@ -79,9 +79,8 @@ use crate::tier_race::Latencies;
 use crate::work_items::{
     self, Again, AttemptKey, Changed, Claiming, Failure, Leased, Unsuccessful,
 };
-use goodfetch_frontier::LANE_SOURCE;
 use goodfetch_frontier::queue_position::PendingBound;
-use goodfetch_frontier::revisit::{RevisitRow, ScheduledRevisit};
+use goodfetch_frontier::{LANE_SOURCE, Place};
 use kept::{Kept, Leasing};
 use revisits::RevisitTracker;
 
@@ -389,14 +388,12 @@ impl Learned {
 /// Limit the merged candidates of each queue, then restore domain turn
 /// order when refilling all domains together.
 fn in_queue_order(mut waiting: Vec<Waiting>, bound: PendingBound, in_order: bool) -> Vec<Waiting> {
-    let rank = |waiting: &Waiting| {
-        (
-            std::cmp::Reverse(waiting.forefront.then_some(waiting.order)),
-            std::cmp::Reverse(waiting.priority),
-            waiting.order,
-        )
-    };
-    waiting.sort_by(|a, b| a.key.cmp(&b.key).then_with(|| rank(a).cmp(&rank(b))));
+    waiting.sort_by(|a, b| {
+        a.key
+            .cmp(&b.key)
+            .then_with(|| Place::of(a).cmp(&Place::of(b)))
+            .then_with(|| a.id.cmp(&b.id))
+    });
     let separate = matches!(bound, PendingBound::PerLane(_));
     let mut key = String::new();
     let mut taken = [0; 2];
@@ -862,7 +859,7 @@ impl RunState {
     /// The run file's.
     pub(crate) async fn waiting(
         &mut self,
-        key: Option<String>,
+        key: Option<&str>,
         bound: usize,
     ) -> Result<Vec<Waiting>, StateError> {
         self.apply_drained_tally_deltas();
@@ -870,7 +867,7 @@ impl RunState {
         let has_draining = invariants.has_draining_out();
         let has_held = invariants.has_held_incoming();
         if (has_draining || has_held)
-            && key.as_deref().is_some_and(|k| {
+            && key.is_some_and(|k| {
                 (has_draining && invariants.is_draining_out(k))
                     || (has_held && invariants.is_held_incoming(k))
             })
@@ -882,10 +879,14 @@ impl RunState {
         let read = bound.saturating_add(self.kept.held());
         let continuous = self.revisits.enabled;
         let mut waiting = if let Some(whole) = self.kept.whole(|| self.stored.frontier_bytes()) {
-            whole.waiting(key.as_deref(), read)
+            whole.waiting(key, read)
         } else {
             self.stored
-                .waiting(key.clone(), PendingBound::for_run(continuous, read), true)
+                .waiting(
+                    key.map(str::to_owned),
+                    PendingBound::for_run(continuous, read),
+                    true,
+                )
                 .await?
         };
         let invariants = self.stored.invariants();
@@ -895,7 +896,7 @@ impl RunState {
                 && (!has_held || !invariants.is_held_incoming(&waiting.key))
         });
         let mut known: HashSet<String> = waiting.iter().map(|waiting| waiting.id.clone()).collect();
-        for pending in self.kept.pending(key.as_deref()) {
+        for pending in self.kept.pending(key) {
             if (!has_draining || !invariants.is_draining_out(&pending.key))
                 && (!has_held || !invariants.is_held_incoming(&pending.key))
                 && known.insert(pending.id.clone())
@@ -949,70 +950,6 @@ impl RunState {
         self.kept.sealed();
         self.revisits.sealed();
         self.heard()
-    }
-
-    /// Previous [`RevisitRow`] for `id` held in memory, if any.
-    pub(crate) fn revisit_row(&self, id: &str) -> Option<&RevisitRow> {
-        self.revisits.previous_row(id)
-    }
-
-    pub(crate) fn scheduled_revisit(&self, id: &str) -> Option<&ScheduledRevisit> {
-        self.revisits.scheduled(id)
-    }
-
-    /// Records a committed (or unchanged/failed/gone) attempt's revisit row in
-    /// memory (ADR 0139).
-    pub(crate) fn record_revisit(
-        &mut self,
-        leased: Leased,
-        row: RevisitRow,
-        outcome: crate::work_items::CountedAs,
-        committed: u64,
-    ) {
-        self.revisits
-            .record_committed(leased, row, outcome, committed, || {
-                self.stored.frontier_bytes()
-            });
-    }
-
-    /// What a pending item displaced when it entered its queue.
-    pub(crate) fn enqueued(&mut self, placement: Placement) {
-        self.revisits.enqueued(placement);
-    }
-
-    /// Cancels queued-but-unleased revisits when `run.finish` is called.
-    pub(crate) fn drop_unleased_revisits(&mut self, admission: &mut Admission) {
-        self.revisits
-            .drop_unleased(|key, id| admission.withdraw(key, id));
-    }
-
-    /// A site hint or verified push can bring the next visit forward
-    /// without changing its place in the domain's queue.
-    pub(crate) fn bring_revisit_forward(&mut self, scheduled: ScheduledRevisit, committed: u64) {
-        self.revisits
-            .update_schedule(scheduled, committed, || self.stored.frontier_bytes());
-    }
-
-    /// Removes forgotten work items from the in-memory revisit schedule
-    /// (`crawl.continuous.forget_after`, ADR 0139).
-    pub(crate) fn forget_revisits(&mut self, work_items: &[String]) {
-        self.revisits.forget(work_items);
-    }
-
-    /// Whether any due revisit is queued waiting in `admission`.
-    pub(crate) fn has_queued_revisits(&self) -> bool {
-        self.revisits.has_queued()
-    }
-
-    /// Whether `domain_key` has a due revisit queued waiting in `admission`.
-    pub(crate) fn has_queued_revisit_for(&self, domain_key: &str) -> bool {
-        self.revisits.has_queued_for(domain_key)
-    }
-
-    /// Records that `domain_key` fell behind under Politeness, returning `true`
-    /// only the first time for that domain.
-    pub(crate) fn mark_revisit_domain_behind(&mut self, domain_key: &str) -> bool {
-        self.revisits.mark_behind(domain_key)
     }
 
     /// Lets the crawl's pending work items go from memory for good: some
@@ -1148,8 +1085,8 @@ impl RunState {
     /// work item waits again as `again` says, as its next lease takes it,
     /// or else it ended.
     pub(crate) fn settled(&mut self, leased: Leased, again: Again, committed: u64) {
-        if again == Again::Not {
-            self.revisits.settled_unsuccessful(&leased.crawl_request.id);
+        if again == Again::Not && leased.is_revisit_attempt() {
+            self.revisits.settled(&leased.crawl_request.id);
         }
         self.kept
             .settled(leased, again, committed, || self.stored.frontier_bytes());

@@ -7,12 +7,11 @@
 //! the pending work items from the run file again, beside the changes it
 //! keeps, which it went on keeping all along.
 
-use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
 
 use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::admission::Waiting;
-use goodfetch_frontier::{LANE_SOURCE, SharedBudget, hash_table_bytes};
+use goodfetch_frontier::{LANE_SOURCE, Place, SharedBudget, hash_table_bytes};
 use rusqlite::Connection;
 
 use super::lease_text_bytes;
@@ -291,32 +290,22 @@ impl Kept {
     }
 }
 
-/// Where a work item waits in its domain's queue: `forefront` ones latest
-/// first, then highest priority first, then in order, as
-/// [`in_queue_order`](super::in_queue_order) sorts them.
-type Place = (Reverse<Option<i64>>, Reverse<i64>, i64, String);
+type Ranked = (Place, String);
+type Queues = HashMap<String, BTreeSet<Ranked>>;
 
-type Queues = HashMap<String, BTreeSet<Place>>;
-
-/// The place of `waiting` in its domain's queue.
-fn place(waiting: &Waiting) -> Place {
-    (
-        Reverse(waiting.forefront.then_some(waiting.order)),
-        Reverse(waiting.priority),
-        waiting.order,
-        waiting.id.clone(),
-    )
+fn place(waiting: &Waiting) -> Ranked {
+    (Place::of(waiting), waiting.id.clone())
 }
 
 /// The least memory holds of a pending work item: its row's slot and its
 /// place's in its queue.
-const ROW_BYTES: usize = size_of::<(String, Leased)>() + size_of::<Place>();
+const ROW_BYTES: usize = size_of::<(String, Leased)>() + size_of::<Ranked>();
 
 /// The bytes a leaf of a queue's tree takes, as std's `BTreeSet` lays it
 /// out: its parent, its index in it and its length, and room for eleven
 /// places.
-const LEAF_BYTES: usize = (size_of::<usize>() + 2 * size_of::<u16>() + 11 * size_of::<Place>())
-    .next_multiple_of(align_of::<Place>());
+const LEAF_BYTES: usize = (size_of::<usize>() + 2 * size_of::<u16>() + 11 * size_of::<Ranked>())
+    .next_multiple_of(align_of::<Ranked>());
 
 /// The bytes an inner node of a queue's tree takes: a leaf's, and room
 /// for twelve edges.
@@ -474,7 +463,7 @@ impl Whole {
     /// Count map capacity as well as text and queue trees.
     fn bytes(&self) -> u64 {
         let queue_bytes =
-            |queues: &Queues| hash_table_bytes::<(String, BTreeSet<Place>)>(queues.capacity());
+            |queues: &Queues| hash_table_bytes::<(String, BTreeSet<Ranked>)>(queues.capacity());
         let tables = hash_table_bytes::<(String, Leased)>(self.rows.capacity())
             + queue_bytes(&self.queues)
             + self.sources.as_ref().map_or(0, queue_bytes);
@@ -490,12 +479,12 @@ impl Whole {
     /// Leading candidates of each queue for one domain or all domains.
     pub(super) fn waiting(&self, key: Option<&str>, bound: usize) -> Vec<Waiting> {
         let mut waiting = Vec::new();
-        let mut append = |queue: &BTreeSet<Place>| {
+        let mut append = |queue: &BTreeSet<Ranked>| {
             waiting.extend(
                 queue
                     .iter()
                     .take(bound)
-                    .filter_map(|place| self.rows.get(&place.3))
+                    .filter_map(|(_, id)| self.rows.get(id))
                     .map(|leased| leased.waiting.clone()),
             );
         };

@@ -19,7 +19,7 @@ use super::pages::{Pages, Start};
 use super::politeness::end_unsent;
 use super::revisit::plan_revisit_for_lease;
 use super::watch::Watch;
-use super::{Serving, active_in_flight, end, failed, fill, show_counted, wall_ms, warn_rotated};
+use super::{Serving, active_in_flight, end, failed, fill, show_counted, warn_rotated};
 use crate::crawl_run::CrawlRun;
 use crate::lease::Leases;
 use crate::run_state::{Drawing, Drawn, DrawnSession, RunState, StateError};
@@ -405,7 +405,7 @@ async fn admit(
         }
     }
     for key in drained {
-        fill(run, pooled.state, admission, Some(key)).await?;
+        fill(run, pooled.state, admission, Some(&key)).await?;
     }
     Ok(drawn)
 }
@@ -464,6 +464,7 @@ async fn served(
 /// clock now.
 fn drawing<'a>(run: &'a CrawlRun, pooled: &Pooled<'a>) -> Drawing<'a> {
     let fetching = pooled.fetching;
+    let wall = run.identity().clock().wall();
     Drawing {
         labels: &fetching.labels,
         settings: pooled.read.pool,
@@ -477,7 +478,7 @@ fn drawing<'a>(run: &'a CrawlRun, pooled: &Pooled<'a>) -> Drawing<'a> {
                 .handing
                 .site_preferences
                 .reads_robots_txt(goodfetch_fetch_tier::Request::CrawlRequest),
-        wall: (run.identity().clock().wall(), wall_ms(run.identity())),
+        wall: (wall, goodfetch_frontier::revisit::timestamp_ms(wall)),
         places: run.governor().share(),
     }
 }

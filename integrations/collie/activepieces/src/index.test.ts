@@ -5,8 +5,9 @@
 // `start-recipe` `RecipeStartParams` alignment, and fail-closed `notification`
 // trigger verification + idempotent re-subscribe + single-fire deduplication.
 import { createHmac } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -224,6 +225,31 @@ function makeTriggerRunContext(params: {
 }
 
 describe("goodfetch-collie (Activepieces piece)", () => {
+  test(
+    "reports actions and triggers present only in the Piece or only in integration.toml",
+    { tags: ["story:11-252"] },
+    ({ onTestFinished }) => {
+      const dir = mkdtempSync(join(tmpdir(), "goodfetch-piece-"));
+      onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+      copyFileSync(join(PACKAGE_ROOT, "package.json"), join(dir, "package.json"));
+      writeFileSync(
+        join(dir, "integration.toml"),
+        'actions = ["another-action"]\ntriggers = ["another-trigger"]\n',
+      );
+
+      const lint = lintActivepiecesPiece(dir);
+      expect(lint.ok).toBe(false);
+      expect(new Set(lint.violations.map(({ rule }) => rule))).toEqual(
+        new Set([
+          "activepieces/missing-action",
+          "activepieces/missing-trigger",
+          "activepieces/unexpected-action",
+          "activepieces/unexpected-trigger",
+        ]),
+      );
+    },
+  );
+
   test(
     "is an official @activepieces/pieces-framework Piece passing lint with all four actions and trigger",
     { tags: ["story:11-252"] },

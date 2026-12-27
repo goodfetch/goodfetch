@@ -11,6 +11,7 @@
     "./docs-samples": "./src/docs-samples.ts",
     "./features": "./src/features.ts",
     "./install": "./src/install.ts",
+    "./integration-manifest": "./src/integration-manifest.ts",
     "./playwright": "./src/playwright.ts",
     "./protocol-contract": "./src/protocol-contract.ts",
     "./runner-grants": "./src/runner-grants.ts",

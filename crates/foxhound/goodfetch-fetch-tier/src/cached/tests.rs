@@ -697,7 +697,7 @@ async fn a_recording_http_tier_captures_whole_and_cut_responses_and_bypasses_cac
 /// Covers: `story:6-40`
 #[tokio::test]
 async fn custom_tls_and_discarded_deferred_stores_never_enter_the_cache() {
-    use super::{DeferredStores, over_deferred};
+    use super::{DeferredStores, for_chain};
 
     struct CustomTlsSite(Arc<Site>);
 
@@ -761,10 +761,11 @@ async fn custom_tls_and_discarded_deferred_stores_never_enter_the_cache() {
     // Deferred store marked kept_out (e.g., Block cause or failed Page check): never stored.
     let deferred_site = Site::answering(vec![minute(b"bad-page"), minute(b"good-page")]);
     let kept_out_deferred = DeferredStores::default();
-    let deferred_transport = over_deferred(
+    let deferred_transport = for_chain(
         &caching,
         Arc::clone(&deferred_site) as Arc<dyn Transport>,
-        kept_out_deferred.clone(),
+        Some(kept_out_deferred.clone()),
+        false,
     );
     let deferred_url = Url::parse("https://cache.test/deferred-check").unwrap();
     let first = fetch(
@@ -781,10 +782,11 @@ async fn custom_tls_and_discarded_deferred_stores_never_enter_the_cache() {
 
     // Next fetch reaches the site and, once committed, is served from cache.
     let ok_deferred = DeferredStores::default();
-    let ok_transport = over_deferred(
+    let ok_transport = for_chain(
         &caching,
         Arc::clone(&deferred_site) as Arc<dyn Transport>,
-        ok_deferred.clone(),
+        Some(ok_deferred.clone()),
+        false,
     );
     let second = fetch(
         ok_transport.as_ref(),

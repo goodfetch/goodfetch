@@ -598,7 +598,7 @@ impl FetchTiers {
         } else {
             tier
         };
-        let (serve_transport, deferred_cache) = tier.deferred_transport();
+        let (serve_transport, deferred_cache) = tier.deferred_transport(&following);
         let mut secret_hop = SecretHop::bind(run, hand_over, tier, &serve_transport, &hop.url)?;
         let fetched = follow_reading(hop, &following, &gate, on, |mut hop| {
             let lead = std::mem::replace(&mut first, false);

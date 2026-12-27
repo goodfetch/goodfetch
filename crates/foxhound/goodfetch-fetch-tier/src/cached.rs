@@ -2,8 +2,9 @@
 //! (ADR 0046): a fresh response the Response cache holds is served with no
 //! request; a stale one is revalidated, its request sent with the
 //! cache's `If-None-Match` and `If-Modified-Since`, and a 304 answering
-//! them serves the stored body; any other answer is sent on as it arrives,
-//! its body kept beside the read and stored once it ended whole. A body
+//! them serves the stored body. A conditional revisit owns its validators
+//! and receives the 304 itself (ADR 0139). Other answers arrive as sent.
+//! The transport stores each eligible body once it ends whole. A body
 //! cut, decoded by a browser or reached under a certificate exception is
 //! never stored. A Run whose source only sends, `cache.mode: off` with no
 //! recording, sends on its transport alone and never opens the cache.
@@ -96,25 +97,22 @@ impl DeferredStores {
 
 /// `transport` answering from `caching`'s sources first.
 pub fn over(caching: &Arc<Caching>, transport: Arc<dyn Transport>) -> Arc<dyn Transport> {
-    Arc::new(Cached {
-        transport,
-        caching: Arc::clone(caching),
-        deferred: None,
-    })
+    for_chain(caching, transport, None, false)
 }
 
-/// `transport` answering from `caching`'s sources first, holding completed
-/// responses in `deferred` until the caller commits them after Block
-/// classification and Page check pass (ADRs 0006 and 0046, issue 795).
-pub(crate) fn over_deferred(
+/// A document holds completed responses in `deferred` until Block
+/// classification and Page check pass. A source stores them as it reads.
+pub(crate) fn for_chain(
     caching: &Arc<Caching>,
     transport: Arc<dyn Transport>,
-    deferred: DeferredStores,
+    deferred: Option<DeferredStores>,
+    conditional_revisit: bool,
 ) -> Arc<dyn Transport> {
     Arc::new(Cached {
         transport,
         caching: Arc::clone(caching),
-        deferred: Some(deferred),
+        deferred,
+        conditional_revisit,
     })
 }
 
@@ -163,6 +161,7 @@ struct Cached {
     transport: Arc<dyn Transport>,
     caching: Arc<Caching>,
     deferred: Option<DeferredStores>,
+    conditional_revisit: bool,
 }
 
 impl Transport for Cached {
@@ -178,10 +177,13 @@ impl Transport for Cached {
                 hop.headers.as_pairs(),
                 hop.body.clone().unwrap_or_default(),
             );
-            let stale = match caching
-                .source(&request, in_effect.then_some(KeptOut::Effect))
-                .await
-            {
+            let kept_out = in_effect.then_some(KeptOut::Effect);
+            let source = if self.conditional_revisit {
+                caching.source_for_conditional(&request, kept_out).await
+            } else {
+                caching.source(&request, kept_out).await
+            };
+            let stale = match source {
                 Source::Routed(served) => {
                     return Ok(whole(served.head, served.body, None, ObservationTime::Live));
                 }

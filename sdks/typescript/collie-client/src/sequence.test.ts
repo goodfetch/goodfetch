@@ -14,25 +14,25 @@ const numberOf = (method: string, params: unknown): number | undefined =>
 /** A sequence of numbers on a faked stream, and the engine's side of it. */
 function sequenced(
   signal?: AbortSignal,
-  itemOf: (method: string, params: unknown) => number | Promise<number> | undefined = numberOf,
+  makeItem: (item: number) => number | Promise<number> = (item) => item,
 ) {
   const granted: number[] = [];
   let opened = 0;
   let given: ChannelOpenOptions | undefined;
-  let answer: { resolve(value: unknown): void; reject(error: unknown): void } | undefined;
-  const result = new Promise<unknown>((resolve, reject) => {
-    answer = { resolve, reject };
-  });
+  const answer = Promise.withResolvers<unknown>();
   const open = (options: ChannelOpenOptions): Stream => {
     opened += 1;
     given = options;
     // As the Channel does, a cancelled call rejects with its signal's reason.
-    options.signal?.addEventListener("abort", () => answer?.reject(options.signal?.reason));
-    return { result, grant: (credits) => granted.push(credits) };
+    options.signal?.addEventListener("abort", () => answer.reject(options.signal?.reason));
+    return { result: answer.promise, grant: (credits) => granted.push(credits) };
   };
   const sequence = new Sequence<number>({
     open,
-    itemOf,
+    itemOf(method, params) {
+      const item = numberOf(method, params);
+      return item === undefined ? undefined : makeItem(item);
+    },
     credits: 4,
     regrant: 2,
     signal,
@@ -49,8 +49,8 @@ function sequenced(
       for (const item of items) given?.notified?.("$/item", item);
     },
     cancelled: (): boolean => given?.signal?.aborted === true,
-    end: (): void => answer?.resolve({}),
-    fail: (error: unknown): void => answer?.reject(error),
+    end: (): void => answer.resolve({}),
+    fail: (error: unknown): void => answer.reject(error),
   };
 }
 
@@ -188,16 +188,17 @@ describe("a sequence's iterator", () => {
     { tags: ["story:11-62"] },
     async () => {
       const refused = new Error("record_invalid");
-      // The first item is made last, so order cannot come from when each is ready.
-      const stream = sequenced(undefined, (method, params) => {
-        const item = numberOf(method, params);
-        if (item === undefined) return undefined;
+      const first = Promise.withResolvers<number>();
+      const stream = sequenced(undefined, (item) => {
         if (item < 0) return Promise.reject(refused);
-        return new Promise<number>((resolve) => setTimeout(() => resolve(item * 10), 10 - item));
+        return item === 1 ? first.promise : Promise.resolve(item * 10);
       });
       stream.send(1, 2, -1, 3);
 
-      expect(await stream.sequence.next()).toEqual({ done: false, value: 10 });
+      const reading = stream.sequence.next();
+      first.resolve(10);
+
+      expect(await reading).toEqual({ done: false, value: 10 });
       expect(await stream.sequence.next()).toEqual({ done: false, value: 20 });
       await expect(stream.sequence.next()).rejects.toBe(refused);
 
@@ -211,20 +212,13 @@ describe("a sequence's iterator", () => {
     { tags: ["story:11-62"] },
     async () => {
       const stop = new AbortController();
-      let made: ((item: number) => void) | undefined;
-      const stream = sequenced(stop.signal, (method, params) =>
-        numberOf(method, params) === undefined
-          ? undefined
-          : new Promise<number>((resolve) => {
-              made = resolve;
-            }),
-      );
+      const item = Promise.withResolvers<number>();
+      const stream = sequenced(stop.signal, () => item.promise);
       stream.send(1);
 
       const reading = stream.sequence.next();
-      await Promise.resolve();
       stop.abort(new Error("read enough"));
-      made?.(10);
+      item.resolve(10);
 
       await expect(reading).rejects.toThrow("read enough");
       expect(stream.cancelled()).toBe(true);
@@ -235,33 +229,24 @@ describe("a sequence's iterator", () => {
     "ends a read whose item fails after the program closed the sequence",
     { tags: ["story:11-62"] },
     async () => {
-      let refuse: ((error: unknown) => void) | undefined;
-      const stream = sequenced(undefined, (method, params) =>
-        numberOf(method, params) === undefined
-          ? undefined
-          : new Promise<number>((_, reject) => {
-              refuse = reject;
-            }),
-      );
+      const item = Promise.withResolvers<number>();
+      const stream = sequenced(undefined, () => item.promise);
       stream.send(1);
 
       const reading = stream.sequence.next();
-      await Promise.resolve();
       stream.sequence.close();
-      refuse?.(new Error("record_invalid"));
+      item.reject(new Error("record_invalid"));
 
       expect(await reading).toEqual({ done: true, value: undefined });
     },
   );
 
   test(
-    "compacts its read cursor across pipelined reads without losing order or credit cadence",
+    "keeps items in order and grants credits at a steady cadence while items stay buffered",
     { tags: ["story:11-62"] },
     async () => {
       const stream = sequenced();
       const total = 150;
-      // Keep the producer at least 2 items ahead so `head === received.length`
-      // never triggers before compaction (`head >= 64`).
       stream.send(1, 2);
       const read: number[] = [];
       for (let i = 1; i <= total; i += 1) {
@@ -279,26 +264,17 @@ describe("a sequence's iterator", () => {
   );
 
   test(
-    "preserves FIFO order across mixed promised and synchronous items when a follow-up chains on p1",
+    "preserves read order when a follow-up read starts as the first promised item arrives",
     { tags: ["story:11-62"] },
     async () => {
-      let resolveFirst: ((value: number) => void) | undefined;
-      const stream = sequenced(undefined, (method, params) => {
-        const item = numberOf(method, params);
-        if (item === undefined) return undefined;
-        if (item === 1) {
-          return new Promise<number>((resolve) => {
-            resolveFirst = resolve;
-          });
-        }
-        return item * 10;
-      });
+      const first = Promise.withResolvers<number>();
+      const stream = sequenced(undefined, (item) => (item === 1 ? first.promise : item * 10));
 
       stream.send(1, 2, 3);
       const p1 = stream.sequence.next();
       const p2 = stream.sequence.next();
       const p3 = p1.then(() => stream.sequence.next());
-      resolveFirst?.(10);
+      first.resolve(10);
 
       const results = await Promise.all([p1, p2, p3]);
       expect(results).toEqual([
@@ -312,26 +288,17 @@ describe("a sequence's iterator", () => {
   );
 
   test(
-    "recovers to the fast path after a promised item rejects with a queued read behind it",
+    "ends queued and later reads after a promised item rejects",
     { tags: ["story:11-62"] },
     async () => {
-      let rejectFirst: ((error: unknown) => void) | undefined;
-      const stream = sequenced(undefined, (method, params) => {
-        const item = numberOf(method, params);
-        if (item === undefined) return undefined;
-        if (item === 1) {
-          return new Promise<number>((_, reject) => {
-            rejectFirst = reject;
-          });
-        }
-        return item;
-      });
+      const first = Promise.withResolvers<number>();
+      const stream = sequenced(undefined, (item) => (item === 1 ? first.promise : item));
 
       stream.send(1, 2);
       const p1 = stream.sequence.next();
       const p2 = stream.sequence.next();
       const failed = new Error("record_invalid");
-      rejectFirst?.(failed);
+      first.reject(failed);
 
       await expect(p1).rejects.toBe(failed);
       expect(await p2).toEqual({ done: true, value: undefined });
@@ -358,7 +325,7 @@ describe("a sequence's iterator", () => {
   );
 
   test(
-    "returns a rejected promise when stream.grant throws synchronously on the fast path",
+    "rejects the next read when renewing credits throws synchronously",
     { tags: ["story:11-62"] },
     async () => {
       let given: ChannelOpenOptions | undefined;

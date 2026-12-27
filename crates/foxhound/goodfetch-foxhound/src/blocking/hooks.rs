@@ -14,6 +14,49 @@ use serde_json::Value;
 
 use super::AttemptRun;
 
+// Hook metadata stays available as inherent methods without a trait import (ADR 0104).
+macro_rules! impl_hook_metadata {
+    ($payload:ty) => {
+        /// The crawl request's ID within its Run.
+        pub fn id(&self) -> &str {
+            self.inner.id()
+        }
+
+        /// The request's current URL.
+        pub fn url(&self) -> &str {
+            self.inner.url()
+        }
+
+        /// The request's Label name.
+        pub fn label(&self) -> &str {
+            self.inner.label()
+        }
+
+        /// The request's Payload, as JSON for a Record Hook.
+        pub fn payload(&self) -> &$payload {
+            self.inner.payload()
+        }
+
+        /// The request's crawl depth (`0` for a seed).
+        pub fn depth(&self) -> u32 {
+            self.inner.depth()
+        }
+
+        /// Which attempt this is, from `1`.
+        pub fn attempt(&self) -> u32 {
+            self.inner.attempt()
+        }
+
+        /// The crawl's Run bound to this attempt.
+        pub fn run(&self) -> AttemptRun {
+            AttemptRun::new(
+                self.inner.run().clone(),
+                blocking::ClientConnection::from(self.inner.connection().clone()),
+            )
+        }
+    };
+}
+
 /// What a blocking `before_request` Hook receives, as
 /// [`crate::BeforeRequestContext`].
 #[derive(Debug)]
@@ -26,43 +69,7 @@ impl<P> BeforeRequestContext<P> {
         Self { inner }
     }
 
-    /// The crawl request's ID within its Run.
-    pub fn id(&self) -> &str {
-        self.inner.id()
-    }
-
-    /// The request's current URL.
-    pub fn url(&self) -> &str {
-        self.inner.url()
-    }
-
-    /// The request's Label name.
-    pub fn label(&self) -> &str {
-        self.inner.label()
-    }
-
-    /// The request's Payload, typed by the Hook's scope.
-    pub fn payload(&self) -> &P {
-        self.inner.payload()
-    }
-
-    /// The request's crawl depth (`0` for a seed).
-    pub fn depth(&self) -> u32 {
-        self.inner.depth()
-    }
-
-    /// Which attempt this is, from `1`.
-    pub fn attempt(&self) -> u32 {
-        self.inner.attempt()
-    }
-
-    /// The crawl's Run bound to this attempt.
-    pub fn run(&self) -> AttemptRun {
-        AttemptRun::new(
-            self.inner.run().clone(),
-            blocking::ClientConnection::from(self.inner.connection().clone()),
-        )
-    }
+    impl_hook_metadata!(P);
 
     /// The Fetch tier about to fetch this attempt, when known.
     pub fn tier(&self) -> Option<&FetchTier> {
@@ -105,56 +112,16 @@ pub struct AfterResponseContext<P> {
 }
 
 impl<P> AfterResponseContext<P> {
-    // Blocking hook contexts intentionally expose the same inherent request-metadata
-    // accessors as `BeforeRequestContext` without requiring a trait import (ADRs 0095, 0099, and 0104).
-    // jscpd:ignore-start
     pub(crate) fn new(inner: crate::AfterResponseContext<P>) -> Self {
         Self { inner }
     }
 
-    /// The crawl request's ID within its Run.
-    pub fn id(&self) -> &str {
-        self.inner.id()
-    }
-
-    /// The request's current URL.
-    pub fn url(&self) -> &str {
-        self.inner.url()
-    }
-
-    /// The request's Label name.
-    pub fn label(&self) -> &str {
-        self.inner.label()
-    }
-
-    /// The request's Payload, typed by the Hook's scope.
-    pub fn payload(&self) -> &P {
-        self.inner.payload()
-    }
-
-    /// The request's crawl depth (`0` for a seed).
-    pub fn depth(&self) -> u32 {
-        self.inner.depth()
-    }
-
-    /// Which attempt this is, from `1`.
-    pub fn attempt(&self) -> u32 {
-        self.inner.attempt()
-    }
-
-    /// The crawl's Run bound to this attempt.
-    pub fn run(&self) -> AttemptRun {
-        AttemptRun::new(
-            self.inner.run().clone(),
-            blocking::ClientConnection::from(self.inner.connection().clone()),
-        )
-    }
+    impl_hook_metadata!(P);
 
     /// The Fetch tier running this attempt, when known.
     pub fn tier(&self) -> Option<&FetchTier> {
         self.inner.tier()
     }
-    // jscpd:ignore-end
 
     /// The final response after redirects.
     pub fn response(&self) -> blocking::Response {
@@ -184,56 +151,16 @@ pub struct PageHookContext<P> {
 }
 
 impl<P> PageHookContext<P> {
-    // Blocking hook contexts intentionally expose the same inherent request-metadata
-    // accessors as `BeforeRequestContext` without requiring a trait import (ADRs 0095, 0099, and 0104).
-    // jscpd:ignore-start
     pub(crate) fn new(inner: crate::PageHookContext<P>) -> Self {
         Self { inner }
     }
 
-    /// The crawl request's ID within its Run.
-    pub fn id(&self) -> &str {
-        self.inner.id()
-    }
-
-    /// The request's current URL.
-    pub fn url(&self) -> &str {
-        self.inner.url()
-    }
-
-    /// The request's Label name.
-    pub fn label(&self) -> &str {
-        self.inner.label()
-    }
-
-    /// The request's Payload, typed by the Hook's scope.
-    pub fn payload(&self) -> &P {
-        self.inner.payload()
-    }
-
-    /// The request's crawl depth (`0` for a seed).
-    pub fn depth(&self) -> u32 {
-        self.inner.depth()
-    }
-
-    /// Which attempt this is, from `1`.
-    pub fn attempt(&self) -> u32 {
-        self.inner.attempt()
-    }
-
-    /// The crawl's Run bound to this attempt.
-    pub fn run(&self) -> AttemptRun {
-        AttemptRun::new(
-            self.inner.run().clone(),
-            blocking::ClientConnection::from(self.inner.connection().clone()),
-        )
-    }
+    impl_hook_metadata!(P);
 
     /// The Fetch tier running this attempt, when known.
     pub fn tier(&self) -> Option<&FetchTier> {
         self.inner.tier()
     }
-    // jscpd:ignore-end
 
     /// Which page stage this Hook is running at.
     pub fn stage(&self) -> &CrawlHookStage {
@@ -254,51 +181,11 @@ pub struct BeforeRecordCommitContext<T> {
 }
 
 impl<T> BeforeRecordCommitContext<T> {
-    // Blocking hook contexts intentionally expose the same inherent request-metadata
-    // accessors as `BeforeRequestContext` without requiring a trait import (ADRs 0095, 0099, and 0104).
-    // jscpd:ignore-start
     pub(crate) fn new(inner: crate::BeforeRecordCommitContext<T>) -> Self {
         Self { inner }
     }
 
-    /// The crawl request's ID within its Run.
-    pub fn id(&self) -> &str {
-        self.inner.id()
-    }
-
-    /// The request's current URL.
-    pub fn url(&self) -> &str {
-        self.inner.url()
-    }
-
-    /// The request's Label name.
-    pub fn label(&self) -> &str {
-        self.inner.label()
-    }
-
-    /// The request's Payload as JSON.
-    pub fn payload(&self) -> &Value {
-        self.inner.payload()
-    }
-
-    /// The request's crawl depth (`0` for a seed).
-    pub fn depth(&self) -> u32 {
-        self.inner.depth()
-    }
-
-    /// Which attempt this is, from `1`.
-    pub fn attempt(&self) -> u32 {
-        self.inner.attempt()
-    }
-
-    /// The crawl's Run bound to this attempt.
-    pub fn run(&self) -> AttemptRun {
-        AttemptRun::new(
-            self.inner.run().clone(),
-            blocking::ClientConnection::from(self.inner.connection().clone()),
-        )
-    }
-    // jscpd:ignore-end
+    impl_hook_metadata!(Value);
 
     /// The Dataset the Record is about to commit into.
     pub fn dataset(&self) -> &str {

@@ -6,9 +6,6 @@
 //! [`TestEngineOptions`] and [`ReconciliationAnswer`], and [`FakeError`],
 //! which builds `Error::fake`.
 //!
-//! Size: one concern, Foxhound's `test-util` testing kit (`TestEngine`,
-//! `HandlerInput`/`AttemptResult`, and `HookInput`/`HookResult`).
-//!
 //! ```no_run
 //! use goodfetch_foxhound::testing::{HandlerInput, SavedResponse, TestEngine, TestEngineOptions};
 //! use goodfetch_foxhound::{Crawl, CrawlContext};
@@ -38,12 +35,12 @@
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use data_encoding::BASE64;
 use goodfetch_collie::testing::{connect_options, reconcile_file};
-use goodfetch_collie_client::Error;
 pub use goodfetch_collie_client::testing::{FakeError, ReconciliationAnswer, TestEngineOptions};
+use goodfetch_collie_client::{Call, Error};
 use goodfetch_protocol::catalog::{Product, SettingScope};
 use goodfetch_protocol::foxhound::dataset::{
     DATASET_UNKNOWN, DatasetUnknownDetails, InvalidRecord, RECORD_INVALID, RecordInvalidDetails,
@@ -74,20 +71,9 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 use crate::crawl::{Crawl, CrawlId, Dataset, Label};
+use crate::crawl_requests::{Invocation, Registration};
 use crate::foxhound::{ConnectOptions, Foxhound};
 use crate::settings::Settings;
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "const static monotonic correlation ID counter is outside loom"
-)]
-static NEXT_RUN_HANDLER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-#[expect(
-    clippy::disallowed_types,
-    reason = "const static monotonic correlation ID counter is outside loom"
-)]
-static NEXT_RUN_HOOK_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// A real Foxhound engine for a test, linked in its process: in a temporary
 /// Goodfetch home, removed when it closes or drops, with a cleared
@@ -201,8 +187,7 @@ impl TestEngine {
         label: &Label<P>,
         input: HandlerInput<P>,
     ) -> Result<AttemptResult, Error> {
-        let (crawl_id, labels, datasets, declared) =
-            crawl.run_handler_declarations(label.name(), label.crawl_id())?;
+        let decls = crawl.run_handler_declarations(label.name(), label.crawl_id())?;
         let client = self.connection.as_ref();
         let crawl_requests = self.connection.crawl_requests();
 
@@ -211,13 +196,10 @@ impl TestEngine {
         let response = prepare_saved_response(client, input.response, input.response_file).await?;
         let (recording, recording_bytes) = prepare_recording(client, input.recording).await?;
 
-        let request_id = format!(
-            "run-handler-{}",
-            NEXT_RUN_HANDLER_ID.fetch_add(1, Ordering::Relaxed)
-        );
+        let registration = crawl_requests.register(client, Invocation::Handler)?;
         let params = CrawlRunHandlerParams {
-            labels,
-            datasets,
+            labels: decls.labels,
+            datasets: decls.datasets,
             label: label.name().to_owned(),
             url: input.url,
             payload,
@@ -228,40 +210,21 @@ impl TestEngine {
             attempt: input.attempt,
             depth: input.depth,
             effects: input.effects,
-            request_id: Some(request_id.clone()),
+            request_id: Some(registration.request_id().to_owned()),
             settings,
         };
 
-        crawl_requests.open(client)?;
-        let _registration = crawl_requests.register_run_handler(request_id.clone());
-        let rpc = std::future::IntoFuture::into_future(
-            client.call::<CrawlRunHandlerResult>(CRAWL_RUN_HANDLER.name, &params),
-        );
-        tokio::pin!(rpc);
-
-        let result = loop {
-            tokio::select! {
-                biased;
-                rpc_result = &mut rpc => break rpc_result?,
-                maybe_call = crawl_requests.next_run_handler(&request_id) => {
-                    if let Some(call) = maybe_call {
-                        let run_id_text = call.param_str("run_id").unwrap_or("run-handler");
-                        let run_id = RunId::parse(run_id_text).unwrap_or_else(|_| {
-                            RunId::parse("run-handler").expect("invariant: valid fallback RunId")
-                        });
-                        let ephemeral = client.ephemeral_run(run_id, Product::Foxhound);
-                        crawl
-                            .attempt_ephemeral(call, client, &ephemeral, &declared)
-                            .await;
-                    } else {
-                        break rpc.await?;
-                    }
-                }
-            }
-        };
+        let result = self
+            .serve_ephemeral(
+                crawl,
+                &decls.declared,
+                registration,
+                client.call::<CrawlRunHandlerResult>(CRAWL_RUN_HANDLER.name, &params),
+            )
+            .await?;
 
         Ok(AttemptResult {
-            crawl: crawl_id,
+            crawl: decls.id,
             result,
         })
     }
@@ -316,15 +279,12 @@ impl TestEngine {
         let response = prepare_saved_response(client, input.response, input.response_file).await?;
         let (recording, recording_bytes) = prepare_recording(client, input.recording).await?;
 
-        let declared_datasets: Vec<String> = decls.datasets.keys().cloned().collect();
+        let declared_datasets: Vec<String> = decls.crawl.datasets.keys().cloned().collect();
         let target_dataset = decls.dataset.clone();
-        let request_id = format!(
-            "run-hook-{}",
-            NEXT_RUN_HOOK_ID.fetch_add(1, Ordering::Relaxed)
-        );
+        let registration = crawl_requests.register(client, Invocation::Hook)?;
         let params = CrawlRunHookParams {
-            labels: decls.labels,
-            datasets: decls.datasets,
+            labels: decls.crawl.labels,
+            datasets: decls.crawl.datasets,
             hooks: decls.hooks,
             hook: name.to_owned(),
             label: decls.label,
@@ -343,44 +303,58 @@ impl TestEngine {
             recording_bytes,
             dataset: decls.dataset,
             record,
-            request_id: Some(request_id.clone()),
+            request_id: Some(registration.request_id().to_owned()),
             settings,
         };
 
-        crawl_requests.open(client)?;
-        let _registration = crawl_requests.register_run_hook(request_id.clone());
-        let rpc = std::future::IntoFuture::into_future(
-            client.call::<CrawlRunHookResult>(CRAWL_RUN_HOOK.name, &params),
-        );
-        tokio::pin!(rpc);
-
-        let result = loop {
-            tokio::select! {
-                biased;
-                rpc_result = &mut rpc => break rpc_result?,
-                maybe_call = crawl_requests.next_run_hook(&request_id) => {
-                    if let Some(call) = maybe_call {
-                        let run_id_text = call.param_str("run_id").unwrap_or("run-hook");
-                        let run_id = RunId::parse(run_id_text).unwrap_or_else(|_| {
-                            RunId::parse("run-hook").expect("invariant: valid fallback RunId")
-                        });
-                        let ephemeral = client.ephemeral_run(run_id, Product::Foxhound);
-                        crawl
-                            .hook_ephemeral(call, client, &ephemeral, &decls.declared)
-                            .await;
-                    } else {
-                        break rpc.await?;
-                    }
-                }
-            }
-        };
+        let result = self
+            .serve_ephemeral(
+                crawl,
+                &decls.crawl.declared,
+                registration,
+                client.call::<CrawlRunHookResult>(CRAWL_RUN_HOOK.name, &params),
+            )
+            .await?;
 
         Ok(HookResult {
-            crawl: decls.crawl_id,
+            crawl: decls.crawl.id,
             declared_datasets,
             target_dataset,
             result,
         })
+    }
+
+    async fn serve_ephemeral<T: Send + 'static>(
+        &self,
+        crawl: &Crawl<'_>,
+        declared: &Arc<[String]>,
+        mut registration: Registration<'_>,
+        call: Call<T>,
+    ) -> Result<T, Error> {
+        let client = self.connection.as_ref();
+        let kind = registration.kind();
+        let mut rpc = call.into_future();
+        loop {
+            let delivery = tokio::select! {
+                biased;
+                result = &mut rpc => return result,
+                delivery = registration.next() => delivery,
+            };
+            let Some(delivery) = delivery else {
+                return rpc.await;
+            };
+            let run_id = delivery
+                .param_str("run_id")
+                .and_then(|id| RunId::parse(id).ok())
+                .unwrap_or_else(|| {
+                    RunId::parse(kind.prefix()).expect("invariant: valid fallback RunId")
+                });
+            let run = client.ephemeral_run(run_id, Product::Foxhound);
+            match kind {
+                Invocation::Handler => crawl.attempt_on(delivery, client, &run, declared).await,
+                Invocation::Hook => crawl.hook_call_on(delivery, client, &run, declared).await,
+            }
+        }
     }
 
     /// Closes the connection, then removes the temporary Goodfetch home.

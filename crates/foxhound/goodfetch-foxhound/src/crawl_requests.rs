@@ -6,12 +6,12 @@
 //! another Run's requests aside for that Run's reader; none of them spawns a
 //! task.
 
-#[cfg(feature = "test-util")]
-use std::collections::HashSet;
 use std::collections::{HashMap, VecDeque};
 use std::mem;
 use std::pin::pin;
 use std::sync::Arc;
+#[cfg(feature = "test-util")]
+use std::sync::atomic::Ordering;
 
 use goodfetch_collie_client::{ClientConnection, Error, HandlerCall, HandlerRequests};
 use goodfetch_protocol::foxhound::crawl::CRAWL_REQUEST_HANDLE;
@@ -19,6 +19,8 @@ use goodfetch_protocol::foxhound::hook::CRAWL_HOOK_HANDLE;
 use goodfetch_protocol::run::RunId;
 use tokio::sync::Notify;
 
+#[cfg(feature = "test-util")]
+use crate::sync::StaticAtomicU64;
 use crate::sync::{Mutex, MutexGuard};
 
 /// The Crawl requests and Hook calls of one connection.
@@ -45,14 +47,10 @@ struct State {
     readers: HashMap<String, usize>,
     /// Active `CrawlRun::stop` calls awaiting their reply per Run ID.
     stopping: HashMap<String, usize>,
-    /// Active `crawl.run_handler` correlation request IDs registered on this
-    /// Connection so concurrent `run_handler` calls route strictly by ID.
+    /// One slot per active `run_handler` or `run_hook` call (ADR 0105).
+    /// Registering the ID reserves its delivery even before the caller reads.
     #[cfg(feature = "test-util")]
-    run_handler_ids: HashSet<String>,
-    /// The requests read for `crawl.run_handler` whose caller was not yet
-    /// reading, keyed by correlation request ID.
-    #[cfg(feature = "test-util")]
-    run_handler_kept: HashMap<String, HandlerCall>,
+    registered: HashMap<String, Option<HandlerCall>>,
 }
 
 impl State {
@@ -64,17 +62,8 @@ impl State {
         !self.has_reader(run_id) && self.stopping.get(run_id).is_some_and(|&count| count > 0)
     }
 
-    /// Keeps `call` for its active `run_handler` caller or its Run, or returns
-    /// it to be dropped outside the lock when it names no Run or belongs to a
-    /// Run that is stopping with no active reader.
-    fn route(&mut self, call: HandlerCall) -> Option<HandlerCall> {
-        #[cfg(feature = "test-util")]
-        if let Some(req_id) = request_id_of(&call)
-            && self.run_handler_ids.contains(req_id)
-        {
-            self.run_handler_kept.insert(req_id.to_owned(), call);
-            return None;
-        }
+    /// Return unclaimed calls for disposal outside the lock.
+    fn keep_for_run(&mut self, call: HandlerCall) -> Option<HandlerCall> {
         let Some(id) = run_of(&call) else {
             return Some(call);
         };
@@ -184,7 +173,7 @@ impl CrawlRequests {
     /// Dropping the future loses no request: the stream it read is given
     /// back, and the requests it read are kept for their Runs.
     pub(crate) async fn next(&self, run_id: &RunId) -> Option<HandlerCall> {
-        self.requests.next(run_id).await
+        self.requests.next(Recipient::Run(run_id.as_str())).await
     }
 
     /// The next Hook call of the Run `run_id`, or `None` once the connection
@@ -195,7 +184,7 @@ impl CrawlRequests {
     /// Dropping the future loses no call: the stream it read is given back,
     /// and the calls it read are kept for their Runs.
     pub(crate) async fn next_hook(&self, run_id: &RunId) -> Option<HandlerCall> {
-        self.hooks.next(run_id).await
+        self.hooks.next(Recipient::Run(run_id.as_str())).await
     }
 
     /// Drains and drops unread Crawl requests and Hook calls for `run_id`
@@ -218,47 +207,32 @@ impl CrawlRequests {
         );
     }
 
-    /// Registers a `crawl.run_handler` correlation `request_id` before sending
-    /// the RPC so incoming `crawl_request.handle` deliveries route strictly to
-    /// this caller; dropping the returned guard unregisters it and discards
-    /// any unclaimed delivery.
+    /// Reserve a delivery on the right stream before sending its RPC.
     #[cfg(feature = "test-util")]
-    pub(crate) fn register_run_handler(&self, request_id: String) -> RunHandlerRegistration<'_> {
-        self.requests.register_run_handler(request_id)
-    }
+    pub(crate) fn register(
+        &self,
+        connection: &ClientConnection,
+        kind: Invocation,
+    ) -> Result<Registration<'_>, Error> {
+        static NEXT_HANDLER: StaticAtomicU64 = StaticAtomicU64::new(1);
+        static NEXT_HOOK: StaticAtomicU64 = StaticAtomicU64::new(1);
 
-    /// The next `crawl.run_handler` Crawl request matching `request_id`,
-    /// or `None` once the connection has ended (ADR 0105).
-    ///
-    /// # Cancel safety
-    ///
-    /// Dropping the future loses no request: the stream it read is given back,
-    /// and any requests read for other Runs or `run_handler` calls are kept
-    /// aside.
-    #[cfg(feature = "test-util")]
-    pub(crate) async fn next_run_handler(&self, request_id: &str) -> Option<HandlerCall> {
-        self.requests.next_run_handler(request_id).await
-    }
-
-    /// Registers a `crawl.run_hook` correlation `request_id` before sending
-    /// the RPC so incoming `crawl_hook.handle` deliveries route strictly to
-    /// this caller; dropping the returned guard unregisters it and discards
-    /// any unclaimed delivery.
-    #[cfg(feature = "test-util")]
-    pub(crate) fn register_run_hook(&self, request_id: String) -> RunHandlerRegistration<'_> {
-        self.hooks.register_run_handler(request_id)
-    }
-
-    /// The next `crawl.run_hook` Hook call matching `request_id`, or `None`
-    /// once the connection has ended (ADR 0105).
-    ///
-    /// # Cancel safety
-    ///
-    /// Dropping the future loses no call: the stream it read is given back,
-    /// and any calls read for other Runs or `run_hook` callers are kept aside.
-    #[cfg(feature = "test-util")]
-    pub(crate) async fn next_run_hook(&self, request_id: &str) -> Option<HandlerCall> {
-        self.hooks.next_run_handler(request_id).await
+        self.open(connection)?;
+        let (owner, counter) = match kind {
+            Invocation::Handler => (&self.requests, &NEXT_HANDLER),
+            Invocation::Hook => (&self.hooks, &NEXT_HOOK),
+        };
+        let request_id = format!(
+            "{}-{}",
+            kind.prefix(),
+            counter.fetch_add(1, Ordering::Relaxed)
+        );
+        owner.state().registered.insert(request_id.clone(), None);
+        Ok(Registration {
+            owner,
+            request_id,
+            kind,
+        })
     }
 }
 
@@ -302,46 +276,13 @@ impl Demux {
         self.changed.notify_waiters();
     }
 
-    async fn next(&self, run_id: &RunId) -> Option<HandlerCall> {
-        self.next_matching(
-            |state| {
-                state
-                    .kept
-                    .get_mut(run_id.as_str())
-                    .and_then(VecDeque::pop_front)
-            },
-            |call| {
-                #[cfg(feature = "test-util")]
-                if let Some(req_id) = request_id_of(&call).map(str::to_owned) {
-                    let mut state = self.state();
-                    if state.run_handler_ids.contains(&req_id) {
-                        state.run_handler_kept.insert(req_id, call);
-                        drop(state);
-                        self.changed.notify_waiters();
-                        return IncomingAction::Handled;
-                    }
-                }
-                if run_of(&call) == Some(run_id.as_str()) {
-                    IncomingAction::Return(call)
-                } else {
-                    IncomingAction::Route(call)
-                }
-            },
-        )
-        .await
-    }
-
-    async fn next_matching(
-        &self,
-        mut take_kept: impl FnMut(&mut State) -> Option<HandlerCall>,
-        mut classify: impl FnMut(HandlerCall) -> IncomingAction,
-    ) -> Option<HandlerCall> {
+    async fn next(&self, recipient: Recipient<'_>) -> Option<HandlerCall> {
         loop {
             let mut changed = pin!(self.changed.notified());
             changed.as_mut().enable();
             let taken = {
                 let mut state = self.state();
-                if let Some(call) = take_kept(&mut state) {
+                if let Some(call) = recipient.take_kept(&mut state) {
                     return Some(call);
                 }
                 match mem::replace(&mut state.stream, Stream::Reading) {
@@ -359,7 +300,7 @@ impl Demux {
                         requests: Some(requests),
                         owner: self,
                     };
-                    if let Some(call) = reader.read_until_matching(&mut classify).await {
+                    if let Some(call) = reader.read_until_matching(recipient).await {
                         return Some(call);
                     }
                 }
@@ -426,13 +367,7 @@ impl Demux {
                                     self.state().stream = Stream::Ended;
                                     return;
                                 }
-                                Some(call) => {
-                                    let dropped = self.state().route(call);
-                                    if dropped.is_none() {
-                                        self.changed.notify_waiters();
-                                    }
-                                    drop(dropped);
-                                }
+                                Some(call) => drop(self.route(call, None)),
                             }
                         }
                     }
@@ -442,28 +377,31 @@ impl Demux {
         }
     }
 
-    #[cfg(feature = "test-util")]
-    fn register_run_handler(&self, request_id: String) -> RunHandlerRegistration<'_> {
-        self.state().run_handler_ids.insert(request_id.clone());
-        RunHandlerRegistration {
-            owner: self,
-            request_id,
-        }
-    }
-
-    #[cfg(feature = "test-util")]
-    async fn next_run_handler(&self, request_id: &str) -> Option<HandlerCall> {
-        self.next_matching(
-            |state| state.run_handler_kept.remove(request_id),
-            |call| {
-                if request_id_of(&call) == Some(request_id) {
-                    IncomingAction::Return(call)
-                } else {
-                    IncomingAction::Route(call)
+    /// An active correlation ID takes precedence over a matching Run ID.
+    /// A stopping Run without a reader routes deliveries for others only.
+    fn route(&self, call: HandlerCall, reader: Option<Recipient<'_>>) -> Option<HandlerCall> {
+        #[cfg(feature = "test-util")]
+        if let Some(id) = request_id_of(&call) {
+            let mut state = self.state();
+            if let Some(slot) = state.registered.get_mut(id) {
+                if reader == Some(Recipient::Registered(id)) {
+                    return Some(call);
                 }
-            },
-        )
-        .await
+                let previous = slot.replace(call);
+                drop(state);
+                self.changed.notify_waiters();
+                drop(previous);
+                return None;
+            }
+        }
+        if reader.is_some() && run_of(&call).map(Recipient::Run) == reader {
+            return Some(call);
+        }
+        let dropped = self.state().keep_for_run(call);
+        if dropped.is_none() {
+            self.changed.notify_waiters();
+        }
+        None
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -471,11 +409,21 @@ impl Demux {
     }
 }
 
-enum IncomingAction {
-    Return(HandlerCall),
-    Route(HandlerCall),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Recipient<'a> {
+    Run(&'a str),
     #[cfg(feature = "test-util")]
-    Handled,
+    Registered(&'a str),
+}
+
+impl Recipient<'_> {
+    fn take_kept(self, state: &mut State) -> Option<HandlerCall> {
+        match self {
+            Self::Run(id) => state.kept.get_mut(id)?.pop_front(),
+            #[cfg(feature = "test-util")]
+            Self::Registered(id) => state.registered.get_mut(id)?.take(),
+        }
+    }
 }
 
 /// A reader's hold on the stream, which it gives back when dropped.
@@ -485,13 +433,7 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
-    /// Reads until `classify` selects a request to return, keeping other
-    /// requests aside for their Runs (or dropping those of unserved stopping
-    /// Runs): `None` once the stream ended.
-    async fn read_until_matching(
-        mut self,
-        classify: &mut impl FnMut(HandlerCall) -> IncomingAction,
-    ) -> Option<HandlerCall> {
+    async fn read_until_matching(mut self, recipient: Recipient<'_>) -> Option<HandlerCall> {
         loop {
             let requests = self.requests.as_mut()?;
             let Some(call) = requests.next().await else {
@@ -499,35 +441,62 @@ impl Reader<'_> {
                 self.owner.state().stream = Stream::Ended;
                 return None;
             };
-            match classify(call) {
-                IncomingAction::Return(call) => return Some(call),
-                #[cfg(feature = "test-util")]
-                IncomingAction::Handled => {}
-                IncomingAction::Route(call) => {
-                    let dropped = self.owner.state().route(call);
-                    if dropped.is_none() {
-                        self.owner.changed.notify_waiters();
-                    }
-                    drop(dropped);
-                }
+            if let Some(call) = self.owner.route(call, Some(recipient)) {
+                return Some(call);
             }
         }
     }
 }
 
-/// RAII guard unregistering a `crawl.run_handler` correlation ID on drop.
 #[cfg(feature = "test-util")]
-pub(crate) struct RunHandlerRegistration<'a> {
-    owner: &'a Demux,
-    request_id: String,
+#[derive(Clone, Copy)]
+pub(crate) enum Invocation {
+    Handler,
+    Hook,
 }
 
 #[cfg(feature = "test-util")]
-impl Drop for RunHandlerRegistration<'_> {
+impl Invocation {
+    pub(crate) fn prefix(self) -> &'static str {
+        match self {
+            Self::Handler => "run-handler",
+            Self::Hook => "run-hook",
+        }
+    }
+}
+
+#[cfg(feature = "test-util")]
+pub(crate) struct Registration<'a> {
+    owner: &'a Demux,
+    request_id: String,
+    kind: Invocation,
+}
+
+#[cfg(feature = "test-util")]
+impl Registration<'_> {
+    pub(crate) fn kind(&self) -> Invocation {
+        self.kind
+    }
+
+    pub(crate) fn request_id(&self) -> &str {
+        &self.request_id
+    }
+
+    /// Cancel safe. The reader returns its stream on drop and other
+    /// registered deliveries stay with their own callers.
+    pub(crate) async fn next(&mut self) -> Option<HandlerCall> {
+        self.owner
+            .next(Recipient::Registered(&self.request_id))
+            .await
+    }
+}
+
+#[cfg(feature = "test-util")]
+impl Drop for Registration<'_> {
     fn drop(&mut self) {
         if let Some(mut state) = self.owner.state.lock_on_drop() {
-            state.run_handler_ids.remove(&self.request_id);
-            let unclaimed = state.run_handler_kept.remove(&self.request_id);
+            let unclaimed = state.registered.remove(&self.request_id);
+            drop(state);
             drop(unclaimed);
         }
     }

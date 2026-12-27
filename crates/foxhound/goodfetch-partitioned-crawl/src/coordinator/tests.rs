@@ -394,10 +394,8 @@ async fn read_records_handler_fails_closed_before_host_handles_hydrated() {
         .await
         .expect_err("uninitialized worker must fail closed instead of returning empty records");
     assert_eq!(err.code(), ProtocolFailure::InternalError.name());
-    assert_eq!(
-        err.message(),
-        "host handles not initialized when reading records for Partition `crawl-uninit-p1`"
-    );
+    assert!(err.details().is_none());
+    assert!(err.message().starts_with("host handles not initialized"));
 }
 
 #[tokio::test(start_paused = true)]

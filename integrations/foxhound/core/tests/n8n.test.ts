@@ -88,7 +88,7 @@ describe("Foxhound Integration", { tags: ["hermetic", "story:11-1139"] }, () => 
 describe("@goodfetch/n8n-nodes-foxhound", () => {
   test(
     "passes official strict n8n-node lint with zero errors and zero warnings (zero runtime deps, verified-node cloud rules)",
-    { tags: ["hermetic", "story:11-1139", "story:11-1145"] },
+    { tags: ["hermetic", "story:11-1139"] },
     () => {
       // `eslint-plugin-n8n-nodes-base` mocks filenames when `NODE_ENV=test` (Vitest).
       const lintEnv: NodeJS.ProcessEnv = { ...process.env };

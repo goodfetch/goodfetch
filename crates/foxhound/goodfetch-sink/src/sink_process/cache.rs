@@ -8,18 +8,13 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest as _, Sha256};
 
-mod fs_ops;
+pub(super) mod fs_ops;
 
 pub(super) use self::fs_ops::create_private_work_dir;
 use self::fs_ops::{
     create_private_cache_dirs, find_search_candidate, invalid_path_error, open_regular_nofollow,
     validate_no_parent_dir, verify_contained_file, verify_existing_cache_ancestors,
     write_atomic_file,
-};
-#[cfg(any(windows, test))]
-pub(super) use self::fs_ops::{
-    is_windows_ntfs_deleted_path, is_windows_transient_rename_error,
-    is_windows_transient_verify_error, target_matches_regular_bytes,
 };
 use super::{ENGINE_VERSION, ENV_PROCESS_DIR, SinkProcessError, SinkProcessSpec};
 

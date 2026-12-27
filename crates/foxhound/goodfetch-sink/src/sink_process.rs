@@ -1271,7 +1271,7 @@ mod tests {
         #[case] expected: bool,
     ) {
         assert_eq!(
-            super::cache::is_windows_ntfs_deleted_path(std::path::Path::new(raw_path)),
+            super::cache::fs_ops::is_windows_ntfs_deleted_path(std::path::Path::new(raw_path)),
             expected,
             "path `{raw_path}`"
         );
@@ -1279,7 +1279,7 @@ mod tests {
 
     #[test]
     fn windows_rename_idempotency_checks_regular_bytes_and_refuses_non_regular_targets() {
-        use super::cache::{
+        use super::cache::fs_ops::{
             is_windows_transient_rename_error, is_windows_transient_verify_error,
             target_matches_regular_bytes,
         };

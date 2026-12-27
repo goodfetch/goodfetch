@@ -1369,6 +1369,10 @@ fn measure_polled_child(
     fallback_rss: impl FnOnce(&std::process::Child) -> Option<u64>,
     drive: impl FnOnce(&mut std::process::Child, &PhaseHandle) -> Result<()>,
 ) -> Result<Resident> {
+    use std::time::Duration;
+
+    use anyhow::{Context as _, bail};
+
     const INTERVAL: Duration = Duration::from_millis(5);
 
     let mut child = command.spawn().context("starting the measured command")?;

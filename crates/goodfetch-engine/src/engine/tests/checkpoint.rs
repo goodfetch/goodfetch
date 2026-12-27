@@ -594,13 +594,21 @@ fn a_checkpoint_of_a_newer_version_is_refused_with_a_message_to_upgrade(#[case] 
             json!({ "run_id": "newer", "location": location }),
         )
         .await;
-        Connection::open(&fabricated)
-            .unwrap()
+        let newer = Connection::open(&fabricated).unwrap();
+        // Settings in an unsupported format must never be interpreted.
+        newer
+            .execute(
+                "UPDATE run SET fixed_settings = ?1",
+                [json!({ "plugins": {}, "$masked": ["plugins"] }).to_string()],
+            )
+            .unwrap();
+        newer
             .execute(
                 "UPDATE format SET version = ?1 WHERE name = 'run-state'",
                 [&version_text],
             )
             .unwrap();
+        drop(newer);
         let before = sha256(&fabricated);
         let refused = talk
             .call(

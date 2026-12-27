@@ -1047,6 +1047,109 @@ fn seal_and_migrate_with_caller_kek(env: &TestEnv, kek: &str, cookie: &str) -> (
     )
 }
 
+fn checkpoint_with_caller_key(first: &TestEnv) -> (String, PathBuf) {
+    let mut canaries = Canaries::new(first.seed());
+    let kek = canaries.plant(SecretKind::RunDataKey).value().to_owned();
+    let cookie = canaries.plant(SecretKind::SessionCookie).value().to_owned();
+    let (_, checkpoint) = seal_and_migrate_with_caller_kek(first, &kek, &cookie);
+    (kek, checkpoint)
+}
+
+fn resume_with_caller_key(second: &TestEnv, checkpoint: &Path) -> Value {
+    let project = json!({
+        "path": second.folder().join("goodfetch.toml"),
+        "settings": { "run_state": { "key_reference": "caller:run-key" } },
+    });
+    resume_from(checkpoint, Some(&project))
+}
+
+/// A live writer already owns this ID. The Checkpoint needs no key until
+/// the engine can actually reopen it.
+///
+/// Covers: `operation:run.resume`, `error:run_in_use`
+#[test]
+fn a_live_run_refuses_a_checkpoint_without_asking_for_its_key() {
+    let (first, second) = (TestEnv::new(), TestEnv::new());
+    let (_, checkpoint) = checkpoint_with_caller_key(&first);
+    let request = resume_with_caller_key(&second, &checkpoint);
+    let (asked, refused) = attached_with(
+        &engine(),
+        || another_machine(&second, &[]),
+        |mut client: Client| async move {
+            super::opened(&mut client).await;
+            let started = call_with_requests(
+                &mut client,
+                2,
+                "run.start",
+                json!({ "run_id": "moved" }),
+                async |_, _| {},
+            )
+            .await;
+            assert_eq!(started["result"]["started_as"], "new");
+            let mut asked = false;
+            let refused = call_with_requests(
+                &mut client,
+                3,
+                "run.resume",
+                request,
+                async |client: &mut Client, req: &Value| {
+                    asked = true;
+                    let error =
+                        resolver_error_reply(&req["id"], -32000, "internal_error", "unexpected");
+                    client.send(&[error]).await;
+                },
+            )
+            .await;
+            (asked, refused)
+        },
+    );
+    assert!(!asked);
+    assert_eq!(refused["error"]["data"]["code"], "run_in_use");
+}
+
+/// The caller can change a Checkpoint while the engine awaits the key.
+/// The same key still unwraps, but the settings or recording it checked are stale.
+///
+/// Covers: `operation:run.resume`, `error:run_state_unavailable`
+#[rstest::rstest]
+#[case::fixed(
+    r#"UPDATE run SET fixed_settings = '{"plugins":{"kettle":{"settings":{"depth":2}}}}'"#
+)]
+#[case::recording(r#"UPDATE run SET inputs = '{"recording":{"mode":"strict_replay"}}'"#)]
+fn a_resume_refuses_a_checkpoint_changed_during_preflight(#[case] change: &'static str) {
+    let (first, second) = (TestEnv::new(), TestEnv::new());
+    let (kek, checkpoint) = checkpoint_with_caller_key(&first);
+    let request = resume_with_caller_key(&second, &checkpoint);
+    let refused = attached_with(
+        &engine(),
+        || another_machine(&second, &[]),
+        |mut client: Client| async move {
+            super::opened(&mut client).await;
+            call_with_requests(
+                &mut client,
+                2,
+                "run.resume",
+                request,
+                async |client: &mut Client, req: &Value| {
+                    assert_eq!(req["method"], "secrets.resolve");
+                    rusqlite::Connection::open(&checkpoint)
+                        .unwrap()
+                        .execute(change, [])
+                        .unwrap();
+                    client
+                        .send(&[json!({
+                            "jsonrpc": "2.0", "id": req["id"], "result": { "value": kek }
+                        })])
+                        .await;
+                },
+            )
+            .await
+        },
+    );
+    assert_eq!(refused["error"]["data"]["code"], "run_state_unavailable");
+    assert!(!run_folder(&second, "moved").join("run.sqlite").exists());
+}
+
 /// Runs the four `caller:run-key` resume attempts on `second` (no resolver,
 /// failing resolver, wrong key, right key + `test.open` + `run.finish`).
 struct CallerResumeOutcomes {
@@ -1075,11 +1178,7 @@ fn resume_attempts_with_caller_kek(
     copied: &Path,
     kek: &str,
 ) -> CallerResumeOutcomes {
-    let project = json!({
-        "path": second.folder().join("goodfetch.toml").display().to_string(),
-        "settings": { "run_state": { "key_reference": "caller:run-key" } },
-    });
-    let request = resume_from(copied, Some(&project));
+    let request = resume_with_caller_key(second, copied);
     let kek = kek.to_owned();
     attached_with(
         &engine(),

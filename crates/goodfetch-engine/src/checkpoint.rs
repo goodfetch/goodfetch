@@ -160,8 +160,9 @@ fn write_with_source(
 /// backup restores it in one transaction of the run file, so a crash leaves
 /// the earlier run file or the whole Checkpoint. Its kept files are written
 /// into the run file's folder first, so a Checkpoint whose files cannot be
-/// carried leaves the run file as it was. It blocks: run it under a
-/// blocking policy.
+/// carried leaves the run file as it was. A Checkpoint can be replaced
+/// during preflight, so the comparison with `expected`, unpacking and
+/// backup share one read transaction. Run it under a blocking policy.
 ///
 /// # Errors
 ///
@@ -171,8 +172,21 @@ pub(crate) fn install(
     checkpoint: &Path,
     run_file: &Path,
     vfs: Option<&str>,
+    expected: &Held,
 ) -> Result<(), WriteError> {
-    let from = open_checkpoint(checkpoint)?;
+    let mut source = open_checkpoint(checkpoint)?;
+    let damaged = |message| RunStateError::Sqlite {
+        path: checkpoint.to_owned(),
+        message,
+    };
+    let from = source
+        .transaction()
+        .map_err(|error| damaged(error.to_string()))?;
+    if &read(&from, checkpoint)? != expected {
+        return Err(WriteError::Source(damaged(
+            "the Checkpoint changed during preflight. Resume it again".to_owned(),
+        )));
+    }
     if let Some(folder) = run_file.parent() {
         std::fs::create_dir_all(folder).map_err(|error| storage(&error, "make its folder"))?;
         run_files::unpack(&from, folder).map_err(|error| carry_failed(error, checkpoint))?;
@@ -216,6 +230,10 @@ pub(crate) struct Held {
     pub(crate) run_state_version: String,
     /// The Run's ID, as written.
     pub(crate) run_id: String,
+    /// A discarded Run's replacement may reuse its name.
+    pub(crate) instance_id: Option<Vec<u8>>,
+    /// Canonical start inputs, including the Recipe and Response recording.
+    pub(crate) inputs: String,
     /// What kind of Run it is.
     pub(crate) kind: RunKind,
     /// The Product it needs.
@@ -260,53 +278,51 @@ pub(crate) fn read(connection: &Connection, path: &Path) -> Result<Held, RunStat
         .and_then(|mut statement| statement.query_row([RUN_STATE.name], |row| row.get(0)))
         .map_err(|error| damaged(error.to_string()))?;
     sqlite_store::check_format(&RUN_STATE, &found)?;
-    let (run_id, kind, needs, lifecycle, binding, (run_epoch, journal_position), fixed_settings): (
-        String,
-        String,
-        String,
-        String,
-        Option<String>,
-        (i64, i64),
-        String,
-    ) = connection
+    let sqlite = |error: rusqlite::Error| damaged(error.to_string());
+    let mut statement = connection
         .prepare_cached(
             "SELECT run_id, kind, needs, lifecycle, binding, epoch, journal_position,
-             fixed_settings FROM run",
+             fixed_settings, inputs, instance_id FROM run",
         )
-        .and_then(|mut statement| {
-            statement.query_row([], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    (row.get(5)?, row.get(6)?),
-                    row.get(7)?,
-                ))
-            })
-        })
-        .map_err(|error| damaged(error.to_string()))?;
-    let text = |value: &str| serde_json::Value::String(value.to_owned());
+        .map_err(sqlite)?;
+    let mut rows = statement.query([]).map_err(sqlite)?;
+    let row = rows
+        .next()
+        .map_err(sqlite)?
+        .ok_or_else(|| sqlite(rusqlite::Error::QueryReturnedNoRows))?;
+    let text = |column: &str| {
+        row.get::<_, String>(column)
+            .map(serde_json::Value::String)
+            .map_err(sqlite)
+    };
+    let read_position = |column: &str| {
+        row.get::<_, i64>(column)
+            .map(|value| u64::try_from(value).unwrap_or_default())
+            .map_err(sqlite)
+    };
     Ok(Held {
         run_state_version: found,
-        run_id,
-        kind: serde_json::from_value(text(&kind))
+        run_id: row.get("run_id").map_err(sqlite)?,
+        instance_id: row.get("instance_id").map_err(sqlite)?,
+        inputs: row.get("inputs").map_err(sqlite)?,
+        kind: serde_json::from_value(text("kind")?)
             .map_err(|error| damaged(format!("`kind`: {error}")))?,
-        needs: serde_json::from_value(text(&needs))
+        needs: serde_json::from_value(text("needs")?)
             .map_err(|error| damaged(format!("`needs`: {error}")))?,
-        lifecycle: serde_json::from_value(text(&lifecycle))
+        lifecycle: serde_json::from_value(text("lifecycle")?)
             .map_err(|error| damaged(format!("`lifecycle`: {error}")))?,
-        binding: binding
+        binding: row
+            .get::<_, Option<String>>("binding")
+            .map_err(sqlite)?
             .map(|binding| serde_json::from_str(&binding))
             .transpose()
             .map_err(|error| damaged(format!("`binding`: {error}")))?,
         position: RunStatePosition {
-            run_epoch: u64::try_from(run_epoch).unwrap_or_default(),
-            journal_position: u64::try_from(journal_position).unwrap_or_default(),
+            run_epoch: read_position("epoch")?,
+            journal_position: read_position("journal_position")?,
         },
-        key: run_key::stored(connection).map_err(|error| damaged(error.to_string()))?,
-        fixed_settings,
+        key: run_key::stored(connection).map_err(sqlite)?,
+        fixed_settings: row.get("fixed_settings").map_err(sqlite)?,
     })
 }
 

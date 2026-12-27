@@ -243,15 +243,14 @@ impl HostSearch {
 }
 
 /// What the Run keeps across resumes (ADRs 0096 and 0102).
-#[derive(Default)]
-pub struct ResumeSettings {
+pub(crate) struct ResumeSettings {
     pub(crate) recipe: Option<RunRecipe>,
     pub(crate) fixed: BTreeMap<String, SavedFixed>,
 }
 
 pub(crate) enum SavedFixed {
     Value(Value),
-    Masked,
+    Masked(Value),
 }
 
 /// What a scope that opens gives the resolver beside the machine's layers.
@@ -688,16 +687,18 @@ impl Settings {
     /// # Cancel safety
     ///
     /// Dropping the future resolves nothing.
-    pub async fn open_resumed(
+    pub(crate) async fn open_resumed(
         &self,
         opening: Opening,
         recorded: &ResumeSettings,
-    ) -> Result<(RunSettings, MachineLayers), SettingsError> {
+    ) -> Result<(RunSettings, Result<(), SettingsError>), SettingsError> {
         let host = self.opening_defaults().await;
         let acting_for_model = opening.acting_for_model;
-        let (mut settings, machine) = self
+        let (mut settings, _) = self
             .open_under(opening, recorded.recipe.clone(), host)
             .await?;
+        // A live or finished Run needs no driver and no missing value.
+        let mut required = Ok(());
         let mut inherited = Map::new();
         for key in fixed_keys() {
             let Some(current) = settings.resolved.effective(key) else {
@@ -707,8 +708,8 @@ impl Settings {
                 continue;
             }
             match recorded.fixed.get(key.name) {
-                Some(SavedFixed::Masked) => {
-                    return Err(SettingsError::NotApplicable {
+                Some(SavedFixed::Masked(_)) if required.is_ok() => {
+                    required = Err(SettingsError::NotApplicable {
                         key: key.name.to_owned(),
                         layer: SettingsLayer::Run,
                         fix: format!("supply `{}` again because the Run kept it masked", key.name),
@@ -730,7 +731,7 @@ impl Settings {
             }
             settings.resolved.apply_run_values(&values)?;
         }
-        Ok((settings, machine))
+        Ok((settings, required))
     }
 
     async fn open_under(

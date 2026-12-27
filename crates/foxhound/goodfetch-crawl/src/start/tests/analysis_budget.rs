@@ -21,7 +21,56 @@ use opentelemetry::metrics::MeterProvider as _;
 use opentelemetry_sdk::metrics::SdkMeterProvider;
 use serde_json::{Value, json};
 
-use super::{PANICS, Reply, crawl_on, dependencies, engine_with};
+use super::{
+    PANICS, Reply, answer_all, crawl, crawl_on, default_dependencies, dependencies, engine_with,
+    seeds,
+};
+
+/// Covers: `operation:run.retry_failed`, `setting:crawl.analysis.budget_scope`, `error:setting_invalid`
+#[test]
+fn a_retry_with_an_insufficient_analysis_budget_leaves_the_epoch_and_failed_work_untouched() {
+    let env = TestEnv::new();
+    let id = json!({ "run_id": "retry-budget" });
+    crawl(
+        || default_dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            client
+                .call(
+                    "crawl.start",
+                    json!({ "run_id": "retry-budget", "seeds": seeds(1), "labels": { "page": {} } }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            let finished = client
+                .call("run.finish", id.clone(), &mut |_| {
+                    Reply::Fails("handler_failed", false)
+                })
+                .await;
+            assert_eq!(finished["result"]["lifecycle"], "finished");
+            let refused = client
+                .call(
+                    "run.retry_failed",
+                    json!({
+                        "run_id": "retry-budget",
+                        "settings": { "crawl": { "analysis": { "budget_scope": "all_bodies" } } }
+                    }),
+                    &mut answer_all,
+                )
+                .await;
+            assert_eq!(
+                refused["error"]["data"]["code"], "setting_invalid",
+                "{refused}"
+            );
+            let progress = client
+                .call("run.progress", id.clone(), &mut answer_all)
+                .await;
+            assert_eq!(progress["result"]["epoch"], 1, "{progress}");
+            assert_eq!(progress["result"]["lifecycle"], "finished");
+            let retried = client.call("run.retry_failed", id, &mut answer_all).await;
+            assert_eq!(retried["result"]["readmitted"], 1, "{retried}");
+        },
+    );
+}
 
 /// A 1 KiB HTML body served by the in-memory site so pending-byte assertions
 /// check exact, non-trivial byte counts.

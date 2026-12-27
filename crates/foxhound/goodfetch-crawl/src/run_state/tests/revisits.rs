@@ -329,6 +329,109 @@ fn with_gate(
     metrics.counted_work().read(Row::RevisitsDueWindowReads)
 }
 
+/// Covers: `setting:run_state.memory.budget`
+#[test]
+fn reopening_a_schedule_spills_when_a_validator_exceeds_the_budget() {
+    let reads = with_gate(
+        8192,
+        |db| {
+            schedule(db)?;
+            db.prepare_cached("UPDATE revisits SET etag=?1 WHERE work_item='sitemap'")?
+                .execute(["v".repeat(9000)])?;
+            Ok(())
+        },
+        async |state, _, gate, clock| {
+            state
+                .enqueue_due_revisits(NOW, |item| gate.enqueue(item))
+                .await
+                .unwrap();
+            assert_eq!(gate.admit(clock.now()).unwrap().id, "sitemap");
+        },
+    );
+    assert_eq!(reads, 1);
+}
+
+fn long_pending_url(db: &Connection) -> rusqlite::Result<()> {
+    db.prepare_cached(
+        "INSERT INTO work_items
+         (id, position, url, method, label, depth, status, attempts, retried_from,
+          lease_epoch, domain_key, priority)
+         VALUES ('first', 8, ?1, 'GET', 'page', 0, 'pending', 0, 0, 0, ?2, 20)",
+    )?
+    .execute(params![
+        format!("https://{KEY}/{}", "x".repeat(20_000)),
+        KEY
+    ])?;
+    Ok(())
+}
+
+fn long_validator(db: &Connection) -> rusqlite::Result<()> {
+    schedule(db)?;
+    db.prepare_cached("UPDATE revisits SET etag=?1 WHERE work_item='front'")?
+        .execute(["v".repeat(20_000)])?;
+    Ok(())
+}
+
+/// Covers: `setting:run_state.memory.budget`
+#[rstest]
+#[case::both_fit(64 * 1024, 0)]
+#[case::only_one_fits(32 * 1024, 1)]
+fn the_reopened_schedule_shares_the_budget_with_pending_work(
+    #[case] budget: u64,
+    #[case] expected_reads: u64,
+) {
+    let reads = with_gate(
+        budget,
+        |db| {
+            long_pending_url(db)?;
+            long_validator(db)
+        },
+        async |state, _, gate, clock| {
+            assert_eq!(state.waiting(None, 1).await.unwrap(), [first_visit()]);
+            state
+                .enqueue_due_revisits(NOW, |item| gate.enqueue(item))
+                .await
+                .unwrap();
+            assert_eq!(gate.admit(clock.now()).unwrap().id, "sitemap");
+        },
+    );
+    assert_eq!(reads, expected_reads);
+}
+
+/// Covers: `setting:run_state.memory.budget`
+#[rstest]
+#[case::schedule_still_resident(false, 1)]
+#[case::large_visit_forgotten(true, 0)]
+fn a_pending_arrival_uses_the_room_left_by_revisits(
+    #[case] forget: bool,
+    #[case] expected_reads: u64,
+) {
+    let env = TestEnv::new();
+    let metrics = Metrics::none();
+    goodfetch_test_support::runtime().block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let (mut state, writer) = reopened(&env, &owner, 32 * 1024, &metrics, long_validator).await;
+        if forget {
+            state.forget_revisits(&["front".to_owned()]);
+        }
+        let committed = state.stored.commits();
+        let work = metrics.counted_work().clone();
+        let added = writer
+            .write(move |db| {
+                long_pending_url(db)?;
+                work_items::leasable(db, &["first".to_owned()], &work)
+            })
+            .await
+            .unwrap();
+        assert_eq!(state.added(added, committed), [first_visit()]);
+        assert_eq!(state.waiting(None, 1).await.unwrap(), [first_visit()]);
+        drop(state);
+        drop(writer);
+        owner.wait().await;
+    });
+    assert_eq!(metrics.counted_work().read(Row::LeaseReads), expected_reads);
+}
+
 /// Covers: `setting:crawl.revisit.order`
 #[rstest]
 #[case::resident(1_000_000)]
@@ -462,9 +565,8 @@ fn due_feeds(db: &Connection) -> rusqlite::Result<()> {
 fn finish_restores_the_first_pending_feed_before_admitting_a_page(#[case] budget: u64) {
     with_gate(budget, due_feeds, async |state, _, gate, clock| {
         let site = super::pending::FEEDS;
-        for item in state.waiting(Some(site), gate.bound()).await.unwrap() {
-            state.enqueued(gate.enqueue(item));
-        }
+        let pending = state.waiting(Some(site), gate.bound()).await.unwrap();
+        state.enqueue_pending(pending, |item| gate.enqueue(item));
         state
             .enqueue_due_revisits(NOW, |item| gate.enqueue(item))
             .await
@@ -472,9 +574,8 @@ fn finish_restores_the_first_pending_feed_before_admitting_a_page(#[case] budget
         assert_eq!(gate.waiting_under(site), gate.bound());
 
         for key in state.drop_unleased_revisits(|key, id| gate.withdraw(key, id)) {
-            for item in state.waiting(Some(&key), gate.bound()).await.unwrap() {
-                state.enqueued(gate.enqueue(item));
-            }
+            let pending = state.waiting(Some(&key), gate.bound()).await.unwrap();
+            state.enqueue_pending(pending, |item| gate.enqueue(item));
         }
         assert_eq!(gate.admit(clock.now()).unwrap().id, "128");
     });

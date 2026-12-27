@@ -769,9 +769,8 @@ async fn fill(
     admission: &mut Admission,
     key: Option<&str>,
 ) -> Result<(), StateError> {
-    for waiting in state.waiting(key, admission.bound()).await? {
-        state.enqueued(admission.enqueue(waiting));
-    }
+    let pending = state.waiting(key, admission.bound()).await?;
+    state.enqueue_pending(pending, |item| admission.enqueue(item));
     if let Some(key) = key
         && !run.is_let_finish()
         && state.has_deferred_revisits(key)

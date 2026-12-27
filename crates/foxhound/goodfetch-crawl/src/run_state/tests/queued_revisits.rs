@@ -148,7 +148,7 @@ fn a_revisit_outside_a_full_domain_queue_returns_after_drain(
             offer_due(state, gate).await;
         }
         let first = state.waiting(None, 1).await.unwrap().pop().unwrap();
-        state.enqueued(gate.enqueue(first));
+        state.enqueue_pending([first], |item| gate.enqueue(item));
         if !revisit_first {
             offer_due(state, gate).await;
         }
@@ -227,34 +227,92 @@ fn a_missing_lease_leaves_the_revisit_available_to_the_next_fill() {
     });
 }
 
+async fn finish_page(
+    state: &mut RunState,
+    writer: &EngineRunState,
+    gate: &mut DomainQueues,
+    clock: &Clock,
+) -> u64 {
+    offer_due(state, gate).await;
+    let page = lease(state, gate, clock).await.unwrap();
+    let committed = state.stored.commits();
+    claim(state, writer, &page).await;
+    gate.ended(KEY, clock.now(), Ended::Done);
+    let mut row = page.revisit_row.clone().unwrap();
+    row.visits += 1;
+    row.next_visit_at = Some(NOW + 1);
+    let written = row.clone();
+    writer
+        .write_deferred(move |db| {
+            page_status(db, "unchanged")?;
+            revisit::upsert(db, &written)
+        })
+        .await
+        .unwrap();
+    let previous = (OutcomeKind::Unchanged, String::new());
+    state.changed(Changed {
+        ended: vec![previous.clone()],
+        ..Changed::default()
+    });
+    state.record_revisit(page, row, previous, committed);
+    committed
+}
+
+/// Covers: `setting:run_state.memory.budget`
+#[rstest]
+#[case::nothing_due(false)]
+#[case::no_deferred_items(true)]
+fn an_idle_schedule_releases_the_committed_lease_after_spill(#[case] refill: bool) {
+    with_queue(0, seed, async |state, writer, gate, clock| {
+        let committed = finish_page(state, writer, gate, clock).await;
+        offer_due(state, gate).await;
+        assert_eq!(state.revisit_row("page").unwrap().visits, 2);
+
+        writer.seal().await.unwrap();
+        assert!(state.stored.commits() > committed);
+        if refill {
+            state
+                .refill_revisits(KEY, NOW, |item| gate.enqueue(item))
+                .await
+                .unwrap();
+        } else {
+            offer_due(state, gate).await;
+        }
+        assert!(state.revisit_row("page").is_none());
+        assert_eq!(state.next_revisit_due_at(), Some(NOW + 1));
+    });
+}
+
+/// Covers: `setting:run_state.memory.budget`
+#[test]
+fn a_new_visit_after_spill_keeps_only_the_open_batch() {
+    with_queue(0, seed, async |state, writer, gate, clock| {
+        finish_page(state, writer, gate, clock).await;
+        writer.seal().await.unwrap();
+        let first = state
+            .leasable(vec![("first".to_owned(), KEY.to_owned())])
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        state.record_revisit(
+            first,
+            due("first"),
+            (OutcomeKind::Succeeded, String::new()),
+            state.stored.commits(),
+        );
+        assert!(state.revisit_row("page").is_none());
+        assert_eq!(state.revisit_row("first"), Some(&due("first")));
+    });
+}
+
 /// Covers: `setting:run_state.memory.budget`
 #[rstest]
 #[case::spilled_after_visit(1_000_000)]
 #[case::spilled_before_visit(0)]
 fn a_hint_after_spill_reopens_the_unwritten_visit(#[case] budget: u64) {
     with_queue(budget, seed, async |state, writer, gate, clock| {
-        offer_due(state, gate).await;
-        let page = lease(state, gate, clock).await.unwrap();
-        let committed = state.stored.commits();
-        claim(state, writer, &page).await;
-        gate.ended(KEY, clock.now(), Ended::Done);
-        let mut row = page.revisit_row.clone().unwrap();
-        row.visits += 1;
-        row.next_visit_at = Some(NOW + 1);
-        let written = row.clone();
-        writer
-            .write_deferred(move |db| {
-                page_status(db, "unchanged")?;
-                revisit::upsert(db, &written)
-            })
-            .await
-            .unwrap();
-        let previous = (OutcomeKind::Unchanged, String::new());
-        state.changed(Changed {
-            ended: vec![previous.clone()],
-            ..Changed::default()
-        });
-        state.record_revisit(page, row, previous, committed);
+        let committed = finish_page(state, writer, gate, clock).await;
         state.revisits.spill();
         let mut hint = state.scheduled_revisit("page").unwrap().clone();
         hint.row.next_visit_at = Some(NOW);
@@ -315,7 +373,7 @@ async fn queue_retry(state: &mut RunState, gate: &mut DomainQueues) {
         .into_iter()
         .find(|item| item.id == "page")
         .unwrap();
-    state.enqueued(gate.enqueue(item));
+    state.enqueue_pending([item], |waiting| gate.enqueue(waiting));
 }
 
 #[rstest]

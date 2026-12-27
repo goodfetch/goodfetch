@@ -2,14 +2,12 @@
 //! executable writes by hand among those Collie's executable generates from
 //! Foxhound's catalog, which [`COMMANDS`] passes to Collie's executable
 //! entry. `crawl start <url>…` builds the code-free crawl's `extraction` and
-//! seeds from its flags and follows its Run under `--follow`
-//! ([`crawl_start`]); `run export <run> <dataset> --out <path|->` writes the
-//! Export's file ([`run_export`]); `dataset erase --run-id <run> --dataset
-//! <dataset>` asks a person before it erases a Dataset, the only command of
-//! an operation the catalog keeps off every generated surface
-//! ([`dataset_erase`]). They live
-//! in Foxhound's crate, so the crate both Products link names no Foxhound
-//! type for them (ADR 0087).
+//! seeds from its flags and follows its Run under `--follow`.
+//! `run export <run> <dataset> --out <path|->` writes the Export's file.
+//! `dataset erase --run-id <run> --dataset <dataset>` asks a person before it
+//! erases a Dataset. The catalog keeps this operation off generated surfaces.
+//! These commands live in Foxhound's crate so the crate both Products link
+//! names no Foxhound type for them (ADR 0087).
 
 use clap::Command;
 use goodfetch_collie::executable::catalog_commands::{

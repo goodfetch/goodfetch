@@ -193,7 +193,6 @@ impl AddSeeds {
                 Poll::Pending => break,
             }
         }
-        // Send if we gathered any seeds OR if the source ended and we haven't sent `end: true`.
         if batch.is_empty() && !self.source_ended {
             return Ok(());
         }

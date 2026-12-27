@@ -565,7 +565,6 @@ mod tests {
         let run_id = RunId::parse("poisoned").unwrap();
         let guard = crawls.begin_opening(run_id);
 
-        // Poison `crawls.opening` by panicking while holding the lock.
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _held = crawls.opening.lock();
             panic!("simulated panic while holding opening lock");

@@ -1391,7 +1391,6 @@ mod tests {
         let map1 = sample_map();
         let domains: Vec<String> = (0..40).map(|i| format!("site-{i}.test")).collect();
 
-        // Add worker-b -> epoch 2.
         let (map2, added_slot) = map_with_added_member(
             &map1,
             &crawl_id,
@@ -1413,7 +1412,6 @@ mod tests {
             assert_eq!(mv.map_epoch, 2);
         }
 
-        // Remove worker-a -> epoch 3.
         let map3 = map_without_member(&map2, "worker-a").expect("worker-a removed");
         assert_eq!(map3.map_epoch, 3);
         let remove_moves = compute_moves(&map2, &map3, &domains);

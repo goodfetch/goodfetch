@@ -2021,9 +2021,7 @@ fn discard_unsynced_wal_tail_restores_prior_synchronous_level(
     assert_eq!(after_version, 7);
 }
 
-/// Shared `has_unclean_mark` checks `sqlite_master` without English SQLite
-/// error matching: false with no `unclean` table, false with an empty table,
-/// and true once marked.
+/// A Run created before the first unclean mark may lack the table entirely.
 ///
 /// Covers: `story:3-27`, `story:3-34`
 #[test]

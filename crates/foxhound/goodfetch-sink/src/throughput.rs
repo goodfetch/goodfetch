@@ -526,10 +526,8 @@ mod tests {
         assert_eq!(concurrency.limit(), 1);
         concurrency.record_throttle();
         assert_eq!(concurrency.limit(), 1);
-        // Limit 1 needs 1 success to reach 2.
         concurrency.record_success();
         assert_eq!(concurrency.limit(), 2);
-        // Limit 2 needs 2 successes to reach 3.
         concurrency.record_success();
         assert_eq!(concurrency.limit(), 2);
         concurrency.record_success();

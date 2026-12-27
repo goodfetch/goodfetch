@@ -751,7 +751,6 @@ mod tests {
 
     #[test]
     fn classify_browser_open_error_maps_attempt_outcomes_and_propagates_setup_errors() {
-        // BLOCKED with explicit cause maps to AttemptEnd::Blocked.
         let blocked = CallError::new(&BLOCKED, "rate limited", &json!({ "cause": "rate_limit" }));
         assert_eq!(
             classify_browser_open_error(None, blocked).expect("attempt end"),
@@ -760,7 +759,6 @@ mod tests {
             }
         );
 
-        // BLOCKED without cause defaults to BlockCause::Challenge.
         let blocked_default = CallError::new(&BLOCKED, "challenge", &json!({}));
         assert_eq!(
             classify_browser_open_error(None, blocked_default).expect("attempt end"),
@@ -769,7 +767,6 @@ mod tests {
             }
         );
 
-        // EGRESS_REFUSED maps to Skipped(DomainPolicy).
         let egress = CallError::new(&EGRESS_REFUSED, "blocked host", &json!({ "host": "x" }));
         assert_eq!(
             classify_browser_open_error(None, egress).expect("attempt end"),
@@ -779,7 +776,6 @@ mod tests {
             }
         );
 
-        // SITE_PREFERENCES_REFUSED distinguishes robots_txt vs use_signals.
         let robots = CallError::new(
             &SITE_PREFERENCES_REFUSED,
             "robots disallowed",
@@ -819,11 +815,9 @@ mod tests {
             assert_eq!(returned.code(), code.name);
         }
 
-        // An error without details stays an RPC error.
         let bare = CallError::protocol(ProtocolFailure::InvalidParams, "bare");
         assert!(classify_browser_open_error(None, bare).is_err());
 
-        // An attempt-level error with details maps to AttemptEnd::Failed.
         let nav = CallError::new(
             &NAVIGATION_FAILED,
             "tls handshake failed",

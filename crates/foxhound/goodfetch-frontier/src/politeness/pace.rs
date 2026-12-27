@@ -84,13 +84,9 @@ impl Pace {
         let dynamic =
             self.adaptive_max.is_some() || self.max_crawl_delay.is_some_and(|max| !max.is_zero());
         match (self.delay, interval) {
-            // Static delay + burst == 1 rate: admission waits max(delay, interval).
+            // Crawl-delay and adaptive pacing can only lengthen a static delay.
             (Some(delay), Some(interval)) if single_burst => Some(delay.max(interval)),
-            // Static delay with burst > 1 or no rate: next request waits at least
-            // delay (Crawl-delay / adaptive can only lengthen it).
             (Some(delay), _) => Some(delay),
-            // Rate only with burst == 1: admission waits at least interval
-            // (Crawl-delay / adaptive can only lengthen it).
             (None, Some(interval)) if single_burst => Some(interval),
             // Rate with burst > 1: without dynamic delay, concurrent burst
             // siblings never hold this send until `interval` elapses; with
@@ -101,7 +97,6 @@ impl Pace {
             } else {
                 interval
             }),
-            // No static delay or rate: only dynamic Crawl-delay / adaptive delay.
             (None, None) => dynamic.then_some(DYNAMIC_OVERTAKE_GRACE),
         }
     }

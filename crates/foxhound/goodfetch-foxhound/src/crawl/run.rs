@@ -12,41 +12,23 @@ use goodfetch_collie_client::{
     Answer, BoxError, Call, ClientConnection, Error, EventStream, HandlerCall, Reply, Run,
 };
 use goodfetch_protocol::foxhound::error_code;
+use goodfetch_protocol::foxhound::export::ExportFormat;
 use goodfetch_protocol::foxhound::frontier::Enqueued;
 use goodfetch_protocol::foxhound::progress::CrawlRunProgress;
 use goodfetch_protocol::foxhound::report::{CrawlRunReport, RUN_REPORT_SO_FAR, RunReportSoFar};
 use goodfetch_protocol::run::{RunFinishParams, RunId, RunParams, RunStopParams, StartedAs};
 use serde_json::Value;
 
-use super::outcomes::RetryFailed;
+use super::export::{ExportDataset, ExportStatic};
+use super::outcomes::{ReadFailedRequests, ReadOutcomes, RetryFailed};
+use super::records::{Reach, ReadRecords, ReadRejectedRecords, RunReads};
 use super::seeds::{AddSeed, AddSeeds};
-use super::{CrawlContext, CrawlId, Seed, delivered, params_unread, sent};
+use super::{CrawlContext, CrawlId, Dataset, Seed, delivered, params_unread, sent};
 use crate::crawl_requests::{CrawlRequests, ReaderGuard};
 use crate::sync::Mutex;
 
 /// A crawl's Run, which [`Crawl::serve`](super::Crawl::serve) serves: the [`Run`] it is, and
 /// the connection's Crawl requests its serve reads. Cloning it is cheap.
-///
-/// Export the Run's captures to a static site with [`Self::export_static`].
-///
-/// ```no_run
-/// use std::path::Path;
-/// use goodfetch_foxhound::{ConnectOptions, Crawl, Foxhound, Seed};
-///
-/// # async fn export_site() -> Result<(), goodfetch_foxhound::Error> {
-/// let foxhound = Foxhound::connect(ConnectOptions::default()).await?;
-/// let mut crawl = Crawl::new();
-/// let page = crawl.label::<()>("page")?;
-/// crawl.handle(&page, |_ctx| async { Ok(()) })?;
-/// let run = foxhound
-///     .start_crawl(&crawl, [Seed::new("https://shop.test/", &page, ())])
-///     .await?;
-/// crawl.serve(&run).await?;
-/// let export = run.export_static().await?;
-/// export.save_as(Path::new("out/site")).await?;
-/// # Ok(())
-/// # }
-/// ```
 #[derive(Clone, Debug)]
 pub struct CrawlRun {
     pub(super) run: Run,
@@ -62,6 +44,10 @@ pub struct CrawlRun {
 }
 
 impl CrawlRun {
+    fn reads(&self) -> RunReads {
+        RunReads::new(&self.connection, self.id(), Reach::Follows)
+    }
+
     /// The Run's ID.
     pub fn id(&self) -> &RunId {
         self.run.id()
@@ -355,6 +341,278 @@ impl CrawlRun {
             crawl: self.crawl,
             declared: Arc::clone(&self.declared),
         })
+    }
+
+    /// Streams committed Records of a Dataset in number order from the start or
+    /// after `after` via `$/record` paced by `$/credit`. Follows a live Run
+    /// unless bounded by `through`, supports `wall` and `fresh` reads, never
+    /// slows the crawl, and fails with `dataset_unknown` or `dataset_gap`.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// Each Record is a [`DatasetRecord`](crate::DatasetRecord) whose value is the Dataset's own
+    /// type `I`, which `I`'s `Deserialize` parses from the Record's JSON
+    /// (ADR 0103). A field `I` does not declare is kept as `I` keeps it: a
+    /// `#[serde(flatten)]` map holds each one, and a Dataset of
+    /// [`serde_json::Value`] of the same name, from any [`Crawl`](super::Crawl),
+    /// reads each Record's JSON whole. A Record `I` refuses ends the stream
+    /// with `record_invalid`, whose details name the Dataset and the
+    /// Record's number, with one issue at the root that carries serde's
+    /// message; [`ReadRecords::after`] resumes past it.
+    ///
+    /// ```no_run
+    /// use goodfetch_foxhound::{ConnectOptions, Crawl, Foxhound, Seed};
+    ///
+    /// # async fn crawl() -> Result<(), goodfetch_foxhound::Error> {
+    /// let foxhound = Foxhound::connect(ConnectOptions::default()).await?;
+    /// let mut crawl = Crawl::new();
+    /// let page = crawl.label::<()>("page")?;
+    /// let titles = crawl.dataset::<String>("titles")?;
+    /// crawl.handle(&page, |_ctx| async { Ok(()) })?;
+    /// let run = foxhound
+    ///     .start_crawl(&crawl, [Seed::new("https://shop.test/", &page, ())])
+    ///     .await?;
+    /// crawl.serve(&run).await?;
+    /// let mut records = run.records(&titles);
+    /// while let Some(record) = records.next().await {
+    ///     let record = record?;
+    ///     println!("{}: {}", record.number, record.value);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// An item is `dataset_unknown` for a Dataset the crawl does not
+    /// declare, `record_invalid` for a Record `I` refuses, `closed` once
+    /// the connection has ended, and the engine's error when the read
+    /// fails, after which the stream ends.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the stream cancels the read, and leaves the Run as it is.
+    pub fn records<I>(&self, dataset: &Dataset<I>) -> ReadRecords<I> {
+        self.reads().records(dataset)
+    }
+
+    /// Reads the committed Records of `dataset` numbered past `after`
+    /// (`run.records`, ADR 0103), shorthand for `self.records(dataset).after(after)`.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// ```no_run
+    /// # use goodfetch_foxhound::{CrawlRun, Dataset, Error};
+    /// # async fn example(run: &CrawlRun, books: &Dataset<String>) -> Result<(), Error> {
+    /// let mut more = run.records_after(books, 100);
+    /// let next = more.next().await.transpose()?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The stream has the same errors as [`Self::records`].
+    pub fn records_after<I>(&self, dataset: &Dataset<I>, after: u64) -> ReadRecords<I> {
+        self.records(dataset).after(after)
+    }
+
+    /// Reads a crawl Dataset's rejected Records in commit order from the start
+    /// or after `after`, with rejection reason, paths, Hook, and request
+    /// metadata. Follows a live Run unless bounded by `through`, never slows
+    /// the Run, and fails with `dataset_unknown`.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// Each entry is a [`RejectedRecord`](crate::RejectedRecord); the stream reads the table page
+    /// after page and ends with the page that says it ended (ADR 0104).
+    /// [`ReadRejectedRecords::after`] sets `after`; a handler reads through
+    /// [`AttemptRun::rejected_records`](crate::AttemptRun::rejected_records),
+    /// which sets `through`.
+    ///
+    /// ```no_run
+    /// # use goodfetch_foxhound::{CrawlRun, Dataset, Error};
+    /// # async fn example(run: &CrawlRun, books: &Dataset<String>) -> Result<(), Error> {
+    /// let mut rejected = run.rejected_records(books);
+    /// if let Some(row) = rejected.next().await.transpose()? {
+    ///     println!("{}", row.request_id);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// An item is `dataset_unknown` for a Dataset the crawl does not
+    /// declare, `closed` once the connection has ended, and the engine's
+    /// error when a page's read fails, after which the stream ends.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the stream cancels the page being read, and leaves the Run
+    /// as it is.
+    pub fn rejected_records<I>(&self, dataset: &Dataset<I>) -> ReadRejectedRecords {
+        self.reads().rejected_records(dataset)
+    }
+
+    /// Reads `dataset`'s rejection table past entry `after`
+    /// (`run.rejected_records`, ADRs 0103 and 0104), shorthand for
+    /// `self.rejected_records(dataset).after(after)`.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// ```no_run
+    /// # use goodfetch_foxhound::{CrawlRun, Dataset, Error};
+    /// # async fn example(run: &CrawlRun, books: &Dataset<String>) -> Result<(), Error> {
+    /// let mut more = run.rejected_records_after(books, 5);
+    /// let next_rejection = more.next().await.transpose()?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The stream has the same errors as [`Self::rejected_records`].
+    pub fn rejected_records_after<I>(
+        &self,
+        dataset: &Dataset<I>,
+        after: u64,
+    ) -> ReadRejectedRecords {
+        self.rejected_records(dataset).after(after)
+    }
+
+    /// Writes a Dataset Export of committed Records in number order to the
+    /// Run's folder (`export.save_as` / `export.stream` read it). Supports
+    /// table, JSON/XML/feed, and typed formats, `gzip`/`zstd` compression, and
+    /// `wall` filtering. Fails with `dataset_unknown`, `setting_invalid`,
+    /// `file_write_failed`, `sheet_capacity_exceeded`,
+    /// `export_selection_changed`, or `csv_header_collision`.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// Returns an [`ExportDataset`] builder that resolves to an
+    /// [`Export`](crate::Export) only once the engine's file is whole
+    /// (ADRs 0103 and 0116).
+    ///
+    /// ```no_run
+    /// # use goodfetch_foxhound::{CrawlRun, Dataset, Error};
+    /// # async fn example(run: &CrawlRun, books: &Dataset<String>) -> Result<(), Error> {
+    /// use goodfetch_foxhound::ExportFormat;
+    ///
+    /// let export = run.export(books, ExportFormat::Jsonl).await?;
+    /// export.save_as(std::path::Path::new("books.jsonl")).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Once awaited: `dataset_unknown`, `setting_invalid`,
+    /// `sheet_capacity_exceeded`, `file_write_failed`,
+    /// `export_selection_changed`, `csv_header_collision`, `closed`, or the
+    /// engine's error.
+    pub fn export<I>(&self, dataset: &Dataset<I>, format: ExportFormat) -> ExportDataset {
+        self.reads().export(dataset, format)
+    }
+
+    /// Export a crawl Run's captures to a sanitized offline static HTML folder
+    /// with hashes and missing report.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// Returns an [`ExportStatic`] builder that resolves to a
+    /// [`StaticExport`](crate::StaticExport) once the staged folder bundle is
+    /// whole.
+    ///
+    /// ```no_run
+    /// use std::path::Path;
+    /// use goodfetch_foxhound::{ConnectOptions, Crawl, Foxhound, Seed};
+    ///
+    /// # async fn export_site() -> Result<(), goodfetch_foxhound::Error> {
+    /// let foxhound = Foxhound::connect(ConnectOptions::default()).await?;
+    /// let mut crawl = Crawl::new();
+    /// let page = crawl.label::<()>("page")?;
+    /// crawl.handle(&page, |_ctx| async { Ok(()) })?;
+    /// let run = foxhound
+    ///     .start_crawl(&crawl, [Seed::new("https://shop.test/", &page, ())])
+    ///     .await?;
+    /// crawl.serve(&run).await?;
+    /// let export = run.export_static().await?;
+    /// export.save_as(Path::new("out/site")).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Once awaited: `recording_invalid` when the Run has no retained
+    /// captures, `path_not_writable`, `file_write_failed`, `closed`, or the
+    /// engine's error.
+    pub fn export_static(&self) -> ExportStatic {
+        self.reads().export_static()
+    }
+
+    /// A log of endings, not current state: a re-admitted request's new
+    /// outcome supersedes the old by `request.id` (ADRs 0102 and 0117).
+    ///
+    /// Reads a crawl's outcomes from its committed state, in commit order:
+    /// from the first, after a position, or with `after: "now"` from the next
+    /// commit. Its filters, `kinds`, `labels` and `codes` (an Error code any
+    /// of the request's failed attempts failed with), run in the engine.
+    /// While the Run is live and nothing new matches, it waits for the next
+    /// commit; a page says `ended` once the Run has ended, or has no live
+    /// writer, and nothing more matches. A reader never slows the Run. A
+    /// request `run.retry_failed` re-admits ends again, and its later outcome
+    /// supersedes the earlier one by `request.id`.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// ```no_run
+    /// # use goodfetch_foxhound::{CrawlRun, Error};
+    /// # async fn example(run: &CrawlRun) -> Result<(), Error> {
+    /// let mut changes = run.outcomes().after_now();
+    /// let next = changes.next().await.transpose()?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The read can fail with `run_not_found` or `run_busy` when the Run
+    /// cannot be opened, or `closed` when the connection has ended.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the stream cancels the page being read and leaves the Run as
+    /// it is.
+    pub fn outcomes(&self) -> ReadOutcomes {
+        self.reads().outcomes()
+    }
+
+    /// Reads from a crawl's committed state the requests whose latest outcome
+    /// is `failed`, and with `blocked` also `blocked`, each with that outcome:
+    /// exactly those `run.retry_failed` re-admits with the same option. A skip
+    /// is a decision and is never listed.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// ```no_run
+    /// # use goodfetch_foxhound::{CrawlRun, Error};
+    /// # async fn example(run: &CrawlRun) -> Result<(), Error> {
+    /// let failed = run.failed_requests().await?;
+    /// for outcome in failed {
+    ///     println!("{}", outcome.request.id);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The read can fail with `run_not_found` or `run_busy` when the Run
+    /// cannot be opened, or `closed` when the connection has ended.
+    pub fn failed_requests(&self) -> ReadFailedRequests {
+        self.reads().failed_requests()
     }
 
     /// Re-admits every crawl request whose latest outcome is `failed` (and

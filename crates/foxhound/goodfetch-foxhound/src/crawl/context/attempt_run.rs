@@ -11,7 +11,7 @@ use goodfetch_protocol::foxhound::frontier::SeedAttempt;
 use goodfetch_protocol::key_value_store::KeyValueStoreAttempt;
 use goodfetch_protocol::run::RunId;
 
-use crate::crawl::records::{Reach, ReadRecords, ReadRejectedRecords};
+use crate::crawl::records::{Reach, ReadRecords, ReadRejectedRecords, RunReads};
 use crate::crawl::seeds::{AddSeed, AddSeeds};
 use crate::crawl::{CrawlId, Dataset, Seed};
 
@@ -33,6 +33,10 @@ pub struct AttemptRun {
 }
 
 impl AttemptRun {
+    fn reads(&self) -> RunReads {
+        RunReads::new(&self.connection, self.id(), Reach::Committed)
+    }
+
     /// `run` bound to the attempt `params` names, read on `connection`.
     pub(super) fn new(
         run: &Run,
@@ -113,12 +117,7 @@ impl AttemptRun {
     ///
     /// Dropping the stream cancels the read, and leaves the Run as it is.
     pub fn records<I>(&self, dataset: &Dataset<I>) -> ReadRecords<I> {
-        ReadRecords::new(
-            self.connection.clone(),
-            self.run_id.clone(),
-            &dataset.name,
-            Reach::Committed,
-        )
+        self.reads().records(dataset)
     }
 
     /// Reads the entries of `dataset`'s rejection table committed when the
@@ -141,12 +140,7 @@ impl AttemptRun {
     /// Dropping the stream cancels the page being read, and leaves the Run
     /// as it is.
     pub fn rejected_records<I>(&self, dataset: &Dataset<I>) -> ReadRejectedRecords {
-        ReadRejectedRecords::new(
-            self.connection.clone(),
-            self.run_id.clone(),
-            &dataset.name,
-            Reach::Committed,
-        )
+        self.reads().rejected_records(dataset)
     }
 
     /// Adds one seed to a running crawl, `run.addSeed`, admitted and answered

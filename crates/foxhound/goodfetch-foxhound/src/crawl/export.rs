@@ -20,9 +20,10 @@ use goodfetch_protocol::foxhound::static_export::{
     StaticExport as WireStaticExport, StaticExportSaveAsParams, StaticExportSaved,
     StaticExportedFile, StaticMissingResource,
 };
-use goodfetch_protocol::run::RunId;
 use serde_json::Map;
 
+use super::Dataset;
+use super::records::RunReads;
 use crate::settings::Settings;
 
 /// A completed Export of one Dataset of a crawl's Run (ADRs 0103 and 0116):
@@ -203,19 +204,13 @@ pub struct ExportDataset {
     timeout: Option<Duration>,
 }
 
-impl ExportDataset {
-    /// Prepares an export of `dataset` in `run_id` in `format`.
-    pub(crate) fn new(
-        connection: ClientConnection,
-        run_id: RunId,
-        dataset: &str,
-        format: ExportFormat,
-    ) -> Self {
-        Self {
-            connection,
+impl RunReads {
+    pub(super) fn export<I>(self, dataset: &Dataset<I>, format: ExportFormat) -> ExportDataset {
+        ExportDataset {
+            connection: self.connection,
             params: RunExportParams {
-                run_id,
-                dataset: dataset.to_owned(),
+                run_id: self.run_id,
+                dataset: dataset.name.to_string(),
                 format,
                 compression: None,
                 wall: None,
@@ -226,7 +221,9 @@ impl ExportDataset {
             timeout: None,
         }
     }
+}
 
+impl ExportDataset {
     /// Compresses the whole Export file (`none`, `gzip` or `zstd`).
     pub fn compression(mut self, compression: ExportCompression) -> Self {
         self.params.compression = Some(compression);
@@ -411,13 +408,12 @@ pub struct ExportStatic {
     timeout: Option<Duration>,
 }
 
-impl ExportStatic {
-    /// Prepares a static HTML folder export of `run_id`.
-    pub(crate) fn new(connection: ClientConnection, run_id: RunId) -> Self {
-        Self {
-            connection,
+impl RunReads {
+    pub(super) fn export_static(self) -> ExportStatic {
+        ExportStatic {
+            connection: self.connection,
             params: RunExportStaticParams {
-                run_id,
+                run_id: self.run_id,
                 path: None,
                 include_assets: None,
                 max_pages: None,
@@ -426,7 +422,9 @@ impl ExportStatic {
             timeout: None,
         }
     }
+}
 
+impl ExportStatic {
     /// Sets a direct destination folder path for an Attached engine; omitted
     /// by default so the bundle is staged for [`StaticExport::save_as`].
     pub fn path(mut self, path: impl AsRef<Path>) -> Self {

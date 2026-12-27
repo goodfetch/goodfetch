@@ -26,6 +26,7 @@ use goodfetch_protocol::run::RunId;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use super::Dataset;
 use super::handles::one_invalid_record;
 use crate::sync::Mutex;
 
@@ -65,6 +66,24 @@ pub(in crate::crawl) enum Reach {
     Committed,
 }
 
+/// A read owns its connection and Run ID so it can outlive the handle.
+/// Only reads made through a handler must stop at the current commit.
+pub(super) struct RunReads {
+    pub(super) connection: ClientConnection,
+    pub(super) run_id: RunId,
+    reach: Reach,
+}
+
+impl RunReads {
+    pub(super) fn new(connection: &ClientConnection, run_id: &RunId, reach: Reach) -> Self {
+        Self {
+            connection: connection.clone(),
+            run_id: run_id.clone(),
+            reach,
+        }
+    }
+}
+
 /// The read of one Dataset's committed Records that
 /// [`CrawlRun::records`](crate::CrawlRun::records) and
 /// [`AttemptRun::records`](crate::AttemptRun::records) return: a stream of
@@ -80,29 +99,25 @@ pub struct ReadRecords<I> {
     read: Option<EventStream<DatasetRecord<I>>>,
 }
 
-impl<I> ReadRecords<I> {
-    /// The read of `dataset`'s Records in the Run `run_id`, from the first.
-    pub(in crate::crawl) fn new(
-        connection: ClientConnection,
-        run_id: RunId,
-        dataset: &str,
-        reach: Reach,
-    ) -> Self {
-        Self {
-            connection,
+impl RunReads {
+    pub(super) fn records<I>(self, dataset: &Dataset<I>) -> ReadRecords<I> {
+        ReadRecords {
+            connection: self.connection,
             params: RunRecordsParams {
-                run_id,
-                dataset: dataset.to_owned(),
+                run_id: self.run_id,
+                dataset: dataset.name.to_string(),
                 after: None,
                 through: None,
                 wall: None,
                 fresh: false,
             },
-            reach,
+            reach: self.reach,
             read: None,
         }
     }
+}
 
+impl<I> ReadRecords<I> {
     /// Reads the Records numbered past `after`, the number of the last
     /// Record a reader handled: it resumes a reader, past a Record its
     /// type refused included. Set before the read is first polled.
@@ -209,28 +224,23 @@ pub struct ReadRejectedRecords {
     read: Option<EventStream<RejectedRecord>>,
 }
 
-impl ReadRejectedRecords {
-    /// The read of `dataset`'s rejection table in the Run `run_id`, from
-    /// the first entry.
-    pub(in crate::crawl) fn new(
-        connection: ClientConnection,
-        run_id: RunId,
-        dataset: &str,
-        reach: Reach,
-    ) -> Self {
-        Self {
-            connection,
+impl RunReads {
+    pub(super) fn rejected_records<I>(self, dataset: &Dataset<I>) -> ReadRejectedRecords {
+        ReadRejectedRecords {
+            connection: self.connection,
             params: RunRejectedRecordsParams {
-                run_id,
-                dataset: dataset.to_owned(),
+                run_id: self.run_id,
+                dataset: dataset.name.to_string(),
                 after: None,
                 through: None,
             },
-            reach,
+            reach: self.reach,
             read: None,
         }
     }
+}
 
+impl ReadRejectedRecords {
     /// Reads the entries numbered past `after`, the number of the last
     /// entry a reader handled. Set before the read is first polled.
     pub fn after(mut self, after: u64) -> Self {

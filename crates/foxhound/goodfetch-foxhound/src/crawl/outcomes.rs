@@ -19,7 +19,7 @@ use goodfetch_protocol::foxhound::outcomes::{
 use goodfetch_protocol::run::RunId;
 use serde_json::Map;
 
-use super::records::paged_pages;
+use super::records::{RunReads, paged_pages};
 use crate::settings::Settings;
 
 /// The read of a crawl's outcomes that
@@ -35,13 +35,12 @@ pub struct ReadOutcomes {
     read: Option<EventStream<CrawlRequestOutcome>>,
 }
 
-impl ReadOutcomes {
-    /// Reads outcomes of `run_id` in commit order from the first outcome.
-    pub(crate) fn new(connection: ClientConnection, run_id: RunId) -> Self {
-        Self {
-            connection,
+impl RunReads {
+    pub(super) fn outcomes(self) -> ReadOutcomes {
+        ReadOutcomes {
+            connection: self.connection,
             params: RunOutcomesParams {
-                run_id,
+                run_id: self.run_id,
                 kinds: None,
                 labels: None,
                 codes: None,
@@ -50,7 +49,9 @@ impl ReadOutcomes {
             read: None,
         }
     }
+}
 
+impl ReadOutcomes {
     /// Filters outcomes in the engine to only those of `kinds`.
     pub fn kinds(mut self, kinds: impl IntoIterator<Item = OutcomeKind>) -> Self {
         self.params.kinds = Some(kinds.into_iter().collect());
@@ -139,19 +140,20 @@ pub struct ReadFailedRequests {
     timeout: Option<Duration>,
 }
 
-impl ReadFailedRequests {
-    /// Prepares a read of the failed requests of `run_id`.
-    pub(crate) fn new(connection: ClientConnection, run_id: RunId) -> Self {
-        Self {
-            connection,
+impl RunReads {
+    pub(super) fn failed_requests(self) -> ReadFailedRequests {
+        ReadFailedRequests {
+            connection: self.connection,
             params: RunFailedRequestsParams {
-                run_id,
+                run_id: self.run_id,
                 blocked: false,
             },
             timeout: None,
         }
     }
+}
 
+impl ReadFailedRequests {
     /// When `true`, also lists requests whose latest outcome is `blocked`.
     pub fn blocked(mut self, blocked: bool) -> Self {
         self.params.blocked = blocked;

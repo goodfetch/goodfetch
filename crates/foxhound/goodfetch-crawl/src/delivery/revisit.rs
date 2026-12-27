@@ -206,40 +206,16 @@ fn site_hints_for(
     hints
 }
 
-/// Preserves prior revisit metadata while updating schedule and gone streak
-/// for a revisit that ended `gone` or `failed` (ADR 0139).
-fn preserved_revisit_row(
-    attempt: &Attempt,
-    prev_row: Option<&RevisitRow>,
-    previous: revisit::PreviousState,
-    next_visit_at: Option<u64>,
-    last_fetched_at: Option<u64>,
-    consecutive_gone: u32,
-    at_min_floor: bool,
-) -> RevisitRow {
-    let request = &attempt.leased.crawl_request;
-    let meta = attempt.revisit_meta.as_ref();
-    RevisitRow {
-        work_item: request.id.clone(),
-        identity: request.url.clone(),
-        domain_key: attempt.leased.waiting.key.clone(),
-        next_visit_at,
-        interval_ms: prev_row
-            .and_then(|r| r.interval_ms)
-            .or(previous.interval_ms),
-        last_fetched_at,
-        last_changed_at: prev_row.and_then(|r| r.last_changed_at),
-        signature: prev_row.and_then(|r| r.signature.clone()),
-        etag: prev_row.and_then(|r| r.etag.clone()),
-        last_modified: prev_row.and_then(|r| r.last_modified.clone()),
-        visits: previous.visits,
-        changes: previous.changes,
-        consecutive_gone,
-        last_tier: meta
-            .and_then(|m| m.tier.as_ref().map(|t| t.as_str().to_owned()))
-            .or_else(|| prev_row.and_then(|r| r.last_tier.clone())),
-        at_min_floor,
-        floor_at_ms: prev_row.and_then(|r| r.floor_at_ms),
+fn completed_page(attempt: &Attempt) -> Option<VisitResult> {
+    match &attempt.answer {
+        Answer::Unchanged => Some(VisitResult::Unchanged),
+        Answer::Handled(handled) if handled.skipped.is_none() => Some(VisitResult::from_changed(
+            !attempt
+                .revisit_meta
+                .as_ref()
+                .is_some_and(|meta| meta.unchanged),
+        )),
+        _ => None,
     }
 }
 
@@ -255,13 +231,7 @@ pub(super) fn planned_claim_judgement(
         return None;
     }
     let row = revisit_row?;
-    let changed = match &attempt.answer {
-        Answer::Handled(handled) if handled.skipped.is_none() => {
-            !attempt.revisit_meta.as_ref().is_some_and(|m| m.unchanged)
-        }
-        Answer::Unchanged => false,
-        _ => return None,
-    };
+    let changed = completed_page(attempt)? == VisitResult::Changed;
     let host = goodfetch_frontier::Url::parse(&attempt.leased.crawl_request.url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_owned))
@@ -278,125 +248,76 @@ pub(super) fn planned_claim_judgement(
     })
 }
 
-/// Computes the updated [`RevisitRow`] for a revisit ending `gone` or `failed`
-/// (ADR 0139), or `None` for other endings.
-fn planned_unsuccessful_revisit(
-    run: &CrawlRun,
+/// Preserve the latest visit's validators, dates and counts on failure.
+/// Only an actual fetch can advance the gone streak.
+fn unsuccessful_visit(
     read: Read,
     fetching: &Fetching<'_>,
     attempt: &Attempt,
-    prev_row: Option<&RevisitRow>,
-    previous: revisit::PreviousState,
+    mut row: RevisitRow,
     now_ms: u64,
+    held: Option<std::time::SystemTime>,
+    finishing: bool,
 ) -> Option<RevisitRow> {
     let request = &attempt.leased.crawl_request;
-    let is_revisit = attempt.leased.is_revisit_attempt() || prev_row.is_some();
     let meta = attempt.revisit_meta.as_ref();
-    match &attempt.answer {
+    row.next_visit_at = None;
+    let retry = match &attempt.answer {
         Answer::Gone => {
-            let consecutive_gone = meta.map_or_else(
-                || prev_row.map_or(1, |r| r.consecutive_gone.saturating_add(1)),
+            row.consecutive_gone = meta.map_or_else(
+                || row.consecutive_gone.saturating_add(1),
                 |m| m.consecutive_gone,
             );
-            Some(preserved_revisit_row(
-                attempt,
-                prev_row,
-                previous,
-                None,
-                Some(now_ms),
-                consecutive_gone,
-                false,
-            ))
+            row.last_fetched_at = Some(now_ms);
+            row.at_min_floor = false;
+            false
         }
-        Answer::Failed(failed) if is_revisit => {
-            let is_blocked = matches!(failed.why(), Why::Blocked(_));
-            let is_gone_status = meta.is_some_and(|m| m.gone_status);
-            let reschedule = !is_blocked
-                && !run.is_let_finish()
-                && (failed.retryable || is_gone_status || attempt.leased.is_source());
-            let on_error_ms = fetching
-                .labels
-                .revisit_on_error(&request.label, read.run_revisit_on_error);
-            let hints = site_hints_for(
-                read,
-                fetching,
-                &request.label,
-                meta,
-                attempt.leased.initial_interval_ms,
-                now_ms,
-            );
-            let next_visit_at = reschedule.then(|| {
-                let policy_due = now_ms.saturating_add(on_error_ms.max(1));
-                hints
-                    .floor_at_ms
-                    .map_or(policy_due, |floor| policy_due.max(floor))
-            });
-            let consecutive_gone = if is_gone_status {
-                meta.map_or(0, |m| m.consecutive_gone)
-            } else {
-                prev_row.map_or(0, |r| r.consecutive_gone)
-            };
-            Some(preserved_revisit_row(
-                attempt,
-                prev_row,
-                previous,
-                next_visit_at,
-                prev_row.and_then(|r| r.last_fetched_at),
-                consecutive_gone,
-                prev_row.is_some_and(|r| r.at_min_floor),
-            ))
+        Answer::Failed(failure) => {
+            let gone = meta.filter(|m| m.gone_status);
+            if let Some(response) = gone {
+                row.consecutive_gone = response.consecutive_gone;
+            }
+            !matches!(failure.why(), Why::Blocked(_))
+                && (failure.retryable || gone.is_some() || attempt.leased.is_source())
         }
-        Answer::Handled(handled) if handled.skipped.is_some() && is_revisit => {
-            Some(clear_revisit_schedule(attempt, prev_row, previous))
-        }
-        Answer::Refused(_)
+        Answer::ClientGone | Answer::LeaseEnded => true,
+        Answer::Handled(_)
+        | Answer::Refused(_)
         | Answer::HookSkipped(_)
         | Answer::RobotsTxtUnreachable(_)
-        | Answer::HopsRobotsTxtUnreachable(_)
-            if is_revisit =>
-        {
-            Some(clear_revisit_schedule(attempt, prev_row, previous))
-        }
-        Answer::ClientGone | Answer::LeaseEnded if is_revisit => {
-            let on_error_ms = fetching
-                .labels
-                .revisit_on_error(&request.label, read.run_revisit_on_error);
-            let next_visit_at =
-                (!run.is_let_finish()).then(|| now_ms.saturating_add(on_error_ms.max(1)));
-            Some(preserved_revisit_row(
-                attempt,
-                prev_row,
-                previous,
-                next_visit_at,
-                prev_row.and_then(|r| r.last_fetched_at),
-                prev_row.map_or(0, |r| r.consecutive_gone),
-                prev_row.is_some_and(|r| r.at_min_floor),
-            ))
-        }
-        _ => None,
+        | Answer::HopsRobotsTxtUnreachable(_) => false,
+        Answer::SourceRead(_) | Answer::Unchanged | Answer::Released => return None,
+    };
+    if retry && !finishing {
+        let delay = fetching
+            .labels
+            .revisit_on_error(&request.label, read.run_revisit_on_error);
+        let hints = site_hints_for(
+            read,
+            fetching,
+            &request.label,
+            meta,
+            attempt.leased.initial_interval_ms,
+            now_ms,
+        );
+        // A Permit refused after the before-request Hooks has no HTTP status.
+        let deadline = match &attempt.answer {
+            Answer::Failed(failed) if matches!(failed.why(), Why::Unavailable(None)) => {
+                failed.retry_after()
+            }
+            _ => held,
+        };
+        row.after_error(
+            now_ms,
+            delay,
+            hints.floor_at_ms.max(deadline.map(revisit::timestamp_ms)),
+        );
     }
+    Some(row)
 }
 
-fn clear_revisit_schedule(
-    attempt: &Attempt,
-    prev_row: Option<&RevisitRow>,
-    previous: revisit::PreviousState,
-) -> RevisitRow {
-    preserved_revisit_row(
-        attempt,
-        prev_row,
-        previous,
-        None,
-        prev_row.and_then(|r| r.last_fetched_at),
-        prev_row.map_or(0, |r| r.consecutive_gone),
-        prev_row.is_some_and(|r| r.at_min_floor),
-    )
-}
-
-/// Computes the updated [`RevisitRow`] for a Continuous crawl attempt that is
-/// committing a handled page, ending `unchanged`, `gone`, `blocked`, or
-/// `skipped`, or failing a revisit (`revisit.on_error`), or `None` on batch
-/// crawls, successful source reads, or unsuccessful first visits (ADR 0139).
+/// A source read schedules its own next poll in the writer, alongside the
+/// entries it added. An unsuccessful first visit has no schedule (ADR 0139).
 pub(super) fn planned_revisit(
     run: &CrawlRun,
     read: Read,
@@ -404,33 +325,44 @@ pub(super) fn planned_revisit(
     fetching: &Fetching<'_>,
     attempt: &Attempt,
     now_ms: u64,
+    held: Option<std::time::SystemTime>,
 ) -> Option<RevisitRow> {
-    if !read.continuous || matches!(&attempt.answer, Answer::SourceRead(_)) {
+    if !read.continuous || matches!(&attempt.answer, Answer::SourceRead(_) | Answer::Released) {
         return None;
     }
     let request = &attempt.leased.crawl_request;
-    let prev_row = state
+    let previous = state
         .revisit_row(&request.id)
         .or(attempt.leased.revisit_row.as_ref());
-    let previous = revisit::PreviousState::of(prev_row);
-    if let Some(row) =
-        planned_unsuccessful_revisit(run, read, fetching, attempt, prev_row, previous, now_ms)
+    let result = completed_page(attempt);
+    if result.is_none()
+        && previous.is_none()
+        && !attempt.leased.is_revisit
+        && !matches!(attempt.answer, Answer::Gone)
     {
-        return Some(row);
+        return None;
     }
+
     let meta = attempt.revisit_meta.as_ref();
-    let is_unchanged = match &attempt.answer {
-        Answer::Unchanged => true,
-        Answer::Handled(handled) if handled.skipped.is_none() => meta.is_some_and(|m| m.unchanged),
-        _ => return None,
-    };
-    let policy = fetching
-        .labels
-        .revisit_policy(&request.label, &read.run_revisit_policy);
-    let visit_result = if is_unchanged {
-        VisitResult::Unchanged
-    } else {
-        VisitResult::Changed
+    let mut row = previous.cloned().unwrap_or_else(|| RevisitRow {
+        work_item: request.id.clone(),
+        identity: request.url.clone(),
+        ..RevisitRow::default()
+    });
+    row.domain_key.clone_from(&attempt.leased.waiting.key);
+    if let Some(tier) = meta.and_then(|m| m.tier.as_ref()) {
+        row.last_tier = Some(tier.as_str().to_owned());
+    }
+    let Some(result) = result else {
+        return unsuccessful_visit(
+            read,
+            fetching,
+            attempt,
+            row,
+            now_ms,
+            held,
+            run.is_let_finish(),
+        );
     };
     let hints = site_hints_for(
         read,
@@ -443,55 +375,29 @@ pub(super) fn planned_revisit(
     let scheduled = if run.is_let_finish() {
         None
     } else {
-        revisit::next_visit(policy, previous, visit_result, hints, now_ms)
+        let policy = fetching
+            .labels
+            .revisit_policy(&request.label, &read.run_revisit_policy);
+        revisit::next_visit(
+            policy,
+            revisit::PreviousState::of(previous),
+            result,
+            hints,
+            now_ms,
+        )
     };
-    let meta = attempt.revisit_meta.as_ref();
-    let (etag, last_modified, signature, last_tier) =
-        if matches!(&attempt.answer, Answer::Unchanged) {
-            // RFC 9110 §15.4.5: a 304 updates validators if present, otherwise keeps stored ones.
-            (
-                meta.and_then(|m| m.etag.clone())
-                    .or_else(|| prev_row.and_then(|r| r.etag.clone())),
-                meta.and_then(|m| m.last_modified.clone())
-                    .or_else(|| prev_row.and_then(|r| r.last_modified.clone())),
-                meta.and_then(|m| m.signature.clone())
-                    .or_else(|| prev_row.and_then(|r| r.signature.clone())),
-                meta.and_then(|m| m.tier.as_ref().map(|t| t.as_str().to_owned()))
-                    .or_else(|| prev_row.and_then(|r| r.last_tier.clone())),
-            )
-        } else {
-            (
-                meta.and_then(|m| m.etag.clone()),
-                meta.and_then(|m| m.last_modified.clone()),
-                meta.and_then(|m| m.signature.clone()),
-                meta.and_then(|m| m.tier.as_ref().map(|t| t.as_str().to_owned()))
-                    .or_else(|| prev_row.and_then(|r| r.last_tier.clone())),
-            )
-        };
-    Some(RevisitRow {
-        work_item: request.id.clone(),
-        identity: request.url.clone(),
-        domain_key: attempt.leased.waiting.key.clone(),
-        next_visit_at: scheduled.map(|s| s.next_visit_at),
-        interval_ms: scheduled.map(|s| s.interval_ms),
-        last_fetched_at: Some(now_ms),
-        last_changed_at: if is_unchanged {
-            prev_row.and_then(|r| r.last_changed_at)
-        } else {
-            Some(now_ms)
-        },
-        signature,
-        etag,
-        last_modified,
-        visits: previous.visits.saturating_add(1),
-        changes: if is_unchanged {
-            previous.changes
-        } else {
-            previous.changes.saturating_add(1)
-        },
-        consecutive_gone: 0,
-        last_tier,
-        at_min_floor: scheduled.is_some_and(|s| s.clamped_at_min),
-        floor_at_ms: hints.floor_at_ms,
-    })
+
+    // A 304 updates only the validators sent with it (RFC 9110 §15.4.5).
+    let revalidated = matches!(attempt.answer, Answer::Unchanged);
+    row.etag = meta
+        .and_then(|m| m.etag.clone())
+        .or_else(|| row.etag.filter(|_| revalidated));
+    row.last_modified = meta
+        .and_then(|m| m.last_modified.clone())
+        .or_else(|| row.last_modified.filter(|_| revalidated));
+    row.signature = meta
+        .and_then(|m| m.signature.clone())
+        .or_else(|| row.signature.filter(|_| revalidated));
+    row.floor_at_ms = hints.floor_at_ms;
+    Some(row.completed(previous, result, scheduled, now_ms))
 }

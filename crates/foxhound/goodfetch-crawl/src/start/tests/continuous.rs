@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 
 use super::{Client, Reply, answer_all, crawl, crawl_connected, dependencies, seeds};
 
+mod refusals;
 mod revalidation;
 
 fn seed(url: &str) -> Value {

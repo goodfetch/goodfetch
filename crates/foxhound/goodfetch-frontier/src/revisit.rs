@@ -13,7 +13,7 @@
 mod due;
 
 use std::collections::BTreeMap;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use goodfetch_engine::retry_after::{self, RetryAfter};
 use goodfetch_engine::run_state::RunStateTables;
@@ -103,6 +103,53 @@ pub struct RevisitRow {
     pub floor_at_ms: Option<u64>,
 }
 
+/// Converts a Run clock reading to the time used by the schedule.
+#[must_use]
+pub fn timestamp_ms(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH).map_or(0, |since| {
+        u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+    })
+}
+
+impl RevisitRow {
+    /// Record one completed visit, including unchanged documents. A failed
+    /// attempt or a site hint must not advance these counters (ADR 0139).
+    #[must_use]
+    pub fn completed(
+        self,
+        previous: Option<&Self>,
+        result: VisitResult,
+        scheduled: Option<Scheduled>,
+        now_ms: u64,
+    ) -> Self {
+        let changed = result == VisitResult::Changed;
+        let history = PreviousState::of(previous);
+        Self {
+            next_visit_at: scheduled.map(|next| next.next_visit_at),
+            interval_ms: scheduled.map(|next| next.interval_ms),
+            at_min_floor: scheduled.is_some_and(|next| next.clamped_at_min),
+            last_fetched_at: Some(now_ms),
+            last_changed_at: if changed {
+                Some(now_ms)
+            } else {
+                previous.and_then(|row| row.last_changed_at)
+            },
+            visits: history.visits.saturating_add(1),
+            changes: history.changes.saturating_add(u64::from(changed)),
+            consecutive_gone: 0,
+            ..self
+        }
+    }
+
+    /// An error keeps the previous visit and its history. A site deadline
+    /// constrains later hints too, even when the policy would poll sooner.
+    pub fn after_error(&mut self, now_ms: u64, delay_ms: u64, floor_at_ms: Option<u64>) {
+        self.floor_at_ms = self.floor_at_ms.max(floor_at_ms);
+        let due = now_ms.saturating_add(delay_ms.max(1));
+        self.next_visit_at = Some(due.max(self.floor_at_ms.unwrap_or_default()));
+    }
+}
+
 /// Previous schedule-relevant state of a URL before computing its next due date.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PreviousState {
@@ -133,6 +180,18 @@ pub enum VisitResult {
     Changed,
     /// Revisit whose content was unchanged (304 or matching signature).
     Unchanged,
+}
+
+impl VisitResult {
+    /// Whether a completed fetch changed the page or source.
+    #[must_use]
+    pub const fn from_changed(changed: bool) -> Self {
+        if changed {
+            Self::Changed
+        } else {
+            Self::Unchanged
+        }
+    }
 }
 
 /// Per-header switches controlling which HTTP caching headers act as revisit
@@ -624,7 +683,8 @@ pub fn get_by_identity(
         .optional()
 }
 
-/// On resume, stop reading as soon as the schedule exceeds the Run's budget.
+/// A pending retry carries its last visit on the lease. Only ended work
+/// can enter the schedule. Stop as soon as the Run's budget is exhausted.
 /// Returns whether the whole schedule fit.
 ///
 /// # Errors
@@ -638,7 +698,8 @@ pub fn load_schedule(
     // pending work items than visits. Stop before reading beyond the budget.
     let mut statement = connection.prepare_cached(concat!(
         select_revisit!(scheduled),
-        " FROM revisits r CROSS JOIN work_items w ON w.id = r.work_item"
+        " FROM revisits r CROSS JOIN work_items w ON w.id = r.work_item
+          WHERE w.status IN ('succeeded', 'failed', 'unchanged')"
     ))?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {

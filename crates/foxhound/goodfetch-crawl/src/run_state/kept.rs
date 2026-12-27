@@ -394,7 +394,7 @@ impl Whole {
             held: 0,
             budget,
         };
-        for leased in work_items::leasable(connection, &ids, work)? {
+        for leased in work_items::pending_leases(connection, &ids, work, continuous)? {
             if !whole.insert(&leased, beside) {
                 return Ok(None);
             }

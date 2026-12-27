@@ -183,7 +183,7 @@ fn an_unwritten_revisit_keeps_its_place_after_a_spill() {
         let work = metrics.counted_work().clone();
         let lease = writer
             .read(move |connection| {
-                work_items::leasable_revisits(connection, &["front".to_owned()], &work)
+                work_items::leasable_revisits(connection, std::iter::once("front"), &work)
             })
             .await
             .unwrap()

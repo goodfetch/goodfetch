@@ -11,7 +11,6 @@ use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::progress::{InFlightPhase, InFlightRequest};
 use goodfetch_protocol::governor::WorkKind;
 use goodfetch_protocol::usage::REQUESTS;
-use goodfetch_session_pool::PoolSettings;
 
 use super::attempt::{Tiering, leased_count};
 use super::continuous::{advance_revisits, warn_domains_behind};
@@ -23,7 +22,6 @@ use super::watch::Watch;
 use super::{Serving, active_in_flight, end, failed, fill, show_counted, wall_ms, warn_rotated};
 use crate::crawl_run::CrawlRun;
 use crate::lease::Leases;
-use crate::policy::CrawlPolicy;
 use crate::run_state::{Drawing, Drawn, DrawnSession, RunState, StateError};
 use crate::work_items::Leased;
 
@@ -72,8 +70,12 @@ pub(super) async fn prepare_and_lease(args: PrepareAndLeaseArgs<'_>) -> bool {
         && let Err(error) = lease_to_servers(
             run,
             run_leases,
-            read.policy,
-            Pooled::of(state, read.pool, fetching, handing),
+            Pooled {
+                state,
+                read,
+                fetching,
+                handing,
+            },
             admission,
             servers,
             pages,
@@ -92,27 +94,9 @@ pub(super) async fn prepare_and_lease(args: PrepareAndLeaseArgs<'_>) -> bool {
 /// document, and what every attempt of the Run hands over alike.
 struct Pooled<'a> {
     state: &'a mut RunState,
-    settings: PoolSettings,
+    read: &'a Read,
     fetching: &'a Fetching<'a>,
     handing: &'a std::sync::Arc<RunHandOver>,
-}
-
-impl<'a> Pooled<'a> {
-    /// Draws from `state`'s pool under `settings`, fetching on `fetching`,
-    /// each attempt handing over `handing` with its own part.
-    fn of(
-        state: &'a mut RunState,
-        settings: PoolSettings,
-        fetching: &'a Fetching<'a>,
-        handing: &'a std::sync::Arc<RunHandOver>,
-    ) -> Self {
-        Self {
-            state,
-            settings,
-            fetching,
-            handing,
-        }
-    }
 }
 
 /// Admits work items up to each serving Connection's room and the HTTP
@@ -164,12 +148,12 @@ fn attach_warc(
 async fn lease_to_servers(
     run: &std::sync::Arc<CrawlRun>,
     run_leases: &Leases,
-    policy: CrawlPolicy,
     mut pooled: Pooled<'_>,
     admission: &mut Admission,
     servers: &mut [Serving],
     pages: &mut Pages,
 ) -> Result<(), StateError> {
+    let policy = pooled.read.policy;
     let mut in_flight_total = active_in_flight(servers);
     for (place, server) in servers.iter_mut().enumerate() {
         if !server.serves() || server.in_flight >= policy.handler_concurrency {
@@ -255,7 +239,7 @@ async fn lease_to_servers(
                 transport,
                 site_files,
                 second_copies: &copies,
-                settings: pooled.settings,
+                settings: pooled.read.pool,
                 permits_after_hooks: admission.permits_after_hooks(),
             });
             let tiering = tiering.session_flags(status, holds_login);
@@ -389,16 +373,17 @@ async fn admit(
         warn_domains_behind(run, admission, pooled.state, now).await;
     }
     if !refused.is_empty() {
-        // Each ended in a batch a read may not see yet.
-        let unsent: Vec<String> = refused
-            .iter()
-            .map(|(admitted, _)| admitted.id.clone())
-            .collect();
-        let ran = end_unsent(run.identity(), pooled.state, admission, refused).await?;
-        pooled.state.changed(ran.answer);
-        pooled
-            .state
-            .gone(unsent.into_iter().map(|id| (id, ran.commits)));
+        let labels = std::sync::Arc::clone(&pooled.fetching.labels);
+        let fallback = pooled.read.run_revisit_on_error;
+        let finish = run.is_let_finish();
+        end_unsent(
+            run.identity(),
+            pooled.state,
+            admission,
+            refused,
+            move |label| (!finish).then(|| labels.revisit_on_error(label, fallback)),
+        )
+        .await?;
         show_counted(run, pooled.state, &pooled.fetching.in_flight, []).await;
     }
     let asked: Vec<(String, String)> = ids.into_iter().zip(keys).collect();
@@ -481,7 +466,7 @@ fn drawing<'a>(run: &'a CrawlRun, pooled: &Pooled<'a>) -> Drawing<'a> {
     let fetching = pooled.fetching;
     Drawing {
         labels: &fetching.labels,
-        settings: pooled.settings,
+        settings: pooled.read.pool,
         run_tier: fetching.run_tier.clone(),
         http_from: fetching.http_from,
         wall_test: fetching.wall_test,

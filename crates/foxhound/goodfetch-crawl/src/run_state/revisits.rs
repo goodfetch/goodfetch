@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use goodfetch_engine::admission::{Placement, Waiting};
 use goodfetch_frontier::queue_position::QueuePosition;
@@ -22,7 +23,7 @@ use goodfetch_frontier::{Place, SharedBudget};
 use rusqlite::Connection;
 
 use super::{RunState, StateError};
-use crate::work_items::{CountedAs, Leased};
+use crate::work_items::{CountedAs, Failure, Leased};
 
 /// Estimated bytes held in memory for one cached revisit entry.
 const ENTRY_BYTES: u64 = 256
@@ -56,7 +57,7 @@ impl Visit {
 /// What the Run state holds of its Continuous crawl revisits.
 pub(super) struct RevisitTracker {
     /// Whether `crawl.continuous` is enabled for this Run.
-    enabled: bool,
+    pub(super) enabled: bool,
     /// Full in-memory schedule while within `run_state.memory.budget`; `None`
     /// once spilled (or when `budget == 0`), in which case due windows are
     /// read from the run file through a reader.
@@ -416,7 +417,7 @@ impl RevisitTracker {
 
     pub(super) fn enqueued(&mut self, placement: Placement) {
         if let Placement::Displaced(id) = placement
-            && let Some(ActiveRevisit::Queued(key, position)) = self.active.remove(&id)
+            && let Some((key, position)) = self.dequeue(&id)
         {
             self.defer(key, position);
         }
@@ -461,12 +462,14 @@ impl RevisitTracker {
 
     /// An admitted revisit is outside the queue, even if the corresponding
     /// lease is no longer available. Only a successful lease puts it in flight.
-    pub(super) fn dequeue(&mut self, id: &str) -> bool {
-        if matches!(self.active.get(id), Some(ActiveRevisit::Queued(..))) {
-            self.active.remove(id);
-            return true;
+    pub(super) fn dequeue(&mut self, id: &str) -> Option<(String, QueuePosition)> {
+        let ActiveRevisit::Queued(..) = self.active.get(id)? else {
+            return None;
+        };
+        match self.active.remove(id)? {
+            ActiveRevisit::Queued(key, position) => Some((key, position)),
+            ActiveRevisit::InFlight => None,
         }
-        false
     }
 
     pub(super) fn leased(&mut self, id: String) {
@@ -555,7 +558,49 @@ impl RevisitTracker {
     }
 }
 
+/// The gate may refuse either a pending item or an ended item due again.
+pub(super) struct Refusal {
+    pub(super) id: String,
+    pub(super) failure: Failure,
+    pub(super) until: SystemTime,
+    pub(super) scheduled: bool,
+}
+
 impl RunState {
+    /// Record refused admissions before refilling their domains. Only an
+    /// item actually claimed in the writer earns a new outcome.
+    pub(crate) async fn end_unsent(
+        &mut self,
+        refused: impl IntoIterator<Item = (String, Failure, SystemTime)>,
+        ended_at: SystemTime,
+        on_error: impl Fn(&str) -> Option<u64> + Send + 'static,
+    ) -> Result<usize, StateError> {
+        let unsent: Vec<_> = refused
+            .into_iter()
+            .map(|(id, failure, until)| Refusal {
+                scheduled: self.revisits.dequeue(&id).is_some(),
+                id,
+                failure,
+                until,
+            })
+            .collect();
+        let asked = unsent.len();
+        let ran = self
+            .stored
+            .end_unsent(unsent, ended_at, self.revisits.enabled.then_some(on_error))
+            .await?;
+        let ended = ran.answer.ended.len();
+        if ended < asked {
+            self.revisits.recheck();
+        }
+        self.changed(ran.answer.changed);
+        self.gone(ran.answer.ended.into_iter().map(|id| (id, ran.commits)));
+        for (leased, row, outcome) in ran.answer.visits {
+            self.record_revisit(leased, row, outcome, ran.commits);
+        }
+        Ok(ended)
+    }
+
     /// Offer every expiry before choosing a domain. A held key retains
     /// its own queue, without blocking the next time window.
     pub(crate) async fn enqueue_due_revisits(

@@ -396,6 +396,12 @@ fn record_warc_if_committed(
     Ok(())
 }
 
+/// Only the most recent outcome contributes to a revisited URL's history.
+pub(crate) fn write_revisit(connection: &Connection, row: &RevisitRow) -> rusqlite::Result<()> {
+    revisit::upsert(connection, row)?;
+    work_items::prune_old_outcomes(connection, &row.work_item)
+}
+
 /// Upserts `row`, prunes older outcomes for the URL, stamps `visited.last_seen_at`,
 /// and judges any open `<lastmod>` / `news:publication_date` claim in the same
 /// Run-state batch transaction (0 extra transactions, ADR 0139 / ADR 0140 F2).
@@ -405,8 +411,7 @@ fn write_revisit_and_claim(
     touch_visited: bool,
     claim_judgement: Option<ClaimJudgement>,
 ) -> rusqlite::Result<()> {
-    revisit::upsert(connection, row)?;
-    work_items::prune_old_outcomes(connection, &row.work_item)?;
+    write_revisit(connection, row)?;
     if touch_visited && let Some(seen_at_ms) = row.last_fetched_at {
         goodfetch_frontier::VisitedStore::new(connection)
             .touch_visited(&row.work_item, seen_at_ms)?;
@@ -816,8 +821,7 @@ fn schedule_syndication_revisit(
     };
     let mut previous = revisit::PreviousState::of(plan.previous.as_ref());
     previous.interval_ms = outcome.policy_interval_ms;
-    let changed = outcome.changed;
-    let visit_result = visit_result_for(changed);
+    let visit_result = revisit::VisitResult::from_changed(outcome.changed);
     let revalidated = plan.previous.as_ref().filter(|_| feed.document.is_none());
     let etag = feed
         .headers
@@ -862,18 +866,11 @@ fn schedule_syndication_revisit(
         }
         s
     });
-    Ok(source_revisit_row(
-        work_item,
-        plan,
-        previous,
-        scheduled,
-        changed,
-        SourceRowValidators {
-            etag,
-            last_modified,
-            floor_at_ms: hints.floor_at_ms,
-        },
-    ))
+    let mut row = plan.completed(work_item, visit_result, scheduled);
+    row.etag = etag;
+    row.last_modified = last_modified;
+    row.floor_at_ms = hints.floor_at_ms;
+    Ok(row)
 }
 
 /// Computes the next standing-source [`RevisitRow`] for a sitemap read in a
@@ -889,71 +886,36 @@ fn schedule_sitemap_revisit(
         &plan.sitemap_policy
     };
     let previous = revisit::PreviousState::of(plan.previous.as_ref());
+    let result = revisit::VisitResult::from_changed(outcome.changed);
     let scheduled = (!plan.let_finish)
         .then(|| {
             revisit::next_visit(
                 policy,
                 previous,
-                visit_result_for(outcome.changed),
+                result,
                 revisit::SiteHints::default(),
                 plan.now_ms,
             )
         })
         .flatten();
-    source_revisit_row(
-        work_item,
-        plan,
-        previous,
-        scheduled,
-        outcome.changed,
-        SourceRowValidators::default(),
-    )
+    plan.completed(work_item, result, scheduled)
 }
 
-const fn visit_result_for(changed: bool) -> revisit::VisitResult {
-    if changed {
-        revisit::VisitResult::Changed
-    } else {
-        revisit::VisitResult::Unchanged
-    }
-}
-
-#[derive(Default)]
-struct SourceRowValidators {
-    etag: Option<String>,
-    last_modified: Option<String>,
-    floor_at_ms: Option<u64>,
-}
-
-fn source_revisit_row(
-    work_item: &str,
-    plan: SourceRevisitPlan,
-    previous: revisit::PreviousState,
-    scheduled: Option<revisit::Scheduled>,
-    changed: bool,
-    validators: SourceRowValidators,
-) -> RevisitRow {
-    RevisitRow {
-        work_item: work_item.to_owned(),
-        identity: plan.url,
-        domain_key: plan.domain_key,
-        next_visit_at: scheduled.map(|s| s.next_visit_at),
-        interval_ms: scheduled.map(|s| s.interval_ms),
-        last_fetched_at: Some(plan.now_ms),
-        last_changed_at: if changed {
-            Some(plan.now_ms)
-        } else {
-            plan.previous.as_ref().and_then(|r| r.last_changed_at)
-        },
-        signature: None,
-        etag: validators.etag,
-        last_modified: validators.last_modified,
-        visits: previous.visits.saturating_add(1),
-        changes: previous.changes.saturating_add(u64::from(changed)),
-        consecutive_gone: 0,
-        last_tier: Some("source".to_owned()),
-        at_min_floor: scheduled.is_some_and(|s| s.clamped_at_min),
-        floor_at_ms: validators.floor_at_ms,
+impl SourceRevisitPlan {
+    fn completed(
+        self,
+        work_item: &str,
+        result: revisit::VisitResult,
+        scheduled: Option<revisit::Scheduled>,
+    ) -> RevisitRow {
+        RevisitRow {
+            work_item: work_item.to_owned(),
+            identity: self.url,
+            domain_key: self.domain_key,
+            last_tier: Some("source".to_owned()),
+            ..RevisitRow::default()
+        }
+        .completed(self.previous.as_ref(), result, scheduled, self.now_ms)
     }
 }
 

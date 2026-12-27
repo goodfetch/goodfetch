@@ -44,6 +44,7 @@ use goodfetch_frontier::{Lookup, SharedBudget, queue_position};
 use goodfetch_protocol::foxhound::batch::InputPosition;
 use goodfetch_protocol::foxhound::crawl::Seed;
 use goodfetch_protocol::foxhound::frontier::{Enqueued, SeedAttempt};
+use goodfetch_protocol::foxhound::outcomes::OutcomeKind;
 use goodfetch_protocol::run::RunId;
 use goodfetch_session_pool::SessionPool;
 use rusqlite::Connection;
@@ -57,7 +58,7 @@ type Linked = asks::Staged<goodfetch_protocol::foxhound::frontier::EnqueuedLinks
 use super::admission::{self, AdmissionContext, Enqueue, EnqueueInput, Link, LinksBatch};
 use super::asks::{self, Answering, Ask, BatchRetryOutcome, HopAsk, Queued};
 use super::kept::Whole;
-use super::revisits::OpenedRevisits;
+use super::revisits::{OpenedRevisits, Refusal};
 use super::tally::Tally;
 use super::teacher::{Taught, Teacher};
 use super::{Claim, Counted, StateError};
@@ -70,6 +71,13 @@ use crate::staging::Staging;
 use crate::work_items::{
     self, Again, AttemptKey, Changed, EndWrite, Failure, Leased, Positions, Unsuccessful,
 };
+
+#[derive(Default)]
+pub(super) struct RefusedItems {
+    pub(super) ended: Vec<String>,
+    pub(super) visits: Vec<(Leased, revisit::RevisitRow, work_items::CountedAs)>,
+    pub(super) changed: Changed,
+}
 
 /// How many unkeyed work items each round keys at once.
 const KEYED_AT_ONCE: usize = 1024;
@@ -272,7 +280,7 @@ impl Stored {
     /// items it added, each keyed as it was added, for the loop to offer
     /// their domains' queues, and what it changed of the crawl's requests
     /// by state.
-    pub(super) async fn answer(&self, ask: Ask) -> Option<Given> {
+    pub(super) async fn answer(&self, ask: Ask, continuous: bool) -> Option<Given> {
         // A program's links batch and a redirect hop promise nothing
         // outside: their attempt's outcome syncs them. A handler's enqueue
         // is synced as it was; #2168 answers it from memory.
@@ -294,7 +302,7 @@ impl Stored {
             Ask::Readmit { blocked, answer } => {
                 let written = self
                     .writer
-                    .write_one_off(move |connection| this.readmit(connection, blocked));
+                    .write_one_off(move |connection| this.readmit(connection, blocked, continuous));
                 return Some(answered(answer, written.await));
             }
             Ask::BatchAppend {
@@ -544,6 +552,7 @@ impl Stored {
         &self,
         connection: &Connection,
         blocked: bool,
+        continuous: bool,
     ) -> rusqlite::Result<(Option<Result<u64, CallError>>, Given)> {
         let mut changed = Changed::default();
         let readmitted = self.intake.admitting(|| {
@@ -554,7 +563,7 @@ impl Stored {
             work_items::readmit(connection, blocked, &mut changed).map(Ok)
         })?;
         let rows = match &readmitted {
-            Some(Ok(ids)) => work_items::leasable(connection, ids, &self.work)?,
+            Some(Ok(ids)) => work_items::pending_leases(connection, ids, &self.work, continuous)?,
             Some(Err(_)) | None => Vec::new(),
         };
         let count = readmitted
@@ -1194,12 +1203,16 @@ impl Stored {
     /// # Errors
     ///
     /// The run file's.
-    pub(super) async fn leasable(&self, ids: Vec<String>) -> Result<Vec<Leased>, StateError> {
+    pub(super) async fn leasable(
+        &self,
+        ids: Vec<String>,
+        continuous: bool,
+    ) -> Result<Vec<Leased>, StateError> {
         self.work.count(Row::LeaseReads);
         let work = self.work.clone();
         Ok(self
             .writer
-            .read(move |connection| work_items::leasable(connection, &ids, &work))
+            .read(move |connection| work_items::pending_leases(connection, &ids, &work, continuous))
             .await?)
     }
 
@@ -1212,7 +1225,9 @@ impl Stored {
         let work = self.work.clone();
         Ok(self
             .writer
-            .read(move |connection| work_items::leasable_revisits(connection, &ids, &work))
+            .read(move |connection| {
+                work_items::leasable_revisits(connection, ids.iter().map(String::as_str), &work)
+            })
             .await?)
     }
 
@@ -1385,47 +1400,87 @@ impl Stored {
             .await?)
     }
 
-    /// Leases each pending work item of `unsent` and ends it `failed` with
-    /// its failure at `ended_at`, in one job: a request its domain's site
-    /// asked not to send, which no attempt runs. It rides as an outcome
-    /// does, ending the attempts it counts. Answers what that changed of
-    /// the crawl's requests by state.
-    ///
-    /// # Errors
-    ///
-    /// The run file's.
+    /// A refusal claims and ends the admission in one job. A pending
+    /// retry may still have the previous visit in the writer's open batch.
     pub(super) async fn end_unsent(
         &self,
-        unsent: Vec<(String, Failure)>,
+        unsent: Vec<Refusal>,
         ended_at: SystemTime,
-    ) -> Result<Ran<Changed>, StateError> {
+        on_error: Option<impl Fn(&str) -> Option<u64> + Send + 'static>,
+    ) -> Result<Ran<RefusedItems>, StateError> {
         let ended = Syncing::Attempt {
             ended: u64::try_from(unsent.len()).unwrap_or(u64::MAX),
             bytes: 0,
         };
         let batch_enabled = self.batch_enabled.load(Ordering::Relaxed);
+        let work = self.work.clone();
+        let now_ms = revisit::timestamp_ms(ended_at);
         Ok(self
             .writer
             .write_with(
                 ended,
                 self.ran(move |connection| {
-                    let mut changed = Changed::default();
-                    for (id, failure) in unsent {
-                        for leased in work_items::lease(connection, std::slice::from_ref(&id))? {
-                            if work_items::end(
-                                connection,
-                                &id,
-                                leased.lease_epoch,
-                                Unsuccessful::Failed(failure.clone()),
-                                ended_at,
-                                &mut changed,
-                            )? && batch_enabled
-                            {
-                                batch::record_work_item_outcome(connection, &id)?;
+                    let mut result = RefusedItems::default();
+                    let mut previous = on_error
+                        .as_ref()
+                        .map(|_| revisit::previous_visits(connection))
+                        .transpose()?;
+                    for Refusal {
+                        id,
+                        failure,
+                        scheduled,
+                        until,
+                    } in unsent
+                    {
+                        let mut leased = if scheduled {
+                            let Some(mut item) =
+                                work_items::lease_due(connection, &id, now_ms, &work)?
+                            else {
+                                continue;
+                            };
+                            item.reopen(&mut result.changed);
+                            item
+                        } else {
+                            let Some(mut item) =
+                                work_items::lease(connection, std::slice::from_ref(&id))?.pop()
+                            else {
+                                continue;
+                            };
+                            if let Some(read) = &mut previous {
+                                item.revisit_row = read(&id)?;
                             }
+                            item
+                        };
+                        let code = failure.code.clone();
+                        if !work_items::end(
+                            connection,
+                            &id,
+                            leased.lease_epoch,
+                            Unsuccessful::Failed(failure),
+                            ended_at,
+                            &mut result.changed,
+                        )? {
+                            continue;
                         }
+                        if batch_enabled {
+                            batch::record_work_item_outcome(connection, &id)?;
+                        }
+                        if let (Some(mut row), Some(delay)) = (leased.revisit_row.take(), &on_error)
+                        {
+                            if let Some(ms) = delay(&leased.crawl_request.label) {
+                                row.after_error(now_ms, ms, Some(revisit::timestamp_ms(until)));
+                            } else {
+                                row.next_visit_at = None;
+                            }
+                            attempt_outcome::write_revisit(connection, &row)?;
+                            result
+                                .visits
+                                .push((leased, row, (OutcomeKind::Failed, code)));
+                        }
+                        result.ended.push(id);
                     }
-                    changed.with_sitemaps(connection)
+                    result.changed = result.changed.with_sitemaps(connection)?;
+                    Ok(result)
                 }),
             )
             .await?)

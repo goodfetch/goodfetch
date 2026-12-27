@@ -298,6 +298,16 @@ impl Leased {
         }
     }
 
+    /// Reopening replaces a page's prior outcome or adds one source fetch
+    /// back to the remaining work. A retry already counts as pending.
+    pub(crate) fn reopen(&mut self, changed: &mut Changed) {
+        if let Some(previous) = self.revisit_previous_outcome.take() {
+            changed.reopened.push(previous);
+        } else if self.is_source() {
+            changed.record_fetch_reopened();
+        }
+    }
+
     /// Whether this attempt is a Continuous crawl revisit (including retries
     /// of a revisit attempt after `Leased::next` cleared `is_revisit` for SQL
     /// pending-claim semantics, ADR 0139).
@@ -599,6 +609,25 @@ pub(crate) fn leasable(
     )
 }
 
+/// A pending retry on a reopened or spilled Run has already uncounted
+/// the previous outcome. Recover its visit, including the validators, in
+/// the same checkout as the lease. First visits need no schedule lookup.
+pub(crate) fn pending_leases(
+    connection: &Connection,
+    ids: &[String],
+    work: &CountedWork,
+    continuous: bool,
+) -> rusqlite::Result<Vec<Leased>> {
+    let mut items = leasable(connection, ids, work)?;
+    if continuous && items.iter().any(|item| item.attempt > 1) {
+        let mut previous = revisit::previous_visits(connection)?;
+        for item in items.iter_mut().filter(|item| item.attempt > 1) {
+            item.revisit_row = previous(&item.crawl_request.id)?;
+        }
+    }
+    Ok(items)
+}
+
 /// Each of `added`, the work items a write just added, keyed, in order, as
 /// its first lease takes it, read in that write's transaction.
 pub(crate) fn leasable_added(
@@ -661,9 +690,9 @@ fn parse_http_method(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result
 /// attempts and lease epoch one up, `tries = 1`, `is_revisit = true`, with its
 /// prior revisit schedule state loaded in the same query.
 /// Reads on one of the run file's readers without mutating anything.
-pub(crate) fn leasable_revisits(
+pub(crate) fn leasable_revisits<'a>(
     connection: &Connection,
-    ids: &[String],
+    ids: impl ExactSizeIterator<Item = &'a str>,
     work: &CountedWork,
 ) -> rusqlite::Result<Vec<Leased>> {
     let mut statement = connection.prepare_cached(
@@ -677,7 +706,7 @@ pub(crate) fn leasable_revisits(
     let mut rows = leased_rows(
         connection,
         &mut statement,
-        ids.iter().map(|id| (id.as_str(), LeaseUrl::Parse(work))),
+        ids.map(|id| (id, LeaseUrl::Parse(work))),
     )?;
     for row in &mut rows {
         row.is_revisit = true;
@@ -687,6 +716,27 @@ pub(crate) fn leasable_revisits(
         row.revisit_row = previous(id)?;
     }
     Ok(rows)
+}
+
+/// Claims a scheduled admission in the writer, where an earlier attempt's
+/// outcome and due date are visible even before the batch commits.
+pub(crate) fn lease_due(
+    connection: &Connection,
+    id: &str,
+    now_ms: u64,
+    work: &CountedWork,
+) -> rusqlite::Result<Option<Leased>> {
+    let Some(leased) = leasable_revisits(connection, std::iter::once(id), work)?.pop() else {
+        return Ok(None);
+    };
+    let due = leased
+        .revisit_row
+        .as_ref()
+        .and_then(|row| row.next_visit_at);
+    if due.is_none_or(|at| at > now_ms) || !claim_revisit(connection, id, leased.lease_epoch)? {
+        return Ok(None);
+    }
+    Ok(Some(leased))
 }
 
 /// One work item being claimed in [`claim`]: either a normal pending work
@@ -755,6 +805,7 @@ pub(crate) fn claim(connection: &Connection, claims: &[Claiming]) -> rusqlite::R
     Ok(unclaimed)
 }
 
+#[derive(Clone, Copy)]
 enum LeaseUrl<'a> {
     Unparsed,
     Known(&'a ParsedUrl),

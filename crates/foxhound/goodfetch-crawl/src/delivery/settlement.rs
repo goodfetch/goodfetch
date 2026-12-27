@@ -159,7 +159,7 @@ pub(super) async fn settled(args: SettledArgs<'_>) -> Settlement {
                 .labels
                 .retries_handler_failed(&attempt.leased.crawl_request.label),
         );
-        let revisit = planned_revisit(run, read, state, fetching, &attempt, now_ms);
+        let revisit = planned_revisit(run, read, state, fetching, &attempt, now_ms, settling.held);
         let claim_judgement = planned_claim_judgement(read, fetching, &attempt, revisit.as_ref());
         let source_options =
             source_read_options(run, read, state, fetching, websub, &attempt, now_ms);
@@ -245,8 +245,6 @@ pub(super) async fn completed(args: CompletedArgs<'_>) {
                 outcome_kind,
                 outcome.commits,
             );
-        } else if outcome.leased.is_revisit {
-            state.revisit_unsuccessful(&outcome.leased.crawl_request.id);
         }
         for row in outcome.brought_forward {
             state.bring_revisit_forward(row, outcome.commits);

@@ -426,6 +426,15 @@ fn lease_text_bytes(leased: &Leased) -> usize {
         + leased.waiting.key.len()
         + request.body.as_ref().map_or(0, |body| body.bytes().len())
         + request.payload.as_ref().map_or(0, value_bytes)
+        + leased.revisit_row.as_ref().map_or(0, |row| {
+            row.work_item.len()
+                + row.identity.len()
+                + row.domain_key.len()
+                + row.signature.as_ref().map_or(0, String::len)
+                + row.etag.as_ref().map_or(0, String::len)
+                + row.last_modified.as_ref().map_or(0, String::len)
+                + row.last_tier.as_ref().map_or(0, String::len)
+        })
 }
 
 fn value_bytes(value: &Value) -> usize {
@@ -817,15 +826,6 @@ impl RunState {
             .await
     }
 
-    /// Leases and fails each unsent work item whose site refused it.
-    pub(crate) async fn end_unsent(
-        &self,
-        unsent: Vec<(String, Failure)>,
-        ended_at: SystemTime,
-    ) -> Result<Ran<Changed>, StateError> {
-        self.stored.end_unsent(unsent, ended_at).await
-    }
-
     /// Applies any pending post-ack drained-domain tally decrements queued on
     /// `Invariants` after `commit_drained_domain` deleted source rows (#4475).
     pub(crate) fn apply_drained_tally_deltas(&mut self) {
@@ -880,7 +880,7 @@ impl RunState {
         self.kept.seen(self.stored.commits());
         // A queue's entire prefix could be held by the current batch.
         let read = bound.saturating_add(self.kept.held());
-        let continuous = self.revisits.enabled();
+        let continuous = self.revisits.enabled;
         let mut waiting = if let Some(whole) = self.kept.whole(|| self.stored.frontier_bytes()) {
             whole.waiting(key.as_deref(), read)
         } else {
@@ -973,11 +973,6 @@ impl RunState {
             .record_committed(leased, row, outcome, committed, || {
                 self.stored.frontier_bytes()
             });
-    }
-
-    /// Marks an unsuccessful revisit attempt as no longer active.
-    pub(crate) fn revisit_unsuccessful(&mut self, id: &str) {
-        self.revisits.settled_unsuccessful(id);
     }
 
     /// What a pending item displaced when it entered its queue.
@@ -1153,6 +1148,9 @@ impl RunState {
     /// work item waits again as `again` says, as its next lease takes it,
     /// or else it ended.
     pub(crate) fn settled(&mut self, leased: Leased, again: Again, committed: u64) {
+        if again == Again::Not {
+            self.revisits.settled_unsuccessful(&leased.crawl_request.id);
+        }
         self.kept
             .settled(leased, again, committed, || self.stored.frontier_bytes());
     }
@@ -1165,6 +1163,11 @@ impl RunState {
         added
             .into_iter()
             .map(|leased| {
+                if leased.revisit_row.is_some() {
+                    // run.retry_failed has already made this visit pending.
+                    self.revisits
+                        .forget(std::slice::from_ref(&leased.crawl_request.id));
+                }
                 self.kept
                     .added(leased, committed, || self.stored.frontier_bytes())
             })
@@ -1235,7 +1238,7 @@ impl RunState {
                 return None;
             }
         };
-        let (added, changed) = self.stored.answer(ask).await?;
+        let (added, changed) = self.stored.answer(ask, self.revisits.enabled).await?;
         self.changed(changed);
         // The ask was answered just now: its job ran before at most the
         // commits acknowledged now, and a later stamp only keeps it a
@@ -1508,7 +1511,7 @@ impl RunState {
         let mut unread = Vec::new();
         let mut unread_revisits = Vec::new();
         for (id, _) in &asked {
-            if self.revisits.dequeue(id) {
+            if self.revisits.dequeue(id).is_some() {
                 if let Some(leased) = self.revisits.cached_lease(id) {
                     kept.insert(id.clone(), leased);
                 } else {
@@ -1530,7 +1533,7 @@ impl RunState {
             whole.leasable(&unread)
         } else {
             self.stored
-                .leasable(unread)
+                .leasable(unread, self.revisits.enabled)
                 .await?
                 .into_iter()
                 .map(|leased| (leased.crawl_request.id.clone(), leased))
@@ -1546,16 +1549,14 @@ impl RunState {
                 read.insert(leased.crawl_request.id.clone(), leased);
             }
         }
-        let mut reopened = Vec::new();
+        let mut changed = Changed::default();
         let leased = asked
             .into_iter()
             .filter_map(|(id, key)| {
                 let mut leased = kept.remove(&id).or_else(|| read.remove(&id))?;
                 if leased.is_revisit {
                     self.revisits.leased(id);
-                    if let Some(prev) = leased.revisit_previous_outcome.take() {
-                        reopened.push(prev);
-                    }
+                    leased.reopen(&mut changed);
                 }
                 // A work item keyed in a batch the read does not see yet
                 // reads with no key: its queue's is the one it was keyed
@@ -1564,11 +1565,8 @@ impl RunState {
                 Some(leased)
             })
             .collect();
-        if !reopened.is_empty() {
-            self.changed(Changed {
-                reopened,
-                ..Changed::default()
-            });
+        if !changed.reopened.is_empty() || changed.fetches_reopened > 0 {
+            self.changed(changed);
         }
         Ok(leased)
     }

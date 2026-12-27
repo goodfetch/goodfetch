@@ -284,7 +284,7 @@ fn a_resumed_feed_recovers_its_hub_on_a_headerless_304(
             let current = subscription(&mut posts, HUB).await;
             assert_eq!(current["hub.topic"], FEED);
             assert_ne!(current["hub.callback"], old["hub.callback"]);
-            assert!(current["hub.secret"] != old["hub.secret"]);
+            assert_ne!(current["hub.secret"], old["hub.secret"]);
             assert_eq!(challenge(&site, &old["hub.callback"]), 404);
             assert_eq!(challenge(&site, &current["hub.callback"]), 200);
             finish(client).await;

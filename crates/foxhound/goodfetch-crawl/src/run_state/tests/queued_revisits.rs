@@ -307,6 +307,34 @@ fn retry(db: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+async fn queue_retry(state: &mut RunState, gate: &mut DomainQueues) {
+    let item = state
+        .waiting(None, 2)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|item| item.id == "page")
+        .unwrap();
+    state.enqueued(gate.enqueue(item));
+}
+
+#[rstest]
+#[case::resident(1_000_000)]
+#[case::spilled(0)]
+fn a_resumed_retry_keeps_the_visit_without_queuing_it_twice(#[case] budget: u64) {
+    with_queue(budget, retry, async |state, _, gate, clock| {
+        offer_due(state, gate).await;
+        assert!(!state.has_queued_revisits());
+        queue_retry(state, gate).await;
+        let item = lease(state, gate, clock).await.unwrap();
+        assert_eq!(item.lease_epoch, 3);
+        assert_eq!(item.tries, 2);
+        assert!(!item.is_revisit);
+        assert_eq!(item.revisit_row, Some(due("page")));
+        assert_eq!(state.tally.left(), 2);
+    });
+}
+
 fn feed(db: &Connection) -> rusqlite::Result<()> {
     seed(db)?;
     db.prepare_cached(
@@ -352,14 +380,7 @@ fn a_refused_visit_fails_once_and_keeps_its_next_poll(#[case] kind: Refused, #[c
     };
     with_queue(budget, setup, async |state, writer, gate, clock| {
         if kind == Refused::Retry {
-            let item = state
-                .waiting(None, 2)
-                .await
-                .unwrap()
-                .into_iter()
-                .find(|item| item.id == "page")
-                .unwrap();
-            state.enqueued(gate.enqueue(item));
+            queue_retry(state, gate).await;
         } else {
             offer_due(state, gate).await;
         }
@@ -369,11 +390,18 @@ fn a_refused_visit_fails_once_and_keeps_its_next_poll(#[case] kind: Refused, #[c
         let now = SystemTime::UNIX_EPOCH + Duration::from_millis(NOW);
         let failure = Failure::new("response_unavailable", "site hold");
         let ended = state
-            .end_unsent(vec![(item.id.clone(), failure)], now)
+            .end_unsent(
+                [(
+                    item.id,
+                    failure,
+                    now + Duration::from_millis(if kind == Refused::Feed { 80 } else { 40 }),
+                )],
+                now,
+                |_| Some(50),
+            )
             .await
             .unwrap();
-        state.changed(ended.answer);
-        state.gone([(item.id, ended.commits)]);
+        assert_eq!(ended, 1);
         gate.ended(KEY, clock.now(), Ended::Done);
         assert_eq!(state.stored.commits(), committed);
         assert!(!state.has_queued_revisits());

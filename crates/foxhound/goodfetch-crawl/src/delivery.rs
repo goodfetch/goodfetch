@@ -190,12 +190,7 @@ async fn warn_switched_off(run: &CrawlRun, code: &str, message: &str) {
 
 /// Milliseconds since the Unix epoch at `run`'s wall clock.
 fn wall_ms(run: &RunIdentity) -> u64 {
-    run.clock()
-        .wall()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| {
-            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-        })
+    goodfetch_frontier::revisit::timestamp_ms(run.clock().wall())
 }
 
 /// Why the delivery loop stops admitting work and ends once nothing is in

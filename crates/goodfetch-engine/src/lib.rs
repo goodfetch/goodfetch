@@ -135,6 +135,7 @@ mod stored_time;
 pub mod sync;
 pub mod tasks;
 pub mod tls;
+pub mod tls_provider;
 pub mod trace;
 pub mod transition;
 pub mod transport;

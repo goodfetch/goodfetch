@@ -227,9 +227,6 @@ impl AccountsStore {
                 },
                 other => failed(&other),
             })?;
-        // Ensure older pre-release Accounts store files gain `scope` and
-        // `revoked` columns before preparing statements.
-        ensure_named_token_columns(&connection).map_err(|error| failed(&error))?;
         // A forgotten recovery code's or Named token's page is zeroed, so
         // the file keeps no hash its Account no longer holds.
         connection
@@ -516,29 +513,6 @@ impl AccountsStore {
     fn connection(&self) -> MutexGuard<'_, Connection> {
         self.connection.lock()
     }
-}
-
-/// Ensures older pre-release `accounts-store.sqlite` files carry the `scope`
-/// and `revoked` columns on `named_tokens`.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "one-time DDL schema migration runs once when opening the accounts store"
-)]
-fn ensure_named_token_columns(connection: &Connection) -> rusqlite::Result<()> {
-    let mut statement = connection.prepare("PRAGMA table_info(named_tokens)")?;
-    let columns: Vec<String> = statement
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<rusqlite::Result<_>>()?;
-    if !columns.iter().any(|name| name == "scope") {
-        connection.execute(
-            "ALTER TABLE named_tokens ADD COLUMN scope TEXT NOT NULL DEFAULT 'full'",
-            [],
-        )?;
-    }
-    if !columns.iter().any(|name| name == "revoked") {
-        connection.execute("ALTER TABLE named_tokens ADD COLUMN revoked TEXT", [])?;
-    }
-    Ok(())
 }
 
 /// What the store keeps of a recovery code or a Named token: its SHA-256,

@@ -80,6 +80,7 @@ mod solvers;
 mod sync;
 mod tap;
 mod task;
+mod tls_provider;
 mod totp;
 mod version;
 mod websub;

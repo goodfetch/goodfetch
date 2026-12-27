@@ -376,14 +376,7 @@ fn name(common_name: &str) -> DistinguishedName {
     name
 }
 
-/// The workspace's rustls `ring` crypto provider.
-#[expect(
-    deprecated,
-    reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
-)]
-pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
-    ring::default_provider()
-}
+pub(crate) use crate::tls_provider::ring_provider;
 
 /// A positive 16-byte serial number from the seed and what it numbers.
 fn serial(seed: u64, of: &str) -> SerialNumber {

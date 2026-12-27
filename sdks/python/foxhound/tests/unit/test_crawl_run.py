@@ -14,7 +14,6 @@ import contextlib
 import json
 import math
 import threading
-import time
 from datetime import timedelta
 from typing import TYPE_CHECKING, cast
 
@@ -42,10 +41,10 @@ from goodfetch_foxhound import (
 from goodfetch_foxhound.crawl_run import handler_failed
 from goodfetch_foxhound.generated.errors import PayloadInvalidError
 from goodfetch_foxhound.testing import async_connect_over, connect_over
-from goodfetch_test_support import Finished, PlayedMessage, play_script
+from goodfetch_test_support import Finished, play_script, protocol_counts
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Sequence
     from pathlib import Path
 
     from anyio.lowlevel import EventLoopToken
@@ -55,12 +54,9 @@ if TYPE_CHECKING:
     from goodfetch_collie_client.json_values import JSONObject
     from goodfetch_collie_client.schema import JSONSchema
     from goodfetch_foxhound.generated.models import DatasetRecord, EnqueuedLinks
-    from goodfetch_test_support import PlayedScript
 
 WAIT_SECONDS = 10.0
 """How long a test waits for its handler to start reading."""
-WAIT_POLLS = 10_000
-"""How many times, a millisecond apart, a test checks the Client's answers."""
 
 
 def _field(field: object) -> PageField:
@@ -104,54 +100,6 @@ def _text(read: PageRead, field: str) -> str:
     return value
 
 
-def _answers(played: PlayedScript) -> int:
-    """How many of the engine's requests the Client answered so far.
-
-    An answer is the one message the Client sends with no method.
-    """
-    return sum(
-        1
-        for played_message in played.messages
-        if isinstance(played_message, PlayedMessage)
-        and played_message.from_ == "client"
-        and "method" not in cast("dict[str, object]", played_message.message)
-    )
-
-
-async def _answered(played: PlayedScript, count: int) -> None:
-    """Waits until the Client answered `count` of the engine's requests.
-
-    The Scripted engine's player records each message as it reads it, and
-    sets no event, so the wait polls it.
-    """
-    for _ in range(WAIT_POLLS):
-        if _answers(played) >= count:
-            return
-        await anyio.sleep(0.001)
-    message = f"the Client answered fewer than {count} requests"
-    raise AssertionError(message)
-
-
-def _waited(played: PlayedScript, done: Callable[[PlayedScript], bool]) -> None:
-    """Waits, blocking the thread, until `done` holds of what the script played."""
-    for _ in range(WAIT_POLLS):
-        if done(played):
-            return
-        time.sleep(0.001)
-    message = "the script never played what the test waits for"
-    raise AssertionError(message)
-
-
-def _sent(played: PlayedScript, method: str) -> bool:
-    """Whether the Client sent a message of `method` so far."""
-    return any(
-        isinstance(played_message, PlayedMessage)
-        and played_message.from_ == "client"
-        and cast("dict[str, object]", played_message.message).get("method") == method
-        for played_message in played.messages
-    )
-
-
 @pytest.mark.covers("story:11-1013", "story:11-1014", "story:11-1015")
 @pytest.mark.anyio
 async def test_crawls_two_page_types_into_a_dataset() -> None:
@@ -185,7 +133,7 @@ async def test_crawls_two_page_types_into_a_dataset() -> None:
     # The Scripted engine plays its steps in order, so the program finishes
     # once both handler calls were answered, as a crawl's Run finishes once
     # every work item is done.
-    await _answered(played, 2)
+    await played.until(lambda messages: protocol_counts(messages)["replies"] >= 2)
     report = await run.finish()
     records: list[DatasetRecord] = []
     async with run.records(products) as read:
@@ -231,7 +179,7 @@ def test_runs_a_sync_crawls_handlers_on_the_connections_thread_pool() -> None:
         run = foxhound.start_crawl(
             crawl, seeds=[seed("https://shop.test/catalog/1", listing)]
         )
-        _waited(played, lambda played: _answers(played) >= 2)
+        played.until_sync(lambda messages: protocol_counts(messages)["replies"] >= 2)
         report = run.finish()
         with run.records(products) as read:
             records = list(read)
@@ -267,7 +215,9 @@ def test_closing_a_sync_run_cancels_its_handlers_call_and_waits_for_it() -> None
         run = foxhound.start_crawl(
             crawl, seeds=[seed("https://shop.test/a", page)], run_id="nightly"
         )
-        _waited(played, lambda played: _sent(played, "page.read"))
+        played.until_sync(
+            lambda messages: "page.read" in protocol_counts(messages)["requests"]
+        )
         run.close()
 
     assert raised == ["the Run nightly is closed, which stopped the handler's attempt"]
@@ -323,7 +273,7 @@ async def test_enqueues_the_links_a_locator_matches_with_one_payload() -> None:
         seeds=[seed("https://shop.test/a", page, FROM_START)],
         run_id="nightly",
     )
-    await _answered(played, 1)
+    await played.until(lambda messages: protocol_counts(messages)["replies"] >= 1)
     await foxhound.close()
 
     assert [
@@ -371,7 +321,7 @@ async def test_refuses_a_payload_that_is_not_json_at_enqueue_sending_nothing() -
         seeds=[seed("https://shop.test/a", page, FROM_START)],
         run_id="nightly",
     )
-    await _answered(played, 1)
+    await played.until(lambda messages: protocol_counts(messages)["replies"] >= 1)
     await foxhound.close()
 
     assert refused == [("page", ["/from"]), ("page", ["/from"])]
@@ -407,7 +357,7 @@ def test_enqueues_the_links_a_locator_matches_from_a_sync_handler() -> None:
             seeds=[seed("https://shop.test/a", page, FROM_START)],
             run_id="nightly",
         )
-        _waited(played, lambda played: _answers(played) >= 1)
+        played.until_sync(lambda messages: protocol_counts(messages)["replies"] >= 1)
 
     assert [
         link.model_dump(mode="json", exclude_none=True)
@@ -474,7 +424,7 @@ async def test_answers_an_unknown_run_and_a_handlers_goodfetch_error() -> None:
         run_id="nightly",
         tags=["reports"],
     )
-    await _answered(played, 2)
+    await played.until(lambda messages: protocol_counts(messages)["replies"] >= 2)
     await foxhound.close()
 
     assert played.done() == Finished()

@@ -6,9 +6,12 @@ plays it over stdio. Each async test runs on asyncio and on trio.
 """
 
 import json
+import threading
+from collections.abc import Sized
 from pathlib import Path
 from typing import cast
 
+import anyio
 import pytest
 from anyio import EndOfStream
 from anyio.abc import ByteStream
@@ -183,6 +186,67 @@ async def test_the_play_records_every_message_it_read_and_wrote() -> None:
     ]
 
 
+async def test_a_transcript_wait_observes_the_reply_to_a_later_request() -> None:
+    """A wait started before the Client writes sees the resulting reply."""
+    played = play_script("self-test/hello-as-collie.json")
+    client = TinyClient(played.transport)
+
+    waiting = threading.Event()
+    observed = anyio.Event()
+
+    def replied(messages: Sized) -> bool:
+        waiting.set()
+        return len(messages) >= 2
+
+    async def observe() -> None:
+        await played.until(replied)
+        assert played.messages[-1].from_ == "engine"
+        observed.set()
+
+    async with anyio.create_task_group() as calls:
+        calls.start_soon(observe)
+        assert await anyio.to_thread.run_sync(waiting.wait, 5)
+        await client.request("hello", COLLIE_HELLO)
+        with anyio.fail_after(5):
+            await observed.wait()
+    await client.close()
+
+
+async def test_a_transcript_wait_accepts_messages_already_present_at_close() -> None:
+    """A thread can see the reply even after the exchange has finished."""
+    played = play_script("self-test/hello-as-collie.json")
+    client = TinyClient(played.transport)
+    await client.request("hello", COLLIE_HELLO)
+    await client.close()
+
+    played.until_sync(lambda messages: len(messages) == 2, seconds=0)
+
+    assert played.done() == Finished()
+
+
+async def test_a_transcript_wait_reports_an_ending_before_the_next_message() -> None:
+    """A closed transport cannot supply the missing message."""
+    played = play_script("self-test/hello-as-collie.json")
+    client = TinyClient(played.transport)
+    await client.request("hello", COLLIE_HELLO)
+    await client.close()
+
+    with pytest.raises(EOFError, match=r"Finished.*2 messages"):
+        await played.until(lambda messages: len(messages) > 2, seconds=0)
+
+
+async def test_a_transcript_wait_can_time_out_without_ending_the_script() -> None:
+    """Expiry belongs to the waiter, so another Client write can still succeed."""
+    played = play_script("self-test/hello-as-collie.json")
+    client = TinyClient(played.transport)
+
+    with pytest.raises(TimeoutError, match="0 messages"):
+        await played.until(bool, seconds=0)
+
+    await client.request("hello", COLLIE_HELLO)
+    assert played.done() == Finished()
+
+
 async def test_a_not_in_product_refusal_ends_the_exchange() -> None:
     """The refusal is the engine's last message; then the script closes."""
     played = play_script("self-test/hello-refused-not-in-product.json")
@@ -347,6 +411,8 @@ async def test_a_message_no_step_expects_fails_the_play_at_once() -> None:
         await client.request("hello", {**COLLIE_HELLO, "needs": "foxhound"})
     with pytest.raises(UnexpectedMessage):
         await client.next()
+    with pytest.raises(UnexpectedMessage):
+        await played.until(lambda messages: len(messages) >= 2, seconds=0)
     with pytest.raises(UnexpectedMessage):
         played.done()
 

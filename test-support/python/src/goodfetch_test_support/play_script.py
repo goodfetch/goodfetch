@@ -14,16 +14,20 @@ from __future__ import annotations
 import codecs
 import json
 import math
+import threading
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Literal, TypeAlias, assert_never, cast
+from typing import TYPE_CHECKING, Literal, TypeAlias, assert_never, cast
 
 import anyio
 import anyio.lowlevel
 from anyio.abc import ByteStream
 
 from goodfetch_test_support.schemas import SchemaError, validate
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
 
 CORPUS = Path(__file__).resolve().parents[3] / "fixtures" / "engine-scripts"
 """`test-support/fixtures/engine-scripts/`, beside this package's folder."""
@@ -222,7 +226,25 @@ class PlayedScript:
     @property
     def messages(self) -> list[Played]:
         """Every message read and written so far, in order."""
-        return list(self._player.messages)
+        return self._player.messages
+
+    async def until(
+        self, predicate: Callable[[Sequence[Played]], bool], *, seconds: float = 10.0
+    ) -> None:
+        """Waits for a transcript match while the Client continues on its loop.
+
+        Raises:
+            PlayFailed: A step failed.
+            EOFError: The script ended before the match.
+            TimeoutError: No match within the given number of seconds.
+        """
+        await anyio.to_thread.run_sync(self._player.until, predicate, seconds)
+
+    def until_sync(
+        self, predicate: Callable[[Sequence[Played]], bool], *, seconds: float = 10.0
+    ) -> None:
+        """Blocks the caller of a sync Client for the same match as `until`."""
+        self._player.until(predicate, seconds)
 
     def done(self) -> Ending:
         """Ends the play as the Client closing its end would, and says how it ended.
@@ -307,7 +329,8 @@ class _Player:
 
     def __init__(self, steps: list[_Step]) -> None:
         """Starts the play, writing what the script sends before it first waits."""
-        self.messages: list[Played] = []
+        self._messages: list[Played] = []
+        self._changed = threading.Condition()
         self._steps = steps
         self._writer, self.engine = anyio.create_memory_object_stream[bytes](math.inf)
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -320,6 +343,37 @@ class _Player:
         self._next_id = 1
         self._outcome: Ending | PlayFailed | None = None
         self._advance()
+
+    @property
+    def messages(self) -> list[Played]:
+        """A snapshot the test can read while a sync Client keeps writing."""
+        with self._changed:
+            return self._messages.copy()
+
+    def until(
+        self, predicate: Callable[[Sequence[Played]], bool], seconds: float
+    ) -> None:
+        """Rechecks the transcript when the Client advances or ends the play."""
+
+        def ready() -> bool:
+            self.raise_failure()
+            if predicate(tuple(self._messages)):
+                return True
+            if self._outcome is not None:
+                message = (
+                    f"script ended with {self._outcome!r} after "
+                    f"{len(self._messages)} messages before the expected exchange"
+                )
+                raise EOFError(message)
+            return False
+
+        with self._changed:
+            if not self._changed.wait_for(ready, seconds):
+                message = (
+                    f"timed out after {seconds:g}s waiting for the transcript "
+                    f"({len(self._messages)} messages)"
+                )
+                raise TimeoutError(message)
 
     def ending(self) -> Ending:
         """How the play ended, once the Client closed its end."""
@@ -338,31 +392,31 @@ class _Player:
 
     def take(self, data: bytes) -> None:
         """Takes bytes the Client wrote, reading each whole line."""
-        self._buffered += self._decoder.decode(data)
-        line, newline, rest = self._buffered.partition("\n")
-        while newline:
-            self._buffered = rest
-            self._read(line)
-            line, newline, rest = self._buffered.partition("\n")
+        with self._changed:
+            self._buffered += self._decoder.decode(data)
+            if "\n" not in self._buffered:
+                return
+            *lines, self._buffered = self._buffered.split("\n")
+            for line in lines:
+                self._read(line)
+            self._changed.notify_all()
 
     def client_closed(self) -> None:
         """The Client closed its end: after a `stall` or the last step, it ends."""
-        if self._outcome is not None:
-            return
-        self._buffered += self._decoder.decode(b"", final=True)
-        if self._buffered:
-            line, self._buffered = self._buffered, ""
-            self._read(line)
+        with self._changed:
             if self._outcome is not None:
                 return
-        if self._index < len(self._steps) and isinstance(
-            self._steps[self._index], _Stall
-        ):
-            self._index += 1
-        if self._index < len(self._steps):
-            self._fail(_unused_step(self._index))
-            return
-        self._end(Finished())
+            self._buffered += self._decoder.decode(b"", final=True)
+            if self._buffered:
+                line, self._buffered = self._buffered, ""
+                self._read(line)
+            if self._outcome is None:
+                if self._index < len(self._steps) and isinstance(
+                    self._steps[self._index], _Stall
+                ):
+                    self._index += 1
+                self._end(Finished())
+            self._changed.notify_all()
 
     def _advance(self) -> None:
         """Plays the steps the engine starts, up to one that waits for the Client."""
@@ -395,7 +449,7 @@ class _Player:
                     self._write({"jsonrpc": "2.0", **_members(call)})
                 case _Raw(text):
                     self._writer.send_nowait(text.encode())
-                    self.messages.append(PlayedRaw(from_="engine", raw=text))
+                    self._messages.append(PlayedRaw(from_="engine", raw=text))
                 case _Close():
                     self._end(Closed())
                 case _Drop():
@@ -412,7 +466,7 @@ class _Player:
         if self._outcome is not None:
             return
         parsed = _parse(line)
-        self.messages.append(
+        self._messages.append(
             PlayedRaw(from_="client", raw=line)
             if parsed is None
             else PlayedMessage(from_="client", message=parsed.value)
@@ -479,7 +533,7 @@ class _Player:
     def _write(self, message: dict[str, object]) -> None:
         line = json.dumps(message, ensure_ascii=False, separators=(",", ":"))
         self._writer.send_nowait(f"{line}\n".encode())
-        self.messages.append(PlayedMessage(from_="engine", message=message))
+        self._messages.append(PlayedMessage(from_="engine", message=message))
 
     def _end(self, ending: Ending) -> None:
         """Ends the play and the engine's end; a step after the ending is unused."""

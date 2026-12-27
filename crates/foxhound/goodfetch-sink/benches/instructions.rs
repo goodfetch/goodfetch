@@ -88,18 +88,14 @@ impl FileDestination for CountingNullDestination {
     }
 }
 
-fn setup_schema_prepare_batch(size: usize) -> (TableSchema, BTreeMap<String, bool>, Batch) {
+fn setup_schema_prepare_batch(
+    size: usize,
+) -> (TableSchema, std::collections::BTreeSet<String>, Batch) {
     let mut schema = TableSchema::default();
-    let mut applied = BTreeMap::new();
+    let mut applied = std::collections::BTreeSet::new();
     let warm = sample_batch(1, 1, true);
     let _ = schema
-        .prepare_batch(
-            &mut applied,
-            &warm,
-            WriteMode::Upsert,
-            SchemaContract::Evolve,
-            false,
-        )
+        .prepare_batch(&mut applied, &warm, true, SchemaContract::Evolve, false)
         .expect("invariant: warm schema prepare");
     let steady = sample_batch(2, size, true);
     (schema, applied, steady)
@@ -144,18 +140,18 @@ fn setup_files_batch(size: usize) -> (FilesSink<CountingNullDestination>, Batch)
 #[library_benchmark]
 #[bench::batch_256_upsert_steady(setup = setup_schema_prepare_batch, args = (256))]
 fn schema_prepare_batch(
-    (mut schema, mut applied, batch): (TableSchema, BTreeMap<String, bool>, Batch),
+    (mut schema, mut applied, batch): (TableSchema, std::collections::BTreeSet<String>, Batch),
 ) -> (usize, usize) {
-    let (prepared, changes) = schema
+    let prepared = schema
         .prepare_batch(
             &mut applied,
             black_box(&batch),
-            WriteMode::Upsert,
+            true,
             SchemaContract::Evolve,
             false,
         )
         .expect("invariant: valid benchmark batch");
-    black_box((prepared.len(), changes.len()))
+    black_box((prepared.rows.len(), prepared.changes.len()))
 }
 
 #[library_benchmark]

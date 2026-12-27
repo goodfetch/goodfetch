@@ -12,9 +12,8 @@
 //! translation) kept together so the steady-state planner and live executor
 //! share one SQL shape and round-trip invariant.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Write as _};
-use std::sync::Arc;
 
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner, TaskStarter};
 use goodfetch_protocol::foxhound::sink::{SchemaContract, WriteMode};
@@ -27,10 +26,11 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::contract::{
     Batch, Delivered, Failure, FailureKind, GuaranteeClass, Primitives, Probe, RunCopy,
-    SwappedRecords, Written,
+    SwappedRecords, Written, tls_client_config,
 };
 use crate::schema::{
-    self, ColumnType, ColumnValue, PreparedRow, SchemaChange, TableSchema, quote_ident,
+    self, ColumnType, ColumnValue, PreparedBatch, PreparedRow, SchemaChange, TableSchema,
+    quote_ident,
 };
 
 /// Default PostgreSQL target table when `target` is omitted.
@@ -92,7 +92,7 @@ pub struct PostgresSink {
     owned_tasks: Option<TaskOwner>,
     starter: TaskStarter,
     schema: Option<TableSchema>,
-    schema_applied_for: BTreeMap<String, bool>,
+    schema_applied_for: BTreeSet<String>,
     last_batch_round_trips: u64,
 }
 
@@ -147,7 +147,7 @@ impl PostgresSink {
             owned_tasks: None,
             starter,
             schema: None,
-            schema_applied_for: BTreeMap::new(),
+            schema_applied_for: BTreeSet::new(),
             last_batch_round_trips: 0,
         })
     }
@@ -216,15 +216,8 @@ impl PostgresSink {
         if self.client.is_some() {
             return Ok(());
         }
-        let roots =
-            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            goodfetch_engine::tls::ring_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|err| PostgresError::Config(format!("TLS config error: {err}")))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let tls_config = tls_client_config()
+            .map_err(|err| PostgresError::Config(format!("TLS config error: {err}")))?;
         let tls = MakeRustlsConnect::new(tls_config);
         let (client, connection) = tokio_postgres::connect(self.dsn.expose_secret(), tls).await?;
         self.starter.spawn(async move {
@@ -379,11 +372,15 @@ impl PostgresSink {
             .expect("invariant: schema loaded")
             .clone();
         let mut working_applied = self.schema_applied_for.clone();
-        let (prepared_records, pending_changes) = working_schema
+        let PreparedBatch {
+            rows: prepared_records,
+            changes: pending_changes,
+            ..
+        } = working_schema
             .prepare_batch(
                 &mut working_applied,
                 batch,
-                self.mode,
+                self.mode != WriteMode::Append,
                 self.contract,
                 self.flatten,
             )

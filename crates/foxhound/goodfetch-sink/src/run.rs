@@ -60,6 +60,7 @@ use crate::throughput::DEFAULT_WRITE_TIMEOUT;
 mod built_in;
 mod check;
 mod deliver;
+mod destination_uri;
 mod notify;
 mod ops;
 

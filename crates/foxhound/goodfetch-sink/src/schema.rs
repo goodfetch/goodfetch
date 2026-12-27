@@ -317,8 +317,18 @@ pub struct TableSchema {
 }
 
 /// Output of [`TableSchema::prepare_batch`]: prepared rows paired with their
-/// source [`Delivered`] metadata, plus any [`SchemaChange`]s to apply.
-pub type PreparedBatch<'a> = (Vec<(&'a Delivered, Option<PreparedRow>)>, Vec<SchemaChange>);
+/// source [`Delivered`] metadata, any [`SchemaChange`]s to apply, and
+/// non-evolving contract discard counters.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PreparedBatch<'a> {
+    /// Prepared rows paired with their source [`Delivered`] metadata (`None`
+    /// when `SchemaContract::DiscardRow` dropped the row).
+    pub rows: Vec<(&'a Delivered, Option<PreparedRow>)>,
+    /// Schema changes to apply before inserting [`Self::rows`].
+    pub changes: Vec<SchemaChange>,
+    /// Rows and values dropped by non-evolving schema contracts.
+    pub counters: SchemaCounters,
+}
 
 impl TableSchema {
     /// Reconstructs a schema from existing non-system columns in a
@@ -375,7 +385,7 @@ impl TableSchema {
 
     /// Prepares all Records in `batch` against this schema, applying any
     /// declared schema once per Dataset and checking keyed write-mode
-    /// preconditions.
+    /// preconditions when `require_keys` is `true`.
     ///
     /// # Errors
     ///
@@ -383,37 +393,41 @@ impl TableSchema {
     /// key requirement or the active [`SchemaContract`].
     pub fn prepare_batch<'a>(
         &mut self,
-        schema_applied_for: &mut BTreeMap<String, bool>,
+        schema_applied_for: &mut BTreeSet<String>,
         batch: &'a Batch,
-        mode: WriteMode,
+        require_keys: bool,
         contract: SchemaContract,
         flatten: bool,
     ) -> Result<PreparedBatch<'a>, String> {
-        let mut pending_changes = Vec::new();
+        let mut changes = Vec::new();
         if let Some(declared) = &batch.declared_schema
-            && !schema_applied_for
-                .get(&batch.dataset)
-                .copied()
-                .unwrap_or(false)
+            && !schema_applied_for.contains(&batch.dataset)
         {
-            pending_changes.extend(self.apply_declared_schema(declared, flatten));
-            schema_applied_for.insert(batch.dataset.clone(), true);
+            changes.extend(self.apply_declared_schema(declared, flatten));
+            schema_applied_for.insert(batch.dataset.clone());
         }
 
-        let mut prepared = Vec::with_capacity(batch.records.len());
+        let mut rows = Vec::with_capacity(batch.records.len());
+        let mut counters = SchemaCounters::default();
         for record in batch.records.iter() {
-            if mode != WriteMode::Append && record.key.is_none() {
+            if require_keys && record.key.is_none() {
                 return Err("record missing required key fields".to_owned());
             }
-            let (outcome, changes, _) = self.prepare_record(&record.value, contract, flatten);
-            pending_changes.extend(changes);
+            let (outcome, record_changes, record_counters) =
+                self.prepare_record(&record.value, contract, flatten);
+            changes.extend(record_changes);
+            counters.add(record_counters);
             match outcome {
-                RowOutcome::Write(row) => prepared.push((record, Some(row))),
-                RowOutcome::DiscardRow => prepared.push((record, None)),
+                RowOutcome::Write(row) => rows.push((record, Some(row))),
+                RowOutcome::DiscardRow => rows.push((record, None)),
                 RowOutcome::Refuse(reason) => return Err(reason),
             }
         }
-        Ok((prepared, pending_changes))
+        Ok(PreparedBatch {
+            rows,
+            changes,
+            counters,
+        })
     }
 
     /// Prepares one Record against this schema under `contract` and

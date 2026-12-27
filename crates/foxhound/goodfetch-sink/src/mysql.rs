@@ -5,7 +5,7 @@
 //! (`GuaranteeClass::Fenced`), schema evolution via [`TableSchema`], and
 //! ADR 0127 error translation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 
 use goodfetch_protocol::foxhound::sink::{SchemaContract, WriteMode};
@@ -17,7 +17,9 @@ use crate::contract::{
     Batch, Delivered, Failure, FailureKind, GuaranteeClass, Primitives, Probe, RunCopy,
     SwappedRecords, Written,
 };
-use crate::schema::{self, ColumnType, ColumnValue, PreparedRow, SchemaChange, TableSchema};
+use crate::schema::{
+    self, ColumnType, ColumnValue, PreparedBatch, PreparedRow, SchemaChange, TableSchema,
+};
 
 /// Default MySQL/MariaDB target table when `target` is omitted.
 pub const DEFAULT_MYSQL_TARGET: &str = "records";
@@ -72,7 +74,7 @@ pub struct MySqlSink {
     flatten: bool,
     pool: Option<Pool>,
     schema: Option<TableSchema>,
-    schema_applied_for: BTreeMap<String, bool>,
+    schema_applied_for: BTreeSet<String>,
 }
 
 impl fmt::Debug for MySqlSink {
@@ -141,7 +143,7 @@ impl MySqlSink {
             flatten,
             pool: None,
             schema: None,
-            schema_applied_for: BTreeMap::new(),
+            schema_applied_for: BTreeSet::new(),
         })
     }
 
@@ -302,11 +304,15 @@ impl MySqlSink {
             .expect("invariant: schema loaded")
             .clone();
         let mut working_applied = self.schema_applied_for.clone();
-        let (prepared, pending_changes) = working_schema
+        let PreparedBatch {
+            rows: prepared,
+            changes: pending_changes,
+            ..
+        } = working_schema
             .prepare_batch(
                 &mut working_applied,
                 batch,
-                self.mode,
+                self.mode != WriteMode::Append,
                 self.contract,
                 self.flatten,
             )

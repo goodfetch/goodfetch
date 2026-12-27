@@ -2,13 +2,6 @@
 //! held in memory and owned by one actor, the delivery loop, which is its
 //! only caller, so nothing here sits under a lock.
 //!
-//! Size: one concern, the in-memory `RunState` actor coordinating leasing,
-//! Session draws, tier choices, pending-item tracking, and Partition handoff
-//! seals on top of its `run_state/` submodules.
-//!
-//! Size: one concern — the delivery loop's in-memory Run state, leasing,
-//! tier-choice memory and writer claims.
-//!
 //! A lease waits for no write (#2168): each work item's row is the one
 //! the crawl kept of a change the run file's readers may not see yet, a
 //! retry or a work item an attempt added, else one read on a reader, or,
@@ -42,9 +35,10 @@
 //! state and reads no count from the run file (#2167).
 //!
 //! Size: one concern, the single actor owning ADR 0140's F3 Run state
-//! (pending leases, admission, attempt outcomes, tally and Continuous
-//! revisit scheduling) with its sub-structures already split into sibling
-//! modules (`asks`, `kept`, `revisits`, `stored`, `tally`).
+//! (pending leases, Session draws, tier choices, admission, attempt outcomes,
+//! Partition handoff seals, tally and Continuous revisit scheduling) with its
+//! sub-structures already split into sibling modules (`asks`, `kept`,
+//! `revisits`, `stored`, `tally`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::pin::Pin;

@@ -637,57 +637,37 @@ impl Reqwest {
         let response = response.map_err(|error| match error {
             SendError::InvalidRequest(failure) => (failure, None),
             SendError::Client(error) => {
-                let failure = match failure_of(&error, &hop.url) {
-                    // Every connection a proxied transport opens goes to its
-                    // proxy, so one that could not open is the proxy's, never
-                    // the site's: a tunnel's says so itself, an `http:` hop's
-                    // does not.
-                    TransportFailure::ConnectionRefused | TransportFailure::ConnectionTimedOut
-                        if self.proxy.is_some() && error.is_connect() =>
-                    {
-                        TransportFailure::ProxyUnreachable
-                    }
-                    TransportFailure::ConnectionClosed | TransportFailure::ConnectionReset
-                        if head.reused_idle && head.zero_response_bytes =>
-                    {
-                        TransportFailure::ClosedAtReuse
-                    }
-                    TransportFailure::Http11Required => {
-                        self.http1_origins.insert(&hop.url);
-                        TransportFailure::Http11Required
-                    }
-                    failure => failure,
-                };
+                let failure = map_pool_failure(
+                    failure_of(&error, &hop.url),
+                    self.proxy.is_some(),
+                    error.is_connect(),
+                    head,
+                    &self.http1_origins,
+                    &hop.url,
+                );
                 (failure, tls_error(&error).map(Box::new))
             }
         })?;
         let (parts, body) = response.into_parts();
-        let status = parts.status.as_u16();
-        let version = parts.version;
-        let protocol = protocol_name(version);
-        let headers = headers_from_map(&parts.headers);
-        // Only an HTTP/1.1 response on a positively proven idle reused
-        // connection qualifies for 408 resend (ADR 0118).
-        let reused = head.reused_idle && version == http::Version::HTTP_11;
-        let idle_on_finish = origin.and_then(|origin| {
-            is_keep_alive_http1(&hop.method, &hop.headers, status, version, &headers)
-                .then(|| (group.pool.clone(), origin))
-        });
-        Ok(Sent {
-            status,
-            headers,
-            body: Box::new(HyperBody {
-                body,
-                protocol,
-                idle_on_finish,
-            }),
-            reused,
-            decoded: false,
-            certificate_exception: None,
-            custom_tls: false,
-            origin: None,
+        let sent_head = SentHead {
+            status: parts.status.as_u16(),
+            version: parts.version,
+            headers: headers_from_map(&parts.headers),
+            head,
             forwarded: self.proxy.is_some() && hop.url.scheme() == "http",
-        })
+        };
+        Ok(finish_sent_head(
+            hop,
+            sent_head,
+            origin.map(|origin| (&group.pool, origin)),
+            |protocol, idle_on_finish| {
+                Box::new(HyperBody {
+                    body,
+                    protocol,
+                    idle_on_finish,
+                })
+            },
+        ))
     }
 
     /// Sends `hop` over TLS to `host`, its certificate decided per host:
@@ -714,23 +694,108 @@ impl Reqwest {
                     Some(decision) => decision,
                 },
             };
-            match decision {
-                Decision::Again => {}
-                Decision::Changed(changed) => {
-                    return Err(TransportFailure::CertificateChanged(changed));
-                }
-                Decision::Excepted => {
-                    return Err(self
-                        .client_certificates
-                        .as_ref()
-                        .and_then(|certificates| certificates.refused(host))
-                        .map_or(TransportFailure::Tls, |refused| {
-                            TransportFailure::ClientCertificate(CallFailure(secret_error(&refused)))
-                        }));
-                }
-            }
+            apply_tls_decision(decision, host, self.client_certificates.as_ref())?;
         }
         Err(TransportFailure::Tls)
+    }
+}
+
+/// Applies the per-host TLS certificate exception [`Decision`] shared by
+/// [`Reqwest`] and [`Wreq`]: returns `Ok(())` to retry on [`Decision::Again`],
+/// or maps [`Decision::Changed`] / [`Decision::Excepted`] to their typed
+/// [`TransportFailure`].
+fn apply_tls_decision(
+    decision: Decision,
+    host: &str,
+    client_certificates: Option<&ClientCertificates>,
+) -> Result<(), TransportFailure> {
+    match decision {
+        Decision::Again => Ok(()),
+        Decision::Changed(changed) => Err(TransportFailure::CertificateChanged(changed)),
+        // A client certificate never goes to a host reached through its
+        // exception.
+        Decision::Excepted => Err(client_certificates
+            .and_then(|certificates| certificates.refused(host))
+            .map_or(TransportFailure::Tls, |refused| {
+                TransportFailure::ClientCertificate(CallFailure(secret_error(&refused)))
+            })),
+    }
+}
+
+/// Classifies transport-level connection reuse and proxy failures shared by
+/// [`Reqwest`] and [`Wreq`] (ADR 0118).
+fn map_pool_failure(
+    failure: TransportFailure,
+    has_proxy: bool,
+    is_connect: bool,
+    head: HeadOutcome,
+    http1_origins: &Http1Origins,
+    url: &Url,
+) -> TransportFailure {
+    match failure {
+        // Every connection a proxied transport opens goes to its proxy, so one
+        // that could not open is the proxy's, never the site's: a tunnel's says
+        // so itself, an `http:` hop's does not.
+        TransportFailure::ConnectionRefused | TransportFailure::ConnectionTimedOut
+            if has_proxy && is_connect =>
+        {
+            TransportFailure::ProxyUnreachable
+        }
+        TransportFailure::ConnectionClosed | TransportFailure::ConnectionReset
+            if head.reused_idle && head.zero_response_bytes =>
+        {
+            TransportFailure::ClosedAtReuse
+        }
+        TransportFailure::Http11Required => {
+            http1_origins.insert(url);
+            TransportFailure::Http11Required
+        }
+        other => other,
+    }
+}
+
+/// Response head fields assembled by [`finish_sent_head`].
+struct SentHead {
+    status: u16,
+    version: http::Version,
+    headers: Headers,
+    head: HeadOutcome,
+    forwarded: bool,
+}
+
+/// Assembles a [`Sent`] response from its head and body builder, computing
+/// ADR 0118 idle-reuse proof and HTTP/1.1 keep-alive mark-idle state once for
+/// both [`Reqwest`] and [`Wreq`].
+fn finish_sent_head(
+    hop: &Hop,
+    sent: SentHead,
+    pool_origin: Option<(&OriginPoolState, Arc<str>)>,
+    make_body: impl FnOnce(&'static str, Option<(OriginPoolState, Arc<str>)>) -> Box<dyn Body>,
+) -> Sent {
+    let protocol = protocol_name(sent.version);
+    // Only an HTTP/1.1 response on a positively proven idle reused connection
+    // qualifies for 408 resend (ADR 0118).
+    let reused = sent.head.reused_idle && sent.version == http::Version::HTTP_11;
+    let idle_on_finish = pool_origin.and_then(|(pool, origin)| {
+        is_keep_alive_http1(
+            &hop.method,
+            &hop.headers,
+            sent.status,
+            sent.version,
+            &sent.headers,
+        )
+        .then(|| (pool.clone(), origin))
+    });
+    Sent {
+        status: sent.status,
+        headers: sent.headers,
+        body: make_body(protocol, idle_on_finish),
+        reused,
+        decoded: false,
+        certificate_exception: None,
+        custom_tls: false,
+        origin: None,
+        forwarded: sent.forwarded,
     }
 }
 

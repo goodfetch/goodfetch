@@ -136,11 +136,11 @@ impl FileProbe {
         }
     }
 
-    pub(crate) fn observe_key(&mut self, prefix: &str, run: &RunCopy, sink_name: &str, key: &str) {
-        let Some(part) = parse_part_key(prefix, &run.run_id, sink_name, key) else {
+    pub(crate) fn observe_key(&mut self, root: &str, run_epoch: u64, key: &str) {
+        let Some(part) = parse_listed_part(root, key) else {
             return;
         };
-        if part.run_epoch != run.run_epoch {
+        if part.run_epoch != run_epoch {
             return;
         }
         let Some(next) = part.part_number.checked_add(1) else {
@@ -804,15 +804,16 @@ pub fn parse_part_key(
     sink_name: &str,
     key: &str,
 ) -> Option<ParsedPartKey> {
-    let trimmed = key.trim_start_matches('/');
-    let base = if prefix.is_empty() {
-        format!("{run_id}/{sink_name}/")
-    } else {
-        format!("{}/{run_id}/{sink_name}/", prefix.trim_matches('/'))
-    };
-    let rest = trimmed.strip_prefix(&base)?;
+    parse_listed_part(&relative_run_root(prefix, run_id, sink_name), key)
+}
+
+fn parse_listed_part(root: &str, key: &str) -> Option<ParsedPartKey> {
+    let rest = key
+        .trim_start_matches('/')
+        .strip_prefix(root)?
+        .strip_prefix('/')?;
     let mut segments = rest.split('/');
-    let dataset = segments.next()?.to_owned();
+    let dataset = segments.next()?;
     let epoch_seg = segments.next()?;
     let run_epoch: u64 = epoch_seg.strip_prefix("epoch-")?.parse().ok()?;
     let filename = segments.next()?;
@@ -827,7 +828,7 @@ pub fn parse_part_key(
     let (_from_str, through_str) = range.split_once('-')?;
     let through: u64 = through_str.parse().ok()?;
     Some(ParsedPartKey {
-        dataset,
+        dataset: dataset.to_owned(),
         run_epoch,
         part_number,
         through,
@@ -841,7 +842,7 @@ pub(crate) fn relative_run_root(prefix: &str, run_id: &str, sink_name: &str) -> 
     if prefix.is_empty() {
         format!("{run_id}/{sink_name}")
     } else {
-        format!("{prefix}/{run_id}/{sink_name}")
+        format!("{}/{run_id}/{sink_name}", prefix.trim_matches('/'))
     }
 }
 
@@ -872,18 +873,44 @@ pub(crate) fn temp_upload_path(final_path: &str, nonce: u64) -> (&str, String) {
     (parent, tmp_path)
 }
 
-/// Builds a [`GuaranteeClass::Keyed`] [`FileProbe`] from the listed relative
-/// part keys under `{prefix}/{run_id}/{sink_name}/`.
+/// Builds a [`GuaranteeClass::Keyed`] [`FileProbe`] from the keys beneath the listed root.
 #[must_use]
 pub(crate) fn probe_from_keys(
-    prefix: &str,
-    run: &RunCopy,
-    sink_name: &str,
+    root: &str,
+    run_epoch: u64,
     keys: impl IntoIterator<Item = String>,
 ) -> FileProbe {
     let mut probe = FileProbe::new(GuaranteeClass::Keyed, None);
     for key in keys {
-        probe.observe_key(prefix, run, sink_name, &key);
+        probe.observe_key(root, run_epoch, &key);
     }
     probe
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case::no_prefix("", "/run/sink/a/epoch-2/part-00003-id-r11-16.jsonl")]
+    #[case::trimmed_prefix("/p/", "//p/run/sink/a/epoch-2/part-00003-id-r11-16.jsonl")]
+    fn part_keys_accept_leading_slashes(#[case] prefix: &str, #[case] key: &str) {
+        assert_eq!(
+            parse_part_key(prefix, "run", "sink", key),
+            Some(ParsedPartKey {
+                dataset: "a".to_owned(),
+                run_epoch: 2,
+                part_number: 3,
+                through: 16,
+            })
+        );
+    }
+
+    #[test]
+    fn a_part_key_must_match_the_entire_sink_name() {
+        let key = "p/run/sink2/a/epoch-2/part-00003-id-r11-16.jsonl";
+        assert_eq!(parse_part_key("p", "run", "sink", key), None);
+    }
 }

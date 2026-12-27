@@ -195,7 +195,7 @@ impl SftpDestination {
         let mut files = Vec::new();
         collect_sftp_files(&session, &remote_root, &rel_root, &mut files).await?;
         let _ = session.close().await;
-        Ok(probe_from_keys(&self.prefix, run, &self.sink_name, files))
+        Ok(probe_from_keys(&rel_root, run.run_epoch, files))
     }
 
     async fn put_part_chunks_async(

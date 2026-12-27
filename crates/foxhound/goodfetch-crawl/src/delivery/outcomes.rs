@@ -3,7 +3,7 @@
 
 use goodfetch_engine::runs::outcome::record_outcome;
 use goodfetch_frontier::backoff_classes::Class;
-use goodfetch_frontier::revisit::RevisitRow;
+use goodfetch_frontier::revisit::{RevisitRow, ScheduledRevisit};
 use goodfetch_protocol::foxhound::block::BlockCause;
 use goodfetch_protocol::foxhound::crawl::{
     CLIENT_GONE, CrawlRequestHandled, HANDLER_LOST, LEASE_LOST,
@@ -69,7 +69,7 @@ pub(super) struct Finished {
     pub(super) changed: Changed,
     pub(super) commits: u64,
     pub(super) revisit: Option<(RevisitRow, crate::work_items::CountedAs)>,
-    pub(super) brought_forward: Vec<RevisitRow>,
+    pub(super) brought_forward: Vec<ScheduledRevisit>,
     pub(super) forgotten_work_items: Vec<String>,
     pub(super) lastmod_generated: bool,
     pub(super) hub_update: Option<attempt_outcome::HubUpdate>,

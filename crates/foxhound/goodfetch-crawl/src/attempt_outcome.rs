@@ -13,7 +13,7 @@ use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::admission::Keys;
 use goodfetch_engine::egress::Policy;
 use goodfetch_frontier::lastmod_trust::{self, ClaimKind, TrustThresholds};
-use goodfetch_frontier::revisit::{self, RevisitRow};
+use goodfetch_frontier::revisit::{self, RevisitRow, ScheduledRevisit};
 use goodfetch_frontier::{sitemap, syndication};
 use goodfetch_protocol::foxhound::continuous::{LastmodHint, RevisitPolicy};
 use goodfetch_session_pool::Changes;
@@ -206,7 +206,7 @@ pub(crate) enum Ended {
     SourceRead {
         added: Option<Vec<Leased>>,
         revisit: Option<Box<RevisitRow>>,
-        brought_forward: Vec<RevisitRow>,
+        brought_forward: Vec<ScheduledRevisit>,
         forgotten_work_items: Vec<String>,
         lastmod_generated: bool,
         hub_update: Option<HubUpdate>,
@@ -607,7 +607,7 @@ fn apply_sitemap_lastmod_claims(
     connection: &Connection,
     document: &sitemap::Document,
     plan: &SourceRevisitPlan,
-) -> rusqlite::Result<(Vec<RevisitRow>, bool)> {
+) -> rusqlite::Result<(Vec<ScheduledRevisit>, bool)> {
     let sitemap::Document::Entries { entries, .. } = document else {
         return Ok((Vec::new(), false));
     };
@@ -628,13 +628,14 @@ fn apply_sitemap_lastmod_claims(
         let Some(url) = resolved else {
             continue;
         };
-        let Some(mut row) = revisit::get_by_identity(connection, url.as_str())? else {
+        let Some((mut scheduled, label)) = revisit::get_by_identity(connection, url.as_str())?
+        else {
             continue;
         };
+        let row = &mut scheduled.row;
         let Some(last_fetched) = row.last_fetched_at else {
             continue;
         };
-        let label = work_items::label_of(connection, &row.work_item)?.unwrap_or_default();
         let policy = lastmod_cfg
             .labels
             .revisit_policy(&label, &lastmod_cfg.run_policy);
@@ -684,8 +685,8 @@ fn apply_sitemap_lastmod_claims(
             && row.next_visit_at.is_some_and(|cur| due < cur)
         {
             row.next_visit_at = Some(due);
-            revisit::upsert(connection, &row)?;
-            brought_forward.push(row);
+            revisit::upsert(connection, row)?;
+            brought_forward.push(scheduled);
         }
     }
     Ok((brought_forward, stamped))
@@ -698,7 +699,7 @@ fn apply_syndication_update_claims(
     connection: &Connection,
     document: &syndication::FeedDocument,
     plan: &SourceRevisitPlan,
-) -> rusqlite::Result<Vec<RevisitRow>> {
+) -> rusqlite::Result<Vec<ScheduledRevisit>> {
     let Some(lastmod_cfg) = plan.lastmod.as_deref() else {
         return Ok(Vec::new());
     };
@@ -715,9 +716,11 @@ fn apply_syndication_update_claims(
         let Some(url) = resolved else {
             continue;
         };
-        let Some(mut row) = revisit::get_by_identity(connection, url.as_str())? else {
+        let Some((mut scheduled, label)) = revisit::get_by_identity(connection, url.as_str())?
+        else {
             continue;
         };
+        let row = &mut scheduled.row;
         let Some(last_fetched) = row.last_fetched_at else {
             continue;
         };
@@ -728,7 +731,6 @@ fn apply_syndication_update_claims(
         if host.is_empty() {
             continue;
         }
-        let label = work_items::label_of(connection, &row.work_item)?.unwrap_or_default();
         let policy = lastmod_cfg
             .labels
             .revisit_policy(&label, &lastmod_cfg.run_policy);
@@ -745,8 +747,8 @@ fn apply_syndication_update_claims(
             && row.next_visit_at.is_some_and(|cur| due < cur)
         {
             row.next_visit_at = Some(due);
-            revisit::upsert(connection, &row)?;
-            brought_forward.push(row);
+            revisit::upsert(connection, row)?;
+            brought_forward.push(scheduled);
         }
     }
     Ok(brought_forward)

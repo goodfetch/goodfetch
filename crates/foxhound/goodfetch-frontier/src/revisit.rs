@@ -483,7 +483,60 @@ fn freshness_rate_product(target_freshness: f64) -> f64 {
     f64::midpoint(lo, hi)
 }
 
-/// A due revisit entry read from the `revisits` table's covering index.
+/// The ordering fields of a work item, shared by pending and due queues.
+/// They belong to the work item even when a lease is no longer cached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueuePosition {
+    /// Larger values run first among items outside the forefront.
+    pub priority: i64,
+    /// Position in the crawl, independent of the work item ID.
+    pub order: i64,
+    /// The latest item at the forefront runs first.
+    pub forefront: bool,
+    /// A sitemap or syndication source keeps its own lane on every visit.
+    pub source: bool,
+}
+
+impl QueuePosition {
+    /// Reads `priority, position, forefront IS NOT NULL, label = ''` starting
+    /// at `column`.
+    ///
+    /// # Errors
+    ///
+    /// Returns SQLite errors from reading the work item.
+    pub fn read(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            priority: row.get(column)?,
+            order: row.get(column + 1)?,
+            forefront: row.get(column + 2)?,
+            source: row.get(column + 3)?,
+        })
+    }
+}
+
+/// A schedule entry retained across visits or brought forward by a site hint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScheduledRevisit {
+    /// The persisted visit state.
+    pub row: RevisitRow,
+    /// Where this work item waits when due.
+    pub position: QueuePosition,
+}
+
+impl ScheduledRevisit {
+    /// The queue entry for a scheduled visit. Gone URLs have no due time.
+    #[must_use]
+    pub fn due_entry(&self, now_ms: u64) -> Option<DueEntry> {
+        Some(DueEntry {
+            next_visit_at: self.row.next_visit_at.filter(|&due| due <= now_ms)?,
+            work_item: self.row.work_item.clone(),
+            domain_key: self.row.domain_key.clone(),
+            position: self.position,
+        })
+    }
+}
+
+/// A due revisit and its place in its domain's queue.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DueEntry {
     /// Work item ID.
@@ -492,6 +545,8 @@ pub struct DueEntry {
     pub domain_key: String,
     /// Scheduled due timestamp in milliseconds since Unix epoch.
     pub next_visit_at: u64,
+    /// Where this work item waits within its domain.
+    pub position: QueuePosition,
 }
 
 /// Inserts or updates a URL's revisit row in `connection` inside the caller's
@@ -545,22 +600,36 @@ pub fn upsert(connection: &Connection, row: &RevisitRow) -> rusqlite::Result<()>
     Ok(())
 }
 
-/// Reads one URL's revisit row by `work_item`, if present.
+// Keep the column order of decode_row and decode_scheduled in one place
+// without constructing a SQL string for each site hint.
+macro_rules! select_revisit {
+    () => {
+        "SELECT r.work_item, r.identity, r.domain_key, r.next_visit_at, r.interval_ms,
+                r.last_fetched_at, r.last_changed_at, r.signature, r.etag, r.last_modified,
+                r.visits, r.changes, r.consecutive_gone, r.last_tier, r.at_min_floor, r.floor_at_ms"
+    };
+    (scheduled) => {
+        concat!(select_revisit!(), ", w.priority, w.position, w.forefront IS NOT NULL, w.label = ''")
+    };
+}
+
+/// Reads a schedule and its queue position by work item ID.
 ///
 /// # Errors
 ///
 /// Returns SQLite errors from reading the row.
-pub fn get(connection: &Connection, work_item: &str) -> rusqlite::Result<Option<RevisitRow>> {
-    let mut statement = connection.prepare_cached(
-        "SELECT work_item, identity, domain_key, next_visit_at, interval_ms,
-                last_fetched_at, last_changed_at, signature, etag, last_modified,
-                visits, changes, consecutive_gone, last_tier, at_min_floor, floor_at_ms
-         FROM revisits WHERE work_item = ?1",
-    )?;
-    statement.query_row([work_item], decode_row).optional()
+pub fn get(connection: &Connection, work_item: &str) -> rusqlite::Result<Option<ScheduledRevisit>> {
+    let mut statement = connection.prepare_cached(concat!(
+        select_revisit!(scheduled),
+        " FROM revisits r JOIN work_items w ON w.id = r.work_item WHERE r.work_item = ?1"
+    ))?;
+    statement
+        .query_row([work_item], decode_scheduled)
+        .optional()
 }
 
-/// Reads one URL's revisit row by normalized URL `identity`, if present.
+/// Reads a schedule and the Label whose site hints decide whether an update
+/// to this normalized URL should bring its next visit forward.
 ///
 /// # Errors
 ///
@@ -568,29 +637,54 @@ pub fn get(connection: &Connection, work_item: &str) -> rusqlite::Result<Option<
 pub fn get_by_identity(
     connection: &Connection,
     identity: &str,
-) -> rusqlite::Result<Option<RevisitRow>> {
-    let mut statement = connection.prepare_cached(
-        "SELECT work_item, identity, domain_key, next_visit_at, interval_ms,
-                last_fetched_at, last_changed_at, signature, etag, last_modified,
-                visits, changes, consecutive_gone, last_tier, at_min_floor, floor_at_ms
-         FROM revisits WHERE identity = ?1 LIMIT 1",
-    )?;
-    statement.query_row([identity], decode_row).optional()
+) -> rusqlite::Result<Option<(ScheduledRevisit, String)>> {
+    let mut statement = connection.prepare_cached(concat!(
+        select_revisit!(scheduled),
+        ", w.label FROM revisits r JOIN work_items w ON w.id = r.work_item
+         WHERE r.identity = ?1 LIMIT 1"
+    ))?;
+    statement
+        .query_row([identity], |row| {
+            Ok((decode_scheduled(row)?, row.get("label")?))
+        })
+        .optional()
 }
 
-/// Reads all revisit rows from `connection` on Run open/resume so the Run state
-/// can hold the revisit schedule in memory while within its budget.
+/// On resume, stop reading as soon as the schedule exceeds the Run's budget.
+/// Returns whether the whole schedule fit.
+///
+/// # Errors
+///
+/// Returns SQLite errors from reading the schedule and its work items.
+pub fn load_schedule(
+    connection: &Connection,
+    mut keep: impl FnMut(ScheduledRevisit) -> bool,
+) -> rusqlite::Result<bool> {
+    // Drive the join from the schedule even when the Run has many more
+    // pending work items than visits. Stop before reading beyond the budget.
+    let mut statement = connection.prepare_cached(concat!(
+        select_revisit!(scheduled),
+        " FROM revisits r CROSS JOIN work_items w ON w.id = r.work_item"
+    ))?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        if !keep(decode_scheduled(row)?) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Reads the visits without their queue positions for inspection.
 ///
 /// # Errors
 ///
 /// Returns SQLite errors from reading the table.
 pub fn read_all(connection: &Connection) -> rusqlite::Result<Vec<RevisitRow>> {
-    let mut statement = connection.prepare_cached(
-        "SELECT work_item, identity, domain_key, next_visit_at, interval_ms,
-                last_fetched_at, last_changed_at, signature, etag, last_modified,
-                visits, changes, consecutive_gone, last_tier, at_min_floor, floor_at_ms
-         FROM revisits ORDER BY work_item",
-    )?;
+    let mut statement = connection.prepare_cached(concat!(
+        select_revisit!(),
+        " FROM revisits r ORDER BY r.work_item"
+    ))?;
     let rows = statement.query_map([], decode_row)?;
     rows.collect()
 }
@@ -611,6 +705,26 @@ pub fn at_min_floor(connection: &Connection) -> rusqlite::Result<Vec<String>> {
     rows.collect()
 }
 
+// Limit the covering-index read before looking up queue positions. The outer
+// order keeps ties deterministic independently of the join plan.
+const DUE_FOR_DOMAIN: &str =
+    "SELECT d.work_item, d.domain_key, d.next_visit_at, w.priority, w.position, w.forefront IS NOT NULL, w.label = ''
+     FROM (
+         SELECT work_item, domain_key, next_visit_at FROM revisits
+         WHERE domain_key = ?1 AND next_visit_at IS NOT NULL AND next_visit_at <= ?2
+         ORDER BY next_visit_at, work_item LIMIT ?3
+     ) d JOIN work_items w ON w.id = d.work_item
+     ORDER BY d.next_visit_at, d.work_item";
+
+const DUE_GLOBALLY: &str =
+    "SELECT d.work_item, d.domain_key, d.next_visit_at, w.priority, w.position, w.forefront IS NOT NULL, w.label = ''
+     FROM (
+         SELECT work_item, domain_key, next_visit_at FROM revisits
+         WHERE next_visit_at IS NOT NULL AND next_visit_at <= ?1
+         ORDER BY next_visit_at, domain_key, work_item LIMIT ?2
+     ) d JOIN work_items w ON w.id = d.work_item
+     ORDER BY d.next_visit_at, d.domain_key, d.work_item";
+
 /// Reads up to `limit` due revisit entries for `domain_key` (or globally when
 /// `None`) whose `next_visit_at <= now_ms`, through the covering index.
 ///
@@ -626,23 +740,11 @@ pub fn due_window(
     let now = u64_to_i64(now_ms);
     let cap = i64::try_from(limit).unwrap_or(i64::MAX);
     if let Some(domain) = domain_key {
-        let mut statement = connection.prepare_cached(
-            "SELECT work_item, domain_key, next_visit_at
-             FROM revisits
-             WHERE domain_key = ?1 AND next_visit_at IS NOT NULL AND next_visit_at <= ?2
-             ORDER BY next_visit_at ASC, work_item ASC
-             LIMIT ?3",
-        )?;
+        let mut statement = connection.prepare_cached(DUE_FOR_DOMAIN)?;
         let rows = statement.query_map(params![domain, now, cap], decode_due)?;
         rows.collect()
     } else {
-        let mut statement = connection.prepare_cached(
-            "SELECT work_item, domain_key, next_visit_at
-             FROM revisits
-             WHERE next_visit_at IS NOT NULL AND next_visit_at <= ?1
-             ORDER BY next_visit_at ASC, domain_key ASC, work_item ASC
-             LIMIT ?2",
-        )?;
+        let mut statement = connection.prepare_cached(DUE_GLOBALLY)?;
         let rows = statement.query_map(params![now, cap], decode_due)?;
         rows.collect()
     }
@@ -843,11 +945,19 @@ fn decode_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RevisitRow> {
     })
 }
 
+fn decode_scheduled(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledRevisit> {
+    Ok(ScheduledRevisit {
+        row: decode_row(row)?,
+        position: QueuePosition::read(row, 16)?,
+    })
+}
+
 fn decode_due(row: &rusqlite::Row<'_>) -> rusqlite::Result<DueEntry> {
     Ok(DueEntry {
         work_item: row.get(0)?,
         domain_key: row.get(1)?,
         next_visit_at: i64_to_u64(row.get::<_, i64>(2)?),
+        position: QueuePosition::read(row, 3)?,
     })
 }
 

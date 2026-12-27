@@ -14,14 +14,16 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use goodfetch_engine::admission::Waiting;
-use goodfetch_frontier::revisit::{self, DueEntry, PreviousState, RevisitRow};
-use goodfetch_frontier::{LANE_REVISIT, LANE_SOURCE, SharedBudget};
+use goodfetch_frontier::SharedBudget;
+use goodfetch_frontier::revisit::{
+    self, DueEntry, PreviousState, QueuePosition, RevisitRow, ScheduledRevisit,
+};
 use rusqlite::Connection;
 
-use crate::work_items::{CountedAs, Leased};
+use crate::work_items::{CountedAs, Leased, due_waiting};
 
 /// Estimated bytes held in memory for one cached revisit entry.
-const ENTRY_BYTES: u64 = 256;
+const ENTRY_BYTES: u64 = 256 + size_of::<QueuePosition>() as u64;
 
 /// What the Run state holds of its Continuous crawl revisits.
 pub(super) struct RevisitTracker {
@@ -34,7 +36,7 @@ pub(super) struct RevisitTracker {
     /// Overlay of revisit rows written in open Run-state batches not yet
     /// acknowledged by readers, keyed by `work_item` ID with the commit count
     /// at which the write ran.
-    unwritten: BTreeMap<String, (RevisitRow, u64)>,
+    unwritten: BTreeMap<String, (ScheduledRevisit, u64)>,
     /// Revisits currently enqueued in `admission` or leased in flight: maps
     /// `work_item` ID to `(optional cached Leased, previous CountedAs)`.
     active: HashMap<String, ActiveRevisit>,
@@ -67,7 +69,7 @@ pub(super) struct ActiveRevisit {
 struct WholeRevisits {
     budget: SharedBudget,
     bytes: u64,
-    rows: HashMap<String, RevisitRow>,
+    rows: HashMap<String, ScheduledRevisit>,
     /// Global due index: `(next_visit_at_ms, domain_key, work_item_id)`.
     due_global: BTreeSet<(u64, String, String)>,
     /// Per-domain due index: `domain_key -> {(next_visit_at_ms, work_item_id)}`.
@@ -85,13 +87,13 @@ impl WholeRevisits {
         }
     }
 
-    fn get(&self, work_item: &str) -> Option<&RevisitRow> {
+    fn get(&self, work_item: &str) -> Option<&ScheduledRevisit> {
         self.rows.get(work_item)
     }
 
     fn remove(&mut self, work_item: &str) {
-        if let Some(row) = self.rows.remove(work_item) {
-            self.remove_due(&row);
+        if let Some(scheduled) = self.rows.remove(work_item) {
+            self.remove_due(&scheduled.row);
             self.bytes = self.bytes.saturating_sub(ENTRY_BYTES);
         }
     }
@@ -114,10 +116,12 @@ impl WholeRevisits {
         }
     }
 
-    fn insert(&mut self, row: RevisitRow, beside: u64) -> bool {
-        let is_new = !self.rows.contains_key(&row.work_item);
+    fn insert(&mut self, scheduled: ScheduledRevisit, beside: u64) -> bool {
+        let row = &scheduled.row;
         if let Some(old) = self.rows.remove(&row.work_item) {
-            self.remove_due(&old);
+            self.remove_due(&old.row);
+        } else {
+            self.bytes = self.bytes.saturating_add(ENTRY_BYTES);
         }
         if let Some(due) = row.next_visit_at {
             self.due_global
@@ -127,10 +131,7 @@ impl WholeRevisits {
                 .or_default()
                 .insert((due, row.work_item.clone()));
         }
-        self.rows.insert(row.work_item.clone(), row);
-        if is_new {
-            self.bytes = self.bytes.saturating_add(ENTRY_BYTES);
-        }
+        self.rows.insert(row.work_item.clone(), scheduled);
         self.within(beside)
     }
 
@@ -157,11 +158,7 @@ impl WholeRevisits {
                 .take_while(|(due, _)| *due <= now_ms)
                 .filter(|(_, id)| !active.contains_key(id))
                 .take(limit)
-                .map(|(due, id)| DueEntry {
-                    work_item: id.clone(),
-                    domain_key: domain.to_owned(),
-                    next_visit_at: *due,
-                })
+                .filter_map(|(_, id)| self.rows.get(id)?.due_entry(now_ms))
                 .collect(),
             None => self
                 .due_global
@@ -169,11 +166,7 @@ impl WholeRevisits {
                 .take_while(|(due, _, _)| *due <= now_ms)
                 .filter(|(_, _, id)| !active.contains_key(id))
                 .take(limit)
-                .map(|(due, domain, id)| DueEntry {
-                    work_item: id.clone(),
-                    domain_key: domain.clone(),
-                    next_visit_at: *due,
-                })
+                .filter_map(|(_, _, id)| self.rows.get(id)?.due_entry(now_ms))
                 .collect(),
         }
     }
@@ -218,19 +211,11 @@ impl OpenedRevisits {
                 whole: None,
             });
         }
-        let rows = revisit::read_all(connection)?;
         let mut whole = WholeRevisits::new(budget);
-        for row in rows {
-            if !whole.insert(row, beside) {
-                return Ok(Self {
-                    enabled: true,
-                    whole: None,
-                });
-            }
-        }
+        let complete = revisit::load_schedule(connection, |entry| whole.insert(entry, beside))?;
         Ok(Self {
             enabled: true,
-            whole: Some(whole),
+            whole: complete.then_some(whole),
         })
     }
 }
@@ -285,12 +270,15 @@ impl RevisitTracker {
         whole.saturating_add(unwritten)
     }
 
-    /// Returns the previous [`RevisitRow`] for `work_item` from memory if known.
-    pub(super) fn previous_row(&self, work_item: &str) -> Option<&RevisitRow> {
+    pub(super) fn scheduled(&self, work_item: &str) -> Option<&ScheduledRevisit> {
         self.unwritten
             .get(work_item)
             .map(|(row, _)| row)
             .or_else(|| self.whole.as_ref().and_then(|w| w.get(work_item)))
+    }
+
+    pub(super) fn previous_row(&self, work_item: &str) -> Option<&RevisitRow> {
+        self.scheduled(work_item).map(|scheduled| &scheduled.row)
     }
 
     /// Returns previous schedule state for `work_item` from memory if known.
@@ -317,16 +305,11 @@ impl RevisitTracker {
         }
         let id = row.work_item.clone();
         self.active.remove(&id);
-        self.unwritten.insert(id.clone(), (row.clone(), committed));
-        if let Some(whole) = &mut self.whole {
-            if whole.insert(row, beside()) {
-                self.templates.insert(id.clone(), leased);
-                self.last_outcomes.insert(id, outcome);
-            } else {
-                self.whole = None;
-                self.templates.clear();
-                self.last_outcomes.clear();
-            }
+        let position = leased.queue_position();
+        self.update_schedule(ScheduledRevisit { row, position }, committed, beside);
+        if self.whole.is_some() {
+            self.templates.insert(id.clone(), leased);
+            self.last_outcomes.insert(id, outcome);
         }
     }
 
@@ -342,9 +325,7 @@ impl RevisitTracker {
             .as_ref()
             .is_some_and(|whole| !whole.within(beside()))
         {
-            self.whole = None;
-            self.templates.clear();
-            self.last_outcomes.clear();
+            self.spill();
         }
         self.whole.is_some()
     }
@@ -361,7 +342,7 @@ impl RevisitTracker {
             .unwritten
             .iter()
             .filter(|(id, _)| !self.active.contains_key(*id))
-            .filter_map(|(_, (row, _))| row.next_visit_at)
+            .filter_map(|(_, (scheduled, _))| scheduled.row.next_visit_at)
             .min();
         match (from_disk, overlay) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -394,23 +375,12 @@ impl RevisitTracker {
             !self.active.contains_key(&entry.work_item)
                 && !self.unwritten.contains_key(&entry.work_item)
         });
-        for (id, (row, _)) in &self.unwritten {
-            if self.active.contains_key(id) {
-                continue;
-            }
-            if let Some(domain) = domain_key
-                && row.domain_key != domain
+        for (id, (scheduled, _)) in &self.unwritten {
+            if !self.active.contains_key(id)
+                && domain_key.is_none_or(|key| scheduled.row.domain_key == key)
+                && let Some(entry) = scheduled.due_entry(now_ms)
             {
-                continue;
-            }
-            if let Some(due) = row.next_visit_at
-                && due <= now_ms
-            {
-                from_disk.push(DueEntry {
-                    work_item: id.clone(),
-                    domain_key: row.domain_key.clone(),
-                    next_visit_at: due,
-                });
+                from_disk.push(entry);
             }
         }
         from_disk.sort_by(|a, b| {
@@ -422,38 +392,26 @@ impl RevisitTracker {
         from_disk
     }
 
-    /// Marks `entry` as queued in `admission`'s per-domain queue and returns
-    /// its [`Waiting`] item. Uses cached `Leased` template when available.
-    pub(super) fn queue_due(&mut self, entry: &DueEntry) -> Waiting {
-        let template = self.templates.get(&entry.work_item).cloned();
-        let mut waiting = template.as_ref().map_or_else(
-            || Waiting {
-                id: entry.work_item.clone(),
-                key: entry.domain_key.clone(),
-                priority: 0,
-                order: entry.work_item.parse::<i64>().unwrap_or(0),
-                forefront: false,
-                lane: LANE_REVISIT,
-            },
-            |leased| leased.waiting.clone(),
-        );
-        let prev_row = self.previous_row(&entry.work_item).cloned();
-        let is_source = template.as_ref().is_some_and(Leased::is_source)
-            || prev_row.as_ref().and_then(|r| r.last_tier.as_deref()) == Some("source");
-        waiting.lane = if is_source { LANE_SOURCE } else { LANE_REVISIT };
-        let leased = template.map(|t| {
-            let mut l = Leased::for_revisit(t);
-            if let Some(row) = prev_row {
-                l.revisit_previous = PreviousState {
-                    interval_ms: row.interval_ms,
-                    visits: row.visits,
-                    changes: row.changes,
-                };
-                l.revisit_row = Some(row);
-            }
-            l
-        });
-        let previous_outcome = (!is_source)
+    /// Order is fixed when the work item enters the queue. A cached lease
+    /// only saves a read after admission.
+    pub(super) fn queue_due(&mut self, entry: DueEntry) -> Waiting {
+        let leased = self
+            .templates
+            .get(&entry.work_item)
+            .cloned()
+            .map(|template| {
+                let mut lease = template.for_revisit();
+                if let Some(row) = self.previous_row(&entry.work_item) {
+                    lease.revisit_previous = PreviousState {
+                        interval_ms: row.interval_ms,
+                        visits: row.visits,
+                        changes: row.changes,
+                    };
+                    lease.revisit_row = Some(row.clone());
+                }
+                lease
+            });
+        let previous_outcome = (!entry.position.source)
             .then(|| self.last_outcomes.get(&entry.work_item).cloned())
             .flatten();
         self.active.insert(
@@ -465,7 +423,7 @@ impl RevisitTracker {
                 in_flight: false,
             },
         );
-        waiting
+        due_waiting(entry)
     }
 
     /// Whether any due revisit is currently queued waiting in `admission`
@@ -505,27 +463,24 @@ impl RevisitTracker {
         self.active.retain(|_, active| active.in_flight);
     }
 
-    /// Updates an already-tracked revisit row's due time in memory when a
-    /// trusted `<lastmod>` or `news:publication_date` claim brings it forward
-    /// (ADR 0139, spec #1836).
-    pub(super) fn bring_forward(
+    /// Keep a visit or an earlier time from a site hint visible until the
+    /// reader can see its batch, even when the complete schedule spills.
+    pub(super) fn update_schedule(
         &mut self,
-        row: RevisitRow,
+        scheduled: ScheduledRevisit,
         committed: u64,
         beside: impl FnOnce() -> u64,
     ) {
         if !self.enabled {
             return;
         }
-        let id = row.work_item.clone();
         if let Some(whole) = &mut self.whole
-            && !whole.insert(row.clone(), beside())
+            && !whole.insert(scheduled.clone(), beside())
         {
-            self.whole = None;
-            self.templates.clear();
-            self.last_outcomes.clear();
+            self.spill();
         }
-        self.unwritten.insert(id, (row, committed));
+        self.unwritten
+            .insert(scheduled.row.work_item.clone(), (scheduled, committed));
     }
 
     /// Removes forgotten work items from the in-memory revisit schedule

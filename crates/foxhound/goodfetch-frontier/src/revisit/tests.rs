@@ -7,8 +7,9 @@ use rstest::rstest;
 use rusqlite::Connection;
 
 use super::{
-    DueEntry, PreviousState, RevisitRow, SiteHintSwitches, SiteHints, TABLES, VisitResult,
-    due_window, earliest_due, get, next_visit, read_all, upsert,
+    DUE_FOR_DOMAIN, DUE_GLOBALLY, DueEntry, PreviousState, QueuePosition, RevisitRow,
+    SiteHintSwitches, SiteHints, TABLES, VisitResult, due_window, earliest_due, get, next_visit,
+    read_all, upsert,
 };
 
 /// Table-driven tests of `next_visit` for `never` and `every` policies with
@@ -102,8 +103,7 @@ proptest! {
     }
 }
 
-#[test]
-fn revisits_table_due_window_uses_covering_index_and_bounds_results() {
+fn scheduled_visits() -> Connection {
     #[expect(
         clippy::disallowed_methods,
         reason = "test opens SQLite directly to seed or inspect fixture database"
@@ -117,23 +117,17 @@ fn revisits_table_due_window_uses_covering_index_and_bounds_results() {
             .unwrap();
     }
 
-    // Verify EXPLAIN QUERY PLAN uses the covering index `revisits_due`.
-    let plan: String = connection
-        .prepare_cached(
-            "EXPLAIN QUERY PLAN
-             SELECT work_item, domain_key, next_visit_at
-             FROM revisits
-             WHERE domain_key = 'news.test' AND next_visit_at IS NOT NULL AND next_visit_at <= 5000
-             ORDER BY next_visit_at ASC, work_item ASC
-             LIMIT 64",
+    connection
+        .execute_batch(
+            "CREATE TABLE work_items (
+            id TEXT NOT NULL PRIMARY KEY, priority INTEGER NOT NULL,
+            position INTEGER NOT NULL, forefront INTEGER, label TEXT NOT NULL
+         ) STRICT;
+         INSERT INTO work_items VALUES
+            ('1', 42, 3, 3, 'page'), ('2', 7, 4, NULL, ''), ('3', 1, 5, NULL, 'page'),
+            ('4', 0, 6, NULL, 'page'), ('5', 0, 7, NULL, 'page');",
         )
-        .unwrap()
-        .query_row([], |row| row.get(3))
         .unwrap();
-    assert!(
-        plan.contains("USING COVERING INDEX revisits_due"),
-        "expected covering index scan, got: {plan}"
-    );
 
     for (id, domain, due) in [
         ("1", "news.test", Some(2000)),
@@ -160,7 +154,76 @@ fn revisits_table_due_window_uses_covering_index_and_bounds_results() {
         .unwrap();
     }
 
-    // Bounded window of 2 for `news.test` due at 5000 returns IDs 2 and 1 in due order.
+    connection
+}
+
+fn assert_indexed_window(
+    connection: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+    index: &str,
+) {
+    let plan = connection
+        .prepare_cached(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .unwrap()
+        .query_map(params, |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .join("\n");
+    assert!(
+        plan.contains(&format!("USING COVERING INDEX {index} ")),
+        "{plan}"
+    );
+    assert!(
+        plan.contains("SEARCH w USING INDEX") && plan.contains("(id=?)"),
+        "{plan}"
+    );
+}
+
+#[test]
+fn a_site_hint_recovers_the_page_label_and_queue_position_together() {
+    let connection = scheduled_visits();
+    let (scheduled, label) = super::get_by_identity(&connection, "https://news.test/1")
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(scheduled.row.work_item, "1");
+    assert_eq!(label, "page");
+    assert_eq!(
+        scheduled.position,
+        QueuePosition {
+            priority: 42,
+            order: 3,
+            forefront: true,
+            source: false,
+        }
+    );
+}
+
+#[test]
+fn global_due_window_bounds_the_lookup_across_domains() {
+    let connection = scheduled_visits();
+    assert_indexed_window(&connection, DUE_GLOBALLY, (5000, 2), "revisits_next_due");
+    let window = due_window(&connection, None, 5000, 2).unwrap();
+    assert_eq!(
+        window
+            .iter()
+            .map(|entry| entry.work_item.as_str())
+            .collect::<Vec<_>>(),
+        ["5", "2"]
+    );
+}
+
+#[test]
+fn revisits_table_due_window_uses_covering_index_and_bounds_results() {
+    let connection = scheduled_visits();
+    assert_indexed_window(
+        &connection,
+        DUE_FOR_DOMAIN,
+        ("news.test", 5000, 2),
+        "revisits_due",
+    );
     let window = due_window(&connection, Some("news.test"), 5000, 2).unwrap();
     assert_eq!(
         window,
@@ -169,17 +232,31 @@ fn revisits_table_due_window_uses_covering_index_and_bounds_results() {
                 work_item: "2".to_owned(),
                 domain_key: "news.test".to_owned(),
                 next_visit_at: 1000,
+                position: QueuePosition {
+                    priority: 7,
+                    order: 4,
+                    forefront: false,
+                    source: true
+                },
             },
             DueEntry {
                 work_item: "1".to_owned(),
                 domain_key: "news.test".to_owned(),
                 next_visit_at: 2000,
+                position: QueuePosition {
+                    priority: 42,
+                    order: 3,
+                    forefront: true,
+                    source: false
+                },
             },
         ]
     );
     assert_eq!(earliest_due(&connection).unwrap(), Some(500));
     assert_eq!(read_all(&connection).unwrap().len(), 5);
-    assert_eq!(get(&connection, "2").unwrap().unwrap().visits, 1);
+    let saved = get(&connection, "2").unwrap().unwrap();
+    assert_eq!(saved.row.visits, 1);
+    assert_eq!(saved.position, window[0].position);
 }
 
 #[test]

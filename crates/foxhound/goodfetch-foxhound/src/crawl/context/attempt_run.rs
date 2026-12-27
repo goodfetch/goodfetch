@@ -108,6 +108,24 @@ impl AttemptRun {
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
+    /// ```no_run
+    /// use goodfetch_foxhound::{AttemptRun, Dataset, Error};
+    ///
+    /// async fn has_title(
+    ///     run: &AttemptRun,
+    ///     titles: &Dataset<String>,
+    ///     title: &str,
+    /// ) -> Result<bool, Error> {
+    ///     let mut records = run.records(titles);
+    ///     while let Some(record) = records.next().await {
+    ///         if record?.value == title {
+    ///             return Ok(true);
+    ///         }
+    ///     }
+    ///     Ok(false)
+    /// }
+    /// ```
+    ///
     /// # Errors
     ///
     /// An item fails as [`CrawlRun::records`](crate::CrawlRun::records)'s
@@ -128,6 +146,18 @@ impl AttemptRun {
     /// the last.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// ```no_run
+    /// use goodfetch_foxhound::{AttemptRun, Dataset, Error};
+    ///
+    /// async fn first_rejection(
+    ///     run: &AttemptRun,
+    ///     titles: &Dataset<String>,
+    /// ) -> Result<Option<String>, Error> {
+    ///     let mut rejected = run.rejected_records(titles);
+    ///     Ok(rejected.next().await.transpose()?.map(|entry| entry.reason))
+    /// }
+    /// ```
     ///
     /// # Errors
     ///

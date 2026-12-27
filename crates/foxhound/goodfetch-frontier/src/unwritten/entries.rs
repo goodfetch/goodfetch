@@ -1247,10 +1247,12 @@ mod tests {
         // Fill a 32-bucket table from one starting bucket so pruning leaves
         // tombstones even when the test seed changes.
         let hasher = entries.slab.hasher;
-        let cluster = (0..)
+        let cluster: Vec<_> = (0..65_536)
             .map(|key| key.to_string())
             .filter(|key| hasher.hash_one(key).is_multiple_of(32))
-            .take(28);
+            .take(28)
+            .collect();
+        assert_eq!(cluster.len(), 28);
         for key in cluster {
             let id = entries.insert(space, (&key, 1), "", State::Unplaced);
             entries.push_written(id, 1);

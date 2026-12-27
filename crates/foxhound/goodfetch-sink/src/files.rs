@@ -143,7 +143,9 @@ impl FileProbe {
         if part.run_epoch != run.run_epoch {
             return;
         }
-        let next = part.part_number + 1;
+        let Some(next) = part.part_number.checked_add(1) else {
+            return;
+        };
         self.delivered
             .entry(part.dataset.clone())
             .and_modify(|max| *max = (*max).max(part.through))
@@ -218,6 +220,8 @@ pub trait FileDestination: Send {
 /// Error returned by [`FilesSink`] before translation.
 #[derive(Debug)]
 pub enum FilesError<E> {
+    /// Publishing this part would leave no representable next part number.
+    PartNumberExhausted,
     /// Encoding a part as an Export failed (e.g. XLSX sheet capacity).
     Encode(WriteExportError),
     /// The underlying destination returned an error.
@@ -501,6 +505,10 @@ impl<D: FileDestination> FilesSink<D> {
         if buffer.is_empty() {
             return Ok(None);
         }
+        let next_part = buffer
+            .next_part
+            .checked_add(1)
+            .ok_or(FilesError::PartNumberExhausted)?;
         let first_delivery_id = buffer
             .first_delivery_id
             .as_ref()
@@ -539,7 +547,7 @@ impl<D: FileDestination> FilesSink<D> {
                     .published_records
                     .saturating_add(u64::try_from(buffer.record_count).unwrap_or(u64::MAX));
                 buffer.clear_open_part();
-                buffer.next_part += 1;
+                buffer.next_part = next_part;
                 if self.written_keys.len() >= MAX_RETAINED_WRITTEN_KEYS {
                     let drop_count = self.written_keys.len() - MAX_RETAINED_WRITTEN_KEYS + 1;
                     self.written_keys.drain(..drop_count);
@@ -708,6 +716,10 @@ impl<D: FileDestination> Primitives for FilesSink<D> {
 
     fn map_failure(&self, error: Self::Error) -> Failure {
         match error {
+            FilesError::PartNumberExhausted => Failure::new(
+                FailureKind::Permanent,
+                "the Files-mode Sink ran out of part numbers for this Dataset",
+            ),
             FilesError::Encode(err) => Failure::new(FailureKind::Permanent, err.to_string()),
             FilesError::Destination(err) => self.destination.map_failure(err),
         }

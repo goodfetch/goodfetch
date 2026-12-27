@@ -470,9 +470,77 @@ fn map_object_store_error(error: &object_store::Error) -> Failure {
 
 #[cfg(test)]
 mod tests {
+    use goodfetch_engine::clock::Clock;
     use object_store::memory::InMemory;
 
     use super::*;
+    use crate::{Batch, Delivered, FilesConfig, FilesError, FilesSink, Primitives};
+
+    fn store_with_part(key: &str) -> (RunCopy, ObjectStoreDestination) {
+        let run = RunCopy {
+            run_id: "run".to_owned(),
+            run_epoch: 2,
+        };
+        let mut store = ObjectStoreDestination::from_store(Arc::new(InMemory::new()), "sink", "p");
+        assert_eq!(
+            store.put_part(key, b"part".to_vec(), &run).unwrap(),
+            PutOutcome::Written
+        );
+        (run, store)
+    }
+
+    #[test]
+    fn a_part_without_a_successor_advances_neither_recovery_position() {
+        let runtime = goodfetch_runtime::current_thread().build().unwrap();
+        let _entered = runtime.enter();
+        let (run, mut store) =
+            store_with_part("p/run/sink/a/epoch-2/part-18446744073709551615-id-r1-4.jsonl");
+
+        let recovered = store.probe(&run).unwrap();
+
+        assert!(recovered.delivered.is_empty());
+        assert!(recovered.next_parts.is_empty());
+    }
+
+    #[test]
+    fn exhausted_part_numbers_fail_before_publishing_or_acknowledging_a_record() {
+        let runtime = goodfetch_runtime::current_thread().build().unwrap();
+        let _entered = runtime.enter();
+        let key = "p/run/sink/a/epoch-2/part-18446744073709551614-id-r1-4.jsonl";
+        let (run, store) = store_with_part(key);
+        let config = FilesConfig {
+            max_records: 1,
+            ..FilesConfig::default()
+        };
+        let mut sink = FilesSink::new("sink", "p", config, Clock::system(), store);
+        assert_eq!(sink.probe(&run).unwrap().delivered["a"], 4);
+        let record = Delivered::new(
+            &run.run_id,
+            "sink",
+            "a",
+            5,
+            std::time::UNIX_EPOCH,
+            serde_json::json!({"n": 5}),
+        );
+        let batch = Batch {
+            run,
+            dataset: "a".to_owned(),
+            declared_schema: None,
+            records: Arc::from([record]),
+        };
+
+        let error = sink.write(&batch).unwrap_err();
+
+        assert!(matches!(error, FilesError::PartNumberExhausted));
+        assert_eq!(sink.map_failure(error).kind(), FailureKind::Permanent);
+        assert_eq!(sink.unacknowledged_from("a"), Some(5));
+        assert_eq!(sink.published_records(), Some(0));
+        let prefix = ObjectPath::from("p/run/sink/a");
+        let parts = sink.destination().store().list(Some(&prefix));
+        let parts = runtime.block_on(parts.try_collect::<Vec<_>>()).unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].location.as_ref(), key);
+    }
 
     #[test]
     fn a_reopened_store_recovers_each_dataset_and_fences_the_previous_copy() {

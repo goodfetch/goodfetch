@@ -12,7 +12,10 @@ import {
 } from "@goodfetch/collie-client/runtime";
 import { CatalogClient, type IntegrationClientOptions } from "../../../shared/client.ts";
 import { integrationFor, isRecord, ToolError, type Integration } from "../../../shared/errors.ts";
+import { NotificationSubscription } from "../../../shared/notification.ts";
 import * as errors from "./generated/error-groups.ts";
+
+export { deliveryBody, firstDelivery } from "../../../shared/notification.ts";
 
 export { KEPT_OFF_OPERATIONS as KEPT_OFF_INTEGRATION_OPERATIONS } from "@goodfetch/collie-client/mcp-tools";
 export { PROTOCOL_VERSION as INTEGRATION_PROTOCOL_VERSION };
@@ -270,6 +273,11 @@ export async function verifyNotificationDelivery(
 ): Promise<NotificationPayload> {
   return verifyWebhook(body, headers, secret, options);
 }
+
+export const notificationSubscription: NotificationSubscription = new NotificationSubscription(
+  INTEGRATION_PRODUCT,
+  verifyNotificationDelivery,
+);
 
 /** A thin webhook Sink's `records.available` payload (ADRs 0026, 0027; spec #611, issue 1525). */
 export interface RecordsAvailablePayload {

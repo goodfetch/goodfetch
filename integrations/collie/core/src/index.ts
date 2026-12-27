@@ -7,6 +7,7 @@ import {
 import { PROTOCOL_VERSION } from "@goodfetch/collie-client/generated";
 import { CatalogClient, type IntegrationClientOptions } from "../../../shared/client.ts";
 import { integrationFor, ToolError, type Integration } from "../../../shared/errors.ts";
+import { NotificationSubscription } from "../../../shared/notification.ts";
 import * as errors from "./generated/error-groups.ts";
 
 export { KEPT_OFF_OPERATIONS as KEPT_OFF_INTEGRATION_OPERATIONS } from "@goodfetch/collie-client/mcp-tools";
@@ -98,3 +99,8 @@ export async function verifyNotificationDelivery(
 ): Promise<NotificationPayload> {
   return verifyWebhook(body, headers, secret, options);
 }
+
+export const notificationSubscription: NotificationSubscription = new NotificationSubscription(
+  INTEGRATION_PRODUCT,
+  verifyNotificationDelivery,
+);

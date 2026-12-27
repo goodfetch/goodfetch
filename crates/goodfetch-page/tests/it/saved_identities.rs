@@ -1360,6 +1360,11 @@ async fn assert_saved_identity_mismatch(
         .await;
     let data = &reply["error"]["data"];
     assert_eq!(
+        reply["error"]["code"],
+        json!(goodfetch_protocol::catalog::ErrorGroup::Program.json_rpc_class()),
+        "expected Program error class (-32001) for {run_id}: {reply}"
+    );
+    assert_eq!(
         data["code"],
         json!("saved_identity_mismatch"),
         "expected saved_identity_mismatch for {run_id}: {reply}"

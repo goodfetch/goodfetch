@@ -141,6 +141,10 @@ fn access_mode_binding_check_enforces_exact_match(
     } else {
         let error = result.unwrap_err();
         assert_eq!(error.code(), "saved_identity_mismatch");
+        assert_eq!(
+            error.to_error_object().code,
+            goodfetch_protocol::catalog::ErrorGroup::Program.json_rpc_class()
+        );
         let details = error.details().unwrap();
         assert_eq!(details["name"], "acct");
         assert_eq!(details["field"], "access_mode");
@@ -478,6 +482,10 @@ fn proxy_binding_check_enforces_consistency_matrix(
     } else {
         let error = result.unwrap_err();
         assert_eq!(error.code(), "saved_identity_mismatch");
+        assert_eq!(
+            error.to_error_object().code,
+            goodfetch_protocol::catalog::ErrorGroup::Program.json_rpc_class()
+        );
         let details = error.details().unwrap();
         assert_eq!(details["name"], "acct");
         assert_eq!(details["field"], "proxy");

@@ -44422,8 +44422,8 @@
           "$ref": "#/$defs/SavedIdentityMismatchDetails"
         },
         "exit_code": null,
-        "group": "refused",
-        "json_rpc_class": -32002,
+        "group": "program",
+        "json_rpc_class": -32001,
         "name": "saved_identity_mismatch",
         "product": "collie",
         "retryable": false

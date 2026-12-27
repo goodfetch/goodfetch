@@ -8,6 +8,7 @@ use quick_xml::events::BytesStart;
 
 use super::path::is_dangerous_uri_scheme;
 use crate::bounded_io::xml_local_name;
+use crate::doc_formats::code;
 
 pub(super) fn local_tag_name(raw: &[u8]) -> String {
     String::from_utf8_lossy(xml_local_name(raw)).to_ascii_lowercase()
@@ -37,9 +38,7 @@ pub(super) fn extract_code_lang(start: &BytesStart<'_>) -> Option<String> {
             .or_else(|| token.strip_prefix("lang-"));
         if let Some(lang) = candidate
             && !lang.is_empty()
-            && lang
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+' | b'#'))
+            && lang.chars().all(code::is_language_char)
         {
             return Some(lang.to_ascii_lowercase());
         }
@@ -87,22 +86,6 @@ pub(super) fn collapse_inline_whitespace(text: &str) -> String {
     out
 }
 
-pub(super) fn normalize_line_endings(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\r' {
-            if chars.peek() == Some(&'\n') {
-                chars.next();
-            }
-            out.push('\n');
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
-
 pub(super) fn normalize_block_output(input: &str) -> String {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -122,20 +105,6 @@ pub(super) fn normalize_block_output(input: &str) -> String {
         }
     }
     out
-}
-
-pub(super) fn min_backtick_fence_len(content: &str) -> usize {
-    let mut max_run = 0_usize;
-    let mut current = 0_usize;
-    for b in content.bytes() {
-        if b == b'`' {
-            current += 1;
-            max_run = max_run.max(current);
-        } else {
-            current = 0;
-        }
-    }
-    max_run.saturating_add(1).max(3)
 }
 
 pub(super) fn decode_xml_entities(input: &str) -> String {

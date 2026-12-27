@@ -602,7 +602,6 @@ fn parse_inline_link(block: &str, start: usize) -> Option<(&str, &str, usize)> {
         return None;
     }
 
-    // Parse destination: either `<...>` or bare destination.
     j = if bytes[j] == b'<' {
         parse_angle_destination(bytes, j)?
     } else {

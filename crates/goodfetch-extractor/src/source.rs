@@ -7,7 +7,6 @@
 //! preservation, collision-safe code fences, fence-aware Markdown heading
 //! extraction, malicious reference neutralization, and explicit binary refusal.
 
-mod code;
 mod markdown;
 mod sanitize;
 mod types;
@@ -37,7 +36,7 @@ use crate::bounded_io::{
 };
 use crate::convert_error::ConvertError;
 use crate::doc_formats::{
-    DocumentOutput, FamilyFormatPolicy, project_convert_result, project_page_formats,
+    DocumentOutput, FamilyFormatPolicy, code, project_convert_result, project_page_formats,
     validate_family_convert_formats, validate_family_page_formats,
 };
 
@@ -221,7 +220,8 @@ fn render_source_kind(
         }
         SourceKind::Code => {
             let fence_lang = refined_fence_language(spec, filename);
-            let fenced_md = code::wrap_fenced_code(normalized, fence_lang);
+            let mut markdown = String::new();
+            code::append_fenced(&mut markdown, normalized, fence_lang);
             let mut meta = BTreeMap::new();
             meta.insert("source_kind".to_owned(), "code".to_owned());
             if !fence_lang.is_empty() {
@@ -231,7 +231,7 @@ fn render_source_kind(
                 language: fence_lang.to_owned(),
                 headings: Vec::new(),
                 text: normalized.to_owned(),
-                markdown: fenced_md,
+                markdown,
                 metadata: Metadata {
                     meta,
                     ..Metadata::default()

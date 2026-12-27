@@ -22,7 +22,9 @@ use goodfetch_frontier::revisit::{
 use goodfetch_frontier::{Place, SharedBudget, hash_table_bytes};
 use rusqlite::Connection;
 
-use super::{ResidentBytes, RunState, StateError, lease_text_bytes, revisit_text_bytes};
+use super::{
+    ResidentBytes, RunState, StateError, lease_heap_bytes, revisit_text_bytes, tree_bytes,
+};
 use crate::work_items::{CountedAs, Failure, Leased};
 
 /// A visit and the lease it prepared. The complete schedule and the open
@@ -48,7 +50,7 @@ impl Visit {
         let lease = self
             .next
             .as_ref()
-            .map_or(0, |next| size_of::<Leased>() + lease_text_bytes(next));
+            .map_or(0, |next| size_of::<Leased>() + lease_heap_bytes(next));
         let held = size_of::<Self>() + revisit_text_bytes(row) + row.work_item.len() + lease;
         u64::try_from(held).unwrap_or(u64::MAX)
     }
@@ -56,10 +58,7 @@ impl Visit {
     fn indexed_bytes(&self) -> u64 {
         let row = &self.scheduled.row;
         let indexes = if row.next_visit_at.is_some() {
-            size_of::<DueKey>()
-                + size_of::<(bool, Place, String)>()
-                + row.domain_key.len()
-                + 2 * row.work_item.len()
+            row.domain_key.len() + 2 * row.work_item.len()
         } else {
             0
         };
@@ -109,16 +108,28 @@ enum ActiveRevisit {
     InFlight,
 }
 
+type ByPlace = (bool, Place, String);
+
+/// A domain owns one key and one tree even with a single visit. Only
+/// the affected domain's size changes when a visit moves.
+fn domain_bytes(key: &str, count: usize) -> u64 {
+    if count == 0 {
+        return 0;
+    }
+    (key.len() + tree_bytes::<ByPlace>(count)) as u64
+}
+
 /// Full in-memory revisit schedule within the Run's memory budget.
 struct WholeRevisits {
     resident: ResidentBytes,
-    /// Visits and due indexes, excluding the rows table's capacity.
+    /// Visits, index text and per-domain trees. The sizes of the three
+    /// top-level collections are available directly when reporting.
     held: u64,
     rows: HashMap<Arc<str>, Arc<Visit>>,
     /// Global due index: `(next_visit_at_ms, domain_key, work_item_id)`.
-    due_global: BTreeSet<(u64, String, String)>,
+    due_global: BTreeSet<DueKey>,
     /// A refill competes by lane and place, independent of the order of expiry.
-    by_place: BTreeMap<String, BTreeSet<(bool, Place, String)>>,
+    by_place: BTreeMap<String, BTreeSet<ByPlace>>,
 }
 
 impl WholeRevisits {
@@ -141,8 +152,10 @@ impl WholeRevisits {
     }
 
     fn report(&mut self) {
-        let table = hash_table_bytes::<(Arc<str>, Arc<Visit>)>(self.rows.capacity());
-        self.resident.set(self.held.saturating_add(table as u64));
+        let tables = hash_table_bytes::<(Arc<str>, Arc<Visit>)>(self.rows.capacity())
+            + tree_bytes::<DueKey>(self.due_global.len())
+            + tree_bytes::<(String, BTreeSet<ByPlace>)>(self.by_place.len());
+        self.resident.set(self.held.saturating_add(tables as u64));
     }
 
     fn remove_due(&mut self, scheduled: &ScheduledRevisit) {
@@ -152,10 +165,12 @@ impl WholeRevisits {
             self.due_global
                 .remove(&(due, row.domain_key.clone(), row.work_item.clone()));
             if let Some(domain_set) = self.by_place.get_mut(&row.domain_key) {
+                let before = domain_bytes(&row.domain_key, domain_set.len());
                 domain_set.remove(&(position.source, position.place(), row.work_item.clone()));
+                let released = before - domain_bytes(&row.domain_key, domain_set.len());
+                self.held = self.held.saturating_sub(released);
                 if domain_set.is_empty() {
                     self.by_place.remove(&row.domain_key);
-                    self.held = self.held.saturating_sub(row.domain_key.len() as u64);
                 }
             }
         }
@@ -169,14 +184,14 @@ impl WholeRevisits {
             self.due_global
                 .insert((due, row.domain_key.clone(), row.work_item.clone()));
             let places = self.by_place.entry(row.domain_key.clone()).or_default();
-            if places.is_empty() {
-                self.held = self.held.saturating_add(row.domain_key.len() as u64);
-            }
+            let before = domain_bytes(&row.domain_key, places.len());
             places.insert((
                 visit.scheduled.position.source,
                 visit.scheduled.position.place(),
                 row.work_item.clone(),
             ));
+            let growth = domain_bytes(&row.domain_key, places.len()) - before;
+            self.held = self.held.saturating_add(growth);
         }
         self.rows.insert(id, visit);
         self.report();
@@ -323,8 +338,8 @@ impl RevisitTracker {
             .whole
             .as_ref()
             .map_or(self.unwritten_bytes, |whole| whole.resident.bytes());
-        let entry = size_of::<(Arc<str>, Arc<Visit>)>() as u64;
-        held.saturating_add(entry.saturating_mul(self.unwritten.len() as u64))
+        let tree = tree_bytes::<(Arc<str>, Arc<Visit>)>(self.unwritten.len());
+        held.saturating_add(tree as u64)
     }
 
     fn visit(&self, work_item: &str) -> Option<&Visit> {

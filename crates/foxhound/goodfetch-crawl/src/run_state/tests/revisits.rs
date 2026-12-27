@@ -271,16 +271,25 @@ fn an_earlier_source_read_keeps_its_priority_before_the_writer_commits() {
 
 fn burst(connection: &Connection) -> rusqlite::Result<()> {
     schedule(connection)?;
+    scheduled_pages(
+        connection,
+        (10..=144)
+            .map(|n| (n, KEY, NOW - 1))
+            .chain([(145, "small.test", NOW), (146, "later.test", NOW + 100)]),
+    )
+}
+
+fn scheduled_pages<'a>(
+    connection: &Connection,
+    pages: impl Iterator<Item = (i64, &'a str, u64)>,
+) -> rusqlite::Result<()> {
     let mut add = connection.prepare_cached(
         "INSERT INTO work_items
          (id, position, url, method, label, depth, status, attempts, retried_from,
           lease_epoch, domain_key, priority)
          VALUES (?1, ?2, ?3, 'GET', 'page', 0, 'succeeded', 1, 0, 1, ?4, 0)",
     )?;
-    for (position, key, due) in (10..=144)
-        .map(|n| (n, KEY, NOW - 1))
-        .chain([(145, "small.test", NOW), (146, "later.test", NOW + 100)])
-    {
+    for (position, key, due) in pages {
         let work_item = format!("page-{position}");
         let identity = format!("https://{key}/{work_item}");
         add.execute(params![work_item, position, identity, key])?;
@@ -330,6 +339,31 @@ fn with_gate(
 }
 
 /// Covers: `setting:run_state.memory.budget`
+#[rstest]
+#[case::room_for_all_domains(128 * 1024, 0)]
+#[case::one_queue_per_domain(48 * 1024, 1)]
+fn each_reopened_revisit_domain_needs_room_for_its_queue(#[case] budget: u64, #[case] reads: u64) {
+    let fills = with_gate(
+        budget,
+        |db| {
+            let sites: Vec<_> = (1..=64).map(|id| format!("site-{id}.test")).collect();
+            scheduled_pages(
+                db,
+                (1..).zip(&sites).map(|(id, key)| (id, key.as_str(), NOW)),
+            )
+        },
+        async |state, _, gate, clock| {
+            state
+                .enqueue_due_revisits(NOW, |item| gate.enqueue(item))
+                .await
+                .unwrap();
+            assert_eq!(std::iter::from_fn(|| gate.admit(clock.now())).count(), 64);
+        },
+    );
+    assert_eq!(fills, reads);
+}
+
+/// Covers: `setting:run_state.memory.budget`
 #[test]
 fn reopening_a_schedule_spills_when_a_validator_exceeds_the_budget() {
     let reads = with_gate(
@@ -352,17 +386,8 @@ fn reopening_a_schedule_spills_when_a_validator_exceeds_the_budget() {
 }
 
 fn long_pending_url(db: &Connection) -> rusqlite::Result<()> {
-    db.prepare_cached(
-        "INSERT INTO work_items
-         (id, position, url, method, label, depth, status, attempts, retried_from,
-          lease_epoch, domain_key, priority)
-         VALUES ('first', 8, ?1, 'GET', 'page', 0, 'pending', 0, 0, 0, ?2, 20)",
-    )?
-    .execute(params![
-        format!("https://{KEY}/{}", "x".repeat(20_000)),
-        KEY
-    ])?;
-    Ok(())
+    // Both URL strings fit in 32 KiB until the 20 KiB validator joins them.
+    super::pending::page(db, &"x".repeat(10_000))
 }
 
 fn long_validator(db: &Connection) -> rusqlite::Result<()> {

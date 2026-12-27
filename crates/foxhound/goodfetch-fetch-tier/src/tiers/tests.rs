@@ -3281,7 +3281,8 @@ async fn only_a_conditional_feed_read_accepts_a_304_and_refreshes_validators() {
     let SourceFetched::NotModified { headers } = answer.unwrap() else {
         panic!("a 304 carries no new feed body");
     };
-    assert_eq!(headers.etag.as_deref(), Some("\"updated\""));
+    let (etag, _) = headers.revisit.validators(None);
+    assert_eq!(etag.as_deref(), Some("\"updated\""));
 }
 
 #[expect(

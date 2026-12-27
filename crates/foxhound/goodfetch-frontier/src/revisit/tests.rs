@@ -8,8 +8,8 @@ use rusqlite::Connection;
 
 use super::due::{DUE_FOR_DOMAIN, DUE_GLOBALLY};
 use super::{
-    DueEntry, PreviousState, QueuePosition, RevisitRow, SiteHintSwitches, SiteHints, TABLES,
-    VisitResult, due_window, earliest_due, get, next_visit, read_all, upsert,
+    DueEntry, PreviousState, QueuePosition, RevisitHeaders, RevisitRow, SiteHintSwitches,
+    SiteHints, TABLES, VisitResult, due_window, earliest_due, get, next_visit, read_all, upsert,
 };
 
 mod refill;
@@ -649,14 +649,12 @@ proptest! {
             expires: use_exp,
             retry_after: use_ra,
         };
-        let hints = SiteHints::from_headers(
-            Some(&cc_header),
-            Some(&exp_str),
-            Some(&ra_header),
-            Some(&date_str),
-            switches,
-            now_ms,
-        );
+        let hints = RevisitHeaders::read([
+            ("cache-control", cc_header.as_str()),
+            ("expires", exp_str.as_str()),
+            ("retry-after", ra_header.as_str()),
+            ("date", date_str.as_str()),
+        ]).site_hints(switches, now_ms);
         let policy = match policy_kind {
             0 => RevisitPolicy::Every { interval: 1_000 },
             1 => RevisitPolicy::Adaptive {
@@ -728,62 +726,32 @@ fn format_http_date(time: std::time::SystemTime) -> String {
     format!("{dow}, {day:02} {mon} {year:04} {hour:02}:{min:02}:{sec:02} GMT")
 }
 
-#[test]
-fn site_hints_from_headers_parses_each_header_and_respects_switches() {
-    let now_ms = 1_767_603_600_000_u64; // 2026-01-05T09:00:00Z
-    let date = "Mon, 05 Jan 2026 09:00:00 GMT";
-    let expires = "Mon, 05 Jan 2026 09:10:00 GMT"; // +600s
-
-    // All on: takes the largest floor among max-age (300s), Expires (600s), Retry-After (120s).
-    let all = SiteHints::from_headers(
-        Some("public, max-age=300"),
-        Some(expires),
-        Some("120"),
-        Some(date),
-        SiteHintSwitches::default(),
-        now_ms,
-    );
-    assert_eq!(all.floor_at_ms, Some(now_ms + 600_000));
-
-    // Switching Expires off drops the floor to Cache-Control max-age (300s).
-    let no_exp = SiteHints::from_headers(
-        Some("public, max-age=300"),
-        Some(expires),
-        Some("120"),
-        Some(date),
-        SiteHintSwitches {
-            expires: false,
-            ..SiteHintSwitches::default()
-        },
-        now_ms,
-    );
-    assert_eq!(no_exp.floor_at_ms, Some(now_ms + 300_000));
-
-    // Switching Cache-Control off too leaves Retry-After (120s).
-    let only_ra = SiteHints::from_headers(
-        Some("public, max-age=300"),
-        Some(expires),
-        Some("120"),
-        Some(date),
-        SiteHintSwitches {
-            cache_control: false,
-            expires: false,
-            retry_after: true,
-        },
-        now_ms,
-    );
-    assert_eq!(only_ra.floor_at_ms, Some(now_ms + 120_000));
-
-    // Numeric `Expires: 0` is already expired, never a delta-seconds floor.
-    let exp_zero = SiteHints::from_headers(
-        None,
-        Some("0"),
-        None,
-        Some(date),
-        SiteHintSwitches::default(),
-        now_ms,
-    );
-    assert_eq!(exp_zero.floor_at_ms, None);
+#[rstest]
+#[case::expires("Mon, 05 Jan 2026 09:10:00 GMT", true, true, true, Some(600_000))]
+#[case::max_age("Mon, 05 Jan 2026 09:10:00 GMT", true, false, true, Some(300_000))]
+#[case::retry_after("Mon, 05 Jan 2026 09:10:00 GMT", false, false, true, Some(120_000))]
+#[case::numeric_expiry("0", false, true, false, None)]
+fn site_hints_from_headers_parses_each_header_and_respects_switches(
+    #[case] expires: &str,
+    #[case] cache_control: bool,
+    #[case] respect_expires: bool,
+    #[case] retry_after: bool,
+    #[case] floor_after: Option<u64>,
+) {
+    let now_ms = 1_767_603_600_000_u64;
+    let headers = RevisitHeaders::read([
+        ("cache-control", "public, max-age=300"),
+        ("Expires", expires),
+        ("Retry-After", "120"),
+        ("Date", "Mon, 05 Jan 2026 09:00:00 GMT"),
+    ]);
+    let switches = SiteHintSwitches {
+        cache_control,
+        expires: respect_expires,
+        retry_after,
+    };
+    let hints = headers.site_hints(switches, now_ms);
+    assert_eq!(hints.floor_at_ms, floor_after.map(|delay| now_ms + delay));
 }
 
 #[test]

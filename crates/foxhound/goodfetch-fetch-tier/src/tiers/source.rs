@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use goodfetch_engine::CallError;
+use goodfetch_frontier::revisit::RevisitHeaders;
 use goodfetch_page::page_value::Permit;
 use goodfetch_protocol::foxhound::crawl::{RESPONSE_NOT_OK, RESPONSE_UNAVAILABLE};
 use url::Url;
@@ -19,18 +20,8 @@ use crate::gate::HandOver;
 /// scheduling (`ETag`, `Last-Modified`, caching floors; ADR 0139).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SourceHeaders {
-    /// `ETag` validator header, if returned.
-    pub etag: Option<String>,
-    /// `Last-Modified` validator header, if returned.
-    pub last_modified: Option<String>,
-    /// `Cache-Control` header, if returned.
-    pub cache_control: Option<String>,
-    /// `Expires` header, if returned.
-    pub expires: Option<String>,
-    /// `Retry-After` header, if returned.
-    pub retry_after: Option<String>,
-    /// `Date` header, if returned.
-    pub date: Option<String>,
+    /// Fields shared with page revisits.
+    pub revisit: RevisitHeaders,
     /// All `Link` headers returned on the response (RFC 8288; `WebSub` hub
     /// discovery, ADR 0139).
     pub link: Vec<String>,
@@ -38,24 +29,13 @@ pub struct SourceHeaders {
 
 impl SourceHeaders {
     fn from_pairs(pairs: &[(String, String)]) -> Self {
-        let find = |target: &str| {
-            pairs
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(target))
-                .map(|(_, value)| value.clone())
-        };
         let link = pairs
             .iter()
             .filter(|(name, _)| name.eq_ignore_ascii_case("link"))
             .map(|(_, value)| value.clone())
             .collect();
         Self {
-            etag: find("etag"),
-            last_modified: find("last-modified"),
-            cache_control: find("cache-control"),
-            expires: find("expires"),
-            retry_after: find("retry-after"),
-            date: find("date"),
+            revisit: RevisitHeaders::from_pairs(pairs),
             link,
         }
     }

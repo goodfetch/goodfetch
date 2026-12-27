@@ -105,6 +105,7 @@ use goodfetch_fetch_tier::{
     SourceKind, Stop, TierChoice, Unfollowed, infer_plan, light_browser_unsent, tier_provenance,
     tier_serves,
 };
+use goodfetch_frontier::revisit::RevisitHeaders;
 use goodfetch_protocol::browser_cache::PinnedBy;
 use goodfetch_protocol::connection::{CALL_CANCELLED, CallCancelledDetails, CancelledBy};
 use goodfetch_protocol::foxhound::block::BlockCause;
@@ -261,21 +262,29 @@ pub(super) struct RevisitPlan {
     pub(super) previous_signature: Option<String>,
 }
 
-/// Validators, Page signature, gone streak, and tier captured by a Continuous
-/// crawl attempt to persist in the `revisits` table (ADR 0139).
-#[derive(Clone, Debug, Default)]
+/// What the tier actually observed, independently of whether a handler runs.
+#[derive(Clone, Debug)]
+pub(super) enum PageRead {
+    NotModified,
+    SameSignature,
+    Document(Option<String>),
+    Gone(u32),
+}
+
+#[derive(Clone, Debug)]
 pub(super) struct RevisitMeta {
-    pub(super) etag: Option<String>,
-    pub(super) last_modified: Option<String>,
-    pub(super) cache_control: Option<String>,
-    pub(super) expires: Option<String>,
-    pub(super) retry_after: Option<String>,
-    pub(super) date: Option<String>,
-    pub(super) signature: Option<String>,
-    pub(super) tier: Option<FetchTier>,
-    pub(super) unchanged: bool,
-    pub(super) consecutive_gone: u32,
-    pub(super) gone_status: bool,
+    pub(super) headers: RevisitHeaders,
+    pub(super) tier: FetchTier,
+    pub(super) read: PageRead,
+}
+
+impl RevisitMeta {
+    pub(super) fn gone_streak(&self) -> Option<u32> {
+        match self.read {
+            PageRead::Gone(count) => Some(count),
+            _ => None,
+        }
+    }
 }
 
 fn hex_signature(bytes: [u8; 32]) -> String {
@@ -285,23 +294,6 @@ fn hex_signature(bytes: [u8; 32]) -> String {
         let _ = write!(&mut out, "{byte:02x}");
     }
     out
-}
-
-fn header_from_pairs(headers: &[(String, String)], name: &str) -> Option<String> {
-    headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.clone())
-}
-
-fn header_from_map(
-    headers: &std::collections::BTreeMap<String, String>,
-    name: &str,
-) -> Option<String> {
-    headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(name))
-        .map(|(_, v)| v.clone())
 }
 
 /// Per-attempt feed staging configuration, present only when `crawl.feed_dataset`
@@ -743,7 +735,7 @@ struct AttemptScratch {
     document: Mutex<Option<Document>>,
     response_origin: Mutex<Option<goodfetch_protocol::foxhound::provenance::ResponseOrigin>>,
     sent_at: Mutex<Option<SystemTime>>,
-    revisit_meta: Mutex<Option<RevisitMeta>>,
+    revisit_meta: crate::sync::Mutex<Option<RevisitMeta>>,
     discovered_feeds: Mutex<Vec<String>>,
     before_request: Mutex<Option<hook_call::BeforeRequestChanges>>,
     moved: OnceLock<()>,
@@ -759,7 +751,7 @@ pub(super) async fn attempt(args: AttemptArgs<'_>) -> Attempt {
         ref hooks,
         ref feed_staging,
     } = args.handling;
-    let scratch = AttemptScratch::default();
+    let mut scratch = AttemptScratch::default();
     let handles_429 = hand_over.handle_statuses.contains(&429);
     let from_backend = args
         .tiering
@@ -842,7 +834,7 @@ pub(super) async fn attempt(args: AttemptArgs<'_>) -> Attempt {
                 handles_429,
                 from_backend,
             },
-            revisit_meta: scratch.revisit_meta.into_inner(),
+            revisit_meta: scratch.revisit_meta.get_mut().take(),
             discovered_feeds: scratch.discovered_feeds.into_inner(),
             escalated: scratch.escalated.into_inner().map(|(session, _)| session),
             waiting_for_admission,
@@ -1344,7 +1336,7 @@ struct On<'a> {
     /// Continuous crawl revisit plan for this attempt (ADR 0139).
     revisit: &'a RevisitPlan,
     /// Validators, Page signature, and tier captured by this attempt.
-    revisit_meta: &'a Mutex<Option<RevisitMeta>>,
+    revisit_meta: &'a crate::sync::Mutex<Option<RevisitMeta>>,
     discovered_feeds: &'a Mutex<Vec<String>>,
 }
 
@@ -2718,10 +2710,7 @@ impl On<'_> {
         {
             return ended;
         }
-        if let Some(ended) = self
-            .http_revisit_ending(&facts, choice.tier.clone(), how)
-            .await
-        {
+        if let Some(ended) = self.http_revisit_ending(&facts, choice.tier.clone(), how) {
             let _ = served.close();
             return Err(ended);
         }
@@ -3021,9 +3010,7 @@ impl On<'_> {
         tier: FetchTier,
         how: Chosen,
     ) -> Option<Answer> {
-        if let Some(ended) = self
-            .revisit_gone(facts.response.as_ref().map(|r| r.status), tier, how)
-            .await
+        if let Some(ended) = self.revisit_gone(facts.response.as_ref().map(|r| r.status), tier, how)
         {
             return Some(ended);
         }
@@ -3290,22 +3277,11 @@ impl On<'_> {
                 }
             }
             Stop::NotModified { headers } => {
-                let meta = RevisitMeta {
-                    etag: header_from_pairs(&headers, "etag"),
-                    last_modified: header_from_pairs(&headers, "last-modified"),
-                    cache_control: header_from_pairs(&headers, "cache-control"),
-                    expires: header_from_pairs(&headers, "expires"),
-                    retry_after: header_from_pairs(&headers, "retry-after"),
-                    date: header_from_pairs(&headers, "date"),
-                    signature: None,
-                    tier: Some(tier),
-                    unchanged: true,
-                    consecutive_gone: 0,
-                    gone_status: false,
-                };
-                if let Some(mut guard) = self.revisit_meta.try_lock() {
-                    *guard = Some(meta);
-                }
+                *self.revisit_meta.lock() = Some(RevisitMeta {
+                    headers: RevisitHeaders::from_pairs(&headers),
+                    tier,
+                    read: PageRead::NotModified,
+                });
                 Unserved {
                     answer: Answer::Unchanged,
                     redirects,
@@ -3834,7 +3810,7 @@ impl On<'_> {
     /// returns an early [`Answer`] when the revisit skips an unchanged page
     /// (ADR 0139). `revisit_gone` runs earlier inside `ended_unhandled` before
     /// the generic status rules.
-    async fn http_revisit_ending(
+    fn http_revisit_ending(
         &self,
         facts: &PageFacts,
         tier: FetchTier,
@@ -3843,32 +3819,42 @@ impl On<'_> {
         if !self.revisit.continuous || matches!(how, Chosen::Sample(_)) {
             return None;
         }
-        let resp_header = |name: &str| {
-            facts
-                .response
-                .as_ref()
-                .and_then(|response| header_from_map(&response.headers, name))
-        };
-        let signature = facts.signature.map(hex_signature);
-        let unchanged = self.leased.is_revisit_attempt()
-            && self.revisit.change_check.uses_signature()
+        self.record_page(
+            tier,
+            facts.response.as_ref(),
+            facts.signature.map(hex_signature),
+        )
+        .then_some(Answer::Unchanged)
+    }
+
+    /// The browser always uses the Page signature. Other tiers follow
+    /// the Label's change check, even when they received a fresh body.
+    fn record_page(
+        &self,
+        tier: FetchTier,
+        response: Option<&PageResponse>,
+        signature: Option<String>,
+    ) -> bool {
+        let matches = self.leased.is_revisit_attempt()
+            && (tier == FetchTier::Browser || self.revisit.change_check.uses_signature())
             && signature.is_some()
             && signature == self.revisit.previous_signature;
-        *self.revisit_meta.lock().await = Some(RevisitMeta {
-            etag: resp_header("etag"),
-            last_modified: resp_header("last-modified"),
-            cache_control: resp_header("cache-control"),
-            expires: resp_header("expires"),
-            retry_after: resp_header("retry-after"),
-            date: resp_header("date"),
-            signature,
-            tier: Some(tier),
-            unchanged,
-            consecutive_gone: 0,
-            gone_status: false,
+        let headers = RevisitHeaders::read(response.into_iter().flat_map(|r| {
+            r.headers
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+        }));
+        let read = if matches {
+            PageRead::SameSignature
+        } else {
+            PageRead::Document(signature)
+        };
+        *self.revisit_meta.lock() = Some(RevisitMeta {
+            headers,
+            tier,
+            read,
         });
-        (unchanged && self.revisit.on_unchanged == RevisitOnUnchanged::Skip)
-            .then_some(Answer::Unchanged)
+        matches && self.revisit.on_unchanged == RevisitOnUnchanged::Skip
     }
 
     /// Runs Continuous crawl gone/unchanged checks and status rules on a
@@ -3881,9 +3867,8 @@ impl On<'_> {
         forwarded: bool,
         how: Chosen,
     ) -> Answer {
-        if let Some(ended) = self
-            .revisit_gone(response.as_ref().map(|r| r.status), FetchTier::Browser, how)
-            .await
+        if let Some(ended) =
+            self.revisit_gone(response.as_ref().map(|r| r.status), FetchTier::Browser, how)
         {
             return ended;
         }
@@ -3912,12 +3897,7 @@ impl On<'_> {
     /// revisits have been observed, or a non-retryable `response_not_ok`
     /// failure (which `planned_revisit` reschedules after `revisit.on_error`
     /// with the incremented `consecutive_gone` count) when below the threshold.
-    async fn revisit_gone(
-        &self,
-        status: Option<u16>,
-        tier: FetchTier,
-        how: Chosen,
-    ) -> Option<Answer> {
+    fn revisit_gone(&self, status: Option<u16>, tier: FetchTier, how: Chosen) -> Option<Answer> {
         if !self.revisit.continuous
             || !self.leased.is_revisit_attempt()
             || matches!(how, Chosen::Sample(_))
@@ -3926,11 +3906,10 @@ impl On<'_> {
         }
         let status = status.filter(|&code| code == 404 || code == 410)?;
         let next_gone = self.revisit.previous_consecutive_gone.saturating_add(1);
-        *self.revisit_meta.lock().await = Some(RevisitMeta {
-            tier: Some(tier),
-            consecutive_gone: next_gone,
-            gone_status: true,
-            ..RevisitMeta::default()
+        *self.revisit_meta.lock() = Some(RevisitMeta {
+            headers: RevisitHeaders::default(),
+            tier,
+            read: PageRead::Gone(next_gone),
         });
         let threshold = self.revisit.gone_after.max(1);
         if next_gone >= threshold {
@@ -3978,21 +3957,7 @@ impl On<'_> {
             .await
             .map_err(|error| failed(&error))?
             .map(hex_signature);
-        let unchanged = self.leased.is_revisit_attempt()
-            && signature.is_some()
-            && signature == self.revisit.previous_signature;
-        let resp_header = |name: &str| response.and_then(|r| header_from_map(&r.headers, name));
-        *self.revisit_meta.lock().await = Some(RevisitMeta {
-            cache_control: resp_header("cache-control"),
-            expires: resp_header("expires"),
-            retry_after: resp_header("retry-after"),
-            date: resp_header("date"),
-            signature,
-            tier: Some(FetchTier::Browser),
-            unchanged,
-            ..RevisitMeta::default()
-        });
-        Ok(unchanged && self.revisit.on_unchanged == RevisitOnUnchanged::Skip)
+        Ok(self.record_page(FetchTier::Browser, response, signature))
     }
 }
 

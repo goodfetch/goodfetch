@@ -5,9 +5,10 @@
 use goodfetch_fetch_tier::{ConditionalRevisit, SourceKind};
 use goodfetch_frontier::revisit::{self, RevisitRow, SiteHintSwitches, SiteHints, VisitResult};
 use goodfetch_protocol::foxhound::continuous::{RevisitChangeCheck, RevisitOnUnchanged};
+use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::report::REVISIT_BROWSER_SIGNATURE;
 
-use super::attempt::{self, Answer, Attempt, Tiering};
+use super::attempt::{self, Answer, Attempt, PageRead, Tiering};
 use super::failure::Why;
 use super::fetching::{Fetching, Read};
 use super::warn_switched_off;
@@ -187,11 +188,7 @@ fn site_hints_for(
                     read.run_site_hints.retry_after,
                 ),
             );
-            SiteHints::from_headers(
-                meta.cache_control.as_deref(),
-                meta.expires.as_deref(),
-                meta.retry_after.as_deref(),
-                meta.date.as_deref(),
+            meta.headers.site_hints(
                 SiteHintSwitches {
                     cache_control,
                     expires,
@@ -213,7 +210,7 @@ fn completed_page(attempt: &Attempt) -> Option<VisitResult> {
             !attempt
                 .revisit_meta
                 .as_ref()
-                .is_some_and(|meta| meta.unchanged),
+                .is_some_and(|meta| matches!(meta.read, PageRead::SameSignature)),
         )),
         _ => None,
     }
@@ -261,21 +258,18 @@ fn unsuccessful_visit(
 ) -> Option<RevisitRow> {
     let request = &attempt.leased.crawl_request;
     let meta = attempt.revisit_meta.as_ref();
+    let gone = meta.and_then(attempt::RevisitMeta::gone_streak);
     row.next_visit_at = None;
     let retry = match &attempt.answer {
         Answer::Gone => {
-            row.consecutive_gone = meta.map_or_else(
-                || row.consecutive_gone.saturating_add(1),
-                |m| m.consecutive_gone,
-            );
+            row.consecutive_gone = gone.unwrap_or_else(|| row.consecutive_gone.saturating_add(1));
             row.last_fetched_at = Some(now_ms);
             row.at_min_floor = false;
             false
         }
         Answer::Failed(failure) => {
-            let gone = meta.filter(|m| m.gone_status);
-            if let Some(response) = gone {
-                row.consecutive_gone = response.consecutive_gone;
+            if let Some(count) = gone {
+                row.consecutive_gone = count;
             }
             !matches!(failure.why(), Why::Blocked(_))
                 && (failure.retryable || gone.is_some() || attempt.leased.is_source())
@@ -350,8 +344,8 @@ pub(super) fn planned_revisit(
         ..RevisitRow::default()
     });
     row.domain_key.clone_from(&attempt.leased.waiting.key);
-    if let Some(tier) = meta.and_then(|m| m.tier.as_ref()) {
-        row.last_tier = Some(tier.as_str().to_owned());
+    if let Some(meta) = meta {
+        row.last_tier = Some(meta.tier.as_str().to_owned());
     }
     let Some(result) = result else {
         return unsuccessful_visit(
@@ -387,17 +381,18 @@ pub(super) fn planned_revisit(
         )
     };
 
-    // A 304 updates only the validators sent with it (RFC 9110 §15.4.5).
-    let revalidated = matches!(attempt.answer, Answer::Unchanged);
-    row.etag = meta
-        .and_then(|m| m.etag.clone())
-        .or_else(|| row.etag.filter(|_| revalidated));
-    row.last_modified = meta
-        .and_then(|m| m.last_modified.clone())
-        .or_else(|| row.last_modified.filter(|_| revalidated));
-    row.signature = meta
-        .and_then(|m| m.signature.clone())
-        .or_else(|| row.signature.filter(|_| revalidated));
+    (row.etag, row.last_modified) = meta
+        .filter(|m| m.tier != FetchTier::Browser)
+        .map(|m| {
+            let revalidated = previous.filter(|_| matches!(m.read, PageRead::NotModified));
+            m.headers.validators(revalidated)
+        })
+        .unwrap_or_default();
+    row.signature = match meta.map(|m| &m.read) {
+        Some(PageRead::NotModified | PageRead::SameSignature) => row.signature,
+        Some(PageRead::Document(signature)) => signature.clone(),
+        Some(PageRead::Gone(_)) | None => None,
+    };
     row.floor_at_ms = hints.floor_at_ms;
     Some(row.completed(previous, result, scheduled, now_ms))
 }

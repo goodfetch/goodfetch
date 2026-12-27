@@ -766,15 +766,10 @@ fn syndication_site_hints(
     outcome: &syndication::ReadOutcome,
     has_validators: bool,
 ) -> revisit::SiteHints {
-    let headers = &feed.headers;
-    let mut hints = revisit::SiteHints::from_headers(
-        headers.cache_control.as_deref(),
-        headers.expires.as_deref(),
-        headers.retry_after.as_deref(),
-        headers.date.as_deref(),
-        plan.site_hints,
-        plan.now_ms,
-    );
+    let mut hints = feed
+        .headers
+        .revisit
+        .site_hints(plan.site_hints, plan.now_ms);
     if let Some(feed_floor_ms) = outcome
         .hints
         .floor_duration_ms(plan.use_ttl, plan.use_sy_update_period)
@@ -820,16 +815,7 @@ fn schedule_syndication_revisit(
     previous.interval_ms = outcome.policy_interval_ms;
     let visit_result = revisit::VisitResult::from_changed(outcome.changed);
     let revalidated = plan.previous.as_ref().filter(|_| feed.document.is_none());
-    let etag = feed
-        .headers
-        .etag
-        .clone()
-        .or_else(|| revalidated?.etag.clone());
-    let last_modified = feed
-        .headers
-        .last_modified
-        .clone()
-        .or_else(|| revalidated?.last_modified.clone());
+    let (etag, last_modified) = feed.headers.revisit.validators(revalidated);
     let hints = syndication_site_hints(
         &plan,
         feed,

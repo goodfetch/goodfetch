@@ -1,5 +1,4 @@
-// Each Product supplies its generated wire identities and its own Error class.
-// Changes to the generated groups must also have guidance here.
+// Adding a generated error group requires guidance for it here.
 function groupFixes(name: string) {
   return {
     program: "Check the Integration's action inputs, settings, or parameters and try again.",
@@ -60,6 +59,7 @@ interface GeneratedErrors {
 export interface Integration {
   readonly product: "collie" | "foxhound";
   readonly protocolVersion: string;
+  // Keep instanceof checks specific to each Product package.
   readonly IntegrationToolError: typeof ToolError;
   readonly fixForErrorCode: (code: string, group: ErrorGroup, message?: string) => string;
   readonly mapCatalogError: (entry: {

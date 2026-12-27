@@ -109,7 +109,6 @@ const LOG = "$/log";
 const CLOSED = "this Connection is closed";
 /** What failed for a call a Daemon's dropped Connection ended (ADR 0079's layout). */
 const DROPPED = "the engine ended the Connection before it answered";
-/** The fix of a call on a closed or dropped Connection. */
 const CONNECT_AGAIN = "Connect again: a closed Connection never reopens.";
 
 /** The engine a Connection reached, fixed when it opened (G6). It never holds a Daemon's token. */
@@ -268,7 +267,6 @@ export type WorkerTarget =
   | { readonly kind: "daemon"; readonly address: DaemonEndpoint; readonly token: string }
   | { readonly kind: "remote"; readonly url: string; readonly token: string };
 
-/** What opening a Connection takes. */
 export interface ClientConnectionOptions extends SdkHandlerOptions {
   /** The bytes to the engine. */
   readonly transport: Transport;

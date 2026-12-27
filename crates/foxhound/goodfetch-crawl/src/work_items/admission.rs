@@ -11,13 +11,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock};
 
 use goodfetch_counted_work::CountedWork;
-use goodfetch_engine::admission::{Keys, Waiting};
+use goodfetch_engine::admission::Keys;
 use goodfetch_engine::egress::Policy;
 use goodfetch_frontier::payload::{self, Payload};
 use goodfetch_frontier::trap_links::{self, Mark};
 use goodfetch_frontier::{
-    Candidate, Declared, Entering, Keyed, LANE_FIRST_VISIT, LANE_SOURCE, ParsedUrl, Url, sitemap,
-    syndication,
+    Candidate, Declared, Entering, Keyed, ParsedUrl, Url, sitemap, syndication,
 };
 use goodfetch_protocol::foxhound::crawl::{Seed, SitemapSeed, SyndicationSeed};
 use goodfetch_protocol::foxhound::frontier::{Enqueued, HttpBody, HttpMethod, NotAddedReason};
@@ -280,11 +279,7 @@ pub(crate) fn admit_discovered_feeds(
         }
     }
     let waiting = changed.adds(&mut positions);
-    let mut leased = leasable_added(connection, &waiting)?;
-    for item in &mut leased {
-        item.waiting.lane = LANE_SOURCE;
-    }
-    Ok(leased)
+    leasable_added(connection, &waiting)
 }
 
 /// Admits each seed through the Frontier within the Run's `invariants` and
@@ -1038,31 +1033,11 @@ impl Positions {
         self.keyed.as_ref().map(|(keys, _)| keys.key(url))
     }
 
-    /// Notes one work item added at `position` with `id` and optional domain
-    /// `key`, queueing it as [`Waiting`] when these positions key added items.
-    fn record_added(
-        &mut self,
-        id: &str,
-        url: &Url,
-        key: Option<String>,
-        adding: Adding<'_>,
-        position: i64,
-    ) {
+    fn record_added(&mut self, id: &str, url: &Url) {
         self.added += 1;
-        if let (Some(key), Some((_, keyed))) = (key, self.keyed.as_mut()) {
+        if let Some((_, keyed)) = self.keyed.as_mut() {
             keyed.push(KeyedAdd {
-                waiting: Waiting {
-                    id: id.to_owned(),
-                    key,
-                    priority: adding.priority,
-                    order: position,
-                    forefront: adding.forefront,
-                    lane: if adding.label.is_empty() {
-                        LANE_SOURCE
-                    } else {
-                        LANE_FIRST_VISIT
-                    },
-                },
+                id: id.to_owned(),
                 url: ParsedUrl::from_url(url.clone()),
             });
         }
@@ -1159,7 +1134,7 @@ pub(super) fn add(
             initial_interval_ms,
         ), |row| row.get(0)))?;
     payload::store(connection, &id, adding.payload.map(|payload| &**payload))?;
-    positions.record_added(&id, url, key, adding, position);
+    positions.record_added(&id, url);
     Ok(id)
 }
 

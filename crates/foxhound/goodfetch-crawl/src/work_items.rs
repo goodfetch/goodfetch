@@ -35,6 +35,7 @@ use goodfetch_engine::run_state::{BatchRows, BatchWriter, RunStateTables, run_ro
 use goodfetch_engine::sqlite_store::has_table;
 use goodfetch_fetch_tier::SourceKind;
 use goodfetch_frontier::payload;
+pub(crate) use goodfetch_frontier::queue_position::{unkeyed, waiting};
 use goodfetch_frontier::revisit::{DueEntry, QueuePosition};
 use goodfetch_frontier::trap_links;
 use goodfetch_frontier::{
@@ -214,8 +215,8 @@ pub(crate) const SITEMAP_READ: [&str; 2] = [STILL_LEASED, ENDED];
 /// [`leasable_added`] populates [`Leased::url`] without re-parsing (#5017).
 #[derive(Clone, Debug)]
 pub(crate) struct KeyedAdd {
-    pub(crate) waiting: Waiting,
-    pub(crate) url: ParsedUrl,
+    id: String,
+    url: ParsedUrl,
 }
 
 /// A work item leased to one attempt.
@@ -549,64 +550,10 @@ pub(crate) fn attempt(
         .optional()
 }
 
-fn waiting_at(id: String, key: String, position: QueuePosition, page_lane: u8) -> Waiting {
-    Waiting {
-        id,
-        key,
-        priority: position.priority,
-        order: position.order,
-        forefront: position.forefront,
-        lane: if position.source {
-            LANE_SOURCE
-        } else {
-            page_lane
-        },
-    }
-}
-
 pub(crate) fn due_waiting(entry: DueEntry) -> Waiting {
-    waiting_at(
-        entry.work_item,
-        entry.domain_key,
-        entry.position,
-        LANE_REVISIT,
-    )
-}
-
-fn unkeyed_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, Waiting)> {
-    Ok((
-        row.get(0)?,
-        waiting_at(
-            row.get(1)?,
-            String::new(),
-            QueuePosition::read(row, 2)?,
-            LANE_FIRST_VISIT,
-        ),
-    ))
-}
-
-fn waiting_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Waiting> {
-    Ok(waiting_at(
-        row.get(0)?,
-        row.get(1)?,
-        QueuePosition::read(row, 2)?,
-        LANE_FIRST_VISIT,
-    ))
-}
-
-/// The first `limit` work items not keyed yet, in order: each one's URL,
-/// and how it waits once keyed, its key still empty.
-pub(crate) fn unkeyed(
-    connection: &Connection,
-    limit: usize,
-) -> rusqlite::Result<Vec<(String, Waiting)>> {
-    connection
-        .prepare_cached(
-            "SELECT url, id, priority, position, forefront IS NOT NULL, label = '' FROM work_items
-             WHERE domain_key IS NULL ORDER BY position LIMIT ?1",
-        )?
-        .query_map([i64::try_from(limit).unwrap_or(i64::MAX)], unkeyed_from_row)?
-        .collect()
+    entry
+        .position
+        .waiting(entry.work_item, entry.domain_key, LANE_REVISIT)
 }
 
 /// Work items' domain keys, each with its item's ID, as the delivery loop
@@ -620,39 +567,6 @@ impl BatchRows for DomainKeys {
             update.write((id, key))?;
         }
         Ok(())
-    }
-}
-
-/// The pending work items of `key`, or of every key when `None`, at most
-/// `bound` of each key, in the order its per-domain queue admits them
-/// (`forefront` ones latest first, then highest priority first, then in
-/// order): what fills that queue.
-pub(crate) fn waiting(
-    connection: &Connection,
-    key: Option<&str>,
-    bound: usize,
-) -> rusqlite::Result<Vec<Waiting>> {
-    let bound = i64::try_from(bound).unwrap_or(i64::MAX);
-    match key {
-        Some(key) => connection
-            .prepare_cached(
-                "SELECT id, domain_key, priority, position, forefront IS NOT NULL, label = '' FROM work_items
-                 WHERE status = 'pending' AND domain_key = ?1
-                 ORDER BY forefront DESC, priority DESC, position LIMIT ?2",
-            )?
-            .query_map((key, bound), waiting_from_row)?
-            .collect(),
-        None => connection
-            .prepare_cached(
-                "SELECT id, domain_key, priority, position, forefront IS NOT NULL, label = '' FROM (
-                     SELECT id, domain_key, priority, position, forefront, label, row_number() OVER (
-                         PARTITION BY domain_key ORDER BY forefront DESC, priority DESC, position
-                     ) AS rank
-                     FROM work_items WHERE status = 'pending' AND domain_key IS NOT NULL
-                 ) WHERE rank <= ?1 ORDER BY position",
-            )?
-            .query_map([bound], waiting_from_row)?
-            .collect(),
     }
 }
 
@@ -699,14 +613,12 @@ pub(crate) fn leasable_added(
     let mut rows = Vec::with_capacity(added.len());
     for keyed in added {
         if let Some(mut row) = statement
-            .query_row([&keyed.waiting.id], |row| {
+            .query_row([&keyed.id], |row| {
                 parse_leased_row_with(row, Some(keyed.url.clone()), None)
             })
             .optional()?
         {
             enrich_leased(connection, &mut row)?;
-            // Each waits as it was keyed, which the row holds once its batch does.
-            row.waiting = keyed.waiting.clone();
             rows.push(row);
         }
     }

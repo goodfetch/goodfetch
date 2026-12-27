@@ -401,6 +401,53 @@ struct SitemapRead {
     changed: [Changed; 2],
 }
 
+#[derive(Clone, Copy)]
+enum PendingRead {
+    Added,
+    Unkeyed,
+    Waiting(Option<&'static str>),
+}
+
+#[rstest]
+#[case::same_transaction(PendingRead::Added)]
+#[case::keying(PendingRead::Unkeyed)]
+#[case::all_queues(PendingRead::Waiting(None))]
+#[case::one_domain(PendingRead::Waiting(Some("shop.test")))]
+fn an_empty_page_label_does_not_make_a_request_a_source(#[case] read: PendingRead) {
+    let subject = Subject::open();
+    let lane = subject.write(move |connection| {
+        let keys = Keys::new(|_| "shop.test".to_owned());
+        let mut positions = match read {
+            PendingRead::Unkeyed => super::Positions::of(connection)?,
+            _ => super::Positions::keying(connection, keys)?,
+        };
+        super::admission::add(
+            connection,
+            &mut positions,
+            &goodfetch_frontier::Url::parse("https://shop.test/empty-label").unwrap(),
+            Adding {
+                method: &HttpMethod::get(),
+                headers: None,
+                secret_headers: None,
+                body: None,
+                label: "",
+                payload: None,
+                priority: 10,
+                forefront: false,
+                depth: 0,
+                initial_interval_ms: None,
+            },
+        )?;
+        let added = Changed::default().adds(&mut positions);
+        Ok(match read {
+            PendingRead::Added => super::leasable_added(connection, &added)?[0].waiting.lane,
+            PendingRead::Unkeyed => super::unkeyed(connection, 1)?[0].1.lane,
+            PendingRead::Waiting(domain) => super::waiting(connection, domain, 1)?[0].lane,
+        })
+    });
+    assert_eq!(lane, goodfetch_frontier::LANE_FIRST_VISIT);
+}
+
 /// Admits the sitemap seed `https://shop.test/sitemap.xml`, leases its
 /// fetch and reads its sitemap, which lists two pages.
 fn sitemap_read() -> SitemapRead {
@@ -462,7 +509,10 @@ fn sitemap_read() -> SitemapRead {
             .map(|(url, _)| url)
             .collect();
         Ok(SitemapRead {
-            keyed: keyed.into_iter().map(|added| added.waiting).collect(),
+            keyed: super::leasable_added(connection, &keyed)?
+                .into_iter()
+                .map(|added| added.waiting)
+                .collect(),
             unkeyed,
             changed: [seeded, read.with_sitemaps(connection)?],
         })

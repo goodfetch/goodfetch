@@ -109,7 +109,10 @@ fn scheduled_visits() -> Connection {
         reason = "test opens SQLite directly to seed or inspect fixture database"
     )]
     let connection = Connection::open_in_memory().unwrap();
-    for statement in TABLES.statements {
+    for statement in [TABLES, crate::sitemap::TABLES, crate::syndication::TABLES]
+        .into_iter()
+        .flat_map(|tables| tables.statements)
+    {
         connection
             .prepare_cached(statement)
             .unwrap()
@@ -125,7 +128,9 @@ fn scheduled_visits() -> Connection {
          ) STRICT;
          INSERT INTO work_items VALUES
             ('1', 42, 3, 3, 'page'), ('2', 7, 4, NULL, ''), ('3', 1, 5, NULL, 'page'),
-            ('4', 0, 6, NULL, 'page'), ('5', 0, 7, NULL, 'page');",
+            ('4', 0, 6, NULL, 'page'), ('5', 0, 7, NULL, 'page');
+         INSERT INTO syndication_sources (work_item, url, rules, reads, failures)
+             VALUES ('2', 'https://news.test/2', '[]', 1, 0);",
         )
         .unwrap();
 

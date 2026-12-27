@@ -34,6 +34,7 @@ pub mod map;
 mod metamorphic;
 pub mod payload;
 mod politeness;
+pub mod queue_position;
 mod queues;
 pub mod revisit;
 mod robots_txt;

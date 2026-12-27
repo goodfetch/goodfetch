@@ -20,6 +20,9 @@ use goodfetch_protocol::foxhound::continuous::RevisitPolicy;
 use goodfetch_protocol::foxhound::report::{DomainFreshness, FreshnessReport};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
+pub use crate::queue_position::QueuePosition;
+use crate::queue_position::queue_columns;
+
 /// Default bounded window of due revisit rows read per domain queue fill
 /// when revisit state is read from the run file (ADR 0139).
 pub const DUE_WINDOW_LIMIT: usize = 64;
@@ -483,37 +486,6 @@ fn freshness_rate_product(target_freshness: f64) -> f64 {
     f64::midpoint(lo, hi)
 }
 
-/// The ordering fields of a work item, shared by pending and due queues.
-/// They belong to the work item even when a lease is no longer cached.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct QueuePosition {
-    /// Larger values run first among items outside the forefront.
-    pub priority: i64,
-    /// Position in the crawl, independent of the work item ID.
-    pub order: i64,
-    /// The latest item at the forefront runs first.
-    pub forefront: bool,
-    /// A sitemap or syndication source keeps its own lane on every visit.
-    pub source: bool,
-}
-
-impl QueuePosition {
-    /// Reads `priority, position, forefront IS NOT NULL, label = ''` starting
-    /// at `column`.
-    ///
-    /// # Errors
-    ///
-    /// Returns SQLite errors from reading the work item.
-    pub fn read(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Self> {
-        Ok(Self {
-            priority: row.get(column)?,
-            order: row.get(column + 1)?,
-            forefront: row.get(column + 2)?,
-            source: row.get(column + 3)?,
-        })
-    }
-}
-
 /// A schedule entry retained across visits or brought forward by a site hint.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScheduledRevisit {
@@ -609,7 +581,7 @@ macro_rules! select_revisit {
                 r.visits, r.changes, r.consecutive_gone, r.last_tier, r.at_min_floor, r.floor_at_ms"
     };
     (scheduled) => {
-        concat!(select_revisit!(), ", w.priority, w.position, w.forefront IS NOT NULL, w.label = ''")
+        concat!(select_revisit!(), ", ", queue_columns!())
     };
 }
 
@@ -707,23 +679,27 @@ pub fn at_min_floor(connection: &Connection) -> rusqlite::Result<Vec<String>> {
 
 // Limit the covering-index read before looking up queue positions. The outer
 // order keeps ties deterministic independently of the join plan.
-const DUE_FOR_DOMAIN: &str =
-    "SELECT d.work_item, d.domain_key, d.next_visit_at, w.priority, w.position, w.forefront IS NOT NULL, w.label = ''
-     FROM (
+const DUE_FOR_DOMAIN: &str = concat!(
+    "SELECT d.work_item, d.domain_key, d.next_visit_at, ",
+    queue_columns!(),
+    " FROM (
          SELECT work_item, domain_key, next_visit_at FROM revisits
          WHERE domain_key = ?1 AND next_visit_at IS NOT NULL AND next_visit_at <= ?2
          ORDER BY next_visit_at, work_item LIMIT ?3
      ) d JOIN work_items w ON w.id = d.work_item
-     ORDER BY d.next_visit_at, d.work_item";
+     ORDER BY d.next_visit_at, d.work_item"
+);
 
-const DUE_GLOBALLY: &str =
-    "SELECT d.work_item, d.domain_key, d.next_visit_at, w.priority, w.position, w.forefront IS NOT NULL, w.label = ''
-     FROM (
+const DUE_GLOBALLY: &str = concat!(
+    "SELECT d.work_item, d.domain_key, d.next_visit_at, ",
+    queue_columns!(),
+    " FROM (
          SELECT work_item, domain_key, next_visit_at FROM revisits
          WHERE next_visit_at IS NOT NULL AND next_visit_at <= ?1
          ORDER BY next_visit_at, domain_key, work_item LIMIT ?2
      ) d JOIN work_items w ON w.id = d.work_item
-     ORDER BY d.next_visit_at, d.domain_key, d.work_item";
+     ORDER BY d.next_visit_at, d.domain_key, d.work_item"
+);
 
 /// Reads up to `limit` due revisit entries for `domain_key` (or globally when
 /// `None`) whose `next_visit_at <= now_ms`, through the covering index.

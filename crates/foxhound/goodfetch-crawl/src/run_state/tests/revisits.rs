@@ -29,7 +29,7 @@ fn schedule(connection: &Connection) -> rusqlite::Result<()> {
         ("feed", "", 1, 0, None),
         ("sitemap", "", 2, 1, None),
         ("z", "page", 3, 0, None),
-        ("a", "page", 4, 0, None),
+        ("a", "", 4, 0, None),
         ("priority", "page", 5, 10, None),
         ("front", "page", 6, 0, Some(6)),
         ("latest", "page", 7, 0, Some(7)),
@@ -46,12 +46,24 @@ fn schedule(connection: &Connection) -> rusqlite::Result<()> {
                 domain_key: KEY.to_owned(),
                 next_visit_at: Some(NOW),
                 visits: 1,
-                last_tier: Some(if label.is_empty() { "source" } else { "http" }.to_owned()),
+                last_tier: Some(
+                    if matches!(id, "feed" | "sitemap") {
+                        "source"
+                    } else {
+                        "http"
+                    }
+                    .to_owned(),
+                ),
                 ..RevisitRow::default()
             },
         )?;
     }
-    Ok(())
+    connection.execute_batch(
+        "INSERT INTO sitemaps (work_item, url, seed, rules, read, nesting)
+             SELECT id, url, url, '[]', 1, 0 FROM work_items WHERE id = 'sitemap';
+         INSERT INTO syndication_sources (work_item, url, rules, reads, failures)
+             SELECT id, url, '[]', 1, 0 FROM work_items WHERE id = 'feed';",
+    )
 }
 
 #[expect(

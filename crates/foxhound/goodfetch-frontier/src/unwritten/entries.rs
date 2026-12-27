@@ -1238,13 +1238,23 @@ mod tests {
     #[case::learned(Space::Learned)]
     #[case::seeds(Space::Seed)]
     fn pruning_a_cluster_keeps_the_table_charged_until_shrink(#[case] space: Space) {
+        let seed = goodfetch_test_support::TestEnv::new().seed();
         #[expect(
             clippy::disallowed_methods,
-            reason = "unit test fixes table placement with Entropy::seeded (ADR 0059)"
+            reason = "replay table placement with the test environment's seed (ADR 0062)"
         )]
-        let mut entries = Entries::new(Entropy::seeded(1));
-        for key in 0..28 {
-            let id = entries.insert(space, (&key.to_string(), 1), "", State::Unplaced);
+        let mut entries = Entries::new(Entropy::seeded(seed));
+        // Fill a 32-bucket table from one starting bucket so pruning leaves
+        // tombstones even when the test seed changes.
+        let hasher = entries.slab.hasher;
+        let cluster: Vec<_> = (0..65_536)
+            .map(|key| key.to_string())
+            .filter(|key| hasher.hash_one(key).is_multiple_of(32))
+            .take(28)
+            .collect();
+        assert_eq!(cluster.len(), 28);
+        for key in cluster {
+            let id = entries.insert(space, (&key, 1), "", State::Unplaced);
             entries.push_written(id, 1);
         }
         let allocated = entries.containers();

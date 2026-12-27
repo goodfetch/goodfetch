@@ -68,8 +68,8 @@ pub enum Request {
     /// A crawl request's own document: its Records are marked when
     /// robots.txt disallows it and the crawl fetched it anyway.
     CrawlRequest,
-    /// A sitemap's fetch, judged by robots.txt's rules alone.
-    Sitemap,
+    /// A sitemap or feed fetch, judged by robots.txt's rules alone.
+    Source,
     /// A handler page's navigation, `page.request` or service worker's
     /// navigation request, or a hop of a crawl request's redirect chain.
     Navigation,
@@ -460,7 +460,7 @@ impl SitePreferences {
             Request::CrawlRequest => {
                 self.respect_robots_txt || self.mark_robots_txt_ignored || self.purpose.is_some()
             }
-            Request::Sitemap => self.respect_robots_txt,
+            Request::Source => self.respect_robots_txt,
             Request::Navigation => self.respect_robots_txt || self.purpose.is_some(),
         }
     }
@@ -568,7 +568,7 @@ impl SitePreferences {
             applying(reading.copy(), self.operator.as_ref(), url)
         });
         let allowed = self.by_robots_txt(request, url, &applying)?;
-        if request == Request::Sitemap {
+        if request == Request::Source {
             return Ok(allowed);
         }
         let Some(purpose) = self.purpose else {

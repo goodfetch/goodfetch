@@ -2858,7 +2858,7 @@ struct ScriptedResponse {
 
 struct RouteTransport {
     routes: std::collections::BTreeMap<String, ScriptedResponse>,
-    hits: Arc<crate::sync::Mutex<Vec<String>>>,
+    hits: Arc<crate::sync::Mutex<Vec<crate::driver::Hop>>>,
 }
 
 struct TestBody(Option<bytes::Bytes>);
@@ -2876,11 +2876,11 @@ impl crate::driver::Transport for RouteTransport {
         hop: &'a crate::driver::Hop,
         _reuse: crate::driver::Reuse,
     ) -> crate::driver::Sending<'a, crate::driver::Sent> {
-        let url = hop.url.as_str().to_owned();
-        self.hits.lock().push(url.clone());
+        let url = hop.url.as_str();
+        self.hits.lock().push(hop.clone());
         let response = self
             .routes
-            .get(&url)
+            .get(url)
             .unwrap_or_else(|| panic!("unexpected route {url}"));
         let status = response.status;
         let headers = response
@@ -2999,6 +2999,16 @@ fn scripted_fetch_routes() -> std::collections::BTreeMap<String, ScriptedRespons
             body: Bytes::from_static(b"<html><body><main>Final page</main></body></html>"),
         },
     );
+    for feed in ["http://shop.test/first", "http://shop.test/revisit"] {
+        routes.insert(
+            feed.to_owned(),
+            ScriptedResponse {
+                status: 304,
+                headers: vec![("ETag".to_owned(), "\"updated\"".to_owned())],
+                body: Bytes::new(),
+            },
+        );
+    }
     routes
 }
 
@@ -3009,7 +3019,7 @@ struct ServeFixture {
     of_run: Arc<crate::gate::RunHandOver>,
     second_copies: goodfetch_engine::admission::SecondCopies,
     classify_calls: Arc<crate::sync::Mutex<Vec<goodfetch_protocol::page::PageResponse>>>,
-    hits: Arc<crate::sync::Mutex<Vec<String>>>,
+    hits: Arc<crate::sync::Mutex<Vec<crate::driver::Hop>>>,
     choice: crate::choice::TierChoice,
     session_id: SessionId,
 }
@@ -3162,6 +3172,56 @@ impl ServeFixture {
 /// read-ahead blocked pages, fallback-classified blocked pages, and
 /// `fetch.block_classification: false` preserve `PageResponse`, `Block`,
 /// `CallError` details, and Response cache inclusion/exclusion.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test drives the in-memory HTTP tier and Run"
+)]
+#[tokio::test]
+async fn only_a_conditional_feed_read_accepts_a_304_and_refreshes_validators() {
+    use crate::{ConditionalRevisit, SourceFetched, SourceKind};
+
+    let fx = ServeFixture::start(false).await;
+    // The fixture replays previously read URLs from its Response cache.
+    let first_url = url::Url::parse("http://shop.test/first").unwrap();
+    let url = url::Url::parse("http://shop.test/revisit").unwrap();
+    let first = fx.hand_over(
+        "first",
+        false,
+        crate::content_types::ContentTypes::default(),
+    );
+    let unexpected = fx
+        .http
+        .fetch_source(SourceKind::Syndication, &first_url, &first)
+        .await;
+
+    let mut revisit = fx.hand_over("next", false, crate::content_types::ContentTypes::default());
+    let validators = ConditionalRevisit {
+        etag: Some("\"old\"".to_owned()),
+        last_modified: Some("Tue, 20 Jan 2026 12:00:00 GMT".to_owned()),
+    };
+    Arc::make_mut(&mut revisit).conditional_revisit = Some(validators.clone());
+    let answer = fx
+        .http
+        .fetch_source(SourceKind::Syndication, &url, &revisit)
+        .await;
+    fx.live.finish().await;
+
+    let requests = fx.hits.lock();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].headers.get("if-none-match"), None);
+    assert_eq!(unexpected.unwrap_err().error().code(), "response_not_ok");
+    let headers = &requests[1].headers;
+    assert_eq!(headers.get("if-none-match"), validators.etag.as_deref());
+    assert_eq!(
+        headers.get("if-modified-since"),
+        validators.last_modified.as_deref()
+    );
+    let SourceFetched::NotModified { headers } = answer.unwrap() else {
+        panic!("a 304 carries no new feed body");
+    };
+    assert_eq!(headers.etag.as_deref(), Some("\"updated\""));
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "tokio::test drives in-memory FetchTiers serve/block behavioral tests"

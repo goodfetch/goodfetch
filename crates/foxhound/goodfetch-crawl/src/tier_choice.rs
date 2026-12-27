@@ -65,7 +65,7 @@
 use std::collections::BTreeMap;
 
 use goodfetch_engine::run_state::RunStateTables;
-use goodfetch_fetch_tier::{HttpFrom, ReplayPlan, TierChoice};
+use goodfetch_fetch_tier::{HttpFrom, ReplayPlan, SourceKind, TierChoice};
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_session_pool::SendsFrom;
 use rusqlite::{Connection, params};
@@ -114,12 +114,8 @@ impl Default for Sampling {
 /// How one attempt of a crawl request runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AttemptPlan {
-    /// A sitemap's fetch, on the Run's HTTP tier: it takes no tier choice
-    /// and runs no handler.
-    Sitemap,
-    /// A syndication feed's fetch, on the Run's HTTP tier: it takes no tier
-    /// choice and runs no handler (ADR 0139).
-    Syndication,
+    /// A source runs no handler and uses the Run's HTTP tier (ADRs 0093 and 0139).
+    Source(SourceKind),
     /// On this tier, forced or learned.
     On(TierChoice),
     /// On a forced non-browser tier when no browser is available for the
@@ -170,8 +166,7 @@ impl AttemptPlan {
         match self {
             Self::ForcedWalled(_) => 0,
             Self::Race(_) => 2,
-            Self::Sitemap
-            | Self::Syndication
+            Self::Source(_)
             | Self::On(_)
             | Self::OnNoWallTest(_)
             | Self::Replayed(_)
@@ -195,7 +190,7 @@ impl AttemptPlan {
 
     /// The client the attempt's Session sends from, which its draw asks
     /// the pool for, its Label's HTTP sent `from` that client under
-    /// `auto` (`fetch.http_from`): a sitemap's fetch is read by an HTTP
+    /// `auto` (`fetch.http_from`): a source is read by an HTTP
     /// client, never a browser; a forced tier as [`sends_from`] says; a
     /// learned `http` or `discovered_api` from `from`; a replay from the
     /// client its samples matched from; any
@@ -204,7 +199,7 @@ impl AttemptPlan {
     /// takes a Session of its own beside it.
     pub(crate) fn sends_from(&self, from: SendsFrom) -> SendsFrom {
         match self {
-            Self::Sitemap | Self::Syndication => SendsFrom::Transport,
+            Self::Source(_) => SendsFrom::Transport,
             Self::On(
                 choice @ TierChoice {
                     forced: Some(_), ..

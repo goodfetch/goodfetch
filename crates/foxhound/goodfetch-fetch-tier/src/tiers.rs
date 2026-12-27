@@ -26,7 +26,7 @@
 //! construction (`http_tier`), provenance and hop helpers (`provenance`),
 //! document decoding/analysis (`decoding`), served-page/attempt tables
 //! (`served`), served-call dispatch (`calls`), browser interception
-//! (`reading`), and sitemap/syndication fetches (`sitemap`) live in their
+//! (`reading`), and sitemap/syndication fetches (`source`) live in their
 //! own submodules.
 
 use std::collections::BTreeMap;
@@ -98,7 +98,7 @@ mod provenance;
 mod reading;
 mod selected_doc;
 mod served;
-mod sitemap;
+mod source;
 #[cfg(test)]
 mod tests;
 
@@ -106,7 +106,7 @@ pub use decoding::{FieldsFound, Judged, Lesson, PAGE_CHECK_CALL, PageFacts, Sign
 pub use http_tier::{BuiltError, HttpTier};
 pub use provenance::{Chosen, Race, RaceEnd, record_race, record_tier, tier_provenance};
 pub use served::{AttemptPages, HandOverScope, LinksUnread, ServedLinks, TableCounts};
-pub use sitemap::{SourceHeaders, SyndicationFetched, WebSubSubscribeError};
+pub use source::{SourceFetched, SourceHeaders, SourceKind, WebSubSubscribeError};
 
 use decoding::{Classified, Decoding, Opened, OpenedReading, ReadAhead};
 use http_tier::proxied;

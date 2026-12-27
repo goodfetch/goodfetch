@@ -1704,56 +1704,52 @@ impl RunState {
         let request = &leased.crawl_request;
         let labels = drawing.labels;
         let key = labels.pool(&request.label);
-        let to_browser = self.pool.browser(&leased.waiting.key);
-        // A sitemap or syndication feed's fetch runs no handler and takes no
-        // tier choice: its attempt fetches it on the Run's HTTP tier.
-        let choosing =
-            (!leased.is_source()).then(|| labels.choose(&request.label, drawing.run_tier.clone()));
-        // A request keeping its URL's fragment is served only by a tier
-        // that runs the page's scripts, which the engine's choice is then
-        // (ADR 0120); the start refused it on any forced tier but those.
-        let keeps_fragment = !leased.is_source() && labels.keeps_fragment(&request.label);
-        let browser = AttemptPlan::On(TierChoice {
-            tier: FetchTier::Browser,
-            forced: None,
-        });
         let http_from = labels.http_from(&request.label, drawing.http_from);
         let from = if http_from.from_transport() {
             SendsFrom::Transport
         } else {
             SendsFrom::Browser
         };
-        let learned = &mut self.learned;
-        let mut learned = || {
-            learned.serve(
-                &request.label,
-                &leased.waiting.key,
-                &request.url,
-                (http_from, drawing.wall.1),
-            )
-        };
-        let chosen = match choosing {
-            None => Chosen::Planned(match leased.source {
-                Some(crate::work_items::SourceKind::Syndication) => AttemptPlan::Syndication,
-                _ => AttemptPlan::Sitemap,
-            }),
-            Some(Choosing::Engine) if keeps_fragment => Chosen::Planned(browser),
-            Some(Choosing::Engine)
-                if drawing.races
-                    && !to_browser
-                    && drawing.hooks.lets_race(&request.label)
-                    && self.analysis_budget.fits_when_empty(2) =>
-            {
-                Chosen::Racing(learned())
+        let chosen = if let Some(kind) = leased.source {
+            Chosen::Planned(AttemptPlan::Source(kind))
+        } else {
+            let to_browser = self.pool.browser(&leased.waiting.key);
+            // A request keeping its URL's fragment is served only by a tier
+            // that runs the page's scripts, which the engine's choice is then
+            // (ADR 0120); the start refused it on any forced tier but those.
+            let keeps_fragment = labels.keeps_fragment(&request.label);
+            let browser = AttemptPlan::On(TierChoice {
+                tier: FetchTier::Browser,
+                forced: None,
+            });
+            let learned = &mut self.learned;
+            let mut learned = || {
+                learned.serve(
+                    &request.label,
+                    &leased.waiting.key,
+                    &request.url,
+                    (http_from, drawing.wall.1),
+                )
+            };
+            match labels.choose(&request.label, drawing.run_tier.clone()) {
+                Choosing::Engine if keeps_fragment => Chosen::Planned(browser),
+                Choosing::Engine
+                    if drawing.races
+                        && !to_browser
+                        && drawing.hooks.lets_race(&request.label)
+                        && self.analysis_budget.fits_when_empty(2) =>
+                {
+                    Chosen::Racing(learned())
+                }
+                Choosing::Forced(choice) => Chosen::Planned(self.learned.serve_forced(
+                    &request.label,
+                    &leased.waiting.key,
+                    choice,
+                    drawing.wall_test,
+                )),
+                Choosing::Engine if to_browser => Chosen::Planned(browser),
+                Choosing::Engine => Chosen::Planned(learned()),
             }
-            Some(Choosing::Forced(choice)) => Chosen::Planned(self.learned.serve_forced(
-                &request.label,
-                &leased.waiting.key,
-                choice,
-                drawing.wall_test,
-            )),
-            Some(Choosing::Engine) if to_browser => Chosen::Planned(browser),
-            Some(Choosing::Engine) => Chosen::Planned(learned()),
         };
         // The Session is drawn for the client its plan sends from, so it
         // never serves a request of the other one. A race, and a sample

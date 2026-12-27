@@ -33,6 +33,7 @@ use goodfetch_engine::admission::Waiting;
 use goodfetch_engine::mask::Masks;
 use goodfetch_engine::run_state::{BatchRows, BatchWriter, RunStateTables, run_row};
 use goodfetch_engine::sqlite_store::has_table;
+use goodfetch_fetch_tier::SourceKind;
 use goodfetch_frontier::payload;
 use goodfetch_frontier::trap_links;
 use goodfetch_frontier::{LANE_FIRST_VISIT, LANE_SOURCE, ParsedUrl, sitemap, syndication};
@@ -206,15 +207,6 @@ const ENDED: &str = "UPDATE work_items SET status = ?1, error_code = NULL WHERE 
 /// before it (ADR 0140, `F3.prepares.sitemap`).
 pub(crate) const SITEMAP_READ: [&str; 2] = [STILL_LEASED, ENDED];
 
-/// Which source kind a non-handler work item fetches (ADRs 0093 and 0139).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SourceKind {
-    /// A sitemap or robots.txt fetch.
-    Sitemap,
-    /// An RSS or Atom syndication feed fetch.
-    Syndication,
-}
-
 /// A newly added work item paired with its already-parsed URL so
 /// [`leasable_added`] populates [`Leased::url`] without re-parsing (#5017).
 #[derive(Clone, Debug)]
@@ -272,6 +264,14 @@ pub(crate) struct Leased {
 }
 
 impl Leased {
+    /// Reusing the admitted URL keeps the F1 parse count independent of
+    /// the number of consumers in the attempt (ADR 0140).
+    pub(crate) fn parsed_url(&self, work: &CountedWork) -> Option<ParsedUrl> {
+        self.url
+            .clone()
+            .or_else(|| ParsedUrl::parse_counted(work, &self.crawl_request.url).ok())
+    }
+
     /// Whether this work item is a non-handler source fetch (sitemap or
     /// syndication feed).
     pub(crate) const fn is_source(&self) -> bool {

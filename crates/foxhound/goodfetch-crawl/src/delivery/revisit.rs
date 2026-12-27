@@ -2,7 +2,7 @@
 //! sitemap/syndication source-read options, and post-attempt revisit row
 //! scheduling (ADR 0139).
 
-use goodfetch_fetch_tier::ConditionalRevisit;
+use goodfetch_fetch_tier::{ConditionalRevisit, SourceKind};
 use goodfetch_frontier::revisit::{self, RevisitRow, SiteHintSwitches, SiteHints, VisitResult};
 use goodfetch_protocol::foxhound::continuous::{RevisitChangeCheck, RevisitOnUnchanged};
 use goodfetch_protocol::foxhound::report::REVISIT_BROWSER_SIGNATURE;
@@ -28,7 +28,16 @@ pub(super) async fn plan_revisit_for_lease(
     leased: &Leased,
     tiering: Tiering,
 ) -> (Tiering, Option<ConditionalRevisit>) {
-    if !fetching.continuous || leased.is_source() {
+    if let Some(source) = leased.source {
+        // A feed's validators belong to the source, independently of
+        // change_check and on_unchanged on the Labels it feeds (ADR 0139).
+        let conditional = match source {
+            SourceKind::Sitemap => None,
+            SourceKind::Syndication => leased.revisit_row.as_ref().and_then(validators),
+        };
+        return (tiering, conditional);
+    }
+    if !fetching.continuous {
         return (tiering, None);
     }
     let label = leased.crawl_request.label.as_str();
@@ -69,12 +78,7 @@ pub(super) async fn plan_revisit_for_lease(
         && effective_check.uses_conditional()
         && on_unchanged == RevisitOnUnchanged::Skip
     {
-        prev_row.and_then(|row| {
-            (row.etag.is_some() || row.last_modified.is_some()).then(|| ConditionalRevisit {
-                etag: row.etag.clone(),
-                last_modified: row.last_modified.clone(),
-            })
-        })
+        prev_row.and_then(validators)
     } else {
         None
     };
@@ -89,6 +93,13 @@ pub(super) async fn plan_revisit_for_lease(
         }),
         conditional,
     )
+}
+
+fn validators(row: &RevisitRow) -> Option<ConditionalRevisit> {
+    (row.etag.is_some() || row.last_modified.is_some()).then(|| ConditionalRevisit {
+        etag: row.etag.clone(),
+        last_modified: row.last_modified.clone(),
+    })
 }
 
 /// Builds [`attempt_outcome::SourceReadOptions`] for a sitemap or syndication

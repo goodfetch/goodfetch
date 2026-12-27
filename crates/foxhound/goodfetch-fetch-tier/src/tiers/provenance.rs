@@ -37,7 +37,7 @@ use super::http_tier::HttpTier;
 use crate::chain::{Following, Skip, Stop, Unfollowed};
 use crate::choice::{ENCODING_CALL, TierChoice};
 use crate::driver::{FetchFailure, Fetched, Hop, OwnDocument, Transport};
-use crate::gate::HandOver;
+use crate::gate::{ConditionalRevisit, HandOver};
 
 /// Provenance's action for the tier a crawl request's attempt ran on.
 const FETCH_TIER_ACTION: &str = "fetch_tier";
@@ -488,11 +488,9 @@ pub(super) fn prepare_serve_hop(
     let mut hop = first_hop(request, parsed_url, work)?;
     let mut following = tier.following().clone();
     following.handled.clone_from(&hand_over.handle_statuses);
-    apply_conditional_revisit(
-        &mut hop,
-        &mut following,
-        hand_over.conditional_revisit.as_ref(),
-    );
+    if let Some(validators) = &hand_over.conditional_revisit {
+        validators.apply(&mut hop, &mut following);
+    }
     Ok((hop, following))
 }
 
@@ -514,27 +512,21 @@ pub(super) fn unaccepted_content_type(
     }
 }
 
-/// Attaches a Continuous crawl revisit's stored `ETag` and `Last-Modified`
-/// validators to `hop` and enables `304 -> Stop::NotModified` on `following`
-/// (ADR 0139).
-fn apply_conditional_revisit(
-    hop: &mut Hop,
-    following: &mut Following,
-    conditional: Option<&crate::gate::ConditionalRevisit>,
-) {
-    let Some(conditional) = conditional else {
-        return;
-    };
-    following.conditional_revisit = true;
-    if let Some(etag) = &conditional.etag
-        && !hop.headers.contains("if-none-match")
-    {
-        hop.headers.push("if-none-match", etag.clone());
-    }
-    if let Some(last_modified) = &conditional.last_modified
-        && !hop.headers.contains("if-modified-since")
-    {
-        hop.headers.push("if-modified-since", last_modified.clone());
+impl ConditionalRevisit {
+    /// Sending validators and accepting an unchanged reply are one decision
+    /// for both Page and feed revisits (ADR 0139).
+    pub(super) fn apply(&self, hop: &mut Hop, following: &mut Following) {
+        following.conditional_revisit = true;
+        if let Some(etag) = &self.etag
+            && !hop.headers.contains("if-none-match")
+        {
+            hop.headers.push("if-none-match", etag.clone());
+        }
+        if let Some(last_modified) = &self.last_modified
+            && !hop.headers.contains("if-modified-since")
+        {
+            hop.headers.push("if-modified-since", last_modified.clone());
+        }
     }
 }
 

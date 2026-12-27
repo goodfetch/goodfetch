@@ -102,7 +102,8 @@ use goodfetch_fetch_tier::{
     AttemptPages, BrowserSampleFacts, Capture, Chosen, FetchFailure, FetchTiers, HandOver,
     HeldPlace, HopChecks, HttpTier, Judged, PAGE_CHECK_CALL, PageFacts, PooledSession, Redirected,
     RemovedFields, ReplayPlan, Request, Requester, RobotsTxtCopies, RunHandOver, SitePreferences,
-    Stop, TierChoice, Unfollowed, infer_plan, light_browser_unsent, tier_provenance, tier_serves,
+    SourceKind, Stop, TierChoice, Unfollowed, infer_plan, light_browser_unsent, tier_provenance,
+    tier_serves,
 };
 use goodfetch_protocol::browser_cache::PinnedBy;
 use goodfetch_protocol::connection::{CALL_CANCELLED, CallCancelledDetails, CancelledBy};
@@ -159,7 +160,7 @@ mod permit;
 mod race;
 mod record_stage;
 mod site_preferences;
-mod sitemap_fetch;
+mod source_fetch;
 
 pub(super) use learning::{Lessons, learns};
 pub(super) use lease::handler_lease;
@@ -504,7 +505,7 @@ impl Tiering {
     /// The tier the attempt starts on, if any.
     pub(super) fn tier(&self) -> Option<FetchTier> {
         match &self.plan {
-            AttemptPlan::Sitemap | AttemptPlan::Syndication => None,
+            AttemptPlan::Source(_) => None,
             AttemptPlan::On(choice)
             | AttemptPlan::OnNoWallTest(choice)
             | AttemptPlan::ForcedWalled(choice) => Some(choice.tier.clone()),
@@ -1366,10 +1367,11 @@ impl On<'_> {
             return (reserved_session(self.session), sampled, forced, raced);
         }
         let answer = match (&tiering.plan, &tiering.http) {
-            (AttemptPlan::Sitemap, Some(http)) => self.sitemap(http).await,
-            (AttemptPlan::Sitemap, None) => without_http_tier("sitemap"),
-            (AttemptPlan::Syndication, Some(http)) => self.syndication(http).await,
-            (AttemptPlan::Syndication, None) => without_http_tier("syndication"),
+            (AttemptPlan::Source(kind), Some(http)) => self.source(http, *kind).await,
+            (AttemptPlan::Source(SourceKind::Sitemap), None) => without_http_tier("sitemap"),
+            (AttemptPlan::Source(SourceKind::Syndication), None) => {
+                without_http_tier("syndication")
+            }
             (AttemptPlan::On(choice), _) if choice.tier == FetchTier::Browser => {
                 self.browser(
                     &tiering.tiers,
@@ -2197,15 +2199,7 @@ impl On<'_> {
         }
         let replay = self
             .leased
-            .url
-            .clone()
-            .or_else(|| {
-                goodfetch_frontier::ParsedUrl::parse_counted(
-                    self.run.identity().metrics().counted_work(),
-                    &self.leased.crawl_request.url,
-                )
-                .ok()
-            })
+            .parsed_url(self.run.identity().metrics().counted_work())
             .and_then(|document| {
                 let calls = capture.calls();
                 let plan = infer_plan(document.as_url(), &calls);
@@ -2493,13 +2487,9 @@ impl On<'_> {
             capture,
             browser,
         } = args;
-        let document = self.leased.url.clone().or_else(|| {
-            goodfetch_frontier::ParsedUrl::parse_counted(
-                self.run.identity().metrics().counted_work(),
-                &self.leased.crawl_request.url,
-            )
-            .ok()
-        })?;
+        let document = self
+            .leased
+            .parsed_url(self.run.identity().metrics().counted_work())?;
         let calls = capture.calls();
         let plan = infer_plan(document.as_url(), &calls);
         tracing::debug!(run_id = %self.run.identity().id(), work_item = %self.leased.crawl_request.id, calls = calls.len(), ?plan, "a sample's browser calls were read as a plan");
@@ -3397,13 +3387,8 @@ impl On<'_> {
             .await
             .as_ref()
             .and_then(|changes| changes.url.clone());
-        let parsed = rewritten_url.or_else(|| leased.url.clone()).or_else(|| {
-            goodfetch_frontier::ParsedUrl::parse_counted(
-                run.identity().metrics().counted_work(),
-                &leased.crawl_request.url,
-            )
-            .ok()
-        });
+        let parsed =
+            rewritten_url.or_else(|| leased.parsed_url(run.identity().metrics().counted_work()));
         let Some(url) = parsed.as_ref() else {
             return Ok(());
         };

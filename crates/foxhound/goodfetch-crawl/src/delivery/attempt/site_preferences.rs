@@ -80,7 +80,7 @@ impl On<'_> {
         let key = &leased.waiting.key;
         let reads = preferences.reads_robots_txt(request);
         let robots_seed =
-            request == Request::Sitemap && goodfetch_frontier::sitemap::is_robots_txt(url);
+            request == Request::Source && goodfetch_frontier::sitemap::is_robots_txt(url);
         if robots_seed
             && !reads
             && !of_run.replaying()

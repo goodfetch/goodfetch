@@ -14,7 +14,7 @@ use goodfetch_engine::admission::Keys;
 use goodfetch_engine::egress::Policy;
 use goodfetch_frontier::lastmod_trust::{self, ClaimKind, TrustThresholds};
 use goodfetch_frontier::revisit::{self, RevisitRow};
-use goodfetch_frontier::sitemap;
+use goodfetch_frontier::{sitemap, syndication};
 use goodfetch_protocol::foxhound::continuous::{LastmodHint, RevisitPolicy};
 use goodfetch_session_pool::Changes;
 use rusqlite::Connection;
@@ -99,9 +99,13 @@ pub(crate) struct SourceRevisitPlan {
     pub(crate) let_finish: bool,
     /// Per-Label policies and `<lastmod>` hint switches for claim evaluation.
     pub(crate) lastmod: Option<Arc<LastmodClaimConfig>>,
-    /// When the source has a verified `WebSub` subscription, multiply its
-    /// scheduled polling interval by this factor (default 12, ADR 0139).
-    pub(crate) websub_poll_factor: Option<u64>,
+    pub(crate) subscription: Option<FeedSubscription>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum FeedSubscription {
+    Verified { poll_factor: u64 },
+    Pending { hub: goodfetch_frontier::Url },
 }
 
 /// Parameters for judging an open `<lastmod>` / `news:publication_date` claim
@@ -125,13 +129,13 @@ pub(crate) struct ClaimJudgement {
 /// feed).
 pub(crate) enum SourceDocument {
     Sitemap(sitemap::Document),
-    Syndication {
-        document: goodfetch_frontier::syndication::FeedDocument,
-        headers: goodfetch_fetch_tier::SourceHeaders,
-    },
-    SyndicationUnchanged {
-        headers: goodfetch_fetch_tier::SourceHeaders,
-    },
+    Syndication(Box<FeedRead>),
+}
+
+pub(crate) struct FeedRead {
+    /// None for a conditional read answered with 304.
+    pub(crate) document: Option<syndication::FeedDocument>,
+    pub(crate) headers: goodfetch_fetch_tier::SourceHeaders,
 }
 
 /// Feeds discovered via `<link rel="alternate">` on a committed page, admitted
@@ -184,13 +188,13 @@ pub(crate) enum Ended {
         recorded: Option<String>,
         again: Again,
     },
-    /// Its sitemap was read, when its lease still held: each work item
+    /// A sitemap or feed was read while its lease still held: each work item
     /// its read added, keyed, in order, as its first lease takes it, plus
     /// the updated standing-source [`RevisitRow`] in a Continuous crawl,
     /// any visited URLs whose revisits were brought forward by trusted
     /// `<lastmod>` or `news:publication_date` claims, and whether the file
     /// was flagged `lastmod_generated`.
-    SitemapRead {
+    SourceRead {
         added: Option<Vec<Leased>>,
         revisit: Option<Box<RevisitRow>>,
         brought_forward: Vec<RevisitRow>,
@@ -327,10 +331,10 @@ impl Outcome {
 fn ended_leasable_bytes(ended: &Ended) -> u64 {
     match ended {
         Ended::Committed(committed) => committed.bytes,
-        Ended::SitemapRead {
+        Ended::SourceRead {
             added: Some(added), ..
         } => crate::lease::leasable_bytes(added),
-        Ended::LeaseLost | Ended::Unsuccessful { .. } | Ended::SitemapRead { added: None, .. } => 0,
+        Ended::LeaseLost | Ended::Unsuccessful { .. } | Ended::SourceRead { added: None, .. } => 0,
     }
 }
 
@@ -376,7 +380,7 @@ fn record_warc_if_committed(
 ) -> rusqlite::Result<()> {
     if matches!(
         ended,
-        Ended::Committed(_) | Ended::SitemapRead { added: Some(_), .. }
+        Ended::Committed(_) | Ended::SourceRead { added: Some(_), .. }
     ) {
         crate::warc::record_committed(connection, warc_files)?;
     }
@@ -478,7 +482,7 @@ struct SourceWrite<'a> {
 
 /// Writes a sitemap or syndication source read and, in a Continuous crawl,
 /// upserts its next standing-source [`RevisitRow`] in the same transaction.
-fn write_source(mut write: SourceWrite<'_>, document: &SourceDocument) -> rusqlite::Result<Ended> {
+fn write_source(write: SourceWrite<'_>, document: &SourceDocument) -> rusqlite::Result<Ended> {
     let mut forgotten_work_items = Vec::new();
     if let Some(forget_ms) = write.invariants.forget_after_ms()
         && let Some(now_ms) = write.options.revisit.as_ref().map(|plan| plan.now_ms)
@@ -494,65 +498,68 @@ fn write_source(mut write: SourceWrite<'_>, document: &SourceDocument) -> rusqli
             forgotten_work_items = work_items;
         }
     }
-    let (read, source_revisit, brought_forward, lastmod_generated, discovered_hub) = match document
-    {
+    let work_item = write.attempt.work_item.as_str();
+    let ctx = work_items::SourceReadContext {
+        invariants: write.invariants,
+        policy: write.egress,
+        attempt: AttemptKey::new(work_item, write.attempt.lease_epoch),
+        options: write.options.sitemap,
+        keys: write.keys,
+        work: write.work,
+    };
+    let mut revisit = None;
+    let mut brought_forward = Vec::new();
+    let mut lastmod_generated = false;
+    let mut discovered_hub = None;
+    let added = match document {
         SourceDocument::Sitemap(document) => {
             let read = work_items::read_sitemap(
                 write.connection,
-                work_items::SourceReadContext {
-                    invariants: write.invariants,
-                    policy: write.egress,
-                    attempt: AttemptKey::new(
-                        write.attempt.work_item.as_str(),
-                        write.attempt.lease_epoch,
-                    ),
-                    options: write.options.sitemap,
-                    keys: write.keys,
-                    work: write.work,
-                },
+                ctx,
                 document,
                 &write.options.hints,
                 write.changed,
             )?;
-            match read {
-                Some((added, outcome)) => {
-                    let (brought, stamped) = match write.options.revisit.as_ref() {
-                        Some(plan) if write.options.sitemap.read_lastmod && !plan.let_finish => {
-                            apply_sitemap_lastmod_claims(write.connection, document, plan)?
-                        }
-                        _ => (Vec::new(), false),
-                    };
-                    let row = upsert_source_revisit(&mut write, |item, plan| {
-                        schedule_sitemap_revisit(item, plan, outcome)
-                    })?;
-                    (Some(added), row, brought, stamped, None)
+            if let (Some((_, outcome)), Some(plan)) = (&read, write.options.revisit) {
+                if ctx.options.read_lastmod && !plan.let_finish {
+                    (brought_forward, lastmod_generated) =
+                        apply_sitemap_lastmod_claims(write.connection, document, &plan)?;
                 }
-                None => (None, None, Vec::new(), false, None),
+                revisit = Some(schedule_sitemap_revisit(work_item, plan, *outcome));
             }
+            read.map(|(added, _)| added)
         }
-        SourceDocument::Syndication { document, headers } => {
-            write_syndication_source(&mut write, document, headers)?
-        }
-        SourceDocument::SyndicationUnchanged { headers } => {
-            if work_items::read_syndication_unchanged(
-                write.connection,
-                (&write.attempt.work_item, write.attempt.lease_epoch),
-                write.changed,
-            )? {
-                let row = upsert_source_revisit(&mut write, |item, plan| {
-                    schedule_syndication_revisit(item, plan, None, headers, None)
-                })?;
-                (Some(Vec::new()), row, Vec::new(), false, None)
-            } else {
-                (None, None, Vec::new(), false, None)
+        SourceDocument::Syndication(feed) => {
+            let document = feed.document.as_ref();
+            let read =
+                work_items::read_syndication(write.connection, ctx, document, write.changed)?;
+            if let (Some((_, outcome)), Some(plan)) = (&read, write.options.revisit) {
+                discovered_hub = feed_hub(&plan, feed);
+                if let Some(document) = document
+                    && !plan.let_finish
+                {
+                    brought_forward =
+                        apply_syndication_update_claims(write.connection, document, &plan)?;
+                }
+                revisit = Some(schedule_syndication_revisit(
+                    write.connection,
+                    work_item,
+                    plan,
+                    feed,
+                    *outcome,
+                )?);
             }
+            read.map(|(added, _)| added)
         }
     };
-    Ok(Ended::SitemapRead {
-        added: read
+    if let Some(row) = &revisit {
+        revisit::upsert(write.connection, row)?;
+    }
+    Ok(Ended::SourceRead {
+        added: added
             .map(|added| work_items::leasable_added(write.connection, &added))
             .transpose()?,
-        revisit: source_revisit,
+        revisit: revisit.map(Box::new),
         brought_forward,
         forgotten_work_items,
         lastmod_generated,
@@ -560,59 +567,14 @@ fn write_source(mut write: SourceWrite<'_>, document: &SourceDocument) -> rusqli
     })
 }
 
-type SourceWriteParts = (
-    Option<Vec<work_items::KeyedAdd>>,
-    Option<Box<RevisitRow>>,
-    Vec<RevisitRow>,
-    bool,
-    Option<goodfetch_frontier::Url>,
-);
-
-fn write_syndication_source(
-    write: &mut SourceWrite<'_>,
-    document: &goodfetch_frontier::syndication::FeedDocument,
-    headers: &goodfetch_fetch_tier::SourceHeaders,
-) -> rusqlite::Result<SourceWriteParts> {
-    let read = work_items::read_syndication(
-        write.connection,
-        work_items::SourceReadContext {
-            invariants: write.invariants,
-            policy: write.egress,
-            attempt: AttemptKey::new(write.attempt.work_item.as_str(), write.attempt.lease_epoch),
-            options: write.options.sitemap,
-            keys: write.keys,
-            work: write.work,
-        },
-        document,
-        write.changed,
-    )?;
-    match read {
-        Some((added, outcome)) => {
-            let discovered_hub = write
-                .options
-                .revisit
-                .as_ref()
-                .and_then(|plan| goodfetch_frontier::Url::parse(&plan.url).ok())
-                .and_then(|base| {
-                    goodfetch_frontier::syndication::discover_hub(
-                        &headers.link,
-                        document.hub.as_deref(),
-                        &base,
-                    )
-                });
-            let brought = match write.options.revisit.as_ref() {
-                Some(plan) if !plan.let_finish => {
-                    apply_syndication_update_claims(write.connection, document, plan)?
-                }
-                _ => Vec::new(),
-            };
-            let row = upsert_source_revisit(write, |item, plan| {
-                schedule_syndication_revisit(item, plan, Some(document), headers, Some(outcome))
-            })?;
-            Ok((Some(added), row, brought, false, discovered_hub))
-        }
-        None => Ok((None, None, Vec::new(), false, None)),
-    }
+fn feed_hub(plan: &SourceRevisitPlan, feed: &FeedRead) -> Option<goodfetch_frontier::Url> {
+    let base = goodfetch_frontier::Url::parse(&plan.url).ok()?;
+    let fallback = match (&feed.document, &plan.subscription) {
+        (Some(doc), _) => doc.hub.as_deref(),
+        (None, Some(FeedSubscription::Pending { hub })) => Some(hub.as_str()),
+        _ => None,
+    };
+    syndication::discover_hub(&feed.headers.link, fallback, &base)
 }
 
 /// Evaluates `<lastmod>` and `<news:publication_date>` claims on already-visited
@@ -711,7 +673,7 @@ fn apply_sitemap_lastmod_claims(
 /// false claims per host (ADR 0139, spec #1836).
 fn apply_syndication_update_claims(
     connection: &Connection,
-    document: &goodfetch_frontier::syndication::FeedDocument,
+    document: &syndication::FeedDocument,
     plan: &SourceRevisitPlan,
 ) -> rusqlite::Result<Vec<RevisitRow>> {
     let Some(lastmod_cfg) = plan.lastmod.as_deref() else {
@@ -773,11 +735,11 @@ fn apply_syndication_update_claims(
 )]
 fn syndication_site_hints(
     plan: &SourceRevisitPlan,
-    document: Option<&goodfetch_frontier::syndication::FeedDocument>,
-    headers: &goodfetch_fetch_tier::SourceHeaders,
-    outcome: Option<goodfetch_frontier::syndication::ReadOutcome>,
+    feed: &FeedRead,
+    outcome: syndication::ReadOutcome,
     has_validators: bool,
 ) -> revisit::SiteHints {
+    let headers = &feed.headers;
     let mut hints = revisit::SiteHints::from_headers(
         headers.cache_control.as_deref(),
         headers.expires.as_deref(),
@@ -786,8 +748,9 @@ fn syndication_site_hints(
         plan.site_hints,
         plan.now_ms,
     );
-    if let Some(doc) = document
-        && let Some(feed_floor_ms) = doc.floor_duration_ms(plan.use_ttl, plan.use_sy_update_period)
+    if let Some(feed_floor_ms) = outcome
+        .hints
+        .floor_duration_ms(plan.use_ttl, plan.use_sy_update_period)
     {
         let feed_floor_at = plan.now_ms.saturating_add(feed_floor_ms);
         hints.floor_at_ms = Some(
@@ -797,11 +760,11 @@ fn syndication_site_hints(
         );
     }
     hints.has_validators = has_validators;
-    hints.entries_per_week = document.and_then(|doc| {
+    hints.entries_per_week = feed.document.as_ref().and_then(|doc| {
         if let Some(count) = doc.entries_in_last_week(plan.now_ms) {
             return Some(count as f64);
         }
-        let added = outcome.map_or(0, |o| o.added);
+        let added = outcome.added;
         let prev_fetched = plan.previous.as_ref().and_then(|r| r.last_fetched_at)?;
         let elapsed = plan.now_ms.saturating_sub(prev_fetched);
         (added > 0 && elapsed > 0)
@@ -810,47 +773,35 @@ fn syndication_site_hints(
     hints
 }
 
-fn upsert_source_revisit(
-    write: &mut SourceWrite<'_>,
-    build: impl FnOnce(&str, SourceRevisitPlan) -> RevisitRow,
-) -> rusqlite::Result<Option<Box<RevisitRow>>> {
-    let Some(plan) = write.options.revisit.take() else {
-        return Ok(None);
-    };
-    let row = build(&write.attempt.work_item, plan);
-    revisit::upsert(write.connection, &row)?;
-    Ok(Some(Box::new(row)))
-}
-
 /// Computes the next standing-source [`RevisitRow`] for a syndication feed read
 /// (or 304 Not Modified) in a Continuous crawl under `crawl.syndication.revisit`
 /// (`entry_rate` by default) with HTTP caching headers, `<ttl>`, and
 /// `sy:updatePeriod` as floors (ADR 0139).
 fn schedule_syndication_revisit(
+    connection: &Connection,
     work_item: &str,
     plan: SourceRevisitPlan,
-    document: Option<&goodfetch_frontier::syndication::FeedDocument>,
-    headers: &goodfetch_fetch_tier::SourceHeaders,
-    outcome: Option<goodfetch_frontier::syndication::ReadOutcome>,
-) -> RevisitRow {
-    let previous = previous_revisit_state(plan.previous.as_ref());
-    let changed = outcome.is_some_and(|o| o.changed);
+    feed: &FeedRead,
+    outcome: syndication::ReadOutcome,
+) -> rusqlite::Result<RevisitRow> {
+    let mut previous = previous_revisit_state(plan.previous.as_ref());
+    previous.interval_ms = outcome.policy_interval_ms;
+    let changed = outcome.changed;
     let visit_result = visit_result_for(changed);
-    let is_304 = document.is_none();
-    let etag = headers.etag.clone().or_else(|| {
-        is_304
-            .then(|| plan.previous.as_ref().and_then(|r| r.etag.clone()))
-            .flatten()
-    });
-    let last_modified = headers.last_modified.clone().or_else(|| {
-        is_304
-            .then(|| plan.previous.as_ref().and_then(|r| r.last_modified.clone()))
-            .flatten()
-    });
+    let revalidated = plan.previous.as_ref().filter(|_| feed.document.is_none());
+    let etag = feed
+        .headers
+        .etag
+        .clone()
+        .or_else(|| revalidated?.etag.clone());
+    let last_modified = feed
+        .headers
+        .last_modified
+        .clone()
+        .or_else(|| revalidated?.last_modified.clone());
     let hints = syndication_site_hints(
         &plan,
-        document,
-        headers,
+        feed,
         outcome,
         etag.is_some() || last_modified.is_some(),
     );
@@ -864,18 +815,19 @@ fn schedule_syndication_revisit(
                 plan.now_ms,
             )
         })
-        .flatten()
-        .map(|mut s| {
-            if let Some(factor) = plan.websub_poll_factor.filter(|&f| f > 1) {
-                s.interval_ms = s.interval_ms.saturating_mul(factor);
-                s.next_visit_at = plan
-                    .now_ms
-                    .saturating_add(s.interval_ms)
-                    .max(s.next_visit_at);
-            }
-            s
-        });
-    source_revisit_row(
+        .flatten();
+    outcome.record_interval(connection, work_item, scheduled.map(|s| s.interval_ms))?;
+    let scheduled = scheduled.map(|mut s| {
+        if let Some(FeedSubscription::Verified { poll_factor }) = &plan.subscription {
+            s.interval_ms = s.interval_ms.saturating_mul(*poll_factor);
+            s.next_visit_at = plan
+                .now_ms
+                .saturating_add(s.interval_ms)
+                .max(s.next_visit_at);
+        }
+        s
+    });
+    Ok(source_revisit_row(
         work_item,
         plan,
         previous,
@@ -886,7 +838,7 @@ fn schedule_syndication_revisit(
             last_modified,
             floor_at_ms: hints.floor_at_ms,
         },
-    )
+    ))
 }
 
 /// Computes the next standing-source [`RevisitRow`] for a sitemap read in a

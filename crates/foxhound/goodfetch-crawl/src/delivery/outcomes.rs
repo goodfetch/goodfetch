@@ -248,7 +248,7 @@ pub(super) async fn queue_outcome(
             };
             let ending = file.source_read(
                 AttemptKey::new(work_item, lease_epoch),
-                *document,
+                document,
                 source_options.unwrap_or_default(),
             );
             return queued(
@@ -635,7 +635,7 @@ impl QueuedOutcome {
                     tracing::debug!(run_id = %run.identity().id(), work_item = %leased.crawl_request.id, "an attempt past its lease commits nothing");
                 }
             }
-            attempt_outcome::Ended::SitemapRead {
+            attempt_outcome::Ended::SourceRead {
                 added,
                 revisit,
                 brought_forward,
@@ -656,7 +656,7 @@ impl QueuedOutcome {
                     finished.lastmod_generated = lastmod_generated;
                     finished.discovered_hub = discovered_hub;
                 } else {
-                    tracing::debug!(run_id = %run.identity().id(), work_item = %leased.crawl_request.id, "a sitemap's fetch past its lease reads nothing");
+                    tracing::debug!(run_id = %run.identity().id(), work_item = %leased.crawl_request.id, "a source fetch past its lease reads nothing");
                 }
             }
         }

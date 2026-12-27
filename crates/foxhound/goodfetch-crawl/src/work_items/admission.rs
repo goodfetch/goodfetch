@@ -186,70 +186,60 @@ pub(crate) fn read_sitemap(
     Ok(Some((changed.adds(&mut positions), outcome)))
 }
 
-/// Reads `document`, what the syndication feed fetch in `ctx.attempt` gave,
-/// admitting its entries in one links batch within `ctx.invariants` and
-/// `ctx.policy` (ADR 0139, ADR 0140 F3), and ends the fetch with no outcome.
+/// A feed read with no document is a 304. It counts as a successful read
+/// without admitting entries. A new document admits its entries in one
+/// batch within `ctx.invariants` and `ctx.policy` (ADR 0139, ADR 0140 F3).
 pub(crate) fn read_syndication(
     connection: &Connection,
     ctx: SourceReadContext<'_>,
-    document: &syndication::FeedDocument,
+    document: Option<&syndication::FeedDocument>,
     changed: &mut Changed,
 ) -> rusqlite::Result<Option<(Vec<KeyedAdd>, syndication::ReadOutcome)>> {
     if !still_leased(connection, ctx.attempt)? {
         return Ok(None);
     }
     let id = ctx.attempt.work_item;
-    let mut positions = Positions::keying(connection, ctx.keys.clone())?;
-    let no_hints = SitemapHintPolicy::default();
-    let outcome = syndication::read(
-        connection,
-        ctx.invariants,
-        ctx.policy,
-        id,
-        syndication::ReadInput {
-            document,
-            options: ctx.options,
-        },
-        ctx.work,
-        |url, label| {
-            add(
-                connection,
-                &mut positions,
-                url,
-                from_sitemap(
-                    sitemap::Adding::Entry {
-                        label,
-                        changefreq: None,
-                        priority: None,
-                    },
-                    &no_hints,
-                ),
-            )
-        },
-    )?;
+    let (added, outcome) = if let Some(document) = document {
+        let mut positions = Positions::keying(connection, ctx.keys.clone())?;
+        let no_hints = SitemapHintPolicy::default();
+        let outcome = syndication::read(
+            connection,
+            ctx.invariants,
+            ctx.policy,
+            id,
+            syndication::ReadInput {
+                document,
+                options: ctx.options,
+            },
+            ctx.work,
+            |url, label| {
+                add(
+                    connection,
+                    &mut positions,
+                    url,
+                    from_sitemap(
+                        sitemap::Adding::Entry {
+                            label,
+                            changefreq: None,
+                            priority: None,
+                        },
+                        &no_hints,
+                    ),
+                )
+            },
+        )?;
+        (changed.adds(&mut positions), outcome)
+    } else {
+        (
+            Vec::new(),
+            syndication::record_unchanged_read(connection, id)?,
+        )
+    };
     connection
         .prepare_cached(ENDED)
         .and_then(|mut cached| cached.execute((SUCCEEDED, id)))?;
     changed.record_fetch_ended();
-    Ok(Some((changed.adds(&mut positions), outcome)))
-}
-
-/// Ends a standing syndication feed fetch whose conditional request answered
-/// `304 Not Modified`, incrementing its read count with no new entries.
-pub(crate) fn read_syndication_unchanged(
-    connection: &Connection,
-    (id, lease_epoch): (&str, u64),
-    changed: &mut Changed,
-) -> rusqlite::Result<bool> {
-    if !still_leased(connection, AttemptKey::new(id, lease_epoch))? {
-        return Ok(false);
-    }
-    syndication::record_unchanged_read(connection, id)?;
-    connection
-        .prepare_cached(ENDED)
-        .and_then(|mut cached| cached.execute((SUCCEEDED, id)))?;
-    changed.record_fetch_ended();
-    Ok(true)
+    Ok(Some((added, outcome)))
 }
 
 /// Admits RSS/Atom feeds discovered via `<link rel="alternate">` on a page in

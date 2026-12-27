@@ -39,16 +39,13 @@ use url::Url;
 
 use crate::admit::Candidate;
 use crate::invariants::Invariants;
+use crate::revisit::{ONE_WEEK_MS, i64_to_u64, u64_to_i64};
 use crate::sitemap::{
     MAX_BYTES, MAX_ENTRIES, ReadOptions, Refusal, SitemapDate, Unreadable, admit_source_entry,
     days_from_civil, decode_body, grouped, parse_w3c_datetime, reason_name,
 };
 use crate::staged::Admitting;
 use crate::url::parse as parse_url;
-
-/// One week in milliseconds, used for `sy:updatePeriod = weekly` and 7-day
-/// entry rate windows (ADR 0139).
-const ONE_WEEK_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 
 /// The crawl's syndication sources, each the fetch of one work item, with the
 /// rules of the seed it came from, its read and failure counts, its entries'
@@ -61,7 +58,10 @@ pub const TABLES: RunStateTables = RunStateTables {
             url TEXT NOT NULL UNIQUE,
             rules TEXT NOT NULL,
             reads INTEGER NOT NULL,
-            failures INTEGER NOT NULL
+            failures INTEGER NOT NULL,
+            ttl_ms INTEGER,
+            update_period_ms INTEGER,
+            policy_interval_ms INTEGER
         ) STRICT",
         "CREATE TABLE IF NOT EXISTS syndication_entries (
             work_item TEXT NOT NULL,
@@ -82,15 +82,27 @@ pub const TABLES: RunStateTables = RunStateTables {
 /// The count of a feed's entries that were added, beside the refusal reasons.
 const ADDED: &str = "added";
 
-/// The statements [`read`] runs, which [`crate::admission_statements`] has the
-/// Run prepare as it starts, so a feed read prepares no statement on its path
-/// (ADR 0140, F3).
-pub(crate) const READ: [&str; 4] = [
-    "SELECT url, rules FROM syndication_sources WHERE work_item = ?1",
-    "UPDATE syndication_sources SET reads = reads + 1 WHERE work_item = ?1",
-    "DELETE FROM syndication_failures WHERE work_item = ?1",
+const SOURCE: &str = "SELECT url, rules FROM syndication_sources WHERE work_item = ?1";
+const RECORD_READ: &str = "UPDATE syndication_sources SET reads = reads + 1,
+        ttl_ms = CASE WHEN ?2 THEN ?3 ELSE ttl_ms END,
+        update_period_ms = CASE WHEN ?2 THEN ?4 ELSE update_period_ms END
+     WHERE work_item = ?1
+     RETURNING ttl_ms, update_period_ms, policy_interval_ms";
+const CLEAR_FAILURE: &str = "DELETE FROM syndication_failures WHERE work_item = ?1";
+const COUNT_ENTRIES: &str =
     "INSERT INTO syndication_entries (work_item, reason, count) VALUES (?1, ?2, ?3)
-     ON CONFLICT DO UPDATE SET count = count + excluded.count",
+     ON CONFLICT DO UPDATE SET count = count + excluded.count";
+const RECORD_INTERVAL: &str =
+    "UPDATE syndication_sources SET policy_interval_ms = ?2 WHERE work_item = ?1";
+
+/// Prepared by [`crate::admission_statements`] before a feed enters the hot path
+/// (ADR 0140, F3).
+pub(crate) const READ: [&str; 5] = [
+    SOURCE,
+    RECORD_READ,
+    CLEAR_FAILURE,
+    COUNT_ENTRIES,
+    RECORD_INTERVAL,
 ];
 
 /// One entry in a syndication feed (ADR 0139).
@@ -173,27 +185,39 @@ pub struct FeedDocument {
     pub hub: Option<String>,
 }
 
-impl FeedDocument {
-    /// Computes the feed-level revisit floor duration in milliseconds from
-    /// `<ttl>` and `<sy:updatePeriod>` / `<sy:updateFrequency>`, gated by the
-    /// `revisit.site_hints.ttl` and `revisit.site_hints.sy_update_period`
-    /// switches (ADR 0139).
+/// Polling floors carried by a feed document. A 304 retains the durations,
+/// independently of the HTTP response's absolute deadlines and of the
+/// switches the operator enables for a particular visit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RefreshHints {
+    ttl_ms: Option<u64>,
+    update_period_ms: Option<u64>,
+}
+
+impl RefreshHints {
+    /// The longer of the enabled RSS and Syndication Module delays (ADR 0139).
     #[must_use]
-    pub fn floor_duration_ms(&self, use_ttl: bool, use_sy_update_period: bool) -> Option<u64> {
-        let mut floor: Option<u64> = None;
-        let mut raise = |candidate: Option<u64>| {
-            if let Some(ms) = candidate.filter(|&ms| ms > 0) {
-                floor = Some(floor.map_or(ms, |cur| cur.max(ms)));
-            }
-        };
-        if use_ttl && let Some(mins) = self.ttl_minutes {
-            raise(Some(mins.saturating_mul(60_000)));
+    pub fn floor_duration_ms(self, use_ttl: bool, use_sy_update_period: bool) -> Option<u64> {
+        self.ttl_ms
+            .filter(|_| use_ttl)
+            .max(self.update_period_ms.filter(|_| use_sy_update_period))
+    }
+}
+
+impl FeedDocument {
+    /// Document hints before the Run applies its site-hint settings.
+    #[must_use]
+    pub fn refresh_hints(&self) -> RefreshHints {
+        RefreshHints {
+            ttl_ms: self
+                .ttl_minutes
+                .filter(|&m| m > 0)
+                .map(|m| m.saturating_mul(60_000)),
+            update_period_ms: self.sy_update_period.map(|period| {
+                let frequency = u64::from(self.sy_update_frequency.unwrap_or(1).max(1));
+                (period.period_ms() / frequency).max(1)
+            }),
         }
-        if use_sy_update_period && let Some(period) = self.sy_update_period {
-            let freq = u64::from(self.sy_update_frequency.unwrap_or(1).max(1));
-            raise(Some((period.period_ms() / freq).max(1)));
-        }
-        floor
     }
 
     /// Counts entries whose date falls within the last 7 days relative to
@@ -226,6 +250,32 @@ pub struct ReadOutcome {
     pub changed: bool,
     /// Number of new entries added by this read.
     pub added: u64,
+    /// The current document's hints, including those retained across a 304.
+    pub hints: RefreshHints,
+    /// Last interval selected by policy, before applying a `WebSub` multiplier.
+    pub policy_interval_ms: Option<u64>,
+}
+
+impl ReadOutcome {
+    /// Remembers the unscaled interval for the next adaptive or entry-rate poll.
+    /// The effective interval stays in the Run's revisit row.
+    ///
+    /// # Errors
+    ///
+    /// Returns a SQLite error if the source cannot be updated.
+    pub fn record_interval(
+        &self,
+        connection: &Connection,
+        id: &str,
+        interval_ms: Option<u64>,
+    ) -> rusqlite::Result<()> {
+        if self.policy_interval_ms != interval_ms {
+            connection
+                .prepare_cached(RECORD_INTERVAL)?
+                .execute((id, interval_ms.map(u64_to_i64)))?;
+        }
+        Ok(())
+    }
 }
 
 /// The three syndication formats [`parse`] reads.
@@ -998,7 +1048,7 @@ pub fn read(
 ) -> rusqlite::Result<ReadOutcome> {
     let ReadInput { document, options } = input;
     let Some((url, given_rules)) = connection
-        .prepare_cached(READ[0])
+        .prepare_cached(SOURCE)
         .and_then(|mut cached| {
             cached.query_row([id], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -1054,33 +1104,52 @@ pub fn read(
         };
         *counts.entry(name).or_insert(0) += 1;
     }
-    connection
-        .prepare_cached(READ[1])
-        .and_then(|mut cached| cached.execute([id]))?;
-    connection
-        .prepare_cached(READ[2])
-        .and_then(|mut cached| cached.execute([id]))?;
-    let mut insert = connection.prepare_cached(READ[3])?;
+    let mut insert = connection.prepare_cached(COUNT_ENTRIES)?;
     for (reason, count) in counts {
-        insert.execute((id, reason, i64::try_from(count).unwrap_or(i64::MAX)))?;
+        insert.execute((id, reason, u64_to_i64(count)))?;
     }
-    Ok(ReadOutcome { changed, added })
+    Ok(ReadOutcome {
+        changed,
+        added,
+        ..finish_read(connection, id, Some(document.refresh_hints()))?
+    })
 }
 
-/// Records an unchanged (304 Not Modified) read of a syndication source,
-/// incrementing its read count and clearing any previous failure.
+/// Records a 304 without admitting entries or clearing the document hints.
 ///
 /// # Errors
 ///
 /// When the run file cannot be read or written.
-pub fn record_unchanged_read(connection: &Connection, id: &str) -> rusqlite::Result<()> {
-    connection
-        .prepare_cached(READ[1])
-        .and_then(|mut cached| cached.execute([id]))?;
-    connection
-        .prepare_cached(READ[2])
-        .and_then(|mut cached| cached.execute([id]))?;
-    Ok(())
+pub fn record_unchanged_read(connection: &Connection, id: &str) -> rusqlite::Result<ReadOutcome> {
+    finish_read(connection, id, None)
+}
+
+fn finish_read(
+    connection: &Connection,
+    id: &str,
+    replacement: Option<RefreshHints>,
+) -> rusqlite::Result<ReadOutcome> {
+    let hints = replacement.unwrap_or_default();
+    let outcome = connection.prepare_cached(RECORD_READ)?.query_row(
+        (
+            id,
+            replacement.is_some(),
+            hints.ttl_ms.map(u64_to_i64),
+            hints.update_period_ms.map(u64_to_i64),
+        ),
+        |row| {
+            Ok(ReadOutcome {
+                hints: RefreshHints {
+                    ttl_ms: row.get::<_, Option<i64>>(0)?.map(i64_to_u64),
+                    update_period_ms: row.get::<_, Option<i64>>(1)?.map(i64_to_u64),
+                },
+                policy_interval_ms: row.get::<_, Option<i64>>(2)?.map(i64_to_u64),
+                ..ReadOutcome::default()
+            })
+        },
+    )?;
+    connection.prepare_cached(CLEAR_FAILURE)?.execute([id])?;
+    Ok(outcome)
 }
 
 /// Records how a syndication source's fetch ended when it could not be read,

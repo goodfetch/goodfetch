@@ -157,8 +157,8 @@ pub(super) fn source_read_options(
             run_policy: read.run_revisit_policy,
             run_hint: cfg.lastmod_hint,
         })),
-        websub_poll_factor: websub
-            .and_then(|ws| ws.poll_factor_for(&attempt.leased.crawl_request.url, now_ms)),
+        subscription: websub
+            .and_then(|ws| ws.subscription_for(&attempt.leased.crawl_request.url, now_ms)),
     });
     Some(attempt_outcome::SourceReadOptions {
         sitemap,

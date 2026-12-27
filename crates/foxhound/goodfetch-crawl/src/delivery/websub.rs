@@ -142,15 +142,30 @@ impl WebSubManager {
         }
     }
 
-    /// Returns the `poll_factor` to apply to `topic`'s next revisit interval
-    /// when `topic` has a verified, unexpired `WebSub` subscription; `None`
-    /// otherwise.
-    #[must_use]
-    pub(crate) fn poll_factor_for(&self, topic: &str, now_ms: u64) -> Option<u64> {
-        self.subscriptions
-            .get(topic)
-            .filter(|sub| sub.verified && sub.lease_expires_at_ms.is_some_and(|exp| now_ms < exp))
-            .map(|_| self.poll_factor)
+    /// Keep a hub available for retries until the subscription is verified.
+    /// Only a live lease slows the next scheduled poll (ADR 0139).
+    pub(super) fn subscription_for(
+        &self,
+        topic: &str,
+        now_ms: u64,
+    ) -> Option<crate::attempt_outcome::FeedSubscription> {
+        use crate::attempt_outcome::FeedSubscription;
+        let sub = self.subscriptions.get(topic)?;
+        Some(
+            if sub.verified
+                && sub
+                    .lease_expires_at_ms
+                    .is_some_and(|expiry| now_ms < expiry)
+            {
+                FeedSubscription::Verified {
+                    poll_factor: self.poll_factor,
+                }
+            } else {
+                FeedSubscription::Pending {
+                    hub: sub.hub.clone(),
+                }
+            },
+        )
     }
 
     /// Handles a discovered `WebSub` `hub` for a syndication source (`work_item`,

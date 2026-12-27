@@ -10,7 +10,7 @@ use goodfetch_protocol::foxhound::crawl::RESPONSE_NOT_OK;
 use serde_json::{Map, Value};
 
 use super::{Answer, AttemptFailure, On, address_check, failed, fetch_failed};
-use crate::attempt_outcome::SourceDocument;
+use crate::attempt_outcome::{FeedRead, SourceDocument};
 
 impl On<'_> {
     /// A source runs no before-request Hook. Even when ordinary requests
@@ -65,10 +65,15 @@ impl On<'_> {
                         sitemap::read_file(url.as_str(), &body, limits).map(SourceDocument::Sitemap)
                     }
                     SourceKind::Syndication => syndication::read_file(url.as_str(), &body, limits)
-                        .map(|document| SourceDocument::Syndication { document, headers }),
+                        .map(|document| {
+                            SourceDocument::Syndication(Box::new(FeedRead {
+                                document: Some(document),
+                                headers,
+                            }))
+                        }),
                 };
                 match document {
-                    Ok(document) => Answer::SourceRead(Box::new(document)),
+                    Ok(document) => Answer::SourceRead(document),
                     Err(sitemap::Refusal::Unreadable(why)) => {
                         unreadable(kind, url.as_str(), &why.0)
                     }
@@ -77,7 +82,10 @@ impl On<'_> {
             }
             Ok(SourceFetched::NotModified { headers }) => {
                 let _body_guard = hand_over.attempt_bytes.body_fetched(0);
-                Answer::SourceRead(Box::new(SourceDocument::SyndicationUnchanged { headers }))
+                Answer::SourceRead(SourceDocument::Syndication(Box::new(FeedRead {
+                    document: None,
+                    headers,
+                })))
             }
             Err(failure) => fetch_failed(&failure),
         }
@@ -102,8 +110,8 @@ fn robots_sitemaps(copy: Option<&Fetched>) -> Answer {
         Some(Fetched::NotRecorded(missing)) => return failed(&missing.to_call_error()),
         Some(Fetched::NotFound(_) | Fetched::Unavailable(_)) | None => Vec::new(),
     };
-    Answer::SourceRead(Box::new(SourceDocument::Sitemap(
-        sitemap::Document::Sitemaps(entries),
+    Answer::SourceRead(SourceDocument::Sitemap(sitemap::Document::Sitemaps(
+        entries,
     )))
 }
 

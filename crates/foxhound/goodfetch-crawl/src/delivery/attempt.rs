@@ -217,7 +217,7 @@ pub(super) enum Answer {
     HopsRobotsTxtUnreachable(String),
     /// A sitemap or syndication feed's fetch read its entries (ADRs 0093 and
     /// 0139): no handler ran.
-    SourceRead(Box<crate::attempt_outcome::SourceDocument>),
+    SourceRead(crate::attempt_outcome::SourceDocument),
     /// A Continuous crawl revisit found the page unchanged (304 or matching
     /// Page signature) under `revisit.on_unchanged: skip`: no handler ran and
     /// no Record was pushed (ADR 0139).

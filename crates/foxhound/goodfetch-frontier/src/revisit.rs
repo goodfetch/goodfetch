@@ -851,11 +851,11 @@ fn decode_due(row: &rusqlite::Row<'_>) -> rusqlite::Result<DueEntry> {
     })
 }
 
-fn u64_to_i64(value: u64) -> i64 {
+pub(crate) fn u64_to_i64(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
-fn i64_to_u64(value: i64) -> u64 {
+pub(crate) fn i64_to_u64(value: i64) -> u64 {
     u64::try_from(value).unwrap_or(0)
 }
 

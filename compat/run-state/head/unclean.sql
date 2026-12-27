@@ -535,7 +535,10 @@ CREATE TABLE syndication_sources (
             url TEXT NOT NULL UNIQUE,
             rules TEXT NOT NULL,
             reads INTEGER NOT NULL,
-            failures INTEGER NOT NULL
+            failures INTEGER NOT NULL,
+            ttl_ms INTEGER,
+            update_period_ms INTEGER,
+            policy_interval_ms INTEGER
         ) STRICT;
 CREATE TABLE tags (position INTEGER NOT NULL PRIMARY KEY, tag TEXT NOT NULL) STRICT;
 CREATE TABLE tier_choices (

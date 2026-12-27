@@ -94,7 +94,7 @@ permit = []
 race = ["hook_call"]
 record_stage = ["hook_call"]
 site_preferences = []
-sitemap_fetch = []
+source_fetch = []
 
 [submodules.run_state]
 admission = []

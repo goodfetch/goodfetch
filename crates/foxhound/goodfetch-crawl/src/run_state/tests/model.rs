@@ -1666,7 +1666,7 @@ impl Subject {
             Ended::Unsuccessful { ended, again, .. } => {
                 (ended, if ended { again } else { Again::Not })
             }
-            Ended::SitemapRead { .. } => panic!("the model reads no sitemap"),
+            Ended::SourceRead { .. } => panic!("the model reads no sitemap or feed"),
         };
         if !settled {
             crawl.state.settled(leased, again, written.commits);

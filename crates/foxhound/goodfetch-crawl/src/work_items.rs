@@ -61,7 +61,7 @@ mod validation;
 pub(crate) use admission::{
     Adding, Decided, KeyedLink, Positions, SitemapHintPolicy, SourceReadContext, TrapJudgement,
     admit, admit_discovered_feeds, admit_keyed, admit_seeds, admit_with_proof, read_sitemap,
-    read_syndication, read_syndication_unchanged,
+    read_syndication,
 };
 pub(crate) use handoff::{
     InstalledHandoff, distinct_domains, export_domains, install_domain_handoff,

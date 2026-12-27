@@ -601,12 +601,7 @@ pub(crate) fn leasable(
     ids: &[String],
     work: &CountedWork,
 ) -> rusqlite::Result<Vec<Leased>> {
-    let mut statement = connection.prepare_cached(LEASABLE_SQL)?;
-    leased_rows(
-        connection,
-        &mut statement,
-        ids.iter().map(|id| (id.as_str(), LeaseUrl::Parse(work))),
-    )
+    pending_leases(connection, ids, work, false)
 }
 
 /// A pending retry on a reopened or spilled Run has already uncounted
@@ -618,14 +613,42 @@ pub(crate) fn pending_leases(
     work: &CountedWork,
     continuous: bool,
 ) -> rusqlite::Result<Vec<Leased>> {
-    let mut items = leasable(connection, ids, work)?;
-    if continuous && items.iter().any(|item| item.attempt > 1) {
-        let mut previous = revisit::previous_visits(connection)?;
-        for item in items.iter_mut().filter(|item| item.attempt > 1) {
-            item.revisit_row = previous(&item.crawl_request.id)?;
+    let mut items = Vec::with_capacity(ids.len());
+    load_pending_leases(connection, ids, work, continuous, |item| {
+        items.push(item);
+        true
+    })?;
+    Ok(items)
+}
+
+/// Read in ID order until `keep` declines a lease. Opening a Run can
+/// then spill without decoding any more bodies, Payloads or prior visits.
+pub(crate) fn load_pending_leases(
+    connection: &Connection,
+    ids: &[String],
+    work: &CountedWork,
+    continuous: bool,
+    mut keep: impl FnMut(Leased) -> bool,
+) -> rusqlite::Result<bool> {
+    let mut statement = connection.prepare_cached(LEASABLE_SQL)?;
+    let mut previous = None;
+    for id in ids {
+        let Some(mut item) = leased_row(connection, &mut statement, id, LeaseUrl::Parse(work))?
+        else {
+            continue;
+        };
+        if continuous && item.attempt > 1 {
+            let lookup = match &mut previous {
+                Some(lookup) => lookup,
+                None => previous.insert(revisit::previous_visits(connection)?),
+            };
+            item.revisit_row = lookup(id)?;
+        }
+        if !keep(item) {
+            return Ok(false);
         }
     }
-    Ok(items)
+    Ok(true)
 }
 
 /// Each of `added`, the work items a write just added, keyed, in order, as
@@ -872,6 +895,21 @@ fn enrich_leased(connection: &Connection, leased: &mut Leased) -> rusqlite::Resu
     Ok(())
 }
 
+fn leased_row(
+    connection: &Connection,
+    statement: &mut rusqlite::CachedStatement<'_>,
+    id: &str,
+    url: LeaseUrl<'_>,
+) -> rusqlite::Result<Option<Leased>> {
+    let mut item = statement
+        .query_row([id], |row| parse_leased_row(row, url))
+        .optional()?;
+    if let Some(row) = &mut item {
+        enrich_leased(connection, row)?;
+    }
+    Ok(item)
+}
+
 fn leased_rows<'a>(
     connection: &Connection,
     statement: &mut rusqlite::CachedStatement<'_>,
@@ -879,11 +917,7 @@ fn leased_rows<'a>(
 ) -> rusqlite::Result<Vec<Leased>> {
     let mut leased = Vec::with_capacity(items.len());
     for (id, url) in items {
-        if let Some(mut row) = statement
-            .query_row([id], |row| parse_leased_row(row, url))
-            .optional()?
-        {
-            enrich_leased(connection, &mut row)?;
+        if let Some(row) = leased_row(connection, statement, id, url)? {
             leased.push(row);
         }
     }

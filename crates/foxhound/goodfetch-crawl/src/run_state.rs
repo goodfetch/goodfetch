@@ -62,6 +62,7 @@ use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::session_pool::ServingSession;
 use goodfetch_protocol::governor::WorkKind;
 use goodfetch_protocol::page::SessionId;
+use goodfetch_protocol::page::request::SecretHeader;
 use goodfetch_session_pool::{
     Changes, Effect, PoolKey, PoolNotices, PoolSettings, SendsFrom, SessionPool, SettleOutcome,
     Wanted,
@@ -450,13 +451,61 @@ impl Drop for ResidentBytes {
     }
 }
 
-/// Text retained by the lease itself. Each collection accounts for its
-/// own index keys separately.
-fn lease_text_bytes(leased: &Leased) -> usize {
+/// Estimated storage for a B-tree of sets or maps, excluding the heap
+/// data owned by each entry. A leaf has room for eleven entries. After
+/// splitting, each node below the root holds at least five entries,
+/// plus the separator its parent holds between adjacent nodes.
+const fn tree_bytes<Entry>(len: usize) -> usize {
+    let leaf = (size_of::<usize>() + 2 * size_of::<u16>() + 11 * size_of::<Entry>())
+        .next_multiple_of(align_of::<Entry>());
+    match len {
+        0 => 0,
+        1..=11 => leaf,
+        _ => {
+            let leaves = len.div_ceil(6);
+            let inner = leaf + 12 * size_of::<usize>();
+            leaves * leaf + leaves.div_ceil(5) * inner
+        }
+    }
+}
+
+/// A parsed URL owns its serialization separately from the request URL.
+/// The pending cache and its open batch share this allocation.
+fn parsed_url_bytes(leased: &Leased) -> usize {
+    leased.url.as_ref().map_or(0, |url| {
+        size_of_val(url.as_url()) + url.as_str().len() + 2 * size_of::<usize>()
+    })
+}
+
+/// Heap data retained by a lease. Its collection pays for the inline
+/// fields and any index keys separately.
+fn lease_heap_bytes(leased: &Leased) -> usize {
     let request = &leased.crawl_request;
     request.id.len()
         + leased.waiting.id.len()
         + request.url.len()
+        + parsed_url_bytes(leased)
+        + tree_bytes::<(String, String)>(request.headers.len())
+        + request
+            .headers
+            .iter()
+            .map(|(name, value)| name.len() + value.len())
+            .sum::<usize>()
+        + tree_bytes::<(String, SecretHeader)>(leased.secret_headers.len())
+        + leased
+            .secret_headers
+            .iter()
+            .map(|(name, header)| {
+                name.len()
+                    + header.placeholder().len()
+                    + match header {
+                        SecretHeader::Value { prefix, .. } => {
+                            prefix.as_ref().map_or(0, String::len)
+                        }
+                        SecretHeader::Basic { username, .. } => username.len(),
+                    }
+            })
+            .sum::<usize>()
         + request.label.len()
         + request.method.as_str().len()
         + leased.waiting.key.len()
@@ -481,17 +530,22 @@ fn revisit_text_bytes(row: &RevisitRow) -> usize {
         + row.last_tier.as_ref().map_or(0, String::len)
 }
 
+/// The parent lease, array or object already includes each inline Value.
 fn value_bytes(value: &Value) -> usize {
-    size_of::<Value>()
-        + match value {
-            Value::String(text) => text.len(),
-            Value::Array(items) => items.iter().map(value_bytes).sum(),
-            Value::Object(fields) => fields
-                .iter()
-                .map(|(name, value)| size_of::<String>() + name.len() + value_bytes(value))
-                .sum(),
-            Value::Null | Value::Bool(_) | Value::Number(_) => 0,
+    match value {
+        Value::String(text) => text.len(),
+        Value::Array(items) => {
+            items.capacity() * size_of::<Value>() + items.iter().map(value_bytes).sum::<usize>()
         }
+        Value::Object(fields) => {
+            tree_bytes::<(String, Value)>(fields.len())
+                + fields
+                    .iter()
+                    .map(|(name, value)| name.len() + value_bytes(value))
+                    .sum::<usize>()
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
+    }
 }
 
 /// The crawl's Run state, which its delivery loop owns.

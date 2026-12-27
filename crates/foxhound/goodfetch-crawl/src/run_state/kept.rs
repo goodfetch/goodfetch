@@ -14,7 +14,7 @@ use goodfetch_engine::admission::Waiting;
 use goodfetch_frontier::{LANE_SOURCE, Place, SharedBudget, hash_table_bytes};
 use rusqlite::Connection;
 
-use super::{ResidentBytes, lease_text_bytes};
+use super::{ResidentBytes, lease_heap_bytes, parsed_url_bytes, tree_bytes};
 use crate::work_items::{self, Again, Leased};
 
 /// A work item, as its lease reads what the crawl kept of it.
@@ -162,7 +162,7 @@ impl Kept {
         let id = leased.crawl_request.id.clone();
         let next = leased.after(again);
         if let Some(next) = &next {
-            self.keep_whole(|whole| whole.insert(next, beside()));
+            self.keep_whole(|whole| whole.insert(next.clone(), beside()));
         }
         if committed >= self.seen_commits {
             let known = match next {
@@ -187,7 +187,7 @@ impl Kept {
         beside: impl FnOnce() -> u64,
     ) -> Waiting {
         self.advance_seen(committed);
-        self.keep_whole(|whole| whole.insert(&leased, beside()));
+        self.keep_whole(|whole| whole.insert(leased.clone(), beside()));
         let waiting = leased.waiting.clone();
         if committed >= self.seen_commits {
             self.known.insert(
@@ -240,7 +240,15 @@ impl Kept {
             .map(|(id, known)| {
                 id.len()
                     + match known {
-                        Known::Pending(leased, _) => size_of::<Leased>() + lease_text_bytes(leased),
+                        Known::Pending(leased, _) => {
+                            // Only the parsed URL is shared with the complete cache.
+                            let shared = if self.whole.is_some() {
+                                parsed_url_bytes(leased)
+                            } else {
+                                0
+                            };
+                            size_of::<Leased>() + lease_heap_bytes(leased) - shared
+                        }
                         Known::InFlight | Known::Gone(_) => 0,
                     }
             })
@@ -298,39 +306,13 @@ fn place(waiting: &Waiting) -> Ranked {
 }
 
 /// The pending row and its queue position each own an ID.
-fn indexed_text_bytes(leased: &Leased) -> usize {
-    lease_text_bytes(leased) + leased.crawl_request.id.len() + leased.waiting.id.len()
+fn indexed_heap_bytes(leased: &Leased) -> usize {
+    lease_heap_bytes(leased) + leased.crawl_request.id.len() + leased.waiting.id.len()
 }
 
 /// The least memory holds of a pending work item: its row's slot and its
 /// place's in its queue.
 const ROW_BYTES: usize = size_of::<(String, Leased)>() + size_of::<Ranked>();
-
-/// The bytes a leaf of a queue's tree takes, as std's `BTreeSet` lays it
-/// out: its parent, its index in it and its length, and room for eleven
-/// places.
-const LEAF_BYTES: usize = (size_of::<usize>() + 2 * size_of::<u16>() + 11 * size_of::<Ranked>())
-    .next_multiple_of(align_of::<Ranked>());
-
-/// The bytes an inner node of a queue's tree takes: a leaf's, and room
-/// for twelve edges.
-const INNER_BYTES: usize = LEAF_BYTES + 12 * size_of::<usize>();
-
-/// The bytes the tree of a queue of `len` work items takes, at most. One
-/// leaf holds up to eleven places; past them, a node holds at least five,
-/// each beside the place its parent keeps between it and the next, as an
-/// insert splits it or a removal merges it: a leaf for each six places,
-/// and an inner node for each five leaves, the nodes above them counted.
-const fn tree(len: usize) -> usize {
-    match len {
-        0 => 0,
-        1..=11 => LEAF_BYTES,
-        _ => {
-            let leaves = len.div_ceil(6);
-            leaves * LEAF_BYTES + leaves.div_ceil(5) * INNER_BYTES
-        }
-    }
-}
 
 /// Every pending work item that is not leased, as its next lease takes it,
 /// each in its domain's queue, within the Run's memory budget, which it
@@ -343,7 +325,7 @@ pub(crate) struct Whole {
     queues: Queues,
     /// Only Continuous crawls need a separate prefix for sources.
     sources: Option<Queues>,
-    /// The bytes held past the maps' tables: the rows' text, and each
+    /// The bytes held past the maps' tables: the rows' heap data and each
     /// queue's key and tree.
     held: usize,
     resident: ResidentBytes,
@@ -382,12 +364,11 @@ impl Whole {
             held: 0,
             resident: ResidentBytes::new(budget),
         };
-        for leased in work_items::pending_leases(connection, &ids, work, continuous)? {
-            if !whole.insert(&leased, beside) {
-                return Ok(None);
-            }
-        }
-        Ok(whole.resident.fits(beside).then_some(whole))
+        let complete =
+            work_items::load_pending_leases(connection, &ids, work, continuous, |item| {
+                whole.insert(item, beside)
+            })?;
+        Ok((complete && whole.resident.fits(beside)).then_some(whole))
     }
 
     fn queues_for(&mut self, waiting: &Waiting) -> &mut Queues {
@@ -403,7 +384,7 @@ impl Whole {
     /// kept of it; answers whether they all still fit within the budget
     /// beside the Frontier's visits, which hold `beside` bytes, and
     /// whether it has a domain key.
-    fn insert(&mut self, leased: &Leased, beside: u64) -> bool {
+    fn insert(&mut self, leased: Leased, beside: u64) -> bool {
         let key = &leased.waiting.key;
         if key.is_empty() {
             return false;
@@ -415,12 +396,12 @@ impl Whole {
             .or_default();
         let len = queue.len();
         queue.insert(place(&leased.waiting));
-        self.held += indexed_text_bytes(leased) + tree(len + 1) - tree(len);
+        self.held +=
+            indexed_heap_bytes(&leased) + tree_bytes::<Ranked>(len + 1) - tree_bytes::<Ranked>(len);
         if len == 0 {
             self.held += key.len();
         }
-        self.rows
-            .insert(leased.crawl_request.id.clone(), leased.clone());
+        self.rows.insert(leased.crawl_request.id.clone(), leased);
         self.resident.set(self.bytes());
         self.resident.fits(beside)
     }
@@ -444,7 +425,7 @@ impl Whole {
         let Some(leased) = self.rows.remove(id) else {
             return;
         };
-        self.held -= indexed_text_bytes(&leased);
+        self.held -= indexed_heap_bytes(&leased);
         let key = &leased.waiting.key;
         let queues = self.queues_for(&leased.waiting);
         if let Some(queue) = queues.get_mut(key) {
@@ -454,7 +435,7 @@ impl Whole {
                 queues.remove(key);
                 self.held -= key.len();
             }
-            self.held -= tree(len) - tree(len - 1);
+            self.held -= tree_bytes::<Ranked>(len) - tree_bytes::<Ranked>(len - 1);
         }
         self.resident.set(self.bytes());
     }

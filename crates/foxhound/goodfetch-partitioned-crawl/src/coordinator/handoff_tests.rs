@@ -48,7 +48,7 @@ use super::forwarder::{ForwarderHandle, ForwarderStop};
 use super::handoff::{
     ListDomainsHandler, PartitionMembershipHook, RemoveMemberMapHandler, ResolveForwardOwnerHandler,
 };
-use super::{HOST_HANDLES_UNINITIALIZED, PreparedPartition, State};
+use super::{HostHandles, PreparedPartition, State};
 use crate::handoff::{
     ActivateDomainRequest, DomainMove, DrainDomainsRequest, DrainDomainsResponse,
     HandoffDomainRequest, HandoffDomainResponse, ListDomainsRequest, ListDomainsResponse,
@@ -5955,15 +5955,60 @@ async fn rollback_drained_domains_unfences_surviving_source_when_sqlite_write_fa
     .await;
 }
 
-/// Regression for MEDIUM #5 (Disprove #6b): `ListDomainsHandler` on a freshly
-/// restarted Worker whose `HostHandles` have not yet been hydrated MUST fail
-/// closed with `HOST_HANDLES_UNINITIALIZED` rather than silently returning
-/// `domains: []`.
+async fn assert_list_domains_attempts(error: &CallError, expected: &[&str]) {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let extension_calls = Arc::clone(&calls);
+    let rpc_calls = Arc::clone(&calls);
+    let failure = error.to_error_object();
+    let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
+        "lead",
+        move |method, _| {
+            extension_calls.lock().push(method.to_owned());
+            Err(CallError::from_wire(failure.clone()))
+        },
+        move |method, params| {
+            assert_eq!(params["run_id"], "crawl-uninit-p1");
+            rpc_calls.lock().push(method.to_owned());
+            Ok(Value::Null)
+        },
+    ));
+    let run_id = RunId::parse("crawl-uninit-p1").unwrap();
+    let result = super::call_member_extension_with_warm_retry(
+        &peer,
+        super::PeerExtensionTarget {
+            member: "worker",
+            peer_address: "worker:9671",
+            warm_run_id: &run_id,
+        },
+        PEER_LIST_DOMAINS,
+        json!({"crawl_id": "crawl-uninit", "run_id": run_id}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(result.to_error_object(), error.to_error_object());
+    assert_eq!(*calls.lock(), expected);
+}
+
+#[rstest::rstest]
+#[case::wrong_code(
+    ProtocolFailure::InvalidParams,
+    "host handles not initialized when listing domains for Partition `crawl-uninit-p1`"
+)]
+#[case::partial_marker(
+    ProtocolFailure::InternalError,
+    "host handles not initialized_by_worker"
+)]
 #[tokio::test]
-async fn list_domains_handler_fails_closed_before_host_handles_hydrated() {
-    let state = Arc::new(State::new(CrawlRuntime::default()));
-    let handler = ListDomainsHandler(Arc::clone(&state));
-    let err = handler
+async fn unrelated_domain_failures_do_not_warm_the_worker(
+    #[case] failure: ProtocolFailure,
+    #[case] message: &str,
+) {
+    assert_list_domains_attempts(&CallError::protocol(failure, message), &[PEER_LIST_DOMAINS])
+        .await;
+}
+
+async fn list_domains_failure(state: Arc<State>) -> CallError {
+    ListDomainsHandler(state)
         .handle(
             "lead".to_owned(),
             LeadEpoch::new(1),
@@ -5974,18 +6019,37 @@ async fn list_domains_handler_fails_closed_before_host_handles_hydrated() {
             .unwrap(),
         )
         .await
-        .expect_err("uninitialized worker must fail closed instead of returning empty domains");
-    let text = format!("{err:?}");
-    assert!(
-        text.contains(HOST_HANDLES_UNINITIALIZED),
-        "expected HOST_HANDLES_UNINITIALIZED marker in error, got: {text}"
-    );
+        .expect_err("a Worker that cannot read the Partition must not return empty domains")
 }
 
-/// Regression for MEDIUM #5 (Disprove #6b): `rebalance_crawl_for_added_member`
-/// MUST warm remote `HostHandles` via `run.progress` and retry
-/// `partition.list_domains` when a restarted Worker fails closed with
-/// `HOST_HANDLES_UNINITIALIZED`.
+#[tokio::test]
+async fn a_run_path_containing_the_warmup_marker_does_not_retry_a_failed_domain_read() {
+    let env = TestEnv::new();
+    let state = Arc::new(State::new(CrawlRuntime::default()));
+    state.set_run_folder(
+        RunId::parse("crawl-uninit-p1").unwrap(),
+        env.home().join("host handles not initialized"),
+    );
+    let error = list_domains_failure(state).await;
+    assert!(error.message().contains("host handles not initialized"));
+    assert_list_domains_attempts(&error, &[PEER_LIST_DOMAINS]).await;
+}
+
+#[tokio::test]
+async fn list_domains_handler_fails_closed_before_host_handles_hydrated() {
+    let err = list_domains_failure(Arc::new(State::new(CrawlRuntime::default()))).await;
+    assert_eq!(err.code(), ProtocolFailure::InternalError.name());
+    assert_eq!(
+        err.message(),
+        "host handles not initialized when listing domains for Partition `crawl-uninit-p1`"
+    );
+    assert_list_domains_attempts(
+        &err,
+        &[PEER_LIST_DOMAINS, RUN_PROGRESS_READ.name, PEER_LIST_DOMAINS],
+    )
+    .await;
+}
+
 fn running_progress_json(run_id: &str) -> Value {
     json!({
         "run_id": run_id,
@@ -7108,12 +7172,9 @@ async fn rebalance_for_added_member_warms_host_handles_and_retries_list_domains(
             *list_calls_ext.lock() += 1;
             if !*warmed_ext.lock() {
                 *saw_uninit_ext.lock() = true;
-                return Err(CallError::protocol(
-                    ProtocolFailure::InternalError,
-                    format!(
-                        "{HOST_HANDLES_UNINITIALIZED} when listing domains for Partition `m5-p0`"
-                    ),
-                ));
+                return Err(HostHandles::uninitialized(format_args!(
+                    " when listing domains for Partition `m5-p0`"
+                )));
             }
             Ok(serde_json::to_value(ListDomainsResponse {
                 domains: vec!["discovered.test".to_owned()],
@@ -7140,7 +7201,7 @@ async fn rebalance_for_added_member_warms_host_handles_and_retries_list_domains(
     assert_eq!(
         *warm_calls.lock(),
         1,
-        "rebalance_crawl_for_added_member must warm HostHandles after HOST_HANDLES_UNINITIALIZED"
+        "a restarted Worker must receive one warm-up call"
     );
     assert_eq!(
         *list_calls.lock(),

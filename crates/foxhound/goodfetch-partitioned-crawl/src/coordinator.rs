@@ -174,18 +174,6 @@ const MAX_HANDOFF_HISTORY_ENTRIES: usize = 16_384;
 /// Partition's run file so `run.records` returns the union across Partitions.
 const PEER_READ_RECORDS: &str = "partition.read_records";
 
-/// Error marker returned by peer-extension handlers (`partition.read_records`,
-/// `partition.handoff_domain`, `partition.drain_domains`,
-/// `partition.list_domains`) when a freshly restarted Worker Daemon has not yet
-/// populated its `HostHandles`, signaling callers to hydrate the member via a
-/// unary `run.progress` RPC and retry rather than silently dropping records or
-/// domains (#4504).
-const HOST_HANDLES_UNINITIALIZED: &str = "host handles not initialized";
-
-fn is_host_handles_uninitialized(error: &CallError) -> bool {
-    error.message().contains(HOST_HANDLES_UNINITIALIZED)
-}
-
 /// Target member and Run ID used when calling a peer extension that may need
 /// `HostHandles` warm-up on a freshly restarted Worker (#4504).
 #[derive(Clone, Copy)]
@@ -258,7 +246,7 @@ async fn call_member_extension_with_warm_retry(
         .await
     {
         Ok(raw) => Ok(raw),
-        Err(error) if is_host_handles_uninitialized(&error) => {
+        Err(error) if HostHandles::needs_warmup(&error) => {
             warm_member_host_handles(peer, target.member, target.peer_address, target.warm_run_id)
                 .await;
             peer.call_member_extension(
@@ -442,6 +430,29 @@ struct HostHandles {
 }
 
 impl HostHandles {
+    /// A restarted Worker's peer extensions signal that a unary
+    /// `run.progress` call can bind the handles before one retry (#4504).
+    /// Both local dispatch and the peer wire preserve this leading marker.
+    const UNINITIALIZED: &'static str = "host handles not initialized";
+
+    fn uninitialized(context: std::fmt::Arguments<'_>) -> CallError {
+        CallError::protocol(
+            ProtocolFailure::InternalError,
+            format!("{}{context}", Self::UNINITIALIZED),
+        )
+    }
+
+    fn needs_warmup(error: &CallError) -> bool {
+        // Unknown forwarded errors can also carry `internal_error`. Only
+        // protocol failures have no details, and a path can quote the marker.
+        error.code() == ProtocolFailure::InternalError.name()
+            && error.details().is_none()
+            && error
+                .message()
+                .strip_prefix(Self::UNINITIALIZED)
+                .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with([' ', ':']))
+    }
+
     fn peer(&self) -> Option<Arc<dyn GroupPeer>> {
         self.peer_weak.as_ref().and_then(Weak::upgrade)
     }
@@ -830,10 +841,7 @@ impl State {
 
     fn bound_store(&self) -> Result<UserStore, CallError> {
         self.host.lock().store.clone().ok_or_else(|| {
-            CallError::protocol(
-                ProtocolFailure::InternalError,
-                format!("{HOST_HANDLES_UNINITIALIZED}: Partitioned crawl store is not bound"),
-            )
+            HostHandles::uninitialized(format_args!(": Partitioned crawl store is not bound"))
         })
     }
 
@@ -1209,12 +1217,9 @@ impl State {
         }
         let Some(folder) = self.resolve_run_folder(run_id).await else {
             if self.per_major().is_none() {
-                return Err(CallError::protocol(
-                    ProtocolFailure::InternalError,
-                    format!(
-                        "{HOST_HANDLES_UNINITIALIZED} when listing domains for Partition `{run_id}`"
-                    ),
-                ));
+                return Err(HostHandles::uninitialized(format_args!(
+                    " when listing domains for Partition `{run_id}`"
+                )));
             }
             return Err(CallError::protocol(
                 ProtocolFailure::InternalError,

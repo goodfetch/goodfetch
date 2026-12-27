@@ -28,8 +28,8 @@ pub(super) use self::handlers::{
 };
 pub(super) use self::membership::{PartitionMembershipHook, resume_publications};
 use super::{
-    HOST_HANDLES_UNINITIALIZED, OutboundHandoffKey, OutboundHandoffPhase, PeerExtensionTarget,
-    State, call_member_extension_with_warm_retry,
+    HostHandles, OutboundHandoffKey, OutboundHandoffPhase, PeerExtensionTarget, State,
+    call_member_extension_with_warm_retry,
 };
 use crate::handoff::{
     ActivateDomainRequest, DomainMove, EndedSourceError, HandoffDomainRequest,
@@ -160,10 +160,7 @@ async fn publish_assignment(
         return Err(superseded());
     }
     let peer = peer.ok_or_else(|| {
-        CallError::protocol(
-            ProtocolFailure::InternalError,
-            format!("{HOST_HANDLES_UNINITIALIZED} when publishing assignment for `{crawl_id}`"),
-        )
+        HostHandles::uninitialized(format_args!(" when publishing assignment for `{crawl_id}`"))
     })?;
     let mut holds = BTreeMap::<String, Vec<String>>::new();
     let mut sources = BTreeMap::<String, BTreeMap<String, String>>::new();

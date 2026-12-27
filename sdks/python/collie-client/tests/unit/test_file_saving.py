@@ -819,12 +819,17 @@ async def test_omits_path_for_daemon_via_checkpoint_and_trace(
     await connection.close()
 
 
+def require_write_only_folder() -> None:
+    """The test needs a folder the caller can write but cannot open for reading."""
+    if RUNS_AS_ROOT or sys.platform == "win32":
+        pytest.skip("Simulating EACCES with chmod needs a non-root POSIX user")
+
+
 async def test_post_install_dir_open_eacces_reports_replaced_durability_uncertain(
     tmp_path: Path,
 ) -> None:
     """Post-install dir-open EACCES reports file_write_failed with replaced=True."""
-    if RUNS_AS_ROOT or sys.platform == "win32":
-        return
+    require_write_only_folder()
     write_only = tmp_path / "write-only"
     write_only.mkdir()
     target = write_only / "checkpoint.sqlite"
@@ -907,8 +912,7 @@ async def test_intervening_writer_untouched_after_post_install_sync_failure_and_
     tmp_path: Path,
 ) -> None:
     """Writer B's replacement is never rolled back or unlinked by Writer A."""
-    if RUNS_AS_ROOT or sys.platform == "win32":
-        return
+    require_write_only_folder()
     write_only = tmp_path / "intervening"
     write_only.mkdir()
     target = write_only / "data.bin"
@@ -1730,8 +1734,7 @@ async def test_plan_json_bytes_publication_leaves_intervening_writer_untouched(
     tmp_path: Path,
 ) -> None:
     """Common writer publishes Plan JSON bytes without disturbing later writers."""
-    if RUNS_AS_ROOT or sys.platform == "win32":
-        return
+    require_write_only_folder()
     write_only = tmp_path / "py-plan-dir"
     write_only.mkdir()
     plan_path = write_only / "site.plan.json"

@@ -98,7 +98,7 @@ async def test_switches_over_cross_linked_prior_output_preserving_external_targe
 ) -> None:
     """Replacing prior output leaves external symlink and hardlink targets untouched."""
     if sys.platform == "win32":
-        return
+        pytest.skip("Creating symlinks can require extra Windows privileges")
     outside = tmp_path / "outside"
     outside.mkdir()
     precious = outside / "precious.txt"
@@ -135,7 +135,7 @@ async def test_refuses_symlink_at_destination_before_switch_without_touching_tar
 ) -> None:
     """A symlink destination fails with `path_not_writable` before any write."""
     if sys.platform == "win32":
-        return
+        pytest.skip("Creating symlinks can require extra Windows privileges")
     real_dir = tmp_path / "real-dir"
     real_dir.mkdir()
     (real_dir / "index.html").write_text("real-content")
@@ -216,7 +216,7 @@ async def test_reports_nonretryable_file_write_failed_on_0o300_parent_eacces(
 ) -> None:
     """Post-switch `0o300` parent `EACCES` sets replaced=True, durability=uncertain."""
     if RUNS_AS_ROOT or sys.platform == "win32":
-        return
+        pytest.skip("Simulating EACCES with chmod needs a non-root POSIX user")
     write_only = tmp_path / "write-only"
     write_only.mkdir()
     target = write_only / "export"
@@ -259,5 +259,5 @@ async def test_reports_nonretryable_file_write_failed_on_0o300_parent_eacces(
 def test_accepts_dev_null_unsupported_sync_as_documented_control() -> None:
     """Documented control: `/dev/null` unsupported dir-sync `EINVAL` succeeds."""
     if sys.platform == "win32":
-        return
+        pytest.skip("This control needs /dev/null and POSIX directory sync")
     sync_folder(Path("/dev/null"))

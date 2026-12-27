@@ -1,4 +1,4 @@
-//! A standing feed can revalidate without sending its document again (ADR 0139).
+//! Revalidation of standing feeds and pages in a Continuous crawl (ADR 0139).
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -17,6 +17,117 @@ use super::{
 const FEED: &str = "https://revalidate.test/feed.xml";
 const RUN: &str = "conditional-feed";
 const MEMORY_HUB: &str = "https://name@hub.example/push";
+
+#[rstest::rstest]
+#[case::same_body_without_validators(200, None, None, None)]
+#[case::same_body_with_new_tag(200, Some("\"second\""), Some("\"second\""), None)]
+#[case::not_modified(304, None, Some("\"first\""), Some(MODIFIED))]
+#[case::not_modified_with_new_tag(304, Some("\"second\""), Some("\"second\""), Some(MODIFIED))]
+fn the_next_request_uses_validators_from_the_latest_representation(
+    #[case] status: u16,
+    #[case] tag: Option<&'static str>,
+    #[case] next_tag: Option<&str>,
+    #[case] next_date: Option<&str>,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let env = TestEnv::new();
+    let sent = AtomicUsize::new(0);
+    let site = Arc::new(ScriptedSite {
+        recorded: std::sync::Mutex::new(Vec::new()),
+        respond: Box::new(move |_| {
+            let mut headers = vec![("cache-control".into(), "no-store".into())];
+            let response = match sent.fetch_add(1, Ordering::Relaxed) {
+                0 => {
+                    headers.push(("etag".into(), "\"first\"".into()));
+                    headers.push(("last-modified".into(), MODIFIED.into()));
+                    200
+                }
+                1 => {
+                    if let Some(tag) = tag {
+                        headers.push(("etag".into(), tag.into()));
+                    }
+                    status
+                }
+                _ => 200,
+            };
+            if response == 304 {
+                (response, headers, String::new())
+            } else {
+                headers.push(("content-type".into(), "text/html".into()));
+                (
+                    response,
+                    headers,
+                    "<html><body><p>The same article</p></body></html>".into(),
+                )
+            }
+        }),
+    });
+    let engine = engine_with_site(Arc::clone(&site));
+    let calls = std::cell::Cell::new(0);
+    let mut handler = |_: &Value| {
+        calls.set(calls.get() + 1);
+        Reply::Records(Vec::new())
+    };
+    crawl_on(
+        &engine,
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": RUN,
+                        "seeds": [super::seed("https://revalidate.test/article")],
+                        "settings": {
+                            "crawl": { "continuous": { "enabled": true } },
+                            "fetch": { "tier": "http" },
+                            "revisit": {
+                                "policy": { "kind": "every", "interval": 10_000 },
+                                "change_check": "conditional+signature",
+                                "on_unchanged": "skip"
+                            }
+                        },
+                        "labels": { "page": {} }
+                    }),
+                    &mut handler,
+                )
+                .await;
+            assert!(started["result"].is_object(), "{started}");
+            for count in 1..=3 {
+                if count > 1 {
+                    advance(Duration::from_secs(10)).await;
+                }
+                let progress = progress_matching(
+                    client,
+                    RUN,
+                    |p| p["idle"] == true && site.recorded.lock().unwrap().len() >= count,
+                    &mut handler,
+                )
+                .await;
+                if count > 1 {
+                    assert_eq!(progress["requests"]["unchanged"], 1, "{progress}");
+                }
+            }
+            finish(client).await;
+        },
+    );
+    assert_eq!(calls.get(), 1);
+    let requests = site.recorded.lock().unwrap();
+    let header = |index: usize, name: &str| {
+        requests[index]
+            .1
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    };
+    assert_eq!(requests.len(), 3);
+    assert_eq!(header(1, "if-none-match"), Some("\"first\""));
+    assert_eq!(header(1, "if-modified-since"), Some(MODIFIED));
+    assert_eq!(header(2, "if-none-match"), next_tag);
+    assert_eq!(header(2, "if-modified-since"), next_date);
+}
+
+const MODIFIED: &str = "Mon, 05 Jan 2026 08:00:00 GMT";
 
 struct FeedSite {
     engine: goodfetch_engine::Engine,

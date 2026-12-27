@@ -275,12 +275,22 @@ impl DeliveredHook {
 /// ```compile_fail
 /// use goodfetch_foxhound::{BeforeRequestContext, Crawl, RequestChange};
 ///
-/// fn undefined_label_handle(crawl: &mut Crawl<'_>) {
-///     let _book = crawl.label::<()>("book").unwrap();
-///     let _ = crawl.before_request(&missing_label, |_ctx: BeforeRequestContext<()>| async {
+/// fn mismatched_payload(crawl: &mut Crawl<'_>) {
+///     let book = crawl.label::<String>("book").unwrap();
+///     let _ = crawl.before_request(&book, |_ctx: BeforeRequestContext<()>| async {
 ///         Ok(RequestChange::none())
 ///     });
 /// }
+/// ```
+///
+/// ```
+/// use goodfetch_foxhound::{BeforeRequestContext, Crawl, RequestChange};
+///
+/// let mut crawl = Crawl::new();
+/// let book = crawl.label::<String>("book").unwrap();
+/// crawl.before_request(&book, |_ctx: BeforeRequestContext<String>| async {
+///     Ok(RequestChange::none())
+/// }).unwrap();
 /// ```
 #[derive(Clone, Debug)]
 pub struct HookOn<P = Value> {

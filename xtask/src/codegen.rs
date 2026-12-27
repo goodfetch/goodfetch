@@ -550,6 +550,7 @@ fn sdk_packages(
         for folder in [core, n8n] {
             files.insert(format!("{folder}/error-groups.ts"), groups.clone());
         }
+        files.insert(format!("{n8n}/rpc.ts"), typescript::N8N_RPC.to_vec());
         files.insert(
             format!("{n8n}/standard-webhook.ts"),
             typescript::N8N_WEBHOOK.to_vec(),

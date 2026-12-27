@@ -10,10 +10,13 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { parseRpcError } from "@goodfetch/collie-integrations-core";
 import {
+  callCollieRpc,
+  fixForCollieError,
   GoodfetchCollie,
   GoodfetchCollieApi,
   GoodfetchCollieTrigger,
   mapCatalogErrorToN8n,
+  parseCredentials,
   parseRpcErrorResponse,
   readCollieErrorMetadata,
   verifyStandardWebhookSignature,
@@ -634,6 +637,71 @@ describe("@goodfetch/n8n-nodes-collie", () => {
           nowSeconds: now,
         }),
       ).toBe(false);
+    },
+  );
+
+  test(
+    "binds Collie product headers, fallback node, and product-specific error messages",
+    { tags: ["hermetic", "story:11-249"] },
+    async () => {
+      expect(fixForCollieError("unauthorized", "refused")).toBe(
+        "Verify the Collie Daemon HTTP listener Bearer token in your n8n credentials.",
+      );
+      expect(fixForCollieError("protocol_version_unsupported", "unavailable")).toBe(
+        "Upgrade `@goodfetch/n8n-nodes-collie` or the Collie Daemon so their protocol versions match.",
+      );
+
+      let credErr: unknown;
+      try {
+        parseCredentials({ baseUrl: "   " });
+      } catch (error) {
+        credErr = error;
+      }
+      expect(credErr).toBeInstanceOf(NodeOperationError);
+      expect(credErr).toMatchObject({ node: { id: "goodfetch-collie" } });
+      expect(readCollieErrorMetadata(credErr)).toMatchObject({
+        code: "invalid_credentials",
+        group: "program",
+        fix: "Set Base URL in your Goodfetch Collie API credentials (for example http://127.0.0.1:7801).",
+      });
+
+      const statusErr = parseRpcErrorResponse("bad gateway", 502, TEST_NODE);
+      expect(statusErr.message).toContain("Collie Daemon HTTP listener returned status 502");
+      expect(readCollieErrorMetadata(statusErr)).toMatchObject({
+        code: "unavailable",
+        group: "unavailable",
+        httpCode: "502",
+      });
+
+      let seenHeaders: IDataObject | undefined;
+      let badResultErr: unknown;
+      try {
+        await callCollieRpc({
+          helpers: {
+            httpRequest: async (req) => {
+              seenHeaders = req.headers;
+              return { statusCode: 200, body: { jsonrpc: "2.0", id: 1, result: "not-an-object" } };
+            },
+          },
+          credentials: { baseUrl: "http://127.0.0.1:7801", token: "tok", protocolVersion: "0.1" },
+          method: "run.progress",
+          params: { run_id: "r_1" },
+          node: TEST_NODE,
+        });
+      } catch (error) {
+        badResultErr = error;
+      }
+      expect(seenHeaders?.["Goodfetch-Product"]).toBe("collie");
+      expect(seenHeaders?.["Goodfetch-Form"]).toBe("catalog");
+      expect(badResultErr).toBeInstanceOf(NodeOperationError);
+      expect(badResultErr instanceof Error ? badResultErr.message : "").toContain(
+        "Collie Daemon HTTP listener returned a non-object JSON-RPC result",
+      );
+      expect(readCollieErrorMetadata(badResultErr)).toMatchObject({
+        code: "engine_output_invalid",
+        group: "internal",
+        httpCode: "200",
+      });
     },
   );
 });

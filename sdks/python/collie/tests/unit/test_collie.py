@@ -13,7 +13,6 @@ import threading
 from collections.abc import Awaitable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
-from typing import cast
 
 import anyio
 import pytest
@@ -45,10 +44,10 @@ from goodfetch_test_support import (
     Closed,
     Exited,
     Finished,
-    PlayedMessage,
     PlayedScript,
     Way,
     play_script,
+    protocol_counts,
     three_ways,
 )
 
@@ -315,31 +314,6 @@ async def refusal(way: Way, script: str) -> tuple[GoodfetchError, PlayedScript]:
         )
     )
     return error, played
-
-
-def sent(played: PlayedScript, method: str) -> bool:
-    """Whether the Client has sent a request for `method`."""
-    return any(
-        isinstance(played_message, PlayedMessage)
-        and played_message.from_ == "client"
-        and isinstance(message := played_message.message, Mapping)
-        and cast("Mapping[str, object]", message).get("method") == method
-        for played_message in played.messages
-    )
-
-
-async def until_sent(played: PlayedScript, method: str) -> None:
-    """Waits until the Client has sent a request for `method`, for 5 seconds at most.
-
-    The Scripted engine's player records each message as it reads it, and
-    sets no event, so the wait polls it.
-    """
-    for _ in range(5000):
-        if sent(played, method):
-            return
-        await anyio.sleep(0.001)
-    message = f"the Client sent no {method} within 5 seconds"
-    raise AssertionError(message)
 
 
 @three_ways
@@ -864,7 +838,10 @@ async def test_cancels_a_raw_call_with_the_task_it_runs_in() -> None:
 
     async with anyio.create_task_group() as calls:
         calls.start_soon(collie.call, "run.list", {"lifecycle": "running"})
-        await until_sent(played, "run.list")
+        await played.until(
+            lambda messages: "run.list" in protocol_counts(messages)["requests"],
+            seconds=5,
+        )
         calls.cancel_scope.cancel()
     await collie.close()
 

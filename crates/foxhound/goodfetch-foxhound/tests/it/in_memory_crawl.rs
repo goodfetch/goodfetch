@@ -1488,3 +1488,92 @@ fn the_key_value_writes_cell_commits_staged_writes_with_no_extra_transaction_or_
         "planted F2.writer_reads ({planted_writer_reads}) did not exceed unplanted ({batch_writer_reads}) by at least {pages}"
     );
 }
+
+/// B1's `continuous_light_browser` cell (Spec #5154, #5172; ADR 0139, ADR 0140):
+/// runs two Continuous crawl passes over scripted in-memory `BrowserPages` with
+/// `fetch.tier: light_browser`, `fetch.light_browser: true`,
+/// `consent.handling: off`, and `revisit.on_unchanged: skip`, persisting
+/// `last_tier = "light_browser"`, skipping pass-2 unchanged Revisits without
+/// running a handler or re-extracting records, staying within F1/F3 limits,
+/// and seeing a planted extra parse per page.
+#[test]
+fn the_continuous_light_browser_cell_skips_unchanged_revisits_over_scripted_browser_and_holds_counted_work()
+ {
+    let has_light_browser_build = goodfetch_engine::browser_cache::Platform::current()
+        .build_platform()
+        .is_some_and(|platform| {
+            goodfetch_fetch_tier::light_browser_pins()
+                .iter()
+                .any(|pin| pin.platform == Some(platform))
+        });
+    if !has_light_browser_build {
+        return;
+    }
+
+    let run_crawl = |plant_parse: bool| {
+        let env = TestEnv::new();
+        let metrics = Metrics::none();
+        let work = metrics.counted_work().clone();
+        let plant: Option<Plant> = plant_parse.then(|| {
+            let work = work.clone();
+            Arc::new(move |head: &str| {
+                let _ = work.parse_html(Row::PageParses, head);
+            }) as Plant
+        });
+        let mut settings = Map::new();
+        settings.insert(
+            "fetch".to_owned(),
+            json!({ "tier": "light_browser", "light_browser": true }),
+        );
+        settings.insert("consent".to_owned(), json!({ "handling": "off" }));
+        settings.insert("revisit".to_owned(), json!({ "on_unchanged": "skip" }));
+        let crawled = crawl_with(
+            env.home(),
+            env.start_time(),
+            env.seed(),
+            Options {
+                metrics,
+                settings,
+                plant,
+                robots_txt: true,
+                after_start: crate::crawl_scenario::AfterStart::Continuous,
+                tier_mode: crate::crawl_scenario::TierMode::ScriptedLightBrowser,
+                ..Options::default()
+            },
+        );
+        let revisits = crate::crawl_scenario::committed_revisits(env.home());
+        (crawled, work, revisits)
+    };
+
+    let (crawled, work, revisits) = run_crawl(false);
+    let single_pass = PAGES.len() + 1;
+    let total_visits = u64::try_from(single_pass * 2).unwrap();
+    assert_eq!(crawled.body_bytes, 0);
+    assert_eq!(crawled.records.len(), single_pass);
+    assert_eq!(crawled.attempts, total_visits);
+    assert_eq!(crawled.handled, 0);
+    assert_eq!(
+        crawled.unchanged_outcomes,
+        u64::try_from(single_pass).unwrap()
+    );
+    assert_eq!(revisits.len(), single_pass);
+    assert!(
+        revisits.iter().all(|row| {
+            row.last_tier.as_deref() == Some("light_browser")
+                && row.visits == 2
+                && row.changes == 1
+                && row.has_signature
+        }),
+        "expected every revisit row persisted on light_browser with 2 visits, 1 change, and a signature: {revisits:?}"
+    );
+    assert_eq!(work.read(Row::PageParses), total_visits);
+    assert_eq!(work.read(Row::PageReadabilityRuns), total_visits);
+    assert_eq!(work.read(Row::PageAnalysisHandoffs), total_visits);
+    assert_eq!(work.read(Row::RevisitsDueWindowReads), 0);
+
+    let (_, planted_work, _) = run_crawl(true);
+    assert_eq!(
+        planted_work.read(Row::PageParses) - work.read(Row::PageParses),
+        total_visits
+    );
+}

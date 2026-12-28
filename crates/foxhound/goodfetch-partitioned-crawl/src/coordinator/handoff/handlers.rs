@@ -18,16 +18,12 @@ use goodfetch_protocol::run::{
 };
 use serde_json::{Value, json};
 
-use super::membership::{
-    send_drain_domains_with_warm_retry, wake_or_spawn_added_handoff_reconciler,
-};
+use super::membership::{send_drain_domains, wake_or_spawn_added_handoff_reconciler};
 use super::{
     HandoffInstall, HandoffOrigin, execute_domain_handoffs, publish_assignment,
     reconcile_withdrawn_target_moves, remove_member,
 };
-use crate::coordinator::{
-    HostHandles, Incoming, PEER_REGISTER, State, registration_payload, warm_member_host_handles,
-};
+use crate::coordinator::{Incoming, PEER_REGISTER, State, registration_payload};
 use crate::handoff::{
     ActivateDomainRequest, ArchivePartitionRequest, DomainMove, DrainDomainsRequest,
     DrainDomainsResponse, EndedSourceError, ForwardStatusRequest, HandoffDomainRequest,
@@ -126,10 +122,13 @@ impl PeerExtensionHandler for DrainDomainsHandler {
                 )
             })?;
             let Some((peer, run_index, clock)) = state.handoff_handles() else {
-                return Err(HostHandles::uninitialized(format_args!(
-                    " for `partition.drain_domains` on `{}`",
-                    req.source_run_id
-                )));
+                return Err(CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    format!(
+                        "Partitioned crawl runtime handles are not bound for `partition.drain_domains` on `{}`",
+                        req.source_run_id
+                    ),
+                ));
             };
             let handed_off = if req.reconcile_withdrawn_target {
                 reconcile_withdrawn_target_moves(
@@ -171,9 +170,12 @@ async fn install_offline_adopted_domain(
 ) -> Result<bool, CallError> {
     let Some(folder) = state.resolve_run_folder(target_run_id).await else {
         if state.per_major().is_none() {
-            return Err(HostHandles::uninitialized(format_args!(
-                " for offline adopt into Partition `{target_run_id}`"
-            )));
+            return Err(CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!(
+                    "Partitioned crawl host handles are not bound for offline adopt into Partition `{target_run_id}`"
+                ),
+            ));
         }
         return Ok(false);
     };
@@ -348,11 +350,14 @@ async fn handle_handoff_domain(
     }
     let run_index = state.run_index();
     if !req.refetch_stops.is_empty() && run_index.is_none() {
-        return Err(HostHandles::uninitialized(format_args!(
-            ": cannot record {} transferred refetch stop(s) on `{}` without a Run index handle",
-            req.refetch_stops.len(),
-            req.to_run_id
-        )));
+        return Err(CallError::protocol(
+            ProtocolFailure::InternalError,
+            format!(
+                "cannot record {} transferred refetch stop(s) on `{}` without a bound Run index handle",
+                req.refetch_stops.len(),
+                req.to_run_id
+            ),
+        ));
     }
     // Step 1: Write transferred Wall allowance refetch stops to
     // `run-index.sqlite` BEFORE committing the snapshot to `run.sqlite`
@@ -510,25 +515,6 @@ impl PeerExtensionHandler for RemoveMemberMapHandler {
             )
             .await?;
             wake_or_spawn_added_handoff_reconciler(&state, &req.crawl_id, None);
-            if !req.from_removal_drain
-                && let Some(peer) = state.peer()
-            {
-                // Warm surviving remote members' `HostHandles` before `runs adopt`
-                // delivers `partition.handoff_domain` (handles restarted Workers
-                // with zero local RPCs yet, #4504).
-                let local_member = peer.member_name();
-                for slot in &updated_record.map.slots {
-                    if slot.member != local_member {
-                        warm_member_host_handles(
-                            &peer,
-                            &slot.member,
-                            &slot.peer_address,
-                            &slot.run_id,
-                        )
-                        .await;
-                    }
-                }
-            }
             let already_fenced_domains = state.fenced_removals_for(&req.crawl_id, &req.member);
             Ok(serde_json::to_value(RemoveMemberMapResponse {
                 map: updated_record.map,
@@ -791,7 +777,7 @@ async fn drain_ended_owner_to_live_target(
         }],
         reconcile_withdrawn_target: false,
     };
-    send_drain_domains_with_warm_retry(
+    send_drain_domains(
         peer,
         crawl_id,
         &ended_slot.member,
@@ -1031,10 +1017,13 @@ impl PeerExtensionHandler for ResolveForwardOwnerHandler {
                 })?;
             state.hydrate().await?;
             let Some(peer) = state.peer() else {
-                return Err(HostHandles::uninitialized(format_args!(
-                    " for `partition.resolve_owner` on `{}`",
-                    req.crawl_id
-                )));
+                return Err(CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    format!(
+                        "Partitioned crawl peer handle is not bound for `partition.resolve_owner` on `{}`",
+                        req.crawl_id
+                    ),
+                ));
             };
             let resp = resolve_forward_owner_inner(&state, &peer, req).await?;
             Ok(serde_json::to_value(resp).expect("invariant: ResolveForwardOwnerResponse encodes"))

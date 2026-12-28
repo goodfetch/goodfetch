@@ -322,7 +322,12 @@ async fn verify_reroute_after_concurrent_bump(from_member: Option<&str>) {
         None,
         Arc::clone(&owner),
     ));
-    state.remember_host_handles(Some(&peer), &run_index, Clock::system(), &owner);
+    state.bind_runtime(Some(goodfetch_engine::GroupRuntimeHandles {
+        run_index,
+        clock: Clock::system(),
+        task_starter: goodfetch_engine::tasks::TaskStarter::clone(&owner),
+        peer: Some(Arc::downgrade(&peer)),
+    }));
 
     let handler = RerouteAdoptedDomainHandler(Arc::clone(&state));
     let payload = serde_json::to_value(RerouteAdoptedDomainRequest {
@@ -395,7 +400,11 @@ async fn read_records_handler_fails_closed_before_host_handles_hydrated() {
         .expect_err("uninitialized worker must fail closed instead of returning empty records");
     assert_eq!(err.code(), ProtocolFailure::InternalError.name());
     assert!(err.details().is_none());
-    assert!(err.message().starts_with("host handles not initialized"));
+    assert!(
+        err.message().contains("not bound"),
+        "unexpected error message: {}",
+        err.message()
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -794,7 +803,12 @@ async fn unregister_handler_reclaims_failed_start_memory_and_sqlite_and_protects
     );
     let state = Arc::new(State::new(CrawlRuntime::default()));
     state.bind_store(user_store.clone());
-    state.remember_host_handles(None, &run_index, Clock::system(), &owner);
+    state.bind_runtime(Some(goodfetch_engine::GroupRuntimeHandles {
+        run_index,
+        clock: Clock::system(),
+        task_starter: goodfetch_engine::tasks::TaskStarter::clone(&owner),
+        peer: None,
+    }));
 
     let register = RegisterHandler(Arc::clone(&state));
     register
@@ -1054,7 +1068,7 @@ fn domain_keys_for_prefers_explicit_and_cached_over_record_and_sync_preserves_ca
     );
 }
 
-fn build_coordinator_test_engine(
+pub(super) fn build_coordinator_test_engine(
     env: &goodfetch_test_support::TestEnv,
     runtime: &super::CrawlRuntime,
     state: &Arc<super::State>,
@@ -1676,7 +1690,12 @@ async fn eviction_protects_active_crawls_stamps_wall_created_at_and_never_cancel
         None,
         Arc::clone(&owner),
     ));
-    state.remember_host_handles(None, &run_index, paused_clock, &owner);
+    state.bind_runtime(Some(goodfetch_engine::GroupRuntimeHandles {
+        run_index,
+        clock: paused_clock,
+        task_starter: goodfetch_engine::tasks::TaskStarter::clone(&owner),
+        peer: None,
+    }));
 
     let make_slot = |crawl_name: &str, part: u32, member: &str| PartitionSlot {
         partition: part,

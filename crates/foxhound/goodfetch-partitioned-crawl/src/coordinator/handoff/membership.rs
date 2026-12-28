@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::tasks::TaskStarter;
-use goodfetch_engine::{CallError, GroupMembershipContext, GroupMembershipHook, GroupPeer};
+use goodfetch_engine::{
+    CallError, GroupMembershipContext, GroupMembershipHook, GroupPeer, GroupRuntimeHandles,
+};
 use goodfetch_protocol::foxhound::crawl::{CRAWL_START, CrawlStartParams};
 use goodfetch_protocol::foxhound::dataset::DatasetRecord;
 use goodfetch_protocol::foxhound::dataset_view::{DATASET_LIST, DatasetList};
@@ -27,9 +29,8 @@ use super::{
     HandoffOrigin, execute_domain_handoffs, publish_assignment, removal_holds, remove_member,
 };
 use crate::coordinator::{
-    MAX_PARTITION_RUN_ENTRIES, PEER_PREPARE_MEMBER, PeerExtensionTarget, PreparedPartition,
-    ReconcileControl, State, best_effort_unprepare_slot, build_member_start_params,
-    call_member_extension_with_warm_retry, prepare_response_supports_marker,
+    MAX_PARTITION_RUN_ENTRIES, PEER_PREPARE_MEMBER, PreparedPartition, ReconcileControl, State,
+    best_effort_unprepare_slot, build_member_start_params, prepare_response_supports_marker,
     read_partition_lifecycle,
 };
 use crate::handoff::{
@@ -47,7 +48,7 @@ use crate::store::{ArchivedPartition, PartitionedCrawlRecord, PublicationSource,
 /// removal drains for live Partitioned crawls (ADRs 0054 and 0055).
 pub(in crate::coordinator) struct PartitionMembershipHook(pub(in crate::coordinator) Arc<State>);
 
-async fn list_slot_domains_with_warm_retry(
+async fn list_slot_domains(
     peer: &Arc<dyn GroupPeer>,
     crawl_id: &RunId,
     slot: &PartitionSlot,
@@ -57,17 +58,14 @@ async fn list_slot_domains_with_warm_retry(
         run_id: slot.run_id.clone(),
     };
     let payload = serde_json::to_value(&req).expect("invariant: ListDomainsRequest encodes");
-    let list_result = call_member_extension_with_warm_retry(
-        peer,
-        PeerExtensionTarget {
-            member: &slot.member,
-            peer_address: &slot.peer_address,
-            warm_run_id: &slot.run_id,
-        },
-        PEER_LIST_DOMAINS,
-        payload,
-    )
-    .await;
+    let list_result = peer
+        .call_member_extension(
+            slot.member.clone(),
+            slot.peer_address.clone(),
+            PEER_LIST_DOMAINS.to_owned(),
+            payload,
+        )
+        .await;
     match list_result {
         Ok(raw) => serde_json::from_value::<ListDomainsResponse>(raw)
             .map(|resp| resp.domains)
@@ -98,7 +96,7 @@ async fn domains_for_rebalance(
     let mut domain_set: BTreeSet<String> =
         state.known_domains_of(crawl_id).await.into_iter().collect();
     for slot in &old_map.slots {
-        domain_set.extend(list_slot_domains_with_warm_retry(peer, crawl_id, slot).await);
+        domain_set.extend(list_slot_domains(peer, crawl_id, slot).await);
     }
     state.record_domains(crawl_id, domain_set.iter().cloned());
     domain_set.into_iter().collect()
@@ -394,7 +392,7 @@ const RECONCILE_INITIAL_BACKOFF: Duration = Duration::from_millis(50);
 const RECONCILE_MAX_BACKOFF: Duration = Duration::from_millis(250);
 const RECONCILE_MAX_ATTEMPTS: u32 = 40;
 
-pub(super) async fn send_drain_domains_with_warm_retry(
+pub(super) async fn send_drain_domains(
     peer: &Arc<dyn GroupPeer>,
     crawl_id: &RunId,
     from_member: &str,
@@ -403,17 +401,14 @@ pub(super) async fn send_drain_domains_with_warm_retry(
 ) -> Result<Vec<String>, CallError> {
     let drain_payload =
         serde_json::to_value(drain_req).expect("invariant: DrainDomainsRequest encodes");
-    let call_result = call_member_extension_with_warm_retry(
-        peer,
-        PeerExtensionTarget {
-            member: from_member,
-            peer_address: from_peer_address,
-            warm_run_id: &drain_req.source_run_id,
-        },
-        PEER_DRAIN_DOMAINS,
-        drain_payload,
-    )
-    .await;
+    let call_result = peer
+        .call_member_extension(
+            from_member.to_owned(),
+            from_peer_address.to_owned(),
+            PEER_DRAIN_DOMAINS.to_owned(),
+            drain_payload,
+        )
+        .await;
     match call_result {
         Ok(raw) => serde_json::from_value::<DrainDomainsResponse>(raw)
             .map(|resp| resp.handed_off)
@@ -501,8 +496,7 @@ async fn reconcile_drain_batch(
             reconcile_withdrawn_target,
         };
         if let Ok(handed_off) =
-            send_drain_domains_with_warm_retry(peer, crawl_id, from_member, from_addr, &drain_req)
-                .await
+            send_drain_domains(peer, crawl_id, from_member, from_addr, &drain_req).await
         {
             let confirmed: BTreeSet<_> = handed_off.into_iter().collect();
             resolved.extend(
@@ -909,6 +903,14 @@ impl GroupMembershipHook for PartitionMembershipHook {
         Arc::clone(&self.0).prepare_resume_partition(run_id.clone(), settings)
     }
 
+    fn bind_runtime(&self, handles: Option<GroupRuntimeHandles>) {
+        let bound = handles.is_some();
+        self.0.bind_runtime(handles);
+        if bound && self.0.hydrated.initialized() {
+            resume_publications(&self.0);
+        }
+    }
+
     fn bind_peer(&self, peer: Option<std::sync::Weak<dyn GroupPeer>>) {
         self.0.host.lock().peer_weak = peer;
         if self.0.hydrated.initialized() {
@@ -925,7 +927,6 @@ impl GroupMembershipHook for PartitionMembershipHook {
             .user_store(&STORE)
             .expect("invariant: Partitioned crawl contribution registers its store");
         state.bind_store(store.clone());
-        state.remember_engine(engine);
         Box::pin(async move {
             if let Err(error) = state.hydrate().await {
                 tracing::error!(target: super::LOG_TARGET, %error, "could not restore Partition ownership");

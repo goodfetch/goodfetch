@@ -27,10 +27,7 @@ pub(super) use self::handlers::{
     ResolveForwardOwnerHandler,
 };
 pub(super) use self::membership::{PartitionMembershipHook, resume_publications};
-use super::{
-    HostHandles, OutboundHandoffKey, OutboundHandoffPhase, PeerExtensionTarget, State,
-    call_member_extension_with_warm_retry,
-};
+use super::{OutboundHandoffKey, OutboundHandoffPhase, State};
 use crate::handoff::{
     ActivateDomainRequest, DomainMove, EndedSourceError, HandoffDomainRequest,
     HandoffDomainResponse, PEER_ACTIVATE_DOMAIN, PEER_HANDOFF_DOMAIN, PEER_PUBLISH_MAP,
@@ -160,7 +157,10 @@ async fn publish_assignment(
         return Err(superseded());
     }
     let peer = peer.ok_or_else(|| {
-        HostHandles::uninitialized(format_args!(" when publishing assignment for `{crawl_id}`"))
+        CallError::protocol(
+            ProtocolFailure::InternalError,
+            format!("Partitioned crawl peer handle is not bound when publishing assignment for `{crawl_id}`"),
+        )
     })?;
     let mut holds = BTreeMap::<String, Vec<String>>::new();
     let mut sources = BTreeMap::<String, BTreeMap<String, String>>::new();
@@ -232,21 +232,17 @@ async fn send_handoff_with_retry(
     mv: &DomainMove,
     payload: &Value,
 ) -> Result<HandoffDomainResponse, CallError> {
-    let target = PeerExtensionTarget {
-        member: &mv.to_member,
-        peer_address: &mv.to_peer_address,
-        warm_run_id: &mv.to_run_id,
-    };
     let mut last_err = None;
     let mut raw_opt = None;
     for attempt in 0..8_u32 {
-        match call_member_extension_with_warm_retry(
-            peer,
-            target,
-            PEER_HANDOFF_DOMAIN,
-            payload.clone(),
-        )
-        .await
+        match peer
+            .call_member_extension(
+                mv.to_member.clone(),
+                mv.to_peer_address.clone(),
+                PEER_HANDOFF_DOMAIN.to_owned(),
+                payload.clone(),
+            )
+            .await
         {
             Ok(raw) => {
                 raw_opt = Some(raw);

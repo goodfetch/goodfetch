@@ -154,8 +154,8 @@ pub use call_error::{CallError, named};
 pub use composition::{
     AdoptHookOutcome, AdoptPeerClient, Answered, CallContext, CallInput, CallStream, Composition,
     CompositionError, Contribution, Driver, Enclose, GroupMembershipContext, GroupMembershipHook,
-    Guard, GuardAnswer, Handler, LimitScopeReader, LocalRunCoordinator, Params,
-    PeerExtensionAnswer, PeerExtensionHandler, ReadParams, RunAdoptHook, RunOfCall,
+    GroupRuntimeHandles, Guard, GuardAnswer, Handler, LimitScopeReader, LocalRunCoordinator,
+    Params, PeerExtensionAnswer, PeerExtensionHandler, ReadParams, RunAdoptHook, RunOfCall,
     SampledFolderResolver, SessionSettingsAnswer, SessionSettingsInfo, StorageHolds,
 };
 pub use engine::{AttachedFailure, Dependencies, Engine};

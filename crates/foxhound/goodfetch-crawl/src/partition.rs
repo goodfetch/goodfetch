@@ -13,9 +13,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
+use goodfetch_engine::CallContext;
 use goodfetch_engine::sqlite_store::has_table;
 use goodfetch_protocol::foxhound::frontier::{HttpBody, HttpMethod};
-use goodfetch_protocol::run::LimitScope;
+use goodfetch_protocol::run::{LimitScope, RunId};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -735,6 +736,11 @@ pub trait PartitionRouter: Send + Sync + fmt::Debug {
 /// persist Partition membership metadata in the run file.
 pub type MembershipWriter = Box<dyn FnOnce(&rusqlite::Connection) -> rusqlite::Result<()> + Send>;
 
+/// Optional hook invoked synchronously by the resumed crawl driver before
+/// delivery begins when a Partition `crawl.start` resumes an interrupted Run
+/// or starts from a Checkpoint (ADR 0054).
+pub type StartResumeAttach = Box<dyn FnOnce(&RunId, &CallContext) + Send>;
+
 /// Extra options passed when starting a Partition Run of a Partitioned crawl.
 pub struct PartitionStartOptions {
     /// Additional Usage ledger Limit scopes (e.g. `partitioned_crawl`).
@@ -751,4 +757,8 @@ pub struct PartitionStartOptions {
     /// acknowledged (for a Partition started when a Group member is added,
     /// ADR 0054).
     pub initial_held_domains: Vec<String>,
+    /// Optional start-scoped attachment invoked when this Partition start
+    /// resumes an interrupted Run or starts from a Checkpoint, carrying start
+    /// ticket, domain-key rules, durability policy, and run folder explicitly.
+    pub start_resume_attach: Option<StartResumeAttach>,
 }

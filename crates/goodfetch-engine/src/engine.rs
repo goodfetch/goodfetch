@@ -947,6 +947,7 @@ impl Engine {
             trace_mirror,
         );
         self.wire_group_handles(&context, &runs, &events, owner);
+        context.bind_group_runtime_handles();
         (runs, events, context)
     }
 

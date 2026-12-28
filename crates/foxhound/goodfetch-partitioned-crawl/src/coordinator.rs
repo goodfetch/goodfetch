@@ -27,15 +27,17 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
 use goodfetch_crawl::CrawlRuntime;
-use goodfetch_crawl::partition::{DomainHandoffSnapshot, PartitionRouter, PartitionStartOptions};
+use goodfetch_crawl::partition::{
+    DomainHandoffSnapshot, PartitionRouter, PartitionStartOptions, StartResumeAttach,
+};
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::run::{open_run_settings, run_id};
 use goodfetch_engine::tasks::TaskStarter;
 use goodfetch_engine::user_store::UserStore;
 use goodfetch_engine::{
-    Answered, CallContext, CallError, Contribution, GroupMembershipContext, GroupPeer, Guard,
-    RunIndex, give_scoped_limits,
+    Answered, CallContext, CallError, Contribution, GroupMembershipContext, GroupPeer,
+    GroupRuntimeHandles, Guard, RunIndex, give_scoped_limits,
 };
 use goodfetch_frontier::{DomainKeys, host_of};
 use goodfetch_protocol::catalog::{ErrorGroup, Operation, Product};
@@ -174,15 +176,6 @@ const MAX_HANDOFF_HISTORY_ENTRIES: usize = 16_384;
 /// Partition's run file so `run.records` returns the union across Partitions.
 const PEER_READ_RECORDS: &str = "partition.read_records";
 
-/// Target member and Run ID used when calling a peer extension that may need
-/// `HostHandles` warm-up on a freshly restarted Worker (#4504).
-#[derive(Clone, Copy)]
-struct PeerExtensionTarget<'a> {
-    member: &'a str,
-    peer_address: &'a str,
-    warm_run_id: &'a RunId,
-}
-
 fn decode_partition_value<T: DeserializeOwned>(value: Value, label: &str) -> Result<T, CallError> {
     serde_json::from_value(value).map_err(|error| {
         CallError::protocol(
@@ -230,65 +223,6 @@ async fn read_partition_lifecycle(
         .map(|progress| progress.lifecycle)
 }
 
-async fn call_member_extension_with_warm_retry(
-    peer: &Arc<dyn GroupPeer>,
-    target: PeerExtensionTarget<'_>,
-    method: &str,
-    payload: Value,
-) -> Result<Value, CallError> {
-    match peer
-        .call_member_extension(
-            target.member.to_owned(),
-            target.peer_address.to_owned(),
-            method.to_owned(),
-            payload.clone(),
-        )
-        .await
-    {
-        Ok(raw) => Ok(raw),
-        Err(error) if HostHandles::needs_warmup(&error) => {
-            warm_member_host_handles(peer, target.member, target.peer_address, target.warm_run_id)
-                .await;
-            peer.call_member_extension(
-                target.member.to_owned(),
-                target.peer_address.to_owned(),
-                method.to_owned(),
-                payload,
-            )
-            .await
-        }
-        Err(error) => Err(error),
-    }
-}
-
-async fn peer_extension_with_warm_retry<Req: Serialize, Resp: DeserializeOwned>(
-    peer: &Arc<dyn GroupPeer>,
-    target: PeerExtensionTarget<'_>,
-    method: &str,
-    req: &Req,
-    label: &str,
-) -> Result<Resp, CallError> {
-    let payload = serde_json::to_value(req).expect("invariant: peer extension request encodes");
-    let raw = call_member_extension_with_warm_retry(peer, target, method, payload).await?;
-    decode_partition_value(raw, label)
-}
-
-async fn warm_member_host_handles(
-    peer: &Arc<dyn GroupPeer>,
-    member: &str,
-    peer_address: &str,
-    run_id: &RunId,
-) {
-    let _ = peer
-        .call_member_rpc(
-            member.to_owned(),
-            peer_address.to_owned(),
-            RUN_PROGRESS_READ.name.to_owned(),
-            json!({ "run_id": run_id }),
-        )
-        .await;
-}
-
 /// Operations intercepted when their `run_id` names a Partitioned crawl.
 const PARTITIONED_RUN_OPS: &[&str] = &[
     RUN_REPORT.name,
@@ -315,18 +249,6 @@ struct PreparedPartition {
     initial_seeds: Vec<Seed>,
     #[serde(default)]
     initial_held_domains: Vec<String>,
-}
-
-struct OpeningStartScope {
-    run_id: RunId,
-    ticket: Option<StartTicket>,
-    domain_keys: Arc<DomainKeys>,
-    durability: ForwardDurabilityPolicy,
-    run_folder: Option<PathBuf>,
-}
-
-tokio::task_local! {
-    static OPENING_START_SCOPE: OpeningStartScope;
 }
 
 /// A delayed start or release must never consume a later preparation of the
@@ -359,7 +281,8 @@ enum ForwarderFor {
         max_replaceable_seq: u64,
     },
     /// Driver resume invoked synchronously inside `start_prepared_partition`'s
-    /// own `resume_from_start`, proven by `OPENING_START_SCOPE` + `CRAWL_START`.
+    /// own `resume_from_start`, passed explicitly via
+    /// `PartitionStartOptions::start_resume_attach`.
     StartResume(Option<StartTicket>),
     /// Standalone `run.resume`, `run.retry_failed`, auto-resume, or raw
     /// `crawl.start`: never inherits `StartPhase::Opening`'s `StartTicket`.
@@ -420,7 +343,8 @@ struct ReadRecordsResponse {
     has_more: bool,
 }
 
-/// The store and peer can bind independently of the first engine context.
+/// The store, peer, and runtime handles bound eagerly by the engine's
+/// `GroupMembershipHook` lifecycle without retaining `EngineContext` or `Runs`.
 #[derive(Default)]
 struct HostHandles {
     store: Option<UserStore>,
@@ -430,29 +354,6 @@ struct HostHandles {
 }
 
 impl HostHandles {
-    /// A restarted Worker's peer extensions signal that a unary
-    /// `run.progress` call can bind the handles before one retry (#4504).
-    /// Both local dispatch and the peer wire preserve this leading marker.
-    const UNINITIALIZED: &'static str = "host handles not initialized";
-
-    fn uninitialized(context: std::fmt::Arguments<'_>) -> CallError {
-        CallError::protocol(
-            ProtocolFailure::InternalError,
-            format!("{}{context}", Self::UNINITIALIZED),
-        )
-    }
-
-    fn needs_warmup(error: &CallError) -> bool {
-        // Unknown forwarded errors can also carry `internal_error`. Only
-        // protocol failures have no details, and a path can quote the marker.
-        error.code() == ProtocolFailure::InternalError.name()
-            && error.details().is_none()
-            && error
-                .message()
-                .strip_prefix(Self::UNINITIALIZED)
-                .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with([' ', ':']))
-    }
-
     fn peer(&self) -> Option<Arc<dyn GroupPeer>> {
         self.peer_weak.as_ref().and_then(Weak::upgrade)
     }
@@ -793,45 +694,38 @@ impl State {
         Some((host.peer()?, runtime.clock, runtime.task_starter.clone()))
     }
 
-    fn remember_host_handles(
-        &self,
-        peer: Option<&Arc<dyn GroupPeer>>,
-        run_index: &RunIndex,
-        clock: Clock,
-        task_starter: &TaskStarter,
-    ) {
+    fn bind_runtime(&self, handles: Option<GroupRuntimeHandles>) {
         let mut host = self.host.lock();
-        if let Some(peer) = peer
-            && host.peer().is_none()
-        {
-            host.peer_weak = Some(Arc::downgrade(peer));
+        if let Some(handles) = handles {
+            if let Some(peer) = handles.peer {
+                host.peer_weak = Some(peer);
+            }
+            host.runtime = Some(HostRuntime {
+                run_index: handles.run_index,
+                clock: handles.clock,
+                task_starter: handles.task_starter,
+            });
+        } else {
+            host.runtime = None;
+            host.peer_weak = None;
         }
-        host.runtime.get_or_insert_with(|| HostRuntime {
-            run_index: run_index.clone(),
-            clock,
-            task_starter: task_starter.clone(),
-        });
-    }
-
-    fn remember_engine(&self, engine: &goodfetch_engine::EngineContext) {
-        self.remember_host_handles(
-            engine.group_peer().as_ref(),
-            engine.run_index(),
-            engine.clock(),
-            engine.task_starter(),
-        );
     }
 
     async fn remember_membership_context(
         self: &Arc<Self>,
         ctx: &GroupMembershipContext,
     ) -> Result<(), CallError> {
-        self.remember_host_handles(
-            Some(&ctx.peer),
-            &ctx.run_index,
-            ctx.clock,
-            &ctx.task_starter,
-        );
+        {
+            let mut host = self.host.lock();
+            if host.peer().is_none() {
+                host.peer_weak = Some(Arc::downgrade(&ctx.peer));
+            }
+            host.runtime.get_or_insert_with(|| HostRuntime {
+                run_index: ctx.run_index.clone(),
+                clock: ctx.clock,
+                task_starter: ctx.task_starter.clone(),
+            });
+        }
         self.hydrate().await
     }
 
@@ -841,7 +735,10 @@ impl State {
 
     fn bound_store(&self) -> Result<UserStore, CallError> {
         self.host.lock().store.clone().ok_or_else(|| {
-            HostHandles::uninitialized(format_args!(": Partitioned crawl store is not bound"))
+            CallError::protocol(
+                ProtocolFailure::InternalError,
+                "Partitioned crawl store is not bound",
+            )
         })
     }
 
@@ -874,8 +771,7 @@ impl State {
 
     /// Never fall through to an ordinary Run handler without ownership,
     /// even if a guard was registered without its prerequisite.
-    fn guard_startup(&self, context: &CallContext) -> Option<goodfetch_engine::GuardAnswer> {
-        self.remember_engine(context.engine());
+    fn guard_startup(&self) -> Option<goodfetch_engine::GuardAnswer> {
         if self.hydrated.initialized() {
             return None;
         }
@@ -1217,9 +1113,12 @@ impl State {
         }
         let Some(folder) = self.resolve_run_folder(run_id).await else {
             if self.per_major().is_none() {
-                return Err(HostHandles::uninitialized(format_args!(
-                    " when listing domains for Partition `{run_id}`"
-                )));
+                return Err(CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    format!(
+                        "Partitioned crawl host handles are not bound when listing domains for Partition `{run_id}`"
+                    ),
+                ));
             }
             return Err(CallError::protocol(
                 ProtocolFailure::InternalError,
@@ -1317,48 +1216,22 @@ fn register_resume_context_observer(state: &Arc<State>) {
             let Some(resume_state) = resume_state.upgrade() else {
                 return;
             };
-            resume_state.remember_engine(context.engine());
             if let Some((record, partition_idx)) = resume_state.partition_of(run_id)
                 && let Some(peer) = context.engine().group_peer()
             {
-                let scoped = (context.operation().name == CRAWL_START.name)
-                    .then(|| {
-                        OPENING_START_SCOPE
-                            .try_with(|scope| {
-                                (scope.run_id == *run_id).then(|| {
-                                    (
-                                        scope.ticket.clone(),
-                                        Arc::clone(&scope.domain_keys),
-                                        scope.durability,
-                                        scope.run_folder.clone(),
-                                    )
-                                })
-                            })
-                            .ok()
-                            .flatten()
-                    })
-                    .flatten();
-                let (purpose, domain_keys, durability, run_folder) = match scoped {
-                    Some((ticket, dk, dur, folder)) => {
-                        (ForwarderFor::StartResume(ticket), dk, dur, folder)
-                    }
-                    None => (
-                        ForwarderFor::StandaloneResume,
-                        resume_state.domain_keys_for(&record, run_id, &Map::new()),
-                        // A concurrent refused request can update the guard's cache.
-                        // Only the accepted resume can change the stored budget.
-                        ForwardDurabilityPolicy {
-                            report_domain_bytes: ForwardDurabilityPolicy::for_record(&record)
-                                .report_domain_bytes,
-                            ..resume_state.durability_policy_for(&record, run_id, &Map::new())
-                        },
-                        resume_state.run_folder(run_id).or_else(|| {
-                            resume_state
-                                .per_major()
-                                .map(|pm| pm.join(RUNS).join(run_id.as_str()))
-                        }),
-                    ),
+                let domain_keys = resume_state.domain_keys_for(&record, run_id, &Map::new());
+                // A concurrent refused request can update the guard's cache.
+                // Only the accepted resume can change the stored budget.
+                let durability = ForwardDurabilityPolicy {
+                    report_domain_bytes: ForwardDurabilityPolicy::for_record(&record)
+                        .report_domain_bytes,
+                    ..resume_state.durability_policy_for(&record, run_id, &Map::new())
                 };
+                let run_folder = resume_state.run_folder(run_id).or_else(|| {
+                    resume_state
+                        .per_major()
+                        .map(|pm| pm.join(RUNS).join(run_id.as_str()))
+                });
                 let map_handle = resume_state.live_map_handle(&record.crawl_id, record.map);
                 let _router = resume_state.attach_forwarder(
                     ForwarderTarget {
@@ -1373,7 +1246,7 @@ fn register_resume_context_observer(state: &Arc<State>) {
                     },
                     peer,
                     context,
-                    &purpose,
+                    &ForwarderFor::StandaloneResume,
                 );
             }
         }));
@@ -1496,7 +1369,7 @@ fn with_partition_guards(contribution: Contribution, state: &Arc<State>) -> Cont
 
 fn build_crawl_start_guard(crawl_start_state: Arc<State>) -> Guard {
     Arc::new(move |_op, _params, typed, context| {
-        if let Some(answer) = crawl_start_state.guard_startup(context) {
+        if let Some(answer) = crawl_start_state.guard_startup() {
             return Some(answer);
         }
         let mut params = typed.get::<CrawlStartParams>()?.clone();
@@ -1574,7 +1447,7 @@ fn build_crawl_start_guard(crawl_start_state: Arc<State>) -> Guard {
 
 fn build_run_ops_guard(run_ops_state: Arc<State>) -> Guard {
     Arc::new(move |op, _params, typed, context| {
-        if let Some(answer) = run_ops_state.guard_startup(context) {
+        if let Some(answer) = run_ops_state.guard_startup() {
             return Some(answer);
         }
 
@@ -1725,9 +1598,52 @@ fn partition_in_use(run_id: &RunId, path: &Path) -> CallError {
     )
 }
 
+fn build_start_resume_attach(
+    state: &Arc<State>,
+    prepared: &PreparedPartition,
+    ticket: Option<StartTicket>,
+    domain_keys: Arc<DomainKeys>,
+    durability: ForwardDurabilityPolicy,
+    run_folder: Option<PathBuf>,
+) -> StartResumeAttach {
+    let attach_state = Arc::downgrade(state);
+    let attach_crawl_id = prepared.crawl_id.clone();
+    let attach_partition = prepared.partition;
+    let attach_map = prepared.map.clone();
+    Box::new(move |run_id, context| {
+        let Some(resume_state) = attach_state.upgrade() else {
+            return;
+        };
+        let Some(peer) = context.engine().group_peer() else {
+            return;
+        };
+        let (crawl_id, partition_idx, map) = match resume_state.partition_of(run_id) {
+            Some((record, partition_idx)) => (record.crawl_id, partition_idx, record.map),
+            None => (attach_crawl_id, attach_partition, attach_map),
+        };
+        let map_handle = resume_state.live_map_handle(&crawl_id, map);
+        let _router = resume_state.attach_forwarder(
+            ForwarderTarget {
+                crawl_id,
+                local_partition: partition_idx,
+                local_run_id: run_id.clone(),
+                map: map_handle,
+                domain_keys,
+                run_folder,
+                durability,
+                delivery_deadline: DEFAULT_FORWARD_DELIVERY_DEADLINE,
+            },
+            peer,
+            context,
+            &ForwarderFor::StartResume(ticket),
+        );
+    })
+}
+
 fn build_partition_start_options(
     prepared: &PreparedPartition,
     router: Arc<dyn PartitionRouter>,
+    start_resume_attach: StartResumeAttach,
 ) -> PartitionStartOptions {
     let crawl_id = prepared.crawl_id.clone();
     let partition = prepared.partition;
@@ -1743,6 +1659,7 @@ fn build_partition_start_options(
         })),
         allow_empty_seeds: true,
         initial_held_domains: prepared.initial_held_domains.clone(),
+        start_resume_attach: Some(start_resume_attach),
     }
 }
 
@@ -1809,7 +1726,6 @@ async fn start_prepared_partition(
     if let Some(path) = state.live_folder(&prepared.run_id).await {
         return Err(partition_in_use(&prepared.run_id, &path));
     }
-    state.remember_engine(context.engine());
     let resolved_settings = open_run_settings(
         Product::Foxhound,
         &params.settings,
@@ -1847,19 +1763,17 @@ async fn start_prepared_partition(
         )
     };
     opening.record_inserted_held_domains(inserted_held_domains);
-    let options = build_partition_start_options(&prepared, router);
-    let scope = OpeningStartScope {
-        run_id: part_run_id.clone(),
-        ticket: admission.clone(),
-        domain_keys: Arc::clone(&domain_keys),
+    let start_resume_attach = build_start_resume_attach(
+        &state,
+        &prepared,
+        admission.clone(),
+        Arc::clone(&domain_keys),
         durability,
-        run_folder: run_folder.clone(),
-    };
-    let started = match OPENING_START_SCOPE
-        .scope(
-            scope,
-            state.start_partition(params, prepared.initial_seeds, options, context.clone()),
-        )
+        run_folder.clone(),
+    );
+    let options = build_partition_start_options(&prepared, router, start_resume_attach);
+    let started = match state
+        .start_partition(params, prepared.initial_seeds, options, context.clone())
         .await
     {
         Ok(started) => started,
@@ -1902,7 +1816,6 @@ async fn start_partitioned_crawl(
     params: CrawlStartParams,
     context: CallContext,
 ) -> Result<CrawlStarted, CallError> {
-    state.remember_engine(context.engine());
     let requested_run_id = run_id(params.run_id.as_deref())?;
     if let Some(Some(millis)) = params.timeout {
         let _ = Deadline::argument(&TIMEOUT_RUN, millis)?;
@@ -3646,18 +3559,16 @@ async fn call_member_read_records(
     slot: &PartitionSlot,
     req: &ReadRecordsRequest,
 ) -> Result<ReadRecordsResponse, CallError> {
-    peer_extension_with_warm_retry(
-        peer,
-        PeerExtensionTarget {
-            member: &slot.member,
-            peer_address: &slot.peer_address,
-            warm_run_id: &slot.run_id,
-        },
-        PEER_READ_RECORDS,
-        req,
-        "records",
-    )
-    .await
+    let payload = serde_json::to_value(req).expect("invariant: ReadRecordsRequest encodes");
+    let raw = peer
+        .call_member_extension(
+            slot.member.clone(),
+            slot.peer_address.clone(),
+            PEER_READ_RECORDS.to_owned(),
+            payload,
+        )
+        .await?;
+    decode_partition_value(raw, "records")
 }
 
 async fn fetch_union_records(

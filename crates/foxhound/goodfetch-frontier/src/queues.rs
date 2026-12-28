@@ -37,7 +37,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use goodfetch_engine::admission::{
-    Admitted, Ended, Gate, Gates, Held, Journal, Keys, Placement, QueuedGroup, Waiting,
+    Admitted, Ended, Gate, Gates, Held, Journal, Keys, Placement, QueuedGroup, Refill, Waiting,
 };
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::politeness::{Ending, SharedRule, milliseconds};
@@ -913,22 +913,26 @@ impl Gate for DomainQueues {
             self.revisit_domain_share,
         )?;
         domain.in_flight += 1;
-        let drained = if domain_waiting_empty(domain) {
+        let refill = if domain_waiting_empty(domain) {
             domain.outside = 0;
             self.turns.leave(&mut domain.turn);
-            true
+            Refill::QueueEmpty
         } else {
             let standing = domain_standing(domain);
             self.turns
                 .join(&mut domain.turn, &key, domain.in_flight, standing);
-            self.continuous && domain.take_drained_lanes()
+            if self.continuous && domain.take_drained_lanes() {
+                Refill::LaneDrained
+            } else {
+                Refill::None
+            }
         };
         self.queue_changed(&key, before, before - 1);
         self.ids.remove(&id);
         Some(Admitted {
             id,
             key,
-            drained,
+            refill,
             refused_until: None,
         })
     }

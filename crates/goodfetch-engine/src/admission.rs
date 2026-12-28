@@ -101,6 +101,36 @@ pub enum Placement {
     Displaced(String),
 }
 
+/// Whether the Run must refill a key's queue after admitting a request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Refill {
+    /// Every truncated lane of the admitted domain still holds waiting
+    /// requests; no refill is needed.
+    #[default]
+    None,
+    /// Every waiting lane of the admitted domain is now empty.
+    QueueEmpty,
+    /// One or more truncated lanes emptied while other lanes of the same
+    /// domain still hold waiting requests; the caller must refill before
+    /// admitting another request for that domain.
+    LaneDrained,
+}
+
+impl Refill {
+    /// Whether the domain needs a refill (`QueueEmpty` or `LaneDrained`).
+    #[must_use]
+    pub const fn needed(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Whether the caller must stop batch admission and refill before
+    /// taking another turn for this domain.
+    #[must_use]
+    pub const fn before_next_turn(self) -> bool {
+        matches!(self, Self::LaneDrained)
+    }
+}
+
 /// A request a gate admitted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Admitted {
@@ -108,10 +138,9 @@ pub struct Admitted {
     pub id: String,
     /// Its key.
     pub key: String,
-    /// Whether the Run must refill this key before its next admission.
-    /// The whole queue may be empty, or one lane may have exhausted the
-    /// requests the gate held while others of that kind still wait outside.
-    pub drained: bool,
+    /// Whether the Run must refill this key, and whether it must do so
+    /// before its next admission for the same key.
+    pub refill: Refill,
     /// The time its key's site asked for, when that is further away than
     /// its Run waits: it is not sent, and ends (ADR 0118). Always `None`
     /// from a gate; the Politeness its Run shares sets it.
@@ -918,12 +947,6 @@ impl Admission {
     /// handed off to another Partition (ADR 0054).
     pub fn remove_key(&mut self, key: &str) {
         self.gate.remove_key(key);
-    }
-
-    /// Requests still competing for a turn after a queue needs a refill.
-    #[must_use]
-    pub fn waiting_under(&self, key: &str) -> usize {
-        self.gate.waiting_under(key)
     }
 
     /// Number of currently in-flight requests for `key` tracked by the gate.

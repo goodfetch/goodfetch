@@ -536,7 +536,7 @@ fn a_burst_drains_in_order_without_rereading_earlier_windows(
             assert!(leases[0].is_revisit);
             assert_eq!(leases[0].crawl_request.id, item.id);
             gate.ended(&item.key, clock.now(), Ended::Done);
-            if item.drained {
+            if item.refill.needed() {
                 state
                     .refill_revisits(&item.key, NOW, |item| gate.enqueue(item))
                     .await

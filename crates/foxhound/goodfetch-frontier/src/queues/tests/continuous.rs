@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use goodfetch_engine::admission::{Gate, Held, Placement, Waiting};
+use goodfetch_engine::admission::{Gate, Held, Placement, Refill, Waiting};
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_protocol::foxhound::continuous::RevisitOrderKind::{FirstVisits, Revisits, Sources};
 use goodfetch_protocol::foxhound::continuous::{RevisitOrder, RevisitOrderKind};
@@ -94,7 +94,7 @@ fn a_domain_refills_each_kind_before_its_next_turn(
             .unwrap();
         pending.swap_remove(index);
         admitted.push_str(&next.id);
-        refill = next.drained;
+        refill = next.refill.needed();
     }
 
     assert_eq!(admitted, expected);
@@ -124,9 +124,13 @@ fn withdrawing_a_truncated_lanes_last_request_allows_refill_without_losing_a_hol
 }
 
 #[rstest]
-#[case::one_slot(1, "first")]
-#[case::two_slots(2, "source")]
-fn a_small_domain_still_caps_revisits(#[case] bound: usize, #[case] expected: &str) {
+#[case::one_slot(1, "first", Refill::QueueEmpty)]
+#[case::two_slots(2, "source", Refill::LaneDrained)]
+fn a_small_domain_still_caps_revisits(
+    #[case] bound: usize,
+    #[case] expected: &str,
+    #[case] expected_refill: Refill,
+) {
     let order = RevisitOrder::new([Revisits, Sources, FirstVisits]).unwrap();
     let mut gate = DomainQueues::new(DomainKeys::default(), bound, Entropy::seeded(1))
         .with_revisit_turn(order, 0.0);
@@ -139,7 +143,7 @@ fn a_small_domain_still_caps_revisits(#[case] bound: usize, #[case] expected: &s
     let first = gate.admit(Instant::now()).unwrap();
 
     assert_eq!(first.id, expected);
-    assert!(first.drained);
+    assert_eq!(first.refill, expected_refill);
 }
 
 #[test]
@@ -154,16 +158,21 @@ fn a_later_arrival_cannot_skip_a_source_outside_the_domain() {
     assert_eq!(gate.enqueue(outside.clone()), Placement::Declined);
     let first = gate.admit(now).unwrap();
     assert_eq!(first.id, "source-1");
-    assert!(!first.drained);
+    assert_eq!(first.refill, Refill::None);
 
     let later = gate.enqueue(request("source-4", LANE_SOURCE, 5));
 
     assert_eq!(later, Placement::Declined);
     let last = gate.admit(now).unwrap();
     assert_eq!(last.id, "source-2");
-    assert!(last.drained);
+    assert_eq!(last.refill, Refill::LaneDrained);
     assert_eq!(gate.enqueue(outside), Placement::Queued);
-    assert_eq!(gate.admit(now).unwrap().id, "source-3");
+    let refilled = gate.admit(now).unwrap();
+    assert_eq!(refilled.id, "source-3");
+    assert_eq!(refilled.refill, Refill::None);
+    let final_page = gate.admit(now).unwrap();
+    assert_eq!(final_page.id, "page");
+    assert_eq!(final_page.refill, Refill::QueueEmpty);
 }
 
 #[test]
@@ -231,8 +240,13 @@ proptest! {
 
             let next = bounded.admit(now).expect("a request waits");
             prop_assert_eq!(&next.id, &all.admit(now).unwrap().id);
+            if bounded.waiting_under(KEY) == 0 {
+                prop_assert_eq!(next.refill, Refill::QueueEmpty);
+            } else {
+                prop_assert_ne!(next.refill, Refill::QueueEmpty);
+            }
             pending.retain(|waiting| waiting.id != next.id);
-            refill = next.drained;
+            refill = next.refill.needed();
         }
     }
 }

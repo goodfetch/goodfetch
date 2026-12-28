@@ -124,7 +124,7 @@ async fn lease(state: &mut RunState, gate: &mut DomainQueues, clock: &Clock) -> 
         .await
         .unwrap()
         .pop();
-    if next.drained {
+    if next.refill.needed() {
         state
             .refill_revisits(&next.key, NOW, |item| gate.enqueue(item))
             .await

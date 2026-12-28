@@ -340,9 +340,9 @@ async fn admit(
         };
         // Claim the group before a truncated lane refills. Otherwise a
         // second turn can miss its head or offer the same request twice.
-        let refill_first = admitted.drained && admission.waiting_under(&admitted.key) > 0;
+        let refill_first = admitted.refill.before_next_turn();
         if let Some(until) = admitted.refused_until {
-            if admitted.drained {
+            if admitted.refill.needed() {
                 drained.push(admitted.key.clone());
             }
             refused.push((admitted, until));
@@ -360,7 +360,7 @@ async fn admit(
             Err(ChargeError::Refused(Refusal::Reached(_) | Refusal::NotUnderstood(_))) => break,
             Err(error) => return Err(error.into()),
         }
-        if admitted.drained {
+        if admitted.refill.needed() {
             drained.push(admitted.key.clone());
         }
         ids.push(admitted.id);

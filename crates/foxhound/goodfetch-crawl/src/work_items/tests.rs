@@ -386,7 +386,7 @@ impl Subject {
                     .or_default()
                     .push(leased.crawl_request.url);
             }
-            if next.drained {
+            if next.refill.needed() {
                 for waiting in queue_position::waiting(
                     &connection,
                     Some(next.key.as_str()),

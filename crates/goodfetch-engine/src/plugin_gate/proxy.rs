@@ -581,8 +581,7 @@ where
     {
         Ok(upstream) => upstream,
         Err(error) => {
-            let url = tunnel_url(&host, port);
-            record_refusal(shared, "CONNECT", &url, &error).await;
+            record_refusal(shared, "CONNECT", None, &host, port, &error).await;
             // 0x02 = connection not allowed by ruleset; 0x05 = connection refused.
             let rep = if error.code() == "plugin_fetch_failed" {
                 0x05
@@ -692,8 +691,7 @@ where
             let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
             return;
         };
-        let url = tunnel_url(&host, port);
-        let Some(upstream) = connect_http(shared, &mut stream, "CONNECT", &url, &host, port).await
+        let Some(upstream) = connect_http(shared, &mut stream, "CONNECT", None, &host, port).await
         else {
             return;
         };
@@ -761,7 +759,7 @@ async fn serve_plain_http<S>(
         let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
         return;
     };
-    let Some(upstream) = connect_http(shared, &mut stream, method, target, &host, port).await
+    let Some(upstream) = connect_http(shared, &mut stream, method, Some(target), &host, port).await
     else {
         return;
     };
@@ -791,7 +789,7 @@ async fn connect_http<S: AsyncWrite + Unpin>(
     shared: &Shared,
     stream: &mut S,
     method: &str,
-    url: &str,
+    url: Option<&str>,
     host: &str,
     port: u16,
 ) -> Option<tokio::net::TcpStream> {
@@ -803,7 +801,7 @@ async fn connect_http<S: AsyncWrite + Unpin>(
     {
         Ok(upstream) => Some(upstream),
         Err(error) => {
-            record_refusal(shared, method, url, &error).await;
+            record_refusal(shared, method, url, host, port, &error).await;
             let status = if error.code() == "plugin_fetch_failed" {
                 b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n".as_slice()
             } else {
@@ -828,12 +826,22 @@ fn tunnel_url(host: &str, port: u16) -> String {
 
 /// Records a refused `proxy_tcp` destination to the attached Run trace as
 /// `page.request_failed`, matching `egress_relay`.
-async fn record_refusal(shared: &Shared, method: &str, url: &str, error: &CallError) {
+async fn record_refusal(
+    shared: &Shared,
+    method: &str,
+    url: Option<&str>,
+    host: &str,
+    port: u16,
+    error: &CallError,
+) {
     let Some(accountant) = &shared.accountant else {
         return;
     };
+    if accountant.trace().is_stopped() {
+        return;
+    }
     let failed = RequestFailed {
-        url: url.to_owned(),
+        url: url.map_or_else(|| tunnel_url(host, port), str::to_owned),
         method: method.to_owned(),
         failure: error.to_error_object().data,
     };

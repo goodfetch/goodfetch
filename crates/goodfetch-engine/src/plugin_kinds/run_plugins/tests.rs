@@ -19,7 +19,7 @@ use goodfetch_test_support::TestEnv;
 use rstest::rstest;
 use serde_json::{Map, Value, json};
 
-use super::{InstanceSlot, PluginRunRecorder, RunPlugins, SecretStartError, StartError};
+use super::{PluginRunRecorder, RunPlugins, SecretStartError, StartError};
 use crate::audit::AuditLog;
 use crate::clock::Clock;
 use crate::entropy::Entropy;
@@ -1211,6 +1211,7 @@ fn install_dual_type_extractor(home: &Home, name: &str) {
 ///   stops every running instance and evicts both caches without leaking.
 #[test]
 fn dual_type_extractor_isolates_html_and_content_type_instances_and_revokes_both() {
+    use super::InstanceSlot;
     use goodfetch_confinement::deny_list::Places;
     use goodfetch_protocol::plugin::approvals::Origin;
     use goodfetch_protocol::plugin::index::{PLUGIN_REVOKED, PluginIndex, Revocation};
@@ -1514,10 +1515,9 @@ fn install_plugin_manifest(home: &Home, name: &str, digest: &str, manifest: &Val
     std::fs::write(plugin_dir.join("1.0.0.digest"), digest).unwrap();
 }
 
-/// `RunPlugins::is_using` inspects every initialized slot kind uniformly,
-/// including Secret providers (matched by Plugin name rather than scheme) and
-/// external kinds (`other_kinds`), even when `running` has no entry masking
-/// the slot check.
+/// `RunPlugins::is_using` observes started Secret providers by Plugin name
+/// (not scheme) and external-kind Plugins through the public interface, while
+/// returning `false` before start and after failed starts.
 #[test]
 fn is_using_checks_initialized_secret_provider_by_plugin_name_and_other_kind_slots() {
     use goodfetch_confinement::deny_list::Places;
@@ -1609,6 +1609,9 @@ fn is_using_checks_initialized_secret_provider_by_plugin_name_and_other_kind_slo
         )
         .with_sandbox_probe(probe.clone());
 
+        assert!(!plugins.is_using("kms-provider").await);
+        assert!(!plugins.is_using("custom-sink").await);
+
         let provider = plugins
             .secret_provider("acme-kms", Some(&resolved), &secrets, &probe)
             .await
@@ -1632,17 +1635,9 @@ fn is_using_checks_initialized_secret_provider_by_plugin_name_and_other_kind_slo
             .await
             .expect("external kind plugin starts");
 
-        assert!(plugins.is_using("kms-provider").await);
-        assert!(!plugins.is_using("acme-kms").await);
-        assert!(plugins.is_using("custom-sink").await);
-
-        // Clear `running` so `is_using` must observe the initialized slots
-        // directly rather than relying on `running` to mask missing kinds.
-        plugins.registry.lock().await.running.clear();
-
         assert!(
             plugins.is_using("kms-provider").await,
-            "is_using must observe initialized Secret provider slots by Plugin name"
+            "is_using must observe started Secret providers by Plugin name"
         );
         assert!(
             !plugins.is_using("acme-kms").await,
@@ -1650,10 +1645,10 @@ fn is_using_checks_initialized_secret_provider_by_plugin_name_and_other_kind_slo
         );
         assert!(
             plugins.is_using("custom-sink").await,
-            "is_using must observe initialized external-kind slots"
+            "is_using must observe started external-kind Plugins"
         );
 
-        // An uninitialized slot left behind by a failed start must not report as in use.
+        // A failed start must not report the Plugin as in use.
         assert!(
             plugins
                 .extractor("missing-ext", Some(&resolved), &secrets, &probe)
@@ -1755,39 +1750,27 @@ impl SlotKindCase {
         }
     }
 
-    fn slot_key(self) -> InstanceSlot {
-        let name = self.plugin_name().to_owned();
-        match self {
-            Self::Extractor => InstanceSlot::Extractor(name),
-            Self::ContentTypeExtractor => InstanceSlot::ContentTypeExtractor(name),
-            Self::SecretProvider => InstanceSlot::SecretProvider("acme-rev".to_owned()),
-            Self::Hook => InstanceSlot::Hook(name),
-            Self::NotificationChannel => InstanceSlot::NotificationChannel(name),
-            Self::OtherKind => InstanceSlot::OtherKind(
-                goodfetch_protocol::plugin::PluginKindName::from_static("sink"),
-                name,
-            ),
-        }
-    }
-
     async fn start_via_public_api(
         self,
         plugins: &RunPlugins,
         resolved: &crate::settings::Resolved,
         secrets: &crate::secrets::RunSecrets,
         probe: &SandboxProbe,
-    ) -> Result<(), String> {
+    ) -> Result<StartedPublicHandle, String> {
         use goodfetch_protocol::plugin::{HookStageName, PluginKindName};
 
         use crate::call_error::CallError;
 
         let name = self.plugin_name();
         match self {
-            Self::Extractor => plugins
+            Self::Extractor => match plugins
                 .extractor(name, Some(resolved), secrets, probe)
                 .await
-                .map(drop)
-                .map_err(|err| refusal(Err(err)).0.to_owned()),
+                .map_err(|err| refusal(Err(err)).0.to_owned())?
+            {
+                super::RunExtractor::Process(ext) => Ok(StartedPublicHandle::Extractor(ext)),
+                super::RunExtractor::Sdk(_) => Err("unexpected_sdk_extractor".to_owned()),
+            },
             Self::ContentTypeExtractor => {
                 let installed = plugins
                     .resolve_content_type_extractor(
@@ -1807,13 +1790,13 @@ impl SlotKindCase {
                         secrets,
                     )
                     .await
-                    .map(drop)
+                    .map(StartedPublicHandle::Extractor)
                     .map_err(|err| refusal(Err(err)).0.to_owned())
             }
             Self::SecretProvider => plugins
                 .secret_provider("acme-rev", Some(resolved), secrets, probe)
                 .await
-                .map(drop)
+                .map(StartedPublicHandle::SecretProvider)
                 .map_err(|err| match err {
                     SecretStartError::NoScheme(_) => "no_scheme".to_owned(),
                     SecretStartError::SchemeConflict { .. } => "scheme_conflict".to_owned(),
@@ -1829,16 +1812,16 @@ impl SlotKindCase {
                     probe,
                 )
                 .await
-                .map(drop)
+                .map(|hook| StartedPublicHandle::Hook(Box::new(hook)))
                 .map_err(|err| refusal(Err(err)).0.to_owned()),
             Self::NotificationChannel => plugins
                 .notification_channel(name, "alerts", Some(resolved), secrets, probe)
                 .await
-                .map(drop)
+                .map(StartedPublicHandle::NotificationChannel)
                 .map_err(|err| refusal(Err(err)).0.to_owned()),
             Self::OtherKind => {
                 let sink_kind = PluginKindName::from_static("sink");
-                plugins
+                match plugins
                     .plugin_of_kind(name, &sink_kind, Some(resolved), secrets, probe, |plugin| {
                         CallError::new(
                             &goodfetch_protocol::plugin::extractor::EXTRACTOR_UNAVAILABLE,
@@ -1847,9 +1830,95 @@ impl SlotKindCase {
                         )
                     })
                     .await
-                    .map(drop)
-                    .map_err(|err| refusal(Err(err)).0.to_owned())
+                    .map_err(|err| refusal(Err(err)).0.to_owned())?
+                {
+                    super::RunKindPlugin::Process { instance, .. } => {
+                        Ok(StartedPublicHandle::OtherKind(instance))
+                    }
+                    super::RunKindPlugin::Sdk { .. } => Err("unexpected_sdk_other_kind".to_owned()),
+                }
             }
+        }
+    }
+}
+
+#[derive(Debug)]
+enum StartedPublicHandle {
+    Extractor(super::ProcessExtractor),
+    SecretProvider(crate::plugin_kinds::secret::ProcessSecretProvider),
+    Hook(Box<crate::plugin_kinds::hook::ProcessHook>),
+    NotificationChannel(super::ProcessNotificationChannel),
+    OtherKind(super::PluginInstance),
+}
+
+impl StartedPublicHandle {
+    /// Invokes the returned public handle after revocation to prove its
+    /// underlying instance ended with the refusal code (no internal field reads).
+    async fn ended_code(&self) -> String {
+        use goodfetch_protocol::notifications::NotificationEvent;
+        use goodfetch_protocol::plugin::HookStageName;
+        use goodfetch_protocol::plugin::extractor::ExtractContentParams;
+        use goodfetch_protocol::plugin::hook::HookCallParams;
+        use goodfetch_protocol::plugin::notification::NotificationSendParams;
+        use goodfetch_protocol::plugin::secret::SecretResolveParams;
+        use goodfetch_protocol::settings::TIMEOUT_PLUGIN;
+
+        use crate::deadline::Deadline;
+        use crate::plugin_kinds::CallFailure;
+        use crate::plugin_kinds::extractor::ExtractPrimitives as _;
+        use crate::plugin_kinds::hook::HookPrimitives as _;
+        use crate::plugin_kinds::notification::NotificationPrimitives as _;
+        use crate::plugin_kinds::secret::SecretPrimitives as _;
+
+        let extract_code = |outcome: Result<_, CallFailure>| match outcome {
+            Err(CallFailure::Unavailable(err)) => err.code().to_owned(),
+            other => panic!("expected CallFailure::Unavailable after revocation, got {other:?}"),
+        };
+
+        match self {
+            Self::Extractor(ext) => {
+                let params = ExtractContentParams {
+                    url: "https://example.test/".to_owned(),
+                    html: "<p>x</p>".to_owned(),
+                    handler: None,
+                    content_type: None,
+                    bytes: None,
+                    filename: None,
+                };
+                extract_code(ext.content(&params).await)
+            }
+            Self::SecretProvider(provider) => {
+                let params = SecretResolveParams {
+                    reference: "plugin:acme-rev:key".to_owned(),
+                    handler: None,
+                };
+                extract_code(provider.resolve(&params).await)
+            }
+            Self::Hook(hook) => {
+                let params = HookCallParams {
+                    stage: HookStageName::PAGE_READY,
+                    page: None,
+                    url: None,
+                    run: RunId::parse("revoke-all-kinds").unwrap(),
+                };
+                let deadline = Deadline::given(&TIMEOUT_PLUGIN, 1_000, SettingsLayer::Default);
+                extract_code(hook.call_under(&params, &deadline, None).await)
+            }
+            Self::NotificationChannel(channel) => {
+                let params = NotificationSendParams {
+                    event_id: "evt-revoked".to_owned(),
+                    event: NotificationEvent::RUN_FAILED,
+                    text: "revoked check".to_owned(),
+                    link: None,
+                    handler: None,
+                };
+                extract_code(channel.send(&params).await)
+            }
+            Self::OtherKind(instance) => instance
+                .ended()
+                .expect("revoked external-kind instance must stop")
+                .code()
+                .to_owned(),
         }
     }
 }
@@ -1979,15 +2048,10 @@ fn enforce_revocations_evicts_every_slot_kind_and_preserves_unrevoked_plugins(
         .with_audit((*audit).clone())
         .with_sandbox_probe(probe.clone());
 
-        kind_case
+        let first_handle = kind_case
             .start_via_public_api(&plugins, &resolved, &secrets, &probe)
             .await
             .expect("target plugin starts");
-        // Calling a second time reuses the cached slot instead of starting a second instance.
-        kind_case
-            .start_via_public_api(&plugins, &resolved, &secrets, &probe)
-            .await
-            .expect("cached target plugin reuses slot");
         plugins
             .extractor(bystander, Some(&resolved), &secrets, &probe)
             .await
@@ -1995,35 +2059,30 @@ fn enforce_revocations_evicts_every_slot_kind_and_preserves_unrevoked_plugins(
 
         assert!(plugins.is_using(target).await);
         assert!(plugins.is_using(bystander).await);
-        let tracked = {
-            let registry = plugins.registry.lock().await;
-            let entries = registry.running.get(target).expect("target tracked");
-            assert_eq!(entries.len(), 1, "second call must reuse cached slot");
-            entries[0].instance.clone()
-        };
 
+        // Apply the revoking index before `enforce_revocations`: a second call
+        // must still succeed because it reuses the cached slot rather than
+        // starting a fresh instance (which would check the index and fail).
         let revoking = write_revoking_index(&home, DIGEST, now);
+        let second_handle = kind_case
+            .start_via_public_api(&plugins, &resolved, &secrets, &probe)
+            .await
+            .expect("second call must reuse cached slot without restarting");
+
+        // Remove the bystander bundle on disk so a post-revocation lookup can
+        // succeed only if its cached slot was preserved intact.
+        std::fs::remove_dir_all(home.plugins().join(bystander)).unwrap();
+
         let stopped = plugins.enforce_revocations(&revoking).await;
         assert_eq!(stopped, vec![target.to_owned()]);
-        assert_eq!(
-            tracked.ended().expect("revoked instance must stop").code(),
-            "plugin_revoked"
-        );
+        assert_eq!(first_handle.ended_code().await, "plugin_revoked");
+        assert_eq!(second_handle.ended_code().await, "plugin_revoked");
         assert!(!plugins.is_using(target).await);
         assert!(plugins.is_using(bystander).await);
-        {
-            let registry = plugins.registry.lock().await;
-            assert!(
-                !registry.slots.contains_key(&kind_case.slot_key()),
-                "revoked slot must be evicted from unified registry"
-            );
-            assert!(
-                registry
-                    .slots
-                    .contains_key(&InstanceSlot::Extractor(bystander.to_owned())),
-                "unrevoked bystander slot must remain intact"
-            );
-        }
+        plugins
+            .extractor(bystander, Some(&resolved), &secrets, &probe)
+            .await
+            .expect("unrevoked bystander slot must remain cached and usable");
 
         let revoked_audits: Vec<_> = audit
             .export()

@@ -2512,10 +2512,10 @@ struct ResumeFromStartArgs<'a> {
     start_resume_attach: Option<StartResumeAttach>,
 }
 
-/// Attaches any Response recording under a rollback-safe guard, resumes the
-/// Run (from its local run file or `checkpoint`), binds live `RunState` on
-/// commit when recording, and automatically detaches if the resume fails or
-/// resolves to an already-ended Run.
+/// Resumes the Run (from its local run file or `checkpoint`), handing its
+/// prepared Response recording to [`resume_run`] so the recording is attached
+/// with live `RunState` bound only after exclusive Run ownership is acquired
+/// and before the resumed driver starts.
 async fn resume_from_start(args: ResumeFromStartArgs<'_>) -> Result<CrawlStarted, CallError> {
     let ResumeFromStartArgs {
         target:
@@ -2542,7 +2542,6 @@ async fn resume_from_start(args: ResumeFromStartArgs<'_>) -> Result<CrawlStarted
         start_resume_attach,
     } = args;
     let has_hooks = !hooks.is_empty();
-    let recording_guard = recording.attach_for_resume(context, run_id.clone(), true);
     // A crawl still ending the Run keeps nothing: the reopen is then
     // checked as no start's (ADR 0104's note of #2912). Stage directly for
     // the resumed driver so a concurrent `run.retry_failed` cannot claim it.
@@ -2577,6 +2576,7 @@ async fn resume_from_start(args: ResumeFromStartArgs<'_>) -> Result<CrawlStarted
             redeclared,
             detached,
             recorded: recorded.map(|recorded| *recorded),
+            recording,
         })),
         Vec::new(),
     )
@@ -2597,7 +2597,6 @@ async fn resume_from_start(args: ResumeFromStartArgs<'_>) -> Result<CrawlStarted
                     StartedAs::New => pending.cancel(),
                 }
             }
-            recording_guard.commit_for_started(context, &resumed).await;
             resumed
         }
         Err(error) => {

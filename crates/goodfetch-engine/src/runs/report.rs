@@ -928,7 +928,29 @@ mod tests {
     use goodfetch_protocol::run::{PluginConfinement, PluginForm, PluginRun};
 
     use super::run_plugins;
-    use crate::plugin_kinds::run_plugins::record_plugin;
+
+    fn seed_run_plugin(connection: &rusqlite::Connection, plugin: &PluginRun) {
+        let missing = serde_json::to_string(&plugin.confinement_missing).unwrap();
+        let origin = plugin.origin.map(Origin::as_str);
+        connection
+            .prepare_cached(
+                "INSERT OR REPLACE INTO run_plugins \
+                 (name, form, kind, origin, digest, network_level, confinement, confinement_missing) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )
+            .unwrap()
+            .execute((
+                &plugin.name,
+                plugin.form.as_str(),
+                &plugin.kind,
+                origin,
+                &plugin.digest,
+                &plugin.network_level,
+                plugin.confinement.as_str(),
+                missing,
+            ))
+            .unwrap();
+    }
 
     /// Recording a Plugin at `direct` in `run_plugins` populates
     /// `RunReport::plugins` in name order when the Run report is assembled.
@@ -970,7 +992,7 @@ mod tests {
             confinement: PluginConfinement::Full,
             confinement_missing: Vec::new(),
         };
-        record_plugin(&connection, &direct).unwrap();
+        seed_run_plugin(&connection, &direct);
 
         assert_eq!(run_plugins(&connection).unwrap(), Some(vec![direct]));
     }
@@ -1021,7 +1043,7 @@ mod tests {
             confinement: PluginConfinement::Container,
             confinement_missing: Vec::new(),
         };
-        record_plugin(&connection, &bridge).unwrap();
+        seed_run_plugin(&connection, &bridge);
         assert_eq!(run_plugins(&connection).unwrap(), Some(vec![bridge]));
 
         connection

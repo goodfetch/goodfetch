@@ -378,10 +378,7 @@ impl PluginRunRecorder {
 
 /// Records a Plugin or SDK handler that ran in the Run's `run_plugins` table
 /// (ADRs 0016, 0033 and 0104).
-pub(crate) fn record_plugin(
-    connection: &rusqlite::Connection,
-    plugin: &PluginRun,
-) -> rusqlite::Result<()> {
+fn record_plugin(connection: &rusqlite::Connection, plugin: &PluginRun) -> rusqlite::Result<()> {
     let missing = serde_json::to_string(&plugin.confinement_missing)
         .expect("invariant: confinement_missing encodes");
     let origin = plugin.origin.map(Origin::as_str);

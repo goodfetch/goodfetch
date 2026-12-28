@@ -35,11 +35,11 @@ pub struct StreamRecord {
 }
 
 /// Records completed Plugin stream Usage (`plugin_stream_bytes` and
-/// `plugin_stream_time`) through optional [`RunCharging`] and writes stream
-/// and proxy-refusal entries through [`RunTrace`] (ADRs 0033 and 0140).
+/// `plugin_stream_time`) through [`RunCharging`] and writes stream and
+/// proxy-refusal entries through [`RunTrace`] (ADRs 0033 and 0140).
 #[derive(Clone)]
 pub struct StreamAccountant {
-    charging: Option<RunCharging>,
+    charging: RunCharging,
     trace: RunTrace,
 }
 
@@ -55,20 +55,7 @@ impl StreamAccountant {
     /// Creates a stream accountant backed by a live Run's `charging` and `trace`.
     #[must_use]
     pub fn new(charging: RunCharging, trace: RunTrace) -> Self {
-        Self {
-            charging: Some(charging),
-            trace,
-        }
-    }
-
-    /// Creates a stream accountant recording into `trace` without Usage ledger
-    /// charging (used by standalone `proxy_tcp` and `net.connect` harnesses).
-    #[must_use]
-    pub fn trace_only(trace: RunTrace) -> Self {
-        Self {
-            charging: None,
-            trace,
-        }
+        Self { charging, trace }
     }
 
     /// The attached [`RunTrace`].
@@ -84,36 +71,36 @@ impl StreamAccountant {
     /// Dropping the future may skip remaining ledger charges or the Run trace
     /// entry for the closed stream.
     pub async fn record(&self, record: StreamRecord) {
-        if let Some(charging) = &self.charging {
-            if record.bytes > 0
-                && let Err(error) = charging
-                    .charge_part(PLUGIN_STREAM_BYTES, &record.destination, record.bytes, None)
-                    .await
-            {
-                tracing::warn!(
-                    plugin = %record.plugin,
-                    destination = %record.destination,
-                    %error,
-                    "failed to charge `plugin_stream_bytes`"
-                );
-            }
-            if record.duration_ms > 0
-                && let Err(error) = charging
-                    .charge_part(
-                        PLUGIN_STREAM_TIME,
-                        &record.destination,
-                        record.duration_ms,
-                        None,
-                    )
-                    .await
-            {
-                tracing::warn!(
-                    plugin = %record.plugin,
-                    destination = %record.destination,
-                    %error,
-                    "failed to charge `plugin_stream_time`"
-                );
-            }
+        if record.bytes > 0
+            && let Err(error) = self
+                .charging
+                .charge_part(PLUGIN_STREAM_BYTES, &record.destination, record.bytes, None)
+                .await
+        {
+            tracing::warn!(
+                plugin = %record.plugin,
+                destination = %record.destination,
+                %error,
+                "failed to charge `plugin_stream_bytes`"
+            );
+        }
+        if record.duration_ms > 0
+            && let Err(error) = self
+                .charging
+                .charge_part(
+                    PLUGIN_STREAM_TIME,
+                    &record.destination,
+                    record.duration_ms,
+                    None,
+                )
+                .await
+        {
+            tracing::warn!(
+                plugin = %record.plugin,
+                destination = %record.destination,
+                %error,
+                "failed to charge `plugin_stream_time`"
+            );
         }
         if let Err(error) = self.trace.plugin_stream(&record).await {
             tracing::warn!(

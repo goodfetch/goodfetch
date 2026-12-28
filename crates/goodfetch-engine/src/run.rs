@@ -17,7 +17,6 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use goodfetch_protocol::audit::Actor;
 use goodfetch_protocol::catalog::Operation;
@@ -1311,8 +1310,7 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
         }
         // The resumed Run counts its timeout on a fresh clock (ADR 0102).
         Started::Interrupted(run_id) => {
-            let recording_guard = prepared.attach_for_resume(&context, run_id.clone(), false);
-            let started = resume_run(
+            resume_run(
                 &context,
                 None,
                 ResumeSource::Start(Box::new(StartResume {
@@ -1322,12 +1320,11 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
                     redeclared: ReopenRedeclared::ALL,
                     detached: false,
                     recorded: None,
+                    recording: prepared,
                 })),
                 params.accept_plugin_change,
             )
-            .await?;
-            recording_guard.commit_for_started(&context, &started).await;
-            started
+            .await?
         }
         Started::Ended(ended) => ended,
     };
@@ -1346,62 +1343,6 @@ pub struct PreparedRecording {
     recording_input: Option<Value>,
     strict_input: Option<crate::response_recording::StrictRecordingInput>,
     software: String,
-}
-
-/// Guarded pre-resume attachment of a [`PreparedRecording`]: attaches the
-/// recording before [`resume_run`] so a resumed driver observes replay or
-/// record state immediately on startup, binds live
-/// [`RunState`](crate::run_state::RunState) on commit when recording, and
-/// automatically detaches via
-/// [`Recordings::take_report_of`](crate::response_recording::Recordings::take_report_of)
-/// if dropped uncommitted (on resume failure, non-resumed outcome, or
-/// cancellation).
-#[must_use = "commit the pre-resume recording attachment once the Run is live, or drop to detach"]
-pub struct RecordingAttachment {
-    rollback: Option<(crate::response_recording::Recordings, RunId)>,
-    recorder: Option<Arc<crate::response_recording::Recorder>>,
-}
-
-impl RecordingAttachment {
-    /// Commits the pre-resume attachment once the Run is live, binding `state`
-    /// onto any attached recorder and disarming automatic rollback detachment.
-    pub fn commit(mut self, state: Option<crate::run_state::RunState>) {
-        self.rollback = None;
-        if let (Some(recorder), Some(state)) = (self.recorder.take(), state) {
-            recorder.attach_run_state(state);
-        }
-    }
-
-    /// Commits the pre-resume attachment if `started` activated a resumed Run
-    /// (`StartedAs::Resumed`), looking up and binding its live
-    /// [`RunState`](crate::run_state::RunState) when recording; otherwise drops
-    /// uncommitted so any pre-attached recording is detached.
-    ///
-    /// # Cancel safety
-    ///
-    /// Disarms rollback synchronously before awaiting the live-Run lookup so
-    /// cancellation never detaches an already-live Run's recording; the
-    /// recorder still flushes staged exchanges at Run end if dropped before
-    /// `attach_run_state` completes.
-    pub async fn commit_for_started(mut self, context: &CallContext, started: &RunStarted) {
-        if started.started_as != StartedAs::Resumed {
-            return;
-        }
-        self.rollback = None;
-        if let Some(recorder) = self.recorder.take()
-            && let Ok(live) = context.runs().live(started.run_id.clone()).await
-        {
-            recorder.attach_run_state(live.state.clone());
-        }
-    }
-}
-
-impl Drop for RecordingAttachment {
-    fn drop(&mut self) {
-        if let Some((recordings, run_id)) = self.rollback.take() {
-            let _ = recordings.take_report_of(&run_id);
-        }
-    }
 }
 
 /// Opens a Response recording for replay from Base64-encoded bytes (when sent
@@ -1739,44 +1680,6 @@ impl PreparedRecording {
                 .engine()
                 .recordings()
                 .attach_recorder(run_id.clone(), recorder);
-        }
-    }
-
-    /// Attaches the prepared replay archive or recorder before [`resume_run`]
-    /// and returns a rollback-safe [`RecordingAttachment`] guard that detaches
-    /// automatically if dropped uncommitted.
-    pub fn attach_for_resume(
-        self,
-        context: &CallContext,
-        run_id: RunId,
-        stage_for_attempt: bool,
-    ) -> RecordingAttachment {
-        if let Some(replayed) = self.replayed {
-            let recordings = context.engine().recordings().clone();
-            recordings.attach(run_id.clone(), replayed);
-            RecordingAttachment {
-                rollback: Some((recordings, run_id)),
-                recorder: None,
-            }
-        } else if let Some(path) = self.record_path {
-            let recorder = context.engine().new_recorder(
-                path,
-                run_id.clone(),
-                self.software,
-                stage_for_attempt,
-                !context.is_daemon(),
-            );
-            let recordings = context.engine().recordings().clone();
-            recordings.attach_recorder(run_id.clone(), Arc::clone(&recorder));
-            RecordingAttachment {
-                rollback: Some((recordings, run_id)),
-                recorder: Some(recorder),
-            }
-        } else {
-            RecordingAttachment {
-                rollback: None,
-                recorder: None,
-            }
         }
     }
 }
@@ -2292,12 +2195,6 @@ pub async fn prepare_resume(
 }
 
 impl ResumePreflight {
-    /// Checked resolved settings retained from [`prepare_resume`].
-    #[must_use]
-    pub const fn settings(&self) -> &RunSettings {
-        &self.settings
-    }
-
     /// Read-only view of the checked effective settings for pre-activation
     /// checks.
     #[must_use]
@@ -2390,6 +2287,9 @@ pub struct StartResume {
     pub detached: bool,
     /// A local Checkpoint already checked against the start's recording.
     pub recorded: Option<RecordedResume>,
+    /// Prepared Response recording attached only after exclusive Run ownership
+    /// is acquired (`Resumed::New`) and before any resumed driver starts.
+    pub recording: PreparedRecording,
 }
 
 /// How [`resume_run`] was reached: directly from `run.resume` (which uses the
@@ -2443,8 +2343,8 @@ pub async fn resume_run(
         },
         surface: context.surface(),
     });
-    let Reopened { resumed, settings } = match source {
-        ResumeSource::Resume(checked) => {
+    let (Reopened { resumed, settings }, start_recording) = match source {
+        ResumeSource::Resume(checked) => (
             checked
                 .reopen(
                     context,
@@ -2457,8 +2357,9 @@ pub async fn resume_run(
                         accepted_by,
                     },
                 )
-                .await?
-        }
+                .await?,
+            None,
+        ),
         ResumeSource::Start(start) => {
             let StartResume {
                 run_id,
@@ -2467,6 +2368,7 @@ pub async fn resume_run(
                 redeclared,
                 detached,
                 recorded,
+                recording,
             } = *start;
             let request = Resume {
                 run_id,
@@ -2485,7 +2387,7 @@ pub async fn resume_run(
                 .resume_checked(request, recorded)
                 .await
                 .map_err(|error| run_error(error, context))?;
-            Reopened { resumed, settings }
+            (Reopened { resumed, settings }, Some(recording))
         }
     };
     match resumed {
@@ -2499,9 +2401,17 @@ pub async fn resume_run(
                 lifecycle: Lifecycle::Running,
                 needs,
             };
-            if let Some(driver) =
-                prepare_resumed_driver(context, identity.id(), kind, settings.resolved()).await?
-            {
+            let driver =
+                prepare_resumed_driver(context, identity.id(), kind, settings.resolved()).await?;
+            if let Some(recording) = start_recording {
+                recording.attach(
+                    context,
+                    identity.id(),
+                    matches!(kind, RunKind::Crawl),
+                    Some(run.state.clone()),
+                );
+            }
+            if let Some(driver) = driver {
                 identity.spawn(driver(*run.clone(), context.clone(), settings));
             }
             Ok(started)

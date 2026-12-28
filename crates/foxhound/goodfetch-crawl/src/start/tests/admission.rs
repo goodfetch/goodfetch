@@ -2117,3 +2117,348 @@ fn crawl_start_interrupted_record_resume_commits_recorder_and_writes_warc() {
         out_warc.display()
     );
 }
+
+/// A colliding `crawl.start(checkpoint)` against a live `mode: "record"` Run
+/// fails with `run_in_use` and leaves the live Run's recording intact so
+/// `run.finish` still writes the live Run's WARC (#5137 B3).
+#[test]
+fn crawl_start_checkpoint_run_in_use_collision_preserves_live_run_recording() {
+    use goodfetch_engine::{
+        CallContext, CallError, Channel, Composition, Contribution, Engine, Handler, Identity,
+    };
+    use goodfetch_protocol::catalog::{
+        Operation, OperationClass, OperationKind, PROTOCOL_VERSION, Product, Reach, Stability,
+        schema_of,
+    };
+    use goodfetch_protocol::connection::ProductVersion;
+    use goodfetch_protocol::run::RunId;
+
+    const PROBE_COLLISION: Operation = Operation {
+        name: "test.crawl_probe_b3_record_collision",
+        description: "Checks whether a live Run keeps its recorder after a run_in_use collision.",
+        class: OperationClass::Read,
+        kind: OperationKind::RoundTrip,
+        reach: Reach::AllSurfaces,
+        params: schema_of::<Value>,
+        result: schema_of::<Value>,
+        events: &[],
+        cancellable: false,
+        input: None,
+        bound: None,
+        stability: Stability::Experimental,
+        deprecated: None,
+        arrived_in: PROTOCOL_VERSION,
+    };
+
+    let env = TestEnv::new();
+    let live_warc = env.folder().join("live-record.warc");
+    let live_warc_path = live_warc.display().to_string();
+    let clash_warc = env.folder().join("clash-record.warc");
+    let clash_warc_path = clash_warc.display().to_string();
+    let checkpoint_file = env.folder().join("live-record.sqlite");
+    let checkpoint_path = checkpoint_file.display().to_string();
+
+    let probe_contribution =
+        Contribution::new("test-crawl-probe-b3-record").with_handler(Handler::new(
+            &PROBE_COLLISION,
+            |params: Value, context: CallContext| async move {
+                let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+                let recs = context.engine().recordings();
+                Ok::<Value, CallError>(json!({
+                    "replaying": recs.is_replaying(&run_id),
+                    "recording": recs.recorder(&run_id).is_some(),
+                }))
+            },
+        ));
+    let identity = Identity {
+        product: Product::Foxhound,
+        product_version: ProductVersion::parse("1.4.0").unwrap(),
+        channel: Channel::CratesIo,
+    };
+    let composition = Composition::default()
+        .with(goodfetch_engine::contribution())
+        .with(goodfetch_frontier::contribution())
+        .with(goodfetch_session_pool::contribution())
+        .with(goodfetch_dataset::contribution(crate::url_of))
+        .with(crate::start::contribution(
+            super::tiers(),
+            goodfetch_sink::Sinks::new(),
+        ))
+        .with(probe_contribution);
+    let engine = Engine::new(identity, &composition).unwrap();
+
+    let (before_clash, clash, after_clash, finished) = super::crawl_on(
+        &engine,
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "live-ckpt-record",
+                        "seeds": [seed("https://shop.test/page/1")],
+                        "labels": { "page": {} },
+                        "recording": { "mode": "record", "path": live_warc_path },
+                        "settings": { "crawl": { "keep_alive": true } },
+                    }),
+                    &mut super::answer_all,
+                )
+                .await;
+            assert_eq!(started["result"]["started_as"], json!("new"), "{started}");
+            let ckpt = client
+                .call(
+                    "run.checkpoint",
+                    json!({ "run_id": "live-ckpt-record", "location": checkpoint_path }),
+                    &mut super::answer_all,
+                )
+                .await;
+            assert!(ckpt["result"].is_object(), "checkpoint failed: {ckpt}");
+            let before_clash = client
+                .call(
+                    "test.crawl_probe_b3_record_collision",
+                    json!({ "run_id": "live-ckpt-record" }),
+                    &mut super::answer_all,
+                )
+                .await;
+            let clash = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "live-ckpt-record",
+                        "checkpoint": checkpoint_path,
+                        "seeds": [seed("https://shop.test/page/1")],
+                        "labels": { "page": {} },
+                        "recording": { "mode": "record", "path": clash_warc_path },
+                        "settings": { "crawl": { "keep_alive": true } },
+                    }),
+                    &mut super::answer_all,
+                )
+                .await;
+            let after_clash = client
+                .call(
+                    "test.crawl_probe_b3_record_collision",
+                    json!({ "run_id": "live-ckpt-record" }),
+                    &mut super::answer_all,
+                )
+                .await;
+            let finished = client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "live-ckpt-record" }),
+                    &mut super::answer_all,
+                )
+                .await;
+            (before_clash, clash, after_clash, finished)
+        },
+    )
+    .0;
+
+    assert_eq!(
+        before_clash["result"],
+        json!({ "replaying": false, "recording": true }),
+        "live recorder missing before clash: {before_clash}"
+    );
+    assert_eq!(
+        clash["error"]["data"]["code"],
+        json!("run_in_use"),
+        "expected run_in_use on colliding checkpoint start: {clash}"
+    );
+    assert_eq!(
+        after_clash["result"],
+        json!({ "replaying": false, "recording": true }),
+        "colliding checkpoint start evicted live Run's recorder: {after_clash}"
+    );
+    assert_eq!(
+        (
+            &finished["result"]["lifecycle"],
+            &finished["result"]["recording"]["mode"],
+        ),
+        (&json!("finished"), &json!("record")),
+        "live Run lost recording report on finish: {finished}"
+    );
+    assert!(
+        finished["result"]["recording"]["responses_used"]
+            .as_u64()
+            .is_some_and(|n| n >= 1),
+        "expected recorded responses on finish: {finished}"
+    );
+    assert!(
+        live_warc.is_file(),
+        "expected live WARC written at {}",
+        live_warc.display()
+    );
+    assert!(
+        !clash_warc.exists(),
+        "colliding start must not write {}",
+        clash_warc.display()
+    );
+}
+
+/// A colliding `crawl.start(checkpoint)` against a live `mode: "strict_replay"`
+/// Run fails with `run_in_use` and leaves the live Run's strict replay archive
+/// intact through `run.finish` (#5137 B3).
+#[test]
+fn crawl_start_checkpoint_run_in_use_collision_preserves_live_strict_replay() {
+    use goodfetch_engine::{
+        CallContext, CallError, Channel, Composition, Contribution, Engine, Handler, Identity,
+    };
+    use goodfetch_protocol::catalog::{
+        Operation, OperationClass, OperationKind, PROTOCOL_VERSION, Product, Reach, Stability,
+        schema_of,
+    };
+    use goodfetch_protocol::connection::ProductVersion;
+    use goodfetch_protocol::run::RunId;
+
+    const PROBE_STRICT: Operation = Operation {
+        name: "test.crawl_probe_b3_strict_collision",
+        description: "Checks whether a live Run keeps strict replay after a run_in_use collision.",
+        class: OperationClass::Read,
+        kind: OperationKind::RoundTrip,
+        reach: Reach::AllSurfaces,
+        params: schema_of::<Value>,
+        result: schema_of::<Value>,
+        events: &[],
+        cancellable: false,
+        input: None,
+        bound: None,
+        stability: Stability::Experimental,
+        deprecated: None,
+        arrived_in: PROTOCOL_VERSION,
+    };
+
+    let env = TestEnv::new();
+    let warc = concat!(
+        "WARC/1.1\r\n",
+        "WARC-Type: response\r\n",
+        "WARC-Record-ID: <urn:uuid:00000000-0000-0000-0000-0000000000b3>\r\n",
+        "WARC-Date: 2026-12-01T00:00:00Z\r\n",
+        "WARC-Target-URI: https://strict.test/page\r\n",
+        "Content-Type: application/http; msgtype=response\r\n",
+        "Content-Length: 53\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<p>ok</p>\r\n\r\n",
+    );
+    let warc_file = env.folder().join("strict-live.warc");
+    std::fs::write(&warc_file, warc).unwrap();
+    let warc_path = warc_file.display().to_string();
+    let checkpoint_file = env.folder().join("live-strict.sqlite");
+    let checkpoint_path = checkpoint_file.display().to_string();
+
+    let probe_contribution =
+        Contribution::new("test-crawl-probe-b3-strict").with_handler(Handler::new(
+            &PROBE_STRICT,
+            |params: Value, context: CallContext| async move {
+                let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+                let recs = context.engine().recordings();
+                Ok::<Value, CallError>(json!({
+                    "replaying": recs.is_replaying(&run_id),
+                    "strict_replaying": recs.is_strict_replaying(&run_id),
+                }))
+            },
+        ));
+    let identity = Identity {
+        product: Product::Foxhound,
+        product_version: ProductVersion::parse("1.4.0").unwrap(),
+        channel: Channel::CratesIo,
+    };
+    let composition = Composition::default()
+        .with(goodfetch_engine::contribution())
+        .with(goodfetch_frontier::contribution())
+        .with(goodfetch_session_pool::contribution())
+        .with(goodfetch_dataset::contribution(crate::url_of))
+        .with(crate::start::contribution(
+            super::tiers(),
+            goodfetch_sink::Sinks::new(),
+        ))
+        .with(probe_contribution);
+    let engine = Engine::new(identity, &composition).unwrap();
+
+    let (before_clash, clash, after_clash, finished) = super::crawl_on(
+        &engine,
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "live-ckpt-strict",
+                        "seeds": [seed("https://strict.test/page")],
+                        "labels": { "page": {} },
+                        "recording": { "mode": "strict_replay", "path": warc_path },
+                        "settings": { "crawl": { "keep_alive": true }, "network": { "resolve": {} } },
+                    }),
+                    &mut super::answer_all,
+                )
+                .await;
+            assert_eq!(started["result"]["started_as"], json!("new"), "{started}");
+            let ckpt = client
+                .call(
+                    "run.checkpoint",
+                    json!({ "run_id": "live-ckpt-strict", "location": checkpoint_path }),
+                    &mut super::answer_all,
+                )
+                .await;
+            assert!(ckpt["result"].is_object(), "checkpoint failed: {ckpt}");
+            let before_clash = client
+                .call(
+                    "test.crawl_probe_b3_strict_collision",
+                    json!({ "run_id": "live-ckpt-strict" }),
+                    &mut super::answer_all,
+                )
+                .await;
+            let clash = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "live-ckpt-strict",
+                        "checkpoint": checkpoint_path,
+                        "seeds": [seed("https://strict.test/page")],
+                        "labels": { "page": {} },
+                        "recording": { "mode": "strict_replay", "path": warc_path },
+                        "settings": { "crawl": { "keep_alive": true }, "network": { "resolve": {} } },
+                    }),
+                    &mut super::answer_all,
+                )
+                .await;
+            let after_clash = client
+                .call(
+                    "test.crawl_probe_b3_strict_collision",
+                    json!({ "run_id": "live-ckpt-strict" }),
+                    &mut super::answer_all,
+                )
+                .await;
+            let finished = client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "live-ckpt-strict" }),
+                    &mut super::answer_all,
+                )
+                .await;
+            (before_clash, clash, after_clash, finished)
+        },
+    )
+    .0;
+
+    assert_eq!(
+        before_clash["result"],
+        json!({ "replaying": true, "strict_replaying": true }),
+        "live strict replay missing before clash: {before_clash}"
+    );
+    assert_eq!(
+        clash["error"]["data"]["code"],
+        json!("run_in_use"),
+        "expected run_in_use on colliding checkpoint start: {clash}"
+    );
+    assert_eq!(
+        after_clash["result"],
+        json!({ "replaying": true, "strict_replaying": true }),
+        "colliding checkpoint start evicted live strict replay: {after_clash}"
+    );
+    assert_eq!(
+        (
+            &finished["result"]["lifecycle"],
+            &finished["result"]["recording"]["mode"],
+        ),
+        (&json!("finished"), &json!("strict_replay")),
+        "live strict replay lost recording report on finish: {finished}"
+    );
+}

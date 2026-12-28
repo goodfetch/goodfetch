@@ -739,7 +739,7 @@ fn record_stream_contribution() -> Contribution {
     ))
 }
 
-/// Recording a Plugin stream through `RunStreamAccountant` adds its bytes and
+/// Recording a Plugin stream through `StreamAccountant` adds its bytes and
 /// time to `run.report`'s `usage.plugin_streams` (without leaking into
 /// `usage.other`) and writes a destination record to `trace/plugin-streams.jsonl`
 /// through `RunTrace`'s writer (ADR 0033, issue 833).

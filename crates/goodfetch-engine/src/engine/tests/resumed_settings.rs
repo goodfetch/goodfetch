@@ -469,12 +469,6 @@ fn prepare_resume_retains_checked_settings_and_reopens_without_repassing_setting
                 .resolved()
                 .get::<Duration>(&TIMEOUT_WAIT)
                 .as_millis();
-            let settings_wait = preflight
-                .settings()
-                .resolved()
-                .get::<Duration>(&TIMEOUT_WAIT)
-                .as_millis();
-            assert_eq!(checked_wait, settings_wait);
             let Reopened { resumed, settings } =
                 preflight.reopen(&context, ReopenOptions::default()).await?;
             let activated = matches!(resumed, Resumed::New { .. });

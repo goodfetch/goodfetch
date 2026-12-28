@@ -711,8 +711,13 @@ fn security_rejects_xxe_traversal_encryption_zip_bombs_and_corrupt_inputs() {
 #[test]
 fn convert_and_page_formats_projections_validate_and_match() {
     let bytes = sample_xlsx_bytes();
-    let parsed = parse_spreadsheet_document(&bytes, XLSX_CONTENT_TYPE, &CountedWork::default())
-        .expect("parse sample xlsx");
+    let parsed = crate::parse_document(
+        &bytes,
+        XLSX_CONTENT_TYPE,
+        &crate::DocumentParseOptions::default(),
+        &CountedWork::default(),
+    )
+    .expect("parse sample xlsx");
 
     let bad_convert = ConvertFormats {
         markdown: Some(true),
@@ -720,7 +725,7 @@ fn convert_and_page_formats_projections_validate_and_match() {
         ..ConvertFormats::default()
     };
     assert!(matches!(
-        validate_spreadsheet_convert_formats(XLSX_CONTENT_TYPE, bad_convert, &BTreeMap::new()),
+        crate::validate_document_convert_formats(XLSX_CONTENT_TYPE, bad_convert, &BTreeMap::new()),
         Err(ConvertError::Unsupported {
             reason: ConvertUnsupportedReason::IncompatibleFormats,
             ..
@@ -732,7 +737,7 @@ fn convert_and_page_formats_projections_validate_and_match() {
         ..ConvertFormats::default()
     };
     assert!(matches!(
-        validate_spreadsheet_convert_formats(XLSX_CONTENT_TYPE, ocr_convert, &BTreeMap::new()),
+        crate::validate_document_convert_formats(XLSX_CONTENT_TYPE, ocr_convert, &BTreeMap::new()),
         Err(ConvertError::Unsupported {
             reason: ConvertUnsupportedReason::OcrAssetsUnavailable,
             ..
@@ -746,14 +751,14 @@ fn convert_and_page_formats_projections_validate_and_match() {
         ..FormatsRequest::default()
     };
     assert!(matches!(
-        validate_spreadsheet_page_formats(XLSX_CONTENT_TYPE, &bad_page),
+        crate::validate_document_page_formats(XLSX_CONTENT_TYPE, &bad_page, None, None),
         Err(ConvertError::Unsupported {
             reason: ConvertUnsupportedReason::IncompatibleFormats,
             ..
         })
     ));
 
-    let convert_res = spreadsheet_convert_result(
+    let convert_res = crate::document_convert_result(
         &parsed,
         ConvertFormats {
             markdown: Some(true),
@@ -769,7 +774,7 @@ fn convert_and_page_formats_projections_validate_and_match() {
     )
     .expect("convert projection");
 
-    let page_res = spreadsheet_page_formats(
+    let page_res = crate::document_page_formats(
         &parsed,
         &FormatsRequest {
             markdown: Some(MarkdownFormat::Asked(Asked)),

@@ -1,5 +1,5 @@
 //! Selected non-HTML crawl document extraction via a confined process
-//! Extractor Plugin (ADRs 0033 and 0119; spec #4755, #4860).
+//! Extractor Plugin (ADRs 0033 and 0119; spec #4755, #4860, #5152).
 //!
 //! Only responses whose exact MIME essence (`type/subtype`) is explicitly
 //! named in the Label's `crawl.content_types` (`selects_exact`) are eligible;
@@ -11,12 +11,11 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use data_encoding::BASE64;
 use goodfetch_engine::CallError;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::plugin_kinds::Failure;
 use goodfetch_engine::plugin_kinds::content_type_extractor::{
-    extractor_unsupported, is_html_content_type, settings_has_configured_plugins,
+    is_html_content_type, settings_has_configured_plugins,
 };
 use goodfetch_engine::plugin_kinds::extractor::ExtractorDriver;
 use goodfetch_engine::plugin_kinds::run_plugins::StartError;
@@ -24,16 +23,17 @@ use goodfetch_engine::plugin_store::Installed;
 use goodfetch_engine::run::accounts::RunAccounts;
 use goodfetch_engine::secrets::secret_error;
 use goodfetch_engine::settings::{Resolved, RunSettings};
-use goodfetch_extractor::{BuiltIn, is_builtin_document_content_type};
+use goodfetch_extractor::{
+    BuiltIn, is_builtin_document_content_type, plugin_page_formats, validate_plugin_page_formats,
+};
 use goodfetch_page::BrowserRun;
-use goodfetch_protocol::convert::{ConvertUnsupportedReason, DocumentTextStatus};
 use goodfetch_protocol::page::passages::{PassageRef, PassageSelection};
-use goodfetch_protocol::page::{CONTENT_EXTRACTOR, FormatsRequest, Metadata, PageFormats};
-use goodfetch_protocol::plugin::extractor::{ExtractContentParams, ExtractContentResult};
+use goodfetch_protocol::page::{CONTENT_EXTRACTOR, FormatsRequest, PageFormats};
+use goodfetch_protocol::plugin::extractor::ExtractContentResult;
 use goodfetch_protocol::settings::TIMEOUT_PLUGIN;
 use tokio::sync::OnceCell;
-use url::Url;
 
+use super::selected_doc::filename_from_url;
 use crate::content_types::ContentTypes;
 
 /// Cached extraction state for a crawl request's own non-HTML response whose
@@ -109,9 +109,19 @@ impl SelectedPluginDoc {
         selection: Option<&PassageSelection>,
     ) -> Result<Option<PageFormats>, CallError> {
         if let Some(cached) = self.extracted.get() {
-            validate_plugin_page_formats(&self.essence, request, resolve, selection)?;
+            validate_plugin_page_formats(&self.essence, request, resolve, selection)
+                .map_err(|err| CallError::from_wire(err.into_error_object(Some(&self.url))))?;
             let result = cached.clone()?;
-            return Ok(Some(project_page_formats(&self.url, request, &result)));
+            let projected = plugin_page_formats(
+                &self.essence,
+                request,
+                resolve,
+                selection,
+                &self.url,
+                &result,
+            )
+            .map_err(|err| CallError::from_wire(err.into_error_object(Some(&self.url))))?;
+            return Ok(Some(projected));
         }
 
         let resolved = self.run.identity.settings().map(RunSettings::resolved);
@@ -123,7 +133,8 @@ impl SelectedPluginDoc {
         else {
             return Ok(None);
         };
-        validate_plugin_page_formats(&self.essence, request, resolve, selection)?;
+        validate_plugin_page_formats(&self.essence, request, resolve, selection)
+            .map_err(|err| CallError::from_wire(err.into_error_object(Some(&self.url))))?;
 
         let result = self
             .extracted
@@ -131,7 +142,16 @@ impl SelectedPluginDoc {
             .await
             .clone()?;
 
-        Ok(Some(project_page_formats(&self.url, request, &result)))
+        let projected = plugin_page_formats(
+            &self.essence,
+            request,
+            resolve,
+            selection,
+            &self.url,
+            &result,
+        )
+        .map_err(|err| CallError::from_wire(err.into_error_object(Some(&self.url))))?;
+        Ok(Some(projected))
     }
 
     async fn resolve_plugin(
@@ -196,26 +216,11 @@ impl SelectedPluginDoc {
             charging: &self.run.charging,
             trace: &self.run.trace,
         };
-        let filename = Url::parse(&self.url).ok().and_then(|parsed| {
-            parsed
-                .path_segments()
-                .and_then(|mut segments| segments.next_back())
-                .filter(|segment| !segment.is_empty())
-                .map(str::to_owned)
-        });
-        let params = ExtractContentParams {
-            url: self.url.clone(),
-            html: String::new(),
-            handler: None,
-            content_type: Some(self.essence.clone()),
-            bytes: Some(BASE64.encode(&self.body)),
-            filename,
-        };
+        let filename = filename_from_url(&self.url);
 
         let result = ExtractorDriver::new(&extractor, &accounts, &clock, &deadline)
             .with_counted_work(self.run.identity.metrics().counted_work())
-            .with_forbid_network_callbacks(true)
-            .content_for_params(params)
+            .content_for_document(&self.url, &self.essence, &self.body, filename.as_deref())
             .await
             .map_err(Failure::into_error)?;
 
@@ -240,95 +245,14 @@ fn configured_plugin_extractor(resolved: Option<&Resolved>) -> Option<&str> {
     BuiltIn::named(name).is_none().then_some(name)
 }
 
-fn validate_plugin_page_formats(
-    essence: &str,
-    req: &FormatsRequest,
-    resolve: Option<&PassageRef>,
-    selection: Option<&PassageSelection>,
-) -> Result<(), CallError> {
-    if resolve.is_some() || selection.is_some() {
-        return Err(extractor_unsupported(
-            Some(essence),
-            ConvertUnsupportedReason::IncompatibleFormats,
-            "Passage `resolve` and `selection` apply only to HTML and PDF documents; omit them when reading a non-HTML document with an Extractor Plugin.".to_owned(),
-        ));
-    }
-    if req.ocr.is_some() {
-        return Err(extractor_unsupported(
-            Some(essence),
-            ConvertUnsupportedReason::OcrAssetsUnavailable,
-            "Local OCR is not available for Extractor Plugin conversion; omit `ocr`.".to_owned(),
-        ));
-    }
-    if req.html.is_some()
-        || req.links.is_some()
-        || req.images.is_some()
-        || req.media.is_some()
-        || req.tables.is_some()
-        || req.contacts.is_some()
-        || req.passages.is_some()
-        || req.per_page_markdown.is_some()
-        || req.layout.is_some()
-    {
-        return Err(extractor_unsupported(
-            Some(essence),
-            ConvertUnsupportedReason::IncompatibleFormats,
-            format!(
-                "Extractor Plugin extraction for `{essence}` supports `markdown`, `text`, and `metadata`; omit HTML-only or paginated formats."
-            ),
-        ));
-    }
-    Ok(())
-}
-
-fn project_page_formats(
-    url: &str,
-    request: &FormatsRequest,
-    result: &ExtractContentResult,
-) -> PageFormats {
-    let markdown = request.markdown.map(|format| {
-        if format.numbered_links() {
-            goodfetch_extractor::number_markdown_links(&result.markdown)
-        } else {
-            result.markdown.clone()
-        }
-    });
-    let metadata = request.metadata.map(|_| Metadata {
-        title: result.title.clone(),
-        meta: result.metadata.clone(),
-        ..Metadata::default()
-    });
-    let text_status = if result.text.trim().is_empty() && result.markdown.trim().is_empty() {
-        DocumentTextStatus::InsufficientText
-    } else {
-        DocumentTextStatus::Present
-    };
-    PageFormats {
-        url: url.to_owned(),
-        base_url: url.to_owned(),
-        main_content: None,
-        markdown,
-        html: None,
-        text: request.text.map(|_| result.text.clone()),
-        links: None,
-        images: None,
-        media: None,
-        tables: None,
-        metadata,
-        contacts: None,
-        passages: None,
-        resolved: None,
-        text_status: Some(text_status),
-        pages: None,
-        omissions: None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
-    use goodfetch_protocol::page::{Asked, HtmlFormat, MarkdownFormat};
+    use goodfetch_protocol::convert::DocumentTextStatus;
+    use goodfetch_protocol::page::{
+        Asked, HtmlFormat, MarkdownContent, MarkdownFormat, MarkdownOptions,
+    };
 
     use super::*;
 
@@ -365,6 +289,11 @@ mod tests {
             },
         ] {
             let err = validate_plugin_page_formats("application/x-custom", &bad, None, None)
+                .map_err(|err| {
+                    CallError::from_wire(
+                        err.into_error_object(Some("https://example.test/doc.custom")),
+                    )
+                })
                 .expect_err("incompatible format must be refused");
             assert_eq!(err.code(), "convert_format_unsupported");
             assert_eq!(
@@ -380,6 +309,9 @@ mod tests {
             ..FormatsRequest::default()
         };
         let ocr_err = validate_plugin_page_formats("application/x-custom", &ocr, None, None)
+            .map_err(|err| {
+                CallError::from_wire(err.into_error_object(Some("https://example.test/doc.custom")))
+            })
             .expect_err("ocr must fail with ocr_assets_unavailable");
         assert_eq!(
             ocr_err
@@ -395,22 +327,37 @@ mod tests {
         let extracted = ExtractContentResult {
             title: Some("Custom Doc".to_owned()),
             text: "Hello custom".to_owned(),
-            markdown: "# Custom Doc\n\nHello custom".to_owned(),
+            markdown: "# Custom Doc\n\nSee [docs](https://example.test/ref).".to_owned(),
             metadata: BTreeMap::from([("author".to_owned(), "Ada".to_owned())]),
         };
         let req = FormatsRequest {
-            markdown: Some(MarkdownFormat::Asked(Asked)),
+            markdown: Some(MarkdownFormat::Options(MarkdownOptions {
+                content: MarkdownContent::Full,
+                numbered_links: true,
+            })),
             text: Some(Asked),
             metadata: Some(Asked),
             ..FormatsRequest::default()
         };
-        let out = project_page_formats("https://example.test/doc.custom", &req, &extracted);
+        let out = plugin_page_formats(
+            "application/x-custom",
+            &req,
+            None,
+            None,
+            "https://example.test/doc.custom",
+            &extracted,
+        )
+        .expect("projection succeeds");
         assert_eq!(out.url, "https://example.test/doc.custom");
         assert_eq!(out.main_content, None);
         assert_eq!(out.text_status, Some(DocumentTextStatus::Present));
-        assert_eq!(
-            out.markdown.as_deref(),
-            Some("# Custom Doc\n\nHello custom")
+        assert!(
+            out.markdown
+                .as_deref()
+                .unwrap_or_default()
+                .contains("[1]: https://example.test/ref"),
+            "numbered_links must rewrite inline links: {:?}",
+            out.markdown
         );
         assert_eq!(out.text.as_deref(), Some("Hello custom"));
         let meta = out.metadata.expect("metadata requested");
@@ -423,7 +370,15 @@ mod tests {
             markdown: String::new(),
             metadata: BTreeMap::new(),
         };
-        let empty_out = project_page_formats("https://example.test/empty.custom", &req, &empty);
+        let empty_out = plugin_page_formats(
+            "application/x-custom",
+            &req,
+            None,
+            None,
+            "https://example.test/empty.custom",
+            &empty,
+        )
+        .expect("empty projection succeeds");
         assert_eq!(
             empty_out.text_status,
             Some(DocumentTextStatus::InsufficientText)

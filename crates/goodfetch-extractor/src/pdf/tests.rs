@@ -10,8 +10,11 @@ use goodfetch_protocol::convert::{
 use goodfetch_protocol::page::{Asked, FormatsRequest, HtmlKind, MarkdownFormat};
 use lopdf::{Dictionary, Document, Object, Stream, dictionary};
 
-use super::{parse_pdf_document, pdf_page_formats};
-use crate::convert::{ConvertError, ConvertInput, convert_bytes};
+use super::{PDF_CONTENT_TYPE, parse_pdf_document};
+use crate::convert::{
+    ConvertError, ConvertInput, DocumentParseOptions, convert_bytes, document_page_formats,
+    parse_document,
+};
 
 /// Builds an in-memory multi-page PDF with caller-specified page definitions.
 #[derive(Clone)]
@@ -257,9 +260,15 @@ fn per_page_markdown_and_layout_are_independently_opt_in_and_repeated_reads_shar
         None,
     );
     let work = CountedWork::default();
-    let parsed = parse_pdf_document(&pdf_bytes, &work).expect("parse once");
+    let parsed = parse_document(
+        &pdf_bytes,
+        PDF_CONTENT_TYPE,
+        &DocumentParseOptions::default(),
+        &work,
+    )
+    .expect("parse once");
 
-    let text_only = pdf_page_formats(
+    let text_only = document_page_formats(
         &parsed,
         &FormatsRequest {
             text: Some(Asked),
@@ -272,7 +281,7 @@ fn per_page_markdown_and_layout_are_independently_opt_in_and_repeated_reads_shar
     assert!(page.markdown.is_none(), "per_page_markdown not opted in");
     assert!(page.layout.is_none(), "layout not opted in");
 
-    let md_only = pdf_page_formats(
+    let md_only = document_page_formats(
         &parsed,
         &FormatsRequest {
             per_page_markdown: Some(Asked),
@@ -285,7 +294,7 @@ fn per_page_markdown_and_layout_are_independently_opt_in_and_repeated_reads_shar
     assert!(page.markdown.is_some());
     assert!(page.layout.is_none());
 
-    let layout_only = pdf_page_formats(
+    let layout_only = document_page_formats(
         &parsed,
         &FormatsRequest {
             layout: Some(Asked),
@@ -298,7 +307,7 @@ fn per_page_markdown_and_layout_are_independently_opt_in_and_repeated_reads_shar
     assert!(page.markdown.is_none());
     assert!(page.layout.is_some());
 
-    let repeated = pdf_page_formats(
+    let repeated = document_page_formats(
         &parsed,
         &FormatsRequest {
             markdown: Some(MarkdownFormat::Asked(Asked)),

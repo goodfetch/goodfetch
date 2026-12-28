@@ -30,7 +30,7 @@ import {
   wireSchema,
   type SchemaIssue,
 } from "@goodfetch/collie-client/runtime";
-import type { RecordsOptions, RejectedRecordsOptions } from "./crawl-run.ts";
+import type { RecordsOptions, RejectedRecordsOptions } from "./crawl-reads.ts";
 import type {
   AttemptError,
   BlockCause,

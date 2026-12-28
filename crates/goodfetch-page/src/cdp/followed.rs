@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use goodfetch_cdp::generated::{network, page, runtime};
+use goodfetch_cdp::generated::{console, network, page, runtime};
 use goodfetch_cdp::{RawEvent, Subscription, SubscriptionEnd};
 use goodfetch_engine::CallError;
 use goodfetch_engine::mask::Masks;
@@ -52,8 +52,11 @@ pub(crate) enum FollowedEvent {
     DomContentLoaded,
     /// The page's document fired `load`.
     Loaded,
-    /// A console call.
+    /// A console call (`Runtime.consoleAPICalled`).
     ConsoleCalled(ConsoleCalled),
+    /// A console message from the `Console` domain (`Console.messageAdded`),
+    /// captured for the Run trace Timeline without enabling `Runtime`.
+    ConsoleAdded(ConsoleAdded),
     /// An uncaught exception.
     ExceptionThrown(ExceptionThrown),
     /// A frame committed a navigation.
@@ -155,6 +158,8 @@ impl FollowedEvent {
                 multiple: matches!(chooser.mode, page::FileChooserOpenedMode::SelectMultiple),
                 backend_node_id: chooser.backend_node_id,
             })
+        } else if let Some(added) = event.read::<console::MessageAddedEvent>() {
+            Some(Self::ConsoleAdded(ConsoleAdded(added)))
         } else {
             event
                 .read::<runtime::ExceptionThrownEvent>()
@@ -305,6 +310,34 @@ impl ConsoleCalled {
     /// The call as Playwright's `ConsoleMessage` of the page `page_id`.
     pub(crate) fn message(&self, page_id: &PageId) -> ConsoleMessage {
         console_message(page_id, &self.0)
+    }
+}
+
+/// A console message reported via `Console.messageAdded` (ADR 0031, zero
+/// `Runtime.enable`).
+pub(crate) struct ConsoleAdded(console::MessageAddedEvent);
+
+impl ConsoleAdded {
+    /// Message severity level (`log`, `warning`, `error`, `debug`, `info`, `other`).
+    pub(crate) fn level(&self) -> &'static str {
+        match self.0.message.level {
+            console::ConsoleMessageLevel::Log => "log",
+            console::ConsoleMessageLevel::Warning => "warning",
+            console::ConsoleMessageLevel::Error => "error",
+            console::ConsoleMessageLevel::Debug => "debug",
+            console::ConsoleMessageLevel::Info => "info",
+            console::ConsoleMessageLevel::Unlisted => "other",
+        }
+    }
+
+    /// Message text.
+    pub(crate) fn text(&self) -> &str {
+        &self.0.message.text
+    }
+
+    /// Source URL reported with the console message, if any.
+    pub(crate) fn url(&self) -> Option<&str> {
+        self.0.message.url.as_deref()
     }
 }
 

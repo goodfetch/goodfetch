@@ -650,7 +650,7 @@ pub(crate) fn traced_methods(env: &TestEnv, run_id: &str) -> BTreeSet<String> {
 /// The checks the Proving ground's CDP probe page reported, once it
 /// reported that it ran (within 10 s).
 #[cfg(unix)]
-fn probe_reports(proving_ground: &ProvingGround) -> Vec<(String, String)> {
+pub(crate) fn probe_reports(proving_ground: &ProvingGround) -> Vec<(String, String)> {
     let ran = ("ran".to_owned(), "content".to_owned());
     let mut reports = Vec::new();
     for _ in 0..100 {
@@ -677,7 +677,7 @@ fn probe_reports(proving_ground: &ProvingGround) -> Vec<(String, String)> {
 /// its isolated world. `navigator.webdriver`, which it also reports, is
 /// the same with a window or without (#696); hiding it is area 8's.
 #[cfg(unix)]
-const SIDE_EFFECTS: [&str; 2] = ["runtime_enable", "automation_bindings"];
+pub(crate) const SIDE_EFFECTS: [&str; 2] = ["runtime_enable", "automation_bindings"];
 
 /// The browser runs over a pipe with no debugging port, `Runtime` is never
 /// enabled (a headless browser's identity is read with `Runtime.evaluate`

@@ -3536,6 +3536,23 @@ export type StartedAs = "new" | "resumed" | "ended";
  */
 export type RunStateFilesystem = "nfs" | "smb" | "fuse_object_storage";
 /**
+ * Kind of step recorded on a Run's Timeline.
+ *
+ * A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
+ *
+ * - `action`: Browser action step.
+ * - `effect`: Declared Effect step.
+ * - `frame`: Periodic visual frame.
+ * - `network`: Network request or response.
+ * - `console`: Browser console message.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TimelineKind".
+ */
+export type TimelineKind = "action" | "effect" | "frame" | "network" | "console" | (string & {});
+/**
  * Which Operator policy cap a Schedule exceeded (`schedule_cap_exceeded`).
  *
  * A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
@@ -12416,6 +12433,32 @@ export interface NewSessionParams {
   source?: SessionSource | null;
 }
 /**
+ * Mark indicating a Run kept no trace.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "NoTraceMark".
+ */
+export interface NoTraceMark {
+  /**
+   * Optional trace folder path.
+   */
+  folder?: string | null;
+  /**
+   * Constant mark (`"no_trace"`).
+   */
+  mark: string;
+  /**
+   * Why no trace was kept.
+   */
+  reason: string;
+  /**
+   * Optional RFC 3339 stop time.
+   */
+  stoppedAt?: string | null;
+}
+/**
  * What `not_a_daemon` details.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -17605,6 +17648,154 @@ export interface RunTarget {
  */
 export interface RunTargetUnbuiltDetails {}
 /**
+ * Parameters for `run.timeline`.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RunTimelineParams".
+ */
+export interface RunTimelineParams {
+  /**
+   * Start after this step position.
+   */
+  after?: number | null;
+  /**
+   * Optional step kind filter.
+   */
+  kinds?: TimelineKind[] | null;
+  /**
+   * Maximum steps to return.
+   */
+  limit?: number | null;
+  /**
+   * Run ID to read.
+   */
+  runId: RunId;
+}
+/**
+ * Result of `run.timeline`.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RunTimelineResult".
+ */
+export interface RunTimelineResult {
+  /**
+   * True when no steps remain.
+   */
+  ended: boolean;
+  /**
+   * Cursor for the next page.
+   */
+  nextAfter?: number | null;
+  /**
+   * Present when no trace kept.
+   */
+  noTrace?: NoTraceMark | null;
+  /**
+   * Ordered Timeline steps.
+   */
+  steps: TimelineStep[];
+}
+/**
+ * One step on a Run's Timeline.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TimelineStep".
+ */
+export interface TimelineStep {
+  /**
+   * Optional DOM snapshot artifact handle.
+   */
+  domSnapshot?: TimelineArtifact | null;
+  /**
+   * Optional duration in milliseconds.
+   */
+  durationMs?: number | null;
+  /**
+   * Optional frame artifact handle.
+   */
+  frame?: TimelineArtifact | null;
+  /**
+   * Step kind.
+   */
+  kind: TimelineKind;
+  /**
+   * Optional console level or tier.
+   */
+  level?: string | null;
+  /**
+   * Optional concise text message.
+   */
+  message?: string | null;
+  /**
+   * Optional HTTP method.
+   */
+  method?: string | null;
+  /**
+   * Optional action or event name.
+   */
+  name?: string | null;
+  /**
+   * Optional outcome or error code.
+   */
+  outcome?: string | null;
+  /**
+   * Optional page ID.
+   */
+  pageId?: string | null;
+  /**
+   * Optional HTTP status code.
+   */
+  status?: number | null;
+  /**
+   * Monotonic step position.
+   */
+  stepId: number;
+  /**
+   * RFC 3339 UTC timestamp.
+   */
+  timestamp: string;
+  /**
+   * Optional associated URL.
+   */
+  url?: string | null;
+}
+/**
+ * Content-bound artifact handle on a Timeline step.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TimelineArtifact".
+ */
+export interface TimelineArtifact {
+  /**
+   * MIME content type.
+   */
+  contentType: string;
+  /**
+   * SHA-256 hex digest.
+   */
+  digest: string;
+  /**
+   * Artifact handle ID.
+   */
+  handleId: string;
+  /**
+   * Artifact kind (`"frame"` or `"dom_snapshot"`).
+   */
+  kind: string;
+  /**
+   * Byte length.
+   */
+  size: number;
+}
+/**
  * A Run's trace copy, kept on the engine's machine (ADRs 0102 and 0116).
  *
  * @experimental
@@ -19773,6 +19964,50 @@ export interface TraceSaved {
    * the SDK writes the path.
    */
   written: boolean;
+}
+/**
+ * Answer for `trace.step_artifact`.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TraceStepArtifact".
+ */
+export interface TraceStepArtifact {
+  /**
+   * MIME content type.
+   */
+  contentType: string;
+  /**
+   * SHA-256 hex digest.
+   */
+  digest: string;
+  /**
+   * Byte length streamed.
+   */
+  size: number;
+}
+/**
+ * Parameters for `trace.step_artifact`.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "TraceStepArtifactParams".
+ */
+export interface TraceStepArtifactParams {
+  /**
+   * Expected SHA-256 hex digest.
+   */
+  digest: string;
+  /**
+   * Step artifact handle ID.
+   */
+  handleId: string;
+  /**
+   * Run ID owning the artifact.
+   */
+  runId: RunId;
 }
 /**
  * What `trace.stream` takes.

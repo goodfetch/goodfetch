@@ -2162,6 +2162,13 @@ exports[`@goodfetch/foxhound-langchain converted tools > snapshots converted Lan
       "readOnly": false,
     },
     {
+      "description": "Reads paged Run trace Timeline steps.",
+      "hasObjectSchema": true,
+      "name": "run_timeline",
+      "operationClass": "read",
+      "readOnly": true,
+    },
+    {
       "description": "Answers what a Run used, as the Usage ledger charged it: its model calls and tokens, browser time, proxy bytes, requests, paid solves and Paid fetches, each Limit that applies to it with what is left of it, and whether it is uncapped. An ended Run answers its report's Usage.",
       "hasObjectSchema": true,
       "name": "run_usage",
@@ -2393,6 +2400,13 @@ exports[`@goodfetch/foxhound-langchain converted tools > snapshots converted Lan
       "name": "run_stop",
       "operationClass": "idempotent_write",
       "readOnly": false,
+    },
+    {
+      "description": "Reads paged Run trace Timeline steps.",
+      "hasObjectSchema": true,
+      "name": "run_timeline",
+      "operationClass": "read",
+      "readOnly": true,
     },
     {
       "description": "Answers what a Run used, as the Usage ledger charged it: its model calls and tokens, browser time, proxy bytes, requests, paid solves and Paid fetches, each Limit that applies to it with what is left of it, and whether it is uncapped. An ended Run answers its report's Usage.",

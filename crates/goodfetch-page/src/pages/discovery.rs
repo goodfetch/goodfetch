@@ -223,6 +223,14 @@ async fn click_one(
         },
         human_input: None,
         test_id_attribute: &page.test_id_attribute,
+        trace: page
+            .trace_capture
+            .as_ref()
+            .map(|stage| crate::guard::TraceAction {
+                stage,
+                page_id: &locator.page_id,
+                latest_frame: &page.latest_frame,
+            }),
     };
     let acted = page
         .life

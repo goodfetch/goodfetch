@@ -33,9 +33,10 @@ export {
   type CheckpointSaveOptions,
   type CheckpointStreamOptions,
   type RunTraceSaveOptions,
+  type RunTraceStepArtifactOptions,
   type RunTraceStreamOptions,
 } from "./run-copies.ts";
-export { RunView, type RunViewStopOptions } from "./run-view.ts";
+export { RunView, type RunViewStopOptions, type RunViewTimelineOptions } from "./run-view.ts";
 export {
   RunSelection,
   inspectRuns,
@@ -172,6 +173,7 @@ export type {
   ModelCompleteResult,
   Navigated,
   NeedsYouItem,
+  NoTraceMark,
   NotificationData,
   NotificationEvent,
   NotificationPayload,
@@ -216,6 +218,7 @@ export type {
   RunOrigin,
   RunProgress,
   RunReport,
+  RunTimelineResult,
   SampleStorePutParams,
   SampleStorePutResult,
   SearchHit,
@@ -261,9 +264,13 @@ export type {
   TextPatternInvalidDetails,
   TextQuery,
   ThinNotification,
+  TimelineArtifact,
+  TimelineKind,
+  TimelineStep,
   TokenCount,
   TokenCountMode,
   TraceSaved,
+  TraceStepArtifact,
   TransformOutcome,
   TransformProvenance,
   UnavailableRange,

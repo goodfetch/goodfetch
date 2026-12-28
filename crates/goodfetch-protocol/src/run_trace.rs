@@ -1,17 +1,369 @@
-//! A Run's trace copy (ADRs 0102 and 0116): `run.trace`, which answers the
-//! Run's trace copy once its file is complete (or none when the Run keeps no
-//! trace); `trace.save_as`, which writes it whole or not at all on the
-//! program's machine; and `trace.stream`, which sends its bytes in order.
+//! A Run's trace copy and Timeline (ADRs 0031, 0102 and 0116): `run.trace`,
+//! `trace.save_as`, `trace.stream`, `run.timeline`, `trace.step_artifact`,
+//! and the trace settings `trace.keep` and `trace.frame_interval`.
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::catalog::{
-    Entries, Operation, OperationClass, OperationKind, ProtocolVersion, Reach, Stability, schema_of,
+    Authority, Entries, Operation, OperationClass, OperationKind, ProtocolVersion, Reach, Setting,
+    Stability, ValueKind, schema_of,
 };
+use crate::open_value::UnknownValue;
 use crate::run::{RunId, RunParams};
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
+
+/// Default page size for `run.timeline`.
+pub const TIMELINE_PAGE_DEFAULT: u32 = 100;
+
+/// Maximum page size for `run.timeline`.
+pub const TIMELINE_PAGE_MAX: u32 = 500;
+
+/// Retention policy for a Run's trace (`trace.keep`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TraceKeep {
+    /// Keep traces when needed for review or inspection.
+    WhenNeeded,
+    /// Always keep traces.
+    Always,
+    /// Record no trace and mark the Run `no_trace`.
+    Never,
+}
+
+impl TraceKeep {
+    /// Every value, in declaration order.
+    pub const ALL: [Self; 3] = [Self::WhenNeeded, Self::Always, Self::Never];
+
+    /// Its wire name in settings.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        crate::wire_name::of(&self)
+    }
+
+    /// Parses a `trace.keep` wire name.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.as_str() == name)
+    }
+}
+
+/// The choices of `trace.keep`.
+pub const TRACE_KEEP_MODES: &[&str] = &["when_needed", "always", "never"];
+
+fn when_needed() -> serde_json::Value {
+    serde_json::Value::String("when_needed".to_owned())
+}
+
+fn is_never(value: &serde_json::Value) -> bool {
+    value.as_str() == Some("never")
+}
+
+/// `trace.keep` (ADR 0031, ADR 0140).
+pub const TRACE_KEEP: Setting = Setting {
+    name: "trace.keep",
+    description: "Controls Run trace retention (`when_needed`, `always`, `never`).",
+    kind: ValueKind::Choice(TRACE_KEEP_MODES),
+    default: when_needed,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: Some(is_never),
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+fn one_second() -> serde_json::Value {
+    serde_json::json!(1_000_u64)
+}
+
+/// `trace.frame_interval` (ADR 0031).
+pub const TRACE_FRAME_INTERVAL: Setting = Setting {
+    name: "trace.frame_interval",
+    description: "Interval between periodic trace frames in milliseconds (0 disables).",
+    kind: ValueKind::Duration,
+    default: one_second,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// Kind of step recorded on a Run's Timeline.
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+#[schemars(extend("open" = true), transform = crate::open_value::known_members)]
+#[non_exhaustive]
+pub enum TimelineKind {
+    /// Browser action step.
+    Action,
+    /// Declared Effect step.
+    Effect,
+    /// Periodic visual frame.
+    Frame,
+    /// Network request or response.
+    Network,
+    /// Browser console message.
+    Console,
+    /// Unknown step kind from newer engine.
+    #[serde(untagged)]
+    #[schemars(skip)]
+    Unknown(UnknownValue),
+}
+
+impl TimelineKind {
+    /// Known kinds in declaration order.
+    pub const ALL: [Self; 5] = [
+        Self::Action,
+        Self::Effect,
+        Self::Frame,
+        Self::Network,
+        Self::Console,
+    ];
+
+    /// Its wire name.
+    #[must_use]
+    pub const fn as_str(&self) -> &str {
+        match self {
+            Self::Action => "action",
+            Self::Effect => "effect",
+            Self::Frame => "frame",
+            Self::Network => "network",
+            Self::Console => "console",
+            Self::Unknown(kind) => kind.as_str(),
+        }
+    }
+}
+
+fn known_timeline_kinds<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<TimelineKind>>, D::Error> {
+    let kinds = Option::<Vec<TimelineKind>>::deserialize(deserializer)?;
+    let unknown = kinds.iter().flatten().find_map(|kind| match kind {
+        TimelineKind::Unknown(kind) => Some(kind),
+        _ => None,
+    });
+    match unknown {
+        Some(kind) => Err(kind.refused(
+            "timeline kind",
+            &TimelineKind::ALL.each_ref().map(TimelineKind::as_str),
+        )),
+        None => Ok(kinds),
+    }
+}
+
+/// Mark indicating a Run kept no trace.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NoTraceMark {
+    /// Constant mark (`"no_trace"`).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub mark: String,
+    /// Why no trace was kept.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub reason: String,
+    /// Optional trace folder path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub folder: Option<String>,
+    /// Optional RFC 3339 stop time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub stopped_at: Option<String>,
+}
+
+/// Content-bound artifact handle on a Timeline step.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TimelineArtifact {
+    /// Artifact handle ID.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub handle_id: String,
+    /// Artifact kind (`"frame"` or `"dom_snapshot"`).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub kind: String,
+    /// MIME content type.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub content_type: String,
+    /// Byte length.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub size: u64,
+    /// SHA-256 hex digest.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub digest: String,
+}
+
+/// One step on a Run's Timeline.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TimelineStep {
+    /// Monotonic step position.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub step_id: u64,
+    /// Step kind.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub kind: TimelineKind,
+    /// RFC 3339 UTC timestamp.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub timestamp: String,
+    /// Optional page ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub page_id: Option<String>,
+    /// Optional action or event name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub name: Option<String>,
+    /// Optional associated URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub url: Option<String>,
+    /// Optional duration in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub duration_ms: Option<u64>,
+    /// Optional outcome or error code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub outcome: Option<String>,
+    /// Optional HTTP status code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub status: Option<u16>,
+    /// Optional HTTP method.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub method: Option<String>,
+    /// Optional console level or tier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub level: Option<String>,
+    /// Optional concise text message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub message: Option<String>,
+    /// Optional frame artifact handle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub frame: Option<TimelineArtifact>,
+    /// Optional DOM snapshot artifact handle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub dom_snapshot: Option<TimelineArtifact>,
+}
+
+/// Parameters for `run.timeline`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunTimelineParams {
+    /// Run ID to read.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub run_id: RunId,
+    /// Start after this step position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub after: Option<u64>,
+    /// Maximum steps to return.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub limit: Option<u32>,
+    /// Optional step kind filter.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_timeline_kinds"
+    )]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub kinds: Option<Vec<TimelineKind>>,
+}
+
+/// Result of `run.timeline`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunTimelineResult {
+    /// Present when no trace kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub no_trace: Option<NoTraceMark>,
+    /// Ordered Timeline steps.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub steps: Vec<TimelineStep>,
+    /// Cursor for the next page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub next_after: Option<u64>,
+    /// True when no steps remain.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub ended: bool,
+}
+
+/// `run.timeline`.
+pub const RUN_TIMELINE: Operation = Operation {
+    name: "run.timeline",
+    description: "Reads paged Run trace Timeline steps.",
+    class: OperationClass::Read,
+    kind: OperationKind::RoundTrip,
+    reach: Reach::AllSurfaces,
+    params: schema_of::<RunTimelineParams>,
+    result: schema_of::<RunTimelineResult>,
+    events: &[],
+    cancellable: true,
+    input: None,
+    bound: None,
+    stability: Stability::Experimental,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// Parameters for `trace.step_artifact`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TraceStepArtifactParams {
+    /// Run ID owning the artifact.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub run_id: RunId,
+    /// Step artifact handle ID.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub handle_id: String,
+    /// Expected SHA-256 hex digest.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub digest: String,
+}
+
+/// Answer for `trace.step_artifact`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TraceStepArtifact {
+    /// MIME content type.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub content_type: String,
+    /// Byte length streamed.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub size: u64,
+    /// SHA-256 hex digest.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub digest: String,
+}
+
+/// `trace.step_artifact`.
+pub const TRACE_STEP_ARTIFACT: Operation = Operation {
+    name: "trace.step_artifact",
+    description: "Streams one Timeline step artifact.",
+    class: OperationClass::Read,
+    kind: OperationKind::Sequence,
+    reach: Reach::SdkOnly,
+    params: schema_of::<TraceStepArtifactParams>,
+    result: schema_of::<TraceStepArtifact>,
+    events: &[],
+    cancellable: true,
+    input: None,
+    bound: None,
+    stability: Stability::Experimental,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
 
 /// A Run's trace copy, kept on the engine's machine (ADRs 0102 and 0116).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -153,13 +505,19 @@ pub const TRACE_STREAM: Operation = Operation {
 /// Every entry this module defines.
 pub const ENTRIES: Entries = Entries {
     defined_in: module_path!(),
-    operations: &[RUN_TRACE, TRACE_SAVE_AS, TRACE_STREAM],
+    operations: &[
+        RUN_TRACE,
+        TRACE_SAVE_AS,
+        TRACE_STREAM,
+        RUN_TIMELINE,
+        TRACE_STEP_ARTIFACT,
+    ],
     events: &[],
     handler_requests: &[],
     error_codes: &[],
     plugin_kinds: &[],
     metrics: &[],
-    settings: &[],
+    settings: &[TRACE_KEEP, TRACE_FRAME_INTERVAL],
     hook_stages: &[],
     shared_type_values: &[],
 };

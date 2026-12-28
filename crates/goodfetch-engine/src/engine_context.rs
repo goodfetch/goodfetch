@@ -105,6 +105,33 @@ pub struct EngineNotification {
     pub occurred_at: SystemTime,
 }
 
+/// Visual frame and DOM snapshot captured on the CDP side for a Run's active
+/// page when an Effect opens or closes (ADR 0031, ADR 0145).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CapturedTracePage {
+    /// Active page ID that was captured, if any.
+    pub page_id: Option<String>,
+    /// Active page URL at capture time, if any.
+    pub url: Option<String>,
+    /// Base64-encoded JPEG frame bytes, if captured.
+    pub frame_jpeg_base64: Option<String>,
+    /// UTF-8 JSON bytes of `DOMSnapshot.captureSnapshot`, if captured.
+    pub dom_snapshot_json: Option<Vec<u8>>,
+}
+
+/// Contribution-registered hook capturing a Run's active browser page frame
+/// and `DOMSnapshot.captureSnapshot` on the CDP side for declared Effects
+/// without `goodfetch-engine` naming `goodfetch-page` or CDP types (ADRs 0031,
+/// 0087 and 0145).
+pub trait TracePageCapturer: Send + Sync {
+    /// Captures the frame and DOM snapshot of an active page belonging to
+    /// `run_id`, returning `None` when `run_id` has no open browser page.
+    fn capture_for_run(
+        &self,
+        run_id: RunId,
+    ) -> Pin<Box<dyn Future<Output = Option<CapturedTracePage>> + Send>>;
+}
+
 /// Delivers engine-emitted Notifications through configured
 /// `notifications.channels` (ADRs 0027, 0087 and 0129): implemented by
 /// `goodfetch-notification` and passed into the composition root.
@@ -726,6 +753,9 @@ pub(crate) struct Host {
     pub(crate) local_run_coordinators: Arc<[LocalRunCoordinator]>,
     /// Contribution-registered Notification dispatcher (ADRs 0027 and 0087).
     pub(crate) notifier: Option<Arc<dyn NotificationDispatcher>>,
+    /// Contribution-registered CDP trace page capturer for declared Effects
+    /// (ADRs 0031, 0087 and 0145).
+    pub(crate) trace_page_capturer: Option<Arc<dyn TracePageCapturer>>,
     /// The engine's Secret-provider driver slot, filled once `Secrets` is built.
     pub(crate) secrets: DriverSlot,
     /// The engine's `WebSub` callback registry shared with the HTTP listener.
@@ -895,6 +925,7 @@ struct Held {
     group_membership_hooks: Arc<[Arc<dyn GroupMembershipHook>]>,
     local_run_coordinators: Arc<[LocalRunCoordinator]>,
     notifier: Option<Arc<dyn NotificationDispatcher>>,
+    trace_page_capturer: Option<Arc<dyn TracePageCapturer>>,
     notification_turns: OnceLock<Arc<NotificationTurns>>,
     secrets: DriverSlot,
     local_dispatcher: Mutex<Option<Arc<dyn LocalDispatcher>>>,
@@ -962,6 +993,7 @@ impl EngineContext {
             group_membership_hooks,
             local_run_coordinators,
             notifier,
+            trace_page_capturer,
             secrets,
             websub,
             plugin_index_trust_root,
@@ -1004,6 +1036,7 @@ impl EngineContext {
                 group_membership_hooks,
                 local_run_coordinators,
                 notifier,
+                trace_page_capturer,
                 notification_turns: OnceLock::new(),
                 secrets,
                 local_dispatcher: Mutex::owned(None, engine_owner.clone()),
@@ -1160,6 +1193,14 @@ impl EngineContext {
             return true;
         };
         notifier.dispatch(self.clone(), notification).await
+    }
+
+    /// Captures the active browser page's visual frame and DOM snapshot for a
+    /// declared Effect on `run_id` through the contribution-registered
+    /// [`TracePageCapturer`], if any (ADRs 0031, 0087 and 0145).
+    pub(crate) async fn capture_trace_page(&self, run_id: RunId) -> Option<CapturedTracePage> {
+        let capturer = self.held.trace_page_capturer.as_ref().map(Arc::clone)?;
+        capturer.capture_for_run(run_id).await
     }
 
     /// The user's Audit log, to which the engine records its security

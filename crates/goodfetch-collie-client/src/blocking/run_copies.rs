@@ -160,4 +160,20 @@ impl RunTrace {
     pub fn stream(&self) -> EventIter<Vec<u8>> {
         self.inner.stream_with(EventIter::new)
     }
+
+    /// Streams one Timeline step artifact.
+    ///
+    /// Sends the step artifact's bytes in order, in `$/chunk` notifications of
+    /// at most 64 KiB, one per credit granted with `$/credit`, verifying its
+    /// content-bound SHA-256 `digest` before streaming.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn step_artifact(
+        &self,
+        handle_id: impl Into<String>,
+        digest: impl Into<String>,
+    ) -> EventIter<Vec<u8>> {
+        self.inner
+            .step_artifact_with(handle_id, digest, EventIter::new)
+    }
 }

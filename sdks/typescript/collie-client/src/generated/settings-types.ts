@@ -1096,6 +1096,20 @@ export interface Settings {
      */
     readonly clientCertificates?: { readonly [key: string]: { readonly certificate: string; readonly key: string } };
   };
+  readonly trace?: {
+    /**
+     * Interval between periodic trace frames in milliseconds (0 disables).
+     *
+     * `trace.frame_interval`.
+     */
+    readonly frameInterval?: number;
+    /**
+     * Controls Run trace retention (`when_needed`, `always`, `never`).
+     *
+     * `trace.keep`.
+     */
+    readonly keep?: "when_needed" | "always" | "never";
+  };
   readonly wall?: {
     /**
      * The domains whose Walls a run may read past by generic means. A Recipe or a run only narrows it; it is widened only in configuration or by a person's answer.
@@ -2187,6 +2201,20 @@ export interface RunSettings {
      * `tls.client_certificates`.
      */
     readonly clientCertificates?: { readonly [key: string]: { readonly certificate: string; readonly key: string } };
+  };
+  readonly trace?: {
+    /**
+     * Interval between periodic trace frames in milliseconds (0 disables).
+     *
+     * `trace.frame_interval`.
+     */
+    readonly frameInterval?: number;
+    /**
+     * Controls Run trace retention (`when_needed`, `always`, `never`).
+     *
+     * `trace.keep`.
+     */
+    readonly keep?: "when_needed" | "always" | "never";
   };
   readonly wall?: {
     /**

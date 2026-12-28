@@ -162,6 +162,16 @@ export class Run extends Handle {
   }
 
   /**
+   * Reads paged Run trace Timeline steps.
+   *
+   * @experimental
+   */
+  async timeline(options: { readonly after?: types.RunTimelineParams["after"] | undefined; readonly kinds?: types.RunTimelineParams["kinds"] | undefined; readonly limit?: types.RunTimelineParams["limit"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.RunTimelineResult> {
+    warnExperimental("run.timeline");
+    return this.#host.call("run.timeline", defined({ runId: this.#host.id, after: options.after, kinds: options.kinds, limit: options.limit }), { signal: options.signal });
+  }
+
+  /**
    * Reads a Run's trace copy as recorded so far, or null when the Run keeps no trace (ADRs 0102 and 0116). Returns only once the copy is whole, with its size and SHA-256 digest; a write the engine cannot make fails with `file_write_failed`, side `engine`, and leaves no unfinished file. Takes no writer lock, so a view reads a Run no program holds without resuming it. A Run ID the Run index does not list fails with `run_not_found`.
    *
    * @experimental

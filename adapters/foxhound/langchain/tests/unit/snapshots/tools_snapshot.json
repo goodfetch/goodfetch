@@ -9552,6 +9552,34 @@
       "read_only": false
     },
     {
+      "description": "Reads paged Run trace Timeline steps.",
+      "name": "run_timeline",
+      "operation_class": "read",
+      "parameters": {
+        "properties": {
+          "after": {
+            "default": null,
+            "description": "Start after this step position."
+          },
+          "kinds": {
+            "default": null,
+            "description": "Optional step kind filter."
+          },
+          "limit": {
+            "default": null,
+            "description": "Maximum steps to return."
+          },
+          "run_id": {
+            "description": "Run ID to read.",
+            "type": "string"
+          }
+        },
+        "required": ["run_id"],
+        "type": "object"
+      },
+      "read_only": true
+    },
+    {
       "description": "Answers what a Run used, as the Usage ledger charged it: its model calls and tokens, browser time, proxy bytes, requests, paid solves and Paid fetches, each Limit that applies to it with what is left of it, and whether it is uncapped. An ended Run answers its report's Usage.",
       "name": "run_usage",
       "operation_class": "read",
@@ -10596,6 +10624,34 @@
         "type": "object"
       },
       "read_only": false
+    },
+    {
+      "description": "Reads paged Run trace Timeline steps.",
+      "name": "run_timeline",
+      "operation_class": "read",
+      "parameters": {
+        "properties": {
+          "after": {
+            "default": null,
+            "description": "Start after this step position."
+          },
+          "kinds": {
+            "default": null,
+            "description": "Optional step kind filter."
+          },
+          "limit": {
+            "default": null,
+            "description": "Maximum steps to return."
+          },
+          "run_id": {
+            "description": "Run ID to read.",
+            "type": "string"
+          }
+        },
+        "required": ["run_id"],
+        "type": "object"
+      },
+      "read_only": true
     },
     {
       "description": "Answers what a Run used, as the Usage ledger charged it: its model calls and tokens, browser time, proxy bytes, requests, paid solves and Paid fetches, each Limit that applies to it with what is left of it, and whether it is uncapped. An ended Run answers its report's Usage.",

@@ -73,6 +73,7 @@
 //! | [`CdpPage::child_events`], [`CdpPage::attach_children_opening`] and [`CdpPage::attach_children`]: the page's out-of-process frames and dedicated workers, and each frame's own, attached before they run and told when they go | `Target.setAutoAttach` with `waitForDebuggerOnStart` and a filter, `Target.attachedToTarget` and `detachedFromTarget` | `browsingContext.contextCreated` and `contextDestroyed`, `script.realmCreated` and `realmDestroyed`; a child held before it runs is Chromium only | a frame's `attached` and `detached`, and `worker`; a child held before it runs is Chromium only |
 //! | [`CdpPage::let_run`]: a child held before it runs let run | `Runtime.runIfWaitingForDebugger` | none: Chromium only | none: Chromium only |
 //! | [`CdpPage::memory_held`]: what the page holds in memory, its JavaScript heap, its embedder's and its buffers | `Runtime.getHeapUsage` | none: Chromium only | none: Chromium only |
+//! | [`CdpPage::capture_trace_frame`], [`CdpPage::capture_dom_snapshot`] and [`CdpPage::enable_console`]: Run trace Timeline visual frame, DOM snapshot and console capture without enabling `Runtime` or injecting page JavaScript (ADR 0031) | `Page.captureScreenshot`, `DOMSnapshot.captureSnapshot` and `Console.enable` | `browsingContext.captureScreenshot`, `script.callFunction` and `session.subscribe` to `log`; DOM snapshots are Chromium only | `screenshot` and `console`; `DOMSnapshot.captureSnapshot` is Chromium only |
 //! | [`driver::SessionDriver::open`]: the Session's browser context, made in its browser once the engine connected, or a Borrowed browser's default one; on connecting, the browser holds each page and worker that opens before it runs, until the engine lets it run, and a headless build's window identity is read in a page in the background | `Browser.getVersion`, a launched headless build's page: `Target.createTarget`, `Target.attachToTarget`, `Page.enable`, `Page.setLifecycleEventsEnabled`, `Page.navigate`, `Runtime.evaluate` and `Target.closeTarget`, then `Target.setAutoAttach` on the browser with `waitForDebuggerOnStart` and a filter of pages and workers; then `Target.getBrowserContexts` or `Target.createBrowserContext` | `session.new`, and the `default` user context or `browser.createUserContext`; a target held before it runs and the window identity are Chromium only | `BrowserType.launch`, or `connectOverCDP` and its `defaultContext`, and `Browser.newContext`; a target held before it runs is the driver's own |
 //! | [`driver::SessionDriver::close`]: the Session's browser context closed, its hidden pages first, then the context disposed; on a Borrowed browser, only the pages the Session opened close, and its default context stays | `Target.closeTarget` for each hidden page, or each page the Session opened, and `Target.disposeBrowserContext` | `browsingContext.close` for each page the Session opened, and `browser.removeUserContext` | `Page.close` for each page the Session opened, and `BrowserContext.close` |
 //! | [`driver::SessionDriver::new_page`]: a page of the Session's context, shown or hidden, prepared before it runs: focused, with a headless build's window identity, its frames' lifecycle and its network reported, and its Session's device emulation applied (the guard's world's marker is registered in [`CdpPage::add_world_script_opening`] alongside the Consent prompt runner, or alone when consent handling is `off`); its target closed if preparing it fails | `Target.createTarget` with `hidden` and `Target.attachToTarget`, then pipelined `Emulation.setFocusEmulationEnabled`, `Emulation.setUserAgentOverride` with the client hints the build gives, `Page.enable`, `Page.setLifecycleEventsEnabled`, `Network.enable`, and `Emulation.setDeviceMetricsOverride` for non-borrowed viewports; `Target.closeTarget` if preparing fails | `browsingContext.create` with a `userContext`; a hidden page, focus emulation and client hints are Chromium only, `emulation.setUserAgentOverride` setting the string alone | `BrowserContext.newPage`, the driver emulating focus itself and the context's `userAgent` taking client hints the driver derives from the string; a hidden page is Chromium only |
@@ -116,6 +117,7 @@ mod reads;
 mod requests;
 pub(crate) mod running_browser;
 mod runtime_values;
+pub(crate) mod trace_capture;
 
 use goodfetch_cdp::Command as _;
 use goodfetch_engine::CallError;
@@ -190,6 +192,7 @@ pub(crate) use self::paused::{
 };
 pub(crate) use self::reads::{CurrentDocument, RawHandleOutcome, SerializedDocument, Thrown};
 pub(crate) use self::requests::{ContinueRequest, Fulfill, Header, PausedId, RequestHeaders};
+pub(crate) use self::trace_capture::{LatestFrame, TraceCaptureStage};
 use crate::errors::Call;
 pub(crate) use crate::gesture_order::Devices;
 

@@ -9041,6 +9041,25 @@
             },
             "type": "object"
           },
+          "trace": {
+            "additionalProperties": false,
+            "properties": {
+              "frame_interval": {
+                "description": "Interval between periodic trace frames in milliseconds (0 disables).",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "keep": {
+                "description": "Controls Run trace retention (`when_needed`, `always`, `never`).",
+                "enum": [
+                  "when_needed",
+                  "always",
+                  "never"
+                ]
+              }
+            },
+            "type": "object"
+          },
           "usage": {
             "additionalProperties": false,
             "properties": {

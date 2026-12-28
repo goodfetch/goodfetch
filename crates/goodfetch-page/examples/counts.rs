@@ -218,6 +218,29 @@ fn cells() -> Vec<Cell> {
             removes: &[],
             counts_none_of: LIVE_VIEW_FRAME,
         },
+        // With `trace.keep: "never"`, Timeline capture is disabled: no
+        // `Console.enable`, `Page.captureScreenshot`, or
+        // `DOMSnapshot.captureSnapshot` commands are sent and no Timeline
+        // segment file is opened (ADRs 0031 and 0140; #1026).
+        Cell {
+            name: "trace_off",
+            browsers: session::Browsers::Borrowed,
+            viewer: session::Viewer::Off,
+            settings: json!({ "trace": { "keep": "never" } }),
+            removes: &[
+                Row::CdpSends,
+                Row::RunTraceRunFileOpens,
+                Row::ActionClickCommands,
+                Row::ActionFillCommands,
+                Row::ActionPressCommands,
+                Row::ActionScrollCollectCommands,
+            ],
+            counts_none_of: &[
+                Row::RunTraceFileOpens,
+                Row::RunTraceSpawns,
+                Row::RunTraceFormattingOff,
+            ],
+        },
         // The Consent prompt runner still starts and looks with its handling
         // at `detect` (ADR 0048), so its detection reads stay, while passive
         // `Left` claims the ordinary C4 slot with zero extra consent entry
@@ -1502,18 +1525,28 @@ fn provenance_q4_checked(cell: &Counted, planted: Option<&str>) {
             )
         },
     );
-    if planted != Some(Row::NavigationProvenanceEntries.name()) {
-        let counted = session.work.read(Row::NavigationProvenanceEntries);
+    let writes_provenance_file = cell.name != "trace_off";
+    if writes_provenance_file {
+        if planted != Some(Row::NavigationProvenanceEntries.name()) {
+            let counted = session.work.read(Row::NavigationProvenanceEntries);
+            assert_eq!(
+                summary.total_c4_entries, counted,
+                "the cell {} wrote {} C4 Provenance entries to trace/provenance.jsonl vs {} counted on C4.provenance_entries",
+                cell.name, summary.total_c4_entries, counted
+            );
+        }
+    } else {
         assert_eq!(
-            summary.total_c4_entries, counted,
-            "the cell {} wrote {} C4 Provenance entries to trace/provenance.jsonl vs {} counted on C4.provenance_entries",
-            cell.name, summary.total_c4_entries, counted
+            summary.total_c4_entries, 0,
+            "the cell {} wrote {} C4 Provenance entries despite trace.keep=never",
+            cell.name, summary.total_c4_entries
         );
     }
-    let expects_filter_list_retry = !matches!(
-        cell.name,
-        FILTER_LISTS_OFF | CLEAN_POOL | SERVICE_WORKERS_BLOCK | "block_classification_off"
-    );
+    let expects_filter_list_retry = writes_provenance_file
+        && !matches!(
+            cell.name,
+            FILTER_LISTS_OFF | CLEAN_POOL | SERVICE_WORKERS_BLOCK | "block_classification_off"
+        );
     assert_eq!(
         summary.total_filter_list_retries,
         u64::from(expects_filter_list_retry),

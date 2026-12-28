@@ -1067,11 +1067,11 @@ impl PreparedHandler<'_> {
     }
 }
 
-pub(crate) use crate::engine_context::NotificationDispatcher;
 pub use crate::engine_context::{
     AdoptHookOutcome, AdoptPeerClient, GroupMembershipContext, GroupMembershipHook,
     LocalRunCoordinator, PeerExtensionAnswer, PeerExtensionHandler, RunAdoptHook,
 };
+pub(crate) use crate::engine_context::{NotificationDispatcher, TracePageCapturer};
 pub use crate::run_state::LimitScopeReader;
 
 pub use crate::runs::{SampledFolderResolver, StorageHolds};
@@ -1105,6 +1105,7 @@ pub struct Contribution {
     control_stores: Vec<(&'static str, ControlStateMode)>,
     attempt_stagings: Vec<Arc<dyn AttemptStaging>>,
     notification_dispatcher: Option<Arc<dyn NotificationDispatcher>>,
+    trace_page_capturer: Option<Arc<dyn TracePageCapturer>>,
     run_end_observers: Vec<RunEndObserver>,
     sampled_folders: Vec<(StorageHolds, SampledFolderResolver)>,
     http_records_operation: Option<&'static str>,
@@ -1121,6 +1122,7 @@ impl Contribution {
             watched_sessions: Vec::new(),
             attempt_stagings: Vec::new(),
             notification_dispatcher: None,
+            trace_page_capturer: None,
             run_end_observers: Vec::new(),
             sampled_folders: Vec::new(),
             http_records_operation: None,
@@ -1457,6 +1459,14 @@ impl Contribution {
         self
     }
 
+    /// Registers the CDP trace page capturer invoked on declared Effects
+    /// (`effect.open` and `effect.close`, ADRs 0031, 0087 and 0145).
+    #[must_use]
+    pub fn with_trace_page_capturer(mut self, capturer: Arc<dyn TracePageCapturer>) -> Self {
+        self.trace_page_capturer = Some(capturer);
+        self
+    }
+
     /// The same, adding `observer` notified when a Run's end is recorded and
     /// while its run state is still open (ADR 0027).
     #[must_use]
@@ -1729,6 +1739,14 @@ impl Composition {
             .iter()
             .rev()
             .find_map(|contribution| contribution.notification_dispatcher.clone())
+    }
+
+    /// The CDP trace page capturer passed in by a contribution, if any.
+    pub(crate) fn trace_page_capturer(&self) -> Option<Arc<dyn TracePageCapturer>> {
+        self.contributions
+            .iter()
+            .rev()
+            .find_map(|contribution| contribution.trace_page_capturer.clone())
     }
 
     /// The one gate in admission the contributions pass in, if any.

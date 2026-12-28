@@ -60,6 +60,7 @@ fn after_the_last_session_for_a_local_source_closes_its_transport_is_dropped_and
         None,
         None,
         None,
+        None,
         goodfetch_engine::sync::StateOwner::new(|| {}),
     );
     let local = source(2);
@@ -84,6 +85,7 @@ fn after_the_last_session_for_a_local_source_closes_its_transport_is_dropped_and
 fn a_local_source_keeps_its_transport_while_another_open_session_holds_it() {
     let sessions = SessionTransports::owned(
         config(),
+        None,
         None,
         None,
         None,

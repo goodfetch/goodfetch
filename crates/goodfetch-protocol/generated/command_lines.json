@@ -380,6 +380,10 @@
           {
             "commands": [],
             "name": "resume"
+          },
+          {
+            "commands": [],
+            "name": "timeline"
           }
         ],
         "name": "run"
@@ -1126,6 +1130,10 @@
           {
             "commands": [],
             "name": "resume"
+          },
+          {
+            "commands": [],
+            "name": "timeline"
           },
           {
             "commands": [],

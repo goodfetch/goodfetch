@@ -18,8 +18,8 @@ use goodfetch_protocol::run::{
     RecordingWriteFailureReported, RunId,
 };
 use goodfetch_protocol::run_trace::{
-    RunTrace as WireRunTrace, TRACE_SAVE_AS, TRACE_STREAM, TraceSaveAsParams, TraceSaved,
-    TraceStreamParams,
+    RunTrace as WireRunTrace, TRACE_SAVE_AS, TRACE_STEP_ARTIFACT, TRACE_STREAM, TraceSaveAsParams,
+    TraceSaved, TraceStepArtifactParams, TraceStreamParams,
 };
 use serde_json::Value;
 
@@ -174,6 +174,20 @@ impl RunTrace {
         wrap(self.stream(), self.connection.runtime())
     }
 
+    /// Streams one Timeline step artifact's bytes and hands the stream and
+    /// runtime to `wrap` (for the blocking face without exposing the core field).
+    pub(crate) fn step_artifact_with<R>(
+        &self,
+        handle_id: impl Into<String>,
+        digest: impl Into<String>,
+        wrap: impl FnOnce(EventStream<Vec<u8>>, BlockingRuntime) -> R,
+    ) -> R {
+        wrap(
+            self.step_artifact(handle_id, digest),
+            self.connection.runtime(),
+        )
+    }
+
     /// The Run's ID.
     #[must_use]
     pub fn run_id(&self) -> &RunId {
@@ -240,6 +254,29 @@ impl RunTrace {
             &TraceStreamParams {
                 run_id: self.descriptor.run_id.clone(),
                 location: self.descriptor.location.clone(),
+            },
+        )
+    }
+
+    /// Streams one Timeline step artifact.
+    ///
+    /// Sends the step artifact's bytes in order, in `$/chunk` notifications of
+    /// at most 64 KiB, one per credit granted with `$/credit`, verifying its
+    /// content-bound SHA-256 `digest` before streaming.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn step_artifact(
+        &self,
+        handle_id: impl Into<String>,
+        digest: impl Into<String>,
+    ) -> EventStream<Vec<u8>> {
+        warn_operation(TRACE_STEP_ARTIFACT.name);
+        self.connection.stream_chunks(
+            TRACE_STEP_ARTIFACT.name,
+            &TraceStepArtifactParams {
+                run_id: self.descriptor.run_id.clone(),
+                handle_id: handle_id.into(),
+                digest: digest.into(),
             },
         )
     }

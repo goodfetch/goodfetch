@@ -16,7 +16,10 @@ use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
-use super::{Listening, PageEvents, Refusals, Requested, StagedBody, listener_fell_behind, lock};
+use super::{
+    Listening, PageEvents, PageEventsOptions, Refusals, Requested, StagedBody,
+    listener_fell_behind, lock,
+};
 use crate::access_mode::runtime_under_stealth;
 use crate::cdp::TargetSession;
 use crate::cdp::driver::PageDriver;
@@ -74,7 +77,7 @@ pub(crate) fn started(
             live.run.identity.settings().map(RunSettings::resolved),
             &TIMEOUT_WAIT,
         ),
-        None,
+        PageEventsOptions::default(),
     )
 }
 
@@ -452,7 +455,10 @@ fn started_with_observer(
             live.run.identity.settings().map(RunSettings::resolved),
             &TIMEOUT_WAIT,
         ),
-        observer,
+        PageEventsOptions {
+            observer,
+            trace_capture: None,
+        },
     )
 }
 

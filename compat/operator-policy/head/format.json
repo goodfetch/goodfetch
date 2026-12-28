@@ -1454,6 +1454,17 @@
             },
             "type": "object"
           },
+          "trace": {
+            "additionalProperties": false,
+            "properties": {
+              "frame_interval": {
+                "description": "Interval between periodic trace frames in milliseconds (0 disables).",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          },
           "usage": {
             "additionalProperties": false,
             "properties": {
@@ -10503,6 +10514,25 @@
             },
             "type": "object"
           },
+          "trace": {
+            "additionalProperties": false,
+            "properties": {
+              "frame_interval": {
+                "description": "Interval between periodic trace frames in milliseconds (0 disables).",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "keep": {
+                "description": "Controls Run trace retention (`when_needed`, `always`, `never`).",
+                "enum": [
+                  "when_needed",
+                  "always",
+                  "never"
+                ]
+              }
+            },
+            "type": "object"
+          },
           "usage": {
             "additionalProperties": false,
             "properties": {
@@ -18659,6 +18689,25 @@
                 },
                 "description": "Extra certificate authorities by domain: a host or a registrable domain with its subdomains, mapped to certificate files or Secret references, trusted beside the default roots for that domain and nowhere else. Taken only from an Operator policy and user and project configuration, never from a Recipe or a run; on a Daemon with accounts only the operator role writes it, in the Operator policy.",
                 "type": "object"
+              }
+            },
+            "type": "object"
+          },
+          "trace": {
+            "additionalProperties": false,
+            "properties": {
+              "frame_interval": {
+                "description": "Interval between periodic trace frames in milliseconds (0 disables).",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "keep": {
+                "description": "Controls Run trace retention (`when_needed`, `always`, `never`).",
+                "enum": [
+                  "when_needed",
+                  "always",
+                  "never"
+                ]
               }
             },
             "type": "object"

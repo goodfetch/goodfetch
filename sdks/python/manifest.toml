@@ -1501,6 +1501,14 @@ form = "read"
 
 [[member]]
 package = "goodfetch_collie_client.run_copies"
+receiver = "AsyncRunTrace"
+member = "step_artifact"
+entry = "trace.step_artifact"
+words = ["step", "artifact"]
+form = "read"
+
+[[member]]
+package = "goodfetch_collie_client.run_copies"
 receiver = "RunTrace"
 member = "save_as"
 entry = "trace.save_as"
@@ -1548,6 +1556,14 @@ words = ["stream"]
 form = "read"
 
 [[member]]
+package = "goodfetch_collie_client.run_copies"
+receiver = "RunTrace"
+member = "step_artifact"
+entry = "trace.step_artifact"
+words = ["step", "artifact"]
+form = "read"
+
+[[member]]
 package = "goodfetch_collie_client.key_value_store"
 receiver = "AsyncKeyValueStoreView"
 member = "get"
@@ -1629,6 +1645,14 @@ form = "round_trip"
 
 [[member]]
 package = "goodfetch_collie_client.run_view"
+receiver = "AsyncRunView"
+member = "timeline"
+entry = "run.timeline"
+words = ["timeline"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_collie_client.run_view"
 receiver = "RunView"
 member = "progress"
 entry = "run.progress"
@@ -1657,6 +1681,14 @@ receiver = "RunView"
 member = "trace"
 entry = "run.trace"
 words = ["trace"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_collie_client.run_view"
+receiver = "RunView"
+member = "timeline"
+entry = "run.timeline"
+words = ["timeline"]
 form = "round_trip"
 
 [[member]]

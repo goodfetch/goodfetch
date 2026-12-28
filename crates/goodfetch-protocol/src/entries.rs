@@ -889,6 +889,8 @@ mod tests {
         "run.trace",
         "trace.save_as",
         "trace.stream",
+        "run.timeline",
+        "trace.step_artifact",
         "key_value_store.get",
         "key_value_store.set",
         "key_value_store.get_bytes",

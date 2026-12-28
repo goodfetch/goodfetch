@@ -602,6 +602,14 @@ form = "read"
 
 [[member]]
 crate = "goodfetch-collie-client"
+receiver = "RunTrace"
+member = "step_artifact"
+entry = "trace.step_artifact"
+words = ["step", "artifact"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
 receiver = "KeyValueStore"
 member = "keys"
 entry = "key_value_store.keys"
@@ -666,6 +674,14 @@ form = "round_trip"
 
 [[member]]
 crate = "goodfetch-collie-client"
+receiver = "RunView"
+member = "timeline"
+entry = "run.timeline"
+words = ["timeline"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie-client"
 receiver = "blocking::Checkpoint"
 member = "save_as"
 entry = "checkpoint.save_as"
@@ -694,6 +710,14 @@ receiver = "blocking::RunTrace"
 member = "stream"
 entry = "trace.stream"
 words = ["stream"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::RunTrace"
+member = "step_artifact"
+entry = "trace.step_artifact"
+words = ["step", "artifact"]
 form = "read"
 
 [[member]]
@@ -758,6 +782,14 @@ receiver = "blocking::RunView"
 member = "trace"
 entry = "run.trace"
 words = ["trace"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::RunView"
+member = "timeline"
+entry = "run.timeline"
+words = ["timeline"]
 form = "round_trip"
 
 [[member]]

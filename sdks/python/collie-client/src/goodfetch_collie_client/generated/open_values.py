@@ -222,6 +222,20 @@ A value this package does not know, which a newer engine may send, is kept as re
 Experimental: outside semver until it is promoted (ADR 0030).
 """
 
+TimelineKind: TypeAlias = Literal["action", "effect", "frame", "network", "console"] | str
+"""Kind of step recorded on a Run's Timeline.
+
+A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
+
+- `action`: Browser action step.
+- `effect`: Declared Effect step.
+- `frame`: Periodic visual frame.
+- `network`: Network request or response.
+- `console`: Browser console message.
+
+Experimental: outside semver until it is promoted (ADR 0030).
+"""
+
 TriggerInvalidReason: TypeAlias = Literal["unknown_field", "out_of_range", "bad_step", "bad_macro", "field_count", "other"] | str
 """Why a trigger does not parse.
 

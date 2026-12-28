@@ -26,7 +26,7 @@ from .events import DEPRECATED_EVENTS, EXPERIMENTAL_EVENTS
 from .settings import DEPRECATED_SETTINGS, PageSettings, SessionSettings, SessionSourceCDPURL, SessionSourceCookieHeader, SessionSourceInstalledBrowser, SessionSourceProfileDirectory, SessionSourceRunningBrowser, SessionSourceSavedIdentity, SessionSourceStateFile
 
 if TYPE_CHECKING:
-    from . import models
+    from . import models, open_values
 else:
     class _LazyModels:
         """Defers importing `.models` until an attribute is accessed at runtime."""
@@ -178,6 +178,21 @@ class AsyncRun(AsyncHandle):
         if not isinstance(timeout, NotGiven):
             params.timeout = timeout_of(timeout, "timeout.close")
         return result_of(models.RunReport, await self._host.call("run.stop", params, timeout_setting="timeout.close"))
+
+    async def timeline(self, *, after: int | None | NotGiven = not_given, kinds: list[open_values.TimelineKind] | None | NotGiven = not_given, limit: int | None | NotGiven = not_given) -> models.RunTimelineResult:
+        """Reads paged Run trace Timeline steps.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("run.timeline")
+        params = models.RunTimelineParams(run_id=self._host.id)
+        if not isinstance(after, NotGiven):
+            params.after = after
+        if not isinstance(kinds, NotGiven):
+            params.kinds = kinds
+        if not isinstance(limit, NotGiven):
+            params.limit = limit
+        return result_of(models.RunTimelineResult, await self._host.call("run.timeline", params))
 
     async def trace(self) -> AsyncRunTrace | None:
         """Reads a Run's trace copy as recorded so far, or null when the Run keeps no trace (ADRs 0102 and 0116). Returns only once the copy is whole, with its size and SHA-256 digest; a write the engine cannot make fails with `file_write_failed`, side `engine`, and leaves no unfinished file. Takes no writer lock, so a view reads a Run no program holds without resuming it. A Run ID the Run index does not list fails with `run_not_found`.
@@ -1572,6 +1587,21 @@ class Run(Handle):
         if not isinstance(timeout, NotGiven):
             params.timeout = timeout_of(timeout, "timeout.close")
         return result_of(models.RunReport, self._host.call("run.stop", params, timeout_setting="timeout.close"))
+
+    def timeline(self, *, after: int | None | NotGiven = not_given, kinds: list[open_values.TimelineKind] | None | NotGiven = not_given, limit: int | None | NotGiven = not_given) -> models.RunTimelineResult:
+        """Reads paged Run trace Timeline steps.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("run.timeline")
+        params = models.RunTimelineParams(run_id=self._host.id)
+        if not isinstance(after, NotGiven):
+            params.after = after
+        if not isinstance(kinds, NotGiven):
+            params.kinds = kinds
+        if not isinstance(limit, NotGiven):
+            params.limit = limit
+        return result_of(models.RunTimelineResult, self._host.call("run.timeline", params))
 
     def trace(self) -> RunTrace | None:
         """Reads a Run's trace copy as recorded so far, or null when the Run keeps no trace (ADRs 0102 and 0116). Returns only once the copy is whole, with its size and SHA-256 digest; a write the engine cannot make fails with `file_write_failed`, side `engine`, and leaves no unfinished file. Takes no writer lock, so a view reads a Run no program holds without resuming it. A Run ID the Run index does not list fails with `run_not_found`.

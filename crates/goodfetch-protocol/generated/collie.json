@@ -13424,6 +13424,42 @@
       ],
       "type": "object"
     },
+    "NoTraceMark": {
+      "description": "Mark indicating a Run kept no trace.",
+      "properties": {
+        "folder": {
+          "arrived_in": "0.1",
+          "description": "Optional trace folder path.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mark": {
+          "arrived_in": "0.1",
+          "description": "Constant mark (`\"no_trace\"`).",
+          "type": "string"
+        },
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Why no trace was kept.",
+          "type": "string"
+        },
+        "stopped_at": {
+          "arrived_in": "0.1",
+          "description": "Optional RFC 3339 stop time.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "mark",
+        "reason"
+      ],
+      "type": "object"
+    },
     "NotADaemonDetails": {
       "description": "What `not_a_daemon` details.",
       "properties": {
@@ -22742,6 +22778,101 @@
       ],
       "type": "object"
     },
+    "RunTimelineParams": {
+      "additionalProperties": false,
+      "description": "Parameters for `run.timeline`.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "after": {
+          "arrived_in": "0.1",
+          "description": "Start after this step position.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "kinds": {
+          "arrived_in": "0.1",
+          "description": "Optional step kind filter.",
+          "items": {
+            "$ref": "#/$defs/TimelineKind"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "limit": {
+          "arrived_in": "0.1",
+          "description": "Maximum steps to return.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "Run ID to read."
+        }
+      },
+      "required": [
+        "run_id"
+      ],
+      "type": "object"
+    },
+    "RunTimelineResult": {
+      "description": "Result of `run.timeline`.",
+      "properties": {
+        "ended": {
+          "arrived_in": "0.1",
+          "description": "True when no steps remain.",
+          "type": "boolean"
+        },
+        "next_after": {
+          "arrived_in": "0.1",
+          "description": "Cursor for the next page.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "no_trace": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NoTraceMark"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Present when no trace kept."
+        },
+        "steps": {
+          "arrived_in": "0.1",
+          "description": "Ordered Timeline steps.",
+          "items": {
+            "$ref": "#/$defs/TimelineStep"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "steps",
+        "ended"
+      ],
+      "type": "object"
+    },
     "RunTrace": {
       "description": "A Run's trace copy, kept on the engine's machine (ADRs 0102 and 0116).",
       "properties": {
@@ -28683,6 +28814,206 @@
       },
       "type": "object"
     },
+    "TimelineArtifact": {
+      "description": "Content-bound artifact handle on a Timeline step.",
+      "properties": {
+        "content_type": {
+          "arrived_in": "0.1",
+          "description": "MIME content type.",
+          "type": "string"
+        },
+        "digest": {
+          "arrived_in": "0.1",
+          "description": "SHA-256 hex digest.",
+          "type": "string"
+        },
+        "handle_id": {
+          "arrived_in": "0.1",
+          "description": "Artifact handle ID.",
+          "type": "string"
+        },
+        "kind": {
+          "arrived_in": "0.1",
+          "description": "Artifact kind (`\"frame\"` or `\"dom_snapshot\"`).",
+          "type": "string"
+        },
+        "size": {
+          "arrived_in": "0.1",
+          "description": "Byte length.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "handle_id",
+        "kind",
+        "content_type",
+        "size",
+        "digest"
+      ],
+      "type": "object"
+    },
+    "TimelineKind": {
+      "description": "Kind of step recorded on a Run's Timeline.",
+      "oneOf": [
+        {
+          "const": "action",
+          "description": "Browser action step.",
+          "type": "string"
+        },
+        {
+          "const": "effect",
+          "description": "Declared Effect step.",
+          "type": "string"
+        },
+        {
+          "const": "frame",
+          "description": "Periodic visual frame.",
+          "type": "string"
+        },
+        {
+          "const": "network",
+          "description": "Network request or response.",
+          "type": "string"
+        },
+        {
+          "const": "console",
+          "description": "Browser console message.",
+          "type": "string"
+        }
+      ],
+      "open": true
+    },
+    "TimelineStep": {
+      "description": "One step on a Run's Timeline.",
+      "properties": {
+        "dom_snapshot": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TimelineArtifact"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Optional DOM snapshot artifact handle."
+        },
+        "duration_ms": {
+          "arrived_in": "0.1",
+          "description": "Optional duration in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "frame": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TimelineArtifact"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Optional frame artifact handle."
+        },
+        "kind": {
+          "$ref": "#/$defs/TimelineKind",
+          "arrived_in": "0.1",
+          "description": "Step kind."
+        },
+        "level": {
+          "arrived_in": "0.1",
+          "description": "Optional console level or tier.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message": {
+          "arrived_in": "0.1",
+          "description": "Optional concise text message.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "method": {
+          "arrived_in": "0.1",
+          "description": "Optional HTTP method.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "Optional action or event name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "outcome": {
+          "arrived_in": "0.1",
+          "description": "Optional outcome or error code.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "page_id": {
+          "arrived_in": "0.1",
+          "description": "Optional page ID.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "arrived_in": "0.1",
+          "description": "Optional HTTP status code.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "step_id": {
+          "arrived_in": "0.1",
+          "description": "Monotonic step position.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "timestamp": {
+          "arrived_in": "0.1",
+          "description": "RFC 3339 UTC timestamp.",
+          "type": "string"
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "Optional associated URL.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "step_id",
+        "kind",
+        "timestamp"
+      ],
+      "type": "object"
+    },
     "TokenCount": {
       "additionalProperties": false,
       "description": "Token count labeled as exact or estimate (`#4866`).",
@@ -28898,6 +29229,65 @@
         "size",
         "digest",
         "written"
+      ],
+      "type": "object"
+    },
+    "TraceStepArtifact": {
+      "description": "Answer for `trace.step_artifact`.",
+      "properties": {
+        "content_type": {
+          "arrived_in": "0.1",
+          "description": "MIME content type.",
+          "type": "string"
+        },
+        "digest": {
+          "arrived_in": "0.1",
+          "description": "SHA-256 hex digest.",
+          "type": "string"
+        },
+        "size": {
+          "arrived_in": "0.1",
+          "description": "Byte length streamed.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "content_type",
+        "size",
+        "digest"
+      ],
+      "type": "object"
+    },
+    "TraceStepArtifactParams": {
+      "additionalProperties": false,
+      "description": "Parameters for `trace.step_artifact`.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "digest": {
+          "arrived_in": "0.1",
+          "description": "Expected SHA-256 hex digest.",
+          "type": "string"
+        },
+        "handle_id": {
+          "arrived_in": "0.1",
+          "description": "Step artifact handle ID.",
+          "type": "string"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "Run ID owning the artifact."
+        }
+      },
+      "required": [
+        "run_id",
+        "handle_id",
+        "digest"
       ],
       "type": "object"
     },
@@ -37612,6 +38002,25 @@
       "cancellable": true,
       "class": "read",
       "deprecated": null,
+      "description": "Reads paged Run trace Timeline steps.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "run.timeline",
+      "params": {
+        "$ref": "#/$defs/RunTimelineParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/RunTimelineResult"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
       "description": "Reads a Run's trace copy as recorded so far, or null when the Run keeps no trace (ADRs 0102 and 0116). Returns only once the copy is whole, with its size and SHA-256 digest; a write the engine cannot make fails with `file_write_failed`, side `engine`, and leaves no unfinished file. Takes no writer lock, so a view reads a Run no program holds without resuming it. A Run ID the Run index does not list fails with `run_not_found`.",
       "events": [],
       "kind": "round_trip",
@@ -38050,6 +38459,25 @@
       "reach": "sdk_only",
       "result": {
         "$ref": "#/$defs/TraceSaved"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Streams one Timeline step artifact.",
+      "events": [],
+      "kind": "sequence",
+      "name": "trace.step_artifact",
+      "params": {
+        "$ref": "#/$defs/TraceStepArtifactParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/TraceStepArtifact"
       },
       "stability": "experimental"
     },
@@ -47158,6 +47586,64 @@
       },
       "weakening": null,
       "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": 1000,
+      "deprecated": null,
+      "description": "Interval between periodic trace frames in milliseconds (0 disables).",
+      "fixed_for_run": false,
+      "name": "trace.frame_interval",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "description": "A duration in milliseconds.",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": "when_needed",
+      "deprecated": null,
+      "description": "Controls Run trace retention (`when_needed`, `always`, `never`).",
+      "fixed_for_run": false,
+      "name": "trace.keep",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "enum": [
+          "when_needed",
+          "always",
+          "never"
+        ]
+      },
+      "weakening": {
+        "values": [
+          "never"
+        ]
+      },
+      "weakens": true
     },
     {
       "arrived_in": "0.1",

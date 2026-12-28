@@ -176,6 +176,9 @@ struct HttpTierConfig {
     /// The proxies of the Run's Sessions, when it sets one, which every
     /// clone shares (#1640).
     proxies: Option<SessionProxies>,
+    /// The Run's trace handle attached to non-browser fetch-tier transports
+    /// (ADRs 0031 and 0093).
+    run_trace: Option<goodfetch_engine::run_trace::RunTrace>,
 }
 
 /// Session-specific upstream connection policy when [`HttpTier::of_session`]
@@ -284,6 +287,8 @@ pub(super) struct SessionTransports {
     host_lang: Option<String>,
     /// The Run's request log for transport-level resend entries (ADR 0118).
     resend_trace: Option<goodfetch_engine::run_trace::RequestLog>,
+    /// The Run's trace handle for fetch-tier Timeline entries (ADR 0093).
+    run_trace: Option<goodfetch_engine::run_trace::RunTrace>,
     built: Mutex<Built>,
 }
 
@@ -312,6 +317,7 @@ impl SessionTransports {
         presents: Option<TransportIdentity>,
         host_lang: Option<String>,
         resend_trace: Option<goodfetch_engine::run_trace::RequestLog>,
+        run_trace: Option<goodfetch_engine::run_trace::RunTrace>,
         owner: goodfetch_engine::sync::StateOwner,
     ) -> Self {
         Self {
@@ -319,6 +325,7 @@ impl SessionTransports {
             presents,
             host_lang,
             resend_trace,
+            run_trace,
             built: Mutex::owned(Built::default(), owner),
         }
     }
@@ -383,6 +390,9 @@ impl SessionTransports {
         .presenting(self.presents.clone());
         if let Some(log) = &self.resend_trace {
             transport = transport.with_resend_trace(log.clone());
+        }
+        if let Some(trace) = &self.run_trace {
+            transport = transport.with_run_trace(trace.clone());
         }
         let upstream = Arc::new(SessionUpstream {
             addresses: transport.address_check(),
@@ -550,6 +560,10 @@ impl Transport for WithLocale {
 
     fn resend_trace(&self) -> Option<&goodfetch_engine::run_trace::RequestLog> {
         self.transport.resend_trace()
+    }
+
+    fn run_trace(&self) -> Option<&goodfetch_engine::run_trace::RunTrace> {
+        self.transport.run_trace()
     }
 
     fn resend_charging(
@@ -723,7 +737,8 @@ impl HttpTier {
         let reqwest = Reqwest::new(config.clone())
             .map_err(|error| BuiltError::Unavailable(error.to_string()))?
             .presenting(presents.clone())
-            .with_resend_trace(resend_trace.clone());
+            .with_resend_trace(resend_trace.clone())
+            .with_run_trace(run.trace.clone());
         let addresses = reqwest.address_check();
         let bridge_upstream = reqwest.bridge_upstream();
         let RunSiteTransport {
@@ -766,10 +781,12 @@ impl HttpTier {
                 presents,
                 engine.host_lang().map(str::to_owned),
                 Some(resend_trace),
+                Some(run.trace.clone()),
                 state_owner,
             ),
             jars: Jars::new(identity.clock()),
             proxies,
+            run_trace: Some(run.trace.clone()),
         });
         Ok(Self {
             config: tier_config,
@@ -807,6 +824,7 @@ impl HttpTier {
             context: context.clone(),
             egress: Arc::clone(&self.config.egress),
             reuse,
+            run_trace: self.config.run_trace.clone(),
         });
         // The browser decodes what it fetches, which the Response cache
         // never stores, so it answers none of its hops.
@@ -1531,10 +1549,12 @@ mod test_helpers {
                     presents,
                     None,
                     None,
+                    None,
                     StateOwner::new(|| {}),
                 ),
                 jars: Jars::new(Clock::system()),
                 proxies: None,
+                run_trace: None,
             });
             let tier = Self {
                 config: tier_config,

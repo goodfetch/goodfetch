@@ -444,6 +444,9 @@ struct Session {
     /// The live hiding its pages share: the clicks' lifted rules and its
     /// pages under live hiding.
     hiding: Arc<SessionHiding>,
+    /// Per-Session Run trace Timeline capture stage built once at open;
+    /// `None` when `trace.keep: never` so action paths send zero commands.
+    trace_capture: Option<crate::cdp::TraceCaptureStage>,
     /// Its side of the interception: its routes, its pages' pending
     /// navigations, its lookups and its signer.
     interception: Arc<SessionInterception>,
@@ -578,6 +581,7 @@ impl Session {
             Arc::new(Mutex::new(SavedState::seeded(carried.clone())))
         });
         let recorded_source_base = RecordedSourceBase::from_resolved(resolved);
+        let trace_capture = crate::cdp::TraceCaptureStage::for_run(&init.run.trace);
         let defer_state_writes = is_sync_off(&init.run);
         let open = Arc::new(Self {
             pages: HeldPages::owned(init.owner.state_owner()),
@@ -602,6 +606,7 @@ impl Session {
             fingerprint: init.fingerprint,
             human_input: init.human_input,
             hiding: Arc::default(),
+            trace_capture,
             interception: init.interception,
             page_listeners: session_pages::PageListeners::default(),
             run_index: context.engine().run_index().clone(),
@@ -1411,6 +1416,11 @@ pub(crate) struct OpenPageInner {
     /// departed origin's `localStorage` without adding a capture per click
     /// (#4784).
     pub(crate) last_origin: Arc<crate::sync::Mutex<Option<String>>>,
+    /// Per-Session Timeline capture stage (`None` when `trace.keep: never`).
+    pub(crate) trace_capture: Option<crate::cdp::TraceCaptureStage>,
+    /// Shared Live view screencast frame slot reused by Timeline capture when
+    /// a viewer is watching this tab.
+    pub(crate) latest_frame: crate::cdp::LatestFrame,
 }
 
 impl OpenPage {
@@ -1865,6 +1875,13 @@ fn lease_holds(value: &PageValue) -> Result<(), CallError> {
 }
 
 impl Sessions {
+    /// Returns the most recently opened active page belonging to `run`, if any,
+    /// for capturing visual frames and DOM snapshots on declared Effects
+    /// (ADRs 0031 and 0145).
+    pub(crate) fn active_page_for_run(&self, run: &RunId) -> Option<(PageId, OpenPage)> {
+        self.index.pages_of(run).into_iter().last()
+    }
+
     /// Admits a `BrowserPage` permit from `run`'s Resource governor (ADR 0040):
     /// fast-paths when capacity is free, otherwise evicts the Run's oldest Spare
     /// page if one exists (`session_waited`, ADR 0143), names the wait on the
@@ -3337,6 +3354,7 @@ impl Sessions {
                 fingerprint: None,
                 human_input: None,
                 hiding: Arc::default(),
+                trace_capture: crate::cdp::TraceCaptureStage::for_run(&run.trace),
                 interception,
                 page_listeners: session_pages::PageListeners::default(),
                 run_index: context.engine().run_index().clone(),
@@ -7502,6 +7520,7 @@ async fn reopened_session(
         fingerprint,
         human_input,
         hiding: Arc::default(),
+        trace_capture: crate::cdp::TraceCaptureStage::for_run(&run.trace),
         interception,
         page_listeners: session_pages::PageListeners::default(),
         run_index: context.engine().run_index().clone(),

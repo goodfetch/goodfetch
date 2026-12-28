@@ -1863,6 +1863,15 @@ exports[`@goodfetch/collie-mastra > snapshots the converted Mastra tools per pro
       "readOnlyHint": false,
     },
     {
+      "description": "Reads paged Run trace Timeline steps.",
+      "destructiveHint": false,
+      "hasObjectSchema": true,
+      "id": "run_timeline",
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true,
+    },
+    {
       "description": "Answers what a Run used, as the Usage ledger charged it: its model calls and tokens, browser time, proxy bytes, requests, paid solves and Paid fetches, each Limit that applies to it with what is left of it, and whether it is uncapped. An ended Run answers its report's Usage.",
       "destructiveHint": false,
       "hasObjectSchema": true,
@@ -2124,6 +2133,15 @@ exports[`@goodfetch/collie-mastra > snapshots the converted Mastra tools per pro
       "idempotentHint": true,
       "openWorldHint": false,
       "readOnlyHint": false,
+    },
+    {
+      "description": "Reads paged Run trace Timeline steps.",
+      "destructiveHint": false,
+      "hasObjectSchema": true,
+      "id": "run_timeline",
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true,
     },
     {
       "description": "Answers what a Run used, as the Usage ledger charged it: its model calls and tokens, browser time, proxy bytes, requests, paid solves and Paid fetches, each Limit that applies to it with what is left of it, and whether it is uncapped. An ended Run answers its report's Usage.",

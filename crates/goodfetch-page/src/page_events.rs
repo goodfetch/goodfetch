@@ -92,7 +92,7 @@ use goodfetch_engine::response_limits::{LimitExceeded, Limits};
 use goodfetch_engine::rpc::send_events;
 use goodfetch_engine::run_files::RunFiles;
 use goodfetch_engine::run_identity::RunIdentity;
-use goodfetch_engine::run_trace::{RequestLog, RunTrace};
+use goodfetch_engine::run_trace::{NetworkTraceDetail, RequestLog, RunTrace, TimelineRecord};
 use goodfetch_engine::runs::Progress;
 use goodfetch_engine::runs::outcome::record_outcome;
 use goodfetch_engine::secrets::RunSecrets;
@@ -116,6 +116,7 @@ use goodfetch_protocol::page::{
     BodyHandle, PageId, PageResponse, RESPONSE_TRUNCATED, ResponseRedirect,
     ResponseTruncatedDetails,
 };
+use goodfetch_protocol::run_trace::TimelineKind;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -134,8 +135,8 @@ use crate::cdp::driver::cdp_response::{
 };
 use crate::cdp::driver::{PageDriver, browser_id, hop_id};
 use crate::cdp::{
-    CdpPage, FollowedEvent, FollowedEvents, LoadingFailed, RequestSent, ResponseBody, SocketFrame,
-    TargetSession,
+    CdpPage, FollowedEvent, FollowedEvents, LatestFrame, LoadingFailed, RequestSent, ResponseBody,
+    SocketFrame, TargetSession, TraceCaptureStage,
 };
 use crate::errors::{Closed, closed, events_lost};
 use crate::page_children::{Child, ChildKind, OnChild};
@@ -320,6 +321,16 @@ pub(crate) struct RunPowers {
     pub(crate) progress: Option<Progress>,
 }
 
+/// Optional Session-owned hooks handed to [`PageEvents::start`]: a response
+/// observer and the Session's [`TraceCaptureStage`] (`None` when
+/// `trace.keep: never`, keeping `Console.enable` and periodic frame capture
+/// off with zero commands or allocations; ADR 0140).
+#[derive(Default)]
+pub(crate) struct PageEventsOptions {
+    pub(crate) observer: Option<Observer>,
+    pub(crate) trace_capture: Option<TraceCaptureStage>,
+}
+
 /// One open page's events and bodies, which its owner holds (ADR 0146);
 /// clones share them.
 #[derive(Clone)]
@@ -374,6 +385,9 @@ struct Shared {
     /// so listener cancel/re-arm races never leave interception in the wrong
     /// browser state.
     file_chooser_ops: AsyncMutex<()>,
+    /// Shared Live view screencast frame slot reused by Timeline capture when
+    /// a viewer is watching this tab.
+    latest_frame: LatestFrame,
 }
 
 /// Bounded hand-off from the page's event readers to its single observer task:
@@ -597,6 +611,9 @@ struct Tracked {
     /// the browser holds its body; none for the page's own.
     session: Option<TargetSession>,
     response: Option<PageResponse>,
+    /// When the request was sent, on the Run's monotonic clock (for Timeline
+    /// and HAR duration accounting).
+    started_at: tokio::time::Instant,
     /// When its response arrived, on the Run's clock.
     answered_at: Option<SystemTime>,
     /// The bytes of its body that arrived, decoded.
@@ -967,6 +984,19 @@ async fn enable_runtime_on_frames(shared: &Shared) {
 }
 
 impl PageEvents {
+    /// Shared latest-frame slot fed by Live view screencast frames for this
+    /// page so Timeline capture reuses them when watched.
+    pub(crate) fn latest_frame(&self) -> LatestFrame {
+        self.shared.latest_frame.clone()
+    }
+
+    /// Last known URL of the page's main frame, read purely from in-memory
+    /// state with zero CDP commands.
+    pub(crate) fn current_url(&self) -> Option<String> {
+        let url = lock(&self.shared.state).url.clone();
+        (!url.is_empty()).then_some(url)
+    }
+
     /// Returns a weak handle for the page's interception to check whether a
     /// request's response body is wanted and to stage wire bytes read at the
     /// response stage.
@@ -985,8 +1015,12 @@ impl PageEvents {
         events: Events,
         refusals: Refusals,
         wait: Deadline,
-        observer: Option<Observer>,
+        options: PageEventsOptions,
     ) -> Self {
+        let PageEventsOptions {
+            observer,
+            trace_capture,
+        } = options;
         let cdp = CdpPage::of(&driver);
         let followed = cdp.followed_events();
         let state_owner = run.identity.owner().state_owner();
@@ -995,6 +1029,11 @@ impl PageEvents {
                 .unwrap_or(usize::MAX);
         let observer_staged_limit = staged_byte_limit.min(u32::MAX as usize);
         let (observing, observer_task) = build_observing(observer, observer_staged_limit);
+        let latest_frame = if trace_capture.is_some() {
+            LatestFrame::new(run.identity.clock(), run.trace.clone())
+        } else {
+            LatestFrame::disabled()
+        };
         let shared = Arc::new(Shared {
             page_id,
             cdp,
@@ -1024,12 +1063,13 @@ impl PageEvents {
             human_paused: watch::Sender::new(false),
             observer_staged_limit,
             file_chooser_ops: AsyncMutex::owned((), run.identity.owner().state_owner()),
+            latest_frame,
             run,
         });
         if let Some(task) = observer_task {
             shared.spawn(run_observer(Arc::clone(&shared), task));
         }
-        shared.spawn(read(followed, Arc::clone(&shared)));
+        shared.spawn(read(followed, Arc::clone(&shared), trace_capture));
         shared.spawn(document::watch_idle(Arc::clone(&shared)));
         Self { shared }
     }
@@ -2046,18 +2086,92 @@ fn millis_since_epoch(wall: SystemTime) -> f64 {
 /// lost events, its reader's having fallen behind: its waiters, body reads
 /// and listeners raise `page_events_lost`, as the page's close, which the
 /// Run trace records, makes every call on it do.
-async fn read(mut followed: FollowedEvents, shared: Arc<Shared>) {
+async fn read(
+    mut followed: FollowedEvents,
+    shared: Arc<Shared>,
+    trace_capture: Option<TraceCaptureStage>,
+) {
     let mut closed = shared.closed.subscribe();
+    // Enable `Console` here (not during page opening -> `C7.opening_commands`
+    // unchanged, `C7.release_commands == 0`, zero `Runtime.enable`) only when
+    // the Session handed down an active `TraceCaptureStage`, and poll it
+    // concurrently with `followed.next()`.
+    let mut pending_console: Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>> =
+        if trace_capture.is_some() && shared.run.trace.is_timeline_active() {
+            let cdp = shared.cdp.clone();
+            Some(Box::pin(async move {
+                cdp.enable_console().await;
+            }))
+        } else {
+            None
+        };
+    // Periodic visual frame capture (`trace.frame_interval`) runs on this same
+    // reader task via a single-flight future so `C7.page_tasks` spawns zero
+    // extra tasks and `followed.next()` never stalls on a screenshot command.
+    let frame_stage = trace_capture.filter(|stage| !stage.frame_interval().is_zero());
+    let mut frame_ticker = frame_stage.as_ref().map(|stage| {
+        let period = stage.frame_interval();
+        let mut ticker = tokio::time::interval_at(shared.clock.now() + period, period);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker
+    });
+    let mut pending_frame: Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>> = None;
+
     loop {
-        let event = tokio::select! {
+        let next_event = tokio::select! {
             biased;
             _ = closed.wait_for(|closed| *closed) => break,
-            event = followed.next() => event,
+            () = async {
+                if let Some(fut) = pending_console.as_mut() {
+                    fut.await;
+                }
+            }, if pending_console.is_some() => {
+                pending_console = None;
+                None
+            }
+            () = async {
+                if let Some(fut) = pending_frame.as_mut() {
+                    fut.await;
+                }
+            }, if pending_frame.is_some() => {
+                pending_frame = None;
+                None
+            }
+            () = async {
+                if let Some(ticker) = frame_ticker.as_mut() {
+                    let _ = ticker.tick().await;
+                }
+            }, if frame_ticker.is_some() => {
+                if !shared.run.trace.is_timeline_active() {
+                    frame_ticker = None;
+                } else if pending_frame.is_none()
+                    && let Some(stage) = frame_stage.clone()
+                {
+                    let driver = shared.driver.clone();
+                    let latest = shared.latest_frame.clone();
+                    let page_id = shared.page_id();
+                    let url = {
+                        let current = lock(&shared.state).url.clone();
+                        (!current.is_empty()).then_some(current)
+                    };
+                    pending_frame = Some(Box::pin(async move {
+                        stage
+                            .record_periodic_frame(&driver, &latest, &page_id, url)
+                            .await;
+                    }));
+                }
+                None
+            }
+            event = followed.next() => {
+                let Some(event) = event else {
+                    break;
+                };
+                Some(event)
+            }
         };
-        let Some(event) = event else {
-            break;
-        };
-        take_in(&shared, event, None).await;
+        if let Some(event) = next_event {
+            take_in(&shared, event, None).await;
+        }
     }
     let _ = lock(&shared.state).observing.take();
     let lost = followed.fell_behind() && !*closed.borrow();
@@ -2194,11 +2308,34 @@ fn emit_with<T: serde::Serialize>(
 /// out-of-process frames on `session`, as it changes the page's state and
 /// sends the page's events it makes.
 async fn take_in(shared: &Arc<Shared>, event: FollowedEvent, session: Option<&TargetSession>) {
+    if let FollowedEvent::ConsoleAdded(added) = event {
+        // Route `Console.messageAdded` directly to the Run trace Timeline
+        // without `emit_with` (`C1.page_events_no_listener == 0`) and skip
+        // formatting completely when Timeline recording is off.
+        if shared.run.trace.is_timeline_active() {
+            shared
+                .run
+                .trace
+                .timeline_enqueue(TimelineRecord {
+                    page_id: Some(shared.page_id().0),
+                    name: Some("console".to_owned()),
+                    url: added.url().map(str::to_owned),
+                    level: Some(added.level().to_owned()),
+                    message: Some(added.text().to_owned()),
+                    ..TimelineRecord::new(TimelineKind::Console)
+                })
+                .await;
+        }
+        return;
+    }
     let FollowedEvent::LoadingFailed(failed) = event else {
-        let job = {
+        let (job, trace_record) = {
             let mut guard = lock(&shared.state);
             take_in_locked(shared, &mut guard, event, session)
         };
+        if let Some(record) = trace_record {
+            shared.run.trace.timeline_enqueue(record).await;
+        }
         if let Some((observing, job)) = job {
             enqueue_observer(shared, observing, job).await;
         }
@@ -2218,17 +2355,21 @@ async fn take_in(shared: &Arc<Shared>, event: FollowedEvent, session: Option<&Ta
 
 /// Takes in an event other than a request's failure, under the page's
 /// state's lock, returning any matching response queued for the page's
-/// observer so it can be sent after the lock drops.
+/// observer and any Timeline network record so both run after the lock drops.
 fn take_in_locked(
     shared: &Arc<Shared>,
     state: &mut State,
     event: FollowedEvent,
     session: Option<&TargetSession>,
-) -> Option<(Arc<Observing>, ObserveJob)> {
+) -> (Option<(Arc<Observing>, ObserveJob)>, Option<TimelineRecord>) {
     match event {
-        FollowedEvent::RequestSent(sent) => return sent_request(shared, state, sent, session),
+        FollowedEvent::RequestSent(sent) => {
+            return (sent_request(shared, state, sent, session), None);
+        }
         FollowedEvent::ResponseReceived(received) => {
-            let tracked = state.requests.get_mut(received.network_id())?;
+            let Some(tracked) = state.requests.get_mut(received.network_id()) else {
+                return (None, None);
+            };
             let mut response = received.response().of(&tracked.request.request_id);
             response.redirect_chain.clone_from(&tracked.redirect_hops);
             tracked.from_the_network = received.response().came_from_the_network();
@@ -2323,18 +2464,78 @@ fn take_in_locked(
         }
         event => take_in_other(shared, state, event),
     }
-    None
+    (None, None)
+}
+
+/// Builds a [`TimelineRecord`] for a completed browser request directly from
+/// its tracked request and response metadata without touching `emit_with`.
+fn timeline_network_record(shared: &Shared, tracked: &Tracked) -> TimelineRecord {
+    let status = tracked.response.as_ref().map(|resp| resp.status);
+    let mime_type = tracked.response.as_ref().and_then(|resp| {
+        resp.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.clone())
+    });
+    let request_headers = tracked
+        .request
+        .headers
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let response_headers = tracked
+        .response
+        .as_ref()
+        .map(|resp| {
+            resp.headers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let duration_ms = u64::try_from(
+        shared
+            .clock
+            .now()
+            .saturating_duration_since(tracked.started_at)
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX);
+    let outcome = tracked
+        .response
+        .as_ref()
+        .map(|resp| resp.status_text.clone())
+        .filter(|text| !text.is_empty());
+    TimelineRecord {
+        page_id: Some(shared.page_id().0),
+        name: Some("network".to_owned()),
+        url: Some(tracked.request.url.clone()),
+        duration_ms: Some(duration_ms),
+        outcome,
+        status,
+        method: Some(tracked.request.method.clone()),
+        level: Some("browser".to_owned()),
+        network: Some(NetworkTraceDetail {
+            resource_type: Some(tracked.request.resource_type.clone()),
+            mime_type,
+            body_size: Some(tracked.received),
+            tier: Some("browser".to_owned()),
+            request_headers,
+            response_headers,
+        }),
+        ..TimelineRecord::new(TimelineKind::Network)
+    }
 }
 
 /// Records a request's completion (`Network.loadingFinished`), returning any
-/// matching response job to enqueue onto the page's observer after releasing
-/// `state`.
+/// matching response job to enqueue onto the page's observer and any Timeline
+/// network record to enqueue onto the Run trace after releasing `state`.
 fn finished_request(
     shared: &Arc<Shared>,
     state: &mut State,
     network_id: &str,
     encoded_length: f64,
-) -> Option<(Arc<Observing>, ObserveJob)> {
+) -> (Option<(Arc<Observing>, ObserveJob)>, Option<TimelineRecord>) {
     let cut_received = state.requests.get(network_id).and_then(|tracked| {
         tracked.response.as_ref().and_then(|response| {
             let staged_cut = match state.staged.get(network_id) {
@@ -2374,6 +2575,7 @@ fn finished_request(
         })
     });
     let mut job = None;
+    let mut trace_record = None;
     if let Some(staged_received) = cut_received {
         state.staged.remove(network_id);
         if let Some(tracked) = state.requests.get_mut(network_id) {
@@ -2382,6 +2584,9 @@ fn finished_request(
         }
     } else if let Some(tracked) = state.requests.get_mut(network_id) {
         tracked.ended = Some(Ended::Finished);
+        if shared.run.trace.is_timeline_active() {
+            trace_record = Some(timeline_network_record(shared, tracked));
+        }
         let has_response = tracked.response.is_some();
         let emit_finished = will_emit(state, PageEventName::RequestFinished);
         let needs_waiters_or_observer =
@@ -2422,7 +2627,7 @@ fn finished_request(
     ended(shared, state, network_id);
     document::ended(shared, state, network_id);
     shared.changed.notify_waiters();
-    job
+    (job, trace_record)
 }
 
 /// Records the redirected prior hop's response and finished events, returning
@@ -2547,6 +2752,7 @@ fn sent_request(
             redirect_hops,
             session: session.cloned(),
             response: None,
+            started_at: shared.clock.now(),
             answered_at: None,
             received: 0,
             from_the_network: false,

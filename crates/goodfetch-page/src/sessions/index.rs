@@ -165,8 +165,12 @@ impl Index {
         }
         drop(entries);
         if named && let Some(held) = open.pages.get(page) {
-            self.watched
-                .page_opened(session, page, Arc::new(held.driver.clone()));
+            self.watched.page_opened(
+                session,
+                page,
+                Arc::new(held.driver.clone()),
+                held.latest_frame.clone(),
+            );
         }
         named
     }

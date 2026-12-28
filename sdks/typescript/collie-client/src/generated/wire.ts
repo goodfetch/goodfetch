@@ -194,6 +194,7 @@ export type CollieWireType =
   | "NewPageParams"
   | "NewSessionPageParams"
   | "NewSessionParams"
+  | "NoTraceMark"
   | "NotInProductDetails"
   | "NotUnderstoodLimit"
   | "NotVerifiedDetails"
@@ -326,6 +327,8 @@ export type CollieWireType =
   | "RunStopParams"
   | "RunStopping"
   | "RunStorage"
+  | "RunTimelineParams"
+  | "RunTimelineResult"
   | "RunTrace"
   | "RunTraceResult"
   | "RunUploadFileParams"
@@ -380,8 +383,12 @@ export type CollieWireType =
   | "ThinNotification"
   | "TierProvenance"
   | "TimeRange"
+  | "TimelineArtifact"
+  | "TimelineStep"
   | "TouchscreenTapParams"
   | "TraceSaveAsParams"
+  | "TraceStepArtifact"
+  | "TraceStepArtifactParams"
   | "TraceStreamParams"
   | "TransformProvenance"
   | "TriggerDescription"
@@ -594,6 +601,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "NewPageParams": f(["attempt", t("PageAttempt")], "run_id"),
     "NewSessionPageParams": f(["attempt", t("PageAttempt")], "session_id"),
     "NewSessionParams": f("run_id", ["source", t("SessionSource")]),
+    "NoTraceMark": f("stopped_at"),
     "NotInProductDetails": f("product_version"),
     "NotUnderstoodLimit": f(["period", t("Period")], "usage_kind"),
     "NotVerifiedDetails": f(["reasons", i(t("AxisReason"))]),
@@ -726,6 +734,8 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "RunStopParams": f("expected_instance", "run_id"),
     "RunStopping": f(["cause", t("StopReason")], "run_id"),
     "RunStorage": f("free_bytes"),
+    "RunTimelineParams": f("run_id"),
+    "RunTimelineResult": f("next_after", ["no_trace", t("NoTraceMark")], ["steps", i(t("TimelineStep"))]),
     "RunTrace": f("run_id"),
     "RunTraceResult": f(["trace", t("RunTrace")]),
     "RunUploadFileParams": f("mime_type", "run_id"),
@@ -780,8 +790,12 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "ThinNotification": f("event_id", "run_id", "schedule_id"),
     "TierProvenance": f("calls_sent_on", "forced_by"),
     "TimeRange": f(["from", "time"], ["until", "time"]),
+    "TimelineArtifact": f("content_type", "handle_id"),
+    "TimelineStep": f(["dom_snapshot", t("TimelineArtifact")], "duration_ms", ["frame", t("TimelineArtifact")], "page_id", "step_id"),
     "TouchscreenTapParams": f("page_id"),
     "TraceSaveAsParams": f("run_id"),
+    "TraceStepArtifact": f("content_type"),
+    "TraceStepArtifactParams": f("handle_id", "run_id"),
     "TraceStreamParams": f("run_id"),
     "TransformProvenance": f(["anchor", "time"], "time_zone"),
     "TriggerDescription": f(["structured", t("StructuredTriggerDescription")]),
@@ -924,6 +938,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "run.start": t("RunStartParams"),
     "run.started_as": t("RunParams"),
     "run.stop": t("RunStopParams"),
+    "run.timeline": t("RunTimelineParams"),
     "run.trace": t("RunParams"),
     "run.upload_file": t("RunUploadFileParams"),
     "run.usage": t("RunParams"),
@@ -944,6 +959,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "signing_key.create": t("SigningKeyCreateParams"),
     "signing_key.directory": t("SigningKeyDirectoryParams"),
     "trace.save_as": t("TraceSaveAsParams"),
+    "trace.step_artifact": t("TraceStepArtifactParams"),
     "trace.stream": t("TraceStreamParams"),
     "usage.set": t("UsageSetParams"),
   },
@@ -1010,6 +1026,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "run.start": t("RunStarted"),
     "run.started_as": t("RunStartedAs"),
     "run.stop": t("RunReport"),
+    "run.timeline": t("RunTimelineResult"),
     "run.trace": t("RunTraceResult"),
     "run.upload_file": t("UploadedFile"),
     "run.usage": t("RunUsage"),
@@ -1022,6 +1039,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "session.new_page": t("PageOpened"),
     "signing_key.create": t("SigningKeyCreated"),
     "signing_key.directory": t("SigningKeyDirectory"),
+    "trace.step_artifact": t("TraceStepArtifact"),
     "usage.list": t("UsageListResult"),
     "usage.set": t("LimitUsage"),
   },

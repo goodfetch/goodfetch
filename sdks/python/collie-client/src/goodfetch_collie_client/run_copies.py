@@ -370,6 +370,29 @@ class AsyncRunTrace:
             },
         )
 
+    def step_artifact(self, handle_id: str, digest: str) -> AsyncSequence[bytes]:
+        """Streams one Timeline step artifact.
+
+        Sends the step artifact's bytes in order, read with `async for`, in
+        `$/chunk` notifications of at most 64 KiB, one per credit granted with
+        `$/credit`, verifying its content-bound SHA-256 `digest` before
+        streaming.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_entry(
+            "trace.step_artifact", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS
+        )
+        return stream_chunks(
+            self._connection,
+            "trace.step_artifact",
+            {
+                "run_id": self._descriptor.run_id.root,
+                "handle_id": handle_id,
+                "digest": digest,
+            },
+        )
+
 
 @final
 class RunTrace:
@@ -445,3 +468,26 @@ class RunTrace:
         except LoopStopped:
             raise closed_error("trace.stream") from None
         return Sequence(self._loop, sequence, lambda: closed_error("trace.stream"))
+
+    def step_artifact(self, handle_id: str, digest: str) -> Sequence[bytes]:
+        """Streams one Timeline step artifact.
+
+        Sends the step artifact's bytes in order, read with `for`, in
+        `$/chunk` notifications of at most 64 KiB, one per credit granted with
+        `$/credit`, verifying its content-bound SHA-256 `digest` before
+        streaming.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        trace = self._trace
+
+        async def opening() -> AsyncSequence[bytes]:
+            return trace.step_artifact(handle_id, digest)
+
+        try:
+            sequence = self._loop.call(opening)
+        except LoopStopped:
+            raise closed_error("trace.step_artifact") from None
+        return Sequence(
+            self._loop, sequence, lambda: closed_error("trace.step_artifact")
+        )

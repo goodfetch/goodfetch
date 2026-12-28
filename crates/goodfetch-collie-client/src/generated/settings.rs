@@ -2689,6 +2689,54 @@ pub mod tls {
     );
 }
 
+/// The `trace.*` settings.
+pub mod trace {
+
+    /// Interval between periodic trace frames in milliseconds (0 disables).
+    ///
+    /// `trace.frame_interval`.
+    pub const FRAME_INTERVAL: crate::settings::Setting<::std::time::Duration> =
+        crate::settings::Setting::new(
+            "trace.frame_interval",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+            ],
+        );
+
+    /// Controls Run trace retention (`when_needed`, `always`, `never`).
+    ///
+    /// `trace.keep`.
+    pub const KEEP: crate::settings::Setting<Keep> = crate::settings::Setting::new(
+        "trace.keep",
+        &[
+            ::goodfetch_protocol::catalog::SettingScope::Connection,
+            ::goodfetch_protocol::catalog::SettingScope::Run,
+        ],
+    );
+
+    /// A word a setting of this module takes, as the catalog spells it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum Keep {
+        /// `when_needed`.
+        WhenNeeded,
+        /// `always`.
+        Always,
+        /// `never`.
+        Never,
+    }
+
+    impl ::goodfetch_protocol::catalog::SettingWord for Keep {
+        fn word(&self) -> &'static str {
+            match self {
+                Self::WhenNeeded => "when_needed",
+                Self::Always => "always",
+                Self::Never => "never",
+            }
+        }
+    }
+}
+
 /// The `wall.*` settings.
 pub mod wall {
 

@@ -1774,6 +1774,22 @@ class ConnectionTlsSettings(TypedDict):
     """
 
 
+class ConnectionTraceSettings(TypedDict):
+    """The `trace` settings of `Settings`."""
+
+    frame_interval: NotRequired[timedelta]
+    """Interval between periodic trace frames in milliseconds (0 disables).
+
+    `trace.frame_interval`.
+    """
+
+    keep: NotRequired[Literal["when_needed", "always", "never"]]
+    """Controls Run trace retention (`when_needed`, `always`, `never`).
+
+    `trace.keep`.
+    """
+
+
 class ConnectionWallSettings(TypedDict):
     """The `wall` settings of `Settings`."""
 
@@ -1888,6 +1904,8 @@ class Settings(TypedDict):
     timeout: NotRequired[ConnectionTimeoutSettings]
 
     tls: NotRequired[ConnectionTlsSettings]
+
+    trace: NotRequired[ConnectionTraceSettings]
 
     wall: NotRequired[ConnectionWallSettings]
 
@@ -3058,6 +3076,22 @@ class RunTlsSettings(TypedDict):
     """
 
 
+class RunTraceSettings(TypedDict):
+    """The `trace` settings of `RunSettings`."""
+
+    frame_interval: NotRequired[timedelta]
+    """Interval between periodic trace frames in milliseconds (0 disables).
+
+    `trace.frame_interval`.
+    """
+
+    keep: NotRequired[Literal["when_needed", "always", "never"]]
+    """Controls Run trace retention (`when_needed`, `always`, `never`).
+
+    `trace.keep`.
+    """
+
+
 class RunWallSettings(TypedDict):
     """The `wall` settings of `RunSettings`."""
 
@@ -3170,6 +3204,8 @@ class RunSettings(TypedDict):
     timeout: NotRequired[RunTimeoutSettings]
 
     tls: NotRequired[RunTlsSettings]
+
+    trace: NotRequired[RunTraceSettings]
 
     wall: NotRequired[RunWallSettings]
 

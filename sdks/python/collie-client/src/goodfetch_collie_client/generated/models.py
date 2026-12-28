@@ -25,6 +25,7 @@ from goodfetch_collie_client.generated.open_values import (
     ReportedHookStage,
     ScheduleCapKind,
     ScheduleState,
+    TimelineKind,
     TriggerInvalidReason,
     Verdict,
 )
@@ -4691,6 +4692,26 @@ class NewCookie(BaseModel):
     """Its value."""
 
 
+class NoTraceMark(BaseModel):
+    """
+    Mark indicating a Run kept no trace.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    folder: str | None = None
+    """Optional trace folder path."""
+    mark: str
+    """Constant mark (`"no_trace"`)."""
+    reason: str
+    """Why no trace was kept."""
+    stopped_at: str | None = None
+    """Optional RFC 3339 stop time."""
+
+
 class NotADaemonDetails(BaseModel):
     """What `not_a_daemon` details."""
 
@@ -7945,6 +7966,27 @@ class RunTargetUnbuiltDetails(BaseModel):
     )
 
 
+class RunTimelineParams(BaseModel):
+    """
+    Parameters for `run.timeline`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        arbitrary_types_allowed=True,
+    )
+    after: Annotated[int | None, Field(ge=0)] = None
+    """Start after this step position."""
+    kinds: list[TimelineKind] | None = None
+    """Optional step kind filter."""
+    limit: Annotated[int | None, Field(ge=0)] = None
+    """Maximum steps to return."""
+    run_id: RunId
+    """Run ID to read."""
+
+
 class RunTrace(BaseModel):
     """
     A Run's trace copy, kept on the engine's machine (ADRs 0102 and 0116).
@@ -10798,6 +10840,77 @@ class TimeRange(BaseModel):
     """
 
 
+class TimelineArtifact(BaseModel):
+    """
+    Content-bound artifact handle on a Timeline step.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    content_type: str
+    """MIME content type."""
+    digest: str
+    """SHA-256 hex digest."""
+    handle_id: str
+    """Artifact handle ID."""
+    kind: str
+    """Artifact kind (`"frame"` or `"dom_snapshot"`)."""
+    size: Annotated[int, Field(ge=0)]
+    """Byte length."""
+
+
+class TimelineStep(BaseModel):
+    """
+    One step on a Run's Timeline.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    dom_snapshot: TimelineArtifact | None = None
+    """
+    Optional DOM snapshot artifact handle.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    duration_ms: Annotated[int | None, Field(ge=0)] = None
+    """Optional duration in milliseconds."""
+    frame: TimelineArtifact | None = None
+    """
+    Optional frame artifact handle.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    kind: TimelineKind
+    """Step kind."""
+    level: str | None = None
+    """Optional console level or tier."""
+    message: str | None = None
+    """Optional concise text message."""
+    method: str | None = None
+    """Optional HTTP method."""
+    name: str | None = None
+    """Optional action or event name."""
+    outcome: str | None = None
+    """Optional outcome or error code."""
+    page_id: str | None = None
+    """Optional page ID."""
+    status: Annotated[int | None, Field(ge=0, le=65535)] = None
+    """Optional HTTP status code."""
+    step_id: Annotated[int, Field(ge=0)]
+    """Monotonic step position."""
+    timestamp: str
+    """RFC 3339 UTC timestamp."""
+    url: str | None = None
+    """Optional associated URL."""
+
+
 class TokenCountMode(StrEnum):
     """
     Token counting mode (`#4866`).
@@ -10905,6 +11018,42 @@ class TraceSaved(BaseModel):
     `$/chunk` notifications before this answer carried every byte, and
     the SDK writes the path.
     """
+
+
+class TraceStepArtifact(BaseModel):
+    """
+    Answer for `trace.step_artifact`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    content_type: str
+    """MIME content type."""
+    digest: str
+    """SHA-256 hex digest."""
+    size: Annotated[int, Field(ge=0)]
+    """Byte length streamed."""
+
+
+class TraceStepArtifactParams(BaseModel):
+    """
+    Parameters for `trace.step_artifact`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    digest: str
+    """Expected SHA-256 hex digest."""
+    handle_id: str
+    """Step artifact handle ID."""
+    run_id: RunId
+    """Run ID owning the artifact."""
 
 
 class TraceStreamParams(BaseModel):
@@ -16620,6 +16769,30 @@ class RunStorage(BaseModel):
     """The space left on it to the engine's user, in bytes."""
     level: StorageLevel
     """The level."""
+
+
+class RunTimelineResult(BaseModel):
+    """
+    Result of `run.timeline`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    ended: bool
+    """True when no steps remain."""
+    next_after: Annotated[int | None, Field(ge=0)] = None
+    """Cursor for the next page."""
+    no_trace: NoTraceMark | None = None
+    """
+    Present when no trace kept.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+    steps: list[TimelineStep]
+    """Ordered Timeline steps."""
 
 
 class Runtime(BaseModel):

@@ -302,6 +302,38 @@ struct PageRuns {
     remote: Arc<RemoteSessions>,
 }
 
+/// Captures an active browser page's visual frame and DOM snapshot on declared
+/// Effects (`effect.open` / `effect.close`, ADRs 0031 and 0145).
+struct PageTraceCapturer {
+    sessions: Sessions,
+}
+
+impl goodfetch_engine::TracePageCapturer for PageTraceCapturer {
+    fn capture_for_run(
+        &self,
+        run_id: RunId,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Option<goodfetch_engine::CapturedTracePage>> + Send>,
+    > {
+        let sessions = self.sessions.clone();
+        Box::pin(async move {
+            let (page_id, page) = sessions.active_page_for_run(&run_id)?;
+            let url = page.owner.events().current_url();
+            let not_before = page.clock.now();
+            Some(
+                crate::cdp::TraceCaptureStage::capture_for_effect(
+                    &page.driver,
+                    &page.latest_frame,
+                    not_before,
+                    &page_id,
+                    url,
+                )
+                .await,
+            )
+        })
+    }
+}
+
 impl RunOfCall for PageRuns {
     fn page_run<'a>(
         &'a self,
@@ -374,6 +406,9 @@ pub fn contribution_with(
                 remote: Arc::clone(&remote),
             }))
             .with_watched_sessions(Arc::new(pages.sessions.watched()))
+            .with_trace_page_capturer(Arc::new(PageTraceCapturer {
+                sessions: pages.sessions.clone(),
+            }))
             .with_needs_you_source(approvals.needs_you_source())
             .with_needs_you_source(pages.pauses.needs_you_source())
             .with_run_state_tables(sessions::TABLES)
@@ -732,6 +767,14 @@ async fn gesture(
         },
         human_input: page.human_input.clone(),
         test_id_attribute: &page.test_id_attribute,
+        trace: page
+            .trace_capture
+            .as_ref()
+            .map(|stage| crate::guard::TraceAction {
+                stage,
+                page_id: &locator.page_id,
+                latest_frame: &page.latest_frame,
+            }),
     };
     let acted = page
         .life
@@ -744,6 +787,42 @@ async fn gesture(
         return Err(failure);
     }
     acted
+}
+
+/// Records a completed navigation (`page.goto`, `page.reload`, `page.go_back`,
+/// `page.go_forward`) in the Run trace Timeline when capture is active.
+async fn record_navigation_timeline(
+    page_id: &PageId,
+    page: &OpenPage,
+    operation: &'static str,
+    started: tokio::time::Instant,
+    navigated: &Navigated,
+) {
+    let Some(stage) = &page.trace_capture else {
+        return;
+    };
+    let completed_at = page.clock.now();
+    let duration_ms = u64::try_from(completed_at.saturating_duration_since(started).as_millis())
+        .unwrap_or(u64::MAX);
+    let url = navigated
+        .response
+        .as_ref()
+        .map(|resp| resp.url.clone())
+        .or_else(|| page.owner.events().current_url());
+    stage
+        .record_action(
+            &page.driver,
+            &page.latest_frame,
+            completed_at,
+            crate::cdp::trace_capture::ActionTrace {
+                page_id,
+                operation,
+                url,
+                duration_ms,
+                outcome: Some("ok".to_owned()),
+            },
+        )
+        .await;
 }
 
 /// Maps a passage validation failure into a `PASSAGE_INVALID` call error.
@@ -1373,6 +1452,7 @@ struct FinishNavTarget<'a> {
     /// `timeout` argument on `page.goto`/`reload`/`go_back`/`go_forward`,
     /// ADR 0080) preserved across detection, recovery, and consent verdict.
     consent_deadline: ConsentDeadline,
+    nav_started: tokio::time::Instant,
 }
 
 /// Arrived document and navigation state passed to [`Pages::finish_navigation`].
@@ -2605,6 +2685,7 @@ impl Pages {
                 wait_until,
                 timeout,
                 consent_deadline,
+                nav_started,
             },
             FinishNavOutcome {
                 arrived,
@@ -2697,6 +2778,7 @@ impl Pages {
             blocked_before: outcome.blocked_before,
             applied_scriptlets: outcome.applied_scriptlets,
         };
+        let operation = target.destination.operation();
         let navigated = if let Some(block) = block {
             let nav = BlockedNavContext {
                 destination: target.destination,
@@ -2743,6 +2825,7 @@ impl Pages {
             navigated.response.as_ref().map(|resp| resp.url.as_str()),
         )
         .await?;
+        record_navigation_timeline(page_id, page, operation, target.nav_started, &navigated).await;
         Ok(navigated)
     }
 

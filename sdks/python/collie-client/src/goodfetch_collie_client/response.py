@@ -108,11 +108,6 @@ class _ResponseHead:
             page_id=page_id, request_id=self._response.request_id
         )
 
-    def _text(self, body: bytes) -> str:
-        return _decoding.text(
-            body, self._response.encoding, self._response.headers.get("content-type")
-        )
-
     def _json(self, body: bytes) -> JSONValue:
         try:
             return _decoding.json_of(body)
@@ -156,6 +151,16 @@ class AsyncResponse(_ResponseHead):
         super().__init__(response)
         self._host = host
 
+    async def _read_body(self) -> tuple[bytes, str]:
+        warn_experimental(_BODY)
+        from goodfetch_collie_client.generated import models
+
+        answer = await self._host.call(
+            _BODY, self._params(self._host.id), timeout_setting=_TIMEOUT
+        )
+        handle = result_of(models.BodyHandle, answer)
+        return await anyio.to_thread.run_sync(_read, handle), handle.encoding
+
     async def body(self) -> bytes:
         """Its body's bytes, once its request finished.
 
@@ -185,13 +190,8 @@ class AsyncResponse(_ResponseHead):
                 in cannot be read.
         """
         warn_experimental(_BODY)
-        from goodfetch_collie_client.generated import models
-
-        answer = await self._host.call(
-            _BODY, self._params(self._host.id), timeout_setting=_TIMEOUT
-        )
-        handle = result_of(models.BodyHandle, answer)
-        return await anyio.to_thread.run_sync(_read, handle)
+        body, _ = await self._read_body()
+        return body
 
     async def text(self) -> str:
         """Its body as text, decoded with the response's own encoding (ADR 0119).
@@ -214,7 +214,8 @@ class AsyncResponse(_ResponseHead):
             BodyUnavailableError: The browser no longer holds the body, as
                 `body()` raises it.
         """
-        return self._text(await self.body())
+        body, encoding = await self._read_body()
+        return _decoding.decode(body, encoding)
 
     async def json(self) -> JSONValue:
         """Its body parsed as JSON.
@@ -241,6 +242,16 @@ class Response(_ResponseHead):
         """Takes its page's host and the response; a program never constructs one."""
         super().__init__(response)
         self._host = host
+
+    def _read_body(self) -> tuple[bytes, str]:
+        warn_experimental(_BODY)
+        from goodfetch_collie_client.generated import models
+
+        answer = self._host.call(
+            _BODY, self._params(self._host.id), timeout_setting=_TIMEOUT
+        )
+        handle = result_of(models.BodyHandle, answer)
+        return _read(handle), handle.encoding
 
     def body(self) -> bytes:
         """Its body's bytes, once its request finished.
@@ -271,12 +282,8 @@ class Response(_ResponseHead):
                 in cannot be read.
         """
         warn_experimental(_BODY)
-        from goodfetch_collie_client.generated import models
-
-        answer = self._host.call(
-            _BODY, self._params(self._host.id), timeout_setting=_TIMEOUT
-        )
-        return _read(result_of(models.BodyHandle, answer))
+        body, _ = self._read_body()
+        return body
 
     def text(self) -> str:
         """Its body as text, decoded with the response's own encoding (ADR 0119).
@@ -299,7 +306,8 @@ class Response(_ResponseHead):
             BodyUnavailableError: The browser no longer holds the body, as
                 `body()` raises it.
         """
-        return self._text(self.body())
+        body, encoding = self._read_body()
+        return _decoding.decode(body, encoding)
 
     def json(self) -> JSONValue:
         """Its body parsed as JSON.

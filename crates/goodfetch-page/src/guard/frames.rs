@@ -109,7 +109,11 @@ pub(crate) async fn resolve(
             }
             LocatorFrame::Owner { locator: owner } => {
                 let arg = frame_owner_argument(
-                    (&owner.selector, owner.by.as_ref(), &owner.steps),
+                    check::LocatorQueryRef {
+                        selector: &owner.selector,
+                        by: owner.by.as_ref(),
+                        steps: &owner.steps,
+                    },
                     test_id_attribute,
                     !strict,
                 );
@@ -260,9 +264,13 @@ pub(crate) async fn matching_frames(
     sync_mode: SyncMode,
 ) -> Result<Vec<(ChildFrameTarget, u64)>, CallError> {
     let arg = check::wait_argument(
-        (locator.selector, locator.by, locator.steps),
+        check::LocatorQueryRef {
+            selector: locator.selector,
+            by: locator.by,
+            steps: locator.steps,
+        },
         "count_now",
-        (None, None),
+        check::WaitBounds::default(),
         Duration::ZERO,
         test_id_attribute,
     );
@@ -326,9 +334,13 @@ async fn describe_across(
     operation: &'static str,
 ) -> Result<Vec<String>, CallError> {
     let arg = check::wait_argument(
-        (locator.selector, locator.by, locator.steps),
+        check::LocatorQueryRef {
+            selector: locator.selector,
+            by: locator.by,
+            steps: locator.steps,
+        },
         "describe_matches",
-        (None, None),
+        check::WaitBounds::default(),
         Duration::ZERO,
         test_id_attribute,
     );
@@ -429,9 +441,13 @@ pub(super) async fn ask(
 
     let frame = &matched[0].0;
     let arg = check::wait_argument(
-        (locator.selector, locator.by, locator.steps),
+        check::LocatorQueryRef {
+            selector: locator.selector,
+            by: locator.by,
+            steps: locator.steps,
+        },
         question.action_name(),
-        (None, None),
+        check::WaitBounds::default(),
         Duration::ZERO,
         test_id_attribute,
     );

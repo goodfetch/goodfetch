@@ -226,17 +226,53 @@ pub(crate) struct FrameMatchAtArgument {
     pub(crate) release: bool,
 }
 
+/// Borrowed selector, optional `getBy*` constructor, and chained steps
+/// targeting elements inside a single frame.
+#[derive(Clone, Copy)]
+pub(crate) struct LocatorQueryRef<'a> {
+    pub(crate) selector: &'a str,
+    pub(crate) by: Option<&'a LocatorBy>,
+    pub(crate) steps: &'a [LocatorStep],
+}
+
+impl<'a> LocatorQueryRef<'a> {
+    pub(crate) const fn new(
+        selector: &'a str,
+        by: Option<&'a LocatorBy>,
+        steps: &'a [LocatorStep],
+    ) -> Self {
+        Self {
+            selector,
+            by,
+            steps,
+        }
+    }
+}
+
+/// Inclusive match-count bounds for a `count` locator wait.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WaitBounds {
+    pub(crate) min: Option<u64>,
+    pub(crate) max: Option<u64>,
+}
+
+impl WaitBounds {
+    pub(crate) const fn new(min: Option<u64>, max: Option<u64>) -> Self {
+        Self { min, max }
+    }
+}
+
 /// Builds the argument for resolving a frame owner element (`LocatorQuery`) in
 /// the current frame's guard bundle.
 pub(crate) fn frame_owner_argument<'a>(
-    (selector, by, steps): (&'a str, Option<&'a LocatorBy>, &'a [LocatorStep]),
+    locator: LocatorQueryRef<'a>,
     test_id_attribute: &'a str,
     keep_matches: bool,
 ) -> FrameOwnerArgument<'a> {
     FrameOwnerArgument {
-        selector,
-        by,
-        steps: (!steps.is_empty()).then_some(steps),
+        selector: locator.selector,
+        by: locator.by,
+        steps: (!locator.steps.is_empty()).then_some(locator.steps),
         test_id_attribute: (test_id_attribute
             != goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE)
             .then_some(test_id_attribute),
@@ -300,23 +336,23 @@ pub(crate) fn argument<'a>(
 /// within `min` and `max`), how long it may wait in the page before it
 /// answers, and the page's configured `locator.test_id_attribute`.
 pub(crate) fn wait_argument<'a>(
-    (selector, by, steps): (&'a str, Option<&'a LocatorBy>, &'a [LocatorStep]),
+    locator: LocatorQueryRef<'a>,
     state: &'a str,
-    (min, max): (Option<u64>, Option<u64>),
+    bounds: WaitBounds,
     slice: Duration,
     test_id_attribute: &'a str,
 ) -> WaitArgument<'a> {
     WaitArgument {
-        selector,
+        selector: locator.selector,
         action: state,
         slice: u64::try_from(slice.as_millis()).unwrap_or(u64::MAX),
-        by,
-        steps: (!steps.is_empty()).then_some(steps),
+        by: locator.by,
+        steps: (!locator.steps.is_empty()).then_some(locator.steps),
         test_id_attribute: (test_id_attribute
             != goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE)
             .then_some(test_id_attribute),
-        min,
-        max,
+        min: bounds.min,
+        max: bounds.max,
     }
 }
 

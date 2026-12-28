@@ -488,9 +488,16 @@ pub(in crate::guard) async fn wait(
             }
             FrameTargets::Frames(frames) if step == Step::Detached => {
                 let arg = check::wait_argument(
-                    (wait.locator.selector, wait.locator.by, wait.locator.steps),
+                    check::LocatorQueryRef {
+                        selector: wait.locator.selector,
+                        by: wait.locator.by,
+                        steps: wait.locator.steps,
+                    },
                     step.as_str(),
-                    bounds,
+                    check::WaitBounds {
+                        min: bounds.0,
+                        max: bounds.1,
+                    },
                     Duration::ZERO,
                     wait.test_id_attribute,
                 );
@@ -548,9 +555,16 @@ pub(in crate::guard) async fn wait(
             FrameTargets::Frames(frames) if frames.len() == 1 => {
                 let frame = &frames[0];
                 let arg = check::wait_argument(
-                    (wait.locator.selector, wait.locator.by, wait.locator.steps),
+                    check::LocatorQueryRef {
+                        selector: wait.locator.selector,
+                        by: wait.locator.by,
+                        steps: wait.locator.steps,
+                    },
                     step.as_str(),
-                    bounds,
+                    check::WaitBounds {
+                        min: bounds.0,
+                        max: bounds.1,
+                    },
                     if step == Step::Hidden {
                         Duration::ZERO
                     } else {
@@ -590,9 +604,16 @@ pub(in crate::guard) async fn wait(
                             };
                             if synced {
                                 let probe = check::wait_argument(
-                                    (wait.locator.selector, wait.locator.by, wait.locator.steps),
+                                    check::LocatorQueryRef {
+                                        selector: wait.locator.selector,
+                                        by: wait.locator.by,
+                                        steps: wait.locator.steps,
+                                    },
                                     step.as_str(),
-                                    bounds,
+                                    check::WaitBounds {
+                                        min: bounds.0,
+                                        max: bounds.1,
+                                    },
                                     Duration::ZERO,
                                     wait.test_id_attribute,
                                 );
@@ -653,9 +674,16 @@ pub(in crate::guard) async fn wait(
                 } else {
                     let frame = &matched[0].0;
                     let arg = check::wait_argument(
-                        (wait.locator.selector, wait.locator.by, wait.locator.steps),
+                        check::LocatorQueryRef {
+                            selector: wait.locator.selector,
+                            by: wait.locator.by,
+                            steps: wait.locator.steps,
+                        },
                         step.as_str(),
-                        bounds,
+                        check::WaitBounds {
+                            min: bounds.0,
+                            max: bounds.1,
+                        },
                         Duration::ZERO,
                         wait.test_id_attribute,
                     );

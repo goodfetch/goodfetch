@@ -93,53 +93,79 @@ pub(super) async fn click(
     Ok(())
 }
 
-/// Scrolls the viewport by `delta` using cursor-anchored human-like wheel
-/// notches, or anchored at `anchor_override` in main-viewport CSS pixels when
-/// scrolling inside a child frame.
+/// Target scroll geometry and optional child-frame anchor for [`scroll`].
+#[derive(Clone, Copy)]
+pub(super) struct ScrollSpec {
+    pub(super) delta: (f64, f64),
+    pub(super) viewport: Viewport,
+    pub(super) anchor_override: Option<(f64, f64)>,
+}
+
+/// Target geometry and hold duration for [`press_and_hold`].
+#[derive(Clone, Copy)]
+pub(super) struct HoldSpec {
+    pub(super) target: Point,
+    pub(super) viewport: Viewport,
+    pub(super) hold: Duration,
+}
+
+/// Clock and absolute deadline shared by paced human-input helpers.
+#[derive(Clone, Copy)]
+pub(super) struct PaceDeadline<'a> {
+    pub(super) clock: &'a Clock,
+    pub(super) end: tokio::time::Instant,
+}
+
+/// Scrolls the viewport by `spec.delta` using cursor-anchored human-like wheel
+/// notches, or anchored at `spec.anchor_override` in main-viewport CSS pixels
+/// when scrolling inside a child frame.
 pub(super) async fn scroll(
     turn: &Turn,
     input: &PageHumanInput,
-    delta: (f64, f64),
-    (viewport, anchor_override): (Viewport, Option<(f64, f64)>),
-    (clock, end): (&Clock, tokio::time::Instant),
+    spec: ScrollSpec,
+    deadline: PaceDeadline<'_>,
 ) -> Result<(), CallError> {
-    let budget = end
-        .saturating_duration_since(clock.now())
+    let budget = deadline
+        .end
+        .saturating_duration_since(deadline.clock.now())
         .min(HUMAN_MOTION_CAP);
-    let plan = input.wheel_plan(delta, viewport, budget).await;
-    let anchor = anchor_override.unwrap_or((plan.anchor.x, plan.anchor.y));
+    let plan = input.wheel_plan(spec.delta, spec.viewport, budget).await;
+    let anchor = spec
+        .anchor_override
+        .unwrap_or((plan.anchor.x, plan.anchor.y));
     for notch in plan.notches {
-        pace(clock, end, notch.after).await;
+        pace(deadline.clock, deadline.end, notch.after).await;
         turn.pointer_wheel(anchor, notch.delta).await?;
     }
     Ok(())
 }
 
-/// Presses and holds `target` for `hold`, using human-like approach and
-/// correlated Ornstein–Uhlenbeck micro-tremors when `input` is present,
+/// Presses and holds `spec.target` for `spec.hold`, using human-like approach
+/// and correlated Ornstein–Uhlenbeck micro-tremors when `input` is present,
 /// releasing at the final tremor coordinate without snap-back.
 pub(super) async fn press_and_hold(
     turn: &mut Turn,
     input: Option<&PageHumanInput>,
-    (target, viewport, hold): (Point, Viewport, Duration),
-    (clock, end): (&Clock, tokio::time::Instant),
+    spec: HoldSpec,
+    deadline: PaceDeadline<'_>,
 ) -> Result<(), CallError> {
-    let remaining = end
-        .saturating_duration_since(clock.now())
+    let remaining = deadline
+        .end
+        .saturating_duration_since(deadline.clock.now())
         .min(HUMAN_HOLD_CAP);
     if let Some(input) = input {
         let plan = input
-            .press_and_hold(target, hold, viewport, remaining)
+            .press_and_hold(spec.target, spec.hold, spec.viewport, remaining)
             .await;
         for step in plan.approach {
-            pace(clock, end, step.after).await;
+            pace(deadline.clock, deadline.end, step.after).await;
             turn.pointer_move_to(step.to.x, step.to.y).await?;
         }
-        let mut current = target;
+        let mut current = spec.target;
         let mut pointer_guard = HeldPointer::arm(turn.cdp(), current);
         turn.pointer_down(current.x, current.y).await?;
         for tremor in plan.hold_moves {
-            pace(clock, end, tremor.after).await;
+            pace(deadline.clock, deadline.end, tremor.after).await;
             match turn.pointer_drag_to(tremor.to.x, tremor.to.y).await {
                 Ok(()) => {
                     current = tremor.to;
@@ -153,15 +179,15 @@ pub(super) async fn press_and_hold(
                 }
             }
         }
-        pace(clock, end, plan.release_after).await;
+        pace(deadline.clock, deadline.end, plan.release_after).await;
         turn.pointer_up(current.x, current.y).await?;
         pointer_guard.disarm();
     } else {
-        turn.pointer_move_to(target.x, target.y).await?;
-        let mut pointer_guard = HeldPointer::arm(turn.cdp(), target);
-        turn.pointer_down(target.x, target.y).await?;
-        pace(clock, end, hold.min(remaining)).await;
-        turn.pointer_up(target.x, target.y).await?;
+        turn.pointer_move_to(spec.target.x, spec.target.y).await?;
+        let mut pointer_guard = HeldPointer::arm(turn.cdp(), spec.target);
+        turn.pointer_down(spec.target.x, spec.target.y).await?;
+        pace(deadline.clock, deadline.end, spec.hold.min(remaining)).await;
+        turn.pointer_up(spec.target.x, spec.target.y).await?;
         pointer_guard.disarm();
     }
     Ok(())

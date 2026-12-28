@@ -160,6 +160,14 @@ enum Delim {
     Bracket,
 }
 
+/// Buffered separator observed between tokens (newline dominates space).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingSep {
+    None,
+    Space,
+    Newline,
+}
+
 /// Single-pass JavaScript compactor shared by compile-time length calculation
 /// (`out: None`) and static buffer emission (`out: Some(buf)`).
 struct JsCompactor<'a> {
@@ -167,8 +175,7 @@ struct JsCompactor<'a> {
     len: usize,
     prev: u8,
     prev2: u8,
-    pending_space: bool,
-    pending_nl: bool,
+    pending_sep: PendingSep,
     after_block_brace: bool,
     slash: SlashRole,
     after_dot: bool,
@@ -185,8 +192,7 @@ impl<'a> JsCompactor<'a> {
             len: 0,
             prev: 0,
             prev2: 0,
-            pending_space: false,
-            pending_nl: false,
+            pending_sep: PendingSep::None,
             after_block_brace: false,
             slash: SlashRole::Regex,
             after_dot: false,
@@ -235,30 +241,33 @@ impl<'a> JsCompactor<'a> {
 
     const fn flush_sep(&mut self, next: u8) {
         if self.len > 0 {
-            if self.pending_nl {
-                let no_asi_after = self.after_block_brace
-                    || matches!(
-                        self.prev,
-                        b';' | b'{' | b',' | b'(' | b'[' | b':' | b'?' | b'='
-                    )
-                    || (self.prev2 == b'&' && self.prev == b'&')
-                    || (self.prev2 == b'|' && self.prev == b'|')
-                    || (self.prev2 == b'?' && self.prev == b'?')
-                    || (self.prev2 == b'=' && self.prev == b'>');
-                let no_asi_before = matches!(next, b'}' | b')' | b']');
-                if no_asi_after || no_asi_before {
-                    if needs_space(self.prev, next) {
-                        self.push(b' ');
+            match self.pending_sep {
+                PendingSep::Newline => {
+                    let no_asi_after = self.after_block_brace
+                        || matches!(
+                            self.prev,
+                            b';' | b'{' | b',' | b'(' | b'[' | b':' | b'?' | b'='
+                        )
+                        || (self.prev2 == b'&' && self.prev == b'&')
+                        || (self.prev2 == b'|' && self.prev == b'|')
+                        || (self.prev2 == b'?' && self.prev == b'?')
+                        || (self.prev2 == b'=' && self.prev == b'>');
+                    let no_asi_before = matches!(next, b'}' | b')' | b']');
+                    if no_asi_after || no_asi_before {
+                        if needs_space(self.prev, next) {
+                            self.push(b' ');
+                        }
+                    } else {
+                        self.push(b'\n');
                     }
-                } else {
-                    self.push(b'\n');
                 }
-            } else if self.pending_space && needs_space(self.prev, next) {
-                self.push(b' ');
+                PendingSep::Space if needs_space(self.prev, next) => {
+                    self.push(b' ');
+                }
+                PendingSep::None | PendingSep::Space => {}
             }
         }
-        self.pending_space = false;
-        self.pending_nl = false;
+        self.pending_sep = PendingSep::None;
         self.after_block_brace = false;
     }
 
@@ -277,9 +286,9 @@ impl<'a> JsCompactor<'a> {
             cursor = bytes.len();
         }
         if saw_nl {
-            self.pending_nl = true;
-        } else {
-            self.pending_space = true;
+            self.pending_sep = PendingSep::Newline;
+        } else if matches!(self.pending_sep, PendingSep::None) {
+            self.pending_sep = PendingSep::Space;
         }
         cursor
     }
@@ -516,10 +525,12 @@ impl<'a> JsCompactor<'a> {
         while cursor < bytes.len() {
             let byte = bytes[cursor];
             if is_ascii_space(byte) {
-                self.pending_space = true;
+                if matches!(self.pending_sep, PendingSep::None) {
+                    self.pending_sep = PendingSep::Space;
+                }
                 cursor += 1;
             } else if byte == b'\n' {
-                self.pending_nl = true;
+                self.pending_sep = PendingSep::Newline;
                 cursor += 1;
             } else if byte == b'/' && cursor + 1 < bytes.len() && bytes[cursor + 1] == b'/' {
                 cursor += 2;
@@ -575,7 +586,7 @@ pub(crate) const fn compact_bundle_into(parts: &[&str], out: Option<&mut [u8]>) 
     let mut part_idx = 0;
     while part_idx < parts.len() {
         if part_idx > 0 {
-            compactor.pending_nl = true;
+            compactor.pending_sep = PendingSep::Newline;
         }
         compactor.write_part(parts[part_idx].as_bytes());
         part_idx += 1;

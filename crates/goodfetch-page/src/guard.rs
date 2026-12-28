@@ -1355,9 +1355,15 @@ async fn attempt(
                         .track(human::scroll(
                             &turn,
                             input,
-                            (dx, dy),
-                            (viewport, anchor),
-                            (clock, step_end),
+                            human::ScrollSpec {
+                                delta: (dx, dy),
+                                viewport,
+                                anchor_override: anchor,
+                            },
+                            human::PaceDeadline {
+                                clock,
+                                end: step_end,
+                            },
                         ))
                         .await
                     {
@@ -2086,8 +2092,15 @@ async fn perform_pointer(
                     let held = human::press_and_hold(
                         turn,
                         Some(input),
-                        (target, viewport, opts.delay),
-                        (timing.clock, timing.end),
+                        human::HoldSpec {
+                            target,
+                            viewport,
+                            hold: opts.delay,
+                        },
+                        human::PaceDeadline {
+                            clock: timing.clock,
+                            end: timing.end,
+                        },
                     );
                     Box::pin(watch.during(held)).await?;
                 }
@@ -2162,8 +2175,15 @@ async fn perform_pointer(
             let action = human::press_and_hold(
                 turn,
                 request.human_input.as_ref(),
-                (target, viewport, *hold),
-                (timing.clock, timing.end),
+                human::HoldSpec {
+                    target,
+                    viewport,
+                    hold: *hold,
+                },
+                human::PaceDeadline {
+                    clock: timing.clock,
+                    end: timing.end,
+                },
             );
             Box::pin(watch.during(action)).await?;
             let outcome = finish_pointer(page, &mut watch, turn, forced).await?;
@@ -2569,15 +2589,18 @@ pub(crate) async fn wait(
         .await?
         .counting(Row::ActionCheckCommands);
     let slice = window_left.map_or(SLICE, |left| left.min(SLICE));
+    let query =
+        check::LocatorQueryRef::new(wait.locator.selector, wait.locator.by, wait.locator.steps);
+    let wait_bounds = check::WaitBounds::new(bounds.0, bounds.1);
     let mut isolated_probed = false;
     loop {
         if window_left.is_some_and(|left| left.is_zero()) {
             return Err(wait_deadline_error(&wait, last));
         }
         let argument = check::wait_argument(
-            (wait.locator.selector, wait.locator.by, wait.locator.steps),
+            query,
             step.as_str(),
-            bounds,
+            wait_bounds,
             slice,
             wait.test_id_attribute,
         );
@@ -2618,33 +2641,41 @@ pub(crate) async fn wait(
         {
             seen = isolated;
         }
-        match seen {
-            Seen::Ready { count } => {
-                return match (wait.awaited, count) {
-                    (Awaited::State(_), _) => Ok(Waited::State),
-                    (Awaited::Count(_), Some(count)) => Ok(Waited::Count(count)),
-                    (Awaited::Count(_), None) => Err(CallError::protocol(
-                        ProtocolFailure::InternalError,
-                        "the guard's script answered ready to a count wait, with no count",
-                    )),
-                };
-            }
-            seen @ (Seen::Armed { .. }
-            | Seen::Scroll { .. }
-            | Seen::Focused { .. }
-            | Seen::Scrolled
-            | Seen::Done
-            | Seen::Selected { .. }
-            | Seen::Unsupported { .. }
-            | Seen::Answer { .. }
-            | Seen::Count { .. }) => {
-                return Err(mismatched(&seen));
-            }
-            Seen::Invalid { selector, message } => {
-                return Err(locator::unparsed(selector.as_deref(), &message));
-            }
-            waiting @ Seen::Waiting { .. } => last = waiting,
+        match finish_wait_seen(wait.awaited, seen)? {
+            std::ops::ControlFlow::Break(waited) => return Ok(waited),
+            std::ops::ControlFlow::Continue(waiting) => last = waiting,
         }
+    }
+}
+
+fn finish_wait_seen(
+    awaited: Awaited,
+    seen: Seen,
+) -> Result<std::ops::ControlFlow<Waited, Seen>, CallError> {
+    match seen {
+        Seen::Ready { count } => match (awaited, count) {
+            (Awaited::State(_), _) => Ok(std::ops::ControlFlow::Break(Waited::State)),
+            (Awaited::Count(_), Some(count)) => {
+                Ok(std::ops::ControlFlow::Break(Waited::Count(count)))
+            }
+            (Awaited::Count(_), None) => Err(CallError::protocol(
+                ProtocolFailure::InternalError,
+                "the guard's script answered ready to a count wait, with no count",
+            )),
+        },
+        seen @ (Seen::Armed { .. }
+        | Seen::Scroll { .. }
+        | Seen::Focused { .. }
+        | Seen::Scrolled
+        | Seen::Done
+        | Seen::Selected { .. }
+        | Seen::Unsupported { .. }
+        | Seen::Answer { .. }
+        | Seen::Count { .. }) => Err(mismatched(&seen)),
+        Seen::Invalid { selector, message } => {
+            Err(locator::unparsed(selector.as_deref(), &message))
+        }
+        waiting @ Seen::Waiting { .. } => Ok(std::ops::ControlFlow::Continue(waiting)),
     }
 }
 
@@ -2706,9 +2737,13 @@ pub(crate) async fn ask(
         .await;
     }
     let argument = check::wait_argument(
-        (locator.selector, locator.by, locator.steps),
+        check::LocatorQueryRef {
+            selector: locator.selector,
+            by: locator.by,
+            steps: locator.steps,
+        },
         question.action_name(),
-        (None, None),
+        check::WaitBounds::default(),
         Duration::ZERO,
         test_id_attribute,
     );
@@ -2763,9 +2798,13 @@ pub(crate) async fn count(
         return frames::count(page, owner, operation, locator, test_id_attribute).await;
     }
     let argument = check::wait_argument(
-        (locator.selector, locator.by, locator.steps),
+        check::LocatorQueryRef {
+            selector: locator.selector,
+            by: locator.by,
+            steps: locator.steps,
+        },
         "count_now",
-        (None, None),
+        check::WaitBounds::default(),
         Duration::ZERO,
         test_id_attribute,
     );
@@ -3167,9 +3206,13 @@ async fn probe_isolated_wait(
 
     if step == Step::Count {
         let count_arg = check::wait_argument(
-            (wait.locator.selector, wait.locator.by, wait.locator.steps),
+            check::LocatorQueryRef {
+                selector: wait.locator.selector,
+                by: wait.locator.by,
+                steps: wait.locator.steps,
+            },
             Step::Count.as_str(),
-            (None, None),
+            check::WaitBounds::default(),
             Duration::ZERO,
             wait.test_id_attribute,
         );
@@ -3226,9 +3269,16 @@ async fn probe_isolated_wait(
     }
 
     let probe_arg = check::wait_argument(
-        (wait.locator.selector, wait.locator.by, wait.locator.steps),
+        check::LocatorQueryRef {
+            selector: wait.locator.selector,
+            by: wait.locator.by,
+            steps: wait.locator.steps,
+        },
         step.as_str(),
-        bounds,
+        check::WaitBounds {
+            min: bounds.0,
+            max: bounds.1,
+        },
         Duration::ZERO,
         wait.test_id_attribute,
     );

@@ -25,7 +25,8 @@ use tokio::sync::{oneshot, watch};
 
 use super::check::compact::compact_bundle_into;
 use super::check::{
-    CHECK, CheckExtras, GUARD_BUNDLE, HOVER_EVENTS, Seen, Target, argument, wait_argument,
+    CHECK, CheckExtras, GUARD_BUNDLE, HOVER_EVENTS, LocatorQueryRef, Seen, Target, WaitBounds,
+    argument, wait_argument,
 };
 use super::{Acted, Action, Request, SLICE, SentMark, Window, act, human};
 use crate::cdp::CdpPage;
@@ -130,8 +131,12 @@ async fn run_press_and_hold(fail_drag: bool) -> (Result<(), String>, Vec<(String
         let action = human::press_and_hold(
             &mut turn,
             Some(&input),
-            (target, viewport, Duration::from_millis(350)),
-            (&clock, end),
+            human::HoldSpec {
+                target,
+                viewport,
+                hold: Duration::from_millis(350),
+            },
+            human::PaceDeadline { clock: &clock, end },
         );
         tokio::pin!(action);
 
@@ -313,8 +318,12 @@ fn press_and_hold_releases_pointer_best_effort_when_lease_ends_mid_hold() {
             let action = human::press_and_hold(
                 &mut turn,
                 Some(&input),
-                (target, viewport, Duration::from_secs(2)),
-                (&clock, end),
+                human::HoldSpec {
+                    target,
+                    viewport,
+                    hold: Duration::from_secs(2),
+                },
+                human::PaceDeadline { clock: &clock, end },
             );
             tokio::pin!(action);
             loop {
@@ -1003,9 +1012,13 @@ fn check_argument_serializes_exact_wire_json() {
 #[test]
 fn wait_argument_serializes_exact_wire_json() {
     let wait_minimal = wait_argument(
-        (".row", None, &[]),
+        LocatorQueryRef {
+            selector: ".row",
+            by: None,
+            steps: &[],
+        },
         "visible",
-        (None, None),
+        WaitBounds::default(),
         Duration::from_millis(1_000),
         goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE,
     );
@@ -1023,9 +1036,16 @@ fn wait_argument_serializes_exact_wire_json() {
     };
     let steps = [LocatorStep::First];
     let wait_full = wait_argument(
-        ("", Some(&by), &steps),
+        LocatorQueryRef {
+            selector: "",
+            by: Some(&by),
+            steps: &steps,
+        },
         "count",
-        (Some(1), Some(5)),
+        WaitBounds {
+            min: Some(1),
+            max: Some(5),
+        },
         Duration::from_millis(750),
         "data-qa",
     );
@@ -1430,8 +1450,12 @@ fn human_press_and_hold_releases_at_final_tremor_coordinate_without_snap_back() 
             let action = human::press_and_hold(
                 &mut turn,
                 Some(&input),
-                (target, viewport, Duration::from_secs(2)),
-                (&clock, end),
+                human::HoldSpec {
+                    target,
+                    viewport,
+                    hold: Duration::from_secs(2),
+                },
+                human::PaceDeadline { clock: &clock, end },
             );
             tokio::pin!(action);
             loop {
@@ -1532,8 +1556,16 @@ fn human_scroll_anchors_near_tracked_pointer_instead_of_viewport_center() {
 
         let mut wheel_events: Vec<(f64, f64, f64)> = Vec::new();
         let outcome = {
-            let action =
-                human::scroll(&turn, &input, (0.0, 600.0), (viewport, None), (&clock, end));
+            let action = human::scroll(
+                &turn,
+                &input,
+                human::ScrollSpec {
+                    delta: (0.0, 600.0),
+                    viewport,
+                    anchor_override: None,
+                },
+                human::PaceDeadline { clock: &clock, end },
+            );
             tokio::pin!(action);
             loop {
                 tokio::select! {
@@ -1608,9 +1640,12 @@ fn human_scroll_honors_child_frame_anchor_override() {
             let action = human::scroll(
                 &turn,
                 &input,
-                (0.0, 480.0),
-                (viewport, Some(child_anchor)),
-                (&clock, end),
+                human::ScrollSpec {
+                    delta: (0.0, 480.0),
+                    viewport,
+                    anchor_override: Some(child_anchor),
+                },
+                human::PaceDeadline { clock: &clock, end },
             );
             tokio::pin!(action);
             loop {
@@ -1758,8 +1793,12 @@ fn delayed_left_click_under_human_input_routes_to_human_press_and_hold() {
             let action = human::press_and_hold(
                 &mut turn,
                 Some(&input),
-                (target, viewport, opts.delay),
-                (&clock, end),
+                human::HoldSpec {
+                    target,
+                    viewport,
+                    hold: opts.delay,
+                },
+                human::PaceDeadline { clock: &clock, end },
             );
             tokio::pin!(action);
             loop {

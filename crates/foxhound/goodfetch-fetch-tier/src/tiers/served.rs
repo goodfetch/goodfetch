@@ -185,7 +185,18 @@ struct BrowserRead {
 pub(in crate::tiers) struct ReplacedBody {
     request_id: String,
     body: Bytes,
+    document_encoding: Option<String>,
+    content_type: Option<String>,
     run: Arc<BrowserRun>,
+}
+
+/// Parts needed to store a [`ReplacedBody`] in the Run's folder.
+pub(in crate::tiers) struct ReplacedBodyStore {
+    pub(in crate::tiers) run: Arc<BrowserRun>,
+    pub(in crate::tiers) request_id: String,
+    pub(in crate::tiers) body: Bytes,
+    pub(in crate::tiers) document_encoding: Option<String>,
+    pub(in crate::tiers) content_type: Option<String>,
 }
 
 impl ReplacedBody {
@@ -193,16 +204,25 @@ impl ReplacedBody {
         self.request_id == request_id
     }
 
-    pub(in crate::tiers) fn into_store_parts(self) -> (Arc<BrowserRun>, String, Bytes) {
-        (self.run, self.request_id, self.body)
+    pub(in crate::tiers) fn into_store_parts(self) -> ReplacedBodyStore {
+        ReplacedBodyStore {
+            run: self.run,
+            request_id: self.request_id,
+            body: self.body,
+            document_encoding: self.document_encoding,
+            content_type: self.content_type,
+        }
     }
 }
 
 /// A response a browser page holds instead of a document.
 #[derive(Clone)]
 pub(in crate::tiers) struct NotDocument {
-    /// Its type.
+    /// Its MIME essence.
     content_type: String,
+    /// The response's raw `Content-Type` header value, if present, preserved
+    /// for ADR 0119 `BodyHandle.encoding` resolution.
+    content_type_header: Option<String>,
     /// The browser's ID of its request, by which `response.body` asks.
     request_id: String,
     /// Its body, after any content coding.
@@ -218,9 +238,18 @@ pub(in crate::tiers) struct NotDocument {
     selected_doc: Option<SelectedDocument>,
 }
 
+/// Parts needed to store a [`NotDocument`] body in the Run's folder.
+pub(in crate::tiers) struct NotDocumentStore {
+    pub(in crate::tiers) run: Arc<BrowserRun>,
+    pub(in crate::tiers) request_id: String,
+    pub(in crate::tiers) body: Bytes,
+    pub(in crate::tiers) content_type_header: Option<String>,
+}
+
 impl NotDocument {
     pub(in crate::tiers) fn new(
         content_type: String,
+        content_type_header: Option<String>,
         request_id: String,
         body: Bytes,
         forced_encoding: Option<&'static Encoding>,
@@ -229,6 +258,7 @@ impl NotDocument {
     ) -> Self {
         Self {
             content_type,
+            content_type_header,
             request_id,
             body,
             forced_encoding,
@@ -249,8 +279,13 @@ impl NotDocument {
         self.request_id == request_id
     }
 
-    pub(in crate::tiers) fn into_store_parts(self) -> (Arc<BrowserRun>, String, Bytes) {
-        (self.run, self.request_id, self.body)
+    pub(in crate::tiers) fn into_store_parts(self) -> NotDocumentStore {
+        NotDocumentStore {
+            run: self.run,
+            request_id: self.request_id,
+            body: self.body,
+            content_type_header: self.content_type_header,
+        }
     }
 }
 
@@ -1486,6 +1521,7 @@ impl Served {
         page_id: &PageId,
         request_id: String,
         body: Bytes,
+        encoding: goodfetch_engine::run_files::BodyEncodingHint<'_>,
         run: Arc<BrowserRun>,
     ) {
         let mut pages = lock(&self.pages);
@@ -1493,6 +1529,8 @@ impl Served {
         browser.replaced_body = Some(ReplacedBody {
             request_id,
             body,
+            document_encoding: encoding.document_encoding.map(str::to_owned),
+            content_type: encoding.content_type.map(str::to_owned),
             run,
         });
     }
@@ -2353,18 +2391,15 @@ impl ServedPage {
         self.own.as_ref().map(|(response, _)| response)
     }
 
-    pub(in crate::tiers) fn own_body_for(
-        &self,
-        request_id: &str,
-    ) -> Option<(Arc<BrowserRun>, String, String, Bytes)> {
+    pub(in crate::tiers) fn own_body_for(&self, request_id: &str) -> Option<OwnBody> {
         let (response, body) = self.own.as_ref()?;
-        (response.request_id == request_id).then(|| {
-            (
-                Arc::clone(&self.document.run),
-                response.url.clone(),
-                response.request_id.clone(),
-                body.clone(),
-            )
+        (response.request_id == request_id).then(|| OwnBody {
+            run: Arc::clone(&self.document.run),
+            url: response.url.clone(),
+            request_id: response.request_id.clone(),
+            body: body.clone(),
+            document_encoding: response.encoding.clone(),
+            content_type: response.headers.get("content-type").cloned(),
         })
     }
 
@@ -2375,6 +2410,16 @@ impl ServedPage {
             .get(index)
             .map(|url| (url.clone(), History::At(index)))
     }
+}
+
+/// Parts needed to store a served page's own response body in its Run's folder.
+pub(in crate::tiers) struct OwnBody {
+    pub(in crate::tiers) run: Arc<BrowserRun>,
+    pub(in crate::tiers) url: String,
+    pub(in crate::tiers) request_id: String,
+    pub(in crate::tiers) body: Bytes,
+    pub(in crate::tiers) document_encoding: Option<String>,
+    pub(in crate::tiers) content_type: Option<String>,
 }
 
 /// Where a navigation's document goes in its served page's history.

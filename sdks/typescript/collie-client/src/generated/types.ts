@@ -3807,7 +3807,8 @@ export interface BlockedDetails {
   status?: number | null;
 }
 /**
- * A page body as a handle: its ID, the file that holds it and its size.
+ * A page body as a handle: its ID, the file that holds it, its size and its
+ * canonical WHATWG Encoding name.
  *
  * @experimental
  *
@@ -3819,6 +3820,12 @@ export interface BodyHandle {
    * Its ID, the lowercase hex SHA-256 of its bytes.
    */
   body: string;
+  /**
+   * The canonical WHATWG Encoding name resolved by the Engine for this body
+   * (one of `encoding_rs`'s 39 canonical names, such as `"UTF-8"`,
+   * `"Shift_JIS"`, or `"windows-1252"`, ADR 0119).
+   */
+  encoding: string;
   /**
    * The file that holds it, which a Client on the same machine reads.
    */

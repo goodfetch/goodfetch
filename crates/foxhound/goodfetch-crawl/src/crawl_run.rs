@@ -490,8 +490,9 @@ impl CrawlRun {
         page_id: &'a PageId,
         request_id: Option<&'a str>,
         body: Vec<u8>,
+        encoding: goodfetch_engine::run_files::BodyEncodingHint<'a>,
     ) -> impl Future<Output = Option<goodfetch_fetch_tier::PageFacts>> + 'a {
-        tiers.replace_body(&self.browser, page_id, request_id, body)
+        tiers.replace_body(&self.browser, page_id, request_id, body, encoding)
     }
 
     /// Opens a light-browser page on `tiers` for this Run.

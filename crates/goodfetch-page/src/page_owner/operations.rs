@@ -242,6 +242,15 @@ impl PageOwner {
             .await
     }
 
+    /// Records a navigation document's `document.characterSet` on `request_id`
+    /// and reconciles any already-kept [`BodyHandle`] in place (ADR 0119).
+    pub(crate) fn record_document_encoding(&self, request_id: &str, encoding: &str) {
+        self.parts
+            .request
+            .events
+            .record_document_encoding(request_id, encoding);
+    }
+
     /// Returns any already-kept body handle for `request_id`.
     pub(crate) fn kept_response_body(
         &self,

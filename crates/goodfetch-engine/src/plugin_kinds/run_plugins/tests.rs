@@ -19,12 +19,13 @@ use goodfetch_test_support::TestEnv;
 use rstest::rstest;
 use serde_json::{Map, Value, json};
 
-use super::{RunPlugins, StartError};
+use super::{PluginRunRecorder, RunPlugins, StartError};
 use crate::audit::AuditLog;
 use crate::clock::Clock;
 use crate::entropy::Entropy;
 use crate::home::Home;
 use crate::mask::Redaction;
+use crate::run_state::{RunState, RunStateOptions};
 use crate::sandbox_probe::{HostFacts, SandboxProbe, UserNamespace};
 use crate::secrets::{Carried, Keychain, Secrets};
 use crate::settings::{Layers, Policy, Values, resolve};
@@ -352,8 +353,47 @@ fn write_index_with_origin(
         .unwrap();
 }
 
+/// Reads every recorded [`PluginRun`] row from `state`'s `run_plugins` table in
+/// name order, matching `RunReport::plugins`.
+async fn read_recorded_plugins(state: &RunState) -> Vec<goodfetch_protocol::run::PluginRun> {
+    use goodfetch_protocol::plugin::approvals::Origin;
+    use goodfetch_protocol::run::{PluginConfinement, PluginForm, PluginRun};
+
+    state
+        .read(|connection| {
+            let mut statement = connection.prepare_cached(
+                "SELECT name, form, kind, origin, digest, network_level, confinement, confinement_missing \
+                 FROM run_plugins ORDER BY name",
+            )?;
+            let rows = statement
+                .query_map([], |row| {
+                    let form: String = row.get(1)?;
+                    let kind: Option<String> = row.get(2)?;
+                    let origin: Option<String> = row.get(3)?;
+                    let confinement: String = row.get(6)?;
+                    let missing: String = row.get(7)?;
+                    Ok(PluginRun {
+                        name: row.get(0)?,
+                        form: PluginForm::from_stored(&form),
+                        kind,
+                        origin: origin.as_deref().and_then(Origin::from_stored),
+                        digest: row.get(4)?,
+                        network_level: row.get(5)?,
+                        confinement: PluginConfinement::from_stored(&confinement),
+                        confinement_missing: serde_json::from_str(&missing).map_err(|error| {
+                            rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+                        })?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+        .unwrap()
+}
+
 /// Starts a `direct` notification Plugin `name` through [`RunPlugins`] with
-/// real [`AuditLog`], [`PluginRunRecorder`], and [`Places`].
+/// real [`AuditLog`], [`RunState`]-backed [`PluginRunRecorder`], and [`Places`].
 fn start_direct(
     env: &TestEnv,
     home: &Home,
@@ -368,17 +408,6 @@ fn start_direct(
     Option<Vec<goodfetch_protocol::run::PluginRun>>,
 ) {
     use goodfetch_confinement::deny_list::Places;
-    use goodfetch_protocol::run::PluginRun;
-
-    struct RecordingPlugins(crate::sync::AsyncMutex<Vec<PluginRun>>);
-
-    impl super::PluginRunRecorder for RecordingPlugins {
-        fn record(&self, plugin: PluginRun) -> futures_util::future::BoxFuture<'_, ()> {
-            Box::pin(async move {
-                self.0.lock().await.push(plugin);
-            })
-        }
-    }
 
     let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
     let layers = Layers {
@@ -410,9 +439,19 @@ fn start_direct(
         local_app_data: None,
     });
     let run_id = RunId::parse("direct-run").unwrap();
-    let recorder = Arc::new(RecordingPlugins(crate::sync::AsyncMutex::new(Vec::new())));
+    let state_dir = tempfile::tempdir().unwrap();
 
     let (started, report_plugins) = goodfetch_test_support::runtime().block_on(async {
+        let state_owner = TaskOwner::root(BlockingPolicy::Inline);
+        let state = RunState::open(
+            state_dir.path().join("run.sqlite"),
+            &RunStateOptions::default(),
+            Vec::new(),
+            1,
+            &state_owner,
+        )
+        .await
+        .unwrap();
         let secrets = Secrets::new(
             Carried {
                 environment: env_vars,
@@ -433,12 +472,15 @@ fn start_direct(
             (Arc::clone(&owner), Clock::paused(env.start_time())),
         )
         .with_audit((*audit).clone())
-        .with_run_recorder(Arc::clone(&recorder) as Arc<dyn super::PluginRunRecorder>);
+        .with_run_recorder(PluginRunRecorder::new(state.clone()));
         let started = plugins
             .notification_channel(name, "alerts", Some(&resolved), &secrets, &probe)
             .await
             .map(drop);
-        let plugins_list = recorder.0.lock().await.clone();
+        let plugins_list = read_recorded_plugins(&state).await;
+        drop(plugins);
+        drop(state);
+        state_owner.wait().await;
         let report_plugins = (!plugins_list.is_empty()).then_some(plugins_list);
         (started, report_plugins)
     });
@@ -723,17 +765,6 @@ fn start_on_unconfining_host(
     Vec<goodfetch_protocol::run::PluginRun>,
 ) {
     use goodfetch_confinement::deny_list::Places;
-    use goodfetch_protocol::run::PluginRun;
-
-    struct RecordingPlugins(crate::sync::AsyncMutex<Vec<PluginRun>>);
-
-    impl super::PluginRunRecorder for RecordingPlugins {
-        fn record(&self, plugin: PluginRun) -> futures_util::future::BoxFuture<'_, ()> {
-            Box::pin(async move {
-                self.0.lock().await.push(plugin);
-            })
-        }
-    }
 
     let layers = Layers {
         operator_policy: Policy {
@@ -768,9 +799,19 @@ fn start_on_unconfining_host(
         app_data: None,
         local_app_data: None,
     });
-    let recorder = Arc::new(RecordingPlugins(crate::sync::AsyncMutex::new(Vec::new())));
+    let state_dir = tempfile::tempdir().unwrap();
     let run_id = RunId::parse(&format!("reduced-{plugin_name}")).unwrap();
     goodfetch_test_support::runtime().block_on(async {
+        let state_owner = TaskOwner::root(BlockingPolicy::Inline);
+        let state = RunState::open(
+            state_dir.path().join("run.sqlite"),
+            &RunStateOptions::default(),
+            Vec::new(),
+            1,
+            &state_owner,
+        )
+        .await
+        .unwrap();
         let secrets = Secrets::new(
             Carried {
                 environment: BTreeMap::new(),
@@ -791,12 +832,15 @@ fn start_on_unconfining_host(
             (Arc::clone(owner), Clock::paused(env.start_time())),
         )
         .with_audit((**audit).clone())
-        .with_run_recorder(Arc::clone(&recorder) as Arc<dyn super::PluginRunRecorder>);
+        .with_run_recorder(PluginRunRecorder::new(state.clone()));
         let started = plugins
             .notification_channel(plugin_name, "alerts", Some(&resolved), &secrets, &probe)
             .await
             .map(drop);
-        let entries = recorder.0.lock().await.clone();
+        let entries = read_recorded_plugins(&state).await;
+        drop(plugins);
+        drop(state);
+        state_owner.wait().await;
         (started, entries)
     })
 }

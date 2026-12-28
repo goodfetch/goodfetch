@@ -97,7 +97,8 @@ pub use crate::plugin_gate::{
     StreamTransport,
 };
 pub use crate::plugin_host::spend::{
-    DeclaredUnit, ReportedSpend, SpendAccountant, SpendTicket, plugin_price_unknown,
+    DeclaredUnit, ReportedSpend, SpendAccountant, SpendTicket, limit_not_understood, limit_reached,
+    plugin_price_unknown,
 };
 
 pub mod content_type_extractor;

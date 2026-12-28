@@ -17,10 +17,10 @@
 //! across Extractor, Secret provider and Hook kinds.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use futures_util::future::BoxFuture;
 use goodfetch_confinement::deny_list::Places;
 use goodfetch_confinement::launch::Launch;
 use goodfetch_confinement::policy::{Instance, Policy};
@@ -68,6 +68,7 @@ use crate::plugin_host::spend::{PluginSpend, SpendAccountant};
 use crate::plugin_index::{self, PluginIndexStore};
 use crate::plugin_shim::PluginShim;
 use crate::plugin_store::{Installed, PluginStore, StoreError};
+use crate::run_state::RunState;
 use crate::sandbox_probe::SandboxProbe;
 use crate::secrets::{RunSecrets, SecretError};
 use crate::settings::{Layers, Resolved, RunRecipe, resolve};
@@ -104,11 +105,74 @@ struct RunningInstance {
     instance: PluginInstance,
 }
 
-/// Persists each started Plugin into the Run's state so `RunReport::plugins`
-/// lists it when the Run ends (ADRs 0016 and 0033).
-pub trait PluginRunRecorder: Send + Sync {
-    /// Records `plugin` in the Run's state.
-    fn record(&self, plugin: PluginRun) -> BoxFuture<'_, ()>;
+/// Persists started Plugins into a live Run's [`RunState`] so
+/// `RunReport::plugins` lists them when the Run ends (ADRs 0016, 0033 and
+/// 0104).
+#[derive(Clone)]
+pub struct PluginRunRecorder {
+    state: RunState,
+}
+
+impl fmt::Debug for PluginRunRecorder {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PluginRunRecorder")
+            .finish_non_exhaustive()
+    }
+}
+
+impl PluginRunRecorder {
+    /// Creates a recorder writing started Plugins into `state`.
+    #[must_use]
+    pub fn new(state: RunState) -> Self {
+        Self { state }
+    }
+
+    /// Records `plugin` in the Run's `run_plugins` table (ADRs 0016, 0033 and
+    /// 0104).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future after the write was queued still writes the row.
+    pub async fn record(&self, plugin: PluginRun) {
+        if let Err(error) = self
+            .state
+            .write(move |connection| record_plugin(connection, &plugin))
+            .await
+        {
+            tracing::warn!(%error, "could not record started Plugin in run state");
+        }
+    }
+}
+
+/// Records a Plugin or SDK handler that ran in the Run's `run_plugins` table
+/// (ADRs 0016, 0033 and 0104).
+pub(crate) fn record_plugin(
+    connection: &rusqlite::Connection,
+    plugin: &PluginRun,
+) -> rusqlite::Result<()> {
+    let missing = serde_json::to_string(&plugin.confinement_missing)
+        .expect("invariant: confinement_missing encodes");
+    let origin = plugin.origin.map(Origin::as_str);
+    connection
+        .prepare_cached(
+            "INSERT OR REPLACE INTO run_plugins \
+             (name, form, kind, origin, digest, network_level, confinement, confinement_missing) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )
+        .and_then(|mut cached| {
+            cached.execute((
+                &plugin.name,
+                plugin.form.as_str(),
+                &plugin.kind,
+                origin,
+                &plugin.digest,
+                &plugin.network_level,
+                plugin.confinement.as_str(),
+                missing,
+            ))
+        })?;
+    Ok(())
 }
 
 /// What a Run resolved for a Plugin kind owned by another crate (such as
@@ -144,11 +208,11 @@ pub struct RunPlugins {
     store: PluginStore,
     index_store: PluginIndexStore,
     audit: Option<AuditLog>,
-    run_recorder: Option<Arc<dyn PluginRunRecorder>>,
+    run_recorder: Option<PluginRunRecorder>,
     quarantine_notifier: Option<Arc<dyn QuarantineNotifier>>,
-    spend: Option<Arc<dyn SpendAccountant>>,
-    streams: Option<Arc<dyn StreamAccountant>>,
-    effects_journal: Option<Arc<dyn PluginEffectJournal>>,
+    spend: Option<SpendAccountant>,
+    streams: Option<StreamAccountant>,
+    effects_journal: Option<PluginEffectJournal>,
     cache: CacheLocation,
     instances: PathBuf,
     places: Option<Arc<Places>>,
@@ -826,7 +890,7 @@ impl RunPlugins {
     /// Attaches a [`PluginRunRecorder`] so every started Plugin is recorded in
     /// the run file and listed in `RunReport::plugins` (ADRs 0016 and 0033).
     #[must_use]
-    pub fn with_run_recorder(mut self, recorder: Arc<dyn PluginRunRecorder>) -> Self {
+    pub fn with_run_recorder(mut self, recorder: PluginRunRecorder) -> Self {
         self.run_recorder = Some(recorder);
         self
     }
@@ -843,7 +907,7 @@ impl RunPlugins {
     /// Attaches the Run's spend accountant so started Plugin instances
     /// account for declared spend against currency Limits (ADR 0033).
     #[must_use]
-    pub fn with_spend(mut self, spend: Arc<dyn SpendAccountant>) -> Self {
+    pub fn with_spend(mut self, spend: SpendAccountant) -> Self {
         self.spend = Some(spend);
         self
     }
@@ -852,7 +916,7 @@ impl RunPlugins {
     /// streams charge `plugin_stream_bytes`/`plugin_stream_time` and write to
     /// the Run trace (ADR 0033, issue 833).
     #[must_use]
-    pub fn with_streams(mut self, streams: Arc<dyn StreamAccountant>) -> Self {
+    pub fn with_streams(mut self, streams: StreamAccountant) -> Self {
         self.streams = Some(streams);
         self
     }
@@ -860,7 +924,7 @@ impl RunPlugins {
     /// Attaches the Run's Effect journal writer so Plugin Effects toward the
     /// run's sites are authorized, audited and journaled (ADR 0033, issue 845).
     #[must_use]
-    pub fn with_effects_journal(mut self, journal: Arc<dyn PluginEffectJournal>) -> Self {
+    pub fn with_effects_journal(mut self, journal: PluginEffectJournal) -> Self {
         self.effects_journal = Some(journal);
         self
     }
@@ -2018,13 +2082,13 @@ impl RunPlugins {
                 self.audit.clone(),
                 self.run_id.clone(),
                 self.clock,
-                Arc::clone(journal),
+                journal.clone(),
             );
             fetch = fetch.with_effects(gate.clone());
             effects = Some(gate);
         }
         if let Some(streams) = &self.streams {
-            fetch = fetch.with_streams(Arc::clone(streams));
+            fetch = fetch.with_streams(streams.clone());
         }
         Ok((fetch, effects))
     }

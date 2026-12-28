@@ -4,7 +4,11 @@
 //! other local process can use its proxy, and every requested destination is
 //! checked through [`PluginFetch::connect`] (the exact same endpoint/target
 //! allowlist and SSRF egress checks as `net.connect`). Each stream's bytes and
-//! duration are accounted once when the stream closes via [`StreamAccountant`].
+//! duration are accounted once when the stream closes via [`StreamAccountant`],
+//! and refused destinations are recorded in the attached Run trace as
+//! `page.request_failed`.
+
+mod accounting;
 
 use std::fmt;
 use std::io;
@@ -12,16 +16,18 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::future::BoxFuture;
-use serde::Serialize;
+use goodfetch_protocol::page::RequestFailed;
+use goodfetch_protocol::page::events::PAGE_REQUEST_FAILED;
 use subtle::ConstantTimeEq as _;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use url::{Origin, Url};
 
+pub use self::accounting::{StreamAccountant, StreamRecord, StreamTransport};
 use crate::call_error::CallError;
 use crate::plugin_gate::PluginFetch;
+use crate::run_trace::RequestLog;
 use crate::sync::{AtomicUsize, Ordering, StateOwner};
 use crate::tasks::{TaskOwner, TaskStarter};
 
@@ -30,39 +36,6 @@ const MAX_HTTP_HEAD: usize = 16 * 1024;
 
 /// Maximum concurrent client connections accepted by one [`PluginProxy`].
 const MAX_PROXY_CONNECTIONS: usize = 128;
-
-/// Which transport carried a Plugin's opaque stream.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StreamTransport {
-    /// Opened directly via `net.connect` / `net.stream.*` on stdio.
-    NetConnect,
-    /// Opened through the per-instance `proxy_tcp` HTTP/SOCKS5 proxy.
-    ProxyTcp,
-}
-
-/// Completed stream record reported once when a stream closes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct StreamRecord {
-    /// The Plugin's name.
-    pub plugin: String,
-    /// Destination formatted as `host:port`.
-    pub destination: String,
-    /// Which transport carried the stream.
-    pub transport: StreamTransport,
-    /// Total bytes sent and received over the stream.
-    pub bytes: u64,
-    /// Total time the stream stayed open, in milliseconds.
-    pub duration_ms: u64,
-}
-
-/// Records completed Plugin stream Usage (`plugin_stream_bytes` and
-/// `plugin_stream_time`) and Run trace entries without coupling `plugin_gate`
-/// or `plugin_host` to `ledger` or `run_trace` (ADR 0140).
-pub trait StreamAccountant: fmt::Debug + Send + Sync {
-    /// Records one completed stream once it closes.
-    fn record(&self, record: StreamRecord) -> BoxFuture<'static, ()>;
-}
 
 /// Fresh per-instance proxy credentials generated from OS randomness.
 #[derive(Clone, PartialEq, Eq)]
@@ -120,22 +93,13 @@ impl ProxyCredentials {
     }
 }
 
-/// Optional sink for observing the exact [`CallError`] when the proxy refuses
-/// a destination (used by the SSRF table runner to assert the exact
-/// `egress_refused` rule through the `proxy_tcp` path).
-pub trait RefusalObserver: fmt::Debug + Send + Sync {
-    /// Called whenever a proxy connect destination is refused.
-    fn observed(&self, error: &CallError);
-}
-
 /// Per-instance proxy state shared across accepted client streams.
 #[derive(Clone, Debug)]
 struct Shared {
     plugin: String,
     fetch: Arc<PluginFetch>,
     credentials: ProxyCredentials,
-    accountant: Option<Arc<dyn StreamAccountant>>,
-    observer: Option<Arc<dyn RefusalObserver>>,
+    accountant: Option<StreamAccountant>,
     open_streams: Arc<AtomicUsize>,
     open_targets: OpenTargets,
     connections: Arc<Semaphore>,
@@ -245,8 +209,7 @@ impl PluginProxy {
         owner: &TaskOwner,
         plugin: impl Into<String>,
         fetch: Arc<PluginFetch>,
-        accountant: Option<Arc<dyn StreamAccountant>>,
-        observer: Option<Arc<dyn RefusalObserver>>,
+        accountant: Option<StreamAccountant>,
         open_targets: Option<OpenTargets>,
     ) -> io::Result<Self> {
         let credentials = ProxyCredentials::generate().map_err(io::Error::other)?;
@@ -259,7 +222,6 @@ impl PluginProxy {
             fetch,
             credentials,
             accountant,
-            observer,
             open_streams: Arc::new(AtomicUsize::new(0)),
             open_targets,
             connections: Arc::new(Semaphore::new(MAX_PROXY_CONNECTIONS)),
@@ -309,7 +271,7 @@ impl PluginProxy {
         owner: &TaskOwner,
         plugin: impl Into<String>,
         fetch: Arc<PluginFetch>,
-        accountant: Option<Arc<dyn StreamAccountant>>,
+        accountant: Option<StreamAccountant>,
         open_targets: Option<OpenTargets>,
     ) -> io::Result<(Self, std::os::unix::io::OwnedFd)> {
         use std::os::fd::{AsRawFd as _, FromRawFd as _, IntoRawFd as _, OwnedFd};
@@ -326,7 +288,6 @@ impl PluginProxy {
             fetch,
             credentials,
             accountant,
-            observer: None,
             open_streams: Arc::new(AtomicUsize::new(0)),
             open_targets,
             connections: Arc::new(Semaphore::new(MAX_PROXY_CONNECTIONS)),
@@ -616,9 +577,8 @@ where
     {
         Ok(upstream) => upstream,
         Err(error) => {
-            if let Some(observer) = &shared.observer {
-                observer.observed(&error);
-            }
+            let url = tunnel_url(&host, port);
+            record_refusal(shared, "CONNECT", &url, &error).await;
             // 0x02 = connection not allowed by ruleset; 0x05 = connection refused.
             let rep = if error.code() == "plugin_fetch_failed" {
                 0x05
@@ -728,7 +688,9 @@ where
             let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
             return;
         };
-        let Some(upstream) = connect_http(shared, &mut stream, &host, port).await else {
+        let url = tunnel_url(&host, port);
+        let Some(upstream) = connect_http(shared, &mut stream, "CONNECT", &url, &host, port).await
+        else {
             return;
         };
         if stream
@@ -795,7 +757,8 @@ async fn serve_plain_http<S>(
         let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
         return;
     };
-    let Some(upstream) = connect_http(shared, &mut stream, &host, port).await else {
+    let Some(upstream) = connect_http(shared, &mut stream, method, target, &host, port).await
+    else {
         return;
     };
     let mut origin_form = url.path().to_owned();
@@ -814,7 +777,8 @@ async fn serve_plain_http<S>(
 }
 
 /// Dials `(host, port)` through `shared.fetch` for an HTTP proxy request,
-/// observing refusals and writing `502` or `403` to `stream` on error.
+/// recording refusals to the attached Run trace and writing `502` or `403`
+/// to `stream` on error.
 #[expect(
     clippy::disallowed_types,
     reason = "returns the upstream TcpStream dialed through PluginFetch::connect (ADRs 0033 and 0060)"
@@ -822,6 +786,8 @@ async fn serve_plain_http<S>(
 async fn connect_http<S: AsyncWrite + Unpin>(
     shared: &Shared,
     stream: &mut S,
+    method: &str,
+    url: &str,
     host: &str,
     port: u16,
 ) -> Option<tokio::net::TcpStream> {
@@ -833,9 +799,7 @@ async fn connect_http<S: AsyncWrite + Unpin>(
     {
         Ok(upstream) => Some(upstream),
         Err(error) => {
-            if let Some(observer) = &shared.observer {
-                observer.observed(&error);
-            }
+            record_refusal(shared, method, url, &error).await;
             let status = if error.code() == "plugin_fetch_failed" {
                 b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n".as_slice()
             } else {
@@ -844,6 +808,41 @@ async fn connect_http<S: AsyncWrite + Unpin>(
             let _ = stream.write_all(status).await;
             None
         }
+    }
+}
+
+/// Formats a tunnel destination (`CONNECT` or SOCKS5) as a URL, matching
+/// `egress_relay`'s `Target::url` (`http:` on port 80, `https:` otherwise).
+fn tunnel_url(host: &str, port: u16) -> String {
+    let authority = format_destination(host, port);
+    if port == 80 {
+        format!("http://{authority}/")
+    } else {
+        format!("https://{authority}/")
+    }
+}
+
+/// Records a refused `proxy_tcp` destination to the attached Run trace as
+/// `page.request_failed`, matching `egress_relay`.
+async fn record_refusal(shared: &Shared, method: &str, url: &str, error: &CallError) {
+    let Some(accountant) = &shared.accountant else {
+        return;
+    };
+    let failed = RequestFailed {
+        url: url.to_owned(),
+        method: method.to_owned(),
+        failure: error.to_error_object().data,
+    };
+    if let Err(trace_error) = RequestLog::new(accountant.trace())
+        .record(&PAGE_REQUEST_FAILED, &failed)
+        .await
+    {
+        tracing::warn!(
+            plugin = %shared.plugin,
+            method,
+            %trace_error,
+            "failed to write refused Plugin proxy request to Run trace"
+        );
     }
 }
 

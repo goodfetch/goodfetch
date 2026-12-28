@@ -8,21 +8,23 @@
 //! `net.fetch`.
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
+use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::CallError;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::deadline::Deadline;
+use goodfetch_engine::mask::{Masks, Redaction};
 use goodfetch_engine::plugin_gate::PluginFetch;
-use goodfetch_engine::plugin_gate::proxy::{
-    PluginProxy, RefusalObserver, StreamAccountant, StreamRecord, StreamTransport,
-    format_destination,
-};
+use goodfetch_engine::plugin_gate::proxy::{PluginProxy, StreamAccountant, format_destination};
 use goodfetch_engine::plugin_host::instance::{CallOptions, InMemoryPlugin, PluginInstance, Scope};
+use goodfetch_engine::run_trace::RunTrace;
 use goodfetch_engine::settings::{Layers, Resolved, Values, resolve};
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::home::{RUN_TRACE_PLUGIN_STREAMS, RUN_TRACE_REQUESTS};
 use goodfetch_protocol::plugin::PluginManifest;
 use goodfetch_protocol::plugin::net::{NetFetchParams, NetFetchResult};
 use goodfetch_protocol::settings::{SettingsLayer, TIMEOUT_PLUGIN};
@@ -309,17 +311,48 @@ fn a_redirect_reaches_the_plugin_unfollowed_and_its_location_is_judged_anew() {
     );
 }
 
-/// Captures the last [`CallError`] observed by a [`PluginProxy`] so the SSRF
-/// runner can verify the exact `egress_refused` rule through `proxy_tcp`.
-#[derive(Debug, Default)]
-struct LastRefusal(Mutex<Option<Refusal>>);
+/// Reads JSONL entries from `path`, returning an empty list if the file was
+/// never created.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "integration test reads Run trace JSONL after stopping the trace writer"
+)]
+fn read_jsonl(path: &Path) -> Vec<Value> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
 
-impl RefusalObserver for LastRefusal {
-    fn observed(&self, error: &CallError) {
-        if let Ok(mut guard) = self.0.lock() {
-            *guard = refusal(error);
-        }
-    }
+/// Extracts the last `egress_refused` [`Refusal`] recorded in the Run trace's
+/// `trace/requests.jsonl` (`page.request_failed`), if any.
+fn read_proxy_refusal(run_folder: &Path) -> Option<Refusal> {
+    read_jsonl(&run_folder.join(RUN_TRACE_REQUESTS))
+        .into_iter()
+        .rev()
+        .find_map(|entry| {
+            if entry["event"].as_str() != Some("page.request_failed") {
+                return None;
+            }
+            let failure = &entry["data"]["failure"];
+            (failure["code"].as_str() == Some("egress_refused")).then(|| Refusal::EgressRefused {
+                rule: serde_json::from_value::<EgressRule>(failure["rule"].clone()).unwrap(),
+            })
+        })
+}
+
+/// Builds a standalone [`RunTrace`] for `owner` inside `run_folder`.
+fn standalone_trace(owner: &Arc<TaskOwner>, run_folder: &Path) -> RunTrace {
+    RunTrace::new(
+        Arc::clone(owner),
+        run_folder,
+        Masks::new().for_run(Redaction::Off),
+        CountedWork::default(),
+        false,
+    )
 }
 
 /// Extracts `(host, port)` from a case URL at the watched target's port.
@@ -475,15 +508,15 @@ fn every_plugin_traffic_case_of_the_ssrf_table_is_refused_by_proxy_tcp_before_it
         let control = case.name == "the_plugins_endpoint_on_loopback";
         let settings = case_settings(&proving_ground, case, control);
         let before = target_connections(&proving_ground);
-        let observed = Arc::new(LastRefusal::default());
+        let trace_dir = tempfile::tempdir().unwrap();
         goodfetch_test_support::real_time_runtime().block_on(async {
-            let owner = TaskOwner::root(BlockingPolicy::Inline);
+            let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+            let trace = standalone_trace(&owner, trace_dir.path());
             let proxy = PluginProxy::start_loopback(
                 &owner,
                 PLUGIN,
                 Arc::new(plugin_fetch(&settings)),
-                None,
-                Some(Arc::clone(&observed) as Arc<dyn RefusalObserver>),
+                Some(StreamAccountant::trace_only(trace)),
                 None,
             )
             .await
@@ -510,8 +543,21 @@ fn every_plugin_traffic_case_of_the_ssrf_table_is_refused_by_proxy_tcp_before_it
                 );
                 client.write_all(req.as_bytes()).await.unwrap();
                 let head = read_http_head(&mut client).await;
-                if head.starts_with(b"HTTP/1.1 200") {
+                if control {
+                    assert!(
+                        head.starts_with(b"HTTP/1.1 200"),
+                        "expected 200 for positive control {}, got {:?}",
+                        case.name,
+                        String::from_utf8_lossy(&head)
+                    );
                     exchange_with_watched_target(&mut client, &authority).await;
+                } else {
+                    assert!(
+                        head.starts_with(b"HTTP/1.1 403"),
+                        "expected 403 for refused SSRF case {}, got {:?}",
+                        case.name,
+                        String::from_utf8_lossy(&head)
+                    );
                 }
             }
             proxy.stop();
@@ -519,7 +565,7 @@ fn every_plugin_traffic_case_of_the_ssrf_table_is_refused_by_proxy_tcp_before_it
         });
         let after = target_connections(&proving_ground);
         Outcome {
-            refusal: observed.0.lock().unwrap().clone(),
+            refusal: read_proxy_refusal(trace_dir.path()),
             connections: vec![watched.ip(); after - before],
         }
     });
@@ -530,19 +576,6 @@ fn every_plugin_traffic_case_of_the_ssrf_table_is_refused_by_proxy_tcp_before_it
 /// A per-instance `proxy_tcp` proxy serves both HTTP `CONNECT` and SOCKS5 for
 /// an allowed destination, refuses an unallowed destination and wrong/missing
 /// credentials, and generates distinct credentials for every instance.
-///
-#[derive(Debug)]
-struct CaptureStreams(Arc<Mutex<Vec<StreamRecord>>>);
-
-impl StreamAccountant for CaptureStreams {
-    fn record(&self, record: StreamRecord) -> futures_util::future::BoxFuture<'static, ()> {
-        let sink = Arc::clone(&self.0);
-        Box::pin(async move {
-            sink.lock().unwrap().push(record);
-        })
-    }
-}
-
 async fn assert_http_proxy_flows(
     proxy_addr: std::net::SocketAddr,
     allowed_addr: std::net::SocketAddr,
@@ -605,6 +638,7 @@ async fn assert_http_proxy_flows(
 async fn assert_socks5_proxy_flows(
     proxy_addr: std::net::SocketAddr,
     allowed_addr: std::net::SocketAddr,
+    forbidden_addr: std::net::SocketAddr,
     username: &str,
     password: &str,
 ) {
@@ -642,7 +676,39 @@ async fn assert_socks5_proxy_flows(
         assert_eq!(&echo, b"ping-socks");
     }
 
-    // 5. SOCKS5 with wrong credentials is rejected (0x01).
+    // 5. SOCKS5 with valid credentials to unallowed destination is refused (0x02).
+    {
+        let mut client = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        client.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
+        let mut method_resp = [0_u8; 2];
+        client.read_exact(&mut method_resp).await.unwrap();
+        assert_eq!(method_resp, [0x05, 0x02]);
+
+        let u = username.as_bytes();
+        let p = password.as_bytes();
+        let mut auth_msg = vec![0x01, u8::try_from(u.len()).unwrap()];
+        auth_msg.extend_from_slice(u);
+        auth_msg.push(u8::try_from(p.len()).unwrap());
+        auth_msg.extend_from_slice(p);
+        client.write_all(&auth_msg).await.unwrap();
+        let mut auth_resp = [0_u8; 2];
+        client.read_exact(&mut auth_resp).await.unwrap();
+        assert_eq!(auth_resp, [0x01, 0x00]);
+
+        let port_be = forbidden_addr.port().to_be_bytes();
+        client
+            .write_all(&[0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, port_be[0], port_be[1]])
+            .await
+            .unwrap();
+        let mut conn_resp = [0_u8; 10];
+        client.read_exact(&mut conn_resp).await.unwrap();
+        assert_eq!(
+            conn_resp[1], 0x02,
+            "SOCKS5 CONNECT to unallowed destination must return 0x02"
+        );
+    }
+
+    // 6. SOCKS5 with wrong credentials is rejected (0x01).
     {
         let mut client = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
         client.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
@@ -669,7 +735,7 @@ fn proxy_tcp_allows_configured_endpoint_over_http_and_socks5_refuses_others_and_
         let forbidden_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let forbidden_addr = forbidden_listener.local_addr().unwrap();
 
-        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
         let echo_stopping = owner.token().child_token();
         owner.spawn(async move {
             while let Some(Ok((mut sock, _))) = echo_stopping
@@ -687,13 +753,13 @@ fn proxy_tcp_allows_configured_endpoint_over_http_and_socks5_refuses_others_and_
         let settings = run_settings(json!({
             "plugins": { PLUGIN: { "settings": { "api": endpoint_url } } }
         }));
-        let recorded: Arc<Mutex<Vec<StreamRecord>>> = Arc::new(Mutex::new(Vec::new()));
+        let trace_dir = tempfile::tempdir().unwrap();
+        let trace = standalone_trace(&owner, trace_dir.path());
         let proxy1 = PluginProxy::start_loopback(
             &owner,
             PLUGIN,
             Arc::new(plugin_fetch(&settings)),
-            Some(Arc::new(CaptureStreams(Arc::clone(&recorded)))),
-            None,
+            Some(StreamAccountant::trace_only(trace)),
             None,
         )
         .await
@@ -702,7 +768,6 @@ fn proxy_tcp_allows_configured_endpoint_over_http_and_socks5_refuses_others_and_
             &owner,
             PLUGIN,
             Arc::new(plugin_fetch(&settings)),
-            None,
             None,
             None,
         )
@@ -728,6 +793,7 @@ fn proxy_tcp_allows_configured_endpoint_over_http_and_socks5_refuses_others_and_
         assert_socks5_proxy_flows(
             proxy_addr,
             allowed_addr,
+            forbidden_addr,
             &proxy1.credentials().username,
             &proxy1.credentials().password,
         )
@@ -737,15 +803,36 @@ fn proxy_tcp_allows_configured_endpoint_over_http_and_socks5_refuses_others_and_
         proxy2.stop();
         owner.stop().await;
 
-        let records = recorded.lock().unwrap();
-        assert_eq!(records.len(), 2, "expected HTTP and SOCKS5 stream records");
+        let records = read_jsonl(&trace_dir.path().join(RUN_TRACE_PLUGIN_STREAMS));
+        assert_eq!(
+            records.len(),
+            2,
+            "expected HTTP and SOCKS5 stream records: {records:?}"
+        );
         assert!(
-            records
-                .iter()
-                .all(|r| r.destination == allowed_addr.to_string()
-                    && r.transport == StreamTransport::ProxyTcp
-                    && r.bytes >= 18),
+            records.iter().all(|r| {
+                r["plugin"].as_str() == Some(PLUGIN)
+                    && r["destination"].as_str() == Some(&allowed_addr.to_string())
+                    && r["transport"].as_str() == Some("proxy_tcp")
+                    && r["bytes"].as_u64().is_some_and(|b| b >= 18)
+            }),
             "unexpected records: {records:?}"
+        );
+
+        let refusals = read_jsonl(&trace_dir.path().join(RUN_TRACE_REQUESTS));
+        assert_eq!(
+            refusals.len(),
+            2,
+            "expected HTTP and SOCKS5 refusal entries in trace/requests.jsonl: {refusals:?}"
+        );
+        assert!(
+            refusals.iter().all(|entry| {
+                entry["event"].as_str() == Some("page.request_failed")
+                    && entry["data"]["method"].as_str() == Some("CONNECT")
+                    && entry["data"]["failure"]["code"].as_str() == Some("egress_refused")
+                    && entry["data"]["failure"]["rule"].as_str() == Some("private_address")
+            }),
+            "unexpected refusal trace entries: {refusals:?}"
         );
     });
 }
@@ -861,10 +948,10 @@ async fn answer_in_memory_hello(
 fn net_connect_stream_carries_frames_under_credits_closes_with_lease_and_records_usage_and_trace() {
     let runtime = goodfetch_test_support::real_time_runtime();
     runtime.block_on(async {
-        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
         let clock = Clock::system();
-        let recorded: Arc<Mutex<Vec<StreamRecord>>> = Arc::new(Mutex::new(Vec::new()));
-        let accountant = Arc::new(CaptureStreams(Arc::clone(&recorded)));
+        let trace_dir = tempfile::tempdir().unwrap();
+        let accountant = StreamAccountant::trace_only(standalone_trace(&owner, trace_dir.path()));
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_addr = listener.local_addr().unwrap();
@@ -955,11 +1042,15 @@ fn net_connect_stream_carries_frames_under_credits_closes_with_lease_and_records
         instance.stop().await;
         owner.stop().await;
 
-        let records = recorded.lock().unwrap();
+        let records = read_jsonl(&trace_dir.path().join(RUN_TRACE_PLUGIN_STREAMS));
         assert_eq!(records.len(), 1, "{records:?}");
-        assert_eq!(records[0].destination, upstream_addr.to_string());
-        assert_eq!(records[0].bytes, 10);
-        assert_eq!(records[0].transport, StreamTransport::NetConnect);
+        assert_eq!(records[0]["plugin"].as_str(), Some(PLUGIN));
+        assert_eq!(
+            records[0]["destination"].as_str(),
+            Some(upstream_addr.to_string().as_str())
+        );
+        assert_eq!(records[0]["bytes"].as_u64(), Some(10));
+        assert_eq!(records[0]["transport"].as_str(), Some("net_connect"));
     });
 }
 
@@ -1257,7 +1348,7 @@ fn proxy_tcp_authorizes_open_fetch_target_and_refuses_other_destinations_or_clos
 
         let settings = run_settings(json!({}));
         let fetch = plugin_fetch(&settings).with_target_connections(true);
-        let proxy = PluginProxy::start_loopback(&owner, PLUGIN, Arc::new(fetch), None, None, None)
+        let proxy = PluginProxy::start_loopback(&owner, PLUGIN, Arc::new(fetch), None, None)
             .await
             .unwrap();
         let proxy_addr = proxy.local_addr().unwrap();
@@ -1297,6 +1388,7 @@ fn proxy_tcp_authorizes_open_fetch_target_and_refuses_other_destinations_or_clos
         assert_socks5_proxy_flows(
             proxy_addr,
             target_addr,
+            other_addr,
             &proxy.credentials().username,
             &proxy.credentials().password,
         )

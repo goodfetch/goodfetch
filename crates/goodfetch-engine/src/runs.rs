@@ -1824,8 +1824,8 @@ enum Command {
     StorageFailed(PathBuf),
     RunStorage(RunId, RunStorageAction),
     LastResort(LastResort),
-    /// A browser left `PageHold::Person` (ADRs 0040, 0122): check deferred
-    /// critical-storage stops and active memory last-resort.
+    /// A browser left `PageHold::Person` (ADR 0040): re-check active memory
+    /// last-resort.
     PersonHoldReleased,
     /// The disk work beside the registry of the Run it names, or of none,
     /// ended (`beside`).
@@ -1969,7 +1969,6 @@ enum Decision {
 /// Per-Run storage action on [`Command::RunStorage`] (ADR 0122).
 enum RunStorageAction {
     WatchEssential(PathBuf, StorageHolds, oneshot::Sender<bool>),
-    DeferStop(PathBuf),
     Failed(PathBuf, oneshot::Sender<()>),
 }
 
@@ -5175,9 +5174,6 @@ struct Live {
     storage: Option<RunStorage>,
     /// The folders whose `low` level its report carries a warning for.
     warned_low: std::collections::BTreeSet<String>,
-    /// Critical essential folder whose stop is deferred while a person holds
-    /// one of this Run's pages in the Live view (ADR 0122).
-    deferred_storage_stop: Option<String>,
     /// How many storage samples the governor had begun when it went live.
     /// Its start or resume read its filesystems afresh before then (ADR
     /// 0122), so a sample numbered up to it, read before that, says
@@ -5853,8 +5849,8 @@ impl Registry {
     }
 
     /// Wakes the registry whenever any browser leaves `PageHold::Person` so
-    /// deferred critical-storage stops and memory last-resort act immediately
-    /// once a person hands back or leaves (ADRs 0040, 0122).
+    /// active memory last-resort acts immediately once a person hands back or
+    /// leaves (ADR 0040).
     fn follow_person_release(&self) {
         let mut released = self.setup.governor.person_hold_released();
         let registry = self.runs.clone();
@@ -5942,27 +5938,10 @@ impl Registry {
         self.memory_stop = MemoryStop::Stopping(run_id);
     }
 
-    /// Stops any Run whose critical-storage stop was deferred while a person
-    /// held Live view control and whose pages are no longer held by a person,
-    /// and re-checks active memory last-resort (ADRs 0040, 0122).
+    /// Re-checks active memory last-resort once a person releases Live view
+    /// control (ADR 0040); critical-storage handback waits live in
+    /// `wait_for_handback_or_essential_failure`.
     fn person_hold_released(&mut self) {
-        for live in self.live.values_mut() {
-            let Some(run) = &live.run else {
-                continue;
-            };
-            if live.deferred_storage_stop.is_some()
-                && !run.shared.governor.share().weight().held_by_person
-                && let Some(folder) = live.deferred_storage_stop.take()
-            {
-                stop_at_safe_point(
-                    run,
-                    StopReason::Resources {
-                        resource: goodfetch_protocol::run::Resource::Storage,
-                        folder: Some(folder),
-                    },
-                );
-            }
-        }
         if self.last_resort_latest.reached {
             self.last_resort(self.last_resort_latest);
         }
@@ -6050,24 +6029,18 @@ impl Registry {
                 .flatten()
                 .find(|folder| sample.of(folder).is_some_and(Filesystem::is_critical))
             {
-                if run.shared.governor.share().weight().held_by_person {
-                    // ADR 0122: never end a page a person controls in the Live
-                    // view; block new admissions and stop once the person
-                    // hands back or leaves (unless a write fails first).
-                    run.shared.governor.share().set_admissions_blocked(true);
-                    live.deferred_storage_stop = Some(folder.display().to_string());
-                } else {
-                    live.deferred_storage_stop = None;
-                    stop_at_safe_point(
-                        run,
-                        StopReason::Resources {
-                            resource: goodfetch_protocol::run::Resource::Storage,
-                            folder: Some(folder.display().to_string()),
-                        },
-                    );
-                }
-            } else if live.deferred_storage_stop.take().is_some() {
-                run.shared.governor.share().set_admissions_blocked(false);
+                // ADR 0122: block new admissions immediately and request the
+                // safe-point stop; `watch_safe_points` keeps the handback rule
+                // while a person holds a page in the Live view and stops once
+                // the person hands back or leaves (or an essential write fails).
+                run.shared.governor.share().set_admissions_blocked(true);
+                stop_at_safe_point(
+                    run,
+                    StopReason::Resources {
+                        resource: goodfetch_protocol::run::Resource::Storage,
+                        folder: Some(folder.display().to_string()),
+                    },
+                );
             }
             let mut watched: Vec<&PathBuf> =
                 vec![&live.folder, &trace_folder, run_state, home, temporary];
@@ -6106,6 +6079,7 @@ impl Registry {
                 resource: goodfetch_protocol::run::Resource::Storage,
                 folder: Some(folder.display().to_string()),
             };
+            run.shared.governor.share().set_admissions_blocked(true);
             record_essential_write_failed(&run.shared.essential_write_failed, reason.clone());
             stop_at_safe_point(run, reason);
         }
@@ -6117,38 +6091,10 @@ impl Registry {
             RunStorageAction::WatchEssential(folder, holds, done) => {
                 self.watch_essential_folder(run_id, folder, holds, done);
             }
-            RunStorageAction::DeferStop(folder) => {
-                self.defer_storage_stop(run_id, &folder);
-            }
             RunStorageAction::Failed(folder, done) => {
                 self.run_storage_failed(run_id, &folder);
                 let _ = done.send(());
             }
-        }
-    }
-
-    /// Records a deferred critical-storage stop on `run_id` while a person
-    /// still holds a page, or stops immediately if the person already released
-    /// control before the registry received this command (ADR 0122).
-    fn defer_storage_stop(&mut self, run_id: &RunId, folder: &Path) {
-        let Some(live) = self.live.get_mut(run_id) else {
-            return;
-        };
-        let Some(run) = &live.run else {
-            return;
-        };
-        if run.shared.governor.share().weight().held_by_person {
-            run.shared.governor.share().set_admissions_blocked(true);
-            live.deferred_storage_stop = Some(folder.display().to_string());
-        } else {
-            live.deferred_storage_stop = None;
-            stop_at_safe_point(
-                run,
-                StopReason::Resources {
-                    resource: goodfetch_protocol::run::Resource::Storage,
-                    folder: Some(folder.display().to_string()),
-                },
-            );
         }
     }
 
@@ -6180,8 +6126,6 @@ impl Registry {
         };
         let governor = self.setup.governor.clone();
         let owner = run.identity.owner().clone();
-        let registry = self.runs.clone();
-        let run_id = run_id.clone();
         owner.clone().spawn(async move {
             let check_folder = folder.clone();
             let critical = owner
@@ -6192,25 +6136,14 @@ impl Registry {
                 })
                 .await;
             if critical {
-                if run.shared.governor.share().weight().held_by_person {
-                    run.shared.governor.share().set_admissions_blocked(true);
-                    if let Some(registry) = registry.upgrade() {
-                        let _ = registry
-                            .send(Command::RunStorage(
-                                run_id,
-                                RunStorageAction::DeferStop(folder),
-                            ))
-                            .await;
-                    }
-                } else {
-                    stop_at_safe_point(
-                        &run,
-                        StopReason::Resources {
-                            resource: goodfetch_protocol::run::Resource::Storage,
-                            folder: Some(folder.display().to_string()),
-                        },
-                    );
-                }
+                run.shared.governor.share().set_admissions_blocked(true);
+                stop_at_safe_point(
+                    &run,
+                    StopReason::Resources {
+                        resource: goodfetch_protocol::run::Resource::Storage,
+                        folder: Some(folder.display().to_string()),
+                    },
+                );
             }
             let _ = done.send(critical);
         });
@@ -6227,6 +6160,7 @@ impl Registry {
             resource: goodfetch_protocol::run::Resource::Storage,
             folder: Some(folder.display().to_string()),
         };
+        run.shared.governor.share().set_admissions_blocked(true);
         record_essential_write_failed(&run.shared.essential_write_failed, reason.clone());
         stop_at_safe_point(run, reason);
     }
@@ -8471,7 +8405,6 @@ impl Registry {
             lifecycle: Lifecycle::Running,
             storage: None,
             warned_low: BTreeSet::new(),
-            deferred_storage_stop: None,
             sampled_after: self.setup.governor.storage_samples_begun(),
             raw_endings: Vec::new(),
             _trace_sampled: trace_sampled,
@@ -8533,7 +8466,6 @@ impl Registry {
             lifecycle,
             storage: None,
             warned_low: BTreeSet::new(),
-            deferred_storage_stop: None,
             sampled_after: self.setup.governor.storage_samples_begun(),
             raw_endings: Vec::new(),
             _trace_sampled: trace_sampled,

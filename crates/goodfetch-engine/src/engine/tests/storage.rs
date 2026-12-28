@@ -1909,7 +1909,7 @@ fn a_person_held_run_on_a_critical_filesystem_admits_nothing_new_and_stops_on_re
             &admitted_while_critical["result"]["admitted"],
             &admitted_while_critical["result"]["stopping"],
         ),
-        (&json!(false), &json!(false)),
+        (&json!(false), &json!(true)),
         "{admitted_while_critical}"
     );
     assert_eq!(
@@ -1928,9 +1928,9 @@ fn a_person_held_run_on_a_critical_filesystem_admits_nothing_new_and_stops_on_re
 }
 
 /// `watch_essential_folder` on an already-critical folder while `held_by_person`
-/// is `true` records `deferred_storage_stop` on the registry so releasing the
-/// person hold stops the Run immediately without waiting for a periodic sample
-/// (ADR 0122; F-06).
+/// is `true` blocks new admissions and requests a safe-point stop whose
+/// handback waiter stops the Run immediately on release without waiting for a
+/// periodic sample (ADR 0122; F-06).
 #[test]
 fn watch_essential_folder_critical_while_person_held_stops_immediately_on_release() {
     let env = TestEnv::new();
@@ -1944,7 +1944,7 @@ fn watch_essential_folder_critical_while_person_held_stops_immediately_on_releas
     let contribution = person_hold_ops(Arc::clone(&browser));
     let extra_str = extra_folder.display().to_string();
 
-    let (watched, admitted_while_critical, stopped_after_release) = attached_on(
+    let (watched, while_held_status, admitted_while_critical, stopped_after_release) = attached_on(
         &engine_with(Product::Collie, Some(contribution)).with_governor(view.system()),
         &env,
         |mut client| {
@@ -1976,9 +1976,10 @@ fn watch_essential_folder_critical_while_person_held_stops_immediately_on_releas
                     }),
                 )
                 .await;
+                let while_held_status = call(&mut client, 4, "run.list", json!({})).await;
                 let admitted_while_critical = call(
                     &mut client,
-                    4,
+                    5,
                     "test.person_hold",
                     json!({ "run_id": "held-essential", "action": "try_admit" }),
                 )
@@ -1986,31 +1987,47 @@ fn watch_essential_folder_critical_while_person_held_stops_immediately_on_releas
                 // Release person hold WITHOUT triggering another periodic storage sample.
                 call(
                     &mut client,
-                    5,
+                    6,
                     "test.person_hold",
                     json!({ "run_id": "held-essential", "action": "release" }),
                 )
                 .await;
                 let stopped_after_release = call(
                     &mut client,
-                    6,
+                    7,
                     "run.finish",
                     json!({ "run_id": "held-essential" }),
                 )
                 .await;
-                (watched, admitted_while_critical, stopped_after_release)
+                (
+                    watched,
+                    while_held_status,
+                    admitted_while_critical,
+                    stopped_after_release,
+                )
             }
         },
     );
 
     drop(browser.lock().take());
     assert_eq!(watched["result"]["critical"], json!(true), "{watched}");
+    let held_row = while_held_status["result"]["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["run_id"] == json!("held-essential"))
+        .unwrap_or_else(|| panic!("missing held-essential in run.list: {while_held_status}"));
+    assert_eq!(
+        held_row["lifecycle"],
+        json!("running"),
+        "{while_held_status}"
+    );
     assert_eq!(
         (
             &admitted_while_critical["result"]["admitted"],
             &admitted_while_critical["result"]["stopping"],
         ),
-        (&json!(false), &json!(false)),
+        (&json!(false), &json!(true)),
         "{admitted_while_critical}"
     );
     assert_eq!(

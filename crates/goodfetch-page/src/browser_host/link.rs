@@ -606,58 +606,13 @@ impl BrowserHostLink {
             .as_ref()
             .map(|r| r.work_item_id.clone())
             .filter(|id| !id.is_empty());
-        let opened_at = self.clock.wall();
-        let aid = local_cdp_endpoint_id.clone();
-        let pid = page_id.clone();
-        let sid = session_id.clone();
-        let wid = work_item_id.clone();
-        if let Err(error) = self
-            .run_state
-            .write(move |conn| {
-                goodfetch_engine::run_state::raw_cdp_attaches::record_open(
-                    conn,
-                    &aid,
-                    &pid,
-                    &sid,
-                    wid.as_deref(),
-                    opened_at,
-                )
-            })
-            .await
-        {
-            tracing::warn!(
-                %error,
-                cdp_endpoint_id = %local_cdp_endpoint_id,
-                page_id = %page_id,
-                "failed to record remote raw CDP attach open in Run state"
-            );
-        }
-
-        let mut details = json!({
-            "cdp_endpoint_id": local_cdp_endpoint_id,
-            "page_id": page_id,
-            "session_id": session_id,
-        });
-        if let Some(ref wid) = work_item_id
-            && let Some(obj) = details.as_object_mut()
-        {
-            obj.insert("work_item_id".to_owned(), json!(wid));
-        }
-        let origin = Origin {
-            actor: Actor::Engine,
-            surface: None,
-            layer: None,
-            run_id: Some(self.run_id.clone()),
-        };
-        let _ = self
-            .audit
-            .record(
-                &origin,
-                &LENT_PAGE_ATTACHED,
-                details,
-                self.clock.timestamp(),
-            )
-            .await;
+        self.record_remote_lend_open(
+            &local_cdp_endpoint_id,
+            &page_id,
+            &session_id,
+            work_item_id.as_deref(),
+        )
+        .await;
 
         let early_cut = {
             let mut lends = self.lends.lock();
@@ -706,6 +661,67 @@ impl BrowserHostLink {
             )
             .await;
         }
+    }
+
+    async fn record_remote_lend_open(
+        &self,
+        local_cdp_endpoint_id: &str,
+        page_id: &str,
+        session_id: &str,
+        work_item_id: Option<&str>,
+    ) {
+        let opened_at = self.clock.wall();
+        let aid = local_cdp_endpoint_id.to_owned();
+        let pid = page_id.to_owned();
+        let sid = session_id.to_owned();
+        let wid = work_item_id.map(str::to_owned);
+        if let Err(error) = self
+            .run_state
+            .write(move |conn| {
+                goodfetch_engine::run_state::raw_cdp_attaches::record_open(
+                    conn,
+                    &aid,
+                    &pid,
+                    &sid,
+                    wid.as_deref(),
+                    opened_at,
+                )
+            })
+            .await
+        {
+            tracing::warn!(
+                %error,
+                cdp_endpoint_id = %local_cdp_endpoint_id,
+                page_id = %page_id,
+                "failed to record remote raw CDP attach open in Run state"
+            );
+        }
+
+        let mut details = json!({
+            "cdp_endpoint_id": local_cdp_endpoint_id,
+            "page_id": page_id,
+            "session_id": session_id,
+        });
+        if let Some(wid) = work_item_id
+            && let Some(obj) = details.as_object_mut()
+        {
+            obj.insert("work_item_id".to_owned(), json!(wid));
+        }
+        let origin = Origin {
+            actor: Actor::Engine,
+            surface: None,
+            layer: None,
+            run_id: Some(self.run_id.clone()),
+        };
+        let _ = self
+            .audit
+            .record(
+                &origin,
+                &LENT_PAGE_ATTACHED,
+                details,
+                self.clock.timestamp(),
+            )
+            .await;
     }
 
     /// Forwards lease renewals and termination from `rx` (pinned to the signal

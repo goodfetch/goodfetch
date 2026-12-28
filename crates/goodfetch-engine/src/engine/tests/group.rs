@@ -118,8 +118,8 @@ fn group_promote_refuses_cross_group_backup_and_mismatched_ca_key() {
 
     let backup_a_path = env_a.folder().join("backup-a.json");
     let backup_b_path = env_b.folder().join("backup-b.json");
-    let backup_a_dest = backup_a_path.to_str().unwrap().to_owned();
-    let backup_b_dest = backup_b_path.to_str().unwrap().to_owned();
+    let first_backup_dest = backup_a_path.to_str().unwrap().to_owned();
+    let second_backup_dest = backup_b_path.to_str().unwrap().to_owned();
 
     let (auth_a, _): (String, Value) = super::attached_with(
         &engine_a,
@@ -139,7 +139,7 @@ fn group_promote_refuses_cross_group_backup_and_mismatched_ca_key() {
                 &mut client,
                 2,
                 "group.backup",
-                json!({ "destination": backup_a_dest }),
+                json!({ "destination": first_backup_dest }),
             )
             .await;
             assert!(backed.get("result").is_some(), "{backed}");
@@ -165,7 +165,7 @@ fn group_promote_refuses_cross_group_backup_and_mismatched_ca_key() {
                 &mut client,
                 2,
                 "group.backup",
-                json!({ "destination": backup_b_dest }),
+                json!({ "destination": second_backup_dest }),
             )
             .await;
             assert!(backed.get("result").is_some(), "{backed}");
@@ -342,7 +342,7 @@ fn group_promote_prevalidates_saved_identities_and_audit_before_mutating_stores(
             run_index_path.clone(),
             &super::version(),
             None,
-            owner.clone(),
+            std::sync::Arc::clone(&owner),
         );
         index
             .write(make_row(sentinel_run_id.clone(), "runs/sentinel"))
@@ -469,8 +469,12 @@ fn group_promote_prevalidates_saved_identities_and_audit_before_mutating_stores(
         let owner = std::sync::Arc::new(crate::tasks::TaskOwner::root(
             crate::tasks::BlockingPolicy::Inline,
         ));
-        let index =
-            crate::run_index::RunIndex::of(run_index_path, &super::version(), None, owner.clone());
+        let index = crate::run_index::RunIndex::of(
+            run_index_path,
+            &super::version(),
+            None,
+            std::sync::Arc::clone(&owner),
+        );
         let rows = index.rows().await.unwrap();
         owner.stop().await;
         rows

@@ -162,63 +162,16 @@ impl RemoteSessions {
         }
 
         if operation.name == PAGE_LEND.name {
-            if let Some(ref res) = attach_reservation
-                && let Some(commit) = res.take_commit()
-                && let Err(error) = commit.await
-            {
-                if let Some((ref local_eid, ref remote_eid)) = lent_ids {
-                    self.lock_state().lends.remove(local_eid);
-                    link.lends.lock().mark_closed(remote_eid.clone());
-                    let close_params = json!({ "cdp_endpoint_id": remote_eid });
-                    let _ = link
-                        .call(
-                            CDP_ENDPOINT_CLOSE.name,
-                            close_params,
-                            CancellationToken::new(),
-                        )
-                        .await;
-                }
-                return Err(CallError::new(
-                    &goodfetch_protocol::run::RUN_STATE_UNAVAILABLE,
-                    format!("Could not commit lent Session reservation: {error}"),
-                    &json!({}),
-                ));
-            }
-            link.tracker.set_lifecycle(SessionState::Lent).await;
-            if let Some((local_eid, remote_eid)) = lent_ids {
-                let pid = lent_page_id.unwrap_or_default();
-                link.register_remote_lend(
-                    local_eid,
-                    remote_eid,
-                    pid,
-                    attach_reservation,
-                    attach_signal_rx,
-                )
-                .await;
-            }
+            self.finish_page_lend(
+                &link,
+                lent_ids,
+                lent_page_id,
+                attach_reservation,
+                attach_signal_rx,
+            )
+            .await?;
         } else if operation.name == CDP_ENDPOINT_CLOSE.name {
-            link.tracker.set_lifecycle(SessionState::Open).await;
-            if let RouteKey::Lend(ref eid) = key {
-                let removed = {
-                    let mut lends = link.lends.lock();
-                    let open = lends.open.remove(&eid.0);
-                    if let Some(ref open) = open {
-                        lends.mark_closed(open.remote_cdp_endpoint_id.clone());
-                    }
-                    open
-                };
-                if let Some(open) = removed {
-                    open.stop_forwarder.cancel();
-                    link.record_remote_attach_cut(
-                        &open.cdp_endpoint_id,
-                        &open.page_id,
-                        &open.session_id,
-                        open.work_item_id.as_deref(),
-                        AttachCutReason::Closed,
-                    )
-                    .await;
-                }
-            }
+            Self::finish_cdp_endpoint_close(&link, &key).await;
         }
 
         if operation.name == SESSION_CLOSE.name
@@ -228,6 +181,76 @@ impl RemoteSessions {
         }
 
         Answered::encode(&context, &result)
+    }
+
+    async fn finish_page_lend(
+        &self,
+        link: &Arc<BrowserHostLink>,
+        lent_ids: Option<(String, String)>,
+        lent_page_id: Option<String>,
+        attach_reservation: Option<AttachReservation>,
+        attach_signal_rx: Option<watch::Receiver<AttachLeaseSignal>>,
+    ) -> Result<(), CallError> {
+        if let Some(ref res) = attach_reservation
+            && let Some(commit) = res.take_commit()
+            && let Err(error) = commit.await
+        {
+            if let Some((ref local_eid, ref remote_eid)) = lent_ids {
+                self.lock_state().lends.remove(local_eid);
+                link.lends.lock().mark_closed(remote_eid.clone());
+                let close_params = json!({ "cdp_endpoint_id": remote_eid });
+                let _ = link
+                    .call(
+                        CDP_ENDPOINT_CLOSE.name,
+                        close_params,
+                        CancellationToken::new(),
+                    )
+                    .await;
+            }
+            return Err(CallError::new(
+                &goodfetch_protocol::run::RUN_STATE_UNAVAILABLE,
+                format!("Could not commit lent Session reservation: {error}"),
+                &json!({}),
+            ));
+        }
+        link.tracker.set_lifecycle(SessionState::Lent).await;
+        if let Some((local_eid, remote_eid)) = lent_ids {
+            let pid = lent_page_id.unwrap_or_default();
+            link.register_remote_lend(
+                local_eid,
+                remote_eid,
+                pid,
+                attach_reservation,
+                attach_signal_rx,
+            )
+            .await;
+        }
+        Ok(())
+    }
+
+    async fn finish_cdp_endpoint_close(link: &Arc<BrowserHostLink>, key: &RouteKey) {
+        link.tracker.set_lifecycle(SessionState::Open).await;
+        if let RouteKey::Lend(eid) = key {
+            let removed = {
+                let mut lends = link.lends.lock();
+                let open = lends.open.remove(&eid.0);
+                if let Some(ref open) = open {
+                    lends.mark_closed(open.remote_cdp_endpoint_id.clone());
+                }
+                open
+            };
+            if let Some(open) = removed {
+                open.stop_forwarder.cancel();
+                link.record_remote_attach_cut(
+                    &open.cdp_endpoint_id,
+                    &open.page_id,
+                    &open.session_id,
+                    open.work_item_id.as_deref(),
+                    AttachCutReason::Closed,
+                )
+                .await;
+            }
+        }
     }
 
     async fn finish_session_close(&self, link: &Arc<BrowserHostLink>, sid: &SessionId) {

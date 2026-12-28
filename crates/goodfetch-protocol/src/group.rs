@@ -799,7 +799,7 @@ pub struct GroupJoinParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub token: Option<DaemonToken>,
-    /// Projected Kubernetes ServiceAccount token file path.
+    /// Projected Kubernetes `ServiceAccount` token file path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub kubernetes_token_file: Option<String>,

@@ -989,14 +989,13 @@ impl Peering {
                 false
             }
         };
-        if expired {
-            if self
+        if expired
+            && self
                 .leadership
                 .lock()
                 .self_fence("Kubernetes StatefulSet lease period expired")
-            {
-                self.control_protection_notify.notify_waiters();
-            }
+        {
+            self.control_protection_notify.notify_waiters();
         }
     }
 

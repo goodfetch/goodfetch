@@ -1152,14 +1152,14 @@ struct ScriptedAttachLease {
     work_item_id: String,
     signal: tokio::sync::watch::Receiver<goodfetch_engine::lease::AttachLeaseSignal>,
     commit_err: Option<String>,
-    dropped_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    dropped_flag: Option<Arc<crate::sync::AtomicBool>>,
 }
 
-struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+struct DropFlag(Arc<crate::sync::AtomicBool>);
 
 impl Drop for DropFlag {
     fn drop(&mut self) {
-        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.0.store(true, crate::sync::Ordering::SeqCst);
     }
 }
 
@@ -1240,8 +1240,7 @@ impl goodfetch_engine::lease::LeaseCheck for ScriptedAttachLease {
 
 fn parse_attach_lease_outbound(outbound: Outbound) -> goodfetch_engine::lease::AttachLeaseNotice {
     let bytes = match outbound {
-        Outbound::Bytes(bytes) => bytes,
-        Outbound::Request { bytes, .. } => bytes,
+        Outbound::Bytes(bytes) | Outbound::Request { bytes, .. } => bytes,
     };
     let msg: Value = serde_json::from_slice(&bytes).expect("valid wire json");
     assert_eq!(
@@ -1253,10 +1252,10 @@ fn parse_attach_lease_outbound(outbound: Outbound) -> goodfetch_engine::lease::A
 
 #[test]
 fn early_attach_cut_reconciles_when_register_remote_lend_completes() {
+    use crate::sync::{AtomicBool, Ordering};
     use goodfetch_engine::lease::{AttachCutNotice, AttachLeaseSignal, AttachReservation};
     use goodfetch_protocol::audit::{LENT_PAGE_ATTACHED, LENT_PAGE_ENDED};
     use goodfetch_protocol::page::lend::AttachCutReason;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     run_with_context(|run, context| async move {
         let (_remote, link) = test_link(HostKind::Hosted, &run, &context);
@@ -1313,11 +1312,12 @@ fn early_attach_cut_reconciles_when_register_remote_lend_completes() {
         let row: (Option<String>, Option<String>) = link
             .run_state
             .read(|conn| {
-                conn.query_row(
+                let mut stmt = conn.prepare_cached(
                     "SELECT cut_reason, cut_at FROM raw_cdp_attaches WHERE attach_id = ?1",
-                    ["bh-cdp-endpoint-early"],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
+                )?;
+                stmt.query_row(["bh-cdp-endpoint-early"], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
             })
             .await
             .expect("read raw_cdp_attaches row");

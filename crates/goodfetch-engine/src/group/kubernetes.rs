@@ -1394,7 +1394,7 @@ mod tests {
                     Some(resolved),
                     &goodfetch_protocol::group::GROUP_KUBERNETES_JOIN_TOKEN_PATH,
                 );
-                assert!(!join_token_path.is_empty());
+                assert_ne!(join_token_path, "");
                 owner.stop().await;
             });
     }

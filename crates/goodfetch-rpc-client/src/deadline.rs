@@ -367,6 +367,11 @@ impl<T> Deadlines<T> {
 
     /// Waits for the next expired item, or resolves to `None` immediately when
     /// no timers are armed.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: dropping the future before it resolves leaves all armed
+    /// timers intact in the queue so no expired item is lost.
     pub async fn next_expired(&mut self) -> Option<T> {
         poll_fn(|context| self.timers.poll_expired(context))
             .await

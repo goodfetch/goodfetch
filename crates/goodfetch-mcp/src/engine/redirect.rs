@@ -13,13 +13,12 @@ use std::time::Duration;
 use goodfetch_protocol::connection::CancelledBy;
 use goodfetch_protocol::jsonrpc::{ErrorObject, TraceContext};
 use goodfetch_rpc_client::call_bounds::CallBounds;
-use goodfetch_rpc_client::deadline::{Deadline, now};
+use goodfetch_rpc_client::deadline::Deadline;
 use goodfetch_rpc_client::redirect::{
     GreetedRedirect, RedirectOrchestrator, run_moved_advertise_url,
 };
 use serde_json::{Map, Value};
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -112,39 +111,21 @@ impl Drop for TrackerCloseGuard {
 /// Admission-fixed expiry budget for a [`SupervisedEngineCall`], decoupled
 /// from `crate::continuation` so `engine` remains independent (`modules.toml`).
 #[derive(Clone)]
-pub struct ExpiryBudget(ExpiryBudgetInner);
-
-#[derive(Clone)]
-enum ExpiryBudgetInner {
-    Instant(Instant),
-    ClockMs {
-        now_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
-        expires_at_ms: u64,
-    },
+pub struct ExpiryBudget {
+    now_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
+    expires_at_ms: u64,
 }
 
 impl fmt::Debug for ExpiryBudget {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.0 {
-            ExpiryBudgetInner::Instant(deadline) => formatter
-                .debug_tuple("ExpiryBudget::Instant")
-                .field(deadline)
-                .finish(),
-            ExpiryBudgetInner::ClockMs { expires_at_ms, .. } => formatter
-                .debug_struct("ExpiryBudget::ClockMs")
-                .field("expires_at_ms", expires_at_ms)
-                .finish_non_exhaustive(),
-        }
+        formatter
+            .debug_struct("ExpiryBudget")
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish_non_exhaustive()
     }
 }
 
 impl ExpiryBudget {
-    /// Creates an expiry budget bounded by a Tokio [`Instant`].
-    #[must_use]
-    pub const fn until(deadline: Instant) -> Self {
-        Self(ExpiryBudgetInner::Instant(deadline))
-    }
-
     /// Creates an expiry budget backed by an injected millisecond clock and
     /// fixed `expires_at_ms` epoch timestamp.
     #[must_use]
@@ -152,28 +133,20 @@ impl ExpiryBudget {
         now_ms: impl Fn() -> u64 + Send + Sync + 'static,
         expires_at_ms: u64,
     ) -> Self {
-        Self(ExpiryBudgetInner::ClockMs {
+        Self {
             now_ms: Arc::new(now_ms),
             expires_at_ms,
-        })
+        }
     }
 
     /// Returns the strictly positive duration remaining before expiry, or
     /// `None` once the budget has elapsed.
     #[must_use]
     pub(super) fn remaining(&self) -> Option<Duration> {
-        match &self.0 {
-            ExpiryBudgetInner::Instant(deadline) => deadline
-                .checked_duration_since(now())
-                .filter(|d| !d.is_zero()),
-            ExpiryBudgetInner::ClockMs {
-                now_ms,
-                expires_at_ms,
-            } => expires_at_ms
-                .checked_sub((now_ms)())
-                .filter(|&rem| rem > 0)
-                .map(Duration::from_millis),
-        }
+        self.expires_at_ms
+            .checked_sub((self.now_ms)())
+            .filter(|&rem| rem > 0)
+            .map(Duration::from_millis)
     }
 }
 

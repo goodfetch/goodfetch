@@ -238,6 +238,11 @@ impl WriteQueue {
     }
 
     /// Resolves once the writer task has stopped and dropped its receiver.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: dropping the future only cancels the readiness wait on the
+    /// underlying channel without affecting queued frames or queue closure state.
     pub async fn closed(&self) {
         self.lines.closed().await;
     }
@@ -271,6 +276,13 @@ impl WeakWriteQueue {
 
 impl QueuedLines {
     /// Receives the next queued frame, or `None` once every sender has dropped.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: delegates directly to [`mpsc::UnboundedReceiver::recv`], so
+    /// dropping the future before it resolves leaves every queued [`Frame`] in
+    /// the channel without losing messages or corrupting [`Unwritten`] byte
+    /// accounting.
     pub async fn next(&mut self) -> Option<Frame> {
         self.lines.recv().await.map(|item| item.frame)
     }
@@ -289,6 +301,15 @@ async fn wait_shutdown(shutdown: Option<&CancellationToken>) {
 /// When `shutdown` fires between frames, runs [`try_flush_pending_controls`]
 /// so already-queued control frames (such as `$/cancel`) still flush on a
 /// ready stream without blocking on a stalled stream.
+///
+/// # Cancel safety
+///
+/// Not cancel-safe once a frame write is in progress: dropping this future (or
+/// cancelling `shutdown` mid-`write_all` or mid-`flush`) can leave a partial
+/// JSON-RPC line on `writer`, and any remaining queued [`Frame`]s are dropped
+/// (releasing their [`Unwritten`] byte counts) without being written. Prefer
+/// cancelling via `shutdown` at frame boundaries or dropping all [`WriteQueue`]
+/// senders when clean frame delivery is required.
 pub async fn run_writer<W: AsyncWrite + Unpin>(
     mut lines: QueuedLines,
     mut writer: W,

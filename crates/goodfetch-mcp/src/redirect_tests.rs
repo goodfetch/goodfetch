@@ -1247,7 +1247,7 @@ fn supervised_continuation_honors_expiry_and_handshake_budget() {
             )
             .await;
 
-            let deadline = goodfetch_rpc_client::deadline::now() + Duration::from_millis(expiry_ms);
+            let start = goodfetch_rpc_client::deadline::now();
             let call = link
                 .start_supervised_call(
                     "page.goto",
@@ -1260,7 +1260,15 @@ fn supervised_continuation_honors_expiry_and_handshake_budget() {
                     },
                 )
                 .unwrap()
-                .with_expiry(ExpiryBudget::until(deadline));
+                .with_expiry(ExpiryBudget::from_clock_ms(
+                    move || {
+                        goodfetch_rpc_client::deadline::elapsed_millis(
+                            start,
+                            goodfetch_rpc_client::deadline::now(),
+                        )
+                    },
+                    expiry_ms,
+                ));
             let waiter = tasks.spawn(call.wait());
 
             let req = primary.expect_tool_request().await;

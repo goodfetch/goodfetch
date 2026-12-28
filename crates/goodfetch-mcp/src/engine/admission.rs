@@ -344,7 +344,9 @@ impl Admission {
     /// Withdraw a submission still in the inbox without waking the actor or
     /// sending `$/cancel`. Once the actor has picked it up, queue the request.
     pub(super) fn cancel(&self, id: i64, reply: CancelReply) {
-        let mut state = self.state.lock();
+        let Some(mut state) = self.state.lock_on_drop() else {
+            return;
+        };
         if let Some(pos) = state
             .inbox
             .iter()
@@ -366,7 +368,9 @@ impl Admission {
     /// Signals the actor to close and refuses further submissions.
     pub(super) fn close(&self) {
         let should_wake = {
-            let mut state = self.state.lock();
+            let Some(mut state) = self.state.lock_on_drop() else {
+                return;
+            };
             if state.closed {
                 false
             } else {

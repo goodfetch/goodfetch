@@ -237,7 +237,7 @@ One Client's credit-paced stream of an **Engine instance**'s events, ordered by 
 _Avoid_: listener (for the engine's side), feed, channel
 
 **Body handle**:
-The name, path and size of a page body stored as a file in its run's folder, which a local **Client** reads directly and a remote one reads through the **Engine**.
+The name, path, size and resolved **Encoding** of a page body stored as a file in its run's folder, which a local **Client** reads directly and a remote one reads through the **Engine**.
 _Avoid_: blob, attachment, body reference
 
 **Partitioned crawl**:

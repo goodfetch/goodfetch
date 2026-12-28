@@ -33,6 +33,8 @@ goodfetch-encoding.workspace = true
 futures-core.workspace = true
 # The sink of an Exposed Daemon's WebSocket messages (ADR 0049).
 futures-util.workspace = true
+# OS cryptographic entropy for planned Run ID ULIDs (ADR 0081).
+getrandom.workspace = true
 goodfetch-protocol.workspace = true
 # The `v1` signatures `verify_webhook` checks, HMAC-SHA256 (issue 1391).
 hmac.workspace = true

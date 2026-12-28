@@ -81,7 +81,7 @@ use goodfetch_engine::secrets::Purpose;
 use goodfetch_engine::secrets::secret_error;
 use goodfetch_engine::settings::{
     RunSettings, SessionSourcePolicy, SettingsError, Values, check_recipe_entry_in_product,
-    check_session_source_policy, setting, value_as,
+    check_session_source_policy, get_or_default, setting, value_as,
 };
 use goodfetch_engine::settings_error::{settings_error, settings_error_for_recipe};
 use goodfetch_engine::tasks::{TaskOwner, TaskStarter};
@@ -96,7 +96,10 @@ use goodfetch_protocol::connection::{CLOSED, CancelledBy, ClosedValue, WaitedFor
 use goodfetch_protocol::egress::{EGRESS_LOCAL_ADDRESSES, LocalAddressFailure};
 use goodfetch_protocol::governor::WorkKind;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
-use goodfetch_protocol::live_view::{LIVE_VIEW_CONTROL_TAKEN, LiveViewTier, SessionWindowFocused};
+use goodfetch_protocol::live_view::{
+    ENABLED as LIVE_VIEW_ENABLED, LIVE_VIEW_CONTROL_TAKEN, LiveViewTier, SessionWindowFocused,
+    TIER as LIVE_VIEW_TIER,
+};
 use goodfetch_protocol::page::access_mode::{IDENTIFIED_SIGNATURE_AGENT, IDENTIFIED_SIGNING_KEY};
 use goodfetch_protocol::page::borrow::RUN_BORROW;
 use goodfetch_protocol::page::proxy::PROXY_PROVIDER;
@@ -113,8 +116,9 @@ use goodfetch_protocol::run::{Lifecycle, RUN_ENDED, RUN_NOT_FOUND, RunDetails, R
 use goodfetch_protocol::setting_scopes;
 use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{
-    CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, RunOrigin, SESSION_SOURCE, SettingLimit,
-    SettingsLayer, TIMEOUT_ACTION, TIMEOUT_CLOSE, TIMEOUT_NAVIGATION, TIMEOUT_WAIT,
+    CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, RunOrigin, SESSION_SOURCE,
+    SETTING_INVALID, SettingInvalidDetails, SettingLimit, SettingsLayer, TIMEOUT_ACTION,
+    TIMEOUT_CLOSE, TIMEOUT_NAVIGATION, TIMEOUT_WAIT,
 };
 use goodfetch_protocol::tls::{
     CERTIFICATE_EXCEPTION_UNSUPPORTED, CertificateExceptionUnsupportedDetails,
@@ -585,11 +589,13 @@ impl SessionLiveViewControl {
                 new_holds.push((page_id, page.hold(PageHold::Person)));
             }
         }
+        let mut inserted = Vec::new();
         let mut dropped = Vec::new();
         {
             let mut guard = self.holds.lock();
             if self.holder.borrow().is_some() {
                 for (page_id, hold) in new_holds {
+                    inserted.push(page_id.clone());
                     if let Some(prev) = guard.insert(page_id, hold) {
                         dropped.push(prev);
                     }
@@ -599,6 +605,11 @@ impl SessionLiveViewControl {
             }
         }
         drop(dropped);
+        for page_id in inserted {
+            if pages.get(&page_id).is_none() {
+                self.page_closed(&page_id);
+            }
+        }
     }
 
     /// Acquires `PageHold::Person` for a newly opened page when a person
@@ -4601,21 +4612,71 @@ impl Sessions {
         context: &CallContext,
     ) -> Result<SessionWindowFocused, CallError> {
         let open = self.session(session_id, context).await?;
-        let settings = SessionSettings::new(
-            &open.settings,
-            open.run.identity.settings().map(RunSettings::resolved),
-        );
-        let headless: bool = value_as(&BROWSER_HEADLESS, settings.scoped(&BROWSER_HEADLESS).0);
-        if headless {
+        open.life.call().await?;
+        let machine = open.run.engine.settings().snapshot().await;
+        let resolved = machine.resolved().map_err(|error| {
+            CallError::new(
+                &SETTING_INVALID,
+                format!("Live view settings cannot be resolved: {error}"),
+                &SettingInvalidDetails {
+                    key: LIVE_VIEW_ENABLED.name.to_owned(),
+                    layer: None,
+                    reason: error.to_string(),
+                    limit: None,
+                    fix: Some(
+                        "fix the invalid machine configuration or Operator policy file and retry"
+                            .to_owned(),
+                    ),
+                },
+            )
+        })?;
+        let live_view_enabled: bool = get_or_default(Some(resolved), &LIVE_VIEW_ENABLED);
+        if !live_view_enabled {
+            let layer = resolved
+                .effective(&LIVE_VIEW_ENABLED)
+                .map_or(SettingsLayer::Default, |effective| effective.layer);
+            return Err(CallError::new(
+                &CAPABILITY_UNAVAILABLE,
+                "Live view is disabled (`live_view.enabled = false`), so `session focus-window` is unavailable",
+                &CapabilityUnavailableDetails {
+                    key: LIVE_VIEW_ENABLED.name.to_owned(),
+                    layer,
+                    kind: "live_view".to_owned(),
+                    fix: "set `live_view.enabled = true`".to_owned(),
+                },
+            ));
+        }
+        let live_view_tier: &str = get_or_default(Some(resolved), &LIVE_VIEW_TIER);
+        if live_view_tier == "screencast" {
+            let layer = resolved
+                .effective(&LIVE_VIEW_TIER)
+                .map_or(SettingsLayer::Default, |effective| effective.layer);
+            return Err(CallError::new(
+                &CAPABILITY_UNAVAILABLE,
+                "Live view tier is set to `screencast` (`live_view.tier = \"screencast\"`), which disables the `window` tier",
+                &CapabilityUnavailableDetails {
+                    key: LIVE_VIEW_TIER.name.to_owned(),
+                    layer,
+                    kind: "live_view".to_owned(),
+                    fix: "set `live_view.tier = \"auto\"` to allow the `window` tier".to_owned(),
+                },
+            ));
+        }
+        if !session_pages::is_visible_headful(
+            open.borrowed_source.is_some(),
+            open.window,
+            cfg!(target_os = "linux"),
+            open.run.engine.host_has_display(),
+        ) {
             return Err(CallError::protocol(
                 ProtocolFailure::InvalidParams,
                 format!(
-                    "Session `{}` runs in a headless browser; `session focus-window` brings a headful desktop browser window to the front",
+                    "Session `{}` has no visible headful desktop browser window; `session focus-window` brings a headful desktop browser window to the front",
                     session_id.0
                 ),
             ));
         }
-        let Some((page_id, page)) = open.pages.all().into_iter().last() else {
+        let Some((page_id, page)) = open.pages.newest() else {
             return Err(CallError::protocol(
                 ProtocolFailure::InvalidParams,
                 format!(

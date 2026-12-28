@@ -532,6 +532,13 @@ async fn drive_control_watch<F, Fut>(
     Fut: std::future::Future<Output = ()>,
 {
     tokio::pin!(cancelled);
+    if rx.borrow_and_update().is_some() {
+        tokio::select! {
+            biased;
+            () = &mut cancelled => return,
+            () = apply(true) => {}
+        }
+    }
     loop {
         tokio::select! {
             () = &mut cancelled => return,
@@ -550,8 +557,13 @@ async fn drive_control_watch<F, Fut>(
 /// (`held == false`) to every frame of this page without polling (ADR 0048).
 async fn apply_control_change(shared: &Shared, held: bool) {
     if held {
-        let before = snapshot_consent_state(&shared.driver).await;
-        *shared.control_snapshot.lock().await = before;
+        if shared.control_snapshot.lock().await.is_none() {
+            let before = snapshot_consent_state(&shared.driver).await;
+            let mut guard = shared.control_snapshot.lock().await;
+            if guard.is_none() && shared.control_holder.borrow().is_some() {
+                *guard = before;
+            }
+        }
     } else {
         *shared.control_snapshot.lock().await = None;
     }
@@ -957,6 +969,16 @@ async fn begin(shared: &Shared, session: &TargetSession, frame: &str, loader: &s
         return;
     }
     let control_held = shared.control_holder.borrow().is_some();
+    if control_held
+        && shared.driver.is_main_frame(session, frame)
+        && shared.control_snapshot.lock().await.is_none()
+    {
+        let before = snapshot_consent_state(&shared.driver).await;
+        let mut guard = shared.control_snapshot.lock().await;
+        if guard.is_none() && shared.control_holder.borrow().is_some() {
+            *guard = before;
+        }
+    }
     let options = json!({
         "binding": BINDING,
         "answering": shared.answering,

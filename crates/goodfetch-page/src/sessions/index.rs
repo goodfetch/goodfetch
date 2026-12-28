@@ -238,8 +238,8 @@ impl Index {
     /// no longer names it. Answers it, when it was held.
     pub(super) fn remove_page(&self, page: &PageId) -> Option<OpenPage> {
         let holder = self.holder(page)?;
-        holder.live_view_control.page_closed(page);
         let removed = holder.pages.remove(page);
+        holder.live_view_control.page_closed(page);
         self.entries().pages.remove(page);
         if let Some(held) = &removed {
             self.watched.page_closed(&held.session, page);
@@ -277,6 +277,8 @@ pub(super) struct HeldPages {
 #[derive(Default)]
 struct Held {
     pages: BTreeMap<PageId, OpenPage>,
+    /// Open page IDs in insertion order (oldest first, newest last).
+    order: Vec<PageId>,
     /// Set once the Session ended: it takes in no page after.
     ended: bool,
 }
@@ -332,13 +334,24 @@ impl HeldPages {
             drop(opened);
             return false;
         }
-        held.pages.insert(page, opened);
+        if held.pages.insert(page.clone(), opened).is_none() {
+            held.order.push(page);
+        }
         true
     }
 
     /// The page `page`.
     pub(super) fn get(&self, page: &PageId) -> Option<OpenPage> {
         self.held().pages.get(page).cloned()
+    }
+
+    /// The most recently opened page still held, in insertion order.
+    pub(super) fn newest(&self) -> Option<(PageId, OpenPage)> {
+        let held = self.held();
+        held.order
+            .iter()
+            .rev()
+            .find_map(|id| held.pages.get(id).map(|page| (id.clone(), page.clone())))
     }
 
     /// Every page, by ID.
@@ -374,7 +387,12 @@ impl HeldPages {
                 drop(renamed);
                 return false;
             };
-            held.pages.insert(next, renamed);
+            held.pages.insert(next.clone(), renamed);
+            if let Some(slot) = held.order.iter_mut().find(|id| *id == page) {
+                *slot = next;
+            } else {
+                held.order.push(next);
+            }
             earlier
         };
         // Dropped outside the lock, as a page that goes is.
@@ -384,7 +402,9 @@ impl HeldPages {
 
     /// The page `page` goes.
     fn remove(&self, page: &PageId) -> Option<OpenPage> {
-        self.held().pages.remove(page)
+        let mut held = self.held();
+        held.order.retain(|id| id != page);
+        held.pages.remove(page)
     }
 
     /// The Session ends: it takes in no page after, and every page it held
@@ -393,6 +413,7 @@ impl HeldPages {
         let pages = {
             let mut held = self.held();
             held.ended = true;
+            held.order.clear();
             std::mem::take(&mut held.pages)
         };
         // Dropped outside the lock: a page's admission and its place in its

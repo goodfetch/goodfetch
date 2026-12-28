@@ -4759,3 +4759,36 @@ fn control_watch_serializes_rapid_take_then_release_ending_unheld() {
         assert_eq!(guard.snapshot, None);
     });
 }
+
+/// When a new tab opens while a person already holds Live view control,
+/// `drive_control_watch` immediately runs `apply(true)` for the already-held
+/// state rather than waiting for a subsequent `rx.changed()` notification.
+#[test]
+fn drive_control_watch_applies_initial_held_state_immediately() {
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
+
+    runtime().block_on(async {
+        let (_tx, rx) = watch::channel::<Option<String>>(Some("alice".to_owned()));
+        let cancel = CancellationToken::new();
+        let applied = Arc::new(crate::sync::Mutex::new(Vec::new()));
+        let done = Arc::new(Notify::new());
+
+        let watcher = super::drive_control_watch(rx, cancel.cancelled(), |held| {
+            let applied = Arc::clone(&applied);
+            let done = Arc::clone(&done);
+            async move {
+                applied.lock().push(held);
+                done.notify_one();
+            }
+        });
+
+        let driver = async {
+            done.notified().await;
+            cancel.cancel();
+        };
+
+        tokio::join!(watcher, driver);
+        assert_eq!(*applied.lock(), vec![true]);
+    });
+}

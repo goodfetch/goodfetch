@@ -8,13 +8,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use data_encoding::BASE64;
+use futures_util::stream::{FuturesUnordered, StreamExt as _};
 use goodfetch_protocol::catalog::ProtocolVersion;
 use goodfetch_protocol::group::{
     BackupAuditHead, BackupAuthority, GROUP_BACKUP_ANNOUNCED, GROUP_BACKUP_DESTINATION,
-    GROUP_BACKUP_INTERVAL, GROUP_BACKUP_VERSION, GROUP_MEMBER_RE_REPORT, GroupBackupDocument,
-    GroupBackupTaken, LeadEpoch, NOT_IN_A_GROUP, PEER_PROTOCOL_VERSION, PeerBackupAnnouncedParams,
-    PeerBackupAnnouncedResult, PeerLeadInfoParams, PeerLeadInfoResult, PeerMemberReReportParams,
-    PeerMemberReReportResult, SavedIdentityWritebackReport,
+    GROUP_BACKUP_INTERVAL, GROUP_BACKUP_VERSION, GROUP_MEMBER_RE_REPORT, GROUP_PROMOTION_NOTIFY,
+    GroupBackupDocument, GroupBackupTaken, LEAD_EPOCH_STALE, LeadEpoch, NOT_IN_A_GROUP,
+    PEER_PROTOCOL_VERSION, PeerBackupAnnouncedParams, PeerBackupAnnouncedResult,
+    PeerLeadInfoParams, PeerLeadInfoResult, PeerMemberReReportParams, PeerMemberReReportResult,
+    PeerPromotionNotifyParams, PeerPromotionNotifyResult, SavedIdentityWritebackReport,
 };
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use rustls::pki_types::CertificateDer;
@@ -25,11 +27,11 @@ use crate::group::backup::{
     resolve_shared_kek, serialize_backup, wrap_ca_key, write_backup_location,
 };
 use crate::group::errors::{group_re_reporting, internal, store_failed};
+use crate::group::leadership::ExchangeOutcome;
 use crate::group::{failure_line, result_line, store};
 use crate::settings::get_or_default;
 use crate::sync::Mutex;
 use crate::tasks::TaskOwner;
-pub(super) use recovery::notify_promotion_until_reconciled;
 
 /// Tracks Group members that must re-report to a promoted Lead Daemon before
 /// any Usage ledger Slice may be granted (ADR 0055).
@@ -515,6 +517,287 @@ impl Peering {
             lead_name: kept.lead_name,
             lead_address: kept.lead_address,
         })
+    }
+
+    /// Sends one concurrent wave of `group.promotion.notify` probes to pending
+    /// targets (excluding `skip_member`), applying uniform reply handling.
+    pub(super) async fn notify_promotion_peers_once(self: &Arc<Self>, skip_member: Option<&str>) {
+        let mut backoffs = BTreeMap::new();
+        let _ = run_promotion_notify_wave(self, None, skip_member, &mut backoffs, false).await;
+    }
+}
+
+struct PromotionNotifyReply {
+    member: store::Member,
+    sent_epoch: LeadEpoch,
+    result: Result<PeerPromotionNotifyResult, CallError>,
+}
+
+const MAX_PROMOTION_NOTIFY_BACKOFF_SHIFT: u32 = 7;
+
+fn record_promotion_notify_backoff(
+    peering: &Peering,
+    backoffs: &mut BTreeMap<String, (u32, tokio::time::Instant)>,
+    member_name: String,
+) -> (u32, Duration) {
+    let attempts = backoffs
+        .get(&member_name)
+        .map_or(1, |(prev, _)| prev.saturating_add(1));
+    let shift = attempts
+        .saturating_sub(1)
+        .min(MAX_PROMOTION_NOTIFY_BACKOFF_SHIFT);
+    let delay = peering
+        .waits()
+        .peer_control_retry
+        .saturating_mul(1_u32 << shift);
+    backoffs.insert(member_name, (attempts, peering.clock.now() + delay));
+    (attempts, delay)
+}
+
+fn pending_promotion_notify_targets(peering: &Peering) -> BTreeSet<String> {
+    let mut target_names = BTreeSet::new();
+    for name in peering
+        .control_protection
+        .lock()
+        .recovery_state()
+        .pending_members()
+    {
+        target_names.insert(name);
+    }
+    for name in peering.re_reporting.pending_members() {
+        target_names.insert(name);
+    }
+    if peering.needs_previous_majority() {
+        for name in peering.unconfirmed_peers() {
+            target_names.insert(name);
+        }
+    }
+    target_names.remove(&peering.name);
+    target_names
+}
+
+/// Processes one `group.promotion.notify` probe reply, returning `true` if
+/// this Lead Daemon was fenced and must stop notifying.
+async fn handle_promotion_notify_reply(
+    peering: &Peering,
+    reply: PromotionNotifyReply,
+    backoffs: &mut BTreeMap<String, (u32, tokio::time::Instant)>,
+) -> bool {
+    match reply.result {
+        Ok(answered) => {
+            if answered.lead_epoch > reply.sent_epoch {
+                let _ = peering.admit_epoch(answered.lead_epoch).await;
+            }
+            match peering.record_peer_exchange(&reply.member.name, answered.lead_epoch) {
+                ExchangeOutcome::Fenced(higher) => {
+                    peering
+                        .transition_fenced_lead_to_member(
+                            &reply.member.name,
+                            &reply.member.peer_address,
+                            higher,
+                        )
+                        .await;
+                    return true;
+                }
+                ExchangeOutcome::Confirmed
+                | ExchangeOutcome::Pending
+                | ExchangeOutcome::Unchanged => {
+                    peering.persist_promotion_recovery().await;
+                }
+            }
+            let _ = record_promotion_notify_backoff(peering, backoffs, reply.member.name);
+        }
+        Err(error) if error.code() == LEAD_EPOCH_STALE.name => {
+            let higher = error
+                .details()
+                .and_then(|details| details.get("highest_lead_epoch"))
+                .and_then(serde_json::Value::as_u64)
+                .filter(|&epoch| epoch > reply.sent_epoch.get())
+                .map_or_else(
+                    || LeadEpoch::new(reply.sent_epoch.get().saturating_add(1)),
+                    LeadEpoch::new,
+                );
+            let _ = peering.admit_epoch(higher).await;
+            let _ = peering.record_peer_exchange(&reply.member.name, higher);
+            peering
+                .transition_fenced_lead_to_member(
+                    &reply.member.name,
+                    &reply.member.peer_address,
+                    higher,
+                )
+                .await;
+            return true;
+        }
+        Err(error) => {
+            let (attempts, delay) =
+                record_promotion_notify_backoff(peering, backoffs, reply.member.name.clone());
+            tracing::debug!(
+                peer = %reply.member.name,
+                %error,
+                attempts,
+                retry_in_ms = delay.as_millis(),
+                "promotion notify to pending Group member failed; will retry"
+            );
+        }
+    }
+    false
+}
+
+enum WaveResult {
+    /// No further notification needed (reconciled, demoted, fenced, or stopped).
+    Done,
+    /// Reload members after retry delay.
+    RetryMembers,
+    /// All pending peers are currently in backoff until `next_retry`.
+    WaitUntil(Option<tokio::time::Instant>),
+    /// Completed one wave of probes; continue loop.
+    Continue,
+}
+
+async fn run_promotion_notify_wave(
+    peering: &Arc<Peering>,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+    skip_member: Option<&str>,
+    backoffs: &mut BTreeMap<String, (u32, tokio::time::Instant)>,
+    apply_backoff_filter: bool,
+) -> WaveResult {
+    if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+        || !peering.has_pending_promotion_recovery()
+    {
+        return WaveResult::Done;
+    }
+    let Ok(status) = peering.leadership.lock().status() else {
+        return WaveResult::Done;
+    };
+    let Ok(Some((kept, _))) = store::identity(&peering.store).await else {
+        return WaveResult::Done;
+    };
+    if !kept.is_lead() {
+        return WaveResult::Done;
+    }
+    let Ok(members) = store::members(&peering.store).await else {
+        return WaveResult::RetryMembers;
+    };
+    let mut target_names = pending_promotion_notify_targets(peering);
+    if let Some(skip) = skip_member {
+        target_names.remove(skip);
+    }
+    backoffs.retain(|name, _| target_names.contains(name));
+    if target_names.is_empty() {
+        return WaveResult::Done;
+    }
+
+    let backup_id = peering
+        .promotion_recovery
+        .lock()
+        .as_ref()
+        .map(|rec| rec.backup_id.clone())
+        .unwrap_or_default();
+    let now = peering.clock.now();
+    let mut next_retry: Option<tokio::time::Instant> = None;
+    let mut probes = FuturesUnordered::new();
+    for member in members {
+        if !target_names.contains(&member.name) {
+            continue;
+        }
+        if apply_backoff_filter
+            && let Some(&(_, retry_after)) = backoffs.get(&member.name)
+            && retry_after > now
+        {
+            next_retry = Some(next_retry.map_or(retry_after, |cur| cur.min(retry_after)));
+            continue;
+        }
+        let params = PeerPromotionNotifyParams {
+            protocol_version: PEER_PROTOCOL_VERSION,
+            product: peering.identity.product,
+            product_version: peering.identity.product_version.clone(),
+            lead_epoch: status.lead_epoch,
+            new_lead_name: kept.name.clone(),
+            new_lead_address: kept.peer_address.clone(),
+            backup_id: backup_id.clone(),
+        };
+        let p = Arc::clone(peering);
+        let k = kept.clone();
+        probes.push(async move {
+            let result = p
+                .ask_peer::<PeerPromotionNotifyResult>(
+                    &k,
+                    &member.name,
+                    &member.peer_address,
+                    GROUP_PROMOTION_NOTIFY,
+                    &params,
+                )
+                .await;
+            PromotionNotifyReply {
+                member,
+                sent_epoch: status.lead_epoch,
+                result,
+            }
+        });
+    }
+    if probes.is_empty() {
+        return WaveResult::WaitUntil(next_retry);
+    }
+    loop {
+        let next = match cancel {
+            Some(token) => tokio::select! {
+                () = token.cancelled() => return WaveResult::Done,
+                next = probes.next() => next,
+            },
+            None => probes.next().await,
+        };
+        let Some(reply) = next else {
+            return WaveResult::Continue;
+        };
+        if handle_promotion_notify_reply(peering, reply, backoffs).await
+            || !peering.has_pending_promotion_recovery()
+        {
+            return WaveResult::Done;
+        }
+    }
+}
+
+/// Runs on a promoted Lead Daemon until every post-promotion recovery gate is
+/// satisfied, this Daemon is no longer Lead Daemon or is fenced, or `owner`
+/// stops: retries `group.promotion.notify` with exponential backoff (ADR 0055).
+///
+/// # Cancel safety
+///
+/// Dropping the future stops further notification attempts; persisted progress
+/// stays durable.
+pub(super) async fn notify_promotion_until_reconciled(
+    peering: Arc<Peering>,
+    owner: TaskOwner,
+    defer_initial_notify: bool,
+) {
+    if defer_initial_notify {
+        tokio::select! {
+            () = owner.token().cancelled() => return,
+            () = peering.clock.sleep(peering.waits().peer_control_retry) => {}
+        }
+    }
+    let mut backoffs: BTreeMap<String, (u32, tokio::time::Instant)> = BTreeMap::new();
+    loop {
+        match run_promotion_notify_wave(&peering, Some(owner.token()), None, &mut backoffs, true)
+            .await
+        {
+            WaveResult::Done => return,
+            WaveResult::Continue => {}
+            WaveResult::RetryMembers => tokio::select! {
+                () = owner.token().cancelled() => return,
+                () = peering.clock.sleep(peering.waits().peer_control_retry) => {}
+            },
+            WaveResult::WaitUntil(next_retry) => {
+                let until = next_retry
+                    .unwrap_or_else(|| peering.clock.now() + peering.waits().peer_control_retry);
+                let notified = peering.control_protection_notify.notified();
+                tokio::select! {
+                    () = owner.token().cancelled() => return,
+                    () = peering.clock.sleep_until(until) => {}
+                    () = notified => {}
+                }
+            }
+        }
     }
 }
 

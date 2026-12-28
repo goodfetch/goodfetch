@@ -2648,6 +2648,7 @@ fn partitioned_worker_auto_recovers_via_retried_promotion_notify_and_re_report_r
         notify_owner.spawn(super::super::backup::notify_promotion_until_reconciled(
             Arc::clone(&promoted.peering),
             notify_owner.part("loop"),
+            false,
         ));
 
         // Phase 1: `proxy_to_b` is closed -> `notify_promotion_until_reconciled`
@@ -3630,8 +3631,12 @@ fn double_promotion_from_epoch1_backup_preserves_epoch2_revocation_and_rejects_p
 /// version even when `(epoch 1, v3)` arrived first before being superseded.
 ///
 /// Covers: `story:3-113`
-#[test]
-fn five_member_multi_promotion_preserves_epoch2_revocation_regardless_of_re_report_order() {
+#[rstest]
+#[case(false)]
+#[case(true)]
+fn five_member_multi_promotion_preserves_epoch2_revocation_regardless_of_re_report_order(
+    #[case] lead_arrives_first: bool,
+) {
     real_time_runtime().block_on(async {
         let clock = clock_at(now());
         let mut authority = GroupAuthority::create(now()).unwrap();
@@ -3660,144 +3665,142 @@ fn five_member_multi_promotion_preserves_epoch2_revocation_regardless_of_re_repo
             }]
         };
 
-        for lead_arrives_first in [false, true] {
-            let promoted = start_promoted_node_at_epoch(
-                &authority,
-                revocations.clone(),
-                "d",
+        let promoted = start_promoted_node_at_epoch(
+            &authority,
+            revocations.clone(),
+            "d",
+            "lead",
+            LeadEpoch::new(3),
+            LeadEpoch::new(1),
+            members_5(),
+            backup_b1(),
+            Vec::new(),
+            clock,
+        )
+        .await;
+        promoted.peering.confirm_by_operator().unwrap();
+
+        let b_kept = signed_peer_identity(
+            &authority,
+            revocations.clone(),
+            "b",
+            "d",
+            &promoted.kept.peer_address,
+        );
+        let lead_kept = signed_peer_identity(
+            &authority,
+            revocations.clone(),
+            "lead",
+            "d",
+            &promoted.kept.peer_address,
+        );
+
+        let report_b = (
+            &b_kept,
+            re_report_params_with_epochs(
+                "b",
+                LeadEpoch::new(3),
+                vec![(
+                    LeadEpoch::new(2),
+                    ControlStateSnapshot {
+                        store: STORE_NAMED_TOKENS.to_owned(),
+                        version: 2,
+                        content: Some(v2_revoked.to_owned()),
+                    },
+                )],
+                false,
+            ),
+        );
+        let report_lead = (
+            &lead_kept,
+            re_report_params_with_epochs(
                 "lead",
                 LeadEpoch::new(3),
-                LeadEpoch::new(1),
-                members_5(),
-                backup_b1(),
-                Vec::new(),
-                clock,
-            )
-            .await;
-            promoted.peering.confirm_by_operator().unwrap();
+                vec![(
+                    LeadEpoch::new(1),
+                    ControlStateSnapshot {
+                        store: STORE_NAMED_TOKENS.to_owned(),
+                        version: 3,
+                        content: Some(v3_unconfirmed.to_owned()),
+                    },
+                )],
+                false,
+            ),
+        );
+        let order = if lead_arrives_first {
+            [report_lead, report_b]
+        } else {
+            [report_b, report_lead]
+        };
 
-            let b_kept = signed_peer_identity(
-                &authority,
-                revocations.clone(),
-                "b",
-                "d",
-                &promoted.kept.peer_address,
-            );
-            let lead_kept = signed_peer_identity(
-                &authority,
-                revocations.clone(),
-                "lead",
-                "d",
-                &promoted.kept.peer_address,
-            );
+        // First peer reaches 2/5 -> still recovering.
+        let _: PeerMemberReReportResult = ask_peer(
+            order[0].0,
+            "d",
+            &promoted.kept.peer_address,
+            clock,
+            Duration::from_secs(5),
+            GROUP_MEMBER_RE_REPORT,
+            &order[0].1,
+        )
+        .await
+        .unwrap();
+        assert!(!promoted.peering.control_protection.lock().is_reconciled());
 
-            let report_b = (
-                &b_kept,
-                re_report_params_with_epochs(
-                    "b",
-                    LeadEpoch::new(3),
-                    vec![(
-                        LeadEpoch::new(2),
-                        ControlStateSnapshot {
-                            store: STORE_NAMED_TOKENS.to_owned(),
-                            version: 2,
-                            content: Some(v2_revoked.to_owned()),
-                        },
-                    )],
-                    false,
-                ),
-            );
-            let report_lead = (
-                &lead_kept,
-                re_report_params_with_epochs(
-                    "lead",
-                    LeadEpoch::new(3),
-                    vec![(
-                        LeadEpoch::new(1),
-                        ControlStateSnapshot {
-                            store: STORE_NAMED_TOKENS.to_owned(),
-                            version: 3,
-                            content: Some(v3_unconfirmed.to_owned()),
-                        },
-                    )],
-                    false,
-                ),
-            );
-            let order = if lead_arrives_first {
-                [report_lead, report_b]
-            } else {
-                [report_b, report_lead]
-            };
-
-            // First peer reaches 2/5 -> still recovering.
-            let _: PeerMemberReReportResult = ask_peer(
-                order[0].0,
-                "d",
-                &promoted.kept.peer_address,
-                clock,
-                Duration::from_secs(5),
-                GROUP_MEMBER_RE_REPORT,
-                &order[0].1,
-            )
-            .await
-            .unwrap();
-            assert!(!promoted.peering.control_protection.lock().is_reconciled());
-
-            // Second peer reaches 3/5 -> reconciles!
-            let _: PeerMemberReReportResult = ask_peer(
-                order[1].0,
-                "d",
-                &promoted.kept.peer_address,
-                clock,
-                Duration::from_secs(5),
-                GROUP_MEMBER_RE_REPORT,
-                &order[1].1,
-            )
-            .await
-            .unwrap();
+        // Second peer reaches 3/5 -> reconciles!
+        let _: PeerMemberReReportResult = ask_peer(
+            order[1].0,
+            "d",
+            &promoted.kept.peer_address,
+            clock,
+            Duration::from_secs(5),
+            GROUP_MEMBER_RE_REPORT,
+            &order[1].1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            promoted.peering.require_protected_action_allowed().unwrap(),
+            LeadEpoch::new(3)
+        );
+        {
+            let state = promoted.peering.control_state.lock().await;
+            let entry = state.get(STORE_NAMED_TOKENS).unwrap();
             assert_eq!(
-                promoted.peering.require_protected_action_allowed().unwrap(),
-                LeadEpoch::new(3)
-            );
-            {
-                let state = promoted.peering.control_state.lock().await;
-                let entry = state.get(STORE_NAMED_TOKENS).unwrap();
-                assert_eq!(
-                    entry.lead_epoch,
-                    LeadEpoch::new(3),
-                    "lead_arrives_first={lead_arrives_first}"
-                );
-                assert_eq!(
-                    entry.version, 2,
-                    "lead_arrives_first={lead_arrives_first}"
-                );
-                assert_eq!(
-                    entry.content.as_deref(),
-                    Some(v2_revoked),
-                    "confirmed epoch-2 revocation must win (lead_arrives_first={lead_arrives_first})"
-                );
-            }
-            assert_eq!(
-                promoted
-                    .peering
-                    .control_protection
-                    .lock()
-                    .acked_count(STORE_NAMED_TOKENS, 3),
-                0,
-                "no phantom v3 durable version may remain after reconciling at v2 (lead_arrives_first={lead_arrives_first})"
+                entry.lead_epoch,
+                LeadEpoch::new(3),
+                "lead_arrives_first={lead_arrives_first}"
             );
             assert_eq!(
-                promoted
-                    .peering
-                    .control_protection
-                    .lock()
-                    .acked_count(STORE_NAMED_TOKENS, 2),
-                1,
-                "only local reconciled v2 may be credited before epoch-3 push acks"
+                entry.version, 2,
+                "lead_arrives_first={lead_arrives_first}"
             );
-
-            promoted.owner.stop().await;
+            assert_eq!(
+                entry.content.as_deref(),
+                Some(v2_revoked),
+                "confirmed epoch-2 revocation must win (lead_arrives_first={lead_arrives_first})"
+            );
         }
+        assert_eq!(
+            promoted
+                .peering
+                .control_protection
+                .lock()
+                .acked_count(STORE_NAMED_TOKENS, 3),
+            0,
+            "no phantom v3 durable version may remain after reconciling at v2 (lead_arrives_first={lead_arrives_first})"
+        );
+        assert_eq!(
+            promoted
+                .peering
+                .control_protection
+                .lock()
+                .acked_count(STORE_NAMED_TOKENS, 2),
+            1,
+            "only local reconciled v2 may be credited before epoch-3 push acks"
+        );
+
+        promoted.owner.stop().await;
     });
 }
 
@@ -4175,15 +4178,16 @@ fn concurrent_persist_promotion_recovery_never_resurrects_cleared_row() {
                 "worker-a",
                 &promoted.kept.peer_address,
             );
-            let mut tasks = Vec::new();
+            let mut tasks = tokio::task::JoinSet::new();
             for _ in 0..8 {
                 let p = Arc::clone(&promoted.peering);
-                tasks.push(tokio::spawn(async move {
+                tasks.spawn(async move {
                     p.persist_promotion_recovery().await;
-                }));
+                });
             }
             let addr = promoted.kept.peer_address.clone();
-            let re_report_task = tokio::spawn(async move {
+            let mut re_report_tasks = tokio::task::JoinSet::new();
+            re_report_tasks.spawn(async move {
                 ask_peer::<PeerMemberReReportResult>(
                     &worker_b_kept,
                     "worker-a",
@@ -4205,10 +4209,10 @@ fn concurrent_persist_promotion_recovery_never_resurrects_cleared_row() {
                 .await
                 .unwrap()
             });
-            for task in tasks {
-                task.await.unwrap();
+            while let Some(res) = tasks.join_next().await {
+                res.unwrap();
             }
-            let rep = re_report_task.await.unwrap();
+            let rep = re_report_tasks.join_next().await.unwrap().unwrap();
             assert!(rep.re_reporting_complete);
             assert!(
                 store::load_promotion_recovery(&promoted.store)
@@ -4242,12 +4246,12 @@ fn concurrent_persist_promotion_recovery_never_resurrects_cleared_row() {
             "worker-b",
             "127.0.0.1:9",
         );
-        let mut persist_tasks = Vec::new();
+        let mut persist_tasks = tokio::task::JoinSet::new();
         for _ in 0..8 {
             let p = Arc::clone(&promoted_demote.peering);
-            persist_tasks.push(tokio::spawn(async move {
+            persist_tasks.spawn(async move {
                 p.persist_promotion_recovery().await;
-            }));
+            });
         }
         let notify_reply: PeerPromotionNotifyResult = ask_peer(
             &worker_b_kept,
@@ -4269,8 +4273,8 @@ fn concurrent_persist_promotion_recovery_never_resurrects_cleared_row() {
         .await
         .unwrap();
         assert!(notify_reply.accepted);
-        for task in persist_tasks {
-            task.await.unwrap();
+        while let Some(res) = persist_tasks.join_next().await {
+            res.unwrap();
         }
         assert!(
             store::load_promotion_recovery(&promoted_demote.store)
@@ -4322,5 +4326,1493 @@ fn concurrent_persist_promotion_recovery_never_resurrects_cleared_row() {
             "fenced promoted lead must not clear promotion_recovery row"
         );
         promoted_fenced.owner.stop().await;
+    });
+}
+
+/// Regression for R5 B1 + N2:
+/// - `handle_member_re_report` pre-validates `control_state_snapshots` before
+///   mutating leadership, control protection, re-reporting, Run index, Audit,
+///   or SQLite `promotion_recovery` (N2).
+/// - Completing control-state recovery commits `replicated_stores.lead_epoch`
+///   and `promotion_recovery` in one atomic SQLite transaction before mutating
+///   memory or lifting push gates, surviving crashes cleanly and remaining
+///   retryable when SQLite fails (B1).
+///
+/// Covers: `story:3-113`
+#[test]
+fn re_report_prevalidates_before_mutating_and_commits_recovery_atomically_before_pushes() {
+    use goodfetch_protocol::audit::Actor;
+    use goodfetch_protocol::group::PeerAuditEntry;
+    use goodfetch_protocol::run::{Lifecycle, Presence, RunId, RunIndexRow, RunKind, Tags};
+
+    use crate::audit::AuditLog;
+    use crate::group::protection::RecoveryState;
+    use crate::run_index::RunIndex;
+
+    real_time_runtime().block_on(async {
+        let clock = clock_at(now());
+        let mut authority = GroupAuthority::create(now()).unwrap();
+        let revocations = authority.revocation_list(&[], now()).unwrap().list;
+        let v1 = "version = \"0.1\"\n\n[settings.timeout]\nnavigation = 11000\n";
+        let v2 = "version = \"0.1\"\n\n[settings.timeout]\nnavigation = 22000\n";
+
+        // --- Part 1 (N2): pre-validation rejects bad snapshots with zero mutations ---
+        {
+            let env = TestEnv::new();
+            let id = identity();
+            let home = Home::new(env.home().to_path_buf());
+            let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+            let settings = Settings::new(
+                SettingsFiles::of(&home, &id.product_version),
+                Product::Collie,
+                owner.part("settings"),
+            );
+            settings.set_group_member(Some("worker-a".to_owned()));
+            let audit = AuditLog::of(&home, None, Arc::clone(&owner));
+            let run_index = RunIndex::of(
+                home.per_major(&id.product_version).join("run-index.sqlite"),
+                &id.product_version,
+                None,
+                Arc::clone(&owner),
+            );
+            let store = UserStore::open(
+                home.per_major(&id.product_version).join(STORE.file()),
+                &STORE,
+                None,
+                Arc::clone(&owner),
+            );
+            let listener = listen_peer("127.0.0.1:0").await.unwrap();
+            let address = listener.local_address().unwrap().to_string();
+
+            let key = GroupMemberKey::generate().unwrap();
+            let signed = authority
+                .sign(&name("worker-a"), &key.public_key(), now())
+                .unwrap();
+            let initial_kept = KeptIdentity {
+                name: "worker-a".to_owned(),
+                key: key.kept(),
+                certificate: signed.certificate,
+                authority: authority.certificate().clone(),
+                revocations: revocations.clone(),
+                peer_address: address.clone(),
+                lead_address: "127.0.0.1:1".to_owned(),
+                lead_name: "lead".to_owned(),
+                certificate_expires_at: now() + CERTIFICATE_LIFETIME,
+                renew_at: now() + CERTIFICATE_LIFETIME,
+            };
+            assert!(
+                store::joined(&store, initial_kept, LeadEpoch::new(1))
+                    .await
+                    .unwrap()
+            );
+            let promoted_kept = store::restore_from_promotion(
+                &store,
+                PromotionRestore {
+                    authority: authority.kept(),
+                    new_epoch: LeadEpoch::new(2),
+                    backup_epoch: LeadEpoch::new(1),
+                    backup_id: "preval-backup-1".to_owned(),
+                    previous_lead_name: "lead".to_owned(),
+                    revocations: revocations.clone(),
+                    members: vec![
+                        StoredMember {
+                            name: "lead".to_owned(),
+                            peer_address: "127.0.0.1:1".to_owned(),
+                            joined_at: now(),
+                        },
+                        StoredMember {
+                            name: "worker-a".to_owned(),
+                            peer_address: address.clone(),
+                            joined_at: now(),
+                        },
+                        StoredMember {
+                            name: "worker-b".to_owned(),
+                            peer_address: "127.0.0.1:3".to_owned(),
+                            joined_at: now(),
+                        },
+                    ],
+                    certificates: Vec::new(),
+                    replicated_stores: vec![StoredReplicatedStore {
+                        store: STORE_OPERATOR_POLICY.to_owned(),
+                        version: 1,
+                        content: Some(v1.to_owned()),
+                    }],
+                    pending_erasures: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+            let recovery = store::load_promotion_recovery(&store).await.unwrap();
+            let peering = Arc::new(
+                Peering::new_with_recovery(
+                    id,
+                    store.clone(),
+                    &promoted_kept,
+                    LeadEpoch::new(2),
+                    vec![
+                        "lead".to_owned(),
+                        "worker-a".to_owned(),
+                        "worker-b".to_owned(),
+                    ],
+                    true,
+                    recovery,
+                    clock,
+                    PeerServices {
+                        settings: Some(settings),
+                        audit: Some(audit.clone()),
+                        run_index: Some(run_index.clone()),
+                        owner: Some(Arc::clone(&owner)),
+                        ..PeerServices::default()
+                    },
+                )
+                .unwrap(),
+            );
+            peering.set_self_peer(Arc::downgrade(&peering));
+            peering.hydrate_control_state().await;
+            owner.spawn(Arc::clone(&peering).serve(listener, owner.part("peer link")));
+
+            let worker_b_kept = signed_peer_identity(
+                &authority,
+                revocations.clone(),
+                "worker-b",
+                "worker-a",
+                &address,
+            );
+            let sample_audit = PeerAuditEntry {
+                member_sequence: 1,
+                time: now(),
+                kind: "run_started".to_owned(),
+                actor: Actor::Engine,
+                surface: None,
+                layer: None,
+                run_id: None,
+                details: json!({ "probe": true }),
+                chained: true,
+            };
+            let sample_row = RunIndexRow {
+                run_id: RunId::parse("run-preval-1").unwrap(),
+                kind: RunKind::Collie,
+                needs: Product::Collie,
+                lifecycle: Lifecycle::Running,
+                verdict: None,
+                completeness: None,
+                started_at: now(),
+                ended_at: None,
+                tags: Tags::default(),
+                location: "runs/run-preval-1".to_owned(),
+                presence: Presence::Present,
+                owner: None,
+                progress_message: None,
+                stop_reason: None,
+                replayed: false,
+                run_instance: None,
+            };
+
+            // Reject snapshot with lead_epoch >= current lead_epoch (2 >= 2).
+            let mut bad_epoch = re_report_params_with_epochs(
+                "worker-b",
+                LeadEpoch::new(2),
+                vec![(
+                    LeadEpoch::new(2),
+                    ControlStateSnapshot {
+                        store: STORE_OPERATOR_POLICY.to_owned(),
+                        version: 2,
+                        content: Some(v2.to_owned()),
+                    },
+                )],
+                false,
+            );
+            bad_epoch.audit_entries.push(sample_audit.clone());
+            bad_epoch.run_index_rows.push(sample_row.clone());
+            let err = ask_peer::<PeerMemberReReportResult>(
+                &worker_b_kept,
+                "worker-a",
+                &address,
+                clock,
+                Duration::from_secs(5),
+                GROUP_MEMBER_RE_REPORT,
+                &bad_epoch,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code(), "invalid_params");
+
+            // Reject snapshot with version == 0.
+            let mut bad_version = re_report_params_with_epochs(
+                "worker-b",
+                LeadEpoch::new(2),
+                vec![(
+                    LeadEpoch::new(1),
+                    ControlStateSnapshot {
+                        store: STORE_OPERATOR_POLICY.to_owned(),
+                        version: 0,
+                        content: Some(v2.to_owned()),
+                    },
+                )],
+                false,
+            );
+            bad_version.audit_entries.push(sample_audit);
+            bad_version.run_index_rows.push(sample_row);
+            let err = ask_peer::<PeerMemberReReportResult>(
+                &worker_b_kept,
+                "worker-a",
+                &address,
+                clock,
+                Duration::from_secs(5),
+                GROUP_MEMBER_RE_REPORT,
+                &bad_version,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code(), "invalid_params");
+
+            assert!(
+                peering.is_unconfirmed(),
+                "rejected re-report must not confirm leadership"
+            );
+            assert_eq!(
+                peering.leadership.lock().previous_recorded(),
+                BTreeSet::from(["worker-a".to_owned()])
+            );
+            assert!(!peering.control_protection.lock().is_reconciled());
+            assert_eq!(
+                peering.re_reporting.pending_members(),
+                vec!["worker-b".to_owned()]
+            );
+            assert!(
+                run_index.rows().await.unwrap().is_empty(),
+                "rejected re-report must not write Run index rows"
+            );
+            assert!(
+                audit.entries_after(0).unwrap().is_empty(),
+                "rejected re-report must not append Audit entries"
+            );
+            let persisted = store::load_promotion_recovery(&store)
+                .await
+                .unwrap()
+                .expect("promotion_recovery row untouched");
+            assert_eq!(
+                persisted.recovered_from,
+                BTreeSet::from(["worker-a".to_owned()])
+            );
+            assert_eq!(
+                persisted.previous_recorded,
+                BTreeSet::from(["worker-a".to_owned()])
+            );
+            assert!(persisted.reported_re_report.is_empty());
+
+            owner.stop().await;
+        }
+
+        // --- Part 2 (B1): 5-member crash-safe atomic commit & resume ---
+        {
+            let env5 = TestEnv::new();
+            let id = identity();
+            let home = Home::new(env5.home().to_path_buf());
+            let v1_tok = "tokens=v1";
+            let v2_tok = "tokens=v2-epoch2";
+            let v3_tok = "tokens=v3-unconfirmed-epoch1";
+
+            let probe_listener = listen_peer("127.0.0.1:0").await.unwrap();
+            let d_addr = probe_listener.local_address().unwrap().to_string();
+            drop(probe_listener);
+
+            let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+            let settings = Settings::new(
+                SettingsFiles::of(&home, &id.product_version),
+                Product::Collie,
+                owner.part("settings"),
+            );
+            settings.set_group_member(Some("d".to_owned()));
+            let store = UserStore::open(
+                home.per_major(&id.product_version).join(STORE.file()),
+                &STORE,
+                None,
+                Arc::clone(&owner),
+            );
+            let d_key = GroupMemberKey::generate().unwrap();
+            let d_signed = authority
+                .sign(&name("d"), &d_key.public_key(), now())
+                .unwrap();
+            let d_initial = KeptIdentity {
+                name: "d".to_owned(),
+                key: d_key.kept(),
+                certificate: d_signed.certificate,
+                authority: authority.certificate().clone(),
+                revocations: revocations.clone(),
+                peer_address: d_addr.clone(),
+                lead_address: "127.0.0.1:1".to_owned(),
+                lead_name: "lead".to_owned(),
+                certificate_expires_at: now() + CERTIFICATE_LIFETIME,
+                renew_at: now() + CERTIFICATE_LIFETIME,
+            };
+            assert!(
+                store::joined(&store, d_initial, LeadEpoch::new(1))
+                    .await
+                    .unwrap()
+            );
+            let members_5 = vec![
+                StoredMember {
+                    name: "lead".to_owned(),
+                    peer_address: "127.0.0.1:1".to_owned(),
+                    joined_at: now(),
+                },
+                StoredMember {
+                    name: "a".to_owned(),
+                    peer_address: "127.0.0.1:2".to_owned(),
+                    joined_at: now(),
+                },
+                StoredMember {
+                    name: "b".to_owned(),
+                    peer_address: "127.0.0.1:3".to_owned(),
+                    joined_at: now(),
+                },
+                StoredMember {
+                    name: "c".to_owned(),
+                    peer_address: "127.0.0.1:4".to_owned(),
+                    joined_at: now(),
+                },
+                StoredMember {
+                    name: "d".to_owned(),
+                    peer_address: d_addr.clone(),
+                    joined_at: now(),
+                },
+            ];
+            let promoted_kept = store::restore_from_promotion(
+                &store,
+                PromotionRestore {
+                    authority: authority.kept(),
+                    new_epoch: LeadEpoch::new(3),
+                    backup_epoch: LeadEpoch::new(1),
+                    backup_id: "b1-5member-backup".to_owned(),
+                    previous_lead_name: "lead".to_owned(),
+                    revocations: revocations.clone(),
+                    members: members_5,
+                    certificates: Vec::new(),
+                    replicated_stores: vec![StoredReplicatedStore {
+                        store: STORE_NAMED_TOKENS.to_owned(),
+                        version: 1,
+                        content: Some(v1_tok.to_owned()),
+                    }],
+                    pending_erasures: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+            let recovery = store::load_promotion_recovery(&store).await.unwrap();
+            let listener = listen_peer(&d_addr).await.unwrap();
+            let peering = Arc::new(
+                Peering::new_with_recovery(
+                    id,
+                    store.clone(),
+                    &promoted_kept,
+                    LeadEpoch::new(3),
+                    vec![
+                        "lead".to_owned(),
+                        "a".to_owned(),
+                        "b".to_owned(),
+                        "c".to_owned(),
+                        "d".to_owned(),
+                    ],
+                    true,
+                    recovery,
+                    clock,
+                    PeerServices {
+                        settings: Some(settings),
+                        owner: Some(Arc::clone(&owner)),
+                        ..PeerServices::default()
+                    },
+                )
+                .unwrap(),
+            );
+            peering.set_self_peer(Arc::downgrade(&peering));
+            peering.hydrate_control_state().await;
+            owner.spawn(Arc::clone(&peering).serve(listener, owner.part("peer link")));
+
+            let lead_kept =
+                signed_peer_identity(&authority, revocations.clone(), "lead", "d", &d_addr);
+            let b_kept = signed_peer_identity(&authority, revocations.clone(), "b", "d", &d_addr);
+            let a_kept = signed_peer_identity(&authority, revocations.clone(), "a", "d", &d_addr);
+            let c_kept = signed_peer_identity(&authority, revocations.clone(), "c", "d", &d_addr);
+
+            let _: PeerMemberReReportResult = ask_peer(
+                &lead_kept,
+                "d",
+                &d_addr,
+                clock,
+                Duration::from_secs(5),
+                GROUP_MEMBER_RE_REPORT,
+                &re_report_params_with_epochs(
+                    "lead",
+                    LeadEpoch::new(3),
+                    vec![(
+                        LeadEpoch::new(1),
+                        ControlStateSnapshot {
+                            store: STORE_NAMED_TOKENS.to_owned(),
+                            version: 3,
+                            content: Some(v3_tok.to_owned()),
+                        },
+                    )],
+                    false,
+                ),
+            )
+            .await
+            .unwrap();
+            let _: PeerMemberReReportResult = ask_peer(
+                &b_kept,
+                "d",
+                &d_addr,
+                clock,
+                Duration::from_secs(5),
+                GROUP_MEMBER_RE_REPORT,
+                &re_report_params_with_epochs(
+                    "b",
+                    LeadEpoch::new(3),
+                    vec![(
+                        LeadEpoch::new(2),
+                        ControlStateSnapshot {
+                            store: STORE_NAMED_TOKENS.to_owned(),
+                            version: 2,
+                            content: Some(v2_tok.to_owned()),
+                        },
+                    )],
+                    false,
+                ),
+            )
+            .await
+            .unwrap();
+
+            // SQLite must atomically hold epoch-3 replicated_stores AND control-recovered promotion_recovery.
+            let persisted_stores = store::load_replicated_stores_with_epoch(&store)
+                .await
+                .unwrap();
+            let tok_row = persisted_stores
+                .into_iter()
+                .find(|(_, snap)| snap.store == STORE_NAMED_TOKENS)
+                .expect("persisted named_tokens");
+            assert_eq!(tok_row.0, LeadEpoch::new(3));
+            assert_eq!(tok_row.1.version, 2);
+            assert_eq!(tok_row.1.content.as_deref(), Some(v2_tok));
+
+            let rec = store::load_promotion_recovery(&store)
+                .await
+                .unwrap()
+                .expect("a and c still pending re-report");
+            assert!(rec.is_control_recovered());
+            assert_eq!(
+                rec.recovered_from,
+                BTreeSet::from(["d".to_owned(), "lead".to_owned(), "b".to_owned()])
+            );
+
+            // Simulate crash immediately after commit and restart via peering::resume.
+            owner.stop().await;
+            let d_addr_resume = d_addr.clone();
+            let resumed = run_resume_engine_probe(&env5, move |engine| async move {
+                super::super::resume(engine.clone(), identity()).await;
+                let peering = super::super::running(&engine).expect("promoted d resumed");
+                let ready =
+                    *peering.control_protection.lock().recovery_state() == RecoveryState::Ready;
+                let rep_a: PeerMemberReReportResult = ask_peer(
+                    &a_kept,
+                    "d",
+                    &d_addr_resume,
+                    clock,
+                    Duration::from_secs(5),
+                    GROUP_MEMBER_RE_REPORT,
+                    &re_report_params_with_epochs(
+                        "a",
+                        LeadEpoch::new(3),
+                        vec![(
+                            LeadEpoch::new(3),
+                            ControlStateSnapshot {
+                                store: STORE_NAMED_TOKENS.to_owned(),
+                                version: 2,
+                                content: Some(v2_tok.to_owned()),
+                            },
+                        )],
+                        false,
+                    ),
+                )
+                .await
+                .unwrap();
+                let rep_c: PeerMemberReReportResult = ask_peer(
+                    &c_kept,
+                    "d",
+                    &d_addr_resume,
+                    clock,
+                    Duration::from_secs(5),
+                    GROUP_MEMBER_RE_REPORT,
+                    &re_report_params_with_epochs(
+                        "c",
+                        LeadEpoch::new(3),
+                        vec![(
+                            LeadEpoch::new(3),
+                            ControlStateSnapshot {
+                                store: STORE_NAMED_TOKENS.to_owned(),
+                                version: 2,
+                                content: Some(v2_tok.to_owned()),
+                            },
+                        )],
+                        false,
+                    ),
+                )
+                .await
+                .unwrap();
+                let cleared = store::load_promotion_recovery(
+                    engine.user_store(&store::STORE).expect("group store"),
+                )
+                .await
+                .unwrap()
+                .is_none();
+                super::super::stop(&engine).await;
+                Ok(json!({
+                    "ready": ready,
+                    "a_complete": rep_a.re_reporting_complete,
+                    "c_complete": rep_c.re_reporting_complete,
+                    "cleared": cleared,
+                }))
+            })
+            .await;
+            assert_eq!(
+                resumed["result"],
+                json!({
+                    "ready": true,
+                    "a_complete": false,
+                    "c_complete": true,
+                    "cleared": true,
+                }),
+                "5-member crash-safe resume failed: {resumed}"
+            );
+        }
+
+        // --- Part 3 (B1): SQLite abort trigger keeps memory unmutated & retryable ---
+        let members_3 = || {
+            vec![
+                StoredMember {
+                    name: "lead".to_owned(),
+                    peer_address: "127.0.0.1:1".to_owned(),
+                    joined_at: now(),
+                },
+                StoredMember {
+                    name: "worker-a".to_owned(),
+                    peer_address: "127.0.0.1:2".to_owned(),
+                    joined_at: now(),
+                },
+                StoredMember {
+                    name: "worker-b".to_owned(),
+                    peer_address: "127.0.0.1:3".to_owned(),
+                    joined_at: now(),
+                },
+            ]
+        };
+        let backup_b1 = || {
+            vec![StoredReplicatedStore {
+                store: STORE_OPERATOR_POLICY.to_owned(),
+                version: 1,
+                content: Some(v1.to_owned()),
+            }]
+        };
+        {
+            let promoted = start_promoted_node_at_epoch(
+                &authority,
+                revocations.clone(),
+                "worker-a",
+                "lead",
+                LeadEpoch::new(2),
+                LeadEpoch::new(1),
+                members_3(),
+                backup_b1(),
+                Vec::new(),
+                clock,
+            )
+            .await;
+            promoted
+                .store
+                .write(|conn| {
+                    conn.execute_batch(
+                        "CREATE TRIGGER fail_recovery_clear
+                         BEFORE DELETE ON promotion_recovery
+                         BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+                    )
+                })
+                .await
+                .unwrap();
+
+            let worker_b_kept = signed_peer_identity(
+                &authority,
+                revocations.clone(),
+                "worker-b",
+                "worker-a",
+                &promoted.kept.peer_address,
+            );
+            let params = re_report_params_with_epochs(
+                "worker-b",
+                LeadEpoch::new(2),
+                vec![(
+                    LeadEpoch::new(1),
+                    ControlStateSnapshot {
+                        store: STORE_OPERATOR_POLICY.to_owned(),
+                        version: 2,
+                        content: Some(v2.to_owned()),
+                    },
+                )],
+                false,
+            );
+            assert!(
+                ask_peer::<PeerMemberReReportResult>(
+                    &worker_b_kept,
+                    "worker-a",
+                    &promoted.kept.peer_address,
+                    clock,
+                    Duration::from_secs(5),
+                    GROUP_MEMBER_RE_REPORT,
+                    &params,
+                )
+                .await
+                .is_err(),
+                "injected SQLite failure must fail re-report RPC"
+            );
+            assert!(!promoted.peering.control_protection.lock().is_reconciled());
+            assert_eq!(
+                promoted
+                    .peering
+                    .control_state
+                    .lock()
+                    .await
+                    .get(STORE_OPERATOR_POLICY)
+                    .unwrap()
+                    .lead_epoch,
+                LeadEpoch::new(1),
+                "in-memory control_state must stay at epoch 1 on SQLite failure"
+            );
+            assert!(promoted.peering.require_protected_action_allowed().is_err());
+            assert!(promoted.peering.promotion_recovery.lock().is_some());
+
+            // Drop trigger and retry exact re-report -> converges cleanly.
+            promoted
+                .store
+                .write(|conn| conn.execute_batch("DROP TRIGGER fail_recovery_clear;"))
+                .await
+                .unwrap();
+            let rep: PeerMemberReReportResult = ask_peer(
+                &worker_b_kept,
+                "worker-a",
+                &promoted.kept.peer_address,
+                clock,
+                Duration::from_secs(5),
+                GROUP_MEMBER_RE_REPORT,
+                &params,
+            )
+            .await
+            .unwrap();
+            assert!(rep.re_reporting_complete);
+            assert_eq!(
+                promoted.peering.require_protected_action_allowed().unwrap(),
+                LeadEpoch::new(2)
+            );
+            assert_eq!(
+                promoted
+                    .peering
+                    .control_state
+                    .lock()
+                    .await
+                    .get(STORE_OPERATOR_POLICY)
+                    .unwrap()
+                    .lead_epoch,
+                LeadEpoch::new(2)
+            );
+            assert!(promoted.peering.promotion_recovery.lock().is_none());
+            assert!(
+                store::load_promotion_recovery(&promoted.store)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            promoted.owner.stop().await;
+        }
+
+        // --- Part 4 (B1): persist_promotion_recovery stays retryable on SQLite failure ---
+        {
+            let promoted = start_promoted_node_at_epoch(
+                &authority,
+                revocations,
+                "worker-a",
+                "lead",
+                LeadEpoch::new(2),
+                LeadEpoch::new(1),
+                members_3(),
+                backup_b1(),
+                Vec::new(),
+                clock,
+            )
+            .await;
+            let _ = promoted
+                .peering
+                .record_peer_exchange("worker-b", LeadEpoch::new(2));
+            let _ = promoted
+                .peering
+                .control_protection
+                .lock()
+                .record_recovery_member("worker-b");
+            let _ = promoted.peering.re_reporting.mark_reported("worker-b");
+
+            promoted
+                .store
+                .write(|conn| {
+                    conn.execute_batch(
+                        "CREATE TRIGGER fail_recovery_clear
+                         BEFORE DELETE ON promotion_recovery
+                         BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+                    )
+                })
+                .await
+                .unwrap();
+            promoted.peering.persist_promotion_recovery().await;
+            assert!(
+                promoted.peering.promotion_recovery.lock().is_some(),
+                "failed clear must keep in-memory promotion_recovery retryable"
+            );
+            assert!(
+                store::load_promotion_recovery(&promoted.store)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+
+            promoted
+                .store
+                .write(|conn| conn.execute_batch("DROP TRIGGER fail_recovery_clear;"))
+                .await
+                .unwrap();
+            promoted.peering.persist_promotion_recovery().await;
+            assert!(promoted.peering.promotion_recovery.lock().is_none());
+            assert!(
+                store::load_promotion_recovery(&promoted.store)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            promoted.owner.stop().await;
+        }
+    });
+}
+
+/// Regression for R5 B2 + N1 + N3:
+/// - Fenced and unconfirmed Lead Daemons skip local Run resumption on
+///   `resume_assigned_runs` (B2a).
+/// - `start_with_startup` finishes K8s confirmation, `group_owner`,
+///   `role_tasks`, and `hold_peer_link` strictly before spawning `serve`, and
+///   `peering::stop` tears down `role_tasks` and frees the listener port (B2b + N1).
+/// - Stale `group.promotion.notify` does not demote an active Lead, higher
+///   `group.promotion.notify` demotes leadership *before* `switch_lead`, and
+///   `notify_promotion_peers_once` admits higher epochs and fences on both
+///   higher-epoch `Ok` replies and `LEAD_EPOCH_STALE` errors (N3).
+///
+/// Covers: `story:3-113`, `error:lead_epoch_stale`
+#[test]
+fn fenced_lead_resume_skips_assigned_runs_startup_wires_before_serve_and_demote_is_cancel_safe() {
+    use goodfetch_protocol::group::{
+        GROUP_PROMOTION_NOTIFY, PeerPromotionNotifyParams, PeerPromotionNotifyResult,
+    };
+    use goodfetch_protocol::run::{
+        Lifecycle, Presence, RunId, RunIndexRow, RunKind, RunOwner, Tags,
+    };
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+
+    use crate::group::leadership::LeadRefusal;
+    use crate::group::peer_tls::{PeerIdentity, PeerTrust, accepting};
+    use crate::run_index::RunIndex;
+    use crate::run_state::{RunState, RunStateOptions};
+
+    async fn seed_assigned_run(env: &TestEnv, owner_member: &str, run_id: &str) {
+        let home = Home::new(env.home().to_path_buf());
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let run_folder = home.runs(&identity().product_version).join(run_id);
+        std::fs::create_dir_all(&run_folder).unwrap();
+        let run_file = run_folder.join(goodfetch_protocol::home::RUN_FILE);
+        let state = RunState::open(run_file, &RunStateOptions::default(), Vec::new(), 1, &owner)
+            .await
+            .unwrap();
+        let id_owned = run_id.to_owned();
+        state
+            .write(move |conn| {
+                conn.execute(
+                    "INSERT INTO run (run_id, kind, needs, caller, epoch, inputs, lifecycle, started_at)
+                     VALUES (?1, 'collie', 'collie', 'os_user', 1, '{}', 'stopped', '2026-01-05T09:00:00Z')",
+                    [id_owned],
+                )
+                .map(drop)
+            })
+            .await
+            .unwrap();
+        drop(state);
+
+        let index = RunIndex::of(
+            home.per_major(&identity().product_version)
+                .join(goodfetch_protocol::home::RUN_INDEX),
+            &identity().product_version,
+            None,
+            Arc::clone(&owner),
+        );
+        index
+            .write(RunIndexRow {
+                run_id: RunId::parse(run_id).unwrap(),
+                kind: RunKind::Collie,
+                needs: Product::Collie,
+                lifecycle: Lifecycle::Stopped,
+                verdict: None,
+                completeness: None,
+                started_at: now(),
+                ended_at: None,
+                tags: Tags::default(),
+                location: format!("runs/{run_id}"),
+                presence: Presence::Present,
+                owner: Some(RunOwner::GroupMember(owner_member.to_owned())),
+                progress_message: None,
+                stop_reason: None,
+                replayed: false,
+                run_instance: None,
+            })
+            .await
+            .unwrap();
+        owner.stop().await;
+    }
+
+    async fn assert_lead_resume_skips_assigned_runs(
+        authority: &mut GroupAuthority,
+        fenced: bool,
+        expected_err: &str,
+    ) {
+        let env = TestEnv::new();
+        let probe = listen_peer("127.0.0.1:0").await.unwrap();
+        let lead_addr = probe.local_address().unwrap().to_string();
+        drop(probe);
+        seed_assigned_run(&env, "lead", "run-b2a-1").await;
+        {
+            let home = Home::new(env.home().to_path_buf());
+            let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+            let store = UserStore::open(
+                home.per_major(&identity().product_version)
+                    .join(STORE.file()),
+                &STORE,
+                None,
+                Arc::clone(&owner),
+            );
+            let kept =
+                KeptIdentity::lead(authority, &name("lead"), lead_addr.clone(), now()).unwrap();
+            assert_eq!(
+                store::form(&store, authority.kept(), kept, now())
+                    .await
+                    .unwrap(),
+                Some(LeadEpoch::new(1))
+            );
+            for (peer_name, peer_port) in [("worker-a", 11_u16), ("worker-b", 12_u16)] {
+                let token = crate::group::JoinToken::mint(now()).unwrap();
+                assert!(store::record_token(&store, &token, now()).await.unwrap());
+                let cert = authority
+                    .sign(
+                        &name(peer_name),
+                        &GroupMemberKey::generate().unwrap().public_key(),
+                        now(),
+                    )
+                    .unwrap();
+                let _ = store::admit(
+                    &store,
+                    secrecy::ExposeSecret::expose_secret(&token.token),
+                    Joining {
+                        name: peer_name.to_owned(),
+                        peer_address: format!("127.0.0.1:{peer_port}"),
+                        certificate: Certified::from(&cert),
+                    },
+                    now(),
+                )
+                .await
+                .unwrap();
+            }
+            if fenced {
+                assert_eq!(
+                    store::admit_epoch(&store, LeadEpoch::new(2)).await.unwrap(),
+                    Ok(LeadEpoch::new(2))
+                );
+            }
+            owner.stop().await;
+        }
+        let reply = run_resume_engine_probe(&env, move |engine| async move {
+            super::super::resume(engine.clone(), identity()).await;
+            let peering = super::super::running(&engine).expect("lead resumed");
+            let resumed = peering.resume_assigned_runs().await;
+            let lead_err = peering
+                .require_confirmed_lead()
+                .unwrap_err()
+                .code()
+                .to_owned();
+            super::super::stop(&engine).await;
+            Ok(json!({
+                "resumed_count": resumed.len(),
+                "lead_err": lead_err,
+            }))
+        })
+        .await;
+        assert_eq!(
+            reply["result"],
+            json!({
+                "resumed_count": 0,
+                "lead_err": expected_err,
+            }),
+            "fenced={fenced} must skip resume_assigned_runs: {reply}"
+        );
+    }
+
+    async fn assert_notify_once_fences_at_epoch4(
+        authority: &GroupAuthority,
+        revocations: rustls::pki_types::CertificateRevocationListDer<'static>,
+        clock: crate::clock::Clock,
+        v1: &str,
+        reply_stale_error: bool,
+    ) {
+        use goodfetch_protocol::group::LeadEpochStaleDetails;
+        use goodfetch_protocol::jsonrpc::RequestId;
+
+        let mock_peer_listener = listen_peer("127.0.0.1:0").await.unwrap();
+        let mock_peer_addr = mock_peer_listener.local_address().unwrap().to_string();
+        let peer_kept = signed_peer_identity(
+            authority,
+            revocations.clone(),
+            "worker-b",
+            "worker-a",
+            "127.0.0.1:1",
+        );
+        let server_cfg = accepting(
+            PeerIdentity {
+                chain: vec![peer_kept.certificate.clone()],
+                key: rustls::pki_types::PrivateKeyDer::Pkcs8(peer_kept.key.clone_key()),
+            },
+            &PeerTrust {
+                authority: peer_kept.authority.clone(),
+                revocations: peer_kept.revocations.clone(),
+            },
+            clock,
+        )
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+        let mock_owner = TaskOwner::root(BlockingPolicy::Inline);
+        let mock_stop = mock_owner.child_token();
+        mock_owner.spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    () = mock_stop.cancelled() => break,
+                    res = mock_peer_listener.accept() => res,
+                };
+                let Ok(stream) = accepted else {
+                    break;
+                };
+                let Ok(tls) = acceptor.accept(stream).await else {
+                    continue;
+                };
+                let (r, mut w) = tokio::io::split(tls);
+                let mut lines = BufReader::new(r).lines();
+                if let Ok(Some(line)) = lines.next_line().await {
+                    let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let req_id: RequestId = serde_json::from_value(req["id"].clone()).unwrap();
+                    let out = if reply_stale_error {
+                        let err = crate::group::stale(&LeadEpochStaleDetails {
+                            lead_epoch: LeadEpoch::new(2),
+                            highest_lead_epoch: LeadEpoch::new(4),
+                        });
+                        crate::group::failure_line(Some(req_id), &err)
+                    } else {
+                        crate::group::result_line(
+                            &req_id,
+                            &PeerPromotionNotifyResult {
+                                protocol_version: PEER_PROTOCOL_VERSION,
+                                lead_epoch: LeadEpoch::new(4),
+                                member: "worker-b".to_owned(),
+                                accepted: true,
+                            },
+                        )
+                    };
+                    let _ = w.write_all(&out).await;
+                    let _ = w.shutdown().await;
+                }
+            }
+        });
+
+        let promoted = start_promoted_node_at_epoch(
+            authority,
+            revocations,
+            "worker-a",
+            "lead",
+            LeadEpoch::new(2),
+            LeadEpoch::new(1),
+            vec![
+                StoredMember {
+                    name: "lead".to_owned(),
+                    peer_address: "127.0.0.1:1".to_owned(),
+                    joined_at: now(),
+                },
+                StoredMember {
+                    name: "worker-a".to_owned(),
+                    peer_address: "127.0.0.1:2".to_owned(),
+                    joined_at: now(),
+                },
+                StoredMember {
+                    name: "worker-b".to_owned(),
+                    peer_address: mock_peer_addr,
+                    joined_at: now(),
+                },
+            ],
+            vec![StoredReplicatedStore {
+                store: STORE_OPERATOR_POLICY.to_owned(),
+                version: 1,
+                content: Some(v1.to_owned()),
+            }],
+            Vec::new(),
+            clock,
+        )
+        .await;
+
+        promoted
+            .peering
+            .notify_promotion_peers_once(Some("lead"))
+            .await;
+
+        let (_, persisted_epoch) = store::identity(&promoted.store).await.unwrap().unwrap();
+        assert_eq!(
+            persisted_epoch,
+            LeadEpoch::new(4),
+            "notify_promotion_peers_once must durably admit epoch 4 (reply_stale_error={reply_stale_error})"
+        );
+        assert_eq!(
+            promoted.peering.lead_status().unwrap_err().code(),
+            LEAD_EPOCH_STALE.name,
+            "notify_promotion_peers_once must fence promoted Lead Daemon (reply_stale_error={reply_stale_error})"
+        );
+        promoted.owner.stop().await;
+        mock_owner.stop().await;
+    }
+
+    real_time_runtime().block_on(async {
+        let clock = clock_at(now());
+        let mut authority = GroupAuthority::create(now()).unwrap();
+        let revocations = authority.revocation_list(&[], now()).unwrap().list;
+        let v1 = "version = \"0.1\"\n\n[settings.timeout]\nnavigation = 11000\n";
+        let v2 = "version = \"0.1\"\n\n[settings.timeout]\nnavigation = 22000\n";
+
+        // --- Part 1 (B2a): fenced & unconfirmed Lead Daemons skip resume_assigned_runs ---
+        assert_lead_resume_skips_assigned_runs(&mut authority, true, LEAD_EPOCH_STALE.name).await;
+        assert_lead_resume_skips_assigned_runs(&mut authority, false, LEAD_UNCONFIRMED.name).await;
+
+        // --- Part 2 (B2b + N1): startup wires K8s confirm, group_owner, role_tasks
+        // and hold_peer_link strictly before spawning serve, and stop cleans up ---
+        {
+            let successor = start_promoted_node_at_epoch(
+                &authority,
+                revocations.clone(),
+                "goodfetch-1",
+                "goodfetch-0",
+                LeadEpoch::new(2),
+                LeadEpoch::new(1),
+                vec![
+                    StoredMember {
+                        name: "goodfetch-0".to_owned(),
+                        peer_address: "127.0.0.1:1".to_owned(),
+                        joined_at: now(),
+                    },
+                    StoredMember {
+                        name: "goodfetch-1".to_owned(),
+                        peer_address: "127.0.0.1:2".to_owned(),
+                        joined_at: now(),
+                    },
+                    StoredMember {
+                        name: "goodfetch-2".to_owned(),
+                        peer_address: "127.0.0.1:3".to_owned(),
+                        joined_at: now(),
+                    },
+                ],
+                vec![StoredReplicatedStore {
+                    store: STORE_OPERATOR_POLICY.to_owned(),
+                    version: 1,
+                    content: Some(v1.to_owned()),
+                }],
+                Vec::new(),
+                clock,
+            )
+            .await;
+            successor.peering.confirm_by_operator().unwrap();
+            let g2_kept = signed_peer_identity(
+                &authority,
+                revocations.clone(),
+                "goodfetch-2",
+                "goodfetch-1",
+                &successor.kept.peer_address,
+            );
+            let _: PeerMemberReReportResult = ask_peer(
+                &g2_kept,
+                "goodfetch-1",
+                &successor.kept.peer_address,
+                clock,
+                Duration::from_secs(5),
+                GROUP_MEMBER_RE_REPORT,
+                &re_report_params(
+                    "goodfetch-2",
+                    LeadEpoch::new(2),
+                    vec![ControlStateSnapshot {
+                        store: STORE_OPERATOR_POLICY.to_owned(),
+                        version: 2,
+                        content: Some(v2.to_owned()),
+                    }],
+                    false,
+                ),
+            )
+            .await
+            .unwrap();
+
+            // Mock K8s HTTP server holding its first StatefulSet reply behind a barrier.
+            let k8s_listener = listen_peer("127.0.0.1:0").await.unwrap();
+            let k8s_addr = k8s_listener.local_address().unwrap();
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            let k8s_owner = TaskOwner::root(BlockingPolicy::Inline);
+            let k8s_stop = k8s_owner.child_token();
+            k8s_owner.spawn(async move {
+                let mut entered = Some(entered_tx);
+                let mut release = Some(release_rx);
+                let body = json!({
+                    "spec": {
+                        "replicas": 3,
+                        "template": {
+                            "metadata": {
+                                "annotations": { "goodfetch.io/lead": "goodfetch-1" }
+                            },
+                            "spec": { "containers": [] }
+                        }
+                    },
+                    "status": { "updateRevision": "rev-2" }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                loop {
+                    let accepted = tokio::select! {
+                        () = k8s_stop.cancelled() => break,
+                        res = k8s_listener.accept() => res,
+                    };
+                    let Ok(mut sock) = accepted else {
+                        break;
+                    };
+                    let mut req_buf = [0_u8; 2048];
+                    let _ = sock.read(&mut req_buf).await;
+                    if let Some(tx) = entered.take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release.take() {
+                        let _ = rx.await;
+                    }
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+
+            let env_k8s = TestEnv::new();
+            let home_k8s = Home::new(env_k8s.home().to_path_buf());
+            let token_file = env_k8s.home().join("sa-token");
+            std::fs::write(&token_file, "dummy-token").unwrap();
+            let user_cfg_path =
+                SettingsFiles::of(&home_k8s, &identity().product_version).user_configuration().to_path_buf();
+            std::fs::create_dir_all(user_cfg_path.parent().unwrap()).unwrap();
+            std::fs::write(
+                &user_cfg_path,
+                format!(
+                    "version = \"0.1\"\n\n[settings.group.kubernetes]\nstatefulset = \"goodfetch\"\napi_url = \"http://{k8s_addr}\"\nnamespace = \"default\"\npod_name = \"goodfetch-0\"\ntoken_path = \"{}\"\n",
+                    token_file.display()
+                ),
+            )
+            .unwrap();
+
+            let probe = listen_peer("127.0.0.1:0").await.unwrap();
+            let k8s_lead_addr = probe.local_address().unwrap().to_string();
+            drop(probe);
+            let kept_g0 = KeptIdentity::lead(
+                &mut authority,
+                &name("goodfetch-0"),
+                k8s_lead_addr.clone(),
+                now(),
+            )
+            .unwrap();
+            {
+                let seed_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+                let seed_store = UserStore::open(
+                    home_k8s
+                        .per_major(&identity().product_version)
+                        .join(STORE.file()),
+                    &STORE,
+                    None,
+                    Arc::clone(&seed_owner),
+                );
+                assert_eq!(
+                    store::form(&seed_store, authority.kept(), kept_g0.clone(), now())
+                        .await
+                        .unwrap(),
+                    Some(LeadEpoch::new(1))
+                );
+                let token = crate::group::JoinToken::mint(now()).unwrap();
+                assert!(
+                    store::record_token(&seed_store, &token, now())
+                        .await
+                        .unwrap()
+                );
+                let cert_g1 = authority
+                    .sign(
+                        &name("goodfetch-1"),
+                        &GroupMemberKey::generate().unwrap().public_key(),
+                        now(),
+                    )
+                    .unwrap();
+                let _ = store::admit(
+                    &seed_store,
+                    secrecy::ExposeSecret::expose_secret(&token.token),
+                    Joining {
+                        name: "goodfetch-1".to_owned(),
+                        peer_address: successor.kept.peer_address.clone(),
+                        certificate: Certified::from(&cert_g1),
+                    },
+                    now(),
+                )
+                .await
+                .unwrap();
+                seed_owner.stop().await;
+            }
+
+            let g1_kept = signed_peer_identity(
+                &authority,
+                revocations.clone(),
+                "goodfetch-1",
+                "goodfetch-0",
+                &k8s_lead_addr,
+            );
+            let successor_addr = successor.kept.peer_address.clone();
+            let k8s_lead_addr_probe = k8s_lead_addr.clone();
+            let k8s_reply = run_resume_engine_probe(&env_k8s, move |engine| async move {
+                let store = engine.user_store(&store::STORE).expect("group store").clone();
+                let listener = listen_peer(&k8s_lead_addr_probe).await.unwrap();
+                let start_fut = super::super::start_with_startup(
+                    &engine,
+                    identity(),
+                    store,
+                    listener,
+                    &kept_g0,
+                    LeadEpoch::new(1),
+                    vec!["goodfetch-0".to_owned(), "goodfetch-1".to_owned()],
+                    super::super::LeadStartup::Normal,
+                );
+                let probe_fut = async {
+                    entered_rx.await.unwrap();
+                    let running_before = super::super::running(&engine).is_some();
+                    let hello_while_held = ask_peer::<PeerHelloResult>(
+                        &g1_kept,
+                        "goodfetch-0",
+                        &k8s_lead_addr_probe,
+                        clock,
+                        Duration::from_millis(150),
+                        HELLO,
+                        &PeerHelloParams {
+                            protocol_version: PEER_PROTOCOL_VERSION,
+                            product: Product::Collie,
+                            product_version: identity().product_version,
+                            lead_epoch: LeadEpoch::new(1),
+                        },
+                    )
+                    .await
+                    .is_err();
+                    release_tx.send(()).unwrap();
+                    (running_before, hello_while_held)
+                };
+                let (start_res, (running_before, hello_while_held)) =
+                    tokio::join!(start_fut, probe_fut);
+                start_res.unwrap();
+
+                let peering = super::super::running(&engine).expect("k8s lead running");
+                let wired_group = peering.group_owner.get().is_some();
+                let wired_role = peering.role_tasks.lock().is_some();
+
+                let re_report_err = ask_peer::<PeerMemberReReportResult>(
+                    &g1_kept,
+                    "goodfetch-0",
+                    &k8s_lead_addr_probe,
+                    clock,
+                    Duration::from_secs(5),
+                    GROUP_MEMBER_RE_REPORT,
+                    &re_report_params("goodfetch-1", LeadEpoch::new(1), Vec::new(), false),
+                )
+                .await
+                .unwrap_err()
+                .code()
+                .to_owned();
+
+                let notify_res: PeerPromotionNotifyResult = ask_peer(
+                    &g1_kept,
+                    "goodfetch-0",
+                    &k8s_lead_addr_probe,
+                    clock,
+                    Duration::from_secs(5),
+                    GROUP_PROMOTION_NOTIFY,
+                    &PeerPromotionNotifyParams {
+                        protocol_version: PEER_PROTOCOL_VERSION,
+                        product: Product::Collie,
+                        product_version: identity().product_version,
+                        lead_epoch: LeadEpoch::new(2),
+                        new_lead_name: "goodfetch-1".to_owned(),
+                        new_lead_address: successor_addr,
+                        backup_id: "k8s-backup-2".to_owned(),
+                    },
+                )
+                .await
+                .unwrap();
+
+                // Wait for live `sync_control_state` spawned by `swap_to_member_tasks` to sync v2.
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        if peering
+                            .control_state
+                            .lock()
+                            .await
+                            .version(STORE_OPERATOR_POLICY)
+                            == 2
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .expect("swap_to_member_tasks must spawn live sync_control_state");
+                let synced_version = peering
+                    .control_state
+                    .lock()
+                    .await
+                    .version(STORE_OPERATOR_POLICY);
+
+                super::super::stop(&engine).await;
+                let role_cleared = peering.role_tasks.lock().is_none();
+                let rebound = listen_peer(&k8s_lead_addr_probe).await.is_ok();
+
+                Ok(json!({
+                    "running_before": running_before,
+                    "hello_while_held": hello_while_held,
+                    "wired_group": wired_group,
+                    "wired_role": wired_role,
+                    "re_report_err": re_report_err,
+                    "notify_accepted": notify_res.accepted,
+                    "synced_version": synced_version,
+                    "role_cleared": role_cleared,
+                    "rebound": rebound,
+                }))
+            })
+            .await;
+            assert_eq!(
+                k8s_reply["result"],
+                json!({
+                    "running_before": false,
+                    "hello_while_held": true,
+                    "wired_group": true,
+                    "wired_role": true,
+                    "re_report_err": LEAD_UNCONFIRMED.name,
+                    "notify_accepted": true,
+                    "synced_version": 2,
+                    "role_cleared": true,
+                    "rebound": true,
+                }),
+                "K8s startup ordering / teardown failed: {k8s_reply}"
+            );
+            k8s_owner.stop().await;
+            successor.owner.stop().await;
+        }
+
+        // --- Part 3 (N3): stale notify does not demote, higher notify demotes
+        // pre-switch_lead, and notify_promotion_peers_once handles fencing ---
+        {
+            let lead = start_lead_node(clock).await;
+            let worker_b_kept = signed_peer_identity(
+                lead.authority.as_ref().unwrap(),
+                lead.kept.revocations.clone(),
+                "worker-b",
+                "lead",
+                &lead.kept.peer_address,
+            );
+            // Stale epoch 1 notify against active Lead at epoch 1 -> LEAD_EPOCH_STALE, no demote.
+            let stale_err = ask_peer::<PeerPromotionNotifyResult>(
+                &worker_b_kept,
+                "lead",
+                &lead.kept.peer_address,
+                clock,
+                Duration::from_secs(5),
+                GROUP_PROMOTION_NOTIFY,
+                &PeerPromotionNotifyParams {
+                    protocol_version: PEER_PROTOCOL_VERSION,
+                    product: Product::Collie,
+                    product_version: identity().product_version,
+                    lead_epoch: LeadEpoch::new(1),
+                    new_lead_name: "worker-b".to_owned(),
+                    new_lead_address: "127.0.0.1:9".to_owned(),
+                    backup_id: "stale-1".to_owned(),
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(stale_err.code(), LEAD_EPOCH_STALE.name);
+            assert!(
+                lead.peering.leadership.lock().status().is_ok(),
+                "stale promotion notify must not demote active Lead"
+            );
+
+            // Inject SQLite failure on identity update -> higher epoch 2 notify
+            // errors on SQLite, yet in-memory leadership is already demoted.
+            lead.store
+                .write(|conn| {
+                    conn.execute_batch(
+                        "CREATE TRIGGER fail_identity_update
+                         BEFORE UPDATE ON identity
+                         BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+                    )
+                })
+                .await
+                .unwrap();
+            assert!(
+                ask_peer::<PeerPromotionNotifyResult>(
+                    &worker_b_kept,
+                    "lead",
+                    &lead.kept.peer_address,
+                    clock,
+                    Duration::from_secs(5),
+                    GROUP_PROMOTION_NOTIFY,
+                    &PeerPromotionNotifyParams {
+                        protocol_version: PEER_PROTOCOL_VERSION,
+                        product: Product::Collie,
+                        product_version: identity().product_version,
+                        lead_epoch: LeadEpoch::new(2),
+                        new_lead_name: "worker-b".to_owned(),
+                        new_lead_address: "127.0.0.1:9".to_owned(),
+                        backup_id: "higher-2".to_owned(),
+                    },
+                )
+                .await
+                .is_err()
+            );
+            assert_eq!(
+                lead.peering.leadership.lock().status(),
+                Err(LeadRefusal::NotLead),
+                "higher promotion notify must demote leadership before switch_lead"
+            );
+            lead.owner.stop().await;
+        }
+
+        // Unified `notify_promotion_peers_once`: higher-epoch Ok reply AND LEAD_EPOCH_STALE error
+        // both durably admit epoch 4 and fence the promoted Lead Daemon.
+        assert_notify_once_fences_at_epoch4(&authority, revocations.clone(), clock, v1, false)
+            .await;
+        assert_notify_once_fences_at_epoch4(&authority, revocations, clock, v1, true).await;
     });
 }

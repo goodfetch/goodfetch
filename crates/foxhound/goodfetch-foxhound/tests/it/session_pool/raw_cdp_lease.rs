@@ -268,7 +268,7 @@ impl WsClient {
     }
 }
 
-/// Covers: `story:3-44`, `story:3-45`, `operation:page.lend`, `error:session_reserved`, `error:attach_ended`, `operation:audit.export`, `operation:audit.verify`
+/// Covers: `story:3-44`, `story:3-45`, `operation:page.lend`, `error:session_reserved`, `operation:audit.export`, `operation:audit.verify`
 #[test]
 #[expect(
     clippy::too_many_lines,

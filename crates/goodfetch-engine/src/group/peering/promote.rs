@@ -7,15 +7,15 @@ use std::sync::Arc;
 use data_encoding::{BASE64, HEXLOWER};
 use goodfetch_protocol::audit::{Actor, GROUP_LEAD_PROMOTED};
 use goodfetch_protocol::group::{
-    GROUP_LEAD_INFO, GROUP_PROMOTION_NOTIFY, GroupBackupDocument, GroupDemoteParams, GroupDemoted,
-    GroupPromoteParams, GroupPromoted, LeadEpoch, NOT_IN_A_GROUP, PEER_PROTOCOL_VERSION,
-    PeerLeadInfoParams, PeerLeadInfoResult, PeerPromotionNotifyParams, PeerPromotionNotifyResult,
+    GROUP_LEAD_INFO, GroupBackupDocument, GroupDemoteParams, GroupDemoted, GroupPromoteParams,
+    GroupPromoted, LeadEpoch, NOT_IN_A_GROUP, PEER_PROTOCOL_VERSION, PeerLeadInfoParams,
+    PeerLeadInfoResult,
 };
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivatePkcs8KeyDer};
 use serde_json::json;
 
-use super::{Peering, start_with_recovery};
+use super::{LeadStartup, Peering, start_with_startup};
 use crate::audit::Origin;
 use crate::call_error::CallError;
 use crate::clock::Clock;
@@ -123,7 +123,6 @@ pub(in crate::group) async fn promote_from_backup(
         new_identity,
         &identity,
         backup,
-        new_epoch,
         params.confirm,
         clock,
     )
@@ -149,7 +148,7 @@ async fn restart_as_promoted_lead(
         .await
         .map_err(|error| store_failed(&error))?;
 
-    start_with_recovery(
+    start_with_startup(
         engine,
         identity.clone(),
         store.clone(),
@@ -157,8 +156,10 @@ async fn restart_as_promoted_lead(
         new_identity,
         new_epoch,
         previous_members,
-        true,
-        recovery,
+        LeadStartup::PromotedFresh {
+            recovery,
+            defer_initial_notify: true,
+        },
     )
     .await
     .map_err(|error| internal(&error))?;
@@ -175,16 +176,17 @@ async fn restart_as_promoted_lead(
 async fn finish_promoted_lead(
     engine: &EngineContext,
     store: &UserStore,
-    peering: &Peering,
+    peering: &Arc<Peering>,
     new_identity: KeptIdentity,
     identity: &Identity,
     backup: GroupBackupDocument,
-    new_epoch: LeadEpoch,
     confirm: bool,
     clock: Clock,
 ) -> Result<GroupPromoted, CallError> {
     apply_own_retained_and_volume_usage(engine, store, identity, clock).await;
-    notify_peers_of_promotion(peering, &new_identity, identity, &backup, new_epoch).await;
+    peering
+        .notify_promotion_peers_once(Some(&backup.lead_name))
+        .await;
 
     if peering.kubernetes_client().await.is_some() {
         let _ = peering.confirm_kubernetes_once().await;
@@ -616,51 +618,6 @@ async fn apply_own_retained_and_volume_usage(
                 let _ = ledger.report_journaled_usage(&local_usage);
             })
             .await;
-    }
-}
-
-async fn notify_peers_of_promotion(
-    peering: &Peering,
-    new_identity: &KeptIdentity,
-    identity: &Identity,
-    backup: &GroupBackupDocument,
-    new_epoch: LeadEpoch,
-) {
-    let notify_params = PeerPromotionNotifyParams {
-        protocol_version: PEER_PROTOCOL_VERSION,
-        product: identity.product,
-        product_version: identity.product_version.clone(),
-        lead_epoch: new_epoch,
-        new_lead_name: new_identity.name.clone(),
-        new_lead_address: new_identity.peer_address.clone(),
-        backup_id: backup.backup_id.clone(),
-    };
-    for member in &backup.members {
-        if member.name == new_identity.name || member.name == backup.lead_name {
-            continue;
-        }
-        match peering
-            .ask_peer::<PeerPromotionNotifyResult>(
-                new_identity,
-                &member.name,
-                &member.peer_address,
-                GROUP_PROMOTION_NOTIFY,
-                &notify_params,
-            )
-            .await
-        {
-            Ok(reply) => {
-                let _ = peering.record_peer_exchange(&member.name, reply.lead_epoch);
-                peering.persist_promotion_recovery().await;
-            }
-            Err(error) => {
-                tracing::debug!(
-                    peer = %member.name,
-                    %error,
-                    "Group member unreachable during promotion notify; will re-report when reachable"
-                );
-            }
-        }
     }
 }
 

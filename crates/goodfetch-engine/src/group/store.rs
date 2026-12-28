@@ -14,11 +14,11 @@
 mod backup;
 
 pub(crate) use backup::{
-    PromotionRecovery, PromotionRestore, SwitchLeadOutcome, advance_member_watermark,
-    clear_promotion_recovery, demote_to_member, identity_with_epochs, load_promotion_recovery,
-    load_retained_state, next_ledger_sequence, record_retained_charges_at,
-    record_retained_slice_at, record_retained_writeback, restore_from_promotion,
-    save_promotion_recovery, snapshot_for_backup, switch_lead, trim_retained_to_watermark,
+    PromotionRecovery, PromotionRestore, RecoveryPersistAction, SwitchLeadOutcome,
+    advance_member_watermark, commit_promotion_recovery_step, demote_to_member,
+    identity_with_epochs, load_promotion_recovery, load_retained_state, next_ledger_sequence,
+    record_retained_charges_at, record_retained_slice_at, record_retained_writeback,
+    restore_from_promotion, snapshot_for_backup, switch_lead, trim_retained_to_watermark,
 };
 
 use std::time::SystemTime;
@@ -259,30 +259,9 @@ pub(crate) async fn is_in_a_group(store: &UserStore) -> Result<bool, UserStoreEr
 pub(crate) async fn identity(
     store: &UserStore,
 ) -> Result<Option<(KeptIdentity, LeadEpoch)>, UserStoreError> {
-    store
-        .read(None, |connection| {
-            let Some(identity) = kept_identity(connection)? else {
-                return Ok(None);
-            };
-            let highest: Option<i64> = connection
-                .prepare_cached("SELECT highest FROM lead_epoch")?
-                .query_row([], |row| row.get(0))
-                .optional()?;
-            highest
-                .map(|highest| {
-                    u64::try_from(highest)
-                        .map(|highest| (identity, LeadEpoch::new(highest)))
-                        .map_err(|error| {
-                            rusqlite::Error::FromSqlConversionFailure(
-                                0,
-                                Type::Integer,
-                                Box::new(error),
-                            )
-                        })
-                })
-                .transpose()
-        })
-        .await
+    Ok(identity_with_epochs(store)
+        .await?
+        .map(|(identity, highest, _)| (identity, highest)))
 }
 
 /// A Group member recorded in the Lead Daemon's `members` table.
@@ -891,29 +870,6 @@ pub(crate) async fn save_replicated_store_at_epoch(
                     snapshot.content,
                 ])?;
             Ok(changed > 0)
-        })
-        .await
-}
-
-/// Promotes all persisted `replicated_stores` rows from earlier epochs to
-/// `lead_epoch` once post-promotion control-state recovery reaches `Ready`
-/// (ADR 0055).
-///
-/// # Errors
-///
-/// The store's, after which nothing changed.
-pub(crate) async fn promote_replicated_stores_to_epoch(
-    store: &UserStore,
-    lead_epoch: LeadEpoch,
-) -> Result<(), UserStoreError> {
-    store
-        .write(move |connection| {
-            connection
-                .prepare_cached(
-                    "UPDATE replicated_stores SET lead_epoch = ?1 WHERE lead_epoch < ?1",
-                )?
-                .execute([stored(lead_epoch.get())?])?;
-            Ok(())
         })
         .await
 }

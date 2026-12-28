@@ -103,6 +103,41 @@ pub(super) const MAX_REMOTE_EPHEMERAL_IDS: usize = 4096;
 /// `route_already_handled` / `dialog_already_handled` replies.
 pub(super) const MAX_HANDLED_EPHEMERAL_IDS: usize = 4096;
 
+struct PendingRemoteLendGuard(Option<(Arc<RemoteSessions>, u64, String, String)>);
+
+impl PendingRemoteLendGuard {
+    fn arm(
+        remote: &Arc<RemoteSessions>,
+        link_id: u64,
+        local_eid: String,
+        remote_eid: String,
+    ) -> Self {
+        Self(Some((Arc::clone(remote), link_id, local_eid, remote_eid)))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PendingRemoteLendGuard {
+    fn drop(&mut self) {
+        let Some((remote, link_id, local_eid, remote_eid)) = self.0.take() else {
+            return;
+        };
+        let Some(mut state) = remote.state.lock_on_drop() else {
+            return;
+        };
+        state.lends.remove(&local_eid);
+        if let std::collections::btree_map::Entry::Occupied(entry) =
+            state.remote_lends.entry((link_id, remote_eid))
+            && entry.get() == &local_eid
+        {
+            entry.remove();
+        }
+    }
+}
+
 impl RemoteSessions {
     #[expect(
         clippy::too_many_arguments,
@@ -173,7 +208,7 @@ impl RemoteSessions {
             )
             .await?;
         } else if operation.name == CDP_ENDPOINT_CLOSE.name {
-            Self::finish_cdp_endpoint_close(&link, &key).await;
+            Self::finish_cdp_endpoint_close(&link, generation, &key).await;
         }
 
         if operation.name == SESSION_CLOSE.name
@@ -186,7 +221,7 @@ impl RemoteSessions {
     }
 
     async fn finish_page_lend(
-        &self,
+        self: &Arc<Self>,
         link: &Arc<BrowserHostLink>,
         generation: calls::TransportGeneration,
         lent_ids: Option<(String, String)>,
@@ -194,21 +229,35 @@ impl RemoteSessions {
         attach_reservation: Option<AttachReservation>,
         attach_signal_rx: Option<watch::Receiver<AttachLeaseSignal>>,
     ) -> Result<(), CallError> {
+        let mut pending_lend = lent_ids.as_ref().map(|(local_eid, remote_eid)| {
+            PendingRemoteLendGuard::arm(self, link.link_id, local_eid.clone(), remote_eid.clone())
+        });
         if let Some(ref res) = attach_reservation
             && let Some(commit) = res.take_commit()
             && let Err(error) = commit.await
         {
-            if let Some((ref local_eid, ref remote_eid)) = lent_ids {
-                self.lock_state().lends.remove(local_eid);
-                link.lends.lock().mark_closed(remote_eid.clone());
-                let close_params = json!({ "cdp_endpoint_id": remote_eid });
-                let _ = link
-                    .call(
-                        CDP_ENDPOINT_CLOSE.name,
-                        close_params,
-                        CancellationToken::new(),
-                    )
-                    .await;
+            drop(pending_lend);
+            if let Some((_, ref remote_eid)) = lent_ids {
+                {
+                    let calls = link.calls.lock();
+                    let mut lends = link.lends.lock();
+                    if calls.is_generation_active(generation)
+                        && !lends.is_generation_lost(generation)
+                        && !link.shutdown.is_cancelled()
+                    {
+                        lends.mark_closed(remote_eid.clone());
+                    }
+                }
+                if link.is_generation_active(generation) {
+                    let close_params = json!({ "cdp_endpoint_id": remote_eid });
+                    let _ = link
+                        .call(
+                            CDP_ENDPOINT_CLOSE.name,
+                            close_params,
+                            CancellationToken::new(),
+                        )
+                        .await;
+                }
             }
             return Err(CallError::new(
                 &goodfetch_protocol::run::RUN_STATE_UNAVAILABLE,
@@ -220,7 +269,7 @@ impl RemoteSessions {
             let pid = lent_page_id.unwrap_or_default();
             let registered = link
                 .register_remote_lend(
-                    local_eid.clone(),
+                    local_eid,
                     remote_eid,
                     pid,
                     attach_reservation,
@@ -228,8 +277,12 @@ impl RemoteSessions {
                     generation,
                 )
                 .await;
-            if !registered {
-                self.lock_state().lends.remove(&local_eid);
+            if registered {
+                if let Some(ref mut guard) = pending_lend {
+                    guard.disarm();
+                }
+            } else {
+                drop(pending_lend);
             }
             registered
         } else {
@@ -243,28 +296,46 @@ impl RemoteSessions {
         Ok(())
     }
 
-    async fn finish_cdp_endpoint_close(link: &Arc<BrowserHostLink>, key: &RouteKey) {
-        link.tracker.set_lifecycle(SessionState::Open).await;
-        if let RouteKey::Lend(eid) = key {
-            let removed = {
-                let mut lends = link.lends.lock();
+    async fn finish_cdp_endpoint_close(
+        link: &Arc<BrowserHostLink>,
+        generation: calls::TransportGeneration,
+        key: &RouteKey,
+    ) {
+        let removed = if let RouteKey::Lend(eid) = key {
+            let calls = link.calls.lock();
+            let mut lends = link.lends.lock();
+            if calls.is_generation_active(generation) && !lends.is_generation_lost(generation) {
                 let open = lends.open.remove(&eid.0);
                 if let Some(ref open) = open {
                     lends.mark_closed(open.remote_cdp_endpoint_id.clone());
                 }
                 open
-            };
-            if let Some(open) = removed {
-                open.stop_forwarder.cancel();
-                link.record_remote_attach_cut(
-                    &open.cdp_endpoint_id,
-                    &open.page_id,
-                    &open.session_id,
-                    open.work_item_id.as_deref(),
-                    AttachCutReason::Closed,
-                )
-                .await;
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        link.tracker
+            .end_lent_if(|| {
+                let calls = link.calls.lock();
+                let lends = link.lends.lock();
+                !link.shutdown.is_cancelled()
+                    && calls.is_generation_active(generation)
+                    && !lends.is_generation_lost(generation)
+                    && lends.open.is_empty()
+            })
+            .await;
+        if let Some(open) = removed {
+            open.stop_forwarder.cancel();
+            link.record_remote_attach_cut(
+                &open.cdp_endpoint_id,
+                &open.page_id,
+                &open.session_id,
+                open.work_item_id.as_deref(),
+                AttachCutReason::Closed,
+            )
+            .await;
         }
     }
 

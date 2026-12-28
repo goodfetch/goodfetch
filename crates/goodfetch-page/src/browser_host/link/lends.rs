@@ -211,12 +211,20 @@ impl BrowserHostLink {
     /// it right after recording the open row.
     pub(in crate::browser_host) async fn handle_attach_cut(
         &self,
+        generation: TransportGeneration,
         remote_cdp_endpoint_id: String,
         local_cdp_endpoint_id: Option<String>,
         notice: AttachCutNotice,
     ) {
         let removed = {
+            let calls = self.calls.lock();
             let mut lends = self.lends.lock();
+            if !calls.is_generation_active(generation)
+                || lends.is_generation_lost(generation)
+                || self.shutdown.is_cancelled()
+            {
+                return;
+            }
             let open = local_cdp_endpoint_id
                 .as_deref()
                 .and_then(|local| lends.open.remove(local));
@@ -285,15 +293,14 @@ impl BrowserHostLink {
         let early_cut = {
             let calls = self.calls.lock();
             let mut lends = self.lends.lock();
-            if let Some(cut) = lends.early_cuts.remove(&remote_cdp_endpoint_id) {
-                lends.mark_closed(remote_cdp_endpoint_id);
-                Some((cut.reason, cut.work_item_id))
-            } else if !calls.is_generation_active(generation)
+            if !calls.is_generation_active(generation)
                 || lends.is_generation_lost(generation)
                 || self.shutdown.is_cancelled()
             {
-                lends.mark_closed(remote_cdp_endpoint_id);
                 Some((AttachCutReason::Unconfirmed, None))
+            } else if let Some(cut) = lends.early_cuts.remove(&remote_cdp_endpoint_id) {
+                lends.mark_closed(remote_cdp_endpoint_id);
+                Some((cut.reason, cut.work_item_id))
             } else {
                 let stop_forwarder = self.shutdown.child_token();
                 if let Some(rx) =

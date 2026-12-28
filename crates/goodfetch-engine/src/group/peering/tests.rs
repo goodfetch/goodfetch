@@ -54,7 +54,10 @@ impl super::Peering {
         services: super::PeerServices,
     ) -> Result<Self, crate::group::PeerTlsError> {
         let startup = if promoted_fresh {
-            super::LeadStartup::PromotedFresh(recovery)
+            super::LeadStartup::PromotedFresh {
+                recovery,
+                defer_initial_notify: false,
+            }
         } else if let Some(rec) = recovery {
             super::LeadStartup::ResumingPromoted(rec)
         } else {

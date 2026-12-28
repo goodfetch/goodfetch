@@ -236,7 +236,7 @@ pub(in crate::group::peering) async fn serve_local_redirect(
     let open = Arc::new(Semaphore::new(MAX_REDIRECT_CONNECTIONS));
     loop {
         let accepted = tokio::select! {
-            () = owner.token().cancelled() => return,
+            () = owner.token().cancelled() => break,
             accepted = listener.accept() => accepted,
         };
         let Ok((stream, _)) = accepted else {
@@ -247,13 +247,18 @@ pub(in crate::group::peering) async fn serve_local_redirect(
             drop(stream);
             continue;
         };
+        let stopping = owner.token().clone();
         let peering = Arc::clone(&peering);
         let token = Arc::clone(&token);
         owner.spawn(async move {
             let _permit = permit;
-            peering.handle_redirect_connection(token, stream).await;
+            tokio::select! {
+                () = peering.handle_redirect_connection(token, stream) => {}
+                () = stopping.cancelled() => {}
+            }
         });
     }
+    owner.stop().await;
 }
 
 async fn renew_redirect_heartbeat(peering: Arc<Peering>, row: GroupRedirectRow, owner: TaskOwner) {

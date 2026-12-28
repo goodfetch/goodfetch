@@ -280,6 +280,67 @@ impl Leadership {
         }
     }
 
+    /// Whether an incoming `group.promotion.notify` at `incoming` supersedes
+    /// this Lead Daemon's current leadership state.
+    pub(in crate::group) fn is_superseded_by(&self, incoming: LeadEpoch) -> bool {
+        match self.state {
+            State::Unconfirmed { epoch, .. } | State::Confirmed { epoch, .. } => incoming > epoch,
+            State::Fenced { epoch, higher } => incoming > epoch && incoming >= higher,
+            State::NotLead => false,
+        }
+    }
+
+    /// Whether recording a peer exchange `(peer, peer_epoch)` would record
+    /// `peer` in `previous_recorded` without mutating state.
+    pub(in crate::group) fn would_record_previous_peer(
+        &self,
+        peer: &str,
+        peer_epoch: LeadEpoch,
+    ) -> bool {
+        match &self.state {
+            State::Unconfirmed {
+                epoch,
+                members,
+                previous_members,
+                ..
+            } => peer_epoch == *epoch && members.contains(peer) && previous_members.contains(peer),
+            State::Confirmed {
+                epoch,
+                previous_members,
+                ..
+            } => peer_epoch == *epoch && previous_members.contains(peer),
+            State::NotLead | State::Fenced { .. } => false,
+        }
+    }
+
+    /// Whether this promoted Lead Daemon will still need more previous Group
+    /// members to record its lead epoch after recording `(peer, peer_epoch)`
+    /// (without mutating state).
+    pub(in crate::group) fn needs_previous_majority_after_peer(
+        &self,
+        peer: &str,
+        peer_epoch: LeadEpoch,
+    ) -> bool {
+        match &self.state {
+            State::Unconfirmed {
+                previous_members,
+                previous_recorded,
+                ..
+            }
+            | State::Confirmed {
+                previous_members,
+                previous_recorded,
+                ..
+            } => {
+                let adds_peer = self.would_record_previous_peer(peer, peer_epoch)
+                    && !previous_recorded.contains(peer);
+                let next_count = previous_recorded.len() + usize::from(adds_peer);
+                !previous_members.is_empty() && !is_majority(next_count, previous_members.len())
+            }
+            State::NotLead | State::Fenced { .. } => false,
+        }
+    }
+
     /// Demotes this Lead Daemon into an ordinary Group member (`group demote`),
     /// emitting `demote` under `goodfetch::group` when it was configured as a
     /// Lead Daemon. Returns `true` if it was a Lead Daemon.

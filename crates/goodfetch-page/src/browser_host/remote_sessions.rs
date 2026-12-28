@@ -203,9 +203,11 @@ impl RemoteSessions {
     }
 
     pub(super) fn drop_lends_for_link(&self, link: &Arc<BrowserHostLink>) {
-        self.lock_state()
-            .lends
-            .retain(|_, (l, _)| !Arc::ptr_eq(l, link));
+        let mut state = self.lock_state();
+        state.lends.retain(|_, (l, _)| !Arc::ptr_eq(l, link));
+        state
+            .remote_lends
+            .retain(|(lid, _), _| *lid != link.link_id);
     }
 
     /// Domains already learned blocking-off for `run_id` by sibling Browser hosts.

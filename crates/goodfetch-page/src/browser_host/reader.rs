@@ -362,7 +362,8 @@ impl LinkReader {
             let local_eid = self
                 .remote
                 .try_translate_remote_lend(self.link_id, &remote_eid);
-            link.handle_attach_cut(remote_eid, local_eid, notice).await;
+            link.handle_attach_cut(self.generation, remote_eid, local_eid, notice)
+                .await;
         }
     }
 

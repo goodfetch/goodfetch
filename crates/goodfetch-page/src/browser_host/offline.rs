@@ -127,18 +127,22 @@ impl OfflineSessionTracker {
     /// or `Closed`.
     pub(crate) async fn end_lent_if(&self, predicate: impl FnOnce() -> bool) {
         let mut guard = self.state.lock().await;
-        if guard.lifecycle == SessionState::Lent && predicate() {
-            guard.lifecycle = SessionState::Open;
+        if guard.lifecycle == SessionState::Lent
+            && predicate()
+            && let Ok((next, _)) =
+                step_session(guard.lifecycle, SessionEvent::AttachEnded, self.attributes)
+        {
+            guard.lifecycle = next;
             self.changed.notify_waiters();
         }
     }
 
-    /// Attaches a live Run [`PauseHeld`] guard for the active offline Human
-    /// pause so the Run stays paused while the Browser host is offline and
-    /// unpauses automatically when it reconnects or closes.
-    pub(crate) async fn hold_pause(&self, held: PauseHeld) {
+    /// Attaches `held` only if the Session is still `Offline` AND `predicate`
+    /// holds under the tracker lock, preventing a superseded transport
+    /// generation from attaching a stuck offline Human pause.
+    pub(crate) async fn hold_pause_if(&self, held: PauseHeld, predicate: impl FnOnce() -> bool) {
         let mut guard = self.state.lock().await;
-        if matches!(guard.lifecycle, SessionState::Offline(_)) {
+        if matches!(guard.lifecycle, SessionState::Offline(_)) && predicate() {
             guard.pause_held = Some(held);
         }
     }
@@ -149,43 +153,59 @@ impl OfflineSessionTracker {
         self.state.lock().await.pause_reason
     }
 
-    /// Handles a lost link to the Browser host (`SessionEvent::HostOffline`).
+    fn apply_link_lost(
+        guard: &mut TrackerState,
+        attributes: Attributes,
+        changed: &Notify,
+    ) -> Result<SessionEffect, CallError> {
+        let (next, effect) = step_session(guard.lifecycle, SessionEvent::HostOffline, attributes)
+            .map_err(|_| browser_host_unreachable("Browser host link lost"))?;
+        guard.lifecycle = next;
+        guard.last_effect = Some(effect);
+        match effect {
+            SessionEffect::Suspend | SessionEffect::EndAttachAndSuspend => {
+                guard.pause_reason = Some(OFFLINE_PAUSE_REASON);
+                changed.notify_waiters();
+                Ok(effect)
+            }
+            SessionEffect::Unreachable => {
+                changed.notify_waiters();
+                Err(browser_host_unreachable(
+                    "the link to the hosted Browser host was lost; the Session stays open and the call can be retried",
+                ))
+            }
+            SessionEffect::FailOpen => {
+                changed.notify_waiters();
+                Err(browser_host_unreachable(
+                    "the link to the hosted Browser host was lost while opening the Session",
+                ))
+            }
+            other => {
+                changed.notify_waiters();
+                Ok(other)
+            }
+        }
+    }
+
+    /// Handles a lost link to the Browser host (`SessionEvent::HostOffline`)
+    /// only if `predicate` still holds under the tracker lock, returning
+    /// `Ok(None)` without mutating state when a newer transport generation or
+    /// link shutdown superseded the lost transport.
     ///
     /// - Hosted (`Open`): Session stays `Open`, returns `Err(browser_host_unreachable)` (retryable).
     /// - Hosted (`Opening`): Session becomes `Closed` (`FailOpen`), returns `Err(browser_host_unreachable)`.
     /// - Personal (`Open` / `Lent` / `Opening`): Session goes `Offline`, sets the
     ///   Human pause `"your browser is offline"`, and returns the `SessionEffect`
     ///   (`Suspend` or `EndAttachAndSuspend`).
-    pub(crate) async fn on_link_lost(&self) -> Result<SessionEffect, CallError> {
+    pub(crate) async fn on_link_lost_if(
+        &self,
+        predicate: impl FnOnce() -> bool,
+    ) -> Result<Option<SessionEffect>, CallError> {
         let mut guard = self.state.lock().await;
-        let (next, effect) =
-            step_session(guard.lifecycle, SessionEvent::HostOffline, self.attributes)
-                .map_err(|_| browser_host_unreachable("Browser host link lost"))?;
-        guard.lifecycle = next;
-        guard.last_effect = Some(effect);
-        match effect {
-            SessionEffect::Suspend | SessionEffect::EndAttachAndSuspend => {
-                guard.pause_reason = Some(OFFLINE_PAUSE_REASON);
-                self.changed.notify_waiters();
-                Ok(effect)
-            }
-            SessionEffect::Unreachable => {
-                self.changed.notify_waiters();
-                Err(browser_host_unreachable(
-                    "the link to the hosted Browser host was lost; the Session stays open and the call can be retried",
-                ))
-            }
-            SessionEffect::FailOpen => {
-                self.changed.notify_waiters();
-                Err(browser_host_unreachable(
-                    "the link to the hosted Browser host was lost while opening the Session",
-                ))
-            }
-            other => {
-                self.changed.notify_waiters();
-                Ok(other)
-            }
+        if !predicate() {
+            return Ok(None);
         }
+        Self::apply_link_lost(&mut guard, self.attributes, &self.changed).map(Some)
     }
 
     /// Handles the person's Browser host reconnecting (`SessionEvent::HostBack`).
@@ -282,7 +302,7 @@ mod tests {
             // S10 (hosted, Open): fails call with retryable browser_host_unreachable, Session stays Open.
             let hosted_open = OfflineSessionTracker::new(HostKind::Hosted, SessionState::Open);
             let err = hosted_open
-                .on_link_lost()
+                .on_link_lost_if(|| true)
                 .await
                 .expect_err("expected unreachable");
             assert_eq!(err.code(), "browser_host_unreachable");
@@ -293,7 +313,7 @@ mod tests {
             let hosted_opening =
                 OfflineSessionTracker::new(HostKind::Hosted, SessionState::Opening);
             let err = hosted_opening
-                .on_link_lost()
+                .on_link_lost_if(|| true)
                 .await
                 .expect_err("expected open failure");
             assert_eq!(err.code(), "browser_host_unreachable");
@@ -311,7 +331,11 @@ mod tests {
                 HostKind::Personal,
                 SessionState::Open,
             ));
-            let effect = personal.on_link_lost().await.expect("personal suspends");
+            let effect = personal
+                .on_link_lost_if(|| true)
+                .await
+                .expect("personal suspends")
+                .expect("predicate held");
             assert_eq!(effect, SessionEffect::Suspend);
             assert_eq!(
                 personal.state().await,
@@ -340,7 +364,10 @@ mod tests {
             // S23 (personal, Lent): link loss ends Lent attach (EndAttachAndSuspend) and goes Offline.
             let lent = OfflineSessionTracker::new(HostKind::Personal, SessionState::Lent);
             assert_eq!(
-                lent.on_link_lost().await.expect("lent suspends"),
+                lent.on_link_lost_if(|| true)
+                    .await
+                    .expect("lent suspends")
+                    .expect("predicate held"),
                 SessionEffect::EndAttachAndSuspend
             );
             assert_eq!(lent.state().await, SessionState::Offline(Suspended::Open));
@@ -365,7 +392,11 @@ mod tests {
             // S26 (personal, Opening): link loss goes Offline(Opening), HostBack re-runs open (Reopen).
             let opening = OfflineSessionTracker::new(HostKind::Personal, SessionState::Opening);
             assert_eq!(
-                opening.on_link_lost().await.expect("opening suspends"),
+                opening
+                    .on_link_lost_if(|| true)
+                    .await
+                    .expect("opening suspends")
+                    .expect("predicate held"),
                 SessionEffect::Suspend
             );
             assert_eq!(

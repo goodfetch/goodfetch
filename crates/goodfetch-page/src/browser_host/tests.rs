@@ -429,9 +429,10 @@ fn on_transport_lost_recovers_tracker_when_superseded_during_await() {
 
         let effect = link
             .tracker
-            .on_link_lost()
+            .on_link_lost_if(|| true)
             .await
-            .expect("personal Open transitions to Offline");
+            .expect("personal Open transitions to Offline")
+            .expect("predicate held");
         assert!(matches!(
             link.tracker.state().await,
             SessionState::Offline(_)
@@ -1258,7 +1259,7 @@ fn early_attach_cut_reconciles_when_register_remote_lend_completes() {
     use goodfetch_protocol::page::lend::AttachCutReason;
 
     run_with_context(|run, context| async move {
-        let (_remote, link) = test_link(HostKind::Hosted, &run, &context);
+        let (_remote, link, _tx, _rx) = test_link_with_channel(&run, &context, 8);
         let (_tx, rx) = tokio::sync::watch::channel(AttachLeaseSignal::Active {
             remaining: Duration::from_secs(30),
         });
@@ -1272,6 +1273,7 @@ fn early_attach_cut_reconciles_when_register_remote_lend_completes() {
 
         // `$/attach_cut` arrives BEFORE `register_remote_lend` finishes.
         link.handle_attach_cut(
+            TransportGeneration(1),
             "remote-eid-early".to_owned(),
             None,
             AttachCutNotice {
@@ -1851,7 +1853,7 @@ fn finish_forwarded_removes_state_lends_entry_when_attach_commit_fails() {
 /// and `lent_page_ended`, prunes `RemoteState::lends`, and never clobbers the
 /// offline `tracker` back to `SessionState::Lent`.
 ///
-/// Covers: `story:3-113`
+/// Covers: `story:3-44`, `story:3-45`
 #[test]
 fn transport_lost_before_finish_page_lend_drops_reservation_records_unconfirmed_and_preserves_offline_tracker()
  {
@@ -1965,7 +1967,7 @@ fn transport_lost_before_finish_page_lend_drops_reservation_records_unconfirmed_
 /// are emptied, `tracker` returns to `SessionState::Open`, and gen-`N`'s lease
 /// forwarder never sends `$/attach_lease` over gen-`N + 1`'s transport.
 ///
-/// Covers: `story:3-113`
+/// Covers: `story:3-44`, `story:3-45`, `story:5-111`
 #[test]
 fn personal_reconnect_before_on_transport_lost_retires_stale_gen_lends() {
     use crate::sync::{AtomicBool, Ordering};
@@ -2187,5 +2189,450 @@ fn personal_reconnect_before_on_transport_lost_retires_stale_gen_lends() {
         assert!(row2.1.is_some());
 
         link_b.shutdown().await;
+    });
+}
+
+/// Regression for R5 B3: generation-pinned `on_link_lost_if` / `hold_pause_if`
+/// and unconditional `end_lent_if` in `handle_personal_reconnect` ensure a
+/// stale gen-1 `on_transport_lost(1)` never clobbers a live gen-2 `Lent` state
+/// and never suppresses a genuine gen-2 offline Human pause.
+///
+/// Covers: `story:3-44`, `story:3-45`, `story:5-111`
+#[test]
+fn stale_on_transport_lost_never_clobbers_gen2_lent_or_suppresses_gen2_offline_pause() {
+    use goodfetch_protocol::catalog::PROTOCOL_VERSION;
+
+    use super::negotiation::NegotiatedProtocol;
+    use super::personal::AcceptedPersonalHost;
+
+    fn spawn_ok_run_start_peer(
+        peer: goodfetch_engine::transport::Connection,
+        tasks: &tokio_util::task::TaskTracker,
+    ) {
+        tasks.spawn(async move {
+            let (reader, mut writer) = peer.split();
+            let mut lines = BufReader::new(reader).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let parsed: Value = serde_json::from_str(&line).expect("jsonrpc line");
+                if parsed.get("method").and_then(Value::as_str) == Some(RUN_START.name) {
+                    let id = parsed.get("id").cloned().expect("run.start id");
+                    let reply = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{}}}}\n");
+                    writer.write_all(reply.as_bytes()).await.unwrap();
+                }
+            }
+        });
+    }
+
+    run_with_context(|run, context| async move {
+        let negotiated =
+            NegotiatedProtocol::settle(PROTOCOL_VERSION, PROTOCOL_VERSION).expect("same minor");
+
+        // --- Exploit 1: gen-2 Lent preserved across stale on_transport_lost(1) ---
+        let (remote, link, _peer1) =
+            test_link_with_in_memory_peer(HostKind::Personal, &run, &context).await;
+        let gen1 = TransportGeneration(1);
+        let gen2 = TransportGeneration(2);
+        link.tracker.set_lifecycle(SessionState::Lent).await;
+        assert!(
+            link.register_remote_lend(
+                "bh-lend-b3-1".to_owned(),
+                "p1.lend-1".to_owned(),
+                "bh-page-b3-1".to_owned(),
+                None,
+                None,
+                gen1,
+            )
+            .await
+        );
+        // Simulate gen-1 lends already drained before gen-2 reconnect runs
+        // (so `attach_connection(2)` returns `dropped = []`).
+        {
+            let mut calls = link.calls.lock();
+            if let Some(prev) = calls.detach_generation(gen1) {
+                prev.transport_shutdown.cancel();
+            }
+            let _ = link.lends.lock().clear_all_for_lost_generation(gen1);
+        }
+
+        let (peer2, link2) = in_memory_pair().await;
+        let peer2_tasks = tokio_util::task::TaskTracker::new();
+        spawn_ok_run_start_peer(peer2, &peer2_tasks);
+        peer2_tasks.close();
+
+        link.handle_personal_reconnect(
+            AcceptedPersonalHost {
+                connection: link2,
+                negotiated: negotiated.clone(),
+            },
+            Arc::clone(&remote),
+        )
+        .await;
+        assert_eq!(
+            link.tracker.state().await,
+            SessionState::Open,
+            "handle_personal_reconnect must exit stale Lent even when dropped was empty"
+        );
+
+        // Open live gen-2 lend and enter Lent.
+        assert!(
+            link.register_remote_lend(
+                "bh-lend-b3-2".to_owned(),
+                "p1.lend-2".to_owned(),
+                "bh-page-b3-2".to_owned(),
+                None,
+                None,
+                gen2,
+            )
+            .await
+        );
+        link.tracker.set_lifecycle(SessionState::Lent).await;
+
+        // Predicate check + stale gen-1 `on_transport_lost(1)` must leave gen-2 Lent untouched.
+        assert_eq!(
+            link.tracker
+                .on_link_lost_if(|| false)
+                .await
+                .expect("false predicate returns Ok(None)"),
+            None
+        );
+        link.on_transport_lost(gen1, &remote).await;
+        assert_eq!(
+            link.tracker.state().await,
+            SessionState::Lent,
+            "stale gen-1 on_transport_lost must never clobber live gen-2 Lent"
+        );
+        assert_eq!(link.tracker.pause_reason().await, None);
+        assert!(!run.progress.is_paused());
+
+        link.shutdown().await;
+        peer2_tasks.wait().await;
+
+        // --- Exploit 2: stale gen-1 loss does not suppress gen-2 offline Human pause ---
+        let (remote_b, link_b, _peer_b1) =
+            test_link_with_in_memory_peer(HostKind::Personal, &run, &context).await;
+        link_b.tracker.set_lifecycle(SessionState::Lent).await;
+        {
+            let mut calls = link_b.calls.lock();
+            if let Some(prev) = calls.detach_generation(gen1) {
+                prev.transport_shutdown.cancel();
+            }
+            let _ = link_b.lends.lock().clear_all_for_lost_generation(gen1);
+        }
+        let (peer_b2, link_b2) = in_memory_pair().await;
+        let peer_b2_tasks = tokio_util::task::TaskTracker::new();
+        spawn_ok_run_start_peer(peer_b2, &peer_b2_tasks);
+        peer_b2_tasks.close();
+
+        link_b
+            .handle_personal_reconnect(
+                AcceptedPersonalHost {
+                    connection: link_b2,
+                    negotiated,
+                },
+                Arc::clone(&remote_b),
+            )
+            .await;
+        assert_eq!(link_b.tracker.state().await, SessionState::Open);
+
+        // Detach gen-2 transport (`calls.transport == None`), then deliver
+        // stale gen-1 loss FIRST, followed by real gen-2 loss.
+        if let Some(prev) = link_b.calls.lock().detach_generation(gen2) {
+            prev.transport_shutdown.cancel();
+        }
+        link_b.on_transport_lost(gen1, &remote_b).await;
+        assert_eq!(
+            link_b.tracker.state().await,
+            SessionState::Open,
+            "stale gen-1 loss after gen-2 detach must not transition tracker"
+        );
+        assert_eq!(link_b.tracker.pause_reason().await, None);
+        assert!(!run.progress.is_paused());
+
+        link_b.on_transport_lost(gen2, &remote_b).await;
+        assert!(
+            matches!(link_b.tracker.state().await, SessionState::Offline(_)),
+            "gen-2 loss must transition tracker to Offline"
+        );
+        assert_eq!(
+            link_b.tracker.pause_reason().await,
+            Some(OFFLINE_PAUSE_REASON)
+        );
+        assert!(
+            run.progress.is_paused(),
+            "gen-2 offline loss must hold an active offline Human pause on run.progress"
+        );
+
+        link_b.shutdown().await;
+        peer_b2_tasks.wait().await;
+    });
+}
+
+/// Regression for R5 B4: generation- and shutdown-pinned lend registration,
+/// `$/attach_cut`, in-flight `PendingRemoteLendGuard`, `remote_lends` cleanup,
+/// and post-shutdown `attach_connection` rejection.
+///
+/// Covers: `story:3-44`, `story:3-45`
+#[test]
+fn generation_pinned_lends_reject_stale_register_attach_cut_shutdown_and_dropped_inflight_lends() {
+    use crate::sync::{AtomicBool, Ordering};
+    use goodfetch_engine::lease::{
+        ATTACH_CUT_NOTIFICATION, AttachCutNotice, AttachLeaseSignal, AttachReservation,
+    };
+    use goodfetch_protocol::page::lend::AttachCutReason;
+    use tokio::io::AsyncReadExt as _;
+
+    run_with_context(|run, context| async move {
+        let (remote, link, _peer1) =
+            test_link_with_in_memory_peer(HostKind::Personal, &run, &context).await;
+        let gen1 = TransportGeneration(1);
+        let gen2 = TransportGeneration(2);
+        let (_peer2, link2) = in_memory_pair().await;
+        let _ = link.attach_connection(link2, Arc::clone(&remote));
+
+        // --- B4.1: stale gen-1 register_remote_lend never steals gen-2 early_cuts
+        // or pollutes gen-2 recently_closed ---
+        let gen2_early = AttachCutNotice {
+            cdp_endpoint_id: "p1.lend-1".to_owned(),
+            page_id: "p1".to_owned(),
+            session_id: "s1".to_owned(),
+            reason: AttachCutReason::LeaseLost,
+            work_item_id: Some("wi-gen2".to_owned()),
+        };
+        link.handle_attach_cut(gen2, "p1.lend-1".to_owned(), None, gen2_early)
+            .await;
+        assert!(link.lends.lock().early_cuts.contains_key("p1.lend-1"));
+
+        assert!(
+            !link
+                .register_remote_lend(
+                    "bh-lend-1".to_owned(),
+                    "p1.lend-1".to_owned(),
+                    "bh-p1".to_owned(),
+                    None,
+                    None,
+                    gen1,
+                )
+                .await
+        );
+        let cut_reason_1: Option<String> = link
+            .run_state
+            .read(|conn| {
+                conn.prepare_cached("SELECT cut_reason FROM raw_cdp_attaches WHERE attach_id = ?1")?
+                    .query_row(["bh-lend-1"], |row| row.get(0))
+            })
+            .await
+            .expect("read bh-lend-1 cut_reason");
+        assert_eq!(cut_reason_1.as_deref(), Some("unconfirmed"));
+        assert!(
+            link.lends.lock().early_cuts.contains_key("p1.lend-1"),
+            "stale gen-1 register_remote_lend must leave gen-2 early_cuts untouched"
+        );
+
+        // Stale gen-1 register_remote_lend on `p1.lend-2` must not pollute recently_closed.
+        assert!(
+            !link
+                .register_remote_lend(
+                    "bh-lend-1b".to_owned(),
+                    "p1.lend-2".to_owned(),
+                    "bh-p1".to_owned(),
+                    None,
+                    None,
+                    gen1,
+                )
+                .await
+        );
+        assert!(!link.lends.lock().is_recently_closed("p1.lend-2"));
+        link.handle_attach_cut(
+            gen2,
+            "p1.lend-2".to_owned(),
+            None,
+            AttachCutNotice {
+                cdp_endpoint_id: "p1.lend-2".to_owned(),
+                page_id: "p1".to_owned(),
+                session_id: "s1".to_owned(),
+                reason: AttachCutReason::LeaseLost,
+                work_item_id: Some("wi-gen2-b".to_owned()),
+            },
+        )
+        .await;
+        assert!(
+            link.lends.lock().early_cuts.contains_key("p1.lend-2"),
+            "gen-2 early cut for p1.lend-2 must still be buffered"
+        );
+        assert!(
+            !link
+                .register_remote_lend(
+                    "bh-lend-2b".to_owned(),
+                    "p1.lend-2".to_owned(),
+                    "bh-p1".to_owned(),
+                    None,
+                    None,
+                    gen2,
+                )
+                .await
+        );
+        let cut_reason_2b: Option<String> = link
+            .run_state
+            .read(|conn| {
+                conn.prepare_cached("SELECT cut_reason FROM raw_cdp_attaches WHERE attach_id = ?1")?
+                    .query_row(["bh-lend-2b"], |row| row.get(0))
+            })
+            .await
+            .expect("read bh-lend-2b cut_reason");
+        assert_eq!(cut_reason_2b.as_deref(), Some("lease_lost"));
+
+        // --- B4.2: stale LinkReader(1) $/attach_cut never cuts live gen-2 lend ---
+        let (_tx, rx) = tokio::sync::watch::channel(AttachLeaseSignal::Active {
+            remaining: Duration::from_secs(30),
+        });
+        let dropped = Arc::new(AtomicBool::new(false));
+        let reservation = AttachReservation::with_commit(
+            "wi-live-gen2".to_owned(),
+            rx.clone(),
+            None,
+            DropFlag(Arc::clone(&dropped)),
+        );
+        {
+            let mut state = remote.lock_state();
+            state.lends.insert(
+                "bh-lend-2".to_owned(),
+                (Arc::clone(&link), "p1.lend-live".to_owned()),
+            );
+            state.remote_lends.insert(
+                (link.link_id, "p1.lend-live".to_owned()),
+                "bh-lend-2".to_owned(),
+            );
+        }
+        assert!(
+            link.register_remote_lend(
+                "bh-lend-2".to_owned(),
+                "p1.lend-live".to_owned(),
+                "bh-p1".to_owned(),
+                Some(reservation),
+                Some(rx),
+                gen2,
+            )
+            .await
+        );
+        let (out1, _out1_rx) = mpsc::channel::<Outbound>(8);
+        let reader1 = test_link_reader(&link, &remote, gen1, out1);
+        let cut_frame = wire::notification_line(
+            ATTACH_CUT_NOTIFICATION,
+            &AttachCutNotice {
+                cdp_endpoint_id: "p1.lend-live".to_owned(),
+                page_id: "p1".to_owned(),
+                session_id: "s1".to_owned(),
+                reason: AttachCutReason::LeaseLost,
+                work_item_id: Some("wi-stale-cut".to_owned()),
+            },
+        );
+        reader1.dispatch(cut_frame).await;
+        assert!(
+            link.lends.lock().open.contains_key("bh-lend-2"),
+            "stale LinkReader(1) $/attach_cut must not cut live gen-2 lend"
+        );
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "stale LinkReader(1) $/attach_cut must not drop gen-2 AttachReservation"
+        );
+        assert!(!link.lends.lock().is_recently_closed("p1.lend-live"));
+        assert!(!link.lends.lock().early_cuts.contains_key("p1.lend-live"));
+
+        // --- B4.3: in-flight lends & remote_lends swept on reconnect, guard drop, and shutdown ---
+        {
+            let mut state = remote.lock_state();
+            state.lends.insert(
+                "bh-inflight-gen2".to_owned(),
+                (Arc::clone(&link), "p1.lend-1".to_owned()),
+            );
+            state.remote_lends.insert(
+                (link.link_id, "p1.lend-1".to_owned()),
+                "bh-inflight-gen2".to_owned(),
+            );
+        }
+        let (_peer3, link3) = in_memory_pair().await;
+        let _ = link.attach_connection(link3, Arc::clone(&remote));
+        {
+            let mut state = remote.lock_state();
+            assert!(
+                !state.lends.contains_key("bh-inflight-gen2"),
+                "attach_connection(gen > 1) must sweep in-flight remote.state.lends"
+            );
+            assert!(
+                !state
+                    .remote_lends
+                    .contains_key(&(link.link_id, "p1.lend-1".to_owned())),
+                "attach_connection(gen > 1) must sweep remote_lends for this link"
+            );
+            let fresh_local = state.intern_lend(&link, "p1.lend-1");
+            assert_ne!(fresh_local, "bh-inflight-gen2");
+            assert!(state.lends.contains_key(&fresh_local));
+        }
+
+        // Dropping `finish_page_lend` mid-`commit.await` triggers `PendingRemoteLendGuard`.
+        let gen3 = TransportGeneration(3);
+        let (commit_tx, commit_rx) =
+            oneshot::channel::<Result<(), goodfetch_engine::run_state::RunStateError>>();
+        let (_sig_tx, sig_rx) = tokio::sync::watch::channel(AttachLeaseSignal::Active {
+            remaining: Duration::from_secs(30),
+        });
+        let reservation_drop = AttachReservation::with_commit(
+            "wi-drop-inflight".to_owned(),
+            sig_rx.clone(),
+            Some(Box::pin(async move { commit_rx.await.unwrap_or(Ok(())) })),
+            DropFlag(Arc::new(AtomicBool::new(false))),
+        );
+        let dropped_local = {
+            let mut state = remote.lock_state();
+            state.intern_lend(&link, "p1.lend-drop")
+        };
+        assert!(remote.lock_state().lends.contains_key(&dropped_local));
+        {
+            let mut fut = Box::pin(remote.finish_page_lend(
+                &link,
+                gen3,
+                Some((dropped_local.clone(), "p1.lend-drop".to_owned())),
+                Some("bh-p1".to_owned()),
+                Some(reservation_drop),
+                Some(sig_rx),
+            ));
+            // Poll once so `finish_page_lend` arms `PendingRemoteLendGuard` and suspends on `commit.await`.
+            let _ = tokio::time::timeout(Duration::from_millis(10), &mut fut).await;
+            drop(fut);
+        }
+        drop(commit_tx);
+        assert!(
+            !remote.lock_state().lends.contains_key(&dropped_local),
+            "dropping finish_page_lend must prune remote.state.lends via PendingRemoteLendGuard"
+        );
+        assert!(
+            !remote
+                .lock_state()
+                .remote_lends
+                .contains_key(&(link.link_id, "p1.lend-drop".to_owned())),
+            "dropping finish_page_lend must prune remote_lends via PendingRemoteLendGuard"
+        );
+
+        // Post-shutdown `attach_connection` refuses new transport and closes peer immediately.
+        link.shutdown().await;
+        let gen_before = link.calls.lock().next_generation;
+        let (peer4, link4) = in_memory_pair().await;
+        let _ = link.attach_connection(link4, Arc::clone(&remote));
+        assert!(
+            link.calls.lock().transport.is_none(),
+            "attach_connection after shutdown must leave transport None"
+        );
+        assert_eq!(
+            link.calls.lock().next_generation,
+            gen_before,
+            "attach_connection after shutdown must not advance next_generation"
+        );
+        let (mut peer4_reader, _peer4_writer) = peer4.split();
+        let mut buf = [0_u8; 8];
+        let n = tokio::time::timeout(Duration::from_secs(2), peer4_reader.read(&mut buf))
+            .await
+            .expect("peer4 read must not hang")
+            .expect("peer4 read");
+        assert_eq!(n, 0, "peer4 must immediately see EOF");
     });
 }

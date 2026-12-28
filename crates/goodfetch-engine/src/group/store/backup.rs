@@ -292,24 +292,46 @@ pub(crate) async fn identity_with_epochs(
         .await
 }
 
-/// Persists updated post-promotion recovery progress atomically.
-pub(crate) async fn save_promotion_recovery(
-    store: &UserStore,
-    recovery: PromotionRecovery,
-) -> Result<(), UserStoreError> {
-    store
-        .write(move |connection| write_promotion_recovery(connection, &recovery))
-        .await
+/// Persistence action for the `promotion_recovery` table inside one atomic
+/// group-store write transaction (ADR 0055).
+#[derive(Clone, Debug)]
+pub(crate) enum RecoveryPersistAction {
+    /// Leave `promotion_recovery` untouched.
+    NoChange,
+    /// Upsert `promotion_recovery` with updated progress.
+    Save(PromotionRecovery),
+    /// Delete the `promotion_recovery` row once all gates have completed.
+    Clear,
 }
 
-/// Clears the persisted post-promotion recovery row once every post-promotion
-/// recovery gate is satisfied.
-pub(crate) async fn clear_promotion_recovery(store: &UserStore) -> Result<(), UserStoreError> {
+/// Atomically promotes earlier-epoch `replicated_stores` rows (when
+/// `promote_stores_to` is `Some`) and updates or clears `promotion_recovery`
+/// in one SQLite write transaction (ADR 0055).
+pub(crate) async fn commit_promotion_recovery_step(
+    store: &UserStore,
+    promote_stores_to: Option<LeadEpoch>,
+    action: RecoveryPersistAction,
+) -> Result<(), UserStoreError> {
     store
-        .write(|connection| {
-            connection
-                .prepare_cached("DELETE FROM promotion_recovery")?
-                .execute([])?;
+        .write(move |connection| {
+            if let Some(lead_epoch) = promote_stores_to {
+                connection
+                    .prepare_cached(
+                        "UPDATE replicated_stores SET lead_epoch = ?1 WHERE lead_epoch < ?1",
+                    )?
+                    .execute([stored(lead_epoch.get())?])?;
+            }
+            match action {
+                RecoveryPersistAction::NoChange => {}
+                RecoveryPersistAction::Save(recovery) => {
+                    write_promotion_recovery(connection, &recovery)?;
+                }
+                RecoveryPersistAction::Clear => {
+                    connection
+                        .prepare_cached("DELETE FROM promotion_recovery")?
+                        .execute([])?;
+                }
+            }
             Ok(())
         })
         .await
@@ -600,7 +622,7 @@ pub(crate) async fn switch_lead(
                     highest_lead_epoch: current.max(bound),
                 }));
             }
-            let was_lead = identity.is_lead();
+            let was_lead = identity.is_lead() && new_lead_name != identity.name;
             if new_lead_name != identity.name {
                 connection
                     .prepare_cached("DELETE FROM authority")?

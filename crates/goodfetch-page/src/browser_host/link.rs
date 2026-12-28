@@ -348,6 +348,18 @@ impl BrowserHostLink {
 
         let (generation, previous, dropped_lends) = {
             let mut calls = self.calls.lock();
+            if self.shutdown.is_cancelled() {
+                let dropped_lends = self
+                    .lends
+                    .lock()
+                    .clear_all_for_lost_generation(TransportGeneration(calls.next_generation));
+                drop(calls);
+                for open in &dropped_lends {
+                    open.stop_forwarder.cancel();
+                }
+                remote.drop_lends_for_link(self);
+                return dropped_lends;
+            }
             let (generation, previous) =
                 calls.attach_transport(outgoing.clone(), transport_shutdown.clone());
             let dropped_lends = if generation.0 > 1 {
@@ -365,17 +377,16 @@ impl BrowserHostLink {
         if let Some(previous) = previous {
             previous.transport_shutdown.cancel();
         }
+        for open in &dropped_lends {
+            open.stop_forwarder.cancel();
+        }
         if generation.0 > 1 {
             self.mirrored_pauses.lock().clear();
+            remote.drop_lends_for_link(self);
         }
-        if !dropped_lends.is_empty() {
-            for open in &dropped_lends {
-                open.stop_forwarder.cancel();
-            }
-            let mut state = remote.lock_state();
-            for open in &dropped_lends {
-                state.lends.remove(&open.cdp_endpoint_id);
-            }
+        if self.shutdown.is_cancelled() {
+            let _ = self.calls.lock().detach_generation(generation);
+            return dropped_lends;
         }
 
         spawn_writer(
@@ -566,7 +577,13 @@ impl BrowserHostLink {
         if self.tracker.kind() != HostKind::Personal {
             remote.drop_page_leases_for_link(self);
         }
-        if let Ok(effect) = self.tracker.on_link_lost().await {
+        if let Ok(Some(effect)) = self
+            .tracker
+            .on_link_lost_if(|| {
+                !self.shutdown.is_cancelled() && !self.calls.lock().has_newer_generation(generation)
+            })
+            .await
+        {
             self.apply_offline_effect(generation, effect, remote).await;
         }
     }
@@ -622,7 +639,11 @@ impl BrowserHostLink {
             since: std::time::SystemTime::from(self.clock.timestamp()),
             deadline: None,
         });
-        self.tracker.hold_pause(held).await;
+        self.tracker
+            .hold_pause_if(held, || {
+                !self.shutdown.is_cancelled() && !self.calls.lock().has_newer_generation(generation)
+            })
+            .await;
     }
 
     /// Attaches a reconnected personal Browser host transport, retires any
@@ -636,10 +657,13 @@ impl BrowserHostLink {
         let dropped = self.attach_connection(accepted.connection, Arc::clone(&remote));
         if !dropped.is_empty() {
             self.retire_dropped_lends(dropped).await;
-            self.tracker
-                .end_lent_if(|| self.lends.lock().open.is_empty())
-                .await;
         }
+        if self.shutdown.is_cancelled() {
+            return;
+        }
+        self.tracker
+            .end_lent_if(|| self.lends.lock().open.is_empty())
+            .await;
         self.sync_cert_pins_to_host().await;
         if self.start_remote_run().await.is_err() {
             return;

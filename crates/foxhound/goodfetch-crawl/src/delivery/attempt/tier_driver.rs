@@ -52,17 +52,17 @@ use crate::progress::SharedInFlight;
 use crate::run_state::Asking;
 use crate::work_items::Leased;
 
-pub(super) use document::{document, found, on_http};
+pub(super) use document::{DocumentTier, OpenedDocument, document, found, on_http};
 pub(super) use navigated::{
-    BrowserRunArgs, browser, browser_run, check_browser_start, open_browser_page,
-};
-pub(super) use support::{
-    RecordTierArgs, address_check, judged, reached_through_trap, read_by_browser, record_block,
-    record_tier, refused_type,
+    BrowserRunArgs, NavigatedTier, OpenedNavigated, browser, browser_run, open_browser_page,
 };
 use support::{
-    after_fetch, before_fetch, build_handle_params, check_browser_reached_page,
-    escalated_unhandled, judged_with, light_browser_unsent_auto,
+    RecordTierArgs, after_fetch, before_fetch, build_handle_params, check_browser_reached_page,
+    escalated_unhandled, judged_with, light_browser_unsent_auto, light_redirects_lesson,
+    map_browser_open_error, note_redirects, read_by_browser, record_tier, refused_type,
+};
+pub(super) use support::{
+    address_check, check_browser_start, judged, reached_through_trap, record_block,
 };
 
 /// The tier a sample's cheaper run takes: `http`, chosen by no one.
@@ -716,10 +716,7 @@ pub(super) fn sent_from<'a>(
 /// The call that escalated a served page, as it closed once its handler
 /// answered (`closed`), setting `outcome.moved` when `blocked` moved the
 /// request to the browser (spec #600).
-pub(super) fn escalated_call(
-    outcome: &mut TierOutcome,
-    closed: Option<PageFacts>,
-) -> Option<&'static str> {
+fn escalated_call(outcome: &mut TierOutcome, closed: Option<PageFacts>) -> Option<&'static str> {
     let escalated = closed.and_then(|facts| facts.escalated);
     if escalated == Some(BLOCKED) {
         outcome.sticky.moved = true;

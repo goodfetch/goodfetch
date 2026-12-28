@@ -33,26 +33,71 @@ use super::{
 use crate::run_state::Asking;
 
 /// Concrete internal [`PageTier`] adapter for document-tier fetches (`http`,
-/// `browser_fetch`, `discovered_api`, and transport-only in-memory
-/// `light_browser`).
-pub(super) struct DocumentTier<'a> {
+/// `browser_fetch`, `discovered_api`, transport-only in-memory
+/// `light_browser`, and `fetch.tier_race` first-request winners).
+pub(in super::super) struct DocumentTier<'a> {
     tiering: &'a Tiering,
     http: &'a HttpTier,
     choice: &'a TierChoice,
     plan: Option<&'a ReplayPlan>,
     no_wall_test: bool,
     how: Chosen,
+    already_judged: bool,
+    run_after_hooks: bool,
+    revisit_tier: FetchTier,
+}
+
+impl<'a> DocumentTier<'a> {
+    /// Adapter for a winning `fetch.tier_race` first request whose page was
+    /// already opened, checked by [`found`], and judged by [`super::judged`]
+    /// during the race (ADRs 0040, 0129, and 0139).
+    pub(in super::super) fn raced(
+        tiering: &'a Tiering,
+        http: &'a HttpTier,
+        sent_on: FetchTier,
+    ) -> Self {
+        Self {
+            tiering,
+            http,
+            choice: &super::FETCHED,
+            plan: None,
+            no_wall_test: false,
+            how: Chosen::Raced,
+            already_judged: true,
+            run_after_hooks: false,
+            revisit_tier: sent_on,
+        }
+    }
 }
 
 /// An open document-tier page held between [`PageTier::open`] and
 /// [`PageTier::close_unhandled`] / [`PageTier::close_after_handle`].
-pub(super) struct OpenedDocument<'t> {
+pub(in super::super) struct OpenedDocument<'t> {
     served: Served<'t>,
     facts: PageFacts,
     sent_on: FetchTier,
     calls_sent_on: Option<FetchTier>,
     navigates: bool,
     lesson: Option<goodfetch_frontier::Lesson>,
+}
+
+impl<'t> OpenedDocument<'t> {
+    /// Wraps an already-opened and judged first-request page from a tier race
+    /// for [`super::finish_opened_page`].
+    pub(in super::super) fn from_raced(
+        served: Served<'t>,
+        facts: PageFacts,
+        sent_on: FetchTier,
+    ) -> Self {
+        Self {
+            served,
+            facts,
+            sent_on,
+            calls_sent_on: None,
+            navigates: false,
+            lesson: None,
+        }
+    }
 }
 
 impl<'a> PageTier for DocumentTier<'a> {
@@ -73,7 +118,7 @@ impl<'a> PageTier for DocumentTier<'a> {
     }
 
     fn revisit_tier(&self) -> FetchTier {
-        self.choice.tier.clone()
+        self.revisit_tier.clone()
     }
 
     fn handle_tier(&self) -> FetchTier {
@@ -158,6 +203,9 @@ impl<'a> PageTier for DocumentTier<'a> {
             .iter()
             .map(ToString::to_string)
             .collect();
+        if !self.run_after_hooks {
+            return Ok(page);
+        }
         // Its after-response Hooks see the response before anything judges
         // it; an attempt they end closes its page as `page.served` drops.
         let page_id = page.served.page_id().clone();
@@ -217,32 +265,34 @@ impl<'a> PageTier for DocumentTier<'a> {
                 self.how,
             )
         };
-        let args = InspectArgs {
-            choice: self.choice,
-            how: self.how,
-            recorded: &recorded,
-            no_wall_test: self.no_wall_test,
-        };
-        match found(self.tiering, &page_id, &page.facts).await {
-            Found::Unreadable(call) => {
-                let origin = page.facts.origin.clone();
-                let _ = page.served.close();
-                return Err(handle_unreadable(ctx, &args, origin, call, outcome).await);
+        if !self.already_judged {
+            let args = InspectArgs {
+                choice: self.choice,
+                how: self.how,
+                recorded: &recorded,
+                no_wall_test: self.no_wall_test,
+            };
+            match found(self.tiering, &page_id, &page.facts).await {
+                Found::Unreadable(call) => {
+                    let origin = page.facts.origin.clone();
+                    let _ = page.served.close();
+                    return Err(handle_unreadable(ctx, &args, origin, call, outcome).await);
+                }
+                Found::Blocked(cause, error) => {
+                    let origin = page.facts.origin.clone();
+                    let _ = page.served.close();
+                    return Err(handle_found_block(
+                        ctx,
+                        session,
+                        &args,
+                        origin,
+                        (cause, error),
+                        outcome,
+                    )
+                    .await);
+                }
+                Found::Readable => {}
             }
-            Found::Blocked(cause, error) => {
-                let origin = page.facts.origin.clone();
-                let _ = page.served.close();
-                return Err(handle_found_block(
-                    ctx,
-                    session,
-                    &args,
-                    origin,
-                    (cause, error),
-                    outcome,
-                )
-                .await);
-            }
-            Found::Readable => {}
         }
         record_tier(RecordTierArgs {
             trace: ctx.run.trace(),
@@ -275,6 +325,9 @@ impl<'a> PageTier for DocumentTier<'a> {
         page: Self::Page,
         outcome: &mut TierOutcome,
     ) -> Result<Self::Page, TierStep> {
+        if self.already_judged {
+            return Ok(page);
+        }
         let page_id = page.served.page_id().clone();
         if let Some(step) = judge_unhandled(
             ctx,
@@ -405,6 +458,9 @@ pub(in super::super) async fn on_http(
         plan,
         no_wall_test,
         how,
+        already_judged: false,
+        run_after_hooks: true,
+        revisit_tier: choice.tier.clone(),
     };
     run_tier(&tier, ctx, session, permit).await
 }

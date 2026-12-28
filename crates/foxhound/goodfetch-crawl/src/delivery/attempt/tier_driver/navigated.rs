@@ -8,8 +8,8 @@ use std::sync::Arc;
 use goodfetch_engine::CallError;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_fetch_tier::{
-    Capture, Chosen, FetchTiers, HandOver, HandOverScope, HttpTier, Redirected, Request,
-    TierChoice, Unfollowed, tier_provenance,
+    Capture, Chosen, FetchTiers, HandOver, HandOverScope, HttpTier, Request, TierChoice,
+    tier_provenance,
 };
 use goodfetch_protocol::browser_cache::PinnedBy;
 use goodfetch_protocol::foxhound::fetch::FetchTier;
@@ -22,10 +22,10 @@ use super::super::super::document_answer::Document;
 use super::super::hook_call::{self, BeforeRequestChanges};
 use super::super::site_preferences;
 use super::super::{Answer, Tiering, Unserved, failed};
-use super::document::unfollowed_to_unserved;
 use super::{
     AttemptCtx, PageTier, RecordTierArgs, RunSession, TierOutcome, TierStep, address_check,
-    after_fetch, check_browser_reached_page, light_browser_unsent_auto, reached_through_trap,
+    after_fetch, check_browser_reached_page, check_browser_start, light_browser_unsent_auto,
+    light_redirects_lesson, map_browser_open_error, note_redirects, reached_through_trap,
     read_by_browser, record_tier, refused_type, run_tier,
 };
 use crate::run_state::Asking;
@@ -134,27 +134,70 @@ enum NavigatedKind<'a> {
     Browser {
         capture: Option<&'a Capture>,
         filter_lists_off: bool,
+        run_after_hooks: bool,
     },
 }
 
 /// Concrete internal [`PageTier`] adapter for navigated browser tiers
-/// (`browser` and browser-backed `light_browser`).
-pub(super) struct NavigatedTier<'a> {
+/// (`browser`, browser-backed `light_browser`, and `fetch.tier_race`
+/// browser-navigation winners).
+pub(in super::super) struct NavigatedTier<'a> {
     tiers: &'a FetchTiers,
     choice: &'a TierChoice,
     how: Chosen,
     kind: NavigatedKind<'a>,
 }
 
+impl<'a> NavigatedTier<'a> {
+    /// Adapter for a winning `fetch.tier_race` browser navigation entering
+    /// [`super::finish_opened_page`] directly (ADRs 0040, 0129, and 0139).
+    pub(in super::super) fn raced(tiers: &'a FetchTiers, filter_lists_off: bool) -> Self {
+        Self {
+            tiers,
+            choice: &super::BROWSER,
+            how: Chosen::Raced,
+            kind: NavigatedKind::Browser {
+                capture: None,
+                filter_lists_off,
+                run_after_hooks: false,
+            },
+        }
+    }
+}
+
 /// An open navigated page held between [`PageTier::open`] and
 /// [`PageTier::close_unhandled`] / [`PageTier::close_after_handle`].
-pub(super) struct OpenedNavigated<'t> {
+pub(in super::super) struct OpenedNavigated<'t> {
     handle: NavigatedPage<'t>,
     response: Option<PageResponse>,
     hand_over: Arc<HandOver>,
     _capture_scope: Option<HandOverScope>,
     encoding: Option<EncodingProvenance>,
     forwarded: bool,
+}
+
+impl<'t> OpenedNavigated<'t> {
+    /// Wraps an already-opened `fetch.tier_race` browser navigation with the
+    /// [`HandOver`] used by the navigation task so post-open duplicate-redirect
+    /// checks and redirect lessons see its redirect chain.
+    pub(in super::super) fn from_raced(
+        tiers: &'t FetchTiers,
+        page_id: PageId,
+        response: Option<PageResponse>,
+        hand_over: Arc<HandOver>,
+    ) -> Self {
+        Self {
+            handle: NavigatedPage::Browser {
+                tiers,
+                page_id: Some(page_id),
+            },
+            response,
+            hand_over,
+            _capture_scope: None,
+            encoding: None,
+            forwarded: false,
+        }
+    }
 }
 
 impl<'a> PageTier for NavigatedTier<'a> {
@@ -272,6 +315,7 @@ impl<'a> PageTier for NavigatedTier<'a> {
             NavigatedKind::Browser {
                 capture,
                 filter_lists_off,
+                ..
             } => {
                 let (request, _, base_hand_over) =
                     ctx.effective_request(ctx.hand_over, before_request);
@@ -345,6 +389,15 @@ impl<'a> PageTier for NavigatedTier<'a> {
         before_request: Option<&BeforeRequestChanges>,
         _outcome: &mut TierOutcome,
     ) -> Result<Self::Page, Answer> {
+        if matches!(
+            self.kind,
+            NavigatedKind::Browser {
+                run_after_hooks: false,
+                ..
+            }
+        ) {
+            return Ok(page);
+        }
         let after = after_fetch(page.response.is_some(), true);
         let after_ctx = hook_call::StageContext::after_fetch(
             self.before_tier(),
@@ -640,57 +693,10 @@ pub(in super::super) async fn browser_run(
         kind: NavigatedKind::Browser {
             capture: args.capture,
             filter_lists_off: args.filter_lists_off,
+            run_after_hooks: true,
         },
     };
     run_tier(&tier, ctx, session, permit).await.into_outcome()
-}
-
-/// Address and `mark_robots_txt_ignored` checks run before a browser page
-/// opens for the attempt (issue 1649).
-pub(in super::super) async fn check_browser_start(
-    ctx: &AttemptCtx<'_>,
-    session: RunSession<'_>,
-    rewritten_url: Option<&goodfetch_frontier::ParsedUrl>,
-) -> Result<(), Answer> {
-    let needs_address = session.http.is_some_and(|http| !http.replaying());
-    let needs_robots = ctx
-        .hand_over
-        .of_run
-        .site_preferences
-        .marks_robots_txt_ignored();
-    if !needs_address && !needs_robots {
-        return Ok(());
-    }
-    let (run, leased, lease) = (ctx.run, ctx.leased, ctx.lease);
-    let parsed = rewritten_url
-        .cloned()
-        .or_else(|| leased.parsed_url(run.identity().metrics().counted_work()));
-    let Some(url) = parsed.as_ref() else {
-        return Ok(());
-    };
-    if let Some(http) = session.http
-        && needs_address
-    {
-        tokio::select! {
-            biased;
-            checked = address_check(run.identity(), http, leased, url.as_url()) => checked?,
-            _ = lease.ended() => return Err(Answer::LeaseEnded),
-        }
-    }
-    if needs_robots {
-        tokio::select! {
-            biased;
-            judged = site_preferences::site_preferences_judged(
-                ctx.site_pref_target(),
-                Request::CrawlRequest,
-                url.as_url(),
-            ) => {
-                judged?;
-            }
-            _ = lease.ended() => return Err(Answer::LeaseEnded),
-        }
-    }
-    Ok(())
 }
 
 async fn ensure_browser_session_open(
@@ -851,55 +857,6 @@ async fn open_light_page(
         },
         _ = ctx.lease.ended() => Err(Answer::LeaseEnded.into()),
     }
-}
-
-fn light_redirects_lesson(
-    ctx: &AttemptCtx<'_>,
-    answer: &Answer,
-    hand_over: &HandOver,
-    how: Chosen,
-) -> Option<goodfetch_frontier::Lesson> {
-    if !matches!(answer, Answer::Handled(_))
-        || matches!(how, Chosen::Sample(_))
-        || ctx.leased.is_revisit
-    {
-        return None;
-    }
-    ctx.lessons.redirects(&hand_over.browser_chain.redirects())
-}
-
-fn note_redirects(ctx: &AttemptCtx<'_>, redirects: &[Redirected], how: Chosen) {
-    if matches!(how, Chosen::Sample(_)) || ctx.leased.is_revisit || redirects.is_empty() {
-        return;
-    }
-    ctx.lessons.skipped(redirects);
-}
-
-fn map_browser_open_error(
-    ctx: &AttemptCtx<'_>,
-    hand_over: &HandOver,
-    error: &CallError,
-    tier: FetchTier,
-) -> Unserved {
-    if let Some(stop) = hand_over.browser_stop.take() {
-        return unfollowed_to_unserved(
-            ctx,
-            Unfollowed {
-                stop,
-                redirects: hand_over.browser_chain.redirects(),
-            },
-            tier,
-        );
-    }
-    if error.code() == goodfetch_protocol::egress::EGRESS_REFUSED.name {
-        return Unserved {
-            answer: Answer::Refused(SkipReason::DomainPolicy),
-            redirects: hand_over.browser_chain.redirects(),
-            sent_at: None,
-            revisit_meta: None,
-        };
-    }
-    Unserved::from(failed(error))
 }
 
 /// Opens this attempt's browser page under its lease, with Filter-list

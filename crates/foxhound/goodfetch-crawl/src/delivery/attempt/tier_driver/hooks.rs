@@ -8,9 +8,6 @@ use goodfetch_fetch_tier::{FetchTiers, HandOver, PageFacts};
 use goodfetch_protocol::foxhound::crawl::CrawlRequestHandleParams;
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::hook::CrawlHookStage;
-use goodfetch_protocol::foxhound::progress::InFlightPhase;
-use goodfetch_protocol::foxhound::session_pool::ServingSession;
-use goodfetch_protocol::page::{PageId, PageResponse};
 
 use super::super::hook_call::{self, BeforeRequestChanges};
 use super::super::permit;
@@ -345,28 +342,5 @@ impl AttemptCtx<'_> {
                 Err(error) => failed(&error),
             },
         }
-    }
-
-    /// The handler request of the attempt on `tier`, given the page
-    /// `page_id`, whose request's own document answered `response`,
-    /// bounded by its lease, once the attempt went through its page-ready
-    /// Hooks. It serves a race's winner (`race`), whose Label no
-    /// navigation or after-response Hook reaches ([`Hooks::lets_race`]).
-    pub(in super::super) async fn handle(
-        &self,
-        session: &ServingSession,
-        page_id: &PageId,
-        tier: FetchTier,
-        response: Option<PageResponse>,
-        before_request: Option<&BeforeRequestChanges>,
-        outcome: &mut TierOutcome,
-    ) -> Answer {
-        self.in_flight.lock().await.went_on(
-            self.run,
-            &self.leased.crawl_request.id,
-            InFlightPhase::Handling,
-        );
-        let params = self.params(session, tier, page_id.clone(), response);
-        self.page_ready(&params, before_request, outcome).await
     }
 }

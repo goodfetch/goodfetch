@@ -4,10 +4,12 @@
 
 use std::sync::Arc;
 
+use goodfetch_engine::CallError;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_trace::RunTrace;
 use goodfetch_fetch_tier::{
-    Chosen, FetchTiers, HandOver, HttpTier, Judged, Redirected, RemovedFields, light_browser_unsent,
+    Chosen, FetchTiers, HandOver, HttpTier, Judged, Redirected, RemovedFields, Unfollowed,
+    light_browser_unsent,
 };
 use goodfetch_protocol::foxhound::block::BlockCause;
 use goodfetch_protocol::foxhound::crawl::CrawlRequestHandleParams;
@@ -23,8 +25,10 @@ use goodfetch_protocol::settings::page_check::PageCheck;
 
 use super::super::super::failure::AttemptFailure;
 use super::super::decoy;
-use super::super::{Answer, Tiering, run_page_check};
-use super::{TierOutcome, TierStep};
+use super::super::site_preferences;
+use super::super::{Answer, Tiering, Unserved, failed, run_page_check};
+use super::document::unfollowed_to_unserved;
+use super::{AttemptCtx, RunSession, TierOutcome, TierStep};
 use crate::crawl_run::CrawlRun;
 use crate::lease::WorkItemLease;
 use crate::work_items::{Fetched, Leased};
@@ -81,7 +85,7 @@ pub(super) async fn check_browser_reached_page(
 /// `crawl.content_types` does not take, before anything read its body
 /// (ADR 0119): the page is closed and the request ends `skipped` with
 /// `content_type`, as on the document tiers. `None` for any other page.
-pub(in super::super) async fn refused_type(
+pub(super) async fn refused_type(
     tiers: &FetchTiers,
     page_id: &PageId,
     run: &RunIdentity,
@@ -102,7 +106,7 @@ pub(in super::super) async fn refused_type(
 /// `page_id` in, as its navigation's `response` names it,
 /// `document.characterSet`, and where ADR 0119's order found it at the
 /// interception.
-pub(in super::super) fn read_by_browser(
+pub(super) fn read_by_browser(
     tiers: &FetchTiers,
     page_id: &PageId,
     response: Option<&PageResponse>,
@@ -111,6 +115,103 @@ pub(in super::super) fn read_by_browser(
         page_id,
         response.and_then(|response| response.encoding.as_deref()),
     )
+}
+
+/// Address and `mark_robots_txt_ignored` checks run before a browser page
+/// opens for the attempt (issue 1649).
+pub(in super::super) async fn check_browser_start(
+    ctx: &AttemptCtx<'_>,
+    session: RunSession<'_>,
+    rewritten_url: Option<&goodfetch_frontier::ParsedUrl>,
+) -> Result<(), Answer> {
+    let needs_address = session.http.is_some_and(|http| !http.replaying());
+    let needs_robots = ctx
+        .hand_over
+        .of_run
+        .site_preferences
+        .marks_robots_txt_ignored();
+    if !needs_address && !needs_robots {
+        return Ok(());
+    }
+    let (run, leased, lease) = (ctx.run, ctx.leased, ctx.lease);
+    let parsed = rewritten_url
+        .cloned()
+        .or_else(|| leased.parsed_url(run.identity().metrics().counted_work()));
+    let Some(url) = parsed.as_ref() else {
+        return Ok(());
+    };
+    if let Some(http) = session.http
+        && needs_address
+    {
+        tokio::select! {
+            biased;
+            checked = address_check(run.identity(), http, leased, url.as_url()) => checked?,
+            _ = lease.ended() => return Err(Answer::LeaseEnded),
+        }
+    }
+    if needs_robots {
+        tokio::select! {
+            biased;
+            judged = site_preferences::site_preferences_judged(
+                ctx.site_pref_target(),
+                goodfetch_fetch_tier::Request::CrawlRequest,
+                url.as_url(),
+            ) => {
+                judged?;
+            }
+            _ = lease.ended() => return Err(Answer::LeaseEnded),
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn light_redirects_lesson(
+    ctx: &AttemptCtx<'_>,
+    answer: &Answer,
+    hand_over: &HandOver,
+    how: Chosen,
+) -> Option<goodfetch_frontier::Lesson> {
+    if !matches!(answer, Answer::Handled(_))
+        || matches!(how, Chosen::Sample(_))
+        || ctx.leased.is_revisit
+    {
+        return None;
+    }
+    ctx.lessons.redirects(&hand_over.browser_chain.redirects())
+}
+
+pub(super) fn note_redirects(ctx: &AttemptCtx<'_>, redirects: &[Redirected], how: Chosen) {
+    if matches!(how, Chosen::Sample(_)) || ctx.leased.is_revisit || redirects.is_empty() {
+        return;
+    }
+    ctx.lessons.skipped(redirects);
+}
+
+pub(super) fn map_browser_open_error(
+    ctx: &AttemptCtx<'_>,
+    hand_over: &HandOver,
+    error: &CallError,
+    tier: FetchTier,
+) -> Unserved {
+    if let Some(stop) = hand_over.browser_stop.take() {
+        return unfollowed_to_unserved(
+            ctx,
+            Unfollowed {
+                stop,
+                redirects: hand_over.browser_chain.redirects(),
+            },
+            tier,
+        );
+    }
+    if error.code() == goodfetch_protocol::egress::EGRESS_REFUSED.name {
+        return Unserved {
+            answer: Answer::Refused(SkipReason::DomainPolicy),
+            redirects: hand_over.browser_chain.redirects(),
+            sent_at: None,
+            revisit_meta: None,
+        };
+    }
+    Unserved::from(failed(error))
 }
 
 /// The request stages before a fetch, the navigation's too when it
@@ -264,20 +365,20 @@ pub(in super::super) async fn record_block(
     }
 }
 
-pub(in super::super) struct RecordTierArgs<'a> {
-    pub(in super::super) trace: &'a RunTrace,
-    pub(in super::super) leased: &'a Leased,
-    pub(in super::super) lease: &'a WorkItemLease,
-    pub(in super::super) tier: TierProvenance,
-    pub(in super::super) no_wall_test: bool,
-    pub(in super::super) encoding: Option<EncodingProvenance>,
-    pub(in super::super) certificate_exception: Option<CertificateExceptionMark>,
-    pub(in super::super) origin: Option<ResponseOrigin>,
+pub(super) struct RecordTierArgs<'a> {
+    pub(super) trace: &'a RunTrace,
+    pub(super) leased: &'a Leased,
+    pub(super) lease: &'a WorkItemLease,
+    pub(super) tier: TierProvenance,
+    pub(super) no_wall_test: bool,
+    pub(super) encoding: Option<EncodingProvenance>,
+    pub(super) certificate_exception: Option<CertificateExceptionMark>,
+    pub(super) origin: Option<ResponseOrigin>,
 }
 
 /// Records in the Run's Provenance the `tier` of `leased`'s attempt and
 /// how it came there, and notes it on `lease` for Record Provenance.
-pub(in super::super) async fn record_tier(args: RecordTierArgs<'_>) {
+pub(super) async fn record_tier(args: RecordTierArgs<'_>) {
     let RecordTierArgs {
         trace,
         leased,

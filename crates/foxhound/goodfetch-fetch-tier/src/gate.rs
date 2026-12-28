@@ -534,6 +534,46 @@ impl BrowserChain {
         state.current_body = pending.next_body;
     }
 
+    /// Populates the chain from an opened navigation's observed
+    /// [`ResponseRedirect`](goodfetch_protocol::page::ResponseRedirect) hops
+    /// when interception did not record them directly (for instance on
+    /// unintercepted CDP or scripted navigations).
+    pub(crate) fn record_observed_chain(
+        &self,
+        hops: &[goodfetch_protocol::page::ResponseRedirect],
+        final_url: &str,
+    ) {
+        let mut state = self.0.lock();
+        if !state.redirects.is_empty() || hops.is_empty() {
+            return;
+        }
+        for (idx, hop) in hops.iter().enumerate() {
+            let next_str = hops
+                .get(idx + 1)
+                .map_or(final_url, |next| next.url.as_str());
+            let (Ok(from), Ok(to)) = (Url::parse(&hop.url), Url::parse(next_str)) else {
+                continue;
+            };
+            let method = state.current_method.clone();
+            let body = state.current_body.clone();
+            let turns_get = hop.refresh
+                || matches!(hop.status, 303)
+                || (matches!(hop.status, 301 | 302) && method == http::Method::POST);
+            state.redirects.push(Redirected {
+                from,
+                to,
+                method,
+                body,
+                status: hop.status,
+                refresh: hop.refresh,
+            });
+            if turns_get {
+                state.current_method = http::Method::GET;
+                state.current_body = None;
+            }
+        }
+    }
+
     /// Snapshots the redirect hops followed during this navigation.
     #[must_use]
     pub fn redirects(&self) -> Arc<[Redirected]> {

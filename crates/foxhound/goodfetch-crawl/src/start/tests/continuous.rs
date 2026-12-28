@@ -26,6 +26,7 @@ use super::{Client, Reply, answer_all, crawl, crawl_connected, dependencies, see
 mod light_browser;
 mod refusals;
 mod revalidation;
+mod tier_race;
 
 fn seed(url: &str) -> Value {
     json!({ "url": url, "label": "page" })

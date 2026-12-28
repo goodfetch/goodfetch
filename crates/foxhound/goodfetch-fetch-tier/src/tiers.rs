@@ -2052,17 +2052,21 @@ impl FetchTiers {
             pages.open(run_id, pooled, own, context).await?
         };
         let chain = hand_over.browser_chain.redirects();
-        if !chain.is_empty()
-            && let Some(response) = &mut opened.1.response
-        {
-            response.redirect_chain = chain
-                .iter()
-                .map(|hop| ResponseRedirect {
-                    url: hop.from.to_string(),
-                    status: hop.status,
-                    refresh: hop.refresh,
-                })
-                .collect();
+        if let Some(response) = &mut opened.1.response {
+            if !chain.is_empty() {
+                response.redirect_chain = chain
+                    .iter()
+                    .map(|hop| ResponseRedirect {
+                        url: hop.from.to_string(),
+                        status: hop.status,
+                        refresh: hop.refresh,
+                    })
+                    .collect();
+            } else if !response.redirect_chain.is_empty() {
+                hand_over
+                    .browser_chain
+                    .record_observed_chain(&response.redirect_chain, &response.url);
+            }
         }
         if let Some(kept) = &hand_over.kept_responses {
             kept.bind_page(&opened.0);

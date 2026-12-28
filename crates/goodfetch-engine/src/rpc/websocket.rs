@@ -224,9 +224,9 @@ pub(super) async fn accept(
             *answer.status_mut() = StatusCode::NOT_FOUND;
             return Err(answer);
         }
-        let origin = request
-            .headers()
-            .get(header::ORIGIN)
+        let raw_origin = request.headers().get(header::ORIGIN);
+        let origin_header_valid = raw_origin.is_none_or(|value| value.to_str().is_ok());
+        let origin = raw_origin
             .and_then(|value| value.to_str().ok())
             .map(ToOwned::to_owned);
         match refusal(request, authorities, forwarded) {
@@ -238,6 +238,7 @@ pub(super) async fn accept(
             }
             Some(Refusal::OriginForeign | Refusal::OriginMissing)
                 if path == Path::LiveView
+                    && origin_header_valid
                     && live_view_grants.is_some_and(|grants| {
                         grants.admits_handshake_origin(origin.as_deref())
                     }) =>

@@ -566,7 +566,7 @@ pub fn check_session_source_policy(
 /// What changed when a person's configuration edit widened a `session.source`'s
 /// allowed `domains` (ADR 0056).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WidenedSourceDomains {
+pub(crate) struct WidenedSourceDomains {
     /// The `session.source` kind after the edit.
     pub source_kind: &'static str,
     /// The normalized domains allowed before the edit (sorted).
@@ -581,7 +581,7 @@ pub struct WidenedSourceDomains {
 /// widens its allowed `domains` (adds a domain not previously allowed, adds
 /// `"*"`, or removes an explicit `domains` filter on `cdp_url`/`state_file`).
 #[must_use]
-pub fn widened_source_domains(
+pub(crate) fn widened_source_domains(
     before: Option<&SessionSource>,
     after: Option<&SessionSource>,
 ) -> Option<WidenedSourceDomains> {

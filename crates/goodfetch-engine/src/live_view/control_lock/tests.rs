@@ -158,6 +158,15 @@ fn op() -> Holder {
         refusal: None,
     }
 )]
+#[case::held_force_by_holder_noop(
+    ControlLockState::Held(op()),
+    ControlLockEvent::Force(op()),
+    Transition {
+        state: ControlLockState::Held(op()),
+        effects: vec![],
+        refusal: None,
+    }
+)]
 #[case::held_input_by_holder(
     ControlLockState::Held(alice()),
     ControlLockEvent::Input(alice()),
@@ -331,6 +340,15 @@ fn op() -> Holder {
             ControlEffect::RequestDropped { to: bob() },
             ControlEffect::Audit(ControlAudit::Taken { holder: op(), forced: true }),
         ],
+        refusal: None,
+    }
+)]
+#[case::contested_force_by_holder_drops_request(
+    ControlLockState::Contested { holder: op(), requester: bob() },
+    ControlLockEvent::Force(op()),
+    Transition {
+        state: ControlLockState::Held(op()),
+        effects: vec![ControlEffect::RequestDropped { to: bob() }],
         refusal: None,
     }
 )]

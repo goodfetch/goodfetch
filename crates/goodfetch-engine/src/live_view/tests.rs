@@ -2278,6 +2278,251 @@ fn observer_records_control_taken_on_both_take_and_force() {
 }
 
 #[test]
+fn live_view_stop_cancels_active_grant_watchers_without_advancing_clock() {
+    use goodfetch_protocol::audit::Actor;
+    use goodfetch_protocol::live_view::LiveViewGrantMode;
+
+    goodfetch_test_support::runtime().block_on(async {
+        let (_tabs_tx, tabs_rx) = watch::channel(vec![page("p1")]);
+        let (_pause_tx, pause_rx) = watch::channel(None);
+        let provider: Arc<dyn WatchedSessions> = Arc::new(SingleSessionProvider {
+            tabs: tabs_rx.clone(),
+            pause: pause_rx,
+        });
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let live_view = LiveView::with_settings(Arc::from([provider]), &owner, clock, None);
+        let actor = crate::audit::Origin {
+            actor: Actor::Engine,
+            surface: None,
+            layer: None,
+            run_id: None,
+        };
+
+        let _grant = live_view
+            .grants()
+            .issue(
+                session(),
+                None,
+                tabs_rx,
+                LiveViewGrantMode::View,
+                Duration::from_secs(3600),
+                vec![],
+                "ws://127.0.0.1:7878/live-view".to_owned(),
+                actor,
+            )
+            .await
+            .unwrap();
+
+        let before = clock.now();
+        live_view.stop().await;
+        assert_eq!(
+            clock.now(),
+            before,
+            "live_view.stop() must cancel active grant watchers without waiting for grant TTL"
+        );
+    });
+}
+
+#[test]
+fn live_view_extreme_durations_do_not_panic_on_feed_or_grants() {
+    use goodfetch_protocol::audit::Actor;
+    use goodfetch_protocol::live_view::LiveViewGrantMode;
+
+    goodfetch_test_support::runtime().block_on(async {
+        let dispatched = Arc::new(Mutex::new(Vec::new()));
+        let (tabs_tx, tabs_rx) = watch::channel(vec![page("p1")]);
+        let huge = Duration::from_millis(u64::MAX);
+        let timings = ControlTimings {
+            idle_warning: huge,
+            idle_release: huge,
+            request_timeout: huge,
+        };
+        let sessions: Arc<dyn WatchedSessions> = Arc::new(ControlSessions {
+            tabs: tabs_tx,
+            dispatcher: Arc::new(RecordingDispatcher(Arc::clone(&dispatched))),
+            timings,
+            frame_senders: Mutex::new(Vec::new()),
+        });
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+        let live_view = LiveView::with_settings(Arc::from([sessions]), &owner, clock, None);
+
+        // Overflowing grant TTL returns a typed `setting_invalid` error instead of panicking.
+        let actor = crate::audit::Origin {
+            actor: Actor::Engine,
+            surface: None,
+            layer: None,
+            run_id: None,
+        };
+        let err = live_view
+            .grants()
+            .issue(
+                session(),
+                None,
+                tabs_rx,
+                LiveViewGrantMode::View,
+                huge,
+                vec![],
+                "ws://127.0.0.1:7878/live-view".to_owned(),
+                actor,
+            )
+            .await
+            .expect_err("overflowing grant TTL must return a typed error");
+        assert_eq!(err.code(), "setting_invalid");
+
+        // Feed control lock survives u64::MAX ms idle/request timings on take, input, and contest.
+        let (s1, mut v1) = socket();
+        let (s2, mut v2) = socket();
+        let serve1 = super::serve(
+            viewer_channel(&live_view, clock, "alice", ViewerRole::Member),
+            s1,
+            std::future::pending(),
+        );
+        let serve2 = super::serve(
+            viewer_channel(&live_view, clock, "bob", ViewerRole::Member),
+            s2,
+            std::future::pending(),
+        );
+        let drive = async {
+            v1.say(&open(TOKEN));
+            assert_eq!(hear_kind(&mut v1, "opened").await["kind"], "opened");
+            v2.say(&open(TOKEN));
+            assert_eq!(hear_kind(&mut v2, "opened").await["kind"], "opened");
+
+            v1.say(&json!({"kind": "control", "act": "take"}));
+            assert_eq!(hear_kind(&mut v1, "control").await["holder"], "you");
+            v1.say(&json!({
+                "kind": "input",
+                "input": { "device": "key", "press": "down", "code": "KeyA", "key": "a" }
+            }));
+            v2.say(&json!({"kind": "control", "act": "take"}));
+            let queued = hear_kind(&mut v2, "control_result").await;
+            assert_eq!(queued["outcome"]["status"], "queued");
+
+            drop(v1);
+            drop(v2);
+        };
+        let (r1, r2, ()) = tokio::join!(serve1, serve2, drive);
+        assert_eq!((r1, r2), (Ok(()), Ok(())));
+        assert_eq!(dispatched.lock().unwrap().len(), 1);
+        live_view.stop().await;
+    });
+}
+
+#[test]
+fn operator_self_force_is_clean_noop_without_lockout_or_spurious_audit() {
+    use crate::audit::AuditLog;
+    use crate::home::Home;
+
+    goodfetch_test_support::runtime().block_on(async {
+        let env = goodfetch_test_support::TestEnv::new();
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let home = Home::new(env.home().to_path_buf());
+        let audit = AuditLog::of(&home, None, Arc::clone(&owner));
+
+        let dispatched = Arc::new(Mutex::new(Vec::new()));
+        let (tabs_tx, _) = watch::channel(vec![page("p1")]);
+        let timings = ControlTimings {
+            idle_warning: Duration::from_secs(20),
+            idle_release: Duration::from_secs(30),
+            request_timeout: Duration::from_secs(5),
+        };
+        let sessions: Arc<dyn WatchedSessions> = Arc::new(ControlSessions {
+            tabs: tabs_tx,
+            dispatcher: Arc::new(RecordingDispatcher(Arc::clone(&dispatched))),
+            timings,
+            frame_senders: Mutex::new(Vec::new()),
+        });
+        let live_view = LiveView::with_settings(Arc::from([sessions]), &owner, clock, None)
+            .with_audit(audit.clone());
+
+        let (s_op, mut v_op) = socket();
+        let (s_bob, mut v_bob) = socket();
+        let serve_op = super::serve(
+            viewer_channel(&live_view, clock, "operator", ViewerRole::Operator),
+            s_op,
+            std::future::pending(),
+        );
+        let serve_bob = super::serve(
+            viewer_channel(&live_view, clock, "bob", ViewerRole::Member),
+            s_bob,
+            std::future::pending(),
+        );
+
+        let drive = async {
+            v_op.say(&open(TOKEN));
+            assert_eq!(hear_kind(&mut v_op, "opened").await["kind"], "opened");
+            assert_eq!(hear_kind(&mut v_op, "tabs").await["kind"], "tabs");
+            v_bob.say(&open(TOKEN));
+            assert_eq!(hear_kind(&mut v_bob, "opened").await["kind"], "opened");
+            assert_eq!(hear_kind(&mut v_bob, "tabs").await["kind"], "tabs");
+
+            // Operator takes control and sends an input event.
+            v_op.say(&json!({"kind": "control", "act": "take"}));
+            assert_eq!(hear_kind(&mut v_op, "control").await["holder"], "you");
+            assert_eq!(hear_kind(&mut v_bob, "control").await["holder"], "another");
+            v_op.say(&json!({
+                "kind": "input",
+                "input": { "device": "key", "press": "down", "code": "KeyA", "key": "a" }
+            }));
+
+            // Self-force while Held: must NOT send `released` or disturb control.
+            v_op.say(&json!({"kind": "control", "act": "force"}));
+
+            // Bob requests control -> Contested { holder: op, requester: bob }.
+            v_bob.say(&json!({"kind": "control", "act": "take"}));
+            assert_eq!(
+                hear_kind(&mut v_bob, "control_result").await["outcome"]["status"],
+                "queued"
+            );
+            let req = hear_kind(&mut v_op, "control_request").await;
+            assert_eq!(req["requester"], "bob");
+
+            // Self-force while Contested: drops Bob's request cleanly without releasing operator.
+            v_op.say(&json!({"kind": "control", "act": "force"}));
+            let dropped = hear_kind(&mut v_bob, "control_request_ended").await;
+            assert_eq!(dropped["reason"], "dropped");
+
+            // Operator still holds control and can send input without lockout.
+            v_op.say(&json!({
+                "kind": "input",
+                "input": { "device": "key", "press": "up", "code": "KeyA", "key": "a" }
+            }));
+            // Hand back so we can drain operator's incoming messages and prove no `released` arrived.
+            v_op.say(&json!({"kind": "control", "act": "hand_back"}));
+            let next = v_op.hear().await;
+            assert_eq!(
+                next["kind"], "control",
+                "expected control message on hand_back, not spurious released: {next}"
+            );
+            assert_eq!(next["holder"], "automation");
+
+            drop(v_op);
+            drop(v_bob);
+        };
+        let (r_op, r_bob, ()) = tokio::join!(serve_op, serve_bob, drive);
+        assert_eq!((r_op, r_bob), (Ok(()), Ok(())));
+        live_view.stop().await;
+
+        assert_eq!(dispatched.lock().unwrap().len(), 2);
+        let entries = audit.export().unwrap();
+        let kinds: Vec<&str> = entries.iter().map(|e| e.entry.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "live_view_control_taken",
+                "live_view_input_started",
+                "live_view_input_ended",
+                "live_view_control_handed_back",
+            ],
+            "self-force must not emit spurious release/take audit entries: {kinds:?}"
+        );
+    });
+}
+
+#[test]
 fn fuzz_viewer_message_exercises_production_open_and_grant_paths() {
     let valid_daemon = serde_json::to_vec(&json!({
         "kind": "open",

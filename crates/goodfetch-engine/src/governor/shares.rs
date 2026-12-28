@@ -610,7 +610,7 @@ impl RunShare {
     }
 
     /// Blocks or unblocks new admissions of every kind for this Run (ADR 0122).
-    pub fn set_admissions_blocked(&self, blocked: bool) {
+    pub(crate) fn set_admissions_blocked(&self, blocked: bool) {
         self.shares
             .state()
             .set_admissions_blocked(self.run, blocked);

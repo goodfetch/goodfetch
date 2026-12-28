@@ -16,11 +16,12 @@ use goodfetch_protocol::catalog::SharedTypeValue;
 use goodfetch_protocol::daemon::DaemonToken;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::live_view::{
-    LIVE_VIEW_GRANT_ISSUED, LIVE_VIEW_GRANT_OPENED, LIVE_VIEW_GRANT_REVOKED, LiveViewEnd,
-    LiveViewGrant, LiveViewGrantId, LiveViewGrantMode, LiveViewGrantRefusalReason,
+    GRANT_MAX_TTL, LIVE_VIEW_GRANT_ISSUED, LIVE_VIEW_GRANT_OPENED, LIVE_VIEW_GRANT_REVOKED,
+    LiveViewEnd, LiveViewGrant, LiveViewGrantId, LiveViewGrantMode, LiveViewGrantRefusalReason,
 };
 use goodfetch_protocol::page::{PageId, SessionId};
 use goodfetch_protocol::run::RunId;
+use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, oneshot, watch};
@@ -127,7 +128,7 @@ impl GrantTable {
                 mode: LiveViewGrantMode::View,
                 origins: vec![origin],
                 state: GrantState::Issued,
-                expires_at: now + Duration::from_secs(3600),
+                expires_at: crate::waits::saturating_deadline(now, Duration::from_secs(3600)),
                 close_tx: None,
                 done: Arc::new(Notify::new()),
                 ended_seq: None,
@@ -338,8 +339,34 @@ impl Grants {
         let id = LiveViewGrantId(format!("lvg_{}", &id_hex[..16]));
         let token = DaemonToken::new(token_hex);
         let now_instant = self.clock.now();
-        let expires_instant = now_instant + ttl;
-        let expires_system = SystemTime::from(self.clock.timestamp()) + ttl;
+        let expires_instant = crate::waits::saturating_deadline(now_instant, ttl);
+        let now_system = SystemTime::from(self.clock.timestamp());
+        let Some(expires_system) = now_system.checked_add(ttl) else {
+            return Err(CallError::new(
+                &SETTING_INVALID,
+                "Live view grant `ttl` overflows representable system time",
+                &SettingInvalidDetails {
+                    key: GRANT_MAX_TTL.name.to_owned(),
+                    layer: None,
+                    reason: "requested ttl overflows representable system time".to_owned(),
+                    limit: None,
+                    fix: Some("request a shorter `ttl`".to_owned()),
+                },
+            ));
+        };
+        let Ok(expires_ts) = Timestamp::try_from(expires_system) else {
+            return Err(CallError::new(
+                &SETTING_INVALID,
+                "Live view grant `ttl` exceeds the representable timestamp range",
+                &SettingInvalidDetails {
+                    key: GRANT_MAX_TTL.name.to_owned(),
+                    layer: None,
+                    reason: "requested ttl exceeds the representable timestamp range".to_owned(),
+                    limit: None,
+                    fix: Some("request a shorter `ttl`".to_owned()),
+                },
+            ));
+        };
         let done = Arc::new(Notify::new());
 
         let record = GrantRecord {
@@ -371,10 +398,12 @@ impl Grants {
         // Spawn watcher task for TTL expiry and Session end (zero polling).
         let grants = self.clone();
         let watch_id = id.clone();
+        let stopping = self.owner.child_token();
         self.owner.spawn(async move {
             let clock = grants.clock;
             tokio::select! {
                 biased;
+                () = stopping.cancelled() => {}
                 () = done.notified() => {}
                 () = clock.sleep_until(expires_instant) => {
                     grants.apply_event(&watch_id, GrantEvent::Expire, Origin {
@@ -395,7 +424,6 @@ impl Grants {
             }
         });
 
-        let expires_ts = Timestamp::try_from(expires_system).unwrap_or(Timestamp::UNIX_EPOCH);
         let ttl_ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
         self.record_audit(
             &actor,

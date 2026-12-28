@@ -158,6 +158,12 @@ pub trait LiveViewPauseResponder: Send + Sync {
     ///
     /// Returns a [`CallError`] when `done` is sent while `until` does not hold
     /// (`human_pause_condition_unmet`) or when no pause waits on the Session.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting for the pause condition check or
+    /// confirmation; if the answer was already accepted before cancellation,
+    /// the Human pause remains resolved.
     fn answer(
         &self,
         answer: LiveViewPauseAnswer,
@@ -169,6 +175,11 @@ pub trait LiveViewPauseResponder: Send + Sync {
     /// pause (ADRs 0031 and 0092). When `require_condition_or_page_check` is
     /// `true` (a `ControlGrant` viewer), a bare pause with neither `until` nor
     /// a declared `session.page_check` stays waiting instead of resolving.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future abandons the in-flight hand-back check; if the
+    /// pause was not yet resolved, it remains waiting.
     fn hand_back(
         &self,
         _person: String,
@@ -198,6 +209,12 @@ pub trait LiveViewInputDispatcher: Send + Sync {
     /// # Errors
     ///
     /// Why the browser could not accept the input.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting for the browser's acknowledgement;
+    /// an input command already written to the browser transport may still be
+    /// delivered.
     fn dispatch<'a>(
         &'a self,
         page: &'a PageId,

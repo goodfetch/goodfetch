@@ -313,19 +313,25 @@ pub(crate) fn transition(state: ControlLockState, event: ControlLockEvent) -> Tr
                     )
                 }
             }
-            ControlLockEvent::Force(o) => Transition::ok(
-                ControlLockState::Held(o.clone()),
-                vec![
-                    ControlEffect::Released {
-                        to: h,
-                        reason: LiveViewReleaseReason::Forced,
-                    },
-                    ControlEffect::Audit(ControlAudit::Taken {
-                        holder: o,
-                        forced: true,
-                    }),
-                ],
-            ),
+            ControlLockEvent::Force(o) => {
+                if o == h {
+                    Transition::noop(ControlLockState::Held(h))
+                } else {
+                    Transition::ok(
+                        ControlLockState::Held(o.clone()),
+                        vec![
+                            ControlEffect::Released {
+                                to: h,
+                                reason: LiveViewReleaseReason::Forced,
+                            },
+                            ControlEffect::Audit(ControlAudit::Taken {
+                                holder: o,
+                                forced: true,
+                            }),
+                        ],
+                    )
+                }
+            }
             ControlLockEvent::Input(p) => {
                 if p == h {
                     Transition::ok(
@@ -457,20 +463,29 @@ pub(crate) fn transition(state: ControlLockState, event: ControlLockEvent) -> Tr
                     }),
                 ],
             ),
-            ControlLockEvent::Force(o) => Transition::ok(
-                ControlLockState::Held(o.clone()),
-                vec![
-                    ControlEffect::Released {
-                        to: holder,
-                        reason: LiveViewReleaseReason::Forced,
-                    },
-                    ControlEffect::RequestDropped { to: requester },
-                    ControlEffect::Audit(ControlAudit::Taken {
-                        holder: o,
-                        forced: true,
-                    }),
-                ],
-            ),
+            ControlLockEvent::Force(o) => {
+                if o == holder {
+                    Transition::ok(
+                        ControlLockState::Held(holder),
+                        vec![ControlEffect::RequestDropped { to: requester }],
+                    )
+                } else {
+                    Transition::ok(
+                        ControlLockState::Held(o.clone()),
+                        vec![
+                            ControlEffect::Released {
+                                to: holder,
+                                reason: LiveViewReleaseReason::Forced,
+                            },
+                            ControlEffect::RequestDropped { to: requester },
+                            ControlEffect::Audit(ControlAudit::Taken {
+                                holder: o,
+                                forced: true,
+                            }),
+                        ],
+                    )
+                }
+            }
             ControlLockEvent::Input(p) => {
                 if p == holder {
                     Transition::ok(

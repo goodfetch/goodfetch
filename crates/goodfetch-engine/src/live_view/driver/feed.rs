@@ -31,6 +31,7 @@ use super::{
 };
 use crate::audit::Origin;
 use crate::call_error::CallError;
+use crate::waits::saturating_deadline;
 
 /// What feeds one watched Session, owning its capture loop and its control
 /// lock (ADR 0128).
@@ -454,8 +455,8 @@ impl Feed {
             }
             ControlEffect::RestartIdleTimers => {
                 let now = self.kept.inner.clock.now();
-                self.idle_warning_at = Some(now + self.timings.idle_warning);
-                self.idle_release_at = Some(now + self.timings.idle_release);
+                self.idle_warning_at = Some(saturating_deadline(now, self.timings.idle_warning));
+                self.idle_release_at = Some(saturating_deadline(now, self.timings.idle_release));
             }
             ControlEffect::RunPageCheckAndEndPause => {
                 self.handle_hand_back_effect(prev_holder, require_condition_or_page_check)
@@ -585,8 +586,10 @@ impl Feed {
             match &self.control_lock {
                 ControlLockState::Held(_) | ControlLockState::Contested { .. } => {
                     let now = self.kept.inner.clock.now();
-                    self.idle_warning_at = Some(now + self.timings.idle_warning);
-                    self.idle_release_at = Some(now + self.timings.idle_release);
+                    self.idle_warning_at =
+                        Some(saturating_deadline(now, self.timings.idle_warning));
+                    self.idle_release_at =
+                        Some(saturating_deadline(now, self.timings.idle_release));
                 }
                 ControlLockState::Free | ControlLockState::Ended => {
                     self.idle_warning_at = None;
@@ -596,8 +599,10 @@ impl Feed {
         }
         let now_contested = matches!(self.control_lock, ControlLockState::Contested { .. });
         if !was_contested && now_contested {
-            self.request_timeout_at =
-                Some(self.kept.inner.clock.now() + self.timings.request_timeout);
+            self.request_timeout_at = Some(saturating_deadline(
+                self.kept.inner.clock.now(),
+                self.timings.request_timeout,
+            ));
         } else if was_contested && !now_contested {
             self.request_timeout_at = None;
         }

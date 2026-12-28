@@ -1165,6 +1165,12 @@ impl EngineContext {
     /// Dispatches `notification` through the composition's
     /// [`NotificationDispatcher`], if one is registered. Returns `true` when
     /// delivered (or when no dispatcher is registered).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future cancels any in-flight delivery attempt to matching
+    /// configured channels; channels that already received the request may
+    /// still have delivered it, while remaining channels are left unsent.
     pub async fn dispatch_notification(&self, notification: EngineNotification) -> bool {
         let Some(notifier) = self.held.notifier.as_ref().map(Arc::clone) else {
             return true;

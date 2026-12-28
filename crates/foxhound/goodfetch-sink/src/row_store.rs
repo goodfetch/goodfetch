@@ -490,3 +490,6 @@ impl<D: RowStoreDialect> Primitives for RowStoreSink<D> {
         self.dialect.map_failure(error)
     }
 }
+
+#[cfg(test)]
+mod tests;

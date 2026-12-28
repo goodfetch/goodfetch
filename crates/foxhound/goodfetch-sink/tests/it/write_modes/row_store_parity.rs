@@ -1336,43 +1336,40 @@ fn sqlite_delivery_log_enforces_upsert_and_discard_row_idempotency() {
 
 /// Direct `SqliteSink::write` in any keyed mode refuses a keyless Record with
 /// `FailureKind::RejectedRecords`, matching PostgreSQL, MySQL, and DuckDB.
-#[test]
-fn sqlite_direct_write_refuses_keyless_records_in_keyed_modes() {
-    for mode in [
-        WriteMode::Upsert,
-        WriteMode::InsertOnly,
-        WriteMode::Replace,
-        WriteMode::History,
-    ] {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "test opens in-memory SQLite directly"
-        )]
-        let conn = Connection::open_in_memory().unwrap();
-        let mut sink = SqliteSink::new(conn, TARGET).with_mode(mode);
-        let run = copy("run-keyless", 1);
-        let _ = sink.probe(&run).unwrap();
-        let batch = Batch {
-            run,
-            dataset: "products".to_owned(),
-            declared_schema: None,
-            records: Arc::from([Delivered {
-                delivery_id: DeliveryId::new("run-keyless", SINK, "products", 1),
-                number: 1,
-                committed_at: T1.to_owned(),
-                value: json!({ "sku": "no-key" }),
-                key: None,
-            }]),
-        };
-        let err = sink
-            .write(&batch)
-            .expect_err("keyed mode must refuse keyless Record");
-        assert_eq!(
-            sink.map_failure(err).kind(),
-            FailureKind::RejectedRecords,
-            "mode {mode:?} must map keyless Record refusal to RejectedRecords"
-        );
-    }
+#[rstest::rstest]
+#[case::upsert(WriteMode::Upsert)]
+#[case::insert_only(WriteMode::InsertOnly)]
+#[case::replace(WriteMode::Replace)]
+#[case::history(WriteMode::History)]
+fn sqlite_direct_write_refuses_keyless_records_in_keyed_modes(#[case] mode: WriteMode) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens in-memory SQLite directly"
+    )]
+    let conn = Connection::open_in_memory().unwrap();
+    let mut sink = SqliteSink::new(conn, TARGET).with_mode(mode);
+    let run = copy("run-keyless", 1);
+    let _ = sink.probe(&run).unwrap();
+    let batch = Batch {
+        run,
+        dataset: "products".to_owned(),
+        declared_schema: None,
+        records: Arc::from([Delivered {
+            delivery_id: DeliveryId::new("run-keyless", SINK, "products", 1),
+            number: 1,
+            committed_at: T1.to_owned(),
+            value: json!({ "sku": "no-key" }),
+            key: None,
+        }]),
+    };
+    let err = sink
+        .write(&batch)
+        .expect_err("keyed mode must refuse keyless Record");
+    assert_eq!(
+        sink.map_failure(err).kind(),
+        FailureKind::RejectedRecords,
+        "mode {mode:?} must map keyless Record refusal to RejectedRecords"
+    );
 }
 
 /// Runs the shared cross-engine row-store parity suite on SQLite.
@@ -1395,4 +1392,108 @@ fn duckdb_passes_shared_row_store_parity_suite() {
         path,
     };
     run_full_row_store_parity(&backend, "dk");
+}
+
+/// Verifies structurally that each built-in SQL dialect module implements
+/// `RowStoreDialect` and never implements `Primitives` directly
+/// (ADRs 0026 and 0129; issue #5166).
+#[rstest::rstest]
+#[case::sqlite("sqlite.rs", "SqliteDialect", include_str!("../../../src/sqlite.rs"))]
+#[case::duckdb("duckdb_sink.rs", "DuckDbDialect", include_str!("../../../src/duckdb_sink.rs"))]
+#[case::postgres("postgres.rs", "PostgresDialect", include_str!("../../../src/postgres.rs"))]
+#[case::mysql("mysql.rs", "MySqlDialect", include_str!("../../../src/mysql.rs"))]
+fn sql_dialect_implements_row_store_dialect_and_never_primitives(
+    #[case] file: &str,
+    #[case] dialect_name: &str,
+    #[case] source: &str,
+) {
+    let code_lines: Vec<&str> = source
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with("//"))
+        .collect();
+    assert!(
+        !code_lines
+            .iter()
+            .any(|line| line.starts_with("impl") && line.contains("Primitives for")),
+        "{file} must not implement Primitives directly; only RowStoreSink<D> may implement Primitives for built-in SQL Sinks"
+    );
+    let expected_dialect_impl = format!("impl RowStoreDialect for {dialect_name}");
+    assert!(
+        code_lines
+            .iter()
+            .any(|line| line.starts_with(&expected_dialect_impl)),
+        "{file} must implement RowStoreDialect for {dialect_name}"
+    );
+}
+
+/// Verifies structurally and at compile time that `RowStoreSink<D>` is the
+/// sole `Primitives` implementation for SQLite, DuckDB, PostgreSQL, and
+/// MySQL/MariaDB and exposes one `RowStoreSink::finish_replacement`
+/// orchestration seam ready for `#4869` (ADRs 0026 and 0129; issue #5166).
+#[test]
+fn row_store_sink_is_the_sole_sql_primitives_impl_and_exposes_one_finish_seam() {
+    use std::any::TypeId;
+
+    use goodfetch_sink::{
+        DuckDbDialect, MySqlDialect, MySqlSink, PostgresDialect, PostgresSink, RowStoreDialect,
+        RowStoreSink, SqliteDialect,
+    };
+
+    fn assert_row_store_primitives<D: RowStoreDialect + 'static>()
+    where
+        RowStoreSink<D>: Primitives,
+    {
+    }
+
+    assert_eq!(
+        TypeId::of::<SqliteSink>(),
+        TypeId::of::<RowStoreSink<SqliteDialect>>()
+    );
+    assert_eq!(
+        TypeId::of::<DuckDbSink>(),
+        TypeId::of::<RowStoreSink<DuckDbDialect>>()
+    );
+    assert_eq!(
+        TypeId::of::<PostgresSink>(),
+        TypeId::of::<RowStoreSink<PostgresDialect>>()
+    );
+    assert_eq!(
+        TypeId::of::<MySqlSink>(),
+        TypeId::of::<RowStoreSink<MySqlDialect>>()
+    );
+
+    assert_row_store_primitives::<SqliteDialect>();
+    assert_row_store_primitives::<DuckDbDialect>();
+    assert_row_store_primitives::<PostgresDialect>();
+    assert_row_store_primitives::<MySqlDialect>();
+
+    let row_store_src = include_str!("../../../src/row_store.rs");
+    let row_store_lines: Vec<&str> = row_store_src
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with("//"))
+        .collect();
+    assert!(
+        row_store_lines
+            .iter()
+            .any(|line| line.starts_with("impl<D: RowStoreDialect> Primitives for RowStoreSink<D>")),
+        "row_store.rs must provide the sole SQL `impl<D: RowStoreDialect> Primitives for RowStoreSink<D>`"
+    );
+    assert!(
+        row_store_lines
+            .iter()
+            .any(|line| line.contains("fn finish_replacement(")),
+        "row_store.rs must expose RowStoreSink::finish_replacement for #4869"
+    );
+    let finish_idx = row_store_lines
+        .iter()
+        .position(|line| line.starts_with("fn finish(&mut self, run: &RunCopy)"))
+        .expect("RowStoreSink::finish implementation");
+    assert!(
+        row_store_lines[finish_idx..finish_idx + 3]
+            .iter()
+            .any(|line| line.contains("self.finish_replacement(run)")),
+        "Primitives::finish for RowStoreSink<D> must delegate directly to RowStoreSink::finish_replacement"
+    );
 }

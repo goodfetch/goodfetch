@@ -17,7 +17,7 @@ use goodfetch_engine::metrics::Metrics;
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_protocol::connection::{CLOSED, Form};
 use goodfetch_protocol::page::actions::{InputFile, SelectOption};
-use goodfetch_protocol::page::{LocatorBy, LocatorStep, PageId, SessionId};
+use goodfetch_protocol::page::{FrameLocator, Locator, LocatorBy, LocatorStep, PageId, SessionId};
 use goodfetch_protocol::settings::{SettingLimit, SettingsLayer};
 use goodfetch_test_support::TestEnv;
 use serde_json::{Value, json};
@@ -898,6 +898,84 @@ fn js_compactor_elides_block_newlines_and_operator_spaces_safely() {
 
     let mul_sep = compact_snippet("const p = a * * b;");
     assert!(mul_sep.contains("* *"), "got: {mul_sep}");
+}
+
+/// Ternary `: { ... }` / `: function() { ... }`, named/`extends` class
+/// expressions, and contextual `of` identifiers before `/` preserve ASI
+/// newlines and division lexing while `for (... of /re/)` and statement-level
+/// blocks still compact cleanly.
+#[test]
+fn js_compactor_preserves_asi_and_division_on_ternary_class_expr_and_of() {
+    let ternary_obj =
+        compact_snippet("function f(c) {\n  const x = c ? 1 : { a: 2 }\n  return x\n}");
+    assert_eq!(ternary_obj, "function f(c){const x=c?1:{a:2}\nreturn x}");
+
+    let ternary_both =
+        compact_snippet("function f(c) {\n  const x = c ? { a: 1 } : { b: 2 }\n  foo()\n}");
+    assert_eq!(ternary_both, "function f(c){const x=c?{a:1}:{b:2}\nfoo()}");
+
+    let ternary_fn = compact_snippet(
+        "function f(c) {\n  const x = c ? 1 : function() { return 2 }\n  return x\n}",
+    );
+    assert_eq!(
+        ternary_fn,
+        "function f(c){const x=c?1:function(){return 2}\nreturn x}"
+    );
+
+    let ternary_else = compact_snippet("if (c) a ? b : { x: 1 }\nelse foo()");
+    assert_eq!(ternary_else, "if(c)a?b:{x:1}\nelse foo()");
+
+    let ternary_div = compact_snippet(
+        "function f(c) {\n  const x = c ? 1 : { a: 2 } / 2; // comment\n  const y = 1;\n}",
+    );
+    assert!(!ternary_div.contains("comment"), "got: {ternary_div}");
+    assert!(ternary_div.contains("const y=1;"), "got: {ternary_div}");
+
+    let opt_chain_ternary =
+        compact_snippet("function f(a, b) {\n  const x = a?.b ?? b ? 1 : { k: 2 }\n  return x\n}");
+    assert_eq!(
+        opt_chain_ternary,
+        "function f(a,b){const x=a?.b??b?1:{k:2}\nreturn x}"
+    );
+
+    let decimal_ternary =
+        compact_snippet("function f(c) {\n  const x = c ? .5 : { k: 2 }\n  return x\n}");
+    assert_eq!(
+        decimal_ternary,
+        "function f(c){const x=c? .5:{k:2}\nreturn x}"
+    );
+
+    let named_class =
+        compact_snippet("function f() {\n  const C = class Foo {\n    m() {}\n  }\n  return C\n}");
+    assert_eq!(
+        named_class,
+        "function f(){const C=class Foo{m(){}}\nreturn C}"
+    );
+
+    let extends_class = compact_snippet("const C = class extends Base {\n  m() {}\n}\nbar()");
+    assert_eq!(extends_class, "const C=class extends Base{m(){}}\nbar()");
+
+    let call_extends_class =
+        compact_snippet("const C = class Foo extends getBase({ x: 1 }) {\n  m() {}\n}\nbar()");
+    assert_eq!(
+        call_extends_class,
+        "const C=class Foo extends getBase({x:1}){m(){}}\nbar()"
+    );
+
+    let nested_class_expr = compact_snippet("const C = class extends class {} {}\nbar()");
+    assert_eq!(nested_class_expr, "const C=class extends class{}{}\nbar()");
+
+    let class_decl = compact_snippet("class Foo {\n  m() {}\n}\nbar()");
+    assert_eq!(class_decl, "class Foo{m(){}}bar()");
+
+    let of_div = compact_snippet("const of = 10;\nconst x = of / 2;\nconst z = 4 / 2;");
+    assert_eq!(of_div, "const of=10;const x=of / 2;const z=4 / 2;");
+
+    let if_of_div = compact_snippet("if (of / 2 > 1) /a  b/.test(s);");
+    assert_eq!(if_of_div, "if(of / 2>1) /a  b/.test(s);");
+
+    let for_of_regex = compact_snippet("for (const x of /a  b/.exec(s)) { use(x); }");
+    assert_eq!(for_of_regex, "for(const x of /a  b/.exec(s)){use(x);}");
 }
 
 /// `check::argument` serializes the exact wire JSON expected by `check.js`,
@@ -4610,6 +4688,840 @@ fn guard_preserves_isolated_probed_across_routed_yield_for_closed_shadow_resync(
             2,
             "expected routed yield between Iteration 1 and Iteration 2"
         );
+        let work = driver.work().clone();
+        session_tasks.cancel();
+        session_tasks.stop().await;
+        drop((owner, live, driver, played));
+        tokio::join!(engine, connection);
+        assert_eq!(work.read(Row::CdpPendingOrphans), 0);
+    });
+}
+
+fn test_layout_metrics(width: i32, height: i32) -> Value {
+    let w = f64::from(width);
+    let h = f64::from(height);
+    let layout = json!({
+        "pageX": 0,
+        "pageY": 0,
+        "clientWidth": width,
+        "clientHeight": height,
+    });
+    let visual = json!({
+        "offsetX": 0.0,
+        "offsetY": 0.0,
+        "pageX": 0.0,
+        "pageY": 0.0,
+        "clientWidth": w,
+        "clientHeight": h,
+        "scale": 1.0,
+    });
+    let rect = json!({ "x": 0.0, "y": 0.0, "width": w, "height": h });
+    json!({
+        "layoutViewport": layout,
+        "visualViewport": visual,
+        "contentSize": rect,
+        "cssLayoutViewport": layout,
+        "cssVisualViewport": visual,
+        "cssContentSize": rect,
+    })
+}
+
+fn test_box_model(x: i32, y: i32, width: i32, height: i32) -> Value {
+    let (xf, yf, wf, hf) = (
+        f64::from(x),
+        f64::from(y),
+        f64::from(width),
+        f64::from(height),
+    );
+    let quad = json!([xf, yf, xf + wf, yf, xf + wf, yf + hf, xf, yf + hf]);
+    json!({
+        "model": {
+            "content": quad,
+            "padding": quad,
+            "border": quad,
+            "margin": quad,
+            "width": width,
+            "height": height,
+        }
+    })
+}
+
+fn frame_owner_node(child_frame: &str) -> Value {
+    json!({
+        "node": {
+            "nodeId": 2,
+            "backendNodeId": 20,
+            "nodeType": 1,
+            "nodeName": "IFRAME",
+            "localName": "iframe",
+            "nodeValue": "",
+            "frameId": child_frame,
+        }
+    })
+}
+
+fn empty_dom_root() -> Value {
+    json!({
+        "root": {
+            "nodeId": 1,
+            "backendNodeId": 1,
+            "nodeType": 9,
+            "nodeName": "#document",
+            "localName": "",
+            "nodeValue": "",
+            "children": [],
+        }
+    })
+}
+
+fn frame_request<'a>(
+    operation: &'static str,
+    locator: &'a Locator,
+    action: Action,
+    timeout: Duration,
+    live: &'a LiveRun,
+    owner: &'a PageOwner,
+    session_id: &'a SessionId,
+) -> Request<'a> {
+    let mut request = click_request(timeout, live, owner, &locator.page_id, session_id);
+    request.operation = operation;
+    request.locator = crate::locator::LocatorRef::of(locator);
+    request.action = action;
+    request
+}
+
+fn cdp_error_reply(command: &Value, message: &str) -> Value {
+    json!({
+        "id": command["id"],
+        "sessionId": replay::SESSION,
+        "error": { "code": -32000, "message": message },
+    })
+}
+
+/// Covers: story:5-15
+///
+/// Detaching or replacing a target child frame between `Seen::Armed`
+/// observation and `DOM.getFrameOwner` / pointer dispatch must disarm the
+/// detached frame without sending any mouse event to the replacement frame
+/// (ADR 0085, `#3285` AC 1).
+#[test]
+fn frame_locator_click_detach_or_replace_dispatches_nothing_to_replacement() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let env = TestEnv::new();
+        let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let metrics = Metrics::default();
+        let (session_tasks, owner, _state, page_id, session_id) =
+            start_guard_owner_with_state(&driver, &live, &metrics);
+        let locator = FrameLocator::new(page_id.clone(), Some("#slot")).locator("#btn");
+        let request = frame_request(
+            "locator.click",
+            &locator,
+            Action::Click(super::ClickOptions::default()),
+            Duration::from_millis(400),
+            &live,
+            &owner,
+            &session_id,
+        );
+
+        let mut replaced = false;
+        let mut mouse_events = 0usize;
+        let mut disarms_on_frame_1 = 0usize;
+        let mut disarms_on_frame_2 = 0usize;
+        let mut checked_frames: Vec<&'static str> = Vec::new();
+
+        let outcome = {
+            let action = act(&driver, request, &clock);
+            tokio::pin!(action);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut action => break res,
+                    () = &mut engine => panic!("engine ended early"),
+                    () = &mut connection => panic!("connection ended early"),
+                    command = played.command() => {
+                        let reply = match command["method"].as_str().unwrap_or_default() {
+                            "Page.createIsolatedWorld" => {
+                                let ctx = match command["params"]["frameId"].as_str().unwrap_or_default() {
+                                    "frame-1" => 11,
+                                    "frame-2" => 22,
+                                    _ => 1,
+                                };
+                                replay::answer(&command, json!({ "executionContextId": ctx }))
+                            }
+                            "Runtime.evaluate" => {
+                                let obj = match command["params"]["contextId"].as_i64().unwrap_or(1) {
+                                    11 => "guard-frame-1",
+                                    22 => "guard-frame-2",
+                                    _ => "guard-main",
+                                };
+                                replay::answer(&command, json!({ "result": { "type": "object", "objectId": obj } }))
+                            }
+                            "DOM.describeNode" => {
+                                let frame = if command["params"]["objectId"].as_str() == Some("owner-frame-2") {
+                                    "frame-2"
+                                } else {
+                                    "frame-1"
+                                };
+                                replay::answer(&command, frame_owner_node(frame))
+                            }
+                            "DOM.getFrameOwner" => {
+                                if command["params"]["frameId"].as_str() == Some("frame-1") && replaced {
+                                    cdp_error_reply(&command, "No frame for given id found")
+                                } else {
+                                    replay::answer(&command, json!({ "backendNodeId": 20 }))
+                                }
+                            }
+                            "DOM.getDocument" => replay::answer(&command, empty_dom_root()),
+                            "Runtime.callFunctionOn" => {
+                                let obj = command["params"]["objectId"].as_str().unwrap_or_default();
+                                let func = command["params"]["functionDeclaration"].as_str().unwrap_or_default();
+                                if func.contains("this.resolve(") {
+                                    let owner_id = if replaced { "owner-frame-2" } else { "owner-frame-1" };
+                                    replay::answer(&command, json!({ "result": { "type": "object", "subtype": "node", "objectId": owner_id } }))
+                                } else if func.contains("this.check(") {
+                                    assert_ne!(obj, "guard-main", "frame locator must never check main frame");
+                                    if obj == "guard-frame-1" {
+                                        checked_frames.push("frame-1");
+                                        replaced = true;
+                                        replay::answer(&command, json!({
+                                            "result": {
+                                                "type": "object",
+                                                "value": { "state": "armed", "x": 40.0, "y": 20.0, "width": 300.0, "height": 200.0, "forced": false }
+                                            }
+                                        }))
+                                    } else {
+                                        checked_frames.push("frame-2");
+                                        let slice = command["params"]["arguments"][0]["value"]["slice"].as_u64().unwrap_or(50);
+                                        clock.sleep(Duration::from_millis(slice)).await;
+                                        replay::answer(&command, json!({
+                                            "result": {
+                                                "type": "object",
+                                                "value": { "state": "waiting", "step": "attached", "observed": "no #btn in replacement" }
+                                            }
+                                        }))
+                                    }
+                                } else if func.contains("this.disarm()") {
+                                    if obj == "guard-frame-1" {
+                                        disarms_on_frame_1 += 1;
+                                        cdp_error_reply(&command, "Cannot find context with specified id")
+                                    } else {
+                                        disarms_on_frame_2 += 1;
+                                        replay::answer(&command, json!({ "result": { "type": "object", "value": { "state": "landed" } } }))
+                                    }
+                                } else {
+                                    replay::answer(&command, json!({ "result": { "type": "undefined" } }))
+                                }
+                            }
+                            "Input.dispatchMouseEvent" => {
+                                mouse_events += 1;
+                                replay::answer(&command, json!({}))
+                            }
+                            _ => replay::answer(&command, json!({})),
+                        };
+                        played.send(&[reply]).await;
+                    }
+                }
+            }
+        };
+
+        let err = outcome.expect_err("detached/replaced target frame must not succeed");
+        assert_eq!(err.code(), "deadline_exceeded", "{err:?}");
+        assert_eq!(mouse_events, 0, "zero mouse input may dispatch to detached or replacement frame");
+        assert_eq!(disarms_on_frame_1, 1, "expected best-effort disarm on detached frame-1");
+        assert_eq!(disarms_on_frame_2, 0, "replacement frame-2 must never be disarmed");
+        assert!(checked_frames.contains(&"frame-1") && checked_frames.contains(&"frame-2"));
+
+        let work = driver.work().clone();
+        session_tasks.cancel();
+        session_tasks.stop().await;
+        drop((owner, live, driver, played));
+        tokio::join!(engine, connection);
+        assert_eq!(work.read(Row::CdpPendingOrphans), 0);
+    });
+}
+
+/// Covers: story:5-15
+///
+/// Detaching or replacing a target child frame between `Seen::Focused`
+/// observation and `setValue` / `Input.insertText` must keep follow-up calls
+/// pinned to the detached frame context and dispatch nothing to the
+/// replacement frame (ADR 0085, `#3285` AC 1).
+#[test]
+fn frame_locator_fill_detach_or_replace_dispatches_nothing_to_replacement() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let env = TestEnv::new();
+        let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let metrics = Metrics::default();
+        let (session_tasks, owner, _state, page_id, session_id) =
+            start_guard_owner_with_state(&driver, &live, &metrics);
+        let locator = FrameLocator::new(page_id.clone(), Some("#slot")).locator("#field");
+        let request = frame_request(
+            "locator.fill",
+            &locator,
+            Action::Fill("secret-val".to_owned()),
+            Duration::from_millis(400),
+            &live,
+            &owner,
+            &session_id,
+        );
+
+        let mut replaced = false;
+        let mut insert_text_calls = 0usize;
+        let mut set_value_on_frame_1 = 0usize;
+        let mut set_value_on_frame_2 = 0usize;
+
+        let outcome = {
+            let action = act(&driver, request, &clock);
+            tokio::pin!(action);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut action => break res,
+                    () = &mut engine => panic!("engine ended early"),
+                    () = &mut connection => panic!("connection ended early"),
+                    command = played.command() => {
+                        let reply = match command["method"].as_str().unwrap_or_default() {
+                            "Page.createIsolatedWorld" => {
+                                let ctx = match command["params"]["frameId"].as_str().unwrap_or_default() {
+                                    "frame-1" => 11,
+                                    "frame-2" => 22,
+                                    _ => 1,
+                                };
+                                replay::answer(&command, json!({ "executionContextId": ctx }))
+                            }
+                            "Runtime.evaluate" => {
+                                let obj = match command["params"]["contextId"].as_i64().unwrap_or(1) {
+                                    11 => "guard-frame-1",
+                                    22 => "guard-frame-2",
+                                    _ => "guard-main",
+                                };
+                                replay::answer(&command, json!({ "result": { "type": "object", "objectId": obj } }))
+                            }
+                            "DOM.describeNode" => {
+                                let frame = if command["params"]["objectId"].as_str() == Some("owner-frame-2") {
+                                    "frame-2"
+                                } else {
+                                    "frame-1"
+                                };
+                                replay::answer(&command, frame_owner_node(frame))
+                            }
+                            "DOM.getDocument" => replay::answer(&command, empty_dom_root()),
+                            "Runtime.callFunctionOn" => {
+                                let obj = command["params"]["objectId"].as_str().unwrap_or_default();
+                                let func = command["params"]["functionDeclaration"].as_str().unwrap_or_default();
+                                if func.contains("this.resolve(") {
+                                    let owner_id = if replaced { "owner-frame-2" } else { "owner-frame-1" };
+                                    replay::answer(&command, json!({ "result": { "type": "object", "subtype": "node", "objectId": owner_id } }))
+                                } else if func.contains("this.check(") {
+                                    if obj == "guard-frame-1" {
+                                        replaced = true;
+                                        replay::answer(&command, json!({
+                                            "result": { "type": "object", "value": { "state": "focused", "set_value": true, "password": false } }
+                                        }))
+                                    } else {
+                                        let slice = command["params"]["arguments"][0]["value"]["slice"].as_u64().unwrap_or(50);
+                                        clock.sleep(Duration::from_millis(slice)).await;
+                                        replay::answer(&command, json!({
+                                            "result": { "type": "object", "value": { "state": "waiting", "step": "attached", "observed": "no #field in replacement" } }
+                                        }))
+                                    }
+                                } else if func.contains("this.setValue(") {
+                                    if obj == "guard-frame-1" {
+                                        set_value_on_frame_1 += 1;
+                                        cdp_error_reply(&command, "Cannot find context with specified id")
+                                    } else {
+                                        set_value_on_frame_2 += 1;
+                                        replay::answer(&command, json!({ "result": { "type": "object", "value": { "state": "done" } } }))
+                                    }
+                                } else {
+                                    replay::answer(&command, json!({ "result": { "type": "undefined" } }))
+                                }
+                            }
+                            "Input.insertText" => {
+                                insert_text_calls += 1;
+                                replay::answer(&command, json!({}))
+                            }
+                            _ => replay::answer(&command, json!({})),
+                        };
+                        played.send(&[reply]).await;
+                    }
+                }
+            }
+        };
+
+        let err = outcome.expect_err("replaced fill frame must not succeed");
+        assert_eq!(err.code(), "deadline_exceeded", "{err:?}");
+        assert_eq!(set_value_on_frame_1, 1, "setValue must target pinned detached frame-1");
+        assert_eq!(set_value_on_frame_2, 0, "setValue must never target replacement frame-2");
+        assert_eq!(insert_text_calls, 0, "Input.insertText must never dispatch to replacement frame-2");
+
+        let work = driver.work().clone();
+        session_tasks.cancel();
+        session_tasks.stop().await;
+        drop((owner, live, driver, played));
+        tokio::join!(engine, connection);
+        assert_eq!(work.read(Row::CdpPendingOrphans), 0);
+    });
+}
+
+/// Covers: story:5-15
+///
+/// A frame-locator action whose owner frame never attaches expires at
+/// `timeout.action` with `deadline_exceeded` (`waited_for: target_attached`),
+/// never checks or falls back to the main frame, dispatches zero input, and
+/// leaves zero `CdpPendingOrphans` (ADR 0085, `#3285` AC 1).
+#[test]
+fn frame_locator_deadline_exceeded_without_falling_back_to_main_frame() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let env = TestEnv::new();
+        let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let metrics = Metrics::default();
+        let (session_tasks, owner, _state, page_id, session_id) =
+            start_guard_owner_with_state(&driver, &live, &metrics);
+        let locator = FrameLocator::new(page_id.clone(), Some("#missing-frame")).locator("#btn");
+        let request = frame_request(
+            "locator.click",
+            &locator,
+            Action::Click(super::ClickOptions::default()),
+            Duration::from_millis(250),
+            &live,
+            &owner,
+            &session_id,
+        );
+
+        let mut main_check_calls = 0usize;
+        let mut mouse_events = 0usize;
+        let start = clock.now();
+        let outcome = {
+            let action = act(&driver, request, &clock);
+            tokio::pin!(action);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut action => break res,
+                    () = &mut engine => panic!("engine ended early"),
+                    () = &mut connection => panic!("connection ended early"),
+                    command = played.command() => {
+                        let reply = match command["method"].as_str().unwrap_or_default() {
+                            "Page.createIsolatedWorld" => {
+                                replay::answer(&command, json!({ "executionContextId": 1 }))
+                            }
+                            "Runtime.evaluate" => replay::answer(
+                                &command,
+                                json!({ "result": { "type": "object", "objectId": "guard-main" } }),
+                            ),
+                            "DOM.getDocument" => replay::answer(&command, empty_dom_root()),
+                            "Runtime.callFunctionOn" => {
+                                let func = command["params"]["functionDeclaration"].as_str().unwrap_or_default();
+                                if func.contains("this.check(") {
+                                    main_check_calls += 1;
+                                }
+                                replay::answer(&command, json!({ "result": { "type": "object", "subtype": "null", "value": null } }))
+                            }
+                            "Input.dispatchMouseEvent" => {
+                                mouse_events += 1;
+                                replay::answer(&command, json!({}))
+                            }
+                            _ => replay::answer(&command, json!({})),
+                        };
+                        played.send(&[reply]).await;
+                    }
+                }
+            }
+        };
+
+        let elapsed = clock.now().saturating_duration_since(start);
+        let err = outcome.expect_err("absent frame must expire with deadline_exceeded");
+        assert_eq!(err.code(), "deadline_exceeded", "{err:?}");
+        assert_eq!(
+            err.details().and_then(|d| d.get("waited_for")).and_then(Value::as_str),
+            Some("target_attached"),
+            "{err:?}"
+        );
+        assert!(elapsed >= Duration::from_millis(250), "elapsed={elapsed:?}");
+        assert_eq!(main_check_calls, 0, "must never fall back to checking main frame");
+        assert_eq!(mouse_events, 0, "must dispatch zero input on deadline");
+
+        let work = driver.work().clone();
+        session_tasks.cancel();
+        session_tasks.stop().await;
+        drop((owner, live, driver, played));
+        tokio::join!(engine, connection);
+        assert_eq!(work.read(Row::CdpPendingOrphans), 0);
+    });
+}
+
+/// Covers: story:5-15
+///
+/// Cancelling (dropping) an in-flight frame-locator action between observation
+/// and input releases `PageOwner`'s gesture turn so a subsequent action on the
+/// same page succeeds immediately, dispatches zero input for the cancelled
+/// call, and leaves zero `CdpPendingOrphans` (ADR 0085, `#3285` AC 1).
+#[test]
+fn frame_locator_cancellation_mid_action_cleans_up_turn_without_orphans() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let env = TestEnv::new();
+        let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let metrics = Metrics::default();
+        let (session_tasks, owner, _state, page_id, session_id) =
+            start_guard_owner_with_state(&driver, &live, &metrics);
+
+        let locator = FrameLocator::new(page_id.clone(), Some("#slot")).locator("#btn");
+        let cancelled_req = frame_request(
+            "locator.click",
+            &locator,
+            Action::Click(super::ClickOptions::default()),
+            Duration::from_secs(5),
+            &live,
+            &owner,
+            &session_id,
+        );
+
+        let mut cancelled_at_frame_owner = 0usize;
+        let mut mouse_events_before_followup = 0usize;
+        {
+            let mut action = Some(Box::pin(act(&driver, cancelled_req, &clock)));
+            loop {
+                tokio::select! {
+                    biased;
+                    res = async {
+                        match action.as_mut() {
+                            Some(fut) => fut.await,
+                            None => std::future::pending().await,
+                        }
+                    } => panic!("expected cancellation before completion, got {res:?}"),
+                    () = &mut engine => panic!("engine ended early"),
+                    () = &mut connection => panic!("connection ended early"),
+                    command = played.command() => {
+                        let method = command["method"].as_str().unwrap_or_default();
+                        if method == "DOM.getFrameOwner" {
+                            drop(action.take());
+                            cancelled_at_frame_owner += 1;
+                            played.send(&[replay::answer(&command, json!({ "backendNodeId": 20 }))]).await;
+                            break;
+                        }
+                        let reply = match method {
+                            "Page.createIsolatedWorld" => {
+                                let ctx = if command["params"]["frameId"].as_str() == Some("frame-1") { 11 } else { 1 };
+                                replay::answer(&command, json!({ "executionContextId": ctx }))
+                            }
+                            "Runtime.evaluate" => {
+                                let obj = if command["params"]["contextId"].as_i64() == Some(11) { "guard-frame-1" } else { "guard-main" };
+                                replay::answer(&command, json!({ "result": { "type": "object", "objectId": obj } }))
+                            }
+                            "DOM.describeNode" => replay::answer(&command, frame_owner_node("frame-1")),
+                            "Runtime.callFunctionOn" => {
+                                let func = command["params"]["functionDeclaration"].as_str().unwrap_or_default();
+                                if func.contains("this.resolve(") {
+                                    replay::answer(&command, json!({ "result": { "type": "object", "subtype": "node", "objectId": "owner-frame-1" } }))
+                                } else if func.contains("this.check(") {
+                                    replay::answer(&command, json!({
+                                        "result": { "type": "object", "value": { "state": "armed", "x": 40.0, "y": 20.0, "width": 300.0, "height": 200.0, "forced": false } }
+                                    }))
+                                } else {
+                                    replay::answer(&command, json!({ "result": { "type": "undefined" } }))
+                                }
+                            }
+                            "Input.dispatchMouseEvent" => {
+                                mouse_events_before_followup += 1;
+                                replay::answer(&command, json!({}))
+                            }
+                            _ => replay::answer(&command, json!({})),
+                        };
+                        played.send(&[reply]).await;
+                    }
+                }
+            }
+        }
+        assert_eq!(cancelled_at_frame_owner, 1);
+        assert_eq!(mouse_events_before_followup, 0);
+
+        let followup_req =
+            click_request(Duration::from_secs(2), &live, &owner, &page_id, &session_id);
+        let followup_outcome = {
+            let action = act(&driver, followup_req, &clock);
+            tokio::pin!(action);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut action => break res,
+                    () = &mut engine => panic!("engine ended early"),
+                    () = &mut connection => panic!("connection ended early"),
+                    command = played.command() => {
+                        let reply = if command["method"] == "Runtime.callFunctionOn" {
+                            let func = command["params"]["functionDeclaration"].as_str().unwrap_or_default();
+                            let value = if func.contains("this.check(") {
+                                json!({ "state": "armed", "x": 50.0, "y": 50.0, "width": 1280.0, "height": 720.0, "forced": false })
+                            } else {
+                                json!({ "state": "landed" })
+                            };
+                            replay::answer(&command, json!({ "result": { "type": "object", "value": value } }))
+                        } else {
+                            replay::answer(&command, json!({}))
+                        };
+                        played.send(&[reply]).await;
+                    }
+                }
+            }
+        };
+        assert!(followup_outcome.is_ok(), "{followup_outcome:?}");
+
+        let work = driver.work().clone();
+        session_tasks.cancel();
+        session_tasks.stop().await;
+        drop((owner, live, driver, played));
+        tokio::join!(engine, connection);
+        assert_eq!(work.read(Row::CdpPendingOrphans), 0);
+    });
+}
+
+/// Regression for closed-shadow retry `frame_ctx` refresh (`frames/polling.rs`):
+/// when the child frame reloads its guard world (`11 -> 12`) before the retry
+/// check returns `Seen::Focused`, follow-up `setValue` must run on `guard-12`
+/// rather than the stale pre-retry context `guard-11`.
+#[test]
+fn frame_locator_closed_shadow_retry_refreshes_context_for_followup_calls() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let env = TestEnv::new();
+        let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let metrics = Metrics::default();
+        let (session_tasks, owner, _state, page_id, session_id) =
+            start_guard_owner_with_state(&driver, &live, &metrics);
+        let locator = FrameLocator::new(page_id.clone(), Some("#slot")).locator("#field");
+        let request = frame_request(
+            "locator.fill",
+            &locator,
+            Action::Fill("hello".to_owned()),
+            Duration::from_secs(2),
+            &live,
+            &owner,
+            &session_id,
+        );
+
+        let mut frame1_worlds = 0usize;
+        let mut frame1_checks = 0usize;
+        let mut set_value_object: Option<String> = None;
+
+        let outcome = {
+            let action = act(&driver, request, &clock);
+            tokio::pin!(action);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut action => break res,
+                    () = &mut engine => panic!("engine ended early"),
+                    () = &mut connection => panic!("connection ended early"),
+                    command = played.command() => {
+                        let reply = match command["method"].as_str().unwrap_or_default() {
+                            "Page.createIsolatedWorld" => {
+                                let ctx = if command["params"]["frameId"].as_str() == Some("frame-1") {
+                                    frame1_worlds += 1;
+                                    if frame1_worlds == 1 { 11 } else { 12 }
+                                } else {
+                                    1
+                                };
+                                replay::answer(&command, json!({ "executionContextId": ctx }))
+                            }
+                            "Runtime.evaluate" => {
+                                let ctx = command["params"]["contextId"].as_i64().unwrap_or(1);
+                                replay::answer(&command, json!({ "result": { "type": "object", "objectId": format!("guard-{ctx}") } }))
+                            }
+                            "DOM.describeNode" => replay::answer(&command, frame_owner_node("frame-1")),
+                            "DOM.getDocument" => replay::answer(&command, json!({
+                                "root": {
+                                    "nodeId": 1, "backendNodeId": 1, "nodeType": 9,
+                                    "nodeName": "#document", "localName": "", "nodeValue": "",
+                                    "children": [{
+                                        "nodeId": 2, "backendNodeId": 10, "nodeType": 1,
+                                        "nodeName": "DIV", "localName": "div", "nodeValue": "",
+                                        "shadowRoots": [{
+                                            "nodeId": 3, "backendNodeId": 11, "nodeType": 11,
+                                            "nodeName": "#document-fragment", "localName": "", "nodeValue": "",
+                                            "shadowRootType": "closed", "children": [],
+                                        }],
+                                    }],
+                                }
+                            })),
+                            "DOM.resolveNode" => {
+                                let bid = command["params"]["backendNodeId"].as_i64().unwrap_or(0);
+                                replay::answer(&command, json!({ "object": { "type": "object", "objectId": format!("node-{bid}") } }))
+                            }
+                            "Runtime.callFunctionOn" => {
+                                let obj = command["params"]["objectId"].as_str().unwrap_or_default().to_owned();
+                                let func = command["params"]["functionDeclaration"].as_str().unwrap_or_default();
+                                if func.contains("this.resolve(") {
+                                    replay::answer(&command, json!({ "result": { "type": "object", "subtype": "node", "objectId": "owner-frame-1" } }))
+                                } else if func.contains("this.check(") {
+                                    frame1_checks += 1;
+                                    if frame1_checks == 1 {
+                                        replay::answer(&command, json!({
+                                            "result": { "type": "object", "value": { "state": "waiting", "step": "attached", "observed": "not in light DOM" } }
+                                        }))
+                                    } else {
+                                        assert_eq!(obj, "guard-12", "retry check must run on refreshed context 12");
+                                        replay::answer(&command, json!({
+                                            "result": { "type": "object", "value": { "state": "focused", "set_value": true, "password": false } }
+                                        }))
+                                    }
+                                } else if func.contains("goodfetch.guard.closedRoots") {
+                                    driver.worlds().forget_guard(replay::SESSION, "frame-1", 11);
+                                    replay::answer(&command, json!({ "result": { "type": "undefined" } }))
+                                } else if func.contains("this.setValue(") {
+                                    set_value_object = Some(obj);
+                                    replay::answer(&command, json!({ "result": { "type": "object", "value": { "set": true, "gone": false } } }))
+                                } else {
+                                    replay::answer(&command, json!({ "result": { "type": "undefined" } }))
+                                }
+                            }
+                            _ => replay::answer(&command, json!({})),
+                        };
+                        played.send(&[reply]).await;
+                    }
+                }
+            }
+        };
+
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(
+            set_value_object.as_deref(),
+            Some("guard-12"),
+            "turn.focus_child_frame must store refreshed retried_ctx (12), not stale ctx (11)"
+        );
+        let work = driver.work().clone();
+        session_tasks.cancel();
+        session_tasks.stop().await;
+        drop((owner, live, driver, played));
+        tokio::join!(engine, connection);
+        assert_eq!(work.read(Row::CdpPendingOrphans), 0);
+    });
+}
+
+/// Regression for selector-less fallback `probe_child_frame_action`: a child
+/// frame's `Seen::Scroll` must translate into main-viewport dimensions with
+/// `anchor_override = visible_frame_center(...)` so wheel scrolls land inside
+/// the child frame rather than the main frame's center.
+#[test]
+fn fallback_child_frame_scroll_sets_visible_frame_center_anchor() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let env = TestEnv::new();
+        let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let metrics = Metrics::default();
+        let (session_tasks, owner, _state, page_id, session_id) =
+            start_guard_owner_with_state(&driver, &live, &metrics);
+        let mut request =
+            click_request(Duration::from_secs(5), &live, &owner, &page_id, &session_id);
+        request.human_input = Some(test_human_input(11));
+
+        let mut wheel_anchors: Vec<(f64, f64)> = Vec::new();
+        let mut child_probes = 0usize;
+
+        let outcome = {
+            let action = act(&driver, request, &clock);
+            tokio::pin!(action);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut action => break res,
+                    () = &mut engine => panic!("engine ended early"),
+                    () = &mut connection => panic!("connection ended early"),
+                    command = played.command() => {
+                        let reply = match command["method"].as_str().unwrap_or_default() {
+                            "Page.createIsolatedWorld" => {
+                                let ctx = if command["params"]["frameId"].as_str() == Some("child-1") { 2 } else { 1 };
+                                replay::answer(&command, json!({ "executionContextId": ctx }))
+                            }
+                            "Runtime.evaluate" => replay::answer(
+                                &command,
+                                json!({ "result": { "type": "object", "objectId": "guard-main" } }),
+                            ),
+                            "Page.getFrameTree" => replay::answer(&command, json!({
+                                "frameTree": {
+                                    "frame": {
+                                        "id": replay::FRAME, "loaderId": "loader-main",
+                                        "url": "https://site.test/", "domainAndRegistry": "site.test",
+                                        "securityOrigin": "https://site.test", "mimeType": "text/html",
+                                        "secureContextType": "Secure", "crossOriginIsolatedContextType": "NotIsolated",
+                                        "gatedAPIFeatures": [],
+                                    },
+                                    "childFrames": [{
+                                        "frame": {
+                                            "id": "child-1", "parentId": replay::FRAME, "loaderId": "loader-child",
+                                            "url": "https://site.test/child", "domainAndRegistry": "site.test",
+                                            "securityOrigin": "https://site.test", "mimeType": "text/html",
+                                            "secureContextType": "Secure", "crossOriginIsolatedContextType": "NotIsolated",
+                                            "gatedAPIFeatures": [],
+                                        }
+                                    }],
+                                }
+                            })),
+                            "DOM.getDocument" => replay::answer(&command, empty_dom_root()),
+                            "DOM.getFrameOwner" => replay::answer(&command, json!({ "backendNodeId": 20 })),
+                            "DOM.getBoxModel" => replay::answer(&command, test_box_model(400, 300, 300, 200)),
+                            "Page.getLayoutMetrics" => replay::answer(&command, test_layout_metrics(1280, 720)),
+                            "Runtime.callFunctionOn" => {
+                                let ctx = command["params"]["executionContextId"].as_i64();
+                                let func = command["params"]["functionDeclaration"].as_str().unwrap_or_default();
+                                if ctx == Some(2) && func.contains("return await check(") {
+                                    child_probes += 1;
+                                    let value = if child_probes == 1 {
+                                        json!({ "state": "scroll", "dx": 0.0, "dy": 200.0, "width": 300.0, "height": 200.0 })
+                                    } else {
+                                        json!({ "state": "armed", "x": 50.0, "y": 40.0, "width": 300.0, "height": 200.0, "forced": false })
+                                    };
+                                    replay::answer(&command, json!({ "result": { "type": "object", "value": value } }))
+                                } else if func.contains("this.check(") {
+                                    replay::answer(&command, json!({
+                                        "result": { "type": "object", "value": { "state": "waiting", "step": "attached", "observed": "not in main frame" } }
+                                    }))
+                                } else if func.contains("this.disarm()") {
+                                    replay::answer(&command, json!({ "result": { "type": "object", "value": { "state": "landed" } } }))
+                                } else {
+                                    replay::answer(&command, json!({ "result": { "type": "undefined" } }))
+                                }
+                            }
+                            "Input.dispatchMouseEvent" => {
+                                if command["params"]["type"] == "mouseWheel" {
+                                    wheel_anchors.push((
+                                        command["params"]["x"].as_f64().unwrap(),
+                                        command["params"]["y"].as_f64().unwrap(),
+                                    ));
+                                }
+                                replay::answer(&command, json!({}))
+                            }
+                            _ => replay::answer(&command, json!({})),
+                        };
+                        played.send(&[reply]).await;
+                    }
+                }
+            }
+        };
+
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert!(!wheel_anchors.is_empty(), "expected human wheel scroll inside child frame");
+        for (ax, ay) in &wheel_anchors {
+            assert!(
+                (*ax - 550.0).abs() < 1e-6 && (*ay - 400.0).abs() < 1e-6,
+                "fallback child-frame scroll must anchor over child frame center (550, 400), got ({ax}, {ay})"
+            );
+        }
         let work = driver.work().clone();
         session_tasks.cancel();
         session_tasks.stop().await;

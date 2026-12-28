@@ -2567,7 +2567,14 @@ pub(crate) async fn wait(
         Awaited::Count(count) => (Step::Count, (count.min, count.max)),
     };
     if !wait.locator.frames.is_empty() {
-        return frames::wait(page, &wait, step, bounds, clock).await;
+        return frames::wait(
+            page,
+            &wait,
+            step,
+            check::WaitBounds::new(bounds.0, bounds.1),
+            clock,
+        )
+        .await;
     }
     let window_left = wait.window.as_ref().map(Window::left);
     let window_progress = wait.window.as_ref().and_then(|w| w.progress.clone());
@@ -3024,23 +3031,67 @@ async fn probe_child_frame_action<A: Serialize + Sync>(
     ) {
         return None;
     }
-    if let Seen::Armed {
-        ref mut x,
-        ref mut y,
-        ..
-    } = seen
-    {
-        let Some((ox, oy)) = cdp.child_frame_offset(owner_chain).await else {
-            let _ = page
-                .call_in_typed::<_, DisarmOutcome>(&session, ctx, DISARM, &())
-                .await;
-            return None;
-        };
-        *x += ox;
-        *y += oy;
-    }
+    translate_child_frame_seen(page, cdp, &session, ctx, owner_chain, &mut seen).await?;
     turn.focus_child_frame(session, frame_id, ctx);
     Some(seen)
+}
+
+/// Translates child-frame `Seen::Armed` / `Seen::Scroll` coordinates into
+/// main-viewport CSS pixels, disarming the child frame if its owner offset is
+/// no longer available.
+async fn translate_child_frame_seen(
+    page: &PageDriver,
+    cdp: &CdpPage,
+    session: &TargetSession,
+    ctx: ExecutionContextId,
+    owner_chain: &[(TargetSession, String)],
+    seen: &mut Seen,
+) -> Option<()> {
+    match seen {
+        Seen::Armed {
+            x,
+            y,
+            width,
+            height,
+            ..
+        } => {
+            let Some((ox, oy)) = cdp.child_frame_offset(owner_chain).await else {
+                let _ = page
+                    .call_in_typed::<_, DisarmOutcome>(session, ctx, DISARM, &())
+                    .await;
+                return None;
+            };
+            *x += ox;
+            *y += oy;
+            if let Some((mw, mh)) = cdp.main_viewport_size().await {
+                *width = mw;
+                *height = mh;
+            } else {
+                *width = (*width + ox).max(*x + 1.0);
+                *height = (*height + oy).max(*y + 1.0);
+            }
+        }
+        Seen::Scroll {
+            width,
+            height,
+            anchor,
+            ..
+        } => {
+            let (ox, oy) = cdp.child_frame_offset(owner_chain).await?;
+            let main_viewport = cdp.main_viewport_size().await;
+            *anchor = Some(frames::visible_frame_center(
+                (ox, oy),
+                (*width, *height),
+                main_viewport,
+            ));
+            if let Some((mw, mh)) = main_viewport {
+                *width = mw;
+                *height = mh;
+            }
+        }
+        _ => {}
+    }
+    Some(())
 }
 
 /// Fallback probe when the main frame's light DOM and open shadow roots found

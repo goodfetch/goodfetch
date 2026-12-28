@@ -76,7 +76,9 @@ fn bfs_def_depths(
         }
     }
     while let Some((name, depth)) = queue.pop_front() {
-        if let Some(Value::Object(def_map)) = defs.get(&name) {
+        if let Some(Value::Object(def_map)) = defs.get(&name)
+            && !def_map.contains_key("$id")
+        {
             let mut next_refs = Vec::new();
             collect_refs(def_map, &mut next_refs);
             for next in next_refs {
@@ -95,7 +97,9 @@ fn cyclic_defs(defs: &Map<String, Value>) -> BTreeSet<String> {
     let mut edges: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for (name, val) in defs {
         let mut refs = Vec::new();
-        if let Some(map) = val.as_object() {
+        if let Some(map) = val.as_object()
+            && !map.contains_key("$id")
+        {
             collect_refs(map, &mut refs);
         }
         edges.insert(name.as_str(), refs);

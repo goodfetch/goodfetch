@@ -2723,4 +2723,131 @@ mod tests {
             ],
         );
     }
+
+    #[test]
+    fn hoist_common_object_type_preserves_anchored_and_scoped_branches() {
+        // Branch carrying `$anchor` referenced directly via `$ref: "#branch_a"`
+        // must keep `"type": "object"` so `"direct": "not-an-object"` stays invalid.
+        let mut anchored: Map<String, Value> = serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "u": {
+                    "oneOf": [
+                        { "$anchor": "branch_a", "type": "object", "required": ["a"] },
+                        { "type": "object", "required": ["b"] }
+                    ]
+                },
+                "direct": { "$ref": "#branch_a" }
+            }
+        }))
+        .unwrap();
+        let before_anchored = anchored.clone();
+        compact_schema(&mut anchored);
+
+        assert!(
+            anchored["properties"]["u"].get("type").is_none(),
+            "must not hoist type out of $anchor union"
+        );
+        assert_eq!(
+            anchored["properties"]["u"]["oneOf"][0].get("type"),
+            Some(&json!("object"))
+        );
+        assert_schema_equivalence(
+            &before_anchored,
+            &anchored,
+            &[json!({ "u": { "a": 1 }, "direct": { "a": 2 } })],
+            &[json!({ "u": { "a": 1 }, "direct": "not-an-object" })],
+        );
+
+        // Branch carrying `$dynamicAnchor` referenced via `$dynamicRef` must
+        // likewise retain `"type": "object"`.
+        let mut dynamic: Map<String, Value> = serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "u": {
+                    "oneOf": [
+                        { "$dynamicAnchor": "dyn_a", "type": "object", "required": ["a"] },
+                        { "type": "object", "required": ["b"] }
+                    ]
+                },
+                "direct": { "$dynamicRef": "#dyn_a" }
+            }
+        }))
+        .unwrap();
+        let before_dynamic = dynamic.clone();
+        compact_schema(&mut dynamic);
+
+        assert!(
+            dynamic["properties"]["u"].get("type").is_none(),
+            "must not hoist type out of $dynamicAnchor union"
+        );
+        assert_eq!(
+            dynamic["properties"]["u"]["oneOf"][0].get("type"),
+            Some(&json!("object"))
+        );
+        assert_schema_equivalence(
+            &before_dynamic,
+            &dynamic,
+            &[json!({ "u": { "a": 1 }, "direct": { "a": 2 } })],
+            &[json!({ "u": { "a": 1 }, "direct": "not-an-object" })],
+        );
+
+        // Branches whose only extra key is `$anchor`, `$defs`, `$schema`, or
+        // `$vocabulary` must not have `"type": "object"` stripped into
+        // unconstrained subschemas; empty nested `anyOf: []` must not flatten.
+        let mut scoped: Map<String, Value> = serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "only_anchor": {
+                    "oneOf": [
+                        { "type": "object", "$anchor": "only_obj" },
+                        { "type": "object", "required": ["x"] }
+                    ]
+                },
+                "only_defs": {
+                    "oneOf": [
+                        { "type": "object", "$defs": { "Unused": { "type": "string" } } },
+                        { "type": "object", "required": ["y"] }
+                    ]
+                },
+                "only_schema": {
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "$schema": "https://json-schema.org/draft/2020-12/schema"
+                        },
+                        { "type": "object", "required": ["z"] }
+                    ]
+                },
+                "only_vocab": {
+                    "oneOf": [
+                        { "type": "object", "$vocabulary": {} },
+                        { "type": "object", "required": ["w"] }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        compact_schema(&mut scoped);
+
+        for prop in ["only_anchor", "only_defs", "only_schema", "only_vocab"] {
+            assert!(
+                scoped["properties"][prop].get("type").is_none(),
+                "{prop} must not hoist type out of scoped branch"
+            );
+            assert_eq!(
+                scoped["properties"][prop]["oneOf"][0].get("type"),
+                Some(&json!("object")),
+                "{prop} branch 0 must keep type: object"
+            );
+        }
+
+        // Pure nested empty `{"anyOf": []}` must not collapse its parent into empty `anyOf`.
+        let mut empty_nested: Map<String, Value> = serde_json::from_value(json!({
+            "anyOf": [{ "anyOf": [] }]
+        }))
+        .unwrap();
+        super::super::nullable::flatten_nested_any_of(&mut empty_nested);
+        assert_eq!(empty_nested["anyOf"].as_array().map(Vec::len), Some(1));
+    }
 }

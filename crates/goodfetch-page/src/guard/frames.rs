@@ -19,7 +19,9 @@ use goodfetch_protocol::connection::Form;
 use goodfetch_protocol::page::LocatorFrame;
 use serde::Deserialize;
 
-pub(super) use self::polling::{FrameCheckContext, FrameCheckState, check_action, wait};
+pub(super) use self::polling::{
+    FrameCheckContext, FrameCheckState, check_action, visible_frame_center, wait,
+};
 
 use super::check::{
     self, CALL_CHECK, CALL_FRAME_MATCH_AT, CALL_FRAME_OWNER, FrameMatchAtArgument, GUARD_BUNDLE,
@@ -326,7 +328,7 @@ pub(crate) async fn matching_frames(
 
 /// Collects formatted HTML element descriptions for all matches of `locator`
 /// across `frames`, for `target_not_unique` error details.
-async fn describe_across(
+pub(crate) async fn describe_across(
     reads: &Reads,
     frames: &[ChildFrameTarget],
     locator: LocatorRef<'_>,

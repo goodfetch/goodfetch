@@ -5723,3 +5723,183 @@ fn selected_pdf_formats_offloads_cpu_work_without_reparse_or_plain_handler_hando
         live.finish().await;
     });
 }
+
+/// Frame-scoped locators must never silently drop `locator.frames` and read or
+/// wait against the main HTML document:
+/// - `FetchTiers::links` refuses frame locators with `invalid_params` on both
+///   HTTP-served and browser pages without invoking `BrowserPages::read`;
+/// - `FetchTiers::discover_links_by_clicking` refuses frame locators with
+///   `invalid_params`;
+/// - HTTP-tier `locator.wait_for` / `locator.wait_for_count` escalates/refuses
+///   frame locators via `tiers.unserved` even when the inner selector matches
+///   in the main HTML document.
+#[test]
+fn frame_locators_never_fall_back_to_main_document_in_links_or_http_waits() {
+    use goodfetch_engine::ParsedUrl;
+    use goodfetch_engine::settings::{Layers, resolve};
+    use goodfetch_page::page_value::{HandlerPages as _, RemovedFieldsSlot, ServedDocument};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::foxhound::frontier::{
+        CRAWL_REQUEST_ENQUEUE_LINKS, CRAWL_REQUEST_LINKS,
+    };
+    use goodfetch_protocol::page::waits::{
+        Count, ElementState, LocatorWaitForParams, WaitForCountParams,
+    };
+    use goodfetch_protocol::page::{FrameLocator, Locator, PageId};
+
+    goodfetch_test_support::runtime().block_on(async {
+        let live = LiveRun::start().await;
+        let reads = Arc::new(crate::sync::Mutex::new(Vec::new()));
+        let tiers = super::FetchTiers::new();
+        tiers.opened(Arc::new(RecordingReadPages(Arc::clone(&reads))));
+
+        let work = live.browser.identity.metrics().counted_work().clone();
+        let browser_page = PageId("browser-frame-page".to_owned());
+        let owner_loc = FrameLocator::new(browser_page.clone(), Some("#child")).locator("a.link");
+        let any_loc = FrameLocator::new(browser_page.clone(), None).locator("a.link");
+
+        // 1. Browser-tier `FetchTiers::links` refuses frame locators without touching `BrowserPages::read`.
+        for loc in [&owner_loc, &any_loc] {
+            let err = tiers
+                .links(loc, CRAWL_REQUEST_LINKS.name, &work)
+                .await
+                .expect("browser tier is attached")
+                .expect_err("frame locator must be refused on browser_links");
+            match err {
+                super::LinksUnread::Page(call_err) => {
+                    assert_eq!(call_err.code(), "invalid_params");
+                }
+                super::LinksUnread::Selector(other) => {
+                    panic!("expected invalid_params CallError, got Selector({other})");
+                }
+            }
+        }
+        assert!(
+            reads.lock().is_empty(),
+            "browser_links must not call BrowserPages::read for frame locators"
+        );
+
+        // 2. `discover_links_by_clicking` refuses frame locators directly.
+        let click_err = tiers
+            .discover_links_by_clicking(&owner_loc, &live.context)
+            .await
+            .expect_err("frame locator must be refused by discover_links_by_clicking");
+        assert_eq!(click_err.code(), "invalid_params");
+
+        // 3. HTTP-served page containing matching `<a class="link">` and `<button id="shared">`:
+        //    - `FetchTiers::links` refuses frame locators with `invalid_params` instead of reading main HTML.
+        //    - `calls::locator_wait_for` / `calls::locator_wait_for_count` refuse/escalate
+        //      frame locators instead of returning `Reached {}` from the main HTML document.
+        let (of_run, second_copies) = test_run_hand_over(&live);
+        let hand_over = test_hand_over(
+            &of_run,
+            &second_copies,
+            "req-served",
+            1,
+            Arc::new(ToggleLease {
+                released: crate::sync::Mutex::new(false),
+            }),
+        );
+        let hand_over_count = test_hand_over(
+            &of_run,
+            &second_copies,
+            "req-served-count",
+            1,
+            Arc::new(ToggleLease {
+                released: crate::sync::Mutex::new(false),
+            }),
+        );
+        let http_page = PageId("served-frame-page".to_owned());
+        let http_page_count = PageId("served-frame-page-count".to_owned());
+        let doc_url = ParsedUrl::parse("https://site.test/").unwrap();
+        let document = Arc::new(ServedDocument {
+            run: Arc::clone(&live.browser),
+            url: doc_url.clone(),
+            base_url: doc_url,
+            html: bytestring::ByteString::from_static(
+                r#"<!doctype html><html><body><a class="link" href="/main">Main</a><button id="shared">Main</button></body></html>"#,
+            ),
+            extractor: None,
+            tree: None,
+            formats: None,
+            removed_fields: Arc::new(RemovedFieldsSlot::default()),
+        });
+        let resolved = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
+        let (http, _) = loopback_browser_run_tier(&resolved);
+        tiers.served.insert_test_discovered_api_page(
+            &http_page,
+            Arc::clone(&document),
+            http.clone(),
+            hand_over,
+        );
+        tiers.served.insert_test_discovered_api_page(
+            &http_page_count,
+            document,
+            http,
+            hand_over_count,
+        );
+
+        let served_link_loc =
+            FrameLocator::new(http_page.clone(), Some("#child")).locator("a.link");
+        let served_err = tiers
+            .links(&served_link_loc, CRAWL_REQUEST_ENQUEUE_LINKS.name, &work)
+            .await
+            .expect("served page is open")
+            .expect_err("HTTP-tier links must refuse frame locators");
+        match served_err {
+            super::LinksUnread::Page(call_err) => {
+                assert_eq!(call_err.code(), "invalid_params");
+            }
+            super::LinksUnread::Selector(other) => {
+                panic!("expected invalid_params CallError, got Selector({other})");
+            }
+        }
+
+        // Control: plain `#shared` matches in the main document on the HTTP tier.
+        let plain_wait = LocatorWaitForParams {
+            locator: Locator::new(http_page.clone(), "#shared"),
+            state: Some(ElementState::Attached),
+            timeout: None,
+        };
+        let served_page = tiers.served_page(&http_page).expect("served page open");
+        super::calls::locator_wait_for(&tiers.served, &http_page, Arc::clone(&served_page), &plain_wait)
+            .await
+            .expect("plain #shared matches in the main HTML document");
+
+        // Frame-scoped `#shared` must NOT match main HTML; it escalates/refuses via `tiers.unserved`.
+        let wait_params = LocatorWaitForParams {
+            locator: FrameLocator::new(http_page.clone(), Some("#child")).locator("#shared"),
+            state: Some(ElementState::Attached),
+            timeout: None,
+        };
+        let wait_err = super::calls::locator_wait_for(&tiers.served, &http_page, served_page, &wait_params)
+            .await
+            .expect_err("HTTP-tier locator.wait_for must not match main document for frame locator");
+        assert_ne!(wait_err.code(), "invalid_params");
+
+        let count_params = WaitForCountParams {
+            locator: FrameLocator::new(http_page_count.clone(), Some("#child")).locator("#shared"),
+            count: Count {
+                min: Some(1),
+                max: None,
+            },
+            timeout: None,
+        };
+        let served_page_count = tiers
+            .served_page(&http_page_count)
+            .expect("second served page open");
+        let count_err = super::calls::locator_wait_for_count(
+            &tiers.served,
+            &http_page_count,
+            served_page_count,
+            &count_params,
+        )
+        .await
+        .expect_err(
+            "HTTP-tier locator.wait_for_count must not match main document for frame locator",
+        );
+        assert_ne!(count_err.code(), "invalid_params");
+
+        live.finish().await;
+    });
+}

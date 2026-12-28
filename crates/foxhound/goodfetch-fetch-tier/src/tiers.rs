@@ -1275,12 +1275,20 @@ impl FetchTiers {
     ) -> Option<Result<ServedLinks, LinksUnread>> {
         let Some((served, encoding, untouched)) = self.served.open_for_links(&locator.page_id)
         else {
-            return self.browser_links(locator, work).await;
+            return self.browser_links(locator, operation, work).await;
         };
         if let Err(error) =
             goodfetch_page::locator::validate(goodfetch_page::locator::LocatorRef::of(locator))
         {
             return Some(Err(LinksUnread::Page(error)));
+        }
+        if !locator.frames.is_empty() {
+            return Some(Err(LinksUnread::Page(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                format!(
+                    "`{operation}` does not support frame locators; target elements in the page's main document",
+                ),
+            ))));
         }
         if locator.by.is_some()
             || !locator.steps.is_empty()
@@ -1350,6 +1358,7 @@ impl FetchTiers {
         let read = self
             .browser_links(
                 &goodfetch_protocol::page::Locator::new(page_id.clone(), ":not(*)"),
+                CRAWL_REQUEST_LINKS.name,
                 work,
             )
             .await?;
@@ -1473,6 +1482,7 @@ impl FetchTiers {
     async fn browser_links(
         &self,
         locator: &goodfetch_protocol::page::Locator,
+        operation: &'static str,
         work: &CountedWork,
     ) -> Option<Result<ServedLinks, LinksUnread>> {
         static READ_SCRIPT: LazyLock<String> = LazyLock::new(|| {
@@ -1483,6 +1493,14 @@ impl FetchTiers {
             goodfetch_page::locator::validate(goodfetch_page::locator::LocatorRef::of(locator))
         {
             return Some(Err(LinksUnread::Page(error)));
+        }
+        if !locator.frames.is_empty() {
+            return Some(Err(LinksUnread::Page(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                format!(
+                    "`{operation}` does not support frame locators; target elements in the page's main document",
+                ),
+            ))));
         }
         // Checked through the engine's cache for plain CSS selectors, so a Run's
         // pages compile the selector once between them (#1884's C2-3). `getBy*`
@@ -1873,18 +1891,23 @@ impl FetchTiers {
         locator: &goodfetch_protocol::page::Locator,
         context: &CallContext,
     ) -> Result<DiscoveredByClicking, CallError> {
-        if self.served.is_served_page(&locator.page_id) {
-            return Err(self.served.unserved(
-                &locator.page_id,
-                goodfetch_protocol::foxhound::frontier::CRAWL_REQUEST_ENQUEUE_LINKS_BY_CLICKING_ELEMENTS.name,
-                false,
+        const OPERATION: &str =
+            goodfetch_protocol::foxhound::frontier::CRAWL_REQUEST_ENQUEUE_LINKS_BY_CLICKING_ELEMENTS
+                .name;
+        if !locator.frames.is_empty() {
+            goodfetch_page::locator::validate(goodfetch_page::locator::LocatorRef::of(locator))?;
+            return Err(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                format!(
+                    "`{OPERATION}` does not support frame locators; target elements in the page's main document",
+                ),
             ));
         }
+        if self.served.is_served_page(&locator.page_id) {
+            return Err(self.served.unserved(&locator.page_id, OPERATION, false));
+        }
         if self.served.is_light_page(&locator.page_id) {
-            return Err(self.served.unserved_light(
-                &locator.page_id,
-                goodfetch_protocol::foxhound::frontier::CRAWL_REQUEST_ENQUEUE_LINKS_BY_CLICKING_ELEMENTS.name,
-            ));
+            return Err(self.served.unserved_light(&locator.page_id, OPERATION));
         }
         let Some(pages) = self.served.browser() else {
             return Err(CallError::protocol(

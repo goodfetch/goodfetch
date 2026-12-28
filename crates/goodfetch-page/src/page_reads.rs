@@ -239,6 +239,85 @@ impl Reads {
         }
     }
 
+    /// Calls `function` with `argument` in the guard's isolated world of
+    /// `(session, frame_id)`, creating the world once per document in
+    /// [`PageWorlds`] (ADR 0140) and returning `(context_id, R)`. A document
+    /// or child frame gone, not yet attached, or throwing answers `Ok(None)`.
+    ///
+    /// # Errors
+    ///
+    /// The browser's failure or an unreadable answer as the code of
+    /// `operation`.
+    pub(crate) async fn in_target_frame_typed<A: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        (session, frame_id): (&TargetSession, &str),
+        function: &str,
+        argument: &A,
+        operation: &'static str,
+    ) -> Result<Option<(i64, R)>, CallError> {
+        let work = self.cdp.work();
+        let call = Call::Action { operation };
+
+        for attempt in 0..2 {
+            let Some((context, _, _)) = self
+                .ensure_guard_world_in(Some((session, frame_id)), &call)
+                .await?
+            else {
+                if attempt == 0 {
+                    continue;
+                }
+                return Ok(None);
+            };
+            work.count(Row::PageReadCommands);
+            match self
+                .cdp
+                .call_in_world_on::<A, R>(session, context, function, argument)
+                .await
+            {
+                Ok(Ok(value)) => return Ok(value.map(|decoded| (context, decoded))),
+                Ok(Err(_)) => return Ok(None),
+                Err(not_taken) => {
+                    if self
+                        .handle_frame_not_taken(
+                            session,
+                            frame_id,
+                            context,
+                            attempt == 0,
+                            &call,
+                            &not_taken,
+                        )
+                        .await?
+                    {
+                        continue;
+                    }
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Forgets a frame's cached guard world on a frame-gone failure (returning
+    /// `Ok(true)` to retry once while the target still exists and `Ok(false)`
+    /// to answer `None`), or translates other failures into a [`CallError`].
+    async fn handle_frame_not_taken(
+        &self,
+        session: &TargetSession,
+        frame_id: &str,
+        context: i64,
+        may_retry: bool,
+        call: &Call,
+        not_taken: &NotTaken,
+    ) -> Result<bool, CallError> {
+        if self.cdp.is_frame_gone(Some(session), not_taken) {
+            self.cdp
+                .worlds()
+                .forget_guard(&session.0, frame_id, context);
+            return Ok(may_retry && !not_taken.target_gone());
+        }
+        Err(raise_for_target(&self.cdp, Some(session), call, not_taken).await)
+    }
+
     /// Calls `call` on the guard's kept helper bundle (`installer`) in the
     /// guard's isolated world of `(session, frame_id)`, creating the world and
     /// installing `installer` once per document in [`PageWorlds`] (ADR 0140).
@@ -310,7 +389,6 @@ impl Reads {
         Fut: std::future::Future<Output = Result<Result<Option<T>, Thrown>, NotTaken>>,
     {
         let work = self.cdp.work();
-        let worlds = self.cdp.worlds();
         let call = Call::Action { operation };
 
         for attempt in 0..2 {
@@ -333,17 +411,21 @@ impl Reads {
                         format!("the guard's script threw in the frame: {}", thrown.0),
                     ));
                 }
-                Err(not_taken) if self.cdp.is_frame_gone(Some(session), &not_taken) => {
-                    worlds.forget_guard(&session.0, frame_id, context);
-                    if attempt == 0 && !not_taken.target_gone() {
+                Err(not_taken) => {
+                    if self
+                        .handle_frame_not_taken(
+                            session,
+                            frame_id,
+                            context,
+                            attempt == 0,
+                            &call,
+                            &not_taken,
+                        )
+                        .await?
+                    {
                         continue;
                     }
                     return Ok(None);
-                }
-                Err(not_taken) => {
-                    return Err(
-                        raise_for_target(&self.cdp, Some(session), &call, &not_taken).await,
-                    );
                 }
             }
         }

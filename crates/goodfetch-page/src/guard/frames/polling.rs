@@ -205,7 +205,7 @@ pub(in crate::guard) async fn check_action<A: Serialize + Sync>(
         }
         return Ok(CheckOutcome::TimedOut);
     };
-    let (frame_ctx, mut seen) = match check_result {
+    let (mut frame_ctx, mut seen) = match check_result {
         Ok(Some((frame_ctx, seen))) => {
             *state.answered = true;
             if ctx.mutates_in_check && is_pre_mutation_seen(&seen) {
@@ -283,10 +283,11 @@ pub(in crate::guard) async fn check_action<A: Serialize + Sync>(
                 return Ok(CheckOutcome::TimedOut);
             };
             match retried_res {
-                Ok(Some((_, retried))) => {
+                Ok(Some((retried_ctx, retried))) => {
                     if ctx.mutates_in_check && is_pre_mutation_seen(&retried) {
                         state.tracker.clear_tentative();
                     }
+                    frame_ctx = retried_ctx;
                     seen = retried;
                 }
                 Ok(None) | Err(Unanswered::WorldGone) => {
@@ -405,7 +406,7 @@ pub(in crate::guard) async fn wait(
     page: &PageDriver,
     wait: &Wait<'_>,
     step: Step,
-    bounds: (Option<u64>, Option<u64>),
+    bounds: check::WaitBounds,
     clock: &Clock,
 ) -> Result<Waited, CallError> {
     let window_left = wait.window.as_ref().map(Window::left);
@@ -453,7 +454,7 @@ pub(in crate::guard) async fn wait(
             },
             FrameTargets::Empty(observed) => match step {
                 Step::Count => {
-                    let in_bounds = bounds.0.is_none_or(|min| min == 0);
+                    let in_bounds = bounds.min.is_none_or(|min| min == 0);
                     if in_bounds {
                         Seen::Ready { count: Some(0) }
                     } else {
@@ -474,8 +475,8 @@ pub(in crate::guard) async fn wait(
                     () = &mut expired => return Err(wait_deadline_error(wait, last)),
                 };
                 let total: u64 = matched.iter().map(|(_, count)| *count).sum();
-                let in_bounds = bounds.0.is_none_or(|min| total >= min)
-                    && bounds.1.is_none_or(|max| total <= max);
+                let in_bounds = bounds.min.is_none_or(|min| total >= min)
+                    && bounds.max.is_none_or(|max| total <= max);
                 if in_bounds {
                     Seen::Ready { count: Some(total) }
                 } else {
@@ -494,10 +495,7 @@ pub(in crate::guard) async fn wait(
                         steps: wait.locator.steps,
                     },
                     step.as_str(),
-                    check::WaitBounds {
-                        min: bounds.0,
-                        max: bounds.1,
-                    },
+                    bounds,
                     Duration::ZERO,
                     wait.test_id_attribute,
                 );
@@ -561,10 +559,7 @@ pub(in crate::guard) async fn wait(
                         steps: wait.locator.steps,
                     },
                     step.as_str(),
-                    check::WaitBounds {
-                        min: bounds.0,
-                        max: bounds.1,
-                    },
+                    bounds,
                     if step == Step::Hidden {
                         Duration::ZERO
                     } else {
@@ -610,10 +605,7 @@ pub(in crate::guard) async fn wait(
                                         steps: wait.locator.steps,
                                     },
                                     step.as_str(),
-                                    check::WaitBounds {
-                                        min: bounds.0,
-                                        max: bounds.1,
-                                    },
+                                    bounds,
                                     Duration::ZERO,
                                     wait.test_id_attribute,
                                 );
@@ -680,10 +672,7 @@ pub(in crate::guard) async fn wait(
                             steps: wait.locator.steps,
                         },
                         step.as_str(),
-                        check::WaitBounds {
-                            min: bounds.0,
-                            max: bounds.1,
-                        },
+                        bounds,
                         Duration::ZERO,
                         wait.test_id_attribute,
                     );
@@ -737,7 +726,7 @@ pub(in crate::guard) async fn wait(
 
 /// Computes the wheel-scroll anchor in main-viewport CSS pixels over a child
 /// frame's visible region.
-fn visible_frame_center(
+pub(in crate::guard) fn visible_frame_center(
     (ox, oy): (f64, f64),
     (fw, fh): (f64, f64),
     main_viewport: Option<(f64, f64)>,

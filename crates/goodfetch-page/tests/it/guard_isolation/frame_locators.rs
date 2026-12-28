@@ -531,3 +531,130 @@ fn frame_locators_nested_oopif_any_scroll_collect_hidden_uniqueness_and_detach()
         );
     });
 }
+
+/// Covers: story:5-15
+///
+/// `locator.aria_snapshot` honors frame locators across same-origin,
+/// cross-origin OOPIF, and selector-less `frameLocator()` without falling back
+/// to the main frame, enforces strict uniqueness across frames, and expires
+/// with `deadline_exceeded` when the target frame is absent or replaced.
+#[test]
+fn frame_locators_aria_snapshot_and_missing_frame_deadline() {
+    let gate = RecordingGate::new();
+    let mut settings = Map::new();
+    settings.insert("timeout".to_owned(), json!({ "action": 400 }));
+    with_handler_page(&gate, settings, async |program| {
+        program.goto(CLEAN_UP_HOST, "/frame-locators").await;
+        let page_id = PageId(program.page.clone());
+        let same_frame = FrameLocator::new(page_id.clone(), Some("#same-origin"));
+        let cross_frame = FrameLocator::new(page_id.clone(), Some("#cross-origin"));
+        let any_frame = FrameLocator::new(page_id.clone(), None);
+
+        // Wait until cross-origin OOPIF is attached.
+        let ready = program
+            .call(
+                "locator.wait_for",
+                &json!({ "locator": cross_frame.locator("#shared-btn"), "state": "visible" }),
+            )
+            .await;
+        assert!(ready.get("result").is_some(), "wait_for failed: {ready}");
+
+        // Same-origin frame snapshot returns the iframe's `#shared-btn`, NOT main frame's.
+        let same_snap = program
+            .call(
+                "locator.aria_snapshot",
+                &json!({ "locator": same_frame.locator("#shared-btn") }),
+            )
+            .await;
+        let same_yaml = same_snap["result"]["snapshot"]
+            .as_str()
+            .expect("same-origin aria_snapshot string");
+        assert!(
+            same_yaml.contains("Same-origin button") && !same_yaml.contains("Main button"),
+            "same-origin aria_snapshot fell back to main frame: {same_snap}"
+        );
+
+        // Cross-origin OOPIF snapshot returns the OOPIF's `#shared-btn`, NOT main frame's.
+        let cross_snap = program
+            .call(
+                "locator.aria_snapshot",
+                &json!({ "locator": cross_frame.locator("#shared-btn") }),
+            )
+            .await;
+        let cross_yaml = cross_snap["result"]["snapshot"]
+            .as_str()
+            .expect("cross-origin aria_snapshot string");
+        assert!(
+            cross_yaml.contains("Cross-origin button") && !cross_yaml.contains("Main button"),
+            "cross-origin aria_snapshot fell back to main frame: {cross_snap}"
+        );
+
+        // Selector-less `frameLocator()` reaches unique `#same-only` and raises
+        // `target_not_unique` when `#shared-btn` matches across both child frames.
+        let unique_any = program
+            .call(
+                "locator.aria_snapshot",
+                &json!({ "locator": any_frame.locator("#same-only") }),
+            )
+            .await;
+        assert!(
+            unique_any["result"]["snapshot"]
+                .as_str()
+                .is_some_and(|s| s.contains("Same only")),
+            "selector-less aria_snapshot missed unique child target: {unique_any}"
+        );
+
+        let ambiguous_any = program
+            .call(
+                "locator.aria_snapshot",
+                &json!({ "locator": any_frame.locator("#shared-btn") }),
+            )
+            .await;
+        assert_eq!(
+            ambiguous_any["error"]["data"]["code"].as_str(),
+            Some("target_not_unique"),
+            "selector-less aria_snapshot on 2 frames must raise target_not_unique: {ambiguous_any}"
+        );
+
+        // Non-frame owner (`#not-a-frame`) expires with `deadline_exceeded` rather than
+        // snapshotting or clicking main frame's `#shared-btn`.
+        let non_frame = FrameLocator::new(page_id.clone(), Some("#not-a-frame"));
+        let non_frame_snap = program
+            .call(
+                "locator.aria_snapshot",
+                &json!({ "locator": non_frame.locator("#shared-btn") }),
+            )
+            .await;
+        assert_eq!(
+            non_frame_snap["error"]["data"]["code"].as_str(),
+            Some("deadline_exceeded"),
+            "non-frame aria_snapshot must expire with deadline_exceeded: {non_frame_snap}"
+        );
+
+        // Missing frame click expires with `deadline_exceeded` without leaking a click to main frame.
+        let missing_frame = FrameLocator::new(page_id, Some("#missing-frame"));
+        let missing_click = program
+            .call(
+                "locator.click",
+                &json!({ "locator": missing_frame.locator("#shared-btn") }),
+            )
+            .await;
+        assert_eq!(
+            missing_click["error"]["data"]["code"].as_str(),
+            Some("deadline_exceeded"),
+            "missing frame click must expire with deadline_exceeded: {missing_click}"
+        );
+
+        let events = program
+            .on_page(
+                "page.evaluate",
+                json!({ "function": "() => window.__frameEvents" }),
+            )
+            .await;
+        assert_eq!(
+            events["result"]["value"],
+            json!([]),
+            "no click may leak to main frame or any child frame: {events}"
+        );
+    });
+}

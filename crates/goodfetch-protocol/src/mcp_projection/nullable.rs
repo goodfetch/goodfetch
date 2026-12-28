@@ -401,7 +401,11 @@ pub(super) fn flatten_nested_any_of(map: &mut Map<String, Value>) {
         for branch in std::mem::take(branches) {
             match branch {
                 Value::Object(mut obj)
-                    if obj.len() == 1 && obj.get("anyOf").is_some_and(Value::is_array) =>
+                    if obj.len() == 1
+                        && obj
+                            .get("anyOf")
+                            .and_then(Value::as_array)
+                            .is_some_and(|inner| !inner.is_empty()) =>
                 {
                     if let Some(Value::Array(inner)) = obj.remove("anyOf") {
                         flat.extend(inner);
@@ -418,7 +422,7 @@ pub(super) fn flatten_nested_any_of(map: &mut Map<String, Value>) {
 /// Hoists a shared `"type": "object"` out of pure-object `oneOf` / `anyOf`
 /// unions (`>= 2` branches) onto the enclosing schema object when every branch
 /// stays constrained by at least one non-annotation keyword and carries no
-/// embedded `$id`, `const`, or `enum`.
+/// resource, anchor, dynamic-scope, `const`, or `enum` keyword.
 pub(super) fn hoist_common_object_type(map: &mut Map<String, Value>) {
     if map
         .get("type")
@@ -439,7 +443,9 @@ pub(super) fn hoist_common_object_type(map: &mut Map<String, Value>) {
                 return false;
             };
             obj.get("type").and_then(Value::as_str) == Some("object")
-                && !obj.contains_key("$id")
+                && !SINGLE_USE_DEF_FORBIDDEN_KEYWORDS
+                    .iter()
+                    .any(|&forbidden| obj.contains_key(forbidden))
                 && !obj.contains_key("const")
                 && !obj.contains_key("enum")
                 && obj

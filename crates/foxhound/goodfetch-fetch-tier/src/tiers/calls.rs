@@ -129,32 +129,10 @@ pub(super) fn answer(
             Some(ready(Ok(encoded(&serde_json::Map::new()))))
         }
         name if name == LOCATOR_WAIT_FOR.name => {
-            let params: &LocatorWaitForParams = read(params)?;
-            let wait = match params.state.unwrap_or_default() {
-                ElementState::Attached => Wait::One,
-                ElementState::Detached => Wait::None,
-                ElementState::Visible => Wait::Shown(Shown::Visible),
-                ElementState::Hidden => Wait::Shown(Shown::Hidden),
-            };
-            Some(waited_locator(
-                tiers,
-                page_id,
-                page,
-                operation,
-                &params.locator,
-                wait,
-            ))
+            Some(locator_wait_for(tiers, page_id, page, read(params)?))
         }
         name if name == LOCATOR_WAIT_FOR_COUNT.name => {
-            let params: &WaitForCountParams = read(params)?;
-            Some(waited_locator(
-                tiers,
-                page_id,
-                page,
-                operation,
-                &params.locator,
-                Wait::Count(params.count),
-            ))
+            Some(locator_wait_for_count(tiers, page_id, page, read(params)?))
         }
         name if name == PAGE_WAIT_FOR_URL.name => {
             let params: &WaitForUrlParams = read(params)?;
@@ -509,8 +487,51 @@ enum Wait {
     Shown(Shown),
 }
 
+/// Serves `locator.wait_for` on a document-tier page, escalating/refusing
+/// composed, `by`-based, or frame-scoped locators to the browser.
+pub(super) fn locator_wait_for(
+    tiers: &Arc<ServedState>,
+    page_id: &PageId,
+    page: Arc<ServedPage>,
+    params: &LocatorWaitForParams,
+) -> Served {
+    let wait = match params.state.unwrap_or_default() {
+        ElementState::Attached => Wait::One,
+        ElementState::Detached => Wait::None,
+        ElementState::Visible => Wait::Shown(Shown::Visible),
+        ElementState::Hidden => Wait::Shown(Shown::Hidden),
+    };
+    waited_locator(
+        tiers,
+        page_id,
+        page,
+        LOCATOR_WAIT_FOR.name,
+        &params.locator,
+        wait,
+    )
+}
+
+/// Serves `locator.wait_for_count` on a document-tier page, escalating/refusing
+/// composed, `by`-based, or frame-scoped locators to the browser.
+pub(super) fn locator_wait_for_count(
+    tiers: &Arc<ServedState>,
+    page_id: &PageId,
+    page: Arc<ServedPage>,
+    params: &WaitForCountParams,
+) -> Served {
+    waited_locator(
+        tiers,
+        page_id,
+        page,
+        LOCATOR_WAIT_FOR_COUNT.name,
+        &params.locator,
+        Wait::Count(params.count),
+    )
+}
+
 /// Serves a plain locator wait on the document tier, or validates and
-/// escalates/refuses a composed locator whose `steps` need the browser.
+/// escalates/refuses a composed, `by`-based, or frame-scoped locator that
+/// needs the browser.
 fn waited_locator(
     tiers: &Arc<ServedState>,
     page_id: &PageId,
@@ -519,7 +540,7 @@ fn waited_locator(
     locator: &goodfetch_protocol::page::Locator,
     wait: Wait,
 ) -> Served {
-    if !locator.steps.is_empty() {
+    if !locator.steps.is_empty() || locator.by.is_some() || !locator.frames.is_empty() {
         if let Err(error) =
             goodfetch_page::locator::validate(goodfetch_page::locator::LocatorRef::of(locator))
         {

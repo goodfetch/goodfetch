@@ -2,19 +2,20 @@
 //! 0121 and 0140, #2464).
 //!
 //! Each snapshot runs as one synchronous engine read in the guard's isolated
-//! world through [`crate::page_reads::Reads::in_page_typed`], never scrolling
-//! the page and returning raw strings that Rust masks through the Run's
-//! [`goodfetch_engine::mask::Masks`] (`Scope::Returned`) before whitespace
-//! normalization and YAML 1.2 rendering. On `locator.aria_snapshot`, closed
-//! author shadow roots in the main frame are synced into the guard's isolated
-//! world so both closed-root subtrees and cross-boundary strictness
+//! world through [`crate::page_reads::Reads::in_page_typed`] (or
+//! [`crate::page_reads::Reads::in_target_frame_typed`] for frame locators),
+//! never scrolling the page and returning raw strings that Rust masks through
+//! the Run's [`goodfetch_engine::mask::Masks`] (`Scope::Returned`) before
+//! whitespace normalization and YAML 1.2 rendering. On `locator.aria_snapshot`,
+//! closed author shadow roots in the target frame are synced into the guard's
+//! isolated world so both closed-root subtrees and cross-boundary strictness
 //! (`target_not_unique`) work accurately, waiting up to `timeout.action` for a
 //! unique match (raising `target_not_unique` on persistent ambiguity or
 //! `deadline_exceeded` when absent).
 
 use std::time::Duration;
 
-use goodfetch_engine::mask::Masks;
+use goodfetch_engine::mask::{Masks, Scope};
 use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
 use goodfetch_protocol::connection::{DEADLINE_EXCEEDED, DeadlineExceededDetails, Form, WaitedFor};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
@@ -64,6 +65,7 @@ pub(super) fn with_aria_snapshot_handlers(
 enum Pending {
     Missing,
     Ambiguous(Vec<AmbiguousMatch>),
+    AmbiguousFormatted(Vec<String>),
 }
 
 impl Pages {
@@ -154,20 +156,14 @@ impl Pages {
             params.boxes.unwrap_or(false),
         );
         let masks = page.run.keys.secrets().mask().masks();
-        let tree = poll_locator_tree(
-            &page,
-            &reading,
-            read_event,
-            &argument,
-            remaining,
-            LocatorErrorCtx {
-                form,
-                locator_ref,
-                deadline: &deadline,
-                masks,
-            },
-        )
-        .await?;
+        let error_ctx = LocatorErrorCtx {
+            form,
+            locator_ref,
+            deadline: &deadline,
+            masks,
+        };
+        let tree =
+            poll_locator_tree(&page, &reading, read_event, &argument, remaining, error_ctx).await?;
         let snapshot = aria_snapshot::render(&tree, masks, params.depth);
         Ok(AriaSnapshot { snapshot })
     }
@@ -181,9 +177,16 @@ struct LocatorErrorCtx<'a> {
     masks: &'a Masks,
 }
 
-/// Polls `locator_script` until the locator matches a unique element or the
-/// unpaused action deadline expires, syncing main-frame closed author shadow
-/// roots before the first probe and whenever the target is missing.
+/// Outcome of one `locator.aria_snapshot` probe (main-frame or frame-scoped).
+enum LocatorProbe {
+    Tree(aria_snapshot::AriaNode),
+    Missing,
+    Ambiguous(Vec<AmbiguousMatch>),
+    AmbiguousFormatted(Vec<String>),
+}
+
+/// Polls `locator_script` (main frame or resolved frame chain) until the
+/// locator matches a unique element or the unpaused action deadline expires.
 async fn poll_locator_tree(
     page: &crate::sessions::OpenPage,
     reading: &crate::page_reads::Reads,
@@ -205,50 +208,43 @@ async fn poll_locator_tree(
     let mut pending = Pending::Missing;
 
     loop {
-        if sync_closed_roots {
-            sync_closed_roots = false;
-            let cdp = CdpPage::of(&page.driver);
-            tokio::select! {
-                biased;
-                res = page.life.call(read_event, async {
-                    if let Ok(ctx) = cdp.main_guard_world().await {
-                        let _ = cdp.sync_main_closed_shadow_roots(ctx, sync_mode).await;
-                    }
-                    Ok::<(), CallError>(())
-                }) => res?,
-                () = &mut expired => {
-                    return Err(locator_deadline_error(form, locator_ref, deadline, pending, masks));
-                }
-            }
-        }
-
-        let result = tokio::select! {
+        let do_sync = sync_closed_roots;
+        sync_closed_roots = false;
+        let probed = tokio::select! {
             biased;
-            res = page.life.call(
-                read_event,
-                reading.in_page_typed::<_, LocatorAnswer>(
-                    script,
-                    argument,
-                    LOCATOR_ARIA_SNAPSHOT.name,
-                ),
-            ) => res?,
+            res = page.life.call(read_event, async {
+                if locator_ref.frames.is_empty() {
+                    probe_main_locator_once(page, reading, script, argument, do_sync, sync_mode)
+                        .await
+                } else {
+                    Box::pin(probe_frame_locator_once(
+                        page,
+                        reading,
+                        script,
+                        argument,
+                        locator_ref,
+                        sync_mode,
+                    ))
+                    .await
+                }
+            }) => res?,
             () = &mut expired => {
                 return Err(locator_deadline_error(form, locator_ref, deadline, pending, masks));
             }
         };
 
-        match result {
-            Some(LocatorAnswer::Ok { tree }) => return Ok(tree),
-            Some(LocatorAnswer::Invalid { selector, message }) => {
-                return Err(locator::unparsed(selector.as_deref(), &message));
-            }
-            Some(LocatorAnswer::Missing) | None => {
+        match probed {
+            LocatorProbe::Tree(tree) => return Ok(tree),
+            LocatorProbe::Missing => {
                 pending = Pending::Missing;
                 sync_closed_roots = true;
                 sync_mode = crate::cdp::SyncMode::AfterMiss;
             }
-            Some(LocatorAnswer::Ambiguous { matches }) => {
+            LocatorProbe::Ambiguous(matches) => {
                 pending = Pending::Ambiguous(matches);
+            }
+            LocatorProbe::AmbiguousFormatted(matches) => {
+                pending = Pending::AmbiguousFormatted(matches);
             }
         }
 
@@ -271,6 +267,135 @@ async fn poll_locator_tree(
     }
 }
 
+/// Runs one main-frame `locator.aria_snapshot` probe, syncing closed author
+/// shadow roots first when `sync_closed_roots` is set.
+async fn probe_main_locator_once(
+    page: &crate::sessions::OpenPage,
+    reading: &crate::page_reads::Reads,
+    script: &str,
+    argument: &serde_json::Value,
+    sync_closed_roots: bool,
+    sync_mode: crate::cdp::SyncMode,
+) -> Result<LocatorProbe, CallError> {
+    if sync_closed_roots {
+        let cdp = CdpPage::of(&page.driver);
+        if let Ok(ctx) = cdp.main_guard_world().await {
+            let _ = cdp.sync_main_closed_shadow_roots(ctx, sync_mode).await;
+        }
+    }
+    let answer = reading
+        .in_page_typed::<_, LocatorAnswer>(script, argument, LOCATOR_ARIA_SNAPSHOT.name)
+        .await?;
+    decode_locator_answer(answer)
+}
+
+/// Resolves `locator_ref.frames` strictly and runs `locator_script` inside the
+/// matched child frame (syncing closed author shadow roots in that frame on a
+/// miss), never falling back to the main frame.
+async fn probe_frame_locator_once(
+    page: &crate::sessions::OpenPage,
+    reading: &crate::page_reads::Reads,
+    script: &str,
+    argument: &serde_json::Value,
+    locator_ref: LocatorRef<'_>,
+    sync_mode: crate::cdp::SyncMode,
+) -> Result<LocatorProbe, CallError> {
+    let cdp = CdpPage::of(&page.driver);
+    let test_id_attribute = page.test_id_attribute.as_ref();
+    let frames = match crate::guard::frames::resolve(
+        &cdp,
+        reading,
+        locator_ref.frames,
+        test_id_attribute,
+        LOCATOR_ARIA_SNAPSHOT.name,
+        true,
+        sync_mode,
+    )
+    .await?
+    {
+        crate::guard::frames::FrameTargets::Invalid { selector, message } => {
+            return Err(locator::unparsed(selector.as_deref(), &message));
+        }
+        crate::guard::frames::FrameTargets::Ambiguous(matches) => {
+            return Ok(LocatorProbe::AmbiguousFormatted(matches));
+        }
+        crate::guard::frames::FrameTargets::Empty(_) => return Ok(LocatorProbe::Missing),
+        crate::guard::frames::FrameTargets::Frames(frames) => frames,
+    };
+
+    let target = if frames.len() == 1 {
+        frames[0].clone()
+    } else {
+        let matched = crate::guard::frames::matching_frames(
+            &cdp,
+            reading,
+            &frames,
+            locator_ref,
+            test_id_attribute,
+            LOCATOR_ARIA_SNAPSHOT.name,
+            sync_mode,
+        )
+        .await?;
+        let total: u64 = matched.iter().map(|(_, count)| *count).sum();
+        if total == 0 {
+            return Ok(LocatorProbe::Missing);
+        }
+        if total > 1 {
+            let matching_list: Vec<_> = matched.into_iter().map(|(frame, _)| frame).collect();
+            let descriptions = crate::guard::frames::describe_across(
+                reading,
+                &matching_list,
+                locator_ref,
+                test_id_attribute,
+                LOCATOR_ARIA_SNAPSHOT.name,
+            )
+            .await?;
+            return Ok(LocatorProbe::AmbiguousFormatted(descriptions));
+        }
+        matched
+            .into_iter()
+            .next()
+            .expect("invariant: total == 1 implies one matching frame")
+            .0
+    };
+
+    let mut answer = reading
+        .in_target_frame_typed::<_, LocatorAnswer>(
+            (&target.session, &target.frame_id),
+            script,
+            argument,
+            LOCATOR_ARIA_SNAPSHOT.name,
+        )
+        .await?;
+    if let Some((ctx, LocatorAnswer::Missing)) = answer
+        && cdp
+            .sync_closed_shadow_roots(&target.session, ctx, sync_mode)
+            .await
+    {
+        answer = reading
+            .in_target_frame_typed::<_, LocatorAnswer>(
+                (&target.session, &target.frame_id),
+                script,
+                argument,
+                LOCATOR_ARIA_SNAPSHOT.name,
+            )
+            .await?;
+    }
+
+    decode_locator_answer(answer.map(|(_, value)| value))
+}
+
+fn decode_locator_answer(answer: Option<LocatorAnswer>) -> Result<LocatorProbe, CallError> {
+    match answer {
+        Some(LocatorAnswer::Ok { tree }) => Ok(LocatorProbe::Tree(tree)),
+        Some(LocatorAnswer::Invalid { selector, message }) => {
+            Err(locator::unparsed(selector.as_deref(), &message))
+        }
+        Some(LocatorAnswer::Ambiguous { matches }) => Ok(LocatorProbe::Ambiguous(matches)),
+        Some(LocatorAnswer::Missing) | None => Ok(LocatorProbe::Missing),
+    }
+}
+
 /// Builds the ADR 0085 deadline error for `locator.aria_snapshot`:
 /// `target_not_unique` when the last observation was ambiguous, otherwise
 /// `deadline_exceeded` waiting for `target_attached`.
@@ -290,6 +415,19 @@ fn locator_deadline_error(
                 form,
                 locator,
                 formatted,
+                limit.clone(),
+                elapsed,
+            )
+        }
+        Pending::AmbiguousFormatted(matches) => {
+            let masked = matches
+                .into_iter()
+                .map(|entry| masks.apply(&entry, Scope::Returned).into_owned())
+                .collect();
+            crate::guard::target_not_unique_at_deadline(
+                form,
+                locator,
+                masked,
                 limit.clone(),
                 elapsed,
             )

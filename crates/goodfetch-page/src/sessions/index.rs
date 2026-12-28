@@ -404,13 +404,13 @@ impl Index {
             for mut open in reopened {
                 let mut claimed_for_external_driver = false;
                 if open.reopen_failed.get().is_none()
-                    && let Some(target) = open.recorded_source_base.borrowed.as_ref()
+                    && let Some(target) = open.persistence.recorded_source_base.borrowed.as_ref()
                 {
                     match entries.claim_borrowed_browser(run_id, target) {
                         Ok(Some(key)) => {
-                            open.borrowed_browser_key = crate::sync::Mutex::new(Some(key));
+                            open.borrowed.borrowed_browser_key = crate::sync::Mutex::new(Some(key));
                             if target.cdp_url.exclusive {
-                                let _ = open.borrowed_browser_verified.set(());
+                                let _ = open.borrowed.borrowed_browser_verified.set(());
                             } else {
                                 claimed_for_external_driver = true;
                             }

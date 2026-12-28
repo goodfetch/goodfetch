@@ -158,6 +158,35 @@ struct RequestPart {
     /// observation time, if known (for localized date/date-time field
     /// evidence; ADR 0123).
     observed_document: ObservedDocument,
+    /// Page-local post-lend quarantine reason cleared automatically on
+    /// Spare-page release and request replacement (ADR 0146; #4786, #5212).
+    page_quarantine: PageQuarantine,
+}
+
+/// Page-local post-lend quarantine reason owned by [`RequestPart`] so
+/// Spare-page release and request replacement clear it automatically
+/// (ADR 0146; #4786, #5212).
+#[derive(Clone, Default)]
+struct PageQuarantine(Arc<crate::sync::Mutex<Option<String>>>);
+
+impl PageQuarantine {
+    fn reason(&self) -> Option<String> {
+        self.0.lock().clone()
+    }
+
+    fn set(&self, reason: String) {
+        *self.0.lock() = Some(reason);
+    }
+
+    fn set_on_drop(&self, reason: String) {
+        if let Some(mut slot) = self.0.lock_on_drop() {
+            *slot = Some(reason);
+        }
+    }
+
+    fn clear(&self) {
+        *self.0.lock() = None;
+    }
 }
 
 /// Per-request recorded observation time paired with the document `loaderId`
@@ -311,6 +340,7 @@ impl RequestPart {
         self.challenge.reset();
         self.wall_ask.clear();
         self.observed_document.reset();
+        self.page_quarantine.clear();
     }
 }
 
@@ -370,6 +400,7 @@ impl PageOwner {
                 challenge: PageChallenge::default(),
                 wall_ask: crate::wall_state::WallAskSlot::default(),
                 observed_document: ObservedDocument::default(),
+                page_quarantine: PageQuarantine::default(),
             },
             tasks: start.tasks,
         };
@@ -416,6 +447,7 @@ impl PageOwner {
         self.parts.request.challenge.reset();
         self.parts.request.wall_ask.clear();
         self.parts.request.observed_document.reset();
+        self.parts.request.page_quarantine.clear();
     }
 
     /// Activates a Spare page's owner for its next request `next` (ADR 0143,

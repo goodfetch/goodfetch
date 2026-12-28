@@ -707,4 +707,30 @@ impl PageOwner {
     pub(crate) fn runner_hidden(&self) -> Vec<String> {
         self.parts.browser.hiding.runner_hidden()
     }
+
+    // ── Post-lend Page-local quarantine ──────────────────────────────────────
+
+    /// Returns the Page-local post-lend quarantine reason, if this Page is
+    /// quarantined after incomplete Page-local restoration (#4786, #5212).
+    pub(crate) fn lend_quarantine_reason(&self) -> Option<String> {
+        self.parts.request.page_quarantine.reason()
+    }
+
+    /// Quarantines this Page after failed or cancelled Page-local post-lend
+    /// restoration (#4786, #5212).
+    pub(crate) fn quarantine_after_lend(&self, reason: String) {
+        self.parts.request.page_quarantine.set(reason);
+    }
+
+    /// Quarantines this Page from a `Drop` guard using `lock_on_drop` so
+    /// unwinding never aborts (ADR 0148; #4786, #5212).
+    pub(crate) fn quarantine_after_lend_on_drop(&self, reason: String) {
+        self.parts.request.page_quarantine.set_on_drop(reason);
+    }
+
+    /// Clears this Page's post-lend quarantine once Page-local restoration
+    /// succeeds (#4786, #5212).
+    pub(crate) fn clear_lend_quarantine(&self) {
+        self.parts.request.page_quarantine.clear();
+    }
 }

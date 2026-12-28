@@ -59,6 +59,16 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
   // (ADR 0048): while true, the runner's clicks stop and the person's own
   // click on a consent prompt is reported as theirs.
   let controlHeld = false;
+  // Monotonic sequence of the latest accepted Live view control transition
+  // (`START` / `SET_CONTROL`); older commands are ignored and person clicks
+  // report the active sequence (ADR 0048).
+  let controlSeq = 0;
+  const acceptControlSeq = (seq) => {
+    if (typeof seq !== "number" || !Number.isFinite(seq) || seq <= 0) return true;
+    if (seq < controlSeq) return false;
+    controlSeq = seq;
+    return true;
+  };
   const config = () => ({
     enabled: true,
     autoAction: answering && !controlHeld ? "optOut" : null,
@@ -319,15 +329,18 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
         return landed;
       }
       hide(selector, method) {
+        if (controlHeld) return false;
         if (selector !== "")
           void hide(`hide ${selector}`, `${selector} { ${hidingStyle(method)} }`);
         return selector.length > 0;
       }
       stylesheet(rule, id) {
+        if (controlHeld) return false;
         if (rule !== "") void hide(`sheet ${id ?? rule}`, rule);
         return rule.length > 0;
       }
       prehide(selector) {
+        if (controlHeld) return false;
         prehide(selector);
         return true;
       }
@@ -335,6 +348,7 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
         void unprehide();
       }
       setStyle(selector, css) {
+        if (controlHeld) return false;
         // A style that hides the prompt itself is hiding, not finishing a
         // refusal.
         if (
@@ -359,8 +373,8 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
       }
     }
     // The main world is reached only to answer a prompt: a runner that only
-    // looks never goes there.
-    if (where === "main" && answering)
+    // looks never goes there, and neither does one paused under person control.
+    if (where === "main" && answering && !controlHeld)
       return (await request({ kind: "eval", snippet, code: message.code })) === true;
     return false;
   };
@@ -631,6 +645,10 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
           report({ action: "refused", rule: "heuristic", verified: await gone(prompt) });
           return;
         }
+        if (controlHeld) {
+          answered.delete(prompt);
+          return;
+        }
         report({ action: "failed", rule: "heuristic" });
       }
       // No refusal, or one that did not go through: the Decision provider is
@@ -647,6 +665,10 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
         const pays = paying(buttons);
         const reason = pays ? "pays" : "covers";
         const decision = await request({ kind: "frame_prompt", pays, selector });
+        if (controlHeld || decision === "paused") {
+          answered.delete(prompt);
+          return;
+        }
         if (decision === "read") return;
         if (decision === "hide") {
           await hide(light, `${selector} { display: none !important; }`);
@@ -657,6 +679,10 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
           const acceptance = buttons.find((button) => button.regexClassification === "accept");
           if (acceptance !== undefined && (await trusted(acceptance.element))) {
             report({ action: "accepted", rule: "heuristic", reason, verified: await gone(prompt) });
+            return;
+          }
+          if (controlHeld) {
+            answered.delete(prompt);
             return;
           }
           report({ action: "wall", rule: "heuristic", reason });
@@ -671,6 +697,10 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
       }
       const pays = refusal === undefined && paying(buttons);
       if (!pays && readable(light)) {
+        if (controlHeld) {
+          answered.delete(prompt);
+          return;
+        }
         if (answering) {
           await hide(light, `${selector} { display: none !important; }`);
           report({ action: "hidden", rule: "heuristic" });
@@ -689,11 +719,19 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
       // stays withheld, and `consent.domains` approves; else `consent_required`.
       const reason = pays ? "pays" : "covers";
       const decision = await request({ kind: "wall", reason, selector });
+      if (controlHeld || decision === "paused") {
+        answered.delete(prompt);
+        return;
+      }
       if (decision === "read") return;
       if (decision === "accept") {
         const acceptance = buttons.find((button) => button.regexClassification === "accept");
         if (acceptance !== undefined && (await trusted(acceptance.element))) {
           report({ action: "accepted", rule: "heuristic", reason, verified: await gone(prompt) });
+          return;
+        }
+        if (controlHeld) {
+          answered.delete(prompt);
           return;
         }
       }
@@ -778,8 +816,13 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
     if (prompt !== null) answered.add(prompt);
     const url = location.href;
     const rule = vendorAncestor ? "vendor" : "heuristic";
+    const seq = controlSeq;
     setTimeout(() => {
-      send({ kind: "person_answer", url, answer, rule });
+      send(
+        seq > 0
+          ? { kind: "person_answer", url, answer, rule, control_seq: seq }
+          : { kind: "person_answer", url, answer, rule },
+      );
     }, 0);
   };
   const setControlState = (next) => {
@@ -787,7 +830,10 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
     controlHeld = next;
     if (next) {
       document.addEventListener("click", onPersonClick, true);
-      if (hiding.prehide !== "" || hiding.pending !== "") void unprehide();
+      if (hiding.prehide !== "" || hiding.pending !== "") {
+        hiding.rules.clear();
+        void unprehide();
+      }
     } else {
       document.removeEventListener("click", onPersonClick, true);
     }
@@ -802,20 +848,21 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
   world[KEY] = {
     // Starts the runner, reporting through the binding `name`, answering
     // prompts unless `answers` is false, and pausing clicks while `paused` is
-    // true.
-    start(name, answers, paused) {
+    // true (ordered by monotonic `seq`).
+    start(name, answers, paused, seq) {
       if (running) return "started";
       running = true;
       answering = answers !== false;
-      setControlState(Boolean(paused));
+      if (paused !== undefined && acceptControlSeq(seq)) setControlState(Boolean(paused));
       binding = world[name];
       for (const text of queued.splice(0)) binding(text);
       begin();
       return "started";
     },
     // Pauses or resumes the runner's clicks when a person takes or hands back
-    // Live view control (ADR 0048).
-    setControl(paused) {
+    // Live view control (ADR 0048), ordered by monotonic `seq`.
+    setControl(paused, seq) {
+      if (!acceptControlSeq(seq)) return "stale";
       const next = Boolean(paused);
       if (next === controlHeld) return "unchanged";
       setControlState(next);

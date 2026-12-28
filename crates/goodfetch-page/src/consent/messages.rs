@@ -10,13 +10,13 @@ pub(crate) const BINDING: &str = "__goodfetch_consent__";
 
 /// Starts the runner in its world, reporting through the binding its
 /// argument's `binding` names, answering prompts unless its `answering` is
-/// false and pausing clicks while `control_held` is true; `absent` when the
-/// document's world never ran the bundle.
-pub(crate) const START: &str = "function start({ binding, answering, control_held }) { const runner = globalThis[Symbol.for(\"goodfetch.consent\")]; return runner === undefined ? \"absent\" : runner.start(binding, answering, control_held); }";
+/// false and pausing clicks while `control_held` is true (ordered by monotonic
+/// `control_seq`); `absent` when the document's world never ran the bundle.
+pub(crate) const START: &str = "function start({ binding, answering, control_held, control_seq }) { const runner = globalThis[Symbol.for(\"goodfetch.consent\")]; return runner === undefined ? \"absent\" : runner.start(binding, answering, control_held, control_seq); }";
 
 /// Pauses or resumes the runner's clicks when a person takes or hands back
-/// Live view control (ADR 0048).
-pub(crate) const SET_CONTROL: &str = "function setControl({ held }) { return globalThis[Symbol.for(\"goodfetch.consent\")]?.setControl(held) ?? \"absent\"; }";
+/// Live view control (ADR 0048), ordered by monotonic `seq`.
+pub(crate) const SET_CONTROL: &str = "function setControl({ held, seq }) { return globalThis[Symbol.for(\"goodfetch.consent\")]?.setControl(held, seq) ?? \"absent\"; }";
 
 /// Gives the runner the engine's answer to one of its requests.
 pub(crate) const ANSWER: &str = "function answer({ id, value }) { return globalThis[Symbol.for(\"goodfetch.consent\")]?.answer(id, value) ?? false; }";
@@ -91,6 +91,10 @@ pub(crate) enum Message {
         answer: PersonConsentAnswer,
         /// The detector that recognised the prompt (`vendor` or `heuristic`).
         rule: String,
+        /// Monotonic control-session sequence active when the person clicked
+        /// (ADR 0048); omitted by legacy callers.
+        #[serde(default)]
+        control_seq: Option<u64>,
     },
     /// The document's first detection pass found a prompt: a vendor's, a
     /// pre-hide rule's or one the heuristics know.

@@ -483,3 +483,295 @@ fn runner_selector_of_never_emits_nth_of_type_zero_without_ancestor_id() {
         String::from_utf8_lossy(&output.stderr),
     );
 }
+
+const CONTROL_SEQ_HARNESS: &str = r##"
+const fs = require("node:fs");
+const vm = require("node:vm");
+const runnerSrc = fs.readFileSync(0, "utf8");
+
+function makeHarness() {
+  const sent = [];
+  const initConfigs = [];
+  const listeners = new Map();
+  let savedCallback = null;
+  let lastDomActions = null;
+
+  class Element {
+    constructor() {
+      this.id = "";
+      this.isConnected = true;
+      this.shadowRoot = null;
+      this.parentElement = null;
+      this.children = [];
+    }
+    contains(node) {
+      return node === this || this.children.includes(node);
+    }
+    closest(sel) {
+      return sel.includes("button") && this._isButton ? this : null;
+    }
+    getAttribute() { return null; }
+    matches(sel) { return Boolean(this._isDialog && sel.includes("dialog")); }
+    querySelector() { return null; }
+    querySelectorAll(sel) { return sel.includes("button") ? this.children : []; }
+    checkVisibility() { return true; }
+    getBoundingClientRect() {
+      return this._rect ?? { left: 0, top: 0, right: 200, bottom: 100, width: 200, height: 100 };
+    }
+    getRootNode() { return document; }
+  }
+  class HTMLElement extends Element {
+    click() {}
+  }
+  class HTMLInputElement extends HTMLElement {}
+  class Node {}
+  class ShadowRoot {}
+  Node.prototype.appendChild = function appendChild(n) { return n; };
+  Node.prototype.insertBefore = function insertBefore(n) { return n; };
+  Element.prototype.append = function append() {};
+  Element.prototype.prepend = function prepend() {};
+  Element.prototype.remove = function remove() {};
+  Object.defineProperty(HTMLElement.prototype, "innerText", {
+    configurable: true,
+    get() { return this._innerText ?? ""; },
+    set(v) { this._innerText = v; },
+  });
+  Object.defineProperty(Node.prototype, "textContent", {
+    configurable: true,
+    get() { return this._textContent ?? ""; },
+    set(v) { this._textContent = v; },
+  });
+
+  const acceptBtn = Object.assign(new HTMLElement(), {
+    _isButton: true,
+    _innerText: "Accept all",
+  });
+  const dialog = Object.assign(new HTMLElement(), {
+    _isDialog: true,
+    _innerText: "We use cookies",
+    children: [acceptBtn],
+    _rect: { left: 0, top: 0, right: 1280, bottom: 720, width: 1280, height: 720 },
+  });
+  acceptBtn.parentElement = dialog;
+
+  const document = {
+    documentElement: null,
+    body: dialog,
+    addEventListener(type, fn, capture) {
+      if (type === "click" && capture) listeners.set(fn, true);
+    },
+    removeEventListener(type, fn, capture) {
+      if (type === "click" && capture) listeners.delete(fn);
+    },
+    createElement: () => ({ matches: () => true, querySelector: () => null }),
+    querySelector: (sel) => (sel === "#cmp" ? dialog : null),
+    querySelectorAll: () => [],
+    elementFromPoint: () => dialog,
+    createTreeWalker: (_root, _what, filter) => {
+      let idx = 0;
+      const nodes = [dialog];
+      return {
+        nextNode() {
+          while (idx < nodes.length) {
+            const n = nodes[idx++];
+            filter.acceptNode(n);
+            return n;
+          }
+          return null;
+        },
+      };
+    },
+  };
+
+  class BaseDomActions {
+    elementSelector() { return []; }
+    elementExists() { return true; }
+    setStyle() { return true; }
+  }
+  class FakeAutoConsent {
+    constructor(cb) {
+      savedCallback = cb;
+      this.rules = [];
+      this.domActions = new BaseDomActions();
+    }
+    receiveMessageCallback(msg) {
+      if (msg.type === "initResp") {
+        initConfigs.push(msg.config);
+        lastDomActions = this.domActions;
+      }
+    }
+  }
+
+  const sandbox = {
+    Element,
+    HTMLElement,
+    HTMLInputElement,
+    Node,
+    ShadowRoot,
+    NodeFilter: { SHOW_ELEMENT: 1, FILTER_SKIP: 3, FILTER_REJECT: 2 },
+    MutationObserver: class { observe() {} },
+    CSS: { escape: (s) => s },
+    performance: { now: () => 0 },
+    location: { href: "https://consent.test/seq" },
+    innerWidth: 1280,
+    innerHeight: 720,
+    getComputedStyle: () => ({ position: "fixed" }),
+    document,
+    setTimeout: (fn, ms) => (ms === 3000 ? 1 : global.setTimeout(fn, 0)),
+    clearTimeout: () => {},
+  };
+  sandbox.window = sandbox;
+  sandbox.top = sandbox;
+  sandbox.__bind = (raw) => sent.push(JSON.parse(raw));
+
+  vm.createContext(sandbox);
+  vm.runInContext(`${runnerSrc}\nrunner`, sandbox)({
+    autoconsent: { default: FakeAutoConsent, evalSnippets: {} },
+    heuristics: {
+      isExcludedPopup: () => false,
+      checkHeuristicPatterns: (t) => ({ patterns: t.includes("cookies") ? ["cookies"] : [] }),
+      classifyButtons: (btns) => {
+        for (const b of btns) {
+          b.regexClassification = b.text.toLowerCase().includes("accept") ? "accept" : "unknown";
+        }
+      },
+    },
+    rules: { v: 1, s: [], r: [] },
+    worlds: { EVAL_MAIN_1: "main" },
+  });
+
+  const api = vm.runInContext('globalThis[Symbol.for("goodfetch.consent")]', sandbox);
+  const fireTrustedAcceptClick = async () => {
+    for (const fn of [...listeners.keys()]) {
+      fn({ isTrusted: true, target: acceptBtn, composedPath: () => [acceptBtn, dialog] });
+    }
+    await new Promise((r) => global.setTimeout(r, 10));
+  };
+  return {
+    api,
+    sent,
+    initConfigs,
+    listeners,
+    emit: (msg) => savedCallback(msg),
+    domActions: () => lastDomActions,
+    fireTrustedAcceptClick,
+  };
+}
+
+function assertEq(actual, expected, label) {
+  if (actual !== expected) {
+    throw new Error(`${label}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+  }
+}
+
+(async () => {
+  // 1. setControl(true, 2) then stale start("__bind", true, false, 1):
+  //    keeps controlHeld === true, keeps onPersonClick attached, emits control_seq: 2.
+  {
+    const h = makeHarness();
+    assertEq(h.api.setControl(true, 2), "paused", "case1 setControl(true, 2)");
+    assertEq(h.api.start("__bind", true, false, 1), "started", "case1 stale start");
+    assertEq(h.initConfigs[0].autoAction, null, "case1 autoAction stays paused");
+    assertEq(h.initConfigs[0].enablePrehide, false, "case1 enablePrehide stays false");
+    assertEq(h.listeners.size, 1, "case1 onPersonClick stays attached");
+    assertEq(h.domActions().hide("#cmp", "display"), false, "case1 hide blocked under control");
+    assertEq(h.domActions().prehide("#cmp"), false, "case1 prehide blocked under control");
+    await h.fireTrustedAcceptClick();
+    const ans = h.sent.find((m) => m.kind === "person_answer");
+    if (!ans) throw new Error(`case1 missing person_answer: ${JSON.stringify(h.sent)}`);
+    assertEq(ans.control_seq, 2, "case1 person_answer control_seq");
+  }
+
+  // 2. setControl(false, 2) (returns "unchanged" from initial false, still sets controlSeq = 2)
+  //    then stale start("__bind", true, true, 1): keeps controlHeld === false, autoAction "optOut",
+  //    enablePrehide true.
+  {
+    const h = makeHarness();
+    assertEq(h.api.setControl(false, 2), "unchanged", "case2 setControl(false, 2)");
+    assertEq(h.api.start("__bind", true, true, 1), "started", "case2 stale start(true, 1)");
+    assertEq(h.initConfigs[0].autoAction, "optOut", "case2 autoAction stays optOut");
+    assertEq(h.initConfigs[0].enablePrehide, true, "case2 enablePrehide stays true");
+    assertEq(h.listeners.size, 0, "case2 onPersonClick not attached");
+  }
+
+  // 3. start("__bind", true, true, 1) -> setControl(true, 2) ("unchanged" still advances controlSeq)
+  //    -> trusted click emits control_seq: 2; delayed setControl(false, 1) returns "stale" and
+  //    keeps controlHeld === true.
+  {
+    const h = makeHarness();
+    assertEq(h.api.start("__bind", true, true, 1), "started", "case3 start(true, 1)");
+    assertEq(h.api.setControl(true, 2), "unchanged", "case3 force-takeover setControl(true, 2)");
+    await h.fireTrustedAcceptClick();
+    const first = h.sent.filter((m) => m.kind === "person_answer");
+    assertEq(first.length, 1, "case3 first person_answer count");
+    assertEq(first[0].control_seq, 2, "case3 force-takeover updated control_seq to 2");
+
+    assertEq(h.api.setControl(false, 1), "stale", "case3 delayed setControl(false, 1)");
+    assertEq(h.listeners.size, 1, "case3 onPersonClick still attached after stale release");
+    await h.fireTrustedAcceptClick();
+    const answers = h.sent.filter((m) => m.kind === "person_answer");
+    assertEq(answers.length, 2, "case3 second person_answer count");
+    assertEq(answers[1].control_seq, 2, "case3 still emits control_seq: 2");
+  }
+
+  // 4. Legacy unsequenced setControl(true) + start("__bind", true) omits control_seq.
+  {
+    const h = makeHarness();
+    assertEq(h.api.setControl(true), "paused", "case4 legacy setControl(true)");
+    assertEq(h.api.start("__bind", true), "started", "case4 legacy start");
+    assertEq(h.listeners.size, 1, "case4 legacy onPersonClick stays attached");
+    await h.fireTrustedAcceptClick();
+    const ans = h.sent.find((m) => m.kind === "person_answer");
+    if (!ans) throw new Error(`case4 missing person_answer: ${JSON.stringify(h.sent)}`);
+    assertEq("control_seq" in ans, false, "case4 legacy omits control_seq");
+  }
+
+  // 5. setControl(true) while prehide + hiding rules are active clears rules so unprehide sends "".
+  {
+    const h = makeHarness();
+    assertEq(h.api.start("__bind", true, false, 1), "started", "case5 start(false, 1)");
+    h.domActions().hide("#other", "display");
+    h.domActions().prehide("#cmp");
+    assertEq(h.api.setControl(true, 2), "paused", "case5 setControl(true, 2)");
+    const sheets = h.sent.filter((m) => m.kind === "sheet");
+    assertEq(sheets[sheets.length - 1].text, "", "case5 unprehide clears rules and sends empty sheet");
+  }
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"##;
+
+/// Regression for R5 B1 + force-takeover: `runner.js` must reject stale
+/// `start`/`setControl` commands by monotonic `controlSeq`, advance
+/// `controlSeq` BEFORE the `next === controlHeld` `"unchanged"` short-circuit,
+/// omit `control_seq` for legacy unsequenced calls, and clear hiding rules on
+/// `setControl(true)` unprehide so the clear sheet text is always `""`.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous integration test executes runner.js directly under Node"
+)]
+fn runner_control_seq_blocks_stale_start_and_advances_seq_before_unchanged_short_circuit() {
+    let runner_src = include_str!("../../consent/runner.js");
+    let mut child = std::process::Command::new("node")
+        .args(["-e", CONTROL_SEQ_HARNESS])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("node spawns for runner.js control_seq test");
+    child
+        .stdin
+        .take()
+        .expect("stdin piped")
+        .write_all(runner_src.as_bytes())
+        .expect("write runner.js to node stdin");
+    let output = child.wait_with_output().expect("node finishes");
+    assert!(
+        output.status.success(),
+        "runner.js control_seq test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}

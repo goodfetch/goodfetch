@@ -904,8 +904,8 @@ fn without_a_clone_a_crash_stays_on_the_host_and_the_ticket_says_where() {
     );
 }
 
-/// `#4215` / `#4228`: dry-run inside `T3` discovers all 33 repository fuzz
-/// targets across 10 crates, retires `nice 19` (`priority=normal`), and
+/// `#4215` / `#4228`: dry-run inside `T3` discovers all 37 repository fuzz
+/// targets across 11 crates, retires `nice 19` (`priority=normal`), and
 /// enforces credential isolation (`goodfetch-fuzz` cannot read `.env` or `gh`
 /// `hosts.yml`).
 #[test]
@@ -948,12 +948,12 @@ fn dry_run_discovers_all_32_fuzz_targets_and_enforces_credential_isolation() {
     );
     assert!(ok_stdout.contains("priority=normal\n"), "{ok_stdout}");
     assert!(ok_stdout.contains("crates=11\n"), "{ok_stdout}");
-    assert!(ok_stdout.contains("targets=36\n"), "{ok_stdout}");
+    assert!(ok_stdout.contains("targets=37\n"), "{ok_stdout}");
     let target_lines = ok_stdout
         .lines()
         .filter(|line| line.starts_with("target="))
         .count();
-    assert_eq!(target_lines, 36, "{ok_stdout}");
+    assert_eq!(target_lines, 37, "{ok_stdout}");
 
     // Stand-in `sudo` where `goodfetch-fuzz` CAN read `hosts.yml` -> must fail closed.
     let leaky_bin = dir.path().join("leaky-bin");
@@ -1217,10 +1217,11 @@ fn fuzz_repository_with_targets(targets: &[&str]) -> Workspace {
     fuzz_repository_with_files(&files, "Add pool fuzz targets")
 }
 
-/// H1 scheduling math: 33 targets on 32 cores oversubscribes into 1 round
-/// (`lanes=33, rounds=1, share=1800`) instead of a 30-minute straggler round;
-/// `GOODFETCH_FUZZ_TARGET_SECONDS` overrides `share` directly; and 33 targets
-/// on 4 cores stays at `lanes=4, rounds=9, share=400`.
+/// H1 scheduling math: with 37 tracked targets, 32 cores stays at 2 rounds
+/// (`oversub_slack = 4`, `37 > 36`) while 33 cores oversubscribes into 1 round
+/// (`37 <= 33 + 4`, `lanes=37, rounds=1, share=1800`) instead of a 30-minute
+/// straggler round; `GOODFETCH_FUZZ_TARGET_SECONDS` overrides `share` directly;
+/// and 37 targets on 4 cores stays at `lanes=4, rounds=10, share=360`.
 #[test]
 fn schedule_oversubscribes_33_targets_on_32_cores_into_one_round_and_honors_target_seconds_override()
  {
@@ -1252,22 +1253,51 @@ fn schedule_oversubscribes_33_targets_on_32_cores_into_one_round_and_honors_targ
         stdout
     };
 
-    let oversub = run_dry(&[
+    // 32 cores without opt-in stays conservative at 2 rounds (`oversub_slack = 4`,
+    // `37 > 32 + 4`).
+    let thirty_two_default = run_dry(&[
         ("GOODFETCH_FUZZ_CORES", "32"),
         ("GOODFETCH_FUZZ_SECONDS", "3600"),
     ]);
-    assert!(oversub.contains("targets=36\n"), "{oversub}");
-    assert!(oversub.contains("cores=32\n"), "{oversub}");
-    assert!(oversub.contains("lanes=36\n"), "{oversub}");
+    assert!(
+        thirty_two_default.contains("targets=37\n"),
+        "{thirty_two_default}"
+    );
+    assert!(
+        thirty_two_default.contains("cores=32\n"),
+        "{thirty_two_default}"
+    );
+    assert!(
+        thirty_two_default.contains("lanes=32\n"),
+        "{thirty_two_default}"
+    );
+    assert!(
+        thirty_two_default.contains("rounds=2\n"),
+        "{thirty_two_default}"
+    );
+    assert!(
+        thirty_two_default.contains("share=1800\n"),
+        "{thirty_two_default}"
+    );
+
+    // 33 cores triggers mild default oversubscription (`oversub_slack = 4`,
+    // `37 <= 33 + 4`) into 1 round while keeping the 2-round share (`1800s`).
+    let oversub = run_dry(&[
+        ("GOODFETCH_FUZZ_CORES", "33"),
+        ("GOODFETCH_FUZZ_SECONDS", "3600"),
+    ]);
+    assert!(oversub.contains("targets=37\n"), "{oversub}");
+    assert!(oversub.contains("cores=33\n"), "{oversub}");
+    assert!(oversub.contains("lanes=37\n"), "{oversub}");
     assert!(oversub.contains("rounds=1\n"), "{oversub}");
     assert!(oversub.contains("share=1800\n"), "{oversub}");
 
     let override_out = run_dry(&[
-        ("GOODFETCH_FUZZ_CORES", "32"),
+        ("GOODFETCH_FUZZ_CORES", "33"),
         ("GOODFETCH_FUZZ_SECONDS", "3600"),
         ("GOODFETCH_FUZZ_TARGET_SECONDS", "3600"),
     ]);
-    assert!(override_out.contains("lanes=36\n"), "{override_out}");
+    assert!(override_out.contains("lanes=37\n"), "{override_out}");
     assert!(override_out.contains("rounds=1\n"), "{override_out}");
     assert!(override_out.contains("share=3600\n"), "{override_out}");
 
@@ -1276,51 +1306,70 @@ fn schedule_oversubscribes_33_targets_on_32_cores_into_one_round_and_honors_targ
         ("GOODFETCH_FUZZ_SECONDS", "3600"),
     ]);
     assert!(four_cores.contains("lanes=4\n"), "{four_cores}");
-    assert!(four_cores.contains("rounds=9\n"), "{four_cores}");
-    assert!(four_cores.contains("share=400\n"), "{four_cores}");
+    assert!(four_cores.contains("rounds=10\n"), "{four_cores}");
+    assert!(four_cores.contains("share=360\n"), "{four_cores}");
 
-    // 24 cores without `GOODFETCH_FUZZ_ALLOW_SINGLE_ROUND=1` stays conservative
-    // at 2 rounds (`oversub_slack = 3`, `36 > 27`), while opting into
-    // single-round oversubscription (`<= 1.5x`, `36 * 2 <= 24 * 3`) runs all
-    // 36 targets in 1 round with the caller's scaled `2400s` share.
-    let twenty_four_default = run_dry(&[
-        ("GOODFETCH_FUZZ_CORES", "24"),
+    // 25 cores without `GOODFETCH_FUZZ_ALLOW_SINGLE_ROUND=1` stays conservative
+    // at 2 rounds (`oversub_slack = 3`, `37 > 28`), while opting into
+    // single-round oversubscription (`<= 1.5x`, `37 * 2 <= 25 * 3`) runs all
+    // 37 targets in 1 round with the caller's scaled `2400s` share.
+    let twenty_five_default = run_dry(&[
+        ("GOODFETCH_FUZZ_CORES", "25"),
         ("GOODFETCH_FUZZ_SECONDS", "3600"),
     ]);
     assert!(
-        twenty_four_default.contains("lanes=24\n"),
-        "{twenty_four_default}"
+        twenty_five_default.contains("lanes=25\n"),
+        "{twenty_five_default}"
     );
     assert!(
-        twenty_four_default.contains("rounds=2\n"),
-        "{twenty_four_default}"
+        twenty_five_default.contains("rounds=2\n"),
+        "{twenty_five_default}"
     );
     assert!(
-        twenty_four_default.contains("share=1800\n"),
-        "{twenty_four_default}"
+        twenty_five_default.contains("share=1800\n"),
+        "{twenty_five_default}"
     );
 
-    let twenty_four_single = run_dry(&[
-        ("GOODFETCH_FUZZ_CORES", "24"),
+    let twenty_five_single = run_dry(&[
+        ("GOODFETCH_FUZZ_CORES", "25"),
         ("GOODFETCH_FUZZ_SECONDS", "3600"),
         ("GOODFETCH_FUZZ_ALLOW_SINGLE_ROUND", "1"),
         ("GOODFETCH_FUZZ_TARGET_SECONDS", "2400"),
     ]);
     assert!(
-        twenty_four_single.contains("lanes=36\n"),
-        "{twenty_four_single}"
+        twenty_five_single.contains("lanes=37\n"),
+        "{twenty_five_single}"
     );
     assert!(
-        twenty_four_single.contains("rounds=1\n"),
-        "{twenty_four_single}"
+        twenty_five_single.contains("rounds=1\n"),
+        "{twenty_five_single}"
     );
     assert!(
-        twenty_four_single.contains("share=2400\n"),
-        "{twenty_four_single}"
+        twenty_five_single.contains("share=2400\n"),
+        "{twenty_five_single}"
     );
 
     // Even with `GOODFETCH_FUZZ_ALLOW_SINGLE_ROUND=1`, never exceed 1.5x
-    // oversubscription (`16 * 3 = 48 < 72 = 36 * 2` -> stays multi-round).
+    // oversubscription (`24 * 3 = 72 < 74 = 37 * 2` and `16 * 3 = 48 < 74` ->
+    // both stay multi-round).
+    let twenty_four_capped = run_dry(&[
+        ("GOODFETCH_FUZZ_CORES", "24"),
+        ("GOODFETCH_FUZZ_SECONDS", "3600"),
+        ("GOODFETCH_FUZZ_ALLOW_SINGLE_ROUND", "1"),
+    ]);
+    assert!(
+        twenty_four_capped.contains("lanes=24\n"),
+        "{twenty_four_capped}"
+    );
+    assert!(
+        twenty_four_capped.contains("rounds=2\n"),
+        "{twenty_four_capped}"
+    );
+    assert!(
+        twenty_four_capped.contains("share=1800\n"),
+        "{twenty_four_capped}"
+    );
+
     let sixteen_capped = run_dry(&[
         ("GOODFETCH_FUZZ_CORES", "16"),
         ("GOODFETCH_FUZZ_SECONDS", "3600"),
@@ -1587,8 +1636,8 @@ fn all_tracked_fuzz_manifest_bin_names_are_globally_unique() {
         duplicates.join("\n")
     );
     assert!(
-        seen.len() >= 36,
-        "expected at least 36 tracked fuzz targets, found {}",
+        seen.len() >= 37,
+        "expected at least 37 tracked fuzz targets, found {}",
         seen.len()
     );
 }

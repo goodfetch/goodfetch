@@ -1023,11 +1023,15 @@ fn t3_run_sh_lanes_fold_print_plan_smoke() {
             "{fold_text}"
         );
         assert!(fold_text.contains("fold_fuzz_cpus=8-31"), "{fold_text}");
+        assert!(fold_text.contains("fuzz_target_count=37"), "{fold_text}");
+        // With 37 tracked targets on 24 fold-fuzz cores (`37 * 2 > 24 * 3`),
+        // `fuzz-run` exceeds the 1.5x single-round cap and stays multi-round
+        // at the unscaled base share (`3600 / ceil(37 / 32) = 1800s`).
         assert!(
             fold_text
                 .lines()
-                .any(|l| l.starts_with("node=fuzz-run ") && l.contains("fuzz_target_s=2400")),
-            "expected fuzz_target_s=2400:\n{fold_text}"
+                .any(|l| l.starts_with("node=fuzz-run ") && l.contains("fuzz_target_s=1800")),
+            "expected fuzz_target_s=1800:\n{fold_text}"
         );
     }
 }

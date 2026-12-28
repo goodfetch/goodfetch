@@ -1,55 +1,34 @@
-//! The in-binary SQLite Sink, in Records mode: each Record a row of the
-//! target table with its `_goodfetch_*` system columns and normalized
-//! `snake_case` typed field columns, and the delivery log in
-//! `_goodfetch_deliveries`, whose run epoch is the fence (ADR 0008). A
-//! write checks the fence, evolves the table per `schema.contract` and
-//! `schema.flatten`, writes its rows and moves its position in one
-//! immediate transaction, so it is Fenced (ADR 0026). Its translation
-//! point turns SQLite's result codes and schema-freeze refusals into the
-//! delivery failures (ADR 0127).
-//!
-//! Each write mode of ADR 0026 is a statement on the key the driver gives
-//! each Record, held in `_goodfetch_key` as the JSON array of its fields'
-//! values, beside a unique index on the Dataset and the key: `append` adds
-//! a row; `upsert` replaces the row of its key; `insert_only` leaves it;
-//! `history` closes the current version (`_goodfetch_valid_to`) and adds
-//! one valid from its commit; `replace` writes into a staging table, which
-//! the finished Run's [`Primitives::finish`] swaps in for the target's
-//! rows in one transaction, noted in `_goodfetch_swaps` so a second finish
-//! does nothing.
+//! The in-binary SQLite Sink (`SqliteSink = RowStoreSink<SqliteDialect>`,
+//! ADRs 0008, 0026, 0103, 0127 and 0129): each Record is a row of the target
+//! table with all 11 canonical `_goodfetch_*` system columns and normalized
+//! `snake_case` typed field columns, and three unified metadata tables
+//! (`_goodfetch_deliveries`, `_goodfetch_delivery_log`, `_goodfetch_swaps`).
+//! Every batch checks the fence, evolves the table per `schema.contract` and
+//! `schema.flatten`, admits delivery IDs, and writes its rows in one
+//! `IMMEDIATE` transaction using `prepare_cached` statements (`F6.transactions == 1`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 
 use goodfetch_engine::sqlite_store::has_table;
-use goodfetch_protocol::foxhound::sink::{SchemaContract, SinkSchema, WriteMode};
+use goodfetch_protocol::foxhound::sink::{SinkSchema, WriteMode};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{
     Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params_from_iter,
 };
 
-use crate::contract::{
-    Batch, Failure, FailureKind, GuaranteeClass, Primitives, Probe, RunCopy, SwappedRecords,
-    Written,
+use crate::contract::{Batch, Failure, FailureKind, GuaranteeClass, Probe, RunCopy, Written};
+use crate::row_store::{
+    CANONICAL_SYSTEM_COLUMNS, PlannedRow, ReplaceOutcome, RowStoreConfig, RowStoreDialect,
+    RowStoreSink, conflict_key_columns, plan_admitted_rows,
 };
 use crate::schema::{
-    ColumnType, ColumnValue, PreparedRow, SchemaChange, SchemaCounters, TableSchema,
-    quote_ident as quoted, write_table,
+    ColumnType, ColumnValue, PreparedBatch, SchemaChange, TableSchema, quote_ident as quoted,
+    write_table,
 };
 
 #[cfg(test)]
 mod tests;
-
-/// The fixed system columns every write binds first, as `?1` to `?8`.
-const SYSTEM_COLUMNS: [&str; 8] = [
-    "_goodfetch_delivery_id",
-    "_goodfetch_run_id",
-    "_goodfetch_run_epoch",
-    "_goodfetch_dataset",
-    "_goodfetch_record_number",
-    "_goodfetch_committed_at",
-    "_goodfetch_meta",
-    "_goodfetch_key",
-];
 
 /// A failure from the SQLite Sink before translation into [`Failure`].
 #[derive(Debug, thiserror::Error)]
@@ -57,40 +36,29 @@ pub enum SqliteError {
     /// SQLite returned an error.
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
-    /// The Sink's `freeze` schema contract refused a Record (ADR 0026).
+    /// The Sink's `freeze` schema contract or keyed-mode check refused a Record (ADR 0026).
     #[error("schema contract `freeze` refused Record: {0}")]
     SchemaFrozen(String),
 }
 
-/// A SQLite database a crawl delivers Records into.
-pub struct SqliteSink {
+/// SQLite SQL dialect beneath [`RowStoreSink`].
+pub struct SqliteDialect {
     connection: Connection,
-    mode: WriteMode,
-    swaps: SwappedRecords,
-    schema_settings: SinkSchema,
-    /// The target table's name, as the delivery log keys it.
-    target_name: String,
-    /// The target table's name, quoted as an SQL identifier.
-    target: String,
-    /// The name of the table each write goes to: the target's, or its
-    /// staging table's under `replace`.
-    written_name: String,
-    /// That table's name, quoted.
-    written: String,
-    /// Under `history`, the statement closing the current version of a
-    /// Record's key before it is written.
-    close: Option<String>,
-    /// The statement removing the rows an older copy of a Run wrote.
-    clear: String,
-    /// Current user-column schema of the written table.
-    schema: TableSchema,
-    /// Datasets whose declared JSON Schema has already been applied.
-    declared_applied: BTreeSet<String>,
-    /// Schema changes applied so far, in order.
-    schema_changes: Vec<SchemaChange>,
-    /// Rows and values dropped under `discard_row` / `discard_value`.
-    schema_counters: SchemaCounters,
+    tables_ensured: bool,
+    cached_insert_sql: Option<(usize, String)>,
 }
+
+impl fmt::Debug for SqliteDialect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SqliteDialect")
+            .field("tables_ensured", &self.tables_ensured)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A SQLite database a crawl delivers Records into (type alias over
+/// [`RowStoreSink<SqliteDialect>`]).
+pub type SqliteSink = RowStoreSink<SqliteDialect>;
 
 impl SqliteSink {
     /// The Sink delivering into the table `target` of the database
@@ -98,88 +66,37 @@ impl SqliteSink {
     /// `evolve`.
     #[must_use]
     pub fn new(connection: Connection, target: &str) -> Self {
-        Self::of(connection, target, WriteMode::Append, SinkSchema::default())
+        Self::from_dialect(
+            SqliteDialect {
+                connection,
+                tables_ensured: false,
+                cached_insert_sql: None,
+            },
+            target.to_owned(),
+            WriteMode::Append,
+            SinkSchema::default(),
+        )
     }
 
     /// The same Sink under the write mode `mode`.
     #[must_use]
-    pub fn with_mode(self, mode: WriteMode) -> Self {
-        Self::of(
-            self.connection,
-            &self.target_name,
-            mode,
-            self.schema_settings,
-        )
+    pub fn with_mode(mut self, mode: WriteMode) -> Self {
+        self.set_mode(mode);
+        self
     }
 
     /// The same Sink with `schema` (`schema.contract` and `schema.flatten`,
     /// ADR 0026).
     #[must_use]
     pub fn with_schema(mut self, schema: SinkSchema) -> Self {
-        self.schema_settings = schema;
+        self.set_schema_settings(schema);
         self
     }
 
     /// Borrows the SQLite connection backing this Sink.
     #[must_use]
     pub const fn connection(&self) -> &Connection {
-        &self.connection
-    }
-
-    /// Every schema change this Sink has applied so far.
-    #[must_use]
-    pub fn schema_changes(&self) -> &[SchemaChange] {
-        &self.schema_changes
-    }
-
-    /// Rows and values dropped by non-evolving schema contracts so far.
-    #[must_use]
-    pub const fn schema_counters(&self) -> SchemaCounters {
-        self.schema_counters
-    }
-
-    fn contract(&self) -> SchemaContract {
-        self.schema_settings.contract.unwrap_or_default()
-    }
-
-    fn flatten(&self) -> bool {
-        self.schema_settings.flatten.unwrap_or(false)
-    }
-
-    fn of(
-        connection: Connection,
-        target: &str,
-        mode: WriteMode,
-        schema_settings: SinkSchema,
-    ) -> Self {
-        let written_name = write_table(target, mode);
-        let written = quoted(&written_name);
-        let close = (mode == WriteMode::History).then(|| {
-            format!(
-                "UPDATE {written} SET _goodfetch_valid_to = ?6
-                 WHERE _goodfetch_dataset = ?4 AND _goodfetch_key = ?8
-                     AND _goodfetch_valid_to IS NULL
-                     AND NOT EXISTS (SELECT 1 FROM {written} WHERE _goodfetch_delivery_id = ?1)"
-            )
-        });
-        Self {
-            connection,
-            mode,
-            swaps: SwappedRecords::default(),
-            schema_settings,
-            target_name: target.to_owned(),
-            target: quoted(target),
-            clear: format!(
-                "DELETE FROM {written} WHERE _goodfetch_run_id = ?1 AND _goodfetch_run_epoch < ?2"
-            ),
-            close,
-            written,
-            written_name,
-            schema: TableSchema::default(),
-            declared_applied: BTreeSet::new(),
-            schema_changes: Vec::new(),
-            schema_counters: SchemaCounters::default(),
-        }
+        &self.dialect().connection
     }
 
     /// The highest `run_epoch` already recorded in `_goodfetch_deliveries` for
@@ -188,125 +105,421 @@ impl SqliteSink {
     /// the epoch above already-delivered rows and wipe them.
     #[must_use]
     pub fn current_epoch(&self, run_id: &str) -> Option<u64> {
+        self.dialect().current_epoch_readonly(self.target(), run_id)
+    }
+}
+
+impl SqliteDialect {
+    fn current_epoch_readonly(&self, target: &str, run_id: &str) -> Option<u64> {
         if !has_table(&self.connection, "_goodfetch_deliveries").ok()? {
             return None;
         }
         let epoch: Option<i64> = self
             .connection
             .prepare_cached(
-                "SELECT max(run_epoch) FROM _goodfetch_deliveries WHERE target = ?1 AND run_id = ?2",
+                "SELECT run_epoch FROM _goodfetch_deliveries WHERE target = ?1 AND run_id = ?2",
             )
             .ok()?
-            .query_row((&self.target_name, run_id), |row| row.get(0))
+            .query_row((target, run_id), |row| row.get(0))
             .optional()
-            .ok()?
-            .flatten();
+            .ok()?;
         epoch.and_then(|value| u64::try_from(value).ok())
     }
 
-    /// Makes `table`, named `name`, with the system columns and the index
-    /// the write mode needs; `keyed` gives it the unique index on the key.
-    fn ready(&self, name: &str, table: &str, keyed: bool) -> rusqlite::Result<()> {
+    fn create_data_table(
+        &self,
+        name: &str,
+        table_quoted: &str,
+        mode: WriteMode,
+        keyed: bool,
+    ) -> rusqlite::Result<()> {
         self.connection.execute_batch(&format!(
-            "CREATE TABLE IF NOT EXISTS {table} (
+            "CREATE TABLE IF NOT EXISTS {table_quoted} (
                  _goodfetch_delivery_id TEXT NOT NULL PRIMARY KEY,
-                 _goodfetch_run_id TEXT NOT NULL,
-                 _goodfetch_run_epoch INTEGER NOT NULL,
                  _goodfetch_dataset TEXT NOT NULL,
                  _goodfetch_record_number INTEGER NOT NULL,
+                 _goodfetch_run_id TEXT NOT NULL,
+                 _goodfetch_run_epoch INTEGER NOT NULL,
                  _goodfetch_committed_at TEXT NOT NULL,
                  _goodfetch_meta TEXT,
-                 _goodfetch_key TEXT
+                 _goodfetch_key TEXT,
+                 _goodfetch_deleted INTEGER NOT NULL DEFAULT 0,
+                 _goodfetch_valid_from TEXT,
+                 _goodfetch_valid_to TEXT
              ) STRICT;"
         ))?;
-        let held = read_table_columns(&self.connection, name)?;
-        let history = keyed && self.mode == WriteMode::History;
-        let needed: &[&str] = if history {
-            &[
-                "_goodfetch_meta",
-                "_goodfetch_key",
-                "_goodfetch_valid_from",
-                "_goodfetch_valid_to",
-            ]
-        } else {
-            &["_goodfetch_meta", "_goodfetch_key"]
-        };
-        for column in needed {
-            if !held.iter().any(|(name, _)| name == column) {
-                self.connection
-                    .execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))?;
-            }
-        }
-        ensure_indexes(&self.connection, name, table, self.mode, keyed)
+        ensure_indexes(&self.connection, name, table_quoted, mode, keyed)
+    }
+}
+
+impl RowStoreDialect for SqliteDialect {
+    type Error = SqliteError;
+
+    fn on_mode_changed(&mut self) {
+        self.tables_ensured = false;
+        self.cached_insert_sql = None;
     }
 
-    /// Builds the `INSERT` statement for `user_columns` under `self.mode`.
-    fn insert_sql(&self, user_columns: &[(&str, ColumnType)]) -> String {
-        let mut names: Vec<String> = SYSTEM_COLUMNS.iter().map(|c| (*c).to_owned()).collect();
-        for (name, _) in user_columns {
-            names.push(quoted(name));
+    fn ensure_ready(&mut self, config: &RowStoreConfig<'_>) -> Result<(), SqliteError> {
+        if self.tables_ensured {
+            return Ok(());
         }
-        let history = self.mode == WriteMode::History;
-        if history {
-            names.push("_goodfetch_valid_from".to_owned());
+        self.connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS _goodfetch_deliveries (
+                 target TEXT NOT NULL,
+                 run_id TEXT NOT NULL,
+                 run_epoch INTEGER NOT NULL,
+                 PRIMARY KEY (target, run_id)
+             ) STRICT, WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS _goodfetch_delivery_log (
+                 target TEXT NOT NULL,
+                 delivery_id TEXT NOT NULL,
+                 run_id TEXT NOT NULL,
+                 run_epoch INTEGER NOT NULL,
+                 dataset TEXT NOT NULL,
+                 record_number INTEGER NOT NULL,
+                 PRIMARY KEY (target, delivery_id)
+             ) STRICT, WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS idx_gf_delivery_log_run
+                 ON _goodfetch_delivery_log (target, run_id, run_epoch, dataset, record_number);
+             CREATE TABLE IF NOT EXISTS _goodfetch_swaps (
+                 target TEXT NOT NULL,
+                 run_id TEXT NOT NULL,
+                 run_epoch INTEGER NOT NULL,
+                 PRIMARY KEY (target, run_id)
+             ) STRICT, WITHOUT ROWID;",
+        )?;
+        let keyed = config.mode != WriteMode::Append;
+        if config.mode == WriteMode::Replace {
+            let target_quoted = quoted(config.target);
+            self.create_data_table(config.target, &target_quoted, config.mode, false)?;
+            let staging_name = write_table(config.target, config.mode);
+            let staging_quoted = quoted(&staging_name);
+            self.create_data_table(&staging_name, &staging_quoted, config.mode, true)?;
+        } else {
+            let target_quoted = quoted(config.target);
+            self.create_data_table(config.target, &target_quoted, config.mode, keyed)?;
         }
-        let col_list = names.join(", ");
-        let total = SYSTEM_COLUMNS.len() + user_columns.len();
-        let mut placeholders: Vec<String> = (1..=total).map(|i| format!("?{i}")).collect();
-        if history {
-            placeholders.push("?6".to_owned());
+        self.tables_ensured = true;
+        Ok(())
+    }
+
+    fn load_schema(&mut self, config: &RowStoreConfig<'_>) -> Result<TableSchema, SqliteError> {
+        let written_name = write_table(config.target, config.mode);
+        let existing_user: Vec<(String, ColumnType)> =
+            read_table_columns(&self.connection, &written_name)?
+                .into_iter()
+                .filter(|(name, _)| !name.starts_with("_goodfetch_"))
+                .map(|(name, sql_type)| (name, ColumnType::from_sqlite_type(&sql_type)))
+                .collect();
+        Ok(TableSchema::from_existing(&existing_user))
+    }
+
+    fn probe_and_fence(
+        &mut self,
+        config: &RowStoreConfig<'_>,
+        run: &RunCopy,
+    ) -> Result<Probe, SqliteError> {
+        if run.run_id.is_empty() {
+            // Ad-hoc `sink.probe` / `sink.list` outside any Run stays strictly
+            // read-only with zero writes to `_goodfetch_deliveries`.
+            let _: i64 = self
+                .connection
+                .prepare_cached("SELECT 1")?
+                .query_row([], |row| row.get(0))?;
+            return Ok(Probe {
+                class: GuaranteeClass::Fenced,
+                delivered: BTreeMap::new(),
+                superseded_by: None,
+            });
         }
-        let val_list = placeholders.join(", ");
-        let written = &self.written;
-        let identity = identity(self.mode);
-        match self.mode {
-            WriteMode::Append => {
-                let mut sets = vec![
-                    "_goodfetch_run_epoch = excluded._goodfetch_run_epoch".to_owned(),
-                    "_goodfetch_committed_at = excluded._goodfetch_committed_at".to_owned(),
-                    "_goodfetch_meta = excluded._goodfetch_meta".to_owned(),
-                ];
-                for (name, _) in user_columns {
-                    let q = quoted(name);
-                    sets.push(format!("{q} = excluded.{q}"));
-                }
-                format!(
-                    "INSERT INTO {written} AS held ({col_list}) VALUES ({val_list})
-                     ON CONFLICT (_goodfetch_delivery_id) DO UPDATE SET {}
-                     WHERE excluded._goodfetch_run_epoch > held._goodfetch_run_epoch",
-                    sets.join(", ")
-                )
+
+        let written_name = write_table(config.target, config.mode);
+        let written_quoted = quoted(&written_name);
+        let run_epoch = integer(run.run_epoch);
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(newer) = check_and_bump_fence(
+            &transaction,
+            config.target,
+            &written_quoted,
+            config.mode,
+            &run.run_id,
+            run_epoch,
+        )? {
+            return Ok(Probe {
+                class: GuaranteeClass::Fenced,
+                delivered: BTreeMap::new(),
+                superseded_by: Some(newer),
+            });
+        }
+        let delivered = {
+            let mut positions = transaction.prepare_cached(
+                "SELECT dataset, MAX(record_number)
+                 FROM _goodfetch_delivery_log
+                 WHERE target = ?1 AND run_id = ?2 AND run_epoch = ?3
+                 GROUP BY dataset",
+            )?;
+            positions
+                .query_map((config.target, &run.run_id, run_epoch), |row| {
+                    let last: i64 = row.get(1)?;
+                    Ok((row.get(0)?, u64::try_from(last).unwrap_or_default()))
+                })?
+                .collect::<rusqlite::Result<BTreeMap<String, u64>>>()?
+        };
+        transaction.commit()?;
+        Ok(Probe {
+            class: GuaranteeClass::Fenced,
+            delivered,
+            superseded_by: None,
+        })
+    }
+
+    fn apply_batch(
+        &mut self,
+        config: &RowStoreConfig<'_>,
+        batch: &Batch,
+        schema: &TableSchema,
+        prepared: &PreparedBatch<'_>,
+    ) -> Result<Written, SqliteError> {
+        let written_name = write_table(config.target, config.mode);
+        let written_quoted = quoted(&written_name);
+        let keyed = config.mode != WriteMode::Append;
+        let run_epoch = integer(batch.run.run_epoch);
+        let user_columns = schema.columns();
+
+        if !prepared.changes.is_empty() {
+            self.cached_insert_sql = None;
+        }
+        let insert_sql = match &self.cached_insert_sql {
+            Some((col_count, sql)) if *col_count == user_columns.len() => sql.clone(),
+            _ => {
+                let sql = build_insert_sql(&written_quoted, config.mode, &user_columns);
+                self.cached_insert_sql = Some((user_columns.len(), sql.clone()));
+                sql
             }
-            WriteMode::Upsert | WriteMode::Replace => {
-                let mut sets = vec![
-                    "_goodfetch_delivery_id = excluded._goodfetch_delivery_id".to_owned(),
-                    "_goodfetch_run_id = excluded._goodfetch_run_id".to_owned(),
-                    "_goodfetch_run_epoch = excluded._goodfetch_run_epoch".to_owned(),
-                    "_goodfetch_record_number = excluded._goodfetch_record_number".to_owned(),
-                    "_goodfetch_committed_at = excluded._goodfetch_committed_at".to_owned(),
-                    "_goodfetch_meta = excluded._goodfetch_meta".to_owned(),
-                ];
-                for (name, _) in user_columns {
-                    let q = quoted(name);
-                    sets.push(format!("{q} = excluded.{q}"));
-                }
-                format!(
-                    "INSERT INTO {written} ({col_list})
-                     SELECT {val_list}
-                     WHERE NOT EXISTS (SELECT 1 FROM {written} WHERE _goodfetch_delivery_id = ?1)
-                     ON CONFLICT ({identity}) WHERE _goodfetch_key IS NOT NULL
-                     DO UPDATE SET {}",
-                    sets.join(", ")
-                )
-            }
-            WriteMode::InsertOnly => format!(
-                "INSERT INTO {written} ({col_list}) VALUES ({val_list}) ON CONFLICT DO NOTHING"
-            ),
-            WriteMode::History => format!(
-                "INSERT INTO {written} ({col_list}) VALUES ({val_list})
-                 ON CONFLICT (_goodfetch_delivery_id) DO NOTHING"
-            ),
+        };
+
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(newer) = check_and_bump_fence(
+            &transaction,
+            config.target,
+            &written_quoted,
+            config.mode,
+            &batch.run.run_id,
+            run_epoch,
+        )? {
+            return Ok(Written::Superseded { run_epoch: newer });
         }
+        {
+            apply_changes(
+                &transaction,
+                &written_name,
+                &written_quoted,
+                config.mode,
+                keyed,
+                &prepared.changes,
+            )?;
+
+            let mut admit = transaction.prepare_cached(
+                "INSERT OR IGNORE INTO _goodfetch_delivery_log
+                     (target, delivery_id, run_id, run_epoch, dataset, record_number)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            let mut admitted: HashSet<&str> = HashSet::with_capacity(prepared.rows.len());
+            for (record, _) in &prepared.rows {
+                let inserted = admit.execute((
+                    config.target,
+                    record.delivery_id.as_str(),
+                    &batch.run.run_id,
+                    run_epoch,
+                    &batch.dataset,
+                    integer(record.number),
+                ))?;
+                if inserted > 0 {
+                    admitted.insert(record.delivery_id.as_str());
+                }
+            }
+
+            let planned =
+                plan_admitted_rows(config.mode, &prepared.rows, |id| admitted.contains(id));
+
+            if config.mode == WriteMode::History && !planned.history_closes.is_empty() {
+                let mut close_stmt = transaction.prepare_cached(&format!(
+                    "UPDATE {written_quoted}
+                     SET _goodfetch_valid_to = ?1
+                     WHERE _goodfetch_dataset = ?2
+                       AND _goodfetch_key = ?3
+                       AND _goodfetch_valid_to IS NULL"
+                ))?;
+                for (key_text, first_committed_at) in &planned.history_closes {
+                    close_stmt.execute((*first_committed_at, &batch.dataset, key_text))?;
+                }
+            }
+
+            if !planned.rows.is_empty() {
+                let mut insert = transaction.prepare_cached(&insert_sql)?;
+                for row in &planned.rows {
+                    let params = row_params(batch, config.mode, run_epoch, row, &user_columns);
+                    insert.execute(params_from_iter(&params))?;
+                }
+            }
+        }
+        transaction.commit()?;
+        Ok(Written::Delivered)
+    }
+
+    fn finish_replace(
+        &mut self,
+        config: &RowStoreConfig<'_>,
+        run: &RunCopy,
+    ) -> Result<ReplaceOutcome, SqliteError> {
+        let target_quoted = quoted(config.target);
+        let written_name = write_table(config.target, WriteMode::Replace);
+        let written_quoted = quoted(&written_name);
+        let run_epoch = integer(run.run_epoch);
+
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(newer) = check_and_bump_fence(
+            &transaction,
+            config.target,
+            &written_quoted,
+            WriteMode::Replace,
+            &run.run_id,
+            run_epoch,
+        )? {
+            return Ok(ReplaceOutcome::Superseded { run_epoch: newer });
+        }
+        let swapped: Option<i64> = transaction
+            .prepare_cached(
+                "SELECT run_epoch FROM _goodfetch_swaps WHERE target = ?1 AND run_id = ?2",
+            )?
+            .query_row((config.target, &run.run_id), |row| row.get(0))
+            .optional()?;
+        if let Some(prev) = swapped {
+            if prev > run_epoch {
+                return Ok(ReplaceOutcome::Superseded {
+                    run_epoch: u64::try_from(prev).unwrap_or(u64::MAX),
+                });
+            }
+            if prev == run_epoch {
+                transaction.commit()?;
+                return Ok(ReplaceOutcome::Swapped { rows: 0 });
+            }
+        }
+
+        let columns =
+            sync_target_columns(&transaction, &written_name, config.target, &target_quoted)?;
+        let col_list: String = columns
+            .iter()
+            .map(|c| quoted(c))
+            .collect::<Vec<_>>()
+            .join(", ");
+        transaction.execute_batch(&format!("DELETE FROM {target_quoted}"))?;
+        let rows = transaction
+            .prepare_cached(&format!(
+                "INSERT INTO {target_quoted} ({col_list}) SELECT {col_list} FROM {written_quoted}
+                 WHERE _goodfetch_run_id = ?1 AND _goodfetch_run_epoch = ?2
+                 ORDER BY _goodfetch_dataset, _goodfetch_record_number"
+            ))?
+            .execute((&run.run_id, run_epoch))?;
+        transaction
+            .prepare_cached(&format!(
+                "DELETE FROM {written_quoted} WHERE _goodfetch_run_id = ?1"
+            ))?
+            .execute([&run.run_id])?;
+        transaction
+            .prepare_cached(
+                "INSERT INTO _goodfetch_swaps (target, run_id, run_epoch) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (target, run_id) DO UPDATE SET run_epoch = excluded.run_epoch",
+            )?
+            .execute((config.target, &run.run_id, run_epoch))?;
+        transaction.commit()?;
+        Ok(ReplaceOutcome::Swapped {
+            rows: u64::try_from(rows).unwrap_or(u64::MAX),
+        })
+    }
+
+    fn current_epoch(
+        &mut self,
+        config: &RowStoreConfig<'_>,
+        run_id: &str,
+    ) -> Result<Option<u64>, SqliteError> {
+        Ok(self.current_epoch_readonly(config.target, run_id))
+    }
+
+    fn rejected_record(reason: String) -> SqliteError {
+        SqliteError::SchemaFrozen(reason)
+    }
+
+    fn map_failure(&self, error: SqliteError) -> Failure {
+        match error {
+            SqliteError::SchemaFrozen(reason) => Failure::new(FailureKind::RejectedRecords, reason),
+            SqliteError::Sqlite(error) => {
+                let kind = match &error {
+                    rusqlite::Error::SqliteFailure(failure, _) => kind(failure.code),
+                    _ => FailureKind::Unrecognized,
+                };
+                Failure::new(kind, error.to_string())
+            }
+        }
+    }
+}
+
+/// Builds the `INSERT` statement for all 11 canonical system columns plus
+/// `user_columns` under `mode`.
+fn build_insert_sql(
+    written_quoted: &str,
+    mode: WriteMode,
+    user_columns: &[(&str, ColumnType)],
+) -> String {
+    let mut names: Vec<String> = CANONICAL_SYSTEM_COLUMNS
+        .iter()
+        .map(|c| (*c).to_owned())
+        .collect();
+    for (name, _) in user_columns {
+        names.push(quoted(name));
+    }
+    let col_list = names.join(", ");
+    let total = CANONICAL_SYSTEM_COLUMNS.len() + user_columns.len();
+    let placeholders: Vec<String> = (1..=total).map(|i| format!("?{i}")).collect();
+    let val_list = placeholders.join(", ");
+    let identity = conflict_key_columns(mode).join(", ");
+    match mode {
+        WriteMode::Append | WriteMode::History => format!(
+            "INSERT INTO {written_quoted} ({col_list}) VALUES ({val_list})
+             ON CONFLICT (_goodfetch_delivery_id) DO NOTHING"
+        ),
+        WriteMode::Upsert | WriteMode::Replace => {
+            let mut sets = vec![
+                "_goodfetch_delivery_id = excluded._goodfetch_delivery_id".to_owned(),
+                "_goodfetch_dataset = excluded._goodfetch_dataset".to_owned(),
+                "_goodfetch_record_number = excluded._goodfetch_record_number".to_owned(),
+                "_goodfetch_run_id = excluded._goodfetch_run_id".to_owned(),
+                "_goodfetch_run_epoch = excluded._goodfetch_run_epoch".to_owned(),
+                "_goodfetch_committed_at = excluded._goodfetch_committed_at".to_owned(),
+                "_goodfetch_meta = excluded._goodfetch_meta".to_owned(),
+                "_goodfetch_deleted = excluded._goodfetch_deleted".to_owned(),
+            ];
+            for (name, _) in user_columns {
+                let q = quoted(name);
+                sets.push(format!("{q} = excluded.{q}"));
+            }
+            format!(
+                "INSERT INTO {written_quoted} ({col_list}) VALUES ({val_list})
+                 ON CONFLICT ({identity}) WHERE _goodfetch_key IS NOT NULL
+                 DO UPDATE SET {}",
+                sets.join(", ")
+            )
+        }
+        WriteMode::InsertOnly => format!(
+            "INSERT INTO {written_quoted} ({col_list}) VALUES ({val_list}) ON CONFLICT DO NOTHING"
+        ),
     }
 }
 
@@ -331,12 +544,133 @@ fn ensure_indexes(
             current = quoted(&format!("{name}__goodfetch_current")),
         ))
     } else {
+        let identity = conflict_key_columns(mode).join(", ");
         connection.execute_batch(&format!(
             "CREATE UNIQUE INDEX IF NOT EXISTS {key_index} ON {table}
                  ({identity}) WHERE _goodfetch_key IS NOT NULL;",
-            identity = identity(mode),
         ))
     }
+}
+
+/// Atomically checks and bumps the Run-epoch fence in `_goodfetch_deliveries`,
+/// cleaning stale-epoch entries and reopening affected `history` versions on
+/// takeover.
+fn check_and_bump_fence(
+    transaction: &Transaction<'_>,
+    target: &str,
+    written_quoted: &str,
+    mode: WriteMode,
+    run_id: &str,
+    run_epoch: i64,
+) -> rusqlite::Result<Option<u64>> {
+    let current: Option<i64> = transaction
+        .prepare_cached(
+            "SELECT run_epoch FROM _goodfetch_deliveries WHERE target = ?1 AND run_id = ?2",
+        )?
+        .query_row((target, run_id), |row| row.get(0))
+        .optional()?;
+    match current {
+        None => {
+            transaction
+                .prepare_cached(
+                    "INSERT INTO _goodfetch_deliveries (target, run_id, run_epoch)
+                     VALUES (?1, ?2, ?3)",
+                )?
+                .execute((target, run_id, run_epoch))?;
+            Ok(None)
+        }
+        Some(cur) if cur > run_epoch => Ok(Some(u64::try_from(cur).unwrap_or(u64::MAX))),
+        Some(cur) => {
+            if run_epoch > cur {
+                transaction
+                    .prepare_cached(
+                        "UPDATE _goodfetch_deliveries SET run_epoch = ?3
+                         WHERE target = ?1 AND run_id = ?2",
+                    )?
+                    .execute((target, run_id, run_epoch))?;
+                let affected_keys: Vec<(String, String)> = if mode == WriteMode::History {
+                    transaction
+                        .prepare_cached(&format!(
+                            "SELECT DISTINCT _goodfetch_dataset, _goodfetch_key
+                             FROM {written_quoted}
+                             WHERE _goodfetch_run_id = ?1
+                               AND _goodfetch_run_epoch < ?2
+                               AND _goodfetch_key IS NOT NULL"
+                        ))?
+                        .query_map((run_id, run_epoch), |row| Ok((row.get(0)?, row.get(1)?)))?
+                        .collect::<rusqlite::Result<_>>()?
+                } else {
+                    Vec::new()
+                };
+                transaction
+                    .prepare_cached(&format!(
+                        "DELETE FROM {written_quoted}
+                         WHERE _goodfetch_run_id = ?1 AND _goodfetch_run_epoch < ?2"
+                    ))?
+                    .execute((run_id, run_epoch))?;
+                transaction
+                    .prepare_cached(
+                        "DELETE FROM _goodfetch_delivery_log
+                         WHERE target = ?1 AND run_id = ?2 AND run_epoch < ?3",
+                    )?
+                    .execute((target, run_id, run_epoch))?;
+                if mode == WriteMode::History {
+                    reopen_history_keys(transaction, written_quoted, &affected_keys)?;
+                }
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// For each `(dataset, key)` whose stale-epoch rows were deleted on takeover,
+/// reopens its single latest remaining version (portable order, no `rowid`)
+/// only when no open version (`_goodfetch_valid_to IS NULL`) remains.
+fn reopen_history_keys(
+    transaction: &Transaction<'_>,
+    written_quoted: &str,
+    affected_keys: &[(String, String)],
+) -> rusqlite::Result<()> {
+    if affected_keys.is_empty() {
+        return Ok(());
+    }
+    let mut has_open = transaction.prepare_cached(&format!(
+        "SELECT 1 FROM {written_quoted}
+         WHERE _goodfetch_dataset = ?1
+           AND _goodfetch_key = ?2
+           AND _goodfetch_valid_to IS NULL
+         LIMIT 1"
+    ))?;
+    let mut latest_closed = transaction.prepare_cached(&format!(
+        "SELECT _goodfetch_delivery_id FROM {written_quoted}
+         WHERE _goodfetch_dataset = ?1
+           AND _goodfetch_key = ?2
+         ORDER BY _goodfetch_valid_to DESC,
+                  _goodfetch_valid_from DESC,
+                  _goodfetch_record_number DESC,
+                  _goodfetch_delivery_id DESC
+         LIMIT 1"
+    ))?;
+    let mut reopen = transaction.prepare_cached(&format!(
+        "UPDATE {written_quoted}
+         SET _goodfetch_valid_to = NULL
+         WHERE _goodfetch_delivery_id = ?1"
+    ))?;
+    for (dataset, key) in affected_keys {
+        let open_exists: Option<i64> = has_open
+            .query_row((dataset, key), |row| row.get(0))
+            .optional()?;
+        if open_exists.is_some() {
+            continue;
+        }
+        let winner: Option<String> = latest_closed
+            .query_row((dataset, key), |row| row.get(0))
+            .optional()?;
+        if let Some(delivery_id) = winner {
+            reopen.execute([delivery_id])?;
+        }
+    }
+    Ok(())
 }
 
 /// Reads `(name, declared_type)` for every column of `table_name`.
@@ -428,12 +762,14 @@ fn widen_sqlite_column(
             let q = quoted(name);
             if name == "_goodfetch_delivery_id" {
                 format!("{q} {ty} NOT NULL PRIMARY KEY")
+            } else if name == "_goodfetch_deleted" {
+                format!("{q} {ty} NOT NULL DEFAULT 0")
             } else if matches!(
                 name.as_str(),
-                "_goodfetch_run_id"
-                    | "_goodfetch_run_epoch"
-                    | "_goodfetch_dataset"
+                "_goodfetch_dataset"
                     | "_goodfetch_record_number"
+                    | "_goodfetch_run_id"
+                    | "_goodfetch_run_epoch"
                     | "_goodfetch_committed_at"
             ) {
                 format!("{q} {ty} NOT NULL")
@@ -502,36 +838,51 @@ fn to_sql_value(value: &ColumnValue) -> SqlValue {
     }
 }
 
-/// Builds the parameter vector for a single Record insert: the 8 system
-/// columns followed by each user column in `user_columns`'s order.
+/// Builds the parameter vector for a single Record insert: all 11 canonical
+/// system columns followed by each user column in `user_columns`'s order.
 fn row_params(
     batch: &Batch,
-    record: &crate::contract::Delivered,
+    mode: WriteMode,
     run_epoch: i64,
-    prepared: &PreparedRow,
+    planned: &PlannedRow<'_>,
     user_columns: &[(&str, ColumnType)],
 ) -> Vec<SqlValue> {
-    let mut params = Vec::with_capacity(SYSTEM_COLUMNS.len() + user_columns.len());
-    params.push(SqlValue::Text(record.delivery_id.as_str().to_owned()));
+    let mut params = Vec::with_capacity(CANONICAL_SYSTEM_COLUMNS.len() + user_columns.len());
+    params.push(SqlValue::Text(
+        planned.record.delivery_id.as_str().to_owned(),
+    ));
+    params.push(SqlValue::Text(batch.dataset.clone()));
+    params.push(SqlValue::Integer(integer(planned.record.number)));
     params.push(SqlValue::Text(batch.run.run_id.clone()));
     params.push(SqlValue::Integer(run_epoch));
-    params.push(SqlValue::Text(batch.dataset.clone()));
-    params.push(SqlValue::Integer(integer(record.number)));
-    params.push(SqlValue::Text(record.committed_at.clone()));
+    params.push(SqlValue::Text(planned.record.committed_at.clone()));
     params.push(
-        prepared
+        planned
+            .row
             .meta
             .as_ref()
             .map_or(SqlValue::Null, |meta| SqlValue::Text(meta.to_string())),
     );
     params.push(
-        record
-            .key
+        planned
+            .key_text
             .as_ref()
-            .map_or(SqlValue::Null, |key| SqlValue::Text(key.to_string())),
+            .map_or(SqlValue::Null, |key| SqlValue::Text(key.clone())),
+    );
+    params.push(SqlValue::Integer(0));
+    params.push(if mode == WriteMode::History {
+        SqlValue::Text(planned.record.committed_at.clone())
+    } else {
+        SqlValue::Null
+    });
+    params.push(
+        planned
+            .valid_to
+            .map_or(SqlValue::Null, |ts| SqlValue::Text(ts.to_owned())),
     );
     for (col_name, _) in user_columns {
-        let sql_val = prepared
+        let sql_val = planned
+            .row
             .columns
             .get(*col_name)
             .map_or(SqlValue::Null, to_sql_value);
@@ -540,279 +891,9 @@ fn row_params(
     params
 }
 
-/// The columns that identify a Record among the written table's rows
-/// under `mode`: its Dataset and key, and under `replace` its Run too,
-/// since the staging table holds each Run's Records apart until its finish.
-fn identity(mode: WriteMode) -> &'static str {
-    match mode {
-        WriteMode::Replace => "_goodfetch_run_id, _goodfetch_dataset, _goodfetch_key",
-        WriteMode::Append | WriteMode::Upsert | WriteMode::InsertOnly | WriteMode::History => {
-            "_goodfetch_dataset, _goodfetch_key"
-        }
-    }
-}
-
 /// A count or number as SQLite's integer.
 fn integer(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
-}
-
-/// The fence of the Run `run_id` at the target `target`: the highest run
-/// epoch its delivery log holds, none before its first write.
-fn fence(
-    transaction: &Transaction<'_>,
-    target: &str,
-    run_id: &str,
-) -> rusqlite::Result<Option<i64>> {
-    Ok(transaction
-        .prepare_cached(
-            "SELECT max(run_epoch) FROM _goodfetch_deliveries WHERE target = ?1 AND run_id = ?2",
-        )?
-        .query_row((target, run_id), |row| row.get(0))
-        .optional()?
-        .flatten())
-}
-
-/// The later run epoch `fence` holds than `run_epoch`, as a write's answer.
-fn superseded(fence: Option<i64>, run_epoch: i64) -> Option<Written> {
-    fence
-        .filter(|&fence| fence > run_epoch)
-        .map(|later| Written::Superseded {
-            run_epoch: u64::try_from(later).unwrap_or_default(),
-        })
-}
-
-impl Primitives for SqliteSink {
-    type Error = SqliteError;
-
-    fn published_records(&self) -> Option<u64> {
-        self.swaps.published(self.mode)
-    }
-
-    fn probe(&mut self, run: &RunCopy) -> Result<Probe, SqliteError> {
-        let keyed = self.mode != WriteMode::Append;
-        if self.mode == WriteMode::Replace {
-            self.ready(&self.target_name, &self.target, false)?;
-            self.connection.execute_batch(
-                "CREATE TABLE IF NOT EXISTS _goodfetch_swaps (
-                     target TEXT NOT NULL,
-                     run_id TEXT NOT NULL,
-                     run_epoch INTEGER NOT NULL,
-                     PRIMARY KEY (target, run_id)
-                 ) STRICT, WITHOUT ROWID;",
-            )?;
-        }
-        self.ready(&self.written_name, &self.written, keyed)?;
-        let existing_user: Vec<(String, ColumnType)> =
-            read_table_columns(&self.connection, &self.written_name)?
-                .into_iter()
-                .filter(|(name, _)| !name.starts_with("_goodfetch_"))
-                .map(|(name, sql_type)| (name, ColumnType::from_sqlite_type(&sql_type)))
-                .collect();
-        self.schema = TableSchema::from_existing(&existing_user);
-        self.declared_applied.clear();
-        self.connection.execute_batch(
-            "CREATE TABLE IF NOT EXISTS _goodfetch_deliveries (
-                 target TEXT NOT NULL,
-                 run_id TEXT NOT NULL,
-                 dataset TEXT NOT NULL,
-                 run_epoch INTEGER NOT NULL,
-                 last_number INTEGER NOT NULL,
-                 PRIMARY KEY (target, run_id, dataset)
-             ) STRICT, WITHOUT ROWID;",
-        )?;
-        let mut positions = self.connection.prepare_cached(
-            "SELECT dataset, last_number FROM _goodfetch_deliveries
-             WHERE target = ?1 AND run_id = ?2 AND run_epoch = ?3",
-        )?;
-        let delivered = positions
-            .query_map(
-                (&self.target_name, &run.run_id, integer(run.run_epoch)),
-                |row| {
-                    let last: i64 = row.get(1)?;
-                    Ok((row.get(0)?, u64::try_from(last).unwrap_or_default()))
-                },
-            )?
-            .collect::<rusqlite::Result<BTreeMap<String, u64>>>()?;
-        Ok(Probe {
-            class: GuaranteeClass::Fenced,
-            delivered,
-            superseded_by: None,
-        })
-    }
-
-    fn write(&mut self, batch: &Batch) -> Result<Written, SqliteError> {
-        let Some(last) = batch.records.last().map(|record| record.number) else {
-            return Ok(Written::Delivered);
-        };
-        let run_epoch = integer(batch.run.run_epoch);
-        let keyed = self.mode != WriteMode::Append;
-        let mut working_schema = self.schema.clone();
-        let mut working_applied = self.declared_applied.clone();
-        let prepared = working_schema
-            .prepare_batch(
-                &mut working_applied,
-                batch,
-                false,
-                self.contract(),
-                self.flatten(),
-            )
-            .map_err(SqliteError::SchemaFrozen)?;
-
-        let user_columns = working_schema.columns();
-        let insert_sql = self.insert_sql(&user_columns);
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let fence = fence(&transaction, &self.target_name, &batch.run.run_id)?;
-        if let Some(superseded) = superseded(fence, run_epoch) {
-            return Ok(superseded);
-        }
-        {
-            if fence.is_some_and(|fence| fence < run_epoch) {
-                transaction
-                    .prepare_cached(&self.clear)?
-                    .execute((&batch.run.run_id, run_epoch))?;
-                if self.mode == WriteMode::History {
-                    transaction
-                        .prepare_cached(&format!(
-                            "UPDATE {written} SET _goodfetch_valid_to = NULL WHERE rowid IN (
-                                 SELECT max(rowid) FROM {written} WHERE _goodfetch_key IS NOT NULL
-                                 GROUP BY _goodfetch_dataset, _goodfetch_key
-                                 HAVING count(_goodfetch_valid_to) = count(*))",
-                            written = self.written,
-                        ))?
-                        .execute([])?;
-                }
-                transaction
-                    .prepare_cached(
-                        "DELETE FROM _goodfetch_deliveries
-                         WHERE target = ?1 AND run_id = ?2 AND run_epoch < ?3",
-                    )?
-                    .execute((&self.target_name, &batch.run.run_id, run_epoch))?;
-            }
-            apply_changes(
-                &transaction,
-                &self.written_name,
-                &self.written,
-                self.mode,
-                keyed,
-                &prepared.changes,
-            )?;
-            let mut close = match &self.close {
-                Some(close) => Some(transaction.prepare_cached(close)?),
-                None => None,
-            };
-            let mut insert = transaction.prepare_cached(&insert_sql)?;
-            for (record, row) in &prepared.rows {
-                let Some(row) = row else {
-                    continue;
-                };
-                let params = row_params(batch, record, run_epoch, row, &user_columns);
-                if let Some(close) = close.as_mut() {
-                    close.execute(params_from_iter(&params[..SYSTEM_COLUMNS.len()]))?;
-                }
-                insert.execute(params_from_iter(&params))?;
-            }
-            transaction
-                .prepare_cached(
-                    "INSERT INTO _goodfetch_deliveries (target, run_id, dataset, run_epoch, last_number)
-                     VALUES (?1, ?2, ?3, ?4, ?5)
-                     ON CONFLICT (target, run_id, dataset) DO UPDATE SET
-                         last_number = CASE WHEN run_epoch = excluded.run_epoch
-                             THEN max(last_number, excluded.last_number)
-                             ELSE excluded.last_number END,
-                         run_epoch = excluded.run_epoch",
-                )?
-                .execute((
-                    &self.target_name,
-                    &batch.run.run_id,
-                    &batch.dataset,
-                    run_epoch,
-                    integer(last),
-                ))?;
-        }
-        transaction.commit()?;
-        self.schema = working_schema;
-        self.declared_applied = working_applied;
-        self.schema_changes.extend(prepared.changes);
-        self.schema_counters.add(prepared.counters);
-        Ok(Written::Delivered)
-    }
-
-    fn finish(&mut self, run: &RunCopy) -> Result<Written, SqliteError> {
-        if self.mode != WriteMode::Replace {
-            return Ok(Written::Delivered);
-        }
-        let run_epoch = integer(run.run_epoch);
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let swapped: Option<i64> = transaction
-            .prepare_cached(
-                "SELECT run_epoch FROM _goodfetch_swaps WHERE target = ?1 AND run_id = ?2",
-            )?
-            .query_row((&self.target_name, &run.run_id), |row| row.get(0))
-            .optional()?;
-        let fence = fence(&transaction, &self.target_name, &run.run_id)?.max(swapped);
-        if let Some(superseded) = superseded(fence, run_epoch) {
-            return Ok(superseded);
-        }
-        let inserted = if swapped == Some(run_epoch) {
-            0
-        } else {
-            let columns = sync_target_columns(
-                &transaction,
-                &self.written_name,
-                &self.target_name,
-                &self.target,
-            )?;
-            let col_list: String = columns
-                .iter()
-                .map(|c| quoted(c))
-                .collect::<Vec<_>>()
-                .join(", ");
-            transaction.execute_batch(&format!("DELETE FROM {target}", target = self.target))?;
-            let rows = transaction
-                .prepare_cached(&format!(
-                    "INSERT INTO {target} ({col_list}) SELECT {col_list} FROM {written}
-                     WHERE _goodfetch_run_id = ?1 AND _goodfetch_run_epoch = ?2
-                     ORDER BY _goodfetch_dataset, _goodfetch_record_number",
-                    target = self.target,
-                    written = self.written,
-                ))?
-                .execute((&run.run_id, run_epoch))?;
-            transaction
-                .prepare_cached(&format!(
-                    "DELETE FROM {written} WHERE _goodfetch_run_id = ?1",
-                    written = self.written,
-                ))?
-                .execute([&run.run_id])?;
-            transaction
-                .prepare_cached(
-                    "INSERT INTO _goodfetch_swaps (target, run_id, run_epoch) VALUES (?1, ?2, ?3)
-                     ON CONFLICT (target, run_id) DO UPDATE SET run_epoch = excluded.run_epoch",
-                )?
-                .execute((&self.target_name, &run.run_id, run_epoch))?;
-            rows
-        };
-        transaction.commit()?;
-        self.swaps.committed(inserted);
-        Ok(Written::Delivered)
-    }
-
-    fn map_failure(&self, error: SqliteError) -> Failure {
-        match error {
-            SqliteError::SchemaFrozen(reason) => Failure::new(FailureKind::RejectedRecords, reason),
-            SqliteError::Sqlite(error) => {
-                let kind = match &error {
-                    rusqlite::Error::SqliteFailure(failure, _) => kind(failure.code),
-                    _ => FailureKind::Unrecognized,
-                };
-                Failure::new(kind, error.to_string())
-            }
-        }
-    }
 }
 
 /// What SQLite's result `code` leads to.

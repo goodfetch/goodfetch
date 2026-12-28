@@ -1,22 +1,29 @@
-//! DuckDB in-binary Sink (ADRs 0008, 0026, 0103 and 0127; issue 1163):
-//! delivers committed Records into a local DuckDB database file in every write
-//! mode (`append`, `upsert`, `insert_only`, `replace`, `history`) with
-//! transactional epoch fencing (`GuaranteeClass::Fenced`), schema evolution via
-//! [`TableSchema`], and ADR 0127 error translation.
+//! DuckDB in-binary Sink (`DuckDbSink = RowStoreSink<DuckDbDialect>`,
+//! ADRs 0008, 0026, 0103, 0127 and 0129; issue 1163): delivers committed
+//! Records into a local DuckDB database file in every write mode (`append`,
+//! `upsert`, `insert_only`, `replace`, `history`) using DuckDB's columnar
+//! `Appender`, transactional epoch fencing (`GuaranteeClass::Fenced`),
+//! per-Run `replace` staging isolation, scoped `history` takeover reopening,
+//! and ADR 0127 error translation.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fmt;
 use std::path::PathBuf;
 
 use duckdb::types::Value as DuckValue;
 use duckdb::{Connection, appender_params_from_iter, params_from_iter};
-use goodfetch_protocol::foxhound::sink::{SchemaContract, WriteMode};
+use goodfetch_protocol::foxhound::sink::{SchemaContract, SinkSchema, WriteMode};
 
 use crate::contract::{
-    Batch, Delivered, Failure, FailureKind, GuaranteeClass, Primitives, Probe, RunCopy,
-    SwappedRecords, Written,
+    Batch, Delivered, Failure, FailureKind, GuaranteeClass, Probe, RunCopy, Written,
+};
+use crate::row_store::{
+    CANONICAL_SYSTEM_COLUMNS, PlannedBatch, ReplaceOutcome, RowStoreConfig, RowStoreDialect,
+    RowStoreSink, plan_admitted_rows,
 };
 use crate::schema::{
-    self, ColumnType, ColumnValue, PreparedRow, SchemaChange, TableSchema, quote_ident,
+    self, ColumnType, ColumnValue, PreparedBatch, PreparedRow, SchemaChange, TableSchema,
+    quote_ident,
 };
 
 /// Default DuckDB target table when `target` is omitted.
@@ -54,28 +61,22 @@ fn from_duckdb_type(ty: &str) -> ColumnType {
     }
 }
 
-/// Built-in DuckDB Sink implementing [`Primitives`].
-pub struct DuckDbSink {
+/// DuckDB SQL dialect beneath [`RowStoreSink`].
+pub struct DuckDbDialect {
     conn: Connection,
-    target: String,
-    mode: WriteMode,
-    swaps: SwappedRecords,
-    contract: SchemaContract,
-    flatten: bool,
-    schema: Option<TableSchema>,
-    schema_applied_for: BTreeSet<String>,
+    tables_ensured: bool,
 }
 
-impl std::fmt::Debug for DuckDbSink {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DuckDbSink")
-            .field("target", &self.target)
-            .field("mode", &self.mode)
-            .field("contract", &self.contract)
-            .field("flatten", &self.flatten)
+impl fmt::Debug for DuckDbDialect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DuckDbDialect")
+            .field("tables_ensured", &self.tables_ensured)
             .finish_non_exhaustive()
     }
 }
+
+/// Built-in DuckDB Sink (type alias over [`RowStoreSink<DuckDbDialect>`]).
+pub type DuckDbSink = RowStoreSink<DuckDbDialect>;
 
 impl DuckDbSink {
     /// Opens a DuckDB Sink at `path` (stripping an optional `duckdb://` or
@@ -110,18 +111,18 @@ impl DuckDbSink {
         } else {
             Connection::open(PathBuf::from(cleaned))?
         };
-        let mut sink = Self {
-            conn,
-            target: table,
+        Ok(Self::from_dialect(
+            DuckDbDialect {
+                conn,
+                tables_ensured: false,
+            },
+            table,
             mode,
-            swaps: SwappedRecords::default(),
-            contract,
-            flatten,
-            schema: None,
-            schema_applied_for: BTreeSet::new(),
-        };
-        sink.ensure_tables()?;
-        Ok(sink)
+            SinkSchema {
+                contract: Some(contract),
+                flatten: Some(flatten),
+            },
+        ))
     }
 
     /// Returns the highest recorded `run_epoch` for `(self.target, run_id)` if
@@ -131,86 +132,52 @@ impl DuckDbSink {
     ///
     /// Query error from DuckDB.
     pub fn current_epoch(&self, run_id: &str) -> Result<Option<u64>, DuckDbError> {
+        self.dialect().current_epoch_readonly(self.target(), run_id)
+    }
+}
+
+impl DuckDbDialect {
+    fn current_epoch_readonly(
+        &self,
+        target: &str,
+        run_id: &str,
+    ) -> Result<Option<u64>, DuckDbError> {
+        let exists: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = '_goodfetch_deliveries'",
+            [],
+            |r| r.get(0),
+        )?;
+        if exists == 0 {
+            return Ok(None);
+        }
         let mut stmt = self.conn.prepare(
             "SELECT run_epoch FROM _goodfetch_deliveries WHERE target = ? AND run_id = ?",
         )?;
         let existing: Option<i64> = stmt
-            .query_map(duckdb::params![&self.target, run_id], |r| r.get(0))?
+            .query_map(duckdb::params![target, run_id], |r| r.get(0))?
             .next()
             .transpose()?;
         Ok(existing.and_then(|v| u64::try_from(v).ok()))
     }
 
-    fn ensure_tables(&mut self) -> Result<(), DuckDbError> {
-        self.conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS _goodfetch_deliveries (
-                target VARCHAR NOT NULL,
-                run_id VARCHAR NOT NULL,
-                run_epoch BIGINT NOT NULL,
-                PRIMARY KEY (target, run_id)
-            );
-            CREATE TABLE IF NOT EXISTS _goodfetch_delivery_log (
-                target VARCHAR NOT NULL,
-                delivery_id VARCHAR NOT NULL,
-                run_id VARCHAR NOT NULL,
-                run_epoch BIGINT NOT NULL,
-                dataset VARCHAR NOT NULL,
-                record_number BIGINT NOT NULL,
-                PRIMARY KEY (target, delivery_id)
-            );
-            CREATE TABLE IF NOT EXISTS _goodfetch_swaps (
-                target VARCHAR NOT NULL,
-                run_id VARCHAR NOT NULL,
-                run_epoch BIGINT NOT NULL,
-                PRIMARY KEY (target, run_id)
-            );",
-        )?;
-        create_duckdb_table(&self.conn, &self.target)?;
-        if self.mode == WriteMode::Replace {
-            create_duckdb_table(&self.conn, &schema::staging_table(&self.target))?;
-        }
-        Ok(())
-    }
-
-    fn load_schema(&mut self) -> Result<(), DuckDbError> {
-        if self.schema.is_some() {
-            return Ok(());
-        }
-        let table = schema::write_table(&self.target, self.mode);
-        let mut stmt = self.conn.prepare(
-            "SELECT column_name, data_type
-             FROM information_schema.columns
-             WHERE table_name = ?
-             ORDER BY ordinal_position",
-        )?;
-        let rows = stmt.query_map([&table], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        let mut existing = Vec::new();
-        for row in rows {
-            let (name, ty) = row?;
-            if !name.starts_with("_goodfetch_") {
-                existing.push((name, from_duckdb_type(&ty)));
-            }
-        }
-        self.schema = Some(TableSchema::from_existing(&existing));
-        Ok(())
-    }
-
-    fn check_and_bump_fence(&self, run: &RunCopy) -> Result<Option<u64>, DuckDbError> {
+    fn check_and_bump_fence(
+        &self,
+        config: &RowStoreConfig<'_>,
+        run: &RunCopy,
+    ) -> Result<Option<u64>, DuckDbError> {
         let epoch_i64 = i64::try_from(run.run_epoch).unwrap_or(i64::MAX);
         let mut stmt = self.conn.prepare(
             "SELECT run_epoch FROM _goodfetch_deliveries WHERE target = ? AND run_id = ?",
         )?;
         let existing: Option<i64> = stmt
-            .query_map(duckdb::params![&self.target, &run.run_id], |r| r.get(0))?
+            .query_map(duckdb::params![config.target, &run.run_id], |r| r.get(0))?
             .next()
             .transpose()?;
         match existing {
             None => {
                 self.conn.execute(
                     "INSERT INTO _goodfetch_deliveries (target, run_id, run_epoch) VALUES (?, ?, ?)",
-                    duckdb::params![&self.target, &run.run_id, epoch_i64],
+                    duckdb::params![config.target, &run.run_id, epoch_i64],
                 )?;
                 Ok(None)
             }
@@ -221,9 +188,26 @@ impl DuckDbSink {
                 if epoch_i64 > current {
                     self.conn.execute(
                         "UPDATE _goodfetch_deliveries SET run_epoch = ? WHERE target = ? AND run_id = ?",
-                        duckdb::params![epoch_i64, &self.target, &run.run_id],
+                        duckdb::params![epoch_i64, config.target, &run.run_id],
                     )?;
-                    let write_q = quote_ident(&schema::write_table(&self.target, self.mode));
+                    let write_q = quote_ident(&schema::write_table(config.target, config.mode));
+                    let affected_keys: Vec<(String, String)> = if config.mode == WriteMode::History
+                    {
+                        let mut key_stmt = self.conn.prepare(&format!(
+                            "SELECT DISTINCT _goodfetch_dataset, _goodfetch_key
+                                 FROM {write_q}
+                                 WHERE _goodfetch_run_id = ?
+                                   AND _goodfetch_run_epoch < ?
+                                   AND _goodfetch_key IS NOT NULL"
+                        ))?;
+                        key_stmt
+                            .query_map(duckdb::params![&run.run_id, epoch_i64], |r| {
+                                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                            })?
+                            .collect::<Result<Vec<_>, _>>()?
+                    } else {
+                        Vec::new()
+                    };
                     self.conn.execute(
                         &format!(
                             "DELETE FROM {write_q} WHERE _goodfetch_run_id = ? AND _goodfetch_run_epoch < ?"
@@ -232,16 +216,10 @@ impl DuckDbSink {
                     )?;
                     self.conn.execute(
                         "DELETE FROM _goodfetch_delivery_log WHERE target = ? AND run_id = ? AND run_epoch < ?",
-                        duckdb::params![&self.target, &run.run_id, epoch_i64],
+                        duckdb::params![config.target, &run.run_id, epoch_i64],
                     )?;
-                    if self.mode == WriteMode::History {
-                        self.conn.execute(
-                            &format!(
-                                "UPDATE {write_q} SET _goodfetch_valid_to = NULL
-                                 WHERE _goodfetch_run_id = ? AND _goodfetch_valid_to IS NOT NULL"
-                            ),
-                            duckdb::params![&run.run_id],
-                        )?;
+                    if config.mode == WriteMode::History {
+                        reopen_duckdb_history_keys(&self.conn, &write_q, &affected_keys)?;
                     }
                 }
                 Ok(None)
@@ -278,38 +256,90 @@ impl DuckDbSink {
     }
 }
 
-fn create_duckdb_table(conn: &Connection, table: &str) -> Result<(), DuckDbError> {
-    let table_q = quote_ident(table);
-    conn.execute_batch(&format!(
-        "CREATE TABLE IF NOT EXISTS {table_q} (
-            _goodfetch_delivery_id VARCHAR PRIMARY KEY,
-            _goodfetch_dataset VARCHAR NOT NULL,
-            _goodfetch_record_number BIGINT NOT NULL,
-            _goodfetch_run_id VARCHAR NOT NULL,
-            _goodfetch_run_epoch BIGINT NOT NULL,
-            _goodfetch_committed_at VARCHAR NOT NULL,
-            _goodfetch_meta VARCHAR,
-            _goodfetch_key VARCHAR,
-            _goodfetch_deleted BOOLEAN NOT NULL DEFAULT FALSE,
-            _goodfetch_valid_from VARCHAR,
-            _goodfetch_valid_to VARCHAR
-        );"
-    ))?;
-    Ok(())
-}
-
-impl Primitives for DuckDbSink {
+impl RowStoreDialect for DuckDbDialect {
     type Error = DuckDbError;
 
-    fn published_records(&self) -> Option<u64> {
-        self.swaps.published(self.mode)
+    fn on_mode_changed(&mut self) {
+        self.tables_ensured = false;
     }
 
-    fn probe(&mut self, run: &RunCopy) -> Result<Probe, Self::Error> {
-        self.load_schema()?;
+    fn ensure_ready(&mut self, config: &RowStoreConfig<'_>) -> Result<(), DuckDbError> {
+        if self.tables_ensured {
+            return Ok(());
+        }
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS _goodfetch_deliveries (
+                target VARCHAR NOT NULL,
+                run_id VARCHAR NOT NULL,
+                run_epoch BIGINT NOT NULL,
+                PRIMARY KEY (target, run_id)
+            );
+            CREATE TABLE IF NOT EXISTS _goodfetch_delivery_log (
+                target VARCHAR NOT NULL,
+                delivery_id VARCHAR NOT NULL,
+                run_id VARCHAR NOT NULL,
+                run_epoch BIGINT NOT NULL,
+                dataset VARCHAR NOT NULL,
+                record_number BIGINT NOT NULL,
+                PRIMARY KEY (target, delivery_id)
+            );
+            CREATE TABLE IF NOT EXISTS _goodfetch_swaps (
+                target VARCHAR NOT NULL,
+                run_id VARCHAR NOT NULL,
+                run_epoch BIGINT NOT NULL,
+                PRIMARY KEY (target, run_id)
+            );",
+        )?;
+        create_duckdb_table(&self.conn, config.target)?;
+        if config.mode == WriteMode::Replace {
+            create_duckdb_table(&self.conn, &schema::staging_table(config.target))?;
+        }
+        self.tables_ensured = true;
+        Ok(())
+    }
+
+    fn load_schema(&mut self, config: &RowStoreConfig<'_>) -> Result<TableSchema, DuckDbError> {
+        let table = schema::write_table(config.target, config.mode);
+        let mut stmt = self.conn.prepare(
+            "SELECT column_name, data_type
+             FROM information_schema.columns
+             WHERE table_name = ?
+             ORDER BY ordinal_position",
+        )?;
+        let rows = stmt.query_map([&table], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut existing = Vec::new();
+        for row in rows {
+            let (name, ty) = row?;
+            if !name.starts_with("_goodfetch_") {
+                existing.push((name, from_duckdb_type(&ty)));
+            }
+        }
+        Ok(TableSchema::from_existing(&existing))
+    }
+
+    fn probe_and_fence(
+        &mut self,
+        config: &RowStoreConfig<'_>,
+        run: &RunCopy,
+    ) -> Result<Probe, DuckDbError> {
+        if run.run_id.is_empty() {
+            // Ad-hoc `sink.probe` / `sink.list` outside any Run stays strictly
+            // read-only with zero writes to `_goodfetch_deliveries`.
+            let _: i64 = self.conn.query_row("SELECT 1", [], |r| r.get(0))?;
+            return Ok(Probe {
+                class: GuaranteeClass::Fenced,
+                delivered: BTreeMap::new(),
+                superseded_by: None,
+            });
+        }
+
         self.conn.execute_batch("BEGIN TRANSACTION")?;
         let res = (|| {
-            let _ = self.check_and_bump_fence(run)?;
+            if let Some(newer) = self.check_and_bump_fence(config, run)? {
+                return Ok::<_, DuckDbError>((BTreeMap::new(), Some(newer)));
+            }
             let epoch_i64 = i64::try_from(run.run_epoch).unwrap_or(i64::MAX);
             let mut stmt = self.conn.prepare(
                 "SELECT dataset, MAX(record_number)
@@ -318,20 +348,28 @@ impl Primitives for DuckDbSink {
                  GROUP BY dataset",
             )?;
             let mut delivered = BTreeMap::new();
-            let rows = stmt
-                .query_map(duckdb::params![&self.target, &run.run_id, epoch_i64], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-                })?;
+            let rows = stmt.query_map(
+                duckdb::params![config.target, &run.run_id, epoch_i64],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )?;
             for row in rows {
                 let (ds, max_num) = row?;
                 if let Ok(num) = u64::try_from(max_num) {
                     delivered.insert(ds, num);
                 }
             }
-            Ok::<_, DuckDbError>(delivered)
+            Ok((delivered, None))
         })();
         match res {
-            Ok(delivered) => {
+            Ok((delivered, Some(newer))) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Ok(Probe {
+                    class: GuaranteeClass::Fenced,
+                    delivered,
+                    superseded_by: Some(newer),
+                })
+            }
+            Ok((delivered, None)) => {
                 self.conn.execute_batch("COMMIT")?;
                 Ok(Probe {
                     class: GuaranteeClass::Fenced,
@@ -346,70 +384,57 @@ impl Primitives for DuckDbSink {
         }
     }
 
-    fn write(&mut self, batch: &Batch) -> Result<Written, Self::Error> {
-        self.load_schema()?;
-        let mut working_schema = self
-            .schema
-            .as_ref()
-            .expect("invariant: schema loaded")
-            .clone();
-        let mut working_applied = self.schema_applied_for.clone();
-        let crate::schema::PreparedBatch {
-            rows: prepared,
-            changes: pending_changes,
-            ..
-        } = working_schema
-            .prepare_batch(
-                &mut working_applied,
-                batch,
-                self.mode != WriteMode::Append,
-                self.contract,
-                self.flatten,
-            )
-            .map_err(DuckDbError::RejectedRecord)?;
-
-        let write_table = schema::write_table(&self.target, self.mode);
-        let target_table = self.target.clone();
-        let mode = self.mode;
+    fn apply_batch(
+        &mut self,
+        config: &RowStoreConfig<'_>,
+        batch: &Batch,
+        schema: &TableSchema,
+        prepared: &PreparedBatch<'_>,
+    ) -> Result<Written, DuckDbError> {
+        let write_table = schema::write_table(config.target, config.mode);
 
         self.conn.execute_batch("BEGIN TRANSACTION")?;
         let outcome = (|| {
-            if let Some(newer) = self.check_and_bump_fence(&batch.run)? {
+            if let Some(newer) = self.check_and_bump_fence(config, &batch.run)? {
                 return Ok(Written::Superseded { run_epoch: newer });
             }
-            self.apply_changes(&write_table, &pending_changes)?;
-            if mode == WriteMode::Replace {
-                self.apply_changes(&target_table, &pending_changes)?;
+            self.apply_changes(&write_table, &prepared.changes)?;
+            if config.mode == WriteMode::Replace {
+                self.apply_changes(config.target, &prepared.changes)?;
             }
             let epoch_i64 = i64::try_from(batch.run.run_epoch).unwrap_or(i64::MAX);
-            let existing_ids = fetch_existing_delivery_ids(&self.conn, &target_table, &prepared)?;
-            let mut seen_in_batch = HashSet::with_capacity(prepared.len());
-            let mut admitted: Vec<(&Delivered, Option<PreparedRow>)> =
-                Vec::with_capacity(prepared.len());
-            for (record, row_opt) in prepared {
+            let existing_ids =
+                fetch_existing_delivery_ids(&self.conn, config.target, &prepared.rows)?;
+            let mut seen_in_batch = HashSet::with_capacity(prepared.rows.len());
+            let mut admitted_records: Vec<&Delivered> = Vec::with_capacity(prepared.rows.len());
+            let mut admitted_ids: HashSet<&str> = HashSet::with_capacity(prepared.rows.len());
+            for (record, _) in &prepared.rows {
                 let id = record.delivery_id.as_str();
                 if existing_ids.contains(id) || !seen_in_batch.insert(id) {
                     continue;
                 }
-                admitted.push((record, row_opt));
+                admitted_records.push(record);
+                admitted_ids.insert(id);
             }
-            if !admitted.is_empty() {
+            if !admitted_records.is_empty() {
                 append_delivery_log(
                     &self.conn,
-                    &target_table,
+                    config.target,
                     &batch.run.run_id,
                     epoch_i64,
                     &batch.dataset,
-                    &admitted,
+                    &admitted_records,
                 )?;
+                let planned =
+                    plan_admitted_rows(config.mode, &prepared.rows, |id| admitted_ids.contains(id));
                 append_duckdb_rows(
                     &self.conn,
                     &write_table,
-                    mode,
+                    config.mode,
                     &batch.run,
                     &batch.dataset,
-                    &working_schema,
-                    &admitted,
+                    schema,
+                    planned,
                 )?;
             }
             Ok::<_, DuckDbError>(Written::Delivered)
@@ -418,10 +443,6 @@ impl Primitives for DuckDbSink {
         match outcome {
             Ok(written) => {
                 self.conn.execute_batch("COMMIT")?;
-                if matches!(written, Written::Delivered) {
-                    self.schema = Some(working_schema);
-                    self.schema_applied_for = working_applied;
-                }
                 Ok(written)
             }
             Err(err) => {
@@ -431,27 +452,35 @@ impl Primitives for DuckDbSink {
         }
     }
 
-    fn finish(&mut self, run: &RunCopy) -> Result<Written, Self::Error> {
-        if self.mode != WriteMode::Replace {
-            return Ok(Written::Delivered);
-        }
-        let target_q = quote_ident(&self.target);
-        let staging = schema::staging_table(&self.target);
+    fn finish_replace(
+        &mut self,
+        config: &RowStoreConfig<'_>,
+        run: &RunCopy,
+    ) -> Result<ReplaceOutcome, DuckDbError> {
+        let target_q = quote_ident(config.target);
+        let staging = schema::staging_table(config.target);
         let staging_q = quote_ident(&staging);
         let epoch_i64 = i64::try_from(run.run_epoch).unwrap_or(i64::MAX);
         self.conn.execute_batch("BEGIN TRANSACTION")?;
         let outcome = (|| {
-            if let Some(newer) = self.check_and_bump_fence(run)? {
-                return Ok((Written::Superseded { run_epoch: newer }, 0));
+            if let Some(newer) = self.check_and_bump_fence(config, run)? {
+                return Ok(ReplaceOutcome::Superseded { run_epoch: newer });
             }
             let prev: Option<i64> = self
                 .conn
                 .prepare("SELECT run_epoch FROM _goodfetch_swaps WHERE target = ? AND run_id = ?")?
-                .query_map(duckdb::params![&self.target, &run.run_id], |r| r.get(0))?
+                .query_map(duckdb::params![config.target, &run.run_id], |r| r.get(0))?
                 .next()
                 .transpose()?;
-            if prev.is_some_and(|p| p >= epoch_i64) {
-                return Ok((Written::Delivered, 0));
+            if let Some(p) = prev {
+                if p > epoch_i64 {
+                    return Ok(ReplaceOutcome::Superseded {
+                        run_epoch: u64::try_from(p).unwrap_or(u64::MAX),
+                    });
+                }
+                if p == epoch_i64 {
+                    return Ok(ReplaceOutcome::Swapped { rows: 0 });
+                }
             }
             let mut stmt = self.conn.prepare(
                 "SELECT column_name, data_type
@@ -494,15 +523,20 @@ impl Primitives for DuckDbSink {
             self.conn.execute(
                 "INSERT INTO _goodfetch_swaps (target, run_id, run_epoch) VALUES (?, ?, ?)
                  ON CONFLICT (target, run_id) DO UPDATE SET run_epoch = excluded.run_epoch",
-                duckdb::params![&self.target, &run.run_id, epoch_i64],
+                duckdb::params![config.target, &run.run_id, epoch_i64],
             )?;
-            Ok::<_, DuckDbError>((Written::Delivered, inserted))
+            Ok::<_, DuckDbError>(ReplaceOutcome::Swapped {
+                rows: u64::try_from(inserted).unwrap_or(u64::MAX),
+            })
         })();
         match outcome {
-            Ok((written, inserted)) => {
+            Ok(ReplaceOutcome::Superseded { run_epoch }) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Ok(ReplaceOutcome::Superseded { run_epoch })
+            }
+            Ok(swapped) => {
                 self.conn.execute_batch("COMMIT")?;
-                self.swaps.committed(inserted);
-                Ok(written)
+                Ok(swapped)
             }
             Err(err) => {
                 let _ = self.conn.execute_batch("ROLLBACK");
@@ -511,28 +545,97 @@ impl Primitives for DuckDbSink {
         }
     }
 
-    fn map_failure(&self, error: Self::Error) -> Failure {
+    fn current_epoch(
+        &mut self,
+        config: &RowStoreConfig<'_>,
+        run_id: &str,
+    ) -> Result<Option<u64>, DuckDbError> {
+        self.current_epoch_readonly(config.target, run_id)
+    }
+
+    fn rejected_record(reason: String) -> DuckDbError {
+        DuckDbError::RejectedRecord(reason)
+    }
+
+    fn map_failure(&self, error: DuckDbError) -> Failure {
         map_duckdb_error(error)
     }
 }
 
+fn create_duckdb_table(conn: &Connection, table: &str) -> Result<(), DuckDbError> {
+    let table_q = quote_ident(table);
+    conn.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS {table_q} (
+            _goodfetch_delivery_id VARCHAR PRIMARY KEY,
+            _goodfetch_dataset VARCHAR NOT NULL,
+            _goodfetch_record_number BIGINT NOT NULL,
+            _goodfetch_run_id VARCHAR NOT NULL,
+            _goodfetch_run_epoch BIGINT NOT NULL,
+            _goodfetch_committed_at VARCHAR NOT NULL,
+            _goodfetch_meta VARCHAR,
+            _goodfetch_key VARCHAR,
+            _goodfetch_deleted BOOLEAN NOT NULL DEFAULT FALSE,
+            _goodfetch_valid_from VARCHAR,
+            _goodfetch_valid_to VARCHAR
+        );"
+    ))?;
+    Ok(())
+}
+
+/// For each `(dataset, key)` whose stale-epoch rows were deleted on takeover,
+/// reopens its single latest remaining version in portable order only when no
+/// open version (`_goodfetch_valid_to IS NULL`) remains.
+fn reopen_duckdb_history_keys(
+    conn: &Connection,
+    write_q: &str,
+    affected_keys: &[(String, String)],
+) -> Result<(), DuckDbError> {
+    if affected_keys.is_empty() {
+        return Ok(());
+    }
+    let mut has_open = conn.prepare(&format!(
+        "SELECT 1 FROM {write_q}
+         WHERE _goodfetch_dataset = ?
+           AND _goodfetch_key = ?
+           AND _goodfetch_valid_to IS NULL
+         LIMIT 1"
+    ))?;
+    let mut latest_closed = conn.prepare(&format!(
+        "SELECT _goodfetch_delivery_id FROM {write_q}
+         WHERE _goodfetch_dataset = ?
+           AND _goodfetch_key = ?
+         ORDER BY _goodfetch_valid_to DESC,
+                  _goodfetch_valid_from DESC,
+                  _goodfetch_record_number DESC,
+                  _goodfetch_delivery_id DESC
+         LIMIT 1"
+    ))?;
+    let mut reopen = conn.prepare(&format!(
+        "UPDATE {write_q}
+         SET _goodfetch_valid_to = NULL
+         WHERE _goodfetch_delivery_id = ?"
+    ))?;
+    for (dataset, key) in affected_keys {
+        let open_exists: Option<i64> = has_open
+            .query_map(duckdb::params![dataset, key], |r| r.get(0))?
+            .next()
+            .transpose()?;
+        if open_exists.is_some() {
+            continue;
+        }
+        let winner: Option<String> = latest_closed
+            .query_map(duckdb::params![dataset, key], |r| r.get(0))?
+            .next()
+            .transpose()?;
+        if let Some(delivery_id) = winner {
+            reopen.execute([delivery_id])?;
+        }
+    }
+    Ok(())
+}
+
 /// Maximum bind parameters per `IN (?, ...)` lookup/delete chunk.
 const SQL_IN_CHUNK_SIZE: usize = 512;
-
-/// Fixed system columns supplied to DuckDB's `Appender` on every data write.
-const DUCKDB_SYSTEM_COLUMNS: [&str; 11] = [
-    "_goodfetch_delivery_id",
-    "_goodfetch_dataset",
-    "_goodfetch_record_number",
-    "_goodfetch_run_id",
-    "_goodfetch_run_epoch",
-    "_goodfetch_committed_at",
-    "_goodfetch_meta",
-    "_goodfetch_key",
-    "_goodfetch_deleted",
-    "_goodfetch_valid_from",
-    "_goodfetch_valid_to",
-];
 
 fn fetch_existing_delivery_ids(
     conn: &Connection,
@@ -566,10 +669,10 @@ fn append_delivery_log(
     run_id: &str,
     epoch_i64: i64,
     dataset: &str,
-    admitted: &[(&Delivered, Option<PreparedRow>)],
+    admitted: &[&Delivered],
 ) -> Result<(), DuckDbError> {
     let mut appender = conn.appender("_goodfetch_delivery_log")?;
-    for (record, _) in admitted {
+    for record in admitted {
         let num_i64 = i64::try_from(record.number).unwrap_or(i64::MAX);
         appender.append_row(duckdb::params![
             target_table,
@@ -582,13 +685,6 @@ fn append_delivery_log(
     }
     appender.flush()?;
     Ok(())
-}
-
-struct PendingDuckRow<'a> {
-    record: &'a Delivered,
-    row: &'a PreparedRow,
-    key_text: Option<String>,
-    valid_to: Option<&'a str>,
 }
 
 #[expect(
@@ -609,16 +705,37 @@ fn to_duck_value(val: &ColumnValue, target_type: Option<ColumnType>) -> DuckValu
 fn delete_existing_keys(
     conn: &Connection,
     table_q: &str,
+    run_id_scope: Option<&str>,
     dataset: &str,
     keys: &[&str],
 ) -> Result<(), DuckDbError> {
     for chunk in keys.chunks(SQL_IN_CHUNK_SIZE) {
         let placeholders = vec!["?"; chunk.len()].join(", ");
-        let sql = format!(
-            "DELETE FROM {table_q} WHERE _goodfetch_dataset = ? AND _goodfetch_key IN ({placeholders})"
-        );
-        let mut params: Vec<DuckValue> = Vec::with_capacity(chunk.len() + 1);
-        params.push(DuckValue::Text(dataset.to_owned()));
+        let (sql, mut params) = if let Some(run_id) = run_id_scope {
+            let mut p: Vec<DuckValue> = Vec::with_capacity(chunk.len() + 2);
+            p.push(DuckValue::Text(run_id.to_owned()));
+            p.push(DuckValue::Text(dataset.to_owned()));
+            (
+                format!(
+                    "DELETE FROM {table_q}
+                     WHERE _goodfetch_run_id = ?
+                       AND _goodfetch_dataset = ?
+                       AND _goodfetch_key IN ({placeholders})"
+                ),
+                p,
+            )
+        } else {
+            let mut p: Vec<DuckValue> = Vec::with_capacity(chunk.len() + 1);
+            p.push(DuckValue::Text(dataset.to_owned()));
+            (
+                format!(
+                    "DELETE FROM {table_q}
+                     WHERE _goodfetch_dataset = ?
+                       AND _goodfetch_key IN ({placeholders})"
+                ),
+                p,
+            )
+        };
         for key in chunk {
             params.push(DuckValue::Text((*key).to_owned()));
         }
@@ -654,94 +771,57 @@ fn fetch_existing_keys(
     Ok(existing)
 }
 
-fn prepare_rows_for_write_mode<'a>(
+fn prepare_duckdb_mode_rows<'a>(
     conn: &Connection,
-    table: &str,
+    table_q: &str,
     mode: WriteMode,
+    run: &RunCopy,
     dataset: &str,
-    mut rows: Vec<PendingDuckRow<'a>>,
-) -> Result<Vec<PendingDuckRow<'a>>, DuckDbError> {
-    let table_q = quote_ident(table);
+    planned: PlannedBatch<'a>,
+) -> Result<Vec<crate::row_store::PlannedRow<'a>>, DuckDbError> {
+    let mut rows = planned.rows;
+    if rows.is_empty() {
+        return Ok(rows);
+    }
+
     match mode {
         WriteMode::Append => {}
         WriteMode::Upsert | WriteMode::Replace => {
-            // Keep only the last occurrence of each conflict key within the
-            // batch (last-write-wins) and delete matching pre-existing rows
-            // in bulk before appending.
-            let mut last_by_key: BTreeMap<String, usize> = BTreeMap::new();
-            for (idx, pending) in rows.iter().enumerate() {
-                if let Some(ref key) = pending.key_text {
-                    last_by_key.insert(key.clone(), idx);
-                }
-            }
-            if !last_by_key.is_empty() {
-                let unique_keys: Vec<&str> = last_by_key.keys().map(String::as_str).collect();
-                delete_existing_keys(conn, &table_q, dataset, &unique_keys)?;
-                let mut filtered = Vec::with_capacity(rows.len());
-                for (idx, pending) in rows.into_iter().enumerate() {
-                    let keep = pending
-                        .key_text
-                        .as_deref()
-                        .is_none_or(|key| last_by_key.get(key).copied() == Some(idx));
-                    if keep {
-                        filtered.push(pending);
-                    }
-                }
-                rows = filtered;
+            let unique_keys: Vec<&str> =
+                rows.iter().filter_map(|r| r.key_text.as_deref()).collect();
+            if !unique_keys.is_empty() {
+                let run_scope = (mode == WriteMode::Replace).then_some(run.run_id.as_str());
+                delete_existing_keys(conn, table_q, run_scope, dataset, &unique_keys)?;
             }
         }
         WriteMode::InsertOnly => {
-            let unique_keys: Vec<&str> = rows
-                .iter()
-                .filter_map(|r| r.key_text.as_deref())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
+            let unique_keys: Vec<&str> =
+                rows.iter().filter_map(|r| r.key_text.as_deref()).collect();
             if !unique_keys.is_empty() {
-                let mut seen = fetch_existing_keys(conn, &table_q, dataset, &unique_keys)?;
-                let mut filtered = Vec::with_capacity(rows.len());
-                for pending in rows {
-                    let keep = match &pending.key_text {
-                        Some(key) => seen.insert(key.clone()),
-                        None => true,
-                    };
-                    if keep {
-                        filtered.push(pending);
-                    }
-                }
-                rows = filtered;
+                let existing = fetch_existing_keys(conn, table_q, dataset, &unique_keys)?;
+                rows.retain(|pending| {
+                    pending
+                        .key_text
+                        .as_deref()
+                        .is_none_or(|key| !existing.contains(key))
+                });
             }
         }
         WriteMode::History => {
-            // Close pre-existing open rows using the first occurrence's
-            // `committed_at`, and chain intra-batch duplicate keys so every
-            // superseded row carries the next version's `committed_at`.
-            let mut first_seen: BTreeMap<String, &str> = BTreeMap::new();
-            let mut prev_idx_by_key: HashMap<String, usize> = HashMap::new();
-            for idx in 0..rows.len() {
-                let Some(key) = rows[idx].key_text.clone() else {
-                    continue;
-                };
-                let committed_at = rows[idx].record.committed_at.as_str();
-                first_seen.entry(key.clone()).or_insert(committed_at);
-                if let Some(prev_idx) = prev_idx_by_key.insert(key, idx) {
-                    rows[prev_idx].valid_to = Some(committed_at);
-                }
-            }
-            if !first_seen.is_empty() {
-                let entries: Vec<(&str, &str)> =
-                    first_seen.iter().map(|(k, v)| (k.as_str(), *v)).collect();
-                for chunk in entries.chunks(SQL_IN_CHUNK_SIZE / 2) {
+            if !planned.history_closes.is_empty() {
+                for chunk in planned.history_closes.chunks(SQL_IN_CHUNK_SIZE / 2) {
                     let values_sql = vec!["(?, ?)"; chunk.len()].join(", ");
                     let sql = format!(
                         "UPDATE {table_q} AS t
                          SET _goodfetch_valid_to = v.valid_to
                          FROM (VALUES {values_sql}) AS v(k, valid_to)
-                         WHERE t._goodfetch_dataset = ? AND t._goodfetch_key = v.k AND t._goodfetch_valid_to IS NULL"
+                         WHERE t._goodfetch_dataset = ?
+                           AND t._goodfetch_key = v.k
+                           AND t._goodfetch_valid_to IS NULL"
                     );
                     let mut params: Vec<DuckValue> = Vec::with_capacity(chunk.len() * 2 + 1);
                     for (key, first_committed_at) in chunk {
-                        params.push(DuckValue::Text((*key).to_owned()));
+                        params.push(DuckValue::Text(key.clone()));
                         params.push(DuckValue::Text((*first_committed_at).to_owned()));
                     }
                     params.push(DuckValue::Text(dataset.to_owned()));
@@ -760,27 +840,10 @@ fn append_duckdb_rows(
     run: &RunCopy,
     dataset: &str,
     schema: &TableSchema,
-    admitted: &[(&Delivered, Option<PreparedRow>)],
+    planned: PlannedBatch<'_>,
 ) -> Result<(), DuckDbError> {
-    let rows: Vec<PendingDuckRow<'_>> = admitted
-        .iter()
-        .filter_map(|(record, row_opt)| {
-            row_opt.as_ref().map(|row| PendingDuckRow {
-                record,
-                row,
-                key_text: record
-                    .key
-                    .as_ref()
-                    .map(|k| serde_json::to_string(k).unwrap_or_default()),
-                valid_to: None,
-            })
-        })
-        .collect();
-    if rows.is_empty() {
-        return Ok(());
-    }
-
-    let rows = prepare_rows_for_write_mode(conn, table, mode, dataset, rows)?;
+    let table_q = quote_ident(table);
+    let rows = prepare_duckdb_mode_rows(conn, &table_q, mode, run, dataset, planned)?;
     if rows.is_empty() {
         return Ok(());
     }
@@ -796,8 +859,8 @@ fn append_duckdb_rows(
         .map(|col| (col, schema.column_type(col)))
         .collect();
     let mut active_cols: Vec<&str> =
-        Vec::with_capacity(DUCKDB_SYSTEM_COLUMNS.len() + data_col_list.len());
-    active_cols.extend_from_slice(&DUCKDB_SYSTEM_COLUMNS);
+        Vec::with_capacity(CANONICAL_SYSTEM_COLUMNS.len() + data_col_list.len());
+    active_cols.extend_from_slice(&CANONICAL_SYSTEM_COLUMNS);
     for (col, _) in &data_col_list {
         active_cols.push(col);
     }

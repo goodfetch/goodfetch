@@ -15,6 +15,8 @@ use tempfile::TempDir;
 
 use crate::run_files::{TARGET, commit_at, run_file, sink, user_columns, user_record_of};
 
+mod row_store_parity;
+
 /// The Sink's name in every test.
 const SINK: &str = "warehouse";
 

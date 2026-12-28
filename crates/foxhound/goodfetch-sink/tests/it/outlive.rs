@@ -59,13 +59,16 @@ fn redeliver_preserves_delivery_id_and_deduplicates() {
     dest.execute_batch(
         "CREATE TABLE records (
              _goodfetch_delivery_id TEXT NOT NULL PRIMARY KEY,
-             _goodfetch_run_id TEXT NOT NULL,
-             _goodfetch_run_epoch INTEGER NOT NULL,
              _goodfetch_dataset TEXT NOT NULL,
              _goodfetch_record_number INTEGER NOT NULL,
+             _goodfetch_run_id TEXT NOT NULL,
+             _goodfetch_run_epoch INTEGER NOT NULL,
              _goodfetch_committed_at TEXT NOT NULL,
              _goodfetch_meta TEXT,
              _goodfetch_key TEXT,
+             _goodfetch_deleted INTEGER NOT NULL DEFAULT 0,
+             _goodfetch_valid_from TEXT,
+             _goodfetch_valid_to TEXT,
              url TEXT CHECK (url NOT LIKE '%/2')
          ) STRICT;",
     )

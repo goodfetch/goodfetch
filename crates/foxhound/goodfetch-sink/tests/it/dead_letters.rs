@@ -175,13 +175,16 @@ fn a_sqlite_constraint_rejecting_one_record_delivers_good_records_and_dead_lette
         conn.execute_batch(&format!(
             "CREATE TABLE \"{TARGET}\" (
                  _goodfetch_delivery_id TEXT NOT NULL PRIMARY KEY,
-                 _goodfetch_run_id TEXT NOT NULL,
-                 _goodfetch_run_epoch INTEGER NOT NULL,
                  _goodfetch_dataset TEXT NOT NULL,
                  _goodfetch_record_number INTEGER NOT NULL,
+                 _goodfetch_run_id TEXT NOT NULL,
+                 _goodfetch_run_epoch INTEGER NOT NULL,
                  _goodfetch_committed_at TEXT NOT NULL,
                  _goodfetch_meta TEXT,
                  _goodfetch_key TEXT,
+                 _goodfetch_deleted INTEGER NOT NULL DEFAULT 0,
+                 _goodfetch_valid_from TEXT,
+                 _goodfetch_valid_to TEXT,
                  sku TEXT,
                  bad INTEGER CHECK (bad IS NULL OR bad = 0)
              ) STRICT;"

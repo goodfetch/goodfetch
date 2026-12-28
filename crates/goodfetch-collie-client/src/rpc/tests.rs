@@ -10,6 +10,9 @@ use goodfetch_protocol::engine::ENGINE_INFO;
 use goodfetch_protocol::error_code::ErrorCode;
 use goodfetch_protocol::page::PAGE_GOTO;
 use goodfetch_protocol::settings::{RunOrigin, SettingsLayer};
+use goodfetch_rpc_client::call_bounds::CallBounds;
+use goodfetch_rpc_client::in_flight::InFlightCap;
+use goodfetch_rpc_client::write_queue::{self, Unwritten};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::sync::oneshot;
@@ -17,10 +20,8 @@ use tokio_util::task::TaskTracker;
 
 use super::admission::Admission;
 use super::{Calls, Command, Deadline, Outgoing, OutgoingParams, start};
-use crate::call_bounds::CallBounds;
 use crate::handler::Streams;
 use crate::transport::Link;
-use crate::write_queue::{self, Unwritten};
 
 #[test]
 fn abandoning_an_uncapped_call_releases_its_waiter_without_a_reply() {
@@ -35,7 +36,7 @@ fn abandoning_an_uncapped_call_releases_its_waiter_without_a_reply() {
             &tokio::runtime::Handle::current(),
             &tracker,
             Streams::new(None, BTreeMap::new()),
-            CallBounds::of(settings.as_object().unwrap()).unwrap(),
+            CallBounds::from_settings_map(settings.as_object().unwrap()).unwrap(),
             None,
         );
 
@@ -124,7 +125,11 @@ fn engine_info_outgoing(
 fn late_timer_expires_unsent_at_dispatch_time_without_writing_or_consuming_cap() {
     goodfetch_test_support::runtime().block_on(async {
         let (writes, mut lines) = write_queue::write_queue();
-        let admission = Admission::new(CallBounds::of(&serde_json::Map::new()).unwrap(), &writes);
+        let admission = Admission::new_with_last_id(
+            CallBounds::from_settings_map(&serde_json::Map::new()).unwrap(),
+            &writes,
+            0,
+        );
         let (commands, mut inbox) = admission.mailbox(Arc::new(OnceLock::new()));
         let mut calls = Calls::new(writes, admission);
         let streams = Streams::new(None, BTreeMap::new());
@@ -212,7 +217,11 @@ fn late_timer_expires_unsent_at_dispatch_time_without_writing_or_consuming_cap()
 fn relinked_expires_late_held_call_with_waited_for_hello_before_clearing_holding() {
     goodfetch_test_support::runtime().block_on(async {
         let (writes1, _lines1) = write_queue::write_queue();
-        let admission = Admission::new(CallBounds::of(&serde_json::Map::new()).unwrap(), &writes1);
+        let admission = Admission::new_with_last_id(
+            CallBounds::from_settings_map(&serde_json::Map::new()).unwrap(),
+            &writes1,
+            0,
+        );
         let (commands, mut inbox) = admission.mailbox(Arc::new(OnceLock::new()));
         let mut calls = Calls::new(writes1, admission);
 
@@ -327,4 +336,17 @@ fn resend_false_suppresses_again_replay_for_idempotent_calls() {
         super::again::Again::of("run.start", start_line, false, false).is_none(),
         "resend=false must suppress reconnect resend on run.start"
     );
+}
+
+#[test]
+fn an_uncapped_link_does_not_accumulate_abandoned_request_ids() {
+    let mut calls = InFlightCap::on_link(None);
+    calls.sent(1);
+    calls.sent(2);
+    calls.sent(3);
+
+    // A late reply can only free a place the link kept for its id.
+    assert!(!calls.answered(1));
+    assert!(!calls.answered(2));
+    assert!(!calls.answered(3));
 }

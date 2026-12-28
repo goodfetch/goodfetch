@@ -464,7 +464,7 @@ fn decline_on_second_viewer_and_check_audit(
 /// a second Notification, and ends with `human_pause_declined` when declined
 /// over the channel; `human_pause.answer` is absent from every agent surface.
 ///
-/// Covers: story:12-33, story:12-34, story:12-35, story:12-36, story:12-141, operation:human_pause.answer
+/// Covers: story:12-33, story:12-34, story:12-35, story:12-36, story:12-141
 #[test]
 fn live_view_channel_answers_human_pause_survives_drop_and_notification_has_no_credential() {
     assert_human_pause_absent_from_mcp();

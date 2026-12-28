@@ -979,7 +979,7 @@ fn identity_import_fails_closed_when_machine_settings_are_corrupt() {
         "setting_invalid",
         "corrupt machine settings must fail closed on identity.import: {reply}"
     );
-    let _ = program.engine.finish();
+    let _ = program.engine.finish_unlogged();
 }
 
 /// Direct person overwrites of an existing Saved identity with wider domains

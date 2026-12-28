@@ -592,12 +592,15 @@ async fn browser_panicked(params: Value, context: CallContext) -> Result<Value, 
 
 /// `test.request_replaced`: starts the Run `run_id` with its browsers
 /// shown in a window, reaches it in a Sessions table of its own backed by
-/// [`CertifiedFakeCdp`], and opens a page of its default Session, keeping
-/// a world in it; then replaces the page's request part under a value
-/// whose lease ended. Answers the page's ID before and after, what a call
-/// on each meets, whether the two name one browser's page, how many
-/// commands the browser read during the replacement, the world kept after
-/// it, and the lease check each handle of the page carries.
+/// [`CertifiedFakeCdp`], and opens a pool page of its default Session, keeping
+/// a world and arming per-request state in it; then releases the page into
+/// live Spare state via [`Sessions::release_pool_page`] and reuses it through
+/// [`Sessions::open_page`] with `PageRole::Pool { reuse_spare: true }` under
+/// the next request's navigation gate and lease check. Answers the page's ID
+/// before and after, what a call on each meets, whether the two name one
+/// browser's page, how many commands the browser read during release and
+/// reuse, the browser-page and per-request state after release and reuse, and
+/// the navigation gate and lease check each handle of the page carries.
 async fn request_replaced(params: Value, context: CallContext) -> Result<Value, CallError> {
     let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
     let opening = Opening {
@@ -610,12 +613,19 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
     let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
         .expect("CertifiedFakeCdp WebSocket starts");
     let launcher = Launcher::cdp_endpoint(fake.url(), None);
+    let gate_calls = Arc::new(crate::sync::Mutex::new(0_usize));
+    let lease_ended = Arc::new(crate::sync::Mutex::new(false));
+    let handler_pages = Arc::new(SpareReusePages {
+        opens: crate::sync::Mutex::new(0),
+        gate_calls: Arc::clone(&gate_calls),
+        lease_ended: Arc::clone(&lease_ended),
+    });
     let sessions = Sessions::new(
         (Vec::new(), launcher),
         Interception::default(),
         Dialogs::default(),
         Approvals::default(),
-        Arc::new(ProgramPages),
+        handler_pages,
     );
     let browser = browser_run(&run, &context);
     sessions.reach(&browser, &context).await?;
@@ -632,19 +642,21 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
     let session = super::session_id(run.identity.id(), position);
     let replaced = async {
         let opened = sessions
-            .new_page(
+            .open_page(
                 &session,
                 &Map::new(),
                 &HeldPlace::default(),
+                super::PageRole::Pool { reuse_spare: true },
                 super::PageOpening::own(None),
                 &context,
             )
             .await?;
         let first = sessions.page(&opened.page_id).await?;
         let first_lease = first.lease().is_some();
-        // A world the engine keeps in the browser's page and a consent
-        // prompt the runner found on its document, still to be judged,
-        // which belong to its browser-page part.
+        // Browser-page state (world, hiding) survives release and reuse,
+        // while per-request state (Consent prompt wall, Challenge gate,
+        // recovery attempts, pending Wall ask, observed document timestamp)
+        // resets on release into Spare state.
         let frame = first.driver.main_frame();
         assert_eq!(
             first
@@ -654,13 +666,48 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
                 .await,
             Ok((7, false))
         );
+        first.owner.consent_walls().attach_runner();
+        first.owner.consent_walls().navigated("loader-first");
         first.owner.consent_walls().detected();
+        let challenge_guard = first
+            .owner
+            .challenge()
+            .enter()
+            .expect("challenge gate should be idle");
+        assert_eq!(first.owner.recovery().record_attempt(3), Some(1));
+        first.owner.put_wall_ask(crate::wall_state::WallAsk {
+            domain: "example.test".to_owned(),
+            kind: goodfetch_protocol::wall::WallKind::Paywall,
+            url: "https://example.test/article".to_owned(),
+        });
+        first
+            .owner
+            .record_navigation_observation(&first.clock, Some("loader-first"));
+        assert!(first.owner.observed_at(&first.clock).is_some());
+
         let before = fake.received().len();
-        let next = sessions
-            .replace_request(&opened.page_id, PageValue::new(Admits, LeaseGone))
-            .await?;
-        let read = fake.received().len() - before;
+        sessions.release_pool_page(
+            &opened.page_id,
+            crate::page_value::ReleaseOptions::default(),
+        );
         let earlier = sessions.page(&opened.page_id).await.err();
+        let challenge_active_after_release = first.owner.challenge().is_active();
+        drop(challenge_guard);
+        let wall_pending_after_release = first.owner.consent_walls().pending();
+        let observed_cleared_on_release = first.owner.observed_at(&first.clock).is_none();
+
+        let next = sessions
+            .open_page(
+                &session,
+                &Map::new(),
+                &HeldPlace::default(),
+                super::PageRole::Pool { reuse_spare: true },
+                super::PageOpening::own(None),
+                &context,
+            )
+            .await?
+            .page_id;
+        let read = fake.received().len() - before;
         let now = sessions.page(&next).await;
         let same_page = now
             .as_ref()
@@ -669,9 +716,44 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
         let kept_wall_pending = now
             .as_ref()
             .is_ok_and(|now| now.owner.consent_walls().pending());
+        let consent_resumed = now.as_ref().is_ok_and(|now| {
+            now.owner
+                .consent_walls()
+                .accepts_navigation_loader("loader-next")
+                && !now
+                    .owner
+                    .consent_walls()
+                    .accepts_navigation_loader("loader-first")
+        });
+        let challenge_active_after_reuse = now
+            .as_ref()
+            .is_ok_and(|now| now.owner.challenge().is_active());
+        let recovery_count_after_reuse = now
+            .as_ref()
+            .map_or(u32::MAX, |now| now.owner.recovery().count());
+        let wall_ask_after_reuse = now
+            .as_ref()
+            .is_ok_and(|now| now.owner.take_wall_ask().is_some());
         let same_hiding = now
             .as_ref()
             .is_ok_and(|now| std::ptr::eq(now.owner.hiding(), first.owner.hiding()));
+        let nav = Navigation {
+            url: "https://example.test/next".to_owned(),
+            method: "GET".to_owned(),
+            kind: crate::page_value::NavigationKind::Document,
+        };
+        let first_value = first.driver.value();
+        let first_handle_gate_admitted = match first_value.gate() {
+            Some(gate) => gate.admit(&nav).await.is_ok(),
+            None => false,
+        };
+        let next_value = now.as_ref().ok().map(|now| now.driver.value());
+        let next_gate_admitted = match next_value.as_ref().and_then(|value| value.gate()) {
+            Some(gate) => gate.admit(&nav).await.is_ok(),
+            None => false,
+        };
+        let gate_calls_count = *gate_calls.lock();
+        *lease_ended.lock() = true;
         let ended = |lease: Option<Arc<dyn LeaseCheck>>| lease.map(|lease| lease.check().is_err());
         Ok::<_, CallError>(json!({
             "first": opened.page_id,
@@ -683,10 +765,20 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
             "commands": read,
             "kept_world": kept_world,
             "kept_wall_pending": kept_wall_pending,
+            "wall_pending_after_release": wall_pending_after_release,
+            "consent_resumed": consent_resumed,
+            "challenge_active_after_release": challenge_active_after_release,
+            "challenge_active_after_reuse": challenge_active_after_reuse,
+            "recovery_count_after_reuse": recovery_count_after_reuse,
+            "wall_ask_after_reuse": wall_ask_after_reuse,
+            "observed_cleared_on_release": observed_cleared_on_release,
             "same_hiding": same_hiding,
             "first_lease": first_lease,
             "first_handle_lease_ended": ended(first.lease()),
             "next_lease_ended": now.ok().and_then(|now| ended(now.lease())),
+            "first_handle_gate_admitted": first_handle_gate_admitted,
+            "next_gate_admitted": next_gate_admitted,
+            "gate_calls": gate_calls_count,
         }))
     }
     .await;
@@ -695,13 +787,59 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
     replaced
 }
 
-/// A navigation gate that admits every request, the next request's in
-/// `test.request_replaced`.
+/// [`HandlerPages`] seam for `test.request_replaced`: gives the first pool
+/// open an empty [`PageValue`], and the Spare reuse open a [`PageValue`]
+/// carrying [`Admits`] and [`ToggleLease`].
+struct SpareReusePages {
+    opens: crate::sync::Mutex<usize>,
+    gate_calls: Arc<crate::sync::Mutex<usize>>,
+    lease_ended: Arc<crate::sync::Mutex<bool>>,
+}
+
+impl crate::page_value::HandlerPages for SpareReusePages {
+    fn value(
+        &self,
+        _run: &RunId,
+        _session: &goodfetch_protocol::page::SessionId,
+        _opening: super::PageOpening<'_>,
+    ) -> PageValue {
+        let mut opens = self.opens.lock();
+        let n = *opens;
+        *opens += 1;
+        if n == 0 {
+            PageValue::empty()
+        } else {
+            PageValue::new(
+                Admits {
+                    calls: Arc::clone(&self.gate_calls),
+                },
+                ToggleLease {
+                    ended: Arc::clone(&self.lease_ended),
+                },
+            )
+        }
+    }
+
+    fn observer(
+        &self,
+        _run: &RunId,
+        _session: &goodfetch_protocol::page::SessionId,
+        _opening: super::PageOpening<'_>,
+    ) -> Option<crate::page_value::Observer> {
+        None
+    }
+}
+
+/// A navigation gate that counts and admits every request, the next request's
+/// in `test.request_replaced`.
 #[derive(Debug)]
-struct Admits;
+struct Admits {
+    calls: Arc<crate::sync::Mutex<usize>>,
+}
 
 impl NavigationGate for Admits {
     fn admit<'a>(&'a self, _navigation: &'a Navigation) -> Admission<'a> {
+        *self.calls.lock() += 1;
         Box::pin(async { Ok(Permit::unlimited()) })
     }
 
@@ -718,15 +856,21 @@ impl NavigationGate for Admits {
     }
 }
 
-/// A lease check whose lease ended, the next request's in
-/// `test.request_replaced`, told from a page a program opened, which has
-/// none.
+/// A toggleable lease check for `test.request_replaced`: holds while the
+/// Spare page is acquired, then transitions to ended so both the earlier and
+/// reused handles prove they share the next request's lease check.
 #[derive(Debug)]
-struct LeaseGone;
+struct ToggleLease {
+    ended: Arc<crate::sync::Mutex<bool>>,
+}
 
-impl LeaseCheck for LeaseGone {
+impl LeaseCheck for ToggleLease {
     fn check(&self) -> Result<(), LeaseEnded> {
-        Err(LeaseEnded::Lost)
+        if *self.ended.lock() {
+            Err(LeaseEnded::Lost)
+        } else {
+            Ok(())
+        }
     }
 
     fn withheld(&self, _ended: LeaseEnded, method: &str) -> CallError {
@@ -1130,12 +1274,13 @@ fn a_panic_in_a_browsers_task_is_its_crash_and_its_run_goes_on() {
     );
 }
 
-/// A Page whose request part is replaced gets a Page ID of its own for its
-/// next request, which names the same browser's page, and a call on its
-/// earlier ID raises `closed` naming that ID; the replacement of a request
-/// that armed no init script and heard no console sends the browser
-/// nothing, and it leaves the browser-page part as it was, its world, its
-/// consent wall and its hiding (ADR 0146's "A released Page", #2277).
+/// A Page released into live Spare state and reused for its next request gets
+/// a fresh Page ID naming the same browser page, raises `closed` on its
+/// earlier ID, sends zero extra CDP commands under live Spare mode, keeps its
+/// browser-page part (worlds and hiding), clears per-request state (Consent
+/// prompt walls, Challenge gate, recovery count, Wall ask, observed document
+/// time), and shares the next request's Lease check and Navigation gate across
+/// handles (ADR 0143, ADR 0146; #2277, #5127).
 #[test]
 fn a_page_whose_request_part_is_replaced_answers_its_new_id_alone() {
     let env = TestEnv::new();
@@ -1156,17 +1301,42 @@ fn a_page_whose_request_part_is_replaced_answers_its_new_id_alone() {
     assert_eq!(result["next_found"], json!(true), "{reply}");
     assert_eq!(result["same_page"], json!(true), "{reply}");
     assert_eq!(result["commands"], json!(0), "{reply}");
-    // Its browser-page part is left as it was: the world the engine kept
-    // in it, the consent prompt still to be judged and its hiding are
-    // still there.
+    // Browser-page state (worlds and hiding) is preserved across Spare reuse.
     assert_eq!(result["kept_world"], json!(7), "{reply}");
-    assert_eq!(result["kept_wall_pending"], json!(true), "{reply}");
     assert_eq!(result["same_hiding"], json!(true), "{reply}");
-    // The next request's lease check is the page's, every handle of it
-    // included (#2277).
+    // Per-request state is cleared on release into Spare state and stays clean
+    // on reuse, while Consent walls resume for subsequent documents.
+    assert_eq!(
+        result["wall_pending_after_release"],
+        json!(false),
+        "{reply}"
+    );
+    assert_eq!(result["kept_wall_pending"], json!(false), "{reply}");
+    assert_eq!(result["consent_resumed"], json!(true), "{reply}");
+    assert_eq!(
+        result["challenge_active_after_release"],
+        json!(false),
+        "{reply}"
+    );
+    assert_eq!(
+        result["challenge_active_after_reuse"],
+        json!(false),
+        "{reply}"
+    );
+    assert_eq!(result["recovery_count_after_reuse"], json!(0), "{reply}");
+    assert_eq!(result["wall_ask_after_reuse"], json!(false), "{reply}");
+    assert_eq!(
+        result["observed_cleared_on_release"],
+        json!(true),
+        "{reply}"
+    );
+    // Both handles share the next request's Lease check and Navigation gate.
     assert_eq!(result["first_lease"], json!(false), "{reply}");
     assert_eq!(result["first_handle_lease_ended"], json!(true), "{reply}");
     assert_eq!(result["next_lease_ended"], json!(true), "{reply}");
+    assert_eq!(result["first_handle_gate_admitted"], json!(true), "{reply}");
+    assert_eq!(result["next_gate_admitted"], json!(true), "{reply}");
+    assert_eq!(result["gate_calls"], json!(2), "{reply}");
 }
 
 /// A setting a program's own code sets at no scope is refused at a

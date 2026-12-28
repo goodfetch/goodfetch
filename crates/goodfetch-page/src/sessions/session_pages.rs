@@ -1046,52 +1046,6 @@ impl Sessions {
         }
     }
 
-    /// Replaces the request part of the open page `page_id` (ADR 0146's "A
-    /// released Page"): the page serves its next request under a Page ID
-    /// of its own, which this answers, and under `value`, that request's
-    /// gate, lease check and Page check, and a call on `page_id` raises
-    /// `closed` from then on. It sends the browser only the removal of the
-    /// earlier request's init scripts. `closed` when the page is not
-    /// `Open`: gone, ending, navigating or paused.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "#2182's release replaces a Page's request part with it"
-        )
-    )]
-    pub(crate) async fn replace_request(
-        &self,
-        page_id: &PageId,
-        value: PageValue,
-    ) -> Result<PageId, CallError> {
-        // Under the table's lock, under which a page's end reads its ID, so
-        // that end finds the page by one ID or the other, never by neither.
-        let mut state = self.state.lock().await;
-        let Some(page) = self.index.page(page_id).filter(|page| page.life.open()) else {
-            return Err(page_closed(page_id));
-        };
-        let Some(session) = self.index.session(&page.session) else {
-            return Err(page_closed(page_id));
-        };
-        let page_check = session.checking(value.page_check())?;
-        let next = next_page_id(&mut state);
-        let owner = page.owner.for_request(&next);
-        let renamed = page.for_next_request(owner.clone(), page_check);
-        if !self.index.renamed(page_id, next.clone(), renamed) {
-            return Err(page_closed(page_id));
-        }
-        self.rename_page_owner(page_id, next.clone(), owner);
-        page.life.renamed(next.clone(), value.lease().cloned());
-        // Every clone of the page's driver, its frames' and workers'
-        // included, serves the next request under its value.
-        session.interception.replace_worker_value(value.clone());
-        page.driver.replace_value(value);
-        drop(state);
-        crate::recovery::flush_and_prune_page_provenance(&page.run, page_id).await;
-        Ok(next)
-    }
-
     /// Whether `page_id` is a Page ID this engine gave, to a page it opened
     /// or to a request one of its pages serves next.
     async fn opened(&self, page_id: &PageId) -> bool {

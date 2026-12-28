@@ -426,8 +426,7 @@ fn observed_at_tracks_unsent_navigations_non_fetch_commits_and_same_loader_idemp
             );
 
             // 8. Request replacement & release reset observed_document.
-            page.request_part()
-                .replace_request(PageId("page-obs-reused".to_owned()));
+            let _ = page.activate_for_request(PageId("page-obs-reused".to_owned()), None);
             let after_replace = page
                 .observed_at(&clock)
                 .expect("reused page syncs current document loader via clock");
@@ -451,4 +450,87 @@ fn observed_at_tracks_unsent_navigations_non_fetch_commits_and_same_loader_idemp
         drop((driver, played));
         tokio::join!(engine, connection);
     });
+}
+
+/// Unified Spare release, reactivation, and close-parts lifecycle on
+/// `PageOwner` (#5127):
+/// - `clear_for_release` resets the Challenge gate alongside recovery, Wall
+///   ask, observed document time, and Consent prompt walls;
+/// - `activate_for_request` replaces request state for the next Page ID,
+///   resumes Consent prompt walls from Spare state, and mints a handle whose
+///   `closed` error names the next Page ID;
+/// - `close_parts` closes Consent prompt walls, events, dialogs, and
+///   interception cleanly.
+#[test]
+fn spare_release_activation_and_close_parts_unify_page_owner_lifecycle() {
+    use goodfetch_protocol::wall::WallKind;
+
+    let first_id = PageId("page-spare-1".to_owned());
+    let next_id = PageId("page-spare-2".to_owned());
+
+    runtime().block_on(with_parts(&first_id, async |parts| {
+        let session = TaskOwner::root(BlockingPolicy::Inline);
+        let page = PageOwner::start(
+            (&session, session.child()),
+            &tracing::Span::none(),
+            (parts, GestureOrder::new().0),
+            page_closed(&first_id),
+            &Metrics::default(),
+        );
+
+        let walls = page.consent_walls().clone();
+        walls.attach_runner();
+        walls.navigated("loader-first");
+        walls.detected();
+        walls.put(crate::consent_walls::Wall {
+            loader: "loader-first".to_owned(),
+            rule: "pay-or-accept",
+        });
+        let challenge_guard = page
+            .challenge()
+            .enter()
+            .expect("challenge gate should be idle before enter");
+        assert!(page.challenge().is_active());
+        assert_eq!(page.recovery().record_attempt(3), Some(1));
+        page.put_wall_ask(crate::wall_state::WallAsk {
+            domain: "example.test".to_owned(),
+            kind: WallKind::Paywall,
+            url: "https://example.test/article".to_owned(),
+        });
+
+        page.clear_for_release();
+        assert!(
+            !page.challenge().is_active(),
+            "clear_for_release must reset active Challenge gate"
+        );
+        drop(challenge_guard);
+        assert_eq!(page.recovery().count(), 0);
+        assert!(page.take_wall_ask().is_none());
+        assert!(!walls.pending());
+        assert!(walls.take().is_none());
+        assert!(!walls.accepts_navigation_loader("loader-first"));
+        assert!(!walls.accepts_navigation_loader("loader-next"));
+
+        let next_owner = page.activate_for_request(next_id.clone(), None);
+        assert!(
+            walls.accepts_navigation_loader("loader-next"),
+            "activate_for_request must resume Consent walls from Spare"
+        );
+        assert!(
+            !walls.accepts_navigation_loader("loader-first"),
+            "released loader must stay fenced after Spare activation"
+        );
+
+        next_owner.close_parts();
+        assert!(!walls.accepts_navigation_loader("loader-next"));
+
+        session.cancel();
+        let gone = next_owner.gone().await;
+        assert_eq!(gone.code(), "closed");
+        assert_eq!(
+            gone.details().and_then(|d| d.get("page_id")),
+            Some(&json!("page-spare-2"))
+        );
+        session.stop().await;
+    }));
 }

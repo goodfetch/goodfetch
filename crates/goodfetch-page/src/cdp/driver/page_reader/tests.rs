@@ -1612,15 +1612,15 @@ impl Subject {
         let next = PageId(format!("{}-request-{}", page_id().0, self.releases));
         let owner = self
             .owners
-            .get(&self.page_id)
+            .take(&self.page_id)
             .expect("invariant: a page is released while it is open");
-        {
-            // The replacement removes the earlier request's scripts on a
+        let next_owner = {
+            // The activation removes the earlier request's scripts on a
             // task of the Run's.
             let _entered = self.runtime.enter();
-            self.owners
-                .renamed(&self.page_id, next.clone(), owner.for_request(&next));
-        }
+            owner.activate_for_request(next.clone(), None)
+        };
+        self.owners.kept(next.clone(), next_owner);
         let earlier = std::mem::replace(&mut self.page_id, next);
         self.scripts_released();
         let Err(refused) = self.owners.events(&earlier) else {

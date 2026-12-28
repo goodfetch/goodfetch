@@ -43,20 +43,14 @@ impl Sessions {
     /// past its memory cap, `engine_panicked` again for one a panic of its
     /// owner's tasks closed and `page_events_lost` again for one whose
     /// reader fell behind; a page whose browser crashed leaves its browser,
-    /// as a released one does. The page is found by the ID of the request it
-    /// serves, read under the table's lock, under which a replacement of its
-    /// request part renames it.
+    /// as a released one does.
     pub(super) async fn page_ended(&self, run: &BrowserRun, life: &PageLife, effect: PageEffect) {
         match effect {
             PageEffect::RendererCrash | PageEffect::BrowserCrash => {
                 if effect == PageEffect::RendererCrash {
                     charge_a_crash(run).await;
                 }
-                let owner = {
-                    let _table = self.state.lock().await;
-                    self.page_owner(&life.page_id())
-                };
-                if let Some(owner) = owner {
+                if let Some(owner) = self.page_owner(&life.page_id()) {
                     owner.consent_walls().close();
                     owner
                         .events()

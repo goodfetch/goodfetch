@@ -2510,7 +2510,7 @@ fn spare_live_release_fences_late_consent_outcome_from_second_ordinary() {
         assert!(h.live.run.navigation_provenance.claim_ordinary(&old_nav).is_some());
 
         // Release page into Spare pool (`SparePageMode::Live` keeps `consent::listen` running).
-        h.walls.new_document();
+        h.owner.clear_for_release();
         let drained = h
             .live
             .run
@@ -2533,8 +2533,7 @@ fn spare_live_release_fences_late_consent_outcome_from_second_ordinary() {
         // Reuse Spare page for a fresh PageId (`page-reused-2`) and send one
         // more stale message from ctx 231 before navigating to `loader-reused-2`.
         let next_page_id = PageId("page-reused-2".to_owned());
-        h.owner.request_part().replace_request(next_page_id.clone());
-        h.walls.resume_from_spare();
+        let _ = h.owner.activate_for_request(next_page_id.clone(), None);
         h.played
             .send(&[stale_outcome, frame_navigated("loader-reused-2", WALL_URL)])
             .await;

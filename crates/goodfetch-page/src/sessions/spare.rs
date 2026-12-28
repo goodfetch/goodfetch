@@ -206,7 +206,9 @@ pub(super) fn park_spare_page(
             page.driver.replace_value(PageValue::empty());
         }
     }
-    page.owner.clear_for_release();
+    // `Sessions::release_pool_page` already ran `page.owner.clear_for_release()`
+    // before draining and pruning navigation Provenance so Consent walls are
+    // fenced once in the right order (ADR 0143, ADR 0146).
     let order = next_spare_order();
     let cancel = CancellationToken::new();
     let (ready_tx, ready_rx) = watch::channel(None);

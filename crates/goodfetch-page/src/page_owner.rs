@@ -276,7 +276,7 @@ impl RequestPart {
     /// earlier request's listeners, dialog handlers and Routes end, its
     /// init scripts are removed, and the failure a route handler left and
     /// its pending navigation go.
-    pub(crate) fn replace_request(&self, next: PageId) {
+    fn replace_request(&self, next: PageId) {
         self.events.replace_request(&self.page_id, next);
         self.dialogs.replace_request();
         self.init_scripts.replace_request();
@@ -358,7 +358,7 @@ impl PageOwner {
 
     /// The handle a call on the Page's next request, `page_id`, holds: one
     /// owner, whose asks raise `closed` naming `page_id` once it has gone.
-    pub(crate) fn for_request(&self, page_id: &PageId) -> Self {
+    fn for_request(&self, page_id: &PageId) -> Self {
         Self {
             closed: Arc::new(page_closed(page_id)),
             ..self.clone()
@@ -371,18 +371,48 @@ impl PageOwner {
     }
 
     /// Clears the in-memory per-request state on release into `Spare`
-    /// (ADR 0143, ADR 0146): consent walls, listeners/waiters/bodies/observer,
-    /// dialog handlers, routes/failures/sample facts, recovery state, and any
-    /// pending wall-ask slot. Init scripts and `Runtime.disable` are handled
-    /// asynchronously on the release task so a browser failure closes the page.
+    /// (ADR 0143, ADR 0146): fences Consent prompt walls once before
+    /// navigation Provenance pruning, clears listeners/waiters/bodies/observer,
+    /// dialog handlers, routes/failures/sample facts, lost-login recovery
+    /// state, the Challenge ladder gate, any pending wall-ask slot, and the
+    /// observed document timestamp. Init scripts and `Runtime.disable` are
+    /// handled asynchronously on the release task so a browser failure closes
+    /// the page.
     pub(crate) fn clear_for_release(&self) {
-        self.consent_walls().new_document();
-        self.events().clear_for_release();
-        self.dialogs().replace_request();
-        self.interception().replace_request();
-        self.recovery().reset();
+        self.parts.browser.walls.new_document();
+        self.parts.request.events.clear_for_release();
+        self.parts.request.dialogs.replace_request();
+        self.parts.request.interception.replace_request();
+        self.parts.request.recovery.reset();
+        self.parts.request.challenge.reset();
         self.parts.request.wall_ask.clear();
         self.parts.request.observed_document.reset();
+    }
+
+    /// Activates a Spare page's owner for its next request `next` (ADR 0143,
+    /// ADR 0146): replaces its per-request state for `next`, resumes Consent
+    /// prompt walls from Spare state, installs `observer` if any, and returns
+    /// the next-request handle whose `closed` error names `next`.
+    pub(crate) fn activate_for_request(
+        &self,
+        next: PageId,
+        observer: Option<crate::page_value::Observer>,
+    ) -> Self {
+        let owner = self.for_request(&next);
+        owner.parts.request.replace_request(next);
+        owner.parts.browser.walls.resume_from_spare();
+        owner.parts.request.events.replace_observer(observer);
+        owner
+    }
+
+    /// Closes this Page's parts in fixed teardown order: Consent prompt
+    /// walls, events, dialog handlers, then Interception state. Shared by
+    /// open-page close and Spare-page eviction (ADR 0143, ADR 0146).
+    pub(crate) fn close_parts(&self) {
+        self.parts.browser.walls.close();
+        self.parts.request.events.close();
+        self.parts.request.dialogs.close();
+        self.parts.request.interception.close();
     }
 
     fn take_navigation_observation_at(
@@ -633,23 +663,6 @@ impl PageOwners {
         self.held().insert(page_id, owner);
     }
 
-    /// The open Page `page_id` serves its next request as `next`, its
-    /// owner's handle for it `owner`: the index names it by `next` alone,
-    /// its request part is replaced ([`RequestPart::replace_request`]),
-    /// its browser-page part left as it is, and a panic of one of its
-    /// tasks names `next`.
-    pub(crate) fn renamed(&self, page_id: &PageId, next: PageId, owner: PageOwner) {
-        let part = owner.request_part().clone();
-        let earlier = {
-            let mut held = self.held();
-            let earlier = held.remove(page_id);
-            held.insert(next.clone(), owner);
-            earlier
-        };
-        drop(earlier);
-        part.replace_request(next);
-    }
-
     /// The owner of the open Page `page_id`.
     pub(crate) fn get(&self, page_id: &PageId) -> Option<PageOwner> {
         self.held().get(page_id).cloned()
@@ -705,19 +718,15 @@ impl PageOwners {
         self.held().get(page_id)?.events().arming()
     }
 
-    /// Takes the Pages `pages` out, as each ends: each one's Consent walls
-    /// clear, then its events close (their calls answering), then its dialogs,
-    /// then its side of the interception.
+    /// Takes the Pages `pages` out, as each ends, closing each one's parts
+    /// through [`PageOwner::close_parts`].
     pub(crate) fn close(&self, pages: &[PageId]) {
         let ended: Vec<PageOwner> = {
             let mut held = self.held();
             pages.iter().filter_map(|page| held.remove(page)).collect()
         };
         for owner in &ended {
-            owner.consent_walls().close();
-            owner.events().close();
-            owner.dialogs().close();
-            owner.interception().close();
+            owner.close_parts();
         }
     }
 }

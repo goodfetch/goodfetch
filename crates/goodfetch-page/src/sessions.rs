@@ -2157,11 +2157,6 @@ impl Sessions {
         self.page_owners.close(pages);
     }
 
-    /// Renames `page_id` to `next` in the open-page index under `owner`.
-    pub(super) fn rename_page_owner(&self, page_id: &PageId, next: PageId, owner: PageOwner) {
-        self.page_owners.renamed(page_id, next, owner);
-    }
-
     /// The request a Session's browser sends for a document, read from
     /// the build it would launch, pinned or installed, for `run`.
     pub(crate) async fn document_request(
@@ -5041,11 +5036,12 @@ impl Sessions {
         }
         // Remove the released Page ID from the open-page tables synchronously
         // so any subsequent call on the old Page ID immediately raises `closed`.
-        // Fence `consent::listen` via `new_document()` BEFORE draining/pruning
+        // Reset per-request PageOwner state (including fencing Consent prompt
+        // walls once via `new_document()`) BEFORE draining/pruning Provenance
         // so an idle `SparePageMode::Live` document cannot race a late outcome.
         let _ = self.index.remove_page(page_id);
         let _ = self.page_owners.take(page_id);
-        page.owner.consent_walls().new_document();
+        page.owner.clear_for_release();
         let pruned = open.run.navigation_provenance.drain_and_prune_page(page_id);
         spare::park_spare_page(&open, &page, page_id, options, pruned);
     }
@@ -5068,13 +5064,13 @@ impl Sessions {
         else {
             return Ok(None);
         };
-        let owner = spare.page.owner.for_request(&next);
+        let owner = spare
+            .page
+            .owner
+            .activate_for_request(next.clone(), observer);
         let renamed = spare
             .page
             .for_next_request(owner.clone(), Arc::clone(&page_check));
-        owner.request_part().replace_request(next.clone());
-        owner.consent_walls().resume_from_spare();
-        owner.events().replace_observer(observer);
         spare
             .page
             .life

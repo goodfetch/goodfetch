@@ -80,6 +80,7 @@ impl Primitives for RecordingSink {
         Ok(Probe {
             class: GuaranteeClass::Keyed,
             delivered,
+            superseded_by: None,
         })
     }
 
@@ -408,6 +409,7 @@ impl Primitives for DedupWindowSink {
         Ok(Probe {
             class: GuaranteeClass::Keyed,
             delivered: BTreeMap::new(),
+            superseded_by: None,
         })
     }
 
@@ -659,6 +661,7 @@ impl Primitives for ProbeCountingSink {
         Ok(Probe {
             class: GuaranteeClass::Keyed,
             delivered: BTreeMap::new(),
+            superseded_by: None,
         })
     }
 

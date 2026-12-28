@@ -579,6 +579,9 @@ impl<S: Primitives> Driver<S> {
         if self.delivered.is_none() {
             match self.sink.probe(&self.run) {
                 Ok(probe) => {
+                    if let Some(run_epoch) = probe.superseded_by {
+                        return Err(Status::Superseded { run_epoch });
+                    }
                     self.class = Some(probe.class);
                     self.delivered = Some(probe.delivered);
                 }
@@ -608,9 +611,15 @@ impl<S: Primitives> Driver<S> {
     ///
     /// The run file's, when its Records cannot be read.
     pub fn backfill(&mut self, run_file: &Connection) -> rusqlite::Result<Status> {
-        if self.class.is_none() {
+        if self.class.is_none() || self.delivered.is_none() {
             match self.sink.probe(&self.run) {
-                Ok(probe) => self.class = Some(probe.class),
+                Ok(probe) => {
+                    if let Some(run_epoch) = probe.superseded_by {
+                        self.delivered = None;
+                        return Ok(Status::Superseded { run_epoch });
+                    }
+                    self.class = Some(probe.class);
+                }
                 Err(error) => return Ok(self.failed(error)),
             }
         }

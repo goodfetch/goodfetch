@@ -138,7 +138,7 @@ how = "holds no value: `open_regular_nofollow` opens binaries read-only (`O_NOFO
 
 [[writer]]
 path = "crates/foxhound/goodfetch-sink/src/sqlite.rs"
-how = "masked: the SQLite Sink's target and staging tables hold the Records the run file holds, masked as `Scope::Kept` when the crawl committed them (`goodfetch-dataset`'s `records.rs`, #972), with their Run's ID, run epoch, Dataset, number and commit time; its delivery log `_goodfetch_deliveries` and `_goodfetch_swaps` hold only target and Dataset names, a Run's ID, its run epoch and a number"
+how = "masked: the SQLite Sink's target and staging tables hold the Records the run file holds, masked as `Scope::Kept` when the crawl committed them (`goodfetch-dataset`'s `records.rs`, #972), with their Run's ID, run epoch, Dataset, number and commit time; `_goodfetch_deliveries`, `_goodfetch_delivery_log` and `_goodfetch_swaps` hold only target and Dataset names, a Run's ID, its run epoch, delivery ID and record number"
 
 [[writer]]
 path = "crates/foxhound/sinks/goodfetch-plugin-sink-mongodb/src/main.rs"

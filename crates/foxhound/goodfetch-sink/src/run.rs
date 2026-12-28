@@ -47,7 +47,7 @@ use goodfetch_protocol::settings::{
 use rusqlite::Connection;
 use tokio::sync::{OnceCell, watch};
 
-use crate::contract::{Failure, FailureKind, GuaranteeClass, RunCopy};
+use crate::contract::{Failure, FailureKind, GuaranteeClass, ProbeOutcome, RunCopy};
 use crate::dead_letters;
 use crate::driver::{Driver, RetryOutcome};
 use crate::guarantee;
@@ -373,7 +373,16 @@ impl Delivery {
             return Ok(());
         }
         let probed = match sink.probe().await {
-            Ok(class) => Ok(class),
+            Ok(ProbeOutcome::Ready(class)) => Ok(class),
+            Ok(ProbeOutcome::Superseded { run_epoch }) => {
+                tracing::info!(
+                    sink = %sink.name,
+                    run_epoch,
+                    "a later copy of the Run delivers to this Sink: this copy stops"
+                );
+                sink.stop();
+                return Ok(());
+            }
             Err(ProbeError::Refused(error)) => return Err(error),
             Err(ProbeError::Failed { cause, is_auth }) => Err((cause, is_auth)),
         };
@@ -622,9 +631,10 @@ impl Sink {
         }
     }
 
-    /// Probes its destination, opening it first: the class it proves, or
-    /// why it proved none (preserving `FailureKind::Auth` and policy refusals).
-    async fn probe(&self) -> Result<GuaranteeClass, ProbeError> {
+    /// Probes its destination, opening it first: the class it proves,
+    /// whether a newer copy already holds the fence, or why it proved none
+    /// (preserving `FailureKind::Auth` and policy refusals).
+    async fn probe(&self) -> Result<ProbeOutcome, ProbeError> {
         // Opening can suspend while resolving Secrets. Recheck before
         // resuming it and on the blocking thread before the actual probe.
         let activation = &self.notifier.activation;
@@ -656,7 +666,7 @@ impl Sink {
 
     /// Checks destination reachability without wiping healthy unflushed
     /// buffers, for periodic Continuous-crawl reprobes (ADR 0139).
-    async fn reprobe_destination(&self) -> Result<GuaranteeClass, String> {
+    async fn reprobe_destination(&self) -> Result<ProbeOutcome, String> {
         self.notifier
             .activation
             .ensure_live()
@@ -678,7 +688,8 @@ impl Sink {
     }
 
     /// Periodically reprobes the destination during a Continuous crawl
-    /// (`sink.reprobe_interval`, ADR 0139). A failing reprobe or a class below
+    /// (`sink.reprobe_interval`, ADR 0139). A superseded Sink stops silently
+    /// without recording a failure; a failing reprobe or a class below
     /// `crawl.min_sink_guarantee` follows `crawl.on_sink_failure`, marks the
     /// Sink `failed`, and stops its delivery; returns `true` when healthy.
     async fn reprobe(&self) -> bool {
@@ -695,6 +706,19 @@ impl Sink {
                 self.stop();
                 return false;
             }
+            let probed = match probed {
+                Ok(ProbeOutcome::Ready(class)) => Ok(class),
+                Ok(ProbeOutcome::Superseded { run_epoch }) => {
+                    tracing::info!(
+                        sink = %self.name,
+                        run_epoch,
+                        "a later copy of the Run delivers to this Sink: this copy stops"
+                    );
+                    self.stop();
+                    return false;
+                }
+                Err(cause) => Err(cause),
+            };
             let required = guarantee::require(self.minimum, &self.name, probed.clone());
             if required.is_ok() && probed.is_ok() {
                 return true;

@@ -64,6 +64,21 @@ fn a_schema_freeze_refusal_maps_to_rejected_records() {
 }
 
 #[test]
+fn a_concurrent_schema_drift_maps_to_transient() {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test opens SQLite directly to seed or inspect fixture database"
+    )]
+    let sink = SqliteSink::new(rusqlite::Connection::open_in_memory().unwrap(), "records");
+
+    assert_eq!(
+        sink.map_failure(super::SqliteError::SchemaDrift("price".to_owned()))
+            .kind(),
+        FailureKind::Transient
+    );
+}
+
+#[test]
 fn a_failed_write_leaves_the_declared_schema_and_discard_counts_for_the_retry() {
     use crate::{Batch, Delivered, RunCopy, Written};
     use goodfetch_protocol::foxhound::sink::{SchemaContract, SinkSchema};

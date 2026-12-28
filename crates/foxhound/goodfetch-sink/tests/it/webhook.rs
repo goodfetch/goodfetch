@@ -4836,3 +4836,209 @@ fn past_run_dead_letter_mid_batch_fence_stops_outbound_retries_on_discard_replac
         }
     });
 }
+
+const PROBE_SUPERSEDED_START: Operation = Operation {
+    name: "test.probe_superseded_start",
+    params: schema_of::<Value>,
+    result: schema_of::<Value>,
+    ..SINK_PROBE
+};
+
+/// Run startup `probe_and_record` stops a superseded Sink silently without
+/// recording `SinkStatus::Failed`, failing `crawl.min_sink_guarantee`,
+/// triggering `crawl.on_sink_failure: stop`, or emitting any failure
+/// Notification (ADR 0026; #5162).
+#[test]
+fn run_startup_probe_supersession_stops_sink_silently() {
+    let env = TestEnv::new();
+    env.user_configuration(
+        r#"
+crawl.min_sink_guarantee = "fenced"
+crawl.on_sink_failure = "stop"
+
+[settings.sinks.superseded]
+datasets = ["default"]
+
+[settings.notifications.channels.ops]
+type = "webhook"
+url = "env:OPS"
+events = ["sink_failed", "sink_auth_expired"]
+webhook.secret = "env:SIGNING_KEY"
+"#,
+    );
+    let rt = goodfetch_runtime::multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let ops = Receiver::start(vec![]).await;
+        let clock = Clock::system();
+        let composition = Composition::default()
+            .with(goodfetch_engine::contribution())
+            .with(goodfetch_notification::contribution())
+            .with(goodfetch_sink::contribution())
+            .with(
+                Contribution::new("sink-superseded-probe")
+                    .with_run_state_tables(goodfetch_dataset::TABLES)
+                    .with_handler(Handler::new(
+                        &PROBE_SUPERSEDED_START,
+                        |_params: Value, context: CallContext| async move {
+                            let id = RunId::parse("superseded-run").unwrap();
+                            let run = context.runs().live(id).await.unwrap();
+                            let snapshot = context.engine().settings().snapshot().await;
+                            let settings = snapshot.resolved().unwrap();
+                            let host = goodfetch_sink::DeliveryHost {
+                                notification_turns: context.engine().notification_turns(),
+                                daemon: None,
+                                http_listener_origin: None,
+                                home_root: None,
+                            };
+                            let delivery = Sinks::new().deliver(
+                                &run,
+                                settings,
+                                context.runs(),
+                                host,
+                                None,
+                                &BTreeSet::new(),
+                            );
+                            delivery.start().await?;
+                            let failure_reason = delivery.failure_reason();
+                            delivery.finish(true).await;
+                            let reports = run
+                                .state
+                                .read(goodfetch_sink::report::reports)
+                                .await
+                                .unwrap();
+                            let notification_rows: i64 = run
+                                .state
+                                .read(|conn| {
+                                    conn.query_row(
+                                        "SELECT COUNT(*) FROM sink_notifications",
+                                        [],
+                                        |row| row.get(0),
+                                    )
+                                })
+                                .await
+                                .unwrap();
+                            run.end.end(Ending::Finished(Vec::new())).await;
+                            Ok(json!({
+                                "failure_reason": failure_reason,
+                                "report_count": reports.len(),
+                                "notification_rows": notification_rows,
+                            }))
+                        },
+                    )),
+            );
+        let identity = Identity {
+            product: Product::Foxhound,
+            product_version: ProductVersion::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+            channel: goodfetch_engine::Channel::CratesIo,
+        };
+        let engine = Engine::new(identity, &composition).unwrap();
+        let deps = Dependencies {
+            home: Home::new(env.home().to_path_buf()),
+            environment: [
+                ("OPS".into(), ops.url().as_str().into()),
+                ("SIGNING_KEY".into(), TEST_SIGNING_SECRET.into()),
+            ]
+            .into(),
+            clock,
+            entropy: goodfetch_engine::entropy::Entropy::seeded(env.seed()),
+            blocking: BlockingPolicy::Threads,
+            run_state_location: goodfetch_engine::home::RunStateLocation::default(),
+            run_state: goodfetch_engine::run_state::RunStateOptions::default(),
+            politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
+            keychain: goodfetch_engine::secrets::Keychain::absent(),
+        };
+        let (network, dialer) = transport::in_memory();
+        let seen_methods: Arc<Mutex<Vec<String>>> = Arc::default();
+        let methods_for_client = Arc::clone(&seen_methods);
+        let server = engine.run_attached(transport::Network::InMemory(network), deps);
+        let client = async move {
+            let connection = dialer.connect().await.unwrap();
+            let (read, mut write) = connection.split();
+            let mut lines = BufReader::new(read).lines();
+
+            let hello = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "hello",
+                "params": {
+                    "protocol_version": "0.1",
+                    "surface": "rust",
+                    "needs": "foxhound",
+                    "product_version": env!("CARGO_PKG_VERSION"),
+                    "handlers": { "sink": ["superseded"] }
+                }
+            });
+            write
+                .write_all(format!("{hello}\n").as_bytes())
+                .await
+                .unwrap();
+            let _ = sink_reply(&mut lines, 1).await;
+
+            let start = json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "run.start",
+                "params": { "run_id": "superseded-run" }
+            });
+            write
+                .write_all(format!("{start}\n").as_bytes())
+                .await
+                .unwrap();
+            let _ = sink_reply(&mut lines, 2).await;
+
+            let call = json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": PROBE_SUPERSEDED_START.name,
+                "params": {}
+            });
+            write
+                .write_all(format!("{call}\n").as_bytes())
+                .await
+                .unwrap();
+
+            loop {
+                let raw = lines.next_line().await.unwrap().unwrap();
+                let msg: Value = serde_json::from_str(&raw).unwrap();
+                if let Some(method) = msg.get("method").and_then(Value::as_str) {
+                    methods_for_client.lock().unwrap().push(method.to_owned());
+                    let reply = match method {
+                        "sink.probe" => json!({
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": {
+                                "guarantee_class": "fenced",
+                                "delivered": {},
+                                "superseded_run_epoch": 2
+                            }
+                        }),
+                        other => panic!("superseded Sink must not receive `{other}`"),
+                    };
+                    write
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .unwrap();
+                } else if msg["id"] == 3 {
+                    assert!(msg.get("result").is_some(), "{msg}");
+                    return msg["result"].clone();
+                }
+            }
+        };
+        let (server_res, outcome) = tokio::join!(server, client);
+        server_res.unwrap();
+        assert_eq!(
+            outcome,
+            json!({
+                "failure_reason": Value::Null,
+                "report_count": 0,
+                "notification_rows": 0,
+            })
+        );
+        assert!(ops.deliveries().is_empty());
+        assert_eq!(*seen_methods.lock().unwrap(), vec!["sink.probe"]);
+    });
+}

@@ -234,6 +234,7 @@ impl PluginSink {
         Ok(Probe {
             class: result.guarantee_class,
             delivered: result.delivered,
+            superseded_by: result.superseded_run_epoch,
         })
     }
 

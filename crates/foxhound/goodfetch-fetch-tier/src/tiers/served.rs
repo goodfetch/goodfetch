@@ -75,6 +75,11 @@ pub(in crate::tiers) struct Served {
     /// How the browser tier opens Collie's pages, which the page crate
     /// hands over once the engine is composed.
     browser: OnceLock<Arc<dyn BrowserPages>>,
+    /// Set when an in-memory scripted [`BrowserPages`] adapter was registered
+    /// explicitly via [`super::FetchTiers::open_scripted_browser`], distinct
+    /// from `goodfetch-page`'s real browser adapter registered during engine
+    /// composition when an in-memory [`Transport`] override is also active.
+    scripted_browser: OnceLock<()>,
     /// The light-browser tier's Lightpanda build, prepared at its first
     /// run (ADR 0020), and one running `lightpanda serve` per Session (issue
     /// 1653).
@@ -439,6 +444,16 @@ impl Served {
     pub(super) fn set_browser(&self, pages: Arc<dyn BrowserPages>) {
         // A second composition of the same value keeps the first's pages.
         let _ = self.browser.set(pages);
+    }
+
+    pub(super) fn set_scripted_browser(&self, pages: Arc<dyn BrowserPages>) {
+        if self.browser.set(pages).is_ok() {
+            let _ = self.scripted_browser.set(());
+        }
+    }
+
+    pub(super) fn has_scripted_browser(&self) -> bool {
+        self.scripted_browser.get().is_some()
     }
 
     pub(super) async fn open_light_session(

@@ -950,7 +950,7 @@ fn a_crawl_with_hooks_resumes_from_a_checkpoint_on_a_second_engine_through_start
 fn a_light_browser_before_navigation_code_hook_receives_the_opened_page_id() {
     use std::sync::Arc;
 
-    use goodfetch_page::page_value::{BrowserPages, HandlerPages as _};
+    use goodfetch_page::page_value::BrowserPages;
 
     use super::scripted_browser::{ScriptedBrowserPages, ScriptedPageResponse};
 
@@ -974,7 +974,7 @@ fn a_light_browser_before_navigation_code_hook_receives_the_opened_page_id() {
         )
     }));
     let tiers = super::tiers();
-    tiers.opened(Arc::clone(&scripted) as Arc<dyn BrowserPages>);
+    tiers.open_scripted_browser(Arc::clone(&scripted) as Arc<dyn BrowserPages>);
     let engine = super::engine_with(tiers.clone());
 
     let (hooked, handled_page_id, report) = super::crawl_on(
@@ -1063,7 +1063,7 @@ fn a_light_browser_before_navigation_code_hook_receives_the_opened_page_id() {
         ScriptedPageResponse::html(url, 200, "<html></html>")
     }));
     let tiers_fail = super::tiers();
-    tiers_fail.opened(Arc::clone(&scripted_fail) as Arc<dyn BrowserPages>);
+    tiers_fail.open_scripted_browser(Arc::clone(&scripted_fail) as Arc<dyn BrowserPages>);
     let engine_fail = super::engine_with(tiers_fail.clone());
 
     let fail_report = super::crawl_on(

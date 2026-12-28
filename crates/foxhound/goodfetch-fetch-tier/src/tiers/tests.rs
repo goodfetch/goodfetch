@@ -5599,7 +5599,7 @@ fn open_light_over_scripted_browser_pages_forwards_before_navigate_serves_signat
 {
     use std::sync::atomic::Ordering;
 
-    use goodfetch_page::page_value::{HandlerPages as _, PooledSession};
+    use goodfetch_page::page_value::PooledSession;
     use goodfetch_protocol::browser_cache::PinnedBy;
     use goodfetch_protocol::catalog::Product;
     use goodfetch_protocol::connection::ProductVersion;
@@ -5625,7 +5625,9 @@ fn open_light_over_scripted_browser_pages_forwards_before_navigate_serves_signat
 
         let html = "<!doctype html><html><body><main><h1>Light</h1></main></body></html>";
         let scripted = Arc::new(ScriptedLightPages::new(html));
-        tiers.opened(Arc::clone(&scripted) as Arc<dyn goodfetch_page::page_value::BrowserPages>);
+        tiers.open_scripted_browser(
+            Arc::clone(&scripted) as Arc<dyn goodfetch_page::page_value::BrowserPages>
+        );
         assert!(tiers.has_browser());
         assert!(tiers.light_uses_browser());
 

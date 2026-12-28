@@ -1,20 +1,22 @@
-//! Document-tier attempt execution (`http`, `browser_fetch`,
-//! `discovered_api`, and transport-only in-memory `light_browser`).
+//! [`DocumentTier`] adapter for [`super::PageTier`]: drives `http`,
+//! `browser_fetch`, `discovered_api`, and transport-only in-memory
+//! `light_browser` (when no `BrowserPages` adapter is registered) through
+//! [`super::run_tier`] and [`super::finish_opened_page`].
 
 use std::sync::Arc;
 
 use goodfetch_engine::CallError;
 use goodfetch_fetch_tier::{
     Chosen, FetchTiers, HandOver, HttpTier, Judged, PAGE_CHECK_CALL, PageFacts, RemovedFields,
-    Request, Requester, Stop, TierChoice, Unfollowed, tier_provenance,
+    ReplayPlan, Request, Requester, Stop, TierChoice, Unfollowed, tier_provenance,
 };
 use goodfetch_frontier::revisit::RevisitHeaders;
 use goodfetch_protocol::foxhound::block::BlockCause;
 use goodfetch_protocol::foxhound::crawl::ATTEMPT_ENDED;
 use goodfetch_protocol::foxhound::fetch::FetchTier;
-use goodfetch_protocol::foxhound::progress::InFlightPhase;
-use goodfetch_protocol::foxhound::provenance::TierProvenance;
-use goodfetch_protocol::page::{LOGGED_OUT, PageId};
+use goodfetch_protocol::foxhound::hook::CrawlHookStage;
+use goodfetch_protocol::foxhound::provenance::{ResponseOrigin, TierProvenance};
+use goodfetch_protocol::page::{LOGGED_OUT, PageId, PageResponse};
 use goodfetch_session_pool::escalation::Action;
 
 use super::super::super::document_answer::Document;
@@ -22,33 +24,351 @@ use super::super::hook_call::{self, BeforeRequestChanges};
 use super::super::site_preferences;
 use super::super::{Answer, BLOCKED, PAGE_CHECK_FAILED, PageRead, RevisitMeta, Tiering, Unserved};
 use super::super::{failed, fetch_failed, run_page_check};
+use super::navigated::{LightRunArgs, on_light};
 use super::{
-    AttemptCtx, Found, HttpFetch, RecordTierArgs, RunSession, Served, TierOutcome, TierStep,
-    address_check, after_fetch, before_fetch, escalated_call, escalated_unhandled, judged_with,
-    light_browser_unsent_auto, on_light, record_block, record_tier,
+    AttemptCtx, Found, HttpFetch, PageTier, RecordTierArgs, RunSession, Served, TierOutcome,
+    TierStep, address_check, after_fetch, before_fetch, escalated_call, escalated_unhandled,
+    judged_with, light_browser_unsent_auto, record_block, record_tier, run_tier,
 };
 use crate::run_state::Asking;
 
-struct EndedUnhandledArgs<'a> {
+/// Concrete internal [`PageTier`] adapter for document-tier fetches (`http`,
+/// `browser_fetch`, `discovered_api`, and transport-only in-memory
+/// `light_browser`).
+pub(super) struct DocumentTier<'a> {
     tiering: &'a Tiering,
-    page_id: &'a PageId,
-    facts: &'a PageFacts,
+    http: &'a HttpTier,
+    choice: &'a TierChoice,
+    plan: Option<&'a ReplayPlan>,
+    no_wall_test: bool,
+    how: Chosen,
+}
+
+/// An open document-tier page held between [`PageTier::open`] and
+/// [`PageTier::close_unhandled`] / [`PageTier::close_after_handle`].
+pub(super) struct OpenedDocument<'t> {
+    served: Served<'t>,
+    facts: PageFacts,
+    sent_on: FetchTier,
+    calls_sent_on: Option<FetchTier>,
+    navigates: bool,
+    lesson: Option<goodfetch_frontier::Lesson>,
+}
+
+impl<'a> PageTier for DocumentTier<'a> {
+    type Page = OpenedDocument<'a>;
+
+    fn pre_open_stages(&self) -> &'static [CrawlHookStage] {
+        // Lightpanda navigates to the request's URL; the other document tiers
+        // fetch it (ADR 0104).
+        before_fetch(self.choice.tier == FetchTier::LightBrowser)
+    }
+
+    fn before_tier(&self) -> &FetchTier {
+        &self.choice.tier
+    }
+
+    fn how(&self) -> Chosen {
+        self.how
+    }
+
+    fn revisit_tier(&self) -> FetchTier {
+        self.choice.tier.clone()
+    }
+
+    fn handle_tier(&self) -> FetchTier {
+        self.choice.tier.clone()
+    }
+
+    fn pre_open_check(
+        &self,
+        ctx: &AttemptCtx<'_>,
+        _session: RunSession<'_>,
+        before_request: Option<&BeforeRequestChanges>,
+        outcome: &mut TierOutcome,
+    ) -> impl Future<Output = Option<TierStep>> {
+        if self.choice.tier == FetchTier::LightBrowser && self.choice.forced.is_none() {
+            let (effective, _, effective_hand_over) =
+                ctx.effective_request(ctx.hand_over, before_request);
+            return std::future::ready(light_browser_unsent_auto(
+                &effective,
+                &effective_hand_over,
+                self.how,
+                outcome,
+            ));
+        }
+        std::future::ready(None)
+    }
+
+    async fn open(
+        &self,
+        ctx: &AttemptCtx<'_>,
+        session: RunSession<'_>,
+        before_request: Option<&BeforeRequestChanges>,
+    ) -> Result<Self::Page, Unserved> {
+        let client = session.client(ctx, &self.tiering.tiers, self.http);
+        let sent_on = client.sent_on(self.choice.tier.clone());
+        let calls_sent_on = self.plan.map(|_| client.sent_on(FetchTier::Http));
+        let (served, facts) = document(
+            ctx,
+            session,
+            self.tiering,
+            &client,
+            self.choice,
+            ctx.hand_over,
+            before_request,
+        )
+        .await?;
+        Ok(OpenedDocument {
+            served,
+            facts,
+            sent_on,
+            calls_sent_on,
+            navigates: self.choice.tier == FetchTier::LightBrowser,
+            lesson: None,
+        })
+    }
+
+    fn pre_hook_check(
+        &self,
+        _ctx: &AttemptCtx<'_>,
+        page: Self::Page,
+    ) -> impl Future<Output = Result<Self::Page, Answer>> {
+        std::future::ready(Ok(page))
+    }
+
+    async fn apply_after_hooks(
+        &self,
+        ctx: &AttemptCtx<'_>,
+        session: RunSession<'_>,
+        mut page: Self::Page,
+        before_request: Option<&BeforeRequestChanges>,
+        outcome: &mut TierOutcome,
+    ) -> Result<Self::Page, Answer> {
+        outcome.document = page.facts.response.clone().map(|response| {
+            Box::new(Document {
+                response,
+                forwarded: page.facts.forwarded,
+            })
+        });
+        outcome.response_origin.clone_from(&page.facts.origin);
+        outcome.discovered_feeds = page
+            .facts
+            .discovered_feeds
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        // Its after-response Hooks see the response before anything judges
+        // it; an attempt they end closes its page as `page.served` drops.
+        let page_id = page.served.page_id().clone();
+        let after = after_fetch(page.facts.response.is_some(), page.navigates);
+        let after_ctx = hook_call::StageContext::after_fetch(
+            &self.choice.tier,
+            page.facts.response.as_ref(),
+            hook_call::CallingPage::new(&page_id, &session.session.id),
+            false,
+        );
+        match Box::pin(ctx.ended_in_after(&self.tiering.tiers, after, after_ctx, before_request))
+            .await
+        {
+            Ok(Some(updated)) => {
+                outcome.document = updated.response.clone().map(|response| {
+                    Box::new(Document {
+                        response,
+                        forwarded: updated.forwarded,
+                    })
+                });
+                if !updated.discovered_feeds.is_empty() {
+                    outcome.discovered_feeds = updated
+                        .discovered_feeds
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect();
+                }
+                page.facts = updated;
+                Ok(page)
+            }
+            Ok(None) => Ok(page),
+            Err(ended) => Err(ended),
+        }
+    }
+
+    async fn inspect_and_record_tier(
+        &self,
+        ctx: &AttemptCtx<'_>,
+        session: RunSession<'_>,
+        page: Self::Page,
+        outcome: &mut TierOutcome,
+    ) -> Result<Self::Page, TierStep> {
+        let page_id = page.served.page_id().clone();
+        // A `discovered_api` page replays its Label's calls (ADR 0020).
+        if let Some(plan) = self.plan {
+            self.tiering.tiers.replay_on(&page_id, plan.clone());
+        }
+        // Provenance names the tier that sent the document, whoever chose
+        // it (ADR 0023), and the one a replay's calls are sent on (#2420).
+        let recorded = TierProvenance {
+            calls_sent_on: page.calls_sent_on.clone(),
+            ..tier_provenance(
+                &TierChoice {
+                    tier: page.sent_on.clone(),
+                    ..self.choice.clone()
+                },
+                self.how,
+            )
+        };
+        let args = InspectArgs {
+            choice: self.choice,
+            how: self.how,
+            recorded: &recorded,
+            no_wall_test: self.no_wall_test,
+        };
+        match found(self.tiering, &page_id, &page.facts).await {
+            Found::Unreadable(call) => {
+                let origin = page.facts.origin.clone();
+                let _ = page.served.close();
+                return Err(handle_unreadable(ctx, &args, origin, call, outcome).await);
+            }
+            Found::Blocked(cause, error) => {
+                let origin = page.facts.origin.clone();
+                let _ = page.served.close();
+                return Err(handle_found_block(
+                    ctx,
+                    session,
+                    &args,
+                    origin,
+                    (cause, error),
+                    outcome,
+                )
+                .await);
+            }
+            Found::Readable => {}
+        }
+        record_tier(RecordTierArgs {
+            trace: ctx.run.trace(),
+            leased: ctx.leased,
+            lease: ctx.lease,
+            tier: recorded,
+            no_wall_test: self.no_wall_test,
+            encoding: page.facts.encoding.clone(),
+            certificate_exception: page.facts.certificate_exception.clone(),
+            origin: page.facts.origin.clone(),
+        })
+        .await;
+        if matches!(
+            page.facts.origin,
+            Some(ResponseOrigin::ResponseCache { .. })
+        ) {
+            let _ = ctx.run.charging().reclassify_request_as_cache_hit().await;
+        }
+        Ok(page)
+    }
+
+    fn response_and_forwarded<'p>(&self, page: &'p Self::Page) -> (Option<&'p PageResponse>, bool) {
+        (page.facts.response.as_ref(), page.facts.forwarded)
+    }
+
+    async fn judge_page(
+        &self,
+        ctx: &AttemptCtx<'_>,
+        session: RunSession<'_>,
+        page: Self::Page,
+        outcome: &mut TierOutcome,
+    ) -> Result<Self::Page, TierStep> {
+        let page_id = page.served.page_id().clone();
+        if let Some(step) = judge_unhandled(
+            ctx,
+            session,
+            JudgeArgs {
+                tiering: self.tiering,
+                page_id: &page_id,
+                facts: &page.facts,
+                choice: self.choice,
+                how: self.how,
+            },
+            outcome,
+        )
+        .await
+        {
+            let _ = page.served.close();
+            return Err(step);
+        }
+        Ok(page)
+    }
+
+    fn check_revisit(
+        &self,
+        ctx: &AttemptCtx<'_>,
+        page: &Self::Page,
+        outcome: &mut TierOutcome,
+    ) -> impl Future<Output = Option<Answer>> {
+        std::future::ready(ctx.http_revisit_ending(
+            &page.facts,
+            self.revisit_tier(),
+            self.how,
+            outcome,
+        ))
+    }
+
+    async fn prepare_for_handle(&self, ctx: &AttemptCtx<'_>, page: &mut Self::Page) {
+        let page_id = page.served.page_id().clone();
+        self.tiering.tiers.commit_cached(&page_id).await;
+        page.lesson = read_lesson(ctx, &self.tiering.tiers, &page_id, self.how).await;
+        if let Some(ref response) = page.facts.response {
+            ctx.lease.set_final_url(&response.url);
+        }
+    }
+
+    fn handle_target(&self, page: &mut Self::Page) -> (PageId, Option<PageResponse>) {
+        (page.served.page_id().clone(), page.facts.response.take())
+    }
+
+    fn close_unhandled(
+        &self,
+        _ctx: &AttemptCtx<'_>,
+        page: Self::Page,
+        _outcome: &mut TierOutcome,
+    ) -> impl Future<Output = ()> {
+        let _ = page.served.close();
+        std::future::ready(())
+    }
+
+    fn close_after_handle(
+        &self,
+        _ctx: &AttemptCtx<'_>,
+        page: Self::Page,
+        answer: Answer,
+        outcome: &mut TierOutcome,
+    ) -> impl Future<Output = ()> {
+        let closed = page.served.close();
+        let removed_fields = closed
+            .as_ref()
+            .map_or(RemovedFields::EMPTY, |facts| facts.removed_fields);
+        let escalated = escalated_call(outcome, closed);
+        outcome.answer = answer;
+        outcome.escalated = escalated;
+        outcome.has_document = page.facts.not_document.is_none();
+        outcome.encoding = page.facts.encoding.map(|encoding| encoding.encoding);
+        outcome.url = outcome
+            .document
+            .as_ref()
+            .map(|doc| doc.response.url.clone());
+        outcome.removed_fields = removed_fields;
+        outcome.lesson = page.lesson.map(Box::new);
+        std::future::ready(())
+    }
+}
+
+struct InspectArgs<'a> {
     choice: &'a TierChoice,
     how: Chosen,
     recorded: &'a TierProvenance,
     no_wall_test: bool,
 }
 
-/// One run on the `http` tier (or `light_browser` routed to [`on_light`] when
-/// backed by a browser): its origin's robots.txt read and its document
-/// fetched under the lease, the tier recorded as `how` says, the page judged
-/// by its Label's Page check, else the Run's (ADR 0093), its lesson then
-/// noted with the Frontier unless the run is a sample's, and the handler
-/// given a page served from it, closed once it answered.
-#[expect(
-    clippy::too_many_lines,
-    reason = "single document-tier attempt lifecycle from before_request Hooks through fetch, after_response, and page_ready"
-)]
+/// One run on a document tier (`http`, `browser_fetch`, `discovered_api`, or
+/// transport-only in-memory `light_browser`), or routed through
+/// [`super::navigated::NavigatedTier`] when `light_browser` is browser-backed.
 pub(in super::super) async fn on_http(
     ctx: &AttemptCtx<'_>,
     session: RunSession<'_>,
@@ -67,7 +387,7 @@ pub(in super::super) async fn on_http(
         return on_light(
             ctx,
             session,
-            super::LightRunArgs {
+            LightRunArgs {
                 tiering,
                 http,
                 choice,
@@ -78,198 +398,15 @@ pub(in super::super) async fn on_http(
         )
         .await;
     }
-    let mut outcome = TierOutcome::empty();
-    let (run, leased) = (ctx.run, ctx.leased);
-    let tiers = &tiering.tiers;
-    let hand_over = ctx.hand_over;
-    let http = &session.client(ctx, tiers, http);
-    // Lightpanda navigates to the request's URL; the other tiers fetch
-    // it (ADR 0104).
-    let navigates = choice.tier == FetchTier::LightBrowser;
-    let before_request = match Box::pin(ctx.ended_in(
-        before_fetch(navigates),
-        hook_call::StageContext::before_tier(&choice.tier),
-        permit,
-        None,
-    ))
-    .await
-    {
-        Ok(before) => {
-            outcome.rewritten_url = before.as_ref().and_then(|c| c.url.clone());
-            before
-        }
-        Err((ended, rewritten_url)) => {
-            outcome.answer = ended;
-            outcome.rewritten_url = rewritten_url;
-            return TierStep::Ended(outcome);
-        }
-    };
-    // Lightpanda cannot send headers or before_request Hook secret headers;
-    // under `auto` escalate to the browser (or skip a light sample) before
-    // fetching.
-    if choice.tier == FetchTier::LightBrowser && choice.forced.is_none() {
-        let (effective, _, effective_hand_over) =
-            ctx.effective_request(hand_over, before_request.as_ref());
-        if let Some(step) =
-            light_browser_unsent_auto(&effective, &effective_hand_over, how, &mut outcome)
-        {
-            return step;
-        }
-    }
-    let (served, mut facts) = match document(
-        ctx,
-        session,
+    let tier = DocumentTier {
         tiering,
         http,
         choice,
-        hand_over,
-        before_request.as_ref(),
-    )
-    .await
-    {
-        Ok(opened) => opened,
-        Err(Unserved {
-            answer,
-            redirects,
-            sent_at,
-            revisit_meta,
-        }) => {
-            // A sample's runs and revisits teach nothing (ADR 0005, ADR 0139).
-            if !matches!(how, Chosen::Sample(_)) && !ctx.leased.is_revisit {
-                ctx.lessons.skipped(&redirects);
-            }
-            outcome.answer = answer;
-            if sent_at.is_some() {
-                outcome.sent_at = sent_at;
-            }
-            if revisit_meta.is_some() {
-                outcome.revisit_meta = revisit_meta;
-            }
-            return TierStep::Ended(outcome);
-        }
+        plan,
+        no_wall_test,
+        how,
     };
-    let page_id = served.page_id().clone();
-    outcome.document = facts.response.clone().map(|response| {
-        Box::new(Document {
-            response,
-            forwarded: facts.forwarded,
-        })
-    });
-    outcome.response_origin = facts.origin.clone();
-    outcome.discovered_feeds = facts
-        .discovered_feeds
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    // Its after-response Hooks see the response before anything judges
-    // it; an attempt they end closes its page as `served` drops.
-    let after = after_fetch(facts.response.is_some(), navigates);
-    let after_ctx = hook_call::StageContext::after_fetch(
-        &choice.tier,
-        facts.response.as_ref(),
-        hook_call::CallingPage::new(&page_id, &session.session.id),
-        false,
-    );
-    match Box::pin(ctx.ended_in_after(tiers, after, after_ctx, before_request.as_ref())).await {
-        Ok(Some(updated)) => {
-            outcome.document = updated.response.clone().map(|response| {
-                Box::new(Document {
-                    response,
-                    forwarded: updated.forwarded,
-                })
-            });
-            if !updated.discovered_feeds.is_empty() {
-                outcome.discovered_feeds = updated
-                    .discovered_feeds
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect();
-            }
-            facts = updated;
-        }
-        Ok(None) => {}
-        Err(ended) => {
-            outcome.answer = ended;
-            return TierStep::Ended(outcome);
-        }
-    }
-    // A `discovered_api` page replays its Label's calls (ADR 0020).
-    if let Some(plan) = plan {
-        tiers.replay_on(&page_id, plan.clone());
-    }
-    // Provenance names the tier that sent the document, whoever chose
-    // it (ADR 0023), and the one a replay's calls are sent on (#2420).
-    let recorded = TierProvenance {
-        calls_sent_on: plan.map(|_| http.sent_on(FetchTier::Http)),
-        ..tier_provenance(
-            &TierChoice {
-                tier: http.sent_on(choice.tier.clone()),
-                ..choice.clone()
-            },
-            how,
-        )
-    };
-    if let Some(step) = ended_unhandled(
-        ctx,
-        session,
-        EndedUnhandledArgs {
-            tiering,
-            page_id: &page_id,
-            facts: &facts,
-            choice,
-            how,
-            recorded: &recorded,
-            no_wall_test,
-        },
-        &mut outcome,
-    )
-    .await
-    {
-        return step;
-    }
-    if let Some(ended) = ctx.http_revisit_ending(&facts, choice.tier.clone(), how, &mut outcome) {
-        let _ = served.close();
-        outcome.answer = ended;
-        return TierStep::Ended(outcome);
-    }
-    tiers.commit_cached(&page_id).await;
-    let lesson = read_lesson(ctx, tiers, &page_id, how).await;
-    ctx.in_flight
-        .lock()
-        .await
-        .went_on(run, &leased.crawl_request.id, InFlightPhase::Handling);
-    let PageFacts {
-        response,
-        not_document,
-        encoding,
-        ..
-    } = facts;
-    let url = response.as_ref().map(|response| response.url.clone());
-    if let Some(ref final_url) = url {
-        ctx.lease.set_final_url(final_url);
-    }
-    let params = ctx.params(
-        session.session,
-        choice.tier.clone(),
-        page_id.clone(),
-        response,
-    );
-    let answer = ctx
-        .page_ready(&params, before_request.as_ref(), &mut outcome)
-        .await;
-    let closed = served.close();
-    let removed_fields = closed
-        .as_ref()
-        .map_or(RemovedFields::EMPTY, |facts| facts.removed_fields);
-    let escalated = escalated_call(&mut outcome, closed);
-    outcome.answer = answer;
-    outcome.escalated = escalated;
-    outcome.has_document = not_document.is_none();
-    outcome.encoding = encoding.map(|encoding| encoding.encoding);
-    outcome.url = url;
-    outcome.removed_fields = removed_fields;
-    outcome.lesson = lesson.map(Box::new);
-    TierStep::Completed(outcome)
+    run_tier(&tier, ctx, session, permit).await
 }
 
 async fn read_lesson(
@@ -286,79 +423,13 @@ async fn read_lesson(
         .await
 }
 
-async fn ended_unhandled(
-    ctx: &AttemptCtx<'_>,
-    session: RunSession<'_>,
-    args: EndedUnhandledArgs<'_>,
-    outcome: &mut TierOutcome,
-) -> Option<TierStep> {
-    let EndedUnhandledArgs {
-        tiering,
-        page_id,
-        facts,
-        choice,
-        how,
-        recorded,
-        no_wall_test,
-    } = args;
-    let (run, leased, lease) = (ctx.run, ctx.leased, ctx.lease);
-    let tiers = &tiering.tiers;
-    match found(tiering, page_id, facts).await {
-        Found::Unreadable(call) => {
-            return Some(handle_unreadable(ctx, &args, call, outcome).await);
-        }
-        Found::Blocked(cause, error) => {
-            return Some(handle_found_block(ctx, session, &args, cause, error, outcome).await);
-        }
-        Found::Readable => {}
-    }
-    record_tier(RecordTierArgs {
-        trace: run.trace(),
-        leased,
-        lease,
-        tier: recorded.clone(),
-        no_wall_test,
-        encoding: facts.encoding.clone(),
-        certificate_exception: facts.certificate_exception.clone(),
-        origin: facts.origin.clone(),
-    })
-    .await;
-    if matches!(
-        facts.origin,
-        Some(goodfetch_protocol::foxhound::provenance::ResponseOrigin::ResponseCache { .. })
-    ) {
-        let _ = ctx.run.charging().reclassify_request_as_cache_hit().await;
-    }
-    if let Some(ended) = reject_readable_page(ctx, facts, choice.tier.clone(), how, outcome) {
-        tiers.close(page_id);
-        outcome.answer = ended;
-        return Some(TierStep::Ended(std::mem::replace(
-            outcome,
-            TierOutcome::empty(),
-        )));
-    }
-    judge_unhandled(
-        ctx,
-        session,
-        JudgeArgs {
-            tiering,
-            page_id,
-            facts,
-            choice,
-            how,
-        },
-        outcome,
-    )
-    .await
-}
-
 async fn handle_unreadable(
     ctx: &AttemptCtx<'_>,
-    args: &EndedUnhandledArgs<'_>,
+    args: &InspectArgs<'_>,
+    origin: Option<ResponseOrigin>,
     call: &'static str,
     outcome: &mut TierOutcome,
 ) -> TierStep {
-    args.tiering.tiers.close(args.page_id);
     record_tier(RecordTierArgs {
         trace: ctx.run.trace(),
         leased: ctx.leased,
@@ -367,7 +438,7 @@ async fn handle_unreadable(
         no_wall_test: args.no_wall_test,
         encoding: None,
         certificate_exception: None,
-        origin: args.facts.origin.clone(),
+        origin,
     })
     .await;
     let message = "The document declares no encoding and is not UTF-8: only the browser reads it.";
@@ -382,14 +453,13 @@ async fn handle_unreadable(
 async fn handle_found_block(
     ctx: &AttemptCtx<'_>,
     session: RunSession<'_>,
-    args: &EndedUnhandledArgs<'_>,
-    cause: BlockCause,
-    error: CallError,
+    args: &InspectArgs<'_>,
+    origin: Option<ResponseOrigin>,
+    (cause, error): (BlockCause, CallError),
     outcome: &mut TierOutcome,
 ) -> TierStep {
     let (run, leased, lease) = (ctx.run, ctx.leased, ctx.lease);
     outcome.sent_at = Some(run.identity().clock().wall());
-    args.tiering.tiers.close(args.page_id);
     record_tier(RecordTierArgs {
         trace: run.trace(),
         leased,
@@ -398,7 +468,7 @@ async fn handle_found_block(
         no_wall_test: args.no_wall_test,
         encoding: None,
         certificate_exception: None,
-        origin: args.facts.origin.clone(),
+        origin,
     })
     .await;
     record_block(run.trace(), leased, session.session, &cause).await;
@@ -426,24 +496,6 @@ async fn handle_found_block(
             TierStep::Ended(std::mem::replace(outcome, TierOutcome::empty()))
         }
     }
-}
-
-fn reject_readable_page(
-    ctx: &AttemptCtx<'_>,
-    facts: &PageFacts,
-    tier: FetchTier,
-    how: Chosen,
-    outcome: &mut TierOutcome,
-) -> Option<Answer> {
-    if let Some(ended) = ctx.revisit_gone(
-        facts.response.as_ref().map(|r| r.status),
-        tier,
-        how,
-        outcome,
-    ) {
-        return Some(ended);
-    }
-    ctx.status_rejected(facts.response.as_ref(), facts.forwarded, outcome)
 }
 
 struct JudgeArgs<'a> {
@@ -486,7 +538,6 @@ async fn judge_unhandled(
                     )
                 }) || tiers.has_login_password_input(page_id).await)
             {
-                tiers.close(page_id);
                 let message = "The resumed Session reached a login page on a tier short of the browser and escalates to the recovery ladder.";
                 return Some(TierStep::Completed(escalated_unhandled(
                     std::mem::replace(outcome, TierOutcome::empty()),
@@ -503,7 +554,6 @@ async fn judge_unhandled(
                 && !matches!(how, Chosen::Sample(_))
                 && error.code() == LOGGED_OUT.name =>
         {
-            tiers.close(page_id);
             let message = "The resumed Session reached a login page on a tier short of the browser and escalates to the recovery ladder.";
             Some(TierStep::Completed(escalated_unhandled(
                 std::mem::replace(outcome, TierOutcome::empty()),
@@ -513,7 +563,6 @@ async fn judge_unhandled(
             )))
         }
         Some(Judged::Failed(error)) => {
-            tiers.close(page_id);
             outcome.answer = failed(&error);
             Some(TierStep::Ended(std::mem::replace(
                 outcome,
@@ -521,7 +570,6 @@ async fn judge_unhandled(
             )))
         }
         Some(Judged::Escalated) => {
-            tiers.close(page_id);
             let message = "The page failed its expected page on a tier short of the browser.";
             Some(TierStep::Completed(escalated_unhandled(
                 std::mem::replace(outcome, TierOutcome::empty()),

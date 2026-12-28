@@ -1,18 +1,21 @@
-//! Navigated-tier attempt execution (`browser` and browser-backed
-//! `light_browser`).
+//! [`NavigatedTier`] adapter for [`super::PageTier`]: drives `browser` and
+//! browser-backed `light_browser` (live Lightpanda and scripted in-memory
+//! `BrowserPages`) through [`super::run_tier`] and [`super::finish_opened_page`]
+//! with full ADR 0104 Hook and ADR 0139 Continuous crawl Revisit parity.
 
 use std::sync::Arc;
 
 use goodfetch_engine::CallError;
+use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_fetch_tier::{
-    Capture, Chosen, FetchTiers, HandOver, HttpTier, Redirected, Request, TierChoice, Unfollowed,
-    tier_provenance,
+    Capture, Chosen, FetchTiers, HandOver, HandOverScope, HttpTier, Redirected, Request,
+    TierChoice, Unfollowed, tier_provenance,
 };
 use goodfetch_protocol::browser_cache::PinnedBy;
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::hook::CrawlHookStage;
 use goodfetch_protocol::foxhound::outcomes::SkipReason;
-use goodfetch_protocol::foxhound::progress::InFlightPhase;
+use goodfetch_protocol::foxhound::provenance::EncodingProvenance;
 use goodfetch_protocol::page::{PageId, PageResponse};
 
 use super::super::super::document_answer::Document;
@@ -21,9 +24,9 @@ use super::super::site_preferences;
 use super::super::{Answer, Tiering, Unserved, failed};
 use super::document::unfollowed_to_unserved;
 use super::{
-    AttemptCtx, RecordTierArgs, RunSession, TierOutcome, TierStep, address_check, after_fetch,
-    check_browser_reached_page, light_browser_unsent_auto, reached_through_trap, read_by_browser,
-    record_tier, refused_type,
+    AttemptCtx, PageTier, RecordTierArgs, RunSession, TierOutcome, TierStep, address_check,
+    after_fetch, check_browser_reached_page, light_browser_unsent_auto, reached_through_trap,
+    read_by_browser, record_tier, refused_type, run_tier,
 };
 use crate::run_state::Asking;
 use crate::sync::AsyncMutex as Mutex;
@@ -51,6 +54,10 @@ impl<'t> ServedLight<'t> {
             .expect("invariant: a light_browser page is held until it is closed")
     }
 
+    fn mark_closed(&mut self) {
+        self.page_id = None;
+    }
+
     async fn close(mut self) {
         if let Some(page_id) = self.page_id.as_ref() {
             self.tiers.close_light(page_id).await;
@@ -67,13 +74,492 @@ impl Drop for ServedLight<'_> {
     }
 }
 
+/// Handle for an open navigated page (`browser` or browser-backed
+/// `light_browser`), retaining synchronous drop cleanup for `light_browser`.
+enum NavigatedPage<'t> {
+    Light(ServedLight<'t>),
+    Browser {
+        tiers: &'t FetchTiers,
+        page_id: Option<PageId>,
+    },
+}
+
+impl NavigatedPage<'_> {
+    fn id(&self) -> &PageId {
+        match self {
+            Self::Light(served) => served.id(),
+            Self::Browser { page_id, .. } => page_id
+                .as_ref()
+                .expect("invariant: a browser page is held until it is closed or released"),
+        }
+    }
+
+    fn mark_closed(&mut self) {
+        match self {
+            Self::Light(served) => served.mark_closed(),
+            Self::Browser { page_id, .. } => {
+                *page_id = None;
+            }
+        }
+    }
+
+    async fn close(self) {
+        match self {
+            Self::Light(served) => served.close().await,
+            Self::Browser { tiers, mut page_id } => {
+                if let Some(id) = page_id.take() {
+                    tiers.close_browser(&id).await;
+                }
+            }
+        }
+    }
+
+    async fn release(self, run: &RunIdentity, healthy: bool) {
+        match self {
+            Self::Light(served) => served.close().await,
+            Self::Browser { tiers, mut page_id } => {
+                if let Some(id) = page_id.take() {
+                    tiers.release_browser(run, &id, healthy).await;
+                }
+            }
+        }
+    }
+}
+
+enum NavigatedKind<'a> {
+    Light {
+        http: &'a HttpTier,
+        no_wall_test: bool,
+    },
+    Browser {
+        capture: Option<&'a Capture>,
+        filter_lists_off: bool,
+    },
+}
+
+/// Concrete internal [`PageTier`] adapter for navigated browser tiers
+/// (`browser` and browser-backed `light_browser`).
+pub(super) struct NavigatedTier<'a> {
+    tiers: &'a FetchTiers,
+    choice: &'a TierChoice,
+    how: Chosen,
+    kind: NavigatedKind<'a>,
+}
+
+/// An open navigated page held between [`PageTier::open`] and
+/// [`PageTier::close_unhandled`] / [`PageTier::close_after_handle`].
+pub(super) struct OpenedNavigated<'t> {
+    handle: NavigatedPage<'t>,
+    response: Option<PageResponse>,
+    hand_over: Arc<HandOver>,
+    _capture_scope: Option<HandOverScope>,
+    encoding: Option<EncodingProvenance>,
+    forwarded: bool,
+}
+
+impl<'a> PageTier for NavigatedTier<'a> {
+    type Page = OpenedNavigated<'a>;
+
+    fn pre_open_stages(&self) -> &'static [CrawlHookStage] {
+        &[CrawlHookStage::BeforeRequest]
+    }
+
+    fn before_tier(&self) -> &FetchTier {
+        match self.kind {
+            NavigatedKind::Light { .. } => &self.choice.tier,
+            NavigatedKind::Browser { .. } => &FetchTier::Browser,
+        }
+    }
+
+    fn how(&self) -> Chosen {
+        self.how
+    }
+
+    fn revisit_tier(&self) -> FetchTier {
+        match self.kind {
+            NavigatedKind::Light { .. } => FetchTier::LightBrowser,
+            NavigatedKind::Browser { .. } => FetchTier::Browser,
+        }
+    }
+
+    fn handle_tier(&self) -> FetchTier {
+        self.revisit_tier()
+    }
+
+    async fn pre_open_check(
+        &self,
+        ctx: &AttemptCtx<'_>,
+        session: RunSession<'_>,
+        before_request: Option<&BeforeRequestChanges>,
+        outcome: &mut TierOutcome,
+    ) -> Option<TierStep> {
+        match self.kind {
+            NavigatedKind::Light { .. } => {
+                if self.choice.forced.is_none() {
+                    let (request, _, hand_over) =
+                        ctx.effective_request(ctx.hand_over, before_request);
+                    return light_browser_unsent_auto(&request, &hand_over, self.how, outcome);
+                }
+                None
+            }
+            NavigatedKind::Browser { .. } => {
+                if let Err(answer) =
+                    check_browser_start(ctx, session, outcome.rewritten_url.as_ref()).await
+                {
+                    outcome.answer = answer;
+                    return Some(TierStep::Ended(std::mem::replace(
+                        outcome,
+                        TierOutcome::empty(),
+                    )));
+                }
+                if !matches!(self.how, Chosen::Sample(_))
+                    && let Some(decoy) = reached_through_trap(ctx.leased)
+                {
+                    tracing::debug!(
+                        run_id = %ctx.run.identity().id(),
+                        work_item = %ctx.leased.crawl_request.id,
+                        "a page reached through a suspected trap link is a decoy on the browser tier"
+                    );
+                    outcome.answer = decoy;
+                    return Some(TierStep::Ended(std::mem::replace(
+                        outcome,
+                        TierOutcome::empty(),
+                    )));
+                }
+                None
+            }
+        }
+    }
+
+    async fn open(
+        &self,
+        ctx: &AttemptCtx<'_>,
+        session: RunSession<'_>,
+        before_request: Option<&BeforeRequestChanges>,
+    ) -> Result<Self::Page, Unserved> {
+        match self.kind {
+            NavigatedKind::Light { http, .. } => {
+                let client = session.client(ctx, self.tiers, http);
+                let (request, parsed_url, hand_over) =
+                    ctx.effective_request(ctx.hand_over, before_request);
+                let opened = open_light_page(
+                    ctx,
+                    session,
+                    OpenLightArgs {
+                        tiers: self.tiers,
+                        http: &client,
+                        serve_request: goodfetch_fetch_tier::ServeRequest {
+                            request: &request,
+                            parsed_url: parsed_url.as_ref(),
+                        },
+                        choice: self.choice,
+                        hand_over: &hand_over,
+                        before_request,
+                    },
+                )
+                .await;
+                hand_over.fetch_admission.give_back();
+                let (page_id, navigated) = opened?;
+                Ok(OpenedNavigated {
+                    handle: NavigatedPage::Light(ServedLight::new(self.tiers, page_id)),
+                    response: navigated.response,
+                    hand_over,
+                    _capture_scope: None,
+                    encoding: None,
+                    forwarded: false,
+                })
+            }
+            NavigatedKind::Browser {
+                capture,
+                filter_lists_off,
+            } => {
+                let (request, _, base_hand_over) =
+                    ctx.effective_request(ctx.hand_over, before_request);
+                let (hand_over, capture_scope) = match capture {
+                    Some(capture) => {
+                        let updated = Arc::new(base_hand_over.capturing(capture.clone()));
+                        let scope = ctx.attempt_pages.scoped_hand_over(Arc::clone(&updated));
+                        (updated, Some(scope))
+                    }
+                    None => (base_hand_over, None),
+                };
+                let opened = open_browser_page(
+                    ctx,
+                    session,
+                    self.tiers,
+                    &hand_over,
+                    &request,
+                    filter_lists_off,
+                    before_request,
+                )
+                .await;
+                hand_over.fetch_admission.give_back();
+                let (page_id, navigated) = opened?;
+                Ok(OpenedNavigated {
+                    handle: NavigatedPage::Browser {
+                        tiers: self.tiers,
+                        page_id: Some(page_id),
+                    },
+                    response: navigated.response,
+                    hand_over,
+                    _capture_scope: capture_scope,
+                    encoding: None,
+                    forwarded: false,
+                })
+            }
+        }
+    }
+
+    async fn pre_hook_check(
+        &self,
+        ctx: &AttemptCtx<'_>,
+        mut page: Self::Page,
+    ) -> Result<Self::Page, Answer> {
+        let page_id = page.handle.id().clone();
+        if let Some(redirects) = check_browser_reached_page(
+            self.tiers,
+            &page.hand_over,
+            &page_id,
+            page.response.as_ref(),
+        )
+        .await
+        {
+            page.handle.mark_closed();
+            note_redirects(ctx, &redirects, self.how);
+            return Err(Answer::Refused(SkipReason::Duplicate));
+        }
+        if let Some(refused) =
+            refused_type(self.tiers, &page_id, ctx.run.identity(), ctx.leased).await
+        {
+            page.handle.mark_closed();
+            return Err(refused);
+        }
+        Ok(page)
+    }
+
+    async fn apply_after_hooks(
+        &self,
+        ctx: &AttemptCtx<'_>,
+        session: RunSession<'_>,
+        page: Self::Page,
+        before_request: Option<&BeforeRequestChanges>,
+        _outcome: &mut TierOutcome,
+    ) -> Result<Self::Page, Answer> {
+        let after = after_fetch(page.response.is_some(), true);
+        let after_ctx = hook_call::StageContext::after_fetch(
+            self.before_tier(),
+            page.response.as_ref(),
+            hook_call::CallingPage::new(page.handle.id(), &session.session.id),
+            true,
+        );
+        if let Err(ended) = ctx
+            .ended_in_after(self.tiers, after, after_ctx, before_request)
+            .await
+        {
+            page.handle.close().await;
+            return Err(ended);
+        }
+        Ok(page)
+    }
+
+    async fn inspect_and_record_tier(
+        &self,
+        ctx: &AttemptCtx<'_>,
+        _session: RunSession<'_>,
+        mut page: Self::Page,
+        outcome: &mut TierOutcome,
+    ) -> Result<Self::Page, TierStep> {
+        let page_id = page.handle.id().clone();
+        let encoding = read_by_browser(self.tiers, &page_id, page.response.as_ref());
+        let (forwarded, certificate_exception, recorded, no_wall_test) = match self.kind {
+            NavigatedKind::Light { no_wall_test, .. } => (
+                false,
+                page.response
+                    .as_ref()
+                    .and_then(|response| self.tiers.light_exception(&page_id, &response.url)),
+                tier_provenance(self.choice, self.how),
+                no_wall_test,
+            ),
+            NavigatedKind::Browser { .. } => {
+                let forwarded = match &page.response {
+                    Some(response) => self.tiers.browser_forwarded(&page_id, response).await,
+                    None => false,
+                };
+                let certificate_exception = match &page.response {
+                    Some(response) => self.tiers.browser_exception(&page_id, &response.url).await,
+                    None => None,
+                };
+                let browser_choice = TierChoice {
+                    tier: FetchTier::Browser,
+                    forced: self
+                        .choice
+                        .forced
+                        .clone()
+                        .filter(|_| self.how == Chosen::AsChosen),
+                };
+                (
+                    forwarded,
+                    certificate_exception,
+                    tier_provenance(&browser_choice, self.how),
+                    false,
+                )
+            }
+        };
+        page.encoding = encoding.clone();
+        page.forwarded = forwarded;
+        outcome.document = page.response.clone().map(|response| {
+            Box::new(Document {
+                response,
+                forwarded,
+            })
+        });
+        record_tier(RecordTierArgs {
+            trace: ctx.run.trace(),
+            leased: ctx.leased,
+            lease: ctx.lease,
+            tier: recorded,
+            no_wall_test,
+            encoding,
+            certificate_exception,
+            origin: None,
+        })
+        .await;
+        Ok(page)
+    }
+
+    fn response_and_forwarded<'p>(&self, page: &'p Self::Page) -> (Option<&'p PageResponse>, bool) {
+        (page.response.as_ref(), page.forwarded)
+    }
+
+    fn judge_page(
+        &self,
+        _ctx: &AttemptCtx<'_>,
+        _session: RunSession<'_>,
+        page: Self::Page,
+        _outcome: &mut TierOutcome,
+    ) -> impl Future<Output = Result<Self::Page, TierStep>> {
+        std::future::ready(Ok(page))
+    }
+
+    async fn check_revisit(
+        &self,
+        ctx: &AttemptCtx<'_>,
+        page: &Self::Page,
+        outcome: &mut TierOutcome,
+    ) -> Option<Answer> {
+        match ctx
+            .browser_revisit_unchanged(
+                self.tiers,
+                page.handle.id(),
+                page.response.as_ref(),
+                self.revisit_tier(),
+                self.how,
+                outcome,
+            )
+            .await
+        {
+            Ok(true) => Some(Answer::Unchanged),
+            Ok(false) => None,
+            Err(ended) => Some(ended),
+        }
+    }
+
+    fn prepare_for_handle(
+        &self,
+        _ctx: &AttemptCtx<'_>,
+        _page: &mut Self::Page,
+    ) -> impl Future<Output = ()> {
+        std::future::ready(())
+    }
+
+    fn handle_target(&self, page: &mut Self::Page) -> (PageId, Option<PageResponse>) {
+        (page.handle.id().clone(), page.response.take())
+    }
+
+    async fn close_unhandled(
+        &self,
+        ctx: &AttemptCtx<'_>,
+        page: Self::Page,
+        outcome: &mut TierOutcome,
+    ) {
+        let page_id = page.handle.id().clone();
+        let ended_at = self.tiers.browser_ended_at(&page_id);
+        if let Some(final_url) = ended_at
+            .as_deref()
+            .or_else(|| outcome.document.as_ref().map(|d| d.response.url.as_str()))
+        {
+            ctx.lease.set_final_url(final_url);
+        }
+        if matches!(self.kind, NavigatedKind::Browser { .. }) {
+            let sample_facts = self.tiers.browser_sample_facts(&page_id).await;
+            outcome.has_document = true;
+            outcome.encoding = page.encoding.map(|encoding| encoding.encoding);
+            outcome.url = ended_at;
+            outcome.removed_fields = sample_facts.removed_fields;
+            outcome.sample_facts = sample_facts;
+        }
+        page.handle.release(ctx.run.identity(), false).await;
+    }
+
+    async fn close_after_handle(
+        &self,
+        ctx: &AttemptCtx<'_>,
+        page: Self::Page,
+        answer: Answer,
+        outcome: &mut TierOutcome,
+    ) {
+        let page_id = page.handle.id().clone();
+        let ended_at = self.tiers.browser_ended_at(&page_id);
+        let sample_facts = self.tiers.browser_sample_facts(&page_id).await;
+        match self.kind {
+            NavigatedKind::Light { .. } => {
+                let escalated = self.tiers.light_escalated(&page_id);
+                let lesson = light_redirects_lesson(ctx, &answer, &page.hand_over, self.how);
+                page.handle.close().await;
+                let doc_url = outcome.document.as_ref().map(|d| d.response.url.clone());
+                let final_url = ended_at.or(doc_url);
+                if let Some(ref final_url) = final_url {
+                    ctx.lease.set_final_url(final_url);
+                }
+                outcome.answer = answer;
+                outcome.escalated = escalated;
+                outcome.has_document = true;
+                outcome.encoding = page.encoding.map(|encoding| encoding.encoding);
+                outcome.url = final_url;
+                outcome.removed_fields = sample_facts.removed_fields;
+                outcome.sample_facts = sample_facts;
+                outcome.lesson = lesson.map(Box::new);
+            }
+            NavigatedKind::Browser { .. } => {
+                if matches!(answer, Answer::Handled(_)) {
+                    note_redirects(ctx, &page.hand_over.browser_chain.redirects(), self.how);
+                }
+                if let Some(final_url) = ended_at
+                    .as_deref()
+                    .or_else(|| outcome.document.as_ref().map(|d| d.response.url.as_str()))
+                {
+                    ctx.lease.set_final_url(final_url);
+                }
+                let healthy = matches!(answer, Answer::Handled(_));
+                page.handle.release(ctx.run.identity(), healthy).await;
+                outcome.answer = answer;
+                outcome.has_document = true;
+                outcome.encoding = page.encoding.map(|encoding| encoding.encoding);
+                outcome.url = ended_at;
+                outcome.removed_fields = sample_facts.removed_fields;
+                outcome.sample_facts = sample_facts;
+            }
+        }
+    }
+}
+
 /// Arguments for a browser-backed `light_browser` tier run.
-pub(in super::super) struct LightRunArgs<'a> {
-    pub(in super::super) tiering: &'a Tiering,
-    pub(in super::super) http: &'a HttpTier,
-    pub(in super::super) choice: &'a TierChoice,
-    pub(in super::super) no_wall_test: bool,
-    pub(in super::super) how: Chosen,
+pub(super) struct LightRunArgs<'a> {
+    pub(super) tiering: &'a Tiering,
+    pub(super) http: &'a HttpTier,
+    pub(super) choice: &'a TierChoice,
+    pub(super) no_wall_test: bool,
+    pub(super) how: Chosen,
 }
 
 /// Arguments for a `browser` tier run.
@@ -94,262 +580,24 @@ struct OpenLightArgs<'a> {
     before_request: Option<&'a BeforeRequestChanges>,
 }
 
-struct FinishLightArgs<'a> {
-    response: Option<PageResponse>,
-    hand_over: &'a Arc<HandOver>,
-    how: Chosen,
-    encoding: Option<String>,
-    before_request: Option<&'a BeforeRequestChanges>,
-}
-
-struct BrowserHandleArgs<'a> {
-    tiers: &'a FetchTiers,
-    page_id: &'a PageId,
-    response: Option<PageResponse>,
-    forwarded: bool,
-    how: Chosen,
-    before_request: Option<&'a BeforeRequestChanges>,
-}
-
-/// One run of the attempt on a browser-backed `light_browser` page.
-pub(in super::super) async fn on_light(
+/// One run of the attempt on a browser-backed `light_browser` page, driven
+/// through [`run_tier`] over [`NavigatedTier`].
+pub(super) async fn on_light(
     ctx: &AttemptCtx<'_>,
     session: RunSession<'_>,
     args: LightRunArgs<'_>,
     permit: &mut Option<Asking>,
 ) -> TierStep {
-    let LightRunArgs {
-        tiering,
-        http,
-        choice,
-        no_wall_test,
-        how,
-    } = args;
-    let mut outcome = TierOutcome::empty();
-    let tiers = &tiering.tiers;
-    let http = &session.client(ctx, tiers, http);
-    let before_ctx = hook_call::StageContext::before_tier(&choice.tier);
-    let before_request = match ctx
-        .ended_in(&[CrawlHookStage::BeforeRequest], before_ctx, permit, None)
-        .await
-    {
-        Ok(before) => {
-            outcome.rewritten_url = before.as_ref().and_then(|c| c.url.clone());
-            before
-        }
-        Err((ended, rewritten_url)) => {
-            outcome.answer = ended;
-            outcome.rewritten_url = rewritten_url;
-            return TierStep::Ended(outcome);
-        }
+    let tier = NavigatedTier {
+        tiers: &args.tiering.tiers,
+        choice: args.choice,
+        how: args.how,
+        kind: NavigatedKind::Light {
+            http: args.http,
+            no_wall_test: args.no_wall_test,
+        },
     };
-    let (request, parsed_url, hand_over) =
-        ctx.effective_request(ctx.hand_over, before_request.as_ref());
-    if choice.forced.is_none()
-        && let Some(step) = light_browser_unsent_auto(&request, &hand_over, how, &mut outcome)
-    {
-        return step;
-    }
-    let (page_id, navigated) = match open_light_page(
-        ctx,
-        session,
-        OpenLightArgs {
-            tiers,
-            http,
-            serve_request: goodfetch_fetch_tier::ServeRequest {
-                request: &request,
-                parsed_url: parsed_url.as_ref(),
-            },
-            choice,
-            hand_over: &hand_over,
-            before_request: before_request.as_ref(),
-        },
-    )
-    .await
-    {
-        Ok(opened) => opened,
-        Err(Unserved {
-            answer,
-            redirects,
-            sent_at,
-            revisit_meta,
-        }) => {
-            hand_over.fetch_admission.give_back();
-            note_redirects(ctx, &redirects, how);
-            outcome.answer = answer;
-            if sent_at.is_some() {
-                outcome.sent_at = sent_at;
-            }
-            if revisit_meta.is_some() {
-                outcome.revisit_meta = revisit_meta;
-            }
-            return TierStep::Ended(outcome);
-        }
-    };
-    hand_over.fetch_admission.give_back();
-    let served = ServedLight::new(tiers, page_id);
-    after_light_open(
-        ctx,
-        session,
-        served,
-        AfterLightArgs {
-            navigated,
-            hand_over: &hand_over,
-            choice,
-            no_wall_test,
-            how,
-            before_request: before_request.as_ref(),
-        },
-        outcome,
-    )
-    .await
-}
-
-struct AfterLightArgs<'a> {
-    navigated: goodfetch_protocol::page::Navigated,
-    hand_over: &'a Arc<HandOver>,
-    choice: &'a TierChoice,
-    no_wall_test: bool,
-    how: Chosen,
-    before_request: Option<&'a BeforeRequestChanges>,
-}
-
-async fn after_light_open(
-    ctx: &AttemptCtx<'_>,
-    session: RunSession<'_>,
-    served: ServedLight<'_>,
-    args: AfterLightArgs<'_>,
-    mut outcome: TierOutcome,
-) -> TierStep {
-    let AfterLightArgs {
-        navigated,
-        hand_over,
-        choice,
-        no_wall_test,
-        how,
-        before_request,
-    } = args;
-    let (run, leased, lease) = (ctx.run, ctx.leased, ctx.lease);
-    let tiers = served.tiers;
-    let light_page_id = served.id().clone();
-    if let Some(redirects) =
-        check_browser_reached_page(tiers, hand_over, &light_page_id, &navigated).await
-    {
-        note_redirects(ctx, &redirects, how);
-        outcome.answer = Answer::Refused(SkipReason::Duplicate);
-        return TierStep::Ended(outcome);
-    }
-    if let Some(refused) = refused_type(tiers, &light_page_id, run.identity(), leased).await {
-        outcome.answer = refused;
-        return TierStep::Ended(outcome);
-    }
-    let after = after_fetch(navigated.response.is_some(), true);
-    let after_ctx = hook_call::StageContext::after_fetch(
-        &choice.tier,
-        navigated.response.as_ref(),
-        hook_call::CallingPage::new(&light_page_id, &session.session.id),
-        true,
-    );
-    if let Err(ended) = ctx
-        .ended_in_after(tiers, after, after_ctx, before_request)
-        .await
-    {
-        served.close().await;
-        outcome.answer = ended;
-        return TierStep::Ended(outcome);
-    }
-    let encoding = read_by_browser(tiers, &light_page_id, navigated.response.as_ref());
-    outcome.document = navigated.response.clone().map(|response| {
-        Box::new(Document {
-            response,
-            forwarded: false,
-        })
-    });
-    let certificate_exception = navigated
-        .response
-        .as_ref()
-        .and_then(|response| tiers.light_exception(&light_page_id, &response.url));
-    record_tier(RecordTierArgs {
-        trace: run.trace(),
-        leased,
-        lease,
-        tier: tier_provenance(choice, how),
-        no_wall_test,
-        encoding: encoding.clone(),
-        certificate_exception,
-        origin: None,
-    })
-    .await;
-    if let Some(ended) = ctx.status_rejected(navigated.response.as_ref(), false, &mut outcome) {
-        served.close().await;
-        outcome.answer = ended;
-        return TierStep::Ended(outcome);
-    }
-    finish_light_page(
-        ctx,
-        session,
-        served,
-        FinishLightArgs {
-            response: navigated.response,
-            hand_over,
-            how,
-            encoding: encoding.map(|encoding| encoding.encoding),
-            before_request,
-        },
-        outcome,
-    )
-    .await
-}
-
-async fn finish_light_page(
-    ctx: &AttemptCtx<'_>,
-    session: RunSession<'_>,
-    served: ServedLight<'_>,
-    args: FinishLightArgs<'_>,
-    mut outcome: TierOutcome,
-) -> TierStep {
-    let FinishLightArgs {
-        response,
-        hand_over,
-        how,
-        encoding,
-        before_request,
-    } = args;
-    let (run, leased) = (ctx.run, ctx.leased);
-    let tiers = served.tiers;
-    let page_id = served.id().clone();
-    ctx.in_flight
-        .lock()
-        .await
-        .went_on(run, &leased.crawl_request.id, InFlightPhase::Handling);
-    let url = response.as_ref().map(|r| r.url.clone());
-    let params = ctx.params(
-        session.session,
-        FetchTier::LightBrowser,
-        page_id.clone(),
-        response,
-    );
-    let answer = ctx.page_ready(&params, before_request, &mut outcome).await;
-    let (escalated, ended_at) = (
-        tiers.light_escalated(&page_id),
-        tiers.browser_ended_at(&page_id),
-    );
-    let sample_facts = tiers.browser_sample_facts(&page_id).await;
-    let lesson = light_redirects_lesson(ctx, &answer, hand_over, how);
-    served.close().await;
-    let final_url = ended_at.or(url);
-    if let Some(ref final_url) = final_url {
-        ctx.lease.set_final_url(final_url);
-    }
-    outcome.answer = answer;
-    outcome.escalated = escalated;
-    outcome.has_document = true;
-    outcome.encoding = encoding;
-    outcome.url = final_url;
-    outcome.removed_fields = sample_facts.removed_fields;
-    outcome.sample_facts = sample_facts;
-    outcome.lesson = lesson.map(Box::new);
-    TierStep::Completed(outcome)
+    run_tier(&tier, ctx, session, permit).await
 }
 
 /// The attempt on the `browser` tier.
@@ -375,6 +623,26 @@ pub(in super::super) async fn browser(
         permit,
     )
     .await
+}
+
+/// Runs one browser attempt through [`run_tier`] over [`NavigatedTier`],
+/// returning an explicit [`TierOutcome`].
+pub(in super::super) async fn browser_run(
+    ctx: &AttemptCtx<'_>,
+    session: RunSession<'_>,
+    args: BrowserRunArgs<'_>,
+    permit: &mut Option<Asking>,
+) -> TierOutcome {
+    let tier = NavigatedTier {
+        tiers: args.tiers,
+        choice: args.choice,
+        how: args.how,
+        kind: NavigatedKind::Browser {
+            capture: args.capture,
+            filter_lists_off: args.filter_lists_off,
+        },
+    };
+    run_tier(&tier, ctx, session, permit).await.into_outcome()
 }
 
 /// Address and `mark_robots_txt_ignored` checks run before a browser page
@@ -634,19 +902,6 @@ fn map_browser_open_error(
     Unserved::from(failed(error))
 }
 
-async fn check_browser_reached(
-    ctx: &AttemptCtx<'_>,
-    tiers: &FetchTiers,
-    hand_over: &Arc<HandOver>,
-    page_id: &PageId,
-    navigated: &goodfetch_protocol::page::Navigated,
-    how: Chosen,
-) -> Option<Answer> {
-    let redirects = check_browser_reached_page(tiers, hand_over, page_id, navigated).await?;
-    note_redirects(ctx, &redirects, how);
-    Some(Answer::Refused(SkipReason::Duplicate))
-}
-
 /// Opens this attempt's browser page under its lease, with Filter-list
 /// blocking disabled when `filter_lists_off` (issue 1637).
 pub(in super::super) async fn open_browser_page(
@@ -718,247 +973,4 @@ pub(in super::super) async fn open_browser_page(
         },
         _ = ctx.lease.ended() => Err(Answer::LeaseEnded.into()),
     }
-}
-
-/// Runs one browser attempt through open, tier provenance, revisit/handle,
-/// and Spare release, returning an explicit [`TierOutcome`].
-#[expect(
-    clippy::too_many_lines,
-    reason = "runs one browser attempt through open, tier provenance, revisit/handle, and Spare release"
-)]
-pub(in super::super) async fn browser_run(
-    ctx: &AttemptCtx<'_>,
-    session: RunSession<'_>,
-    args: BrowserRunArgs<'_>,
-    permit: &mut Option<Asking>,
-) -> TierOutcome {
-    let BrowserRunArgs {
-        tiers,
-        choice,
-        how,
-        capture,
-        filter_lists_off,
-    } = args;
-    let mut outcome = TierOutcome::empty();
-    let (run, leased, lease) = (ctx.run, ctx.leased, ctx.lease);
-    let before_request = match ctx
-        .ended_in(
-            &[CrawlHookStage::BeforeRequest],
-            hook_call::StageContext {
-                tier: Some(&FetchTier::Browser),
-                ..hook_call::StageContext::default()
-            },
-            permit,
-            None,
-        )
-        .await
-    {
-        Ok(before) => {
-            outcome.rewritten_url = before.as_ref().and_then(|c| c.url.clone());
-            before
-        }
-        Err((answer, rewritten_url)) => {
-            outcome.answer = answer;
-            outcome.rewritten_url = rewritten_url;
-            return outcome;
-        }
-    };
-    if let Err(answer) = check_browser_start(ctx, session, outcome.rewritten_url.as_ref()).await {
-        outcome.answer = answer;
-        return outcome;
-    }
-    if !matches!(how, Chosen::Sample(_))
-        && let Some(decoy) = reached_through_trap(leased)
-    {
-        tracing::debug!(run_id = %run.identity().id(), work_item = %leased.crawl_request.id, "a page reached through a suspected trap link is a decoy on the browser tier");
-        outcome.answer = decoy;
-        return outcome;
-    }
-    let (request, _, base_hand_over) =
-        ctx.effective_request(ctx.hand_over, before_request.as_ref());
-    let (hand_over, _capture_scope) = match capture {
-        Some(capture) => {
-            let updated = Arc::new(base_hand_over.capturing(capture.clone()));
-            let scope = ctx.attempt_pages.scoped_hand_over(Arc::clone(&updated));
-            (updated, Some(scope))
-        }
-        None => (base_hand_over, None),
-    };
-    let (page_id, navigated) = match open_browser_page(
-        ctx,
-        session,
-        tiers,
-        &hand_over,
-        &request,
-        filter_lists_off,
-        before_request.as_ref(),
-    )
-    .await
-    {
-        Ok(opened) => opened,
-        Err(Unserved {
-            answer,
-            redirects,
-            sent_at,
-            revisit_meta,
-        }) => {
-            hand_over.fetch_admission.give_back();
-            note_redirects(ctx, &redirects, how);
-            outcome.answer = answer;
-            if sent_at.is_some() {
-                outcome.sent_at = sent_at;
-            }
-            if revisit_meta.is_some() {
-                outcome.revisit_meta = revisit_meta;
-            }
-            return outcome;
-        }
-    };
-    hand_over.fetch_admission.give_back();
-    if let Some(answer) =
-        check_browser_reached(ctx, tiers, &hand_over, &page_id, &navigated, how).await
-    {
-        outcome.answer = answer;
-        return outcome;
-    }
-    if let Some(refused) = refused_type(tiers, &page_id, run.identity(), leased).await {
-        outcome.answer = refused;
-        return outcome;
-    }
-    let after = after_fetch(navigated.response.is_some(), true);
-    if let Err(answer) = ctx
-        .ended_in_after(
-            tiers,
-            after,
-            hook_call::StageContext {
-                tier: Some(&FetchTier::Browser),
-                response: navigated.response.as_ref(),
-                page: Some(hook_call::CallingPage::new(&page_id, &session.session.id)),
-                settings_hooks_already_ran: true,
-                ..hook_call::StageContext::default()
-            },
-            before_request.as_ref(),
-        )
-        .await
-    {
-        tiers.close_browser(&page_id).await;
-        outcome.answer = answer;
-        return outcome;
-    }
-    let browser = TierChoice {
-        tier: FetchTier::Browser,
-        forced: choice.forced.clone().filter(|_| how == Chosen::AsChosen),
-    };
-    let encoding = read_by_browser(tiers, &page_id, navigated.response.as_ref());
-    let forwarded = match &navigated.response {
-        Some(response) => tiers.browser_forwarded(&page_id, response).await,
-        None => false,
-    };
-    let document = navigated.response.clone().map(|response| {
-        Box::new(Document {
-            response,
-            forwarded,
-        })
-    });
-    outcome.document = document;
-    let certificate_exception = match &navigated.response {
-        Some(response) => tiers.browser_exception(&page_id, &response.url).await,
-        None => None,
-    };
-    record_tier(RecordTierArgs {
-        trace: run.trace(),
-        leased,
-        lease,
-        tier: tier_provenance(&browser, how),
-        no_wall_test: false,
-        encoding: encoding.clone(),
-        certificate_exception,
-        origin: None,
-    })
-    .await;
-    let answer = browser_revisit_or_handle(
-        ctx,
-        session,
-        BrowserHandleArgs {
-            tiers,
-            page_id: &page_id,
-            response: navigated.response,
-            forwarded,
-            how,
-            before_request: before_request.as_ref(),
-        },
-        &mut outcome,
-    )
-    .await;
-    if matches!(answer, Answer::Handled(_)) {
-        note_redirects(ctx, &hand_over.browser_chain.redirects(), how);
-    }
-    let ended_at = tiers.browser_ended_at(&page_id);
-    if let Some(final_url) = ended_at.as_deref().or_else(|| {
-        outcome
-            .document
-            .as_ref()
-            .map(|doc| doc.response.url.as_str())
-    }) {
-        lease.set_final_url(final_url);
-    }
-    let sample_facts = tiers.browser_sample_facts(&page_id).await;
-    let healthy = matches!(answer, Answer::Handled(_));
-    tiers
-        .release_browser(run.identity(), &page_id, healthy)
-        .await;
-    outcome.answer = answer;
-    outcome.has_document = true;
-    outcome.encoding = encoding.map(|encoding| encoding.encoding);
-    outcome.url = ended_at;
-    outcome.removed_fields = sample_facts.removed_fields;
-    outcome.sample_facts = sample_facts;
-    outcome
-}
-
-async fn browser_revisit_or_handle(
-    ctx: &AttemptCtx<'_>,
-    session: RunSession<'_>,
-    args: BrowserHandleArgs<'_>,
-    outcome: &mut TierOutcome,
-) -> Answer {
-    let BrowserHandleArgs {
-        tiers,
-        page_id,
-        response,
-        forwarded,
-        how,
-        before_request,
-    } = args;
-    if let Some(ended) = ctx.revisit_gone(
-        response.as_ref().map(|r| r.status),
-        FetchTier::Browser,
-        how,
-        outcome,
-    ) {
-        return ended;
-    }
-    if let Some(ended) = ctx.status_rejected(response.as_ref(), forwarded, outcome) {
-        return ended;
-    }
-    match ctx
-        .browser_revisit_unchanged(tiers, page_id, response.as_ref(), how, outcome)
-        .await
-    {
-        Ok(true) => return Answer::Unchanged,
-        Ok(false) => {}
-        Err(ended) => return ended,
-    }
-    ctx.in_flight.lock().await.went_on(
-        ctx.run,
-        &ctx.leased.crawl_request.id,
-        InFlightPhase::Handling,
-    );
-    let params = ctx.params(
-        session.session,
-        FetchTier::Browser,
-        page_id.clone(),
-        response,
-    );
-    ctx.page_ready(&params, before_request, outcome).await
 }

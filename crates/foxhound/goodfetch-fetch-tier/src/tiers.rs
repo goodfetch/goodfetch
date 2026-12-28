@@ -868,13 +868,22 @@ impl FetchTiers {
         self.served.browser().is_some()
     }
 
+    /// Registers an in-memory scripted [`BrowserPages`] adapter for tests and
+    /// benchmarks using [`Self::serving`]: takes precedence over
+    /// `goodfetch-page`'s real browser adapter when the engine is composed,
+    /// and marks `light_browser` as backed by this in-memory browser rather
+    /// than the transport-only document fallback.
+    pub fn open_scripted_browser(&self, pages: Arc<dyn BrowserPages>) {
+        self.served.set_scripted_browser(pages);
+    }
+
     /// Whether `light_browser` opens through the browser-backed
-    /// [`Self::open_light`] path (live Lightpanda or a registered in-memory
-    /// [`BrowserPages`] adapter) rather than the transport-only in-memory
-    /// document fixture path.
+    /// [`Self::open_light`] path (live Lightpanda or a scripted in-memory
+    /// [`BrowserPages`] adapter registered via [`Self::open_scripted_browser`])
+    /// rather than the transport-only in-memory document fixture path.
     #[must_use]
     pub fn light_uses_browser(&self) -> bool {
-        !self.serves_in_memory() || self.has_browser()
+        !self.serves_in_memory() || self.served.has_scripted_browser()
     }
 
     /// Loads `request`'s URL on the `light_browser` tier from the in-memory
@@ -951,7 +960,8 @@ impl FetchTiers {
             };
             return Err(error);
         }
-        let (light_pooled, live) = if self.serves_in_memory() && self.has_browser() {
+        let (light_pooled, live) = if self.serves_in_memory() && self.served.has_scripted_browser()
+        {
             (
                 PooledSession {
                     id: light_session_id(&pooled.id),

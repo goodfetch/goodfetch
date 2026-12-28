@@ -1,11 +1,13 @@
-//! Per-tier attempt execution primitives: immutable [`AttemptCtx`], active
-//! [`RunSession`], panic-safe [`EscalatedSlot`], explicit [`TierOutcome`]
-//! values with committing-run-wins and sticky-OR merge rules, and shared
-//! hook, handler, status, Revisit, and Provenance helpers.
+//! Per-tier attempt execution primitives and unified ADR 0129 [`PageTier`]
+//! driver: immutable [`AttemptCtx`], active [`RunSession`], panic-safe
+//! [`EscalatedSlot`], explicit [`TierOutcome`] values with committing-run-wins
+//! and sticky-OR merge rules, generic zero-allocation [`run_tier`], and shared
+//! [`finish_opened_page`] post-open sequence.
 
 mod document;
 mod hooks;
 mod navigated;
+mod support;
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
@@ -14,11 +16,9 @@ use std::time::SystemTime;
 use goodfetch_engine::CallContext;
 use goodfetch_engine::CallError;
 use goodfetch_engine::response_cache::WallAllowance;
-use goodfetch_engine::run_identity::RunIdentity;
-use goodfetch_engine::run_trace::RunTrace;
 use goodfetch_fetch_tier::{
-    AttemptPages, BrowserSampleFacts, Chosen, FetchTiers, HandOver, HttpTier, Judged, PageFacts,
-    PooledSession, Redirected, RemovedFields, ReplayPlan, TierChoice, light_browser_unsent,
+    AttemptPages, BrowserSampleFacts, Chosen, FetchTiers, HandOver, HttpTier, PageFacts,
+    PooledSession, RemovedFields, ReplayPlan, TierChoice,
 };
 use goodfetch_frontier::revisit::RevisitHeaders;
 use goodfetch_protocol::foxhound::block::BlockCause;
@@ -26,39 +26,43 @@ use goodfetch_protocol::foxhound::continuous::RevisitOnUnchanged;
 use goodfetch_protocol::foxhound::crawl::{CrawlRequestHandleParams, RESPONSE_NOT_OK};
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::hook::CrawlHookStage;
-use goodfetch_protocol::foxhound::outcomes::SkipReason;
-use goodfetch_protocol::foxhound::provenance::{
-    CertificateExceptionMark, EncodingProvenance, ResponseOrigin, TierProvenance,
-};
+use goodfetch_protocol::foxhound::progress::InFlightPhase;
+use goodfetch_protocol::foxhound::provenance::ResponseOrigin;
 use goodfetch_protocol::foxhound::session_pool::ServingSession;
 use goodfetch_protocol::page::{NAVIGATION_FAILED, PageId, PageResponse};
-use goodfetch_protocol::settings::page_check::PageCheck;
 use goodfetch_session_pool::SendsFrom;
 use goodfetch_session_pool::escalation::{self, Action, Met};
 
 use super::super::document_answer::Document;
 use super::super::failure::AttemptFailure;
 use super::super::watch::Watch;
-use super::decoy;
-use super::hook_call;
+use super::hook_call::{self, BeforeRequestChanges};
 use super::learning::Lessons;
 use super::permit::PermitTarget;
 use super::site_preferences::SitePrefTarget;
 use super::{
-    Answer, AttemptFeedStaging, BLOCKED, PageRead, RevisitMeta, RevisitPlan, Tiering, failed,
-    hex_signature, run_page_check, status_failure,
+    Answer, AttemptFeedStaging, BLOCKED, PageRead, RevisitMeta, RevisitPlan, Tiering, Unserved,
+    failed, hex_signature, status_failure,
 };
 use crate::code_free::CodeFree;
 use crate::crawl_run::CrawlRun;
 use crate::hooks::Hooks;
 use crate::lease::WorkItemLease;
 use crate::progress::SharedInFlight;
-use crate::work_items::{Fetched, Leased};
+use crate::run_state::Asking;
+use crate::work_items::Leased;
 
 pub(super) use document::{document, found, on_http};
 pub(super) use navigated::{
-    BrowserRunArgs, LightRunArgs, browser, browser_run, check_browser_start, on_light,
-    open_browser_page,
+    BrowserRunArgs, browser, browser_run, check_browser_start, open_browser_page,
+};
+pub(super) use support::{
+    RecordTierArgs, address_check, judged, reached_through_trap, read_by_browser, record_block,
+    record_tier, refused_type,
+};
+use support::{
+    after_fetch, before_fetch, build_handle_params, check_browser_reached_page,
+    escalated_unhandled, judged_with, light_browser_unsent_auto,
 };
 
 /// The tier a sample's cheaper run takes: `http`, chosen by no one.
@@ -92,6 +96,280 @@ pub(super) const BROWSER: TierChoice = TierChoice {
     tier: FetchTier::Browser,
     forced: None,
 };
+
+/// Narrow private tier adapter contract driven by [`run_tier`] and
+/// [`finish_opened_page`] (ADR 0129): satisfied by two concrete internal
+/// adapters, [`document::DocumentTier`] and [`navigated::NavigatedTier`].
+pub(super) trait PageTier {
+    /// Open page handle and tier-specific metadata held until closed or
+    /// released by [`Self::close_unhandled`] or [`Self::close_after_handle`].
+    type Page;
+
+    /// Hook stages run before opening (always includes `BeforeRequest`).
+    fn pre_open_stages(&self) -> &'static [CrawlHookStage];
+
+    /// Fetch tier named in `before_request` Hooks.
+    fn before_tier(&self) -> &FetchTier;
+
+    /// Execution mode (`AsChosen`, `Escalated`, `Sample`, or `Raced`).
+    fn how(&self) -> Chosen;
+
+    /// Fetch tier persisted in `RevisitMeta` (`http`, `browser_fetch`,
+    /// `discovered_api`, `light_browser`, or `browser`).
+    fn revisit_tier(&self) -> FetchTier;
+
+    /// Fetch tier handed to `crawl_request.handle`.
+    fn handle_tier(&self) -> FetchTier;
+
+    /// Pre-open checks after `before_request` Hooks (Lightpanda unsent check,
+    /// browser address/robots check, decoy trap check).
+    fn pre_open_check(
+        &self,
+        ctx: &AttemptCtx<'_>,
+        session: RunSession<'_>,
+        before_request: Option<&BeforeRequestChanges>,
+        outcome: &mut TierOutcome,
+    ) -> impl Future<Output = Option<TierStep>>;
+
+    /// Opens the page under the attempt's lease, returning `Err(Unserved)`
+    /// when opening ends before a page is served.
+    fn open(
+        &self,
+        ctx: &AttemptCtx<'_>,
+        session: RunSession<'_>,
+        before_request: Option<&BeforeRequestChanges>,
+    ) -> impl Future<Output = Result<Self::Page, Unserved>>;
+
+    /// Post-open guards before `after_response` / `after_navigation` Hooks
+    /// (redirect-duplicate check and browser content-type refusal). Closes
+    /// `page` when returning `Err(Answer)`.
+    fn pre_hook_check(
+        &self,
+        ctx: &AttemptCtx<'_>,
+        page: Self::Page,
+    ) -> impl Future<Output = Result<Self::Page, Answer>>;
+
+    /// Records initial `document`, `response_origin`, and `discovered_feeds`
+    /// where available and runs `after_response` / `after_navigation` Hooks.
+    /// Closes `page` when a Hook ends the attempt.
+    fn apply_after_hooks(
+        &self,
+        ctx: &AttemptCtx<'_>,
+        session: RunSession<'_>,
+        page: Self::Page,
+        before_request: Option<&BeforeRequestChanges>,
+        outcome: &mut TierOutcome,
+    ) -> impl Future<Output = Result<Self::Page, Answer>>;
+
+    /// Tier-specific inspection (`found` / replay plan on document tiers;
+    /// encoding / forwarded / certificate exception / document capture on
+    /// navigated tiers) and Run-trace tier Provenance recording. Closes
+    /// `page` on `Err(TierStep)`.
+    fn inspect_and_record_tier(
+        &self,
+        ctx: &AttemptCtx<'_>,
+        session: RunSession<'_>,
+        page: Self::Page,
+        outcome: &mut TierOutcome,
+    ) -> impl Future<Output = Result<Self::Page, TierStep>>;
+
+    /// Document response and proxy-forwarded flag for shared `revisit_gone`
+    /// and `status_rejected` enforcement.
+    fn response_and_forwarded<'p>(&self, page: &'p Self::Page) -> (Option<&'p PageResponse>, bool);
+
+    /// Tier-specific post-status check (Page check and login revalidation on
+    /// document tiers; no-op on navigated tiers). Closes `page` on
+    /// `Err(TierStep)`.
+    fn judge_page(
+        &self,
+        ctx: &AttemptCtx<'_>,
+        session: RunSession<'_>,
+        page: Self::Page,
+        outcome: &mut TierOutcome,
+    ) -> impl Future<Output = Result<Self::Page, TierStep>>;
+
+    /// ADR 0139 Revisit check (`http_revisit_ending` on document tiers;
+    /// `browser_revisit_unchanged` on navigated tiers), returning `Some` when
+    /// the handler should not run.
+    fn check_revisit(
+        &self,
+        ctx: &AttemptCtx<'_>,
+        page: &Self::Page,
+        outcome: &mut TierOutcome,
+    ) -> impl Future<Output = Option<Answer>>;
+
+    /// Prepares the page right before handing it to `page_ready` (cache
+    /// commit, lesson read, and initial `final_url` on document tiers).
+    fn prepare_for_handle(
+        &self,
+        ctx: &AttemptCtx<'_>,
+        page: &mut Self::Page,
+    ) -> impl Future<Output = ()>;
+
+    /// Extracts `(page_id, response)` to build `crawl_request.handle` params.
+    fn handle_target(&self, page: &mut Self::Page) -> (PageId, Option<PageResponse>);
+
+    /// Closes or releases an unhandled page after `revisit_gone`,
+    /// `status_rejected`, or `Answer::Unchanged`.
+    fn close_unhandled(
+        &self,
+        ctx: &AttemptCtx<'_>,
+        page: Self::Page,
+        outcome: &mut TierOutcome,
+    ) -> impl Future<Output = ()>;
+
+    /// Reads post-handle facts, closes or releases `page`, records redirects
+    /// or lessons and final URL, and populates `outcome`.
+    fn close_after_handle(
+        &self,
+        ctx: &AttemptCtx<'_>,
+        page: Self::Page,
+        answer: Answer,
+        outcome: &mut TierOutcome,
+    ) -> impl Future<Output = ()>;
+}
+
+/// Unified zero-allocation Fetch-tier driver over [`PageTier`] (ADR 0129):
+/// executes `before_request` Hooks and Permit acquisition, pre-open checks,
+/// page opening, and [`finish_opened_page`].
+pub(super) async fn run_tier<T: PageTier>(
+    tier: &T,
+    ctx: &AttemptCtx<'_>,
+    session: RunSession<'_>,
+    permit: &mut Option<Asking>,
+) -> TierStep {
+    let mut outcome = TierOutcome::empty();
+    let before_request = match ctx
+        .ended_in(
+            tier.pre_open_stages(),
+            hook_call::StageContext::before_tier(tier.before_tier()),
+            permit,
+            None,
+        )
+        .await
+    {
+        Ok(before) => {
+            outcome.rewritten_url = before.as_ref().and_then(|c| c.url.clone());
+            before
+        }
+        Err((ended, rewritten_url)) => {
+            outcome.answer = ended;
+            outcome.rewritten_url = rewritten_url;
+            return TierStep::Ended(outcome);
+        }
+    };
+    if let Some(step) = tier
+        .pre_open_check(ctx, session, before_request.as_ref(), &mut outcome)
+        .await
+    {
+        return step;
+    }
+    let page = match tier.open(ctx, session, before_request.as_ref()).await {
+        Ok(page) => page,
+        Err(Unserved {
+            answer,
+            redirects,
+            sent_at,
+            revisit_meta,
+        }) => {
+            // Sample runs and revisits teach nothing (ADR 0005, ADR 0139).
+            if !matches!(tier.how(), Chosen::Sample(_))
+                && !ctx.leased.is_revisit
+                && !redirects.is_empty()
+            {
+                ctx.lessons.skipped(&redirects);
+            }
+            outcome.answer = answer;
+            if sent_at.is_some() {
+                outcome.sent_at = sent_at;
+            }
+            if revisit_meta.is_some() {
+                outcome.revisit_meta = revisit_meta;
+            }
+            return TierStep::Ended(outcome);
+        }
+    };
+    finish_opened_page(tier, ctx, session, page, before_request.as_ref(), outcome).await
+}
+
+/// Shared post-open attempt sequence driven by [`run_tier`] and reused by
+/// `delivery::attempt::race` (ADRs 0104, 0118, 0129, and 0139): post-open
+/// redirect/content-type guards, `after_response`/`after_navigation` Hooks,
+/// tier inspection & Provenance, `revisit_gone` before `status_rejected`,
+/// Page check, Revisit unchanged check, handler execution (`page_ready`),
+/// and close/release.
+pub(super) async fn finish_opened_page<T: PageTier>(
+    tier: &T,
+    ctx: &AttemptCtx<'_>,
+    session: RunSession<'_>,
+    page: T::Page,
+    before_request: Option<&BeforeRequestChanges>,
+    mut outcome: TierOutcome,
+) -> TierStep {
+    let page = match tier.pre_hook_check(ctx, page).await {
+        Ok(page) => page,
+        Err(ended) => {
+            outcome.answer = ended;
+            return TierStep::Ended(outcome);
+        }
+    };
+    let page = match tier
+        .apply_after_hooks(ctx, session, page, before_request, &mut outcome)
+        .await
+    {
+        Ok(page) => page,
+        Err(ended) => {
+            outcome.answer = ended;
+            return TierStep::Ended(outcome);
+        }
+    };
+    let mut page = match tier
+        .inspect_and_record_tier(ctx, session, page, &mut outcome)
+        .await
+    {
+        Ok(page) => page,
+        Err(step) => return step,
+    };
+    let (status, forwarded) = {
+        let (response, forwarded) = tier.response_and_forwarded(&page);
+        (response.map(|r| r.status), forwarded)
+    };
+    if let Some(ended) = ctx.revisit_gone(status, tier.revisit_tier(), tier.how(), &mut outcome) {
+        tier.close_unhandled(ctx, page, &mut outcome).await;
+        outcome.answer = ended;
+        return TierStep::Ended(outcome);
+    }
+    let rejected = {
+        let (response, _) = tier.response_and_forwarded(&page);
+        ctx.status_rejected(response, forwarded, &mut outcome)
+    };
+    if let Some(ended) = rejected {
+        tier.close_unhandled(ctx, page, &mut outcome).await;
+        outcome.answer = ended;
+        return TierStep::Ended(outcome);
+    }
+    page = match tier.judge_page(ctx, session, page, &mut outcome).await {
+        Ok(page) => page,
+        Err(step) => return step,
+    };
+    if let Some(ended) = tier.check_revisit(ctx, &page, &mut outcome).await {
+        tier.close_unhandled(ctx, page, &mut outcome).await;
+        outcome.answer = ended;
+        return TierStep::Ended(outcome);
+    }
+    tier.prepare_for_handle(ctx, &mut page).await;
+    ctx.in_flight.lock().await.went_on(
+        ctx.run,
+        &ctx.leased.crawl_request.id,
+        InFlightPhase::Handling,
+    );
+    let (page_id, response) = tier.handle_target(&mut page);
+    let params = ctx.params(session.session, tier.handle_tier(), page_id, response);
+    let answer = ctx.page_ready(&params, before_request, &mut outcome).await;
+    tier.close_after_handle(ctx, page, answer, &mut outcome)
+        .await;
+    TierStep::Completed(outcome)
+}
 
 /// Panic-safe out-of-future slot retaining a browser Session drawn during
 /// escalation from a transport-only Session (#2416), so a panic inside
@@ -229,11 +507,19 @@ impl TierOutcome {
     }
 }
 
-/// Whether a document/light tier execution reached the handler/escalation
-/// stage or ended before handling.
+/// Whether a tier execution reached the handler/escalation stage or ended
+/// before handling.
 pub(super) enum TierStep {
     Completed(TierOutcome),
     Ended(TierOutcome),
+}
+
+impl TierStep {
+    pub(super) fn into_outcome(self) -> TierOutcome {
+        match self {
+            Self::Completed(outcome) | Self::Ended(outcome) => outcome,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -531,8 +817,9 @@ impl AttemptCtx<'_> {
         .then_some(Answer::Unchanged)
     }
 
-    /// The browser always uses the Page signature. Other tiers follow
-    /// the Label's change check, even when they received a fresh body.
+    /// Browser tiers (`browser` and `light_browser`) always use the Page
+    /// signature. Other tiers follow the Label's change check, even when they
+    /// received a fresh body (ADR 0139).
     pub(super) fn record_page(
         &self,
         tier: FetchTier,
@@ -541,7 +828,8 @@ impl AttemptCtx<'_> {
         outcome: &mut TierOutcome,
     ) -> bool {
         let matches = self.leased.is_revisit_attempt()
-            && (tier == FetchTier::Browser || self.revisit.change_check.uses_signature())
+            && (matches!(tier, FetchTier::Browser | FetchTier::LightBrowser)
+                || self.revisit.change_check.uses_signature())
             && signature.is_some()
             && signature == self.revisit.previous_signature;
         let headers = RevisitHeaders::read(response.into_iter().flat_map(|r| {
@@ -606,13 +894,15 @@ impl AttemptCtx<'_> {
     }
 
     /// Computes and records a browser-tier Page signature for Continuous crawl
-    /// revisits, returning `true` when the revisit is unchanged and should skip
-    /// its handler (ADR 0139).
+    /// revisits (`browser` or browser-backed `light_browser`), returning
+    /// `true` when the revisit is unchanged and should skip its handler
+    /// (ADR 0139).
     pub(super) async fn browser_revisit_unchanged(
         &self,
         tiers: &FetchTiers,
         page_id: &PageId,
         response: Option<&PageResponse>,
+        tier: FetchTier,
         how: Chosen,
         outcome: &mut TierOutcome,
     ) -> Result<bool, Answer> {
@@ -630,7 +920,7 @@ impl AttemptCtx<'_> {
             .await
             .map_err(|error| failed(&error))?
             .map(hex_signature);
-        Ok(self.record_page(FetchTier::Browser, response, signature, outcome))
+        Ok(self.record_page(tier, response, signature, outcome))
     }
 
     /// Whether this request's host is covered by the Run's `wall_domains`
@@ -654,274 +944,6 @@ impl AttemptCtx<'_> {
             &NONE
         }
     }
-}
-
-/// Builds `crawl_request.handle` parameters for an attempt on `tier` and
-/// `page_id` with its document `response`.
-pub(super) fn build_handle_params(
-    run: &CrawlRun,
-    leased: &Leased,
-    session: &ServingSession,
-    tier: FetchTier,
-    page_id: PageId,
-    response: Option<PageResponse>,
-) -> CrawlRequestHandleParams {
-    CrawlRequestHandleParams {
-        run_id: run.identity().id().clone(),
-        crawl_request: leased.crawl_request.clone(),
-        attempt: leased.attempt,
-        lease_epoch: leased.lease_epoch,
-        session: session.clone(),
-        tier,
-        page_id,
-        response,
-    }
-}
-
-/// Checks whether a redirected browser or `light_browser` navigation reached an
-/// already-visited final URL via [`HopChecks::reached`] (ADR 0120); closes
-/// `page_id` and returns the followed redirects when duplicate.
-pub(super) async fn check_browser_reached_page(
-    tiers: &FetchTiers,
-    hand_over: &Arc<HandOver>,
-    page_id: &PageId,
-    navigated: &goodfetch_protocol::page::Navigated,
-) -> Option<Arc<[Redirected]>> {
-    let redirects = hand_over.browser_chain.redirects();
-    if redirects.is_empty() {
-        return None;
-    }
-    if let Some(response) = &navigated.response
-        && let Some(hop) = hand_over
-            .browser_chain
-            .final_hop(&hand_over.crawl_request, &response.url)
-        && let Ok(goodfetch_frontier::Hop::Duplicate) = hand_over.of_run.hops.reached(hop).await
-    {
-        tiers.close_browser(page_id).await;
-        return Some(redirects);
-    }
-    None
-}
-
-/// The skip of the attempt whose browser page `page_id` the interception
-/// stopped at its crawl request's own document, of a type its Label's
-/// `crawl.content_types` does not take, before anything read its body
-/// (ADR 0119): the page is closed and the request ends `skipped` with
-/// `content_type`, as on the document tiers. `None` for any other page.
-pub(super) async fn refused_type(
-    tiers: &FetchTiers,
-    page_id: &PageId,
-    run: &RunIdentity,
-    leased: &Leased,
-) -> Option<Answer> {
-    let refused = tiers.browser_refused(page_id)?;
-    tracing::debug!(run_id = %run.id(), work_item = %leased.crawl_request.id, content_type = refused, "the browser's interception stopped a document of a type its Label does not take");
-    tiers.close_browser(page_id).await;
-    Some(Answer::Refused(SkipReason::ContentType))
-}
-
-/// The encoding the browser read the request's own document of its page
-/// `page_id` in, as its navigation's `response` names it,
-/// `document.characterSet`, and where ADR 0119's order found it at the
-/// interception.
-pub(super) fn read_by_browser(
-    tiers: &FetchTiers,
-    page_id: &PageId,
-    response: Option<&PageResponse>,
-) -> Option<EncodingProvenance> {
-    tiers.browser_encoding(
-        page_id,
-        response.and_then(|response| response.encoding.as_deref()),
-    )
-}
-
-/// The request stages before a fetch, the navigation's too when it
-/// `navigates` (ADR 0104).
-pub(super) fn before_fetch(navigates: bool) -> &'static [CrawlHookStage] {
-    if navigates {
-        &[
-            CrawlHookStage::BeforeRequest,
-            CrawlHookStage::BeforeNavigation,
-        ]
-    } else {
-        &[CrawlHookStage::BeforeRequest]
-    }
-}
-
-/// The stages after a fetch: after response when it `responded`, after
-/// navigation when it `navigated` (ADR 0104).
-pub(super) fn after_fetch(responded: bool, navigated: bool) -> &'static [CrawlHookStage] {
-    match (responded, navigated) {
-        (true, true) => &[
-            CrawlHookStage::AfterResponse,
-            CrawlHookStage::AfterNavigation,
-        ],
-        (true, false) => &[CrawlHookStage::AfterResponse],
-        (false, true) => &[CrawlHookStage::AfterNavigation],
-        (false, false) => &[],
-    }
-}
-
-/// Under `auto`, escalates (or skips a light sample for) a request that
-/// Lightpanda cannot send (non-GET method, body, or custom/secret headers).
-pub(super) fn light_browser_unsent_auto(
-    request: &goodfetch_protocol::foxhound::crawl::CrawlRequest,
-    hand_over: &HandOver,
-    how: Chosen,
-    outcome: &mut TierOutcome,
-) -> Option<TierStep> {
-    let call = light_browser_unsent(request)
-        .or_else(|| (!hand_over.secret_headers.is_empty()).then_some("crawl_request.headers"))?;
-    let message = "Lightpanda cannot send headers added by before_request Hooks.";
-    if matches!(how, Chosen::Sample(_)) {
-        outcome.answer = Answer::failed(AttemptFailure::named(
-            goodfetch_protocol::foxhound::fetch::BROWSER_REQUIRED.name,
-            false,
-            message.to_owned(),
-        ));
-        return Some(TierStep::Ended(std::mem::replace(
-            outcome,
-            TierOutcome::empty(),
-        )));
-    }
-    Some(TierStep::Completed(escalated_unhandled(
-        std::mem::replace(outcome, TierOutcome::empty()),
-        goodfetch_protocol::foxhound::fetch::BROWSER_REQUIRED.name,
-        message,
-        call,
-    )))
-}
-
-pub(super) fn escalated_unhandled(
-    mut outcome: TierOutcome,
-    code: &str,
-    message: &str,
-    call: &'static str,
-) -> TierOutcome {
-    outcome.answer = Answer::failed(AttemptFailure::named(code, false, message.to_owned()));
-    outcome.escalated = Some(call);
-    outcome.has_document = true;
-    outcome.encoding = None;
-    outcome.url = None;
-    outcome.removed_fields = RemovedFields::EMPTY;
-    outcome.lesson = None;
-    outcome
-}
-
-/// How the served page `page_id` fares against the Page check of its
-/// request's Label, else the Run's (ADR 0093).
-pub(super) async fn judged(
-    run: &RunIdentity,
-    tiering: &Tiering,
-    page_id: &PageId,
-) -> Option<Judged> {
-    let check = tiering.page_check.clone().or_else(|| run_page_check(run));
-    judged_with(tiering, page_id, check.as_ref()).await
-}
-
-/// How the served page `page_id` fares against the already-resolved Page check
-/// `check` of its request's Label, else the Run's (ADR 0093).
-pub(super) async fn judged_with(
-    tiering: &Tiering,
-    page_id: &PageId,
-    check: Option<&PageCheck>,
-) -> Option<Judged> {
-    match check {
-        Some(check) if !check.off => tiering.tiers.judge(page_id, check).await,
-        _ => Some(Judged::Passed),
-    }
-}
-
-/// Judges `leased`'s URL by the address check of `http`'s connections
-/// before anything is sent for it, its robots.txt included (ADR 0017).
-pub(super) async fn address_check(
-    run: &RunIdentity,
-    http: &HttpTier,
-    leased: &Leased,
-    url: &url::Url,
-) -> Result<(), Answer> {
-    if http.replaying() {
-        return Ok(());
-    }
-    http.address_check().check(url).await.map_err(|refused| {
-        tracing::debug!(run_id = %run.id(), work_item = %leased.crawl_request.id, %refused, "the address check refused a crawl request before anything was sent");
-        Answer::Refused(SkipReason::DomainPolicy)
-    })
-}
-
-/// The ending of `leased`'s request on a browser tier when it was added
-/// through a link its served document's markup hides (ADR 0035).
-pub(super) fn reached_through_trap(leased: &Leased) -> Option<Answer> {
-    leased
-        .trap_link_suspected
-        .then(|| decoy::reached_through_trap(&leased.crawl_request.url))
-}
-
-/// Records a Block cause classified on a crawl request in the Run's
-/// Provenance log (ADRs 0021, 0023 and 0035; spec #600).
-pub(super) async fn record_block(
-    trace: &RunTrace,
-    leased: &Leased,
-    session: &ServingSession,
-    cause: &BlockCause,
-) {
-    if !trace.logs_provenance() {
-        return;
-    }
-    let entry = serde_json::json!({
-        "action": "block",
-        "crawl_request_id": leased.crawl_request.id,
-        "url": leased.crawl_request.url,
-        "cause": cause.as_str(),
-        "session": session.id.0,
-        "proxy_tier": session.proxy_tier.as_str(),
-    });
-    if let Err(error) = trace.provenance(entry).await {
-        tracing::warn!(%error, "a block entry of the Run trace cannot be written");
-    }
-}
-
-pub(super) struct RecordTierArgs<'a> {
-    pub(super) trace: &'a RunTrace,
-    pub(super) leased: &'a Leased,
-    pub(super) lease: &'a WorkItemLease,
-    pub(super) tier: TierProvenance,
-    pub(super) no_wall_test: bool,
-    pub(super) encoding: Option<EncodingProvenance>,
-    pub(super) certificate_exception: Option<CertificateExceptionMark>,
-    pub(super) origin: Option<ResponseOrigin>,
-}
-
-/// Records in the Run's Provenance the `tier` of `leased`'s attempt and
-/// how it came there, and notes it on `lease` for Record Provenance.
-pub(super) async fn record_tier(args: RecordTierArgs<'_>) {
-    let RecordTierArgs {
-        trace,
-        leased,
-        lease,
-        tier,
-        no_wall_test,
-        encoding,
-        certificate_exception,
-        origin,
-    } = args;
-    let encoding = goodfetch_fetch_tier::record_tier(
-        trace,
-        &leased.crawl_request.id,
-        &leased.crawl_request.label,
-        (&tier, no_wall_test),
-        encoding,
-        origin.as_ref(),
-    )
-    .await;
-    lease.fetched(Fetched {
-        tier: Some(tier),
-        encoding,
-        certificate_exception,
-        origin,
-        robots_txt: None,
-        final_url: None,
-    });
 }
 
 #[cfg(test)]

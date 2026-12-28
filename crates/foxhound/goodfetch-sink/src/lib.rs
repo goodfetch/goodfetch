@@ -42,12 +42,10 @@ pub use bridge::{
     parse_bridge_image, release_bridge_config,
 };
 pub use contract::{
-    Batch, Delivered, DeliveryId, Failure, FailureKind, GuaranteeClass, Primitives, Probe, RunCopy,
-    Written,
+    Batch, Delivered, DeliveryId, Failure, FailureKind, GuaranteeClass, Primitives, Probe,
+    ProbeOutcome, RunCopy, Written,
 };
-pub use driver::{
-    DeliverySideEffects, Driver, ProbeOutcome, RedeliverOutcome, RetryOutcome, Status,
-};
+pub use driver::{DeliverySideEffects, Driver, RedeliverOutcome, RetryOutcome, Status};
 pub use duckdb_sink::{
     DEFAULT_DUCKDB_TARGET, DuckDbDialect, DuckDbError, DuckDbSink, map_duckdb_error,
 };

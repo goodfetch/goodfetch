@@ -4529,6 +4529,189 @@ fn continuous_crawl_reprobes_sinks_following_on_sink_failure() {
     );
 }
 
+/// Regression for #5153: when a higher run epoch takes over a Continuous
+/// crawl's fenced destination while the crawl is idle, the next periodic
+/// `sink.reprobe_interval` tick detects supersession, stops the Sink silently
+/// without marking it `failed` or triggering `crawl.on_sink_failure: stop`,
+/// and never fires further reprobes against the destination (ADRs 0026 & 0139).
+#[test]
+fn continuous_crawl_reprobe_stops_superseded_sink_silently() {
+    let env = TestEnv::new();
+    let sink_db = env.folder().join("reprobe-superseded.sqlite");
+    let sink_db_str = sink_db.to_string_lossy().into_owned();
+
+    let site = std::sync::Arc::new(ScriptedSite {
+        recorded: std::sync::Mutex::new(Vec::new()),
+        respond: Box::new(|hop| {
+            let path = hop.url.path();
+            if path == "/robots.txt" {
+                return (
+                    200,
+                    vec![("content-type".to_owned(), "text/plain".to_owned())],
+                    String::new(),
+                );
+            }
+            (
+                200,
+                vec![("content-type".to_owned(), "text/html".to_owned())],
+                "<html><body>ok</body></html>".to_owned(),
+            )
+        }),
+    });
+    let engine = engine_with_site(std::sync::Arc::clone(&site));
+
+    let (after_first_reprobe, after_corrupt_window, final_report) = super::crawl_on(
+        &engine,
+        || super::Dependencies {
+            environment: [(
+                std::ffi::OsString::from("SINK_SUPERSEDED_DB"),
+                std::ffi::OsString::from(&sink_db_str),
+            )]
+            .into(),
+            ..dependencies(&env, RunStateOptions::default())
+        },
+        async |client| {
+            let mut handler = |_: &Value| Reply::Records(vec![json!({ "sku": "A1" })]);
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "reprobe-superseded-run",
+                        "seeds": [{ "url": "https://reprobe.test/item", "label": "page" }],
+                        "datasets": [{ "name": "pages" }],
+                        "labels": {
+                            "page": {
+                                "settings": {
+                                    "revisit": { "policy": { "kind": "every", "interval": 172_800_000 } }
+                                }
+                            }
+                        },
+                        "settings": {
+                            "crawl": {
+                                "continuous": { "enabled": true },
+                                "min_sink_guarantee": "fenced",
+                                "on_sink_failure": "stop",
+                            },
+                            "sink": { "reprobe_interval": 60_000 },
+                            "sinks": {
+                                "warehouse": {
+                                    "type": "sqlite",
+                                    "datasets": ["pages"],
+                                    "destination": "env:SINK_SUPERSEDED_DB",
+                                }
+                            },
+                        },
+                    }),
+                    &mut handler,
+                )
+                .await;
+            assert!(started["result"].is_object(), "start failed: {started}");
+            let _ = progress_matching(
+                client,
+                "reprobe-superseded-run",
+                |p| p["idle"] == json!(true),
+                &mut handler,
+            )
+            .await;
+
+            // A newer copy (epoch 2) takes over via a 0-Record probe while this
+            // Continuous crawl sits idle.
+            {
+                let conn = rusqlite::Connection::open(&sink_db).unwrap();
+                let sink = goodfetch_sink::SqliteSink::new(conn, "records");
+                let mut newer = goodfetch_sink::Driver::new(
+                    "warehouse",
+                    sink,
+                    goodfetch_sink::RunCopy {
+                        run_id: "reprobe-superseded-run".to_owned(),
+                        run_epoch: 2,
+                    },
+                    vec!["pages".to_owned()],
+                );
+                assert_eq!(
+                    newer.probe().unwrap(),
+                    goodfetch_sink::ProbeOutcome::Ready(goodfetch_sink::GuaranteeClass::Fenced)
+                );
+            }
+
+            // Advance past the 60s reprobe interval: Sink::reprobe must detect
+            // supersession and stop the Sink silently without failing the Run.
+            advance(Duration::from_secs(65)).await;
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            let after_first_reprobe = client
+                .call(
+                    "run.report_so_far",
+                    json!({ "run_id": "reprobe-superseded-run" }),
+                    &mut handler,
+                )
+                .await;
+
+            // Corrupt `_goodfetch_deliveries` and advance another reprobe window:
+            // if the first reprobe stopped the superseded Sink, no second reprobe
+            // fires and `on_sink_failure: stop` never triggers.
+            {
+                let conn = rusqlite::Connection::open(&sink_db).unwrap();
+                conn.execute_batch(
+                    "DROP TABLE _goodfetch_deliveries; CREATE TABLE _goodfetch_deliveries (broken INTEGER);",
+                )
+                .unwrap();
+            }
+            advance(Duration::from_secs(65)).await;
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            let after_corrupt_window = client
+                .call(
+                    "run.report_so_far",
+                    json!({ "run_id": "reprobe-superseded-run" }),
+                    &mut handler,
+                )
+                .await;
+
+            let final_report = client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "reprobe-superseded-run" }),
+                    &mut handler,
+                )
+                .await;
+            (after_first_reprobe, after_corrupt_window, final_report)
+        },
+    )
+    .0;
+
+    assert_eq!(
+        after_first_reprobe["result"]["lifecycle"], "running",
+        "superseded reprobe must not fail the Run under on_sink_failure=stop: {after_first_reprobe}"
+    );
+    assert!(
+        !after_first_reprobe["result"]["sinks"]
+            .as_array()
+            .is_some_and(|sinks| sinks
+                .iter()
+                .any(|s| s["name"] == "warehouse" && s["status"] == "failed")),
+        "superseded reprobe must not mark the Sink failed: {after_first_reprobe}"
+    );
+    assert_eq!(
+        after_corrupt_window["result"]["lifecycle"], "running",
+        "Sink must have stopped on the superseded reprobe rather than running another reprobe: {after_corrupt_window}"
+    );
+    assert!(
+        !after_corrupt_window["result"]["sinks"]
+            .as_array()
+            .is_some_and(|sinks| sinks
+                .iter()
+                .any(|s| s["name"] == "warehouse" && s["status"] == "failed")),
+        "stopped superseded Sink must never be marked failed on a later tick: {after_corrupt_window}"
+    );
+    assert_eq!(
+        final_report["result"]["lifecycle"], "finished",
+        "superseded continuous crawl must still finish cleanly when asked: {final_report}"
+    );
+}
+
 /// Regression for D1: `goodfetch-sink` registers each Sink on `sink_acknowledgements`
 /// and advances its watermark in `persist_state`, so `crawl.continuous.retention`
 /// prunes Records acknowledged by every Sink while never pruning Records behind an

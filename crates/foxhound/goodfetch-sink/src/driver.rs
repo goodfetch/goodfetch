@@ -25,8 +25,8 @@ use rusqlite::Connection;
 use serde_json::Value;
 
 use crate::contract::{
-    Batch, Delivered, DeliveryId, Failure, FailureKind, GuaranteeClass, Primitives, RunCopy,
-    Written,
+    Batch, Delivered, DeliveryId, Failure, FailureKind, GuaranteeClass, Primitives, ProbeOutcome,
+    RunCopy, Written,
 };
 use crate::dead_letters::DeadLetter;
 use crate::schedule::{
@@ -51,21 +51,6 @@ const INITIAL_CONCURRENCY: usize = 4;
 
 /// Default upper adaptive concurrency limit.
 const MAX_CONCURRENCY: usize = 16;
-
-/// Outcome of [`Driver::probe`]: either the destination proved a Guarantee
-/// class and is ready for delivery, or a newer copy of the Run already holds
-/// the destination fence (ADR 0026).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProbeOutcome {
-    /// The destination is ready and proved this Guarantee class.
-    Ready(GuaranteeClass),
-    /// A later copy of the Run holds the destination fence at `run_epoch`;
-    /// this copy is a zombie and stops without recording a failure.
-    Superseded {
-        /// The later copy's run epoch.
-        run_epoch: u64,
-    },
-}
 
 /// Where a Sink's delivery stands after [`Driver::deliver`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -530,19 +515,24 @@ impl<S: Primitives> Driver<S> {
         }
     }
 
-    /// Periodically checks destination reachability and guarantee class during
-    /// a Continuous crawl (`sink.reprobe_interval`, ADR 0139) without wiping
-    /// healthy unflushed buffers or resetting the delivered cursor.
+    /// Periodically checks destination reachability, guarantee class, and
+    /// Run-epoch fence during a Continuous crawl (`sink.reprobe_interval`,
+    /// ADR 0139) without wiping healthy unflushed buffers or resetting the
+    /// delivered cursor while healthy.
     ///
     /// # Errors
     ///
     /// The reprobe's failure, as the Sink's translation point maps it; clears
     /// the cached delivered cursor so a subsequent recovery re-probes.
-    pub fn reprobe(&mut self) -> Result<GuaranteeClass, Failure> {
+    pub fn reprobe(&mut self) -> Result<ProbeOutcome, Failure> {
         match self.sink.reprobe(&self.run) {
-            Ok(class) => {
+            Ok(ProbeOutcome::Ready(class)) => {
                 self.class = Some(class);
-                Ok(class)
+                Ok(ProbeOutcome::Ready(class))
+            }
+            Ok(ProbeOutcome::Superseded { run_epoch }) => {
+                self.delivered = None;
+                Ok(ProbeOutcome::Superseded { run_epoch })
             }
             Err(error) => {
                 self.delivered = None;

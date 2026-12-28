@@ -543,6 +543,18 @@ pub(crate) fn run_replace_isolation_and_superseded_finish_parity<B: RowStorePari
         )
         .keyed(key.clone());
 
+        // Every live Run calls `probe()` at Run startup before committing its
+        // first Record (`Delivery::start` -> `probe_all`). Probing all three
+        // before any writes verifies concurrent schema evolution does not fail
+        // with duplicate-column errors.
+        let expected_class = backend.expected_class();
+        assert_eq!(drv_a.probe().unwrap(), ProbeOutcome::Ready(expected_class));
+        assert_eq!(drv_b.probe().unwrap(), ProbeOutcome::Ready(expected_class));
+        assert_eq!(
+            drv_c_e1.probe().unwrap(),
+            ProbeOutcome::Ready(expected_class)
+        );
+
         // Stage all three Runs concurrently with overlapping `shared` key.
         assert_eq!(drv_a.deliver(&r_a).unwrap(), Status::Complete);
         assert_eq!(drv_b.deliver(&r_b).unwrap(), Status::Complete);
@@ -726,15 +738,18 @@ pub(crate) fn run_probe_fencing_and_readonly_adhoc_parity<B: RowStoreParityBacke
     // 2. Deliver 1 Record under `run-1` epoch 1.
     let r1 = run_file(&[]);
     commit_at(&r1, "products", 1, &[json!({ "sku": "a" })], T1);
-    let mut e1_driver = Driver::new(
+    let mut e1_driver = Some(Driver::new(
         SINK,
         backend.open_sink(target, WriteMode::Append, None),
         copy("run-1", 1),
         vec!["products".to_owned()],
+    ));
+    assert_eq!(
+        e1_driver.as_mut().unwrap().deliver(&r1).unwrap(),
+        Status::Complete
     );
-    assert_eq!(e1_driver.deliver(&r1).unwrap(), Status::Complete);
     if !backend.allows_concurrent_handles() {
-        drop(e1_driver);
+        e1_driver = None;
     }
 
     // 3. Ad-hoc empty-Run probe AFTER delivery also leaves `_goodfetch_deliveries` untouched.
@@ -770,13 +785,24 @@ pub(crate) fn run_probe_fencing_and_readonly_adhoc_parity<B: RowStoreParityBacke
         );
     }
 
-    // 5. Older copy probing gets `ProbeOutcome::Superseded { run_epoch: 2 }`
-    //    and attempting delivery gets `Status::Superseded { run_epoch: 2 }`.
+    // 5. Older copy probing or reprobing (both warm cached-cursor and fresh)
+    //    gets `ProbeOutcome::Superseded { run_epoch: 2 }` and attempting
+    //    delivery gets `Status::Superseded { run_epoch: 2 }`.
+    if let Some(ref mut e1_cached) = e1_driver {
+        assert_eq!(
+            e1_cached.reprobe().unwrap(),
+            ProbeOutcome::Superseded { run_epoch: 2 }
+        );
+    }
     let mut e1_fresh = Driver::new(
         SINK,
         backend.open_sink(target, WriteMode::Append, None),
         copy("run-1", 1),
         vec!["products".to_owned()],
+    );
+    assert_eq!(
+        e1_fresh.reprobe().unwrap(),
+        ProbeOutcome::Superseded { run_epoch: 2 }
     );
     assert_eq!(
         e1_fresh.probe().unwrap(),
@@ -1380,6 +1406,134 @@ fn sqlite_passes_shared_row_store_parity_suite() {
         path: dir.path().join("parity.sqlite"),
     };
     run_full_row_store_parity(&backend, "sq");
+}
+
+/// Regression for concurrent SQLite Runs that both call `probe()` at Run start
+/// before Run A writes new or evolved columns: Run B must handle same-type
+/// columns, conflicting-type columns (reloading schema to emit a variant
+/// column), `INTEGER -> REAL` widening, and `REAL` accepting `INTEGER`
+/// without failing with `duplicate column name` (ADR 0026; #5153).
+#[test]
+fn sqlite_concurrent_runs_probing_before_first_write_handle_same_and_conflicting_column_evolution()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("concurrent-evolve.sqlite");
+
+    // 1. Existing table (`sku` only); Run A and Run B both probe before either evolves `tag`.
+    let seed = run_file(&[]);
+    commit_at(&seed, "products", 1, &[json!({ "sku": "seed" })], T1);
+    let mut seeder = Driver::new(
+        SINK,
+        SqliteSink::new(open_sqlite(&db_path), TARGET),
+        copy("run-seed", 1),
+        vec!["products".to_owned()],
+    );
+    assert_eq!(seeder.deliver(&seed).unwrap(), Status::Complete);
+
+    let r_a = run_file(&[]);
+    commit_at(
+        &r_a,
+        "products",
+        1,
+        &[json!({
+            "sku": "a1",
+            "tag": "alpha",
+            "metric": 42,
+            "price": 10,
+            "score": 9.5
+        })],
+        T2,
+    );
+    let r_b = run_file(&[]);
+    commit_at(
+        &r_b,
+        "products",
+        1,
+        &[json!({
+            "sku": "b1",
+            "tag": "beta",
+            "metric": "high",
+            "price": 12.5,
+            "score": 10
+        })],
+        T3,
+    );
+
+    let mut drv_a = Driver::new(
+        SINK,
+        SqliteSink::new(open_sqlite(&db_path), TARGET),
+        copy("run-evolve-a", 1),
+        vec!["products".to_owned()],
+    );
+    let mut drv_b = Driver::new(
+        SINK,
+        SqliteSink::new(open_sqlite(&db_path), TARGET),
+        copy("run-evolve-b", 1),
+        vec!["products".to_owned()],
+    );
+
+    assert_eq!(
+        drv_a.probe().unwrap(),
+        ProbeOutcome::Ready(GuaranteeClass::Fenced)
+    );
+    assert_eq!(
+        drv_b.probe().unwrap(),
+        ProbeOutcome::Ready(GuaranteeClass::Fenced)
+    );
+
+    assert_eq!(drv_a.deliver(&r_a).unwrap(), Status::Complete);
+    assert_eq!(
+        drv_b.deliver(&r_b).unwrap(),
+        Status::Complete,
+        "Run B probing before Run A evolved columns must deliver cleanly without duplicate column failure"
+    );
+
+    // Follow-up float on `score` from Run B (which saw `score: 10` as Integer
+    // while SQLite already stored `score REAL`) must skip redundant rebuilds.
+    commit_at(
+        &r_b,
+        "products",
+        2,
+        &[json!({ "sku": "b2", "score": 10.5 })],
+        T4,
+    );
+    assert_eq!(drv_b.deliver(&r_b).unwrap(), Status::Complete);
+
+    let conn = open_sqlite(&db_path);
+    let (tag_a, metric_a, price_a, score_a): (String, i64, f64, f64) = conn
+        .prepare_cached(&format!(
+            "SELECT tag, metric, price, score FROM \"{TARGET}\" WHERE sku = 'a1'"
+        ))
+        .unwrap()
+        .query_row([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap();
+    assert_eq!(tag_a, "alpha");
+    assert_eq!(metric_a, 42);
+    assert!((price_a - 10.0).abs() < f64::EPSILON);
+    assert!((score_a - 9.5).abs() < f64::EPSILON);
+
+    let (tag_b, metric_b_text, price_b, score_b): (String, String, f64, f64) = conn
+        .prepare_cached(&format!(
+            "SELECT tag, metric__v_text, price, score FROM \"{TARGET}\" WHERE sku = 'b1'"
+        ))
+        .unwrap()
+        .query_row([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap();
+    assert_eq!(tag_b, "beta");
+    assert_eq!(metric_b_text, "high");
+    assert!((price_b - 12.5).abs() < f64::EPSILON);
+    assert!((score_b - 10.0).abs() < f64::EPSILON);
+
+    let score_b2: f64 = conn
+        .prepare_cached(&format!("SELECT score FROM \"{TARGET}\" WHERE sku = 'b2'"))
+        .unwrap()
+        .query_row([], |row| row.get(0))
+        .unwrap();
+    assert!((score_b2 - 10.5).abs() < f64::EPSILON);
 }
 
 /// Runs the shared cross-engine row-store parity suite on DuckDB.

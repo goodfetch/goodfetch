@@ -39,6 +39,10 @@ pub enum SqliteError {
     /// The Sink's `freeze` schema contract or keyed-mode check refused a Record (ADR 0026).
     #[error("schema contract `freeze` refused Record: {0}")]
     SchemaFrozen(String),
+    /// A concurrent writer added or altered a column with an incompatible
+    /// SQLite type before this batch acquired the write transaction.
+    #[error("SQLite table schema drifted concurrently on column `{0}`")]
+    SchemaDrift(String),
 }
 
 /// SQLite SQL dialect beneath [`RowStoreSink`].
@@ -205,6 +209,7 @@ impl RowStoreDialect for SqliteDialect {
     }
 
     fn load_schema(&mut self, config: &RowStoreConfig<'_>) -> Result<TableSchema, SqliteError> {
+        self.cached_insert_sql = None;
         let written_name = write_table(config.target, config.mode);
         let existing_user: Vec<(String, ColumnType)> =
             read_table_columns(&self.connection, &written_name)?
@@ -292,13 +297,14 @@ impl RowStoreDialect for SqliteDialect {
         if !prepared.changes.is_empty() {
             self.cached_insert_sql = None;
         }
-        let insert_sql = match &self.cached_insert_sql {
-            Some((col_count, sql)) if *col_count == user_columns.len() => sql.clone(),
-            _ => {
-                let sql = build_insert_sql(&written_quoted, config.mode, &user_columns);
-                self.cached_insert_sql = Some((user_columns.len(), sql.clone()));
-                sql
-            }
+        let mut built_sql = None;
+        let insert_sql: &str = match &self.cached_insert_sql {
+            Some((col_count, sql)) if *col_count == user_columns.len() => sql.as_str(),
+            _ => built_sql.insert(build_insert_sql(
+                &written_quoted,
+                config.mode,
+                &user_columns,
+            )),
         };
 
         let transaction = self
@@ -361,7 +367,7 @@ impl RowStoreDialect for SqliteDialect {
             }
 
             if !planned.rows.is_empty() {
-                let mut insert = transaction.prepare_cached(&insert_sql)?;
+                let mut insert = transaction.prepare_cached(insert_sql)?;
                 for row in &planned.rows {
                     let params = row_params(batch, config.mode, run_epoch, row, &user_columns);
                     insert.execute(params_from_iter(&params))?;
@@ -369,6 +375,9 @@ impl RowStoreDialect for SqliteDialect {
             }
         }
         transaction.commit()?;
+        if let Some(sql) = built_sql {
+            self.cached_insert_sql = Some((user_columns.len(), sql));
+        }
         Ok(Written::Delivered)
     }
 
@@ -457,9 +466,17 @@ impl RowStoreDialect for SqliteDialect {
         SqliteError::SchemaFrozen(reason)
     }
 
+    fn is_schema_drift(&self, error: &SqliteError) -> bool {
+        matches!(error, SqliteError::SchemaDrift(_))
+    }
+
     fn map_failure(&self, error: SqliteError) -> Failure {
         match error {
             SqliteError::SchemaFrozen(reason) => Failure::new(FailureKind::RejectedRecords, reason),
+            SqliteError::SchemaDrift(column) => Failure::new(
+                FailureKind::Transient,
+                format!("SQLite table schema drifted concurrently on column `{column}`"),
+            ),
             SqliteError::Sqlite(error) => {
                 let kind = match &error {
                     rusqlite::Error::SqliteFailure(failure, _) => kind(failure.code),
@@ -684,8 +701,20 @@ fn read_table_columns(
         .collect()
 }
 
+/// Whether an existing SQLite `STRICT` column declared as `existing_sql_type`
+/// losslessly accepts values bound for `incoming` without altering the table.
+fn sqlite_type_accepts(existing_sql_type: &str, incoming: ColumnType) -> bool {
+    existing_sql_type.eq_ignore_ascii_case(incoming.sqlite_type())
+        || (existing_sql_type.eq_ignore_ascii_case("REAL") && incoming == ColumnType::Integer)
+}
+
 /// Applies `changes` to `table_name` inside `transaction`, adding columns
 /// or atomically rebuilding the `STRICT` table on a column widening.
+///
+/// Inspects existing columns only when `changes` is non-empty (zero steady-state
+/// overhead): skips columns already added concurrently with a compatible SQLite
+/// type and returns [`SqliteError::SchemaDrift`] on an incompatible existing
+/// column so [`RowStoreSink`] reloads the live schema and re-prepares cleanly.
 fn apply_changes(
     transaction: &Transaction<'_>,
     table_name: &str,
@@ -693,18 +722,31 @@ fn apply_changes(
     mode: WriteMode,
     keyed: bool,
     changes: &[SchemaChange],
-) -> rusqlite::Result<()> {
+) -> Result<(), SqliteError> {
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let mut existing: BTreeMap<String, String> = read_table_columns(transaction, table_name)?
+        .into_iter()
+        .collect();
     for change in changes {
         match change {
             SchemaChange::AddedColumn { name, column_type }
             | SchemaChange::AddedVariantColumn {
                 name, column_type, ..
             } => {
-                let col = quoted(name);
                 let sql_type = column_type.sqlite_type();
+                if let Some(existing_type) = existing.get(name) {
+                    if sqlite_type_accepts(existing_type, *column_type) {
+                        continue;
+                    }
+                    return Err(SqliteError::SchemaDrift(name.clone()));
+                }
+                let col = quoted(name);
                 transaction.execute_batch(&format!(
                     "ALTER TABLE {table_quoted} ADD COLUMN {col} {sql_type};"
                 ))?;
+                existing.insert(name.clone(), sql_type.to_owned());
                 tracing::info!(
                     target: "goodfetch::sink::schema",
                     table = table_name,
@@ -714,6 +756,15 @@ fn apply_changes(
                 );
             }
             SchemaChange::WidenedColumn { name, from, to } => {
+                let to_sql_type = to.sqlite_type();
+                match existing.get(name) {
+                    Some(existing_type) if existing_type.eq_ignore_ascii_case(to_sql_type) => {
+                        continue;
+                    }
+                    Some(existing_type)
+                        if existing_type.eq_ignore_ascii_case(from.sqlite_type()) => {}
+                    _ => return Err(SqliteError::SchemaDrift(name.clone())),
+                }
                 widen_sqlite_column(
                     transaction,
                     table_name,
@@ -723,6 +774,7 @@ fn apply_changes(
                     name,
                     *to,
                 )?;
+                existing.insert(name.clone(), to_sql_type.to_owned());
                 tracing::info!(
                     target: "goodfetch::sink::schema",
                     table = table_name,

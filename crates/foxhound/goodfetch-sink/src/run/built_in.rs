@@ -34,7 +34,7 @@ use crate::bridge::{
     BridgeSink, BridgeSinkConfig, BridgeSinkError, admit_bridge_sink, is_offline,
     parse_bridge_image, release_bridge_config,
 };
-use crate::contract::{Batch, Failure, Primitives, Probe, RunCopy, Written};
+use crate::contract::{Batch, Failure, Primitives, Probe, ProbeOutcome, RunCopy, Written};
 use crate::driver::Driver;
 use crate::duckdb_sink::{DEFAULT_DUCKDB_TARGET, DuckDbError, DuckDbSink};
 use crate::files::{FilesConfig, FilesError, FilesSink};
@@ -172,7 +172,7 @@ impl Primitives for BuiltInSink {
         delegate_built_in!(map_err self, |sink| sink.probe(run))
     }
 
-    fn reprobe(&mut self, run: &RunCopy) -> Result<crate::contract::GuaranteeClass, BuiltInError> {
+    fn reprobe(&mut self, run: &RunCopy) -> Result<ProbeOutcome, BuiltInError> {
         delegate_built_in!(map_err self, |sink| sink.reprobe(run))
     }
 

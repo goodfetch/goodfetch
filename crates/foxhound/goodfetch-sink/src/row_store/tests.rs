@@ -14,11 +14,19 @@ use crate::contract::{
 use crate::schema::{PreparedBatch, TableSchema};
 
 #[derive(Debug)]
-struct FakeError(String);
+struct FakeError {
+    reason: String,
+    schema_drift: bool,
+}
 
 struct FakeDialect {
     ensure_ready_calls: usize,
+    load_schema_calls: usize,
+    apply_batch_calls: usize,
     finish_replace_calls: usize,
+    drift_once: bool,
+    superseded_by: Option<u64>,
+    loaded_columns: Vec<(String, crate::schema::ColumnType)>,
     outcomes: Vec<ReplaceOutcome>,
 }
 
@@ -26,7 +34,12 @@ impl FakeDialect {
     fn with_outcomes(outcomes: Vec<ReplaceOutcome>) -> Self {
         Self {
             ensure_ready_calls: 0,
+            load_schema_calls: 0,
+            apply_batch_calls: 0,
             finish_replace_calls: 0,
+            drift_once: false,
+            superseded_by: None,
+            loaded_columns: Vec::new(),
             outcomes,
         }
     }
@@ -41,7 +54,8 @@ impl RowStoreDialect for FakeDialect {
     }
 
     fn load_schema(&mut self, _config: &RowStoreConfig<'_>) -> Result<TableSchema, Self::Error> {
-        Ok(TableSchema::from_existing(&[]))
+        self.load_schema_calls += 1;
+        Ok(TableSchema::from_existing(&self.loaded_columns))
     }
 
     fn probe_and_fence(
@@ -52,7 +66,7 @@ impl RowStoreDialect for FakeDialect {
         Ok(Probe {
             class: GuaranteeClass::Fenced,
             delivered: BTreeMap::new(),
-            superseded_by: None,
+            superseded_by: self.superseded_by,
         })
     }
 
@@ -63,6 +77,14 @@ impl RowStoreDialect for FakeDialect {
         _schema: &TableSchema,
         _prepared: &PreparedBatch<'_>,
     ) -> Result<Written, Self::Error> {
+        self.apply_batch_calls += 1;
+        if self.drift_once {
+            self.drift_once = false;
+            return Err(FakeError {
+                reason: "schema drifted".to_owned(),
+                schema_drift: true,
+            });
+        }
         Ok(Written::Delivered)
     }
 
@@ -84,11 +106,23 @@ impl RowStoreDialect for FakeDialect {
     }
 
     fn rejected_record(reason: String) -> Self::Error {
-        FakeError(reason)
+        FakeError {
+            reason,
+            schema_drift: false,
+        }
+    }
+
+    fn is_schema_drift(&self, error: &Self::Error) -> bool {
+        error.schema_drift
     }
 
     fn map_failure(&self, error: Self::Error) -> Failure {
-        Failure::new(FailureKind::RejectedRecords, error.0)
+        let kind = if error.schema_drift {
+            FailureKind::Transient
+        } else {
+            FailureKind::RejectedRecords
+        };
+        Failure::new(kind, error.reason)
     }
 }
 
@@ -158,4 +192,63 @@ fn finish_routes_through_single_finish_replacement_seam_for_swap_and_supersessio
     assert_eq!(superseded_sink.published_records(), Some(0));
     assert_eq!(superseded_sink.dialect().ensure_ready_calls, 1);
     assert_eq!(superseded_sink.dialect().finish_replace_calls, 1);
+}
+
+#[test]
+fn probe_reloads_schema_reprobe_reports_supersession_and_write_reloads_once_on_drift() {
+    use crate::contract::{Delivered, ProbeOutcome};
+    use crate::schema::ColumnType;
+    use serde_json::json;
+
+    let mut dialect = FakeDialect::with_outcomes(vec![]);
+    dialect.drift_once = true;
+    let mut sink = RowStoreSink::from_dialect(
+        dialect,
+        "items".to_owned(),
+        WriteMode::Append,
+        SinkSchema::default(),
+    );
+    let run = copy("run-drift", 1);
+
+    // 1. Repeated `probe` reloads schema from the dialect when not superseded.
+    assert!(sink.probe(&run).unwrap().superseded_by.is_none());
+    assert_eq!(sink.dialect().load_schema_calls, 1);
+    assert!(sink.probe(&run).unwrap().superseded_by.is_none());
+    assert_eq!(sink.dialect().load_schema_calls, 2);
+
+    // 2. Healthy `reprobe` preserves in-memory schema without reloading, and
+    //    superseded `reprobe` returns `ProbeOutcome::Superseded`.
+    assert_eq!(
+        sink.reprobe(&run).unwrap(),
+        ProbeOutcome::Ready(GuaranteeClass::Fenced)
+    );
+    assert_eq!(sink.dialect().load_schema_calls, 2);
+
+    sink.target_and_dialect_mut().1.superseded_by = Some(4);
+    assert_eq!(
+        sink.reprobe(&run).unwrap(),
+        ProbeOutcome::Superseded { run_epoch: 4 }
+    );
+    sink.target_and_dialect_mut().1.superseded_by = None;
+
+    // 3. `write` reloads schema once when the dialect reports schema drift.
+    sink.target_and_dialect_mut().1.loaded_columns =
+        vec![("metric".to_owned(), ColumnType::Integer)];
+    let batch = Batch {
+        run,
+        dataset: "products".to_owned(),
+        declared_schema: None,
+        records: [Delivered::new(
+            "run-drift",
+            "out",
+            "products",
+            1,
+            std::time::SystemTime::UNIX_EPOCH,
+            json!({ "metric": "high" }),
+        )]
+        .into(),
+    };
+    assert_eq!(sink.write(&batch).unwrap(), Written::Delivered);
+    assert_eq!(sink.dialect().apply_batch_calls, 2);
+    assert_eq!(sink.dialect().load_schema_calls, 3);
 }

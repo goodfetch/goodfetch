@@ -19,8 +19,7 @@ use goodfetch_protocol::foxhound::sink::{
 use goodfetch_protocol::run::{Presence, RunId, RunKind, RunListParams};
 use goodfetch_protocol::settings::{ProjectSettings, SettingsLayer};
 
-use crate::contract::RunCopy;
-use crate::driver::ProbeOutcome;
+use crate::contract::{ProbeOutcome, RunCopy};
 use crate::report;
 use crate::throughput::DEFAULT_WRITE_TIMEOUT;
 

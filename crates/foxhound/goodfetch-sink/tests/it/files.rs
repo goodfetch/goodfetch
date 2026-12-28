@@ -688,7 +688,10 @@ async fn files_sink_reprobe_preserves_buffer_and_bounds_written_keys() {
 
     // Advance 12h and run periodic reprobe: must NOT wipe the buffer or reset opened_at.
     tokio::time::advance(Duration::from_hours(12)).await;
-    assert_eq!(driver.reprobe().unwrap(), GuaranteeClass::Fenced);
+    assert_eq!(
+        driver.reprobe().unwrap(),
+        ProbeOutcome::Ready(GuaranteeClass::Fenced)
+    );
     let remaining = driver
         .next_flush_after()
         .expect("reprobe must preserve opened_at on unflushed FilesSink buffer");
@@ -1221,6 +1224,10 @@ fn files_sink_probe_supersession_stops_driver_cleanly() {
         ProbeOutcome::Superseded { run_epoch: 3 }
     );
     assert_eq!(
+        driver.reprobe().unwrap(),
+        ProbeOutcome::Superseded { run_epoch: 3 }
+    );
+    assert_eq!(
         driver.deliver(&records).unwrap(),
         Status::Superseded { run_epoch: 3 }
     );
@@ -1248,4 +1255,102 @@ fn files_sink_probe_supersession_stops_driver_cleanly() {
     assert_eq!(side_effects.notifications, []);
     assert_eq!(side_effects.dead_letters, []);
     assert_eq!(*dest.puts.lock().unwrap(), 0);
+}
+
+#[derive(Clone)]
+struct FlippingSupersededFiles {
+    superseded_by: Arc<Mutex<Option<u64>>>,
+    next_part_on_probe: Arc<Mutex<u64>>,
+    written_keys: Arc<Mutex<Vec<String>>>,
+}
+
+impl FileDestination for FlippingSupersededFiles {
+    type Error = String;
+
+    fn probe(&mut self, _run: &RunCopy) -> Result<FileProbe, Self::Error> {
+        let superseded_by = *self.superseded_by.lock().unwrap();
+        let next_part = *self.next_part_on_probe.lock().unwrap();
+        let mut next_parts = BTreeMap::new();
+        if next_part > 0 {
+            next_parts.insert("items".to_owned(), next_part);
+        }
+        Ok(FileProbe {
+            class: GuaranteeClass::Fenced,
+            delivered: BTreeMap::new(),
+            next_parts,
+            superseded_by,
+        })
+    }
+
+    fn put_part_chunks(
+        &mut self,
+        key: &str,
+        _chunks: Vec<bytes::Bytes>,
+        _run: &RunCopy,
+    ) -> Result<PutOutcome, Self::Error> {
+        self.written_keys.lock().unwrap().push(key.to_owned());
+        Ok(PutOutcome::Written)
+    }
+
+    fn map_failure(&self, error: Self::Error) -> Failure {
+        Failure::new(FailureKind::Transient, error)
+    }
+}
+
+/// Regression for #5153 (`std` B-1): when a healthy `FilesSink` with an open
+/// buffered part is superseded before a periodic `Driver::reprobe()`,
+/// `FilesSink::reprobe` returns `ProbeOutcome::Superseded`, skips
+/// `merge_next_parts`, and `Driver::reprobe` clears its cached cursor without
+/// overwriting `class`.
+#[test]
+fn files_sink_reprobe_returns_superseded_without_merging_next_parts() {
+    let clock = Clock::system();
+    let dest = FlippingSupersededFiles {
+        superseded_by: Arc::new(Mutex::new(None)),
+        next_part_on_probe: Arc::new(Mutex::new(0)),
+        written_keys: Arc::default(),
+    };
+    let config = FilesConfig {
+        format: ExportFormat::Jsonl,
+        compression: ExportCompression::None,
+        max_records: 100,
+        ..FilesConfig::default()
+    };
+    let sink = FilesSink::new(SINK, "reprobe-superseded", config, clock, dest.clone());
+    let mut driver = Driver::new(SINK, sink, copy(1), vec!["items".to_owned()]).with_clock(clock);
+    let records = run_file(&[("items", items("k-", 1))]);
+
+    // Healthy startup + buffered record.
+    assert_eq!(driver.deliver(&records).unwrap(), Status::Complete);
+    assert_eq!(driver.class(), Some(GuaranteeClass::Fenced));
+
+    // Destination becomes superseded with a sentinel next_part=99.
+    *dest.superseded_by.lock().unwrap() = Some(5);
+    *dest.next_part_on_probe.lock().unwrap() = 99;
+    assert_eq!(
+        driver.reprobe().unwrap(),
+        ProbeOutcome::Superseded { run_epoch: 5 }
+    );
+    assert_eq!(driver.class(), Some(GuaranteeClass::Fenced));
+    // Reprobe cleared the cached delivered cursor so a subsequent deliver
+    // re-probes and stops as Superseded without uploading anything.
+    assert_eq!(
+        driver.deliver(&records).unwrap(),
+        Status::Superseded { run_epoch: 5 }
+    );
+    assert!(dest.written_keys.lock().unwrap().is_empty());
+
+    // Even if we inspect `FilesSink::reprobe` directly: flipping back to
+    // healthy and finishing must still use part 1 (proving next_part=99 was
+    // NOT merged while superseded).
+    *dest.superseded_by.lock().unwrap() = None;
+    *dest.next_part_on_probe.lock().unwrap() = 0;
+    assert_eq!(driver.finish(), Status::Complete);
+    let keys = dest.written_keys.lock().unwrap();
+    assert_eq!(keys.len(), 1);
+    assert!(
+        keys[0].contains("part-00001"),
+        "superseded reprobe must not merge next_parts=99, got {:?}",
+        keys[0]
+    );
 }

@@ -17,8 +17,8 @@ use goodfetch_protocol::foxhound::sink::SinkFiles;
 use tokio::time::Instant;
 
 use crate::contract::{
-    Batch, Delivered, DeliveryId, Failure, FailureKind, GuaranteeClass, Primitives, Probe, RunCopy,
-    Written,
+    Batch, Delivered, DeliveryId, Failure, FailureKind, GuaranteeClass, Primitives, Probe,
+    ProbeOutcome, RunCopy, Written,
 };
 
 /// Default maximum Records per part (100,000; ADR 0026).
@@ -568,6 +568,13 @@ impl<D: FileDestination> Primitives for FilesSink<D> {
             .destination
             .probe(run)
             .map_err(FilesError::Destination)?;
+        if let Some(run_epoch) = probed.superseded_by {
+            return Ok(Probe {
+                class: probed.class,
+                delivered: BTreeMap::new(),
+                superseded_by: Some(run_epoch),
+            });
+        }
         // A retry after a mid-batch failure will replay every unflushed Record.
         for buffer in self.buffers.values_mut() {
             buffer.clear_open_part();
@@ -576,18 +583,21 @@ impl<D: FileDestination> Primitives for FilesSink<D> {
         Ok(Probe {
             class: probed.class,
             delivered: probed.delivered,
-            superseded_by: probed.superseded_by,
+            superseded_by: None,
         })
     }
 
-    fn reprobe(&mut self, run: &RunCopy) -> Result<GuaranteeClass, Self::Error> {
+    fn reprobe(&mut self, run: &RunCopy) -> Result<ProbeOutcome, Self::Error> {
         let probed = self
             .destination
             .probe(run)
             .map_err(FilesError::Destination)?;
+        if let Some(run_epoch) = probed.superseded_by {
+            return Ok(ProbeOutcome::Superseded { run_epoch });
+        }
         // Healthy reprobes must preserve open parts and their rotation deadlines.
         self.merge_next_parts(probed.next_parts);
-        Ok(probed.class)
+        Ok(ProbeOutcome::Ready(probed.class))
     }
 
     fn unacknowledged_from(&self, dataset: &str) -> Option<u64> {

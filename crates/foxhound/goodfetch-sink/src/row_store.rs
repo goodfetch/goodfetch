@@ -11,7 +11,7 @@ use std::fmt;
 use goodfetch_protocol::foxhound::sink::{SchemaContract, SinkSchema, WriteMode};
 
 use crate::contract::{
-    Batch, Delivered, Failure, Primitives, Probe, RunCopy, SwappedRecords, Written,
+    Batch, Delivered, Failure, Primitives, Probe, ProbeOutcome, RunCopy, SwappedRecords, Written,
 };
 use crate::schema::{PreparedBatch, PreparedRow, SchemaChange, SchemaCounters, TableSchema};
 
@@ -285,6 +285,14 @@ pub trait RowStoreDialect {
     /// Invoked when [`RowStoreSink`] switches write mode via a builder method,
     /// allowing the dialect to invalidate cached mode-dependent DDL/SQL state.
     fn on_mode_changed(&mut self) {}
+
+    /// Reports whether `error` from [`Self::apply_batch`] indicates that a
+    /// concurrent writer evolved the table schema incompatibly since
+    /// [`Self::load_schema`] ran, so [`RowStoreSink::write`] should reload the
+    /// live schema and re-prepare the batch once.
+    fn is_schema_drift(&self, _error: &Self::Error) -> bool {
+        false
+    }
 }
 
 /// Concrete shared driver for all built-in SQL row-store Sinks (`SqliteSink`,
@@ -429,10 +437,28 @@ impl<D: RowStoreDialect> Primitives for RowStoreSink<D> {
         }
         self.dialect.ensure_ready(&config)?;
         let probe = self.dialect.probe_and_fence(&config, run)?;
-        if probe.superseded_by.is_none() && self.schema.is_none() {
+        if probe.superseded_by.is_none() {
             self.schema = Some(self.dialect.load_schema(&config)?);
+            self.declared_applied.clear();
         }
         Ok(probe)
+    }
+
+    fn reprobe(&mut self, run: &RunCopy) -> Result<ProbeOutcome, Self::Error> {
+        let config = RowStoreConfig {
+            target: &self.target,
+            mode: self.mode,
+        };
+        if run.run_id.is_empty() {
+            return self
+                .dialect
+                .probe_and_fence(&config, run)
+                .map(|probe| probe.outcome());
+        }
+        self.dialect.ensure_ready(&config)?;
+        self.dialect
+            .probe_and_fence(&config, run)
+            .map(|probe| probe.outcome())
     }
 
     fn write(&mut self, batch: &Batch) -> Result<Written, Self::Error> {
@@ -444,42 +470,45 @@ impl<D: RowStoreDialect> Primitives for RowStoreSink<D> {
             mode: self.mode,
         };
         self.dialect.ensure_ready(&config)?;
-        if self.schema.is_none() {
-            self.schema = Some(self.dialect.load_schema(&config)?);
-        }
-
         let contract = self.contract();
         let flatten = self.flatten();
-        let config = RowStoreConfig {
-            target: &self.target,
-            mode: self.mode,
-        };
-        let mut working_schema = self
-            .schema
-            .as_ref()
-            .expect("invariant: schema loaded immediately above")
-            .clone();
-        let mut working_applied = self.declared_applied.clone();
-        let prepared = working_schema
-            .prepare_batch(
-                &mut working_applied,
-                batch,
-                self.mode != WriteMode::Append,
-                contract,
-                flatten,
-            )
-            .map_err(D::rejected_record)?;
+        let require_keys = self.mode != WriteMode::Append;
 
-        let written = self
-            .dialect
-            .apply_batch(&config, batch, &working_schema, &prepared)?;
-        if matches!(written, Written::Delivered) {
-            self.schema = Some(working_schema);
-            self.declared_applied = working_applied;
-            self.schema_changes.extend(prepared.changes);
-            self.schema_counters.add(prepared.counters);
+        let mut reloaded_on_drift = false;
+        loop {
+            let mut working_schema = if let Some(schema) = &self.schema {
+                schema.clone()
+            } else {
+                let loaded = self.dialect.load_schema(&config)?;
+                self.schema = Some(loaded.clone());
+                loaded
+            };
+            let mut working_applied = self.declared_applied.clone();
+            let prepared = working_schema
+                .prepare_batch(&mut working_applied, batch, require_keys, contract, flatten)
+                .map_err(D::rejected_record)?;
+
+            match self
+                .dialect
+                .apply_batch(&config, batch, &working_schema, &prepared)
+            {
+                Ok(written) => {
+                    if matches!(written, Written::Delivered) {
+                        self.schema = Some(working_schema);
+                        self.declared_applied = working_applied;
+                        self.schema_changes.extend(prepared.changes);
+                        self.schema_counters.add(prepared.counters);
+                    }
+                    return Ok(written);
+                }
+                Err(error) if !reloaded_on_drift && self.dialect.is_schema_drift(&error) => {
+                    reloaded_on_drift = true;
+                    self.schema = Some(self.dialect.load_schema(&config)?);
+                    self.declared_applied.clear();
+                }
+                Err(error) => return Err(error),
+            }
         }
-        Ok(written)
     }
 
     fn finish(&mut self, run: &RunCopy) -> Result<Written, Self::Error> {

@@ -500,6 +500,7 @@ pub(crate) struct EndpointSettings {
     page_policy: Option<crate::egress::Policy>,
     resolve: HostMapping,
     trusted_cas: TrustedCas,
+    cached_trust: Arc<tokio::sync::OnceCell<Trust>>,
     client_certificates: ClientCertificates,
     blocking: BlockingThreads,
     clock: Clock,
@@ -549,6 +550,7 @@ impl EndpointSettings {
             page_policy: None,
             resolve: HostMapping::of(settings),
             trusted_cas: TrustedCas::of(settings),
+            cached_trust: Arc::new(tokio::sync::OnceCell::new()),
             client_certificates: ClientCertificates::default(),
             blocking,
             clock,
@@ -658,7 +660,7 @@ impl EndpointSettings {
             },
             None => Gate::Endpoint(self.policy),
         };
-        self.send_whole_through(kind, gate, &trust, &url, request, limit)
+        self.send_whole_through(kind, gate, trust, &url, request, limit)
             .await
     }
 
@@ -851,7 +853,7 @@ impl EndpointSettings {
         let trust = self.trust().await;
         let network = Network {
             resolve: &self.resolve,
-            trust: &trust,
+            trust,
             presenting: Some(&self.client_certificates),
             clock: self.clock,
             delays: self.delays,
@@ -861,13 +863,23 @@ impl EndpointSettings {
             .map_err(WholeFailure::of)
     }
 
+    /// Pre-loads and caches `tls.trusted_cas` once on the blocking threads so
+    /// subsequent requests perform zero CA file opens (ADR 0140 `F6.opens`).
+    pub(crate) async fn preload_trust(&self) {
+        let _ = self.trust().await;
+    }
+
     /// The trust of the endpoint's certificate: the authorities
-    /// `tls.trusted_cas` lists for each domain, read now on its blocking
-    /// threads, as [`Trust::of`] reads them for a site; a file that cannot
-    /// be read is logged and trusts nothing.
-    pub(crate) async fn trust(&self) -> Trust {
-        let listed = self.trusted_cas.clone();
-        self.blocking.run(move || listed.read_files()).await
+    /// `tls.trusted_cas` lists for each domain, read at most once on its
+    /// blocking threads and shared across clones; a file that cannot be read
+    /// is logged and trusts nothing.
+    pub(crate) async fn trust(&self) -> &Trust {
+        self.cached_trust
+            .get_or_init(|| async {
+                let listed = self.trusted_cas.clone();
+                self.blocking.run(move || listed.read_files()).await
+            })
+            .await
     }
 }
 

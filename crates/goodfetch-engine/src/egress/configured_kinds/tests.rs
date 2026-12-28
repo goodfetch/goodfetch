@@ -18,6 +18,7 @@ use super::{CONFIGURED_KINDS, ConfiguredKind, EgressClass};
 #[case::a_clean_up_rules_source(ConfiguredKind::CleanUpRulesSource)]
 #[case::a_browser_mirror(ConfiguredKind::BrowserMirror)]
 #[case::checkpoint_storage(ConfiguredKind::CheckpointStorage)]
+#[case::a_sink(ConfiguredKind::Sink)]
 #[case::a_plugin_endpoint(ConfiguredKind::PluginEndpoint)]
 fn each_configured_kind_has_one_row_of_the_table(#[case] kind: ConfiguredKind) {
     assert_eq!(
@@ -61,6 +62,31 @@ fn each_configured_kind_has_one_row_of_the_table(#[case] kind: ConfiguredKind) {
     ConfiguredKind::CdpUrl,
     SettingsLayer::Recipe,
     EgressClass::PageReachable
+)]
+#[case::a_sink_from_operator_policy(
+    ConfiguredKind::Sink,
+    SettingsLayer::OperatorPolicy,
+    EgressClass::OperatorConfigured
+)]
+#[case::a_sink_from_user_configuration(
+    ConfiguredKind::Sink,
+    SettingsLayer::UserConfiguration,
+    EgressClass::OperatorConfigured
+)]
+#[case::a_sink_from_group_member(
+    ConfiguredKind::Sink,
+    SettingsLayer::GroupMember,
+    EgressClass::OperatorConfigured
+)]
+#[case::a_sink_from_project_configuration(
+    ConfiguredKind::Sink,
+    SettingsLayer::ProjectConfiguration,
+    EgressClass::OperatorConfigured
+)]
+#[case::a_sink_from_the_run(
+    ConfiguredKind::Sink,
+    SettingsLayer::Run,
+    EgressClass::OperatorConfigured
 )]
 fn a_configured_destination_is_classed_by_the_layer_that_set_it(
     #[case] kind: ConfiguredKind,

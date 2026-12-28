@@ -266,6 +266,7 @@ impl Driver {
                 .map_err(|error| StoreError::InvalidConfig(error.to_string()))?;
             endpoint = endpoint.with_page_policy(page_policy);
         }
+        endpoint.preload_trust().await;
         Ok(Self {
             endpoint,
             clock,

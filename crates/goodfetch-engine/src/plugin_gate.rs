@@ -81,8 +81,6 @@ use crate::mask::Scope;
 use crate::response_limits::{LimitExceeded, Limits};
 use crate::settings::Resolved;
 use crate::tasks::BlockingThreads;
-use crate::tls::Trust;
-use tokio::sync::OnceCell;
 
 /// How many of a Plugin's call backs run at once; one past them is refused.
 pub(crate) const CALL_BACKS: usize = 16;
@@ -159,9 +157,6 @@ pub struct PluginFetch {
     waits: crate::waits::Waits,
     /// `network.max_body_size`.
     max_body_size: u64,
-    /// The authorities `tls.trusted_cas` lists, read on the first
-    /// `net.fetch` and kept for the Plugin's others.
-    trust: OnceCell<Trust>,
     /// How it inserts the Secrets a request names, none where the Plugin
     /// runs outside a Run, which then refuses them.
     inserting: Option<Inserting>,
@@ -259,7 +254,6 @@ impl PluginFetch {
             waits: settings.waits(),
             settings: EndpointSettings::of(settings, clock, blocking),
             max_body_size: Limits::of(settings).max_body_size,
-            trust: OnceCell::new(),
             inserting: None,
             effects: None,
             streams: None,
@@ -559,7 +553,7 @@ impl PluginFetch {
                 kind: RequestKind::Fetch,
             },
         };
-        let trust = self.trust.get_or_init(|| self.settings.trust()).await;
+        let trust = self.settings.trust().await;
         let response = match self
             .settings
             .send_whole_through(

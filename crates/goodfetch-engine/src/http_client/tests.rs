@@ -157,3 +157,63 @@ fn a_system_lookup_never_waits_for_a_blocking_thread() {
     let loopback = found.is_ok_and(|found| found.iter().any(|address| address.ip().is_loopback()));
     assert_eq!((loopback, held_throughout), (true, true));
 }
+
+/// `EndpointSettings` pre-loads and caches `tls.trusted_cas` once across
+/// repeated calls and cloned handles so subsequent requests perform zero CA
+/// file opens (ADR 0140 `F6.opens`).
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit test writes and removes a temporary PEM file to prove CA caching"
+)]
+fn endpoint_settings_caches_trusted_cas_across_clones_and_repeated_calls() {
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::settings::SettingsLayer;
+    use serde_json::json;
+
+    use crate::clock::Clock;
+    use crate::settings::{Layers, Values, resolve};
+    use crate::tasks::{BlockingPolicy, TaskOwner};
+
+    let dir = tempfile::tempdir().unwrap();
+    let ca_path = dir.path().join("ca.pem");
+    let cert = rcgen::generate_simple_self_signed(vec!["sink.proving.test".to_owned()]).unwrap();
+    std::fs::write(&ca_path, cert.cert.pem()).unwrap();
+
+    let serde_json::Value::Object(user_obj) = json!({
+        "tls": {
+            "trusted_cas": {
+                "sink.proving.test": [ca_path.to_str().unwrap()]
+            }
+        }
+    }) else {
+        unreachable!("json object");
+    };
+    let layers = Layers {
+        user_configuration: Values::read(
+            SettingsLayer::UserConfiguration,
+            &user_obj,
+            Product::Collie,
+        )
+        .unwrap(),
+        ..Layers::default()
+    };
+    let resolved = resolve(&layers, Product::Collie, Product::Collie).unwrap();
+    let blocking = TaskOwner::root(BlockingPolicy::Inline).blocking_threads();
+    let endpoint = super::EndpointSettings::of(&resolved, Clock::system(), blocking);
+
+    goodfetch_test_support::runtime().block_on(async {
+        endpoint.preload_trust().await;
+        let cloned = endpoint.clone();
+        std::fs::remove_file(&ca_path).unwrap();
+
+        let first = endpoint.trust().await.scopes();
+        let second = cloned.trust().await.scopes();
+        assert_eq!(first, second);
+        let scope = first
+            .iter()
+            .find(|scope| scope.domain.as_deref() == Some("sink.proving.test"))
+            .expect("cached trusted_cas scope must remain after file removal");
+        assert_eq!(scope.authorities.len(), 1);
+    });
+}

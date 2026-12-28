@@ -32,7 +32,7 @@ use goodfetch_protocol::plugin::approvals::{
     Origin, PLUGIN_DIRECT_STARTED, PLUGIN_NOT_ALLOWED, PLUGIN_REDUCED_CONFINEMENT, Permission,
     PluginNotAllowedDetails, PluginRefusal, admit, fix,
 };
-use goodfetch_protocol::plugin::index::{PluginIndex, SignerIdentity};
+use goodfetch_protocol::plugin::index::{PluginIndex, Revocation, SignerIdentity};
 use goodfetch_protocol::plugin::settings::{PLUGINS, PluginEntry};
 use goodfetch_protocol::plugin::{
     Grant, HookStageName, NetworkLevel, PluginKindName, PluginManifest, Runtime,
@@ -103,6 +103,237 @@ struct RunningInstance {
     digest: Option<String>,
     signer: Option<SignerIdentity>,
     instance: PluginInstance,
+}
+
+/// Key identifying one lazily started process-Plugin slot in
+/// [`InstanceRegistry`].
+///
+/// Separate variants keep HTML Extractors and zero-egress content-type
+/// Extractors (`-ct`, #4860) isolated even when one dual-type Plugin handles
+/// both, while Secret providers stay keyed by their declared scheme and
+/// external kinds (ADR 0087) by `(kind, plugin_name)`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum InstanceSlot {
+    /// HTML/default Extractor Plugin, keyed by Plugin name.
+    Extractor(String),
+    /// Confined, zero-egress content-type Extractor Plugin, keyed by Plugin
+    /// name (#4860).
+    ContentTypeExtractor(String),
+    /// Secret provider Plugin, keyed by declared scheme.
+    SecretProvider(String),
+    /// Process-Plugin Hook, keyed by Plugin name.
+    Hook(String),
+    /// Notification channel Plugin, keyed by Plugin name.
+    NotificationChannel(String),
+    /// Process Plugin of a kind owned by another crate (ADR 0087), keyed by
+    /// `(kind, plugin_name)`.
+    OtherKind(PluginKindName, String),
+}
+
+impl InstanceSlot {
+    /// Whether an initialized `(self, started)` slot belongs to Plugin `name`.
+    fn matches_initialized(&self, started: &StartedSlot, name: &str) -> bool {
+        match self {
+            Self::Extractor(plugin)
+            | Self::ContentTypeExtractor(plugin)
+            | Self::Hook(plugin)
+            | Self::NotificationChannel(plugin)
+            | Self::OtherKind(_, plugin) => plugin == name,
+            Self::SecretProvider(_) => matches!(
+                started,
+                StartedSlot::SecretProvider(provider) if provider.name() == name
+            ),
+        }
+    }
+
+    /// Whether this slot belongs to any Plugin in `revoked` and must be
+    /// evicted on revocation.
+    ///
+    /// Name-keyed slots match whether initialized or not so no stale cell
+    /// survives revocation; scheme-keyed Secret provider slots match by the
+    /// initialized provider's Plugin name.
+    fn matches_revoked(
+        &self,
+        cell: &tokio::sync::OnceCell<StartedSlot>,
+        revoked: &BTreeSet<&str>,
+    ) -> bool {
+        match self {
+            Self::Extractor(plugin)
+            | Self::ContentTypeExtractor(plugin)
+            | Self::Hook(plugin)
+            | Self::NotificationChannel(plugin)
+            | Self::OtherKind(_, plugin) => revoked.contains(plugin.as_str()),
+            Self::SecretProvider(_) => matches!(
+                cell.get(),
+                Some(StartedSlot::SecretProvider(provider)) if revoked.contains(provider.name())
+            ),
+        }
+    }
+}
+
+/// One lazily started process-Plugin handle stored inside an
+/// [`InstanceSlot`]'s [`tokio::sync::OnceCell`].
+#[derive(Clone, Debug)]
+enum StartedSlot {
+    Extractor(ProcessExtractor),
+    ContentTypeExtractor(ProcessExtractor),
+    SecretProvider(ProcessSecretProvider),
+    Hook(Box<ProcessHook>),
+    NotificationChannel(ProcessNotificationChannel),
+    OtherKind {
+        instance: PluginInstance,
+        confinement: PluginConfinement,
+    },
+}
+
+impl StartedSlot {
+    fn as_extractor(&self) -> &ProcessExtractor {
+        let Self::Extractor(extractor) = self else {
+            unreachable!("invariant: InstanceSlot::Extractor stores StartedSlot::Extractor");
+        };
+        extractor
+    }
+
+    fn as_content_type_extractor(&self) -> &ProcessExtractor {
+        let Self::ContentTypeExtractor(extractor) = self else {
+            unreachable!(
+                "invariant: InstanceSlot::ContentTypeExtractor stores StartedSlot::ContentTypeExtractor"
+            );
+        };
+        extractor
+    }
+
+    fn as_secret_provider(&self) -> &ProcessSecretProvider {
+        let Self::SecretProvider(provider) = self else {
+            unreachable!(
+                "invariant: InstanceSlot::SecretProvider stores StartedSlot::SecretProvider"
+            );
+        };
+        provider
+    }
+
+    fn as_hook(&self) -> &ProcessHook {
+        let Self::Hook(hook) = self else {
+            unreachable!("invariant: InstanceSlot::Hook stores StartedSlot::Hook");
+        };
+        hook
+    }
+
+    fn as_notification_channel(&self) -> &ProcessNotificationChannel {
+        let Self::NotificationChannel(channel) = self else {
+            unreachable!(
+                "invariant: InstanceSlot::NotificationChannel stores StartedSlot::NotificationChannel"
+            );
+        };
+        channel
+    }
+
+    fn as_other_kind(&self) -> (&PluginInstance, PluginConfinement) {
+        let Self::OtherKind {
+            instance,
+            confinement,
+        } = self
+        else {
+            unreachable!("invariant: InstanceSlot::OtherKind stores StartedSlot::OtherKind");
+        };
+        (instance, *confinement)
+    }
+}
+
+/// One lazily started process-Plugin slot cell.
+type StartedSlotCell = Arc<tokio::sync::OnceCell<StartedSlot>>;
+
+/// Unified process-Plugin registry behind one [`crate::sync::AsyncMutex`]:
+/// tracks live running instances for revocation enforcement alongside every
+/// per-kind lazy startup slot.
+#[derive(Default)]
+struct InstanceRegistry {
+    /// Running Plugin instances, by Plugin name, tracked so revocations stop
+    /// every live instance of a Plugin immediately (including dual-type
+    /// Extractors with separate HTML and zero-egress content-type instances).
+    running: BTreeMap<String, Vec<RunningInstance>>,
+    /// Lazily started process-Plugin slots across every kind. Each cell is
+    /// populated strictly outside the registry lock via
+    /// `OnceCell::get_or_try_init`, so a failed start leaves the cell unset
+    /// and retryable.
+    slots: BTreeMap<InstanceSlot, StartedSlotCell>,
+}
+
+impl InstanceRegistry {
+    /// Records a running instance under `name` for revocation tracking.
+    fn track_running(&mut self, name: String, record: RunningInstance) {
+        self.running.entry(name).or_default().push(record);
+    }
+
+    /// Returns (creating if absent) the lazy initialization cell for `slot`.
+    fn slot(&mut self, slot: InstanceSlot) -> StartedSlotCell {
+        Arc::clone(self.slots.entry(slot).or_default())
+    }
+
+    /// Whether `name` is currently active in this Run — either tracked as a
+    /// live running instance or present in any initialized kind slot
+    /// (including scheme-keyed Secret providers matched by Plugin name and
+    /// external kinds).
+    fn is_using(&self, name: &str) -> bool {
+        if self
+            .running
+            .get(name)
+            .is_some_and(|instances| !instances.is_empty())
+        {
+            return true;
+        }
+        self.slots.iter().any(|(slot, cell)| {
+            cell.get()
+                .is_some_and(|started| slot.matches_initialized(started, name))
+        })
+    }
+
+    /// Removes every running instance matching a revocation in `index` and
+    /// evicts every matching slot across all kind variants in one registry
+    /// pass. Returns `(plugin_name, matched_instances)` pairs to stop and
+    /// audit outside the lock.
+    fn take_revoked_and_evict(
+        &mut self,
+        index: &PluginIndex,
+    ) -> Vec<(String, Vec<(RunningInstance, Revocation)>)> {
+        let mut to_stop = Vec::new();
+        let names: Vec<String> = self.running.keys().cloned().collect();
+        for name in names {
+            let Some(records) = self.running.get_mut(&name) else {
+                continue;
+            };
+            let mut kept = Vec::new();
+            let mut matched = Vec::new();
+            for record in std::mem::take(records) {
+                let digest = record.digest.as_deref();
+                let signer = plugin_index::effective_signer(
+                    Some(index),
+                    &name,
+                    digest,
+                    record.signer.as_ref(),
+                );
+                if let Some(revocation) = index.revocation_for(digest, signer) {
+                    matched.push((record, revocation.clone()));
+                } else {
+                    kept.push(record);
+                }
+            }
+            if kept.is_empty() {
+                self.running.remove(&name);
+            } else {
+                *records = kept;
+            }
+            if !matched.is_empty() {
+                to_stop.push((name, matched));
+            }
+        }
+        if !to_stop.is_empty() {
+            let revoked: BTreeSet<&str> = to_stop.iter().map(|(name, _)| name.as_str()).collect();
+            self.slots
+                .retain(|slot, cell| !slot.matches_revoked(cell, &revoked));
+        }
+        to_stop
+    }
 }
 
 /// Persists started Plugins into a live Run's [`RunState`] so
@@ -196,10 +427,6 @@ pub enum RunKindPlugin {
     },
 }
 
-/// One lazily started process Plugin of a kind owned by another crate, together
-/// with its confinement level.
-type StartedKindCell = Arc<tokio::sync::OnceCell<(PluginInstance, PluginConfinement)>>;
-
 /// One lazily computed target-connections fallback flag for a `(kind, name)`.
 type LacksTargetCell = Arc<tokio::sync::OnceCell<bool>>;
 
@@ -239,42 +466,17 @@ pub struct RunPlugins {
     /// Shared cache locks held for each started Plugin's runtime until the
     /// Run drops.
     held_runtimes: crate::sync::AsyncMutex<Vec<HeldArtifact>>,
-    /// Running Plugin instances, by name, tracked so revocations stop every
-    /// live instance of a Plugin immediately (including dual-type Extractors
-    /// with separate HTML and zero-egress content-type instances).
-    running: crate::sync::AsyncMutex<BTreeMap<String, Vec<RunningInstance>>>,
-    /// The Extractors, by name, each set once its instance started: one
-    /// whose start failed stays unset, so a Plugin installed after a failed
-    /// start is found on the next call. The lock is held only to find a
-    /// name's cell, never across a start.
-    extractors:
-        crate::sync::AsyncMutex<BTreeMap<String, Arc<tokio::sync::OnceCell<ProcessExtractor>>>>,
-    /// Confined, zero-egress content-type Extractors, by name, kept separate
-    /// from [`Self::extractors`] so a dual-type Plugin never shares a live OS
-    /// process or [`PluginFetch`] gate between HTML and non-HTML extraction
-    /// (#4860).
-    content_type_extractors:
-        crate::sync::AsyncMutex<BTreeMap<String, Arc<tokio::sync::OnceCell<ProcessExtractor>>>>,
-    /// The Secret providers, by declared scheme, each set once its instance
-    /// started.
-    secret_providers: crate::sync::AsyncMutex<
-        BTreeMap<String, Arc<tokio::sync::OnceCell<ProcessSecretProvider>>>,
-    >,
-    /// The process-Plugin Hooks, by Plugin name, each set once its instance
-    /// started.
-    hooks: crate::sync::AsyncMutex<BTreeMap<String, Arc<tokio::sync::OnceCell<ProcessHook>>>>,
-    /// The Notification channels, by Plugin name, each set once its instance
-    /// started.
-    notification_channels: crate::sync::AsyncMutex<
-        BTreeMap<String, Arc<tokio::sync::OnceCell<ProcessNotificationChannel>>>,
-    >,
-    /// Process Plugins of kinds owned by other crates (ADR 0087), keyed by
-    /// `(kind, plugin_name)`, each set once its instance started.
-    other_kinds: crate::sync::AsyncMutex<BTreeMap<(PluginKindName, String), StartedKindCell>>,
+    /// Unified process-Plugin registry holding live running instances for
+    /// revocation termination alongside every lazily started per-kind slot
+    /// (HTML Extractor, zero-egress content-type Extractor, Secret provider,
+    /// Hook, Notification channel, and external kinds). The lock is held only
+    /// to find a slot's cell or update registry records, never across a start
+    /// (`OnceCell::get_or_try_init`).
+    registry: crate::sync::AsyncMutex<InstanceRegistry>,
     /// Cached answers to [`Self::plugin_lacks_target_connections`], keyed by
     /// `(kind, plugin_name)`. Every input (bundle manifest, index origin, and
     /// the Run's `plugins` setting) is fixed for the Run; entries for a
-    /// revoked Plugin are removed in [`Self::stop_revoked`].
+    /// revoked Plugin are removed in [`Self::enforce_revocations`].
     lacks_target_connections:
         crate::sync::AsyncMutex<BTreeMap<(PluginKindName, String), LacksTargetCell>>,
     /// The SDK handlers declared by the Connection that owns this Run (ADR
@@ -334,19 +536,10 @@ impl RunPlugins {
             recipe: None,
             run_id,
             held_runtimes: crate::sync::AsyncMutex::owned(Vec::new(), owner.state_owner()),
-            running: crate::sync::AsyncMutex::owned(BTreeMap::new(), owner.state_owner()),
-            extractors: crate::sync::AsyncMutex::owned(BTreeMap::new(), owner.state_owner()),
-            content_type_extractors: crate::sync::AsyncMutex::owned(
-                BTreeMap::new(),
+            registry: crate::sync::AsyncMutex::owned(
+                InstanceRegistry::default(),
                 owner.state_owner(),
             ),
-            secret_providers: crate::sync::AsyncMutex::owned(BTreeMap::new(), owner.state_owner()),
-            hooks: crate::sync::AsyncMutex::owned(BTreeMap::new(), owner.state_owner()),
-            notification_channels: crate::sync::AsyncMutex::owned(
-                BTreeMap::new(),
-                owner.state_owner(),
-            ),
-            other_kinds: crate::sync::AsyncMutex::owned(BTreeMap::new(), owner.state_owner()),
             lacks_target_connections: crate::sync::AsyncMutex::owned(
                 BTreeMap::new(),
                 owner.state_owner(),
@@ -512,13 +705,9 @@ impl RunPlugins {
             )));
         };
         let name = installed.manifest.name.clone();
-        let started = Arc::clone(
-            self.content_type_extractors
-                .lock()
-                .await
-                .entry(name.clone())
-                .or_default(),
-        );
+        let started = self
+            .instance_slot(InstanceSlot::ContentTypeExtractor(name.clone()))
+            .await;
         let extractor = started
             .get_or_try_init(|| async {
                 let (instance, _, confinement) = self
@@ -536,9 +725,12 @@ impl RunPlugins {
                         },
                     )
                     .await?;
-                Ok(ProcessExtractor::new(name.clone(), instance).with_confinement(confinement))
+                Ok(StartedSlot::ContentTypeExtractor(
+                    ProcessExtractor::new(name.clone(), instance).with_confinement(confinement),
+                ))
             })
             .await?
+            .as_content_type_extractor()
             .clone();
         if extractor.confinement() != PluginConfinement::Full {
             return Err(StartError::Refused(extractor_unsupported(
@@ -626,7 +818,7 @@ impl RunPlugins {
     /// The result is cached per `(kind, name)` for the Run because the bundle
     /// manifest, index origin, and the Run's `plugins` setting are fixed for
     /// the Run (ADR 0140); entries for a revoked Plugin are cleared by
-    /// [`Self::stop_revoked`].
+    /// [`Self::enforce_revocations`].
     ///
     /// # Cancel safety
     ///
@@ -757,21 +949,23 @@ impl RunPlugins {
                 clock: self.clock,
             });
         }
-        let started = Arc::clone(
-            self.other_kinds
-                .lock()
-                .await
-                .entry((*kind, name.to_owned()))
-                .or_default(),
-        );
+        let started = self
+            .instance_slot(InstanceSlot::OtherKind(*kind, name.to_owned()))
+            .await;
         let (instance, confinement) = started
-            .get_or_try_init(|| {
-                self.start_other_kind(name, kind, settings, secrets, probe, &unavailable_error)
+            .get_or_try_init(|| async {
+                let (instance, confinement) = self
+                    .start_other_kind(name, kind, settings, secrets, probe, &unavailable_error)
+                    .await?;
+                Ok(StartedSlot::OtherKind {
+                    instance,
+                    confinement,
+                })
             })
-            .await
-            .cloned()?;
+            .await?
+            .as_other_kind();
         Ok(RunKindPlugin::Process {
-            instance,
+            instance: instance.clone(),
             confinement,
         })
     }
@@ -947,6 +1141,12 @@ impl RunPlugins {
         self
     }
 
+    /// Looks up or creates the lazy initialization cell for `slot`, releasing
+    /// the registry lock immediately before any startup work runs.
+    async fn instance_slot(&self, slot: InstanceSlot) -> StartedSlotCell {
+        self.registry.lock().await.slot(slot)
+    }
+
     /// Tracks a running [`PluginInstance`] under `name`, `digest` and
     /// `signer` so [`Self::enforce_revocations`] stops it at once if a
     /// revocation arrives.
@@ -957,63 +1157,22 @@ impl RunPlugins {
         signer: Option<SignerIdentity>,
         instance: PluginInstance,
     ) {
-        self.running
-            .lock()
-            .await
-            .entry(name)
-            .or_default()
-            .push(RunningInstance {
+        self.registry.lock().await.track_running(
+            name,
+            RunningInstance {
                 digest,
                 signer,
                 instance,
-            });
+            },
+        );
     }
 
     /// Whether this live Run is currently using the Plugin `name` (either a
-    /// running instance is tracked for it or an Extractor cell has been
-    /// initialized for it, ADR 0033, issue 928).
+    /// running instance is tracked for it or any kind slot in the registry has
+    /// been initialized for it, including Secret providers matched by Plugin
+    /// name and external kinds; ADR 0033, issue 928).
     pub async fn is_using(&self, name: &str) -> bool {
-        if self
-            .running
-            .lock()
-            .await
-            .get(name)
-            .is_some_and(|instances| !instances.is_empty())
-        {
-            return true;
-        }
-        if self
-            .extractors
-            .lock()
-            .await
-            .get(name)
-            .is_some_and(|cell| cell.initialized())
-        {
-            return true;
-        }
-        if self
-            .content_type_extractors
-            .lock()
-            .await
-            .get(name)
-            .is_some_and(|cell| cell.initialized())
-        {
-            return true;
-        }
-        if self
-            .hooks
-            .lock()
-            .await
-            .get(name)
-            .is_some_and(|cell| cell.initialized())
-        {
-            return true;
-        }
-        self.notification_channels
-            .lock()
-            .await
-            .get(name)
-            .is_some_and(|cell| cell.initialized())
+        self.registry.lock().await.is_using(name)
     }
 
     /// Checks whether asking for Plugin `name` of kind `kind` is supported by
@@ -1071,59 +1230,17 @@ impl RunPlugins {
     /// and records `plugin_revoked` in the Audit log. Returns the names of
     /// the stopped Plugins.
     pub async fn enforce_revocations(&self, index: &PluginIndex) -> Vec<String> {
-        let mut to_stop = Vec::new();
-        {
-            let mut running = self.running.lock().await;
-            let names: Vec<String> = running.keys().cloned().collect();
-            for name in names {
-                let Some(records) = running.get_mut(&name) else {
-                    continue;
-                };
-                let mut kept = Vec::new();
-                let mut matched = Vec::new();
-                for record in std::mem::take(records) {
-                    let digest = record.digest.as_deref();
-                    let signer = plugin_index::effective_signer(
-                        Some(index),
-                        &name,
-                        digest,
-                        record.signer.as_ref(),
-                    );
-                    if let Some(revocation) = index.revocation_for(digest, signer) {
-                        matched.push((record, revocation.clone()));
-                    } else {
-                        kept.push(record);
-                    }
-                }
-                if kept.is_empty() {
-                    running.remove(&name);
-                } else {
-                    *records = kept;
-                }
-                if !matched.is_empty() {
-                    to_stop.push((name, matched));
-                }
-            }
+        let to_stop = self.registry.lock().await.take_revoked_and_evict(index);
+        if !to_stop.is_empty() {
+            let revoked: BTreeSet<&str> = to_stop.iter().map(|(name, _)| name.as_str()).collect();
+            self.lacks_target_connections
+                .lock()
+                .await
+                .retain(|(_, plugin_name), _| !revoked.contains(plugin_name.as_str()));
         }
         let mut stopped = Vec::with_capacity(to_stop.len());
         let now = self.clock.timestamp();
         for (name, matched) in to_stop {
-            self.extractors.lock().await.remove(&name);
-            self.content_type_extractors.lock().await.remove(&name);
-            self.hooks.lock().await.remove(&name);
-            self.notification_channels.lock().await.remove(&name);
-            self.other_kinds
-                .lock()
-                .await
-                .retain(|(_, plugin_name), _| plugin_name != &name);
-            self.lacks_target_connections
-                .lock()
-                .await
-                .retain(|(_, plugin_name), _| plugin_name != &name);
-            self.secret_providers.lock().await.retain(|_, cell| {
-                cell.get()
-                    .is_none_or(|provider| provider.name() != name.as_str())
-            });
             let mut audited = false;
             for (record, revocation) in matched {
                 let error =
@@ -1199,18 +1316,19 @@ impl RunPlugins {
                 self.clock,
             )));
         }
-        let started = Arc::clone(
-            self.extractors
-                .lock()
-                .await
-                .entry(name.to_owned())
-                .or_default(),
-        );
-        started
-            .get_or_try_init(|| self.start(name, settings, secrets, probe))
-            .await
-            .cloned()
-            .map(RunExtractor::Process)
+        let started = self
+            .instance_slot(InstanceSlot::Extractor(name.to_owned()))
+            .await;
+        let extractor = started
+            .get_or_try_init(|| async {
+                self.start(name, settings, secrets, probe)
+                    .await
+                    .map(StartedSlot::Extractor)
+            })
+            .await?
+            .as_extractor()
+            .clone();
+        Ok(RunExtractor::Process(extractor))
     }
 
     /// Resolves `name` as an Extractor from the store, translating a
@@ -1278,17 +1396,19 @@ impl RunPlugins {
         secrets: &RunSecrets,
         probe: &SandboxProbe,
     ) -> Result<ProcessSecretProvider, SecretStartError> {
-        let started = Arc::clone(
-            self.secret_providers
-                .lock()
-                .await
-                .entry(scheme.to_owned())
-                .or_default(),
-        );
-        started
-            .get_or_try_init(|| self.start_secret_provider(scheme, settings, secrets, probe))
-            .await
-            .cloned()
+        let started = self
+            .instance_slot(InstanceSlot::SecretProvider(scheme.to_owned()))
+            .await;
+        let provider = started
+            .get_or_try_init(|| async {
+                self.start_secret_provider(scheme, settings, secrets, probe)
+                    .await
+                    .map(StartedSlot::SecretProvider)
+            })
+            .await?
+            .as_secret_provider()
+            .clone();
+        Ok(provider)
     }
 
     /// Starts the Secret provider instance for `scheme`.
@@ -1347,18 +1467,17 @@ impl RunPlugins {
         secrets: &RunSecrets,
         probe: &SandboxProbe,
     ) -> Result<ProcessHook, StartError> {
-        let started = Arc::clone(
-            self.hooks
-                .lock()
-                .await
-                .entry(plugin_name.to_owned())
-                .or_default(),
-        );
+        let started = self
+            .instance_slot(InstanceSlot::Hook(plugin_name.to_owned()))
+            .await;
         let hook = started
-            .get_or_try_init(|| {
+            .get_or_try_init(|| async {
                 self.start_hook(plugin_name, hook_name, stage, settings, secrets, probe)
+                    .await
+                    .map(|hook| StartedSlot::Hook(Box::new(hook)))
             })
             .await?
+            .as_hook()
             .clone();
         if !hook.implements_stage(stage) {
             return Err(StartError::Refused(hook_failed(
@@ -1441,19 +1560,19 @@ impl RunPlugins {
         secrets: &RunSecrets,
         probe: &SandboxProbe,
     ) -> Result<ProcessNotificationChannel, StartError> {
-        let started = Arc::clone(
-            self.notification_channels
-                .lock()
-                .await
-                .entry(plugin_name.to_owned())
-                .or_default(),
-        );
-        started
-            .get_or_try_init(|| {
+        let started = self
+            .instance_slot(InstanceSlot::NotificationChannel(plugin_name.to_owned()))
+            .await;
+        let channel = started
+            .get_or_try_init(|| async {
                 self.start_notification_channel(plugin_name, channel_name, settings, secrets, probe)
+                    .await
+                    .map(StartedSlot::NotificationChannel)
             })
-            .await
-            .cloned()
+            .await?
+            .as_notification_channel()
+            .clone();
+        Ok(channel)
     }
 
     async fn start_notification_channel(

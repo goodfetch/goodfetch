@@ -101,7 +101,6 @@ use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 use tokio::sync::{oneshot, watch};
 
-use crate::cdp::CdpPage;
 use crate::cdp::driver::PageDriver;
 use crate::cdp::driver::replay::{self, Played, SESSION};
 use crate::dialogs::{Answer, Dialogs};
@@ -1623,15 +1622,15 @@ impl Subject {
         self.owners.kept(next.clone(), next_owner);
         let earlier = std::mem::replace(&mut self.page_id, next);
         self.scripts_released();
-        let Err(refused) = self.owners.events(&earlier) else {
-            panic!("a call on the earlier request's Page ID found the page");
-        };
-        assert_eq!(refused.code(), CLOSED.name, "{refused:?}");
+        assert!(
+            self.owners.get(&earlier).is_none(),
+            "a call on the earlier request's Page ID found the page"
+        );
         self.sync = self
             .owners
-            .events(&self.page_id)
+            .get(&self.page_id)
             .expect("invariant: the released page is open")
-            .listen(PageEventName::Request, false);
+            .listen_event(PageEventName::Request, false);
     }
 
     /// The earlier request's init scripts' calls end, as their request
@@ -1681,13 +1680,10 @@ impl Subject {
 
     /// Listens to the page's requests, unless the page closed.
     fn listen(&mut self) {
-        let listening = match self.owners.events(&self.page_id) {
-            Ok(events) => Some(events.listen(PageEventName::Request, false)),
-            Err(error) => {
-                assert_eq!(error.code(), CLOSED.name, "{error:?}");
-                None
-            }
-        };
+        let listening = self
+            .owners
+            .get(&self.page_id)
+            .map(|owner| owner.listen_event(PageEventName::Request, false));
         let listened = if listening.is_some() {
             Listened::Going
         } else {
@@ -1704,17 +1700,14 @@ impl Subject {
 
     /// Waits for the page's next request, unless the page closed.
     fn wait(&mut self) {
-        let wait = match self.owners.events(&self.page_id) {
-            Ok(events) => {
-                let deadline = events
+        let wait = match self.owners.get(&self.page_id) {
+            Some(owner) => {
+                let deadline = owner
                     .wait_deadline(Some(None))
                     .expect("invariant: a wait without a deadline has one");
-                Wait::Waiting(Box::pin(events.wait_for_request(None, deadline, false)))
+                Wait::Waiting(Box::pin(owner.wait_for_request(None, deadline, false)))
             }
-            Err(error) => {
-                assert_eq!(error.code(), CLOSED.name, "{error:?}");
-                Wait::Done(Waited::Refused)
-            }
+            None => Wait::Done(Waited::Refused),
         };
         self.waits.push(wait);
     }
@@ -1725,8 +1718,9 @@ impl Subject {
         self.armed += 1;
         let armed = self
             .owners
-            .dialogs(&self.page_id)
-            .and_then(|dialogs| dialogs.arm(&self.live.client, &RequestId::Number(call)));
+            .get(&self.page_id)
+            .ok_or_else(|| crate::errors::page_closed(&self.page_id))
+            .and_then(|owner| owner.arm_dialog(&self.live.client, &RequestId::Number(call)));
         let (ended, handled) = match armed {
             Ok(armed) => (Some(Box::pin(armed.ended()) as HandlerEnd), Handled::Armed),
             Err(error) => {
@@ -1744,18 +1738,15 @@ impl Subject {
 
     /// Takes a handler's failure, unless the page closed.
     fn take_failure(&mut self) {
-        let took = match self.owners.dialogs(&self.page_id) {
-            Ok(dialogs) => match dialogs.take_failure() {
+        let took = match self.owners.get(&self.page_id) {
+            Some(owner) => match owner.take_dialog_failure() {
                 Some(error) => {
                     assert_eq!(error.code(), PAGE_HANDLER_FAILED.name, "{error:?}");
                     Took::Failure
                 }
                 None => Took::Nothing,
             },
-            Err(error) => {
-                assert_eq!(error.code(), CLOSED.name, "{error:?}");
-                Took::Refused
-            }
+            None => Took::Refused,
         };
         self.took.push(took);
     }
@@ -1765,10 +1756,11 @@ impl Subject {
     fn add_script(&mut self) {
         let n = self.added;
         self.added += 1;
-        let scripts = self.owner.init_scripts().clone();
         let adding = {
             let _entered = self.runtime.enter();
-            scripts.register(source(n), scripts.begin(), &self.page_id)
+            let pending = self.owner.begin_init_script();
+            self.owner
+                .register_init_script(source(n), pending, &self.page_id)
         };
         self.scripts.push(ScriptCall {
             n,
@@ -1842,9 +1834,8 @@ impl Subject {
             }
             OrderStep::Read => {
                 let owner = (!self.closed).then(|| self.owner.clone());
-                let cdp = CdpPage::of(&self.driver);
                 self.reads.push(Asking::of(async move {
-                    match owner?.reads(cdp).await {
+                    match owner?.reads().await {
                         Ok(_) => Some(()),
                         Err(error) => {
                             assert_eq!(error.code(), CLOSED.name, "{error:?}");

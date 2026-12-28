@@ -119,34 +119,68 @@ impl Reader {
     /// `steps`; a URL that is not HTTP's starts none. Nothing the page does
     /// waits for it.
     pub(super) fn read(&self, steps: EngineRequests, url: &str) {
-        let Ok(url) = Url::parse(url) else {
-            return;
-        };
-        let Some(location) = robots_txt::location(&url) else {
+        let Some((location, parsed)) = Self::parse_target(url) else {
             return;
         };
         let reader = self.clone();
-        let limits = Limits::of_run(self.run.identity.settings());
         self.tasks.spawn(async move {
-            // Boxed: the fetch holds a browser load's state (clippy's
-            // `large_futures`).
-            let fetched = Box::pin(
-                reader
-                    .run
-                    .own_robots_txt
-                    .copy_or_fetch(&location, reader.fetch(&steps, &location, limits)),
-            )
-            .await;
-            let page_id = reader.page_id.borrow().clone();
-            let reading = Reading {
-                page_id: &page_id,
-                session: &reader.session,
-                url: &url,
-                location: &location,
-                purpose: &reader.purpose,
-            };
-            trace::provenance(&reader.run.trace, reading.entry(&fetched)).await;
+            reader.run_reading(steps, parsed, location).await;
         });
+    }
+
+    async fn run_reading(self, steps: EngineRequests, url: Url, location: Url) {
+        let limits = Limits::of_run(self.run.identity.settings());
+        // Boxed: the fetch holds a browser load's state (clippy's
+        // `large_futures`).
+        let fetched = Box::pin(
+            self.run
+                .own_robots_txt
+                .copy_or_fetch(&location, self.fetch(&steps, &location, limits)),
+        )
+        .await;
+        let page_id = self.page_id.borrow().clone();
+        let reading = Reading {
+            page_id: &page_id,
+            session: &self.session,
+            url: &url,
+            location: &location,
+            purpose: &self.purpose,
+        };
+        trace::provenance(&self.run.trace, reading.entry(&fetched)).await;
+    }
+
+    /// Starts a one-shot `robots.txt` Provenance reading for a `page.request`
+    /// response on `owner`'s task tracker when
+    /// `site_preferences.read_robots_txt_for_navigation` is enabled (ADR 0086).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards the response's Session, Page ID watch, value, Run, PageOwner, Interception steps, and target URL"
+    )]
+    pub(super) fn read_for_response(
+        open: Weak<Session>,
+        page_id: watch::Receiver<PageId>,
+        session: &SessionId,
+        value: &PageValue,
+        run: &Arc<BrowserRun>,
+        owner: &crate::page_owner::PageOwner,
+        steps: EngineRequests,
+        url: &str,
+    ) {
+        let Some((location, parsed)) = Self::parse_target(url) else {
+            return;
+        };
+        let Some(reader) = Self::of(open, page_id, session, value, (run, &run.identity)) else {
+            return;
+        };
+        owner.spawn_task(async move {
+            reader.run_reading(steps, parsed, location).await;
+        });
+    }
+
+    fn parse_target(url: &str) -> Option<(Url, Url)> {
+        let parsed = Url::parse(url).ok()?;
+        let location = robots_txt::location(&parsed)?;
+        Some((location, parsed))
     }
 
     /// Fetches `location` from a page of the Session the engine opens for it

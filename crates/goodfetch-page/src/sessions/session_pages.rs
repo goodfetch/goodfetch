@@ -61,7 +61,7 @@ use crate::interception::{
 };
 use crate::page_children::{self, OnChild};
 use crate::page_events::{self, PageEvents, Refusals};
-use crate::page_owner::{BrowserPagePart, PageOwner, PageParts, RequestPart};
+use crate::page_owner::{PageOwner, PageOwnerStart};
 use crate::page_value::{Observer, PageValue, Reader};
 use crate::pool::InBrowser;
 use crate::recovery::{Checking, Declared};
@@ -169,8 +169,8 @@ struct TakenIn {
 impl TakenIn {
     /// The page goes into its Session's table with nothing awaited first,
     /// where its close, its Session's end or its Run's takes it out:
-    /// answers its place in its browser, and its parts its owner holds.
-    fn kept(mut self) -> (InBrowser, PageParts) {
+    /// answers its place in its browser, and the inputs to start its owner.
+    fn kept(mut self) -> (InBrowser, PageOwnerStart) {
         let in_browser = self
             .in_browser
             .take()
@@ -197,23 +197,15 @@ impl TakenIn {
             .expect("invariant: a page is kept once its hiding started");
         (
             in_browser,
-            PageParts {
-                browser: BrowserPagePart {
-                    walls: self.walls.clone(),
-                    hiding,
-                    worlds: self.driver.worlds().clone(),
-                },
-                request: RequestPart {
-                    page_id: Arc::clone(&self.served),
-                    events,
-                    dialogs,
-                    init_scripts,
-                    interception,
-                    recovery: crate::page_owner::PageRecovery::default(),
-                    challenge: crate::page_owner::PageChallenge::default(),
-                    wall_ask: crate::wall_state::WallAskSlot::default(),
-                    observed_document: crate::page_owner::ObservedDocument::default(),
-                },
+            PageOwnerStart {
+                cdp: CdpPage::of(&self.driver),
+                walls: self.walls.clone(),
+                hiding,
+                page_id: Arc::clone(&self.served),
+                events,
+                dialogs,
+                init_scripts,
+                interception,
                 tasks: self.tasks.clone(),
             },
         )
@@ -772,12 +764,10 @@ impl Sessions {
             return false;
         };
         let driver = opener.driver.attach_popup(attached);
-        let Ok(opener_events) = self.page_events(&opener_id) else {
+        let Some(opener_owner) = self.page_owner(&opener_id) else {
             return false;
         };
-        let discovery = self
-            .page_owner(&opener_id)
-            .and_then(|owner| owner.interception().discovery());
+        let discovery = opener_owner.active_discovery();
         let run = Arc::clone(&open.run);
         // The popup target is already open in the browser; record it without
         // blocking so adopting it cannot self-deadlock when pressure clamps
@@ -804,7 +794,7 @@ impl Sessions {
                 open,
                 page: Unadopted::new(driver, in_browser, run),
                 admission,
-                events: opener_events.stream().clone(),
+                events: opener_owner.event_stream(),
                 observer: None,
                 settings: Values::default(),
                 popup_of,
@@ -815,8 +805,8 @@ impl Sessions {
                 if let Some(discovery) = discovery {
                     discovery.popup_opened(popup.clone());
                     if let Some(popup_owner) = self.page_owner(&popup) {
-                        popup_owner.interception().set_popup_discovery(discovery);
-                        if let Err(error) = popup_owner.interception().ensure_fetch().await {
+                        popup_owner.set_popup_discovery(discovery);
+                        if let Err(error) = popup_owner.ensure_fetch().await {
                             tracing::warn!(%error, "popup discovery could not enable Fetch; closing popup");
                             let _ = self.close_page(&popup, false).await;
                             return false;
@@ -825,7 +815,7 @@ impl Sessions {
                     return true;
                 }
                 if announce_popup {
-                    opener_events.publish(PageEventName::Popup, &PAGE_POPUP, || PagePopup {
+                    opener_owner.publish_event(PageEventName::Popup, &PAGE_POPUP, || PagePopup {
                         page_id: opener_id,
                         popup: PageOpened {
                             page_id: popup,
@@ -919,7 +909,7 @@ impl Sessions {
         }
         match page.life.end(&Ending::Closed(ClosedValue::Page))? {
             PageEffect::Close => {
-                page.owner.events().flush_observer().await;
+                page.owner.flush_observer().await;
                 page.driver.close().await;
                 // The close the engine sent is confirmed (P29).
                 let effect = page.life.end(&Ending::Destroyed)?;
@@ -974,7 +964,7 @@ impl Sessions {
         if effect != PageEffect::Quit
             && let Some(owner) = self.page_owner(page_id)
         {
-            owner.events().publish_end(
+            owner.publish_end_event(
                 PageEventName::Close,
                 &goodfetch_protocol::page::events::PAGE_CLOSE,
             );

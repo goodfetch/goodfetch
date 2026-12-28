@@ -51,10 +51,8 @@ impl Sessions {
                     charge_a_crash(run).await;
                 }
                 if let Some(owner) = self.page_owner(&life.page_id()) {
-                    owner.consent_walls().close();
-                    owner
-                        .events()
-                        .publish_end(PageEventName::Crash, &PAGE_CRASH);
+                    owner.close_consent_walls();
+                    owner.publish_end_event(PageEventName::Crash, &PAGE_CRASH);
                 }
                 if effect == PageEffect::BrowserCrash {
                     // Its browser is gone: nothing is left to release, and
@@ -71,9 +69,7 @@ impl Sessions {
                 if effect != PageEffect::Quit
                     && let Some(owner) = self.page_owner(&page_id)
                 {
-                    owner
-                        .events()
-                        .publish_end(PageEventName::Close, &PAGE_CLOSE);
+                    owner.publish_end_event(PageEventName::Close, &PAGE_CLOSE);
                 }
                 // One the Resource governor ended past its memory cap, or a
                 // panic of one of its owner's tasks or its reader fallen

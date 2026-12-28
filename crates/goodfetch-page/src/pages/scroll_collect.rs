@@ -20,7 +20,6 @@ use goodfetch_protocol::page::functions::{
 };
 
 use super::{Pages, gesture, in_call};
-use crate::cdp::CdpPage;
 use crate::guard::Action;
 use crate::page_functions::{self, Collected, Injection};
 use crate::sessions::{OpenPage, PageEvent};
@@ -69,7 +68,7 @@ impl Collection<'_> {
             .call(PageEvent::read(self.for_model), async {
                 self.page
                     .owner
-                    .reads(CdpPage::of(&self.page.driver))
+                    .reads()
                     .await?
                     .evaluate(&self.prepared, operation)
                     .await
@@ -157,16 +156,16 @@ impl Pages {
         let (page, spent) = self
             .open(
                 page_id,
-                |_| {
-                    let deadline = self.events(page_id)?.wait_deadline(params.timeout)?;
+                |page| {
+                    let deadline = page.owner.wait_deadline(params.timeout)?;
                     Ok(deadline.deadline().cloned())
                 },
                 Some(context),
             )
             .await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
-        let deadline = self
-            .events(page_id)?
+        let deadline = page
+            .owner
             .wait_deadline(params.timeout)?
             .having_spent(spent);
         let world = params.world.unwrap_or(World::Isolated);

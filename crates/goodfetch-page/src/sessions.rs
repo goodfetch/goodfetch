@@ -155,7 +155,7 @@ use crate::cdp::live_view::WatchedTabs;
 use crate::cdp::{CREATE_TARGET, TargetId};
 use crate::consent::Consent;
 use crate::consent::gpc::GpcPlan;
-use crate::dialogs::{Dialogs, PageDialogs};
+use crate::dialogs::Dialogs;
 use crate::document_request::{DocumentRequest, Unread};
 use crate::egress_relay::{self, EgressRelay};
 use crate::emulation::{self, SessionEmulation};
@@ -167,7 +167,7 @@ use crate::human_input;
 use crate::interception::{
     EngineRequests, HeldBrowser, Interception, Lookups, RunPowers, SessionInterception,
 };
-use crate::page_events::{self, PageEvents};
+use crate::page_events;
 use crate::page_functions::Injections;
 use crate::page_owner::{PageOwner, PageOwners};
 use crate::page_value::{
@@ -1326,6 +1326,8 @@ impl PageVisibility {
     }
 }
 
+pub(crate) use crate::consent_walls::ConsentAcceptedState;
+
 #[derive(Clone)]
 pub(crate) struct OpenPageInner {
     pub(crate) run: Arc<BrowserRun>,
@@ -2116,16 +2118,6 @@ impl Sessions {
     /// The owner of the open page `page_id`, if it is open.
     pub(crate) fn page_owner(&self, page_id: &PageId) -> Option<PageOwner> {
         self.page_owners.get(page_id)
-    }
-
-    /// The events of the open page `page_id`, or `closed`.
-    pub(crate) fn page_events(&self, page_id: &PageId) -> Result<PageEvents, CallError> {
-        self.page_owners.events(page_id)
-    }
-
-    /// The dialog handlers of the open page `page_id`, or `closed`.
-    pub(crate) fn page_dialogs(&self, page_id: &PageId) -> Result<PageDialogs, CallError> {
-        self.page_owners.dialogs(page_id)
     }
 
     /// The wait until no init script of the open page `page_id` is on its way
@@ -4927,15 +4919,16 @@ impl Sessions {
             .index
             .session(&page.session)
             .map_or_else(Weak::new, |open| Arc::downgrade(&open));
-        if let Some(reader) = robots_txt::Reader::of(
+        robots_txt::Reader::read_for_response(
             open,
-            page.owner.request_part().page_id.subscribe(),
+            page.owner.subscribe_page_id(),
             &page.session,
             &page.driver.value(),
-            (&page.run, page.owner.tasks()),
-        ) {
-            reader.read(steps, url);
-        }
+            &page.run,
+            &page.owner,
+            steps,
+            url,
+        );
     }
 
     /// Hands the page targets the pages of `driver`'s browser context open
@@ -5004,11 +4997,11 @@ impl Sessions {
             && page.life.open()
             && !page.driver.is_lost()
             && !page.in_browser.is_held()
-            && !page.owner.dialogs().has_open_dialog()
+            && !page.owner.has_open_dialog()
             && !page.has_open_popup()
             && open.life.serves()
             && !page.in_browser.is_recycled()
-            && !page.owner.events().started_download();
+            && !page.owner.started_download();
         if !healthy {
             if options.reuse && options.healthy && page.in_browser.is_recycled() {
                 spare::record_spare_close(
@@ -5581,7 +5574,7 @@ impl Sessions {
             tokio::select! {
                 biased;
                 () = open.owner.cancelled() => None,
-                () = page.owner.tasks().owner().cancelled() => None,
+                () = page.owner.cancelled() => None,
                 () = async {
                     match cancel {
                         Some(token) => token.cancelled().await,

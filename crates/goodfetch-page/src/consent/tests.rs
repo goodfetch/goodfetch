@@ -29,7 +29,6 @@ use crate::interception::tests::{hold_serving, session_side};
 use crate::live_run::{LiveRun, Served, played_page};
 use crate::page_events::tests::started as started_events;
 use crate::page_owner::PageOwner;
-use crate::page_owner::tests::parts as page_parts;
 use crate::recovery::{self, Checking, ConsentCheck, DetectionPlan, Judging, LoginState};
 use crate::sync::AsyncMutex as Mutex;
 use crate::wall_state::RefetchEligibility;
@@ -122,13 +121,15 @@ impl Harness {
         let (driver, mut played, mut connection) = played_page();
         let cell = Arc::new(watch::Sender::new(page_id.clone()));
         let (order, pointer) = GestureOrder::new();
-        let parts = page_parts(
+        let walls = Walls::default();
+        let parts = crate::page_owner::tests::parts_with_walls(
             (&cell, &driver, &live),
             &Dialogs::default(),
             (
                 started_events(cell.subscribe(), &driver, &live),
                 hold_serving(&cell.subscribe(), &session_side()),
             ),
+            walls.clone(),
         );
         let session_tasks = TaskOwner::root(BlockingPolicy::Inline);
         let closed = CallError::new(
@@ -143,7 +144,6 @@ impl Harness {
             closed,
             &Metrics::default(),
         );
-        let walls = owner.consent_walls().clone();
         let sheets = Arc::new(Sheets::new(&driver, &live.run.identity));
         let accepted_consent = Arc::new(Mutex::new(ConsentAcceptedState::default()));
         let source_persisted = Arc::new(crate::sync::Mutex::new(0));

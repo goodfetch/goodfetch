@@ -660,21 +660,18 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
         let frame = first.driver.main_frame();
         assert_eq!(
             first
-                .owner
+                .driver
                 .worlds()
                 .get_or_create_main_guard(frame, || async { Ok::<_, ()>(7) })
                 .await,
             Ok((7, false))
         );
-        first.owner.consent_walls().attach_runner();
-        first.owner.consent_walls().navigated("loader-first");
-        first.owner.consent_walls().detected();
+        first.owner.note_consent_detected(Some("loader-first"));
         let challenge_guard = first
             .owner
-            .challenge()
-            .enter()
+            .enter_challenge()
             .expect("challenge gate should be idle");
-        assert_eq!(first.owner.recovery().record_attempt(3), Some(1));
+        assert_eq!(first.owner.record_recovery_attempt(3), Some(1));
         first.owner.put_wall_ask(crate::wall_state::WallAsk {
             domain: "example.test".to_owned(),
             kind: goodfetch_protocol::wall::WallKind::Paywall,
@@ -691,9 +688,9 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
             crate::page_value::ReleaseOptions::default(),
         );
         let earlier = sessions.page(&opened.page_id).await.err();
-        let challenge_active_after_release = first.owner.challenge().is_active();
+        let challenge_active_after_release = first.owner.is_challenge_active();
         drop(challenge_guard);
-        let wall_pending_after_release = first.owner.consent_walls().pending();
+        let wall_pending_after_release = first.owner.has_pending_consent();
         let observed_cleared_on_release = first.owner.observed_at(&first.clock).is_none();
 
         let next = sessions
@@ -715,28 +712,16 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
         let kept_world = kept_guard_world(now.as_ref().ok(), frame).await;
         let kept_wall_pending = now
             .as_ref()
-            .is_ok_and(|now| now.owner.consent_walls().pending());
-        let consent_resumed = now.as_ref().is_ok_and(|now| {
-            now.owner
-                .consent_walls()
-                .accepts_navigation_loader("loader-next")
-                && !now
-                    .owner
-                    .consent_walls()
-                    .accepts_navigation_loader("loader-first")
-        });
+            .is_ok_and(|now| now.owner.has_pending_consent());
         let challenge_active_after_reuse = now
             .as_ref()
-            .is_ok_and(|now| now.owner.challenge().is_active());
+            .is_ok_and(|now| now.owner.is_challenge_active());
         let recovery_count_after_reuse = now
             .as_ref()
-            .map_or(u32::MAX, |now| now.owner.recovery().count());
+            .map_or(u32::MAX, |now| now.owner.recovery_attempts());
         let wall_ask_after_reuse = now
             .as_ref()
             .is_ok_and(|now| now.owner.take_wall_ask().is_some());
-        let same_hiding = now
-            .as_ref()
-            .is_ok_and(|now| std::ptr::eq(now.owner.hiding(), first.owner.hiding()));
         let nav = Navigation {
             url: "https://example.test/next".to_owned(),
             method: "GET".to_owned(),
@@ -766,13 +751,11 @@ async fn request_replaced(params: Value, context: CallContext) -> Result<Value, 
             "kept_world": kept_world,
             "kept_wall_pending": kept_wall_pending,
             "wall_pending_after_release": wall_pending_after_release,
-            "consent_resumed": consent_resumed,
             "challenge_active_after_release": challenge_active_after_release,
             "challenge_active_after_reuse": challenge_active_after_reuse,
             "recovery_count_after_reuse": recovery_count_after_reuse,
             "wall_ask_after_reuse": wall_ask_after_reuse,
             "observed_cleared_on_release": observed_cleared_on_release,
-            "same_hiding": same_hiding,
             "first_lease": first_lease,
             "first_handle_lease_ended": ended(first.lease()),
             "next_lease_ended": now.ok().and_then(|now| ended(now.lease())),
@@ -1301,18 +1284,16 @@ fn a_page_whose_request_part_is_replaced_answers_its_new_id_alone() {
     assert_eq!(result["next_found"], json!(true), "{reply}");
     assert_eq!(result["same_page"], json!(true), "{reply}");
     assert_eq!(result["commands"], json!(0), "{reply}");
-    // Browser-page state (worlds and hiding) is preserved across Spare reuse.
+    // Browser-page state (worlds) is preserved across Spare reuse.
     assert_eq!(result["kept_world"], json!(7), "{reply}");
-    assert_eq!(result["same_hiding"], json!(true), "{reply}");
     // Per-request state is cleared on release into Spare state and stays clean
-    // on reuse, while Consent walls resume for subsequent documents.
+    // on reuse.
     assert_eq!(
         result["wall_pending_after_release"],
         json!(false),
         "{reply}"
     );
     assert_eq!(result["kept_wall_pending"], json!(false), "{reply}");
-    assert_eq!(result["consent_resumed"], json!(true), "{reply}");
     assert_eq!(
         result["challenge_active_after_release"],
         json!(false),
@@ -1455,7 +1436,7 @@ fn a_run_whose_browser_reader_task_panics_ends_failed_within_the_deadline() {
 /// Reads the guard world currently cached on `page` without creating one.
 async fn kept_guard_world(page: Option<&super::OpenPage>, frame: &str) -> Option<i64> {
     let page = page?;
-    page.owner
+    page.driver
         .worlds()
         .get_or_create_main_guard(frame, || async { Err(()) })
         .await
@@ -6692,11 +6673,7 @@ async fn charset_refetcher_cancel_and_refusals(
         .session(&opened.session_id)
         .expect("open session");
     let open_page = sessions.page_raw(&page_opened.page_id).expect("open page");
-    let steps = open_page
-        .owner
-        .interception()
-        .engine_requests()
-        .expect("engine requests");
+    let steps = open_page.owner.engine_requests().expect("engine requests");
     let expected = CharsetExpected {
         url: "https://site.test/doc",
         status: 200,
@@ -6714,7 +6691,7 @@ async fn charset_refetcher_cancel_and_refusals(
         }));
     let refetcher = Refetcher::of(
         Arc::downgrade(&open_session),
-        open_page.owner.request_part().page_id.subscribe(),
+        open_page.owner.subscribe_page_id(),
         &opened.session_id,
         &open_page.driver,
         &browser,
@@ -6801,12 +6778,11 @@ async fn charset_refetcher_cancel_and_refusals(
         .expect("proxy page");
     let proxy_steps = proxy_page
         .owner
-        .interception()
         .engine_requests()
         .expect("proxy engine requests");
     let proxy_refetcher = Refetcher::of(
         Arc::downgrade(&proxy_open_session),
-        proxy_page.owner.request_part().page_id.subscribe(),
+        proxy_page.owner.subscribe_page_id(),
         &proxy_opened.session_id,
         &proxy_page.driver,
         &browser,

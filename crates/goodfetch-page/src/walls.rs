@@ -250,7 +250,7 @@ pub(crate) async fn handle_detected_wall<F, Fut>(
         return;
     }
 
-    ctx.owner.interception().tag_pending_cache_wall(&domain);
+    ctx.owner.tag_pending_cache_wall(&domain);
     let mut actions = vec!["read_served"];
     if let Some(selector) = observation.overlay_selector.as_deref() {
         let _ = Reads::of(CdpPage::of(ctx.driver))
@@ -342,7 +342,7 @@ async fn attempt_refetch<F, Fut>(
     let origin = Url::parse(&response.url)
         .map(|parsed| parsed.origin().ascii_serialization())
         .unwrap_or_default();
-    let _bypass_cache = ctx.owner.interception().wall_refetch(domain);
+    let _bypass_cache = ctx.owner.begin_wall_refetch(domain);
     let refetch_outcome = CdpPage::of(ctx.driver)
         .clear_site_data_and_reload_uncached(&origin, &response.url)
         .await;
@@ -353,7 +353,7 @@ async fn attempt_refetch<F, Fut>(
             ctx.owner
                 .record_navigation_observation_for_request(&clock, &reloaded.request_id);
             if reloaded.status == 401 || reloaded.status == 403 {
-                ctx.owner.interception().discard_cached_navigation();
+                ctx.owner.discard_cached_navigation();
                 let cause = format!("http_{}", reloaded.status);
                 record_refetch_stop(
                     ctx.run,
@@ -367,7 +367,7 @@ async fn attempt_refetch<F, Fut>(
                 return;
             }
             if let Some(block) = classify_reloaded_block(ctx, &reloaded).await {
-                ctx.owner.interception().discard_cached_navigation();
+                ctx.owner.discard_cached_navigation();
                 record_refetch_stop(
                     ctx.run,
                     ctx.session,
@@ -380,7 +380,7 @@ async fn attempt_refetch<F, Fut>(
                 return;
             }
             if is_login_page(reloaded).await {
-                ctx.owner.interception().discard_cached_navigation();
+                ctx.owner.discard_cached_navigation();
                 record_refetch_stop(
                     ctx.run,
                     ctx.session,
@@ -398,7 +398,7 @@ async fn attempt_refetch<F, Fut>(
             record_refetched_provenance(ctx, &response.url, domain, kind).await;
         }
         Err(_) => {
-            ctx.owner.interception().discard_cached_navigation();
+            ctx.owner.discard_cached_navigation();
             record_refetch_stop(
                 ctx.run,
                 ctx.session,

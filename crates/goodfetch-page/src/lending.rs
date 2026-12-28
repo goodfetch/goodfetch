@@ -401,7 +401,7 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
     let on_lent_target_closed = Arc::clone(&params.on_lent_target_closed);
 
     let owner = page.owner.clone();
-    owner.tasks().spawn(async move {
+    owner.spawn_task(async move {
         let mut ended_connection = None;
         let mut ended_by_page = false;
         let page_ended = page.life.wait_ended();
@@ -410,7 +410,7 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
             let accept = tokio::select! {
                 biased;
                 () = task_shutdown.cancelled() => break,
-                () = page.owner.tasks().owner().cancelled() => break,
+                () = page.owner.cancelled() => break,
                 _ = &mut page_ended => {
                     ended_by_page = true;
                     break;
@@ -466,7 +466,7 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
             let upgraded = tokio::select! {
                 biased;
                 () = task_shutdown.cancelled() => break,
-                () = page.owner.tasks().owner().cancelled() => break,
+                () = page.owner.cancelled() => break,
                 _ = &mut page_ended => {
                     ended_by_page = true;
                     break;
@@ -638,7 +638,7 @@ where
             () = shutdown.cancelled() => {
                 break close_reason.lock().unwrap_or("closed");
             }
-            () = page.owner.tasks().owner().cancelled() => {
+            () = page.owner.cancelled() => {
                 break close_reason.lock().unwrap_or("closed");
             }
             _ = &mut page_ended => {
@@ -2297,7 +2297,7 @@ fn spawn_session_forwarder(
 ) {
     let mut subscription = driver.subscribe_raw_cdp(RawCdpTarget::Session(&session_id));
     let owner = page.owner.clone();
-    owner.tasks().spawn(async move {
+    owner.spawn_task(async move {
         loop {
             let event = tokio::select! {
                 biased;

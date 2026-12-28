@@ -17,6 +17,8 @@
 //! each later one raises, and which the Session's watch of the Page awaits
 //! to close it. A panic of its loop itself is told to its Session's owner.
 
+mod operations;
+
 use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -32,6 +34,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tracing::Instrument as _;
 
 use crate::cdp::CdpPage;
+pub(crate) use crate::consent_walls::VerdictWait;
 use crate::consent_walls::Walls;
 use crate::dialogs::PageDialogs;
 use crate::errors::{page_closed, page_panicked};
@@ -40,7 +43,7 @@ use crate::hiding::Hiding;
 use crate::init_scripts::InitScripts;
 use crate::interception::PageInterception;
 use crate::page_events::PageEvents;
-use crate::page_reads::Reads;
+use crate::page_reads::{Reads, Turn};
 use crate::page_worlds::PageWorlds;
 
 /// How many asks wait for a Page's owner at most: a caller past them waits
@@ -64,32 +67,58 @@ pub(crate) struct PageOwner {
     work: CountedWork,
 }
 
-/// The Page's state its owner holds, in two parts (ADR 0146): what belongs
-/// to the browser's page, which lives as long as it does, and what belongs
-/// to the request it serves, which a release replaces.
-pub(crate) struct PageParts {
-    /// What belongs to the browser's page.
-    pub(crate) browser: BrowserPagePart,
-    /// What belongs to the request it serves now.
-    pub(crate) request: RequestPart,
-    /// Its Run's identity that starts tasks on its owner, as its other
-    /// parts start theirs, such as a call's reading of robots.txt.
+/// Inputs needed to start a [`PageOwner`]; internal part structures
+/// ([`PageParts`], [`BrowserPagePart`], and [`RequestPart`]) remain private
+/// to this module (ADR 0146).
+pub(crate) struct PageOwnerStart {
+    /// The CDP read and action handle owned by the Page owner actor.
+    pub(crate) cdp: CdpPage,
+    /// Consent prompt walls tracked on the browser's page.
+    pub(crate) walls: Walls,
+    /// Live hiding sheets and rules on the browser's page.
+    pub(crate) hiding: Hiding,
+    /// Shared watch cell carrying the Page ID of the active request.
+    pub(crate) page_id: Arc<watch::Sender<PageId>>,
+    /// Per-request event stream, waiters, and body store.
+    pub(crate) events: PageEvents,
+    /// Per-request dialog handlers and failure slot.
+    pub(crate) dialogs: PageDialogs,
+    /// Per-request init scripts.
+    pub(crate) init_scripts: InitScripts,
+    /// Per-request interception handle.
+    pub(crate) interception: PageInterception,
+    /// Run identity spawning tasks under this Page's task owner.
     pub(crate) tasks: RunIdentity,
 }
 
+/// The Page's state its owner holds, in two parts (ADR 0146): what belongs
+/// to the browser's page, which lives as long as it does, and what belongs
+/// to the request it serves, which a release replaces.
+struct PageParts {
+    /// What belongs to the browser's page.
+    browser: BrowserPagePart,
+    /// What belongs to the request it serves now.
+    request: RequestPart,
+    /// Its Run's identity that starts tasks on its owner, as its other
+    /// parts start theirs, such as a call's reading of robots.txt.
+    tasks: RunIdentity,
+}
+
 /// What belongs to the browser's page (ADR 0146), which a replaced request
-/// part leaves as it is: the engine's own work in it, the consent walls it
-/// found, its hiding and its worlds. Its subscription, what the engine
-/// enabled on it and its out-of-process frames are the page's driver's and
-/// its owner's tasks', which a replacement leaves too.
-pub(crate) struct BrowserPagePart {
+/// part leaves as it is: the engine's own work in it, its CDP handle, the
+/// consent walls it found, its hiding and its worlds. Its subscription, what
+/// the engine enabled on it and its out-of-process frames are the page's
+/// driver's and its owner's tasks', which a replacement leaves too.
+struct BrowserPagePart {
+    /// The CDP handle backing owner-granted reads and Guard turns.
+    cdp: CdpPage,
     /// The consent walls the Consent prompt runner leaves in it, and
     /// whether its first pass on its document goes on.
-    pub(crate) walls: Walls,
+    walls: Walls,
     /// Its hiding sheets and live hiding's rules in them.
-    pub(crate) hiding: Hiding,
+    hiding: Hiding,
     /// The worlds the engine keeps in its documents.
-    pub(crate) worlds: PageWorlds,
+    worlds: PageWorlds,
 }
 
 /// What belongs to the request the Page serves (ADR 0146), each part of
@@ -98,57 +127,55 @@ pub(crate) struct BrowserPagePart {
 /// check are its driver's and its life's, which the Sessions table
 /// replaces with it.
 #[derive(Clone)]
-pub(crate) struct RequestPart {
+struct RequestPart {
     /// The Page ID of the request the Page serves now, which its parts and
     /// a panic of one of its owner's tasks name: one cell, written once
     /// per replacement, so that no reader sees one part name the next
     /// request and another the earlier one.
-    pub(crate) page_id: Arc<watch::Sender<PageId>>,
+    page_id: Arc<watch::Sender<PageId>>,
     /// Its events: the requests and responses it follows, its waiters, its
     /// `page.on` listeners, what a body read needs and the arming of
     /// `Runtime`. Its following of the browser's page stays across a
     /// replacement.
-    pub(crate) events: PageEvents,
+    events: PageEvents,
     /// Its dialog handlers, and the failure one left.
-    pub(crate) dialogs: PageDialogs,
+    dialogs: PageDialogs,
     /// Its init scripts, with how many are on their way in or out.
-    pub(crate) init_scripts: InitScripts,
+    init_scripts: InitScripts,
     /// Its side of the interception: its Routes, its Filter lists' state,
     /// its handlers' failures and its pending navigation.
-    pub(crate) interception: PageInterception,
+    interception: PageInterception,
     /// Per-page lost-login recovery ladder attempt count and re-entrancy guard
     /// (ADRs 0006, 0146; ticket #747). Reset when a pooled page is handed to a
     /// new request and dropped when the page closes.
-    pub(crate) recovery: PageRecovery,
+    recovery: PageRecovery,
     /// Per-page Challenge ladder gate: while the ladder runs on a page, other
     /// page calls wait for it to finish (ADR 0092; spec #599, ticket #1058).
-    pub(crate) challenge: PageChallenge,
+    challenge: PageChallenge,
     /// Pending `wall.on_wall: ask` Human pause left by Wall detection for the
     /// page call to raise (ADR 0052; ticket #757).
-    pub(crate) wall_ask: crate::wall_state::WallAskSlot,
+    wall_ask: crate::wall_state::WallAskSlot,
     /// The last committed main-frame document loader and its original
     /// observation time, if known (for localized date/date-time field
     /// evidence; ADR 0123).
-    pub(crate) observed_document: ObservedDocument,
+    observed_document: ObservedDocument,
 }
 
 /// Per-request recorded observation time paired with the document `loaderId`
 /// it belongs to, so repeated reads/re-judges on the same loader are
 /// idempotent while any newly committed loader syncs cleanly (ADR 0123).
 #[derive(Clone, Default)]
-pub(crate) struct ObservedDocument(
-    Arc<crate::sync::Mutex<(Option<String>, Option<std::time::SystemTime>)>>,
-);
+struct ObservedDocument(Arc<crate::sync::Mutex<(Option<String>, Option<std::time::SystemTime>)>>);
 
 impl ObservedDocument {
-    pub(crate) fn reset(&self) {
+    fn reset(&self) {
         *self.0.lock() = (None, None);
     }
 }
 
 /// Per-page Challenge ladder active gate (ADR 0092; spec #599, ticket #1058).
 #[derive(Clone)]
-pub(crate) struct PageChallenge {
+struct PageChallenge {
     active: Arc<watch::Sender<bool>>,
 }
 
@@ -173,12 +200,12 @@ impl Drop for InChallengeGuard {
 
 impl PageChallenge {
     /// Whether a Challenge ladder is currently running on this page.
-    pub(crate) fn is_active(&self) -> bool {
+    fn is_active(&self) -> bool {
         *self.active.borrow()
     }
 
     /// Enters the Challenge ladder if not already active on this page.
-    pub(crate) fn enter(&self) -> Option<InChallengeGuard> {
+    fn enter(&self) -> Option<InChallengeGuard> {
         let mut entered = false;
         self.active.send_if_modified(|active| {
             if *active {
@@ -199,13 +226,13 @@ impl PageChallenge {
     /// # Cancel safety
     ///
     /// Dropping the future stops waiting with no side effects.
-    pub(crate) async fn wait_until_idle(&self) {
+    async fn wait_until_idle(&self) {
         let mut active = self.active.subscribe();
         let _ = active.wait_for(|running| !*running).await;
     }
 
     /// Resets the gate when a pooled page is handed to a new request.
-    pub(crate) fn reset(&self) {
+    fn reset(&self) {
         self.active.send_replace(false);
     }
 }
@@ -217,7 +244,7 @@ impl PageChallenge {
     clippy::disallowed_types,
     reason = "per-page atomic attempt counter and re-entrancy flag, never locked or held across `.await` (ADR 0060)"
 )]
-pub(crate) struct PageRecovery {
+struct PageRecovery {
     attempts: Arc<std::sync::atomic::AtomicU32>,
     in_recovery: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -239,13 +266,13 @@ impl Drop for InRecoveryGuard {
 
 impl PageRecovery {
     /// Number of recovery attempts already recorded for this page.
-    pub(crate) fn count(&self) -> u32 {
+    fn count(&self) -> u32 {
         self.attempts.load(Ordering::Acquire)
     }
 
     /// Increments the attempt count up to `max`, returning the new count or
     /// `None` if `max` has already been reached.
-    pub(crate) fn record_attempt(&self, max: u32) -> Option<u32> {
+    fn record_attempt(&self, max: u32) -> Option<u32> {
         self.attempts
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 (current < max).then_some(current + 1)
@@ -255,7 +282,7 @@ impl PageRecovery {
     }
 
     /// Enters recovery for this page if not already in recovery.
-    pub(crate) fn enter(&self) -> Option<InRecoveryGuard> {
+    fn enter(&self) -> Option<InRecoveryGuard> {
         self.in_recovery
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .ok()?;
@@ -264,7 +291,7 @@ impl PageRecovery {
         })
     }
 
-    pub(crate) fn reset(&self) {
+    fn reset(&self) {
         self.attempts.store(0, Ordering::Release);
         self.in_recovery.store(false, Ordering::Release);
     }
@@ -306,8 +333,8 @@ impl PageOwners {
 enum Ask {
     /// A Gesture's turn.
     Turn(oneshot::Sender<GestureTurn>),
-    /// A call's reads, granted at once.
-    Read(oneshot::Sender<()>),
+    /// A call's reads, granted from the owner actor's held CDP handle.
+    Read(oneshot::Sender<Reads>),
     /// Work that waits on the browser, such as a navigation, started as one
     /// of the owner's tasks, which answers its caller itself.
     Start(Pin<Box<dyn Future<Output = ()> + Send>>),
@@ -323,9 +350,9 @@ struct Panicked {
 }
 
 impl PageOwner {
-    /// Starts the owner of a Page, holding `parts` and the
+    /// Starts the owner of a Page, holding `start`'s parts and the
     /// Gesture order `order`, its loop a task of `session`, its Session's
-    /// owner, and its own tasks those of `tasks`, a child of `session` that
+    /// owner, and its own tasks those of `owner`, a child of `session` that
     /// the Page's opening may have started tasks on already; its loop runs
     /// in `span`, its Run's, counting on `metrics`, its Run's. Once it has
     /// gone, each ask raises `closed`, or `engine_panicked` after a panic of
@@ -335,10 +362,32 @@ impl PageOwner {
     pub(crate) fn start(
         (session, owner): (&TaskStarter, TaskOwner),
         span: &tracing::Span,
-        (parts, order): (PageParts, GestureOrder),
+        (start, order): (PageOwnerStart, GestureOrder),
         closed: CallError,
         metrics: &Metrics,
     ) -> Self {
+        let worlds = start.cdp.worlds().clone();
+        let actor_cdp = start.cdp.clone();
+        let parts = PageParts {
+            browser: BrowserPagePart {
+                cdp: start.cdp,
+                walls: start.walls,
+                hiding: start.hiding,
+                worlds,
+            },
+            request: RequestPart {
+                page_id: start.page_id,
+                events: start.events,
+                dialogs: start.dialogs,
+                init_scripts: start.init_scripts,
+                interception: start.interception,
+                recovery: PageRecovery::default(),
+                challenge: PageChallenge::default(),
+                wall_ask: crate::wall_state::WallAskSlot::default(),
+                observed_document: ObservedDocument::default(),
+            },
+            tasks: start.tasks,
+        };
         let (asks, mailbox) = mpsc::channel(ASKS);
         let (told, panicked) = watch::channel(None);
         let panic = Panicked {
@@ -346,7 +395,7 @@ impl PageOwner {
             page_id: parts.request.page_id.subscribe(),
             metrics: metrics.clone(),
         };
-        session.spawn(serve(owner, mailbox, order, panic).instrument(span.clone()));
+        session.spawn(serve(owner, mailbox, order, actor_cdp, panic).instrument(span.clone()));
         Self {
             parts: Arc::new(parts),
             asks,
@@ -363,11 +412,6 @@ impl PageOwner {
             closed: Arc::new(page_closed(page_id)),
             ..self.clone()
         }
-    }
-
-    /// What belongs to the request its Page serves now.
-    pub(crate) fn request_part(&self) -> &RequestPart {
-        &self.parts.request
     }
 
     /// Clears the in-memory per-request state on release into `Spare`
@@ -420,7 +464,12 @@ impl PageOwner {
         clock: &goodfetch_engine::clock::Clock,
         loader: Option<&str>,
     ) -> Option<std::time::SystemTime> {
-        match self.interception().take_navigation_observation(loader) {
+        match self
+            .parts
+            .request
+            .interception
+            .take_navigation_observation(loader)
+        {
             crate::interception::NavigationObservation::Live => Some(clock.wall()),
             crate::interception::NavigationObservation::At(at) => Some(at),
             crate::interception::NavigationObservation::Unknown => None,
@@ -436,7 +485,7 @@ impl PageOwner {
         loader: Option<&str>,
     ) {
         let fallback_loader = if loader.is_none() {
-            self.events().document_loader()
+            self.parts.request.events.document_loader()
         } else {
             None
         };
@@ -461,13 +510,13 @@ impl PageOwner {
     }
 
     /// The original observation time of this page's current document, lazily
-    /// syncing whenever `events().document_loader()` has advanced past the
+    /// syncing whenever `events.document_loader()` has advanced past the
     /// last recorded loader (zero CDP calls; ADR 0123).
     pub(crate) fn observed_at(
         &self,
         clock: &goodfetch_engine::clock::Clock,
     ) -> Option<std::time::SystemTime> {
-        let current_loader = self.events().document_loader();
+        let current_loader = self.parts.request.events.document_loader();
         let mut observed = self.parts.request.observed_document.0.lock();
         if let Some(loader) = current_loader
             && observed.0.as_deref() != Some(loader.as_str())
@@ -476,56 +525,6 @@ impl PageOwner {
             *observed = (Some(loader), observed_at);
         }
         observed.1
-    }
-
-    /// Its Page's events.
-    pub(crate) fn events(&self) -> &PageEvents {
-        &self.parts.request.events
-    }
-
-    /// Its Page's dialog handlers.
-    pub(crate) fn dialogs(&self) -> &PageDialogs {
-        &self.parts.request.dialogs
-    }
-
-    /// Its Page's init scripts.
-    pub(crate) fn init_scripts(&self) -> &InitScripts {
-        &self.parts.request.init_scripts
-    }
-
-    /// Its Page's side of the interception.
-    pub(crate) fn interception(&self) -> &PageInterception {
-        &self.parts.request.interception
-    }
-
-    /// Its Page's lost-login recovery attempt state.
-    pub(crate) fn recovery(&self) -> &PageRecovery {
-        &self.parts.request.recovery
-    }
-
-    /// Its Page's Challenge ladder active gate.
-    pub(crate) fn challenge(&self) -> &PageChallenge {
-        &self.parts.request.challenge
-    }
-
-    /// Its Page's consent walls.
-    pub(crate) fn consent_walls(&self) -> &Walls {
-        &self.parts.browser.walls
-    }
-
-    /// Its Page's hiding.
-    pub(crate) fn hiding(&self) -> &Hiding {
-        &self.parts.browser.hiding
-    }
-
-    /// The worlds the engine keeps in its Page's documents.
-    pub(crate) fn worlds(&self) -> &PageWorlds {
-        &self.parts.browser.worlds
-    }
-
-    /// Its Run's identity that starts tasks on it, which its end waits for.
-    pub(crate) fn tasks(&self) -> &RunIdentity {
-        &self.parts.tasks
     }
 
     /// Records a pending `wall.on_wall: ask` Human pause on this Page.
@@ -539,9 +538,9 @@ impl PageOwner {
         self.parts.request.wall_ask.take()
     }
 
-    /// The reads of a call of the Page API on the page `cdp` drives,
-    /// granted at once, while a Gesture holds the turn too. One round trip
-    /// to the owner, counted on `C2.owner_round_trips`.
+    /// The reads of a call of the Page API on this Page, granted directly from
+    /// the owner actor's held CDP handle while a Gesture holds the turn too.
+    /// One round trip to the owner, counted on `C2.owner_round_trips`.
     ///
     /// # Errors
     ///
@@ -551,16 +550,38 @@ impl PageOwner {
     /// # Cancel safety
     ///
     /// Dropping the future gives up the ask.
-    pub(crate) async fn reads(&self, cdp: CdpPage) -> Result<Reads, CallError> {
+    pub(crate) async fn reads(&self) -> Result<Reads, CallError> {
         self.work.count(Row::PageReadOwnerRoundTrips);
         let (answer, answered) = oneshot::channel();
         if self.asks.send(Ask::Read(answer)).await.is_err() {
             return Err(self.gone().await);
         }
         match answered.await {
-            Ok(()) => Ok(Reads::of(cdp)),
+            Ok(reads) => Ok(reads),
             Err(_) => Err(self.gone().await),
         }
+    }
+
+    /// Waits for a Guard Gesture's turn on the Page, in arrival order, bundled
+    /// with the owner-held CDP handle and worlds (ADR 0085, ADR 0146). One
+    /// round trip to the owner, counted on `C3.owner_round_trips`.
+    ///
+    /// # Errors
+    ///
+    /// Once the owner has gone, `closed`, or `engine_panicked` when a panic
+    /// of one of its tasks closed it.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future gives up the place in the order.
+    pub(crate) async fn guard_turn(&self, operation: &'static str) -> Result<Turn, CallError> {
+        let turn_guard = self.turn().await?;
+        Ok(Turn::granted(
+            self.parts.browser.cdp.clone(),
+            self.parts.browser.worlds.clone(),
+            operation,
+            turn_guard,
+        ))
     }
 
     /// Runs `work`, one of the Page's navigations, as a task of the owner,
@@ -675,22 +696,6 @@ impl PageOwners {
         self.held().remove(page_id)
     }
 
-    /// The events of the open Page `page_id`, or `closed`.
-    pub(crate) fn events(&self, page_id: &PageId) -> Result<PageEvents, CallError> {
-        self.held()
-            .get(page_id)
-            .map(|owner| owner.events().clone())
-            .ok_or_else(|| page_closed(page_id))
-    }
-
-    /// The dialog handlers of the open Page `page_id`, or `closed`.
-    pub(crate) fn dialogs(&self, page_id: &PageId) -> Result<PageDialogs, CallError> {
-        self.held()
-            .get(page_id)
-            .map(|owner| owner.dialogs().clone())
-            .ok_or_else(|| page_closed(page_id))
-    }
-
     /// The wait until no init script of the open Page `page_id` is on its
     /// way in or out; none while none is, or for a Page that is not open.
     ///
@@ -701,7 +706,7 @@ impl PageOwners {
         &self,
         page_id: &PageId,
     ) -> Option<impl Future<Output = ()> + Send + use<>> {
-        self.held().get(page_id)?.init_scripts().settling()
+        self.held().get(page_id)?.init_scripts_settling()
     }
 
     /// The wait until no `page.on` of the open Page `page_id` sent before
@@ -715,7 +720,7 @@ impl PageOwners {
         &self,
         page_id: &PageId,
     ) -> Option<impl Future<Output = ()> + Send + use<>> {
-        self.held().get(page_id)?.events().arming()
+        self.held().get(page_id)?.events_arming()
     }
 
     /// Takes the Pages `pages` out, as each ends, closing each one's parts
@@ -739,6 +744,7 @@ async fn serve(
     owner: TaskOwner,
     mut mailbox: mpsc::Receiver<Ask>,
     mut order: GestureOrder,
+    cdp: CdpPage,
     panic: Panicked,
 ) {
     let panicked = owner.panicked();
@@ -762,7 +768,7 @@ async fn serve(
                 Some(Ask::Turn(answer)) => order.ask(answer),
                 Some(Ask::Read(answer)) => {
                     // Its caller may have given up the ask.
-                    let _ = answer.send(());
+                    let _ = answer.send(Reads::of(cdp.clone()));
                 }
                 Some(Ask::Start(work)) => {
                     let token = owner.child_token();

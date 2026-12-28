@@ -48,7 +48,6 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use super::{Pages, in_call, pattern_of};
 use crate::browser_run::BrowserRun;
-use crate::cdp::CdpPage;
 use crate::guard::{self, Awaited, Wait, Window};
 use crate::page_events::HumanPauseEventHold;
 use crate::page_functions::{self, Returned};
@@ -359,7 +358,7 @@ impl CompiledUntil {
             Self::Url { pattern, .. } => {
                 let prepared =
                     page_functions::prepare("window.location.href", None, World::Isolated);
-                let Ok(reads) = page.owner.reads(CdpPage::of(&page.driver)).await else {
+                let Ok(reads) = page.owner.reads().await else {
                     return false;
                 };
                 let Ok(returned) = reads.evaluate(&prepared, PAGE_PAUSE.name).await else {
@@ -394,9 +393,8 @@ impl CompiledUntil {
                 if self.holds_now(page, form).await {
                     return Ok(());
                 }
-                let events = page.owner.events();
-                let deadline = events.wait_deadline(Some(None))?;
-                events
+                let deadline = page.owner.wait_deadline(Some(None))?;
+                page.owner
                     .wait_for_url(pattern.clone(), LoadState::DomContentLoaded, deadline)
                     .await?;
                 Ok(())
@@ -797,10 +795,9 @@ impl Pages {
                 super::UnjudgedOutcome::Error(error)
                 | super::UnjudgedOutcome::Recoverable { error, .. } => error,
                 super::UnjudgedOutcome::Challenge { initial, .. } => {
-                    let received = self
-                        .events(page_id)
-                        .ok()
-                        .and_then(|ev| ev.answered_at(&initial.response.request_id))
+                    let received = page
+                        .owner
+                        .response_answered_at(&initial.response.request_id)
                         .unwrap_or_else(|| page.clock.wall());
                     super::blocked::blocked(initial.block, &initial.response, received)
                 }
@@ -915,14 +912,10 @@ async fn wait_for_resolution(
 ) -> Result<PauseOutcome, CallError> {
     let _pool_hold = page.hold(PageHold::Held);
     let lease_hold = page.lease().map(|lease| lease.pause_wait());
+    let (page_events_hold, stream_hold) = page.owner.hold_for_human_pause(page_id);
     let _gap_hold = ReleaseGap {
-        page_events: Some(page.owner.events().hold_for_human_pause()),
-        stream: Some(
-            page.owner
-                .events()
-                .stream()
-                .hold_scope_from_models(&page_id.0),
-        ),
+        page_events: Some(page_events_hold),
+        stream: Some(stream_hold),
         withheld,
     };
     let since = page.run.identity.point_in_time();

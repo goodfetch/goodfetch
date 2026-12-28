@@ -13,7 +13,6 @@ use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::{Locator, LocatorStep};
 use serde::{Deserialize, Serialize};
 
-use crate::cdp::CdpPage;
 use crate::guard::{self, Action, Request, SentMark, Window};
 use crate::interception::DiscoveryCapture;
 use crate::locator::{self, LocatorRef};
@@ -175,11 +174,8 @@ async fn click_one(
     context: &CallContext,
 ) -> ClickOutcome {
     let capture = DiscoveryCapture::new();
-    let armed = page
-        .owner
-        .interception()
-        .arm_discovery(Arc::clone(&capture));
-    if let Err(error) = page.owner.interception().ensure_fetch().await {
+    let armed = page.owner.arm_discovery(Arc::clone(&capture));
+    if let Err(error) = page.owner.ensure_fetch().await {
         drop(armed);
         return ClickOutcome::Refused(error);
     }
@@ -199,7 +195,6 @@ async fn click_one(
         form: context.form(),
         hiding: page
             .owner
-            .hiding()
             .hidden(&page.run.trace, (&locator.page_id, &page.session)),
         owner: &page.owner,
         sent: SentMark {
@@ -298,7 +293,7 @@ async fn collect(page: &OpenPage, locator: &Locator) -> Result<Collected, CallEr
     page.life
         .call(PageEvent::Read, async {
             page.owner
-                .reads(CdpPage::of(&page.driver))
+                .reads()
                 .await?
                 .in_page_typed::<_, Collected>(
                     &COLLECT_HANDLES_SCRIPT,
@@ -329,7 +324,7 @@ async fn read_and_restore_href(page: &OpenPage, original: &str) -> Option<String
     page.life
         .call(PageEvent::Read, async {
             page.owner
-                .reads(CdpPage::of(&page.driver))
+                .reads()
                 .await?
                 .in_page_if_readable::<_, String>(
                     READ_AND_RESTORE_HREF,
@@ -355,7 +350,7 @@ async fn clear_handles(page: &OpenPage, handles: &[u64]) {
         .life
         .call(PageEvent::Read, async {
             page.owner
-                .reads(CdpPage::of(&page.driver))
+                .reads()
                 .await?
                 .in_page_if_readable::<_, serde::de::IgnoredAny>(
                     CLEAR_HANDLES,

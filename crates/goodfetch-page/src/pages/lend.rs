@@ -597,7 +597,7 @@ impl Pages {
     ) {
         let watch_pages = self.clone();
         let mut events = page.driver.events();
-        page.owner.tasks().spawn(async move {
+        page.owner.spawn_task(async move {
             loop {
                 tokio::select! {
                     biased;

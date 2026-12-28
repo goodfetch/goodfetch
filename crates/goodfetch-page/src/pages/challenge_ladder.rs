@@ -220,12 +220,11 @@ impl Pages {
         events: Option<&Events>,
         form: Form,
     ) -> Result<(Navigated, ConsentObserved), CallError> {
-        let Some(_in_ladder) = page.owner.challenge().enter() else {
-            page.owner.interception().discard_cached_navigation();
-            let received = self
-                .events(page_id)
-                .ok()
-                .and_then(|ev| ev.answered_at(&initial.response.request_id))
+        let Some(_in_ladder) = page.owner.enter_challenge() else {
+            page.owner.discard_cached_navigation();
+            let received = page
+                .owner
+                .response_answered_at(&initial.response.request_id)
                 .unwrap_or_else(|| page.clock.wall());
             return Err(blocked::blocked(initial.block, &initial.response, received));
         };
@@ -238,7 +237,7 @@ impl Pages {
         let mut seen_loader = PageEvents::loader_of(&initial.response.request_id).to_owned();
 
         // Step 1 (`detected`): ADR 0047 Filter-list retry when lists blocked a request.
-        if initial.touched && page.owner.interception().lists_for(&initial_url) == Lists::On {
+        if initial.touched && page.owner.filter_lists_for(&initial_url) == Lists::On {
             if let Some(cleared) = Box::pin(self.run_filter_retry(
                 page_id,
                 page,
@@ -310,7 +309,7 @@ impl Pages {
         }
 
         cancel_trace.finish();
-        page.owner.interception().discard_cached_navigation();
+        page.owner.discard_cached_navigation();
         Err(ladder.unsolved_error())
     }
 
@@ -367,7 +366,7 @@ impl Pages {
                     ladder.trace_entry(page_id, &page.session, &record)
                 })
                 .await;
-                page.owner.interception().discard_cached_navigation();
+                page.owner.discard_cached_navigation();
                 return Err(ladder.unsolved_error());
             }
             result = self.retry_challenge_without_lists(
@@ -421,11 +420,10 @@ impl Pages {
                         format!("still_{cause_name}")
                     } else {
                         cancel_trace.finish();
-                        page.owner.interception().discard_cached_navigation();
-                        let received = self
-                            .events(page_id)
-                            .ok()
-                            .and_then(|ev| ev.answered_at(&response.request_id))
+                        page.owner.discard_cached_navigation();
+                        let received = page
+                            .owner
+                            .response_answered_at(&response.request_id)
                             .unwrap_or_else(|| page.clock.wall());
                         return Err(blocked::blocked(retry_block, &response, received));
                     }
@@ -492,20 +490,6 @@ impl Pages {
         seen_loader: &mut String,
         cancel_trace: &mut CancelTrace,
     ) -> Result<Option<(Navigated, ConsentObserved)>, CallError> {
-        let page_events = match self.events(page_id) {
-            Ok(events) => events,
-            Err(error) => {
-                return Err(Self::cancel_step(
-                    page_id,
-                    page,
-                    ChallengeStep::TimedWait,
-                    error,
-                    ladder,
-                    cancel_trace,
-                )
-                .await);
-            }
-        };
         let window = ladder.wait_window();
         let total = window.duration();
         let started = page.clock.now();
@@ -536,7 +520,7 @@ impl Pages {
                         .await?;
                     return Ok(None);
                 }
-                next = page_events.wait_for_new_document(seen_loader, load_state) => {
+                next = page.owner.wait_for_new_document(seen_loader, load_state) => {
                     let Some((new_loader, new_response, received)) = next else {
                         let ended = page.life.wait_ended().await;
                         return Err(Self::cancel_step(
@@ -551,7 +535,7 @@ impl Pages {
                     };
                     *seen_loader = new_loader;
                     super::record_navigation_observation(page, Some(seen_loader.as_str()));
-                    page_events.judged(&new_response.request_id);
+                    page.owner.mark_document_judged(&new_response.request_id);
                     if let Some(passed) = self
                         .judge_timed_wait_document(
                             page_id,
@@ -625,7 +609,7 @@ impl Pages {
                 return Ok(None);
             }
             cancel_trace.finish();
-            page.owner.interception().discard_cached_navigation();
+            page.owner.discard_cached_navigation();
             return Err(blocked::blocked(new_block, &new_response, received));
         }
         let judged = recovery::judge_with_read(&judging, &new_response, read).await;
@@ -791,22 +775,8 @@ impl Pages {
             destination,
             wait_until,
         } = nav;
-        let page_events = match self.events(page_id) {
-            Ok(events) => events,
-            Err(error) => {
-                return Err(Self::cancel_step(
-                    page_id,
-                    page,
-                    ChallengeStep::HumanPause,
-                    error,
-                    ladder,
-                    cancel_trace,
-                )
-                .await);
-            }
-        };
         let (mut response, loader, received, read_encoding) =
-            if let Some((response, received, _requested)) = page_events.take_unjudged() {
+            if let Some((response, received, _requested)) = page.owner.take_unjudged_document() {
                 let loader = Some(PageEvents::loader_of(&response.request_id).to_owned());
                 (response, loader, received, true)
             } else {
@@ -879,9 +849,10 @@ impl Pages {
                     .await;
                     return Ok(None);
                 };
-                page_events.judged(&response.request_id);
-                let received = page_events
-                    .answered_at(&response.request_id)
+                page.owner.mark_document_judged(&response.request_id);
+                let received = page
+                    .owner
+                    .response_answered_at(&response.request_id)
                     .unwrap_or_else(|| page.clock.wall());
                 (response, loader, received, read_encoding)
             };
@@ -937,7 +908,7 @@ impl Pages {
                 return Ok(None);
             }
             cancel_trace.finish();
-            page.owner.interception().discard_cached_navigation();
+            page.owner.discard_cached_navigation();
             return Err(blocked::blocked(new_block, &response, received));
         }
 

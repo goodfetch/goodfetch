@@ -86,10 +86,7 @@ impl Pages {
             .await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
         let read_event = PageEvent::read(context.surface().acts_for_model());
-        let reading = page
-            .life
-            .call(read_event, page.owner.reads(CdpPage::of(&page.driver)))
-            .await?;
+        let reading = page.life.call(read_event, page.owner.reads()).await?;
         let argument = aria_snapshot::page_argument(params.boxes.unwrap_or(false));
         let mut answer = None;
         for _ in 0..2 {
@@ -146,8 +143,7 @@ impl Pages {
         let remaining = deadline.duration().saturating_sub(spent);
         let form = context.form();
         let read_event = PageEvent::read(context.surface().acts_for_model());
-        let cdp = CdpPage::of(&page.driver);
-        let reading = page.life.call(read_event, page.owner.reads(cdp)).await?;
+        let reading = page.life.call(read_event, page.owner.reads()).await?;
         let argument = aria_snapshot::locator_argument(
             locator_ref,
             &page.test_id_attribute,

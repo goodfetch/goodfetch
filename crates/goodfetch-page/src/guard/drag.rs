@@ -50,14 +50,13 @@ pub(super) async fn run(
     let cdp = CdpPage::of(page);
 
     // Phase 1: wait for source to be ready and press left button down on it.
-    let mut routed = request.owner.interception().routed();
+    let mut routed = request.owner.routed_requests();
     let mut should_yield = false;
     let mut last_source = Seen::waiting(Step::Attached, "the drag source was not checked yet");
     let mut answered_source = false;
     let (sx, sy, mut held) = loop {
         if should_yield {
             turn = yield_if_routed(
-                page,
                 request,
                 turn,
                 &mut routed,

@@ -312,15 +312,7 @@ pub(super) async fn take_ready_spare(
             close_spare_page(open, spare, reason, None);
             continue;
         }
-        if needs_fetch
-            && spare_ref
-                .page
-                .owner
-                .interception()
-                .ensure_fetch()
-                .await
-                .is_err()
-        {
+        if needs_fetch && spare_ref.page.owner.ensure_fetch().await.is_err() {
             let spare = pending.spare.take().expect("invariant: spare held");
             close_spare_page(open, spare, None, None);
             continue;
@@ -418,16 +410,16 @@ fn spawn_spare_release_task(
     // Capture the document generation BEFORE spawning and BEFORE
     // `counted_as_releasing` so a non-Fetch main-frame commit during release
     // cleanup is never missed on a `live` Spare page (ADR 0143).
-    let doc_baseline = page.owner.events().document_generation();
-    page.owner.tasks().spawn(async move {
+    let doc_baseline = page.owner.document_generation();
+    page.owner.spawn_task(async move {
         if !pruned.is_empty() {
             crate::recovery::emit_pruned_page_provenance(&open_session.run, pruned).await;
         }
         let cleaned = counted_as_releasing(async {
-            if !release_owner.init_scripts().remove_for_release().await {
+            if !release_owner.remove_init_scripts_for_release().await {
                 return false;
             }
-            if !release_owner.events().disable_runtime_for_release().await {
+            if !release_owner.disable_runtime_for_release().await {
                 return false;
             }
             if options.spare_page == SparePageMode::Blank
@@ -439,7 +431,7 @@ fn spawn_spare_release_task(
         })
         .await;
         let doc_changed = options.spare_page == SparePageMode::Live
-            && release_owner.events().document_generation() > doc_baseline;
+            && release_owner.document_generation() > doc_baseline;
         let self_navigated = self_nav_tripped.load(Ordering::Acquire) || doc_changed;
         let recycled = release_in_browser.is_recycled();
         if !cleaned || self_navigated || recycled || release_driver.is_lost() {
@@ -469,7 +461,7 @@ fn spawn_spare_release_task(
             }
             tokio::select! {
                 () = self_nav.notified() => {}
-                () = release_owner.events().wait_for_document_change_since(doc_baseline) => {}
+                () = release_owner.wait_for_document_change_since(doc_baseline) => {}
             }
         };
         let reason = tokio::select! {

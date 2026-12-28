@@ -420,9 +420,7 @@ fn click_request<'a>(
             progress: Some(live.run.progress.clone()),
         },
         form: Form::Catalog,
-        hiding: owner
-            .hiding()
-            .hidden(&live.run.trace, (page_id, session_id)),
+        hiding: owner.hidden(&live.run.trace, (page_id, session_id)),
         owner,
         sent: SentMark {
             window: &live.run.send_window,

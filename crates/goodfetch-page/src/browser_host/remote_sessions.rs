@@ -3,6 +3,9 @@
 
 mod result;
 
+pub(in crate::browser_host) use result::PendingAttachGrant;
+use result::{ReservedRemoteLend, remote_attach_ended_error, remote_attach_ended_from_signal};
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
@@ -11,9 +14,7 @@ use goodfetch_engine::blocking_off::BLOCKING_OFF_LEARNED_NOTIFICATION;
 use goodfetch_engine::client::Client;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::egress;
-use goodfetch_engine::lease::{
-    AttachLeaseNotice, AttachLeaseSignal, AttachReservation, LeaseCheck,
-};
+use goodfetch_engine::lease::{AttachLeaseNotice, AttachLeaseSignal, LeaseCheck};
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::runs::RunParts;
 use goodfetch_engine::settings::RunSettings;
@@ -171,12 +172,15 @@ impl RemoteSessions {
         }
     }
 
-    pub(super) fn translate_remote_lend(&self, link_id: u64, remote_eid: &str) -> String {
+    pub(super) fn try_translate_remote_lend(
+        &self,
+        link_id: u64,
+        remote_eid: &str,
+    ) -> Option<String> {
         self.lock_state()
             .remote_lends
             .get(&(link_id, remote_eid.to_owned()))
             .cloned()
-            .unwrap_or_else(|| remote_eid.to_owned())
     }
 
     pub(super) fn drop_page_leases_for_link(&self, link: &Arc<BrowserHostLink>) {
@@ -660,6 +664,8 @@ impl RemoteSessions {
                         page_attempt,
                         None,
                         None,
+                        None,
+                        None,
                         context,
                     )
                     .await
@@ -692,18 +698,38 @@ impl RemoteSessions {
         if operation.cancellable && context.is_cancelled() {
             return Err(cancelled_by_client());
         }
-        let (lent_page_id, reservation) = if operation.name == PAGE_LEND.name
+        let (lent_page_id, reservation, signal_rx, mut pending_grant) = if operation.name
+            == PAGE_LEND.name
             && let RouteKey::Page(ref pid) = key
         {
-            let res = self.reserve_remote_lend(&link, pid).await?;
-            (Some(pid.0.clone()), res)
+            match self.reserve_remote_lend(&link, pid, &context).await? {
+                Some(reserved) => (
+                    Some(pid.0.clone()),
+                    Some(reserved.reservation),
+                    Some(reserved.signal_rx),
+                    Some(reserved.pending_grant),
+                ),
+                None => (Some(pid.0.clone()), None, None, None),
+            }
         } else {
-            (None, None)
+            (None, None, None, None)
         };
         if operation.cancellable && context.is_cancelled() {
+            if let Some(grant) = pending_grant.take() {
+                grant.revoke().await;
+            }
             return Err(cancelled_by_client());
         }
-        let enqueued = link.enqueue_call(operation.name, parsed, true, handler, is_streaming)?;
+        let enqueued = match link.enqueue_call(operation.name, parsed, true, handler, is_streaming)
+        {
+            Ok(enqueued) => enqueued,
+            Err(error) => {
+                if let Some(grant) = pending_grant.take() {
+                    grant.revoke().await;
+                }
+                return Err(error);
+            }
+        };
         self.finish_forwarded(
             operation,
             key,
@@ -715,6 +741,8 @@ impl RemoteSessions {
             page_attempt,
             lent_page_id,
             reservation,
+            signal_rx,
+            pending_grant,
             context,
         )
         .await
@@ -722,9 +750,10 @@ impl RemoteSessions {
 
     async fn reserve_remote_lend(
         &self,
-        link: &BrowserHostLink,
+        link: &Arc<BrowserHostLink>,
         pid: &PageId,
-    ) -> Result<Option<AttachReservation>, CallError> {
+        context: &CallContext,
+    ) -> Result<Option<ReservedRemoteLend>, CallError> {
         let (lease, remote_pid) = {
             let state = self.lock_state();
             let Some(lease) = state.page_leases.get(pid).cloned() else {
@@ -736,27 +765,54 @@ impl RemoteSessions {
                 .map_or_else(|| pid.0.clone(), |(_, r)| r.0.clone());
             (lease, remote_pid)
         };
+        if let Err(ended) = lease.check() {
+            return Err(remote_attach_ended_error(&lease, ended, None));
+        }
         let sid = link
             .session_id
             .lock()
             .as_ref()
             .map_or_else(String::new, |s| s.0.clone());
-        let res = lease.reserve_session_for_attach(&sid).await?;
-        if let Some(ref res) = res {
-            let remaining_ms = match *res.signal.borrow() {
-                AttachLeaseSignal::Active { remaining } => {
-                    u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX)
-                }
-                AttachLeaseSignal::Ended(_) => 0,
-            };
-            link.send_attach_lease(&AttachLeaseNotice::Grant {
-                page_id: remote_pid,
-                work_item_id: res.work_item_id.clone(),
-                remaining_ms,
-            })
-            .await;
+        let Some(res) = lease.reserve_session_for_attach(&sid).await? else {
+            return Ok(None);
+        };
+        if context.is_cancelled() {
+            return Err(cancelled_by_client());
         }
-        Ok(res)
+        if let Err(ended) = lease.check() {
+            return Err(remote_attach_ended_error(
+                &lease,
+                ended,
+                Some(&res.work_item_id),
+            ));
+        }
+        let mut signal_rx = res.signal.clone();
+        let remaining_ms = match *signal_rx.borrow_and_update() {
+            AttachLeaseSignal::Active { remaining } => {
+                u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX)
+            }
+            AttachLeaseSignal::Ended(end_reason) => {
+                return Err(remote_attach_ended_from_signal(
+                    &lease,
+                    end_reason,
+                    &res.work_item_id,
+                ));
+            }
+        };
+        let grant_id = link.next_attach_grant_id();
+        let pending_grant = PendingAttachGrant::new(Arc::clone(link), remote_pid.clone(), grant_id);
+        link.send_attach_lease(&AttachLeaseNotice::Grant {
+            page_id: remote_pid,
+            work_item_id: res.work_item_id.clone(),
+            remaining_ms,
+            grant_id: Some(grant_id),
+        })
+        .await;
+        Ok(Some(ReservedRemoteLend {
+            reservation: res,
+            signal_rx,
+            pending_grant,
+        }))
     }
 
     pub(super) async fn connect_for_run(

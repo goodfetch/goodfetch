@@ -34,7 +34,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_engine::governor::Permit;
-use goodfetch_engine::lease::AttachReservation;
+use goodfetch_engine::lease::{AttachLeaseSignal, AttachReservation};
 use goodfetch_engine::local_addresses::Unavailable;
 use goodfetch_engine::runs::RunParts;
 use goodfetch_engine::secrets::Purpose;
@@ -58,6 +58,7 @@ use goodfetch_sync::AtomicUsize;
 use secrecy::ExposeSecret as _;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::errors::{Closed, closed};
@@ -119,13 +120,29 @@ impl RemoteSessions {
         page_attempt: Option<PageAttempt>,
         lent_page_id: Option<String>,
         attach_reservation: Option<AttachReservation>,
+        attach_signal_rx: Option<watch::Receiver<AttachLeaseSignal>>,
+        mut pending_grant: Option<remote_sessions::PendingAttachGrant>,
         context: CallContext,
     ) -> Result<Answered, CallError> {
-        let mut result = if is_streaming {
-            link.await_streaming(enqueued, &context, &self).await?
+        let call_result = if is_streaming {
+            link.await_streaming(enqueued, &context, &self).await
         } else {
             link.await_call(enqueued, context.child_cancellation(), true)
-                .await?
+                .await
+        };
+        let mut result = match call_result {
+            Ok(result) => {
+                if let Some(ref mut grant) = pending_grant {
+                    grant.disarm();
+                }
+                result
+            }
+            Err(error) => {
+                if let Some(grant) = pending_grant.take() {
+                    grant.revoke().await;
+                }
+                return Err(error);
+            }
         };
 
         let (newly_opened_page, lent_ids) = self.record_forwarded_result(
@@ -149,7 +166,9 @@ impl RemoteSessions {
                 && let Some(commit) = res.take_commit()
                 && let Err(error) = commit.await
             {
-                if let Some((_, ref remote_eid)) = lent_ids {
+                if let Some((ref local_eid, ref remote_eid)) = lent_ids {
+                    self.lock_state().lends.remove(local_eid);
+                    link.lends.lock().mark_closed(remote_eid.clone());
                     let close_params = json!({ "cdp_endpoint_id": remote_eid });
                     let _ = link
                         .call(
@@ -168,13 +187,26 @@ impl RemoteSessions {
             link.tracker.set_lifecycle(SessionState::Lent).await;
             if let Some((local_eid, remote_eid)) = lent_ids {
                 let pid = lent_page_id.unwrap_or_default();
-                link.register_remote_lend(local_eid, remote_eid, pid, attach_reservation)
-                    .await;
+                link.register_remote_lend(
+                    local_eid,
+                    remote_eid,
+                    pid,
+                    attach_reservation,
+                    attach_signal_rx,
+                )
+                .await;
             }
         } else if operation.name == CDP_ENDPOINT_CLOSE.name {
             link.tracker.set_lifecycle(SessionState::Open).await;
             if let RouteKey::Lend(ref eid) = key {
-                let removed = link.open_lends.lock().remove(&eid.0);
+                let removed = {
+                    let mut lends = link.lends.lock();
+                    let open = lends.open.remove(&eid.0);
+                    if let Some(ref open) = open {
+                        lends.mark_closed(open.remote_cdp_endpoint_id.clone());
+                    }
+                    open
+                };
                 if let Some(open) = removed {
                     open.stop_forwarder.cancel();
                     link.record_remote_attach_cut(

@@ -891,7 +891,7 @@ where
 
                         // Check handler lease before every command (ADR 0003).
                         if let Some(reason) = lease_guard.check_now() {
-                            let _ = send_attach_ended_error(
+                            break cut_ws_on_lease_end(
                                 &mut ws_tx,
                                 &id,
                                 session_id,
@@ -899,23 +899,18 @@ where
                                 lease_guard.work_item_id.as_deref(),
                             )
                             .await;
-                            let _ = send_ws_close(&mut ws_tx, reason).await;
-                            break AttachCutReason::from(reason);
                         }
                         if let Some(lease) = page.lease()
                             && let Err(ended) = lease.check()
                         {
-                            let reason = ended.as_attach_reason();
-                            let _ = send_attach_ended_error(
+                            break cut_ws_on_lease_end(
                                 &mut ws_tx,
                                 &id,
                                 session_id,
-                                reason,
+                                ended.as_attach_reason(),
                                 lease_guard.work_item_id.as_deref(),
                             )
                             .await;
-                            let _ = send_ws_close(&mut ws_tx, reason).await;
-                            break AttachCutReason::from(reason);
                         }
 
                         // Verify session_id belongs to this client's visible targets.
@@ -1007,21 +1002,34 @@ where
                                     on_target_detached: &on_target_detached,
                                     on_lent_target_closed: &on_lent_target_closed,
                                 };
-                                if handle_target_command(
-                                    driver,
-                                    page,
-                                    page_id,
-                                    &mut ws_tx,
-                                    &id,
-                                    session_id,
-                                    method,
-                                    params,
-                                    &mut state,
-                                )
-                                .await
-                                .is_err()
-                                {
-                                    break AttachCutReason::ClientDisconnected;
+                                let outcome = tokio::select! {
+                                    biased;
+                                    reason = lease_guard.ended() => Err(reason),
+                                    res = handle_target_command(
+                                        driver,
+                                        page,
+                                        page_id,
+                                        &mut ws_tx,
+                                        &id,
+                                        session_id,
+                                        method,
+                                        params,
+                                        &mut state,
+                                    ) => Ok(res),
+                                };
+                                match outcome {
+                                    Err(reason) => {
+                                        break cut_ws_on_lease_end(
+                                            &mut ws_tx,
+                                            &id,
+                                            session_id,
+                                            reason,
+                                            lease_guard.work_item_id.as_deref(),
+                                        )
+                                        .await;
+                                    }
+                                    Ok(Err(())) => break AttachCutReason::ClientDisconnected,
+                                    Ok(Ok(())) => {}
                                 }
                             }
                             CommandDecision::CheckHistory => {
@@ -1030,14 +1038,30 @@ where
                                 };
                                 let history_check = match session_id {
                                     Some(sid) => {
-                                        check_shared_host_history(
-                                            driver,
-                                            RawCdpTarget::Session(sid),
-                                            method,
-                                            &params,
-                                            &call,
-                                        )
-                                        .await
+                                        let outcome = tokio::select! {
+                                            biased;
+                                            reason = lease_guard.ended() => Err(reason),
+                                            res = check_shared_host_history(
+                                                driver,
+                                                RawCdpTarget::Session(sid),
+                                                method,
+                                                &params,
+                                                &call,
+                                            ) => Ok(res),
+                                        };
+                                        match outcome {
+                                            Err(reason) => {
+                                                break cut_ws_on_lease_end(
+                                                    &mut ws_tx,
+                                                    &id,
+                                                    session_id,
+                                                    reason,
+                                                    lease_guard.work_item_id.as_deref(),
+                                                )
+                                                .await;
+                                            }
+                                            Ok(res) => res,
+                                        }
                                     }
                                     None => Err(
                                         "browser-level command is not allowed on a Lent page endpoint",
@@ -2525,6 +2549,21 @@ fn spawn_session_forwarder(
     });
 }
 
+async fn cut_ws_on_lease_end<S>(
+    ws_tx: &mut S,
+    id: &Value,
+    session_id: Option<&str>,
+    reason: AttachEndReason,
+    work_item_id: Option<&str>,
+) -> AttachCutReason
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    let _ = send_attach_ended_error(ws_tx, id, session_id, reason, work_item_id).await;
+    let _ = send_ws_close(ws_tx, reason).await;
+    AttachCutReason::from(reason)
+}
+
 async fn forward_raw_while_leased<S>(
     driver: &PageDriver,
     ws_tx: &mut S,
@@ -2540,16 +2579,14 @@ where
     tokio::select! {
         biased;
         reason = lease_guard.ended() => {
-            let _ = send_attach_ended_error(
+            Err(cut_ws_on_lease_end(
                 ws_tx,
                 id,
                 session_id,
                 reason,
                 lease_guard.work_item_id.as_deref(),
             )
-            .await;
-            let _ = send_ws_close(ws_tx, reason).await;
-            Err(AttachCutReason::from(reason))
+            .await)
         }
         res = forward_raw(driver, ws_tx, id, session_id, method, params) => {
             res.map_err(|()| AttachCutReason::ClientDisconnected)

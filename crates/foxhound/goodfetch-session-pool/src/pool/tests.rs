@@ -200,6 +200,36 @@ fn lending_a_pinned_session_prevents_draws_without_retiring_it_even_after_resume
     assert_eq!(sessions.drain_notices().closable, Vec::<SessionId>::new());
 }
 
+#[test]
+fn already_lent_by_sole_holder_requires_lent_unreserved_sole_browser_hold() {
+    let file = run_file();
+    let key = PoolKey::Run;
+    let mut pool = pool(1);
+    let first = pool.drawn(&key, "loan.test", SendsFrom::Browser, &ONE, start());
+    assert!(
+        !pool.already_lent_by_sole_holder(&first.id),
+        "fresh unlent browser Session is not already lent"
+    );
+
+    assert!(pool.reserve_for_lend(&first.id));
+    assert!(
+        !pool.already_lent_by_sole_holder(&first.id),
+        "reserved Session must not be treated as already_lent_by_sole_holder"
+    );
+    pool.lend_changes(&first.id).unwrap().write(&file).unwrap();
+    pool.finish_reservation(&first.id, true);
+    assert!(
+        pool.already_lent_by_sole_holder(&first.id),
+        "once lent, unreserved, and still held by one active attempt, sole holder may lend sequentially"
+    );
+
+    pool.settle(&first, "loan.test", Effect::Neutral, &ONE, start());
+    assert!(
+        !pool.already_lent_by_sole_holder(&first.id),
+        "after sole holder settles, serving count drops to 0"
+    );
+}
+
 fn serving(id: &str, proxy_tier: ProxyTier, revalidate: bool) -> ServingSession {
     ServingSession {
         id: SessionId(id.to_owned()),

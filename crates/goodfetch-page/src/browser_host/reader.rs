@@ -355,13 +355,14 @@ impl LinkReader {
     }
 
     async fn handle_attach_cut_notification(&self, raw: &str) {
-        if let Ok(mut notice) = serde_json::from_str::<AttachCutNotice>(raw)
+        if let Ok(notice) = serde_json::from_str::<AttachCutNotice>(raw)
             && let Some(link) = self.link.upgrade()
         {
-            notice.cdp_endpoint_id = self
+            let remote_eid = notice.cdp_endpoint_id.clone();
+            let local_eid = self
                 .remote
-                .translate_remote_lend(self.link_id, &notice.cdp_endpoint_id);
-            link.handle_attach_cut(notice).await;
+                .try_translate_remote_lend(self.link_id, &remote_eid);
+            link.handle_attach_cut(remote_eid, local_eid, notice).await;
         }
     }
 

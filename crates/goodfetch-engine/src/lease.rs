@@ -93,7 +93,7 @@ pub struct AttachReservation {
 
 impl AttachReservation {
     /// Builds an [`AttachReservation`] holding `guard` until dropped.
-    pub fn new(
+    fn new(
         work_item_id: String,
         signal: watch::Receiver<AttachLeaseSignal>,
         guard: impl Send + Sync + 'static,
@@ -274,6 +274,21 @@ pub enum AttachLeaseNotice {
         work_item_id: String,
         /// Remaining lease duration in milliseconds.
         remaining_ms: u64,
+        /// Engine-assigned monotonic identifier pairing this grant with a
+        /// matching [`Self::RevokeGrant`] if `page.lend` fails or is cancelled
+        /// before the Browser host consumes it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant_id: Option<u64>,
+    },
+    /// Revokes an unconsumed pending grant for `page_id` after a remote
+    /// `page.lend` is cancelled or fails before `take_grant`.
+    RevokeGrant {
+        /// Target page ID.
+        page_id: String,
+        /// Optional grant identifier; when set, removes the pending grant only
+        /// if its `grant_id` matches so a newer grant is never clobbered.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant_id: Option<u64>,
     },
     /// Lease renewal for an active lending endpoint.
     Renew {
@@ -309,12 +324,18 @@ pub struct AttachCutNotice {
     pub reason: AttachCutReason,
 }
 
+struct PendingGrant {
+    work_item_id: String,
+    remaining: Duration,
+    grant_id: Option<u64>,
+}
+
 #[derive(Default)]
 struct AttachLeaseHostState {
     mirror: Option<mpsc::Sender<wire::Line>>,
     /// Pending initial lease grants keyed by `page_id`, consumed when
     /// `page.lend` starts on the Browser host.
-    pending_grants: BTreeMap<String, (String, Duration)>,
+    pending_grants: BTreeMap<String, PendingGrant>,
     /// Active lease-bound attaches on this Browser host keyed by
     /// `cdp_endpoint_id`.
     active: BTreeMap<String, watch::Sender<AttachLeaseSignal>>,
@@ -366,10 +387,25 @@ impl AttachLeaseHost {
                 page_id,
                 work_item_id,
                 remaining_ms,
+                grant_id,
             } => {
-                state
+                state.pending_grants.insert(
+                    page_id,
+                    PendingGrant {
+                        work_item_id,
+                        remaining: Duration::from_millis(remaining_ms),
+                        grant_id,
+                    },
+                );
+            }
+            AttachLeaseNotice::RevokeGrant { page_id, grant_id } => {
+                let matches = state
                     .pending_grants
-                    .insert(page_id, (work_item_id, Duration::from_millis(remaining_ms)));
+                    .get(&page_id)
+                    .is_some_and(|pending| grant_id.is_none() || pending.grant_id == grant_id);
+                if matches {
+                    state.pending_grants.remove(&page_id);
+                }
             }
             AttachLeaseNotice::Renew {
                 cdp_endpoint_id,
@@ -397,13 +433,15 @@ impl AttachLeaseHost {
     #[must_use]
     pub fn take_grant(&self, page_id: &str, cdp_endpoint_id: &str) -> Option<AttachReservation> {
         let mut state = self.state.lock();
-        let (work_item_id, remaining) = state.pending_grants.remove(page_id)?;
-        let (tx, rx) = watch::channel(AttachLeaseSignal::Active { remaining });
+        let pending = state.pending_grants.remove(page_id)?;
+        let (tx, rx) = watch::channel(AttachLeaseSignal::Active {
+            remaining: pending.remaining,
+        });
         state.active.insert(cdp_endpoint_id.to_owned(), tx);
         let cleanup = self.clone();
         let endpoint = cdp_endpoint_id.to_owned();
         Some(AttachReservation::new(
-            work_item_id,
+            pending.work_item_id,
             rx,
             HostAttachCleanup {
                 host: cleanup,
@@ -469,6 +507,7 @@ mod tests {
                         page_id: "p-1".to_owned(),
                         work_item_id: "req-42".to_owned(),
                         remaining_ms: 5000,
+                        grant_id: Some(1),
                     })
                     .unwrap(),
                 );
@@ -537,6 +576,7 @@ mod tests {
                 page_id: "p-drop".to_owned(),
                 work_item_id: "req-99".to_owned(),
                 remaining_ms: 1000,
+                grant_id: None,
             })
             .unwrap(),
         );
@@ -550,5 +590,39 @@ mod tests {
         }));
         assert!(interrupted.is_err());
         assert!(told.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn attach_lease_host_revoke_grant_clears_matching_pending_grant_only() {
+        let host = AttachLeaseHost::default();
+        host.receive_notice(
+            &serde_json::to_string(&AttachLeaseNotice::Grant {
+                page_id: "p-1".to_owned(),
+                work_item_id: "req-1".to_owned(),
+                remaining_ms: 3000,
+                grant_id: Some(10),
+            })
+            .unwrap(),
+        );
+        // Mismatched grant_id must not clear a newer pending grant.
+        host.receive_notice(
+            &serde_json::to_string(&AttachLeaseNotice::RevokeGrant {
+                page_id: "p-1".to_owned(),
+                grant_id: Some(9),
+            })
+            .unwrap(),
+        );
+        assert!(host.state.lock().pending_grants.contains_key("p-1"));
+
+        // Matching grant_id clears the pending grant so a later `page.lend` does
+        // not inherit a cancelled/failed attempt's lease grant.
+        host.receive_notice(
+            &serde_json::to_string(&AttachLeaseNotice::RevokeGrant {
+                page_id: "p-1".to_owned(),
+                grant_id: Some(10),
+            })
+            .unwrap(),
+        );
+        assert!(host.take_grant("p-1", "p-1.lend-1").is_none());
     }
 }

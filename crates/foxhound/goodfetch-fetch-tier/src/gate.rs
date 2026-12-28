@@ -118,6 +118,7 @@ use goodfetch_protocol::foxhound::settings::{
     SITE_PREFERENCES_RESPECT_ROBOTS_TXT,
 };
 use goodfetch_protocol::governor::WorkKind;
+use goodfetch_protocol::page::lend::{ATTACH_ENDED, AttachEndedDetails};
 use goodfetch_protocol::page::{PageAttempt, SessionId};
 use goodfetch_protocol::settings::page_check::PageCheck;
 use serde_json::json;
@@ -1068,6 +1069,10 @@ impl LeaseCheck for Lease {
         self.0.lease.effect_attempt()
     }
 
+    fn attach_ended(&self, ended: LeaseEnded) -> Option<CallError> {
+        self.0.lease.attach_ended(ended)
+    }
+
     fn reserve_session_for_attach(
         &self,
         session_id: &str,
@@ -1099,6 +1104,20 @@ impl EndedLease {
             lease_epoch: attempt.lease_epoch,
         }
     }
+
+    fn attach_ended_error(&self, ended: LeaseEnded) -> CallError {
+        CallError::new(
+            &ATTACH_ENDED,
+            format!(
+                "the raw CDP attach on `{}` (epoch {}) cannot proceed because its lease ended ({ended})",
+                self.crawl_request_id, self.lease_epoch
+            ),
+            &AttachEndedDetails {
+                reason: ended.as_attach_reason(),
+                work_item_id: Some(self.crawl_request_id.clone()),
+            },
+        )
+    }
 }
 
 impl LeaseCheck for EndedLease {
@@ -1123,6 +1142,25 @@ impl LeaseCheck for EndedLease {
                 "reason": reason,
             }),
         )
+    }
+
+    fn attach_ended(&self, ended: LeaseEnded) -> Option<CallError> {
+        Some(self.attach_ended_error(ended))
+    }
+
+    fn reserve_session_for_attach(
+        &self,
+        _session_id: &str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<
+                    Output = Result<Option<goodfetch_engine::lease::AttachReservation>, CallError>,
+                > + Send
+                + '_,
+        >,
+    > {
+        let error = self.attach_ended_error(LeaseEnded::Released);
+        Box::pin(std::future::ready(Err(error)))
     }
 }
 
@@ -1978,8 +2016,8 @@ mod tests {
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines};
 
     use super::{
-        BrowserChain, BrowserStop, ChainHop, FetchAdmission, HandOver, HopAnswer, HopChecks, Lease,
-        ReservedSend, RunHandOver,
+        BrowserChain, BrowserStop, ChainHop, EndedLease, FetchAdmission, HandOver, HopAnswer,
+        HopChecks, Lease, ReservedSend, RunHandOver,
     };
     use crate::chain::Following;
     use crate::content_types::ContentTypes;
@@ -2031,6 +2069,17 @@ mod tests {
             self.pause_calls.fetch_add(1, Ordering::SeqCst);
             self.pause_active.store(true, Ordering::SeqCst);
             PermitWait::holding(PauseHold(Arc::clone(&self.pause_active)))
+        }
+
+        fn attach_ended(&self, ended: LeaseEnded) -> Option<CallError> {
+            Some(CallError::new(
+                &goodfetch_protocol::page::lend::ATTACH_ENDED,
+                format!("inner attach ended: {ended}"),
+                &goodfetch_protocol::page::lend::AttachEndedDetails {
+                    reason: ended.as_attach_reason(),
+                    work_item_id: Some("req-inner".to_owned()),
+                },
+            ))
         }
     }
 
@@ -2185,6 +2234,16 @@ mod tests {
                         !active.load(Ordering::SeqCst),
                         "dropping wrapped PermitWait must release inner pause hold"
                     );
+                    let lost = wrapped
+                        .attach_ended(LeaseEnded::Lost)
+                        .expect("gate::Lease::attach_ended must delegate to inner LeaseCheck");
+                    assert_eq!(
+                        lost.code(),
+                        goodfetch_protocol::page::lend::ATTACH_ENDED.name
+                    );
+                    let lost_details = lost.details().expect("attach_ended details");
+                    assert_eq!(lost_details["reason"], json!("lease_lost"));
+                    assert_eq!(lost_details["work_item_id"], json!("req-inner"));
                     Ok::<Value, CallError>(json!({ "ok": true }))
                 }
             },
@@ -2269,5 +2328,42 @@ mod tests {
 
         assert_eq!(pause_calls.load(Ordering::SeqCst), 1);
         assert!(!pause_active.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn ended_lease_reports_attach_ended_and_refuses_attach_reservation() {
+        let ended = EndedLease::new(&goodfetch_protocol::page::PageAttempt {
+            crawl_request_id: "req-ended".to_owned(),
+            lease_epoch: 4,
+        });
+        let lost = ended
+            .attach_ended(LeaseEnded::Lost)
+            .expect("EndedLease::attach_ended must return attach_ended");
+        assert_eq!(
+            lost.code(),
+            goodfetch_protocol::page::lend::ATTACH_ENDED.name
+        );
+        let lost_details = lost.details().expect("attach_ended details");
+        assert_eq!(lost_details["reason"], json!("lease_lost"));
+        assert_eq!(lost_details["work_item_id"], json!("req-ended"));
+
+        let released = ended
+            .attach_ended(LeaseEnded::Released)
+            .expect("EndedLease::attach_ended must return attach_ended");
+        assert_eq!(
+            released.details().expect("attach_ended details")["reason"],
+            json!("lease_released")
+        );
+
+        let reserved = goodfetch_test_support::runtime()
+            .block_on(ended.reserve_session_for_attach("sess-1"))
+            .expect_err("EndedLease::reserve_session_for_attach must fail with attach_ended");
+        assert_eq!(
+            reserved.code(),
+            goodfetch_protocol::page::lend::ATTACH_ENDED.name
+        );
+        let reserved_details = reserved.details().expect("attach_ended details");
+        assert_eq!(reserved_details["reason"], json!("lease_released"));
+        assert_eq!(reserved_details["work_item_id"], json!("req-ended"));
     }
 }

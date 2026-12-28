@@ -2,16 +2,23 @@
 
 use std::sync::Arc;
 
+use goodfetch_engine::CallError;
 use goodfetch_engine::governor::Permit;
+use goodfetch_engine::lease::{
+    AttachLeaseNotice, AttachLeaseSignal, AttachReservation, LeaseCheck, LeaseEnded,
+};
 use goodfetch_protocol::catalog::Operation;
 use goodfetch_protocol::page::PageId;
 use goodfetch_protocol::page::cdp_session::{CDP_SESSION_CLOSE, PAGE_NEW_CDP_SESSION};
 use goodfetch_protocol::page::dialog::{DIALOG_ACCEPT, DIALOG_DISMISS};
-use goodfetch_protocol::page::lend::{CDP_ENDPOINT_CLOSE, PAGE_LEND};
+use goodfetch_protocol::page::lend::{
+    ATTACH_ENDED, AttachEndReason, AttachEndedDetails, CDP_ENDPOINT_CLOSE, PAGE_LEND,
+};
 use goodfetch_protocol::page::route::{ROUTE_ABORT, ROUTE_CONTINUE, ROUTE_FALLBACK, ROUTE_FULFILL};
 use goodfetch_protocol::page::session::SESSION_NEW_PAGE;
 use goodfetch_protocol::page::session_pages::{PAGE_CLOSE, SESSION_PAGES};
 use serde_json::Value;
+use tokio::sync::watch;
 
 use super::{RemoteSessions, RemoteState};
 use crate::browser_host::BrowserHostLink;
@@ -123,4 +130,116 @@ fn intern_lent_result(
     let local_eid = state.intern_lend(link, &remote_eid);
     id.clone_from(&local_eid);
     Some((local_eid, remote_eid))
+}
+
+/// Reserved remote raw CDP attach state handed from `reserve_remote_lend` to
+/// `finish_forwarded` (ADR 0003).
+pub(in crate::browser_host) struct ReservedRemoteLend {
+    pub(in crate::browser_host) reservation: AttachReservation,
+    pub(in crate::browser_host) signal_rx: watch::Receiver<AttachLeaseSignal>,
+    pub(in crate::browser_host) pending_grant: PendingAttachGrant,
+}
+
+/// Ensures an unconsumed `$/attach_lease` `Grant` sent before a remote
+/// `page.lend` is revoked on cancellation, drop, or RPC failure before
+/// `take_grant` runs on the Browser host.
+pub(in crate::browser_host) struct PendingAttachGrant {
+    link: Arc<BrowserHostLink>,
+    remote_pid: String,
+    grant_id: u64,
+    active: bool,
+}
+
+impl PendingAttachGrant {
+    pub(in crate::browser_host) fn new(
+        link: Arc<BrowserHostLink>,
+        remote_pid: String,
+        grant_id: u64,
+    ) -> Self {
+        Self {
+            link,
+            remote_pid,
+            grant_id,
+            active: true,
+        }
+    }
+
+    pub(in crate::browser_host) fn disarm(&mut self) {
+        self.active = false;
+    }
+
+    pub(in crate::browser_host) async fn revoke(mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        self.link
+            .send_attach_lease(&AttachLeaseNotice::RevokeGrant {
+                page_id: self.remote_pid.clone(),
+                grant_id: Some(self.grant_id),
+            })
+            .await;
+    }
+}
+
+impl Drop for PendingAttachGrant {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            self.link
+                .try_send_attach_lease(&AttachLeaseNotice::RevokeGrant {
+                    page_id: self.remote_pid.clone(),
+                    grant_id: Some(self.grant_id),
+                });
+        }
+    }
+}
+
+pub(super) fn remote_attach_ended_error(
+    lease: &Arc<dyn LeaseCheck>,
+    ended: LeaseEnded,
+    work_item_id: Option<&str>,
+) -> CallError {
+    if let Some(error) = lease.attach_ended(ended) {
+        return error;
+    }
+    let reason = ended.as_attach_reason();
+    CallError::new(
+        &ATTACH_ENDED,
+        format!(
+            "the raw CDP attach cannot start because its lease ended ({})",
+            reason.as_str()
+        ),
+        &AttachEndedDetails {
+            reason,
+            work_item_id: work_item_id.filter(|id| !id.is_empty()).map(str::to_owned),
+        },
+    )
+}
+
+pub(super) fn remote_attach_ended_from_signal(
+    lease: &Arc<dyn LeaseCheck>,
+    end_reason: AttachEndReason,
+    work_item_id: &str,
+) -> CallError {
+    let ended = match end_reason {
+        AttachEndReason::LeaseLost => LeaseEnded::Lost,
+        AttachEndReason::LeaseReleased | AttachEndReason::Unconfirmed => LeaseEnded::Released,
+    };
+    if end_reason != AttachEndReason::Unconfirmed
+        && let Some(error) = lease.attach_ended(ended)
+    {
+        return error;
+    }
+    CallError::new(
+        &ATTACH_ENDED,
+        format!(
+            "the raw CDP attach cannot start because its lease ended ({})",
+            end_reason.as_str()
+        ),
+        &AttachEndedDetails {
+            reason: end_reason,
+            work_item_id: (!work_item_id.is_empty()).then(|| work_item_id.to_owned()),
+        },
+    )
 }

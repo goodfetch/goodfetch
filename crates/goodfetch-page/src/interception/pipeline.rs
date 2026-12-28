@@ -12,11 +12,9 @@
 //! judgement, the routes, the answers and the pending navigations are in
 //! their own modules.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::BTreeMap;
 use std::pin::Pin;
-use std::sync::{Arc, Weak};
-
-use crate::sync::Mutex;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use data_encoding::BASE64;
@@ -71,15 +69,21 @@ use crate::cdp::{
 use crate::errors::{Closed, closed, gate_failure, gate_refused};
 use crate::page_events::{Refusals, StagedBody};
 use crate::page_value::{
-    DocumentResponse, Navigation, NavigationGate, NavigationKind, Permit, ReadDocument, Reader,
-    Reading, RedirectAction, RedirectResponse, Refusal, SiteResponse,
+    DocumentResponse, Navigation, NavigationGate, NavigationKind, ReadDocument, Reader, Reading,
+    RedirectAction, RedirectResponse, Refusal, SiteResponse,
 };
 use crate::paused_body;
 use crate::proxy::{self, PROXY_STATUS, ProxyPermit};
 
 mod cached;
+mod in_flight;
 #[cfg(test)]
 mod tests;
+
+use self::in_flight::{
+    AuthScope, FetchEndTaken, Fetching, InFlightRequest, InFlightState, LoadingFailedOutcome,
+    ResponseTaken,
+};
 
 /// Whose requests a pipeline holds.
 pub(crate) enum Sender {
@@ -140,44 +144,10 @@ pub(super) struct PageContext {
     /// The refusals the page's requests then carry.
     refusals: Refusals,
     run: RunPowers,
-    /// The requests a `fetch` sent on, waiting for their response to be
-    /// paused, by the interception's ID, each with its network ID: a
-    /// request that fails first, or a target that goes, drops its waiter.
-    responses: Mutex<BTreeMap<PausedId, Fetching>>,
-    /// The requests sent on with their response paused for the Response
-    /// cache, by the interception's ID: a request that fails first, or a
-    /// target that goes, drops it.
-    storing: Mutex<BTreeMap<PausedId, cached::Storing>>,
-    /// Recorded response sequence numbers keyed by network ID so a late
-    /// `LoadingFailed` after a disconnect marks the recorded response cut.
-    recorded_responses: Mutex<BTreeMap<String, u64>>,
-    /// A service worker's requests that carry a page's navigation, sent on
-    /// with their response paused for the gate to judge, by the
-    /// interception's ID: the page each carries a navigation of.
-    carried: Mutex<BTreeMap<PausedId, Weak<PageState>>>,
-    /// Service-worker-carried navigations currently following a 3xx redirect,
-    /// keyed by CDP `NetworkId` and prior `PausedId`, so every redirect hop
-    /// re-runs gate and mandatory proxy Permit admission (bounded to
-    /// [`CARRIED_REDIRECT_LIMIT`]).
-    carried_redirects: Mutex<BTreeMap<String, Weak<PageState>>>,
-    /// The URL of the main frame's document last sent on: the source the
-    /// Filter lists judge a request without a `Referer` by.
-    document: Mutex<Arc<str>>,
-    /// The requests the Session's proxy credentials were given for.
-    authenticated: Mutex<Authenticated>,
-    /// Secret headers added by a route override, keyed by CDP `NetworkId`, so
-    /// a redirect hop to another domain drops any header whose bound domains
-    /// do not include that hop's host (ADR 0092, ticket #733).
-    secret_headers: Mutex<BTreeMap<NetworkId, SecretHeaderDomains>>,
-    /// The permit the page's navigation gate gave the main frame's
-    /// navigation for its latest hop, and that navigation's network ID,
-    /// held until the next hop, the navigation's failure or the page's
-    /// `load` event.
-    permit: Mutex<Option<(Option<NetworkId>, Permit)>>,
-    /// The Permit the Session's proxy's limits gave the main frame's
-    /// navigation for its latest hop, a program's own included, and that
-    /// navigation's network ID, held as `permit` is (ADRs 0053 and 0088).
-    proxy_permit: Mutex<Option<(Option<NetworkId>, ProxyPermit)>>,
+    /// Unified synchronous in-flight state for this pipeline (per-paused
+    /// requests, per-network tracking, active hop permits/document, and
+    /// bounded authentication history; ADR 0146, ADR 0148).
+    in_flight: InFlightState,
     /// On a Borrowed browser, or a launched one with no relay, its lookups,
     /// through which the engine resolves each request's host itself, the
     /// Run's `network.resolve` mapping first, and judges its answers, since
@@ -192,185 +162,12 @@ pub(super) struct PageContext {
     /// Async hook invoked after runtime `source_domains` approval mutates
     /// `bounds` so `page_sessions.source` is re-sealed (#4784).
     on_source_changed: Option<super::OnSourceChanged>,
-    /// Monotonic send instants of gated navigation requests in flight, keyed
-    /// by interception ID, so [`Self::responded`] measures send-to-response
-    /// latency for `NavigationGate::answered` (#1621). Bounded to 64 entries.
-    sent_at: Mutex<BTreeMap<PausedId, (Option<NetworkId>, tokio::time::Instant)>>,
-    /// Request-stage [`NavigationGuard`] snapshots for in-flight main-frame
-    /// document requests, keyed by [`NetworkId`] (falling back to [`PausedId`])
-    /// and preserved across redirects of the same [`NetworkId`] (#4914).
-    navigation_guards: Mutex<NavigationGuards>,
     /// The Run trace's request log, where a refusal no page's event
     /// reports is recorded.
     log: Arc<RequestLog>,
     /// The Run's response-size limits, read once on page open instead of per
     /// fetched or staged response (C5-7, #1895).
     response_limits: Limits,
-    /// Bounded map of in-flight requests tracked only while CDP `Fetch` is off
-    /// on a clean relayed page so `Network.responseReceivedExtraInfo` 3xx
-    /// redirects to disallowed schemes can be checked against `hops::redirect`
-    /// (ADRs 0017 and 0120, #1895).
-    in_flight_requests: Mutex<BTreeMap<String, InFlightRequest>>,
-}
-
-/// Request metadata held while a non-`Fetch` clean relayed page's request is
-/// in flight so 3xx `Location` redirects to non-HTTP schemes are refused.
-struct InFlightRequest {
-    url: String,
-    method: String,
-    main_document: bool,
-}
-
-/// Maximum number of non-`Fetch` in-flight requests tracked per page.
-const IN_FLIGHT_LIMIT: usize = 512;
-
-/// Maximum number of carried Service Worker redirect trackers retained on one
-/// worker pipeline (STYLE.md: every buffer is bounded).
-const CARRIED_REDIRECT_LIMIT: usize = 64;
-
-/// Maximum number of in-flight main-frame navigation guards retained per page
-/// (STYLE.md: every buffer is bounded).
-const NAVIGATION_GUARD_LIMIT: usize = 64;
-
-/// Key for per-navigation [`NavigationGuard`] entries captured at Request
-/// stage: prefers [`NetworkId`] so redirect hops preserve the originating
-/// navigation's guard, falling back to [`PausedId`] when absent (#4914).
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum NavigationGuardKey {
-    Network(NetworkId),
-    Paused(PausedId),
-}
-
-/// Bounded map of Request-stage [`NavigationGuard`] snapshots for in-flight
-/// main-frame document requests (#4914).
-#[derive(Default)]
-struct NavigationGuards {
-    seq: u64,
-    entries: BTreeMap<NavigationGuardKey, (u64, NavigationGuard)>,
-}
-
-impl NavigationGuards {
-    fn key_of(paused: &PausedRequest) -> NavigationGuardKey {
-        match paused.network_id() {
-            Some(net_id) => NavigationGuardKey::Network(net_id.clone()),
-            None => NavigationGuardKey::Paused(paused.id().clone()),
-        }
-    }
-
-    fn record(&mut self, paused: &PausedRequest, make: impl FnOnce() -> NavigationGuard) {
-        let key = Self::key_of(paused);
-        if self.entries.contains_key(&key) {
-            return;
-        }
-        if paused.network_id().is_none()
-            && let Some(prev) = paused.redirected_from()
-            && let Some(carried) = self
-                .entries
-                .remove(&NavigationGuardKey::Paused(PausedId::new(prev.to_owned())))
-        {
-            self.entries.insert(key, carried);
-            return;
-        }
-        self.evict_if_full();
-        self.seq = self.seq.wrapping_add(1);
-        self.entries.insert(key, (self.seq, make()));
-    }
-
-    fn restore(&mut self, paused: &PausedRequest, nav: NavigationGuard) {
-        let key = Self::key_of(paused);
-        if !self.entries.contains_key(&key) {
-            self.evict_if_full();
-        }
-        self.seq = self.seq.wrapping_add(1);
-        self.entries.insert(key, (self.seq, nav));
-    }
-
-    fn take(&mut self, paused: &PausedRequest) -> Option<NavigationGuard> {
-        let primary = Self::key_of(paused);
-        self.entries
-            .remove(&primary)
-            .or_else(|| {
-                paused.network_id().and_then(|_| {
-                    self.entries
-                        .remove(&NavigationGuardKey::Paused(paused.id().clone()))
-                })
-            })
-            .map(|(_, nav)| nav)
-    }
-
-    fn remove_network(&mut self, network_id: &str) {
-        self.entries.retain(|key, _| match key {
-            NavigationGuardKey::Network(id) => id.as_str() != network_id,
-            NavigationGuardKey::Paused(_) => true,
-        });
-    }
-
-    fn clear(&mut self) {
-        self.entries.clear();
-    }
-
-    fn evict_if_full(&mut self) {
-        if self.entries.len() >= NAVIGATION_GUARD_LIMIT
-            && let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (seq, _))| *seq)
-                .map(|(key, _)| key.clone())
-        {
-            self.entries.remove(&oldest);
-        }
-    }
-}
-
-/// `(header_name, bound_domains)` pairs tracked per `NetworkId` for redirect
-/// stripping (ADR 0092, ticket #733).
-type SecretHeaderDomains = Vec<(String, Vec<String>)>;
-
-/// A request a `fetch` sent on: its network ID, and where its paused
-/// response goes.
-struct Fetching {
-    network_id: Option<NetworkId>,
-    response: oneshot::Sender<PausedRequest>,
-}
-
-/// Which side issued an HTTP authentication challenge for a paused request:
-/// the Session's proxy/egress relay (`407`) and the origin site (`401`) share
-/// the same CDP `requestId` on one navigation, so each is answered once
-/// independently (ADRs 0053 and 0092).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum AuthScope {
-    Proxy,
-    Server,
-}
-
-/// The latest requests credentials were given for, keyed by `(request, scope)`,
-/// so a second 407 or second 401 for the same request is a refusal while a
-/// relay 407 never suppresses a site's 401 (STYLE.md: every buffer is bounded).
-#[derive(Default)]
-struct Authenticated {
-    requests: BTreeSet<(PausedId, AuthScope)>,
-    order: VecDeque<(PausedId, AuthScope)>,
-}
-
-/// The most `(request, scope)` entries [`Authenticated`] keeps.
-const AUTHENTICATED_LIMIT: usize = 1024;
-
-impl Authenticated {
-    /// Records `(request, scope)`; whether it was recorded already.
-    fn seen(&mut self, request: &PausedId, scope: AuthScope) -> bool {
-        let key = (request.clone(), scope);
-        if self.requests.contains(&key) {
-            return true;
-        }
-        if self.order.len() == AUTHENTICATED_LIMIT
-            && let Some(oldest) = self.order.pop_front()
-        {
-            self.requests.remove(&oldest);
-        }
-        self.requests.insert(key.clone());
-        self.order.push_back(key);
-        false
-    }
 }
 
 impl PageContext {
@@ -399,25 +196,13 @@ impl PageContext {
             policy,
             blocking,
             refusals,
-            responses: Mutex::owned(BTreeMap::new(), owner.clone()),
-            storing: Mutex::owned(BTreeMap::new(), owner.clone()),
-            recorded_responses: Mutex::owned(BTreeMap::new(), owner.clone()),
-            carried: Mutex::owned(BTreeMap::new(), owner.clone()),
-            carried_redirects: Mutex::owned(BTreeMap::new(), owner.clone()),
-            document: Mutex::owned(Arc::from(""), owner.clone()),
-            authenticated: Mutex::owned(Authenticated::default(), owner.clone()),
-            secret_headers: Mutex::owned(BTreeMap::new(), owner.clone()),
-            permit: Mutex::owned(None, owner.clone()),
-            proxy_permit: Mutex::owned(None, owner.clone()),
+            in_flight: InFlightState::owned(owner),
             lookups: None,
             source_domains: None,
             approvals: None,
             on_source_changed: None,
-            sent_at: Mutex::owned(BTreeMap::new(), owner.clone()),
-            navigation_guards: Mutex::owned(NavigationGuards::default(), owner.clone()),
             log: Arc::new(RequestLog::new(&run.lists.trace)),
             response_limits,
-            in_flight_requests: Mutex::owned(BTreeMap::new(), owner),
             run,
         }
     }
@@ -426,11 +211,8 @@ impl PageContext {
     /// named `url` when it attached it: the source the Filter lists judge
     /// its requests without a `Referer` by.
     pub(super) fn with_document(self, url: &str) -> Self {
-        let owner = self.run.identity().owner().state_owner();
-        Self {
-            document: Mutex::owned(Arc::from(url), owner),
-            ..self
-        }
+        self.in_flight.set_document(url);
+        self
     }
 
     /// The same, on a browser no relay is under, whose requests' hosts the
@@ -546,7 +328,7 @@ impl PageContext {
             self.record_navigation_guard(&paused);
         }
         self.received(&paused);
-        if at_response && let Some(waiting) = lock(&self.responses).remove(paused.id()) {
+        if at_response && let Some(waiting) = self.in_flight.take_fetching(paused.id()) {
             let _ = waiting.response.send(paused);
             return;
         }
@@ -800,7 +582,7 @@ impl PageContext {
         };
         let id = required.paused_id();
         let challenged = authentication::answer(&self.driver, &required, || {
-            lock(&self.authenticated).seen(&id, scope)
+            self.in_flight.seen_auth(&id, scope)
         })
         .await;
         let cancel_navigation = navigation
@@ -853,7 +635,7 @@ impl PageContext {
         let state = if self.main_document(paused) {
             Some(Arc::clone(&self.state))
         } else {
-            lock(&self.carried).get(paused.id()).and_then(Weak::upgrade)
+            self.in_flight.carried_page(paused.id())
         };
         if let Some(state) = state
             && let Some(on_document) = &state.on_document
@@ -898,7 +680,7 @@ impl PageContext {
     /// service-worker-carried navigation's hop gives back.
     fn response_waits(&self, paused: &PausedRequest) -> bool {
         let document = self.main_document(paused);
-        let carried = lock(&self.carried).contains_key(paused.id());
+        let carried = self.in_flight.has_carried(paused.id());
         if (document || carried) && self.driver.proxy().is_some() {
             return true;
         }
@@ -1086,7 +868,7 @@ impl PageContext {
             (Answer::Fulfill(fulfillment), _) => {
                 if held.navigation {
                     self.drop_navigation_guard(&held.paused);
-                    *lock(&self.document) = Arc::from(held.url());
+                    self.in_flight.set_document(held.url());
                 }
                 self.arm_fulfilled_carried_redirect(held, stage, &fulfillment);
                 self.note_routed_document_date(
@@ -1144,19 +926,19 @@ impl PageContext {
         }
         let (response, responded) = oneshot::channel();
         let network_id = held.paused.network_id().cloned();
-        lock(&self.responses).insert(
+        drop(self.in_flight.insert_fetching(
             id.clone(),
             Fetching {
                 network_id,
                 response,
             },
-        );
+        ));
         if self.state.closed.is_cancelled() {
-            lock(&self.responses).remove(&id);
+            drop(self.in_flight.take_fetching(&id));
             return (Err(gone(held.url())), Some(Routed::Ended));
         }
         if let Err(refused) = self.send_on(held, true).await {
-            lock(&self.responses).remove(&id);
+            drop(self.in_flight.take_fetching(&id));
             return (Err(refused), Some(Routed::Ended));
         }
         // Its response pauses, or its waiter goes with the request,
@@ -1167,25 +949,23 @@ impl PageContext {
             () = self.run.identity().owner().cancelled() => None,
             paused = responded => paused.ok(),
         };
-        lock(&self.responses).remove(&id);
+        let FetchEndTaken {
+            carried,
+            sent_at,
+            fetching,
+        } = self.in_flight.take_on_fetch_end(&id);
+        drop(fetching);
         if let Some(paused) = paused {
             if !paused.responded() {
                 // The browser aborted or failed the request before any
                 // HTTP response arrived (e.g. page closed mid-fetch).
                 self.continue_response(paused.id()).await;
-                lock(&self.sent_at).remove(&id);
-                if let Some(carried) = lock(&self.carried)
-                    .remove(&id)
-                    .and_then(|page| page.upgrade())
-                {
+                if let Some(carried) = carried {
                     carried.navigation.release_hop();
                 }
                 return (Err(gone(held.url())), Some(Routed::Ended));
             }
-            let carried = lock(&self.carried)
-                .remove(paused.id())
-                .and_then(|page| page.upgrade());
-            self.record_answered(&paused, held.navigation, carried.as_deref())
+            self.record_answered_with(&paused, held.navigation, carried.as_deref(), sent_at)
                 .await;
             // The gate judges a main-frame document before the
             // route gets it.
@@ -1226,11 +1006,7 @@ impl PageContext {
             *stage = Stage::Fetched { taken, carried };
             (reply, None)
         } else {
-            lock(&self.sent_at).remove(&id);
-            if let Some(carried) = lock(&self.carried)
-                .remove(&id)
-                .and_then(|page| page.upgrade())
-            {
+            if let Some(carried) = carried {
                 carried.navigation.release_hop();
             }
             (Err(gone(held.url())), Some(Routed::Ended))
@@ -1478,7 +1254,7 @@ impl PageContext {
         } else if let Some(referer) = held.paused.headers().get("referer") {
             referer
         } else {
-            document.insert(Arc::clone(&*lock(&self.document)))
+            document.insert(self.in_flight.document())
         }
     }
 
@@ -1500,7 +1276,7 @@ impl PageContext {
             || !is_default_favicon(
                 held.url(),
                 held.paused.kind(false),
-                &Arc::clone(&*lock(&self.document)),
+                &self.in_flight.document(),
             )
         {
             return None;
@@ -1790,7 +1566,7 @@ impl PageContext {
         // First, if an earlier hop of this network request received secret
         // headers, drop any whose bound domains do not include this hop's host.
         if let Some(net_id) = held.paused.network_id() {
-            let carried = lock(&self.secret_headers).get(net_id).cloned();
+            let carried = self.in_flight.secret_headers(net_id.as_str());
             if let Some(carried) = carried {
                 let host = crate::placeholders::host_of(held.url());
                 let drop_names: Vec<&str> = carried
@@ -1846,11 +1622,8 @@ impl PageContext {
             .fill(held.url(), false, held.paused.headers(), command)
             .await?;
         if let Some(net_id) = held.paused.network_id() {
-            let mut map = lock(&self.secret_headers);
-            if map.len() >= 64 {
-                map.pop_first();
-            }
-            map.insert(net_id.clone(), placeholders.header_domains());
+            self.in_flight
+                .record_secret_headers(net_id.as_str(), placeholders.header_domains());
         }
         Ok(())
     }
@@ -1933,7 +1706,7 @@ impl PageContext {
                     }),
                     Err(error) => {
                         // Release any site gate Permit just acquired: this hop is withheld unsent.
-                        drop(lock(&self.permit).take());
+                        drop(self.in_flight.take_permit());
                         Err(AdmitError::Proxy(error, None))
                     }
                 },
@@ -1959,7 +1732,8 @@ impl PageContext {
             }
             // The document it brings back is judged when it arrives.
             Ok(GateAdmitted::Carried(carried)) => {
-                lock(&self.carried).insert(held.paused.id().clone(), Arc::downgrade(&carried));
+                self.in_flight
+                    .insert_carried(held.paused.id().clone(), Arc::downgrade(&carried));
                 command.intercept_response = true;
                 Ok(GateAdmitted::Carried(carried))
             }
@@ -2008,18 +1782,10 @@ impl PageContext {
     /// when sending the hop is aborted before CDP accepts `Fetch.continueRequest`.
     fn release_hop_permits(&self, held: &Held, gated: &GateAdmitted) {
         if held.navigation {
-            let network_id = held.paused.network_id();
-            let mut permit = lock(&self.permit);
-            if permit
-                .as_ref()
-                .is_some_and(|(id, _)| network_id.is_none_or(|net| id.as_ref() == Some(net)))
-            {
-                drop(permit.take());
-            }
-            drop(permit);
-            drop(self.proxy_hop(network_id.map(NetworkId::as_str)));
+            let network_id = held.paused.network_id().map(NetworkId::as_str);
+            drop(self.in_flight.release_navigation_permits(network_id));
         } else if let GateAdmitted::Carried(carried) = gated {
-            lock(&self.carried).remove(held.paused.id());
+            drop(self.in_flight.remove_carried(held.paused.id()));
             carried.navigation.ended();
         }
     }
@@ -2055,35 +1821,19 @@ impl PageContext {
     /// Records the monotonic send instant of a gated navigation request,
     /// bounded to 64 in-flight entries (STYLE.md: every buffer is bounded).
     fn record_sent_at(&self, id: &PausedId, network_id: Option<NetworkId>) {
-        let mut sent = lock(&self.sent_at);
-        let existing_net = sent.get(id).and_then(|(net, _)| net.clone());
-        if !sent.contains_key(id)
-            && sent.len() >= 64
-            && let Some(oldest) = sent
-                .iter()
-                .min_by_key(|(_, (_, at))| *at)
-                .map(|(key, _)| key.clone())
-        {
-            sent.remove(&oldest);
-        }
-        sent.insert(
-            id.clone(),
-            (
-                network_id.or(existing_net),
-                self.run.identity().clock().now(),
-            ),
-        );
+        self.in_flight
+            .record_sent_at(id, network_id, self.run.identity().clock().now());
     }
 
-    /// Removes `paused`'s send instant and, when the site answered, reports
-    /// send-to-response latency through the navigation gate (#1621).
-    async fn record_answered(
+    /// Reports send-to-response latency through the navigation gate when the
+    /// site answered and a prior send instant was captured (#1621).
+    async fn record_answered_with(
         &self,
         paused: &PausedRequest,
         document: bool,
         carried: Option<&PageState>,
+        sent_at: Option<tokio::time::Instant>,
     ) {
-        let sent_at = lock(&self.sent_at).remove(paused.id()).map(|(_, at)| at);
         if paused.responded()
             && let Some(sent) = sent_at
         {
@@ -2120,7 +1870,7 @@ impl PageContext {
         gated: &GateAdmitted,
     ) -> Result<(), CallError> {
         if held.navigation {
-            *lock(&self.document) = Arc::from(held.url());
+            self.in_flight.set_document(held.url());
             self.state
                 .prepare_page_scriptlets(&self.cdp, held.url())
                 .await;
@@ -2145,13 +1895,15 @@ impl PageContext {
             self.record_sent_at(held.paused.id(), held.paused.network_id().cloned());
         }
         if let Err(failure) = self.cdp.continue_request(command).await {
-            if held.navigation {
-                self.drop_navigation_guard(&held.paused);
+            drop(self.in_flight.abort_sent_on(
+                &held.paused,
+                held.navigation,
+                track_latency,
+                carried.is_some(),
+            ));
+            if let Some(carried) = carried {
+                carried.navigation.ended();
             }
-            if track_latency {
-                lock(&self.sent_at).remove(held.paused.id());
-            }
-            self.release_hop_permits(held, gated);
             tracing::debug!(?failure, "a paused request went before it was sent on");
             // A `fetch` whose request was never sent on gets no response.
             if fetch {
@@ -2297,9 +2049,9 @@ impl PageContext {
             return Ok(());
         }
         let network_id = held.paused.network_id().cloned();
-        drop(lock(&self.proxy_permit).take());
+        drop(self.in_flight.take_proxy_permit());
         if let Some(permit) = self.driver.proxy_permit(held.url()).await? {
-            *lock(&self.proxy_permit) = Some((network_id, permit));
+            drop(self.in_flight.set_proxy_permit(network_id, permit));
         }
         Ok(())
     }
@@ -2308,16 +2060,7 @@ impl PageContext {
     /// navigation holds for the hop the network ID `network_id` names, or
     /// for its latest hop when `network_id` is `None`, taken off the page.
     fn proxy_hop(&self, network_id: Option<&str>) -> Option<ProxyPermit> {
-        let mut held = lock(&self.proxy_permit);
-        let matches = held.as_ref().is_some_and(|(id, _)| {
-            network_id
-                .is_none_or(|network_id| id.as_ref().map(NetworkId::as_str) == Some(network_id))
-        });
-        if matches {
-            held.take().map(|(_, permit)| permit)
-        } else {
-            None
-        }
+        self.in_flight.take_proxy_permit_matching(network_id)
     }
 
     /// Ends the current navigation hop on the page's `load` event: releases
@@ -2325,10 +2068,7 @@ impl PageContext {
     fn on_loaded(&self) {
         if matches!(self.sender, Sender::Page(_)) {
             // The navigation's last hop ends with the page's `load`.
-            drop(lock(&self.permit).take());
-            drop(lock(&self.proxy_permit).take());
-            self.clear_recorded_responses();
-            lock(&self.in_flight_requests).clear();
+            drop(self.in_flight.on_loaded());
             self.state.navigation.ended();
         }
     }
@@ -2337,53 +2077,34 @@ impl PageContext {
     /// the target has closed and no more interception events will arrive.
     pub(super) fn clear_on_close(&self) {
         self.state.closed.cancel();
-        drop(lock(&self.permit).take());
-        drop(lock(&self.proxy_permit).take());
-        let carried: Vec<_> = std::mem::take(&mut *lock(&self.carried))
-            .into_values()
-            .filter_map(|page| page.upgrade())
-            .collect();
-        for page in carried {
+        let outcome = self.in_flight.clear_on_close();
+        drop(outcome.released);
+        for page in outcome.carried {
             page.navigation.release_hop();
         }
-        lock(&self.carried_redirects).clear();
-        lock(&self.responses).clear();
-        lock(&self.storing).clear();
-        lock(&self.sent_at).clear();
-        lock(&self.navigation_guards).clear();
-        lock(&self.in_flight_requests).clear();
-        self.clear_recorded_responses();
     }
 
     /// Ends what waited on the request that `failed` failed: a `fetch` that
     /// sent it on gets no response, and the hop of the main frame's
     /// navigation gives its Permits back.
     fn loading_failed(&self, failed: &LoadingFailed) {
-        let network_id = Some(failed.network_id());
-        lock(&self.responses).retain(|_, fetching| {
-            fetching.network_id.as_ref().map(NetworkId::as_str) != network_id
-        });
-        lock(&self.storing).retain(|_, storing| !storing.sent_as(failed.network_id()));
-        lock(&self.sent_at).retain(|_, (id, _)| id.as_ref().map(NetworkId::as_str) != network_id);
-        lock(&self.navigation_guards).remove_network(failed.network_id());
-        if let Some(sequence) = lock(&self.recorded_responses).remove(failed.network_id())
+        let LoadingFailedOutcome {
+            recorded_sequence,
+            proxy_permit,
+            document,
+            released,
+        } = self.in_flight.loading_failed(failed.network_id());
+        drop(released);
+        if let Some(sequence) = recorded_sequence
             && crate::cdp::driver::cdp_response::cut_after_sent_on(&failed.error())
             && let Some(caching) = self.state.caching.as_ref()
         {
             caching.mark_recorded_truncated(sequence);
         }
-        let mut permit = lock(&self.permit);
-        if permit
-            .as_ref()
-            .is_some_and(|(id, _)| id.as_ref().map(NetworkId::as_str) == network_id)
-        {
-            drop(permit.take());
+        if let Some(permit) = proxy_permit {
+            self.proxy_hop_failed(failed, &document, permit);
         }
-        drop(permit);
-        self.proxy_hop_failed(failed);
-        self.refused_by_relay(failed);
-        lock(&self.carried_redirects).remove(failed.network_id());
-        lock(&self.in_flight_requests).remove(failed.network_id());
+        self.refused_by_relay(failed, &document);
         self.state.note_navigation_observation(
             Some(failed.network_id()),
             super::NavigationObservation::Live,
@@ -2394,15 +2115,14 @@ impl PageContext {
     /// egress relay's refusal of the document load that `failed` failed: a
     /// hop the relay refused at the address it connects to, which the
     /// browser reports only as a network error.
-    fn refused_by_relay(&self, failed: &LoadingFailed) {
+    fn refused_by_relay(&self, failed: &LoadingFailed, document: &str) {
         let (Some(relay), true) = (self.driver.relay(), self.sender.is_pages()) else {
             return;
         };
         if !failed.loads_document() {
             return;
         }
-        let document = Arc::clone(&*lock(&self.document));
-        if let Some(refused) = relay.take_refusal(&document, None) {
+        if let Some(refused) = relay.take_refusal(document, None) {
             self.state.leave(refused.error());
         }
     }
@@ -2411,14 +2131,10 @@ impl PageContext {
     /// its proxy's Permit goes back as the proxy's refusal when the proxy
     /// refused the tunnel, lowering the proxy's ceiling, and as a request
     /// that ended otherwise.
-    fn proxy_hop_failed(&self, failed: &LoadingFailed) {
-        let Some(permit) = self.proxy_hop(Some(failed.network_id())) else {
-            return;
-        };
-        let document = Arc::clone(&*lock(&self.document));
+    fn proxy_hop_failed(&self, failed: &LoadingFailed, document: &str, permit: ProxyPermit) {
         let refused = self.driver.proxy().is_some_and(|proxy| {
             proxy.refusal(
-                &document,
+                document,
                 proxy::Answer::Failure {
                     error: &failed.error(),
                 },
@@ -2487,11 +2203,9 @@ impl PageContext {
             return Ok(false);
         }
         let network_id = held.paused.network_id().cloned();
-        let before = lock(&self.permit).take();
-        let redirect = held.paused.redirected()
-            || before
-                .as_ref()
-                .is_some_and(|(id, _)| id.is_some() && *id == network_id);
+        let (before, redirect) = self
+            .in_flight
+            .take_permit_for_admit(network_id.as_ref(), held.paused.redirected());
         drop(before);
         let navigation = Navigation {
             url: held.url().to_owned(),
@@ -2510,7 +2224,7 @@ impl PageContext {
         };
         let own_document = navigation.kind == NavigationKind::OwnDocument;
         if let Some(permit) = self.driver.admit(&navigation).await? {
-            *lock(&self.permit) = Some((network_id, permit));
+            drop(self.in_flight.set_permit(network_id, permit));
         }
         Ok(own_document)
     }
@@ -2543,19 +2257,11 @@ impl PageContext {
                 .map(String::from)
         });
         carried.navigation.redirect_to(next_url.as_deref());
-        let weak = Arc::downgrade(carried);
-        let mut redirects = lock(&self.carried_redirects);
-        redirects.retain(|_, page| page.strong_count() > 0);
-        while redirects.len() + 2 > CARRIED_REDIRECT_LIMIT {
-            let Some(oldest) = redirects.keys().next().cloned() else {
-                break;
-            };
-            redirects.remove(&oldest);
-        }
-        if let Some(network_id) = paused.network_id() {
-            redirects.insert(network_id.as_str().to_owned(), Weak::clone(&weak));
-        }
-        redirects.insert(paused.id().as_str().to_owned(), weak);
+        self.in_flight.arm_carried_redirect(
+            paused.network_id(),
+            paused.id(),
+            Arc::downgrade(carried),
+        );
     }
 
     /// Arms carried-redirect tracking when a route fulfills a Service Worker
@@ -2592,13 +2298,9 @@ impl PageContext {
     /// Resolves a carried Service Worker navigation redirect hop from its
     /// `NetworkId` or `redirected_request_id`, consuming any armed keys.
     fn take_carried_redirect(&self, paused: &PausedRequest) -> Option<Arc<PageState>> {
-        let mut redirects = lock(&self.carried_redirects);
-        let by_network = paused
-            .network_id()
-            .and_then(|id| redirects.remove(id.as_str()));
-        let by_redirect = paused.redirected_from().and_then(|id| redirects.remove(id));
-        drop(redirects);
-        let carried = by_network.or(by_redirect).and_then(|page| page.upgrade())?;
+        let carried = self
+            .in_flight
+            .take_carried_redirect(paused.network_id(), paused.redirected_from())?;
         carried.navigation.mark_taken();
         Some(carried)
     }
@@ -2771,14 +2473,7 @@ impl PageContext {
                 &refused,
             );
         }
-        let mut in_flight = lock(&self.in_flight_requests);
-        if in_flight.len() >= IN_FLIGHT_LIMIT
-            && !in_flight.contains_key(&network_id)
-            && let Some(oldest) = in_flight.keys().next().cloned()
-        {
-            in_flight.remove(&oldest);
-        }
-        in_flight.insert(
+        self.in_flight.record_in_flight_request(
             network_id,
             InFlightRequest {
                 url,
@@ -2796,9 +2491,11 @@ impl PageContext {
         if self.state.is_fetch_active() {
             return;
         }
-        let Some((url, method, main_document)) = lock(&self.in_flight_requests)
-            .get(network_id)
-            .map(|req| (req.url.clone(), req.method.clone(), req.main_document))
+        let Some(InFlightRequest {
+            url,
+            method,
+            main_document,
+        }) = self.in_flight.in_flight_request(network_id)
         else {
             return;
         };
@@ -2876,12 +2573,13 @@ impl PageContext {
     /// response goes on as it came, once the Response cache stored it.
     async fn responded(&self, paused: &PausedRequest) {
         let document = self.main_document(paused);
-        let carried = lock(&self.carried)
-            .remove(paused.id())
-            .and_then(|page| page.upgrade());
-        let storing = lock(&self.storing).remove(paused.id());
+        let ResponseTaken {
+            carried,
+            storing,
+            sent_at,
+        } = self.in_flight.take_on_response(paused.id());
         let status = paused.status();
-        self.record_answered(paused, document, carried.as_deref())
+        self.record_answered_with(paused, document, carried.as_deref(), sent_at)
             .await;
         if document {
             self.proxy_answered(paused, status).await;
@@ -3004,19 +2702,20 @@ impl PageContext {
     }
 
     fn record_navigation_guard(&self, paused: &PausedRequest) {
-        lock(&self.navigation_guards).record(paused, || self.driver.watch_navigation());
+        self.in_flight
+            .record_navigation_guard(paused, || self.driver.watch_navigation());
     }
 
     fn restore_navigation_guard(&self, paused: &PausedRequest, nav: NavigationGuard) {
-        lock(&self.navigation_guards).restore(paused, nav);
+        self.in_flight.restore_navigation_guard(paused, nav);
     }
 
     fn take_navigation_guard(&self, paused: &PausedRequest) -> Option<NavigationGuard> {
-        lock(&self.navigation_guards).take(paused)
+        self.in_flight.take_navigation_guard(paused)
     }
 
     fn drop_navigation_guard(&self, paused: &PausedRequest) {
-        drop(lock(&self.navigation_guards).take(paused));
+        drop(self.in_flight.take_navigation_guard(paused));
     }
 
     /// Reads the main frame's document whose response is paused at

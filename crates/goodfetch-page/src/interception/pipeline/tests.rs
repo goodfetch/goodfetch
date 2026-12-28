@@ -1207,8 +1207,9 @@ fn route_fetch_on_gated_navigation_reports_answered_and_clears_sent_at() {
                     ),
                 )
                 .await;
-                let waiting = lock(&context.responses)
-                    .remove(resp.id())
+                let waiting = context
+                    .in_flight
+                    .take_fetching(resp.id())
                     .expect("Answer::Fetch must register a response waiter");
                 let _ = waiting.response.send(resp);
                 let take = played.command().await;
@@ -1243,7 +1244,7 @@ fn route_fetch_on_gated_navigation_reports_answered_and_clears_sent_at() {
         }
 
         let answered = gate.answered.lock().clone();
-        let remaining = lock(&context.sent_at).len();
+        let remaining = context.in_flight.sent_at_len();
         drop((context, cdp, events, driver, played, live));
         tokio::join!(engine, connection);
         (answered, remaining)
@@ -2118,8 +2119,9 @@ async fn drive_route_fetch_cdp(
         ),
     )
     .await;
-    let waiting = lock(&ctx.responses)
-        .remove(resp.id())
+    let waiting = ctx
+        .in_flight
+        .take_fetching(resp.id())
         .expect("route.fetch must register response waiter");
     let _ = waiting.response.send(resp);
     let take = played.command().await;
@@ -3470,7 +3472,7 @@ fn proxy_permit_store_open_failure_withholds_initial_and_redirect_hops_unsent() 
                     "withheld !waiting initial hop must record Run outcome exactly once"
                 );
                 assert!(
-                    lock(&context.permit).is_none(),
+                    !context.in_flight.has_permit(),
                     "site gate permit must be released when proxy permit fails"
                 );
 
@@ -3525,7 +3527,7 @@ fn proxy_permit_store_open_failure_withholds_initial_and_redirect_hops_unsent() 
                     "withheld !waiting redirect hop must record Run outcome exactly once more"
                 );
                 assert!(
-                    lock(&context.permit).is_none(),
+                    !context.in_flight.has_permit(),
                     "site gate permit must be released when redirect proxy permit fails"
                 );
             };
@@ -3649,7 +3651,7 @@ fn proxy_permit_take_failure_and_cancellation_contrast_ordinary_grant() {
                 context.intercept(hop1),
                 ack_command(&mut played, "Fetch.continueRequest"),
             );
-            assert!(lock(&context.proxy_permit).is_some());
+            assert!(context.in_flight.has_proxy_permit());
 
             // 2. Ordinary grant on permitted redirect hop 2 -> previous Permit released,
             //    new Permit taken, continued cleanly.
@@ -3663,7 +3665,7 @@ fn proxy_permit_take_failure_and_cancellation_contrast_ordinary_grant() {
                 context.intercept(hop2),
                 ack_command(&mut played, "Fetch.continueRequest"),
             );
-            assert!(lock(&context.proxy_permit).is_some());
+            assert!(context.in_flight.has_proxy_permit());
 
             // 3. Permit-take failure after permitted redirect: inject a real SQLite
             //    storage fault (`IoFault::Full`) before hop 3 arrives -> hop 3 is
@@ -3697,8 +3699,8 @@ fn proxy_permit_take_failure_and_cancellation_contrast_ordinary_grant() {
                 redirect_take_failed["failure"]["error"]["code"],
                 RUN_STATE_UNAVAILABLE.name
             );
-            assert!(lock(&context.proxy_permit).is_none());
-            assert!(lock(&context.permit).is_none());
+            assert!(!context.in_flight.has_proxy_permit());
+            assert!(!context.in_flight.has_permit());
             tokio::task::yield_now().await;
             assert!(
                 storage_failed.load(std::sync::atomic::Ordering::SeqCst),
@@ -4185,11 +4187,11 @@ fn proxy_permit_sent_on_continue_request_error_releases_permits() {
             tokio::join!(context.intercept(paused), reject_continue);
 
             assert!(
-                lock(&context.proxy_permit).is_none(),
+                !context.in_flight.has_proxy_permit(),
                 "proxy_permit must be released on continue_request error"
             );
             assert!(
-                lock(&context.permit).is_none(),
+                !context.in_flight.has_permit(),
                 "site gate permit must be released on continue_request error"
             );
 
@@ -4872,7 +4874,7 @@ fn proxy_permit_sw_carried_error_close_and_route_fetch_release() {
                 )
                 .await;
                 assert!(
-                    lock(&fx.sw_context.carried_redirects).contains_key("net-rf1"),
+                    fx.sw_context.in_flight.has_carried_redirect("net-rf1"),
                     "act_fetch on carried 302 must arm carried_redirects for Hop 2"
                 );
                 let slot2 = tokio::time::timeout(std::time::Duration::from_secs(2), proxy.permit())
@@ -4901,7 +4903,7 @@ fn proxy_permit_sw_carried_error_close_and_route_fetch_release() {
                     ack_command(&mut fx.sw_played, "Fetch.continueRequest"),
                 );
                 fx.sw_context.clear_on_close();
-                assert!(lock(&fx.sw_context.carried_redirects).is_empty());
+                assert!(fx.sw_context.in_flight.carried_redirects_is_empty());
                 let slot3 = tokio::time::timeout(std::time::Duration::from_secs(2), proxy.permit())
                     .await
                     .expect("clear_on_close must release carried concurrency: 1 permit")
@@ -5017,8 +5019,9 @@ async fn drive_sw_act_fetch(
         },
         async {
             let _ = sent_rx.await;
-            let waiting = lock(&sw_context.responses)
-                .remove(resp.id())
+            let waiting = sw_context
+                .in_flight
+                .take_fetching(resp.id())
                 .expect("act_fetch must register response waiter");
             let _ = waiting.response.send(resp);
         },

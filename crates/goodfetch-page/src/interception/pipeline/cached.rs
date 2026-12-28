@@ -28,7 +28,6 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use bytes::Bytes;
 use data_encoding::BASE64;
@@ -99,21 +98,10 @@ enum StoreOutcome {
 }
 
 impl PageContext {
-    /// Clears any recorded-response truncation tracking for this page.
-    pub(super) fn clear_recorded_responses(&self) {
-        lock(&self.recorded_responses).clear();
-    }
-
     /// Tracks `network_id -> sequence` (bounded to 256 entries) so a later
     /// disconnect can mark the recorded exchange truncated.
     fn note_recorded_response(&self, network_id: &NetworkId, sequence: u64) {
-        let mut recorded = lock(&self.recorded_responses);
-        if recorded.len() >= 256
-            && let Some(oldest) = recorded.keys().next().cloned()
-        {
-            recorded.remove(&oldest);
-        }
-        recorded.insert(network_id.as_str().to_owned(), sequence);
+        self.in_flight.note_recorded_response(network_id, sequence);
     }
 
     /// Whether `url` is answered from the Run's Response recording rather than
@@ -428,7 +416,7 @@ impl PageContext {
             }
         };
         command.intercept_response = true;
-        lock(&self.storing).insert(
+        drop(self.in_flight.insert_storing(
             held.paused.id().clone(),
             Storing {
                 network_id: held.paused.network_id().cloned(),
@@ -438,7 +426,7 @@ impl PageContext {
                 navigation: held.navigation,
                 scope: EntryScope::default(),
             },
-        );
+        ));
         Ok(false)
     }
 
@@ -722,7 +710,7 @@ impl PageContext {
             if let Some(on_document) = &self.state.on_document {
                 on_document.received(held.url(), &self.state.engine_requests);
             }
-            *lock(&self.document) = Arc::from(held.url());
+            self.in_flight.set_document(held.url());
             self.state
                 .prepare_page_scriptlets(&self.cdp, held.url())
                 .await;
@@ -765,7 +753,7 @@ impl PageContext {
             .is_some_and(|caching| caching.may_store(&asked.request, asked.kept_out))
         {
             command.intercept_response = true;
-            lock(&self.storing).insert(
+            drop(self.in_flight.insert_storing(
                 held.paused.id().clone(),
                 Storing {
                     network_id: held.paused.network_id().cloned(),
@@ -775,7 +763,7 @@ impl PageContext {
                     navigation: held.navigation,
                     scope: EntryScope::wall_refetch(domain),
                 },
-            );
+            ));
         }
     }
 

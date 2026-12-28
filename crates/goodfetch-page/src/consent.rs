@@ -388,9 +388,10 @@ struct Shared {
     /// Verified top-document consent-wall context for child frames that passed
     /// top-document obstruction or visible-payment checks (#4925).
     top_frame_walls: Mutex<BTreeMap<(TargetSession, FrameId, ExecutionContextId), TopFrameWall>>,
-    /// Cookies and `localStorage` snapshot captured when a person takes Live
-    /// view control, diffed if they accept a consent prompt during control so
-    /// those items stay scoped to this Session (ADR 0048).
+    /// Cookies and `localStorage` snapshot captured for the current main-frame
+    /// document when a person takes Live view control (or navigates while
+    /// holding control), diffed if they accept a consent prompt during control
+    /// so only consent-set items stay scoped to this Session (ADR 0048).
     control_snapshot: Mutex<Option<crate::cdp::carried::Carried>>,
     /// Current Live view control holder for this Session (`Some(person)` while
     /// held, `None` otherwise; ADR 0048).
@@ -557,10 +558,24 @@ async fn drive_control_watch<F, Fut>(
 /// (`held == false`) to every frame of this page without polling (ADR 0048).
 async fn apply_control_change(shared: &Shared, held: bool) {
     if held {
-        if shared.control_snapshot.lock().await.is_none() {
+        let (has_contexts, main_loader) = {
+            let frames = shared.frames.lock().await;
+            (
+                !frames.all_contexts().is_empty(),
+                frames.main_frame_document().map(|(_, _, _, loader)| loader),
+            )
+        };
+        if has_contexts && shared.control_snapshot.lock().await.is_none() {
             let before = snapshot_consent_state(&shared.driver).await;
             let mut guard = shared.control_snapshot.lock().await;
-            if guard.is_none() && shared.control_holder.borrow().is_some() {
+            let same_document = shared
+                .frames
+                .lock()
+                .await
+                .main_frame_document()
+                .map(|(_, _, _, loader)| loader)
+                == main_loader;
+            if guard.is_none() && shared.control_holder.borrow().is_some() && same_document {
                 *guard = before;
             }
         }
@@ -670,6 +685,7 @@ async fn react_navigated(shared: &Arc<Shared>, session: &TargetSession, navigate
     if is_main {
         shared.top_frame_walls.lock().await.clear();
         *shared.pending_accept_snapshot.lock().await = None;
+        *shared.control_snapshot.lock().await = None;
         shared.walls.navigated(&navigated.loader);
     } else {
         shared
@@ -968,21 +984,25 @@ async fn begin(shared: &Shared, session: &TargetSession, frame: &str, loader: &s
     {
         return;
     }
-    let control_held = shared.control_holder.borrow().is_some();
-    if control_held
-        && shared.driver.is_main_frame(session, frame)
-        && shared.control_snapshot.lock().await.is_none()
-    {
+    if shared.control_holder.borrow().is_some() && shared.driver.is_main_frame(session, frame) {
         let before = snapshot_consent_state(&shared.driver).await;
         let mut guard = shared.control_snapshot.lock().await;
-        if guard.is_none() && shared.control_holder.borrow().is_some() {
+        let current = shared
+            .frames
+            .lock()
+            .await
+            .is_current(session, frame, context, loader);
+        if !current {
+            return;
+        }
+        if shared.control_holder.borrow().is_some() {
             *guard = before;
         }
     }
     let options = json!({
         "binding": BINDING,
         "answering": shared.answering,
-        "control_held": control_held,
+        "control_held": shared.control_holder.borrow().is_some(),
     });
     // The runner's start detects in the document from its first script on,
     // apart from the read that judges it once its navigation ended (ADR
@@ -1655,14 +1675,18 @@ async fn recorded(
     .await;
 }
 
-/// Captures a bounded post-acceptance snapshot and records any consent-set
-/// cookies or `localStorage` entries for `domain`, returning `true` when at
-/// least one consent item changed (a `VendorStateChange` witness). Marks
-/// `domain`'s consent scope unconfirmed when the pre-acceptance snapshot is
-/// missing or the post-acceptance snapshot fails or times out so unsafe saves
-/// are withheld without stalling `Message::Settled` (ADR 0048; #4785).
-async fn record_accepted_consent_diff(shared: &Shared, domain: &str) -> bool {
-    let Some(before) = shared.pending_accept_snapshot.lock().await.take() else {
+/// Captures a bounded post-acceptance snapshot against `before` and records any
+/// consent-set cookies or `localStorage` entries for `domain`, returning `true`
+/// when at least one consent item changed (a `VendorStateChange` witness).
+/// Marks `domain`'s consent scope unconfirmed when `before` is missing or the
+/// post-acceptance snapshot fails or times out so unsafe saves are withheld
+/// without stalling `Message::Settled` (ADR 0048; #4785).
+async fn record_consent_diff_from(
+    shared: &Shared,
+    domain: &str,
+    before: Option<crate::cdp::carried::Carried>,
+) -> bool {
+    let Some(before) = before else {
         shared
             .accepted_consent
             .lock()
@@ -1706,6 +1730,14 @@ async fn record_accepted_consent_diff(shared: &Shared, domain: &str) -> bool {
             false
         }
     }
+}
+
+/// Captures a bounded post-acceptance snapshot for an automated consent-wall
+/// acceptance (`pending_accept_snapshot`) and records any consent-set cookies
+/// or `localStorage` entries for `domain` (ADR 0048; #4785).
+async fn record_accepted_consent_diff(shared: &Shared, domain: &str) -> bool {
+    let before = shared.pending_accept_snapshot.lock().await.take();
+    record_consent_diff_from(shared, domain, before).await
 }
 
 /// Whether `frame` is the page's main frame.
@@ -1842,15 +1874,9 @@ async fn record_person_consent_answer(
         && let Some(domain_name) = domain.as_deref()
     {
         let before = shared.control_snapshot.lock().await.clone();
-        if let Some(before) = before
-            && let Some(after) = snapshot_consent_state(&shared.driver).await
-        {
-            let diff = crate::cdp::carried::Carried::diff_consent_items(&before, &after);
-            shared
-                .accepted_consent
-                .lock()
-                .await
-                .record(domain_name, diff);
+        record_consent_diff_from(shared, domain_name, before).await;
+        if let Some(persist) = &shared.on_source_changed {
+            persist().await;
         }
     }
     let mut entry = json!({

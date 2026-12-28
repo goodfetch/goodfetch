@@ -4808,10 +4808,95 @@ fn drive_control_watch_applies_initial_held_state_immediately() {
     });
 }
 
+fn origin_storage_value(origin: &str, items: &[(&str, &str)]) -> Value {
+    let pairs: Vec<Value> = items.iter().map(|(k, v)| json!([k, v])).collect();
+    json!({
+        "result": {
+            "type": "object",
+            "value": { "origin": origin, "items": pairs }
+        }
+    })
+}
+
+async fn answer_snapshot_commands(h: &mut Harness, cookies: Vec<Value>, storage: Value) {
+    let cookies_cmd = h.next_command().await;
+    assert_eq!(cookies_cmd["method"], "Storage.getCookies");
+    h.played
+        .send(&[replay::answer(&cookies_cmd, json!({ "cookies": cookies }))])
+        .await;
+    let storage_cmd = h.next_command().await;
+    assert_eq!(storage_cmd["method"], "Runtime.callFunctionOn");
+    h.played
+        .send(&[replay::answer(&storage_cmd, storage)])
+        .await;
+}
+
+async fn start_main_frame_with_control_snapshot(
+    h: &mut Harness,
+    loader: &str,
+    url: &str,
+    ctx: i64,
+    cookies: Vec<Value>,
+    storage: Value,
+) {
+    h.played.send(&[frame_navigated(loader, url)]).await;
+    let create = h.next_command().await;
+    assert_eq!(create["method"], "Page.createIsolatedWorld");
+    h.played
+        .send(&[replay::answer(
+            &create,
+            json!({ "executionContextId": ctx }),
+        )])
+        .await;
+    let bind = h.next_command().await;
+    assert_eq!(bind["method"], "Runtime.addBinding");
+    h.played.send(&[replay::answer(&bind, json!({}))]).await;
+    answer_snapshot_commands(h, cookies, storage).await;
+    let start_cmd = h.next_command().await;
+    assert_eq!(start_cmd["method"], "Runtime.callFunctionOn");
+    assert_eq!(
+        start_cmd["params"]["arguments"][0]["value"]["control_held"],
+        json!(true),
+        "expected START to report control_held=true: {start_cmd}"
+    );
+    h.played
+        .send(&[replay::answer(
+            &start_cmd,
+            json!({ "result": { "type": "string", "value": "started" } }),
+        )])
+        .await;
+}
+
+async fn await_person_consent_audit(h: &mut Harness) {
+    for _ in 0..200 {
+        let has_audit = h
+            .live
+            .run
+            .engine
+            .audit()
+            .export()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name);
+        if has_audit {
+            return;
+        }
+        tokio::select! {
+            biased;
+            () = &mut h.engine => panic!("engine ended unexpectedly"),
+            () = &mut h.connection => panic!("CDP connection ended unexpectedly"),
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+    }
+    panic!("timed out waiting for person consent_wall_accepted Audit entry");
+}
+
 /// When a new page opens while a person already holds Live view control,
-/// `drive_control_watch` captures the initial `control_snapshot` immediately
-/// so a subsequent `person_answer` (`accepted`) diffs and records the
-/// consent-set cookies as verified in `accepted_consent` (Disp B4, ADR 0048).
+/// `apply_control_change` skips snapshotting `about:blank` (no contexts yet)
+/// and `begin()` captures the fresh baseline on the committed main-frame
+/// document before `START`, so pre-existing `localStorage["auth_token"]` and
+/// navigation cookie `session_auth` are NOT misclassified as consent items
+/// while `person_consent_ok` and `consent_ok` ARE recorded (R2 Disp B1, ADR 0048).
 #[test]
 fn person_consent_answer_records_diff_on_page_opened_while_control_is_already_held() {
     let env = TestEnv::new();
@@ -4819,61 +4904,22 @@ fn person_consent_answer_records_diff_on_page_opened_while_control_is_already_he
         let (_control_tx, control_rx) = watch::channel(Some("alice".to_owned()));
         let mut h = Harness::start_with_control_holder(&env, control_rx).await;
 
-        // Initial `drive_control_watch` runs `apply_control_change(true)` ->
-        // `snapshot_consent_state`: `Storage.getCookies`, then
-        // `Page.createIsolatedWorld` (guard world not yet cached), then
-        // `Runtime.callFunctionOn` (`READ_PAGE_STORAGE`).
-        let pre_cookies = h.next_command().await;
-        assert_eq!(pre_cookies["method"], "Storage.getCookies");
-        h.played
-            .send(&[replay::answer(&pre_cookies, json!({ "cookies": [] }))])
-            .await;
-        let pre_world = h.next_command().await;
-        assert_eq!(pre_world["method"], "Page.createIsolatedWorld");
-        h.played
-            .send(&[replay::answer(
-                &pre_world,
-                json!({ "executionContextId": 90 }),
-            )])
-            .await;
-        let pre_storage = h.next_command().await;
-        assert_eq!(pre_storage["method"], "Runtime.callFunctionOn");
-        h.played
-            .send(&[replay::answer(
-                &pre_storage,
-                json!({ "result": { "type": "object", "subtype": "null", "value": null } }),
-            )])
-            .await;
-        // Let `apply_control_change` finish storing `control_snapshot` (no
-        // frames are registered yet, so no `SET_CONTROL` command is emitted).
+        // Initial `drive_control_watch` runs `apply_control_change(true)` while
+        // the tab has no loaded contexts yet (`about:blank`): must emit zero
+        // CDP commands and leave `control_snapshot` untouched.
         h.assert_no_command().await;
 
-        // Navigate the main frame; `begin()` starts the runner with
-        // `control_held: true` and reuses the already-captured baseline.
-        h.played
-            .send(&[frame_navigated("loader-held", WALL_URL)])
-            .await;
-        let create = h.next_command().await;
-        assert_eq!(create["method"], "Page.createIsolatedWorld");
-        h.played
-            .send(&[replay::answer(&create, json!({ "executionContextId": 91 }))])
-            .await;
-        let bind = h.next_command().await;
-        assert_eq!(bind["method"], "Runtime.addBinding");
-        h.played.send(&[replay::answer(&bind, json!({}))]).await;
-        let start_cmd = h.next_command().await;
-        assert_eq!(start_cmd["method"], "Runtime.callFunctionOn");
-        assert_eq!(
-            start_cmd["params"]["arguments"][0]["value"]["control_held"],
-            json!(true),
-            "expected START to report control_held=true: {start_cmd}"
-        );
-        h.played
-            .send(&[replay::answer(
-                &start_cmd,
-                json!({ "result": { "type": "string", "value": "started" } }),
-            )])
-            .await;
+        // Navigate main frame to a page with pre-existing `localStorage`
+        // (`auth_token`) and a navigation/login cookie (`session_auth`).
+        start_main_frame_with_control_snapshot(
+            &mut h,
+            "loader-held",
+            WALL_URL,
+            91,
+            vec![consent_cookie("session_auth", "consent.test")],
+            origin_storage_value("https://consent.test", &[("auth_token", "keep-me")]),
+        )
+        .await;
 
         // Person clicks accept in Live view; runner reports `person_answer`.
         h.played
@@ -4888,60 +4934,52 @@ fn person_consent_answer_records_diff_on_page_opened_while_control_is_already_he
             )])
             .await;
 
-        // Post-answer snapshot diffs against the pre-captured baseline
-        // (guard world 91 is already cached, so no extra `createIsolatedWorld`).
-        let post_cookies = h.next_command().await;
-        assert_eq!(post_cookies["method"], "Storage.getCookies");
-        h.played
-            .send(&[replay::answer(
-                &post_cookies,
-                json!({ "cookies": [consent_cookie("person_consent_ok", "consent.test")] }),
-            )])
-            .await;
-        let post_storage = h.next_command().await;
-        assert_eq!(post_storage["method"], "Runtime.callFunctionOn");
-        h.played
-            .send(&[replay::answer(
-                &post_storage,
-                json!({ "result": { "type": "object", "subtype": "null", "value": null } }),
-            )])
-            .await;
+        // Post-answer snapshot includes pre-existing auth state plus the new
+        // consent cookie and `localStorage` key.
+        answer_snapshot_commands(
+            &mut h,
+            vec![
+                consent_cookie("session_auth", "consent.test"),
+                consent_cookie("person_consent_ok", "consent.test"),
+            ],
+            origin_storage_value(
+                "https://consent.test",
+                &[("auth_token", "keep-me"), ("consent_ok", "1")],
+            ),
+        )
+        .await;
 
-        // Wait for the spawned `record_person_consent_answer` task to finish
-        // recording both `accepted_consent` and the `consent_wall_accepted` Audit entry.
-        for _ in 0..1024 {
-            let has_audit = h
-                .live
-                .run
-                .engine
-                .audit()
-                .export()
-                .unwrap()
-                .iter()
-                .any(|entry| {
-                    entry.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name
-                });
-            if has_audit {
-                break;
-            }
-            tokio::select! {
-                biased;
-                () = &mut h.engine => panic!("engine ended unexpectedly"),
-                () = &mut h.connection => panic!("CDP connection ended unexpectedly"),
-                () = tokio::task::yield_now() => {}
-            }
-        }
+        await_person_consent_audit(&mut h).await;
 
         let recorded_consent = h.accepted_consent.lock().await;
         assert!(
-            !recorded_consent.is_empty(),
-            "expected person consent acceptance to record consent-set cookie diff"
-        );
-        assert!(
-            recorded_consent.is_verified("consent.test"),
+            recorded_consent.is_verified("consent.test")
+                && !recorded_consent.has_unconfirmed_scope(),
             "expected consent.test to be verified in accepted_consent"
         );
+        let (_, items) = recorded_consent
+            .iter()
+            .find(|(domain, _)| *domain == "consent.test")
+            .expect("expected recorded consent items for consent.test");
+        assert_eq!(
+            items.cookies,
+            std::collections::BTreeSet::from([(
+                "consent.test".to_owned(),
+                "/".to_owned(),
+                "person_consent_ok".to_owned(),
+            )]),
+            "pre-existing session_auth must NOT be in accepted_consent; only person_consent_ok: {items:?}"
+        );
+        assert_eq!(
+            items.storage,
+            std::collections::BTreeSet::from([(
+                "https://consent.test".to_owned(),
+                "consent_ok".to_owned(),
+            )]),
+            "pre-existing auth_token must NOT be in accepted_consent; only consent_ok: {items:?}"
+        );
         drop(recorded_consent);
+        assert_eq!(*h.source_persisted.lock(), 1);
 
         let entries = h.live.run.engine.audit().export().unwrap();
         assert!(
@@ -4953,6 +4991,269 @@ fn person_consent_answer_records_diff_on_page_opened_while_control_is_already_he
             }),
             "expected person-attributed consent_wall_accepted Audit entry: {entries:?}"
         );
+
+        h.finish().await;
+    });
+}
+
+/// Regression for R2 Disp B1: when a person takes Live view control on `/login`,
+/// completes login (writing `session_auth` cookie and `localStorage["auth_token"]`),
+/// and navigates to a new main-frame document with a consent banner,
+/// `react_navigated` clears the stale pre-login `control_snapshot` and `begin()`
+/// refreshes the baseline on the navigated document so login state is NOT
+/// recorded in `accepted_consent` while consent-set items ARE recorded.
+#[test]
+fn person_consent_answer_refreshes_baseline_after_login_navigation_under_control() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let (control_tx, control_rx) = watch::channel(None);
+        let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+
+        // 1. Load `/login` before control is held.
+        h.played
+            .send(&[frame_navigated(
+                "loader-login",
+                "https://consent.test/login",
+            )])
+            .await;
+        let create_login = h.next_command().await;
+        assert_eq!(create_login["method"], "Page.createIsolatedWorld");
+        h.answer_bind_and_start(&create_login, 95).await;
+
+        // 2. Person takes Live view control on `/login`: `apply_control_change`
+        //    snapshots the pre-login empty state and notifies context 95.
+        control_tx.send_replace(Some("alice".to_owned()));
+        answer_snapshot_commands(
+            &mut h,
+            vec![],
+            origin_storage_value("https://consent.test", &[]),
+        )
+        .await;
+        let set_control = h.next_command().await;
+        assert_eq!(set_control["method"], "Runtime.callFunctionOn");
+        assert_eq!(set_control["params"]["executionContextId"], 95);
+        assert_eq!(
+            set_control["params"]["arguments"][0]["value"]["held"],
+            json!(true)
+        );
+        h.played
+            .send(&[replay::answer(
+                &set_control,
+                json!({ "result": { "type": "boolean", "value": true } }),
+            )])
+            .await;
+
+        // 3. Login succeeds, writing `session_auth` + `auth_token`, and
+        //    navigates the main frame to `WALL_URL` while control stays held;
+        //    `begin()` refreshes `control_snapshot` before `START`.
+        start_main_frame_with_control_snapshot(
+            &mut h,
+            "loader-post-login",
+            WALL_URL,
+            96,
+            vec![consent_cookie("session_auth", "consent.test")],
+            origin_storage_value("https://consent.test", &[("auth_token", "keep-me")]),
+        )
+        .await;
+
+        // 4. Person accepts the consent banner on the navigated page.
+        h.played
+            .send(&[binding_called(
+                96,
+                &json!({
+                    "kind": "person_answer",
+                    "url": WALL_URL,
+                    "answer": "accepted",
+                    "rule": "heuristic",
+                }),
+            )])
+            .await;
+
+        answer_snapshot_commands(
+            &mut h,
+            vec![
+                consent_cookie("session_auth", "consent.test"),
+                consent_cookie("person_consent_ok", "consent.test"),
+            ],
+            origin_storage_value(
+                "https://consent.test",
+                &[("auth_token", "keep-me"), ("consent_ok", "1")],
+            ),
+        )
+        .await;
+
+        await_person_consent_audit(&mut h).await;
+
+        let recorded_consent = h.accepted_consent.lock().await;
+        assert!(
+            recorded_consent.is_verified("consent.test")
+                && !recorded_consent.has_unconfirmed_scope(),
+            "expected consent.test to be verified in accepted_consent"
+        );
+        let (_, items) = recorded_consent
+            .iter()
+            .find(|(domain, _)| *domain == "consent.test")
+            .expect("expected recorded consent items for consent.test");
+        assert_eq!(
+            items.cookies,
+            std::collections::BTreeSet::from([(
+                "consent.test".to_owned(),
+                "/".to_owned(),
+                "person_consent_ok".to_owned(),
+            )]),
+            "only consent-set cookie person_consent_ok must be recorded, never session_auth"
+        );
+        assert_eq!(
+            items.storage,
+            std::collections::BTreeSet::from([(
+                "https://consent.test".to_owned(),
+                "consent_ok".to_owned(),
+            )]),
+            "only consent-set storage consent_ok must be recorded, never auth_token"
+        );
+        drop(recorded_consent);
+
+        h.finish().await;
+    });
+}
+
+/// Regression for R2 Disp N1: when the post-answer snapshot stalls past
+/// `SNAPSHOT_TIMEOUT`, `record_person_consent_answer` bounds the wait, marks
+/// the domain's consent scope unconfirmed, persists source metadata, and still
+/// records the `consent_wall_accepted` Audit entry.
+#[test]
+fn person_consent_answer_marks_scope_unconfirmed_when_post_snapshot_times_out() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let (_control_tx, control_rx) = watch::channel(Some("alice".to_owned()));
+        let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+        h.assert_no_command().await;
+
+        start_main_frame_with_control_snapshot(
+            &mut h,
+            "loader-n1-timeout",
+            WALL_URL,
+            97,
+            vec![],
+            origin_storage_value("https://consent.test", &[]),
+        )
+        .await;
+
+        h.played
+            .send(&[binding_called(
+                97,
+                &json!({
+                    "kind": "person_answer",
+                    "url": WALL_URL,
+                    "answer": "accepted",
+                    "rule": "heuristic",
+                }),
+            )])
+            .await;
+
+        // Answer `Storage.getCookies`, then leave `READ_PAGE_STORAGE`
+        // unanswered so `SNAPSHOT_TIMEOUT` fires.
+        let post_cookies = h.next_command().await;
+        assert_eq!(post_cookies["method"], "Storage.getCookies");
+        h.played
+            .send(&[replay::answer(
+                &post_cookies,
+                json!({ "cookies": [consent_cookie("person_consent_ok", "consent.test")] }),
+            )])
+            .await;
+        let post_storage = h.next_command().await;
+        assert_eq!(post_storage["method"], "Runtime.callFunctionOn");
+
+        await_person_consent_audit(&mut h).await;
+
+        let recorded_consent = h.accepted_consent.lock().await;
+        assert!(recorded_consent.is_empty());
+        assert!(
+            !recorded_consent.is_verified("consent.test")
+                && recorded_consent.has_unconfirmed_scope()
+                && recorded_consent
+                    .unconfirmed_domains()
+                    .contains("consent.test"),
+            "post-snapshot timeout must mark consent.test scope unconfirmed"
+        );
+        drop(recorded_consent);
+        assert_eq!(*h.source_persisted.lock(), 1);
+
+        h.finish().await;
+    });
+}
+
+/// Regression for R2 Disp N1: when the pre-acceptance `control_snapshot` is
+/// missing (`None`, e.g. baseline capture failed over CDP),
+/// `record_person_consent_answer` marks the domain's consent scope unconfirmed
+/// instead of silently skipping recording.
+#[test]
+fn person_consent_answer_marks_scope_unconfirmed_when_before_snapshot_missing() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let (_control_tx, control_rx) = watch::channel(Some("alice".to_owned()));
+        let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+        h.assert_no_command().await;
+
+        h.played
+            .send(&[frame_navigated("loader-n1-missing-before", WALL_URL)])
+            .await;
+        let create = h.next_command().await;
+        assert_eq!(create["method"], "Page.createIsolatedWorld");
+        h.played
+            .send(&[replay::answer(&create, json!({ "executionContextId": 98 }))])
+            .await;
+        let bind = h.next_command().await;
+        assert_eq!(bind["method"], "Runtime.addBinding");
+        h.played.send(&[replay::answer(&bind, json!({}))]).await;
+
+        // Fail `begin()`'s baseline `Storage.getCookies` so `control_snapshot`
+        // remains `None`.
+        let pre_cookies = h.next_command().await;
+        assert_eq!(pre_cookies["method"], "Storage.getCookies");
+        h.played
+            .send(&[json!({
+                "id": pre_cookies["id"],
+                "error": { "code": -32000, "message": "storage unavailable" },
+            })])
+            .await;
+
+        let start_cmd = h.next_command().await;
+        assert_eq!(start_cmd["method"], "Runtime.callFunctionOn");
+        h.played
+            .send(&[replay::answer(
+                &start_cmd,
+                json!({ "result": { "type": "string", "value": "started" } }),
+            )])
+            .await;
+
+        h.played
+            .send(&[binding_called(
+                98,
+                &json!({
+                    "kind": "person_answer",
+                    "url": WALL_URL,
+                    "answer": "accepted",
+                    "rule": "heuristic",
+                }),
+            )])
+            .await;
+
+        await_person_consent_audit(&mut h).await;
+        h.assert_no_command().await;
+
+        let recorded_consent = h.accepted_consent.lock().await;
+        assert!(recorded_consent.is_empty());
+        assert!(
+            !recorded_consent.is_verified("consent.test")
+                && recorded_consent.has_unconfirmed_scope()
+                && recorded_consent
+                    .unconfirmed_domains()
+                    .contains("consent.test"),
+            "missing pre-acceptance snapshot must mark consent.test scope unconfirmed"
+        );
+        drop(recorded_consent);
+        assert_eq!(*h.source_persisted.lock(), 1);
 
         h.finish().await;
     });

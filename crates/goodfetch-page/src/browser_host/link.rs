@@ -53,7 +53,7 @@ use super::{
     unreachable_error,
 };
 
-pub(super) use lends::{OpenRemoteLend, RemoteLendsState};
+pub(super) use lends::RemoteLendsState;
 
 /// One active JSON-RPC link from the engine to a Browser host process.
 pub(crate) struct BrowserHostLink {
@@ -453,6 +453,12 @@ impl BrowserHostLink {
         }
     }
 
+    /// Returns `true` while `generation` is still the active attached
+    /// transport generation and the link is not shutting down.
+    pub(super) fn is_generation_active(&self, generation: TransportGeneration) -> bool {
+        !self.shutdown.is_cancelled() && self.calls.lock().is_generation_active(generation)
+    }
+
     /// Handles an unexpected transport drop on this link (`LinkReader` EOF
     /// while `!self.shutdown.is_cancelled()`).
     pub(super) async fn on_transport_lost(
@@ -463,13 +469,17 @@ impl BrowserHostLink {
         if self.shutdown.is_cancelled() {
             return;
         }
-        // Ignore late EOF notifications from a superseded transport generation.
-        let detached = {
+        // Ignore late EOF notifications from a superseded transport generation,
+        // and atomically clear open lends under strict lock order `calls -> lends`
+        // so a racing `register_remote_lend` observes the lost generation.
+        let (detached, dropped) = {
             let mut calls = self.calls.lock();
             if calls.has_newer_generation(generation) {
                 return;
             }
-            calls.detach_generation(generation)
+            let detached = calls.detach_generation(generation);
+            let dropped = self.lends.lock().clear_all_for_lost_generation(generation);
+            (detached, dropped)
         };
         if let Some(previous) = detached {
             previous.transport_shutdown.cancel();
@@ -477,7 +487,6 @@ impl BrowserHostLink {
         self.mirrored_pauses.lock().clear();
         // Record every open remote raw CDP attach on this link as `unconfirmed`
         // in the Audit log and Run state (ADR 0003).
-        let dropped: Vec<OpenRemoteLend> = self.lends.lock().clear_all();
         for open in dropped {
             open.stop_forwarder.cancel();
             self.record_remote_attach_cut(

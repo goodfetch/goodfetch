@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::sync::Ordering;
 
-use super::super::calls::Outbound;
+use super::super::calls::{Outbound, TransportGeneration};
 use super::BrowserHostLink;
 
 /// Maximum buffered early `$/attach_cut` notices and recently closed remote
@@ -50,6 +50,10 @@ pub(in crate::browser_host) struct RemoteLendsState {
     /// duplicate late `$/attach_cut` notices from being buffered.
     recently_closed: BTreeSet<String>,
     recently_closed_order: VecDeque<String>,
+    /// Highest transport generation whose connection was already lost, so a
+    /// racing `register_remote_lend` for that generation never registers an
+    /// orphaned open lend.
+    lost_through: TransportGeneration,
 }
 
 impl RemoteLendsState {
@@ -90,6 +94,23 @@ impl RemoteLendsState {
         self.recently_closed.clear();
         self.recently_closed_order.clear();
         std::mem::take(&mut self.open).into_values().collect()
+    }
+
+    pub(in crate::browser_host) fn clear_all_for_lost_generation(
+        &mut self,
+        generation: TransportGeneration,
+    ) -> Vec<OpenRemoteLend> {
+        if generation > self.lost_through {
+            self.lost_through = generation;
+        }
+        self.clear_all()
+    }
+
+    pub(in crate::browser_host) fn is_generation_lost(
+        &self,
+        generation: TransportGeneration,
+    ) -> bool {
+        generation <= self.lost_through
     }
 }
 
@@ -214,10 +235,13 @@ impl BrowserHostLink {
         .await;
     }
 
-    /// Registers a newly opened remote raw CDP attach, records it in Run state
-    /// and the Audit log, reconciles any early `$/attach_cut` that arrived while
-    /// open registration was in flight, and spawns a renewal/cut forwarder when
-    /// lease-bound.
+    /// Registers a newly opened remote raw CDP attach pinned to `generation`,
+    /// records it in Run state and the Audit log, reconciles any early
+    /// `$/attach_cut` or transport loss that occurred while open registration
+    /// was in flight, and spawns a renewal/cut forwarder when lease-bound.
+    ///
+    /// Returns `true` when the lend remains open on `generation`, or `false`
+    /// when an early cut, lost generation, or shutdown closed it immediately.
     pub(in crate::browser_host) async fn register_remote_lend(
         self: &Arc<Self>,
         local_cdp_endpoint_id: String,
@@ -225,7 +249,8 @@ impl BrowserHostLink {
         page_id: String,
         reservation: Option<AttachReservation>,
         signal_rx: Option<watch::Receiver<AttachLeaseSignal>>,
-    ) {
+        generation: TransportGeneration,
+    ) -> bool {
         let session_id = self
             .session_id
             .lock()
@@ -243,12 +268,17 @@ impl BrowserHostLink {
         )
         .await;
 
+        // Strict lock order: `calls -> lends` (matches `on_transport_lost`).
         let early_cut = {
+            let calls = self.calls.lock();
             let mut lends = self.lends.lock();
             if let Some(cut) = lends.early_cuts.remove(&remote_cdp_endpoint_id) {
                 lends.mark_closed(remote_cdp_endpoint_id);
                 Some((cut.reason, cut.work_item_id))
-            } else if self.shutdown.is_cancelled() {
+            } else if !calls.is_generation_active(generation)
+                || lends.is_generation_lost(generation)
+                || self.shutdown.is_cancelled()
+            {
                 lends.mark_closed(remote_cdp_endpoint_id);
                 Some((AttachCutReason::Unconfirmed, None))
             } else {
@@ -289,7 +319,9 @@ impl BrowserHostLink {
                 reason,
             )
             .await;
+            return false;
         }
+        true
     }
 
     async fn record_remote_lend_open(

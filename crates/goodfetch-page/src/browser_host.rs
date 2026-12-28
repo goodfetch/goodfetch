@@ -124,6 +124,7 @@ impl RemoteSessions {
         mut pending_grant: Option<remote_sessions::PendingAttachGrant>,
         context: CallContext,
     ) -> Result<Answered, CallError> {
+        let generation = enqueued.generation;
         let call_result = if is_streaming {
             link.await_streaming(enqueued, &context, &self).await
         } else {
@@ -164,6 +165,7 @@ impl RemoteSessions {
         if operation.name == PAGE_LEND.name {
             self.finish_page_lend(
                 &link,
+                generation,
                 lent_ids,
                 lent_page_id,
                 attach_reservation,
@@ -186,6 +188,7 @@ impl RemoteSessions {
     async fn finish_page_lend(
         &self,
         link: &Arc<BrowserHostLink>,
+        generation: calls::TransportGeneration,
         lent_ids: Option<(String, String)>,
         lent_page_id: Option<String>,
         attach_reservation: Option<AttachReservation>,
@@ -213,17 +216,29 @@ impl RemoteSessions {
                 &json!({}),
             ));
         }
-        link.tracker.set_lifecycle(SessionState::Lent).await;
-        if let Some((local_eid, remote_eid)) = lent_ids {
+        let registered = if let Some((local_eid, remote_eid)) = lent_ids {
             let pid = lent_page_id.unwrap_or_default();
-            link.register_remote_lend(
-                local_eid,
-                remote_eid,
-                pid,
-                attach_reservation,
-                attach_signal_rx,
-            )
-            .await;
+            let registered = link
+                .register_remote_lend(
+                    local_eid.clone(),
+                    remote_eid,
+                    pid,
+                    attach_reservation,
+                    attach_signal_rx,
+                    generation,
+                )
+                .await;
+            if !registered {
+                self.lock_state().lends.remove(&local_eid);
+            }
+            registered
+        } else {
+            link.is_generation_active(generation)
+        };
+        if registered {
+            link.tracker
+                .set_lifecycle_if(SessionState::Lent, || link.is_generation_active(generation))
+                .await;
         }
         Ok(())
     }

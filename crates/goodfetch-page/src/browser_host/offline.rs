@@ -97,7 +97,21 @@ impl OfflineSessionTracker {
     /// Updates the tracked lifecycle state when a Session opens, lends, ends a
     /// lend, or closes cleanly.
     pub(crate) async fn set_lifecycle(&self, lifecycle: SessionState) {
+        self.set_lifecycle_if(lifecycle, || true).await;
+    }
+
+    /// Updates the tracked lifecycle state only if `predicate` still holds
+    /// while holding the tracker state lock, preventing a stale call from
+    /// overwriting a concurrent `on_link_lost()` transition.
+    pub(crate) async fn set_lifecycle_if(
+        &self,
+        lifecycle: SessionState,
+        predicate: impl FnOnce() -> bool,
+    ) {
         let mut guard = self.state.lock().await;
+        if !predicate() {
+            return;
+        }
         guard.lifecycle = lifecycle;
         if lifecycle == SessionState::Closed {
             guard.pause_reason = None;

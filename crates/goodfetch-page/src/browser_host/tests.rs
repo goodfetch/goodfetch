@@ -1291,14 +1291,18 @@ fn early_attach_cut_reconciles_when_register_remote_lend_completes() {
             "early $/attach_cut must be buffered until register_remote_lend runs"
         );
 
-        link.register_remote_lend(
-            "bh-cdp-endpoint-early".to_owned(),
-            "remote-eid-early".to_owned(),
-            "bh-page-early".to_owned(),
-            Some(reservation),
-            Some(rx),
-        )
-        .await;
+        assert!(
+            !link
+                .register_remote_lend(
+                    "bh-cdp-endpoint-early".to_owned(),
+                    "remote-eid-early".to_owned(),
+                    "bh-page-early".to_owned(),
+                    Some(reservation),
+                    Some(rx),
+                    TransportGeneration(1),
+                )
+                .await
+        );
 
         assert!(
             !link.lends.lock().open.contains_key("bh-cdp-endpoint-early"),
@@ -1452,14 +1456,17 @@ fn attach_lease_forwarder_delivers_mid_rtt_renewal_and_pre_spawn_ended_cut() {
         .expect("send mid-RTT renewal");
         let res1 = AttachReservation::with_commit("wi-renew".to_owned(), rx1, None, ());
 
-        link.register_remote_lend(
-            "bh-cdp-renew".to_owned(),
-            "remote-cdp-renew".to_owned(),
-            "bh-page-renew".to_owned(),
-            Some(res1),
-            Some(pinned_rx1),
-        )
-        .await;
+        assert!(
+            link.register_remote_lend(
+                "bh-cdp-renew".to_owned(),
+                "remote-cdp-renew".to_owned(),
+                "bh-page-renew".to_owned(),
+                Some(res1),
+                Some(pinned_rx1),
+                TransportGeneration(1),
+            )
+            .await
+        );
 
         let renew_notice = parse_attach_lease_outbound(
             tokio::time::timeout(Duration::from_secs(2), outgoing_rx.recv())
@@ -1503,14 +1510,17 @@ fn attach_lease_forwarder_delivers_mid_rtt_renewal_and_pre_spawn_ended_cut() {
         drop(tx2);
         let res2 = AttachReservation::with_commit("wi-ended-pre".to_owned(), rx2, None, ());
 
-        link.register_remote_lend(
-            "bh-cdp-ended-pre".to_owned(),
-            "remote-cdp-ended-pre".to_owned(),
-            "bh-page-ended-pre".to_owned(),
-            Some(res2),
-            Some(pinned_rx2),
-        )
-        .await;
+        assert!(
+            link.register_remote_lend(
+                "bh-cdp-ended-pre".to_owned(),
+                "remote-cdp-ended-pre".to_owned(),
+                "bh-page-ended-pre".to_owned(),
+                Some(res2),
+                Some(pinned_rx2),
+                TransportGeneration(1),
+            )
+            .await
+        );
 
         let cut_notice2 = parse_attach_lease_outbound(
             tokio::time::timeout(Duration::from_secs(2), outgoing_rx.recv())
@@ -1831,6 +1841,116 @@ fn finish_forwarded_removes_state_lends_entry_when_attach_commit_fails() {
             link.lends.lock().open.is_empty(),
             "commit failure must not register open remote lend"
         );
+        link.shutdown().await;
+    });
+}
+
+/// Regression for disp-B5: when `on_transport_lost(gen)` fires before or during
+/// `finish_page_lend` / `register_remote_lend`, the lend pinned to `gen` drops
+/// its `AttachReservation`, records `raw_cdp_attaches.cut_reason = "unconfirmed"`
+/// and `lent_page_ended`, prunes `RemoteState::lends`, and never clobbers the
+/// offline `tracker` back to `SessionState::Lent`.
+///
+/// Covers: `story:3-113`
+#[test]
+fn transport_lost_before_finish_page_lend_drops_reservation_records_unconfirmed_and_preserves_offline_tracker()
+ {
+    use crate::sync::{AtomicBool, Ordering};
+    use goodfetch_engine::lease::{AttachLeaseSignal, AttachReservation};
+    use goodfetch_protocol::audit::{LENT_PAGE_ATTACHED, LENT_PAGE_ENDED};
+
+    run_with_context(|run, context| async move {
+        let (remote, link) = test_link(HostKind::Personal, &run, &context);
+        let (outgoing, _outgoing_rx) = mpsc::channel::<Outbound>(8);
+        let (generation, _) = link
+            .calls
+            .lock()
+            .attach_transport(outgoing, link.shutdown.child_token());
+        link.tracker.set_lifecycle(SessionState::Open).await;
+
+        let local_eid = "bh-cdp-lost-race".to_owned();
+        let remote_eid = "remote-cdp-lost-race".to_owned();
+        remote
+            .lock_state()
+            .lends
+            .insert(local_eid.clone(), (Arc::clone(&link), remote_eid.clone()));
+
+        let (_tx, rx) = tokio::sync::watch::channel(AttachLeaseSignal::Active {
+            remaining: Duration::from_secs(30),
+        });
+        let dropped = Arc::new(AtomicBool::new(false));
+        let reservation = AttachReservation::with_commit(
+            "wi-lost-race".to_owned(),
+            rx.clone(),
+            None,
+            DropFlag(Arc::clone(&dropped)),
+        );
+
+        // Transport is lost BEFORE `finish_page_lend` runs (e.g., while
+        // `page.lend` reply was processed and commit/registration raced EOF).
+        link.on_transport_lost(generation, &remote).await;
+        assert!(
+            matches!(link.tracker.state().await, SessionState::Offline(_)),
+            "personal Browser host tracker must transition to Offline on link loss"
+        );
+
+        // Now `finish_page_lend` executes for the stale generation.
+        remote
+            .finish_page_lend(
+                &link,
+                generation,
+                Some((local_eid.clone(), remote_eid.clone())),
+                Some("bh-page-lost-race".to_owned()),
+                Some(reservation),
+                Some(rx),
+            )
+            .await
+            .expect("finish_page_lend reconciles lost generation cleanly");
+
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "lost generation must drop AttachReservation immediately"
+        );
+        assert!(
+            !link.lends.lock().open.contains_key(&local_eid),
+            "lost generation must not leave lend open in link.lends"
+        );
+        assert!(
+            !remote.lock_state().lends.contains_key(&local_eid),
+            "lost generation must prune RemoteState::lends"
+        );
+        assert!(
+            matches!(link.tracker.state().await, SessionState::Offline(_)),
+            "finish_page_lend on lost generation must never clobber Offline tracker back to Lent"
+        );
+
+        let row: (Option<String>, Option<String>) = link
+            .run_state
+            .read(|conn| {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT cut_reason, cut_at FROM raw_cdp_attaches WHERE attach_id = ?1",
+                )?;
+                stmt.query_row(["bh-cdp-lost-race"], |row| Ok((row.get(0)?, row.get(1)?)))
+            })
+            .await
+            .expect("read raw_cdp_attaches row");
+        assert_eq!(row.0.as_deref(), Some("unconfirmed"));
+        assert!(row.1.is_some(), "cut_at must be recorded");
+
+        let entries = link.audit.entries_after(0).expect("read audit entries");
+        assert!(
+            entries.iter().any(|e| e.kind == LENT_PAGE_ATTACHED.name
+                && e.details["cdp_endpoint_id"] == json!("bh-cdp-lost-race")),
+            "audit must record lent_page_attached"
+        );
+        assert!(
+            entries.iter().any(|e| e.kind == LENT_PAGE_ENDED.name
+                && e.details["cdp_endpoint_id"] == json!("bh-cdp-lost-race")
+                && e.details["reason"] == json!("unconfirmed")
+                && e.details["work_item_id"] == json!("wi-lost-race")),
+            "audit must record lent_page_ended with unconfirmed"
+        );
+
         link.shutdown().await;
     });
 }

@@ -34,7 +34,7 @@ pub(super) type ReverseCancelMap =
 /// Monotonic counter identifying one attached transport connection on a
 /// [`BrowserHostLink`], so EOF or writer exit on an older transport never
 /// detaches or clears calls belonging to a reconnected transport.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct TransportGeneration(pub(super) u64);
 
 /// Active transport half of a [`BrowserHostLink`], replaced in place when a
@@ -166,6 +166,12 @@ impl LinkCalls {
     pub(super) fn has_newer_generation(&self, generation: TransportGeneration) -> bool {
         self.next_generation > generation.0
     }
+
+    pub(super) fn is_generation_active(&self, generation: TransportGeneration) -> bool {
+        self.transport
+            .as_ref()
+            .is_some_and(|active| active.generation == generation)
+    }
 }
 
 /// One message queued synchronously in strict arrival order onto a Browser host
@@ -235,6 +241,7 @@ impl Drop for CancelOnDrop {
 /// Handle returned by synchronously enqueueing one outbound JSON-RPC call.
 pub(super) struct EnqueuedCall {
     pub(super) id: RequestId,
+    pub(super) generation: TransportGeneration,
     pub(super) span: tracing::Span,
     pub(super) outgoing: mpsc::Sender<Outbound>,
     pub(super) reply_rx: ReplyReceiver,
@@ -276,7 +283,7 @@ impl BrowserHostLink {
         } else {
             (None, None)
         };
-        let outgoing = {
+        let (outgoing, generation) = {
             let mut calls = self.calls.lock();
             let Some(active) = calls.transport.as_ref() else {
                 return Err(unreachable_error(
@@ -298,7 +305,7 @@ impl BrowserHostLink {
                     "the Browser host connection closed or backpressured before the request was sent",
                 ));
             }
-            outgoing
+            (outgoing, generation)
         };
         let cancel_on_drop = CancelOnDrop {
             state: Some(CancelOnDropState {
@@ -309,6 +316,7 @@ impl BrowserHostLink {
         };
         Ok(EnqueuedCall {
             id,
+            generation,
             span,
             outgoing,
             reply_rx,
@@ -488,6 +496,7 @@ impl BrowserHostLink {
             mut reply_rx,
             stream_rx,
             mut cancel_on_drop,
+            ..
         } = enqueued;
         let mut stream_rx = stream_rx.expect("invariant: streaming call created stream channel");
         let stream = context.stream();

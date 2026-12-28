@@ -7,10 +7,11 @@ use schemars::generate::SchemaSettings;
 use serde_json::{Map, Value};
 
 use super::cycles::break_ref_cycles;
+use super::dedup::factor_repeated_subschemas;
 use super::nullable::{
     NON_INTERACTING_ONE_OF_SIBLINGS, collapse_nullable_any_of, collapse_nullable_ref_any_of,
-    def_has_forbidden_single_use_keyword, flatten_nested_any_of, hoist_common_object_type,
-    is_annotation_only_key,
+    collapse_nullable_tagged_object_one_of, def_has_forbidden_single_use_keyword,
+    flatten_nested_any_of, hoist_common_object_type, hoist_common_required, is_annotation_only_key,
 };
 use super::{OMITTED_GRANTING_PARAMS, OMITTED_HANDLER_PARAMS};
 use crate::catalog::Operation;
@@ -28,10 +29,11 @@ const RUST_NUMERIC_FORMATS: &[&str] = &[
 
 /// Draft 2020-12 keywords whose values are maps of subschemas (excluding
 /// `"$defs"`, which walkers handle explicitly according to container scope).
-const SUBSCHEMA_MAP_KEYWORDS: &[&str] = &["properties", "patternProperties", "dependentSchemas"];
+pub(super) const SUBSCHEMA_MAP_KEYWORDS: &[&str] =
+    &["properties", "patternProperties", "dependentSchemas"];
 
 /// Draft 2020-12 keywords whose values are single subschemas.
-const SUBSCHEMA_VALUE_KEYWORDS: &[&str] = &[
+pub(super) const SUBSCHEMA_VALUE_KEYWORDS: &[&str] = &[
     "items",
     "additionalProperties",
     "not",
@@ -46,7 +48,7 @@ const SUBSCHEMA_VALUE_KEYWORDS: &[&str] = &[
 ];
 
 /// Draft 2020-12 keywords whose values are arrays of subschemas.
-const SUBSCHEMA_ARRAY_KEYWORDS: &[&str] = &["oneOf", "anyOf", "allOf", "prefixItems"];
+pub(super) const SUBSCHEMA_ARRAY_KEYWORDS: &[&str] = &["oneOf", "anyOf", "allOf", "prefixItems"];
 
 /// Standalone Draft 2020-12 keywords permitted in a leaf `$defs` entry eligible
 /// for byte-shrinking inlining. Explicitly excludes subschema applicators,
@@ -379,6 +381,9 @@ fn compact_schema(schema: &mut Map<String, Value>) {
     prune_unreachable_defs(schema);
     walk_subschemas_mut(schema, true, &mut flatten_nested_any_of);
     walk_subschemas_mut(schema, true, &mut hoist_common_object_type);
+    walk_subschemas_mut(schema, true, &mut collapse_nullable_tagged_object_one_of);
+    walk_subschemas_mut(schema, true, &mut hoist_common_required);
+    factor_repeated_subschemas(schema);
 }
 
 fn normalize_schema_map(map: &mut Map<String, Value>, scope: SchemaScope) {
@@ -1025,13 +1030,15 @@ mod tests {
             json!({ "type": "object" })
         );
         // LocatorBy collapses the 5 identical text/label/placeholder/alt_text/title branches
-        // into one branch (7 -> 3), widens with `{"type": "null"}` since all sites are
-        // nullable (3 -> 4), and collapses AriaRole's 84-branch oneOf into enum.
-        let locator_by_branches = defs["LocatorBy"]["oneOf"]
+        // into one branch (7 -> 3), widens to nullable `type: ["object", "null"]` with
+        // hoisted `required: ["kind"]` and disjoint `anyOf` branches, and collapses AriaRole's
+        // 84-branch oneOf into a string enum.
+        assert_eq!(defs["LocatorBy"]["type"], json!(["object", "null"]));
+        assert_eq!(defs["LocatorBy"]["required"], json!(["kind"]));
+        let locator_by_branches = defs["LocatorBy"]["anyOf"]
             .as_array()
-            .expect("LocatorBy.oneOf");
-        assert_eq!(locator_by_branches.len(), 4);
-        assert_eq!(locator_by_branches[3], json!({ "type": "null" }));
+            .expect("LocatorBy.anyOf");
+        assert_eq!(locator_by_branches.len(), 3);
         assert!(
             locator_by_branches[0]["properties"]["role"]["enum"]
                 .as_array()
@@ -2849,5 +2856,189 @@ mod tests {
         .unwrap();
         super::super::nullable::flatten_nested_any_of(&mut empty_nested);
         assert_eq!(empty_nested["anyOf"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn collapses_nullable_tagged_object_one_of_and_hoists_required_losslessly() {
+        let mut schema: Map<String, Value> = serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "tagged_opt": {
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["kind", "role"],
+                            "properties": {
+                                "kind": { "type": "string", "const": "role" },
+                                "role": { "type": "string" }
+                            }
+                        },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["kind", "text"],
+                            "properties": {
+                                "kind": { "type": "string", "enum": ["text", "label"] },
+                                "text": { "type": "string" }
+                            }
+                        },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["kind"],
+                            "properties": { "kind": { "type": "string", "const": "any" } }
+                        },
+                        { "type": "null" }
+                    ]
+                },
+                "overlapping_opt": {
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["kind", "a"],
+                            "properties": {
+                                "kind": { "type": "string", "enum": ["shared", "only_a"] },
+                                "a": { "type": "string" }
+                            }
+                        },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["kind", "b"],
+                            "properties": {
+                                "kind": { "type": "string", "enum": ["shared", "only_b"] },
+                                "b": { "type": "integer" }
+                            }
+                        },
+                        { "type": "null" }
+                    ]
+                },
+                "non_object_kw_opt": {
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "required": ["kind"],
+                            "properties": { "kind": { "type": "string", "const": "a" } },
+                            "not": { "required": ["bad"] }
+                        },
+                        {
+                            "type": "object",
+                            "required": ["kind"],
+                            "properties": { "kind": { "type": "string", "const": "b" } }
+                        },
+                        { "type": "null" }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        let before = schema.clone();
+        compact_schema(&mut schema);
+
+        let tagged = schema["properties"]["tagged_opt"].as_object().unwrap();
+        assert_eq!(tagged.get("type"), Some(&json!(["object", "null"])));
+        assert_eq!(tagged.get("required"), Some(&json!(["kind"])));
+        assert!(tagged.get("oneOf").is_none());
+        let branches = tagged["anyOf"].as_array().unwrap();
+        assert_eq!(branches.len(), 3);
+        assert!(branches.iter().all(|b| b.get("type").is_none()));
+        assert!(branches[2].get("required").is_none());
+        assert!(
+            schema["properties"]["overlapping_opt"]
+                .get("oneOf")
+                .is_some()
+        );
+        assert!(
+            schema["properties"]["non_object_kw_opt"]
+                .get("oneOf")
+                .is_some()
+        );
+
+        assert_schema_equivalence(
+            &before,
+            &schema,
+            &[
+                json!({ "tagged_opt": null, "overlapping_opt": null, "non_object_kw_opt": null }),
+                json!({ "tagged_opt": { "kind": "role", "role": "button" } }),
+                json!({ "tagged_opt": { "kind": "label", "text": "Save" } }),
+                json!({ "tagged_opt": { "kind": "any" } }),
+                json!({ "overlapping_opt": { "kind": "shared", "a": "ok" } }),
+                json!({ "non_object_kw_opt": { "kind": "a" } }),
+            ],
+            &[
+                json!({ "tagged_opt": "not-an-object" }),
+                json!({ "tagged_opt": {} }),
+                json!({ "tagged_opt": { "kind": "role" } }),
+                json!({ "tagged_opt": { "kind": "any", "extra": 1 } }),
+                json!({ "overlapping_opt": { "kind": "shared", "a": "x", "b": 1 } }),
+                json!({ "non_object_kw_opt": { "kind": "a", "bad": 1 } }),
+            ],
+        );
+    }
+
+    #[test]
+    fn factors_repeated_subschemas_respecting_embedded_id_boundaries() {
+        let mut schema: Map<String, Value> = serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "first": { "anyOf": [{ "$ref": "#/$defs/Text" }, { "type": "null" }] },
+                "second": { "anyOf": [{ "$ref": "#/$defs/Text" }, { "type": "null" }] },
+                "third": { "anyOf": [{ "$ref": "#/$defs/Text" }, { "type": "null" }] },
+                "req": { "$ref": "#/$defs/Text" },
+                "embedded": {
+                    "$id": "https://example.test/embedded-dedup.json",
+                    "type": "object",
+                    "properties": {
+                        "x": { "anyOf": [{ "$ref": "#/$defs/Text" }, { "type": "null" }] }
+                    },
+                    "$defs": { "Text": { "type": "integer" } }
+                }
+            },
+            "$defs": {
+                "Text": {
+                    "anyOf": [
+                        { "type": "string" },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["pattern"],
+                            "properties": { "pattern": { "type": "string" } }
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        let before = schema.clone();
+        compact_schema(&mut schema);
+
+        assert!(schema["properties"]["first"].get("$ref").is_some());
+        assert_eq!(
+            schema["properties"]["first"],
+            schema["properties"]["second"]
+        );
+        assert_eq!(schema["properties"]["first"], schema["properties"]["third"]);
+        assert!(
+            schema["properties"]["embedded"]["properties"]["x"]
+                .get("anyOf")
+                .is_some(),
+            "dedup must not cross embedded $id boundaries"
+        );
+
+        assert_schema_equivalence(
+            &before,
+            &schema,
+            &[
+                json!({ "first": null, "second": "hi", "third": { "pattern": "^ok$" }, "req": "x", "embedded": { "x": 7 } }),
+                json!({ "embedded": { "x": null } }),
+            ],
+            &[
+                json!({ "req": null }),
+                json!({ "first": 123 }),
+                json!({ "embedded": { "x": "not-an-int" } }),
+            ],
+        );
     }
 }

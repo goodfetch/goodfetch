@@ -529,6 +529,7 @@ mod tests {
                     .into_by(AriaRole::Button),
             ),
             steps: vec![LocatorStep::First],
+            frames: Vec::new(),
         };
         assert_eq!(
             PauseUntil::from(semantic.query()),

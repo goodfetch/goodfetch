@@ -466,3 +466,273 @@ pub(super) fn hoist_common_object_type(map: &mut Map<String, Value>) {
             .or_insert_with(|| Value::String("object".to_owned()));
     }
 }
+
+/// Object-scoped Draft 2020-12 keywords that vacuously succeed on `null`, so a
+/// branch carrying only these (plus annotations) accepts `null` under `anyOf`.
+const OBJECT_SCOPED_KEYWORDS: &[&str] = &[
+    "type",
+    "properties",
+    "required",
+    "additionalProperties",
+    "minProperties",
+    "maxProperties",
+    "patternProperties",
+    "propertyNames",
+    "dependentRequired",
+    "dependentSchemas",
+];
+
+fn extract_string_discriminator_values(
+    branch: &Map<String, Value>,
+    key: &str,
+) -> Option<BTreeSet<String>> {
+    let prop = branch
+        .get("properties")
+        .and_then(Value::as_object)?
+        .get(key)?
+        .as_object()?;
+    if let Some(constant) = prop.get("const").and_then(Value::as_str) {
+        let mut set = BTreeSet::new();
+        set.insert(constant.to_owned());
+        return Some(set);
+    }
+    let variants = prop.get("enum").and_then(Value::as_array)?;
+    if variants.is_empty() {
+        return None;
+    }
+    let mut set = BTreeSet::new();
+    for item in variants {
+        let value = item.as_str()?;
+        set.insert(value.to_owned());
+    }
+    Some(set)
+}
+
+fn object_branches_have_disjoint_required_discriminator(branches: &[&Map<String, Value>]) -> bool {
+    let mut common_required: Option<BTreeSet<&str>> = None;
+    for branch in branches {
+        let Some(req) = branch.get("required").and_then(Value::as_array) else {
+            return false;
+        };
+        let mut keys = BTreeSet::new();
+        for item in req {
+            let Some(name) = item.as_str() else {
+                return false;
+            };
+            keys.insert(name);
+        }
+        common_required = Some(match common_required {
+            None => keys,
+            Some(prev) => prev.intersection(&keys).copied().collect(),
+        });
+    }
+    let Some(candidates) = common_required else {
+        return false;
+    };
+    for disc_key in candidates {
+        let mut seen = BTreeSet::new();
+        let mut disjoint = true;
+        for branch in branches {
+            let Some(values) = extract_string_discriminator_values(branch, disc_key) else {
+                disjoint = false;
+                break;
+            };
+            if values.iter().any(|val| !seen.insert(val.clone())) {
+                disjoint = false;
+                break;
+            }
+        }
+        if disjoint {
+            return true;
+        }
+    }
+    false
+}
+
+/// Collapses a nullable `oneOf` whose branches are `>= 2` mutually exclusive
+/// pure-object schemas (disjoint via a shared required string `const`/`enum`
+/// discriminator, with only object-scoped keywords) plus one bare
+/// `{"type": "null"}` branch into `"type": ["object", "null"]` with `"anyOf"`
+/// over the object branches without repeated `"type": "object"`.
+///
+/// Soundness: non-object/non-null instances are rejected by `"type"`; `null`
+/// passes `"type"` and vacuously satisfies every object-scoped branch in
+/// `"anyOf"`; any object matches at most one branch due to the disjoint
+/// required discriminator, so `"anyOf"` (`>= 1`) equals `"oneOf"` (`== 1`).
+pub(super) fn collapse_nullable_tagged_object_one_of(map: &mut Map<String, Value>) {
+    if !map
+        .keys()
+        .all(|k| k == "oneOf" || NON_INTERACTING_ONE_OF_SIBLINGS.contains(&k.as_str()))
+    {
+        return;
+    }
+    let Some(Value::Array(branches)) = map.get("oneOf") else {
+        return;
+    };
+    if branches.len() < 3 {
+        return;
+    }
+
+    let mut null_count = 0usize;
+    let mut object_branches: Vec<&Map<String, Value>> = Vec::with_capacity(branches.len());
+    for branch in branches {
+        let Some(obj) = branch.as_object() else {
+            return;
+        };
+        if obj.len() == 1 && obj.get("type").and_then(Value::as_str) == Some("null") {
+            null_count += 1;
+            continue;
+        }
+        if obj.get("type").and_then(Value::as_str) != Some("object")
+            || !obj
+                .keys()
+                .all(|k| OBJECT_SCOPED_KEYWORDS.contains(&k.as_str()) || is_annotation_only_key(k))
+            || !obj
+                .keys()
+                .any(|k| k != "type" && !is_annotation_only_key(k))
+        {
+            return;
+        }
+        object_branches.push(obj);
+    }
+
+    if null_count != 1 || object_branches.len() < 2 {
+        return;
+    }
+    if !object_branches_have_disjoint_required_discriminator(&object_branches) {
+        return;
+    }
+
+    let Some(Value::Array(taken)) = map.remove("oneOf") else {
+        return;
+    };
+    let mut compact_branches = Vec::with_capacity(taken.len().saturating_sub(1));
+    for branch in taken {
+        if let Value::Object(mut obj) = branch {
+            if obj.len() == 1 && obj.get("type").and_then(Value::as_str) == Some("null") {
+                continue;
+            }
+            obj.remove("type");
+            compact_branches.push(Value::Object(obj));
+        }
+    }
+    map.insert(
+        "type".to_owned(),
+        Value::Array(vec![
+            Value::String("object".to_owned()),
+            Value::String("null".to_owned()),
+        ]),
+    );
+    map.insert("anyOf".to_owned(), Value::Array(compact_branches));
+}
+
+fn is_object_or_nullable_object_type(ty: Option<&Value>) -> bool {
+    match ty {
+        Some(Value::String(s)) => s == "object",
+        Some(Value::Array(items)) => {
+            items.len() == 2
+                && items.iter().any(|v| v.as_str() == Some("object"))
+                && items.iter().any(|v| v.as_str() == Some("null"))
+        }
+        _ => false,
+    }
+}
+
+fn string_set_from_array(items: &[Value]) -> Option<BTreeSet<String>> {
+    let mut set = BTreeSet::new();
+    for item in items {
+        set.insert(item.as_str()?.to_owned());
+    }
+    Some(set)
+}
+
+fn common_required_keys(branches: &[Value]) -> Option<BTreeSet<String>> {
+    if branches.len() < 2 {
+        return None;
+    }
+    let mut common: Option<BTreeSet<String>> = None;
+    for branch in branches {
+        let obj = branch.as_object()?;
+        if SINGLE_USE_DEF_FORBIDDEN_KEYWORDS
+            .iter()
+            .any(|&forbidden| obj.contains_key(forbidden))
+        {
+            return None;
+        }
+        let req_set = string_set_from_array(obj.get("required")?.as_array()?)?;
+        if req_set.is_empty() {
+            return None;
+        }
+        common = Some(match common {
+            None => req_set,
+            Some(prev) => prev.intersection(&req_set).cloned().collect(),
+        });
+    }
+    common.filter(|set| !set.is_empty())
+}
+
+/// Hoists `required` keys shared by every branch of a `type: "object"` or
+/// `type: ["object", "null"]` `oneOf`/`anyOf` union onto the enclosing schema
+/// whenever doing so strictly shrinks serialized JSON bytes and keeps every
+/// branch constrained by at least one non-annotation keyword.
+pub(super) fn hoist_common_required(map: &mut Map<String, Value>) {
+    if !is_object_or_nullable_object_type(map.get("type"))
+        || SINGLE_USE_DEF_FORBIDDEN_KEYWORDS
+            .iter()
+            .any(|&forbidden| map.contains_key(forbidden))
+    {
+        return;
+    }
+    for key in ["oneOf", "anyOf"] {
+        let Some(common) = map
+            .get(key)
+            .and_then(Value::as_array)
+            .and_then(|branches| common_required_keys(branches))
+        else {
+            continue;
+        };
+
+        let before_bytes = serde_json::to_vec(map).map_or(usize::MAX, |v| v.len());
+        let mut candidate = map.clone();
+        let mut parent_req = match candidate.get("required") {
+            Some(Value::Array(items)) => match string_set_from_array(items) {
+                Some(set) => set,
+                None => continue,
+            },
+            None => BTreeSet::new(),
+            Some(_) => continue,
+        };
+        parent_req.extend(common.iter().cloned());
+        candidate.insert(
+            "required".to_owned(),
+            Value::Array(parent_req.into_iter().map(Value::String).collect()),
+        );
+
+        let mut branches_stay_constrained = true;
+        if let Some(Value::Array(cand_branches)) = candidate.get_mut(key) {
+            for branch in cand_branches.iter_mut() {
+                let Some(obj) = branch.as_object_mut() else {
+                    branches_stay_constrained = false;
+                    break;
+                };
+                if let Some(Value::Array(req)) = obj.get_mut("required") {
+                    req.retain(|item| item.as_str().is_none_or(|name| !common.contains(name)));
+                    if req.is_empty() {
+                        obj.remove("required");
+                    }
+                }
+                if !obj.keys().any(|k| !is_annotation_only_key(k)) {
+                    branches_stay_constrained = false;
+                    break;
+                }
+            }
+        }
+        if !branches_stay_constrained {
+            continue;
+        }
+        let after_bytes = serde_json::to_vec(&candidate).map_or(usize::MAX, |v| v.len());
+        if after_bytes < before_bytes {
+            *map = candidate;
+        }
+    }
+}

@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 
 mod cycles;
+mod dedup;
 mod nullable;
 mod schema;
 pub use schema::input_schema_for;

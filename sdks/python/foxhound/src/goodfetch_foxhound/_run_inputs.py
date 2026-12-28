@@ -14,12 +14,12 @@ from __future__ import annotations
 
 import inspect
 import os
-import threading
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, cast
 
+from goodfetch_collie_client import markers as _collie_markers
 from goodfetch_collie_client.generated.models import RecordingMode
 from goodfetch_collie_client.handle import NotGiven, not_given, timeout_of
 from goodfetch_collie_client.limits import limit_list
@@ -38,9 +38,6 @@ if TYPE_CHECKING:
     from goodfetch_collie_client.limits import Limits
 
     from goodfetch_foxhound.generated.settings import CrawlSettings
-
-_warned_settings: Final[set[str]] = set()
-_warn_lock: Final = threading.Lock()
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,22 +96,28 @@ def _warn_deprecated_settings(
 ) -> None:
     """Warns once per process for each deprecated key set, at the caller's line.
 
-    Attributing explicitly to the user's call site keeps Python's default
-    `__main__` `DeprecationWarning` filter working across both multi-frame
-    async helpers and sync `PrivateLoop` thread hops without altering
-    `goodfetch_collie_client.markers` (which hardcodes `stacklevel=4`).
+    Deduplicates against `goodfetch_collie_client.markers`'s canonical process
+    registry (ADR 0099) while attributing explicitly to the user's call site so
+    Python's default `__main__` `DeprecationWarning` filter works across both
+    multi-frame async helpers and sync `PrivateLoop` thread hops without
+    altering `goodfetch_collie_client.markers` (which hardcodes `stacklevel=4`).
     """
     if settings is None:
         return
+    # Share ADR 0099 once-per-process dedup with `goodfetch_collie_client.markers`
+    # so Collie and Foxhound operations never warn twice for the same setting key.
+    lock = _collie_markers._lock  # pyright: ignore[reportPrivateUsage]
+    warned = _collie_markers._warned  # pyright: ignore[reportPrivateUsage]
     site: CallerSite | None = caller_site
     site_resolved = caller_site is not None
     for key, text in FOXHOUND_DEPRECATED_SETTINGS.items():
         if not _sets(settings, key):
             continue
-        with _warn_lock:
-            if key in _warned_settings:
+        marker_key = ("deprecated setting", key)
+        with lock:
+            if marker_key in warned:
                 continue
-            _warned_settings.add(key)
+            warned.add(marker_key)
         if not site_resolved:
             site = capture_caller_site()
             site_resolved = True

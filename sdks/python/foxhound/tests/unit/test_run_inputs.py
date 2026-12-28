@@ -525,6 +525,19 @@ class Fake(ByteStream):
                         "correlation": {"kind": "admitted", "crawl_request_id": "1"},
                     }],
                 }})
+            elif method == "batch.retry":
+                self.calls.append(method)
+                await self._reply({"jsonrpc": "2.0", "id": req_id, "result": {
+                    "run_id": "b1", "retried_requests": 1,
+                    "retried_positions": [0],
+                }})
+            elif method == "crawl.map":
+                self.calls.append(method)
+                await self._reply({"jsonrpc": "2.0", "id": req_id, "result": {
+                    "status": "complete", "seed_url": "https://e.test/",
+                    "final_seed_url": "https://e.test/", "candidates": [],
+                    "sources_read": [], "limits_applied": {},
+                }})
             elif method == "crawl.start":
                 self.calls.append(method)
                 await self._reply({"jsonrpc": "2.0", "id": req_id, "result": {
@@ -812,3 +825,134 @@ print(json.dumps({
         "invalid_deps": [],
         "valid_deps": 1,
     }
+
+
+@pytest.mark.parametrize(
+    ("body", "expected_calls", "check_default", "check_call_line"),
+    [
+        pytest.param(
+            """
+engine = Fake()
+async def main():
+    async with async_connect_over(engine) as fh:
+        urls = ["https://e.test/"]
+        async with await fh.start_batch(urls, settings=SETTINGS) as b:  # CALL_LINE
+            await b.retry(positions=[0], settings=SETTINGS)
+anyio.run(main)
+print(json.dumps({"calls": engine.calls}))
+""",
+            ["batch.start", "batch.retry"],
+            True,
+            True,
+            id="async-start-batch-then-retry",
+        ),
+        pytest.param(
+            """
+engine = Fake()
+with connect_over(engine) as fh:
+    urls = ["https://e.test/"]
+    with fh.start_batch(urls, settings=SETTINGS) as b:  # CALL_LINE
+        b.retry(positions=[0], settings=SETTINGS)
+print(json.dumps({"calls": engine.calls}))
+""",
+            ["batch.start", "batch.retry"],
+            True,
+            True,
+            id="sync-start-batch-then-retry",
+        ),
+        pytest.param(
+            """
+engine = Fake()
+async def main():
+    async with async_connect_over(engine) as fh:
+        await fh.map("https://e.test/", settings=SETTINGS)
+        await fh.read("https://e.test/", settings=SETTINGS)
+anyio.run(main)
+print(json.dumps({"calls": engine.calls}))
+""",
+            ["crawl.map", "crawl.read"],
+            False,
+            False,
+            id="async-map-then-read",
+        ),
+        pytest.param(
+            """
+from goodfetch_foxhound.generated.models import CrawlStartParams
+from goodfetch_foxhound.generated.operations import FoxhoundOperations
+
+class StubCaller:
+    def __init__(self):
+        self.calls = []
+    def call(self, operation, params):
+        self.calls.append(operation)
+        return {
+            "run_id": "c0", "started_as": "new", "lifecycle": "running",
+            "needs": "foxhound", "seeds": [],
+        }
+
+caller = StubCaller()
+ops = FoxhoundOperations(caller)
+params = CrawlStartParams.model_validate({
+    "seeds": [{"label": "listing", "url": "https://e.test/"}],
+    "settings": SETTINGS,
+})
+ops.crawl_start(params)  # CALL_LINE
+engine = Fake()
+with connect_over(engine) as fh:
+    with fh.start_crawl(
+        DECL,
+        seeds=[seed("https://e.test/", "listing")],
+        settings=SETTINGS,
+        detached=True,
+    ):
+        pass
+print(json.dumps({"calls": caller.calls + engine.calls}))
+""",
+            ["crawl.start", "crawl.start"],
+            True,
+            True,
+            id="ops-crawl-start-then-sync-start-crawl",
+        ),
+    ],
+)
+def test_deprecated_settings_dedup_shared_with_collie_markers_in_subprocess(
+    body: str,
+    expected_calls: list[str],
+    *,
+    check_default: bool,
+    check_call_line: bool,
+) -> None:
+    """Shared ADR 0099 dedup holds across `_run_inputs` and `collie_client.markers`."""
+    script = _SUBPROCESS_ENGINE_SCRIPT + body
+    expected_prefix = (
+        f"<string>:{_call_line_of(script)}: DeprecationWarning: "
+        "The setting `sample.echo_repeats` is deprecated."
+        if check_call_line
+        else None
+    )
+
+    cmds: list[list[str]] = (
+        [
+            [sys.executable, "-c", script],
+            [sys.executable, "-W", "always", "-c", script],
+        ]
+        if check_default
+        else [[sys.executable, "-W", "always", "-c", script]]
+    )
+    for cmd in cmds:
+        ran = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        )
+        assert json.loads(ran.stdout) == {"calls": expected_calls}
+        dep_lines = [
+            line
+            for line in ran.stderr.splitlines()
+            if "DeprecationWarning:" in line and "sample.echo_repeats" in line
+        ]
+        assert len(dep_lines) == 1, ran.stderr
+        if expected_prefix is not None:
+            assert dep_lines[0].startswith(expected_prefix), dep_lines

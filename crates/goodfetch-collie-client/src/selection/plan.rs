@@ -1,9 +1,7 @@
 //! Planned Run IDs, isolated Run specifications, and revisioned review
 //! snapshots for [`RunSelection`] (ADR 0081, #4832).
 
-use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::hash::{BuildHasher as _, Hasher as _};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use goodfetch_protocol::run::{CatalogTarget, Recording, RunId, Tags};
@@ -28,6 +26,36 @@ struct UlidState {
     seeded: bool,
 }
 
+impl UlidState {
+    fn next_parts(
+        &mut self,
+        now_ms: u64,
+        draw_suffix: impl FnOnce() -> [u8; 10],
+    ) -> (u64, u16, u64) {
+        let now_ms = now_ms & ((1_u64 << 48) - 1);
+        if !self.seeded || now_ms > self.last_ms {
+            let bytes = draw_suffix();
+            self.last_ms = now_ms;
+            self.rand_hi = u16::from_be_bytes([bytes[0], bytes[1]]);
+            self.rand_lo = u64::from_be_bytes([
+                bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9],
+            ]);
+            self.seeded = true;
+        } else {
+            let (next_lo, overflow) = self.rand_lo.overflowing_add(1);
+            self.rand_lo = next_lo;
+            if overflow {
+                let (next_hi, hi_overflow) = self.rand_hi.overflowing_add(1);
+                self.rand_hi = next_hi;
+                if hi_overflow {
+                    self.last_ms = self.last_ms.saturating_add(1) & ((1_u64 << 48) - 1);
+                }
+            }
+        }
+        (self.last_ms, self.rand_hi, self.rand_lo)
+    }
+}
+
 static ULID_STATE: StaticMutex<UlidState> = StaticMutex::new(UlidState {
     last_ms: 0,
     rand_hi: 0,
@@ -35,48 +63,7 @@ static ULID_STATE: StaticMutex<UlidState> = StaticMutex::new(UlidState {
     seeded: false,
 });
 
-fn entropy_u64(salt: u64) -> u64 {
-    let mut hasher = RandomState::new().build_hasher();
-    hasher.write_u64(salt);
-    hasher.write_u32(std::process::id());
-    hasher.finish()
-}
-
-/// Generates a fresh 26-character lowercase Crockford Base32 ULID string
-/// (`[0-9a-hjkmnp-tv-z]{26}`).
-pub(crate) fn new_ulid_string() -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "ULID timestamp prefix reads wall-clock milliseconds outside any engine Clock handle"
-    )]
-    let now = SystemTime::now();
-    let now_ms = now.duration_since(UNIX_EPOCH).map_or(0, |duration| {
-        u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
-    }) & ((1_u64 << 48) - 1);
-
-    let (ms, hi, lo) = {
-        let mut state = ULID_STATE.lock();
-        if !state.seeded || now_ms > state.last_ms {
-            let mixed_a = entropy_u64(now_ms ^ state.rand_lo);
-            let mixed_b = entropy_u64(mixed_a.rotate_left(17) ^ u64::from(state.rand_hi));
-            state.last_ms = now_ms;
-            state.rand_hi = (mixed_a & 0xffff) as u16;
-            state.rand_lo = mixed_b;
-            state.seeded = true;
-        } else {
-            let (next_lo, overflow) = state.rand_lo.overflowing_add(1);
-            state.rand_lo = next_lo;
-            if overflow {
-                let (next_hi, hi_overflow) = state.rand_hi.overflowing_add(1);
-                state.rand_hi = next_hi;
-                if hi_overflow {
-                    state.last_ms = state.last_ms.saturating_add(1) & ((1_u64 << 48) - 1);
-                }
-            }
-        }
-        (state.last_ms, state.rand_hi, state.rand_lo)
-    };
-
+fn encode_ulid(ms: u64, hi: u16, lo: u64) -> String {
     let mut out = [0_u8; 26];
     let mut ts = ms;
     for slot in (0..10).rev() {
@@ -90,6 +77,26 @@ pub(crate) fn new_ulid_string() -> String {
     }
     String::from_utf8(out.to_vec())
         .expect("invariant: Crockford Base32 alphabet is valid ASCII UTF-8")
+}
+
+/// Generates a fresh 26-character lowercase Crockford Base32 ULID string
+/// (`[0-9a-hjkmnp-tv-z]{26}`) using OS cryptographic randomness (`getrandom`).
+pub(crate) fn new_ulid_string() -> String {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ULID timestamp prefix reads wall-clock milliseconds outside any engine Clock handle"
+    )]
+    let now = SystemTime::now();
+    let now_ms = now.duration_since(UNIX_EPOCH).map_or(0, |duration| {
+        u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+    });
+
+    let (ms, hi, lo) = ULID_STATE.lock().next_parts(now_ms, || {
+        let mut bytes = [0_u8; 10];
+        getrandom::fill(&mut bytes).expect("invariant: OS entropy source is available");
+        bytes
+    });
+    encode_ulid(ms, hi, lo)
 }
 
 /// Generates a distinct 26-character lowercase Crockford Base32 ULID [`RunId`]
@@ -825,4 +832,86 @@ fn position_out_of_range(operation: &str, position: usize, len: usize) -> Error 
         &format!("selection position {position} is out of range (length {len})"),
         "Pass a valid zero-based entry position from this selection.",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::{CROCKFORD, SelectionCore, UlidState, encode_ulid, new_planned_run_id};
+
+    #[test]
+    fn ulid_state_uses_10_random_bytes_and_carries_monotonically_within_ms() {
+        let mut state = UlidState {
+            last_ms: 0,
+            rand_hi: 0,
+            rand_lo: 0,
+            seeded: false,
+        };
+
+        let (ms0, hi0, lo0) = state.next_parts(1, || [0xff; 10]);
+        assert_eq!((ms0, hi0, lo0), (1, u16::MAX, u64::MAX));
+        let u0 = encode_ulid(ms0, hi0, lo0);
+        assert_eq!(u0, "0000000001zzzzzzzzzzzzzzzz");
+
+        // Same millisecond overflows the 80-bit random suffix and carries into the timestamp.
+        let (ms1, hi1, lo1) = state.next_parts(1, || unreachable!("same ms must not redraw"));
+        assert_eq!((ms1, hi1, lo1), (2, 0, 0));
+        let u1 = encode_ulid(ms1, hi1, lo1);
+        assert_eq!(u1, "00000000020000000000000000");
+        assert!(u0 < u1);
+
+        // Next call at the carried timestamp increments rand_lo without redrawing.
+        let (ms2, hi2, lo2) = state.next_parts(2, || unreachable!("carried ms must not redraw"));
+        assert_eq!((ms2, hi2, lo2), (2, 0, 1));
+        let u2 = encode_ulid(ms2, hi2, lo2);
+        assert_eq!(u2, "00000000020000000000000001");
+        assert!(u1 < u2);
+
+        // Advancing past last_ms draws fresh random bytes in big-endian order.
+        let (ms3, hi3, lo3) = state.next_parts(3, || {
+            [0x00, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+        });
+        assert_eq!((ms3, hi3, lo3), (3, 1, u64::MAX));
+        let u3 = encode_ulid(ms3, hi3, lo3);
+        assert!(u2 < u3);
+
+        // Overflowing rand_lo alone carries into rand_hi while keeping last_ms.
+        let (ms4, hi4, lo4) = state.next_parts(3, || unreachable!("same ms must not redraw"));
+        assert_eq!((ms4, hi4, lo4), (3, 2, 0));
+        let u4 = encode_ulid(ms4, hi4, lo4);
+        assert!(u3 < u4);
+    }
+
+    #[test]
+    fn planned_run_ids_are_distinct_and_strictly_monotonic_back_to_back() {
+        let mut seen = HashSet::new();
+        let mut prev: Option<String> = None;
+        for _ in 0..256 {
+            let id = new_planned_run_id();
+            let raw = id.as_str();
+            assert_eq!(raw.len(), 26);
+            assert!(
+                raw.bytes().all(|byte| CROCKFORD.contains(&byte)),
+                "unexpected character in ULID `{raw}`"
+            );
+            assert!(seen.insert(id.clone()));
+            if let Some(previous) = &prev {
+                assert!(
+                    previous.as_str() < raw,
+                    "expected monotonic ULID ordering: `{previous}` < `{raw}`"
+                );
+            }
+            prev = Some(raw.to_owned());
+        }
+
+        let mut core = SelectionCore::new();
+        let sibling_ids: HashSet<_> = (0..32)
+            .map(|i| {
+                let pos = core.add(i);
+                core.planned_run_id(pos).unwrap().clone()
+            })
+            .collect();
+        assert_eq!(sibling_ids.len(), 32);
+    }
 }

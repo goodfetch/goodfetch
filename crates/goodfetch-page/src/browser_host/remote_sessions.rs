@@ -677,7 +677,7 @@ impl RemoteSessions {
         clippy::too_many_arguments,
         reason = "forwards a deferred Browser host call after offline wait, page permit, and attach lease reservation"
     )]
-    async fn deferred_forward(
+    pub(super) async fn deferred_forward(
         self: Arc<Self>,
         operation: &'static Operation,
         key: RouteKey,
@@ -748,7 +748,7 @@ impl RemoteSessions {
         .await
     }
 
-    async fn reserve_remote_lend(
+    pub(super) async fn reserve_remote_lend(
         &self,
         link: &Arc<BrowserHostLink>,
         pid: &PageId,

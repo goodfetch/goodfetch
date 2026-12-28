@@ -1145,3 +1145,692 @@ fn guard_forwards_non_streaming_session_on_without_requiring_call_stream() {
         served.unwrap();
     });
 }
+
+#[derive(Debug)]
+struct ScriptedAttachLease {
+    check_result: Result<(), goodfetch_engine::lease::LeaseEnded>,
+    work_item_id: String,
+    signal: tokio::sync::watch::Receiver<goodfetch_engine::lease::AttachLeaseSignal>,
+    commit_err: Option<String>,
+    dropped_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl goodfetch_engine::lease::LeaseCheck for ScriptedAttachLease {
+    fn check(&self) -> Result<(), goodfetch_engine::lease::LeaseEnded> {
+        self.check_result
+    }
+
+    fn withheld(
+        &self,
+        ended: goodfetch_engine::lease::LeaseEnded,
+        method: &str,
+    ) -> goodfetch_engine::CallError {
+        goodfetch_engine::CallError::new(
+            &goodfetch_protocol::page::lend::ATTACH_ENDED,
+            format!("{method} withheld: {ended:?}"),
+            &json!({}),
+        )
+    }
+
+    fn attach_ended(
+        &self,
+        ended: goodfetch_engine::lease::LeaseEnded,
+    ) -> Option<goodfetch_engine::CallError> {
+        let details = goodfetch_protocol::page::lend::AttachEndedDetails {
+            reason: ended.as_attach_reason(),
+            work_item_id: Some(self.work_item_id.clone()),
+        };
+        Some(goodfetch_engine::CallError::new(
+            &goodfetch_protocol::page::lend::ATTACH_ENDED,
+            "Work item lease ended before attach completed.",
+            &details,
+        ))
+    }
+
+    fn reserve_session_for_attach(
+        &self,
+        _session_id: &str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        Option<goodfetch_engine::lease::AttachReservation>,
+                        goodfetch_engine::CallError,
+                    >,
+                > + Send
+                + '_,
+        >,
+    > {
+        let signal = self.signal.clone();
+        let work_item_id = self.work_item_id.clone();
+        let commit_err = self.commit_err.clone();
+        let dropped_flag = self.dropped_flag.clone();
+        Box::pin(async move {
+            let commit = commit_err.map(|msg| {
+                Box::pin(async move {
+                    Err(goodfetch_engine::run_state::RunStateError::Sqlite {
+                        path: std::path::PathBuf::from("test-run.sqlite"),
+                        message: msg,
+                    })
+                }) as goodfetch_engine::lease::LendCommitFuture
+            });
+            let guard: Box<dyn Send + Sync> = match dropped_flag {
+                Some(flag) => Box::new(DropFlag(flag)),
+                None => Box::new(()),
+            };
+            Ok(Some(
+                goodfetch_engine::lease::AttachReservation::with_commit(
+                    work_item_id,
+                    signal,
+                    commit,
+                    guard,
+                ),
+            ))
+        })
+    }
+}
+
+fn parse_attach_lease_outbound(outbound: Outbound) -> goodfetch_engine::lease::AttachLeaseNotice {
+    let bytes = match outbound {
+        Outbound::Bytes(bytes) => bytes,
+        Outbound::Request { bytes, .. } => bytes,
+    };
+    let msg: Value = serde_json::from_slice(&bytes).expect("valid wire json");
+    assert_eq!(
+        msg["method"],
+        json!(goodfetch_engine::lease::ATTACH_LEASE_NOTIFICATION)
+    );
+    serde_json::from_value(msg["params"].clone()).expect("valid AttachLeaseNotice")
+}
+
+#[test]
+fn early_attach_cut_reconciles_when_register_remote_lend_completes() {
+    use goodfetch_engine::lease::{AttachCutNotice, AttachLeaseSignal, AttachReservation};
+    use goodfetch_protocol::audit::{LENT_PAGE_ATTACHED, LENT_PAGE_ENDED};
+    use goodfetch_protocol::page::lend::AttachCutReason;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    run_with_context(|run, context| async move {
+        let (_remote, link) = test_link(HostKind::Hosted, &run, &context);
+        let (_tx, rx) = tokio::sync::watch::channel(AttachLeaseSignal::Active {
+            remaining: Duration::from_secs(30),
+        });
+        let dropped = Arc::new(AtomicBool::new(false));
+        let reservation = AttachReservation::with_commit(
+            "wi-early-cut".to_owned(),
+            rx.clone(),
+            None,
+            DropFlag(Arc::clone(&dropped)),
+        );
+
+        // `$/attach_cut` arrives BEFORE `register_remote_lend` finishes.
+        link.handle_attach_cut(
+            "remote-eid-early".to_owned(),
+            None,
+            AttachCutNotice {
+                cdp_endpoint_id: "remote-eid-early".to_owned(),
+                page_id: "remote-page-early".to_owned(),
+                session_id: "remote-session-early".to_owned(),
+                reason: AttachCutReason::LeaseLost,
+                work_item_id: Some("wi-early-cut".to_owned()),
+            },
+        )
+        .await;
+        assert!(
+            link.lends
+                .lock()
+                .early_cuts
+                .contains_key("remote-eid-early"),
+            "early $/attach_cut must be buffered until register_remote_lend runs"
+        );
+
+        link.register_remote_lend(
+            "bh-cdp-endpoint-early".to_owned(),
+            "remote-eid-early".to_owned(),
+            "bh-page-early".to_owned(),
+            Some(reservation),
+            Some(rx),
+        )
+        .await;
+
+        assert!(
+            !link.lends.lock().open.contains_key("bh-cdp-endpoint-early"),
+            "reconciled early cut must not stay in link.lends.open"
+        );
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "reconciled early cut must release AttachReservation immediately"
+        );
+
+        let row: (Option<String>, Option<String>) = link
+            .run_state
+            .read(|conn| {
+                conn.query_row(
+                    "SELECT cut_reason, cut_at FROM raw_cdp_attaches WHERE attach_id = ?1",
+                    ["bh-cdp-endpoint-early"],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+            })
+            .await
+            .expect("read raw_cdp_attaches row");
+        assert_eq!(row.0.as_deref(), Some("lease_lost"));
+        assert!(row.1.is_some(), "cut_at must be populated");
+
+        let entries = link.audit.entries_after(0).expect("read audit entries");
+        assert!(
+            entries.iter().any(|e| e.kind == LENT_PAGE_ATTACHED.name
+                && e.details["cdp_endpoint_id"] == json!("bh-cdp-endpoint-early")),
+            "audit must record lent_page_attached"
+        );
+        assert!(
+            entries.iter().any(|e| e.kind == LENT_PAGE_ENDED.name
+                && e.details["cdp_endpoint_id"] == json!("bh-cdp-endpoint-early")
+                && e.details["reason"] == json!("lease_lost")
+                && e.details["work_item_id"] == json!("wi-early-cut")),
+            "audit must record lent_page_ended with lease_lost"
+        );
+
+        link.shutdown().await;
+    });
+}
+
+#[test]
+fn reserve_remote_lend_fails_fast_with_attach_ended_when_lease_already_ended() {
+    use goodfetch_engine::lease::{AttachLeaseSignal, LeaseEnded};
+    use goodfetch_protocol::page::lend::{ATTACH_ENDED, AttachEndReason};
+
+    run_with_context(|run, context| async move {
+        let (remote, link, _outgoing, mut outgoing_rx) = test_link_with_channel(&run, &context, 8);
+        let expired_pid = PageId("bh-page-expired".to_owned());
+        let signal_ended_pid = PageId("bh-page-signal-ended".to_owned());
+
+        let (_tx1, rx1) = tokio::sync::watch::channel(AttachLeaseSignal::Active {
+            remaining: Duration::from_secs(10),
+        });
+        let expired_lease = Arc::new(ScriptedAttachLease {
+            check_result: Err(LeaseEnded::Lost),
+            work_item_id: "wi-expired".to_owned(),
+            signal: rx1,
+            commit_err: None,
+            dropped_flag: None,
+        });
+
+        let (_tx2, rx2) =
+            tokio::sync::watch::channel(AttachLeaseSignal::Ended(AttachEndReason::LeaseReleased));
+        let signal_ended_lease = Arc::new(ScriptedAttachLease {
+            check_result: Ok(()),
+            work_item_id: "wi-signal-released".to_owned(),
+            signal: rx2,
+            commit_err: None,
+            dropped_flag: None,
+        });
+
+        {
+            let mut state = remote.lock_state();
+            state.pages.insert(
+                expired_pid.clone(),
+                (Arc::clone(&link), PageId("remote-expired".to_owned())),
+            );
+            state.page_leases.insert(expired_pid.clone(), expired_lease);
+            state.pages.insert(
+                signal_ended_pid.clone(),
+                (Arc::clone(&link), PageId("remote-signal-ended".to_owned())),
+            );
+            state
+                .page_leases
+                .insert(signal_ended_pid.clone(), signal_ended_lease);
+        }
+
+        let err1 = remote
+            .reserve_remote_lend(&link, &expired_pid, &context)
+            .await
+            .err()
+            .expect("expired check() must fail fast with attach_ended");
+        assert_eq!(err1.code(), ATTACH_ENDED.name);
+        assert_eq!(
+            err1.details().and_then(|d| d.get("reason")),
+            Some(&json!("lease_lost"))
+        );
+        assert_eq!(
+            err1.details().and_then(|d| d.get("work_item_id")),
+            Some(&json!("wi-expired"))
+        );
+
+        let err2 = remote
+            .reserve_remote_lend(&link, &signal_ended_pid, &context)
+            .await
+            .err()
+            .expect("Ended signal must fail fast with attach_ended");
+        assert_eq!(err2.code(), ATTACH_ENDED.name);
+        assert_eq!(
+            err2.details().and_then(|d| d.get("reason")),
+            Some(&json!("lease_released"))
+        );
+        assert_eq!(
+            err2.details().and_then(|d| d.get("work_item_id")),
+            Some(&json!("wi-signal-released"))
+        );
+
+        assert!(
+            matches!(
+                outgoing_rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ),
+            "failed reserve_remote_lend must send zero $/attach_lease Grants"
+        );
+        link.shutdown().await;
+    });
+}
+
+#[test]
+fn attach_lease_forwarder_delivers_mid_rtt_renewal_and_pre_spawn_ended_cut() {
+    use goodfetch_engine::lease::{AttachLeaseNotice, AttachLeaseSignal, AttachReservation};
+    use goodfetch_protocol::page::lend::AttachEndReason;
+
+    run_with_context(|run, context| async move {
+        let (_remote, link, _outgoing, mut outgoing_rx) =
+            test_link_with_channel(&run, &context, 16);
+
+        // Case 1: Renewal sent between `Grant` (`borrow_and_update`) and
+        // `register_remote_lend` must be forwarded immediately, followed by Cut.
+        let (tx1, rx1) = tokio::sync::watch::channel(AttachLeaseSignal::Active {
+            remaining: Duration::from_secs(30),
+        });
+        let mut pinned_rx1 = rx1.clone();
+        let _ = *pinned_rx1.borrow_and_update();
+        tx1.send(AttachLeaseSignal::Active {
+            remaining: Duration::from_secs(45),
+        })
+        .expect("send mid-RTT renewal");
+        let res1 = AttachReservation::with_commit("wi-renew".to_owned(), rx1, None, ());
+
+        link.register_remote_lend(
+            "bh-cdp-renew".to_owned(),
+            "remote-cdp-renew".to_owned(),
+            "bh-page-renew".to_owned(),
+            Some(res1),
+            Some(pinned_rx1),
+        )
+        .await;
+
+        let renew_notice = parse_attach_lease_outbound(
+            tokio::time::timeout(Duration::from_secs(2), outgoing_rx.recv())
+                .await
+                .expect("mid-RTT renewal must arrive")
+                .expect("outbound frame"),
+        );
+        assert_eq!(
+            renew_notice,
+            AttachLeaseNotice::Renew {
+                cdp_endpoint_id: "remote-cdp-renew".to_owned(),
+                remaining_ms: 45_000,
+            }
+        );
+
+        tx1.send(AttachLeaseSignal::Ended(AttachEndReason::LeaseLost))
+            .expect("send lease lost");
+        let cut_notice1 = parse_attach_lease_outbound(
+            tokio::time::timeout(Duration::from_secs(2), outgoing_rx.recv())
+                .await
+                .expect("lease lost cut must arrive")
+                .expect("outbound frame"),
+        );
+        assert_eq!(
+            cut_notice1,
+            AttachLeaseNotice::Cut {
+                cdp_endpoint_id: "remote-cdp-renew".to_owned(),
+                end_reason: AttachEndReason::LeaseLost,
+            }
+        );
+
+        // Case 2: Lease ends and drops `tx2` BEFORE `register_remote_lend` spawns
+        // the forwarder; forwarder must still inspect `*rx.borrow()` and emit Cut.
+        let (tx2, rx2) = tokio::sync::watch::channel(AttachLeaseSignal::Active {
+            remaining: Duration::from_secs(30),
+        });
+        let mut pinned_rx2 = rx2.clone();
+        let _ = *pinned_rx2.borrow_and_update();
+        tx2.send(AttachLeaseSignal::Ended(AttachEndReason::LeaseReleased))
+            .expect("send pre-spawn release");
+        drop(tx2);
+        let res2 = AttachReservation::with_commit("wi-ended-pre".to_owned(), rx2, None, ());
+
+        link.register_remote_lend(
+            "bh-cdp-ended-pre".to_owned(),
+            "remote-cdp-ended-pre".to_owned(),
+            "bh-page-ended-pre".to_owned(),
+            Some(res2),
+            Some(pinned_rx2),
+        )
+        .await;
+
+        let cut_notice2 = parse_attach_lease_outbound(
+            tokio::time::timeout(Duration::from_secs(2), outgoing_rx.recv())
+                .await
+                .expect("pre-spawn ended cut must arrive even after sender drop")
+                .expect("outbound frame"),
+        );
+        assert_eq!(
+            cut_notice2,
+            AttachLeaseNotice::Cut {
+                cdp_endpoint_id: "remote-cdp-ended-pre".to_owned(),
+                end_reason: AttachEndReason::LeaseReleased,
+            }
+        );
+
+        link.shutdown().await;
+    });
+}
+
+#[test]
+fn remote_page_lend_cancel_and_error_revoke_pending_grant() {
+    use goodfetch_engine::lease::{AttachLeaseNotice, AttachLeaseSignal};
+    use goodfetch_protocol::page::lend::SESSION_RESERVED;
+
+    // 1) Error reply from remote Browser host revokes its pending grant.
+    run_with_context(|run, context| async move {
+        let (remote, link, _outgoing, mut outgoing_rx) = test_link_with_channel(&run, &context, 16);
+        let pid = PageId("bh-page-revoke-err".to_owned());
+        let (_tx, rx) = tokio::sync::watch::channel(AttachLeaseSignal::Active {
+            remaining: Duration::from_secs(30),
+        });
+        let lease = Arc::new(ScriptedAttachLease {
+            check_result: Ok(()),
+            work_item_id: "wi-revoke-err".to_owned(),
+            signal: rx,
+            commit_err: None,
+            dropped_flag: None,
+        });
+        {
+            let mut state = remote.lock_state();
+            state.pages.insert(
+                pid.clone(),
+                (Arc::clone(&link), PageId("remote-page-revoke".to_owned())),
+            );
+            state.page_leases.insert(pid.clone(), lease);
+        }
+
+        let (forward_res, ()) = tokio::join!(
+            Arc::clone(&remote).deferred_forward(
+                &PAGE_LEND,
+                RouteKey::Page(pid.clone()),
+                Arc::clone(&link),
+                json!({ "page_id": "remote-page-revoke" }),
+                None,
+                false,
+                false,
+                None,
+                context.clone(),
+            ),
+            async {
+                // First outbound frame is Grant; second is the page.lend request.
+                let first = tokio::time::timeout(Duration::from_secs(2), outgoing_rx.recv())
+                    .await
+                    .expect("grant outbound")
+                    .expect("grant frame");
+                let grant = parse_attach_lease_outbound(first);
+                let grant_id = match grant {
+                    AttachLeaseNotice::Grant {
+                        ref page_id,
+                        grant_id,
+                        ..
+                    } => {
+                        assert_eq!(page_id, "remote-page-revoke");
+                        grant_id.expect("grant_id must be set")
+                    }
+                    other => panic!("expected Grant, got {other:?}"),
+                };
+
+                let req_frame = tokio::time::timeout(Duration::from_secs(2), outgoing_rx.recv())
+                    .await
+                    .expect("page.lend outbound")
+                    .expect("page.lend frame");
+                let req_id = match req_frame {
+                    Outbound::Request { id, .. } => id,
+                    Outbound::Bytes(_) => panic!("expected Outbound::Request for page.lend"),
+                };
+                // Simulate Browser host refusing page.lend with session_reserved.
+                let pending = link
+                    .calls
+                    .lock()
+                    .pending
+                    .remove(&req_id)
+                    .expect("pending page.lend");
+                let _ = pending.reply.send(Err(goodfetch_engine::CallError::new(
+                    &SESSION_RESERVED,
+                    "Session reserved",
+                    &json!({}),
+                )
+                .to_error_object()));
+
+                // RevokeGrant with matching grant_id must follow.
+                let revoke_frame = tokio::time::timeout(Duration::from_secs(2), outgoing_rx.recv())
+                    .await
+                    .expect("RevokeGrant outbound")
+                    .expect("RevokeGrant frame");
+                let revoke = parse_attach_lease_outbound(revoke_frame);
+                assert_eq!(
+                    revoke,
+                    AttachLeaseNotice::RevokeGrant {
+                        page_id: "remote-page-revoke".to_owned(),
+                        grant_id: Some(grant_id),
+                    }
+                );
+            }
+        );
+
+        let err = forward_res.expect_err("remote session_reserved must propagate");
+        assert_eq!(err.code(), SESSION_RESERVED.name);
+        link.shutdown().await;
+    });
+
+    // 2) Cancel after Grant before enqueue_call sends RevokeGrant and returns call_cancelled.
+    run_with_cancellable_context(false, |run, context, trigger_cancel, _resume| async move {
+        let (remote, link, _outgoing, mut outgoing_rx) = test_link_with_channel(&run, &context, 16);
+        let pid = PageId("bh-page-revoke-cancel".to_owned());
+        let (_tx, rx) = tokio::sync::watch::channel(AttachLeaseSignal::Active {
+            remaining: Duration::from_secs(30),
+        });
+        let lease = Arc::new(ScriptedAttachLease {
+            check_result: Ok(()),
+            work_item_id: "wi-revoke-cancel".to_owned(),
+            signal: rx,
+            commit_err: None,
+            dropped_flag: None,
+        });
+        {
+            let mut state = remote.lock_state();
+            state.pages.insert(
+                pid.clone(),
+                (Arc::clone(&link), PageId("remote-page-cancel".to_owned())),
+            );
+            state.page_leases.insert(pid.clone(), lease);
+        }
+
+        let reserved = remote
+            .reserve_remote_lend(&link, &pid, &context)
+            .await
+            .expect("reserve_remote_lend")
+            .expect("reserved");
+        let grant_id =
+            match parse_attach_lease_outbound(outgoing_rx.try_recv().expect("Grant sent")) {
+                AttachLeaseNotice::Grant { grant_id, .. } => grant_id.expect("grant_id"),
+                other => panic!("expected Grant, got {other:?}"),
+            };
+
+        trigger_cancel.notify_one();
+        while !context.is_cancelled() {
+            tokio::task::yield_now().await;
+        }
+        let enqueued = link
+            .enqueue_call(
+                PAGE_LEND.name,
+                json!({ "page_id": "remote-page-cancel" }),
+                true,
+                None,
+                false,
+            )
+            .expect("enqueue");
+        let err = Arc::clone(&remote)
+            .finish_forwarded(
+                &PAGE_LEND,
+                RouteKey::Page(pid),
+                Arc::clone(&link),
+                enqueued,
+                false,
+                false,
+                None,
+                None,
+                Some("bh-page-revoke-cancel".to_owned()),
+                Some(reserved.reservation),
+                Some(reserved.signal_rx),
+                Some(reserved.pending_grant),
+                context.clone(),
+            )
+            .await
+            .expect_err("cancelled remote page.lend must error");
+        assert_eq!(err.code(), CALL_CANCELLED.name);
+
+        let mut saw_revoke = false;
+        while let Ok(frame) = outgoing_rx.try_recv() {
+            let bytes = match frame {
+                Outbound::Bytes(b) | Outbound::Request { bytes: b, .. } => b,
+            };
+            let msg: Value = serde_json::from_slice(&bytes).expect("json");
+            if msg["method"] == json!(goodfetch_engine::lease::ATTACH_LEASE_NOTIFICATION) {
+                let notice: AttachLeaseNotice =
+                    serde_json::from_value(msg["params"].clone()).expect("notice");
+                if notice
+                    == (AttachLeaseNotice::RevokeGrant {
+                        page_id: "remote-page-cancel".to_owned(),
+                        grant_id: Some(grant_id),
+                    })
+                {
+                    saw_revoke = true;
+                }
+            }
+        }
+        assert!(
+            saw_revoke,
+            "cancelled remote page.lend must send matching RevokeGrant"
+        );
+        link.shutdown().await;
+    });
+}
+
+#[test]
+fn finish_forwarded_removes_state_lends_entry_when_attach_commit_fails() {
+    use goodfetch_engine::lease::AttachLeaseSignal;
+    use goodfetch_protocol::run::RUN_STATE_UNAVAILABLE;
+
+    run_with_context(|run, context| async move {
+        let (remote, link, peer_conn) =
+            test_link_with_in_memory_peer(HostKind::Hosted, &run, &context).await;
+        let (peer_reader, mut peer_writer) = peer_conn.split();
+        let mut peer_lines = BufReader::new(peer_reader).lines();
+
+        let pid = PageId("bh-page-commit-fail".to_owned());
+        let (_tx, rx) = tokio::sync::watch::channel(AttachLeaseSignal::Active {
+            remaining: Duration::from_secs(30),
+        });
+        let lease = Arc::new(ScriptedAttachLease {
+            check_result: Ok(()),
+            work_item_id: "wi-commit-fail".to_owned(),
+            signal: rx,
+            commit_err: Some("simulated sqlite busy".to_owned()),
+            dropped_flag: None,
+        });
+        {
+            let mut state = remote.lock_state();
+            state.pages.insert(
+                pid.clone(),
+                (
+                    Arc::clone(&link),
+                    PageId("remote-page-commit-fail".to_owned()),
+                ),
+            );
+            state.page_leases.insert(pid.clone(), lease);
+        }
+
+        let (forward_res, closed_remote_eid) = tokio::join!(
+            Arc::clone(&remote).deferred_forward(
+                &PAGE_LEND,
+                RouteKey::Page(pid.clone()),
+                Arc::clone(&link),
+                json!({ "page_id": "remote-page-commit-fail" }),
+                None,
+                false,
+                false,
+                None,
+                context.clone(),
+            ),
+            async {
+                let mut closed_eid = None;
+                while let Some(line) =
+                    tokio::time::timeout(Duration::from_secs(2), peer_lines.next_line())
+                        .await
+                        .expect("peer read timeout")
+                        .expect("peer read io")
+                {
+                    let msg: Value = serde_json::from_str(&line).expect("peer json");
+                    if msg["method"] == json!(PAGE_LEND.name) {
+                        let mut reply = serde_json::to_vec(&json!({
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": {
+                                "cdp_endpoint_id": "remote-lend-commit-fail",
+                                "url": "ws://127.0.0.1:9222/devtools/browser/remote-lend-commit-fail",
+                                "headers": {},
+                            }
+                        }))
+                        .expect("encode lend reply");
+                        reply.push(b'\n');
+                        peer_writer.write_all(&reply).await.expect("write reply");
+                        peer_writer.flush().await.expect("flush reply");
+                    } else if msg["method"] == json!(CDP_ENDPOINT_CLOSE.name) {
+                        closed_eid = msg["params"]["cdp_endpoint_id"].as_str().map(str::to_owned);
+                        let mut reply = serde_json::to_vec(&json!({
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": {}
+                        }))
+                        .expect("encode close reply");
+                        reply.push(b'\n');
+                        peer_writer
+                            .write_all(&reply)
+                            .await
+                            .expect("write close reply");
+                        peer_writer.flush().await.expect("flush close reply");
+                        break;
+                    }
+                }
+                closed_eid
+            }
+        );
+
+        let err = forward_res.expect_err("commit failure must return RUN_STATE_UNAVAILABLE");
+        assert_eq!(err.code(), RUN_STATE_UNAVAILABLE.name);
+        assert_eq!(
+            closed_remote_eid.as_deref(),
+            Some("remote-lend-commit-fail"),
+            "commit failure must close remote lending endpoint"
+        );
+        assert!(
+            remote.lock_state().lends.is_empty(),
+            "commit failure must remove interned local_eid from state.lends"
+        );
+        assert!(
+            link.lends.lock().open.is_empty(),
+            "commit failure must not register open remote lend"
+        );
+        link.shutdown().await;
+    });
+}

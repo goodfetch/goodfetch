@@ -162,8 +162,9 @@ impl Response {
         })
     }
 
-    /// Its body as text, decoded with the canonical WHATWG Encoding name the
-    /// engine resolved on the body handle (ADR 0119): a navigation's document
+    /// Its body as text, decoded with the response's own encoding (ADR 0119)
+    /// using the canonical WHATWG Encoding name the engine resolved on the
+    /// body handle: a navigation's document
     /// with the one the browser decoded it with, [`Self::encoding`]; any other
     /// response with its BOM, then its `Content-Type` charset, then for HTML a
     /// `<meta>` as Chrome's prescan reads it (its first 1,024 bytes always,

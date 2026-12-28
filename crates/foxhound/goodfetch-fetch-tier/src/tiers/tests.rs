@@ -6102,43 +6102,43 @@ fn fetch_tier_body_handle_encoding_parity() {
         // 1. BrowserReader::record_not_document preserves raw Content-Type header.
         let reader =
             super::reading::BrowserReader::new(Arc::clone(&tiers.served), Arc::clone(&hand_over));
-        let nd_page = PageId("nd-enc-page".to_owned());
-        let nd_headers = vec![(
+        let not_doc_page = PageId("not-doc-enc-page".to_owned());
+        let not_doc_headers = vec![(
             "Content-Type".to_owned(),
             "text/plain; charset=windows-1252".to_owned(),
         )];
-        let nd_doc = ReadDocument {
-            page_id: &nd_page,
-            request_id: "net-nd-1",
+        let not_doc_read = ReadDocument {
+            page_id: &not_doc_page,
+            request_id: "net-not-doc-1",
             own: true,
             url: "https://shop.test/note.txt",
             status: 200,
-            headers: &nd_headers,
+            headers: &not_doc_headers,
         };
-        let _ = reader.read(&nd_doc, Some(b"caf\xe9"));
+        let _ = reader.read(&not_doc_read, Some(b"hello \xe9"));
         let not_doc = tiers
             .served
-            .browser_page_state(&nd_page)
+            .browser_page_state(&not_doc_page)
             .and_then(|state| state.not_document)
             .expect("not_document recorded");
         assert_eq!(not_doc.content_type(), "text/plain");
-        let nd_store = not_doc.into_store_parts();
+        let not_doc_store = not_doc.into_store_parts();
         assert_eq!(
-            nd_store.content_type_header.as_deref(),
+            not_doc_store.content_type_header.as_deref(),
             Some("text/plain; charset=windows-1252")
         );
-        let nd_handle = nd_store
+        let not_doc_handle = not_doc_store
             .run
             .files
             .store_body(
-                nd_store.body,
+                not_doc_store.body,
                 goodfetch_engine::run_files::BodyEncodingHint::content_type(
-                    nd_store.content_type_header.as_deref(),
+                    not_doc_store.content_type_header.as_deref(),
                 ),
             )
             .await
             .expect("store NotDocument body");
-        assert_eq!(nd_handle.encoding, "windows-1252");
+        assert_eq!(not_doc_handle.encoding, "windows-1252");
 
         // 2. KeptResponses preserves Content-Type header (case-insensitively) and resolves lazily.
         let kept_cfg = crate::kept_responses::KeptResponsesConfig::compile(

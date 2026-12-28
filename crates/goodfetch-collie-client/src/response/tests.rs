@@ -29,7 +29,7 @@ fn decode_strips_matching_bom(#[case] body: &[u8], #[case] encoding: &str, #[cas
 #[case::shift_jis(&SHIFT_JIS, "Shift_JIS", "日本語")]
 #[case::windows_1252_with_c1_euro(&[0x80, b' ', 0xE9], "windows-1252", "€ é")]
 #[case::koi8_u(&[0xA4, 0xA6, 0xA7, 0xAD], "KOI8-U", "єіїґ")]
-#[case::windows_1255(&[0xCA], "windows-1255", "\u{05BA}")]
+#[case::windows_1255(&[0xCA], "windows-1255", "ֺ")]
 #[case::replacement_non_empty(b"anything", "replacement", "\u{FFFD}")]
 #[case::replacement_empty(b"", "replacement", "")]
 #[case::x_user_defined(&[b'A', 0x80, 0xFF], "x-user-defined", "A\u{F780}\u{F7FF}")]

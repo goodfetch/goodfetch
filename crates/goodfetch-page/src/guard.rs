@@ -1074,13 +1074,14 @@ async fn attempt(
     let progress = request.window.progress.clone();
     let mut budget = ActionBudget::new(*clock, left, progress.as_ref());
     let mut last = Seen::waiting(Step::Attached, "the action waited its turn on the page");
+    let command_row = request.action.commands(request.human_input.is_some());
     let Some(turn) = budget
         .run_before_deadline(request.owner.guard_turn(request.operation))
         .await
     else {
         return Err(deadline_error(&request, last, budget.spent()));
     };
-    let mut turn = turn?;
+    let mut turn = turn?.counting(command_row);
     let mut tracker = DispatchTracker::new(dispatched, request.force);
     if let Action::DragTo(ref target) = request.action {
         return drag::run(
@@ -1536,7 +1537,7 @@ pub(super) async fn yield_if_routed(
         return Err(tracker.deadline_error(request, last, budget.spent()));
     };
     match turn {
-        Ok(turn) => Ok(turn),
+        Ok(turn) => Ok(turn.counting(request.action.commands(request.human_input.is_some()))),
         Err(error) => Err(tracker.map_error(error, request, budget.spent())),
     }
 }

@@ -800,89 +800,109 @@ fn inspect_and_stop_runs_cover_mixed_outcomes_continuity_cancel_and_no_resend() 
     });
 }
 
+struct BlockingTestDialer(tokio::sync::mpsc::Sender<tokio::io::DuplexStream>);
+
+impl goodfetch_collie_client::transport::Dial for BlockingTestDialer {
+    fn dial(
+        &self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = std::io::Result<goodfetch_collie_client::transport::Link>,
+                > + Send
+                + '_,
+        >,
+    > {
+        let (client, peer) = tokio::io::duplex(32_768);
+        let sent = self.0.try_send(peer).map_err(std::io::Error::other);
+        Box::pin(async move {
+            sent?;
+            let (reader, writer) = tokio::io::split(client);
+            Ok(goodfetch_collie_client::transport::Link::new(
+                reader, writer,
+            ))
+        })
+    }
+}
+
+struct BlockingTestConn(goodfetch_collie_client::blocking::ClientConnection);
+
+impl goodfetch_collie_client::blocking::Connection for BlockingTestConn {
+    fn start(&self) -> goodfetch_collie_client::blocking::Start {
+        self.0.start()
+    }
+
+    fn start_recipe(&self, recipe: &str) -> goodfetch_collie_client::blocking::HandlerlessStart {
+        self.0.start_recipe(recipe)
+    }
+
+    fn start_catalog_run(
+        &self,
+        target: goodfetch_protocol::run::CatalogTarget,
+    ) -> goodfetch_collie_client::blocking::HandlerlessStart {
+        self.0.start_catalog_run(target)
+    }
+
+    fn open_run(
+        &self,
+        run_id: &RunId,
+    ) -> Result<goodfetch_collie_client::blocking::RunView, Error> {
+        self.0.open_run(run_id)
+    }
+
+    fn schedules(&self) -> goodfetch_collie_client::blocking::Schedules {
+        unreachable!("unused in blocking selection test")
+    }
+
+    fn identities(&self) -> goodfetch_collie_client::blocking::Identities {
+        unreachable!("unused in blocking selection test")
+    }
+
+    fn call(&self, operation: &str) -> goodfetch_collie_client::blocking::RawCall {
+        self.0.raw_call(operation)
+    }
+
+    fn explain_settings(
+        &self,
+    ) -> goodfetch_collie_client::blocking::Query<
+        goodfetch_protocol::settings::SettingsExplanation,
+        goodfetch_protocol::settings::ConfigExplainParams,
+    > {
+        self.0.explain_settings()
+    }
+
+    fn convert(
+        &self,
+        params: &goodfetch_protocol::convert::ConvertParams,
+    ) -> goodfetch_collie_client::blocking::Call<goodfetch_protocol::convert::ConvertResult> {
+        self.0.convert(params)
+    }
+
+    fn close(&self) -> Result<(), Error> {
+        self.0.close()
+    }
+}
+
+fn blocking_json_reply(id: i64, result: &Value) -> Vec<u8> {
+    let mut bytes =
+        serde_json::to_vec(&json!({ "jsonrpc": "2.0", "id": id, "result": result })).unwrap();
+    bytes.push(b'\n');
+    bytes
+}
+
 #[test]
 fn blocking_inspect_runs_cancels_promptly_mid_report() {
-    use std::pin::Pin;
     use std::time::Duration;
 
     use goodfetch_collie_client::blocking::{self, Connection as BlockingConnection};
-    use goodfetch_collie_client::transport::{Dial, ExposedDaemon, Link};
+    use goodfetch_collie_client::transport::ExposedDaemon;
     use goodfetch_collie_client::{InspectRunOutcome, InspectRunsOptions, SelectionCancel};
-    use goodfetch_protocol::convert::{ConvertParams, ConvertResult};
-    use goodfetch_protocol::run::{CatalogTarget, RunUsage};
-    use goodfetch_protocol::settings::{ConfigExplainParams, SettingsExplanation};
+    use goodfetch_protocol::run::RunUsage;
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
     use tokio::sync::{mpsc, oneshot};
     use tokio_util::task::TaskTracker;
 
     use crate::connection::{hello, reply, said};
-
-    struct TestDialer(mpsc::Sender<DuplexStream>);
-
-    impl Dial for TestDialer {
-        fn dial(
-            &self,
-        ) -> Pin<Box<dyn std::future::Future<Output = std::io::Result<Link>> + Send + '_>> {
-            let (client, peer) = tokio::io::duplex(32_768);
-            let sent = self.0.try_send(peer).map_err(std::io::Error::other);
-            Box::pin(async move {
-                sent?;
-                let (reader, writer) = tokio::io::split(client);
-                Ok(Link::new(reader, writer))
-            })
-        }
-    }
-
-    struct BlockingTestConn(blocking::ClientConnection);
-
-    impl BlockingConnection for BlockingTestConn {
-        fn start(&self) -> blocking::Start {
-            self.0.start()
-        }
-
-        fn start_recipe(&self, recipe: &str) -> blocking::HandlerlessStart {
-            self.0.start_recipe(recipe)
-        }
-
-        fn start_catalog_run(&self, target: CatalogTarget) -> blocking::HandlerlessStart {
-            self.0.start_catalog_run(target)
-        }
-
-        fn open_run(&self, run_id: &RunId) -> Result<blocking::RunView, Error> {
-            self.0.open_run(run_id)
-        }
-
-        fn schedules(&self) -> blocking::Schedules {
-            unreachable!("unused in blocking::inspect_runs test")
-        }
-
-        fn identities(&self) -> blocking::Identities {
-            unreachable!("unused in blocking::inspect_runs test")
-        }
-
-        fn call(&self, operation: &str) -> blocking::RawCall {
-            self.0.raw_call(operation)
-        }
-
-        fn explain_settings(&self) -> blocking::Query<SettingsExplanation, ConfigExplainParams> {
-            self.0.explain_settings()
-        }
-
-        fn convert(&self, params: &ConvertParams) -> blocking::Call<ConvertResult> {
-            self.0.convert(params)
-        }
-
-        fn close(&self) -> Result<(), Error> {
-            self.0.close()
-        }
-    }
-
-    fn json_reply(id: i64, result: &Value) -> Vec<u8> {
-        let mut bytes =
-            serde_json::to_vec(&json!({ "jsonrpc": "2.0", "id": id, "result": result })).unwrap();
-        bytes.push(b'\n');
-        bytes
-    }
 
     let runtime = goodfetch_runtime::multi_thread()
         .worker_threads(2)
@@ -913,7 +933,7 @@ fn blocking_inspect_runs_cancels_promptly_mid_report() {
                 };
                 let method = req["method"].as_str().unwrap();
                 let response = match method {
-                    "run.list" => json_reply(
+                    "run.list" => blocking_json_reply(
                         id,
                         &json!({
                             "runs": [
@@ -964,7 +984,7 @@ fn blocking_inspect_runs_cancels_promptly_mid_report() {
                                 let _ = tokio::time::timeout(Duration::from_millis(400), rx).await;
                             }
                         }
-                        json_reply(
+                        blocking_json_reply(
                             id,
                             &json!({
                                 "run_id": run_id,
@@ -977,7 +997,7 @@ fn blocking_inspect_runs_cancels_promptly_mid_report() {
                             }),
                         )
                     }
-                    _ => json_reply(id, &json!({})),
+                    _ => blocking_json_reply(id, &json!({})),
                 };
                 if p1_w.write_all(&response).await.is_err() {
                     break;
@@ -994,7 +1014,7 @@ fn blocking_inspect_runs_cancels_promptly_mid_report() {
         tls: false,
         ca_file: None,
     });
-    let network = Network::in_memory(TestDialer(dial_tx));
+    let network = Network::in_memory(BlockingTestDialer(dial_tx));
     let (async_conn, _said) = runtime
         .block_on(ClientConnection::open(
             ConnectionRuntime::driven(handle.clone()),
@@ -1038,6 +1058,465 @@ fn blocking_inspect_runs_cancels_promptly_mid_report() {
         outcomes[1]
     );
 
+    blocking_conn.close().unwrap();
+    peer.abort();
+    runtime.block_on(async {
+        let _ = canceller.await;
+        tasks.close();
+        tasks.wait().await;
+    });
+}
+
+#[test]
+fn blocking_start_selection_enforces_max_concurrency_cancel_authorize_detached_no_resend_and_stale_review()
+ {
+    use std::time::Duration;
+
+    use goodfetch_collie_client::blocking::{self, Connection as BlockingConnection};
+    use goodfetch_collie_client::transport::ExposedDaemon;
+    use goodfetch_collie_client::{
+        DispatchDecision, RunSelection, SelectedRunSpec, SelectionCancel, StartOutcome,
+        StartSelectionOptions, UnsentReason,
+    };
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
+    use tokio::sync::{mpsc, oneshot};
+    use tokio_util::task::TaskTracker;
+
+    use crate::connection::{hello, reply, said};
+
+    struct UntouchedConn;
+
+    impl BlockingConnection for UntouchedConn {
+        fn start(&self) -> blocking::Start {
+            panic!("must not touch connection on stale, empty, or pre-cancelled review");
+        }
+
+        fn start_recipe(&self, _recipe: &str) -> blocking::HandlerlessStart {
+            panic!("must not touch connection on stale, empty, or pre-cancelled review");
+        }
+
+        fn start_catalog_run(
+            &self,
+            _target: goodfetch_protocol::run::CatalogTarget,
+        ) -> blocking::HandlerlessStart {
+            panic!("must not touch connection on stale, empty, or pre-cancelled review");
+        }
+
+        fn open_run(&self, _run_id: &RunId) -> Result<blocking::RunView, Error> {
+            panic!("must not touch connection");
+        }
+
+        fn schedules(&self) -> blocking::Schedules {
+            panic!("must not touch connection");
+        }
+
+        fn identities(&self) -> blocking::Identities {
+            panic!("must not touch connection");
+        }
+
+        fn call(&self, _operation: &str) -> blocking::RawCall {
+            panic!("must not touch connection");
+        }
+
+        fn explain_settings(
+            &self,
+        ) -> blocking::Query<
+            goodfetch_protocol::settings::SettingsExplanation,
+            goodfetch_protocol::settings::ConfigExplainParams,
+        > {
+            panic!("must not touch connection");
+        }
+
+        fn convert(
+            &self,
+            _params: &goodfetch_protocol::convert::ConvertParams,
+        ) -> blocking::Call<goodfetch_protocol::convert::ConvertResult> {
+            panic!("must not touch connection");
+        }
+
+        fn close(&self) -> Result<(), Error> {
+            panic!("must not touch connection");
+        }
+    }
+
+    // 1. Empty, stale, and pre-cancelled reviews return without touching the Connection.
+    let empty_sel = RunSelection::new();
+    let empty_review = empty_sel.review();
+    assert!(
+        blocking::start_selection(
+            &UntouchedConn,
+            &empty_sel,
+            &empty_review,
+            StartSelectionOptions::new().max_concurrency(2),
+        )
+        .unwrap()
+        .is_empty()
+    );
+
+    let mut stale_sel = RunSelection::new();
+    stale_sel.add(SelectedRunSpec::run());
+    let stale_review = stale_sel.review();
+    stale_sel.add(SelectedRunSpec::recipe("other").detached(true));
+    let stale_err = blocking::start_selection(
+        &UntouchedConn,
+        &stale_sel,
+        &stale_review,
+        StartSelectionOptions::new(),
+    )
+    .unwrap_err();
+    assert_eq!(stale_err.code().as_str(), "invalid_params");
+
+    let fresh_review = stale_sel.review();
+    let pre_cancel = SelectionCancel::new();
+    pre_cancel.cancel();
+    let pre_cancelled = blocking::start_selection(
+        &UntouchedConn,
+        &stale_sel,
+        &fresh_review,
+        StartSelectionOptions::new()
+            .max_concurrency(2)
+            .cancel(pre_cancel),
+    )
+    .unwrap();
+    assert_eq!(pre_cancelled.len(), 2);
+    assert!(pre_cancelled.iter().all(|outcome| {
+        matches!(
+            outcome,
+            StartOutcome::Unsent {
+                reason: UnsentReason::Cancelled,
+                error: None,
+                ..
+            }
+        )
+    }));
+
+    // Prepare selections for phases 2 (concurrency + authorize + detached), 3 (cancel), and 4 (no_resend).
+    let mut conc_sel = RunSelection::new();
+    conc_sel.add(SelectedRunSpec::run().label("run-a"));
+    conc_sel.add(
+        SelectedRunSpec::recipe("checkout")
+            .detached(true)
+            .label("recipe-b"),
+    );
+    conc_sel.add(SelectedRunSpec::run().label("denied-c"));
+    let conc_review = conc_sel.review();
+    let conc_ids: Vec<String> = conc_review
+        .planned()
+        .iter()
+        .map(|entry| entry.run_id.as_str().to_owned())
+        .collect();
+
+    let mut cancel_sel = RunSelection::new();
+    for index in 0..4 {
+        cancel_sel.add(SelectedRunSpec::run().label(format!("cancel-{index}")));
+    }
+    let cancel_review = cancel_sel.review();
+    let cancel_ids: Vec<String> = cancel_review
+        .planned()
+        .iter()
+        .map(|entry| entry.run_id.as_str().to_owned())
+        .collect();
+
+    let mut drop_sel = RunSelection::new();
+    drop_sel.add(SelectedRunSpec::run().label("drop-no-resend"));
+    let drop_review = drop_sel.review();
+    let drop_run_id = drop_review.planned()[0].run_id.as_str().to_owned();
+
+    let runtime = goodfetch_runtime::multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let handle = runtime.handle().clone();
+    let (dial_tx, mut dial_rx) = mpsc::channel::<DuplexStream>(8);
+    let (cancel_ready_tx, cancel_ready_rx) = oneshot::channel::<()>();
+    let (relinked_tx, relinked_rx) = oneshot::channel::<()>();
+    let (seen_tx, mut seen_rx) = mpsc::channel::<(String, Value)>(64);
+    let tasks = TaskTracker::new();
+
+    let peer_conc_ids = conc_ids.clone();
+    let peer_cancel_ids = cancel_ids.clone();
+    let peer_drop_id = drop_run_id.clone();
+    let peer = tasks.spawn_on(
+        async move {
+            let p1 = dial_rx.recv().await.expect("link 1 dialed");
+            let (p1_r, mut p1_w) = tokio::io::split(p1);
+            let mut lines1 = BufReader::new(p1_r).lines();
+
+            let hello_line = lines1.next_line().await.unwrap().unwrap();
+            p1_w.write_all(&reply(&hello_line, &said())).await.unwrap();
+
+            let mut conc_held: Vec<(i64, String)> = Vec::new();
+            let mut cancel_in_flight = 0usize;
+            let mut cancel_ready_tx = Some(cancel_ready_tx);
+
+            while let Ok(Some(line)) = lines1.next_line().await {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let Some(id) = req.get("id").and_then(Value::as_i64) else {
+                    continue;
+                };
+                let method = req["method"].as_str().unwrap().to_owned();
+                let params = req["params"].clone();
+                if matches!(
+                    method.as_str(),
+                    "run.start" | "recipe.start" | "catalog_run.start"
+                ) {
+                    let _ = seen_tx.try_send((method.clone(), params.clone()));
+                }
+
+                let run_id = params["run_id"].as_str().unwrap_or_default().to_owned();
+                if peer_conc_ids.contains(&run_id) {
+                    // Hold the first request until BOTH concurrent starts arrive before replying.
+                    conc_held.push((id, run_id));
+                    if conc_held.len() == 2 {
+                        for (held_id, held_run_id) in conc_held.drain(..) {
+                            let resp = blocking_json_reply(
+                                held_id,
+                                &json!({
+                                    "run_id": held_run_id,
+                                    "started_as": "new",
+                                    "lifecycle": "running",
+                                    "needs": "collie"
+                                }),
+                            );
+                            if p1_w.write_all(&resp).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                if peer_cancel_ids.contains(&run_id) {
+                    cancel_in_flight += 1;
+                    if cancel_in_flight == 2
+                        && let Some(tx) = cancel_ready_tx.take()
+                    {
+                        let _ = tx.send(());
+                    }
+                    // Never reply; cancellation must abort both in-flight starts and prevent queued ones.
+                    continue;
+                }
+
+                if run_id == peer_drop_id {
+                    // Drop link 1 without answering so reconnect happens; no_resend must suppress replay.
+                    drop(p1_w);
+                    drop(lines1);
+                    break;
+                }
+
+                let resp = blocking_json_reply(id, &json!({}));
+                if p1_w.write_all(&resp).await.is_err() {
+                    break;
+                }
+            }
+
+            // Link 2: greet after reconnect and record any replayed start.
+            let Some(p2) = dial_rx.recv().await else {
+                return;
+            };
+            let (p2_r, mut p2_w) = tokio::io::split(p2);
+            let mut lines2 = BufReader::new(p2_r).lines();
+            if let Ok(Some(hello2)) = lines2.next_line().await {
+                let _ = p2_w.write_all(&reply(&hello2, &said())).await;
+                let _ = relinked_tx.send(());
+            }
+            while let Ok(Some(line)) = lines2.next_line().await {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let Some(id) = req.get("id").and_then(Value::as_i64) else {
+                    continue;
+                };
+                let method = req["method"].as_str().unwrap().to_owned();
+                let params = req["params"].clone();
+                if matches!(
+                    method.as_str(),
+                    "run.start" | "recipe.start" | "catalog_run.start"
+                ) {
+                    let _ = seen_tx.try_send((method, params));
+                }
+                let _ = p2_w.write_all(&blocking_json_reply(id, &json!({}))).await;
+            }
+        },
+        &handle,
+    );
+
+    let endpoint = Endpoint::Exposed(ExposedDaemon {
+        host: "127.0.0.1".to_owned(),
+        port: 7878,
+        authority: "127.0.0.1:7878".to_owned(),
+        tls: false,
+        ca_file: None,
+    });
+    let network = Network::in_memory(BlockingTestDialer(dial_tx));
+    let (async_conn, _said) = runtime
+        .block_on(ClientConnection::open(
+            ConnectionRuntime::driven(handle.clone()),
+            &network,
+            &endpoint,
+            hello(),
+        ))
+        .expect("connect over in-memory dialer");
+    let blocking_conn = BlockingTestConn(blocking::ClientConnection::from(async_conn));
+
+    // 2. max_concurrency > 1 dispatches entry 0 and entry 1 simultaneously, preserves detached, and honors authorize.
+    let conc_outcomes = blocking::start_selection(
+        &blocking_conn,
+        &conc_sel,
+        &conc_review,
+        StartSelectionOptions::new()
+            .max_concurrency(2)
+            .dispatch_timeout(Duration::from_secs(2))
+            .authorize(|planned| {
+                if planned.spec.label.as_deref() == Some("denied-c") {
+                    DispatchDecision::permission_revoked("permission revoked before dispatch")
+                } else {
+                    DispatchDecision::allow()
+                }
+            }),
+    )
+    .expect("concurrent blocking start_selection");
+    assert_eq!(conc_outcomes.len(), 3);
+    assert!(
+        matches!(&conc_outcomes[0], StartOutcome::Started { position: 0, .. }),
+        "entry 0 must start concurrently, got {:?}",
+        conc_outcomes[0]
+    );
+    assert!(
+        matches!(&conc_outcomes[1], StartOutcome::Started { position: 1, .. }),
+        "entry 1 (detached recipe) must start concurrently, got {:?}",
+        conc_outcomes[1]
+    );
+    assert!(
+        matches!(
+            &conc_outcomes[2],
+            StartOutcome::Unsent {
+                position: 2,
+                reason: UnsentReason::PermissionRevoked { .. },
+                error: None,
+                ..
+            }
+        ),
+        "entry 2 must be denied unsent by authorize, got {:?}",
+        conc_outcomes[2]
+    );
+    let mut recorded: Vec<(String, Value)> = Vec::new();
+    let drain_seen = |rx: &mut mpsc::Receiver<(String, Value)>, out: &mut Vec<(String, Value)>| {
+        while let Ok(entry) = rx.try_recv() {
+            out.push(entry);
+        }
+    };
+    drain_seen(&mut seen_rx, &mut recorded);
+    assert!(
+        recorded.iter().any(|(method, params)| {
+            method == "recipe.start"
+                && params["run_id"] == conc_ids[1]
+                && params["detached"] == json!(true)
+        }),
+        "detached recipe.start must preserve detached=true: {recorded:?}"
+    );
+    assert!(
+        !recorded
+            .iter()
+            .any(|(_, params)| params["run_id"] == conc_ids[2]),
+        "denied entry must produce zero wire sends: {recorded:?}"
+    );
+
+    // 3. SelectionCancel aborts in-flight starts as Uncertain and semaphore-waiting entries as Unsent::Cancelled.
+    let cancel = SelectionCancel::new();
+    let cancel_trigger = cancel.clone();
+    let canceller = tasks.spawn_on(
+        async move {
+            let _ = tokio::time::timeout(Duration::from_secs(2), cancel_ready_rx).await;
+            cancel_trigger.cancel();
+        },
+        &handle,
+    );
+    let cancel_outcomes = blocking::start_selection(
+        &blocking_conn,
+        &cancel_sel,
+        &cancel_review,
+        StartSelectionOptions::new()
+            .max_concurrency(2)
+            .cancel(cancel),
+    )
+    .expect("cancelled blocking start_selection");
+    assert_eq!(cancel_outcomes.len(), 4);
+    let cancel_uncertain = cancel_outcomes
+        .iter()
+        .filter(|outcome| {
+            matches!(
+                outcome,
+                StartOutcome::Uncertain { error, .. }
+                if error.code() == ErrorCode::CALL_CANCELLED
+            )
+        })
+        .count();
+    let cancel_unsent = cancel_outcomes
+        .iter()
+        .filter(|outcome| {
+            matches!(
+                outcome,
+                StartOutcome::Unsent {
+                    reason: UnsentReason::Cancelled,
+                    error: None,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(
+        (cancel_uncertain, cancel_unsent),
+        (2, 2),
+        "expected 2 in-flight Uncertain + 2 semaphore-waiting Unsent::Cancelled, got {cancel_outcomes:?}"
+    );
+    drain_seen(&mut seen_rx, &mut recorded);
+    let sent_cancel_ids = recorded
+        .iter()
+        .filter(|(_, params)| {
+            params["run_id"]
+                .as_str()
+                .is_some_and(|id| cancel_ids.iter().any(|expected| expected == id))
+        })
+        .count();
+    assert_eq!(
+        sent_cancel_ids, 2,
+        "semaphore-waiting cancelled entries must send zero wire requests"
+    );
+
+    // 4. Dropped reply triggers reconnect, but no_resend keeps wire sends at strictly 1 and classifies Uncertain.
+    let drop_outcomes = blocking::start_selection(
+        &blocking_conn,
+        &drop_sel,
+        &drop_review,
+        StartSelectionOptions::new().max_concurrency(2),
+    )
+    .expect("dropped blocking start_selection");
+    assert_eq!(drop_outcomes.len(), 1);
+    assert!(
+        matches!(
+            &drop_outcomes[0],
+            StartOutcome::Uncertain { error, .. }
+            if error.code() == ErrorCode::CONNECTION_LOST
+        ),
+        "dropped start must be Uncertain(CONNECTION_LOST), got {:?}",
+        drop_outcomes[0]
+    );
+    runtime.block_on(async {
+        let _ = tokio::time::timeout(Duration::from_secs(2), relinked_rx).await;
+        tokio::task::yield_now().await;
+    });
+    drain_seen(&mut seen_rx, &mut recorded);
+    let drop_sends = recorded
+        .iter()
+        .filter(|(_, params)| params["run_id"] == drop_run_id)
+        .count();
+    assert_eq!(
+        drop_sends, 1,
+        "no_resend must prevent replaying dropped start after reconnect"
+    );
+
+    // Drop handles from phase 2 before closing connection cleanly.
+    drop(conc_outcomes);
     blocking_conn.close().unwrap();
     peer.abort();
     runtime.block_on(async {

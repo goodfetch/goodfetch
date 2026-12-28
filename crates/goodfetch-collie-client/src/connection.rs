@@ -450,6 +450,11 @@ impl ClientConnection {
         self.0.is_closed()
     }
 
+    /// Wraps a crate-internal [`Core`] back into a [`ClientConnection`] view.
+    pub(crate) fn from_core(core: Core) -> Self {
+        Self(core)
+    }
+
     /// The crate-internal core shared with handles, views and copies.
     pub(crate) fn core(&self) -> &Core {
         &self.0

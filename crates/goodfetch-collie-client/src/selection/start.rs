@@ -399,6 +399,134 @@ pub fn classify_start_error(error: &Error, dispatched: bool) -> StartFailureKind
     StartFailureKind::Uncertain
 }
 
+/// Minimal planned-entry view consumed by [`dispatch_planned_starts`].
+#[doc(hidden)]
+pub trait PlannedEntry {
+    /// Zero-based position of this entry in the reviewed selection.
+    fn position(&self) -> usize;
+
+    /// Distinct pre-assigned [`RunId`] for this entry.
+    fn run_id(&self) -> &RunId;
+}
+
+impl PlannedEntry for PlannedRun {
+    fn position(&self) -> usize {
+        self.position
+    }
+
+    fn run_id(&self) -> &RunId {
+        &self.run_id
+    }
+}
+
+/// Dispatches a slice of reviewed planned entries through one shared
+/// concurrency-bounded, cancellation-aware start loop (ADR 0081).
+///
+/// Owns the empty-selection fast path, `max_concurrency` semaphore bounding,
+/// biased [`SelectionCancel`] racing on semaphore waits and in-flight opens,
+/// post-slot pre-dispatch authorization rechecks, [`DispatchFlag`] tracking,
+/// and [`StartOutcome`] classification.
+///
+/// # Cancel safety
+///
+/// Dropping the returned future drops every pending opener future (unqueuing
+/// unsent calls and sending `$/cancel` for dispatched calls) and discards
+/// already-started handles; pass `cancel` to stop cooperatively while
+/// retaining every per-entry outcome.
+#[doc(hidden)]
+pub async fn dispatch_planned_starts<P, R, Fut, Auth, Open>(
+    planned: &[P],
+    max_concurrency: usize,
+    cancel: Option<&SelectionCancel>,
+    authorize: Auth,
+    open: Open,
+) -> Vec<StartOutcome<R>>
+where
+    P: PlannedEntry,
+    Fut: IntoFuture<Output = Result<R, Error>>,
+    Auth: Fn(&P) -> DispatchDecision,
+    Open: Fn(&P, DispatchFlag) -> Fut,
+{
+    if planned.is_empty() {
+        return Vec::new();
+    }
+    let concurrency = max_concurrency.max(1);
+    if concurrency == 1 {
+        let mut outcomes = Vec::with_capacity(planned.len());
+        for entry in planned {
+            outcomes.push(dispatch_one(entry, cancel, &authorize, &open).await);
+        }
+        return outcomes;
+    }
+
+    let semaphore = Arc::new(Semaphore::new(concurrency));
+    let authorize_ref = &authorize;
+    let open_ref = &open;
+    let futures = planned.iter().map(|entry| {
+        let semaphore = Arc::clone(&semaphore);
+        async move {
+            let permit = match cancel {
+                Some(cancel) => tokio::select! {
+                    biased;
+                    () = cancel.wait() => None,
+                    permit = semaphore.acquire_owned() => permit.ok(),
+                },
+                None => semaphore.acquire_owned().await.ok(),
+            };
+            let Some(_permit) = permit else {
+                return StartOutcome::Unsent {
+                    position: entry.position(),
+                    run_id: entry.run_id().clone(),
+                    reason: UnsentReason::Cancelled,
+                    error: None,
+                };
+            };
+            dispatch_one(entry, cancel, authorize_ref, open_ref).await
+        }
+    });
+    join_all(futures).await
+}
+
+async fn dispatch_one<P, R, Fut, Auth, Open>(
+    planned: &P,
+    cancel: Option<&SelectionCancel>,
+    authorize: &Auth,
+    open: &Open,
+) -> StartOutcome<R>
+where
+    P: PlannedEntry,
+    Fut: IntoFuture<Output = Result<R, Error>>,
+    Auth: Fn(&P) -> DispatchDecision,
+    Open: Fn(&P, DispatchFlag) -> Fut,
+{
+    if is_cancelled(cancel) {
+        return StartOutcome::Unsent {
+            position: planned.position(),
+            run_id: planned.run_id().clone(),
+            reason: UnsentReason::Cancelled,
+            error: None,
+        };
+    }
+    if let DispatchDecision::Deny(reason) = authorize(planned) {
+        return StartOutcome::Unsent {
+            position: planned.position(),
+            run_id: planned.run_id().clone(),
+            reason,
+            error: None,
+        };
+    }
+
+    let dispatched = DispatchFlag::new();
+    let result = race_cancel(cancel, open(planned, dispatched.clone())).await;
+
+    StartOutcome::from_result(
+        planned.position(),
+        planned.run_id().clone(),
+        result,
+        dispatched.is_marked(),
+    )
+}
+
 impl RunSelection {
     /// Starts every selected Run in `review` over `connection` with automatic
     /// transport replay suppressed (`no_resend`), returning one
@@ -425,7 +553,7 @@ impl RunSelection {
         self.verify_review(review)?;
         Ok(start_planned_with(
             review.planned(),
-            options,
+            &options,
             || connection.start(),
             |recipe| connection.start_recipe(recipe),
             |target| connection.start_catalog_run(target),
@@ -457,7 +585,7 @@ impl RunSelection {
         self.verify_review(review)?;
         Ok(start_planned_with(
             review.planned(),
-            options,
+            &options,
             || connection.start(),
             |recipe| connection.start_recipe(recipe),
             |target| connection.start_catalog_run(target),
@@ -493,7 +621,7 @@ macro_rules! apply_common_start_fields {
     }};
 }
 
-pub(crate) fn configure_start(
+fn configure_start(
     builder: Start,
     planned: &PlannedRun,
     dispatch_timeout: Option<Duration>,
@@ -515,7 +643,7 @@ pub(crate) fn configure_start(
     builder
 }
 
-pub(crate) fn configure_handlerless(
+fn configure_handlerless(
     builder: HandlerlessStart,
     planned: &PlannedRun,
     detached: bool,
@@ -529,76 +657,9 @@ pub(crate) fn configure_handlerless(
     builder
 }
 
-async fn start_one<FS, FR, FC>(
-    planned: &PlannedRun,
-    options: &StartSelectionOptions,
-    make_start: &FS,
-    make_recipe: &FR,
-    make_catalog: &FC,
-) -> StartRunOutcome
-where
-    FS: Fn() -> Start,
-    FR: Fn(&str) -> HandlerlessStart,
-    FC: Fn(CatalogTarget) -> HandlerlessStart,
-{
-    let cancel = options.cancel.as_ref();
-    if is_cancelled(cancel) {
-        return StartRunOutcome::Unsent {
-            position: planned.position,
-            run_id: planned.run_id.clone(),
-            reason: UnsentReason::Cancelled,
-            error: None,
-        };
-    }
-    if let DispatchDecision::Deny(reason) = options.check_authorize(planned) {
-        return StartRunOutcome::Unsent {
-            position: planned.position,
-            run_id: planned.run_id.clone(),
-            reason,
-            error: None,
-        };
-    }
-
-    let dispatched = DispatchFlag::new();
-    let fut = match &planned.spec.kind {
-        SelectedRunKind::Run { .. } => configure_start(
-            make_start(),
-            planned,
-            options.dispatch_timeout,
-            dispatched.clone(),
-        )
-        .into_future(),
-        SelectedRunKind::Recipe { recipe, detached } => configure_handlerless(
-            make_recipe(recipe),
-            planned,
-            *detached,
-            options.dispatch_timeout,
-            dispatched.clone(),
-        )
-        .into_future(),
-        SelectedRunKind::Catalog { target, detached } => configure_handlerless(
-            make_catalog(target.clone()),
-            planned,
-            *detached,
-            options.dispatch_timeout,
-            dispatched.clone(),
-        )
-        .into_future(),
-    };
-
-    let result = race_cancel(cancel, fut).await;
-
-    StartRunOutcome::from_result(
-        planned.position,
-        planned.run_id.clone(),
-        result,
-        dispatched.is_marked(),
-    )
-}
-
 async fn start_planned_with<FS, FR, FC>(
     planned: &[PlannedRun],
-    options: StartSelectionOptions,
+    options: &StartSelectionOptions,
     make_start: FS,
     make_recipe: FR,
     make_catalog: FC,
@@ -608,55 +669,35 @@ where
     FR: Fn(&str) -> HandlerlessStart,
     FC: Fn(CatalogTarget) -> HandlerlessStart,
 {
-    if planned.is_empty() {
-        return Vec::new();
-    }
-    let concurrency = options.max_concurrency.max(1);
-    if concurrency == 1 {
-        let mut outcomes = Vec::with_capacity(planned.len());
-        for entry in planned {
-            outcomes
-                .push(start_one(entry, &options, &make_start, &make_recipe, &make_catalog).await);
-        }
-        return outcomes;
-    }
-
-    let semaphore = Arc::new(Semaphore::new(concurrency));
-    let options_ref = &options;
-    let make_start_ref = &make_start;
-    let make_recipe_ref = &make_recipe;
-    let make_catalog_ref = &make_catalog;
-    let futures = planned.iter().map(|entry| {
-        let semaphore = Arc::clone(&semaphore);
-        async move {
-            let cancel = options_ref.cancel.as_ref();
-            let permit = match cancel {
-                Some(cancel) => tokio::select! {
-                    biased;
-                    () = cancel.wait() => None,
-                    permit = semaphore.acquire_owned() => permit.ok(),
-                },
-                None => semaphore.acquire_owned().await.ok(),
-            };
-            let Some(_permit) = permit else {
-                return StartRunOutcome::Unsent {
-                    position: entry.position,
-                    run_id: entry.run_id.clone(),
-                    reason: UnsentReason::Cancelled,
-                    error: None,
-                };
-            };
-            start_one(
+    dispatch_planned_starts(
+        planned,
+        options.max_concurrency,
+        options.cancel.as_ref(),
+        |entry| options.check_authorize(entry),
+        |entry, dispatched| match &entry.spec.kind {
+            SelectedRunKind::Run { .. } => {
+                configure_start(make_start(), entry, options.dispatch_timeout, dispatched)
+                    .into_future()
+            }
+            SelectedRunKind::Recipe { recipe, detached } => configure_handlerless(
+                make_recipe(recipe),
                 entry,
-                options_ref,
-                make_start_ref,
-                make_recipe_ref,
-                make_catalog_ref,
+                *detached,
+                options.dispatch_timeout,
+                dispatched,
             )
-            .await
-        }
-    });
-    join_all(futures).await
+            .into_future(),
+            SelectedRunKind::Catalog { target, detached } => configure_handlerless(
+                make_catalog(target.clone()),
+                entry,
+                *detached,
+                options.dispatch_timeout,
+                dispatched,
+            )
+            .into_future(),
+        },
+    )
+    .await
 }
 
 /// C-SEND-SYNC: multi-Run selection types move across threads freely (ADR 0081).

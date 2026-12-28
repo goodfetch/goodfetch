@@ -1,93 +1,36 @@
 //! Blocking twins of [`crate::RunSelection::start`], [`crate::inspect_runs`],
 //! and [`crate::stop_runs`] (ADR 0081, #4832, #4833).
 
-use std::future::IntoFuture as _;
-
 use goodfetch_protocol::run::{RUN_LIST, RunId, RunList, RunListParams};
 use serde_json::Value;
 
 use super::{ClientConnection, Connection, Run, RunView};
 use crate::error::Error;
-use crate::run::DispatchFlag;
 use crate::selection::{
-    DispatchDecision, InspectRunOutcome, InspectRunsOptions, PlannedRun, RunSelection,
-    SelectedRunKind, SelectionCancel, SelectionReview, StartOutcome, StartSelectionOptions,
-    StopRunOutcome, StopRunTarget, StopRunsOptions, UnsentReason, classify_inspect_report,
-    classify_stop_outcome, configure_handlerless, configure_start, index_rows_by_id,
+    InspectRunOutcome, InspectRunsOptions, RunSelection, SelectedRunKind, SelectionReview,
+    StartOutcome, StartSelectionOptions, StopRunOutcome, StopRunTarget, StopRunsOptions,
+    UnsentReason, classify_inspect_report, classify_stop_outcome, index_rows_by_id,
     inspect_list_failure, inspect_step_before_report, is_cancelled, race_cancel,
 };
 
 /// Blocking twin of [`crate::StartRunOutcome`].
 pub type BlockingStartRunOutcome = StartOutcome<Run>;
 
-fn wait_future(
-    core: &crate::connection::Core,
-    fut: impl std::future::Future<Output = Result<crate::Run, Error>> + Send + 'static,
-    cancel: Option<SelectionCancel>,
-) -> Result<Run, Error> {
-    core.wait(async move { race_cancel(cancel.as_ref(), fut).await })
-        .map(Run::from)
-}
-
-fn send_blocking_start(
-    connection: &impl Connection,
-    planned: &PlannedRun,
-    options: &StartSelectionOptions,
-) -> BlockingStartRunOutcome {
-    if is_cancelled(options.cancel.as_ref()) {
-        return BlockingStartRunOutcome::Unsent {
-            position: planned.position,
-            run_id: planned.run_id.clone(),
-            reason: UnsentReason::Cancelled,
-            error: None,
-        };
-    }
-    if let DispatchDecision::Deny(reason) = options.check_authorize(planned) {
-        return BlockingStartRunOutcome::Unsent {
-            position: planned.position,
-            run_id: planned.run_id.clone(),
-            reason,
-            error: None,
-        };
-    }
-    let dispatched = DispatchFlag::new();
-    let cancel = options.cancel.clone();
-    let result = match &planned.spec.kind {
-        SelectedRunKind::Run { .. } => {
-            let super::Start(inner, core) = connection.start();
-            let configured =
-                configure_start(inner, planned, options.dispatch_timeout, dispatched.clone());
-            wait_future(&core, configured.into_future(), cancel)
-        }
-        SelectedRunKind::Recipe { recipe, detached } => {
-            let super::HandlerlessStart(inner, core) = connection.start_recipe(recipe);
-            let configured = configure_handlerless(
-                inner,
-                planned,
-                *detached,
-                options.dispatch_timeout,
-                dispatched.clone(),
-            );
-            wait_future(&core, configured.into_future(), cancel)
-        }
-        SelectedRunKind::Catalog { target, detached } => {
-            let super::HandlerlessStart(inner, core) = connection.start_catalog_run(target.clone());
-            let configured = configure_handlerless(
-                inner,
-                planned,
-                *detached,
-                options.dispatch_timeout,
-                dispatched.clone(),
-            );
-            wait_future(&core, configured.into_future(), cancel)
-        }
-    };
-    BlockingStartRunOutcome::from_result(
-        planned.position,
-        planned.run_id.clone(),
-        result,
-        dispatched.is_marked(),
-    )
+fn run_blocking_selection(
+    client: crate::ClientConnection,
+    selection: &RunSelection,
+    review: &SelectionReview,
+    options: StartSelectionOptions,
+) -> Result<Vec<BlockingStartRunOutcome>, Error> {
+    let selection = selection.clone();
+    let review = review.clone();
+    let core = client.core().clone();
+    let outcomes =
+        core.wait(async move { selection.start_on_client(&review, &client, options).await })?;
+    Ok(outcomes
+        .into_iter()
+        .map(|outcome| outcome.map_run(Run::from))
+        .collect())
 }
 
 /// Starts every selected Run in `review` over a blocking [`Connection`] with
@@ -98,10 +41,6 @@ fn send_blocking_start(
 ///
 /// `invalid_params` (with zero wire calls) if `review` is stale or does not
 /// belong to `selection`.
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "matches the async RunSelection::start owned-options signature"
-)]
 pub fn start_selection(
     connection: &impl Connection,
     selection: &RunSelection,
@@ -109,14 +48,28 @@ pub fn start_selection(
     options: StartSelectionOptions,
 ) -> Result<Vec<BlockingStartRunOutcome>, Error> {
     selection.verify_review(review)?;
-    if review.is_empty() {
+    let Some(first) = review.planned().first() else {
         return Ok(Vec::new());
+    };
+    if is_cancelled(options.cancel.as_ref()) {
+        return Ok(review
+            .planned()
+            .iter()
+            .map(|planned| BlockingStartRunOutcome::Unsent {
+                position: planned.position,
+                run_id: planned.run_id.clone(),
+                reason: UnsentReason::Cancelled,
+                error: None,
+            })
+            .collect());
     }
-    let mut outcomes = Vec::with_capacity(review.len());
-    for planned in review.planned() {
-        outcomes.push(send_blocking_start(connection, planned, &options));
-    }
-    Ok(outcomes)
+    let core = match &first.spec.kind {
+        SelectedRunKind::Run { .. } => connection.start().1,
+        SelectedRunKind::Recipe { recipe, .. } => connection.start_recipe(recipe).1,
+        SelectedRunKind::Catalog { target, .. } => connection.start_catalog_run(target.clone()).1,
+    };
+    let client = crate::ClientConnection::from_core(core);
+    run_blocking_selection(client, selection, review, options)
 }
 
 /// Inspects each Run ID in `run_ids`, blocking the calling thread (blocking
@@ -295,17 +248,6 @@ impl ClientConnection {
         options: StartSelectionOptions,
     ) -> Result<Vec<BlockingStartRunOutcome>, Error> {
         selection.verify_review(review)?;
-        let connection = self.0.clone();
-        let selection = selection.clone();
-        let review = review.clone();
-        let outcomes = self.0.wait(async move {
-            selection
-                .start_on_client(&review, &connection, options)
-                .await
-        })?;
-        Ok(outcomes
-            .into_iter()
-            .map(|outcome| outcome.map_run(Run::from))
-            .collect())
+        run_blocking_selection(self.0.clone(), selection, review, options)
     }
 }

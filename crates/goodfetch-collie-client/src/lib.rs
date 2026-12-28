@@ -118,11 +118,12 @@ pub use schema::{Schema, SchemaError, to_json};
 pub use schemars;
 pub use secrets::{SecretPlaceholder, SecretRequest, TextInput, secret};
 pub use selection::{
-    DispatchDecision, InspectRunOutcome, InspectRunsOptions, PlannedRun, RunSelection,
-    SelectedRunKind, SelectedRunSpec, SelectionCancel, SelectionCore, SelectionReview,
-    StartFailureKind, StartOutcome, StartRunOutcome, StartSelectionOptions, StopRunOutcome,
-    StopRunTarget, StopRunsOptions, UnsentReason, classify_start_error, inspect_runs,
-    new_planned_run_id, sort_needs_you_items, stop_runs, verify_review_header,
+    DispatchDecision, InspectRunOutcome, InspectRunsOptions, PlannedEntry, PlannedRun,
+    RunSelection, SelectedRunKind, SelectedRunSpec, SelectionCancel, SelectionCore,
+    SelectionReview, StartFailureKind, StartOutcome, StartRunOutcome, StartSelectionOptions,
+    StopRunOutcome, StopRunTarget, StopRunsOptions, UnsentReason, classify_start_error,
+    dispatch_planned_starts, inspect_runs, new_planned_run_id, sort_needs_you_items, stop_runs,
+    verify_review_header,
 };
 pub use trace_context::{TraceContext, TraceContextSource};
 pub use webhook::{VerifyWebhookOptions, verify_webhook, verify_webhook_with};

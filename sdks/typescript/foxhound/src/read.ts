@@ -4,12 +4,7 @@
 // round trip.
 import type { FormatsRequest, PageField, Recording } from "@goodfetch/collie-client";
 import type { Caller } from "@goodfetch/collie-client/generated";
-import {
-  limitList,
-  timeoutOf,
-  warnEntry,
-  type ClientConnection,
-} from "@goodfetch/collie-client/runtime";
+import { warnEntry, type ClientConnection } from "@goodfetch/collie-client/runtime";
 import type { FoxhoundLimits } from "./foxhound.ts";
 import {
   foxhoundOperations,
@@ -17,11 +12,8 @@ import {
   type CrawlReadResult,
   type FoxhoundOperationTypes,
 } from "./generated/index.ts";
-import {
-  settingsOnWire,
-  warnDeprecatedSettings,
-  type CrawlSettings,
-} from "./generated/settings.ts";
+import type { CrawlSettings } from "./generated/settings.ts";
+import { prepareRunInputs } from "./run-inputs.ts";
 
 /** What `Foxhound.read` takes: optional formats, named fields, and Run-level settings and Limits. */
 export interface ReadOptions {
@@ -68,25 +60,20 @@ export async function readUrl(
 ): Promise<CrawlReadResult> {
   warnEntry(foxhoundOperations, "crawl.read");
   options.signal?.throwIfAborted();
-  const settings = settingsOnWire(options.settings);
-  const limits = limitList(options.limits);
-  const timeout = timeoutOf(options.timeout, "timeout.run");
-  const prepared = await connection.prepareRecording(options.recording);
-  const project = connection.project();
+  const { params: runInputs } = await prepareRunInputs(connection, {
+    runId: options.runId,
+    tags: options.tags,
+    limits: options.limits,
+    timeout: options.timeout,
+    settings: options.settings,
+    recording: options.recording,
+  });
   const params: CrawlReadParams = {
     url,
     ...(options.formats === undefined ? {} : { formats: options.formats }),
     ...(options.fields === undefined ? {} : { fields: { ...options.fields } }),
-    ...(options.runId === undefined ? {} : { runId: options.runId }),
-    ...(options.tags === undefined ? {} : { tags: [...options.tags] }),
-    ...(limits.length === 0 ? {} : { limits }),
-    ...(timeout === undefined ? {} : { timeout }),
-    ...(settings === undefined ? {} : { settings }),
-    ...(prepared.recording === undefined ? {} : { recording: prepared.recording }),
-    ...(prepared.recordingBytes === undefined ? {} : { recordingBytes: prepared.recordingBytes }),
-    ...(project === undefined ? {} : { project }),
+    ...runInputs,
   };
-  warnDeprecatedSettings(params.settings);
   return calls.call(
     "crawl.read",
     params,

@@ -2720,16 +2720,7 @@ pub(crate) async fn ask(
 ) -> Result<bool, CallError> {
     locator::validate(locator)?;
     if !locator.frames.is_empty() {
-        return frames::ask(
-            page,
-            owner,
-            operation,
-            locator,
-            test_id_attribute,
-            form,
-            question,
-        )
-        .await;
+        return frames::ask(owner, operation, locator, test_id_attribute, form, question).await;
     }
     let argument = check::wait_argument(
         check::LocatorQueryRef {
@@ -2789,7 +2780,7 @@ pub(crate) async fn count(
 ) -> Result<u64, CallError> {
     locator::validate(locator)?;
     if !locator.frames.is_empty() {
-        return frames::count(page, owner, operation, locator, test_id_attribute).await;
+        return frames::count(owner, operation, locator, test_id_attribute).await;
     }
     let argument = check::wait_argument(
         check::LocatorQueryRef {

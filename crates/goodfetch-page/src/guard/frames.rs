@@ -28,7 +28,6 @@ use super::check::{
     Seen, frame_owner_argument,
 };
 use super::{Question, interpret_answer, mismatched, target_not_unique_now};
-use crate::cdp::driver::PageDriver;
 use crate::cdp::{CdpPage, ChildFrameTarget, RawHandleOutcome, SyncMode};
 use crate::locator::{self, LocatorRef};
 use crate::page_owner::PageOwner;
@@ -382,7 +381,6 @@ pub(crate) async fn target_not_unique_across(
 /// Frame-scoped non-waiting strict question (`locator.is_visible`,
 /// `locator.is_hidden`) when `!locator.frames.is_empty()`.
 pub(super) async fn ask(
-    page: &PageDriver,
     owner: &PageOwner,
     operation: &'static str,
     locator: LocatorRef<'_>,
@@ -390,10 +388,10 @@ pub(super) async fn ask(
     form: Form,
     question: Question,
 ) -> Result<bool, CallError> {
-    let cdp = CdpPage::of(page);
     let reads = owner.reads().await?;
+    let cdp = reads.cdp();
     let frames = match resolve(
-        &cdp,
+        cdp,
         &reads,
         locator.frames,
         test_id_attribute,
@@ -414,7 +412,7 @@ pub(super) async fn ask(
     };
 
     let matched = matching_frames(
-        &cdp,
+        cdp,
         &reads,
         &frames,
         locator,
@@ -471,16 +469,15 @@ pub(super) async fn ask(
 /// Frame-scoped non-waiting element count (`locator.count`) when
 /// `!locator.frames.is_empty()`.
 pub(super) async fn count(
-    page: &PageDriver,
     owner: &PageOwner,
     operation: &'static str,
     locator: LocatorRef<'_>,
     test_id_attribute: &str,
 ) -> Result<u64, CallError> {
-    let cdp = CdpPage::of(page);
     let reads = owner.reads().await?;
+    let cdp = reads.cdp();
     let frames = match resolve(
-        &cdp,
+        cdp,
         &reads,
         locator.frames,
         test_id_attribute,
@@ -497,7 +494,7 @@ pub(super) async fn count(
         FrameTargets::Frames(frames) => frames,
     };
     let matched = matching_frames(
-        &cdp,
+        cdp,
         &reads,
         &frames,
         locator,

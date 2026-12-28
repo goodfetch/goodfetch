@@ -785,25 +785,29 @@ where
         tokio::select! {
             biased;
             () = shutdown.cancelled() => {
-                if let Some(reason) = lease_guard.check_now().or_else(|| {
-                    page.lease()
-                        .and_then(|l| l.check().err())
-                        .map(goodfetch_engine::lease::LeaseEnded::as_attach_reason)
-                }) {
-                    let _ = send_ws_close(&mut ws_tx, reason).await;
-                    break AttachCutReason::from(reason);
+                let reason = resolve_cut_reason(lease_guard, page, &close_reason, AttachCutReason::Closed);
+                if let Some(attach_reason) = attach_end_reason(reason) {
+                    let _ = send_ws_close(&mut ws_tx, attach_reason).await;
                 }
-                break close_reason.lock().unwrap_or(AttachCutReason::Closed);
+                break reason;
             }
             reason = lease_guard.ended() => {
                 let _ = send_ws_close(&mut ws_tx, reason).await;
                 break AttachCutReason::from(reason);
             }
             () = page.owner.tasks().owner().cancelled() => {
-                break close_reason.lock().unwrap_or(AttachCutReason::Closed);
+                let reason = resolve_cut_reason(lease_guard, page, &close_reason, AttachCutReason::Closed);
+                if let Some(attach_reason) = attach_end_reason(reason) {
+                    let _ = send_ws_close(&mut ws_tx, attach_reason).await;
+                }
+                break reason;
             }
             _ = &mut page_ended => {
-                break close_reason.lock().unwrap_or(AttachCutReason::PageClosed);
+                let reason = resolve_cut_reason(lease_guard, page, &close_reason, AttachCutReason::PageClosed);
+                if let Some(attach_reason) = attach_end_reason(reason) {
+                    let _ = send_ws_close(&mut ws_tx, attach_reason).await;
+                }
+                break reason;
             }
             Some(msg) = event_rx.recv() => {
                 if !client_sessions.contains_key(&msg.session_id) {
@@ -2632,6 +2636,36 @@ where
         }),
     );
     send_ws_json(ws_tx, &Value::Object(obj)).await
+}
+
+fn resolve_cut_reason(
+    lease_guard: &mut LeaseGuard,
+    page: &OpenPage,
+    close_reason: &crate::sync::Mutex<Option<AttachCutReason>>,
+    default: AttachCutReason,
+) -> AttachCutReason {
+    lease_guard
+        .check_now()
+        .or_else(|| {
+            page.lease()
+                .and_then(|l| l.check().err())
+                .map(goodfetch_engine::lease::LeaseEnded::as_attach_reason)
+        })
+        .map(AttachCutReason::from)
+        .or_else(|| *close_reason.lock())
+        .unwrap_or(default)
+}
+
+const fn attach_end_reason(reason: AttachCutReason) -> Option<AttachEndReason> {
+    match reason {
+        AttachCutReason::LeaseLost => Some(AttachEndReason::LeaseLost),
+        AttachCutReason::LeaseReleased => Some(AttachEndReason::LeaseReleased),
+        AttachCutReason::Unconfirmed => Some(AttachEndReason::Unconfirmed),
+        AttachCutReason::Closed
+        | AttachCutReason::BrowserClose
+        | AttachCutReason::ClientDisconnected
+        | AttachCutReason::PageClosed => None,
+    }
 }
 
 async fn send_ws_close<S>(ws_tx: &mut S, reason: AttachEndReason) -> Result<(), ()>

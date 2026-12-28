@@ -1085,8 +1085,8 @@ mod tests {
                 let mismatched_raw = serde_json::json!({
                     "name": "victim-account",
                     "access_mode": "managed",
-                    "identity_seed": 1,
                     "browser_family": "chromium",
+                    "proxy_bound": 0,
                     "was_lent": 0,
                     "domains": "[]",
                     "domain_expiries": "{}",
@@ -1097,7 +1097,8 @@ mod tests {
                     "last_used_at": "2026-01-05T09:00:00Z",
                     "wrapped_key_base64": "AAAA",
                     "key_reference": "env:K",
-                    "sealed_payload_base64": "AAAA"
+                    "sealed_payload_base64": "AAAA",
+                    "sealed_binding_base64": "AAAA"
                 });
                 let err = store
                     .restore_from_backup(&[goodfetch_protocol::group::BackupSavedIdentity {

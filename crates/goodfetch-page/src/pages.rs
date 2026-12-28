@@ -1867,7 +1867,10 @@ impl BrowserPages for Opener {
             if let Ok(events) = self.pages.events(page_id) {
                 events.flush_observer().await;
             }
-            self.pages.sessions.release_pool_page(page_id, options);
+            self.pages
+                .sessions
+                .release_pool_page(page_id, options)
+                .await;
         })
     }
 

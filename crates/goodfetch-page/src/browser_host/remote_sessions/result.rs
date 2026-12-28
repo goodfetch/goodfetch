@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use super::{RemoteSessions, RemoteState};
 use crate::browser_host::BrowserHostLink;
-use crate::browser_host::translation::RouteKey;
+use crate::browser_host::translation::{CDP_ENDPOINT_FIELD, RouteKey};
 
 impl RemoteSessions {
     pub(in crate::browser_host) fn record_forwarded_result(
@@ -116,13 +116,11 @@ fn intern_lent_result(
     link: &Arc<BrowserHostLink>,
     result: &mut Value,
 ) -> Option<(String, String)> {
-    let obj = result.as_object_mut()?;
-    for field in ["cdp_endpoint_id", "endpoint_id"] {
-        if let Some(remote_eid) = obj.get(field).and_then(Value::as_str).map(str::to_owned) {
-            let local_eid = state.intern_lend(link, &remote_eid);
-            obj.insert(field.to_owned(), Value::String(local_eid.clone()));
-            return Some((local_eid, remote_eid));
-        }
-    }
-    None
+    let Value::String(id) = result.get_mut(CDP_ENDPOINT_FIELD)? else {
+        return None;
+    };
+    let remote_eid = id.clone();
+    let local_eid = state.intern_lend(link, &remote_eid);
+    *id = local_eid.clone();
+    Some((local_eid, remote_eid))
 }

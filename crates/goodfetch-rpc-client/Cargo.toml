@@ -1,0 +1,27 @@
+[package]
+name = "goodfetch-rpc-client"
+description = "Shared bounded JSON-RPC client transport primitives, local deadline horizon, and single-hop run_moved redirect orchestrator for goodfetch-collie-client and goodfetch-mcp (ADRs 0038, 0055 and 0080)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+goodfetch-protocol.workspace = true
+goodfetch-sync.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
+tokio-util = { workspace = true, features = ["rt", "time"] }
+tracing.workspace = true
+goodfetch-workspace-hack.workspace = true
+
+[dev-dependencies]
+goodfetch-runtime.workspace = true
+goodfetch-dev-workspace-hack.workspace = true
+
+[lints]
+workspace = true

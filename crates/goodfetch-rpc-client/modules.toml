@@ -1,0 +1,4 @@
+# Which of goodfetch-rpc-client's top-level modules may import which (ADR 0126).
+[modules]
+call_bounds = ["error"]
+error = []

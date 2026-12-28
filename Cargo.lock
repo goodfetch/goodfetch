@@ -4172,6 +4172,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "goodfetch-rpc-client"
+version = "0.0.0"
+dependencies = [
+ "goodfetch-dev-workspace-hack",
+ "goodfetch-protocol",
+ "goodfetch-runtime",
+ "goodfetch-sync",
+ "goodfetch-workspace-hack",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "goodfetch-runtime"
 version = "0.0.0"
 dependencies = [

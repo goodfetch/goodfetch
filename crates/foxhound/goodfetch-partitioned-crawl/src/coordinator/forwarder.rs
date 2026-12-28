@@ -2419,9 +2419,9 @@ async fn run_forwarder_task(
     }
 }
 
-/// Prepared per-Partition forwarder ready to swap into `State::active_forwarders`
-/// before spawning so a replacement task atomically receives the prior task's
-/// exit barrier.
+/// Prepared per-Partition forwarder ready to swap into
+/// `CrawlRegistry::active_forwarders` before spawning so a replacement task
+/// atomically receives the prior task's exit barrier.
 pub(super) struct PreparedForwarder {
     router: Arc<LivePartitionRouter>,
     handle: Arc<ForwarderHandle>,
@@ -4757,8 +4757,9 @@ mod tests {
         let router = Arc::clone(fixture.prepared.router());
         fixture
             .state
+            .registry
+            .write()
             .active_forwarders
-            .lock()
             .insert(run.clone(), Arc::clone(fixture.prepared.handle()));
         drop(fixture.prepared);
         fixture
@@ -5340,7 +5341,11 @@ mod tests {
         use crate::coordinator::handoff::ForwardStatusHandler;
 
         let run = handle.source_run_id.clone();
-        state.active_forwarders.lock().insert(run.clone(), handle);
+        state
+            .registry
+            .write()
+            .active_forwarders
+            .insert(run.clone(), handle);
         ForwardStatusHandler(Arc::clone(state))
             .handle("lead".to_owned(), LeadEpoch::new(1), json!({"run_id":run}))
             .await
@@ -6766,8 +6771,9 @@ mod tests {
 
             let handle = Arc::clone(
                 state
+                    .registry
+                    .read()
                     .active_forwarders
-                    .lock()
                     .get(id)
                     .expect("waiting start forwarder must be attached"),
             );

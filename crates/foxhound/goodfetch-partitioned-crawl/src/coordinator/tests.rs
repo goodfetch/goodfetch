@@ -5,6 +5,7 @@ use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
+use super::handoff_table::{OutboundHandoffKey, OutboundHandoffPhase, SourceCleanup};
 use super::{STORE, UserStore, try_join_all_slots};
 
 type SlotFuture = Pin<Box<dyn Future<Output = Result<u32, &'static str>>>>;
@@ -996,12 +997,102 @@ fn crawl_registry_sibling_maps_enforce_style_bounds() {
             OutboundHandoffPhase::Completed,
         );
     }
-    {
-        let reg = state.registry.read();
-        assert!(reg.acked_domains.len() <= MAX_HANDOFF_HISTORY_ENTRIES);
-        assert!(reg.activated_domains.len() <= MAX_HANDOFF_HISTORY_ENTRIES);
-        assert!(reg.outbound_handoffs.len() <= MAX_HANDOFF_HISTORY_ENTRIES);
-    }
+    let oldest_key = ActivatedHandoffKey {
+        target_run_id: RunId::parse("h-p0").unwrap(),
+        from_member: "worker-a".to_owned(),
+        from_partition: 1,
+        domain_key: "dom-0.test".to_owned(),
+        map_epoch: 1,
+    };
+    let newest_idx = MAX_HANDOFF_HISTORY_ENTRIES + 5;
+    let newest_key = ActivatedHandoffKey {
+        target_run_id: RunId::parse("h-p0").unwrap(),
+        from_member: "worker-a".to_owned(),
+        from_partition: 1,
+        domain_key: format!("dom-{newest_idx}.test"),
+        map_epoch: u64::try_from(newest_idx + 1).unwrap(),
+    };
+    assert!(!state.is_acked(&oldest_key));
+    assert!(state.is_acked(&newest_key));
+    assert!(!state.activated_from(&RunId::parse("h-p0").unwrap(), "dom-0.test", "worker-a", 1));
+    assert!(state.activated_from(
+        &RunId::parse("h-p0").unwrap(),
+        &format!("dom-{newest_idx}.test"),
+        "worker-a",
+        u64::try_from(newest_idx + 1).unwrap(),
+    ));
+    assert!(
+        state
+            .outbound_handoff_phase(&OutboundHandoffKey {
+                source_run_id: RunId::parse("h-p1").unwrap(),
+                to_run_id: RunId::parse("h-p0").unwrap(),
+                domain_key: "dom-0.test".to_owned(),
+                map_epoch: 1,
+            })
+            .is_none()
+    );
+    assert!(
+        state
+            .outbound_handoff_phase(&OutboundHandoffKey {
+                source_run_id: RunId::parse("h-p1").unwrap(),
+                to_run_id: RunId::parse("h-p0").unwrap(),
+                domain_key: format!("dom-{newest_idx}.test"),
+                map_epoch: u64::try_from(newest_idx + 1).unwrap(),
+            })
+            .is_some()
+    );
+}
+
+#[test]
+fn opening_partition_drop_skips_interrupted_registry_without_double_panic() {
+    use super::*;
+
+    let state = Arc::new(State::new(CrawlRuntime::default()));
+    let crawl_id = RunId::parse("unwind-crawl").unwrap();
+    let part_id = RunId::parse("unwind-p0").unwrap();
+    let map = PartitionMap::new(
+        1,
+        vec![PartitionSlot {
+            partition: 0,
+            member: "lead".to_owned(),
+            run_id: part_id.clone(),
+            peer_address: "lead:9671".to_owned(),
+        }],
+    );
+    let ticket = StartTicket {
+        sender: "lead".to_owned(),
+        epoch: LeadEpoch::new(1),
+        token: "unwind-tok".to_owned(),
+    };
+    state
+        .insert_prepared(
+            PreparedPartition {
+                crawl_id,
+                partition: 0,
+                run_id: part_id.clone(),
+                map,
+                initial_seeds: Vec::new(),
+                initial_held_domains: Vec::new(),
+            },
+            Some(ticket),
+            None,
+        )
+        .unwrap();
+    let (_, _, opening) = state.take_prepared(&part_id, Some("unwind-tok")).unwrap();
+
+    let registry = Arc::clone(&state.registry);
+    let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _guard = registry.write();
+        panic!("simulated interrupted registry write");
+    }));
+    assert!(poisoned.is_err());
+
+    // Dropping an unsettled `OpeningPartition` after the unified registry lock
+    // was interrupted must not panic or read past the interrupted lock (ADR 0148).
+    let drop_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        drop(opening);
+    }));
+    assert!(drop_result.is_ok());
 }
 
 #[test]
@@ -1228,11 +1319,11 @@ async fn run_resume_guard_caches_settings_without_spawning_duplicate_forwarder_a
             "resuming missing run must fail: {missing_resp}"
         );
         assert!(
-            state_driver
+            !state_driver
+                .registry
+                .read()
                 .active_forwarders
-                .lock()
-                .get(&missing_part)
-                .is_none(),
+                .contains_key(&missing_part),
             "build_run_ops_guard must NOT spawn a forwarder before the resume driver runs"
         );
         assert_eq!(
@@ -1329,8 +1420,9 @@ async fn run_resume_guard_caches_settings_without_spawning_duplicate_forwarder_a
         assert!(start.get("result").is_some(), "crawl.start failed: {start}");
 
         let first_handle = state_driver
+            .registry
+            .read()
             .active_forwarders
-            .lock()
             .get(&live_part)
             .cloned()
             .expect("start_prepared_partition must attach initial forwarder");
@@ -1389,8 +1481,9 @@ async fn run_resume_guard_caches_settings_without_spawning_duplicate_forwarder_a
         .expect("prior forwarder handle must exit after attach_forwarder cancels it on resume");
 
         let second_handle = state_driver
+            .registry
+            .read()
             .active_forwarders
-            .lock()
             .get(&live_part)
             .cloned()
             .expect("resumed partition must have one active forwarder");
@@ -1681,7 +1774,7 @@ async fn eviction_protects_active_crawls_stamps_wall_created_at_and_never_cancel
     use goodfetch_protocol::connection::ProductVersion;
     use goodfetch_test_support::TestEnv;
 
-    use super::handoff::{PublishMapHandler, SourceCleanup};
+    use super::handoff::PublishMapHandler;
     use super::handoff_tests::idle_forwarder;
     use super::*;
     use crate::handoff::{DomainMove, PublishMapRequest};
@@ -1785,8 +1878,9 @@ async fn eviction_protects_active_crawls_stamps_wall_created_at_and_never_cancel
     );
     assert_eq!(live_fwd.crawl_id(), &fwd_rec.crawl_id);
     state
+        .registry
+        .write()
         .active_forwarders
-        .lock()
         .insert(fwd_rec.map.slots[0].run_id.clone(), Arc::clone(&live_fwd));
 
     // 2c: active reconciler
@@ -1867,7 +1961,7 @@ async fn eviction_protects_active_crawls_stamps_wall_created_at_and_never_cancel
     );
     drop(finished_fwd_rx);
     assert!(finished_fwd.is_finished());
-    state.active_forwarders.lock().insert(
+    state.registry.write().active_forwarders.insert(
         evict_completed_rec.map.slots[0].run_id.clone(),
         finished_fwd,
     );
@@ -1948,8 +2042,9 @@ async fn eviction_protects_active_crawls_stamps_wall_created_at_and_never_cancel
     );
     assert!(
         state
+            .registry
+            .read()
             .active_forwarders
-            .lock()
             .contains_key(&fwd_rec.map.slots[0].run_id),
         "live forwarder must remain registered"
     );
@@ -1962,8 +2057,9 @@ async fn eviction_protects_active_crawls_stamps_wall_created_at_and_never_cancel
     );
     assert!(
         !state
+            .registry
+            .read()
             .active_forwarders
-            .lock()
             .contains_key(&evict_completed_rec.map.slots[0].run_id),
         "finished forwarder for evicted crawl must be pruned"
     );
@@ -1983,8 +2079,9 @@ async fn eviction_protects_active_crawls_stamps_wall_created_at_and_never_cancel
         oldest_protected.map.slots[0].run_id.clone(),
     );
     all_protected_state
+        .registry
+        .write()
         .active_forwarders
-        .lock()
         .insert(oldest_protected.map.slots[0].run_id.clone(), oldest_fwd);
     for idx in 1..MAX_KNOWN_CRAWLS {
         let rec = make_record(&format!("all-prot-{idx}"), 1 + i64::try_from(idx).unwrap());
@@ -2895,8 +2992,9 @@ async fn run_resume_replaces_forwarder_with_pending_outbox_without_poisoning_inc
         assert!(start.get("result").is_some(), "crawl.start failed: {start}");
 
         let first_handle = state_driver
+            .registry
+            .read()
             .active_forwarders
-            .lock()
             .get(&p0)
             .cloned()
             .expect("initial forwarder must be attached");
@@ -2953,7 +3051,7 @@ async fn run_resume_replaces_forwarder_with_pending_outbox_without_poisoning_inc
         .await;
         assert_eq!(stopped["result"]["lifecycle"], "stopped", "{stopped}");
         assert!(Arc::ptr_eq(
-            &state_driver.active_forwarders.lock()[&p0],
+            &state_driver.registry.read().active_forwarders[&p0],
             &first_handle
         ));
         assert!(delivered.lock().is_empty());
@@ -2981,8 +3079,9 @@ async fn run_resume_replaces_forwarder_with_pending_outbox_without_poisoning_inc
         *allow_delivery.lock() = true;
 
         let second_handle = state_driver
+            .registry
+            .read()
             .active_forwarders
-            .lock()
             .get(&p0)
             .cloned()
             .expect("replacement forwarder must be active");

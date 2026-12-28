@@ -11,9 +11,10 @@ validation = []
 
 [submodules.coordinator]
 forwarder = []
-handoff = []
+handoff = ["handoff_table"]
+handoff_table = []
 peer_handlers = []
-registry = ["forwarder"]
+registry = ["forwarder", "handoff_table"]
 
 [submodules."coordinator::forwarder"]
 outbox = []

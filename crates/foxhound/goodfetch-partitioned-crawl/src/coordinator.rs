@@ -8,6 +8,7 @@
 
 mod forwarder;
 mod handoff;
+mod handoff_table;
 #[cfg(test)]
 mod handoff_tests;
 mod peer_handlers;
@@ -80,7 +81,7 @@ use self::handoff::{
     ActivateDomainHandler, ArchivePartitionHandler, DrainDomainsHandler, ForwardStatusHandler,
     HandoffDomainHandler, HandoffInstall, ListDomainsHandler, PartitionMembershipHook,
     PublishMapHandler, RemoveMemberMapHandler, ReportIncompleteForwardHandler,
-    RerouteAdoptedDomainHandler, ResolveForwardOwnerHandler, SourceCleanup,
+    RerouteAdoptedDomainHandler, ResolveForwardOwnerHandler,
 };
 use self::peer_handlers::{
     ForwardLinksHandler, PrepareMemberHandler, ReadRecordsHandler, RegisterHandler,
@@ -369,33 +370,6 @@ struct HostRuntime {
     task_starter: TaskStarter,
 }
 
-/// Source-side identity of one outbound domain handoff so repeated
-/// `partition.drain_domains` calls after a lost drain or activate reply stay
-/// idempotent without re-fencing, re-exporting, or duplicating trace events
-/// (#4512).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct OutboundHandoffKey {
-    source_run_id: RunId,
-    to_run_id: RunId,
-    domain_key: String,
-    map_epoch: u64,
-}
-
-/// Source-side progress for an outbound domain handoff (#4512).
-#[derive(Clone)]
-enum OutboundHandoffPhase {
-    /// `partition.handoff_domain` was acked by the destination and durable
-    /// `__goodfetch_draining_out` (if live) was persisted on the source; only
-    /// `partition.activate_domain` and source cleanup remain.
-    PendingActivate {
-        had_refetch_stops: bool,
-        cleanup: SourceCleanup,
-        transferred_areas: Vec<String>,
-    },
-    /// Destination activation and source cleanup both succeeded.
-    Completed,
-}
-
 /// Prepared outside the writer. Enqueuing the hold and exposing the map
 /// happen in the same post-commit callback, independent of the caller.
 struct Incoming {
@@ -509,9 +483,6 @@ struct State {
     /// Two independent admission hooks must not prepare the same next slot.
     /// This lock is never held when publishing or draining.
     addition_locks: RunLocks,
-    /// Active per-Partition link forwarder handles keyed by Partition Run ID
-    /// (#4478).
-    active_forwarders: Arc<Mutex<BTreeMap<RunId, Arc<ForwarderHandle>>>>,
     /// Active member-addition reconciliation task channels keyed by crawl ID
     /// (#4512).
     reconcilers: Mutex<ReconcilerTable>,
@@ -532,7 +503,6 @@ impl State {
             resolve_owner_locks: DomainHandoffLocks::default(),
             outbound_handoff_locks: RunLocks::default(),
             addition_locks: RunLocks::default(),
-            active_forwarders: Arc::new(Mutex::new(BTreeMap::new())),
             reconcilers: Mutex::new(ReconcilerTable::default()),
             start_token_nonce: AtomicU64::new(0),
         }
@@ -558,13 +528,19 @@ impl State {
     }
 
     fn cancel_forwarders_for_crawl(&self, record: &PartitionedCrawlRecord) {
-        let guard = self.active_forwarders.lock();
-        for slot in &record.map.slots {
-            if let Some(handle) = guard.get(&slot.run_id) {
-                // The following stop or abort supplies the actual stop reason
-                // to any driver still waiting for its coordinator.
-                handle.stop_forwarding();
-            }
+        let handles: Vec<Arc<ForwarderHandle>> = {
+            let registry = self.registry.read();
+            record
+                .map
+                .slots
+                .iter()
+                .filter_map(|slot| registry.active_forwarders.get(&slot.run_id).cloned())
+                .collect()
+        };
+        for handle in handles {
+            // The following stop or abort supplies the actual stop reason
+            // to any driver still waiting for its coordinator.
+            handle.stop_forwarding();
         }
     }
 
@@ -785,13 +761,23 @@ impl State {
     fn evict_forwarders_if_full(
         forwarders: &mut BTreeMap<RunId, Arc<ForwarderHandle>>,
         run_id: &RunId,
-    ) {
+    ) -> Vec<Arc<ForwarderHandle>> {
         if forwarders.contains_key(run_id) || forwarders.len() < MAX_PARTITION_RUN_ENTRIES {
-            return;
+            return Vec::new();
         }
-        forwarders.retain(|_, existing| {
-            !existing.is_finished() || existing.status().incomplete.is_some()
-        });
+        let mut evicted = Vec::new();
+        let drop_keys: Vec<RunId> = forwarders
+            .iter()
+            .filter(|(_, existing)| {
+                existing.is_finished() && existing.status().incomplete.is_none()
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in drop_keys {
+            if let Some(handle) = forwarders.remove(&key) {
+                evicted.push(handle);
+            }
+        }
         while forwarders.len() >= MAX_PARTITION_RUN_ENTRIES {
             let victim = forwarders
                 .iter()
@@ -801,8 +787,11 @@ impl State {
             let Some(victim) = victim else {
                 break;
             };
-            forwarders.remove(&victim);
+            if let Some(handle) = forwarders.remove(&victim) {
+                evicted.push(handle);
+            }
         }
+        evicted
     }
 
     fn attach_forwarder(
@@ -826,30 +815,43 @@ impl State {
             purpose,
             ForwarderFor::StartResume(_) | ForwarderFor::StandaloneResume
         );
-        let previous = {
-            let mut forwarders = self.active_forwarders.lock();
-            Self::evict_forwarders_if_full(&mut forwarders, &run_id);
+        let (previous, _evicted) = {
             let clock = context.engine().clock();
             let now = clock.now();
             let mut registry = self.registry.write();
+            let evicted = Self::evict_forwarders_if_full(&mut registry.active_forwarders, &run_id);
+            let CrawlRegistry {
+                prepared: prepared_starts,
+                active_forwarders,
+                forwarder_seq,
+                ..
+            } = &mut *registry;
             match purpose {
                 ForwarderFor::Start {
                     ticket,
                     max_replaceable_seq,
                 } => {
-                    let entry = registry.prepared.get_mut(&run_id)?;
+                    let Some(entry) = prepared_starts.get_mut(&run_id) else {
+                        drop(registry);
+                        drop(evicted);
+                        return None;
+                    };
                     if entry.admission != *ticket
                         || !matches!(
                             entry.phase,
                             StartPhase::Opening(OpeningState::Cancellable { cancelled: false })
                         )
                     {
+                        drop(registry);
+                        drop(evicted);
                         return None;
                     }
-                    if forwarders.get(&run_id).is_some_and(|previous| {
+                    if active_forwarders.get(&run_id).is_some_and(|previous| {
                         previous.blocks_start(ticket.as_ref(), now)
                             || previous.attached_seq() > *max_replaceable_seq
                     }) {
+                        drop(registry);
+                        drop(evicted);
                         return None;
                     }
                     if let Some(ticket) = ticket.clone() {
@@ -859,13 +861,13 @@ impl State {
                     }
                 }
                 ForwarderFor::StartResume(ticket) => {
-                    if let Some(previous) = forwarders.get(&run_id) {
+                    if let Some(previous) = active_forwarders.get(&run_id) {
                         if let Some(ticket) = ticket
                             && let Some(MemberStart {
                                 admission: Some(opening_ticket),
                                 phase: StartPhase::Opening(OpeningState::Cancellable { cancelled }),
                                 ..
-                            }) = registry.prepared.get(&run_id)
+                            }) = prepared_starts.get(&run_id)
                             && opening_ticket == ticket
                         {
                             prepared
@@ -877,15 +879,15 @@ impl State {
                     }
                 }
                 ForwarderFor::StandaloneResume => {
-                    if let Some(previous) = forwarders.get(&run_id) {
+                    if let Some(previous) = active_forwarders.get(&run_id) {
                         previous.clear_start_admission();
                     }
                 }
             }
-            registry.forwarder_seq = registry.forwarder_seq.wrapping_add(1);
-            handle.set_attached_seq(registry.forwarder_seq);
-            drop(registry);
-            forwarders.insert(run_id.clone(), Arc::clone(&handle))
+            *forwarder_seq = forwarder_seq.wrapping_add(1);
+            handle.set_attached_seq(*forwarder_seq);
+            let previous = active_forwarders.insert(run_id.clone(), Arc::clone(&handle));
+            (previous, evicted)
         };
         let previous_exit = previous.map(|prev| prev.cancel_for_replacement());
         prepared.spawn(previous_exit);

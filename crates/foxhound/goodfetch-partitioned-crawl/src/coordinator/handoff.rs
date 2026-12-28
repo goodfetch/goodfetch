@@ -27,7 +27,8 @@ pub(super) use self::handlers::{
     ResolveForwardOwnerHandler,
 };
 pub(super) use self::membership::{PartitionMembershipHook, resume_publications};
-use super::{OutboundHandoffKey, OutboundHandoffPhase, State};
+use super::State;
+use super::handoff_table::{OutboundHandoffKey, OutboundHandoffPhase, SourceCleanup};
 use crate::handoff::{
     ActivateDomainRequest, DomainMove, EndedSourceError, HandoffDomainRequest,
     HandoffDomainResponse, PEER_ACTIVATE_DOMAIN, PEER_HANDOFF_DOMAIN, PEER_PUBLISH_MAP,
@@ -96,17 +97,6 @@ impl HandoffSource {
 enum HandoffOrigin {
     Rebalance,
     RemovalDrain,
-}
-
-/// Source-side post-ack cleanup metadata for a single handoff batch.
-#[derive(Clone)]
-pub(super) enum SourceCleanup {
-    Live,
-    Ended {
-        run_file: PathBuf,
-        per_major: Option<PathBuf>,
-        run_epoch: u64,
-    },
 }
 
 fn removal_holds(

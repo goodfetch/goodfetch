@@ -1879,8 +1879,13 @@ async fn dropped_opening_and_stale_admission_cannot_trap_later_run_resume() {
         let ticket = ticket.expect("ticketed start");
         let previous = {
             let clock = ctx.engine().clock();
-            let forwarders = state.active_forwarders.lock();
-            let handle = Arc::clone(forwarders.get(id).expect("paused forwarder present"));
+            let registry = state.registry.read();
+            let handle = Arc::clone(
+                registry
+                    .active_forwarders
+                    .get(id)
+                    .expect("paused forwarder present"),
+            );
             handle.hold_start(ticket.clone(), clock);
             handle
         };
@@ -1890,7 +1895,7 @@ async fn dropped_opening_and_stale_admission_cannot_trap_later_run_resume() {
             "OpeningPartition::drop must cancel its ticket's StartAdmission"
         );
         assert!(
-            !state.active_forwarders.lock().contains_key(id),
+            !state.registry.read().active_forwarders.contains_key(id),
             "OpeningPartition::drop must remove its cancellable forwarder from active_forwarders"
         );
         assert!(
@@ -1914,8 +1919,9 @@ async fn dropped_opening_and_stale_admission_cannot_trap_later_run_resume() {
                 clock,
             );
             state
+                .registry
+                .write()
                 .active_forwarders
-                .lock()
                 .insert(id.clone(), Arc::clone(&previous));
         }
         let resumed = client
@@ -2087,8 +2093,13 @@ async fn unprepare_member_during_opening_cancels_in_flight_start_and_allows_imme
         let ticket3 = ticket3.expect("ticketed start");
         let attached = {
             let clock = ctx.engine().clock();
-            let forwarders = state.active_forwarders.lock();
-            let handle = Arc::clone(forwarders.get(id).expect("forwarder present"));
+            let registry = state.registry.read();
+            let handle = Arc::clone(
+                registry
+                    .active_forwarders
+                    .get(id)
+                    .expect("forwarder present"),
+            );
             handle.hold_start(ticket3.clone(), clock);
             handle
         };
@@ -6306,14 +6317,15 @@ async fn explicit_partition_start_options_attaches_start_resume_for_interrupted_
             epoch: LeadEpoch::new(1),
             token: "orphan-opening".to_owned(),
         };
-        if let Some(prev) = state.active_forwarders.lock().get(id).cloned() {
+        if let Some(prev) = state.registry.read().active_forwarders.get(id).cloned() {
             prev.hold_start(orphan_ticket.clone(), state.clock().unwrap());
         }
         let standalone = client.call("run.resume", standalone_resume_params(id)).await;
         assert_eq!(standalone["result"]["started_as"], "resumed", "{standalone}");
         let active = state
+            .registry
+            .read()
             .active_forwarders
-            .lock()
             .get(id)
             .cloned()
             .expect("standalone resume must attach a forwarder");
@@ -10944,8 +10956,9 @@ async fn concurrent_run_resume_never_steals_opening_ticket_and_is_not_displaced_
             assert_eq!(resume_reply["result"]["lifecycle"], "running", "{resume_reply}");
 
             let h_resume = state
+                .registry
+                .read()
                 .active_forwarders
-                .lock()
                 .get(id)
                 .cloned()
                 .expect("run.resume must attach H_resume");
@@ -11012,8 +11025,9 @@ async fn concurrent_run_resume_never_steals_opening_ticket_and_is_not_displaced_
             drop(dir_b_opening);
             assert!(
                 state
+                    .registry
+                    .read()
                     .active_forwarders
-                    .lock()
                     .get(id)
                     .is_some_and(|current| Arc::ptr_eq(current, &h_resume)),
                 "H_resume must remain active after refused ForwarderFor::Start and drop"
@@ -11602,7 +11616,7 @@ async fn unticketed_opening_unprepare_cancels_only_before_launch_and_drop_reclai
             // `attach_forwarder` removes its forwarder from `active_forwarders`,
             // stops the forwarder task (`is_finished()`), releases
             // `active_protected_crawls`, and allows immediate `t + 0ms` retry.
-            state.active_forwarders.lock().clear();
+            state.registry.write().active_forwarders.clear();
             client.prepare(&map.slots[1], &map, "a3-drop").await;
             let (_, ticket, mut opening) = state.take_prepared(pre_id, Some("a3-drop")).unwrap();
             let ticket = ticket.expect("ticketed start");
@@ -11630,7 +11644,7 @@ async fn unticketed_opening_unprepare_cancels_only_before_launch_and_drop_reclai
             drop(opening);
 
             assert!(
-                !state.active_forwarders.lock().contains_key(pre_id),
+                !state.registry.read().active_forwarders.contains_key(pre_id),
                 "unsettled OpeningPartition::drop must remove cancellable handle from active_forwarders"
             );
             assert!(
@@ -12276,27 +12290,15 @@ async fn cleanup_failed_partition_start_preserves_resume_domain_keys_and_preexis
                 "cleanup_failed_partition_start must preserve pre-existing run_folders"
             );
             assert!(
-                !state
-                    .registry
-                    .read()
-                    .held_incoming_fences
-                    .contains_key(&(id.clone(), "init-only.test".to_owned())),
+                !state.has_newer_held_incoming(id, "init-only.test", 0),
                 "cleanup_failed_partition_start must remove held_incoming_fences newly inserted by this start"
             );
             assert!(
-                state
-                    .registry
-                    .read()
-                    .held_incoming_fences
-                    .contains_key(&(id.clone(), "rebalanced.test".to_owned())),
+                state.has_newer_held_incoming(id, "rebalanced.test", 0),
                 "cleanup_failed_partition_start must preserve pre-existing held_incoming_fences"
             );
             assert!(
-                state
-                    .registry
-                    .read()
-                    .draining_out_epochs
-                    .contains_key(&(id.clone(), "draining.test".to_owned())),
+                state.has_newer_draining_out(id, "draining.test", 0),
                 "cleanup_failed_partition_start must preserve pre-existing draining_out_epochs"
             );
         },
@@ -12711,15 +12713,12 @@ async fn cleanup_failed_partition_start_preserves_same_epoch_concurrent_rebalanc
             state.cleanup_failed_partition_start(id, &h_start, Some(&ticket), &inserted);
             drop(opening);
 
-            let reg = state.registry.read();
             assert!(
-                reg.held_incoming_fences
-                    .contains_key(&(id.clone(), "same-epoch-rebalance.test".to_owned())),
+                state.has_newer_held_incoming(id, "same-epoch-rebalance.test", 0),
                 "cleanup_failed_partition_start must preserve concurrent same-epoch PublishMap fence"
             );
             assert!(
-                !reg.held_incoming_fences
-                    .contains_key(&(id.clone(), "untouched-init.test".to_owned())),
+                !state.has_newer_held_incoming(id, "untouched-init.test", 0),
                 "cleanup_failed_partition_start must still remove untouched initial hold"
             );
         },
@@ -13176,23 +13175,21 @@ async fn cleanup_failed_partition_start_cleans_unmodified_fences_when_forwarder_
 
             let reg = state.registry.read();
             assert!(
-                !reg.held_incoming_fences
-                    .contains_key(&(id.clone(), "orphan-on-unmatched.test".to_owned())),
+                !reg.handoffs
+                    .has_newer_held_incoming(id, "orphan-on-unmatched.test", 0),
                 "cleanup_failed_partition_start must remove untouched initial hold even when active_forwarders was replaced"
             );
             assert!(
-                reg.held_incoming_fences
-                    .contains_key(&(id.clone(), "rebalanced-on-unmatched.test".to_owned())),
+                reg.handoffs
+                    .has_newer_held_incoming(id, "rebalanced-on-unmatched.test", 0),
                 "cleanup_failed_partition_start must preserve concurrently updated same-epoch fence"
             );
-            drop(reg);
-
-            let active = state
+            let active = reg
                 .active_forwarders
-                .lock()
                 .get(id)
                 .cloned()
                 .expect("StandaloneResume replacement forwarder must remain attached");
+            drop(reg);
             assert!(Arc::ptr_eq(&active, &h_resume));
             for _ in 0..1_000 {
                 if h_start.is_finished() {
@@ -13255,14 +13252,8 @@ async fn poll_until_held_fence_present<F, T>(
     F: Future<Output = T>,
     T: std::fmt::Debug,
 {
-    let key = (run_id.clone(), domain.to_owned());
     for _ in 0..1_000 {
-        if state
-            .registry
-            .read()
-            .held_incoming_fences
-            .contains_key(&key)
-        {
+        if state.has_newer_held_incoming(run_id, domain, 0) {
             return;
         }
         let finished = std::future::poll_fn(|cx| match fut.as_mut().poll(cx) {
@@ -13274,12 +13265,7 @@ async fn poll_until_held_fence_present<F, T>(
             finished.is_none(),
             "start_prepared_partition completed before inserting held fence `{domain}`: {finished:?}"
         );
-        if state
-            .registry
-            .read()
-            .held_incoming_fences
-            .contains_key(&key)
-        {
+        if state.has_newer_held_incoming(run_id, domain, 0) {
             return;
         }
         tokio::task::yield_now().await;
@@ -13347,19 +13333,14 @@ async fn cancelled_and_dropped_opening_clean_unmodified_initial_held_fences() {
                 .await
                 .expect_err("cancelled opening must fail with RUN_BUSY");
             assert_eq!(err.code(), "run_busy", "{err}");
-            {
-                let reg = state.registry.read();
-                assert!(
-                    !reg.held_incoming_fences
-                        .contains_key(&(id0.clone(), "cancelled-open.test".to_owned())),
-                    "!opening.admitted must remove untouched initial held fence"
-                );
-                assert!(
-                    reg.held_incoming_fences
-                        .contains_key(&(id0.clone(), "rebalanced-open.test".to_owned())),
-                    "!opening.admitted must preserve concurrently updated same-epoch fence"
-                );
-            }
+            assert!(
+                !state.has_newer_held_incoming(id0, "cancelled-open.test", 0),
+                "!opening.admitted must remove untouched initial held fence"
+            );
+            assert!(
+                state.has_newer_held_incoming(id0, "rebalanced-open.test", 0),
+                "!opening.admitted must preserve concurrently updated same-epoch fence"
+            );
 
             // Subcase B: unsettled ticketed `OpeningPartition::drop` (future
             // dropped mid-`start_partition`).
@@ -13394,19 +13375,14 @@ async fn cancelled_and_dropped_opening_clean_unmodified_initial_held_fences() {
                 false,
             );
             drop(fut1);
-            {
-                let reg = state.registry.read();
-                assert!(
-                    !reg.held_incoming_fences
-                        .contains_key(&(id1.clone(), "dropped-open.test".to_owned())),
-                    "OpeningPartition::drop must remove untouched initial held fence on cancellable opening"
-                );
-                assert!(
-                    reg.held_incoming_fences
-                        .contains_key(&(id1.clone(), "rebalanced-drop.test".to_owned())),
-                    "OpeningPartition::drop must preserve concurrently updated same-epoch fence"
-                );
-            }
+            assert!(
+                !state.has_newer_held_incoming(id1, "dropped-open.test", 0),
+                "OpeningPartition::drop must remove untouched initial held fence on cancellable opening"
+            );
+            assert!(
+                state.has_newer_held_incoming(id1, "rebalanced-drop.test", 0),
+                "OpeningPartition::drop must preserve concurrently updated same-epoch fence"
+            );
 
             // Subcase C: unticketed `UnheldLaunched` opening preserves its
             // initial held fence on drop because the Partition launched unheld.
@@ -13431,11 +13407,7 @@ async fn cancelled_and_dropped_opening_clean_unmodified_initial_held_fences() {
             poll_until_held_fence_present(&mut fut2, &state, id1, "unheld-live.test").await;
             drop(fut2);
             assert!(
-                state
-                    .registry
-                    .read()
-                    .held_incoming_fences
-                    .contains_key(&(id1.clone(), "unheld-live.test".to_owned())),
+                state.has_newer_held_incoming(id1, "unheld-live.test", 0),
                 "dropped UnheldLaunched opening must preserve its initial held fence"
             );
         },

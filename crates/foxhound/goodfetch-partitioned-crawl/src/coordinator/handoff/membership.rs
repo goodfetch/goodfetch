@@ -874,14 +874,7 @@ pub(in crate::coordinator) fn resume_publications(state: &Arc<State>) {
     let Some((peer, clock, starter)) = state.reconciler_handles() else {
         return;
     };
-    let pending: Vec<_> = state
-        .registry
-        .read()
-        .pending_added_handoffs
-        .iter()
-        .filter(|(_, pending)| !pending.is_empty())
-        .map(|(id, _)| id.clone())
-        .collect();
+    let pending = state.crawls_with_pending_rebalance();
     for crawl_id in pending {
         ensure_added_handoff_reconciler_with_handles(
             Arc::clone(state),

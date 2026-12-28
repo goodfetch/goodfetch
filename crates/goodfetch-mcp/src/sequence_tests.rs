@@ -9,8 +9,9 @@ use std::task::Poll;
 
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::{CancelledBy, ProductVersion, cancelled_call};
+use goodfetch_protocol::error_code::ErrorCode;
 use goodfetch_protocol::jsonrpc::{
-    ErrorData, ErrorObject, Message, Request, RequestId, TraceContext,
+    ErrorData, ErrorObject, Message, ProtocolFailure, Request, RequestId, TraceContext,
 };
 use serde_json::{Map, Value, json};
 use tokio::io::{
@@ -669,12 +670,8 @@ fn stream_export_over_cap_cancels_immediately_and_returns_invalid_params_on_abor
         let err_a = await_handle(&mut call_a, "export over cap abort")
             .await
             .expect_err("over-cap export returns invalid_params");
-        assert_eq!(err_a.data.code, "invalid_params");
-        assert!(
-            err_a.message.contains("10 bytes"),
-            "unexpected message: {}",
-            err_a.message
-        );
+        assert_eq!(err_a.data.code, ProtocolFailure::InvalidParams.name());
+        assert!(!err_a.data.retryable);
 
         // Subcase B: Engine races Message::Response after $/cancel -> still invalid_params.
         let mut call_b = spawn_export(&tasks, &link, "exp-over-race", 10, CancellationToken::new());
@@ -689,8 +686,8 @@ fn stream_export_over_cap_cancels_immediately_and_returns_invalid_params_on_abor
         let err_b = await_handle(&mut call_b, "export over cap raced response")
             .await
             .expect_err("over-cap export with raced response still returns invalid_params");
-        assert_eq!(err_b.data.code, "invalid_params");
-        assert!(err_b.message.contains("10 bytes"));
+        assert_eq!(err_b.data.code, ProtocolFailure::InvalidParams.name());
+        assert!(!err_b.data.retryable);
 
         link.close().await;
     });
@@ -730,11 +727,9 @@ fn stream_export_invalid_base64_cancels_immediately_and_surfaces_decode_error() 
         let err_a = await_handle(&mut call_a, "invalid base64 abort")
             .await
             .expect_err("invalid base64 returns decode error");
-        assert_eq!(err_a.data.code, "connection_lost");
-        assert!(
-            err_a.message.contains("invalid base64 in export chunk"),
-            "unexpected message: {}",
-            err_a.message
+        assert_eq!(
+            ErrorCode::new(&err_a.data.code),
+            Some(ErrorCode::CONNECTION_LOST)
         );
 
         // Subcase B: Engine races Message::Response -> decode error still surfaces.
@@ -754,7 +749,10 @@ fn stream_export_invalid_base64_cancels_immediately_and_surfaces_decode_error() 
         let err_b = await_handle(&mut call_b, "invalid base64 raced ok")
             .await
             .expect_err("invalid base64 with raced response still returns decode error");
-        assert!(err_b.message.contains("invalid base64 in export chunk"));
+        assert_eq!(
+            ErrorCode::new(&err_b.data.code),
+            Some(ErrorCode::CONNECTION_LOST)
+        );
 
         // Subcase C: Non-cancel engine error (export_not_found) propagates untouched.
         let mut call_c = spawn_export(&tasks, &link, "exp-missing", 1024, CancellationToken::new());

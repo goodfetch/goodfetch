@@ -12,13 +12,13 @@ only before the first Record arrives and preserving `run_id`, `dataset`,
 
 from __future__ import annotations
 
-import json
 from typing import TYPE_CHECKING
 
 import anyio.to_thread
 import pytest
-from goodfetch_collie import ConnectionLostError
 from goodfetch_collie_client.generated.connection import WEBSOCKET_SUBPROTOCOL
+from goodfetch_collie_client.generated.errors import ConnectionLostError
+from goodfetch_collie_client.goodfetch_error import GoodfetchError
 from goodfetch_foxhound import (
     AsyncCrawl,
     AsyncCrawlContext,
@@ -40,9 +40,6 @@ from pydantic import BaseModel
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
-    from pathlib import Path
-
-    from goodfetch_collie import GoodfetchError
 
 
 async def _exit_code(wait: Callable[[], int]) -> int:
@@ -50,8 +47,6 @@ async def _exit_code(wait: Callable[[], int]) -> int:
 
 
 async def _failure(call: Awaitable[object]) -> GoodfetchError:
-    from goodfetch_collie import GoodfetchError
-
     try:
         await call
     except GoodfetchError as error:
@@ -62,6 +57,11 @@ async def _failure(call: Awaitable[object]) -> GoodfetchError:
 
 ATTACHED = "sdk-python/connect/foxhound-accepted.json"
 TOKEN = "remote-daemon-token"
+RESUMES_RECORDS = "sdk-python/connect/remote-drop-resumes-records.json"
+RESUMES_VIEW_RECORDS = "sdk-python/connect/remote-drop-resumes-view-records.json"
+FAILS_NON_RESUMABLE_KV_KEYS = (
+    "sdk-python/connect/remote-drop-fails-non-resumable-kv-keys.json"
+)
 
 
 class ProductItem(BaseModel):
@@ -80,179 +80,15 @@ def _remote_env(test_env: TestEnv, address: str) -> dict[str, str]:
     }
 
 
-def _hello_steps() -> list[dict[str, object]]:
-    return [
-        {
-            "expect": {
-                "method": "hello",
-                "params": {
-                    "protocol_version": "0.1",
-                    "surface": "sdk_python",
-                    "form": "python",
-                    "needs": "foxhound",
-                    "product_version": "0.0.0",
-                    "log_level": "warn",
-                    "token": TOKEN,
-                },
-            }
-        },
-        {
-            "reply": {
-                "result": {
-                    "protocol_version": "0.1",
-                    "product": "foxhound",
-                    "product_version": "0.0.0",
-                    "engine_instance": "0123456789abcdef",
-                }
-            }
-        },
-    ]
-
-
-def _record_notification(
-    call_id: int, number: int, item_id: str, name: str, price: str
-) -> dict[str, object]:
-    return {
-        "send": {
-            "notification": {
-                "method": "$/record",
-                "params": {
-                    "id": call_id,
-                    "record": {
-                        "number": number,
-                        "value": {"id": item_id, "name": name, "price": price},
-                        "request_id": "2",
-                        "url": f"https://shop.test/products/{item_id}",
-                        "committed_at": "2026-01-01T00:00:00Z",
-                        "provenance": {"request_id": "2"},
-                    },
-                },
-            }
-        }
-    }
-
-
-def _run_report(run_id: str) -> dict[str, object]:
-    return {
-        "run_id": run_id,
-        "kind": "crawl",
-        "lifecycle": "finished",
-        "verdict": "verified",
-        "completeness": "complete",
-        "started_at": "2026-01-01T00:00:00Z",
-        "ended_at": "2026-01-01T00:00:00Z",
-        "usage": {
-            "model": {
-                "calls": 0,
-                "tokens": 0,
-                "input_tokens": 0,
-                "cache_read_tokens": 0,
-                "cache_write_tokens": 0,
-                "output_tokens": 0,
-                "reasoning_tokens": 0,
-                "price": None,
-            },
-            "browser_time": 0,
-            "proxy_bytes": 0,
-            "requests": 0,
-        },
-    }
-
-
-def _write_script(tmp_path: Path, name: str, steps: list[dict[str, object]]) -> str:
-    path = tmp_path / name
-    path.write_text(
-        json.dumps({"description": name, "steps": steps}),
-        encoding="utf-8",
-    )
-    return str(path)
-
-
 @pytest.mark.covers("story:11-6")
 @three_ways
 async def test_crawl_run_records_resumes_across_pre_and_post_record_drops(
-    way: Way, test_env: TestEnv, tmp_path: Path
+    way: Way, test_env: TestEnv
 ) -> None:
     """`CrawlRun.records` keeps `fresh` before first Record, then sets `after`."""
-    steps: list[dict[str, object]] = [
-        *_hello_steps(),
-        {
-            "expect": {
-                "method": "crawl.start",
-                "params": {
-                    "labels": {"listing": {}},
-                    "datasets": [
-                        {
-                            "name": "products",
-                            "schema": ProductItem.model_json_schema(),
-                            "key": ["id"],
-                        }
-                    ],
-                    "seeds": [{"url": "https://shop.test/a", "label": "listing"}],
-                    "run_id": "nightly",
-                },
-            }
-        },
-        {
-            "reply": {
-                "result": {
-                    "run_id": "nightly",
-                    "lifecycle": "finished",
-                    "needs": "foxhound",
-                    "started_as": "ended",
-                }
-            }
-        },
-        # Link 1: run.records starts with fresh=True, drops before any Record arrives.
-        {
-            "expect": {
-                "method": "run.records",
-                "params": {
-                    "run_id": "nightly",
-                    "dataset": "products",
-                    "fresh": True,
-                },
-            }
-        },
-        {"expect": {"method": "$/credit", "params": {"id": 2, "credits": 16}}},
-        {"drop": {}},
-        # Link 2: resends fresh=True and 16 credits; sends Record 1 then drops.
-        *_hello_steps(),
-        {
-            "expect": {
-                "method": "run.records",
-                "params": {
-                    "run_id": "nightly",
-                    "dataset": "products",
-                    "fresh": True,
-                },
-            }
-        },
-        {"expect": {"method": "$/credit", "params": {"id": 2, "credits": 16}}},
-        _record_notification(2, 1, "P-0001", "Blue kettle", "12.34"),
-        {"drop": {}},
-        # Link 3: drops `fresh`, sets `after: 1`, 15 credits left; sends Record 2.
-        *_hello_steps(),
-        {
-            "expect": {
-                "method": "run.records",
-                "params": {
-                    "run_id": "nightly",
-                    "dataset": "products",
-                    "after": 1,
-                },
-            }
-        },
-        {"expect": {"method": "$/credit", "params": {"id": 2, "credits": 15}}},
-        _record_notification(2, 2, "P-0002", "Red kettle", "23.45"),
-        {"reply": {"result": {"count": 1, "last": 2}}},
-        {"expect": {"method": "run.finish", "params": {"run_id": "nightly"}}},
-        {"reply": {"result": _run_report("nightly")}},
-    ]
-    script = _write_script(tmp_path, "crawl-run-records-resume.json", steps)
     daemon = start_scripted_daemon(
         test_env,
-        script,
+        RESUMES_RECORDS,
         "websocket",
         subprotocol=WEBSOCKET_SUBPROTOCOL,
     )
@@ -307,65 +143,12 @@ async def test_crawl_run_records_resumes_across_pre_and_post_record_drops(
 @pytest.mark.covers("story:11-6")
 @three_ways
 async def test_crawl_run_view_records_preserves_through_and_wall_across_drops(
-    way: Way, test_env: TestEnv, tmp_path: Path
+    way: Way, test_env: TestEnv
 ) -> None:
     """`CrawlRunView.records` keeps `through`/`wall`, drops `fresh` after Record 1."""
-    steps: list[dict[str, object]] = [
-        *_hello_steps(),
-        # Link 1: open_crawl_run sends no RPC; view.records is call id 1.
-        {
-            "expect": {
-                "method": "run.records",
-                "params": {
-                    "run_id": "nightly",
-                    "dataset": "products",
-                    "through": 5,
-                    "wall": True,
-                    "fresh": True,
-                },
-            }
-        },
-        {"expect": {"method": "$/credit", "params": {"id": 1, "credits": 16}}},
-        {"drop": {}},
-        # Link 2: pre-item drop preserves fresh=True, through=5, wall=True, 16 credits.
-        *_hello_steps(),
-        {
-            "expect": {
-                "method": "run.records",
-                "params": {
-                    "run_id": "nightly",
-                    "dataset": "products",
-                    "through": 5,
-                    "wall": True,
-                    "fresh": True,
-                },
-            }
-        },
-        {"expect": {"method": "$/credit", "params": {"id": 1, "credits": 16}}},
-        _record_notification(1, 1, "P-0001", "Blue kettle", "12.34"),
-        {"drop": {}},
-        # Link 3: drops `fresh`, sets `after: 1`, keeps `through`/`wall`, 15 credits.
-        *_hello_steps(),
-        {
-            "expect": {
-                "method": "run.records",
-                "params": {
-                    "run_id": "nightly",
-                    "dataset": "products",
-                    "through": 5,
-                    "wall": True,
-                    "after": 1,
-                },
-            }
-        },
-        {"expect": {"method": "$/credit", "params": {"id": 1, "credits": 15}}},
-        _record_notification(1, 2, "P-0002", "Red kettle", "23.45"),
-        {"reply": {"result": {"count": 1, "last": 2}}},
-    ]
-    script = _write_script(tmp_path, "crawl-run-view-records-resume.json", steps)
     daemon = start_scripted_daemon(
         test_env,
-        script,
+        RESUMES_VIEW_RECORDS,
         "websocket",
         subprotocol=WEBSOCKET_SUBPROTOCOL,
     )
@@ -399,32 +182,12 @@ async def test_crawl_run_view_records_preserves_through_and_wall_across_drops(
 @pytest.mark.covers("story:11-6", "error:connection_lost")
 @three_ways
 async def test_non_resumable_sequence_stream_raises_connection_lost_on_drop(
-    way: Way, test_env: TestEnv, tmp_path: Path
+    way: Way, test_env: TestEnv
 ) -> None:
     """Non-resumable `key_value_store.keys` fails with `connection_lost` on drop."""
-    steps: list[dict[str, object]] = [
-        *_hello_steps(),
-        {
-            "expect": {
-                "method": "key_value_store.keys",
-                "params": {"run_id": "nightly"},
-            }
-        },
-        {"expect": {"method": "$/credit", "params": {"id": 1, "credits": 16}}},
-        {"drop": {}},
-        *_hello_steps(),
-        {
-            "expect": {
-                "method": "run.list",
-                "params": {"_meta": {"raw": True}},
-            }
-        },
-        {"reply": {"result": {"runs": []}}},
-    ]
-    script = _write_script(tmp_path, "non-resumable-kv-keys.json", steps)
     daemon = start_scripted_daemon(
         test_env,
-        script,
+        FAILS_NON_RESUMABLE_KV_KEYS,
         "websocket",
         subprotocol=WEBSOCKET_SUBPROTOCOL,
     )

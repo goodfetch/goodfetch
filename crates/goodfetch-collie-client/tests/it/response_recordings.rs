@@ -16,7 +16,7 @@ use goodfetch_collie_client::blocking;
 use goodfetch_collie_client::transport::{Endpoint, Network};
 use goodfetch_collie_client::{ClientConnection, ConnectionRuntime, ErrorCode};
 use goodfetch_conformance::{ClientCaseRun, RustMode};
-use goodfetch_protocol::connection::HelloParams;
+use goodfetch_protocol::connection::{DeadlineExceededDetails, HelloParams, WaitedFor};
 use goodfetch_protocol::daemon::DaemonEndpoint;
 use goodfetch_protocol::run::Recording;
 use goodfetch_test_support::{
@@ -28,44 +28,30 @@ use serde_json::{Value, json};
 use crate::scripted_daemon::daemon_hello;
 
 const SCRIPT: &str = "sdk-rust/run/response-recordings-daemon.json";
+const RAW_FINISH_SCRIPT: &str = "sdk-rust/run/response-recordings-raw-finish.json";
+const RAW_STOP_SCRIPT: &str = "sdk-rust/run/response-recordings-raw-stop.json";
+const RAW_ABORT_SCRIPT: &str = "sdk-rust/run/response-recordings-raw-abort.json";
+const REPORT_SETTLEMENT_SCRIPT: &str = "sdk-rust/run/response-recordings-report-settlement.json";
+const RAW_FAILURE_PRECEDENCE_SCRIPT: &str =
+    "sdk-rust/run/response-recordings-raw-failure-precedence.json";
 
 #[expect(
     clippy::disallowed_methods,
     reason = "the test writes the Scripted engine's script and reads its runtime file before any async worker runs"
 )]
-fn scripted_daemon_with_paths(
+fn scripted_daemon_with_replacements(
     env: &TestEnv,
     script: &str,
     hello: &HelloParams,
-    out_dir: &Path,
+    replacements: &[(&str, &Path)],
 ) -> (goodfetch_test_support::Process, DaemonEndpoint) {
-    let input_path = out_dir.join("input.warc");
-    let saved_path = out_dir.join("saved.warc");
-    let view_path = out_dir.join("saved-view.warc");
-    let auto_saved_path = out_dir.join("auto-saved.warc");
-    let auto_closed_path = out_dir.join("auto-closed.warc");
-    let text = std::fs::read_to_string(engine_script(script))
-        .unwrap()
-        .replace(
-            &serde_json::to_string("/work/out/input.warc").unwrap(),
-            &serde_json::to_string(&input_path.to_string_lossy()).unwrap(),
-        )
-        .replace(
-            &serde_json::to_string("/work/out/saved.warc").unwrap(),
-            &serde_json::to_string(&saved_path.to_string_lossy()).unwrap(),
-        )
-        .replace(
-            &serde_json::to_string("/work/out/saved-view.warc").unwrap(),
-            &serde_json::to_string(&view_path.to_string_lossy()).unwrap(),
-        )
-        .replace(
-            &serde_json::to_string("/work/out/auto-saved.warc").unwrap(),
-            &serde_json::to_string(&auto_saved_path.to_string_lossy()).unwrap(),
-        )
-        .replace(
-            &serde_json::to_string("/work/out/auto-closed.warc").unwrap(),
-            &serde_json::to_string(&auto_closed_path.to_string_lossy()).unwrap(),
+    let mut text = std::fs::read_to_string(engine_script(script)).unwrap();
+    for (placeholder, path) in replacements {
+        text = text.replace(
+            &serde_json::to_string(placeholder).unwrap(),
+            &serde_json::to_string(&path.to_string_lossy()).unwrap(),
         );
+    }
     let mut played: Value = serde_json::from_str(&text).unwrap();
     played["steps"][0]["expect"]["params"] = serde_json::to_value(hello).unwrap();
     let path = env.folder().join("script.json");
@@ -87,6 +73,31 @@ fn scripted_daemon_with_paths(
     let found = RuntimeFile::read(runtime_file.as_ref()).unwrap();
     let endpoint = serde_json::from_value(serde_json::to_value(found.endpoint).unwrap()).unwrap();
     (process, endpoint)
+}
+
+fn scripted_daemon_with_paths(
+    env: &TestEnv,
+    script: &str,
+    hello: &HelloParams,
+    out_dir: &Path,
+) -> (goodfetch_test_support::Process, DaemonEndpoint) {
+    let input_path = out_dir.join("input.warc");
+    let saved_path = out_dir.join("saved.warc");
+    let view_path = out_dir.join("saved-view.warc");
+    let auto_saved_path = out_dir.join("auto-saved.warc");
+    let auto_closed_path = out_dir.join("auto-closed.warc");
+    scripted_daemon_with_replacements(
+        env,
+        script,
+        hello,
+        &[
+            ("/work/out/input.warc", &input_path),
+            ("/work/out/saved.warc", &saved_path),
+            ("/work/out/saved-view.warc", &view_path),
+            ("/work/out/auto-saved.warc", &auto_saved_path),
+            ("/work/out/auto-closed.warc", &auto_closed_path),
+        ],
+    )
 }
 
 /// The `response-recordings-daemon` client conformance case, played by the
@@ -184,274 +195,96 @@ fn response_recordings_daemon_uploads_replay_bytes_and_streams_save_recording() 
 }
 
 const SAMPLE_WARC: &[u8] = b"WARC/1.1\r\n";
-const SAMPLE_WARC_BASE64: &str = "V0FSQy8xLjENCg==";
-const SAMPLE_DIGEST: &str = "0000000000000000000000000000000000000000000000000000000000000010";
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the test writes an inline Scripted engine script and reads its runtime file before async work runs"
-)]
-fn spawn_inline_scripted_daemon(
-    env: &TestEnv,
-    steps: &[Value],
-) -> (goodfetch_test_support::Process, DaemonEndpoint) {
-    let script = json!({
-        "description": "inline response-recordings Daemon script",
-        "steps": steps,
-    });
-    let path = env.folder().join("inline-script.json");
-    std::fs::write(&path, serde_json::to_vec(&script).unwrap()).unwrap();
-    let scripted = tools()
-        .unwrap()
-        .path(Tool::ScriptedEngine)
-        .unwrap()
-        .to_owned();
-    let mut command = env.process_command(scripted);
-    command
-        .arg("--script")
-        .arg(&path)
-        .args(["--mode", "socket"])
-        .stderr(std::process::Stdio::null());
-    let process = env.spawn(&mut command).unwrap();
-    let reported = reported_address(&mut process.child()).unwrap();
-    let runtime_file = reported.line["runtime_file"].as_str().unwrap();
-    let found = RuntimeFile::read(runtime_file.as_ref()).unwrap();
-    let endpoint = serde_json::from_value(serde_json::to_value(found.endpoint).unwrap()).unwrap();
-    (process, endpoint)
-}
-
-fn hello_steps(hello: &HelloParams) -> Vec<Value> {
-    vec![
-        json!({
-            "expect": {
-                "method": "hello",
-                "params": serde_json::to_value(hello).unwrap()
-            }
-        }),
-        json!({
-            "reply": {
-                "result": {
-                    "protocol_version": "0.1",
-                    "product": "collie",
-                    "product_version": "0.0.0",
-                    "engine_instance": "0123456789abcdef"
-                }
-            }
-        }),
-    ]
-}
-
-fn start_record_steps(run_id: &str, path: &Path) -> Vec<Value> {
-    vec![
-        json!({
-            "expect": {
-                "method": "run.start",
-                "params": {
-                    "recording": {
-                        "mode": "record",
-                        "path": path.to_string_lossy()
-                    }
-                }
-            }
-        }),
-        json!({
-            "reply": {
-                "result": {
-                    "run_id": run_id,
-                    "lifecycle": "running",
-                    "needs": "collie",
-                    "started_as": "new"
-                }
-            }
-        }),
-    ]
-}
-
-fn run_report_value(run_id: &str, lifecycle: &str) -> Value {
-    json!({
-        "run_id": run_id,
-        "kind": "collie",
-        "lifecycle": lifecycle,
-        "verdict": if lifecycle == "finished" { "verified" } else { "needs_review" },
-        "completeness": if lifecycle == "finished" { "complete" } else { "incomplete" },
-        "started_at": "2026-10-22T06:00:00Z",
-        "ended_at": "2026-10-22T06:00:01Z",
-        "usage": {
-            "model": {
-                "calls": 0,
-                "tokens": 0,
-                "input_tokens": 0,
-                "cache_read_tokens": 0,
-                "cache_write_tokens": 0,
-                "output_tokens": 0,
-                "reasoning_tokens": 0,
-                "price": null
-            },
-            "browser_time": 0,
-            "proxy_bytes": 0,
-            "requests": 0
-        }
-    })
-}
-
-fn save_recording_steps(call_id: u64, run_id: &str, filename: &str) -> Vec<Value> {
-    vec![
-        json!({
-            "expect": {
-                "method": "recording.save_as",
-                "params": {
-                    "run_id": run_id,
-                    "filename": filename
-                }
-            }
-        }),
-        json!({
-            "expect": {
-                "method": "$/credit",
-                "params": { "id": call_id, "credits": 16 }
-            }
-        }),
-        json!({
-            "send": {
-                "notification": {
-                    "method": "$/chunk",
-                    "params": { "id": call_id, "offset": 0, "data": SAMPLE_WARC_BASE64 }
-                }
-            }
-        }),
-        json!({
-            "expect": {
-                "method": "$/credit",
-                "params": { "id": call_id, "credits": 1 }
-            }
-        }),
-        json!({
-            "reply": {
-                "result": {
-                    "size": SAMPLE_WARC.len(),
-                    "digest": SAMPLE_DIGEST,
-                    "written": false
-                }
-            }
-        }),
-    ]
-}
-
-fn raw_run_call_steps(method: &str, run_id: &str, lifecycle: &str) -> Vec<Value> {
-    vec![
-        json!({
-            "expect": {
-                "method": method,
-                "params": {
-                    "_meta": { "raw": true },
-                    "run_id": run_id
-                }
-            }
-        }),
-        json!({
-            "reply": {
-                "result": run_report_value(run_id, lifecycle)
-            }
-        }),
-    ]
+#[derive(Clone, Copy)]
+enum ClientMode {
+    Async,
+    Blocking,
 }
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "test fixture file assertions in an integration test"
+    reason = "test fixture file assertion in an integration test"
 )]
-#[test]
-fn raw_run_endings_save_recording_atomically_across_async_and_blocking() {
+fn read_recording(path: &Path) -> Vec<u8> {
+    std::fs::read(path).unwrap()
+}
+
+#[rstest::rstest]
+#[case::async_finish(ClientMode::Async, "run.finish", RAW_FINISH_SCRIPT)]
+#[case::async_stop(ClientMode::Async, "run.stop", RAW_STOP_SCRIPT)]
+#[case::async_abort(ClientMode::Async, "run.abort", RAW_ABORT_SCRIPT)]
+#[case::blocking_finish(ClientMode::Blocking, "run.finish", RAW_FINISH_SCRIPT)]
+#[case::blocking_stop(ClientMode::Blocking, "run.stop", RAW_STOP_SCRIPT)]
+#[case::blocking_abort(ClientMode::Blocking, "run.abort", RAW_ABORT_SCRIPT)]
+fn raw_run_endings_save_recording_atomically_across_async_and_blocking(
+    #[case] mode: ClientMode,
+    #[case] method: &str,
+    #[case] script: &str,
+) {
     let runtime = real_time_runtime();
     let env = TestEnv::new();
     let work = tempfile::tempdir().unwrap();
     let hello = daemon_hello();
+    let out_path = work.path().join("recording.warc");
 
-    let cases = [
-        (
-            "raw-async-finish",
-            "run.finish",
-            "finished",
-            "async-finish.warc",
-        ),
-        ("raw-async-stop", "run.stop", "stopped", "async-stop.warc"),
-        (
-            "raw-async-abort",
-            "run.abort",
-            "stopped",
-            "async-abort.warc",
-        ),
-        (
-            "raw-block-finish",
-            "run.finish",
-            "finished",
-            "block-finish.warc",
-        ),
-        ("raw-block-stop", "run.stop", "stopped", "block-stop.warc"),
-        (
-            "raw-block-abort",
-            "run.abort",
-            "stopped",
-            "block-abort.warc",
-        ),
-    ];
-    let mut steps = hello_steps(&hello);
-    let mut next_id = 2_u64;
-    for (run_id, method, lifecycle, filename) in cases {
-        let out_path = work.path().join(filename);
-        steps.extend(start_record_steps(run_id, &out_path));
-        next_id += 1; // run.start
-        steps.extend(raw_run_call_steps(method, run_id, lifecycle));
-        next_id += 1; // raw ending
-        steps.extend(save_recording_steps(next_id, run_id, filename));
-        next_id += 1; // recording.save_as
-    }
+    let (process, endpoint) = scripted_daemon_with_replacements(
+        &env,
+        script,
+        &hello,
+        &[("/work/out/recording.warc", &out_path)],
+    );
 
-    let (process, endpoint) = spawn_inline_scripted_daemon(&env, &steps);
-    let one = NonZeroUsize::MIN;
-    let owned = goodfetch_runtime::named(goodfetch_runtime::Threads {
-        workers: Some(one),
-        blocking: one,
-    })
-    .unwrap();
-    let (connection, _) = runtime
-        .block_on(ClientConnection::open(
-            ConnectionRuntime::owned(owned),
-            &Network::Os,
-            &Endpoint::Daemon(endpoint),
-            hello,
-        ))
-        .unwrap();
-
-    // Async raw endings: each saves atomically once; subsequent close() does not double-save.
-    runtime.block_on(async {
-        for (_, method, _, filename) in &cases[..3] {
-            let out_path = work.path().join(filename);
-            let run = connection
-                .start()
-                .recording(Recording::record(out_path.to_string_lossy()))
+    match mode {
+        ClientMode::Async => {
+            runtime.block_on(async {
+                let (connection, _) = ClientConnection::open(
+                    ConnectionRuntime::driven(tokio::runtime::Handle::current()),
+                    &Network::Os,
+                    &Endpoint::Daemon(endpoint),
+                    hello,
+                )
                 .await
                 .unwrap();
-            run.call(method).await.unwrap();
-            assert_eq!(std::fs::read(&out_path).unwrap(), SAMPLE_WARC);
-            run.close().await.unwrap();
-        }
-    });
 
-    // Blocking raw endings: each saves atomically once; subsequent close() does not double-save.
-    let blocking_conn = blocking::ClientConnection::from(connection);
-    for (_, method, _, filename) in &cases[3..] {
-        let out_path = work.path().join(filename);
-        let run = blocking_conn
-            .start()
-            .recording(Recording::record(out_path.to_string_lossy()))
-            .send()
+                let run = connection
+                    .start()
+                    .recording(Recording::record(out_path.to_string_lossy()))
+                    .await
+                    .unwrap();
+                run.call(method).await.unwrap();
+                assert_eq!(read_recording(&out_path), SAMPLE_WARC);
+                run.close().await.unwrap();
+                connection.close().await.unwrap();
+            });
+        }
+        ClientMode::Blocking => {
+            let one = NonZeroUsize::MIN;
+            let owned = goodfetch_runtime::named(goodfetch_runtime::Threads {
+                workers: Some(one),
+                blocking: one,
+            })
             .unwrap();
-        run.call(method).send().unwrap();
-        assert_eq!(std::fs::read(&out_path).unwrap(), SAMPLE_WARC);
-        run.close().unwrap();
+            let (connection, _) = runtime
+                .block_on(ClientConnection::open(
+                    ConnectionRuntime::owned(owned),
+                    &Network::Os,
+                    &Endpoint::Daemon(endpoint),
+                    hello,
+                ))
+                .unwrap();
+            let blocking_conn = blocking::ClientConnection::from(connection);
+            let run = blocking_conn
+                .start()
+                .recording(Recording::record(out_path.to_string_lossy()))
+                .send()
+                .unwrap();
+            run.call(method).send().unwrap();
+            assert_eq!(read_recording(&out_path), SAMPLE_WARC);
+            run.close().unwrap();
+            blocking_conn.close().unwrap();
+        }
     }
-    blocking_conn.close().unwrap();
 
     let status = process.child().wait().unwrap();
     assert!(status.success(), "scripted daemon exited with {status}");
@@ -471,44 +304,15 @@ fn run_report_settles_recording_only_when_lifecycle_ended() {
     let raw_report_path = work.path().join("raw-report.warc");
     let typed_report_path = work.path().join("typed-report.warc");
 
-    let mut steps = hello_steps(&hello);
-    // Run 1 (raw report): id 2 start, id 3 interim running report (no save),
-    // id 4 ended report -> id 5 recording.save_as.
-    steps.extend(start_record_steps("run-raw-report", &raw_report_path));
-    steps.extend(raw_run_call_steps(
-        "run.report",
-        "run-raw-report",
-        "running",
-    ));
-    steps.extend(raw_run_call_steps(
-        "run.report",
-        "run-raw-report",
-        "finished",
-    ));
-    steps.extend(save_recording_steps(5, "run-raw-report", "raw-report.warc"));
-
-    // Run 2 (typed report): id 6 start, id 7 interim running report (no save),
-    // id 8 ended report -> id 9 recording.save_as.
-    steps.extend(start_record_steps("run-typed-report", &typed_report_path));
-    steps.push(json!({
-        "expect": { "method": "run.report", "params": { "run_id": "run-typed-report" } }
-    }));
-    steps.push(json!({
-        "reply": { "result": run_report_value("run-typed-report", "running") }
-    }));
-    steps.push(json!({
-        "expect": { "method": "run.report", "params": { "run_id": "run-typed-report" } }
-    }));
-    steps.push(json!({
-        "reply": { "result": run_report_value("run-typed-report", "stopped") }
-    }));
-    steps.extend(save_recording_steps(
-        9,
-        "run-typed-report",
-        "typed-report.warc",
-    ));
-
-    let (process, endpoint) = spawn_inline_scripted_daemon(&env, &steps);
+    let (process, endpoint) = scripted_daemon_with_replacements(
+        &env,
+        REPORT_SETTLEMENT_SCRIPT,
+        &hello,
+        &[
+            ("/work/out/raw-report.warc", &raw_report_path),
+            ("/work/out/typed-report.warc", &typed_report_path),
+        ],
+    );
     runtime.block_on(async {
         let (connection, _) = ClientConnection::open(
             ConnectionRuntime::driven(tokio::runtime::Handle::current()),
@@ -579,94 +383,16 @@ fn raw_ending_failure_preserves_error_precedence_and_presend_refusal_keeps_recor
     let failed_save_err_path = work.path().join("failed-save-err.warc");
     let presend_path = work.path().join("presend.warc");
 
-    let mut steps = hello_steps(&hello);
-    // Run 1: id 2 start, id 3 raw run.finish fails with deadline_exceeded,
-    // id 4 best-effort recording.save_as succeeds, id 5 close() sends run.abort (no second save).
-    steps.extend(start_record_steps("run-fail-save-ok", &failed_save_ok_path));
-    steps.push(json!({
-        "expect": {
-            "method": "run.finish",
-            "params": { "_meta": { "raw": true }, "run_id": "run-fail-save-ok" }
-        }
-    }));
-    steps.push(json!({
-        "reply": {
-            "error": {
-                "code": -32005,
-                "message": "The call's deadline passed before the Run finished.",
-                "data": { "code": "deadline_exceeded", "retryable": true }
-            }
-        }
-    }));
-    steps.extend(save_recording_steps(
-        4,
-        "run-fail-save-ok",
-        "failed-save-ok.warc",
-    ));
-    steps.push(json!({
-        "expect": { "method": "run.abort", "params": { "run_id": "run-fail-save-ok" } }
-    }));
-    steps.push(json!({
-        "reply": { "result": run_report_value("run-fail-save-ok", "stopped") }
-    }));
-
-    // Run 2: id 6 start, id 7 raw run.abort fails with deadline_exceeded,
-    // id 8 best-effort recording.save_as also fails with recording_invalid (must NOT mask Run error),
-    // id 9 close() sends run.abort (no second save).
-    steps.extend(start_record_steps(
-        "run-fail-save-err",
-        &failed_save_err_path,
-    ));
-    steps.push(json!({
-        "expect": {
-            "method": "run.abort",
-            "params": { "_meta": { "raw": true }, "run_id": "run-fail-save-err" }
-        }
-    }));
-    steps.push(json!({
-        "reply": {
-            "error": {
-                "code": -32005,
-                "message": "The call's deadline passed before the Run aborted.",
-                "data": { "code": "deadline_exceeded", "retryable": true }
-            }
-        }
-    }));
-    steps.push(json!({
-        "expect": {
-            "method": "recording.save_as",
-            "params": { "run_id": "run-fail-save-err", "filename": "failed-save-err.warc" }
-        }
-    }));
-    steps.push(json!({
-        "expect": {
-            "method": "$/credit",
-            "params": { "id": 8, "credits": 16 }
-        }
-    }));
-    steps.push(json!({
-        "reply": {
-            "error": {
-                "code": -32004,
-                "message": "Recording is invalid.",
-                "data": { "code": "recording_invalid", "retryable": false }
-            }
-        }
-    }));
-    steps.push(json!({
-        "expect": { "method": "run.abort", "params": { "run_id": "run-fail-save-err" } }
-    }));
-    steps.push(json!({
-        "reply": { "result": run_report_value("run-fail-save-err", "stopped") }
-    }));
-
-    // Run 3: id 10 start, pre-send invalid raw calls send nothing, then id 11 valid raw run.finish
-    // -> id 12 recording.save_as succeeds.
-    steps.extend(start_record_steps("run-presend", &presend_path));
-    steps.extend(raw_run_call_steps("run.finish", "run-presend", "finished"));
-    steps.extend(save_recording_steps(12, "run-presend", "presend.warc"));
-
-    let (process, endpoint) = spawn_inline_scripted_daemon(&env, &steps);
+    let (process, endpoint) = scripted_daemon_with_replacements(
+        &env,
+        RAW_FAILURE_PRECEDENCE_SCRIPT,
+        &hello,
+        &[
+            ("/work/out/failed-save-ok.warc", &failed_save_ok_path),
+            ("/work/out/failed-save-err.warc", &failed_save_err_path),
+            ("/work/out/presend.warc", &presend_path),
+        ],
+    );
     runtime.block_on(async {
         let (connection, _) = ClientConnection::open(
             ConnectionRuntime::driven(tokio::runtime::Handle::current()),
@@ -685,6 +411,12 @@ fn raw_ending_failure_preserves_error_precedence_and_presend_refusal_keeps_recor
             .unwrap();
         let err1 = run1.call("run.finish").await.unwrap_err();
         assert_eq!(err1.code(), ErrorCode::DEADLINE_EXCEEDED);
+        let details1 = err1
+            .details::<DeadlineExceededDetails>()
+            .expect("deadline_exceeded carries typed DeadlineExceededDetails");
+        assert_eq!(details1.waited_for, WaitedFor::RUN_END);
+        assert_eq!(details1.elapsed, 5000);
+        assert_eq!(details1.limit.key, "timeout.run");
         assert_eq!(std::fs::read(&failed_save_ok_path).unwrap(), SAMPLE_WARC);
         run1.close().await.unwrap();
 
@@ -696,6 +428,12 @@ fn raw_ending_failure_preserves_error_precedence_and_presend_refusal_keeps_recor
             .unwrap();
         let err2 = run2.call("run.abort").await.unwrap_err();
         assert_eq!(err2.code(), ErrorCode::DEADLINE_EXCEEDED);
+        let details2 = err2
+            .details::<DeadlineExceededDetails>()
+            .expect("deadline_exceeded carries typed DeadlineExceededDetails");
+        assert_eq!(details2.waited_for, WaitedFor::RUN_END);
+        assert_eq!(details2.elapsed, 5000);
+        assert_eq!(details2.limit.key, "timeout.close");
         assert!(!failed_save_err_path.exists());
         run2.close().await.unwrap();
 

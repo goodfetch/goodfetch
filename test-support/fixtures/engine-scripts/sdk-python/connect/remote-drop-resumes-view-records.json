@@ -1,0 +1,202 @@
+{
+  "description": "Python Foxhound Client: `CrawlRunView.records` over a remote WebSocket Daemon preserves `through` and `wall` across pre- and post-Record drops while dropping `fresh` and setting `after: 1` after Record 1.",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_python",
+          "form": "python",
+          "needs": "foxhound",
+          "product_version": "0.0.0",
+          "log_level": "warn",
+          "token": "remote-daemon-token"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "foxhound",
+          "product_version": "0.0.0",
+          "engine_instance": "0123456789abcdef"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.records",
+        "params": {
+          "run_id": "nightly",
+          "dataset": "products",
+          "through": 5,
+          "wall": true,
+          "fresh": true
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "$/credit",
+        "params": {
+          "id": 1,
+          "credits": 16
+        }
+      }
+    },
+    {
+      "drop": {}
+    },
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_python",
+          "form": "python",
+          "needs": "foxhound",
+          "product_version": "0.0.0",
+          "log_level": "warn",
+          "token": "remote-daemon-token"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "foxhound",
+          "product_version": "0.0.0",
+          "engine_instance": "0123456789abcdef"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.records",
+        "params": {
+          "run_id": "nightly",
+          "dataset": "products",
+          "through": 5,
+          "wall": true,
+          "fresh": true
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "$/credit",
+        "params": {
+          "id": 1,
+          "credits": 16
+        }
+      }
+    },
+    {
+      "send": {
+        "notification": {
+          "method": "$/record",
+          "params": {
+            "id": 1,
+            "record": {
+              "number": 1,
+              "value": {
+                "id": "P-0001",
+                "name": "Blue kettle",
+                "price": "12.34"
+              },
+              "request_id": "2",
+              "url": "https://shop.test/products/P-0001",
+              "committed_at": "2026-01-01T00:00:00Z",
+              "provenance": {
+                "request_id": "2"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "drop": {}
+    },
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_python",
+          "form": "python",
+          "needs": "foxhound",
+          "product_version": "0.0.0",
+          "log_level": "warn",
+          "token": "remote-daemon-token"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "foxhound",
+          "product_version": "0.0.0",
+          "engine_instance": "0123456789abcdef"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.records",
+        "params": {
+          "run_id": "nightly",
+          "dataset": "products",
+          "through": 5,
+          "wall": true,
+          "after": 1
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "$/credit",
+        "params": {
+          "id": 1,
+          "credits": 15
+        }
+      }
+    },
+    {
+      "send": {
+        "notification": {
+          "method": "$/record",
+          "params": {
+            "id": 1,
+            "record": {
+              "number": 2,
+              "value": {
+                "id": "P-0002",
+                "name": "Red kettle",
+                "price": "23.45"
+              },
+              "request_id": "2",
+              "url": "https://shop.test/products/P-0002",
+              "committed_at": "2026-01-01T00:00:00Z",
+              "provenance": {
+                "request_id": "2"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "count": 1,
+          "last": 2
+        }
+      }
+    }
+  ]
+}

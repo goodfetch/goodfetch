@@ -207,6 +207,22 @@ impl Run {
         crate::blocking::Call::new(self.inner.stop(), self.inner.host.runtime())
     }
 
+    /// Reads paged Run trace Timeline steps.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn timeline(
+        &self,
+    ) -> crate::blocking::Call<
+        crate::Answer<::goodfetch_protocol::run_trace::RunTimelineResult>,
+        ::goodfetch_protocol::run_trace::RunTimelineParams,
+    > {
+        crate::blocking::Call::new(self.inner.timeline(), self.inner.host.runtime())
+    }
+
     /// Reads a Run's trace copy as recorded so far, or null when the Run keeps no trace (ADRs 0102 and 0116). Returns only once the copy is whole, with its size and SHA-256 digest; a write the engine cannot make fails with `file_write_failed`, side `engine`, and leaves no unfinished file. Takes no writer lock, so a view reads a Run no program holds without resuming it. A Run ID the Run index does not list fails with `run_not_found`.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
@@ -2532,6 +2548,27 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::run::RunStopParams> {
         expected_instance: ::goodfetch_protocol::run::RunInstance,
     ) -> Self {
         self.edit(move |request| request.expected_instance = Some(expected_instance))
+    }
+}
+
+impl<T> crate::blocking::Call<T, ::goodfetch_protocol::run_trace::RunTimelineParams> {
+    /// Start after this step position.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn after(self, after: u64) -> Self {
+        self.edit(move |request| request.after = Some(after))
+    }
+    /// Optional step kind filter.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn kinds(self, kinds: Vec<::goodfetch_protocol::run_trace::TimelineKind>) -> Self {
+        self.edit(move |request| request.kinds = Some(kinds))
+    }
+    /// Maximum steps to return.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn limit(self, limit: u32) -> Self {
+        self.edit(move |request| request.limit = Some(limit))
     }
 }
 

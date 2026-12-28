@@ -15,7 +15,7 @@ from goodfetch_collie_client.markers import warn_deprecated, warn_deprecated_set
 from .settings import DEPRECATED_SETTINGS
 
 if TYPE_CHECKING:
-    from .models import Acted, AddCookiesParams, AddInitScriptParams, AriaSnapshot, AuditExportParams, AuditExported, AuditVerified, AuditVerifyParams, BodyHandle, BorrowEnded, CacheClearParams, CacheCleared, CacheStats, CacheStatsParams, CacheVerified, CacheVerifyParams, CatalogRunStartParams, CdpEndpointCloseParams, CdpEndpointClosed, CdpEndpointOpened, CdpSessionAnswer, CdpSessionCloseParams, CdpSessionClosed, CdpSessionOnEnded, CdpSessionOnParams, CdpSessionOpened, CdpSessionSendParams, CertsListParams, CertsListed, Checkpoint, CheckpointSaveAsParams, CheckpointSaved, CheckpointStreamParams, CheckpointStreamed, ClearCookiesParams, ClickParams, ConfigExplainParams, ConvertParams, ConvertResult, Counted, DaemonHealth, DaemonParams, DaemonSetupParams, DaemonSetupResult, DaemonState, DaemonStopping, DblclickParams, DialogAcceptParams, DialogAnswered, DialogDismissParams, DialogsEnded, DownloadSaveAsParams, DownloadSaved, DragToParams, EffectCloseParams, EffectClosed, EffectOpenParams, EffectOpened, EngineInfo, EngineInfoParams, EvaluateParams, Evaluated, EventsSubscribeParams, FillParams, ForceLocatorParams, FormatsParams, GotoParams, GroupFormed, GroupInitParams, GroupJoinParams, GroupJoined, GroupLeadParams, GroupLeadStatus, GroupLeaveParams, GroupLeft, GroupMemberRevoked, GroupRevokeParams, GroupTokenParams, HumanPauseResult, IdentityDeleteParams, IdentityDeleted, IdentityExportParams, IdentityExported, IdentityImportParams, IdentityList, IdentityListParams, IdentitySaved, InitScriptEnded, JoinTokenMinted, KeyValueStoreBytesValue, KeyValueStoreDeleted, KeyValueStoreKeyParams, KeyValueStoreKeysEnded, KeyValueStoreKeysParams, KeyValueStoreSet, KeyValueStoreSetBytesParams, KeyValueStoreSetParams, KeyValueStoreValue, KeyboardInsertTextParams, KeyboardKeyParams, KeyboardPressParams, KeyboardTypeParams, LimitUsage, LocateTextParams, LocateTextResult, LocatorActionParams, LocatorAriaSnapshotParams, LocatorBool, LocatorEvaluateAllParams, LocatorQueryParams, LocatorScrollCollectParams, LocatorWaitForFunctionParams, LocatorWaitForParams, LogLevelSet, MouseButtonParams, MouseClickParams, MouseDblclickParams, MouseMoveParams, MouseWheelParams, Navigated, NeedsYouDismissParams, NeedsYouDismissed, NeedsYouList, NeedsYouListParams, NewPageParams, NewSessionPageParams, NewSessionParams, NotificationSubscribeParams, NotificationSubscribeResult, NotificationUnsubscribeParams, NotificationUnsubscribeResult, PageAriaSnapshotParams, PageBodyParams, PageBodyRead, PageCloseParams, PageClosed, PageContent, PageContentParams, PageExchange, PageFormats, PageLendParams, PageNewCdpSessionParams, PageOnDialogParams, PageOnEnded, PageOnParams, PageOpened, PageParams, PagePauseParams, PageRead, PageReadParams, PageRequest, PageRequestParams, PageResponse, PageRouteParams, PageStorageParams, PageStorageResult, PluginListParams, PluginListResult, PluginSearchParams, PluginSearchResult, PressParams, PressSequentiallyParams, Reached, RecipeStartParams, RecordingReportWriteFailureParams, RecordingSaveAsParams, RecordingSaved, RecordingWriteFailureReported, ResponseBodyParams, RouteAbortParams, RouteAnswered, RouteEnded, RouteFetched, RouteFulfillParams, RouteOverridesParams, RunAbortParams, RunBorrowParams, RunCheckpointParams, RunDiscarded, RunFinishParams, RunList, RunListParams, RunMigrateParams, RunParams, RunProgress, RunProgressParams, RunReport, RunResumeParams, RunSetProgressMessageParams, RunStartParams, RunStarted, RunStopParams, RunTraceResult, RunUsage, SampleEchoParams, SampleEchoResult, SaveIdentityParams, SavedIdentityInfo, ScheduleCreateParams, ScheduleCreated, ScheduleDeleted, ScheduleGetParams, ScheduleInfo, ScheduleList, ScheduleListParams, ScheduleParams, SchedulePreview, SchedulePreviewParams, ScrollCollected, SelectOptionParams, SelectedOptions, SessionClosed, SessionCookiesChanged, SessionCookiesParams, SessionCookiesResult, SessionLoginEnded, SessionOnEnded, SessionOnLoginParams, SessionOnParams, SessionOpened, SessionPages, SessionParams, SessionRouteParams, SetCheckedParams, SetInputFilesParams, SetLogLevelParams, SettingsExplanation, SigningKeyCreateParams, SigningKeyCreated, SigningKeyDirectory, SigningKeyDirectoryParams, SubscriptionEnded, SuggestRelatedParams, SuggestRelatedResult, TouchscreenTapParams, TraceSaveAsParams, TraceSaved, TraceStreamParams, TraceStreamed, UsageListParams, UsageListResult, UsageSetParams, WaitForCountParams, WaitForExchangeParams, WaitForFunctionParams, WaitForLoadStateParams, WaitForRequestFinishedParams, WaitForUrlParams
+    from .models import Acted, AddCookiesParams, AddInitScriptParams, AriaSnapshot, AuditExportParams, AuditExported, AuditVerified, AuditVerifyParams, BodyHandle, BorrowEnded, CacheClearParams, CacheCleared, CacheStats, CacheStatsParams, CacheVerified, CacheVerifyParams, CatalogRunStartParams, CdpEndpointCloseParams, CdpEndpointClosed, CdpEndpointOpened, CdpSessionAnswer, CdpSessionCloseParams, CdpSessionClosed, CdpSessionOnEnded, CdpSessionOnParams, CdpSessionOpened, CdpSessionSendParams, CertsListParams, CertsListed, Checkpoint, CheckpointSaveAsParams, CheckpointSaved, CheckpointStreamParams, CheckpointStreamed, ClearCookiesParams, ClickParams, ConfigExplainParams, ConvertParams, ConvertResult, Counted, DaemonHealth, DaemonParams, DaemonSetupParams, DaemonSetupResult, DaemonState, DaemonStopping, DblclickParams, DialogAcceptParams, DialogAnswered, DialogDismissParams, DialogsEnded, DownloadSaveAsParams, DownloadSaved, DragToParams, EffectCloseParams, EffectClosed, EffectOpenParams, EffectOpened, EngineInfo, EngineInfoParams, EvaluateParams, Evaluated, EventsSubscribeParams, FileChooserSetFilesParams, FillParams, ForceLocatorParams, FormatsParams, GotoParams, GroupFormed, GroupInitParams, GroupJoinParams, GroupJoined, GroupLeadParams, GroupLeadStatus, GroupLeaveParams, GroupLeft, GroupMemberRevoked, GroupRevokeParams, GroupTokenParams, HumanPauseResult, IdentityDeleteParams, IdentityDeleted, IdentityExportParams, IdentityExported, IdentityImportParams, IdentityList, IdentityListParams, IdentitySaved, InitScriptEnded, JoinTokenMinted, KeyValueStoreBytesValue, KeyValueStoreDeleted, KeyValueStoreKeyParams, KeyValueStoreKeysEnded, KeyValueStoreKeysParams, KeyValueStoreSet, KeyValueStoreSetBytesParams, KeyValueStoreSetParams, KeyValueStoreValue, KeyboardInsertTextParams, KeyboardKeyParams, KeyboardPressParams, KeyboardTypeParams, LimitUsage, LocateTextParams, LocateTextResult, LocatorActionParams, LocatorAriaSnapshotParams, LocatorBool, LocatorEvaluateAllParams, LocatorQueryParams, LocatorScrollCollectParams, LocatorWaitForFunctionParams, LocatorWaitForParams, LogLevelSet, MouseButtonParams, MouseClickParams, MouseDblclickParams, MouseMoveParams, MouseWheelParams, Navigated, NeedsYouDismissParams, NeedsYouDismissed, NeedsYouList, NeedsYouListParams, NewPageParams, NewSessionPageParams, NewSessionParams, NotificationSubscribeParams, NotificationSubscribeResult, NotificationUnsubscribeParams, NotificationUnsubscribeResult, PageAriaSnapshotParams, PageBodyParams, PageBodyRead, PageCloseParams, PageClosed, PageContent, PageContentParams, PageExchange, PageFormats, PageLendParams, PageNewCdpSessionParams, PageOnDialogParams, PageOnEnded, PageOnParams, PageOpened, PageParams, PagePauseParams, PageRead, PageReadParams, PageRequest, PageRequestParams, PageResponse, PageRouteParams, PageStorageParams, PageStorageResult, PluginListParams, PluginListResult, PluginSearchParams, PluginSearchResult, PressParams, PressSequentiallyParams, Reached, RecipeStartParams, RecordingReportWriteFailureParams, RecordingSaveAsParams, RecordingSaved, RecordingWriteFailureReported, ResponseBodyParams, RouteAbortParams, RouteAnswered, RouteEnded, RouteFetched, RouteFulfillParams, RouteOverridesParams, RunAbortParams, RunBorrowParams, RunCheckpointParams, RunDiscarded, RunFinishParams, RunList, RunListParams, RunMigrateParams, RunParams, RunProgress, RunProgressParams, RunReport, RunResumeParams, RunSetProgressMessageParams, RunStartParams, RunStarted, RunStopParams, RunTimelineParams, RunTimelineResult, RunTraceResult, RunUploadFileParams, RunUsage, SampleEchoParams, SampleEchoResult, SaveIdentityParams, SavedIdentityInfo, ScheduleCreateParams, ScheduleCreated, ScheduleDeleted, ScheduleGetParams, ScheduleInfo, ScheduleList, ScheduleListParams, ScheduleParams, SchedulePreview, SchedulePreviewParams, ScrollCollected, SelectOptionParams, SelectedOptions, SessionClosed, SessionCookiesChanged, SessionCookiesParams, SessionCookiesResult, SessionLoginEnded, SessionOnEnded, SessionOnLoginParams, SessionOnParams, SessionOpened, SessionPages, SessionParams, SessionRouteParams, SetCheckedParams, SetInputFilesParams, SetLogLevelParams, SettingsExplanation, SigningKeyCreateParams, SigningKeyCreated, SigningKeyDirectory, SigningKeyDirectoryParams, SubscriptionEnded, SuggestRelatedParams, SuggestRelatedResult, TouchscreenTapParams, TraceSaveAsParams, TraceSaved, TraceStepArtifact, TraceStepArtifactParams, TraceStreamParams, TraceStreamed, UploadedFile, UsageListParams, UsageListResult, UsageSetParams, WaitForCountParams, WaitForExchangeParams, WaitForFunctionParams, WaitForLoadStateParams, WaitForRequestFinishedParams, WaitForUrlParams
 
 
 class AsyncCollieOperations:
@@ -245,6 +245,15 @@ class AsyncCollieOperations:
         warn_experimental("events.subscribe")
         from .models import SubscriptionEnded
         return result_of(SubscriptionEnded, await self._caller.call("events.subscribe", params))
+
+    async def file_chooser_set_files(self, params: FileChooserSetFilesParams) -> Acted:
+        """Sets the files on the `<input type="file">` that opened the file chooser reported by `page.file_chooser`, through `DOM.setFileInputFiles`, serialized as a page Gesture (ADR 0085). Takes streamed `upload_id` handles, in-memory bytes, or (only on an engine without accounts, ADR 0056) a local path. Fails at once with `target_unsupported` when given multiple files for a single-file chooser.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("file_chooser.set_files")
+        from .models import Acted
+        return result_of(Acted, await self._caller.call("file_chooser.set_files", params))
 
     async def group_init(self, params: GroupInitParams) -> GroupFormed:
         """Forms a Daemon group with this Daemon as its Lead Daemon: makes the group's certificate authority from the OS generator and signs this Daemon's own Group member certificate with it, keeps both in the Daemon's group store at lead epoch 1, listens for peer links at `peer_address`, and answers the lead epoch, the address the peer listener took and the SHA-256 of the authority's public key, which a Daemon that joins pins. A Daemon in a group already fails with `group_exists`. One store transaction: a cancel stops it only before it commits.
@@ -1278,6 +1287,15 @@ class AsyncCollieOperations:
         from .models import RunReport
         return result_of(RunReport, await self._caller.call("run.stop", params))
 
+    async def run_timeline(self, params: RunTimelineParams) -> RunTimelineResult:
+        """Reads paged Run trace Timeline steps.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("run.timeline")
+        from .models import RunTimelineResult
+        return result_of(RunTimelineResult, await self._caller.call("run.timeline", params))
+
     async def run_trace(self, params: RunParams) -> RunTraceResult:
         """Reads a Run's trace copy as recorded so far, or null when the Run keeps no trace (ADRs 0102 and 0116). Returns only once the copy is whole, with its size and SHA-256 digest; a write the engine cannot make fails with `file_write_failed`, side `engine`, and leaves no unfinished file. Takes no writer lock, so a view reads a Run no program holds without resuming it. A Run ID the Run index does not list fails with `run_not_found`.
 
@@ -1286,6 +1304,15 @@ class AsyncCollieOperations:
         warn_experimental("run.trace")
         from .models import RunTraceResult
         return result_of(RunTraceResult, await self._caller.call("run.trace", params))
+
+    async def run_upload_file(self, params: RunUploadFileParams) -> UploadedFile:
+        """Streams a file from the program over the JSON-RPC connection into the Run's directory in `$/upload_chunk` notifications of at most 64 KiB before Base64, one per credit granted with `$/credit`, and answers its `upload_id` for `locator.set_input_files` or `file_chooser.set_files` (ADRs 0056 and 0085). Works identically through an Attached engine, a Daemon, a Daemon with accounts or a remote engine.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("run.upload_file")
+        from .models import UploadedFile
+        return result_of(UploadedFile, await self._caller.call("run.upload_file", params))
 
     async def run_usage(self, params: RunParams) -> RunUsage:
         """Answers what a Run used, as the Usage ledger charged it: its model calls and tokens, browser time, proxy bytes, requests, paid solves and Paid fetches, each Limit that applies to it with what is left of it, and whether it is uncapped. An ended Run answers its report's Usage.
@@ -1480,6 +1507,15 @@ class AsyncCollieOperations:
         warn_experimental("trace.save_as")
         from .models import TraceSaved
         return result_of(TraceSaved, await self._caller.call("trace.save_as", params))
+
+    async def trace_step_artifact(self, params: TraceStepArtifactParams) -> TraceStepArtifact:
+        """Streams one Timeline step artifact.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("trace.step_artifact")
+        from .models import TraceStepArtifact
+        return result_of(TraceStepArtifact, await self._caller.call("trace.step_artifact", params))
 
     async def trace_stream(self, params: TraceStreamParams) -> TraceStreamed:
         """Sends a Run trace's bytes in order, in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, and answers its size and its SHA-256 digest once every byte is sent (ADRs 0102 and 0116). Nothing is written on either machine: a program that writes the bytes itself meets its own language's file errors.
@@ -1736,6 +1772,15 @@ class CollieOperations:
         warn_experimental("events.subscribe")
         from .models import SubscriptionEnded
         return result_of(SubscriptionEnded, self._caller.call("events.subscribe", params))
+
+    def file_chooser_set_files(self, params: FileChooserSetFilesParams) -> Acted:
+        """Sets the files on the `<input type="file">` that opened the file chooser reported by `page.file_chooser`, through `DOM.setFileInputFiles`, serialized as a page Gesture (ADR 0085). Takes streamed `upload_id` handles, in-memory bytes, or (only on an engine without accounts, ADR 0056) a local path. Fails at once with `target_unsupported` when given multiple files for a single-file chooser.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("file_chooser.set_files")
+        from .models import Acted
+        return result_of(Acted, self._caller.call("file_chooser.set_files", params))
 
     def group_init(self, params: GroupInitParams) -> GroupFormed:
         """Forms a Daemon group with this Daemon as its Lead Daemon: makes the group's certificate authority from the OS generator and signs this Daemon's own Group member certificate with it, keeps both in the Daemon's group store at lead epoch 1, listens for peer links at `peer_address`, and answers the lead epoch, the address the peer listener took and the SHA-256 of the authority's public key, which a Daemon that joins pins. A Daemon in a group already fails with `group_exists`. One store transaction: a cancel stops it only before it commits.
@@ -2769,6 +2814,15 @@ class CollieOperations:
         from .models import RunReport
         return result_of(RunReport, self._caller.call("run.stop", params))
 
+    def run_timeline(self, params: RunTimelineParams) -> RunTimelineResult:
+        """Reads paged Run trace Timeline steps.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("run.timeline")
+        from .models import RunTimelineResult
+        return result_of(RunTimelineResult, self._caller.call("run.timeline", params))
+
     def run_trace(self, params: RunParams) -> RunTraceResult:
         """Reads a Run's trace copy as recorded so far, or null when the Run keeps no trace (ADRs 0102 and 0116). Returns only once the copy is whole, with its size and SHA-256 digest; a write the engine cannot make fails with `file_write_failed`, side `engine`, and leaves no unfinished file. Takes no writer lock, so a view reads a Run no program holds without resuming it. A Run ID the Run index does not list fails with `run_not_found`.
 
@@ -2777,6 +2831,15 @@ class CollieOperations:
         warn_experimental("run.trace")
         from .models import RunTraceResult
         return result_of(RunTraceResult, self._caller.call("run.trace", params))
+
+    def run_upload_file(self, params: RunUploadFileParams) -> UploadedFile:
+        """Streams a file from the program over the JSON-RPC connection into the Run's directory in `$/upload_chunk` notifications of at most 64 KiB before Base64, one per credit granted with `$/credit`, and answers its `upload_id` for `locator.set_input_files` or `file_chooser.set_files` (ADRs 0056 and 0085). Works identically through an Attached engine, a Daemon, a Daemon with accounts or a remote engine.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("run.upload_file")
+        from .models import UploadedFile
+        return result_of(UploadedFile, self._caller.call("run.upload_file", params))
 
     def run_usage(self, params: RunParams) -> RunUsage:
         """Answers what a Run used, as the Usage ledger charged it: its model calls and tokens, browser time, proxy bytes, requests, paid solves and Paid fetches, each Limit that applies to it with what is left of it, and whether it is uncapped. An ended Run answers its report's Usage.
@@ -2972,6 +3035,15 @@ class CollieOperations:
         from .models import TraceSaved
         return result_of(TraceSaved, self._caller.call("trace.save_as", params))
 
+    def trace_step_artifact(self, params: TraceStepArtifactParams) -> TraceStepArtifact:
+        """Streams one Timeline step artifact.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("trace.step_artifact")
+        from .models import TraceStepArtifact
+        return result_of(TraceStepArtifact, self._caller.call("trace.step_artifact", params))
+
     def trace_stream(self, params: TraceStreamParams) -> TraceStreamed:
         """Sends a Run trace's bytes in order, in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, and answers its size and its SHA-256 digest once every byte is sent (ADRs 0102 and 0116). Nothing is written on either machine: a program that writes the bytes itself meets its own language's file errors.
 
@@ -3021,6 +3093,7 @@ EXPERIMENTAL_OPERATIONS: Final[frozenset[str]] = frozenset({
     "effect.close",
     "effect.open",
     "events.subscribe",
+    "file_chooser.set_files",
     "group.init",
     "group.join",
     "group.lead",
@@ -3135,7 +3208,9 @@ EXPERIMENTAL_OPERATIONS: Final[frozenset[str]] = frozenset({
     "run.start",
     "run.started_as",
     "run.stop",
+    "run.timeline",
     "run.trace",
+    "run.upload_file",
     "run.usage",
     "sample.echo",
     "schedule.create",
@@ -3157,6 +3232,7 @@ EXPERIMENTAL_OPERATIONS: Final[frozenset[str]] = frozenset({
     "signing_key.create",
     "signing_key.directory",
     "trace.save_as",
+    "trace.step_artifact",
     "trace.stream",
     "usage.list",
     "usage.set",
@@ -3196,6 +3272,7 @@ OPERATION_CLASSES: Final[Mapping[str, Literal["read", "idempotent_write", "effec
     "effect.open": "idempotent_write",
     "engine.info": "read",
     "events.subscribe": "read",
+    "file_chooser.set_files": "effect",
     "group.init": "effect",
     "group.join": "effect",
     "group.lead": "effect",
@@ -3312,7 +3389,9 @@ OPERATION_CLASSES: Final[Mapping[str, Literal["read", "idempotent_write", "effec
     "run.start": "idempotent_write",
     "run.started_as": "read",
     "run.stop": "idempotent_write",
+    "run.timeline": "read",
     "run.trace": "read",
+    "run.upload_file": "effect",
     "run.usage": "read",
     "sample.echo": "read",
     "schedule.create": "effect",
@@ -3334,6 +3413,7 @@ OPERATION_CLASSES: Final[Mapping[str, Literal["read", "idempotent_write", "effec
     "signing_key.create": "idempotent_write",
     "signing_key.directory": "read",
     "trace.save_as": "idempotent_write",
+    "trace.step_artifact": "read",
     "trace.stream": "read",
     "usage.list": "read",
     "usage.set": "idempotent_write",

@@ -52,7 +52,7 @@ use crate::crawl_run::CrawlRun;
 use crate::delivery;
 use crate::invariants::Invariants;
 use crate::labels;
-use crate::policy::{crawl_domain_policy, open_replay_bytes_or_path};
+use crate::policy::crawl_domain_policy;
 use crate::run_state::admission::{self, Enqueue, Link};
 use crate::run_state::{Ask, LendPhase, Message, Question};
 use crate::serving::{Crawls, Opened};
@@ -1095,36 +1095,38 @@ pub(crate) async fn open_handler_replay(
     settings: &goodfetch_engine::settings::Resolved,
     context: &CallContext,
 ) -> Result<Replayed, CallError> {
-    if let Some(rec) = recording
-        && !matches!(
+    if let Some(rec) = recording {
+        if !matches!(
             rec.mode,
             RecordingMode::Replay | RecordingMode::StrictReplay
-        )
-    {
-        return Err(recording_invalid_error(
-            &rec.path,
-            "crawl.run_handler only replays Response recordings; use mode `replay` or `strict_replay`",
-        ));
-    }
-    let strict = recording.is_some_and(|rec| rec.mode == RecordingMode::StrictReplay);
-    if let Some(rec) = recording
-        && strict
-    {
-        goodfetch_engine::run::validate_strict_replay_for_context(
+        ) {
+            return Err(recording_invalid_error(
+                &rec.path,
+                "crawl.run_handler only replays Response recordings; use mode `replay` or `strict_replay`",
+            ));
+        }
+        let prepared = goodfetch_engine::run::prepare_recording(
+            Some(rec),
+            recording_bytes,
             settings,
-            rec.allow_remote_transfer,
             None,
             context,
         )
         .await?;
+        return Ok(prepared
+            .into_replayed()
+            .expect("invariant: replay and strict_replay prepare a Replayed archive"));
     }
-    if recording_bytes.is_some() || recording.is_some() {
-        let display = recording.map_or("", |r| r.path.as_str());
-        return open_replay_bytes_or_path(display, recording_bytes, settings, context)
-            .await
-            .map(|replayed| replayed.with_strict(strict));
+    if recording_bytes.is_some() {
+        return goodfetch_engine::run::open_replay_bytes_or_path(
+            "",
+            recording_bytes,
+            settings,
+            context,
+        )
+        .await;
     }
-    Ok(context.engine().empty_replay().with_strict(strict))
+    Ok(context.engine().empty_replay())
 }
 
 fn seed_synthetic_work_item(

@@ -49,8 +49,9 @@ use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::egress::Policy;
 use goodfetch_engine::response_limits::check_analysis_budget;
 use goodfetch_engine::run::{
-    InProgram, ResumeSource, StartLimits, check_detached_resolved, checkpoint_interval,
-    client_start_preflight, resume_run, run_error, run_id, run_layer, start_error,
+    InProgram, ResumeSource, StartLimits, StartResume, check_detached_resolved,
+    checkpoint_interval, client_start_preflight, resume_run, run_error, run_id, run_layer,
+    start_error,
 };
 use goodfetch_engine::run_state::run_row;
 use goodfetch_engine::runs::{
@@ -1226,23 +1227,14 @@ fn in_program(params: &CrawlStartParams) -> Option<InProgram> {
 /// pinned `archive_sha256` and `restrictions_fingerprint` for `strict_replay`).
 fn seed_inputs(
     seeds: &[Seed],
-    recording: Option<&goodfetch_protocol::run::Recording>,
-    strict_input: Option<&goodfetch_engine::response_recording::StrictRecordingInput>,
+    recording_input: Option<&serde_json::Value>,
 ) -> BTreeMap<StartInput, serde_json::Value> {
     let mut inputs = BTreeMap::from([(
         StartInput::Seeds,
         serde_json::to_value(seeds).expect("invariant: seeds encode as JSON"),
     )]);
-    if let Some(strict) = strict_input {
-        inputs.insert(
-            StartInput::Recording,
-            serde_json::to_value(strict).expect("invariant: strict recording input encodes"),
-        );
-    } else if let Some(recording) = recording {
-        inputs.insert(
-            StartInput::Recording,
-            serde_json::to_value(recording).expect("invariant: a recording encodes as JSON"),
-        );
+    if let Some(recording) = recording_input {
+        inputs.insert(StartInput::Recording, recording.clone());
     }
     inputs
 }
@@ -1307,12 +1299,6 @@ impl UnpackedPartitionOptions {
             },
         }
     }
-}
-
-fn record_output_path(recording: Option<&goodfetch_protocol::run::Recording>) -> Option<String> {
-    recording
-        .filter(|r| r.mode == goodfetch_protocol::run::RecordingMode::Record)
-        .map(|r| r.path.clone())
 }
 
 struct ValidatedCrawlConfig {
@@ -1405,7 +1391,7 @@ struct StartSetup {
     unpacked: UnpackedPartitionOptions,
     existing_seeds: Option<Vec<Enqueued>>,
     declarations: StartDeclarations,
-    recording: RecordingSetup,
+    recording: goodfetch_engine::run::PreparedRecording,
     egress: Policy,
     param_seeds: Vec<Seed>,
     tags: goodfetch_protocol::run::Tags,
@@ -1510,7 +1496,6 @@ async fn start_with_options(
             options,
         } => (Some(initial_seeds), Some(options), None),
     };
-    let rec_param = params.recording.clone();
     let setup = build_start_setup(
         params,
         &mut prep,
@@ -1534,11 +1519,7 @@ async fn start_with_options(
         .await;
     }
     let seeds = override_seeds.unwrap_or(setup.param_seeds);
-    let inputs = seed_inputs(
-        &seeds,
-        rec_param.as_ref(),
-        setup.recording.strict_input.as_ref(),
-    );
+    let inputs = seed_inputs(&seeds, setup.recording.recording_input());
     let admitted = match batch_start {
         Some(_) => Vec::new(),
         None => admitted_seeds(
@@ -1592,7 +1573,7 @@ async fn start_from_checkpoint(
     verify_strict_replay_checkpoint(
         &run_id,
         recorded.as_ref().and_then(RecordedResume::recording),
-        setup.recording.strict_input.as_ref(),
+        setup.recording.strict_input(),
     )?;
     let target = ResumeTarget {
         context,
@@ -1690,7 +1671,7 @@ async fn prepare_start_budget(
 )]
 async fn resume_from_checkpoint(
     target: ResumeTarget<'_>,
-    recording: RecordingSetup,
+    recording: goodfetch_engine::run::PreparedRecording,
     budget: StartBudget,
     redeclared: Redeclared,
     crawls: &Crawls,
@@ -1699,12 +1680,10 @@ async fn resume_from_checkpoint(
     existing_seeds: Option<Vec<Enqueued>>,
     start_resume_attach: Option<StartResumeAttach>,
 ) -> Result<CrawlStarted, CallError> {
-    let software = software_label(target.context);
     let (kept, hooks) = declarations.into_kept();
     resume_from_start(ResumeFromStartArgs {
         target,
         recording,
-        software,
         budget,
         redeclared,
         crawls,
@@ -1743,7 +1722,7 @@ struct OpenAndFinishStartArgs {
     avoid_trap_links: labels::TrapLinksAvoidance,
     admitted: Vec<CheckedSeed>,
     unpacked: UnpackedPartitionOptions,
-    recording: RecordingSetup,
+    recording: goodfetch_engine::run::PreparedRecording,
     context: CallContext,
     runtime: CrawlRuntime,
     own_sinks: BTreeSet<String>,
@@ -1827,43 +1806,24 @@ struct ResolvedLabelSettings<'a> {
     resolved: &'a [Resolved],
 }
 
-struct OpenReplayArgs<'a> {
-    recording: Option<&'a goodfetch_protocol::run::Recording>,
-    recording_bytes: Option<&'a str>,
-    crawl_hooks: &'a [goodfetch_protocol::foxhound::hook::CrawlHookDeclaration],
-    checkpoint: Option<&'a str>,
-    settings: &'a goodfetch_engine::settings::Resolved,
-    labels: ResolvedLabelSettings<'a>,
-    context: &'a CallContext,
-}
-
 async fn prepare_recording_and_egress(
     params: &CrawlStartParams,
     checkpoint: Option<&str>,
     resolved: &Resolved,
     labels: ResolvedLabelSettings<'_>,
     context: &CallContext,
-) -> Result<(RecordingSetup, Policy), CallError> {
-    let record_path = record_output_path(params.recording.as_ref());
-    let (replayed, strict_input) = open_replay(OpenReplayArgs {
-        recording: params.recording.as_ref(),
-        recording_bytes: params.recording_bytes.as_deref(),
-        crawl_hooks: &params.hooks,
+) -> Result<(goodfetch_engine::run::PreparedRecording, Policy), CallError> {
+    let recording = goodfetch_engine::run::prepare_recording_with_strict_check(
+        params.recording.as_ref(),
+        params.recording_bytes.as_deref(),
+        resolved,
         checkpoint,
-        settings: resolved,
-        labels,
         context,
-    })
+        |rec| check_crawl_strict_replay(rec, &params.hooks, checkpoint, labels, context),
+    )
     .await?;
-    let egress = crawl_domain_policy(resolved, replayed.is_some())?;
-    Ok((
-        RecordingSetup {
-            replayed,
-            record_path,
-            strict_input,
-        },
-        egress,
-    ))
+    let egress = crawl_domain_policy(resolved, recording.is_replaying())?;
+    Ok((recording, egress))
 }
 
 /// The Sink names explicitly set in the crawl Run's own `settings` map (either
@@ -1969,123 +1929,52 @@ async fn open_crawl_run(args: OpenCrawlRunArgs<'_>) -> Result<Started, CallError
         .map_err(start_error)
 }
 
-fn software_label(context: &CallContext) -> String {
-    format!(
-        "{} {}",
-        context.identity().product.name(),
-        context.identity().product_version
-    )
-}
-
-/// Opens a replay Response recording from `recording_bytes` (Base64) or
-/// `recording_path` on disk, mapping invalid Base64 to `recording_invalid`
-/// and preserving `recording_path` even for 0-byte recordings (ADR 0105).
-/// For `strict_replay`, validates all incompatible outbound services (both
-/// Run-level and per-Label resolved settings plus crawl Hooks in code) and
-/// computes pinned `StrictRecordingInput` digests (#4868).
-async fn open_replay(
-    args: OpenReplayArgs<'_>,
-) -> Result<
-    (
-        Option<goodfetch_engine::response_recording::Replayed>,
-        Option<goodfetch_engine::response_recording::StrictRecordingInput>,
-    ),
-    CallError,
-> {
-    let OpenReplayArgs {
-        recording,
-        recording_bytes,
-        crawl_hooks,
-        checkpoint,
-        settings,
-        labels:
-            ResolvedLabelSettings {
-                names: label_names,
-                resolved: label_resolved,
-            },
-        context,
-    } = args;
-    let Some(recording) = recording.filter(|r| {
-        matches!(
-            r.mode,
-            goodfetch_protocol::run::RecordingMode::Replay
-                | goodfetch_protocol::run::RecordingMode::StrictReplay
-        )
-    }) else {
-        return Ok((None, None));
-    };
-    let strict = recording.mode == goodfetch_protocol::run::RecordingMode::StrictReplay;
-    let fingerprint = if strict {
-        if let Some(first_hook) = crawl_hooks.first() {
-            return Err(CallError::new(
-                &goodfetch_protocol::response_cache::REPLAY_NOT_ALLOWED,
-                format!(
-                    "Strict replay refuses crawl Hook in code `{}` (stage `{}`) because SDK handlers run outside strict-replay confinement.",
-                    first_hook.name,
-                    first_hook.stage.as_str()
+/// Foxhound-specific `strict_replay` check: refuses crawl Hooks in code
+/// (`incompatible_callback`) and validates per-Label resolved settings,
+/// returning their canonical sorted SHA-256 restriction fingerprint (#4868).
+async fn check_crawl_strict_replay(
+    recording: &goodfetch_protocol::run::Recording,
+    crawl_hooks: &[goodfetch_protocol::foxhound::hook::CrawlHookDeclaration],
+    checkpoint: Option<&str>,
+    labels: ResolvedLabelSettings<'_>,
+    context: &CallContext,
+) -> Result<Option<String>, CallError> {
+    if let Some(first_hook) = crawl_hooks.first() {
+        return Err(CallError::new(
+            &goodfetch_protocol::response_cache::REPLAY_NOT_ALLOWED,
+            format!(
+                "Strict replay refuses crawl Hook in code `{}` (stage `{}`) because SDK handlers run outside strict-replay confinement.",
+                first_hook.name,
+                first_hook.stage.as_str()
+            ),
+            &goodfetch_protocol::response_cache::ReplayNotAllowedDetails {
+                reason: Some("incompatible_callback".to_owned()),
+                setting: None,
+                service: Some("callback".to_owned()),
+                layer: None,
+                fix: Some(
+                    "Remove crawl Hooks in code (`hooks`) before starting or resuming a `strict_replay` Run."
+                        .to_owned(),
                 ),
-                &goodfetch_protocol::response_cache::ReplayNotAllowedDetails {
-                    reason: Some("incompatible_callback".to_owned()),
-                    setting: None,
-                    service: Some("callback".to_owned()),
-                    layer: None,
-                    fix: Some(
-                        "Remove crawl Hooks in code (`hooks`) before starting or resuming a `strict_replay` Run."
-                            .to_owned(),
-                    ),
-                },
-            ));
-        }
-        let base_fp = goodfetch_engine::run::validate_strict_replay_for_context(
-            settings,
+            },
+        ));
+    }
+    let mut label_fps: Vec<(&str, String)> = Vec::with_capacity(labels.resolved.len());
+    for (label_name, resolved) in labels.names.iter().zip(labels.resolved) {
+        let fp = goodfetch_engine::run::validate_strict_replay_for_context(
+            resolved,
             recording.allow_remote_transfer,
             checkpoint,
             context,
         )
         .await?;
-        let mut label_fps: Vec<(&str, String)> = Vec::with_capacity(label_resolved.len());
-        for (label_name, resolved) in label_names.iter().zip(label_resolved) {
-            let fp = goodfetch_engine::run::validate_strict_replay_for_context(
-                resolved,
-                recording.allow_remote_transfer,
-                checkpoint,
-                context,
-            )
-            .await?;
-            label_fps.push((label_name.as_str(), fp));
-        }
-        let label_fp = (!label_fps.is_empty()).then(|| {
-            use sha2::Digest as _;
-            let payload = serde_json::json!(label_fps).to_string();
-            data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(payload.as_bytes()))
-        });
-        Some((base_fp, label_fp))
-    } else {
-        None
-    };
-    let replayed = crate::policy::open_replay_bytes_or_path(
-        &recording.path,
-        recording_bytes,
-        settings,
-        context,
-    )
-    .await?
-    .with_strict(strict);
-    let strict_input = fingerprint.map(|(restrictions_fingerprint, label_fingerprint)| {
-        goodfetch_engine::response_recording::StrictRecordingInput::new(
-            recording,
-            replayed.archive_sha256().to_owned(),
-            restrictions_fingerprint,
-        )
-        .with_label_restrictions_fingerprint(label_fingerprint)
-    });
-    Ok((Some(replayed), strict_input))
-}
-
-struct RecordingSetup {
-    replayed: Option<goodfetch_engine::response_recording::Replayed>,
-    record_path: Option<String>,
-    strict_input: Option<goodfetch_engine::response_recording::StrictRecordingInput>,
+        label_fps.push((label_name.as_str(), fp));
+    }
+    Ok((!label_fps.is_empty()).then(|| {
+        use sha2::Digest as _;
+        let payload = serde_json::json!(label_fps).to_string();
+        data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(payload.as_bytes()))
+    }))
 }
 
 struct StartBudget {
@@ -2146,7 +2035,7 @@ impl KeptDeclarations {
 struct FinishStartedArgs {
     started: Started,
     detached: bool,
-    recording: RecordingSetup,
+    recording: goodfetch_engine::run::PreparedRecording,
     partition: PartitionTarget,
     context: CallContext,
     runtime: CrawlRuntime,
@@ -2156,33 +2045,6 @@ struct FinishStartedArgs {
     declarations: StartDeclarations,
     new_answers: Arc<OnceLock<Vec<Enqueued>>>,
     existing_seeds: Option<Vec<Enqueued>>,
-}
-
-fn attach_start_recording(
-    context: &CallContext,
-    run: &goodfetch_engine::runs::RunParts,
-    recording: RecordingSetup,
-    software: String,
-) {
-    if let Some(replayed) = recording.replayed {
-        context
-            .engine()
-            .recordings()
-            .attach(run.identity.id().clone(), replayed);
-    } else if let Some(path) = recording.record_path {
-        let recorder = context.engine().new_recorder(
-            path,
-            run.identity.id().clone(),
-            software,
-            true,
-            !context.is_daemon(),
-        );
-        recorder.attach_run_state(run.state.clone());
-        context
-            .engine()
-            .recordings()
-            .attach_recorder(run.identity.id().clone(), recorder);
-    }
 }
 
 async fn finish_started(args: FinishStartedArgs) -> Result<CrawlStarted, CallError> {
@@ -2209,10 +2071,9 @@ async fn finish_started(args: FinishStartedArgs) -> Result<CrawlStarted, CallErr
         new_answers,
         existing_seeds,
     } = args;
-    let software = software_label(&context);
     match started {
         Started::New(run) => {
-            attach_start_recording(&context, &run, recording, software);
+            recording.attach(&context, run.identity.id(), true, Some(run.state.clone()));
             Box::pin(start_new(StartNewArgs {
                 run,
                 context: &context,
@@ -2247,7 +2108,6 @@ async fn finish_started(args: FinishStartedArgs) -> Result<CrawlStarted, CallErr
                     detached,
                 },
                 recording,
-                software,
                 budget,
                 redeclared,
                 crawls: &crawls,
@@ -2569,8 +2429,7 @@ struct ResumeTarget<'a> {
 
 struct ResumeFromStartArgs<'a> {
     target: ResumeTarget<'a>,
-    recording: RecordingSetup,
-    software: String,
+    recording: goodfetch_engine::run::PreparedRecording,
     budget: StartBudget,
     redeclared: Redeclared,
     crawls: &'a Crawls,
@@ -2581,79 +2440,12 @@ struct ResumeFromStartArgs<'a> {
     start_resume_attach: Option<StartResumeAttach>,
 }
 
-/// Attaches any Response recording for a resuming `crawl.start`, resumes the
-/// Run (from its local run file or `checkpoint`), and detaches the recording
-/// if the resume fails.
+/// Resumes the Run (from its local run file or `checkpoint`), handing its
+/// prepared Response recording to [`resume_run`] so the recording is attached
+/// with live `RunState` bound only after exclusive Run ownership is acquired
+/// and before the resumed driver starts.
 async fn resume_from_start(args: ResumeFromStartArgs<'_>) -> Result<CrawlStarted, CallError> {
     let ResumeFromStartArgs {
-        target,
-        recording,
-        software,
-        budget,
-        redeclared,
-        crawls,
-        start_resume_attachments,
-        kept,
-        hooks,
-        seeds,
-        start_resume_attach,
-    } = args;
-    let run_id = target.run_id.clone();
-    let context = target.context;
-    if let Some(replayed) = recording.replayed {
-        context
-            .engine()
-            .recordings()
-            .attach(run_id.clone(), replayed);
-    } else if let Some(path) = recording.record_path {
-        let recorder = context.engine().new_recorder(
-            path,
-            run_id.clone(),
-            software,
-            true,
-            !context.is_daemon(),
-        );
-        context
-            .engine()
-            .recordings()
-            .attach_recorder(run_id.clone(), recorder);
-    }
-    match resume_started(ResumeStartedArgs {
-        target,
-        budget,
-        redeclared,
-        crawls,
-        start_resume_attachments,
-        kept,
-        hooks,
-        seeds,
-        start_resume_attach,
-    })
-    .await
-    {
-        Ok(resumed) => Ok(resumed),
-        Err(error) => {
-            let _ = context.engine().recordings().take_report_of(&run_id);
-            Err(error)
-        }
-    }
-}
-
-struct ResumeStartedArgs<'a> {
-    target: ResumeTarget<'a>,
-    budget: StartBudget,
-    redeclared: Redeclared,
-    crawls: &'a Crawls,
-    start_resume_attachments: &'a StartResumeAttachments,
-    kept: KeptDeclarations,
-    hooks: Vec<CrawlHookDeclaration>,
-    seeds: Vec<Enqueued>,
-    start_resume_attach: Option<StartResumeAttach>,
-}
-
-/// Resumes an interrupted crawl under the declarations checked by `crawl.start`.
-async fn resume_started(args: ResumeStartedArgs<'_>) -> Result<CrawlStarted, CallError> {
-    let ResumeStartedArgs {
         target:
             ResumeTarget {
                 context,
@@ -2662,6 +2454,7 @@ async fn resume_started(args: ResumeStartedArgs<'_>) -> Result<CrawlStarted, Cal
                 recorded,
                 detached,
             },
+        recording,
         budget:
             StartBudget {
                 settings,
@@ -2703,15 +2496,16 @@ async fn resume_started(args: ResumeStartedArgs<'_>) -> Result<CrawlStarted, Cal
         .map(|attach| start_resume_attachments.stage(run_id.clone(), context.clone(), attach));
     let resume_outcome = resume_run(
         context,
-        run_id,
         from_checkpoint,
-        settings,
-        timeout,
-        ResumeSource::Start {
+        ResumeSource::Start(Box::new(StartResume {
+            run_id,
+            settings,
+            timeout,
             redeclared,
             detached,
-            recorded,
-        },
+            recorded: recorded.map(|recorded| *recorded),
+            recording,
+        })),
         Vec::new(),
     )
     .await;

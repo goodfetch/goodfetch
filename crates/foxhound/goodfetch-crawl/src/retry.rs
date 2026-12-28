@@ -25,11 +25,11 @@
 use std::future::Future;
 
 use goodfetch_engine::run::{
-    checkpoint_interval, prepare_resume, prepare_resumed_driver, run_error, through_owner,
+    ReopenOptions, Reopened, prepare_resume, prepare_resumed_driver, run_error, through_owner,
 };
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_state::RunState;
-use goodfetch_engine::runs::{Resume, Resumed, RunError};
+use goodfetch_engine::runs::{Resumed, RunError};
 use goodfetch_engine::{CallContext, CallError, Handler};
 use goodfetch_frontier::payload::PayloadRules;
 use goodfetch_protocol::catalog::Operation;
@@ -39,7 +39,7 @@ use goodfetch_protocol::foxhound::outcomes::{
 use goodfetch_protocol::run::{
     Lifecycle, RUN_INTERRUPTED, RUN_STATE_UNAVAILABLE, RunDetails, RunId,
 };
-use goodfetch_protocol::settings::{ProjectSettings, RunOrigin, TIMEOUT_RUN};
+use goodfetch_protocol::settings::{ProjectSettings, RunOrigin};
 use rusqlite::Connection;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -251,7 +251,7 @@ where
     F: FnOnce(RunIdentity, RunState) -> Fut,
     Fut: Future<Output = Result<T, CallError>>,
 {
-    let (settings, checked) = prepare_resume(
+    let checked = prepare_resume(
         &context,
         &run_id,
         &settings,
@@ -266,33 +266,25 @@ where
     let claim = redeclared.claim(&run_id);
     if let Some(labels) = claim.as_ref().and_then(crate::redeclare::Claim::labels)
         && let Err(error) =
-            crate::servable::check_reopen_settings(settings.resolved(), labels, Some(&context))
+            crate::servable::check_reopen_settings(checked.resolved(), labels, Some(&context))
     {
         if let Some(claim) = claim {
             claim.restore();
         }
         return Err(error);
     }
-    let resumed = match checked
+    let Reopened { resumed, settings } = match checked
         .reopen(
             &context,
-            &settings,
-            Resume {
-                run_id: run_id.clone(),
-                checkpoint: None,
-                checkpoint_interval: checkpoint_interval(settings.resolved()),
-                timeout: settings.resolved().get(&TIMEOUT_RUN),
-                settings: Some(settings.clone()),
+            ReopenOptions {
                 retry_failed: true,
                 redeclared: goodfetch_engine::runs::ReopenRedeclared::all(claim.is_some()),
-                detached: false,
-                accept_plugin_change: Vec::new(),
-                accepted_by: None,
+                ..ReopenOptions::default()
             },
         )
         .await
     {
-        Ok(resumed) => resumed,
+        Ok(reopened) => reopened,
         Err(error) => {
             if let Some(claim) = claim {
                 claim.restore();

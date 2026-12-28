@@ -1019,7 +1019,6 @@ fn vm_promotion_demotion_and_returning_lead_across_membership_change_hold_one_le
         // 1. Epoch 1: member-a leads `{member-a, member-b, member-c}` and grants
         //    a slice of 8 requests before being backed up and demoted.
         let mut epochs_a = LeadEpochs::for_member("member-a", LeadEpoch::new(1));
-        let mut epochs_b = LeadEpochs::for_member("member-b", LeadEpoch::new(1));
         let mut epochs_c = LeadEpochs::for_member("member-c", LeadEpoch::new(1));
         let mut lead_a = Leadership::starting("member-a", LeadEpoch::new(1), all_member_names());
         assert_eq!(
@@ -1056,7 +1055,7 @@ fn vm_promotion_demotion_and_returning_lead_across_membership_change_hold_one_le
         //    from the Group backup at epoch 2 (`group promote --from-backup`).
         assert!(lead_a.demote());
         let mut lead_b = Leadership::promoted("member-b", LeadEpoch::new(2), all_member_names());
-        epochs_b = LeadEpochs::for_member("member-b", LeadEpoch::new(2));
+        let epochs_b = LeadEpochs::for_member("member-b", LeadEpoch::new(2));
         assert_eq!(epochs_b.highest(), LeadEpoch::new(2));
         ledger_b.restore_from_backup(&backup_ledger).unwrap();
 

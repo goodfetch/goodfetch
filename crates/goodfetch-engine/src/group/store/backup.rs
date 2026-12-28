@@ -1,7 +1,7 @@
 //! Group backup snapshotting, promotion/demotion transitions, lead switching,
 //! and retained member state persistence in `group-store.sqlite` (ADR 0055).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use data_encoding::BASE64;
 use goodfetch_protocol::group::{
@@ -134,16 +134,151 @@ pub(crate) async fn snapshot_for_backup(
         .await
 }
 
+/// Durable post-promotion recovery progress persisted in `group-store.sqlite`
+/// so restarting a promoted Lead Daemon (`peering::resume`) retains its
+/// pending control-state recovery, previous-membership epoch confirmation, and
+/// Slice re-reporting gates (ADR 0055).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PromotionRecovery {
+    pub(crate) lead_epoch: LeadEpoch,
+    pub(crate) backup_epoch: LeadEpoch,
+    pub(crate) backup_id: String,
+    pub(crate) previous_members: BTreeSet<String>,
+    pub(crate) recovered_from: BTreeSet<String>,
+    pub(crate) previous_recorded: BTreeSet<String>,
+    pub(crate) expected_re_report: BTreeSet<String>,
+    pub(crate) reported_re_report: BTreeSet<String>,
+}
+
+impl PromotionRecovery {
+    /// Whether a strict majority of `previous_members` has already re-reported
+    /// control-state snapshots.
+    pub(crate) fn is_control_recovered(&self) -> bool {
+        self.previous_members.is_empty()
+            || self.recovered_from.len().saturating_mul(2) > self.previous_members.len()
+    }
+}
+
 /// Parameters for restoring a Group member's store into a promoted Lead Daemon
 /// from a Group backup (ADR 0055).
 pub(crate) struct PromotionRestore {
     pub(crate) authority: KeptAuthority,
     pub(crate) new_epoch: LeadEpoch,
+    pub(crate) backup_epoch: LeadEpoch,
+    pub(crate) backup_id: String,
+    pub(crate) previous_lead_name: String,
     pub(crate) revocations: CertificateRevocationListDer<'static>,
     pub(crate) members: Vec<StoredMember>,
     pub(crate) certificates: Vec<StoredCertificate>,
     pub(crate) replicated_stores: Vec<StoredReplicatedStore>,
     pub(crate) pending_erasures: Vec<BackupPendingErasure>,
+}
+
+fn encode_string_set(set: &BTreeSet<String>) -> rusqlite::Result<String> {
+    serde_json::to_string(set)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+}
+
+fn decode_string_set(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<BTreeSet<String>> {
+    let raw: String = row.get(column)?;
+    serde_json::from_str(&raw).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(column, Type::Text, Box::new(error))
+    })
+}
+
+fn write_promotion_recovery(
+    connection: &Connection,
+    recovery: &PromotionRecovery,
+) -> rusqlite::Result<()> {
+    connection
+        .prepare_cached(
+            "INSERT INTO promotion_recovery (
+                 only, lead_epoch, backup_epoch, backup_id,
+                 previous_members, recovered_from, previous_recorded,
+                 expected_re_report, reported_re_report
+             )
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (only) DO UPDATE SET
+                 lead_epoch = excluded.lead_epoch,
+                 backup_epoch = excluded.backup_epoch,
+                 backup_id = excluded.backup_id,
+                 previous_members = excluded.previous_members,
+                 recovered_from = excluded.recovered_from,
+                 previous_recorded = excluded.previous_recorded,
+                 expected_re_report = excluded.expected_re_report,
+                 reported_re_report = excluded.reported_re_report",
+        )?
+        .execute(params![
+            stored(recovery.lead_epoch.get())?,
+            stored(recovery.backup_epoch.get())?,
+            recovery.backup_id,
+            encode_string_set(&recovery.previous_members)?,
+            encode_string_set(&recovery.recovered_from)?,
+            encode_string_set(&recovery.previous_recorded)?,
+            encode_string_set(&recovery.expected_re_report)?,
+            encode_string_set(&recovery.reported_re_report)?,
+        ])?;
+    Ok(())
+}
+
+/// Loads persisted post-promotion recovery state from `group-store.sqlite`, if
+/// any promotion recovery is still pending.
+pub(crate) async fn load_promotion_recovery(
+    store: &UserStore,
+) -> Result<Option<PromotionRecovery>, UserStoreError> {
+    store
+        .read(None, |connection| {
+            connection
+                .prepare_cached(
+                    "SELECT lead_epoch, backup_epoch, backup_id,
+                            previous_members, recovered_from, previous_recorded,
+                            expected_re_report, reported_re_report
+                     FROM promotion_recovery WHERE only = 1",
+                )?
+                .query_row([], |row| {
+                    let lead_epoch = u64::try_from(row.get::<_, i64>(0)?).map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(0, Type::Integer, Box::new(error))
+                    })?;
+                    let backup_epoch = u64::try_from(row.get::<_, i64>(1)?).map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(1, Type::Integer, Box::new(error))
+                    })?;
+                    Ok(PromotionRecovery {
+                        lead_epoch: LeadEpoch::new(lead_epoch),
+                        backup_epoch: LeadEpoch::new(backup_epoch),
+                        backup_id: row.get(2)?,
+                        previous_members: decode_string_set(row, 3)?,
+                        recovered_from: decode_string_set(row, 4)?,
+                        previous_recorded: decode_string_set(row, 5)?,
+                        expected_re_report: decode_string_set(row, 6)?,
+                        reported_re_report: decode_string_set(row, 7)?,
+                    })
+                })
+                .optional()
+        })
+        .await
+}
+
+/// Persists updated post-promotion recovery progress atomically.
+pub(crate) async fn save_promotion_recovery(
+    store: &UserStore,
+    recovery: PromotionRecovery,
+) -> Result<(), UserStoreError> {
+    store
+        .write(move |connection| write_promotion_recovery(connection, &recovery))
+        .await
+}
+
+/// Clears the persisted post-promotion recovery row once every post-promotion
+/// recovery gate is satisfied.
+pub(crate) async fn clear_promotion_recovery(store: &UserStore) -> Result<(), UserStoreError> {
+    store
+        .write(|connection| {
+            connection
+                .prepare_cached("DELETE FROM promotion_recovery")?
+                .execute([])?;
+            Ok(())
+        })
+        .await
 }
 
 /// Promotes this Group member's group store to Lead Daemon at
@@ -163,7 +298,6 @@ pub(crate) async fn restore_from_promotion(
             })?;
             identity.lead_name.clone_from(&identity.name);
             identity.lead_address.clone_from(&identity.peer_address);
-            identity.revocations = restore.revocations;
             connection
                 .prepare_cached("DELETE FROM authority")?
                 .execute([])?;
@@ -185,7 +319,7 @@ pub(crate) async fn restore_from_promotion(
                 .execute(params![
                     identity.lead_name,
                     identity.lead_address,
-                    BASE64.encode(&identity.revocations),
+                    BASE64.encode(&restore.revocations),
                 ])?;
             connection
                 .prepare_cached(
@@ -195,59 +329,118 @@ pub(crate) async fn restore_from_promotion(
                          bound = MAX(lead_epoch.bound, excluded.bound)",
                 )?
                 .execute([stored(restore.new_epoch.get())?])?;
-            connection
-                .prepare_cached("DELETE FROM members")?
-                .execute([])?;
-            for member in &restore.members {
-                insert_member(
-                    connection,
-                    &member.name,
-                    &member.peer_address,
-                    member.joined_at,
-                )?;
-            }
-            connection
-                .prepare_cached("DELETE FROM certificates")?
-                .execute([])?;
-            let mut ins_cert = connection.prepare_cached(
-                "INSERT INTO certificates (serial, name, expires_at, revoked_at)
-                 VALUES (?1, ?2, ?3, ?4)",
-            )?;
-            for cert in &restore.certificates {
-                ins_cert.execute(params![
-                    cert.serial,
-                    cert.name,
-                    StoredTime(cert.expires_at),
-                    cert.revoked_at.map(StoredTime),
-                ])?;
-            }
-            // Merge replicated stores monotonically so any newer version this
-            // Group member already cached is preserved (ADR 0055).
-            let mut upsert_rep = connection.prepare_cached(
-                "INSERT INTO replicated_stores (store, version, content)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(store) DO UPDATE SET
-                     version = excluded.version,
-                     content = excluded.content
-                 WHERE excluded.version > replicated_stores.version",
-            )?;
-            for rep in &restore.replicated_stores {
-                upsert_rep.execute(params![rep.store, stored(rep.version)?, rep.content])?;
-            }
-            connection
-                .prepare_cached("DELETE FROM pending_erasures")?
-                .execute([])?;
-            let mut ins_erasure = connection.prepare_cached(
-                "INSERT OR IGNORE INTO pending_erasures (member, target) VALUES (?1, ?2)",
-            )?;
-            for item in &restore.pending_erasures {
-                let raw = serde_json::to_string(&item.target)
-                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-                ins_erasure.execute(params![item.member, raw])?;
-            }
+            write_promotion_tables(connection, &restore)?;
+            write_initial_promotion_recovery(connection, &identity.name, &restore)?;
+            identity.revocations = restore.revocations;
             Ok(identity)
         })
         .await
+}
+
+fn write_promotion_tables(
+    connection: &Connection,
+    restore: &PromotionRestore,
+) -> rusqlite::Result<()> {
+    connection
+        .prepare_cached("DELETE FROM members")?
+        .execute([])?;
+    for member in &restore.members {
+        insert_member(
+            connection,
+            &member.name,
+            &member.peer_address,
+            member.joined_at,
+        )?;
+    }
+    connection
+        .prepare_cached("DELETE FROM certificates")?
+        .execute([])?;
+    let mut ins_cert = connection.prepare_cached(
+        "INSERT INTO certificates (serial, name, expires_at, revoked_at)
+         VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for cert in &restore.certificates {
+        ins_cert.execute(params![
+            cert.serial,
+            cert.name,
+            StoredTime(cert.expires_at),
+            cert.revoked_at.map(StoredTime),
+        ])?;
+    }
+    // Merge replicated stores monotonically at `backup_epoch` so any newer
+    // `(lead_epoch, version)` this Group member already cached is preserved
+    // (ADR 0055).
+    let backup_epoch_stored = stored(restore.backup_epoch.get())?;
+    let mut upsert_rep = connection.prepare_cached(
+        "INSERT INTO replicated_stores (store, lead_epoch, version, content)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(store) DO UPDATE SET
+             lead_epoch = excluded.lead_epoch,
+             version = excluded.version,
+             content = excluded.content
+         WHERE excluded.lead_epoch > replicated_stores.lead_epoch
+            OR (excluded.lead_epoch = replicated_stores.lead_epoch
+                AND excluded.version > replicated_stores.version)",
+    )?;
+    for rep in &restore.replicated_stores {
+        upsert_rep.execute(params![
+            rep.store,
+            backup_epoch_stored,
+            stored(rep.version)?,
+            rep.content,
+        ])?;
+    }
+    connection
+        .prepare_cached("DELETE FROM pending_erasures")?
+        .execute([])?;
+    let mut ins_erasure = connection.prepare_cached(
+        "INSERT OR IGNORE INTO pending_erasures (member, target) VALUES (?1, ?2)",
+    )?;
+    for item in &restore.pending_erasures {
+        let raw = serde_json::to_string(&item.target)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        ins_erasure.execute(params![item.member, raw])?;
+    }
+    Ok(())
+}
+
+fn write_initial_promotion_recovery(
+    connection: &Connection,
+    self_name: &str,
+    restore: &PromotionRestore,
+) -> rusqlite::Result<()> {
+    let mut previous_members: BTreeSet<String> =
+        restore.members.iter().map(|m| m.name.clone()).collect();
+    previous_members.insert(self_name.to_owned());
+    let expected_re_report: BTreeSet<String> = restore
+        .members
+        .iter()
+        .filter(|m| m.name != self_name && m.name != restore.previous_lead_name)
+        .map(|m| m.name.clone())
+        .collect();
+    if previous_members.len() > 1 || !expected_re_report.is_empty() {
+        let mut self_set = BTreeSet::new();
+        self_set.insert(self_name.to_owned());
+        let recovery = PromotionRecovery {
+            lead_epoch: restore.new_epoch,
+            backup_epoch: restore.backup_epoch,
+            backup_id: restore.backup_id.clone(),
+            previous_members,
+            recovered_from: self_set.clone(),
+            previous_recorded: self_set,
+            expected_re_report,
+            reported_re_report: BTreeSet::new(),
+        };
+        write_promotion_recovery(connection, &recovery)?;
+    } else {
+        connection
+            .prepare_cached("DELETE FROM promotion_recovery")?
+            .execute([])?;
+        connection
+            .prepare_cached("UPDATE replicated_stores SET lead_epoch = ?1 WHERE lead_epoch < ?1")?
+            .execute([stored(restore.new_epoch.get())?])?;
+    }
+    Ok(())
 }
 
 /// Demotes a Lead Daemon into an ordinary Group member: drops its CA
@@ -281,6 +474,9 @@ pub(crate) async fn demote_to_member(
                 .execute([])?;
             connection
                 .prepare_cached("DELETE FROM pending_erasures")?
+                .execute([])?;
+            connection
+                .prepare_cached("DELETE FROM promotion_recovery")?
                 .execute([])?;
             if let Some(name) = new_lead_name {
                 identity.lead_name = name;
@@ -386,6 +582,9 @@ pub(crate) async fn switch_lead(
                     .execute([])?;
                 connection
                     .prepare_cached("DELETE FROM pending_erasures")?
+                    .execute([])?;
+                connection
+                    .prepare_cached("DELETE FROM promotion_recovery")?
                     .execute([])?;
             }
             identity.lead_name = new_lead_name;

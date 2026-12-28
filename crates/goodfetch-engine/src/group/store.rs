@@ -14,9 +14,10 @@
 mod backup;
 
 pub(crate) use backup::{
-    PromotionRestore, SwitchLeadOutcome, advance_member_watermark, demote_to_member,
-    load_retained_state, next_ledger_sequence, record_retained_charges_at,
-    record_retained_slice_at, record_retained_writeback, restore_from_promotion,
+    PromotionRecovery, PromotionRestore, SwitchLeadOutcome, advance_member_watermark,
+    clear_promotion_recovery, demote_to_member, load_promotion_recovery, load_retained_state,
+    next_ledger_sequence, record_retained_charges_at, record_retained_slice_at,
+    record_retained_writeback, restore_from_promotion, save_promotion_recovery,
     snapshot_for_backup, switch_lead, trim_retained_to_watermark,
 };
 
@@ -71,6 +72,7 @@ const TABLES: &[&str] = &[
     "retained_writebacks",
     "backup_watermarks",
     "member_watermarks",
+    "promotion_recovery",
 ];
 
 /// The statements that make them.
@@ -117,6 +119,7 @@ const STATEMENTS: &[&str] = &[
     ) STRICT",
     "CREATE TABLE IF NOT EXISTS replicated_stores (
         store TEXT PRIMARY KEY,
+        lead_epoch INTEGER NOT NULL DEFAULT 0,
         version INTEGER NOT NULL,
         content TEXT
     ) STRICT",
@@ -155,6 +158,17 @@ const STATEMENTS: &[&str] = &[
         audit_sequence INTEGER NOT NULL,
         ledger_sequence INTEGER NOT NULL,
         writeback_sequence INTEGER NOT NULL
+    ) STRICT",
+    "CREATE TABLE IF NOT EXISTS promotion_recovery (
+        only INTEGER PRIMARY KEY CHECK (only = 1),
+        lead_epoch INTEGER NOT NULL,
+        backup_epoch INTEGER NOT NULL,
+        backup_id TEXT NOT NULL,
+        previous_members TEXT NOT NULL,
+        recovered_from TEXT NOT NULL,
+        previous_recorded TEXT NOT NULL,
+        expected_re_report TEXT NOT NULL,
+        reported_re_report TEXT NOT NULL
     ) STRICT",
 ];
 
@@ -808,63 +822,98 @@ fn decoded(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Vec<u8>> 
 }
 
 /// Loads every persisted read-mostly control-state snapshot held in the group
-/// store (ADR 0055).
+/// store together with its authoring/reconciled `lead_epoch` (ADR 0055).
 ///
 /// # Errors
 ///
 /// The store's, or a row this version cannot read.
-pub(crate) async fn load_replicated_stores(
+pub(crate) async fn load_replicated_stores_with_epoch(
     store: &UserStore,
-) -> Result<Vec<StoredReplicatedStore>, UserStoreError> {
+) -> Result<Vec<(LeadEpoch, StoredReplicatedStore)>, UserStoreError> {
     store
         .read(Vec::new(), |connection| {
             connection
                 .prepare_cached(
-                    "SELECT store, version, content FROM replicated_stores ORDER BY store",
+                    "SELECT store, lead_epoch, version, content FROM replicated_stores ORDER BY store",
                 )?
                 .query_map([], |row| {
-                    let version = u64::try_from(row.get::<_, i64>(1)?).map_err(|error| {
+                    let lead_epoch = u64::try_from(row.get::<_, i64>(1)?).map_err(|error| {
                         rusqlite::Error::FromSqlConversionFailure(1, Type::Integer, Box::new(error))
                     })?;
-                    Ok(StoredReplicatedStore {
-                        store: row.get(0)?,
-                        version,
-                        content: row.get(2)?,
-                    })
+                    let version = u64::try_from(row.get::<_, i64>(2)?).map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(2, Type::Integer, Box::new(error))
+                    })?;
+                    Ok((
+                        LeadEpoch::new(lead_epoch),
+                        StoredReplicatedStore {
+                            store: row.get(0)?,
+                            version,
+                            content: row.get(3)?,
+                        },
+                    ))
                 })?
                 .collect()
         })
         .await
 }
 
-/// Persists `snapshot` in `replicated_stores` if and only if its version is
-/// strictly greater than the version already stored for `snapshot.store`.
+/// Persists `snapshot` at `lead_epoch` in `replicated_stores` if and only if
+/// `(lead_epoch, snapshot.version)` is strictly greater than the
+/// `(lead_epoch, version)` already stored for `snapshot.store`.
 /// Returns `true` when the row was inserted or updated.
 ///
 /// # Errors
 ///
 /// The store's, after which nothing changed.
-pub(crate) async fn save_replicated_store(
+pub(crate) async fn save_replicated_store_at_epoch(
     store: &UserStore,
+    lead_epoch: LeadEpoch,
     snapshot: ControlStateSnapshot,
 ) -> Result<bool, UserStoreError> {
     store
         .write(move |connection| {
             let changed = connection
                 .prepare_cached(
-                    "INSERT INTO replicated_stores (store, version, content)
-                     VALUES (?1, ?2, ?3)
+                    "INSERT INTO replicated_stores (store, lead_epoch, version, content)
+                     VALUES (?1, ?2, ?3, ?4)
                      ON CONFLICT(store) DO UPDATE SET
+                         lead_epoch = excluded.lead_epoch,
                          version = excluded.version,
                          content = excluded.content
-                     WHERE excluded.version > replicated_stores.version",
+                     WHERE excluded.lead_epoch > replicated_stores.lead_epoch
+                        OR (excluded.lead_epoch = replicated_stores.lead_epoch
+                            AND excluded.version > replicated_stores.version)",
                 )?
                 .execute(params![
                     snapshot.store,
+                    stored(lead_epoch.get())?,
                     stored(snapshot.version)?,
                     snapshot.content,
                 ])?;
             Ok(changed > 0)
+        })
+        .await
+}
+
+/// Promotes all persisted `replicated_stores` rows from earlier epochs to
+/// `lead_epoch` once post-promotion control-state recovery reaches `Ready`
+/// (ADR 0055).
+///
+/// # Errors
+///
+/// The store's, after which nothing changed.
+pub(crate) async fn promote_replicated_stores_to_epoch(
+    store: &UserStore,
+    lead_epoch: LeadEpoch,
+) -> Result<(), UserStoreError> {
+    store
+        .write(move |connection| {
+            connection
+                .prepare_cached(
+                    "UPDATE replicated_stores SET lead_epoch = ?1 WHERE lead_epoch < ?1",
+                )?
+                .execute([stored(lead_epoch.get())?])?;
+            Ok(())
         })
         .await
 }

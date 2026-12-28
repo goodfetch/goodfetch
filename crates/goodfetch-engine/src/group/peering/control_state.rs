@@ -282,7 +282,7 @@ impl Peering {
             let recovery_notified = self.control_protection_notify.notified();
             tokio::pin!(recovery_notified);
             recovery_notified.as_mut().enable();
-            let recovery_check = self.require_control_state_reconciled();
+            let recovery_check = self.require_protected_action_allowed().map(|_| ());
             let wait_for_recovery = recovery_check.is_err();
             let result = match recovery_check {
                 Ok(()) => self.refresh_control_stores_once().await,
@@ -420,7 +420,11 @@ impl Peering {
                 return;
             }
             let lead_epoch = self.highest_epoch().await;
-            let versions = self.control_state.lock().await.versions();
+            let versions = self
+                .control_state
+                .lock()
+                .await
+                .versions_for_epoch(lead_epoch);
             let params = PeerControlStateSyncParams {
                 protocol_version: PEER_PROTOCOL_VERSION,
                 product: self.identity.product,
@@ -433,11 +437,21 @@ impl Peering {
                 .await
             {
                 Ok(answered) => {
-                    if answered.lead_epoch > lead_epoch {
-                        let _ = self.admit_epoch(answered.lead_epoch).await;
-                    }
+                    let apply_epoch = match self.admit_epoch(answered.lead_epoch).await {
+                        Ok(epoch) => epoch,
+                        Err(error) => {
+                            tracing::warn!(%error, "ignoring stale control-state sync reply");
+                            tokio::select! {
+                                () = owner.token().cancelled() => return,
+                                () = self.clock.sleep(self.waits().peer_control_retry) => continue,
+                            }
+                        }
+                    };
                     self.report_lead_reachable(true, None).await;
-                    if let Err(error) = self.apply_snapshots(answered.snapshots).await {
+                    if let Err(error) = self
+                        .apply_snapshots_at_epoch(apply_epoch, answered.snapshots)
+                        .await
+                    {
                         tracing::warn!(%error, "failed to apply synced control-state snapshots");
                         tokio::select! {
                             () = owner.token().cancelled() => return,
@@ -445,6 +459,20 @@ impl Peering {
                         }
                     }
                     return;
+                }
+                Err(error) if error.code() == LEAD_EPOCH_STALE.name => {
+                    if let Some(higher) = error
+                        .details()
+                        .and_then(|details| details.get("highest_lead_epoch"))
+                        .and_then(serde_json::Value::as_u64)
+                        .filter(|&epoch| epoch > lead_epoch.get())
+                    {
+                        let _ = self.admit_epoch(LeadEpoch::new(higher)).await;
+                    }
+                    tokio::select! {
+                        () = owner.token().cancelled() => return,
+                        () = self.clock.sleep(self.waits().peer_control_retry) => {}
+                    }
                 }
                 Err(error) => {
                     let is_unreachable = error.code() == GROUP_LEAD_UNREACHABLE.name
@@ -469,11 +497,11 @@ impl Peering {
     /// Loads persisted read-mostly control-state snapshots from the group
     /// store into memory before the peer listener accepts links.
     pub(super) async fn hydrate_control_state(&self) {
-        match store::load_replicated_stores(&self.store).await {
+        match store::load_replicated_stores_with_epoch(&self.store).await {
             Ok(stored) => {
                 let versions = {
                     let mut state = self.control_state.lock().await;
-                    state.hydrate(stored);
+                    state.hydrate_with_epoch(stored);
                     state.versions()
                 };
                 let mut protection = self.control_protection.lock();
@@ -502,14 +530,25 @@ impl Peering {
         let _ = self.require_protected_action_allowed()?;
         let snapshot = {
             let mut state = self.control_state.lock().await;
-            let _ = self.require_protected_action_allowed()?;
-            match state.publish(store_name, content).map_err(|error| {
-                CallError::protocol(ProtocolFailure::InvalidParams, error.to_string())
-            })? {
+            let lead_epoch = self.require_protected_action_allowed()?;
+            match state
+                .next_snapshot_at_epoch(store_name, lead_epoch, content)
+                .map_err(|error| {
+                    CallError::protocol(ProtocolFailure::InvalidParams, error.to_string())
+                })? {
                 Some(published) => {
-                    store::save_replicated_store(&self.store, published.clone())
-                        .await
-                        .map_err(|error| store_failed(&error))?;
+                    store::save_replicated_store_at_epoch(
+                        &self.store,
+                        lead_epoch,
+                        published.clone(),
+                    )
+                    .await
+                    .map_err(|error| store_failed(&error))?;
+                    let _ = state
+                        .commit_snapshot_at_epoch(lead_epoch, published.clone())
+                        .map_err(|error| {
+                            CallError::protocol(ProtocolFailure::InvalidParams, error.to_string())
+                        })?;
                     self.control_protection
                         .lock()
                         .record_local_durable(&published.store, published.version);
@@ -761,25 +800,47 @@ impl Peering {
         });
     }
 
-    /// Applies `snapshots` monotonically while holding the control-state lock
-    /// across SQLite persistence and cached settings file writes so concurrent
-    /// pushes never apply or write out of order.
-    pub(super) async fn apply_snapshots(
+    /// Applies `snapshots` monotonically at `lead_epoch` while holding the
+    /// control-state lock across SQLite persistence and cached settings file
+    /// writes, returning `versions_for_epoch(lead_epoch)`.
+    pub(super) async fn apply_snapshots_at_epoch(
         &self,
+        lead_epoch: LeadEpoch,
         snapshots: Vec<ControlStateSnapshot>,
     ) -> Result<BTreeMap<String, u64>, CallError> {
         let mut state = self.control_state.lock().await;
+        self.apply_snapshots_locked(&mut state, lead_epoch, snapshots)
+            .await?;
+        Ok(state.versions_for_epoch(lead_epoch))
+    }
+
+    /// Applies `snapshots` at `lead_epoch` with `self.control_state` already
+    /// locked, persisting each accepted snapshot to SQLite before mutating
+    /// in-memory state.
+    pub(super) async fn apply_snapshots_locked(
+        &self,
+        state: &mut crate::control_state::ReplicatedState,
+        lead_epoch: LeadEpoch,
+        snapshots: Vec<ControlStateSnapshot>,
+    ) -> Result<(), CallError> {
         for snapshot in snapshots {
             let store_name = snapshot.store.clone();
             let content = snapshot.content.clone();
-            let outcome = state.apply(snapshot.clone()).map_err(|error| {
-                CallError::protocol(ProtocolFailure::InvalidParams, error.to_string())
-            })?;
+            let outcome = state
+                .check_apply_at_epoch(lead_epoch, &snapshot)
+                .map_err(|error| {
+                    CallError::protocol(ProtocolFailure::InvalidParams, error.to_string())
+                })?;
             if outcome == ApplyOutcome::Applied {
                 let version = snapshot.version;
-                store::save_replicated_store(&self.store, snapshot)
+                store::save_replicated_store_at_epoch(&self.store, lead_epoch, snapshot.clone())
                     .await
                     .map_err(|error| store_failed(&error))?;
+                let _ = state
+                    .commit_snapshot_at_epoch(lead_epoch, snapshot)
+                    .map_err(|error| {
+                        CallError::protocol(ProtocolFailure::InvalidParams, error.to_string())
+                    })?;
                 self.control_protection
                     .lock()
                     .record_local_durable(&store_name, version);
@@ -793,7 +854,7 @@ impl Peering {
                 }
             }
         }
-        Ok(state.versions())
+        Ok(())
     }
 
     /// The answer to `group.control_state.push` from `presented`.
@@ -829,7 +890,9 @@ impl Peering {
         };
         // Only the Lead Daemon may push control-state snapshots.
         let _ = presented_name(presented, &kept.lead_name)?;
-        let versions = self.apply_snapshots(params.snapshots).await?;
+        let versions = self
+            .apply_snapshots_at_epoch(lead_epoch, params.snapshots)
+            .await?;
         Ok(PeerControlStatePushResult {
             protocol_version: settled,
             lead_epoch,

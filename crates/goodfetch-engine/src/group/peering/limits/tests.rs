@@ -1632,22 +1632,30 @@ fn member_re_report_refused_by_non_lead_and_fenced_lead_but_accepted_by_unconfir
         )
         .await
         .unwrap();
+        let promoted_members = vec![
+            "lead".to_owned(),
+            "worker-a".to_owned(),
+            "worker-b".to_owned(),
+            "worker-c".to_owned(),
+        ];
+        let promoted_recovery = super::super::initial_promotion_recovery(
+            &promoted_kept,
+            LeadEpoch::new(2),
+            &promoted_members,
+            true,
+            ["worker-a".to_owned(), "worker-b".to_owned()]
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+        );
         let promoted_peering = Arc::new(
-            Peering::new_with_mode(
+            Peering::new_with_recovery(
                 promoted_id,
                 promoted_store,
                 &promoted_kept,
                 LeadEpoch::new(2),
-                vec![
-                    "lead".to_owned(),
-                    "worker-a".to_owned(),
-                    "worker-b".to_owned(),
-                    "worker-c".to_owned(),
-                ],
+                promoted_members,
                 true,
-                ["worker-a".to_owned(), "worker-b".to_owned()]
-                    .into_iter()
-                    .collect::<BTreeSet<_>>(),
+                promoted_recovery,
                 clock,
                 make_services(
                     &promoted_home,
@@ -1745,15 +1753,23 @@ fn ask_lead_ledger_and_redirect_handle_group_re_reporting_without_marking_lead_u
             .await
             .unwrap()
             .unwrap();
+        let lead_members = vec!["lead".to_owned()];
+        let lead_recovery = super::super::initial_promotion_recovery(
+            &lead_kept,
+            epoch,
+            &lead_members,
+            true,
+            ["worker-b".to_owned()].into_iter().collect::<BTreeSet<_>>(),
+        );
         let lead_peering = Arc::new(
-            Peering::new_with_mode(
+            Peering::new_with_recovery(
                 id.clone(),
                 lead_store.clone(),
                 &lead_kept,
                 epoch,
-                vec!["lead".to_owned()],
+                lead_members,
                 true,
-                ["worker-b".to_owned()].into_iter().collect::<BTreeSet<_>>(),
+                lead_recovery,
                 clock,
                 make_services(
                     &lead_home,
@@ -1862,5 +1878,243 @@ fn ask_lead_ledger_and_redirect_handle_group_re_reporting_without_marking_lead_u
 
         worker.owner.stop().await;
         lead_node.owner.stop().await;
+    });
+}
+
+/// Regression for disp-B7: `group.member.re_report` (`writeback_only: true` and
+/// `false`) is rejected with `lead_unconfirmed` on a self-fenced Kubernetes
+/// Lead Daemon and on an unconfirmed non-promoted VM Lead Daemon, and
+/// `writeback_only: true` is also rejected on an unconfirmed promoted Lead
+/// Daemon.
+///
+/// Covers: `story:3-113`, `error:lead_unconfirmed`
+#[test]
+fn member_re_report_rejected_on_self_fenced_k8s_and_unconfirmed_non_promoted_lead() {
+    use std::collections::BTreeSet;
+
+    use goodfetch_protocol::group::{
+        GROUP_MEMBER_RE_REPORT, PeerMemberReReportParams, PeerMemberReReportResult,
+    };
+
+    use super::super::wire::ask_peer;
+
+    real_time_runtime().block_on(async {
+        let clock = clock_at(now());
+        let mut lead = start_lead_node(clock).await;
+        let worker_a = start_worker_node(&mut lead, "worker-a", clock).await;
+
+        let re_report =
+            |member: &str, epoch: LeadEpoch, writeback_only: bool| PeerMemberReReportParams {
+                protocol_version: PEER_PROTOCOL_VERSION,
+                product: Product::Collie,
+                product_version: identity().product_version,
+                lead_epoch: epoch,
+                member: member.to_owned(),
+                slices: Vec::new(),
+                charges: Vec::new(),
+                journaled_usage: Vec::new(),
+                audit_entries: Vec::new(),
+                control_state_snapshots: Vec::new(),
+                run_index_rows: Vec::new(),
+                writebacks: Vec::new(),
+                writeback_only,
+            };
+
+        let make_lead_peer = |member_name: &'static str,
+                              authority: &mut GroupAuthority,
+                              epoch: LeadEpoch,
+                              members: Vec<String>,
+                              promoted: bool,
+                              expected: BTreeSet<String>| {
+            let env = TestEnv::new();
+            let id = identity();
+            let home = Home::new(env.home().to_path_buf());
+            let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+            let work = CountedWork::default();
+            let settings = Settings::new(
+                SettingsFiles::of(&home, &id.product_version),
+                Product::Collie,
+                owner.part("settings"),
+            );
+            let ledger = Ledger::at(home.usage_ledger(), None).counting(work.clone());
+            let cache = ResponseCache::of(
+                home.per_major(&id.product_version).join("response-cache"),
+                None,
+                Arc::clone(&owner),
+                work.clone(),
+            );
+            let events = Events::start(
+                EventsOptions::default(),
+                EngineInstance::new(member_name),
+                &owner,
+                work.clone(),
+            );
+            let store = UserStore::open(
+                home.per_major(&id.product_version).join(STORE.file()),
+                &STORE,
+                None,
+                Arc::clone(&owner),
+            );
+            let key = GroupMemberKey::generate().unwrap();
+            let cert = authority
+                .sign(&name(member_name), &key.public_key(), now())
+                .unwrap();
+            let auth_kept = authority.kept();
+            let auth_cert = authority.certificate().clone();
+            let revocations = lead.kept.revocations.clone();
+            async move {
+                let listener = listen_peer("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_address().unwrap().to_string();
+                let kept = KeptIdentity {
+                    name: member_name.to_owned(),
+                    key: key.kept(),
+                    certificate: cert.certificate,
+                    authority: auth_cert,
+                    revocations,
+                    peer_address: addr.clone(),
+                    lead_address: addr.clone(),
+                    lead_name: member_name.to_owned(),
+                    certificate_expires_at: now() + CERTIFICATE_LIFETIME,
+                    renew_at: now() + CERTIFICATE_LIFETIME,
+                };
+                let _ = store::form(&store, auth_kept, kept.clone(), now())
+                    .await
+                    .unwrap();
+                let recovery = super::super::initial_promotion_recovery(
+                    &kept, epoch, &members, promoted, expected,
+                );
+                let peering = Arc::new(
+                    Peering::new_with_recovery(
+                        id,
+                        store,
+                        &kept,
+                        epoch,
+                        members,
+                        promoted,
+                        recovery,
+                        clock,
+                        make_services(
+                            &home,
+                            &owner,
+                            &settings,
+                            &ledger,
+                            &cache,
+                            &events,
+                            &Metrics::none(),
+                        ),
+                    )
+                    .unwrap(),
+                );
+                owner.spawn(Arc::clone(&peering).serve(listener, owner.part("peer link")));
+                (env, owner, peering, addr)
+            }
+        };
+
+        let authority = lead.authority.as_mut().unwrap();
+
+        // 1. Unconfirmed non-promoted VM Lead Daemon refuses both writeback_only
+        //    and full re-reports with `lead_unconfirmed`.
+        let (_env_vm, owner_vm, peering_vm, addr_vm) = make_lead_peer(
+            "worker-vm",
+            authority,
+            LeadEpoch::new(1),
+            vec![
+                "worker-vm".to_owned(),
+                "worker-a".to_owned(),
+                "worker-b".to_owned(),
+            ],
+            false,
+            BTreeSet::new(),
+        )
+        .await;
+        assert!(peering_vm.is_unconfirmed());
+        for writeback_only in [false, true] {
+            let err = ask_peer::<PeerMemberReReportResult>(
+                &worker_a.kept,
+                "worker-vm",
+                &addr_vm,
+                clock,
+                Duration::from_secs(5),
+                GROUP_MEMBER_RE_REPORT,
+                &re_report("worker-a", LeadEpoch::new(1), writeback_only),
+            )
+            .await
+            .expect_err("unconfirmed non-promoted VM lead must refuse re_report");
+            assert_eq!(err.code(), "lead_unconfirmed");
+        }
+
+        // 2. Self-fenced Kubernetes Lead Daemon (even if promoted and awaiting
+        //    recovery) refuses both writeback_only and full re-reports with
+        //    `lead_unconfirmed`.
+        let (_env_k8s, owner_k8s, peering_k8s, addr_k8s) = make_lead_peer(
+            "worker-k8s",
+            authority,
+            LeadEpoch::new(2),
+            vec![
+                "lead".to_owned(),
+                "worker-k8s".to_owned(),
+                "worker-a".to_owned(),
+            ],
+            true,
+            ["worker-a".to_owned()].into_iter().collect(),
+        )
+        .await;
+        assert!(
+            peering_k8s
+                .leadership
+                .lock()
+                .confirm_from_kubernetes()
+                .is_ok()
+        );
+        *peering_k8s.k8s_lease_deadline.lock() = Some(clock.now());
+        for writeback_only in [false, true] {
+            let err = ask_peer::<PeerMemberReReportResult>(
+                &worker_a.kept,
+                "worker-k8s",
+                &addr_k8s,
+                clock,
+                Duration::from_secs(5),
+                GROUP_MEMBER_RE_REPORT,
+                &re_report("worker-a", LeadEpoch::new(2), writeback_only),
+            )
+            .await
+            .expect_err("self-fenced Kubernetes lead must refuse re_report");
+            assert_eq!(err.code(), "lead_unconfirmed");
+        }
+
+        // 3. Unconfirmed promoted VM Lead Daemon refuses `writeback_only: true`
+        //    with `lead_unconfirmed`.
+        let (_env_prom, owner_prom, peering_prom, addr_prom) = make_lead_peer(
+            "worker-prom",
+            authority,
+            LeadEpoch::new(2),
+            vec![
+                "lead".to_owned(),
+                "worker-prom".to_owned(),
+                "worker-a".to_owned(),
+            ],
+            true,
+            ["worker-a".to_owned()].into_iter().collect(),
+        )
+        .await;
+        assert!(peering_prom.is_unconfirmed());
+        let wb_err = ask_peer::<PeerMemberReReportResult>(
+            &worker_a.kept,
+            "worker-prom",
+            &addr_prom,
+            clock,
+            Duration::from_secs(5),
+            GROUP_MEMBER_RE_REPORT,
+            &re_report("worker-a", LeadEpoch::new(2), true),
+        )
+        .await
+        .expect_err("unconfirmed promoted lead must refuse writeback_only re_report");
+        assert_eq!(wb_err.code(), "lead_unconfirmed");
+
+        owner_prom.stop().await;
+        owner_k8s.stop().await;
+        owner_vm.stop().await;
+        worker_a.owner.stop().await;
+        lead.owner.stop().await;
     });
 }

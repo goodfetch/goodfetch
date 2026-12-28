@@ -33,16 +33,8 @@ impl super::Peering {
         clock: crate::clock::Clock,
         services: super::PeerServices,
     ) -> Result<Self, crate::group::PeerTlsError> {
-        Self::new_with_mode(
-            identity,
-            store,
-            kept,
-            lead_epoch,
-            members,
-            false,
-            std::collections::BTreeSet::new(),
-            clock,
-            services,
+        Self::new_with_recovery(
+            identity, store, kept, lead_epoch, members, false, None, clock, services,
         )
     }
 }

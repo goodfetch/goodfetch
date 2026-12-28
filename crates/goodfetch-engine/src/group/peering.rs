@@ -201,6 +201,12 @@ pub(super) struct Peering {
     /// Re-reporting gate blocking Slice grants after promotion until Group
     /// members have re-reported their kept state (ADR 0055).
     re_reporting: backup::ReReportingGate,
+    /// Durable post-promotion recovery progress persisted in `group-store.sqlite`
+    /// while any promotion recovery gate remains pending.
+    promotion_recovery: Mutex<Option<store::PromotionRecovery>>,
+    /// Coalesces background `re_report_to_lead` retry loops on a Group member
+    /// so at most one retry task runs at a time.
+    re_report_retry_running: Arc<crate::sync::AtomicBool>,
     /// Replicated read-mostly control-state snapshots and versions (ADR 0055).
     control_state: AsyncMutex<ReplicatedState>,
     /// Quorum protection and post-promotion recovery state for replicated
@@ -399,6 +405,35 @@ pub(super) async fn start(
     .await
 }
 
+pub(super) fn initial_promotion_recovery(
+    kept: &KeptIdentity,
+    lead_epoch: LeadEpoch,
+    members: &[String],
+    promoted: bool,
+    expected_re_report: BTreeSet<String>,
+) -> Option<store::PromotionRecovery> {
+    if !promoted || !kept.is_lead() {
+        return None;
+    }
+    let mut previous_members: BTreeSet<String> = members.iter().cloned().collect();
+    previous_members.insert(kept.name.clone());
+    if previous_members.len() <= 1 && expected_re_report.is_empty() {
+        return None;
+    }
+    let mut self_set = BTreeSet::new();
+    self_set.insert(kept.name.clone());
+    Some(store::PromotionRecovery {
+        lead_epoch,
+        backup_epoch: LeadEpoch::new(lead_epoch.get().saturating_sub(1)),
+        backup_id: String::new(),
+        previous_members,
+        recovered_from: self_set.clone(),
+        previous_recorded: self_set,
+        expected_re_report,
+        reported_re_report: BTreeSet::new(),
+    })
+}
+
 /// Starts the peer listener with explicit promotion mode and expected
 /// re-reporting members (ADR 0055).
 #[expect(
@@ -416,14 +451,40 @@ pub(super) async fn start_with_mode(
     promoted: bool,
     expected_re_report: BTreeSet<String>,
 ) -> Result<(), PeerTlsError> {
-    let peering = Arc::new(Peering::new_with_mode(
+    let recovery =
+        initial_promotion_recovery(kept, lead_epoch, &members, promoted, expected_re_report);
+    start_with_recovery(
+        engine, identity, store, listener, kept, lead_epoch, members, promoted, recovery,
+    )
+    .await
+}
+
+/// Starts the peer listener with optional durable post-promotion recovery state
+/// (`promoted_fresh = true` on `group.promote` emits `promote`; `false` on
+/// `peering::resume` restores state without duplicating the `promote` trace).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "peer listener startup takes identity, store, listener, epoch, member roster, and promotion recovery state"
+)]
+pub(super) async fn start_with_recovery(
+    engine: &EngineContext,
+    identity: Identity,
+    store: UserStore,
+    listener: PeerListener,
+    kept: &KeptIdentity,
+    lead_epoch: LeadEpoch,
+    members: Vec<String>,
+    promoted_fresh: bool,
+    recovery: Option<store::PromotionRecovery>,
+) -> Result<(), PeerTlsError> {
+    let peering = Arc::new(Peering::new_with_recovery(
         identity,
         store,
         kept,
         lead_epoch,
         members,
-        promoted,
-        expected_re_report,
+        promoted_fresh,
+        recovery,
         engine.clock(),
         peer_services_from_engine(engine),
     )?);
@@ -496,24 +557,34 @@ pub(super) async fn start_with_mode(
         ));
     }
     if kept.is_lead() {
-        role_tasks.spawn(control_state::replicate_control_state(
-            Arc::clone(&peering),
-            role_tasks.part("control state replication"),
-        ));
-        role_tasks.spawn(erasure::retry_pending_erasures(
-            Arc::clone(&peering),
-            role_tasks.part("group erasure retries"),
-        ));
-        role_tasks.spawn(backup::backup_periodically(
-            Arc::clone(&peering),
-            role_tasks.part("group backups"),
-        ));
+        spawn_lead_role_tasks(&peering, &role_tasks);
     } else {
         spawn_member_role_tasks(&peering, &role_tasks, erasure_sync_hold);
     }
     *peering.role_tasks.lock() = Some(role_tasks);
     engine.hold_peer_link(group, peering);
     Ok(())
+}
+
+fn spawn_lead_role_tasks(peering: &Arc<Peering>, role_tasks: &TaskOwner) {
+    if peering.has_pending_promotion_recovery() {
+        role_tasks.spawn(backup::notify_promotion_until_reconciled(
+            Arc::clone(peering),
+            role_tasks.part("promotion notify"),
+        ));
+    }
+    role_tasks.spawn(control_state::replicate_control_state(
+        Arc::clone(peering),
+        role_tasks.part("control state replication"),
+    ));
+    role_tasks.spawn(erasure::retry_pending_erasures(
+        Arc::clone(peering),
+        role_tasks.part("group erasure retries"),
+    ));
+    role_tasks.spawn(backup::backup_periodically(
+        Arc::clone(peering),
+        role_tasks.part("group backups"),
+    ));
 }
 
 fn spawn_member_role_tasks(
@@ -600,16 +671,29 @@ pub(crate) async fn resume(engine: EngineContext, identity: Identity) {
             return;
         }
     };
-    let members = if kept.is_lead() {
-        match store::members(&store).await {
+    let (members, recovery) = if kept.is_lead() {
+        let members = match store::members(&store).await {
             Ok(members) => members.into_iter().map(|member| member.name).collect(),
             Err(error) => {
                 tracing::warn!(%error, "the group store's members cannot be read; the peer listener stays closed");
                 return;
             }
-        }
+        };
+        let recovery = match store::load_promotion_recovery(&store).await {
+            Ok(Some(rec)) if rec.lead_epoch == lead_epoch => Some(rec),
+            Ok(Some(_)) => {
+                let _ = store::clear_promotion_recovery(&store).await;
+                None
+            }
+            Ok(None) => None,
+            Err(error) => {
+                tracing::warn!(%error, "the group store's promotion recovery state cannot be read; the peer listener stays closed");
+                return;
+            }
+        };
+        (members, recovery)
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
     let listener = match listen_peer(&kept.peer_address).await {
         Ok(listener) => listener,
@@ -618,8 +702,8 @@ pub(crate) async fn resume(engine: EngineContext, identity: Identity) {
             return;
         }
     };
-    if let Err(error) = start(
-        &engine, identity, store, listener, &kept, lead_epoch, members,
+    if let Err(error) = start_with_recovery(
+        &engine, identity, store, listener, &kept, lead_epoch, members, false, recovery,
     )
     .await
     {
@@ -1022,58 +1106,98 @@ impl Peering {
         store_name: &str,
         content: Option<String>,
     ) -> Result<Option<goodfetch_protocol::group::ControlStateSnapshot>, CallError> {
+        let _ = self.require_protected_action_allowed()?;
         let mut state = self.control_state.lock().await;
-        let snapshot = state.publish(store_name, content).map_err(|error| {
-            CallError::protocol(ProtocolFailure::InvalidParams, error.to_string())
-        })?;
-        if let Some(ref published) = snapshot {
-            store::save_replicated_store(&self.store, published.clone())
-                .await
-                .map_err(|error| store_failed(&error))?;
-            self.control_protection
-                .lock()
-                .record_local_durable(&published.store, published.version);
-            self.control_wake.notify_one();
-            self.control_protection_notify.notify_waiters();
-        }
-        Ok(snapshot)
+        let lead_epoch = self.require_protected_action_allowed()?;
+        let Some(published) = state
+            .next_snapshot_at_epoch(store_name, lead_epoch, content)
+            .map_err(|error| {
+                CallError::protocol(ProtocolFailure::InvalidParams, error.to_string())
+            })?
+        else {
+            return Ok(None);
+        };
+        store::save_replicated_store_at_epoch(&self.store, lead_epoch, published.clone())
+            .await
+            .map_err(|error| store_failed(&error))?;
+        let _ = state
+            .commit_snapshot_at_epoch(lead_epoch, published.clone())
+            .map_err(|error| {
+                CallError::protocol(ProtocolFailure::InvalidParams, error.to_string())
+            })?;
+        self.control_protection
+            .lock()
+            .record_local_durable(&published.store, published.version);
+        self.control_wake.notify_one();
+        self.control_protection_notify.notify_waiters();
+        Ok(Some(published))
     }
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "Peering construction binds identity, store, epoch, member roster, promotion state, and services"
+        reason = "Peering construction binds identity, store, epoch, member roster, durable recovery state, and services"
     )]
-    pub(super) fn new_with_mode(
+    pub(super) fn new_with_recovery(
         identity: Identity,
         store: UserStore,
         kept: &KeptIdentity,
         lead_epoch: LeadEpoch,
         members: Vec<String>,
-        promoted: bool,
-        expected_re_report: BTreeSet<String>,
+        promoted_fresh: bool,
+        recovery: Option<store::PromotionRecovery>,
         clock: Clock,
         services: PeerServices,
     ) -> Result<Self, PeerTlsError> {
-        let (leadership, control_protection) = if kept.is_lead() {
-            if promoted {
+        let state_owner = services.owner.as_ref().map(|owner| owner.state_owner());
+        let (leadership, control_protection, re_reporting, kept_recovery) = if kept.is_lead() {
+            if promoted_fresh {
+                let expected = recovery
+                    .as_ref()
+                    .map(|rec| rec.expected_re_report.clone())
+                    .unwrap_or_default();
                 (
                     Leadership::promoted(&kept.name, lead_epoch, members.clone()),
                     ControlProtection::promoted(&kept.name, members),
+                    backup::ReReportingGate::expecting(expected, state_owner.clone()),
+                    recovery,
                 )
+            } else if let Some(rec) = recovery {
+                let leadership = Leadership::resuming_promoted(
+                    &kept.name,
+                    lead_epoch,
+                    members.clone(),
+                    rec.previous_members.clone(),
+                    rec.previous_recorded.clone(),
+                );
+                let protection = ControlProtection::resuming_promoted(
+                    &kept.name,
+                    members,
+                    rec.previous_members.clone(),
+                    rec.recovered_from.clone(),
+                );
+                let gate = backup::ReReportingGate::restored(
+                    rec.expected_re_report.clone(),
+                    rec.reported_re_report.clone(),
+                    state_owner.clone(),
+                );
+                (leadership, protection, gate, Some(rec))
             } else {
                 (
                     Leadership::starting(&kept.name, lead_epoch, members.clone()),
                     ControlProtection::starting(&kept.name, members),
+                    backup::ReReportingGate::expecting(BTreeSet::new(), state_owner.clone()),
+                    None,
                 )
             }
         } else {
             (
                 Leadership::not_lead(&kept.name),
                 ControlProtection::not_lead(&kept.name),
+                backup::ReReportingGate::expecting(BTreeSet::new(), state_owner.clone()),
+                None,
             )
         };
         let control_state = ReplicatedState::new(Arc::clone(&services.control_stores));
-        let state_owner = services.owner.as_ref().map(|owner| owner.state_owner());
         Ok(Self {
             identity,
             name: kept.name.clone(),
@@ -1083,10 +1207,9 @@ impl Peering {
             epochs: AsyncMutex::new(LeadEpochs::for_member(kept.name.clone(), lead_epoch)),
             leadership: Mutex::new(leadership),
             k8s_lease_deadline: owned_mutex(None, state_owner.as_ref()),
-            re_reporting: backup::ReReportingGate::expecting(
-                expected_re_report,
-                state_owner.clone(),
-            ),
+            re_reporting,
+            promotion_recovery: owned_mutex(kept_recovery, state_owner.as_ref()),
+            re_report_retry_running: Arc::new(crate::sync::AtomicBool::new(false)),
             control_state: AsyncMutex::new(control_state),
             control_protection: owned_mutex(control_protection, state_owner.as_ref()),
             control_protection_notify: Arc::new(tokio::sync::Notify::new()),
@@ -1201,7 +1324,31 @@ impl Peering {
     pub(super) fn demote_leadership(&self) {
         self.leadership.lock().demote();
         self.control_protection.lock().demote();
+        *self.promotion_recovery.lock() = None;
         self.control_protection_notify.notify_waiters();
+    }
+
+    /// Whether this promoted Lead Daemon still has pending post-promotion
+    /// control-state recovery, previous-membership epoch recording, or Slice
+    /// re-reporting.
+    pub(super) fn has_pending_promotion_recovery(&self) -> bool {
+        !self.control_protection.lock().is_reconciled()
+            || self.re_reporting.has_pending()
+            || self.needs_previous_majority()
+    }
+
+    /// Checks whether this Lead Daemon may accept an incoming
+    /// `group.member.re_report` RPC (ADR 0055).
+    pub(super) fn require_re_report_allowed(
+        &self,
+        writeback_only: bool,
+    ) -> Result<LeadEpoch, CallError> {
+        self.enforce_kubernetes_lease();
+        let awaiting_recovery = self.has_pending_promotion_recovery();
+        self.leadership
+            .lock()
+            .can_accept_re_report(writeback_only, awaiting_recovery)
+            .map_err(lead_refusal)
     }
 
     /// Requires that this Daemon is a confirmed Lead Daemon before acting.

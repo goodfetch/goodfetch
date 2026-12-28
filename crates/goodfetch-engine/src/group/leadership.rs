@@ -89,6 +89,7 @@ enum State {
         confirmed_by: BTreeSet<String>,
         previous_members: BTreeSet<String>,
         previous_recorded: BTreeSet<String>,
+        self_fenced: bool,
     },
     Confirmed {
         epoch: LeadEpoch,
@@ -166,6 +167,7 @@ impl Leadership {
                 confirmed_by,
                 previous_members: BTreeSet::new(),
                 previous_recorded: BTreeSet::new(),
+                self_fenced: false,
             }
         };
         Self { self_name, state }
@@ -216,9 +218,66 @@ impl Leadership {
                 confirmed_by: recorded.clone(),
                 previous_members: members,
                 previous_recorded: recorded,
+                self_fenced: false,
             }
         };
         Self { self_name, state }
+    }
+
+    /// Restores a promoted Lead Daemon after restart (`peering::resume`)
+    /// without emitting a duplicate `promote` trace event (ADR 0055).
+    pub(in crate::group) fn resuming_promoted(
+        self_name: impl Into<String>,
+        epoch: LeadEpoch,
+        members: impl IntoIterator<Item = String>,
+        previous_members: impl IntoIterator<Item = String>,
+        previous_recorded: impl IntoIterator<Item = String>,
+    ) -> Self {
+        let self_name = self_name.into();
+        let mut current: BTreeSet<String> = members.into_iter().collect();
+        current.insert(self_name.clone());
+        let mut previous: BTreeSet<String> = previous_members.into_iter().collect();
+        previous.insert(self_name.clone());
+        let mut recorded: BTreeSet<String> = previous_recorded
+            .into_iter()
+            .filter(|member| previous.contains(member))
+            .collect();
+        recorded.insert(self_name.clone());
+        let mut confirmed_by = BTreeSet::new();
+        confirmed_by.insert(self_name.clone());
+        let state = if is_majority(confirmed_by.len(), current.len()) {
+            State::Confirmed {
+                epoch,
+                by_operator: false,
+                members: current,
+                previous_members: previous,
+                previous_recorded: recorded,
+            }
+        } else {
+            State::Unconfirmed {
+                epoch,
+                members: current,
+                confirmed_by,
+                previous_members: previous,
+                previous_recorded: recorded,
+                self_fenced: false,
+            }
+        };
+        Self { self_name, state }
+    }
+
+    /// Members of `previous_members` known to have durably recorded this
+    /// promoted Lead Daemon's lead epoch.
+    pub(in crate::group) fn previous_recorded(&self) -> BTreeSet<String> {
+        match &self.state {
+            State::Unconfirmed {
+                previous_recorded, ..
+            }
+            | State::Confirmed {
+                previous_recorded, ..
+            } => previous_recorded.clone(),
+            State::NotLead | State::Fenced { .. } => BTreeSet::new(),
+        }
     }
 
     /// Demotes this Lead Daemon into an ordinary Group member (`group demote`),
@@ -323,6 +382,7 @@ impl Leadership {
                 confirmed_by,
                 previous_members,
                 previous_recorded,
+                ..
             } => {
                 let current = *epoch;
                 if peer_epoch > current {
@@ -586,10 +646,64 @@ impl Leadership {
                     confirmed_by: BTreeSet::new(),
                     previous_members,
                     previous_recorded,
+                    self_fenced: true,
                 };
                 true
             }
+            State::Unconfirmed {
+                confirmed_by,
+                self_fenced,
+                ..
+            } if !*self_fenced => {
+                *self_fenced = true;
+                confirmed_by.clear();
+                true
+            }
             State::NotLead | State::Unconfirmed { .. } | State::Fenced { .. } => false,
+        }
+    }
+
+    /// Checks whether this Lead Daemon may accept an incoming
+    /// `group.member.re_report` RPC (ADR 0055):
+    /// - `writeback_only` requires confirmed leadership (`can_act()`).
+    /// - Full re-reports allow a confirmed Lead Daemon, or an unconfirmed
+    ///   non-self-fenced promoted Lead Daemon awaiting post-promotion recovery
+    ///   or previous-membership confirmation.
+    /// - Self-fenced Kubernetes Lead Daemons and unconfirmed non-promoted Lead
+    ///   Daemons are rejected with [`LeadRefusal::Unconfirmed`].
+    pub(in crate::group) fn can_accept_re_report(
+        &self,
+        writeback_only: bool,
+        awaiting_recovery: bool,
+    ) -> Result<LeadEpoch, LeadRefusal> {
+        if writeback_only {
+            return self.can_act();
+        }
+        match &self.state {
+            State::NotLead => Err(LeadRefusal::NotLead),
+            State::Fenced { epoch, higher } => Err(LeadRefusal::Fenced(LeadEpochStaleDetails {
+                lead_epoch: *epoch,
+                highest_lead_epoch: *higher,
+            })),
+            State::Confirmed { epoch, .. } => Ok(*epoch),
+            State::Unconfirmed {
+                epoch,
+                members,
+                confirmed_by,
+                previous_members,
+                self_fenced,
+                ..
+            } => {
+                if !*self_fenced && (awaiting_recovery || !previous_members.is_empty()) {
+                    Ok(*epoch)
+                } else {
+                    Err(LeadRefusal::Unconfirmed {
+                        lead_epoch: *epoch,
+                        confirmed_by: confirmed_by.len(),
+                        total_members: members.len(),
+                    })
+                }
+            }
         }
     }
 

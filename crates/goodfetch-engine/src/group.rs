@@ -68,21 +68,47 @@ pub use peering::{
 };
 pub use protection::{ControlProtection, ProtectionRefusal, RecoveryState};
 
+/// Verifies that `engine` is genuinely standalone when no peer listener is
+/// running: refuses with `not_lead_daemon` if `engine` is marked in a group or
+/// `group-store.sqlite` records group membership, and fails closed if the group
+/// store cannot be read.
+async fn ensure_standalone_or_not_lead(
+    engine: &crate::engine_context::EngineContext,
+) -> Result<(), CallError> {
+    if engine.in_group() {
+        return Err(errors::not_lead());
+    }
+    if let Some(store) = engine.user_store(&store::STORE)
+        && store::is_in_a_group(store)
+            .await
+            .map_err(|error| errors::store_failed(&error))?
+    {
+        return Err(errors::not_lead());
+    }
+    Ok(())
+}
+
 /// Checks whether a protected control-state action (ADR 0055,
 /// `## Confirmation across promotion`) may proceed on `engine` right now:
 /// allows standalone Daemons outside a group, requires a confirmed and
 /// reconciled Lead Daemon when in a group, and refuses non-lead cached
 /// authority or unreconciled promoted Lead Daemons.
 ///
+/// # Cancel safety
+///
+/// Cancel-safe: reads only in-memory peering state or `group-store.sqlite`
+/// without mutating state.
+///
 /// # Errors
 ///
-/// `not_lead_daemon`, `lead_unconfirmed`, `lead_epoch_stale`, or
-/// `group_re_reporting`.
-pub fn require_protected_action_allowed(
+/// `not_lead_daemon`, `lead_unconfirmed`, `lead_epoch_stale`,
+/// `group_re_reporting`, or a group-store error if group membership cannot be
+/// verified.
+pub async fn require_protected_action_allowed(
     engine: &crate::engine_context::EngineContext,
 ) -> Result<(), CallError> {
     let Some(peering) = peering::running(engine) else {
-        return Ok(());
+        return ensure_standalone_or_not_lead(engine).await;
     };
     peering.require_protected_action_allowed().map(|_| ())
 }
@@ -95,11 +121,18 @@ pub fn require_protected_action_allowed(
 /// Returns `Ok(None)` when `engine` is standalone (not in a Daemon group) or
 /// when `content` is `None` for a store that has never been published.
 ///
+/// # Cancel safety
+///
+/// Not cancel-safe: dropping the future stops waiting for majority
+/// confirmation, while any locally persisted snapshot remains durable and
+/// continues replicating in the background.
+///
 /// # Errors
 ///
 /// `not_lead_daemon`, `lead_unconfirmed`, `lead_epoch_stale`,
 /// `group_re_reporting`, `group_member_unreachable` (when protection is
-/// unavailable before `deadline`), or `call_cancelled`.
+/// unavailable before `deadline`), `call_cancelled`, or a group-store error if
+/// group membership cannot be verified.
 pub async fn publish_protected_control_store(
     engine: &crate::engine_context::EngineContext,
     store_name: &str,
@@ -108,11 +141,7 @@ pub async fn publish_protected_control_store(
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<Option<goodfetch_protocol::group::ControlStateSnapshot>, CallError> {
     let Some(peering) = peering::running(engine) else {
-        if let Some(store) = engine.user_store(&store::STORE)
-            && store::is_in_a_group(store).await.unwrap_or(false)
-        {
-            return Err(errors::not_lead());
-        }
+        ensure_standalone_or_not_lead(engine).await?;
         return Ok(None);
     };
     peering

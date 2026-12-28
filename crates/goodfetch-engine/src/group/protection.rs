@@ -178,6 +178,79 @@ impl ControlProtection {
         }
     }
 
+    /// Restores a promoted Lead Daemon's control-protection state after
+    /// restart (`peering::resume`) from persisted `promotion_recovery` state
+    /// (ADR 0055).
+    #[must_use]
+    pub(in crate::group) fn resuming_promoted(
+        self_name: impl Into<String>,
+        members: impl IntoIterator<Item = String>,
+        previous_members: impl IntoIterator<Item = String>,
+        recovered_from: impl IntoIterator<Item = String>,
+    ) -> Self {
+        let self_name = self_name.into();
+        let mut current: BTreeSet<String> = members.into_iter().collect();
+        current.insert(self_name.clone());
+        let mut previous: BTreeSet<String> = previous_members.into_iter().collect();
+        previous.insert(self_name.clone());
+        let mut recovered: BTreeSet<String> = recovered_from
+            .into_iter()
+            .filter(|member| previous.contains(member))
+            .collect();
+        recovered.insert(self_name.clone());
+        let recovery = if is_majority(recovered.len(), previous.len()) {
+            RecoveryState::Ready
+        } else {
+            RecoveryState::Pending {
+                previous_members: previous,
+                recovered_from: recovered,
+            }
+        };
+        Self {
+            self_name,
+            is_lead: true,
+            members: current,
+            recovery,
+            durable: BTreeMap::new(),
+        }
+    }
+
+    /// Returns `Some((previous_members, recovered_from))` while post-promotion
+    /// control-state recovery is still pending, or `None` once ready.
+    #[must_use]
+    pub(in crate::group) fn recovery_progress(
+        &self,
+    ) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
+        match &self.recovery {
+            RecoveryState::Ready => None,
+            RecoveryState::Pending {
+                previous_members,
+                recovered_from,
+            } => Some((previous_members.clone(), recovered_from.clone())),
+        }
+    }
+
+    /// Whether recording `member` as recovered will transition recovery from
+    /// [`RecoveryState::Pending`] to [`RecoveryState::Ready`].
+    #[must_use]
+    pub(in crate::group) fn would_complete_recovery(&self, member: &str) -> bool {
+        match &self.recovery {
+            RecoveryState::Ready => false,
+            RecoveryState::Pending {
+                previous_members,
+                recovered_from,
+            } => {
+                let next_count =
+                    if previous_members.contains(member) && !recovered_from.contains(member) {
+                        recovered_from.len() + 1
+                    } else {
+                        recovered_from.len()
+                    };
+                is_majority(next_count, previous_members.len())
+            }
+        }
+    }
+
     /// Transitions this state machine to a non-lead Group member, clearing
     /// write-protection quorums and recovery tracking.
     pub fn demote(&mut self) {

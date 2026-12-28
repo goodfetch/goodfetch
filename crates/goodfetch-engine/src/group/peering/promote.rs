@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use data_encoding::BASE64;
+use data_encoding::{BASE64, HEXLOWER};
 use goodfetch_protocol::audit::{Actor, GROUP_LEAD_PROMOTED};
 use goodfetch_protocol::group::{
     GROUP_LEAD_INFO, GROUP_PROMOTION_NOTIFY, GroupBackupDocument, GroupDemoteParams, GroupDemoted,
@@ -15,7 +15,7 @@ use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivatePkcs8KeyDer};
 use serde_json::json;
 
-use super::{Peering, start_with_mode};
+use super::{Peering, start_with_recovery};
 use crate::audit::Origin;
 use crate::call_error::CallError;
 use crate::clock::Clock;
@@ -75,7 +75,7 @@ pub(in crate::group) async fn promote_from_backup(
         blocking.clone(),
     )
     .await?;
-    validate_backup_for_member(&backup, &identity, &kept)?;
+    validate_backup_for_member(&backup, &identity, &kept, current_epoch)?;
     let opening_timeout = engine.waits().await.peer_opening_timeout;
     verify_former_lead_before_promotion(
         k8s_cfg,
@@ -89,8 +89,8 @@ pub(in crate::group) async fn promote_from_backup(
         blocking,
     )
     .await?;
-    let (authority, revocations_der) =
-        decode_backup_authority(engine, resolved, &backup, &kept).await?;
+    let (authority, revocations) =
+        decode_backup_authority(engine, resolved, &backup, &kept, clock).await?;
 
     let new_epoch = LeadEpoch::new(current_epoch.max(backup.lead_epoch).get() + 1);
     restore_lead_stores(engine, &backup, &kept.name, new_epoch, clock).await?;
@@ -100,7 +100,10 @@ pub(in crate::group) async fn promote_from_backup(
         store::PromotionRestore {
             authority,
             new_epoch,
-            revocations: CertificateRevocationListDer::from(revocations_der),
+            backup_epoch: backup.lead_epoch,
+            backup_id: backup.backup_id.clone(),
+            previous_lead_name: backup.lead_name.clone(),
+            revocations,
             members: backup.members.clone(),
             certificates: backup.certificates.clone(),
             replicated_stores: backup.replicated_stores.clone(),
@@ -142,14 +145,11 @@ async fn restart_as_promoted_lead(
         .await
         .map_err(|error| internal(&error))?;
     let previous_members: Vec<String> = backup.members.iter().map(|m| m.name.clone()).collect();
-    let expected_re_report: BTreeSet<String> = backup
-        .members
-        .iter()
-        .filter(|m| m.name != new_identity.name && m.name != backup.lead_name)
-        .map(|m| m.name.clone())
-        .collect();
+    let recovery = store::load_promotion_recovery(store)
+        .await
+        .map_err(|error| store_failed(&error))?;
 
-    start_with_mode(
+    start_with_recovery(
         engine,
         identity.clone(),
         store.clone(),
@@ -158,7 +158,7 @@ async fn restart_as_promoted_lead(
         new_epoch,
         previous_members,
         true,
-        expected_re_report,
+        recovery,
     )
     .await
     .map_err(|error| internal(&error))?;
@@ -250,6 +250,7 @@ fn validate_backup_for_member(
     backup: &GroupBackupDocument,
     identity: &Identity,
     kept: &KeptIdentity,
+    current_epoch: LeadEpoch,
 ) -> Result<(), CallError> {
     if GroupMemberName::new(&backup.lead_name).is_err() {
         return Err(CallError::protocol(
@@ -269,7 +270,59 @@ fn validate_backup_for_member(
             ),
         ));
     }
-    if !backup.members.iter().any(|m| m.name == kept.name) {
+    if i64::try_from(backup.authority.lists_issued).is_err() {
+        return Err(CallError::protocol(
+            ProtocolFailure::InvalidParams,
+            format!(
+                "Group backup `{}` has an out-of-range authority.lists_issued value.",
+                backup.backup_id
+            ),
+        ));
+    }
+    let next_epoch = current_epoch
+        .max(backup.lead_epoch)
+        .get()
+        .checked_add(1)
+        .and_then(|epoch| i64::try_from(epoch).ok());
+    if i64::try_from(backup.lead_epoch.get()).is_err() || next_epoch.is_none() {
+        return Err(CallError::protocol(
+            ProtocolFailure::InvalidParams,
+            format!(
+                "Group backup `{}` has an out-of-range lead_epoch.",
+                backup.backup_id
+            ),
+        ));
+    }
+
+    validate_backup_members_and_records(backup, kept)
+}
+
+fn validate_backup_members_and_records(
+    backup: &GroupBackupDocument,
+    kept: &KeptIdentity,
+) -> Result<(), CallError> {
+    let mut seen_members = BTreeSet::new();
+    for member in &backup.members {
+        if GroupMemberName::new(&member.name).is_err() {
+            return Err(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                format!(
+                    "Group backup `{}` contains an invalid member name `{}`.",
+                    backup.backup_id, member.name
+                ),
+            ));
+        }
+        if !seen_members.insert(member.name.as_str()) {
+            return Err(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                format!(
+                    "Group backup `{}` contains duplicate member `{}`.",
+                    backup.backup_id, member.name
+                ),
+            ));
+        }
+    }
+    if !seen_members.contains(kept.name.as_str()) {
         return Err(CallError::protocol(
             ProtocolFailure::InvalidParams,
             format!(
@@ -277,6 +330,49 @@ fn validate_backup_for_member(
                 kept.name, backup.backup_id
             ),
         ));
+    }
+
+    let mut seen_serials = BTreeSet::new();
+    for cert in &backup.certificates {
+        if GroupMemberName::new(&cert.name).is_err() {
+            return Err(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                format!(
+                    "Group backup `{}` contains a certificate with invalid member name `{}`.",
+                    backup.backup_id, cert.name
+                ),
+            ));
+        }
+        if cert.serial.is_empty() || HEXLOWER.decode(cert.serial.as_bytes()).is_err() {
+            return Err(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                format!(
+                    "Group backup `{}` contains a certificate with invalid hex serial `{}`.",
+                    backup.backup_id, cert.serial
+                ),
+            ));
+        }
+        if !seen_serials.insert(cert.serial.as_str()) {
+            return Err(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                format!(
+                    "Group backup `{}` contains duplicate certificate serial `{}`.",
+                    backup.backup_id, cert.serial
+                ),
+            ));
+        }
+    }
+
+    for rep in &backup.replicated_stores {
+        if rep.version == 0 || i64::try_from(rep.version).is_err() {
+            return Err(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                format!(
+                    "Group backup `{}` contains an invalid replicated_stores version {} for `{}`.",
+                    backup.backup_id, rep.version, rep.store
+                ),
+            ));
+        }
     }
     Ok(())
 }
@@ -324,7 +420,8 @@ async fn decode_backup_authority(
     resolved: &Resolved,
     backup: &GroupBackupDocument,
     kept: &KeptIdentity,
-) -> Result<(KeptAuthority, Vec<u8>), CallError> {
+    clock: Clock,
+) -> Result<(KeptAuthority, CertificateRevocationListDer<'static>), CallError> {
     let ca_cert_der = BASE64
         .decode(backup.authority.certificate.as_bytes())
         .map_err(|error| {
@@ -383,7 +480,17 @@ async fn decode_backup_authority(
             "Group backup CA private key does not match this Daemon group's certificate authority.",
         ));
     }
-    Ok((restored.kept(), revocations_der))
+    let revocations = CertificateRevocationListDer::from(revocations_der);
+    crate::group::peer_tls::verify_crl_for_authority(&restored, &revocations, clock.wall())
+        .map_err(|error| {
+            CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                format!(
+                    "Group backup revocation list is invalid for this Daemon group's certificate authority: {error}"
+                ),
+            )
+        })?;
+    Ok((restored.kept(), revocations))
 }
 
 async fn restore_lead_stores(
@@ -544,6 +651,7 @@ async fn notify_peers_of_promotion(
         {
             Ok(reply) => {
                 let _ = peering.record_peer_exchange(&member.name, reply.lead_epoch);
+                peering.persist_promotion_recovery().await;
             }
             Err(error) => {
                 tracing::debug!(

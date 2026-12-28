@@ -1693,19 +1693,23 @@ fn append_redeliver_restores_deleted_target_row_and_deduplicates_across_sqlite_a
     assert_eq!(sq_sink.write(&initial).unwrap(), Written::Delivered);
     sq_sink
         .connection()
-        .execute("DELETE FROM records WHERE _goodfetch_record_number = 1", [])
+        .prepare_cached("DELETE FROM records WHERE _goodfetch_record_number = 1")
+        .unwrap()
+        .execute([])
         .unwrap();
     assert_eq!(sq_sink.write(&redeliver).unwrap(), Written::Delivered);
     assert_eq!(sq_sink.write(&redeliver).unwrap(), Written::Delivered);
     let sq_count: i64 = sq_sink
         .connection()
-        .query_row("SELECT COUNT(*) FROM records", [], |r| r.get(0))
+        .prepare_cached("SELECT COUNT(*) FROM records")
+        .unwrap()
+        .query_row([], |r| r.get(0))
         .unwrap();
     let sq_log_count: i64 = sq_sink
         .connection()
-        .query_row("SELECT COUNT(*) FROM _goodfetch_delivery_log", [], |r| {
-            r.get(0)
-        })
+        .prepare_cached("SELECT COUNT(*) FROM _goodfetch_delivery_log")
+        .unwrap()
+        .query_row([], |r| r.get(0))
         .unwrap();
     assert_eq!(
         sq_count, 2,

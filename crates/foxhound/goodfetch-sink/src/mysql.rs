@@ -16,7 +16,9 @@ use mysql_async::prelude::Queryable as _;
 use mysql_async::{Opts, Pool, TxOpts, Value as MySqlValue};
 use secrecy::{ExposeSecret as _, SecretString};
 
-use crate::contract::{Batch, Failure, FailureKind, GuaranteeClass, Probe, RunCopy, Written};
+use crate::contract::{
+    Batch, Failure, FailureKind, GuaranteeClass, Probe, RunCopy, Written, block_on_current,
+};
 use crate::row_store::{
     PlannedRow, ReplaceOutcome, RowStoreConfig, RowStoreDialect, RowStoreSink, plan_admitted_rows,
 };
@@ -211,23 +213,16 @@ impl MySqlDialect {
             ) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
         )
         .await?;
+        create_mysql_table(
+            &mut conn,
+            config.target,
+            config.mode,
+            !matches!(config.mode, WriteMode::Append | WriteMode::Replace),
+        )
+        .await?;
         if config.mode == WriteMode::Replace {
-            create_mysql_table(&mut conn, config.target, config.mode, false).await?;
-            create_mysql_table(
-                &mut conn,
-                &schema::staging_table(config.target),
-                WriteMode::Replace,
-                true,
-            )
-            .await?;
-        } else {
-            create_mysql_table(
-                &mut conn,
-                config.target,
-                config.mode,
-                config.mode != WriteMode::Append,
-            )
-            .await?;
+            let staging = schema::staging_table(config.target);
+            create_mysql_table(&mut conn, &staging, WriteMode::Replace, true).await?;
         }
         self.tables_ensured = true;
         Ok(())
@@ -240,19 +235,10 @@ impl MySqlDialect {
         let table = schema::write_table(config.target, config.mode);
         let pool = self.pool()?;
         let mut conn = pool.get_conn().await?;
-        let rows: Vec<(String, String)> = conn
-            .exec(
-                "SELECT COLUMN_NAME, DATA_TYPE
-                 FROM INFORMATION_SCHEMA.COLUMNS
-                 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?
-                 ORDER BY ORDINAL_POSITION",
-                (&table,),
-            )
-            .await?;
-        let existing: Vec<(String, ColumnType)> = rows
+        let existing: Vec<(String, ColumnType)> = list_mysql_columns(&mut conn, &table)
+            .await?
             .into_iter()
             .filter(|(name, _)| !name.starts_with("_goodfetch_"))
-            .map(|(name, ty)| (name, from_mysql_type(&ty)))
             .collect();
         Ok(TableSchema::from_existing(&existing))
     }
@@ -542,11 +528,11 @@ impl RowStoreDialect for MySqlDialect {
     }
 
     fn ensure_ready(&mut self, config: &RowStoreConfig<'_>) -> Result<(), Self::Error> {
-        crate::contract::block_on_current(MySqlError::NoRuntime, self.ensure_tables(config))
+        block_on_current(MySqlError::NoRuntime, self.ensure_tables(config))
     }
 
     fn load_schema(&mut self, config: &RowStoreConfig<'_>) -> Result<TableSchema, Self::Error> {
-        crate::contract::block_on_current(MySqlError::NoRuntime, self.load_schema_async(config))
+        block_on_current(MySqlError::NoRuntime, self.load_schema_async(config))
     }
 
     fn probe_and_fence(
@@ -554,7 +540,7 @@ impl RowStoreDialect for MySqlDialect {
         config: &RowStoreConfig<'_>,
         run: &RunCopy,
     ) -> Result<Probe, Self::Error> {
-        crate::contract::block_on_current(
+        block_on_current(
             MySqlError::NoRuntime,
             self.probe_and_fence_async(config, run),
         )
@@ -567,7 +553,7 @@ impl RowStoreDialect for MySqlDialect {
         schema: &TableSchema,
         prepared: &PreparedBatch<'_>,
     ) -> Result<Written, Self::Error> {
-        crate::contract::block_on_current(
+        block_on_current(
             MySqlError::NoRuntime,
             self.apply_batch_async(config, batch, schema, prepared),
         )
@@ -578,7 +564,7 @@ impl RowStoreDialect for MySqlDialect {
         config: &RowStoreConfig<'_>,
         run: &RunCopy,
     ) -> Result<ReplaceOutcome, Self::Error> {
-        crate::contract::block_on_current(
+        block_on_current(
             MySqlError::NoRuntime,
             self.finish_replace_async(config, run),
         )
@@ -589,7 +575,7 @@ impl RowStoreDialect for MySqlDialect {
         config: &RowStoreConfig<'_>,
         run_id: &str,
     ) -> Result<Option<u64>, Self::Error> {
-        crate::contract::block_on_current(
+        block_on_current(
             MySqlError::NoRuntime,
             self.current_epoch_async(config.target, run_id),
         )
@@ -604,44 +590,46 @@ impl RowStoreDialect for MySqlDialect {
     }
 }
 
+async fn list_mysql_columns(
+    conn: &mut mysql_async::Conn,
+    table: &str,
+) -> Result<Vec<(String, ColumnType)>, MySqlError> {
+    let rows: Vec<(String, String)> = conn
+        .exec(
+            "SELECT COLUMN_NAME, DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS \
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION",
+            (table,),
+        )
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(name, ty)| (name, from_mysql_type(&ty)))
+        .collect())
+}
+
 async fn sync_mysql_target_columns(
     conn: &mut mysql_async::Conn,
     staging: &str,
     target: &str,
     target_q: &str,
 ) -> Result<String, MySqlError> {
-    let staging_cols: Vec<(String, String)> = conn
-        .exec(
-            "SELECT COLUMN_NAME, DATA_TYPE
-             FROM INFORMATION_SCHEMA.COLUMNS
-             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?
-             ORDER BY ORDINAL_POSITION",
-            (staging,),
-        )
-        .await?;
-    let target_cols: HashMap<String, ColumnType> = conn
-        .exec::<(String, String), _, _>(
-            "SELECT COLUMN_NAME, DATA_TYPE
-             FROM INFORMATION_SCHEMA.COLUMNS
-             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?",
-            (target,),
-        )
+    let staging_cols = list_mysql_columns(conn, staging).await?;
+    let target_cols: HashMap<String, ColumnType> = list_mysql_columns(conn, target)
         .await?
         .into_iter()
-        .map(|(name, ty)| (name, from_mysql_type(&ty)))
         .collect();
 
     let mut col_names = Vec::with_capacity(staging_cols.len());
-    for (name, ty) in &staging_cols {
+    for (name, stage_ty) in &staging_cols {
         if !name.starts_with("_goodfetch_") {
-            let stage_ty = from_mysql_type(ty);
             match target_cols.get(name).copied() {
                 None => {
-                    add_mysql_column_if_missing(conn, target_q, name, mysql_type(stage_ty)).await?;
+                    add_mysql_column_if_missing(conn, target_q, name, mysql_type(*stage_ty))
+                        .await?;
                 }
-                Some(existing_ty) if existing_ty != stage_ty => {
+                Some(existing_ty) if existing_ty != *stage_ty => {
                     let col_q = quote_ident(name);
-                    let sql_ty = mysql_type(stage_ty);
+                    let sql_ty = mysql_type(*stage_ty);
                     conn.query_drop(format!(
                         "ALTER TABLE {target_q} MODIFY COLUMN {col_q} {sql_ty}"
                     ))
@@ -946,16 +934,14 @@ async fn insert_mysql_row(
     }
     let col_list: Vec<String> = cols.iter().map(|c| quote_ident(c)).collect();
     let placeholders = vec!["?"; vals.len()].join(", ");
-    let mut sql = match mode {
-        WriteMode::InsertOnly | WriteMode::Append | WriteMode::History => format!(
-            "INSERT IGNORE INTO {table_q} ({}) VALUES ({placeholders})",
-            col_list.join(", ")
-        ),
-        WriteMode::Upsert | WriteMode::Replace => format!(
-            "INSERT INTO {table_q} ({}) VALUES ({placeholders})",
-            col_list.join(", ")
-        ),
+    let verb = match mode {
+        WriteMode::InsertOnly | WriteMode::Append | WriteMode::History => "INSERT IGNORE",
+        WriteMode::Upsert | WriteMode::Replace => "INSERT",
     };
+    let mut sql = format!(
+        "{verb} INTO {table_q} ({}) VALUES ({placeholders})",
+        col_list.join(", ")
+    );
     if matches!(mode, WriteMode::Upsert | WriteMode::Replace) {
         let mut updates = vec![
             "`_goodfetch_delivery_id` = VALUES(`_goodfetch_delivery_id`)".to_owned(),

@@ -517,4 +517,50 @@ async fn spawn_serve(
 }
 
 #[cfg(test)]
+mod test_helpers {
+    use std::process::Stdio;
+    use std::sync::Arc;
+
+    use goodfetch_engine::children::Children;
+    use goodfetch_engine::run_identity::RunIdentity;
+    use tokio::sync::Semaphore;
+
+    use super::{LightSession, bridge};
+    use crate::sync::Mutex;
+    use crate::transports::BridgeUpstream;
+
+    impl LightSession {
+        /// Opens a real [`LightSession`] over a loopback bridge with a
+        /// short-lived no-op child (`current_exe --help`) so unit tests can
+        /// register a live `light_browser` page through `register_light_page`
+        /// without requiring a Lightpanda binary.
+        pub(crate) async fn start_noop(run: &RunIdentity, upstream: BridgeUpstream) -> Arc<Self> {
+            let bridge = bridge::Bridge::open(run, upstream.clone())
+                .await
+                .expect("loopback bridge opens");
+            let exe = std::env::current_exe().expect("test binary path");
+            let mut command = tokio::process::Command::new(exe);
+            command
+                .arg("--help")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            let mut group = Children::new().expect("child group");
+            let mut child = group.spawn(command).expect("spawn noop child");
+            let _ = child.wait().await;
+            group.kill_all();
+            Arc::new(Self {
+                ws_url: "ws://127.0.0.1:0/".to_owned(),
+                bridge,
+                upstream,
+                page_slot: Arc::new(Semaphore::new(1)),
+                _group: group,
+                _child: Mutex::new(child),
+            })
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests;

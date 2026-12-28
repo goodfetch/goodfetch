@@ -45,7 +45,7 @@ pub(super) async fn request(
     // Its answer changes the page, which would copy it while this call
     // held it.
     drop(page);
-    answered(tiers, page_id, &files, fetched).await
+    answered(tiers, page_id, &files, fetched, None).await
 }
 
 /// What a request `params` of the served page `page` was answered, its
@@ -285,20 +285,24 @@ fn location(fetched: &Fetched) -> Option<Url> {
         .filter(|to| matches!(to.scheme(), "http" | "https"))
 }
 
-/// The response `fetched` a `page.request` of the served page `page_id`
-/// got, as the call answers it, its body kept in `files`, its Run's, for
-/// `response.body`.
+/// The response `fetched` a `page.request` or handler navigation of the
+/// served page `page_id` got, as the call answers it, its body kept in
+/// `files`, its Run's, for `response.body`. When the caller already decoded
+/// `fetched` as a document, `document_encoding` supplies its resolved WHATWG
+/// encoding hint (ADR 0119).
 pub(super) async fn answered(
     tiers: &ServedState,
     page_id: &PageId,
     files: &RunFiles,
     fetched: Fetched,
+    document_encoding: Option<&str>,
 ) -> Result<PageResponse, CallError> {
     let request_id = tiers.next_request(page_id);
     let stored = files
         .store_body(
             fetched.body,
-            goodfetch_engine::run_files::BodyEncodingHint::content_type(
+            goodfetch_engine::run_files::BodyEncodingHint::new(
+                document_encoding,
                 fetched.headers.get("content-type"),
             ),
         )

@@ -875,6 +875,22 @@ fn js_compactor_handles_non_ascii_identifiers_and_unterminated_block_comments() 
     assert_eq!(unterminated, "const x=1;");
 }
 
+/// Block `}` elides redundant newlines, arrow-function `=> { ... }` preserves
+/// ASI newlines, unary/multiplicative/quote operators drop redundant spaces,
+/// and `* *` keeps its separator so exponentiation `**` is never formed.
+#[test]
+fn js_compactor_elides_block_newlines_and_operator_spaces_safely() {
+    let block =
+        compact_snippet("if (a) { b(); }\nconst c = a !== \"x\" ? a * 2 : a % 2;\nreturn \"ok\";");
+    assert_eq!(block, "if(a){b();}const c=a!==\"x\"?a*2:a%2;return\"ok\";");
+
+    let arrow_asi = compact_snippet("const f = () => {\n  return 1;\n}\nfoo();");
+    assert_eq!(arrow_asi, "const f=()=>{return 1;}\nfoo();");
+
+    let mul_sep = compact_snippet("const p = a * * b;");
+    assert!(mul_sep.contains("* *"), "got: {mul_sep}");
+}
+
 /// `check::argument` serializes the exact wire JSON expected by `check.js`,
 /// omitting default/absent optional fields.
 #[test]

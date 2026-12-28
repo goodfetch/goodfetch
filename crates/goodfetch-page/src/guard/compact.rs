@@ -33,6 +33,13 @@ const fn is_compact_punct(byte: u8) -> bool {
             | b'|'
             | b'<'
             | b'>'
+            | b'!'
+            | b'*'
+            | b'%'
+            | b'^'
+            | b'~'
+            | b'"'
+            | b'\''
     )
 }
 
@@ -43,6 +50,9 @@ const fn needs_space(prev: u8, next: u8) -> bool {
         return true;
     }
     if matches!(prev, b'+' | b'-' | b'/') || matches!(next, b'+' | b'-' | b'/') {
+        return true;
+    }
+    if prev == b'*' && next == b'*' {
         return true;
     }
     if prev == b'=' && matches!(next, b'=' | b'>') {
@@ -133,6 +143,7 @@ enum NextParen {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NextBrace {
     Block,
+    Arrow,
     Expr,
 }
 
@@ -143,6 +154,7 @@ enum Delim {
     FuncExprParen,
     ExprParen,
     BlockBrace,
+    ArrowBrace,
     ExprBrace,
     TemplateBrace,
     Bracket,
@@ -157,6 +169,7 @@ struct JsCompactor<'a> {
     prev2: u8,
     pending_space: bool,
     pending_nl: bool,
+    after_block_brace: bool,
     slash: SlashRole,
     after_dot: bool,
     next_paren: NextParen,
@@ -174,6 +187,7 @@ impl<'a> JsCompactor<'a> {
             prev2: 0,
             pending_space: false,
             pending_nl: false,
+            after_block_brace: false,
             slash: SlashRole::Regex,
             after_dot: false,
             next_paren: NextParen::Expr,
@@ -190,6 +204,7 @@ impl<'a> JsCompactor<'a> {
         self.len += 1;
         self.prev2 = self.prev;
         self.prev = byte;
+        self.after_block_brace = false;
     }
 
     const fn push_delim(&mut self, delim: Delim) {
@@ -221,10 +236,12 @@ impl<'a> JsCompactor<'a> {
     const fn flush_sep(&mut self, next: u8) {
         if self.len > 0 {
             if self.pending_nl {
-                let no_asi_after = matches!(
-                    self.prev,
-                    b';' | b'{' | b',' | b'(' | b'[' | b':' | b'?' | b'='
-                ) || (self.prev2 == b'&' && self.prev == b'&')
+                let no_asi_after = self.after_block_brace
+                    || matches!(
+                        self.prev,
+                        b';' | b'{' | b',' | b'(' | b'[' | b':' | b'?' | b'='
+                    )
+                    || (self.prev2 == b'&' && self.prev == b'&')
                     || (self.prev2 == b'|' && self.prev == b'|')
                     || (self.prev2 == b'?' && self.prev == b'?')
                     || (self.prev2 == b'=' && self.prev == b'>');
@@ -242,6 +259,7 @@ impl<'a> JsCompactor<'a> {
         }
         self.pending_space = false;
         self.pending_nl = false;
+        self.after_block_brace = false;
     }
 
     const fn skip_block_comment(&mut self, bytes: &[u8], mut cursor: usize) -> usize {
@@ -427,6 +445,7 @@ impl<'a> JsCompactor<'a> {
             b'{' => {
                 let delim = match prev_brace {
                     NextBrace::Expr => Delim::ExprBrace,
+                    NextBrace::Arrow => Delim::ArrowBrace,
                     NextBrace::Block => Delim::BlockBrace,
                 };
                 self.push_delim(delim);
@@ -441,9 +460,14 @@ impl<'a> JsCompactor<'a> {
                     self.slash = SlashRole::Division;
                     self.next_brace = NextBrace::Block;
                 }
+                Some(Delim::ArrowBrace) => {
+                    self.slash = SlashRole::Regex;
+                    self.next_brace = NextBrace::Block;
+                }
                 _ => {
                     self.slash = SlashRole::Regex;
                     self.next_brace = NextBrace::Block;
+                    self.after_block_brace = true;
                 }
             },
             b'[' => {
@@ -536,7 +560,7 @@ impl<'a> JsCompactor<'a> {
                 self.slash = SlashRole::Regex;
                 self.after_dot = false;
                 self.next_paren = NextParen::Expr;
-                self.next_brace = NextBrace::Block;
+                self.next_brace = NextBrace::Arrow;
             } else {
                 cursor = self.write_punct(bytes, cursor);
             }

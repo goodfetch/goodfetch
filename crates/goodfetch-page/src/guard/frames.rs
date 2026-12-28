@@ -3,7 +3,8 @@
 //!
 //! Resolves an ordered chain of [`LocatorFrame`] hops into concrete
 //! [`ChildFrameTarget`] values using each enclosing frame's kept guard bundle
-//! (`frameOwner` / `frameMatchAt`), `DOM.describeNode`, and `PageWorlds`'
+//! (`CALL_FRAME_OWNER` / `CALL_FRAME_MATCH_AT` via `resolve`),
+//! `DOM.describeNode`, and `PageWorlds`'
 //! out-of-process iframe registry, then runs guard checks, waits, questions,
 //! and counts strictly inside those frames without falling back to the main
 //! frame or unrelated sibling frames.

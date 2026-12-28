@@ -29,34 +29,13 @@ pub(crate) const DISARM: &str = include_str!("disarm.js");
 /// The fill of an input whose value a person picks rather than types.
 pub(crate) const SET_VALUE: &str = include_str!("set_value.js");
 
-const FRAME_OWNER_HELPER: &str = r#"const fm=new Map();
-let ft=1;
-function frameOwner({selector:s,by,steps:st,test_id_attribute:ta,keep_matches:km}){
-  let f;
-  try{f=resolveLocator(document,s,st,void 0,by,ta);}
-  catch(e){return JSON.stringify({state:"invalid",selector:e?.goodfetchSelector??null,message:String(e?.message??e)});}
-  if(!f.length)return null;
-  if(f.length===1)return f[0];
-  const d=e=>`<${e.localName}${[...e.attributes].filter(a=>a.name!=="style").map(a=>a.value?` ${a.name}="${a.value.length>50?a.value.slice(0,49)+"…":a.value}"`:` ${a.name}`).join("")}>`;
-  const k=km?ft++:null;
-  if(k)fm.set(k,{f,t:setTimeout(()=>fm.delete(k),3e4)});
-  return JSON.stringify({state:"many",count:f.length,token:k,matches:f.map(d)});
-}
-function frameMatchAt({token:k,index:i,release:r}){
-  const e=fm.get(k);
-  if(!e)return null;
-  if(r){clearTimeout(e.t);fm.delete(k);}
-  return e.f[i]??null;
-}"#;
-
-const BUNDLE_PARTS: [&str; 7] = [
+const BUNDLE_PARTS: [&str; 6] = [
     "(() => {",
     RESOLVE_JS,
     CHECK,
     DISARM,
     SET_VALUE,
-    FRAME_OWNER_HELPER,
-    "return {check(arg){return check(arg,resolveLocator);},disarm(){return disarm();},setValue(value){return setValue(value);},settled(){},frameOwner,frameMatchAt};})()",
+    "return {check(arg){return check(arg,resolveLocator);},disarm(){return disarm();},setValue(value){return setValue(value);},settled(){},resolve:resolveLocator};})()",
 ];
 
 const GUARD_BUNDLE_LEN: usize = compact_bundle_into(&BUNDLE_PARTS, None);
@@ -88,14 +67,15 @@ pub(crate) static GUARD_BUNDLE: GuardBundle =
 /// Short invocation stub called on the kept guard bundle handle (`objectId`).
 pub(crate) const CALL_CHECK: &str = "function(arg){return this.check(arg)}";
 
-/// Short invocation stub resolving a frame owner element (`<iframe>`/`<frame>`)
-/// inside the current frame's kept guard bundle (`returnByValue: false`).
-pub(crate) const CALL_FRAME_OWNER: &str = "function(arg){return this.frameOwner(arg)}";
+/// Invocation helper resolving a frame owner element (`<iframe>`/`<frame>`)
+/// against the current frame's kept guard bundle (`this.resolve`,
+/// `returnByValue: false`), keeping multi-match tokens lazily on `this.fm`.
+pub(crate) const CALL_FRAME_OWNER: &str = r#"function({selector:s,by,steps:st,test_id_attribute:ta,keep_matches:km}){let f;try{f=this.resolve(document,s,st,void 0,by,ta);}catch(e){return JSON.stringify({state:"invalid",selector:e?.goodfetchSelector??null,message:String(e?.message??e)});}if(!f.length)return null;if(f.length===1)return f[0];const d=e=>`<${e.localName}${[...e.attributes].filter(a=>a.name!=="style").map(a=>a.value?` ${a.name}="${a.value.length>50?a.value.slice(0,49)+"…":a.value}"`:` ${a.name}`).join("")}>`;let k=null;if(km){const m=this.fm||(this.fm=new Map());k=this.ft=(this.ft||0)+1;m.set(k,{f,t:setTimeout(()=>m.delete(k),3e4)});}return JSON.stringify({state:"many",count:f.length,token:k,matches:f.map(d)});}"#;
 
-/// Short invocation stub returning one element of a tokenized multi-match
-/// `frameOwner` call (`returnByValue: false`), releasing the token on the last
-/// index.
-pub(crate) const CALL_FRAME_MATCH_AT: &str = "function(arg){return this.frameMatchAt(arg)}";
+/// Invocation helper returning one element of a tokenized multi-match
+/// `CALL_FRAME_OWNER` call (`returnByValue: false`), releasing the token on
+/// the last index.
+pub(crate) const CALL_FRAME_MATCH_AT: &str = "function({token:k,index:i,release:r}){const m=this.fm,e=m?.get(k);if(!e)return null;if(r){clearTimeout(e.t);m.delete(k);}return e.f[i]??null;}";
 
 /// The events of a click/dblclick/middle-click/right-click the interception listener checks.
 pub(crate) const CLICK_EVENTS: [&str; 8] = [

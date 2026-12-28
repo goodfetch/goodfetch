@@ -12,7 +12,7 @@ Every ADR carries a canonical `Status:` line immediately below its `# Title`:
 
 ## Numbering and the `0037` pair
 
-ADRs use a four-digit zero-padded sequence (`0001`–`0150`; the next free ADR number is `0151`).
+ADRs use a four-digit zero-padded sequence (`0001`–`0151`; the next free ADR number is `0152`).
 
 Two files intentionally share the `0037-` prefix:
 

@@ -58,6 +58,8 @@ Decided in [Third-party automation on Foxhound pages, and Collie inside other cr
 
 > Clarified on 2026-12-12 ([#4748](https://github.com/goodfetch/goodfetch/issues/4748)). Only the SDK may lend, with one attachment per Session. Require `stealth.allow_runtime: true` for a stealth Session before issuing an endpoint. Keep other loan restrictions, including Secret input and attended control. On return revoke the endpoint first, then restore shared settings and report the observed result. If restoration is uncertain, suspend Session reuse until successful restoration or closure. Only a proven Page-local failure allows the other Pages to continue.
 
+> Note ([ADR 0151](0151-attended-sessions-let-a-person-take-control-at-any-time-and-run-automation-calls-only-while-nobody-holds-it.md), spec [#1957](https://github.com/goodfetch/goodfetch/issues/1957), not read by the owner): `page.lend()` is refused on an Attended Session (`session.attended: true`) with `setting_not_applicable` naming `session.attended`, because an attached external library cannot be stopped at a Safe point when a person takes control and would otherwise race the person on the page.
+
 ### Supported libraries
 
 - **Supported, each with a helper, a guide and conformance cases:** Playwright in TypeScript and Python, Puppeteer in TypeScript, Browser Use in Python.

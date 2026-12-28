@@ -764,7 +764,7 @@ fn control_grant_resolves_pause_only_through_until_and_audits_consent() {
             &json!({
                 "page_id": pause_page,
                 "reason": "complete login",
-                "until": { "kind": "visible", "selector": "#done-marker" },
+                "until": { "kind": "visible", "locator": { "selector": "#done-marker" } },
             }),
         )
     });

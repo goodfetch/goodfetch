@@ -280,6 +280,14 @@ impl Hiding {
         self.sheets.runner_hidden()
     }
 
+    /// Records a detected Consent prompt on `frame`'s document (without
+    /// rewinding past a newer loader) so the 5 s cosmetic fallback keeps the
+    /// prompt visible until its Wall test settles (ADR 0048, 2026-12-12;
+    /// #4924).
+    pub(crate) fn consent_detected(&self, frame: &FrameId, loader: Option<&str>) {
+        self.sheets.consent_detected_in_page(frame, loader);
+    }
+
     /// What hides elements on the page `page_id` of the Session
     /// `session_id`, whose lifts `trace`, its Run's, records.
     pub(crate) fn hidden<'a>(
@@ -410,7 +418,7 @@ async fn follow(mut events: HidingEvents, page: Arc<PageHiding>) {
                             waited.identity.clock().sleep(RUNNER_WAIT).await;
                             let released = waited
                                 .sheets
-                                .release_in_page(&frame, Some(&loader))
+                                .release_fallback_in_page(&frame, &loader)
                                 .await;
                             if let Err(failure) = released {
                                 tracing::debug!(%failure, "a document's live hiding did not start: its document went");
@@ -1058,8 +1066,9 @@ mod tests {
                 );
 
                 // Release the sheet (as Consent's first pass settling does).
+                let (main_session, main_frame) = driver.main_document_key();
                 sheets
-                    .release_in_page(driver.main_frame(), None)
+                    .release(&main_session, &main_frame, None)
                     .await
                     .expect("sheet release");
 
@@ -1252,9 +1261,10 @@ mod tests {
 
                 // 5. Document 2's DOMContentLoaded with identical (url, classes, ids)
                 //    must still create & write its stylesheet and report `[".ad", ".banner"]`.
+                let (main_session, main_frame) = driver.main_document_key();
                 tokio::time::timeout(
                     limit,
-                    sheets.release_in_page(driver.main_frame(), Some("loader-2")),
+                    sheets.release(&main_session, &main_frame, Some("loader-2")),
                 )
                 .await
                 .expect("step 5a: release doc 2 timed out")
@@ -1284,6 +1294,317 @@ mod tests {
 
                 drop((hiding, sheets, driver, played, live));
             });
+        });
+    }
+
+    /// With a controlled clock, a detected Consent prompt on a newly navigated
+    /// document keeps live hiding held across the 5 s `RUNNER_WAIT` fallback
+    /// timer (leaving the prompt visible to its Wall test at 6 s), even after
+    /// a duplicate detection notification, and writes the hiding sheet only
+    /// once the runner settles at 8 s (#4924, ADR 0048).
+    #[test]
+    fn runner_wait_fallback_keeps_detected_prompt_visible_past_five_seconds_until_settled() {
+        let env = TestEnv::new();
+        runtime().block_on(async {
+            let (live, run_served) = LiveRun::start(&env).await;
+            let (driver, mut played, page_served) = played_page();
+
+            let ((), (), ()) = tokio::join!(run_served, page_served, async move {
+                let mut sheet_writes = 0;
+                let (hiding, sheets, _page_id, _session_id) =
+                    start_hiding_fixture(&live, &driver, &mut played, &mut sheet_writes).await;
+                let clock = live.run.identity.clock();
+
+                // 1. Navigate to loader-pending and detect a Consent prompt twice.
+                played
+                    .send(&[frame_navigated_event("loader-pending")])
+                    .await;
+                tokio::task::yield_now().await;
+                hiding.consent_detected(driver.main_frame(), Some("loader-pending"));
+                hiding.consent_detected(driver.main_frame(), Some("loader-pending"));
+
+                // 2. DOMContentLoaded creates the guard world and collects
+                //    matching rules, which MUST stay held.
+                played
+                    .send(&[lifecycle_event("loader-pending", "DOMContentLoaded")])
+                    .await;
+                let world_cmd = played.command().await;
+                assert_eq!(world_cmd["method"], json!("Page.createIsolatedWorld"));
+                played
+                    .send(&[answer_cdp(&world_cmd, &mut sheet_writes)])
+                    .await;
+                let collect_cmd = played.command().await;
+                assert_eq!(collect_cmd["method"], json!("Runtime.callFunctionOn"));
+                played
+                    .send(&[collect_answer(&collect_cmd, "https://example.test/page")])
+                    .await;
+
+                // 3. Advance past the 5 s RUNNER_WAIT fallback (to 6 s): live
+                //    hiding must NOT write its stylesheet while the prompt is
+                //    pending its Wall verdict.
+                clock.sleep(std::time::Duration::from_secs(6)).await;
+                let premature = tokio::time::timeout(
+                    std::time::Duration::from_millis(20),
+                    played.command(),
+                )
+                .await;
+                assert!(
+                    premature.is_err(),
+                    "5 s cosmetic fallback must not hide a detected prompt before settlement: {premature:?}"
+                );
+                assert_eq!(sheet_writes, 0);
+
+                // 4. Advance to 8 s and settle the runner's first pass: live
+                //    hiding now writes its stylesheet once.
+                clock.sleep(std::time::Duration::from_secs(2)).await;
+                {
+                    let (main_session, main_frame) = driver.main_document_key();
+                    let release_fut =
+                        sheets.release(&main_session, &main_frame, Some("loader-pending"));
+                    tokio::pin!(release_fut);
+                    let mut released = false;
+                    while !released {
+                        tokio::select! {
+                            biased;
+                            res = &mut release_fut => {
+                                res.expect("release succeeds");
+                                released = true;
+                            }
+                            cmd = played.command() => {
+                                let reply = answer_cdp(&cmd, &mut sheet_writes);
+                                played.send(&[reply]).await;
+                            }
+                        }
+                    }
+                }
+                assert_eq!(sheet_writes, 1);
+
+                drop((hiding, sheets, driver, played, live));
+            });
+        });
+    }
+
+    /// Guard lift on a consent-runner hiding rule affects ONLY the matching
+    /// rule on the current document, resets on reload (`navigated`), retains
+    /// `runner_hidden` extraction exclusion, records `live_hiding_lifted` with
+    /// `list: "consent"`, and grants zero consent/Wall permissions (#4925).
+    #[test]
+    fn consent_guard_lift_is_per_rule_per_document_retains_extraction_and_grants_no_permission() {
+        let env = TestEnv::new();
+        runtime().block_on(async {
+            let (live, run_served) = LiveRun::start(&env).await;
+            let (driver, mut played, page_served) = played_page();
+            let run_id = live.run.identity.id().clone();
+
+            let ((), (), ()) = tokio::join!(run_served, page_served, async move {
+                let sheets = Arc::new(Sheets::new(&driver, &live.run.identity));
+                sheets.styled_main();
+                let hiding = Hiding::new(None, Arc::clone(&sheets));
+                let page_id = PageId("page-guard-lift".to_owned());
+                let session_id = SessionId("session-guard-lift".to_owned());
+
+                // 1. Navigate to loader-1 and apply two consent hiding rules.
+                sheets.navigated_in_page(driver.main_frame(), "loader-1");
+                let both_rules =
+                    "#notice-a { display: none !important; }\n#notice-b { display: none !important; }";
+                let mut written_texts = Vec::new();
+                {
+                    let set_fut = sheets.set_in_page(
+                        driver.main_frame(),
+                        super::Part::Consent,
+                        both_rules.to_owned(),
+                        None,
+                    );
+                    tokio::pin!(set_fut);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            res = &mut set_fut => {
+                                res.expect("initial consent sheet succeeds");
+                                break;
+                            }
+                            cmd = played.command() => {
+                                match cmd["method"].as_str() {
+                                    Some("CSS.createStyleSheet") => {
+                                        played
+                                            .send(&[replay::answer(&cmd, json!({ "styleSheetId": "s-1" }))])
+                                            .await;
+                                    }
+                                    Some("CSS.setStyleSheetText") => {
+                                        written_texts.push(
+                                            cmd["params"]["text"].as_str().unwrap_or_default().to_owned(),
+                                        );
+                                        played.send(&[replay::answer(&cmd, json!({}))]).await;
+                                    }
+                                    other => panic!("unexpected CDP command: {other:?}"),
+                                }
+                            }
+                        }
+                    }
+                }
+                assert_eq!(sheets.runner_applied(), vec!["#notice-a", "#notice-b"]);
+                assert_eq!(hiding.runner_hidden(), vec!["#notice-a", "#notice-b"]);
+                assert_eq!(written_texts, vec![both_rules]);
+
+                // 2. Guard lifts ONLY `#notice-a` on `loader-1`.
+                let (mut order, _asks) = GestureOrder::new();
+                let (tx, rx) = oneshot::channel();
+                order.ask(tx);
+                let granted = rx.await.expect("gesture turn granted");
+                let mut turn = Turn::granted(
+                    CdpPage::of(&driver),
+                    driver.worlds().clone(),
+                    "locator.click",
+                    granted,
+                );
+                let hidden = hiding.hidden(&live.run.trace, (&page_id, &session_id));
+                {
+                    let lift_fut = hidden.lift(
+                        &mut turn,
+                        LocatorRef::plain("#notice-a"),
+                        goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE,
+                        Form::Rust,
+                        "locator.click",
+                    );
+                    tokio::pin!(lift_fut);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            res = &mut lift_fut => {
+                                assert!(matches!(res, Ok(true)));
+                                break;
+                            }
+                            cmd = played.command() => {
+                                match cmd["method"].as_str() {
+                                    Some("Page.createIsolatedWorld") => {
+                                        played
+                                            .send(&[replay::answer(&cmd, json!({ "executionContextId": 1 }))])
+                                            .await;
+                                    }
+                                    Some("Runtime.callFunctionOn") => {
+                                        played
+                                            .send(&[replay::answer(
+                                                &cmd,
+                                                json!({ "result": { "type": "object", "value": ["#notice-a"] } }),
+                                            )])
+                                            .await;
+                                    }
+                                    Some("CSS.setStyleSheetText") => {
+                                        written_texts.push(
+                                            cmd["params"]["text"].as_str().unwrap_or_default().to_owned(),
+                                        );
+                                        played.send(&[replay::answer(&cmd, json!({}))]).await;
+                                    }
+                                    other => panic!("unexpected CDP command during lift: {other:?}"),
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // After lift on loader-1: `#notice-a` is lifted from live sheet,
+                // `#notice-b` stays hidden, extraction exclusion retains BOTH.
+                assert_eq!(sheets.runner_applied(), vec!["#notice-b"]);
+                assert_eq!(hiding.runner_hidden(), vec!["#notice-a", "#notice-b"]);
+                assert_eq!(
+                    written_texts.last().map(String::as_str),
+                    Some("#notice-b { display: none !important; }")
+                );
+
+                // Re-writing the same runner rules on `loader-1` keeps `#notice-a` lifted (no CDP write).
+                sheets
+                    .set_in_page(
+                        driver.main_frame(),
+                        super::Part::Consent,
+                        both_rules.to_owned(),
+                        None,
+                    )
+                    .await
+                    .expect("no-op rewrite succeeds");
+                assert_eq!(sheets.runner_applied(), vec!["#notice-b"]);
+                assert_eq!(written_texts.len(), 2);
+
+                // Guard lift grants ZERO consent/Wall permission in Audit log.
+                let audit_entries = live.run.engine.audit().export().unwrap();
+                assert!(
+                    !audit_entries.iter().any(|entry| {
+                        entry.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name
+                            || entry.entry.kind
+                                == goodfetch_protocol::needs_you::WALL_ALLOWANCE_USED.name
+                    }),
+                    "Guard lift must grant no consent or wall permission: {audit_entries:?}"
+                );
+
+                // 3. Reload to `loader-2`: lift resets so `#notice-a` is hidden again.
+                sheets.navigated_in_page(driver.main_frame(), "loader-2");
+                {
+                    let reload_fut = sheets.set_in_page(
+                        driver.main_frame(),
+                        super::Part::Consent,
+                        both_rules.to_owned(),
+                        None,
+                    );
+                    tokio::pin!(reload_fut);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            res = &mut reload_fut => {
+                                res.expect("reloaded consent sheet succeeds");
+                                break;
+                            }
+                            cmd = played.command() => {
+                                match cmd["method"].as_str() {
+                                    Some("CSS.createStyleSheet") => {
+                                        played
+                                            .send(&[replay::answer(&cmd, json!({ "styleSheetId": "s-2" }))])
+                                            .await;
+                                    }
+                                    Some("CSS.setStyleSheetText") => {
+                                        written_texts.push(
+                                            cmd["params"]["text"].as_str().unwrap_or_default().to_owned(),
+                                        );
+                                        played.send(&[replay::answer(&cmd, json!({}))]).await;
+                                    }
+                                    other => panic!("unexpected CDP command on reload: {other:?}"),
+                                }
+                            }
+                        }
+                    }
+                }
+                assert_eq!(sheets.runner_applied(), vec!["#notice-a", "#notice-b"]);
+                assert_eq!(hiding.runner_hidden(), vec!["#notice-a", "#notice-b"]);
+                assert_eq!(written_texts.last().map(String::as_str), Some(both_rules));
+
+                drop((turn, order, hiding, sheets, driver, played, live));
+            });
+
+            // Provenance recorded `live_hiding_lifted` with `list: "consent"`.
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test fixture reads provenance.jsonl after run finishes"
+            )]
+            let text = std::fs::read_to_string(
+                goodfetch_test_client::HomeLayout::of(env.home())
+                    .run_folder(run_id.as_str())
+                    .join("trace")
+                    .join("provenance.jsonl"),
+            )
+            .expect("provenance.jsonl written");
+            let entries: Vec<Value> = text
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| serde_json::from_str(line).expect("valid provenance json"))
+                .collect();
+            assert!(
+                entries.iter().any(|entry| {
+                    entry["action"] == "live_hiding_lifted"
+                        && entry["list"] == "consent"
+                        && entry["rule"] == "#notice-a"
+                        && entry["operation"] == "locator.click"
+                        && entry["target"] == "#notice-a"
+                }),
+                "expected consent live_hiding_lifted provenance entry: {entries:?}"
+            );
         });
     }
 }

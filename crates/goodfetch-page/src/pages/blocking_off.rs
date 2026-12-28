@@ -19,9 +19,10 @@ use serde_json::{Value, json};
 
 use super::arrival::{arrived, judging};
 use super::blocked::blocked;
-use super::{ConsentObserved, DetectedNavigation, Pages};
+use super::{ConsentDeadline, ConsentObserved, DetectedNavigation, Pages};
 use crate::blocks::Block;
 use crate::cdp::driver::ArrivedDocument;
+use crate::consent_walls::VerdictWait;
 use crate::interception::{self, Lists};
 use crate::navigation_provenance::NavigationKey;
 use crate::page_events::PageEvents;
@@ -85,6 +86,7 @@ impl Pages {
         page_id: &PageId,
         page: &OpenPage,
         first: FirstLoad<'_>,
+        consent_deadline: &ConsentDeadline,
         events: &Events,
     ) -> Result<(Navigated, ConsentObserved), CallError> {
         let FirstLoad {
@@ -114,7 +116,14 @@ impl Pages {
             Lists::On => {
                 if let Some(reason) = reason(block.as_ref(), judged, *touched) {
                     return self
-                        .again_without_lists(page_id, page, &first, reason, events)
+                        .again_without_lists(
+                            page_id,
+                            page,
+                            &first,
+                            reason,
+                            consent_deadline,
+                            events,
+                        )
                         .await;
                 }
             }
@@ -176,9 +185,10 @@ impl Pages {
             Some(failure) => Err(failure),
             None => navigated,
         };
+        let consent_deadline = ConsentDeadline::start_action(page);
         let loaded = match navigated {
             Ok(navigated) => {
-                self.judged_again_opt(page_id, page, again, navigated, events)
+                self.judged_again_opt(page_id, page, again, navigated, &consent_deadline, events)
                     .await
             }
             Err(failure) => Err(failure),
@@ -220,23 +230,14 @@ impl Pages {
                         consent_observed,
                     })
                 } else {
-                    if let ConsentObserved::Detected {
-                        loader: detected_loader,
-                    } = consent_observed
-                    {
-                        let walls = page.owner.consent_walls();
-                        match detected_loader.as_deref() {
-                            Some(consent_loader) => walls.detected_for(consent_loader),
-                            None => walls.detected(),
-                        }
-                        let (_, limit) = &page.action_timeout;
-                        let _ = walls.verdict(*limit, page.clock).await;
-                    } else if page.owner.consent_walls().pending() {
-                        let (_, limit) = &page.action_timeout;
-                        let _ = page.owner.consent_walls().verdict(*limit, page.clock).await;
-                    }
-                    recovery::flush_deferred_provenance(&page.run, page_id, Some(&retry_loader))
-                        .await;
+                    Self::wait_uncleared_challenge_consent(
+                        page_id,
+                        page,
+                        &retry_loader,
+                        consent_observed,
+                        &consent_deadline,
+                    )
+                    .await?;
                     Ok(ChallengeRetryResult::NotCleared {
                         response,
                         judged,
@@ -249,6 +250,54 @@ impl Pages {
         }
     }
 
+    /// Waits for the Consent prompt runner's verdict on a filter-list challenge
+    /// retry that did not clear the challenge and flushes deferred provenance.
+    async fn wait_uncleared_challenge_consent(
+        page_id: &PageId,
+        page: &OpenPage,
+        retry_loader: &str,
+        consent_observed: ConsentObserved,
+        consent_deadline: &ConsentDeadline,
+    ) -> Result<(), CallError> {
+        let walls = page.owner.consent_walls();
+        let detected_loader = if let ConsentObserved::Detected { loader } = consent_observed {
+            if walls.mark_detected(loader.as_deref()) {
+                page.owner
+                    .hiding()
+                    .consent_detected(page.driver.main_frame(), loader.as_deref());
+            }
+            loader
+        } else {
+            None
+        };
+        let waited = tokio::select! {
+            biased;
+            waited = walls.verdict_until(
+                detected_loader.as_deref(),
+                consent_deadline.end(),
+                page.clock,
+            ) => waited,
+            () = page.life.terminal() => VerdictWait::Retired,
+        };
+        match waited {
+            VerdictWait::TimedOut => {
+                tracing::debug!(
+                    page_id = %page_id.0,
+                    "the Consent prompt runner gave no verdict during challenge filter-list retry within the action deadline"
+                );
+                return Err(consent_deadline.exceeded(page.clock));
+            }
+            VerdictWait::Retired => {
+                page.life.call(PageEvent::Read, async { Ok(()) }).await?;
+                recovery::flush_deferred_provenance(&page.run, page_id, Some(retry_loader)).await;
+            }
+            VerdictWait::Settled => {
+                recovery::flush_deferred_provenance(&page.run, page_id, Some(retry_loader)).await;
+            }
+        }
+        Ok(())
+    }
+
     /// Like [`Self::judged_again`], with optional `events` (for unsent
     /// navigations judged on a later call without an event stream).
     async fn judged_again_opt(
@@ -257,6 +306,7 @@ impl Pages {
         page: &OpenPage,
         again: Destination<'_>,
         navigated: NavigationArrived,
+        consent_deadline: &ConsentDeadline,
         events: Option<&Events>,
     ) -> Result<Option<Box<RetriedLoad>>, CallError> {
         let NavigationArrived {
@@ -292,12 +342,13 @@ impl Pages {
             consent_observed,
             read,
         } = self
-            .detect_navigation(
+            .detect_navigation_with_deadline(
                 page,
                 &judging_ctx,
                 &mut response,
                 loader.as_deref(),
                 read_encoding,
+                consent_deadline,
             )
             .await?;
         let judged = recovery::judge_with_read(&judging_ctx, &response, read).await;
@@ -323,6 +374,7 @@ impl Pages {
         page: &OpenPage,
         first: &FirstLoad<'_>,
         reason: Reason,
+        consent_deadline: &ConsentDeadline,
         events: &Events,
     ) -> Result<(Navigated, ConsentObserved), CallError> {
         let again = match first.destination {
@@ -350,7 +402,7 @@ impl Pages {
         };
         let loaded = match navigated {
             Ok(navigated) => {
-                self.judged_again(page_id, page, again, navigated, events)
+                self.judged_again(page_id, page, again, navigated, consent_deadline, events)
                     .await
             }
             Err(failure) => Err(failure),
@@ -415,10 +467,18 @@ impl Pages {
         page: &OpenPage,
         again: Destination<'_>,
         navigated: NavigationArrived,
+        consent_deadline: &ConsentDeadline,
         events: &Events,
     ) -> Result<Option<Box<RetriedLoad>>, CallError> {
-        self.judged_again_opt(page_id, page, again, navigated, Some(events))
-            .await
+        self.judged_again_opt(
+            page_id,
+            page,
+            again,
+            navigated,
+            consent_deadline,
+            Some(events),
+        )
+        .await
     }
 
     /// Records in Provenance that the page `page_id`'s document at `url`

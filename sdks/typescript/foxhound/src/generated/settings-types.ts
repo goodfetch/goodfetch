@@ -318,7 +318,7 @@ export interface FoxhoundSettings {
      */
     readonly handling?: "answer" | "detect" | "off";
     /**
-     * What a consent wall on a domain outside `consent.domains` does: `report` (the default) leaves the page at `consent_required`, raised as `blocked`; `ask` raises a Human pause for a person's answer, for this run or always for the domain. Until the Human pause takes a person's answer, `ask` opens no page: `capability_unavailable`.
+     * What a consent wall on a domain outside `consent.domains` does: `report` (the default) leaves the page at `consent_required`, raised as `blocked`; `ask` raises a Human pause on the affected Page for a person to act on it and answer `page.pause_answer` for this run, recording only an observed site response and leaving persistent `consent.domains` grants to a separate person decision.
      *
      * `consent.on_wall`.
      */
@@ -2378,7 +2378,7 @@ export interface CrawlSettings {
      */
     readonly handling?: "answer" | "detect" | "off";
     /**
-     * What a consent wall on a domain outside `consent.domains` does: `report` (the default) leaves the page at `consent_required`, raised as `blocked`; `ask` raises a Human pause for a person's answer, for this run or always for the domain. Until the Human pause takes a person's answer, `ask` opens no page: `capability_unavailable`.
+     * What a consent wall on a domain outside `consent.domains` does: `report` (the default) leaves the page at `consent_required`, raised as `blocked`; `ask` raises a Human pause on the affected Page for a person to act on it and answer `page.pause_answer` for this run, recording only an observed site response and leaving persistent `consent.domains` grants to a separate person decision.
      *
      * `consent.on_wall`.
      */
@@ -4311,6 +4311,12 @@ export interface LabelSettings {
     readonly placeholders?: { readonly [key: string]: { readonly domains: readonly string[]; readonly formField?: string; readonly reference: string; readonly totp?: boolean } | { readonly codeSource: string; readonly domains: readonly string[] } };
   };
   readonly session?: {
+    /**
+     * HTTP Basic and Digest authentication credentials for a Session, each `{ username, password, domains }` with `password` a Secret reference and `domains` required: answers a site's 401 challenge only from a listed registrable domain (or `*`), never on a browser other code may read or a host reached through `tls.accept_invalid_certs`. Set only by the program's own code, configuration or an Operator policy — never by a Recipe or a Client acting for a model.
+     *
+     * `session.http_credentials`.
+     */
+    readonly httpCredentials?: readonly ({ readonly domains: readonly string[]; readonly password: string; readonly username: string })[];
     /**
      * The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text; or `{ off: true }` to switch the Page check off, built-in detector included. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. With `{ off: true }`, no Page check runs, pages are delivered unchecked, `session.page_check` is listed in `weakened`, and a crawl's Verdict is `needs_review` with a reason naming this key. Set at a Run, a connection or a Session's own `settings`.
      *

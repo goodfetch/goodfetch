@@ -90,9 +90,15 @@ enum Change {
         text: String,
         order: Option<u64>,
     },
-    /// Starts live hiding in a document; with a loader, only in that load's
-    /// document.
+    /// Appends a single consent-part hiding rule (Wall allowance, ADR 0052)
+    /// without discarding existing consent rules.
+    AppendConsent { key: Key, rule: String },
+    /// Starts live hiding in a document once the runner's first pass settled;
+    /// with a loader, only in that load's document.
     Release { key: Key, loader: Option<String> },
+    /// Starts live hiding in a document when the 5 s cosmetic fallback timer
+    /// expires, unless a Consent prompt was detected on that load (#4924).
+    ReleaseFallback { key: Key, loader: String },
     /// Empties every document's sheet but those of the frame a click goes
     /// in and of the page itself.
     Lift { key: Key },
@@ -170,6 +176,26 @@ impl Sheets {
         self.documents().navigated(session, frame, loader);
     }
 
+    /// Records that the Consent prompt runner detected a prompt on `frame` of
+    /// `session` (optionally pinned to `loader`), blocking the 5 s cosmetic
+    /// fallback timer from hiding the prompt before its Wall test settles
+    /// (ADR 0048, 2026-12-12; #4924).
+    pub(crate) fn consent_detected(
+        &self,
+        session: &TargetSession,
+        frame: &FrameId,
+        loader: Option<&str>,
+    ) {
+        self.documents()
+            .consent_detected(&(session.clone(), frame.clone()), loader);
+    }
+
+    /// Records a detected Consent prompt on `frame` of the page's own target
+    /// (#4924).
+    pub(crate) fn consent_detected_in_page(&self, frame: &FrameId, loader: Option<&str>) {
+        self.consent_detected(&self.page.0, frame, loader);
+    }
+
     /// The iframe target `session` detached.
     pub(crate) fn forget_session(&self, session: &TargetSession) {
         self.documents().forget_session(session);
@@ -238,6 +264,26 @@ impl Sheets {
         })
     }
 
+    /// Appends a single consent-part hiding rule to `frame`'s document on
+    /// `session` (used when reading past a Consent wall under `wall.domains`,
+    /// ADR 0052) without discarding existing consent rules.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::set`].
+    pub(crate) async fn append_consent(
+        &self,
+        (session, frame): (&TargetSession, &FrameId),
+        rule: String,
+    ) -> Result<(), NotTaken> {
+        self.queue(Change::AppendConsent {
+            key: (session.clone(), frame.clone()),
+            rule,
+        })
+        .await
+        .map(|_| ())
+    }
+
     /// Sets `part` of the sheet of `frame`'s document on the page's own target
     /// to `text`.
     ///
@@ -255,17 +301,23 @@ impl Sheets {
     }
 
     /// Starts live hiding in the sheet of `frame`'s document on the page's own
-    /// target; with `loader`, only in the document of that load.
+    /// target after the 5 s cosmetic fallback timer expires, skipping release
+    /// if a Consent prompt was detected on `loader` (#4924).
     ///
     /// # Errors
     ///
     /// As [`Self::set`].
-    pub(crate) async fn release_in_page(
+    pub(crate) async fn release_fallback_in_page(
         &self,
         frame: &FrameId,
-        loader: Option<&str>,
+        loader: &str,
     ) -> Result<(), NotTaken> {
-        self.release(&self.page.0, frame, loader).await
+        self.queue(Change::ReleaseFallback {
+            key: (self.page.0.clone(), frame.clone()),
+            loader: loader.to_owned(),
+        })
+        .await
+        .map(|_| ())
     }
 
     /// Starts live hiding in the sheet of `frame`'s document on `session`,
@@ -401,8 +453,22 @@ impl Sender {
                     }),
                 }
             }
+            Change::AppendConsent { key, rule } => {
+                let write = self.documents().append_consent(&key, rule);
+                if let Some(write) = write {
+                    self.send(write).await?;
+                }
+                Ok(Outcome::Unit)
+            }
             Change::Release { key, loader } => {
                 let write = self.documents().release(&key, loader.as_deref());
+                if let Some(write) = write {
+                    self.send(write).await?;
+                }
+                Ok(Outcome::Unit)
+            }
+            Change::ReleaseFallback { key, loader } => {
+                let write = self.documents().release_fallback(&key, &loader);
                 if let Some(write) = write {
                     self.send(write).await?;
                 }
@@ -420,36 +486,39 @@ impl Sender {
                 self.send_each(writes).await?;
                 Ok(Outcome::Unit)
             }
-            Change::Restore => {
-                let planned: Vec<(Write, String, Option<u64>)> = {
-                    let mut documents = self.documents();
-                    let writes = documents.restore();
-                    writes
-                        .into_iter()
-                        .map(|write| {
-                            let effective = documents.effective_consent_text(&write.key);
-                            let order = documents.consent_order(&write.key);
-                            (write, effective, order)
-                        })
-                        .collect()
-                };
-                let mut restored = Vec::new();
-                for (write, effective_consent, order) in planned {
-                    let (session, frame_id) = write.key.clone();
-                    let loader = write.loader.clone();
-                    if self.send(write).await.is_ok() {
-                        restored.push(RestoredConsent {
-                            session,
-                            frame_id,
-                            loader,
-                            effective_consent,
-                            order,
-                        });
-                    }
-                }
-                Ok(Outcome::Restored(restored))
+            Change::Restore => Ok(Outcome::Restored(self.apply_restore().await)),
+        }
+    }
+
+    /// Restores every sheet lifted during a cross-frame click over CDP.
+    async fn apply_restore(&self) -> Vec<RestoredConsent> {
+        let planned: Vec<(Write, String, Option<u64>)> = {
+            let mut documents = self.documents();
+            let writes = documents.restore();
+            writes
+                .into_iter()
+                .map(|write| {
+                    let effective = documents.effective_consent_text(&write.key);
+                    let order = documents.consent_order(&write.key);
+                    (write, effective, order)
+                })
+                .collect()
+        };
+        let mut restored = Vec::new();
+        for (write, effective_consent, order) in planned {
+            let (session, frame_id) = write.key.clone();
+            let loader = write.loader.clone();
+            if self.send(write).await.is_ok() {
+                restored.push(RestoredConsent {
+                    session,
+                    frame_id,
+                    loader,
+                    effective_consent,
+                    order,
+                });
             }
         }
+        restored
     }
 
     /// Sends each of `writes`, whatever the others did.

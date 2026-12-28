@@ -716,3 +716,207 @@ fn a_refused_resume_records_none_of_its_labels(#[case] labels: Value, #[case] co
         "{refused}"
     );
 }
+
+/// `crawl.run_handler` validates Label session settings against Operator policy
+/// locks and Model authority before constructing the ephemeral Run, refusing
+/// Operator-locked or Model-supplied Label `secrets.placeholders` with
+/// `setting_locked` / `setting_not_applicable` rather than letting them reach
+/// `RequestSecrets::bind` (ADR 0083; spec #565).
+#[rstest]
+#[case::operator_locked(
+    "cli",
+    Some("version = \"0.1\"\n[lock.secrets]\nplaceholders = {}\n"),
+    "setting_locked"
+)]
+#[case::model_surface("mcp", None, "setting_locked")]
+fn crawl_run_handler_validates_label_secrets_against_operator_locks_and_model_authority(
+    #[case] surface: &str,
+    #[case] operator_policy: Option<&str>,
+    #[case] expected_code: &str,
+) {
+    use goodfetch_engine::transport::{self, Network};
+
+    let env = TestEnv::new();
+    if let Some(policy) = operator_policy {
+        let path = env
+            .home()
+            .join("1")
+            .join(goodfetch_protocol::home::OPERATOR_POLICY_FILE);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, policy).unwrap();
+    }
+
+    let answer = goodfetch_test_support::runtime().block_on(async {
+        let dependencies = default_dependencies(&env, RunStateOptions::default());
+        let (network, dialer) = transport::in_memory();
+        let engine = super::engine();
+        let client_fut = async {
+            let mut client = super::Client::dialed(&dialer).await;
+            let hello = client
+                .call(
+                    "hello",
+                    json!({
+                        "protocol_version": "0.1",
+                        "surface": surface,
+                        "needs": "foxhound",
+                        "product_version": "1.4.0",
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            assert_eq!(hello["result"]["product"], "foxhound", "{hello}");
+            let reply = client
+                .call(
+                    "crawl.run_handler",
+                    json!({
+                        "url": "https://shop.test/account",
+                        "label": "account",
+                        "labels": {
+                            "account": {
+                                "settings": {
+                                    "secrets": {
+                                        "placeholders": {
+                                            "api_token": {
+                                                "reference": "env:API_TOKEN",
+                                                "domains": ["shop.test"],
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        "response": {
+                            "status": 200,
+                            "headers": { "content-type": "text/html" },
+                            "body": data_encoding::BASE64.encode(b"<html><body>ok</body></html>"),
+                        },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            client.close().await;
+            reply
+        };
+        let (server, reply) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), dependencies),
+            client_fut,
+        );
+        server.unwrap();
+        reply
+    });
+
+    assert_eq!(
+        refusal(&answer).0,
+        json!(expected_code),
+        "crawl.run_handler must refuse Label secrets.placeholders for surface={surface}: {answer}"
+    );
+}
+
+/// Both `crawl.start` and `crawl.run_handler` validate Label
+/// `session.http_credentials` against Operator policy locks and Model
+/// authority (`Authority::NotByRecipeOrModel`), refusing locked or
+/// model-supplied credentials with `setting_locked` naming
+/// `session.http_credentials` (ADRs 0083 and 0092; spec #565).
+#[rstest]
+#[case::start_operator_locked(
+    "crawl.start",
+    "cli",
+    Some("version = \"0.1\"\n[lock.session]\nhttp_credentials = []\n"),
+    "setting_locked"
+)]
+#[case::start_model_surface("crawl.start", "mcp", None, "setting_locked")]
+#[case::run_handler_operator_locked(
+    "crawl.run_handler",
+    "cli",
+    Some("version = \"0.1\"\n[lock.session]\nhttp_credentials = []\n"),
+    "setting_locked"
+)]
+#[case::run_handler_model_surface("crawl.run_handler", "mcp", None, "setting_locked")]
+fn label_http_credentials_respects_operator_locks_and_model_authority(
+    #[case] method: &str,
+    #[case] surface: &str,
+    #[case] operator_policy: Option<&str>,
+    #[case] expected_code: &str,
+) {
+    use goodfetch_engine::transport::{self, Network};
+
+    let env = TestEnv::new();
+    if let Some(policy) = operator_policy {
+        let path = env
+            .home()
+            .join("1")
+            .join(goodfetch_protocol::home::OPERATOR_POLICY_FILE);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, policy).unwrap();
+    }
+
+    let labels = json!({
+        "account": {
+            "settings": {
+                "session": {
+                    "http_credentials": [{
+                        "username": "alice",
+                        "password": "env:SITE_PASSWORD",
+                        "domains": ["shop.test"],
+                    }]
+                }
+            }
+        }
+    });
+    let params = if method == "crawl.start" {
+        json!({
+            "run_id": "locked-http-creds",
+            "seeds": [{ "url": "https://shop.test/account", "label": "account" }],
+            "labels": labels,
+        })
+    } else {
+        json!({
+            "url": "https://shop.test/account",
+            "label": "account",
+            "labels": labels,
+            "response": {
+                "status": 200,
+                "headers": { "content-type": "text/html" },
+                "body": data_encoding::BASE64.encode(b"<html><body>ok</body></html>"),
+            },
+        })
+    };
+
+    let answer = goodfetch_test_support::runtime().block_on(async {
+        let dependencies = default_dependencies(&env, RunStateOptions::default());
+        let (network, dialer) = transport::in_memory();
+        let engine = super::engine();
+        let client_fut = async {
+            let mut client = super::Client::dialed(&dialer).await;
+            let hello = client
+                .call(
+                    "hello",
+                    json!({
+                        "protocol_version": "0.1",
+                        "surface": surface,
+                        "needs": "foxhound",
+                        "product_version": "1.4.0",
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            assert_eq!(hello["result"]["product"], "foxhound", "{hello}");
+            let reply = client.call(method, params, &mut |_| Reply::Silent).await;
+            client.close().await;
+            reply
+        };
+        let (server, reply) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), dependencies),
+            client_fut,
+        );
+        server.unwrap();
+        reply
+    });
+
+    let (code, details) = refusal(&answer);
+    assert_eq!(
+        (code, details["key"].clone()),
+        (json!(expected_code), json!("session.http_credentials")),
+        "{method} must refuse Label session.http_credentials for surface={surface}: {answer}"
+    );
+}

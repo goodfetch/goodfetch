@@ -683,6 +683,7 @@ impl Sessions {
                 hooks,
             )
             .await?;
+        let interception_for_consent = held.page.clone();
         taken_in.interception = Some(held.page);
         // Live hiding and the Consent prompt runner share each document's
         // one hiding sheet.
@@ -716,6 +717,10 @@ impl Sessions {
                         goodfetch_protocol::settings::CONSENT_DOMAINS.name,
                     )),
                     navigation_provenance: run.navigation_provenance.clone(),
+                    run_walls: run.walls.clone(),
+                    on_wall_cache_tag: Some(Arc::new(move |domain: &str| {
+                        interception_for_consent.tag_pending_cache_wall(domain);
+                    })),
                 },
                 &sheets,
                 &taken_in.walls,

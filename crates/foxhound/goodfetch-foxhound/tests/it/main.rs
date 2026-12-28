@@ -68,6 +68,65 @@ pub(crate) fn collect_files_excluding(
     files
 }
 
+/// Builds a `secret_headers` map carrying `Authorization: Bearer <placeholder>`.
+pub(crate) fn bearer_header(placeholder: &str) -> serde_json::Value {
+    serde_json::json!({
+        "Authorization": {
+            "form": "value",
+            "placeholder": placeholder,
+            "prefix": "Bearer ",
+        }
+    })
+}
+
+/// Asserts that none of `canaries` leaked into `replies`, `stderr`, or any file
+/// under `env.folder()` (excluding `excluded_dir`, e.g., Chrome for Testing).
+pub(crate) fn assert_no_canary_leaks(
+    canaries: &goodfetch_test_support::Canaries,
+    env: &TestEnv,
+    excluded_dir: Option<&std::path::Path>,
+    replies: &[serde_json::Value],
+    stderr: &str,
+) {
+    let replies_bytes = serde_json::to_vec(replies).unwrap();
+    let files = collect_files_excluding(env.folder(), excluded_dir);
+    let mut outputs = vec![
+        goodfetch_test_support::Output::Bytes {
+            name: "replies",
+            bytes: &replies_bytes,
+        },
+        goodfetch_test_support::Output::Bytes {
+            name: "stderr",
+            bytes: stderr.as_bytes(),
+        },
+    ];
+    outputs.extend(
+        files
+            .iter()
+            .map(|path| goodfetch_test_support::Output::Path(path)),
+    );
+    let leaks = canaries.leaks(&outputs).unwrap();
+    assert!(leaks.is_empty(), "secret canary leaked: {leaks:?}");
+}
+
+/// Reads `trace/plugin-calls.jsonl` for `run_id` in `env`'s home, returning an
+/// empty list if no Plugin call was recorded.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous integration test reading a finished Run's plugin-calls trace file"
+)]
+pub(crate) fn plugin_calls(env: &TestEnv, run_id: &str) -> Vec<serde_json::Value> {
+    let trace = goodfetch_test_client::HomeLayout::of(env.home())
+        .run_trace(run_id, goodfetch_protocol::home::RUN_TRACE_PLUGIN_CALLS);
+    let Ok(text) = std::fs::read_to_string(&trace) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
 /// Which of `arrived`, a host's requests in order of arrival, its robots.txt
 /// first, reached it before their turn under `delay` microseconds between
 /// starts. The first after robots.txt counts its delay from that file's
@@ -258,6 +317,7 @@ mod kept_responses;
 mod kept_tree;
 mod key_value_batches;
 mod label_pools;
+mod label_secrets;
 mod learned_rules;
 // Lightpanda pins no Windows build, so Windows cannot take the tier.
 #[cfg(not(windows))]
@@ -300,6 +360,7 @@ mod saved_identities;
 mod scope;
 mod sdk;
 mod search;
+mod secret_isolation;
 mod seeds;
 mod served_calls;
 mod service_manager;

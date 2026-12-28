@@ -26,7 +26,7 @@
 //! consent walls, and Wall allowance refetch stops) kept together so every
 //! query shares the schema and minor-version gate.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -76,6 +76,8 @@ const SCHEMA: &[&str] = &[
         domain TEXT NOT NULL,
         run_id TEXT NOT NULL,
         seen_at TEXT NOT NULL,
+        last_seen_at TEXT,
+        last_seq INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (domain, run_id)
     ) STRICT",
     "CREATE TABLE IF NOT EXISTS refetch_stops (
@@ -165,6 +167,8 @@ pub struct RunIndex {
     store: Arc<KeptStore<IndexFile>>,
     /// Live stream of rows written to this index.
     written: broadcast::Sender<RunIndexRow>,
+    /// Bumped whenever consent wall observations change (recorded or erased).
+    consent_walls_changed: Arc<watch::Sender<u64>>,
     /// Optional Browser-host outgoing mirror for consent walls.
     mirror: Arc<crate::sync::Mutex<Option<tokio::sync::mpsc::Sender<crate::wire::Line>>>>,
 }
@@ -182,9 +186,11 @@ impl RunIndex {
     ) -> Self {
         let file = IndexFile::new(path, opener(engine), vfs);
         let (written, _) = broadcast::channel(WRITE_FEED_CAPACITY);
+        let (consent_walls_changed, _) = watch::channel(0);
         Self {
             store: Arc::new(KeptStore::of(file, "run-index-writer", owner)),
             written,
+            consent_walls_changed: Arc::new(consent_walls_changed),
             mirror: Arc::new(crate::sync::Mutex::new(None)),
         }
     }
@@ -193,11 +199,7 @@ impl RunIndex {
     /// `timeout.hello` (ADR 0059).
     #[must_use]
     pub(crate) fn with_settings(mut self, settings: crate::settings::Settings) -> Self {
-        if let Some(store) = Arc::get_mut(&mut self.store)
-            && let Some(file) = store.file_mut()
-        {
-            file.settings = Some(settings);
-        }
+        KeptStore::configure_file(&mut self.store, |file| file.settings = Some(settings));
         self
     }
 
@@ -215,6 +217,11 @@ impl RunIndex {
     /// Subscribes to rows written to this Run index after the call.
     pub(crate) fn subscribe_writes(&self) -> broadcast::Receiver<RunIndexRow> {
         self.written.subscribe()
+    }
+
+    /// Subscribes to consent wall observation changes (recordings and erasures).
+    pub(crate) fn subscribe_consent_walls(&self) -> watch::Receiver<u64> {
+        self.consent_walls_changed.subscribe()
     }
 
     /// Whether a call found the index's lowest minor raised past this
@@ -283,8 +290,12 @@ impl RunIndex {
                 file.erase(connection, &run_id)
             })
             .await?;
-        if erased && let Ok(Some(row)) = self.read(lookup).await {
-            let _ = self.written.send(row);
+        if erased {
+            self.consent_walls_changed
+                .send_modify(|n| *n = n.wrapping_add(1));
+            if let Ok(Some(row)) = self.read(lookup).await {
+                let _ = self.written.send(row);
+            }
         }
         Ok(erased)
     }
@@ -382,8 +393,10 @@ impl RunIndex {
     }
 
     /// Records that the Run `run` met a consent wall on the registrable
-    /// domain `domain` now, by its clock, keeping the first time it did, so
-    /// "Needs you" offers the domain for `consent.domains` (ADR 0048).
+    /// domain `domain` now, by its clock, preserving the earliest sighting
+    /// while updating the latest sighting time and order so "Needs you" keeps
+    /// accurate history across repeated Runs (ADR 0048; #4927). Ignored if
+    /// `run` is already marked erased in the Run index.
     ///
     /// # Errors
     ///
@@ -401,19 +414,19 @@ impl RunIndex {
         let at = run.point_in_time();
         let mirrored_domain = domain.clone();
         let mirrored_run = run_id.clone();
-        self.store
+        let recorded = self
+            .store
             .write(None, move |file, connection| {
                 file.in_transaction(connection, Transaction::Write, |connection| {
-                    connection
-                        .prepare_cached(
-                            "INSERT INTO consent_walls (domain, run_id, seen_at) VALUES (?1, ?2, ?3)
-                             ON CONFLICT (domain, run_id) DO NOTHING",
-                        )?
-                        .execute((domain.as_str(), run_id.as_str(), StoredTime(at)))
-                        .map(drop)
+                    record_consent_wall_in(connection, &domain, &run_id, at)
                 })
             })
             .await?;
+        if !recorded {
+            return Ok(());
+        }
+        self.consent_walls_changed
+            .send_modify(|n| *n = n.wrapping_add(1));
         let sender = self.mirror.lock().clone();
         if let Some(sender) = sender {
             let payload = serde_json::json!({
@@ -666,6 +679,7 @@ impl StoreFile for IndexFile {
             sqlite_store::run_cached(&connection, statement).map_err(|error| failed(&error))?;
         }
         ensure_run_instance_column(&connection).map_err(|error| failed(&error))?;
+        ensure_consent_walls_columns(&connection).map_err(|error| failed(&error))?;
         self.opener
             .initialize(&connection)
             .map_err(|error| failed(&error))?;
@@ -783,6 +797,12 @@ impl IndexFile {
             for row in rows {
                 insert(connection, row)?;
             }
+            connection
+                .prepare_cached(
+                    "DELETE FROM consent_walls
+                     WHERE run_id IN (SELECT run_id FROM runs WHERE presence = ?1)",
+                )?
+                .execute([Presence::Erased.as_str()])?;
             Ok(())
         })
     }
@@ -971,6 +991,84 @@ fn ensure_run_instance_column(connection: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Ensures older pre-release `run-index.sqlite` files carry the `last_seen_at`
+/// and `last_seq` columns on `consent_walls` (#4927).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "one-time DDL schema migration runs once when opening the run index"
+)]
+fn ensure_consent_walls_columns(connection: &Connection) -> rusqlite::Result<()> {
+    let mut statement = connection.prepare("PRAGMA table_info(consent_walls)")?;
+    let columns: Vec<String> = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<_>>()?;
+    if !columns.iter().any(|name| name == "last_seen_at") {
+        connection.execute("ALTER TABLE consent_walls ADD COLUMN last_seen_at TEXT", [])?;
+    }
+    if !columns.iter().any(|name| name == "last_seq") {
+        connection.execute(
+            "ALTER TABLE consent_walls ADD COLUMN last_seq INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+/// Inserts or updates a consent wall sighting for `(domain, run_id)` at `at`,
+/// keeping the earliest `seen_at` while advancing `last_seen_at` and monotonic
+/// `last_seq`. Skips recording if `run_id` is already marked `erased` in
+/// `runs` so late events cannot resurrect an erased sighting (#4927).
+fn record_consent_wall_in(
+    connection: &Connection,
+    domain: &str,
+    run_id: &RunId,
+    at: SystemTime,
+) -> rusqlite::Result<bool> {
+    let erased = connection
+        .prepare_cached("SELECT 1 FROM runs WHERE run_id = ?1 AND presence = ?2")?
+        .query_row((run_id.as_str(), Presence::Erased.as_str()), |_| Ok(()))
+        .optional()?
+        .is_some();
+    if erased {
+        return Ok(false);
+    }
+    let existing: Option<(StoredTime, Option<StoredTime>)> = connection
+        .prepare_cached(
+            "SELECT seen_at, last_seen_at FROM consent_walls WHERE domain = ?1 AND run_id = ?2",
+        )?
+        .query_row((domain, run_id.as_str()), |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .optional()?;
+    let (first_seen, last_seen) = match existing {
+        Some((seen, last)) => {
+            let prev_last = last.map_or(seen.0, |time| time.0);
+            (seen.0.min(at), prev_last.max(at))
+        }
+        None => (at, at),
+    };
+    let next_seq: i64 = connection
+        .prepare_cached("SELECT COALESCE(MAX(last_seq), 0) + 1 FROM consent_walls")?
+        .query_row([], |row| row.get(0))?;
+    connection
+        .prepare_cached(
+            "INSERT INTO consent_walls (domain, run_id, seen_at, last_seen_at, last_seq)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (domain, run_id) DO UPDATE SET
+                 seen_at = excluded.seen_at,
+                 last_seen_at = excluded.last_seen_at,
+                 last_seq = excluded.last_seq",
+        )?
+        .execute((
+            domain,
+            run_id.as_str(),
+            StoredTime(first_seen),
+            StoredTime(last_seen),
+            next_seq,
+        ))?;
+    Ok(true)
+}
+
 /// The format version and lowest minor the Run index at `path` records
 /// (ADR 0098), read without opening it for writes; none when it is not
 /// there or cannot be read. It blocks: run it under a blocking policy.
@@ -1001,33 +1099,59 @@ pub(crate) struct ConsentWallSeen {
     pub(crate) last_run: RunId,
 }
 
-/// Each domain whose consent wall a Run met, read through `connection`.
+/// Each domain whose consent wall a surviving Run met, grouped in domain order
+/// with real `SystemTime` ordering for earliest `first_seen` and latest
+/// `(last_seen_at, last_seq, run_id)` (#4927).
 fn consent_walls_in(connection: &Connection) -> rusqlite::Result<Vec<ConsentWallSeen>> {
-    connection
-        .prepare_cached(
-            "SELECT domain, MIN(seen_at),
-                    (SELECT last.run_id FROM consent_walls AS last
-                     WHERE last.domain = walls.domain
-                     ORDER BY last.seen_at DESC, last.run_id DESC LIMIT 1)
-             FROM consent_walls AS walls
-             GROUP BY domain
-             ORDER BY domain",
-        )?
-        .query_map([], |row| {
-            let run: String = row.get(2)?;
-            Ok(ConsentWallSeen {
-                domain: row.get(0)?,
-                first_seen: row.get::<_, StoredTime>(1)?.0,
-                last_run: RunId::parse(&run).map_err(|error| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        2,
-                        rusqlite::types::Type::Text,
-                        Box::new(error),
-                    )
-                })?,
+    let mut statement = connection.prepare_cached(
+        "SELECT cw.domain, cw.run_id, cw.seen_at, cw.last_seen_at, cw.last_seq
+         FROM consent_walls AS cw
+         WHERE NOT EXISTS (
+             SELECT 1 FROM runs AS r
+             WHERE r.run_id = cw.run_id AND r.presence = ?1
+         )
+         ORDER BY cw.domain",
+    )?;
+    let rows = statement.query_map([Presence::Erased.as_str()], |row| {
+        let domain: String = row.get(0)?;
+        let run: String = row.get(1)?;
+        let seen_at = row.get::<_, StoredTime>(2)?.0;
+        let last_seen_at = row
+            .get::<_, Option<StoredTime>>(3)?
+            .map_or(seen_at, |time| time.0);
+        let last_seq: i64 = row.get(4)?;
+        let run_id = RunId::parse(&run).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                1,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?;
+        Ok((domain, run_id, seen_at, last_seen_at, last_seq))
+    })?;
+    let mut grouped: BTreeMap<String, (SystemTime, (SystemTime, i64, RunId))> = BTreeMap::new();
+    for entry in rows {
+        let (domain, run_id, seen_at, last_seen_at, last_seq) = entry?;
+        grouped
+            .entry(domain)
+            .and_modify(|(first_seen, latest)| {
+                if seen_at < *first_seen {
+                    *first_seen = seen_at;
+                }
+                if (last_seen_at, last_seq, &run_id) > (latest.0, latest.1, &latest.2) {
+                    *latest = (last_seen_at, last_seq, run_id.clone());
+                }
             })
-        })?
-        .collect()
+            .or_insert_with(|| (seen_at, (last_seen_at, last_seq, run_id)));
+    }
+    Ok(grouped
+        .into_iter()
+        .map(|(domain, (first_seen, (_, _, last_run)))| ConsentWallSeen {
+            domain,
+            first_seen,
+            last_run,
+        })
+        .collect())
 }
 
 /// A domain on which the Runs' refetch without the site's stored data

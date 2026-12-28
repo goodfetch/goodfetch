@@ -253,6 +253,8 @@ pub(crate) async fn prepare_ephemeral_setup(
     let feed_staging = crate::feed_staging::FeedStagingConfig::of(labels, settings.resolved())?;
     let label_settings = LabelSettings::of(labels)?;
     let label_pools = goodfetch_session_pool::LabelPools::of(labels)?;
+    let _ =
+        labels::check_label_session_settings(&settings, &label_settings, &label_pools, context)?;
     if settings.resolved().is_strict_http() {
         crate::servable::check(settings.resolved(), &label_settings)?;
         crate::servable::check_strict_http_label_sources(settings.resolved(), &label_pools)?;

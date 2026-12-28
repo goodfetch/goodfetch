@@ -625,3 +625,149 @@ fn every_proxy_scheme_yields_a_relay_chain(
     assert_eq!(chain.tls, expect_tls);
     assert_eq!(matches!(chain.upstream, Upstream::Socks5), expect_socks);
 }
+
+/// Hosted proxy `Debug` formatting and `proxy_auth_failed` error details
+/// report the configured account username (or `None` for `apify`) instead of
+/// the formatted sticky wire username so sticky session tokens never leak.
+#[rstest]
+#[case::bright_data("bright_data", Some("acct42"), Some("acct42"))]
+#[case::oxylabs("oxylabs", Some("oxyacct"), Some("oxyacct"))]
+#[case::apify("apify", None, None)]
+fn hosted_proxy_debug_and_auth_failed_never_expose_sticky_session_token(
+    #[case] provider_name: &str,
+    #[case] account_username: Option<&str>,
+    #[case] expected_reported: Option<&str>,
+) {
+    use std::sync::Arc;
+
+    use goodfetch_engine::settings::{Layers, Values, resolve};
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::page::SessionId;
+    use goodfetch_protocol::settings::SettingsLayer;
+    use goodfetch_test_support::{TestEnv, runtime};
+    use serde_json::{Value, json};
+
+    use crate::live_run::LiveRun;
+    use crate::proxy::{Opening, RunPowers};
+
+    let sticky_canary = "stickycanary99887766";
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let run_case = async {
+            let session_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+            let powers = RunPowers {
+                identity: live.run.identity.starting_on(&session_owner),
+                secrets: live.run.keys.secrets().clone(),
+                politeness: live.run.politeness.clone(),
+                charging: live.run.charging.clone(),
+                refusals: live.run.engine.refusals(),
+                plugins: Arc::clone(&live.run.plugins),
+            };
+            let mut provider_cfg = serde_json::Map::new();
+            provider_cfg.insert("endpoint".to_owned(), json!("http://127.0.0.1:33335"));
+            if let Some(username) = account_username {
+                provider_cfg.insert("username".to_owned(), json!(username));
+            }
+            let Value::Object(user_map) = json!({
+                "proxy": {
+                    "providers": { provider_name: Value::Object(provider_cfg) },
+                },
+            }) else {
+                unreachable!()
+            };
+            let Value::Object(run_map) = json!({
+                "proxy": { "provider": provider_name },
+            }) else {
+                unreachable!()
+            };
+            let layers = Layers {
+                user_configuration: Values::read(
+                    SettingsLayer::UserConfiguration,
+                    &user_map,
+                    Product::Collie,
+                )
+                .unwrap(),
+                run: Values::read(SettingsLayer::Run, &run_map, Product::Collie).unwrap(),
+                ..Layers::default()
+            };
+            let settings = resolve(&layers, Product::Collie, Product::Collie).unwrap();
+            let opening = Opening {
+                session: &SessionId("run.session-1".to_owned()),
+                ordinal: 1,
+                currencies: &[],
+                proxy_kind: None,
+            };
+            let session_proxy =
+                SessionProxy::open_with_sticky(&settings, &powers, &opening, Some(sticky_canary))
+                    .await
+                    .unwrap()
+                    .expect("hosted provider opens a SessionProxy");
+            assert!(
+                session_proxy
+                    .username
+                    .as_deref()
+                    .is_some_and(|u| u.contains(sticky_canary)),
+                "fixture must embed sticky token in wire username: {:?}",
+                session_proxy.username
+            );
+
+            let debug_text = format!("{session_proxy:?}");
+            assert!(
+                !debug_text.contains(sticky_canary),
+                "SessionProxy Debug leaked sticky token: {debug_text}"
+            );
+
+            let err = session_proxy.auth_failed("https://shop.example/");
+            assert_eq!(err.code(), "proxy_auth_failed");
+            assert!(
+                !err.message().contains(sticky_canary),
+                "proxy_auth_failed message leaked sticky token: {}",
+                err.message()
+            );
+            let details = err.details().expect("proxy_auth_failed details");
+            assert_eq!(
+                details.get("username").and_then(Value::as_str),
+                expected_reported,
+                "{details:?}"
+            );
+            let details_json = Value::Object(details.clone()).to_string();
+            assert!(
+                !details_json.contains(sticky_canary),
+                "proxy_auth_failed details leaked sticky token: {details_json}"
+            );
+
+            drop(session_proxy);
+            session_owner.stop().await;
+        };
+
+        tokio::select! {
+            biased;
+            () = run_case => {}
+            () = &mut engine => panic!("engine ended before test finished"),
+        }
+        drop(live);
+        engine.await;
+    });
+}
+
+#[test]
+fn invalid_sticky_session_refusal_maps_to_setting_invalid() {
+    use goodfetch_engine::settings::{Layers, resolve};
+    use goodfetch_protocol::catalog::Product;
+
+    let settings = resolve(&Layers::default(), Product::Collie, Product::Collie).unwrap();
+    let err = super::refused(
+        &settings,
+        &crate::proxy_provider::Refusal::InvalidStickySession {
+            provider: "bright_data".to_owned(),
+        },
+    );
+
+    assert_eq!(err.code(), "setting_invalid");
+    assert_eq!(
+        err.details().and_then(|d| d.get("key")),
+        Some(&serde_json::json!("proxy.provider"))
+    );
+}

@@ -1,7 +1,7 @@
 //! Sealing for Runs and Saved identities (ADRs 0015 and 0035, spec #564).
 //! Both use XChaCha20-Poly1305 with a random 192-bit nonce and length-prefixed
 //! names as associated data. A field names its Run, table, column and row.
-//! A Saved identity names itself and `payload`. Each wrapped key names its
+//! A Saved identity names itself and `payload` or `binding`. Each wrapped key names its
 //! owner. HKDF-SHA256 derives the wrapping key from the key-encryption key's
 //! text. A [`RunKey`](super::RunKey) releases its bytes only here.
 
@@ -48,6 +48,10 @@ fn payload_place(name: &str) -> Vec<u8> {
     associated(b"goodfetch saved_identity field", &[name, "payload"])
 }
 
+fn binding_place(name: &str) -> Vec<u8> {
+    associated(b"goodfetch saved_identity field", &[name, "binding"])
+}
+
 pub(crate) fn seal_identity_payload(
     key: &[u8; KEY_LENGTH],
     name: &str,
@@ -62,6 +66,22 @@ pub(crate) fn open_identity_payload(
     sealed: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, KeyError> {
     open(key, &payload_place(name), sealed)
+}
+
+pub(crate) fn seal_identity_binding(
+    key: &[u8; KEY_LENGTH],
+    name: &str,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, KeyError> {
+    seal(key, &binding_place(name), plaintext)
+}
+
+pub(crate) fn open_identity_binding(
+    key: &[u8; KEY_LENGTH],
+    name: &str,
+    sealed: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, KeyError> {
+    open(key, &binding_place(name), sealed)
 }
 
 /// `plaintext` sealed under `key` for the field of `table` and `column` in

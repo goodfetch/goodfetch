@@ -317,6 +317,8 @@ impl ExceptionThrown {
 pub(crate) struct FrameNavigated {
     /// The frame.
     pub(crate) frame: String,
+    /// Its parent frame inside the same target, when it is a subframe.
+    pub(crate) parent: Option<String>,
     /// Whether the frame is a page's main frame: it has no parent.
     pub(crate) main: bool,
     /// The frame's URL now, its fragment included.
@@ -336,6 +338,7 @@ impl FrameNavigated {
                 frame.url_fragment.as_deref().unwrap_or_default()
             ),
             main: frame.parent_id.is_none(),
+            parent: frame.parent_id,
             frame: frame.id,
             loader: frame.loader_id,
         }

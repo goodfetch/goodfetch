@@ -30,9 +30,11 @@ use goodfetch_protocol::foxhound::provenance::{
 };
 use goodfetch_protocol::foxhound::settings::FETCH_BLOCK_CLASSIFICATION;
 use goodfetch_protocol::page::{BLOCKED, BlockedDetails, PageResponse};
+use goodfetch_protocol::secret_reference::SecretReference;
 use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails, SettingsLayer};
 use url::Url;
 
+use super::calls::secrets::{bound_headers_meta, check_secret_hop_access, label_settings_error};
 use super::http_tier::HttpTier;
 use crate::chain::{Following, Skip, Stop, Unfollowed};
 use crate::choice::{ENCODING_CALL, TierChoice};
@@ -279,10 +281,11 @@ pub(super) fn forced(settings: &Resolved) -> Option<(FetchTier, SettingsLayer)> 
 }
 
 /// Bound before-request Hook Secret placeholders and cross-origin tracking for
-/// a crawl request's redirect chain (ADRs 0033, 0104 and 0118).
+/// a crawl request's redirect chain (ADRs 0033, 0042, 0092, 0104 and 0118).
 #[derive(Clone)]
 pub(super) struct SecretHop {
     placeholders: Arc<HeaderPlaceholders>,
+    bound_headers: Arc<[(String, String, SecretReference)]>,
     transport: Arc<dyn Transport>,
     last_origin: url::Origin,
     auth_dropped: bool,
@@ -301,12 +304,12 @@ impl SecretHop {
         if hand_over.secret_headers.is_empty() {
             return Ok(None);
         }
-        let effective = run.identity.settings().map(|settings| {
-            settings
-                .resolved()
-                .beneath(&hand_over.label_settings)
-                .expect("invariant: Label settings were validated at crawl start")
-        });
+        let effective = run
+            .identity
+            .settings()
+            .map(|settings| settings.resolved().beneath(&hand_over.label_settings))
+            .transpose()
+            .map_err(|error| Unfollowed::from(Stop::failed(label_settings_error(error))))?;
         let Some(placeholders) = HeaderPlaceholders::bind(
             (&run.identity, &run.keys),
             effective.as_ref(),
@@ -316,9 +319,13 @@ impl SecretHop {
         else {
             return Ok(None);
         };
+        let bound_headers: Arc<[(String, String, SecretReference)]> = Arc::from(
+            bound_headers_meta(effective.as_ref(), &hand_over.secret_headers),
+        );
         let transport = tier.secret_hop_transport(serve_transport);
         Ok(Some(Self {
             placeholders: Arc::new(placeholders),
+            bound_headers,
             transport,
             last_origin: first_url.origin(),
             auth_dropped: false,
@@ -335,10 +342,11 @@ impl SecretHop {
         (self.clone(), self.auth_dropped)
     }
 
-    /// Checks this hop's Secret placeholders against `hop`'s URL (dropping
-    /// `Authorization` once a redirect crosses origins; ADRs 0104 and 0118),
-    /// resolves and injects the remaining Secret headers, and fetches the hop
-    /// through the bound transport.
+    /// Checks access guards (`other_code_may_read`, `tls.accept_invalid_certs`)
+    /// and this hop's Secret placeholders against `hop`'s URL (dropping
+    /// `Authorization` once a redirect crosses origins; ADRs 0042, 0092, 0104
+    /// and 0118), resolves and injects the remaining Secret headers, and
+    /// fetches the hop through the bound transport.
     pub(super) async fn fetch(
         &self,
         drop_authorization: bool,
@@ -347,6 +355,14 @@ impl SecretHop {
         clock: &Clock,
         own: OwnDocument<'_>,
     ) -> Result<Fetched, FetchFailure> {
+        let first = self
+            .bound_headers
+            .iter()
+            .find(|(name, _, _)| {
+                !(drop_authorization && name.eq_ignore_ascii_case("authorization"))
+            })
+            .map(|(_, placeholder, reference)| (placeholder.as_str(), reference));
+        check_secret_hop_access(first, &hop.url, tier.secret_hop_access(&hop.url))?;
         self.placeholders
             .admit_for_hop(hop.url.as_str(), drop_authorization)?;
         let mut pairs = std::mem::take(&mut hop.headers).into_pairs();

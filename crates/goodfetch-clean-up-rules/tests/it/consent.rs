@@ -300,3 +300,186 @@ fn late_cmp_failed_after_heuristics_already_ran_still_emits_settled() {
         String::from_utf8_lossy(&output.stderr),
     );
 }
+
+const SELECTOR_OF_HARNESS: &str = r#"
+const fs = require("node:fs");
+const vm = require("node:vm");
+const runnerSrc = fs.readFileSync(0, "utf8");
+
+class FakeNode {
+  constructor(localName) {
+    this.localName = localName;
+    this.tagName = localName.toUpperCase();
+    this.id = "";
+    this.parentElement = null;
+    this.children = [];
+    this.isConnected = true;
+    this._innerText = "";
+    this._textContent = "";
+    this.shadowRoot = null;
+  }
+  appendChild(child) {
+    child.parentElement = this;
+    this.children.push(child);
+    return child;
+  }
+  insertBefore(child) { return child; }
+  getRootNode() { return document; }
+  matches() { return false; }
+  querySelector() { return null; }
+  querySelectorAll() { return []; }
+  checkVisibility() { return true; }
+  getBoundingClientRect() { return { left: 0, top: 0, right: 300, bottom: 200, width: 300, height: 200 }; }
+}
+class FakeElement extends FakeNode {
+  append() {}
+  prepend() {}
+  remove() {}
+}
+class FakeHTMLElement extends FakeElement { click() {} }
+class FakeHTMLInputElement extends FakeHTMLElement {}
+class FakeShadowRoot {}
+Object.defineProperty(FakeHTMLElement.prototype, "innerText", {
+  configurable: true,
+  get() { return this._innerText ?? ""; },
+  set(v) { this._innerText = v; },
+});
+Object.defineProperty(FakeNode.prototype, "textContent", {
+  configurable: true,
+  get() { return this._textContent ?? ""; },
+  set(v) { this._textContent = v; },
+});
+
+const html = new FakeHTMLElement("html");
+const body = new FakeHTMLElement("body");
+body.innerText = "Cookie consent notice";
+html.appendChild(body);
+
+const document = {
+  documentElement: html,
+  body,
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  createElement: (tag) => new FakeHTMLElement(tag),
+  createTreeWalker: () => ({ nextNode: () => null }),
+  elementFromPoint: () => body,
+  addEventListener: () => {},
+};
+
+const sent = [];
+const sandbox = {
+  console,
+  setTimeout: (fn, ms) => (ms === 3000 ? 1 : setTimeout(fn, ms)),
+  clearTimeout,
+  performance: { now: () => 1000 },
+  location: { href: "https://cmp.test/iframe" },
+  innerWidth: 300,
+  innerHeight: 200,
+  CSS: { escape: (s) => s },
+  Node: FakeNode,
+  Element: FakeElement,
+  HTMLElement: FakeHTMLElement,
+  HTMLInputElement: FakeHTMLInputElement,
+  ShadowRoot: FakeShadowRoot,
+  MutationObserver: class { observe() {} },
+  NodeFilter: { SHOW_ELEMENT: 1, FILTER_SKIP: 3, FILTER_REJECT: 2 },
+  getComputedStyle: () => ({ position: "fixed" }),
+  document,
+  window: null,
+};
+sandbox.window = sandbox;
+sandbox.top = {}; // !top child frame
+let api = null;
+sandbox.__bind = (raw) => {
+  const msg = JSON.parse(raw);
+  sent.push(msg);
+  if (msg.kind === "frame_prompt") {
+    queueMicrotask(() => api.answer(msg.id, "hide"));
+  } else if (msg.kind === "sheet") {
+    queueMicrotask(() => api.answer(msg.id, true));
+  }
+};
+
+class FakeAutoConsent {
+  constructor(cb) {
+    this.cb = cb;
+    this.rules = [];
+    this.domActions = new (class {
+      elementSelector() { return []; }
+      elementExists() { return false; }
+      setStyle() { return false; }
+    })();
+  }
+  receiveMessageCallback() {
+    queueMicrotask(() => this.cb({ type: "report", state: { findCmpAttempts: 2, lifecycle: "nothingDetected" } }));
+  }
+}
+
+vm.createContext(sandbox);
+vm.runInContext(`${runnerSrc}\nrunner`, sandbox)({
+  autoconsent: { default: FakeAutoConsent, evalSnippets: {} },
+  heuristics: {
+    isExcludedPopup: () => false,
+    checkHeuristicPatterns: () => ({ patterns: ["cookie"] }),
+    classifyButtons: () => {},
+  },
+  rules: { v: 1, s: [], r: [] },
+  worlds: {},
+});
+api = vm.runInContext('globalThis[Symbol.for("goodfetch.consent")]', sandbox);
+api.start("__bind", true);
+
+setTimeout(() => {
+  const framePrompt = sent.find((m) => m.kind === "frame_prompt");
+  if (!framePrompt) {
+    console.error("missing frame_prompt:", sent);
+    process.exit(1);
+  }
+  if (framePrompt.selector !== "html > body:nth-of-type(1)") {
+    console.error("unexpected selector:", framePrompt.selector);
+    process.exit(1);
+  }
+  if (framePrompt.selector.includes(":nth-of-type(0)")) {
+    console.error("emitted unmatchable :nth-of-type(0):", framePrompt.selector);
+    process.exit(1);
+  }
+  const sheet = sent.find((m) => m.kind === "sheet" && m.text.includes("display: none"));
+  if (!sheet || !sheet.text.startsWith("html > body:nth-of-type(1) {")) {
+    console.error("unexpected sheet text:", sheet);
+    process.exit(1);
+  }
+}, 50);
+"#;
+
+/// Regression for B2 (#4925): `runner.js`'s `selectorOf` must emit `html`
+/// (never unmatchable `html:nth-of-type(0)`) when climbing to `<html>` with no
+/// uniquely-`id`'d ancestor, so child-frame notice hiding and top-document wall
+/// selectors match in CSS.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous integration test executes runner.js directly under Node"
+)]
+fn runner_selector_of_never_emits_nth_of_type_zero_without_ancestor_id() {
+    let runner_src = include_str!("../../consent/runner.js");
+    let mut child = std::process::Command::new("node")
+        .args(["-e", SELECTOR_OF_HARNESS])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("node spawns for runner.js selectorOf test");
+    child
+        .stdin
+        .take()
+        .expect("stdin piped")
+        .write_all(runner_src.as_bytes())
+        .expect("write runner.js to node stdin");
+    let output = child.wait_with_output().expect("node finishes");
+    assert!(
+        output.status.success(),
+        "runner.js selectorOf test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}

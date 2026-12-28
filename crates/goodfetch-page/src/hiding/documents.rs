@@ -7,9 +7,15 @@
 //! which commands a change needs is decided here, and tested without a
 //! browser; [`super::Sheets`] sends them.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::cdp::TargetSession;
+
+/// How many superseded loaders each frame's [`Document`] remembers so late
+/// out-of-order events (`hiding::follow` vs `consent::listen` vs
+/// `pages::consent_verdict`) can never rewind a newer navigation's sheet back
+/// to a prior load (#4924).
+const PAST_LOADERS_LIMIT: usize = 64;
 
 /// The browser's ID of a style sheet.
 type StyleSheetId = String;
@@ -34,32 +40,81 @@ pub(super) type Key = (TargetSession, FrameId);
 struct Document {
     /// The loader of the document, when a navigation named it.
     loader: Option<String>,
+    /// Superseded document loaders for this frame, oldest first, capped at
+    /// [`PAST_LOADERS_LIMIT`].
+    past_loaders: VecDeque<String>,
     sheet: Option<StyleSheetId>,
     hiding: String,
     consent: String,
+    /// Engine-owned Wall-allowance overlay hiding rules (ADR 0052; #4925),
+    /// stored separately from `consent` so later `Part::Consent` snapshots
+    /// from `runner.js` (`undoPrehide` / `sync`) cannot overwrite them.
+    wall_consent: Vec<String>,
     /// The selectors of the runner's rules the guard lifted, which its
     /// part no longer writes.
     consent_lifted: BTreeSet<String>,
     /// Whether live hiding's part waits for the runner's first pass.
     held: bool,
+    /// Whether the Consent prompt runner detected a prompt on this document
+    /// and its first pass has not settled yet (ADR 0048, 2026-12-12; #4924):
+    /// blocks the 5 s cosmetic fallback from releasing live hiding prematurely.
+    consent_detected: bool,
+    /// Whether the runner's first pass already settled on this document.
+    settled: bool,
     /// What the browser's sheet holds now.
     written: String,
 }
 
 impl Document {
-    /// The Consent prompt runner's effective sheet text after excluding any
-    /// selectors the guard lifted for this document.
-    fn consent_text(&self) -> String {
-        if self.consent_lifted.is_empty() {
-            self.consent.clone()
-        } else {
-            let kept: String = self
-                .consent
-                .split_inclusive('}')
-                .filter(|rule| !self.consent_lifted.contains(selector_of(rule)))
-                .collect();
-            kept.trim().to_owned()
+    fn is_past(&self, loader: &str) -> bool {
+        self.past_loaders.iter().any(|seen| seen == loader)
+    }
+
+    fn advance_to(&mut self, loader: &str, consent_detected: bool) {
+        let mut past_loaders = std::mem::take(&mut self.past_loaders);
+        if let Some(previous) = self.loader.take() {
+            past_loaders.retain(|seen| seen != &previous);
+            if past_loaders.len() == PAST_LOADERS_LIMIT {
+                past_loaders.pop_front();
+            }
+            past_loaders.push_back(previous);
         }
+        past_loaders.retain(|seen| seen != loader);
+        *self = Self {
+            loader: Some(loader.to_owned()),
+            past_loaders,
+            held: true,
+            consent_detected,
+            ..Self::default()
+        };
+    }
+
+    /// The Consent prompt runner's and Wall-allowance effective sheet text
+    /// after excluding any selectors the guard lifted for this document.
+    fn consent_text(&self) -> String {
+        let filter_rules = |text: &str| -> String {
+            if self.consent_lifted.is_empty() {
+                text.to_owned()
+            } else {
+                let kept: String = text
+                    .split_inclusive('}')
+                    .filter(|rule| !self.consent_lifted.contains(selector_of(rule)))
+                    .collect();
+                kept.trim().to_owned()
+            }
+        };
+        let mut parts = Vec::new();
+        let runner = filter_rules(&self.consent);
+        if !runner.is_empty() {
+            parts.push(runner);
+        }
+        for rule in &self.wall_consent {
+            let kept = filter_rules(rule);
+            if !kept.is_empty() {
+                parts.push(kept);
+            }
+        }
+        parts.join("\n")
     }
 
     /// The sheet's whole text: each part that holds a rule, live hiding's
@@ -120,17 +175,15 @@ impl Documents {
     /// `frame` of `session` committed the document of `loader`: a document
     /// other than the one its sheet was made in starts with no sheet and no
     /// rule, live hiding's part waiting for the runner's first pass; the
-    /// same document, reported again, keeps all.
+    /// same document or any already-superseded loader, reported late out of
+    /// order, keeps the newer document intact (#4924).
     pub(super) fn navigated(&mut self, session: &TargetSession, frame: &FrameId, loader: &str) {
         let key = (session.clone(), frame.clone());
         let document = self.by_key.entry(key).or_default();
-        if document.loader.as_deref() != Some(loader) {
-            *document = Document {
-                loader: Some(loader.to_owned()),
-                held: true,
-                ..Document::default()
-            };
+        if document.loader.as_deref() == Some(loader) || document.is_past(loader) {
+            return;
         }
+        document.advance_to(loader, false);
     }
 
     /// Whether a change of `part` of `key`'s sheet made in `order` goes
@@ -179,13 +232,82 @@ impl Documents {
         self.write(key)
     }
 
+    /// Appends a single engine-owned Wall-allowance overlay hiding rule
+    /// (ADR 0052; #4925) to `key`'s document in dedicated `wall_consent`
+    /// storage so later `Part::Consent` snapshots from `runner.js`
+    /// (`undoPrehide` / `sync`) cannot erase it; cleared on `navigated` and
+    /// subject to `consent_lifted`.
+    pub(super) fn append_consent(&mut self, key: &Key, rule: String) -> Option<Write> {
+        let document = self.by_key.entry(key.clone()).or_default();
+        if !rule.is_empty() && !document.wall_consent.contains(&rule) {
+            document.wall_consent.push(rule);
+        }
+        if self.lifted.as_ref().is_some_and(|lifted| lifted != key) {
+            return None;
+        }
+        self.write(key)
+    }
+
+    /// Records that the Consent prompt runner detected a prompt on `key`'s
+    /// document (optionally pinned to `loader`), keeping live hiding held past
+    /// the 5 s cosmetic fallback timer until [`Self::release`] settles the
+    /// pass (ADR 0048, 2026-12-12; #4924). Duplicate notifications preserve
+    /// the hold; notifications for a settled or superseded (`past_loaders`)
+    /// load are ignored and never rewind a newer document.
+    pub(super) fn consent_detected(&mut self, key: &Key, loader: Option<&str>) {
+        match loader {
+            Some(loader) => {
+                let document = self.by_key.entry(key.clone()).or_default();
+                if document.is_past(loader) {
+                    return;
+                }
+                match document.loader.as_deref() {
+                    Some(current) if current == loader => {
+                        if !document.settled {
+                            document.consent_detected = true;
+                        }
+                    }
+                    None | Some(_) => {
+                        document.advance_to(loader, true);
+                    }
+                }
+            }
+            None => {
+                if let Some(document) = self.by_key.get_mut(key)
+                    && !document.settled
+                {
+                    document.consent_detected = true;
+                }
+            }
+        }
+    }
+
     /// Live hiding's part of `key`'s document no longer waits, the
-    /// runner's first pass there having ended, or, with `loader`, the
-    /// document of that load having waited long enough; the write it needs,
-    /// as [`Self::set`] answers it.
+    /// runner's first pass there having ended; with `loader`, only in the
+    /// document of that load; the write it needs, as [`Self::set`] answers it.
     pub(super) fn release(&mut self, key: &Key, loader: Option<&str>) -> Option<Write> {
         let document = self.by_key.get_mut(key)?;
-        if !document.held || loader.is_some_and(|loader| document.loader.as_deref() != Some(loader))
+        if loader.is_some_and(|loader| document.loader.as_deref() != Some(loader)) {
+            return None;
+        }
+        document.settled = true;
+        document.consent_detected = false;
+        if !document.held {
+            return None;
+        }
+        document.held = false;
+        if self.lifted.as_ref().is_some_and(|lifted| lifted != key) {
+            return None;
+        }
+        self.write(key)
+    }
+
+    /// The 5 s cosmetic fallback timer expired for `key`'s document of
+    /// `loader`: releases live hiding only when no Consent prompt is pending
+    /// its Wall test on that document (ADR 0048, 2026-12-12; #4924).
+    pub(super) fn release_fallback(&mut self, key: &Key, loader: &str) -> Option<Write> {
+        let document = self.by_key.get_mut(key)?;
+        if !document.held || document.consent_detected || document.loader.as_deref() != Some(loader)
         {
             return None;
         }
@@ -196,24 +318,31 @@ impl Documents {
         self.write(key)
     }
 
-    /// The selectors of the rules the Consent prompt runner hides prompts
-    /// with in `key`'s document: each rule of its part that sets
-    /// `display: none` or `opacity: 0`.
+    /// The selectors of the rules the Consent prompt runner and Wall-allowance
+    /// overlay hiding hide prompts with in `key`'s document: each rule of
+    /// `consent` or `wall_consent` that sets `display: none` or `opacity: 0`.
     pub(super) fn consent_selectors(&self, key: &Key) -> Vec<String> {
         let Some(document) = self.by_key.get(key) else {
             return Vec::new();
         };
-        document
-            .consent
-            .split('}')
-            .filter_map(|rule| rule.split_once('{'))
-            .filter(|(_, declarations)| {
+        let mut selectors = Vec::new();
+        let sources = std::iter::once(document.consent.as_str())
+            .chain(document.wall_consent.iter().map(String::as_str));
+        for text in sources {
+            for rule in text.split('}') {
+                let Some((selector, declarations)) = rule.split_once('{') else {
+                    continue;
+                };
                 let declarations = declarations.replace(' ', "");
-                declarations.contains("display:none") || declarations.contains("opacity:0")
-            })
-            .map(|(selector, _)| selector.trim().to_owned())
-            .filter(|selector| !selector.is_empty())
-            .collect()
+                if declarations.contains("display:none") || declarations.contains("opacity:0") {
+                    let selector = selector.trim();
+                    if !selector.is_empty() && !selectors.iter().any(|seen| seen == selector) {
+                        selectors.push(selector.to_owned());
+                    }
+                }
+            }
+        }
+        selectors
     }
 
     /// The selectors of [`Self::consent_selectors`] the guard did not lift.

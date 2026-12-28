@@ -2683,8 +2683,8 @@
         "$ref": "#/$defs/SavedIdentityMismatchDetails"
       },
       "exit_code": null,
-      "group": "refused",
-      "json_rpc_class": -32002,
+      "group": "program",
+      "json_rpc_class": -32001,
       "name": "saved_identity_mismatch",
       "product": "collie",
       "retryable": false
@@ -11225,7 +11225,7 @@
       "clearable": false,
       "default": "report",
       "deprecated": null,
-      "description": "What a consent wall on a domain outside `consent.domains` does: `report` (the default) leaves the page at `consent_required`, raised as `blocked`; `ask` raises a Human pause for a person's answer, for this run or always for the domain. Until the Human pause takes a person's answer, `ask` opens no page: `capability_unavailable`.",
+      "description": "What a consent wall on a domain outside `consent.domains` does: `report` (the default) leaves the page at `consent_required`, raised as `blocked`; `ask` raises a Human pause on the affected Page for a person to act on it and answer `page.pause_answer` for this run, recording only an observed site response and leaving persistent `consent.domains` grants to a separate person decision.",
       "fixed_for_run": false,
       "name": "consent.on_wall",
       "product": "collie",
@@ -20334,6 +20334,7 @@
       "scopes": [
         "connection",
         "run",
+        "label",
         "session"
       ],
       "value": {
@@ -24299,7 +24300,7 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "A consent wall was accepted under an explicit `consent.domains` approval (ADR 0048), naming the domain and the settings layer that approved it.",
+      "description": "A consent wall was accepted under an explicit `consent.domains` approval, or confirmed by observed site state changes after a person answered a `consent.on_wall: ask` Human pause on the affected Page (ADR 0048), naming the domain and approval source.",
       "name": "consent_wall_accepted",
       "product": "collie",
       "type": "audit_kind"
@@ -24579,7 +24580,7 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "A page waits in a Human pause for a person to act in the headful window or the Live view and answer `page.pause_answer` (ADRs 0006, 0092 and 0102); `details` give `session`, `page`, `raised_by`, and for an engine-raised pause its `step` (such as `challenge` for the Challenge ladder).",
+      "description": "A page waits in a Human pause for a person to act in the headful window or the Live view and answer `page.pause_answer` (ADRs 0006, 0092 and 0102); `details` give `session`, `page`, `raised_by`, and for an engine-raised pause its `step` (such as `challenge` for the Challenge ladder or `approval` for a `consent.on_wall: ask` pause on the affected Page).",
       "name": "human_pause",
       "product": "collie",
       "type": "needs_you_kind"

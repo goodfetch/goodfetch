@@ -25,7 +25,7 @@ use std::time::Duration;
 use goodfetch_conformance::{
     PluginSuite, PluginTarget, ProvingGround as ConformanceProvingGround, run_plugin_suite,
 };
-use goodfetch_protocol::home::{RUN_TRACE_PLUGIN_CALLS, RUN_TRACE_PROVENANCE};
+use goodfetch_protocol::home::RUN_TRACE_PROVENANCE;
 use goodfetch_protocol::plugin::PluginManifest;
 use goodfetch_protocol::plugin::net::NetFetchBody;
 use goodfetch_protocol::result_document::Outcome;
@@ -38,7 +38,7 @@ use serde_json::{Value, json};
 
 use crate::fetch_tiers::{engine_on, outcomes, settings};
 use crate::frontier::{Inside, crawl_declaring, crawl_from};
-use crate::{attached, attached_with};
+use crate::{attached, attached_with, plugin_calls};
 
 /// The Proving ground's seed for Fetch backend tests.
 const SEED: u64 = 1103;
@@ -151,19 +151,6 @@ fn install_fetch_plugin(home: &Path, name: &str, answer: &Value, endpoint: Optio
             ..FetchPluginSpec::default()
         },
     );
-}
-
-/// Reads `trace/plugin-calls.jsonl` for `run_id` in `env`'s home, returning an
-/// empty list if no Plugin call was recorded.
-fn plugin_calls(env: &TestEnv, run_id: &str) -> Vec<Value> {
-    let trace = HomeLayout::of(env.home()).run_trace(run_id, RUN_TRACE_PLUGIN_CALLS);
-    let Ok(text) = fs::read_to_string(&trace) else {
-        return Vec::new();
-    };
-    text.lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
 }
 
 /// Runs a single-URL `http` tier crawl and returns `(response_headers, item_counts)`.

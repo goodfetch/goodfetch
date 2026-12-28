@@ -200,7 +200,8 @@ pub struct NonRunnerEvent {
     /// Non-runner actor (`Person`, `GuardLift`, `OrdinaryFiltering`,
     /// `DecisionProvider`, or `AgentEffect`).
     pub actor: ProvenanceActor,
-    /// Short event kind (`accepted_by_person`, `guard_lift`, `page_blocking`, etc.).
+    /// Short event kind (`accepted_by_person`, `pause_ended_no_change`,
+    /// `pause_ended_unknown`, `guard_lift`, `page_blocking`, etc.).
     pub kind: String,
     /// Optional frame or domain detail.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1193,8 +1194,14 @@ pub fn parse_provenance_entries(entries: &[Value]) -> ParsedProvenanceSummary {
                     .get("actor")
                     .and_then(Value::as_str)
                     .unwrap_or_else(|| {
-                        if entry.get("answer").and_then(Value::as_str) == Some("accepted_by_person")
-                        {
+                        if matches!(
+                            entry.get("answer").and_then(Value::as_str),
+                            Some(
+                                "accepted_by_person"
+                                    | "pause_ended_no_change"
+                                    | "pause_ended_unknown"
+                            )
+                        ) {
                             "person"
                         } else {
                             "runner"

@@ -18,7 +18,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use encoding_rs::Encoding;
-use goodfetch_engine::settings::Values;
+use goodfetch_engine::settings::{SettingsError, Values};
+use goodfetch_engine::settings_error::below_registrable;
 use goodfetch_engine::{CallError, named};
 use goodfetch_extractor::BuiltIn;
 use goodfetch_protocol::catalog::Product;
@@ -43,10 +44,12 @@ use goodfetch_protocol::foxhound::session_pool::SESSION_POOL_SOURCES;
 use goodfetch_protocol::page::{CONTENT_EXTRACTOR, CONTENT_EXTRACTORS};
 use goodfetch_protocol::secrets::placeholders::{BoundPlaceholder, SECRETS_PLACEHOLDERS};
 use goodfetch_protocol::setting_scopes::LABEL_SETTINGS;
+use goodfetch_protocol::settings::http_credentials::HTTP_CREDENTIALS_SHAPE;
 use goodfetch_protocol::settings::page_check::PageCheck;
 use goodfetch_protocol::settings::{
-    RunOrigin, SESSION_PAGE_CHECK, SESSION_SOURCE, SETTING_INVALID, SETTING_NOT_APPLICABLE,
-    SettingInvalidDetails, SettingNotApplicableDetails, SettingsLayer, TIMEOUT_HOOK,
+    RunOrigin, SESSION_HTTP_CREDENTIALS, SESSION_PAGE_CHECK, SESSION_SOURCE, SETTING_INVALID,
+    SETTING_NOT_APPLICABLE, SettingInvalidDetails, SettingNotApplicableDetails, SettingsLayer,
+    TIMEOUT_HOOK,
 };
 use serde_json::{Map, Value, json};
 
@@ -96,6 +99,7 @@ pub struct LabelSettings {
     revisit_site_hints_priority: BTreeMap<String, bool>,
     revisit_site_hints_lastmod: BTreeMap<String, LastmodHint>,
     secret_placeholders: BTreeMap<String, Value>,
+    http_credentials: BTreeMap<String, Value>,
 }
 
 /// HTTP response-header site-hint switches for revisit scheduling (ADR 0139).
@@ -238,6 +242,7 @@ impl LabelSettings {
             revisit_site_hints_priority: BTreeMap::new(),
             revisit_site_hints_lastmod: BTreeMap::new(),
             secret_placeholders: BTreeMap::new(),
+            http_credentials: BTreeMap::new(),
         };
         for (name, declaration) in labels {
             let mut keys = Vec::new();
@@ -304,6 +309,9 @@ impl LabelSettings {
             let placeholders = secret_placeholders_of(name, value)?;
             self.secret_placeholders
                 .insert(name.to_owned(), placeholders);
+        } else if key == SESSION_HTTP_CREDENTIALS.name {
+            let credentials = http_credentials_of(name, value)?;
+            self.http_credentials.insert(name.to_owned(), credentials);
         } else if self.apply_revisit_key(name, &key, value)? {
             // Handled by `apply_revisit_key`.
         } else if key == SESSION_SOURCE.name
@@ -671,25 +679,42 @@ impl LabelSettings {
         })
     }
 
-    /// The Session-applicable settings (such as `secrets.placeholders`) that
-    /// the Label `label` declares over its Run's settings (ADRs 0092 and 0093).
+    /// The Session-applicable settings (`secrets.placeholders` and
+    /// `session.http_credentials`) that the Label `label` declares over its
+    /// Run's settings (ADRs 0092 and 0093).
     pub fn session_values(&self, label: &str) -> Values {
-        let Some(placeholders) = self.secret_placeholders.get(label) else {
-            return Values::default();
-        };
         let mut table = Map::new();
-        table.insert(SECRETS_PLACEHOLDERS.name.to_owned(), placeholders.clone());
+        if let Some(placeholders) = self.secret_placeholders.get(label) {
+            table.insert(SECRETS_PLACEHOLDERS.name.to_owned(), placeholders.clone());
+        }
+        if let Some(credentials) = self.http_credentials.get(label) {
+            table.insert(
+                SESSION_HTTP_CREDENTIALS.name.to_owned(),
+                credentials.clone(),
+            );
+        }
+        if table.is_empty() {
+            return Values::default();
+        }
         Values::read(SettingsLayer::Run, &table, Product::Foxhound)
-            .expect("invariant: Label `secrets.placeholders` was validated by `LabelSettings::of`")
+            .expect(
+                "invariant: Label `secrets.placeholders` and `session.http_credentials` were validated by `LabelSettings::of`",
+            )
             .from_origin(RunOrigin::Settings)
     }
 
     /// Every declared Label that sets Session-applicable settings, with those
     /// settings ready to layer over the Run's resolved settings.
     pub fn labels_with_session_values(&self) -> impl Iterator<Item = (&str, Values)> + '_ {
-        self.secret_placeholders
+        let names: BTreeSet<&str> = self
+            .secret_placeholders
             .keys()
-            .map(|name| (name.as_str(), self.session_values(name)))
+            .chain(self.http_credentials.keys())
+            .map(String::as_str)
+            .collect();
+        names
+            .into_iter()
+            .map(|name| (name, self.session_values(name)))
     }
 
     /// How the tier of a request of `label` is chosen, the Run's own
@@ -922,11 +947,12 @@ fn flatten(prefix: &str, settings: &Map<String, Value>, keys: &mut Vec<(String, 
             format!("{prefix}.{name}")
         };
         match value {
-            // A Page check, a Revisit policy and Secret placeholders are each one setting's value, read whole.
+            // A Page check, a Revisit policy, Secret placeholders and HTTP credentials are each one setting's value, read whole.
             Value::Object(nested)
                 if key != SESSION_PAGE_CHECK.name
                     && key != REVISIT_POLICY.name
-                    && key != SECRETS_PLACEHOLDERS.name =>
+                    && key != SECRETS_PLACEHOLDERS.name
+                    && key != SESSION_HTTP_CREDENTIALS.name =>
             {
                 flatten(&key, nested, keys);
             }
@@ -963,6 +989,78 @@ fn secret_placeholders_of(name: &str, value: &Value) -> Result<Value, CallError>
         BoundPlaceholder::read(binding)
             .map_err(|reason| invalid_placeholder(format!("`{placeholder}`: {reason}")))?;
     }
+    Ok(value.clone())
+}
+
+/// Validates `value` as a Label's `session.http_credentials` list without ever
+/// quoting a raw value in any error message (ADR 0092).
+fn http_credentials_of(name: &str, value: &Value) -> Result<Value, CallError> {
+    let invalid_credentials = |reason: String| {
+        CallError::new(
+            &SETTING_INVALID,
+            format!(
+                "The Label `{name}` sets `{}` to invalid HTTP credentials: {reason}.",
+                named::setting(SESSION_HTTP_CREDENTIALS.name)
+            ),
+            &SettingInvalidDetails {
+                key: SESSION_HTTP_CREDENTIALS.name.to_owned(),
+                layer: Some(SettingsLayer::Run),
+                reason,
+                limit: None,
+                fix: None,
+            },
+        )
+    };
+    let Some(entries) = value.as_array() else {
+        return Err(invalid_credentials(
+            "expected a list of `{ username, password, domains }` entries with `password` a Secret reference"
+                .to_owned(),
+        ));
+    };
+    for (index, entry) in entries.iter().enumerate() {
+        let Some(fields) = entry.as_object() else {
+            return Err(invalid_credentials(format!(
+                "entry {index} must be a `{{ username, password, domains }}` table"
+            )));
+        };
+        if fields.get("username").is_some_and(|v| !v.is_string()) {
+            return Err(invalid_credentials(format!(
+                "entry {index}'s `username` must be a string"
+            )));
+        }
+        if fields.get("password").is_some_and(|v| !v.is_string()) {
+            return Err(invalid_credentials(format!(
+                "entry {index}'s `password` must be a Secret reference string"
+            )));
+        }
+        if fields.get("domains").is_some_and(|v| {
+            v.as_array()
+                .is_none_or(|domains| domains.iter().any(|domain| !domain.is_string()))
+        }) {
+            return Err(invalid_credentials(format!(
+                "entry {index}'s `domains` must be a list of domain strings"
+            )));
+        }
+    }
+    (HTTP_CREDENTIALS_SHAPE.check)(value).map_err(invalid_credentials)?;
+    let mut table = Map::new();
+    table.insert(SESSION_HTTP_CREDENTIALS.name.to_owned(), value.clone());
+    Values::read(SettingsLayer::Run, &table, Product::Foxhound).map_err(|error| match error {
+        SettingsError::NotRegistrable {
+            key,
+            layer,
+            domain,
+            registrable,
+        } => {
+            let message = format!(
+                "The Label `{name}` sets `{}` to invalid HTTP credentials: `{domain}` in `domains` is no registrable domain, whose is `{registrable}`.",
+                named::setting(&key)
+            );
+            below_registrable(message, (&key, layer), &domain, &registrable)
+        }
+        SettingsError::Invalid { reason, .. } => invalid_credentials(reason),
+        other => invalid_credentials(other.to_string()),
+    })?;
     Ok(value.clone())
 }
 

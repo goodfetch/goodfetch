@@ -57,6 +57,15 @@ pub trait Primitives: Send + Sync {
     /// Whether a person may dismiss its items.
     fn dismissable(&self) -> bool;
 
+    /// Whether the driver preserves the first `since` it observed for an item
+    /// ID across refreshes (`true` for polled sources whose `since` is sample
+    /// time; `false` for persisted-history sources like `consent_walls` whose
+    /// `since` rebuilds from surviving observations when an earlier Run is
+    /// erased).
+    fn preserves_since(&self) -> bool {
+        true
+    }
+
     /// Its items now, each with an ID of its own that names the one
     /// occurrence for good.
     ///
@@ -244,6 +253,10 @@ impl NeedsYou {
                 .iter()
                 .map(|source| source.0.dismissable())
                 .collect(),
+            preserves_since: sources
+                .iter()
+                .map(|source| source.0.preserves_since())
+                .collect(),
             held: vec![None; sources.len()],
             tried: vec![false; sources.len()],
             waiting: Vec::new(),
@@ -369,6 +382,8 @@ struct Listed {
 struct Driver {
     /// Whether each source lets a person dismiss its items.
     dismissable: Vec<bool>,
+    /// Whether each source keeps its first listed `since` across refreshes.
+    preserves_since: Vec<bool>,
     /// Each source's last read, none before its first.
     held: Vec<Option<Vec<NeedsYouItem>>>,
     /// Whether each source has tried its first read.
@@ -468,7 +483,9 @@ impl Driver {
                 item.actions.push(NEEDS_YOU_DISMISS.name.to_owned());
             }
             if let Some(listed) = self.listed.get(&id) {
-                item.since = listed.item.since;
+                if self.preserves_since[source] {
+                    item.since = listed.item.since;
+                }
                 if listed.item == item {
                     continue;
                 }

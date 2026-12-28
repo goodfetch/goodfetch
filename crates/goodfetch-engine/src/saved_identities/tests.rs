@@ -18,7 +18,9 @@ use rstest::rstest;
 use secrecy::SecretString;
 use secrecy::zeroize::Zeroizing;
 
-use super::{NewSavedIdentity, SAVED_IDENTITY_STORE, SavedIdentityStore, StoreError};
+use super::{
+    NewSavedIdentity, SAVED_IDENTITY_STORE, SavedIdentityNarrowing, SavedIdentityStore, StoreError,
+};
 use crate::home::Home;
 use crate::lowest_minor::{self, Marker};
 use crate::run_key::KeyError;
@@ -43,6 +45,7 @@ fn sample_identity(name: &str, cookie: &str) -> NewSavedIdentity {
         locale: Some("fr-FR".to_owned()),
         timezone_id: Some("Europe/Paris".to_owned()),
         proxy_binding: None,
+        narrowing: None,
         machine_binding: None,
         preserve_existing_machine_binding: true,
         was_lent: false,
@@ -58,7 +61,8 @@ fn sample_identity(name: &str, cookie: &str) -> NewSavedIdentity {
 }
 
 /// Same fixture key and owner name as the Run fixture, under the Saved
-/// identity domains. The layout-1 nonces are bytes 80..104 and 104..128.
+/// identity domains. The layout-1 nonces are bytes 80..104, 104..128, and
+/// 128..152.
 #[tokio::test]
 async fn stored_identity_key_and_payload_open_only_as_a_saved_identity() {
     let dir = tempfile::tempdir().unwrap();
@@ -99,13 +103,29 @@ async fn stored_identity_key_and_payload_open_only_as_a_saved_identity() {
         0x72, 0x02, 0x19, 0xf9, 0x82, 0xd3, 0x1a, 0xe5, 0xe6, 0xcc, 0x2f, 0x58, 0xcc, 0x0a, 0xb0,
         0x65, 0x88, 0x31, 0x5c, 0x35, 0xa7, 0x5c, 0xf8, 0xa2, 0xf9, 0xfb, 0x94,
     ];
+    let binding = [
+        0x01, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d,
+        0x8e, 0x8f, 0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x39, 0xcc, 0x30, 0x3d, 0x82,
+        0xfa, 0x37, 0x03, 0x68, 0x61, 0x7c, 0x88, 0x2a, 0xd8, 0x7c, 0xf3, 0x43, 0xa5, 0x6e, 0xfd,
+        0xa1, 0x9a, 0xd9, 0x9a, 0x85, 0x19, 0x19, 0x85, 0xda, 0xbd, 0x78, 0x14, 0x4f, 0x76, 0x41,
+        0x62, 0x0c, 0xdb, 0xee, 0xce, 0xd2, 0xf7, 0x9f, 0x98, 0x25, 0xcb, 0x54, 0x40, 0x44, 0xf1,
+        0xc3, 0x78, 0x63, 0x3c, 0x44, 0xd1, 0x8b, 0xb8, 0x37, 0x18, 0x18, 0x48, 0xab, 0x69, 0x65,
+        0x22, 0xb2, 0xa8, 0x54, 0x96, 0xe7, 0x16, 0x11, 0xe5, 0xab, 0x87, 0xd2, 0xa9, 0xcd, 0xd5,
+        0x2e, 0x3a, 0x56, 0xa0, 0x22, 0x2b, 0x8a, 0x4f, 0x34, 0x0c, 0x88, 0x33, 0xe5, 0xe7, 0x88,
+        0x1d, 0x31, 0x96, 0xc5, 0x90, 0xd6, 0xed, 0xa5, 0x9a, 0x5d, 0xe9, 0x35, 0xce, 0xb7, 0x0f,
+        0x2d, 0x24, 0x0a, 0x69, 0x76, 0x6a, 0xfb, 0xaa, 0x8b, 0x7a, 0x27, 0x6b, 0x6d, 0xc2, 0xb3,
+        0x2c, 0x6f, 0x73, 0x8a, 0xed, 0x27, 0x96, 0x8a, 0xe7, 0xec, 0xe3, 0x6c, 0xaa, 0x7b, 0x66,
+        0xfc, 0x09, 0x2e, 0x16, 0x2a, 0xb3, 0xec, 0xcf, 0x0c, 0x3d, 0x2a, 0x18, 0x18, 0xb2, 0x7f,
+        0xea, 0x6d, 0x56, 0xec, 0x35, 0x74, 0xdb, 0x1c, 0x78, 0xac, 0x4a, 0xd0, 0x64, 0x52, 0xe7,
+        0x90, 0x52, 0xb9, 0x8c, 0x09, 0x63, 0x7c, 0xbd, 0xf2, 0xa9, 0xe5, 0x13, 0x57, 0x83,
+    ];
     let conn = rusqlite::Connection::open(path).unwrap();
     let updated = conn
         .prepare_cached(
-            "UPDATE saved_identities SET wrapped_key = ?1, sealed_payload = ?2 WHERE name = 'portal'",
+            "UPDATE saved_identities SET wrapped_key = ?1, sealed_payload = ?2, sealed_binding = ?3 WHERE name = 'portal'",
         )
         .unwrap()
-        .execute((&wrapped, &payload))
+        .execute((&wrapped, &payload, &binding))
         .unwrap();
     assert_eq!(updated, 1);
     drop(conn);
@@ -119,6 +139,9 @@ async fn stored_identity_key_and_payload_open_only_as_a_saved_identity() {
         loaded.payload_plaintext.as_slice(),
         br#"{"cookies":[{"name":"sid","value":"fixture"}]}"#
     );
+    assert_eq!(loaded.identity_seed, 42);
+    assert_eq!(loaded.proxy_binding, None);
+    assert_eq!(loaded.narrowing, None);
     let run_id = goodfetch_protocol::run::RunId::parse("portal").unwrap();
     let wrapped = crate::run_key::Wrapped::from_bytes(wrapped);
     assert!(matches!(
@@ -895,4 +918,337 @@ fn walk(root: &std::path::Path) -> Vec<std::path::PathBuf> {
         }
     }
     out
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+fn assert_no_plaintext_binding_leaks(
+    root: &std::path::Path,
+    seed: u64,
+    cookie_canary: &str,
+    sticky_canary: &str,
+) {
+    let seed_dec = seed.to_string();
+    let seed_hex_lower = format!("{seed:016x}");
+    let seed_hex_upper = format!("{seed:016X}");
+    let little_endian = seed.to_le_bytes();
+    let big_endian = seed.to_be_bytes();
+    for entry in walk(root) {
+        let bytes = std::fs::read(&entry).unwrap();
+        for (label, needle) in [
+            ("cookie canary", cookie_canary.as_bytes()),
+            ("sticky_session canary", sticky_canary.as_bytes()),
+            ("proxy provider", b"bright_data".as_slice()),
+            ("proxy server", b"brd.superproxy.io".as_slice()),
+            ("seed decimal", seed_dec.as_bytes()),
+            ("seed hex lower", seed_hex_lower.as_bytes()),
+            ("seed hex upper", seed_hex_upper.as_bytes()),
+            ("seed LE bytes", little_endian.as_slice()),
+            ("seed BE bytes", big_endian.as_slice()),
+        ] {
+            assert!(
+                !contains_bytes(&bytes, needle),
+                "{label} leaked in plaintext into {}",
+                entry.display()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn identity_seed_proxy_binding_and_narrowing_are_encrypted_on_disk_and_redacted_in_debug() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::new(dir.path().to_path_buf());
+    let version = product(1, 0);
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let store = SavedIdentityStore::of(
+        home.saved_identities(&version),
+        home.saved_identities_lock(&version),
+        &version,
+        None,
+        owner,
+    );
+    let seed: u64 = 0x5eed_cafe_1234_9876;
+    let cookie_canary = "c4n4ry-binding-cookie-7711";
+    let sticky_canary = "stickycanary9f8e7d6c";
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let mut id = sample_identity("stealth-bound", cookie_canary);
+    id.access_mode = "stealth".to_owned();
+    id.identity_seed = seed;
+    id.was_lent = true;
+    id.proxy_binding = Some(SavedProxyBinding {
+        server: Some("http://brd.superproxy.io:33335".to_owned()),
+        provider: Some("bright_data".to_owned()),
+        country: Some("DE".to_owned()),
+        kind: Some(ProxyKind::Residential),
+        sticky_session: Some(sticky_canary.to_owned()),
+    });
+    id.narrowing = Some(SavedIdentityNarrowing {
+        os: vec!["linux".to_owned()],
+        device: vec!["desktop".to_owned()],
+        brand: vec!["chrome".to_owned()],
+    });
+
+    let seed_dec = seed.to_string();
+    let seed_hex_lower = format!("{seed:016x}");
+    let new_debug = format!("{id:?}");
+    assert!(!new_debug.contains(&seed_dec), "{new_debug}");
+    assert!(!new_debug.contains(&seed_hex_lower), "{new_debug}");
+    assert!(!new_debug.contains(cookie_canary), "{new_debug}");
+    assert!(!new_debug.contains(sticky_canary), "{new_debug}");
+
+    let info = store
+        .save(
+            id,
+            "secretfile:run-state-key".to_owned(),
+            kek("binding-test-kek"),
+            now,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(info.proxy_bound);
+    assert!(info.was_lent);
+
+    assert_no_plaintext_binding_leaks(dir.path(), seed, cookie_canary, sticky_canary);
+
+    // Schema must not carry plaintext `identity_seed` or `proxy_binding` columns.
+    let conn = rusqlite::Connection::open(home.saved_identities(&version)).unwrap();
+    let columns: Vec<String> = conn
+        .prepare("PRAGMA table_info(saved_identities)")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(1))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(!columns.iter().any(|c| c == "identity_seed"), "{columns:?}");
+    assert!(!columns.iter().any(|c| c == "proxy_binding"), "{columns:?}");
+    assert!(columns.iter().any(|c| c == "proxy_bound"), "{columns:?}");
+    assert!(columns.iter().any(|c| c == "sealed_binding"), "{columns:?}");
+    drop(conn);
+
+    let (sealed, _) = store
+        .load_sealed("stealth-bound".to_owned(), now, None, false)
+        .await
+        .unwrap();
+    let sealed = sealed.unwrap();
+    let sealed_debug = format!("{sealed:?}");
+    assert!(!sealed_debug.contains(&seed_dec), "{sealed_debug}");
+    assert!(!sealed_debug.contains(cookie_canary), "{sealed_debug}");
+    assert!(!sealed_debug.contains(sticky_canary), "{sealed_debug}");
+
+    let loaded = sealed.open(&kek("binding-test-kek")).unwrap();
+    let loaded_debug = format!("{loaded:?}");
+    assert!(!loaded_debug.contains(&seed_dec), "{loaded_debug}");
+    assert!(!loaded_debug.contains(&seed_hex_lower), "{loaded_debug}");
+    assert!(!loaded_debug.contains(cookie_canary), "{loaded_debug}");
+    assert!(!loaded_debug.contains(sticky_canary), "{loaded_debug}");
+
+    assert_eq!(loaded.identity_seed, seed);
+    assert_eq!(
+        loaded
+            .proxy_binding
+            .as_ref()
+            .and_then(|b| b.sticky_session.as_deref()),
+        Some(sticky_canary)
+    );
+    assert_eq!(
+        loaded.narrowing,
+        Some(SavedIdentityNarrowing {
+            os: vec!["linux".to_owned()],
+            device: vec!["desktop".to_owned()],
+            brand: vec!["chrome".to_owned()],
+        })
+    );
+}
+
+#[rstest]
+#[case::access_mode_tampered(
+    "UPDATE saved_identities SET access_mode = 'standard' WHERE name = 'bound'"
+)]
+#[case::was_lent_tampered("UPDATE saved_identities SET was_lent = 0 WHERE name = 'bound'")]
+#[case::proxy_bound_tampered("UPDATE saved_identities SET proxy_bound = 0 WHERE name = 'bound'")]
+#[case::machine_binding_cleared(
+    "UPDATE saved_identities SET machine_binding = NULL WHERE name = 'bound'"
+)]
+#[case::machine_binding_modified(
+    "UPDATE saved_identities SET machine_binding = 'machine-other' WHERE name = 'bound'"
+)]
+#[case::browser_family_tampered(
+    "UPDATE saved_identities SET browser_family = 'firefox' WHERE name = 'bound'"
+)]
+#[case::user_agent_tampered(
+    "UPDATE saved_identities SET user_agent = 'Spoofed/1.0' WHERE name = 'bound'"
+)]
+#[case::locale_tampered("UPDATE saved_identities SET locale = 'en-US' WHERE name = 'bound'")]
+#[case::timezone_id_tampered(
+    "UPDATE saved_identities SET timezone_id = 'UTC' WHERE name = 'bound'"
+)]
+#[case::swapped_payload_into_binding(
+    "UPDATE saved_identities SET sealed_binding = sealed_payload WHERE name = 'bound'"
+)]
+#[tokio::test]
+async fn tampering_binding_or_bound_plaintext_columns_refuses_to_open(#[case] sql: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::new(dir.path().to_path_buf());
+    let version = product(1, 0);
+    let path = home.saved_identities(&version);
+    let store = SavedIdentityStore::of(
+        path.clone(),
+        home.saved_identities_lock(&version),
+        &version,
+        None,
+        Arc::new(TaskOwner::root(BlockingPolicy::Inline)),
+    );
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let mut id = sample_identity("bound", "tok");
+    id.access_mode = "stealth".to_owned();
+    id.was_lent = true;
+    id.machine_binding = Some("machine-bound-1".to_owned());
+    id.proxy_binding = Some(SavedProxyBinding {
+        server: Some("http://proxy.test:8080".to_owned()),
+        provider: None,
+        country: None,
+        kind: None,
+        sticky_session: None,
+    });
+    store
+        .save(id, "env:KEK".to_owned(), kek("tamper-kek"), now, None)
+        .await
+        .unwrap();
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(conn.execute(sql, []).unwrap(), 1);
+    drop(conn);
+
+    let (sealed, _) = store
+        .load_sealed("bound".to_owned(), now, None, false)
+        .await
+        .unwrap();
+    assert!(matches!(
+        sealed.unwrap().open(&kek("tamper-kek")),
+        Err(KeyError::DoesNotOpen)
+    ));
+}
+
+#[tokio::test]
+async fn preserved_machine_binding_is_authenticated_and_last_used_at_stays_mutable_without_kek() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::new(dir.path().to_path_buf());
+    let version = product(1, 0);
+    let path = home.saved_identities(&version);
+    let store = SavedIdentityStore::of(
+        path.clone(),
+        home.saved_identities_lock(&version),
+        &version,
+        None,
+        Arc::new(TaskOwner::root(BlockingPolicy::Inline)),
+    );
+    let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let t2 = t1 + Duration::from_secs(3600);
+    let t3 = t2 + Duration::from_secs(3600);
+
+    let mut initial = sample_identity("preserved", "tok1");
+    initial.machine_binding = Some("machine-alpha".to_owned());
+    store
+        .save(initial, "env:KEK".to_owned(), kek("preserve-kek"), t1, None)
+        .await
+        .unwrap();
+
+    // Re-saving with `machine_binding: None` and `preserve_existing_machine_binding: true`
+    // must seal the preserved machine binding inside `sealed_binding`.
+    let mut resaved = sample_identity("preserved", "tok2");
+    resaved.machine_binding = None;
+    resaved.preserve_existing_machine_binding = true;
+    let info = store
+        .save(resaved, "env:KEK".to_owned(), kek("preserve-kek"), t2, None)
+        .await
+        .unwrap();
+    assert!(info.machine_bound);
+
+    // Touching `last_used_at` without the KEK must still open cleanly.
+    let (sealed, _) = store
+        .load_sealed("preserved".to_owned(), t3, None, true)
+        .await
+        .unwrap();
+    let loaded = sealed.unwrap().open(&kek("preserve-kek")).unwrap();
+    assert_eq!(loaded.machine_binding.as_deref(), Some("machine-alpha"));
+    assert_eq!(loaded.info.last_used_at, t3);
+
+    // Clearing the preserved `machine_binding` in SQLite must fail closed.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(
+        conn.execute(
+            "UPDATE saved_identities SET machine_binding = NULL WHERE name = 'preserved'",
+            []
+        )
+        .unwrap(),
+        1
+    );
+    drop(conn);
+    let (tampered, _) = store
+        .load_sealed("preserved".to_owned(), t3, None, false)
+        .await
+        .unwrap();
+    assert!(matches!(
+        tampered.unwrap().open(&kek("preserve-kek")),
+        Err(KeyError::DoesNotOpen)
+    ));
+}
+
+#[tokio::test]
+async fn flipping_a_bit_in_sealed_binding_refuses_to_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::new(dir.path().to_path_buf());
+    let version = product(1, 0);
+    let path = home.saved_identities(&version);
+    let store = SavedIdentityStore::of(
+        path.clone(),
+        home.saved_identities_lock(&version),
+        &version,
+        None,
+        Arc::new(TaskOwner::root(BlockingPolicy::Inline)),
+    );
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    store
+        .save(
+            sample_identity("flip", "tok"),
+            "env:KEK".to_owned(),
+            kek("flip-kek"),
+            now,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let mut sealed_binding: Vec<u8> = conn
+        .query_row(
+            "SELECT sealed_binding FROM saved_identities WHERE name = 'flip'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let last = sealed_binding.len() - 1;
+    sealed_binding[last] ^= 0x01;
+    conn.execute(
+        "UPDATE saved_identities SET sealed_binding = ?1 WHERE name = 'flip'",
+        [&sealed_binding],
+    )
+    .unwrap();
+    drop(conn);
+
+    let (sealed, _) = store
+        .load_sealed("flip".to_owned(), now, None, false)
+        .await
+        .unwrap();
+    assert!(matches!(
+        sealed.unwrap().open(&kek("flip-kek")),
+        Err(KeyError::DoesNotOpen)
+    ));
 }

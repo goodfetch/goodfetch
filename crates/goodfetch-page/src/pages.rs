@@ -341,21 +341,23 @@ pub fn contribution_with(
     let approvals = Approvals::default();
     let remote = Arc::new(RemoteSessions::default());
     let identity_pins = pins.clone();
+    let sessions = Sessions::new(
+        (pins, launcher),
+        interception.clone(),
+        dialogs.clone(),
+        approvals.clone(),
+        Arc::clone(&handler_pages),
+    );
+    let lends = crate::lending::LendCoordinator::new(sessions.clone());
     let pages = Pages {
-        sessions: Sessions::new(
-            (pins, launcher),
-            interception.clone(),
-            dialogs.clone(),
-            approvals.clone(),
-            Arc::clone(&handler_pages),
-        ),
+        sessions,
         interception,
         dialogs,
         pauses: pause::ActivePauses::default(),
         recovery: recovery_ladder::RecoveryLadder::default(),
         approvals: approvals.clone(),
         cdp_sessions: cdp_session::CdpSessions::default(),
-        lends: lend::ActiveLends::default(),
+        lends,
         code_sources: CodeSources::default(),
         product: handler_pages,
         blocks,
@@ -2411,7 +2413,7 @@ struct Pages {
     /// The open raw CDP sessions (`page.new_cdp_session`).
     cdp_sessions: cdp_session::CdpSessions,
     /// The open lending endpoints (`page.lend`).
-    lends: lend::ActiveLends,
+    lends: crate::lending::LendCoordinator,
     /// Two-factor authentication `code_sources` state (one-time use & webhooks).
     code_sources: CodeSources,
     /// The Product's seam that sets what its handlers' pages carry, which

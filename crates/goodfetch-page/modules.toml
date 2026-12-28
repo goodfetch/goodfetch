@@ -32,7 +32,7 @@ init_scripts = ["cdp", "page_children", "sync"]
 input = ["cdp", "errors", "guard", "page_owner"]
 interception = ["approvals", "blocks", "browser_run", "cdp", "clean_up_versions", "errors", "page_children", "page_events", "page_value", "paused_body", "placeholders", "proxy", "sync", "trace"]
 kept_tree = ["sync"]
-lending = ["cdp", "errors", "sessions", "sync", "trace"]
+lending = ["approvals", "cdp", "errors", "pool", "sessions", "sync", "trace"]
 locator = []
 navigation_provenance = ["sync"]
 noindex = []
@@ -153,6 +153,11 @@ robots_txt = []
 session_pages = ["charset_refetch", "life", "lifecycle", "robots_txt"]
 spare = ["life", "lifecycle", "session_pages", "spare_store"]
 spare_store = []
+
+# Which of `lending`'s own modules may import which.
+[submodules.lending]
+coordinator = []
+table = []
 
 # Which of `pool`'s own modules may import which.
 [submodules.pool]

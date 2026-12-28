@@ -402,7 +402,7 @@ function hostIn<Id>(
       return sent(operation, () => calls.call(operation, params, options), options.signal);
     },
     raw: (operation, params, options) =>
-      sent(operation, () => reach.raw(operation, params, options)),
+      sent(operation, () => reach.raw(operation, params, options), options.signal),
     child: <ChildId>(childId: ChildId) => hostIn(reach, run, valueIn(value), childId),
     async close<Name extends keyof CollieOperationTypes>(
       operation: Name,

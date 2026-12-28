@@ -344,7 +344,7 @@ filter = """
 priority = 90
 
 # Declarative cost-tier filtersets across all 35 workspace integration test
-# binaries (30 `tests/<target>/main.rs` + 5 standalone `tests/*.rs`, 774
+# binaries (30 `tests/<target>/main.rs` + 5 standalone `tests/*.rs`, 776
 # classified targets total; spec #4187, #4207). `xtask test-tiers` (wired into
 # `just lint`) enforces that every top-level `mod` in every workspace
 # `tests/<target>/main.rs` and every standalone `tests/*.rs` binary belongs to
@@ -391,11 +391,11 @@ leak-timeout = { period = "1s", result = "fail" }
 [profile.hermetic.junit]
 path = "junit.xml"
 
-# Cost tier: `browser` (156 modules across 9 integration binaries).
+# Cost tier: `browser` (158 modules across 9 integration binaries).
 [profile.browser]
 default-filter = """
 (binary_id(goodfetch-bench::it) & test(/^(ablation|browser_cdp)::/))
-| (binary_id(goodfetch-collie::it) & test(/^(advisories|background_traffic|block_classification|borrowed_browser|browser|browser_pool|canaries|clean_up_rules|cookies_and_storage|domain_bounds_and_approvals|domain_narrowing|egress_relay|extra_loopback|group_erasure|group_limits|hooks|huge_pages|human_input|identified|init|installed_browser_import|journeys|launch|launch_switches|lending|live_view|locator|log|navigation_egress|ops|page|page_ends|page_events|plugin_extractor|plugin_shim|plugin_test|private_ranges|profile_and_imports|proxy|proxy_limits|recovery_ladder|relay_fingerprint|renderer_sandbox|request_kinds|request_secrets|running_browser|saved_identities|sdk|sdk_handlers|secrets|session_emulation|session_permissions|sessions|settings_flags|shedding|signing_key|site_preferences|skill_examples|stealth_methods|storage|turns|virtual_display)::/))
+| (binary_id(goodfetch-collie::it) & test(/^(advisories|background_traffic|block_classification|borrowed_browser|browser|browser_pool|canaries|clean_up_rules|cookies_and_storage|domain_bounds_and_approvals|domain_narrowing|egress_relay|extra_loopback|group_erasure|group_limits|hooks|huge_pages|human_input|identified|init|installed_browser_import|journeys|launch|launch_switches|lending|live_view|live_view_grants|live_view_input|locator|log|navigation_egress|ops|page|page_ends|page_events|plugin_extractor|plugin_shim|plugin_test|private_ranges|profile_and_imports|proxy|proxy_limits|recovery_ladder|relay_fingerprint|renderer_sandbox|request_kinds|request_secrets|running_browser|saved_identities|sdk|sdk_handlers|secrets|session_emulation|session_permissions|sessions|settings_flags|shedding|signing_key|site_preferences|skill_examples|stealth_methods|storage|turns|virtual_display)::/))
 | (binary_id(goodfetch-collie-client::it) & test(/^(browser_setup|complete_error_details|product_and_provisioning)::/))
 | (binary_id(goodfetch-conformance::it) & test(/^(browser_host|cdp_conformance_browser|journey_run|page|protocol|smart_app_control)::/))
 | (binary_id(goodfetch-fetch-tier::it) & test(/^(fingerprint|light_browser)::/))

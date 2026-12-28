@@ -292,6 +292,11 @@ pub(crate) trait DaemonSide: Send + Sync {
     fn live_view(&self) -> LiveView;
     /// Whether this Daemon serves accounts (`accounts.enabled`, ADR 0149).
     fn serves_accounts(&self) -> bool;
+    /// The WebSocket URL of the Daemon's Live view channel (`ws://.../live-view`
+    /// or `wss://.../live-view`), or `None` when no Live view listener is open.
+    fn live_view_url(&self) -> Option<String> {
+        None
+    }
 }
 
 /// The Daemon handle and `exposed` flag installed on [`EngineContext`] while

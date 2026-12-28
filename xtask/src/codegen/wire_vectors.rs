@@ -284,14 +284,23 @@ fn live_view_vectors() -> Result<(Value, Value)> {
         "tabs": round_trip(
             "live_view_engine_messages.tabs",
             &LiveViewEngineMessage::Tabs {
-                tabs: vec![LiveViewTab { page: page.clone() }],
+                tabs: vec![LiveViewTab {
+                    page: page.clone(),
+                    paused: false,
+                }],
                 shown: Some(page),
             },
         )?,
         "pause": round_trip(
             "live_view_engine_messages.pause",
             &LiveViewEngineMessage::Pause {
+                pause: None,
+                page: None,
                 reason: Some("confirm checkout".to_owned()),
+                until: None,
+                raised_by: None,
+                since: None,
+                deadline: None,
             },
         )?,
         "redirect": round_trip(

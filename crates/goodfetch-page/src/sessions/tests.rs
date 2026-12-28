@@ -3529,7 +3529,7 @@ async fn reopen_failed_enforced(params: Value, context: CallContext) -> Result<V
     );
     let reimport_s1 = err_code(
         sessions
-            .reimport_source(&s1, &context)
+            .reimport_source(&s1, None, &context)
             .await
             .map(|b| json!(b)),
     );
@@ -5152,7 +5152,8 @@ async fn reimport_source_off_origin_survives_resume(
             NewSessionParams {
                 run_id: run_id.clone(),
                 source: Some(Some(SessionSource::StateFile {
-                    path: state_file1.clone(),
+                    path: Some(state_file1.clone()),
+                    upload: None,
                     format: None,
                     key: None,
                     domains: None,
@@ -5178,7 +5179,8 @@ async fn reimport_source_off_origin_survives_resume(
             NewSessionParams {
                 run_id: run_id.clone(),
                 source: Some(Some(SessionSource::StateFile {
-                    path: state_file2.clone(),
+                    path: Some(state_file2.clone()),
+                    upload: None,
                     format: None,
                     key: None,
                     domains: None,
@@ -5247,10 +5249,10 @@ async fn reimport_source_off_origin_survives_resume(
     .unwrap();
 
     let r1 = sessions1
-        .reimport_source(&opened1.session_id, &context)
+        .reimport_source(&opened1.session_id, None, &context)
         .await?;
     let r2 = sessions1
-        .reimport_source(&opened2.session_id, &context)
+        .reimport_source(&opened2.session_id, None, &context)
         .await?;
     drop(sessions1);
 
@@ -6198,7 +6200,8 @@ async fn reimport_source_additive_merge(
             NewSessionParams {
                 run_id: run_id.clone(),
                 source: Some(Some(SessionSource::StateFile {
-                    path: state_file.clone(),
+                    path: Some(state_file.clone()),
+                    upload: None,
                     format: None,
                     key: None,
                     domains: None,
@@ -6245,7 +6248,7 @@ async fn reimport_source_additive_merge(
     )
     .unwrap();
     let reimported = sessions1
-        .reimport_source(&opened.session_id, &context)
+        .reimport_source(&opened.session_id, None, &context)
         .await?;
     drop(sessions1);
 
@@ -6906,7 +6909,7 @@ async fn strict_http_reopen_persisted_session(
         .await
         .expect_err("session.clear_cookies must refuse under strict_http");
     let reimport_err = sessions2
-        .reimport_source(&opened.session_id, &context)
+        .reimport_source(&opened.session_id, None, &context)
         .await
         .expect_err("session.reimport_source must refuse under strict_http");
     let config = crate::cdp::launch::LocalBrowserConfig {

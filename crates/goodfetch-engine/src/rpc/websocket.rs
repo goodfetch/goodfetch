@@ -39,6 +39,7 @@ use tokio_tungstenite::tungstenite::{Error, Message};
 
 use crate::endpoint::{self, Authorities, Hosts, Origins, Refusal};
 use crate::framing::{Frame, MAX_MESSAGE_BYTES};
+use crate::live_view::Grants;
 use crate::transport::{ConnectionReader, ConnectionWriter};
 
 /// Why no WebSocket opened.
@@ -170,8 +171,13 @@ pub(super) enum Opened {
     /// The protocol's WebSocket, its two directions.
     Protocol(MessageReader, MessageWriter),
     /// A Live view channel, boxed: its stream is several times the
-    /// protocol's two halves.
-    LiveView(Box<LiveViewSocket>),
+    /// protocol's two halves, together with the handshake's `Origin` and
+    /// whether it matched the Daemon's own authorities (ADR 0149).
+    LiveView {
+        socket: Box<LiveViewSocket>,
+        origin: Option<String>,
+        origin_matches_daemon: bool,
+    },
 }
 
 /// A Live view channel's WebSocket.
@@ -200,9 +206,12 @@ pub(super) async fn accept(
     authorities: &Authorities,
     forwarded: Forwarded,
     paths: &[Path],
+    live_view_grants: Option<&Grants>,
 ) -> Result<Opened, NotOpened> {
     let mut asked = None;
     let mut refused = None;
+    let mut handshake_origin: Option<String> = None;
+    let mut origin_matches_daemon = false;
     #[expect(
         clippy::result_large_err,
         reason = "tungstenite's handshake callback answers its own `ErrorResponse`"
@@ -215,9 +224,28 @@ pub(super) async fn accept(
             *answer.status_mut() = StatusCode::NOT_FOUND;
             return Err(answer);
         }
+        let origin = request
+            .headers()
+            .get(header::ORIGIN)
+            .and_then(|value| value.to_str().ok())
+            .map(ToOwned::to_owned);
         match refusal(request, authorities, forwarded) {
             None if path == Path::Protocol => Ok(with_subprotocol(request, response)),
-            None => Ok(response),
+            None => {
+                handshake_origin = origin;
+                origin_matches_daemon = true;
+                Ok(response)
+            }
+            Some(Refusal::OriginForeign | Refusal::OriginMissing)
+                if path == Path::LiveView
+                    && live_view_grants.is_some_and(|grants| {
+                        grants.admits_handshake_origin(origin.as_deref())
+                    }) =>
+            {
+                handshake_origin = origin;
+                origin_matches_daemon = false;
+                Ok(response)
+            }
             Some(refusal) => {
                 refused = Some(refusal);
                 *answer.status_mut() = StatusCode::FORBIDDEN;
@@ -229,7 +257,11 @@ pub(super) async fn accept(
     let stream: Carried = Box::new(stream);
     let opened = tokio_tungstenite::accept_hdr_async_with_config(stream, check, Some(config)).await;
     match (opened, refused, asked) {
-        (Ok(socket), _, Some(Path::LiveView)) => Ok(Opened::LiveView(Box::new(socket))),
+        (Ok(socket), _, Some(Path::LiveView)) => Ok(Opened::LiveView {
+            socket: Box::new(socket),
+            origin: handshake_origin,
+            origin_matches_daemon,
+        }),
         (Ok(socket), _, _) => {
             let (sink, stream) = socket.split();
             Ok(Opened::Protocol(MessageReader(stream), MessageWriter(sink)))

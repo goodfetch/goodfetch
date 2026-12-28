@@ -286,6 +286,26 @@ export class Session extends Handle implements AsyncDisposable {
   }
 
   /**
+   * Brings a headful desktop browser Session's real window to the front (the Live view `window` tier, ADR 0031) and records the takeover in the Audit log. Refused on a headless Session or a Session with no open page.
+   *
+   * @experimental
+   */
+  async focusWindow(): Promise<types.SessionWindowFocused> {
+    warnExperimental("session.focus_window");
+    return this.#host.call("session.focus_window", { sessionId: this.#host.id }, {});
+  }
+
+  /**
+   * Issues a short-lived, single-use Live view grant scoped to one Session and its allowed origins (ADRs 0031 and 0149). View-only is enforced by the engine; a control grant resolves a Human pause only through `until` or a Page check, never by "Done", confirmation or reconciliation. Refused past `live_view.grant.max_ttl`, and kept off MCP, Framework adapters, Integrations, skills and Code mode.
+   *
+   * @experimental
+   */
+  async grantLiveView(mode: types.SessionGrantLiveViewParams["mode"], ttl: types.SessionGrantLiveViewParams["ttl"], options: { readonly origins?: types.SessionGrantLiveViewParams["origins"] | undefined } = {}): Promise<types.LiveViewGrant> {
+    warnExperimental("session.grant_live_view");
+    return this.#host.call("session.grant_live_view", defined({ sessionId: this.#host.id, mode, ttl, origins: options.origins }), {});
+  }
+
+  /**
    * Opens a page in the Session, with its cookies and storage, and its own settings. Once the Session is closed, it raises `closed`.
    *
    * @experimental
@@ -304,6 +324,16 @@ export class Session extends Handle implements AsyncDisposable {
   async pages(options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.SessionPages["pages"]> {
     warnExperimental("session.pages");
     return (await this.#host.call("session.pages", { sessionId: this.#host.id }, { signal: options.signal })).pages;
+  }
+
+  /**
+   * Revokes a Live view grant issued for a Session, closing its open channel if one is active (ADR 0031). Idempotent when the grant has already ended, and kept off MCP, Framework adapters, Integrations, skills and Code mode.
+   *
+   * @experimental
+   */
+  async revokeLiveView(grantId: types.SessionRevokeLiveViewParams["grantId"]): Promise<types.LiveViewGrantRevoked> {
+    warnExperimental("session.revoke_live_view");
+    return this.#host.call("session.revoke_live_view", { sessionId: this.#host.id, grantId }, {});
   }
 
   /**

@@ -518,6 +518,7 @@ impl Sessions {
             self.close_page_owners(std::slice::from_ref(&page));
             return Err(self.closed_session(&session));
         }
+        open.live_view_control.hold_if_controlled(&page, &opened);
         if !self.index.kept(&page, (&session, &open)) {
             return Err(self.closed_session(&session));
         }
@@ -721,6 +722,7 @@ impl Sessions {
                     on_wall_cache_tag: Some(Arc::new(move |domain: &str| {
                         interception_for_consent.tag_pending_cache_wall(domain);
                     })),
+                    control_holder: open.live_view_control.subscribe(),
                 },
                 &sheets,
                 &taken_in.walls,

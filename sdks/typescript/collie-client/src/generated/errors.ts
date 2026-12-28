@@ -11,7 +11,7 @@ import {
   type ErrorIdentity,
   type ErrorLimit,
 } from "../goodfetch-error.ts";
-import type { AddressFamilyUnavailableDetails, ArtifactDownloadFailedDetails, ArtifactUnavailableOfflineDetails, BlockedDetails, BodyNotFoundDetails, BodyUnavailableDetails, BorrowRequiresCdpDetails, BrowserBackendUnavailableDetails, BrowserLaunchFailedDetails, BrowserNeedsGuiSessionDetails, BrowserNotInstalledDetails, BrowserSandboxUnavailableDetails, CallCancelledDetails, CapabilityUnavailableDetails, CdpCommandRefusedDetails, CdpUrlNotAllowedDetails, CdpUrlNotBrowserDetails, CdpUrlUnauthorizedDetails, CdpUrlUnreachableDetails, CertificateChangedDetails, CertificateExceptionUnsupportedDetails, CertificateInvalidDetails, ChallengeSolverUnavailableDetails, ChallengeUnsolvedDetails, CheckpointBehindDetails, CodeSourceUnavailableDetails, ConfinementUnavailableDetails, ConnectionOverloadedDetails, ContinuationCapacityExceededDetails, ContinuationExpiredDetails, ContinuationNotFoundDetails, ContinuationOwnerLostDetails, ContinuationReadCancelledDetails, ContinuationUnsupportedDetails, ConvertEncodingUnresolvedDetails, ConvertFormatUnsupportedDetails, ConvertInputInvalidDetails, DaemonDrainingDetails, DaemonStopUnconfirmedDetails, DaemonUnreachableDetails, DecisionProviderUnavailableDetails, DetachUnsupportedDetails, DialogAlreadyHandledDetails, DomainNotAllowedDetails, EdgeHandlersUnsupportedDetails, EgressRefusedDetails, EngineExitedDetails, EnginePanickedDetails, ExecutableBlockedBySmartAppControlDetails, ExtractHandlerFailedDetails, ExtractorUnavailableDetails, FileWriteFailedDetails, FormatVersionUnsupportedDetails, HeaderForbiddenDetails, HeaderValueInvalidDetails, HookDuplicateDetails, HookFailedDetails, HumanPauseDeclinedDetails, LeadEpochStaleDetails, LimitNotUnderstoodDetails, LimitRaiseRefusedDetails, ListenerEventsLostDetails, LiveViewViewerLimitDetails, LocalAddressUnavailableDetails, LoggedOutDetails, ModelUnavailableDetails, NameLookupFailedDetails, NameNotResolvedDetails, NavigationFailedDetails, NavigationInterruptedDetails, NotADaemonDetails, NotInProductDetails, NotVerifiedDetails, NotificationChannelUnavailableDetails, NotificationHandlerFailedDetails, PageCheckFailedDetails, PageCrashedDetails, PageFunctionFailedDetails, PageHandlerFailedDetails, PageMemoryExceededDetails, PageNavigatedDuringCallDetails, PageValueInvalidDetails, PassageInvalidDetails, PathNotWritableDetails, PathUnsafeDetails, PatternUnsupportedDetails, PersonRequiredDetails, PluginAttestationInvalidDetails, PluginChangedDetails, PluginDigestMismatchDetails, PluginHandlerFailedDetails, PluginIndexStaleDetails, PluginLimitExceededDetails, PluginNameAmbiguousDetails, PluginNotAllowedDetails, PluginPermissionDeniedDetails, PluginPriceUnknownDetails, PluginRevokedDetails, PluginSignerChangedDetails, PolicyConflictDetails, ProtocolVersionUnsupportedDetails, ProxyAuthFailedDetails, ProxyProviderUnavailableDetails, ProxyRelayUnavailableDetails, ProxyUnavailableDetails, ReachedLimit, RecipeInvalidDetails, RecordingInvalidDetails, ReplayNotAllowedDetails, ResourcesExhaustedDetails, ResponseLimitExceededDetails, ResponseNotRecordedDetails, ResponseTruncatedDetails, RouteAlreadyHandledDetails, RunConflictDetails, RunDetails, RunIdInvalidDetails, RunInterruptedDetails, RunKeyMismatchDetails, RunStateFilesystemUnsupportedDetails, RunTargetUnbuiltDetails, SavedIdentityMismatchDetails, SavedIdentityNotFoundDetails, ScheduleCapExceededDetails, ScheduleExistsDetails, ScheduleNotFoundDetails, ScheduleTriggerInvalidDetails, SchemaValidatorFailedDetails, SearchProviderUnavailableDetails, SecretDomainNotAllowedDetails, SecretInputRefusedDetails, SecretProviderNotSharedDetails, SecretUnavailableDetails, SecretUnboundDetails, SelectorInvalidDetails, SessionBoundToMachineDetails, SessionExportOpenFailedDetails, SessionNotSavableDetails, SessionPersistenceFailedDetails, SessionReservedDetails, SettingInvalidDetails, SettingLockedDetails, SettingNotApplicableDetails, SettingUnknownDetails, SettingsAuditUnconfirmedDetails, SetupRequiredDetails, SitePreferencesRefusedDetails, TargetNotUniqueDetails, TargetUnsupportedDetails, TokenNotAuthorizedDetails, TooManyCallsDetails, TooManyRedirectsDetails, UncertainEffect, ValueInvalidDetails, WebhookInvalidDetails } from "./types.ts";
+import type { AddressFamilyUnavailableDetails, ArtifactDownloadFailedDetails, ArtifactUnavailableOfflineDetails, BlockedDetails, BodyNotFoundDetails, BodyUnavailableDetails, BorrowRequiresCdpDetails, BrowserBackendUnavailableDetails, BrowserLaunchFailedDetails, BrowserNeedsGuiSessionDetails, BrowserNotInstalledDetails, BrowserSandboxUnavailableDetails, CallCancelledDetails, CapabilityUnavailableDetails, CdpCommandRefusedDetails, CdpUrlNotAllowedDetails, CdpUrlNotBrowserDetails, CdpUrlUnauthorizedDetails, CdpUrlUnreachableDetails, CertificateChangedDetails, CertificateExceptionUnsupportedDetails, CertificateInvalidDetails, ChallengeSolverUnavailableDetails, ChallengeUnsolvedDetails, CheckpointBehindDetails, CodeSourceUnavailableDetails, ConfinementUnavailableDetails, ConnectionOverloadedDetails, ContinuationCapacityExceededDetails, ContinuationExpiredDetails, ContinuationNotFoundDetails, ContinuationOwnerLostDetails, ContinuationReadCancelledDetails, ContinuationUnsupportedDetails, ConvertEncodingUnresolvedDetails, ConvertFormatUnsupportedDetails, ConvertInputInvalidDetails, DaemonDrainingDetails, DaemonStopUnconfirmedDetails, DaemonUnreachableDetails, DecisionProviderUnavailableDetails, DetachUnsupportedDetails, DialogAlreadyHandledDetails, DomainNotAllowedDetails, EdgeHandlersUnsupportedDetails, EgressRefusedDetails, EngineExitedDetails, EnginePanickedDetails, ExecutableBlockedBySmartAppControlDetails, ExtractHandlerFailedDetails, ExtractorUnavailableDetails, FileWriteFailedDetails, FormatVersionUnsupportedDetails, HeaderForbiddenDetails, HeaderValueInvalidDetails, HookDuplicateDetails, HookFailedDetails, HumanPauseDeclinedDetails, LeadEpochStaleDetails, LimitNotUnderstoodDetails, LimitRaiseRefusedDetails, ListenerEventsLostDetails, LiveViewGrantInvalidDetails, LiveViewViewerLimitDetails, LocalAddressUnavailableDetails, LoggedOutDetails, ModelUnavailableDetails, NameLookupFailedDetails, NameNotResolvedDetails, NavigationFailedDetails, NavigationInterruptedDetails, NotADaemonDetails, NotInProductDetails, NotVerifiedDetails, NotificationChannelUnavailableDetails, NotificationHandlerFailedDetails, PageCheckFailedDetails, PageCrashedDetails, PageFunctionFailedDetails, PageHandlerFailedDetails, PageMemoryExceededDetails, PageNavigatedDuringCallDetails, PageValueInvalidDetails, PassageInvalidDetails, PathNotWritableDetails, PathUnsafeDetails, PatternUnsupportedDetails, PermissionDeniedDetails, PersonRequiredDetails, PluginAttestationInvalidDetails, PluginChangedDetails, PluginDigestMismatchDetails, PluginHandlerFailedDetails, PluginIndexStaleDetails, PluginLimitExceededDetails, PluginNameAmbiguousDetails, PluginNotAllowedDetails, PluginPermissionDeniedDetails, PluginPriceUnknownDetails, PluginRevokedDetails, PluginSignerChangedDetails, PolicyConflictDetails, ProtocolVersionUnsupportedDetails, ProxyAuthFailedDetails, ProxyProviderUnavailableDetails, ProxyRelayUnavailableDetails, ProxyUnavailableDetails, ReachedLimit, RecipeInvalidDetails, RecordingInvalidDetails, ReplayNotAllowedDetails, ResourcesExhaustedDetails, ResponseLimitExceededDetails, ResponseNotRecordedDetails, ResponseTruncatedDetails, RouteAlreadyHandledDetails, RunConflictDetails, RunDetails, RunIdInvalidDetails, RunInterruptedDetails, RunKeyMismatchDetails, RunStateFilesystemUnsupportedDetails, RunTargetUnbuiltDetails, SavedIdentityMismatchDetails, SavedIdentityNotFoundDetails, ScheduleCapExceededDetails, ScheduleExistsDetails, ScheduleNotFoundDetails, ScheduleTriggerInvalidDetails, SchemaValidatorFailedDetails, SearchProviderUnavailableDetails, SecretDomainNotAllowedDetails, SecretInputRefusedDetails, SecretProviderNotSharedDetails, SecretUnavailableDetails, SecretUnboundDetails, SelectorInvalidDetails, SessionBoundToMachineDetails, SessionExportOpenFailedDetails, SessionNotSavableDetails, SessionPersistenceFailedDetails, SessionReservedDetails, SettingInvalidDetails, SettingLockedDetails, SettingNotApplicableDetails, SettingUnknownDetails, SettingsAuditUnconfirmedDetails, SetupRequiredDetails, SitePreferencesRefusedDetails, TargetNotUniqueDetails, TargetUnsupportedDetails, TokenNotAuthorizedDetails, TooManyCallsDetails, TooManyRedirectsDetails, UncertainEffect, ValueInvalidDetails, WebhookInvalidDetails } from "./types.ts";
 import { collieWire } from "./wire.ts";
 
 export {
@@ -1439,6 +1439,15 @@ export class HookFailedError extends ProgramError<"hook_failed"> {
 }
 
 /**
+ * A person answered `done` (or `hand_back`) on a Human pause whose `until` condition does not hold yet. The pause stays waiting; finish the step until the condition holds, or answer `decline`.
+ */
+export class HumanPauseConditionUnmetError extends RefusedError<"human_pause_condition_unmet"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "HumanPauseConditionUnmetError", code: "human_pause_condition_unmet", group: "refused", retryable: true });
+  }
+}
+
+/**
  * A person declined the step `page.pause()` asked for, rather than finishing it. The details name the person and their note, when they gave one; the page stays open.
  */
 export class HumanPauseDeclinedError extends RefusedError<"human_pause_declined"> {
@@ -1592,6 +1601,22 @@ export class ListenerEventsLostError extends UnavailableError<"listener_events_l
 export class ListenerFailedError extends ProgramError<"listener_failed"> {
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "ListenerFailedError", code: "listener_failed", group: "program", retryable: false });
+  }
+}
+
+/**
+ * The Live view grant cannot open this channel: `reason` names `origin`, `used`, `revoked` or `expired`. Mint a fresh grant for the Session and allowed origins.
+ */
+export class LiveViewGrantInvalidError extends RefusedError<"live_view_grant_invalid"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<LiveViewGrantInvalidDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "LiveViewGrantInvalidError", code: "live_view_grant_invalid", group: "refused", retryable: false });
+    this.typedDetails = detailsOf<LiveViewGrantInvalidDetails>(fields.details, ["reason"]);
   }
 }
 
@@ -2071,6 +2096,22 @@ export class PatternUnsupportedError extends ProgramError<"pattern_unsupported">
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "PatternUnsupportedError", code: "pattern_unsupported", group: "program", retryable: false });
     this.typedDetails = detailsOf<PatternUnsupportedDetails>(fields.details, ["pattern", "construct"]);
+  }
+}
+
+/**
+ * The caller's role, Named token scope, or Live view control-lock status does not allow the action. `required` names what is needed.
+ */
+export class PermissionDeniedError extends RefusedError<"permission_denied"> {
+  /**
+   * The code's details, typed; `undefined` when they lack a field the type
+   * requires, as those of an error a program builds without details do.
+   */
+  readonly typedDetails: Readonly<PermissionDeniedDetails> | undefined;
+
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "PermissionDeniedError", code: "permission_denied", group: "refused", retryable: false });
+    this.typedDetails = detailsOf<PermissionDeniedDetails>(fields.details, ["required"]);
   }
 }
 
@@ -3596,6 +3637,7 @@ export const collieErrorClasses: Readonly<Record<string, ErrorClass>> = {
   header_value_invalid: HeaderValueInvalidError,
   hook_duplicate: HookDuplicateError,
   hook_failed: HookFailedError,
+  human_pause_condition_unmet: HumanPauseConditionUnmetError,
   human_pause_declined: HumanPauseDeclinedError,
   join_token_refused: JoinTokenRefusedError,
   lead_cannot_leave: LeadCannotLeaveError,
@@ -3607,6 +3649,7 @@ export const collieErrorClasses: Readonly<Record<string, ErrorClass>> = {
   limit_reached: LimitReachedError,
   listener_events_lost: ListenerEventsLostError,
   listener_failed: ListenerFailedError,
+  live_view_grant_invalid: LiveViewGrantInvalidError,
   live_view_viewer_limit: LiveViewViewerLimitError,
   local_address_unavailable: LocalAddressUnavailableError,
   logged_out: LoggedOutError,
@@ -3635,6 +3678,7 @@ export const collieErrorClasses: Readonly<Record<string, ErrorClass>> = {
   path_not_writable: PathNotWritableError,
   path_unsafe: PathUnsafeError,
   pattern_unsupported: PatternUnsupportedError,
+  permission_denied: PermissionDeniedError,
   person_required: PersonRequiredError,
   plugin_artifact_refused: PluginArtifactRefusedError,
   plugin_attestation_invalid: PluginAttestationInvalidError,
@@ -3815,6 +3859,7 @@ export type CollieErrorCode =
   | "header_value_invalid"
   | "hook_duplicate"
   | "hook_failed"
+  | "human_pause_condition_unmet"
   | "human_pause_declined"
   | "internal"
   | "join_token_refused"
@@ -3827,6 +3872,7 @@ export type CollieErrorCode =
   | "limit_reached"
   | "listener_events_lost"
   | "listener_failed"
+  | "live_view_grant_invalid"
   | "live_view_viewer_limit"
   | "local_address_unavailable"
   | "logged_out"
@@ -3855,6 +3901,7 @@ export type CollieErrorCode =
   | "path_not_writable"
   | "path_unsafe"
   | "pattern_unsupported"
+  | "permission_denied"
   | "person_required"
   | "plugin_artifact_refused"
   | "plugin_attestation_invalid"
@@ -4036,6 +4083,7 @@ export type CollieError =
   | HeaderValueInvalidError
   | HookDuplicateError
   | HookFailedError
+  | HumanPauseConditionUnmetError
   | HumanPauseDeclinedError
   | InternalError<"internal">
   | JoinTokenRefusedError
@@ -4048,6 +4096,7 @@ export type CollieError =
   | LimitReachedError
   | ListenerEventsLostError
   | ListenerFailedError
+  | LiveViewGrantInvalidError
   | LiveViewViewerLimitError
   | LocalAddressUnavailableError
   | LoggedOutError
@@ -4076,6 +4125,7 @@ export type CollieError =
   | PathNotWritableError
   | PathUnsafeError
   | PatternUnsupportedError
+  | PermissionDeniedError
   | PersonRequiredError
   | PluginArtifactRefusedError
   | PluginAttestationInvalidError

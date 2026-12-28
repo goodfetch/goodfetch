@@ -221,8 +221,208 @@ not_journey = "part"
 status = "active"
 
 [[story]]
+id = 33
+title = "As a person, I want to see a paused Session's reason and `until` condition from \"Needs you\" or a Notification, and for a consent wall to answer \"for this run\" or \"always for this domain\", with \"always\" alone writing user configuration, so that I know what to do and decide how far my answer goes (ADRs 0031, 0048, 0092)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 34
+title = "As a person, I want \"Done\" accepted only while `until` holds, or at once when it has none, \"Decline\" with a note to fail the program's call with `human_pause_declined`, and an Agent's own pause answered, declined or timed out to return to the model as that action's outcome and fail no call, so that a program never continues on a false word and an Agent can go on (ADRs 0092, 0100)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 35
+title = "As a person, I want the Live view to close no page a Human pause holds, and a closed headful window or a browser that quits to end the pause with `by: \"browser\"` and an Audit entry, so that I never end a program's step by closing a page and the program is told what happened (ADR 0113)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 36
+title = "As a person, I want a lost Client, a dropped network or a sleeping device to leave the pause waiting, with no Notification for a pause it did not end, and control I held to go back to *waiting*, never to automation, so that a bad connection changes nothing (ADR 0113)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 37
+title = "As a person on my own desktop with a headful browser, I want taking control from the CLI to bring the real window to the front, so that I act in the browser itself (ADR 0031)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "reach"
+status = "active"
+
+[[story]]
 id = 38
 title = "As a person watching a headless browser, I want frames sized to my screen under acknowledgement-based flow control, every viewer counting against a limit, so that the view keeps up without flooding my connection and a Session cannot be flooded (ADR 0031)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 46
+title = "As a person with a non-QWERTY layout or an IME, I want keys sent with both `code` and `key` and composition forwarded, so that I type my own language correctly (ADRs 0031, 0073)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 47
+title = "As a person on a phone, I want touch input and a pop-up keyboard field, so that I can act from there (ADR 0031)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 48
+title = "As a keyboard user of the Live view's component, I want a documented chord that always moves focus out, so that I am never trapped in the remote page (ADRs 0031, 0073)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 50
+title = "As a person, I want any number of people to watch a Session while taking control locks it for one, so that two people never type into one page (ADR 0031)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 51
+title = "As a person in control, I want the program to resume only after handing back and a passing Page check, or when the pause is resolved, so that it never acts under my hands (ADRs 0031, 0092)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 52
+title = "As a person in control, I want to be warned after 2 minutes without input and to lose control after 3, back to *waiting*, never to automation, so that an abandoned takeover frees the page safely (ADR 0031)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 53
+title = "As a person who needs control another holds, I want to ask for it and get it after 30 s without an answer, and as an operator to force it, so that nobody blocks a page for good (ADR 0031)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 54
+title = "As a user, I want those timings as settings, so that a slow MFA flow gets more time (ADR 0031)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 55
+title = "As a person in control, I want the Consent prompt runner's clicks to stop and my answer recorded as mine for that Session only, so that the engine never fights me (ADR 0048)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 56
+title = "As an operator, I want taking control, handing back, the start and end of input, and each pause a person's answer or a closed page ended recorded in the Audit log, never keystrokes, so that who acted is known without what they typed (ADRs 0031, 0113)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 57
+title = "As a person, I want the governor never to end a page I control and my run to stop last, so that a takeover is never cut from under me (ADRs 0040, 0122)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 59
+title = "As a developer, I want `session.grant_live_view` to return a short-lived, single-use token scoped to one Session and tied to its origins, so that my end users finish a login without an account (ADRs 0031, 0149)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 60
+title = "As a developer, I want `<goodfetch-live-view>` and a React wrapper emitting connection, control and Session events, so that I embed the view in my product (ADRs 0031, 0149)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 61
+title = "As a developer, I want view-only enforced by the engine, which drops a viewer's input, so that my page cannot be tricked into control (ADR 0031)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 62
+title = "As a developer, I want a control grant's pause to resolve only through its `until` or Page check, never by \"Done\", a confirmation or a reconciliation, so that a grant holder is never taken for a person (ADRs 0031, 0092)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 63
+title = "As a developer, I want a grant revoked when its Session ends or when I revoke it, so that it cannot outlive its use (ADR 0031)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 64
+title = "As an operator, I want every grant, and consent answers made under it, in the Audit log, so that I know who could act (ADRs 0031, 0048)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 91
+title = "As a user, I want a Session source refused where its kind is not allowed, `domains` required and `*` taken only when typed, so that a login never leaves by accident (ADR 0056)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 92
+title = "As a user, I want the clear-text `storageState` export and widening a source's `domains` recorded, and under step-up on a Daemon with accounts, so that it is deliberate (ADRs 0031, 0056)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 93
+title = "As a user, I want a model, an Integration or a Recipe run to wait for my approval before it imports, borrows, saves, deletes or exports a login, so that an injected agent cannot change my login (ADRs 0056, 0092)."
 milestone = "M3 Browser automation"
 journey = false
 not_journey = "part"
@@ -310,6 +510,14 @@ journey = false
 not_journey = "part"
 status = "retired"
 reason = "The Console left both Products (ADR 0137), and this story was its alone."
+
+[[story]]
+id = 117
+title = "As a person, I want the Live view and event streams to follow a Group member's redirect to the member that owns the run, or be forwarded when it has no reachable `advertise_url`, so that watching works on any pod (ADR 0055)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
 
 [[story]]
 id = 120
@@ -498,8 +706,24 @@ not_journey = "part"
 status = "active"
 
 [[story]]
+id = 141
+title = "As a person away from a terminal, I want a Notification to name the exact command to run, with no credential in it, so that I know where to go (ADRs 0027, 0149)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
 id = 144
 title = "As an operator, I want to switch the Live view off, so that a deployment that does not want it costs nothing for it."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 145
+title = "As a person with only the CLI and a headless browser, I want a grant for a page of my own, with a sample to run, so that I can still watch and act (ADR 0149)."
 milestone = "M3 Browser automation"
 journey = false
 not_journey = "part"

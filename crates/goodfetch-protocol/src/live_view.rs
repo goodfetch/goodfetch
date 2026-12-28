@@ -17,6 +17,8 @@
 //! Each field records the protocol minor that added it, as `arrived_in` in
 //! its schema (ADR 0096).
 
+use std::time::SystemTime;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +28,8 @@ use crate::catalog::{
 use crate::daemon::DaemonToken;
 use crate::jsonrpc::ErrorObject;
 use crate::page::{PageId, SessionId};
+use crate::point_in_time::PointInTime;
+use crate::run::PauseOrigin;
 use crate::settings::SettingLimit;
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
@@ -93,6 +97,82 @@ pub const MAX_VIEWERS: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
+fn two_minutes() -> serde_json::Value {
+    serde_json::json!(2_u64 * 60 * 1000)
+}
+
+/// `live_view.control.idle_warning` (ADR 0031).
+pub const CONTROL_IDLE_WARNING: Setting = Setting {
+    name: "live_view.control.idle_warning",
+    description: "How long a person in control of a Session may go without sending input before the Live view sends an `idle_warning`: 2 minutes. Settable at every layer.",
+    kind: ValueKind::Duration,
+    default: two_minutes,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+fn three_minutes() -> serde_json::Value {
+    serde_json::json!(3_u64 * 60 * 1000)
+}
+
+/// `live_view.control.idle_release` (ADR 0031).
+pub const CONTROL_IDLE_RELEASE: Setting = Setting {
+    name: "live_view.control.idle_release",
+    description: "How long a person in control of a Session may go without sending input before losing control back to `waiting`, never to `automation`: 3 minutes. Settable at every layer.",
+    kind: ValueKind::Duration,
+    default: three_minutes,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+fn thirty_seconds() -> serde_json::Value {
+    serde_json::json!(30_u64 * 1000)
+}
+
+/// `live_view.control.request_timeout` (ADR 0031).
+pub const CONTROL_REQUEST_TIMEOUT: Setting = Setting {
+    name: "live_view.control.request_timeout",
+    description: "How long a queued control request waits for the current holder's answer before control passes to the requester automatically: 30 seconds. Settable at every layer.",
+    kind: ValueKind::Duration,
+    default: thirty_seconds,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+fn one_hour() -> serde_json::Value {
+    serde_json::json!(60_u64 * 60 * 1000)
+}
+
+/// `live_view.grant.max_ttl` (ADR 0031, issue 1014).
+pub const GRANT_MAX_TTL: Setting = Setting {
+    name: "live_view.grant.max_ttl",
+    description: "Maximum lifetime of a Live view grant issued by `session.grant_live_view`: 1 hour (3,600,000 ms). Requests past this ceiling are refused. Set in user configuration or an Operator policy only.",
+    kind: ValueKind::Duration,
+    default: one_hour,
+    clearable: false,
+    authority: Authority::Machine,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// One viewer more than `live_view.max_viewers`.
 pub const LIVE_VIEW_VIEWER_LIMIT: ErrorCodeDefinition = ErrorCodeDefinition {
     name: "live_view_viewer_limit",
@@ -109,6 +189,40 @@ pub struct LiveViewViewerLimitDetails {
     /// `live_view.max_viewers`, its value and its layer.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub limit: SettingLimit,
+}
+
+/// Why a Live view grant was refused (ADRs 0031, 0128 and 0149; issue 1014).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveViewGrantRefusalReason {
+    /// The channel's `Origin` header is not in the grant's allowed origins
+    /// (or an `Origin` was sent for a grant that admits none).
+    Origin,
+    /// The single-use grant was already used to open a channel.
+    Used,
+    /// The grant was revoked (by `session.revoke_live_view` or Session end).
+    Revoked,
+    /// The grant's TTL elapsed.
+    Expired,
+}
+
+/// A Live view grant was refused: wrong `Origin`, already used, revoked or
+/// expired (ADRs 0031, 0128 and 0149; issue 1014).
+pub const LIVE_VIEW_GRANT_INVALID: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "live_view_grant_invalid",
+    description: "The Live view grant cannot open this channel: `reason` names `origin`, `used`, `revoked` or `expired`. Mint a fresh grant for the Session and allowed origins.",
+    group: ErrorGroup::Refused,
+    retryable: false,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// What `live_view_grant_invalid` details.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LiveViewGrantInvalidDetails {
+    /// Why the grant was refused (`origin`, `used`, `revoked` or `expired`).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub reason: LiveViewGrantRefusalReason,
 }
 
 /// A viewer's screen: the area its Live view fills.
@@ -274,10 +388,64 @@ pub struct LiveViewPoint {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LiveViewControlAct {
-    /// Takes it, or asks its holder for it.
+    /// Takes control, or queues a request when another viewer holds it.
     Take,
-    /// Hands it back.
+    /// Hands control back.
     HandBack,
+    /// Forces control as an operator, releasing any current holder and
+    /// dropping any pending request.
+    Force,
+    /// Grants a pending control request (sent by the current holder).
+    Grant,
+    /// Denies a pending control request (sent by the current holder).
+    Deny,
+}
+
+/// The value returned by a viewer's `take` control act (ADR 0079): taking
+/// control returns a value, never an error, when another viewer holds it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum LiveViewControlOutcome {
+    /// Control is held by this viewer.
+    Granted,
+    /// Another viewer holds control; this viewer's request is queued (or
+    /// another request is already pending).
+    Queued {
+        /// The principal currently holding control.
+        #[schemars(extend("arrived_in" = "0.1"))]
+        holder: String,
+        /// The principal of an already-pending request, if another viewer
+        /// requested control before this one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("arrived_in" = "0.1"))]
+        pending_requester: Option<String>,
+    },
+}
+
+/// Why a viewer lost control of a Session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveViewReleaseReason {
+    /// No input arrived before `live_view.control.idle_release`.
+    Idle,
+    /// An operator forced control.
+    Forced,
+    /// Control passed to a requester (granted by holder or after
+    /// `live_view.control.request_timeout`).
+    Granted,
+    /// The Session's Human pause resolved.
+    PauseResolved,
+}
+
+/// Why a requester's pending control request ended without granting control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveViewControlRequestEnd {
+    /// The holder denied the request.
+    Denied,
+    /// The request was dropped (the holder handed back, an operator forced
+    /// control, or the pause resolved).
+    Dropped,
 }
 
 /// A viewer's answer to a native dialog or a basic-auth prompt.
@@ -435,12 +603,19 @@ pub struct LiveViewTab {
     /// Its page.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub page: PageId,
+    /// Whether a Human pause holds this page, so the Live view offers "Done"
+    /// and "Decline" and never closes it (ADR 0113).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub paused: bool,
 }
 
 /// A tier a Session is captured by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LiveViewTier {
+    /// The real desktop browser window brought to the front (`session focus-window`).
+    Window,
     /// The browser's own screencast of the shown page.
     Screencast,
 }
@@ -485,6 +660,10 @@ pub enum LiveViewEnd {
     CaptureLost,
     /// The Daemon is stopping.
     DaemonStopping,
+    /// The channel's Live view grant expired.
+    GrantExpired,
+    /// The channel's Live view grant was revoked.
+    GrantRevoked,
 }
 
 /// A message the engine sends on a channel.
@@ -546,6 +725,38 @@ pub enum LiveViewEngineMessage {
         /// The holder.
         #[schemars(extend("arrived_in" = "0.1"))]
         holder: LiveViewControl,
+        /// The holder's principal name when `holder` is `another` or `you`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("arrived_in" = "0.1"))]
+        holder_name: Option<String>,
+    },
+    /// The value returned for a viewer's `take` control act (`granted` or
+    /// `queued`, never an error, ADR 0079).
+    ControlResult {
+        /// Whether control was granted or queued.
+        #[schemars(extend("arrived_in" = "0.1"))]
+        outcome: LiveViewControlOutcome,
+    },
+    /// Shown to the current holder when another viewer requests control.
+    ControlRequest {
+        /// The principal requesting control.
+        #[schemars(extend("arrived_in" = "0.1"))]
+        requester: String,
+    },
+    /// Sent to a pending requester when their request was denied or dropped.
+    ControlRequestEnded {
+        /// Why the request ended.
+        #[schemars(extend("arrived_in" = "0.1"))]
+        reason: LiveViewControlRequestEnd,
+    },
+    /// Sent to the current holder after `live_view.control.idle_warning`
+    /// without input.
+    IdleWarning,
+    /// Sent to the former holder when they lose control.
+    Released {
+        /// Why control was released.
+        #[schemars(extend("arrived_in" = "0.1"))]
+        reason: LiveViewReleaseReason,
     },
     /// A native dialog or a basic-auth prompt opened in the shown page.
     Dialog {
@@ -583,12 +794,45 @@ pub enum LiveViewEngineMessage {
         #[schemars(extend("arrived_in" = "0.1"))]
         text: String,
     },
-    /// The Human pause the Session waits in; none once it ended.
+    /// The Human pause the Session waits in; `pause` is absent once it ended.
     Pause {
+        /// The waiting pause's ID from `needs_you.list`; absent once no pause
+        /// waits on the Session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("arrived_in" = "0.1"))]
+        pause: Option<String>,
+        /// The paused page.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("arrived_in" = "0.1"))]
+        page: Option<PageId>,
         /// Why it waits.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(extend("arrived_in" = "0.1"))]
         reason: Option<String>,
+        /// Its `until` condition, as text, when it has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("arrived_in" = "0.1"))]
+        until: Option<String>,
+        /// Who raised the pause.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("arrived_in" = "0.1"))]
+        raised_by: Option<PauseOrigin>,
+        /// Since when it waits.
+        #[serde(
+            with = "crate::point_in_time::nullable",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "Option<PointInTime>", extend("arrived_in" = "0.1"))]
+        since: Option<SystemTime>,
+        /// When it ends unanswered, if bounded.
+        #[serde(
+            with = "crate::point_in_time::nullable",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "Option<PointInTime>", extend("arrived_in" = "0.1"))]
+        deadline: Option<SystemTime>,
     },
     /// The Session is owned by another Group member that advertises a
     /// reachable URL (ADRs 0055 and 0149): open a Live view channel at `url`
@@ -620,16 +864,39 @@ pub enum LiveViewEngineMessage {
     },
 }
 
+mod grants;
+pub use grants::*;
+
 /// The Live view's entries.
 pub const ENTRIES: Entries = Entries {
     defined_in: module_path!(),
-    operations: &[],
+    operations: &[
+        SESSION_FOCUS_WINDOW,
+        SESSION_GRANT_LIVE_VIEW,
+        SESSION_REVOKE_LIVE_VIEW,
+    ],
     events: &[],
     handler_requests: &[],
-    error_codes: &[LIVE_VIEW_VIEWER_LIMIT],
+    error_codes: &[LIVE_VIEW_VIEWER_LIMIT, LIVE_VIEW_GRANT_INVALID],
     plugin_kinds: &[],
     metrics: &[],
-    settings: &[ENABLED, TIER, MAX_VIEWERS],
+    settings: &[
+        ENABLED,
+        TIER,
+        MAX_VIEWERS,
+        CONTROL_IDLE_WARNING,
+        CONTROL_IDLE_RELEASE,
+        CONTROL_REQUEST_TIMEOUT,
+        GRANT_MAX_TTL,
+    ],
     hook_stages: &[],
-    shared_type_values: &[],
+    shared_type_values: &[
+        LIVE_VIEW_CONTROL_TAKEN,
+        LIVE_VIEW_CONTROL_HANDED_BACK,
+        LIVE_VIEW_INPUT_STARTED,
+        LIVE_VIEW_INPUT_ENDED,
+        LIVE_VIEW_GRANT_ISSUED,
+        LIVE_VIEW_GRANT_OPENED,
+        LIVE_VIEW_GRANT_REVOKED,
+    ],
 };

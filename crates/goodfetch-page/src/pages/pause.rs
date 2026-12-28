@@ -1,41 +1,49 @@
-//! The Human pause handlers (`page.pause` and `page.pause_answer`, ADRs 0092,
-//! 0102 and 0113): `page.pause` puts its page in `Paused` (waiting for any
-//! pending navigation or earlier pause first), holds its browser in the pool
-//! so it is recycled only after release, registers the pause in
+//! The Human pause handlers (`page.pause`, `page.pause_answer`,
+//! `human_pause.answer`, and `needs_you.answer_approval`, ADRs 0048, 0092,
+//! 0100, 0102 and 0113): `page.pause` puts its page in `Paused` (waiting for
+//! any pending navigation or earlier pause first), holds its browser in the
+//! pool so it is recycled only after release, registers the pause in
 //! `progress().pauses` (which stops enclosing clocks such as `timeout.run`
-//! while Limits keep counting), waits until its `until` condition holds, a
-//! person answers `page.pause_answer`, its `timeout.human_pause` expires, or
-//! the page/browser/Run ends, records how it ended in `trace/pauses.jsonl`
-//! and (for a person's answer or a browser close) in the Audit log, and runs
-//! the deferred Page check on the page left when the pause ends.
+//! while Limits keep counting) and in [`ActivePauses`] ("Needs you" and the
+//! Live view), dispatches `human_pause_waiting` with the CLI command and no
+//! credential, waits until its `until` condition holds, a person answers via
+//! `human_pause.answer`, `page.pause_answer`, or the Live view channel, its
+//! `timeout.human_pause` expires, or the page/browser/Run ends, records how it
+//! ended in `trace/pauses.jsonl` and (for a person's answer or a browser close)
+//! in the Audit log, and runs the deferred Page check on the page left when the
+//! pause ends.
 //!
-//! Size: one concern — the `page.pause` and `page.pause_answer` handlers, their
-//! active-pause Needs you registry, wait/resolution loop, and Run trace / Audit
-//! recording all share `ActivePauses`, `CompiledUntil`, and `PauseGap`.
+//! Size: the Human pause lifecycle (`page.pause`, consent-wall ask, agent
+//! pause), `until` condition evaluation, and person-answer handlers share the
+//! same pause-wait state machine, deadline accounting, and trace/audit records
+//! as one cohesive concern.
 
-use std::collections::BTreeMap;
+mod registry;
+#[cfg(test)]
+mod tests;
+
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use goodfetch_engine::audit::Origin;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::events::ModelScopeHold;
 use goodfetch_engine::governor::PageHold;
 use goodfetch_engine::lease::PermitWait;
-use goodfetch_engine::needs_you::{Answering, Changes, NeedsYouSource, Primitives, SourceContext};
 use goodfetch_engine::runs::PauseHeld;
 use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
 use goodfetch_protocol::audit::{Actor, HUMAN_PAUSE_ENDED};
 use goodfetch_protocol::connection::{
     CALL_CANCELLED, CallCancelledDetails, CancelledBy, Form, WaitedFor,
 };
-use goodfetch_protocol::needs_you::NeedsYouItem;
+use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::functions::World;
 use goodfetch_protocol::page::pause::{
-    ApprovalAnswered, HUMAN_PAUSE_DECLINED, HUMAN_PAUSE_KIND, HumanPauseDeclinedDetails,
-    HumanPauseResult, NEEDS_YOU_ANSWER_APPROVAL, NeedsYouAnswerApprovalParams, PAGE_PAUSE,
-    PAGE_PAUSE_ANSWER, PagePauseAnswerParams, PagePauseAnswered, PagePauseParams, PauseAnswer,
-    PauseResolvedBy, PauseUntil,
+    ApprovalAnswered, HUMAN_PAUSE_ANSWER, HUMAN_PAUSE_DECLINED, HumanPauseAnswerChoice,
+    HumanPauseAnswerParams, HumanPauseAnswered, HumanPauseDeclinedDetails, HumanPauseResult,
+    NEEDS_YOU_ANSWER_APPROVAL, NeedsYouAnswerApprovalParams, PAGE_PAUSE, PAGE_PAUSE_ANSWER,
+    PagePauseAnswerParams, PagePauseAnswered, PagePauseParams, PauseAnswer, PauseResolvedBy,
+    PauseUntil,
 };
 use goodfetch_protocol::page::waits::{ElementState, LoadState};
 use goodfetch_protocol::page::{PageId, SessionId};
@@ -43,161 +51,57 @@ use goodfetch_protocol::run::{EngineStep, HumanPause, PauseOrigin};
 use goodfetch_protocol::schedule::{SCHEDULE_PAUSE_TIMEOUT, SchedulePauseTimeout};
 use goodfetch_protocol::settings::{SettingsLayer, TIMEOUT_HUMAN_PAUSE};
 use jiff::Timestamp;
-use serde_json::{Map, Value, json};
-use tokio::sync::{mpsc, oneshot, watch};
+use serde_json::{Value, json};
+use tokio::sync::oneshot;
+
+pub(crate) use registry::ActivePauses;
+use registry::{AnswerReply, AnswerRequest, PauseRegistration, condition_unmet};
 
 use super::{Pages, in_call, pattern_of};
 use crate::browser_run::BrowserRun;
 use crate::cdp::CdpPage;
+use crate::cdp::live_view::WatchedTabs;
 use crate::guard::{self, Awaited, Wait, Window};
 use crate::page_events::HumanPauseEventHold;
 use crate::page_functions::{self, Returned};
 use crate::sessions::{OpenPage, PageEvent};
-use crate::sync::{Mutex, MutexGuard};
+use crate::sync::Mutex;
 use crate::url_pattern::UrlPattern;
 
-/// One person's answer sent to a waiting Human pause.
-struct AnswerRequest {
-    answer: PauseAnswer,
-    person: String,
-    note: Option<String>,
-    reply: oneshot::Sender<PagePauseAnswered>,
-}
-
-/// One active Human pause waiting on a page, held both to deliver
-/// `page.pause_answer` and to list the pause in "Needs you" (ADRs 0031, 0092
-/// and 0102; ticket #1067).
-struct ActivePauseEntry {
-    sender: mpsc::Sender<AnswerRequest>,
-    item: NeedsYouItem,
-}
-
-struct ActivePausesState {
-    pending: BTreeMap<PageId, ActivePauseEntry>,
-    next_id: u64,
-}
-
-struct ActivePausesShared {
-    state: Mutex<ActivePausesState>,
-    changed: watch::Sender<u64>,
-}
-
-impl Default for ActivePausesShared {
-    fn default() -> Self {
-        let (changed, _) = watch::channel(0);
-        Self {
-            state: Mutex::new(ActivePausesState {
-                pending: BTreeMap::new(),
-                next_id: 1,
-            }),
-            changed,
-        }
-    }
-}
-
-/// The Human pauses currently waiting on open pages, by Page ID, so
-/// `page.pause_answer` can deliver a person's answer directly to the waiting
-/// pause and `needs_you.list` / `needs_you.changed` list every active pause.
-/// Clones share the table.
-#[derive(Clone, Default)]
-pub(super) struct ActivePauses(Arc<ActivePausesShared>);
-
-impl ActivePauses {
-    /// Registers this table as a "Needs you" source so every active Human pause
-    /// appears in `needs_you.list` and emits `needs_you.changed` (#1067).
-    pub(crate) fn needs_you_source(&self) -> NeedsYouSource {
-        NeedsYouSource::new(PauseNeedsYou(Arc::clone(&self.0)))
-    }
-
-    fn lock(&self) -> MutexGuard<'_, ActivePausesState> {
-        self.0.state.lock()
-    }
-
-    fn notify_changed(&self) {
-        self.0.changed.send_modify(|n| *n = n.wrapping_add(1));
-    }
-
-    /// Registers a waiting pause for `page_id` until the returned guard drops.
-    fn register(
-        &self,
-        page_id: PageId,
-        mut item: NeedsYouItem,
-    ) -> (mpsc::Receiver<AnswerRequest>, PauseSlot) {
-        let (tx, rx) = mpsc::channel(8);
-        {
-            let mut state = self.lock();
-            let seq = state.next_id;
-            state.next_id = state.next_id.wrapping_add(1);
-            item.id = format!("human-pause-{seq}");
-            state
-                .pending
-                .insert(page_id.clone(), ActivePauseEntry { sender: tx, item });
-        }
-        self.notify_changed();
-        (
-            rx,
-            PauseSlot {
-                pauses: self.clone(),
-                page_id,
-            },
-        )
-    }
-
-    /// Finds the sender for the pause waiting on `page_id`, if any.
-    fn sender(&self, page_id: &PageId) -> Option<mpsc::Sender<AnswerRequest>> {
-        self.lock()
-            .pending
-            .get(page_id)
-            .map(|entry| entry.sender.clone())
-    }
-}
-
-struct PauseNeedsYou(Arc<ActivePausesShared>);
-
-impl Primitives for PauseNeedsYou {
-    fn dismissable(&self) -> bool {
-        false
-    }
-
-    fn items<'a>(
-        &'a self,
-        _context: &'a SourceContext,
-    ) -> Answering<'a, Result<Vec<NeedsYouItem>, goodfetch_engine::needs_you::SourceError>> {
-        let items = {
-            let state = self.0.state.lock();
-            state
-                .pending
-                .values()
-                .map(|entry| entry.item.clone())
-                .collect::<Vec<_>>()
-        };
-        Box::pin(async move { Ok(items) })
-    }
-
-    fn changes(&self, _context: &SourceContext) -> Changes {
-        Changes::of(self.0.changed.subscribe())
-    }
-}
-
-/// Removes the page's entry from [`ActivePauses`] when the pause ends or is
-/// cancelled.
-struct PauseSlot {
-    pauses: ActivePauses,
-    page_id: PageId,
-}
-
-impl Drop for PauseSlot {
-    fn drop(&mut self) {
-        let removed = self
-            .pauses
-            .0
-            .state
-            .lock_on_drop()
-            .is_some_and(|mut state| state.pending.remove(&self.page_id).is_some());
-        if removed {
-            self.pauses.notify_changed();
-        }
-    }
+/// What an Agent's own Human pause returns to its model as that action's
+/// outcome, failing no call on answer, decline, or timeout (ADR 0100).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Agent pause outcome entry point exercised by pause::tests until #976 wires agent.human_pause (ADR 0100)"
+    )
+)]
+pub(crate) enum AgentPauseOutcome {
+    /// A person answered "Done" / "Hand back" or the `until` condition held.
+    Answered {
+        /// Whether `until` or a person ended the pause.
+        resolved_by: PauseResolvedBy,
+        /// Who answered, when a person ended it.
+        person: Option<String>,
+        /// How long the pause waited, in milliseconds.
+        waited: u64,
+    },
+    /// A person declined the pause, with an optional note.
+    Declined {
+        /// Who declined the pause.
+        person: Option<String>,
+        /// Why, when given.
+        note: Option<String>,
+        /// How long the pause waited, in milliseconds.
+        waited: u64,
+    },
+    /// `timeout.human_pause` elapsed without an answer.
+    TimedOut {
+        /// How long the pause waited, in milliseconds.
+        waited: u64,
+    },
 }
 
 /// Whether `finish_pause` runs `judge_after_pause` when a person ends the
@@ -208,83 +112,11 @@ enum PauseJudge {
     CallerJudges,
 }
 
-/// The `details.step` value shown in "Needs you" for an engine-raised Human
-/// pause (spec #599, ticket #1067).
-const fn needs_you_step(raised_by: &PauseOrigin) -> Option<&'static str> {
-    match raised_by {
-        PauseOrigin::Program => None,
-        PauseOrigin::Engine { step } => Some(match step {
-            EngineStep::LoginRecovery => "login_recovery",
-            EngineStep::ChallengeLadder => "challenge",
-            EngineStep::Approval => "approval",
-            EngineStep::BrowserOffline => "browser_offline",
-        }),
-    }
-}
-
-/// Fields assembled into a [`NeedsYouItem`] for a Human pause.
-struct PauseItemArgs<'a> {
-    id: String,
-    page: &'a OpenPage,
-    page_id: &'a PageId,
-    reason: Option<&'a str>,
-    until: Option<&'a str>,
-    raised_by: &'a PauseOrigin,
-    since: SystemTime,
-    deadline: Option<SystemTime>,
-}
-
-fn pause_needs_you_item(args: PauseItemArgs<'_>) -> NeedsYouItem {
-    let PauseItemArgs {
-        id,
-        page,
-        page_id,
-        reason,
-        until,
-        raised_by,
-        since,
-        deadline,
-    } = args;
-    let summary = reason.map_or_else(
-        || {
-            format!(
-                "Page `{}` of Session `{}` waits in a Human pause.",
-                page_id.0, page.session.0
-            )
-        },
-        str::to_owned,
-    );
-    let mut details = Map::new();
-    details.insert("session".to_owned(), json!(page.session.0));
-    details.insert("page".to_owned(), json!(page_id.0));
-    details.insert("raised_by".to_owned(), json!(raised_by));
-    if let Some(step) = needs_you_step(raised_by) {
-        details.insert("step".to_owned(), json!(step));
-    }
-    if let Some(until) = until {
-        details.insert("until".to_owned(), json!(until));
-    }
-    if let Some(deadline) = deadline {
-        let formatted = Timestamp::try_from(deadline)
-            .map_or_else(|_| Timestamp::UNIX_EPOCH.to_string(), |ts| ts.to_string());
-        details.insert("deadline".to_owned(), json!(formatted));
-    }
-    NeedsYouItem {
-        id,
-        kind: HUMAN_PAUSE_KIND.to_owned(),
-        since,
-        run: Some(page.run.identity.id().clone()),
-        schedule: None,
-        summary,
-        actions: vec![PAGE_PAUSE_ANSWER.name.to_owned()],
-        details,
-    }
-}
-
-/// Adds the handlers of `page.pause`, `page.pause_answer`, and
-/// `needs_you.answer_approval`.
+/// Adds the handlers of `page.pause`, `page.pause_answer`,
+/// `human_pause.answer`, and `needs_you.answer_approval`.
 pub(super) fn with_pause_handlers(contribution: Contribution, pages: &Pages) -> Contribution {
-    let (pausing, answering, approving) = (pages.clone(), pages.clone(), pages.clone());
+    let (pausing, answering, human_answering, approving) =
+        (pages.clone(), pages.clone(), pages.clone(), pages.clone());
     contribution
         .with_handler(Handler::new(
             &PAGE_PAUSE,
@@ -300,6 +132,13 @@ pub(super) fn with_pause_handlers(contribution: Contribution, pages: &Pages) -> 
             move |params: PagePauseAnswerParams, context: CallContext| {
                 let pages = answering.clone();
                 async move { pages.answer_pause(params, context).await }
+            },
+        ))
+        .with_handler(Handler::new(
+            &HUMAN_PAUSE_ANSWER,
+            move |params: HumanPauseAnswerParams, context: CallContext| {
+                let pages = human_answering.clone();
+                async move { pages.answer_human_pause(params, context).await }
             },
         ))
         .with_handler(Handler::new(
@@ -524,15 +363,14 @@ impl Pages {
 
     /// Waits for a person on `params.page_id` using the caller's [`Form`] and
     /// explicit [`PauseOrigin`], shared by `page.pause`, `code_source` fallback
-    /// pauses (#734), `consent.on_wall: ask` (#2380), and recovery ladder Step 5
-    /// (#747).
+    /// pauses (#734), `wall.on_wall: ask`, and recovery ladder Step 5 (#747).
     pub(super) async fn pause_with_origin(
         &self,
         params: PagePauseParams,
         form: Form,
         raised_by: PauseOrigin,
     ) -> Result<HumanPauseResult, CallError> {
-        self.pause_inner(params, form, raised_by, PauseJudge::AfterPause)
+        self.pause_with_details(params, form, raised_by, None, PauseJudge::AfterPause)
             .await
     }
 
@@ -545,17 +383,198 @@ impl Pages {
         form: Form,
         raised_by: PauseOrigin,
     ) -> Result<HumanPauseResult, CallError> {
-        self.pause_inner(params, form, raised_by, PauseJudge::CallerJudges)
+        self.pause_with_details(params, form, raised_by, None, PauseJudge::CallerJudges)
             .await
     }
 
-    async fn pause_inner(
+    /// Waits for a person on a `consent.on_wall: ask` Human pause for `domain`,
+    /// exposing `this_run` and `always` in `human_pause.answer` and
+    /// `needs-you answer` (ADR 0048).
+    pub(super) async fn pause_consent_wall(
+        &self,
+        params: PagePauseParams,
+        form: Form,
+        domain: String,
+    ) -> Result<HumanPauseResult, CallError> {
+        self.pause_with_details(
+            params,
+            form,
+            PauseOrigin::Engine {
+                step: EngineStep::Approval,
+            },
+            Some(domain),
+            PauseJudge::AfterPause,
+        )
+        .await
+    }
+
+    /// Waits for a person on an Agent's own Human pause (`agent.human_pause`,
+    /// ADR 0100): answer, decline with note, and timeout return as
+    /// [`AgentPauseOutcome`] and fail no call. Only a closed page/browser/Run
+    /// returns `Err(CallError)` (`call_cancelled`).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(CallError)` if `params` are invalid, the page is closed,
+    /// or the browser/Run closes while waiting.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future unregisters the pause from "Needs you" and the Live
+    /// view and records a `cancelled` entry in the Run trace.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Agent pause entry point exercised by pause::tests until #976 wires agent.human_pause (ADR 0100)"
+        )
+    )]
+    pub(crate) async fn pause_for_agent(
+        &self,
+        params: PagePauseParams,
+        form: Form,
+    ) -> Result<AgentPauseOutcome, CallError> {
+        let (page, page_id, reason, until_text, started, gap, call_result) = self
+            .run_pause_wait(params, form, PauseOrigin::Agent, None)
+            .await?;
+        match call_result {
+            Ok(PauseOutcome::Condition { waited }) => {
+                record_trace(
+                    &page,
+                    &page_id,
+                    reason.as_deref(),
+                    until_text.as_deref(),
+                    "condition",
+                    waited,
+                    &gap,
+                    json!({}),
+                )
+                .await;
+                self.judge_after_pause(&page, &page_id).await?;
+                Ok(AgentPauseOutcome::Answered {
+                    resolved_by: PauseResolvedBy::Condition,
+                    person: None,
+                    waited,
+                })
+            }
+            Ok(PauseOutcome::Person {
+                answer,
+                person,
+                waited,
+            }) => {
+                self.record_person_end(
+                    &page,
+                    &page_id,
+                    (reason.as_deref(), until_text.as_deref()),
+                    match answer {
+                        PauseAnswer::Done => "done",
+                        PauseAnswer::HandBack => "hand_back",
+                        PauseAnswer::Decline => "decline",
+                    },
+                    waited,
+                    &gap,
+                    (&person, None),
+                )
+                .await;
+                self.judge_after_pause(&page, &page_id).await?;
+                Ok(AgentPauseOutcome::Answered {
+                    resolved_by: PauseResolvedBy::Person,
+                    person: Some(person),
+                    waited,
+                })
+            }
+            Ok(PauseOutcome::Declined {
+                person,
+                note,
+                waited,
+            }) => {
+                self.record_person_end(
+                    &page,
+                    &page_id,
+                    (reason.as_deref(), until_text.as_deref()),
+                    "declined",
+                    waited,
+                    &gap,
+                    (&person, note.as_deref()),
+                )
+                .await;
+                Ok(AgentPauseOutcome::Declined {
+                    person: Some(person),
+                    note,
+                    waited,
+                })
+            }
+            Ok(PauseOutcome::Timeout { waited, .. }) => {
+                record_trace(
+                    &page,
+                    &page_id,
+                    reason.as_deref(),
+                    until_text.as_deref(),
+                    "timeout",
+                    waited,
+                    &gap,
+                    json!({}),
+                )
+                .await;
+                Ok(AgentPauseOutcome::TimedOut { waited })
+            }
+            Err(error) => {
+                record_stopped_error(
+                    &page,
+                    &page_id,
+                    (reason.as_deref(), until_text.as_deref()),
+                    started,
+                    &gap,
+                    &error,
+                )
+                .await;
+                Err(error)
+            }
+        }
+    }
+
+    async fn pause_with_details(
         &self,
         params: PagePauseParams,
         form: Form,
         raised_by: PauseOrigin,
+        consent_domain: Option<String>,
         judge: PauseJudge,
     ) -> Result<HumanPauseResult, CallError> {
+        let (page, page_id, reason, until_text, started, gap, call_result) = self
+            .run_pause_wait(params, form, raised_by, consent_domain)
+            .await?;
+        self.finish_pause(
+            &page,
+            &page_id,
+            reason.as_deref(),
+            until_text.as_deref(),
+            started,
+            &gap,
+            call_result,
+            judge,
+        )
+        .await
+    }
+
+    async fn run_pause_wait(
+        &self,
+        params: PagePauseParams,
+        form: Form,
+        raised_by: PauseOrigin,
+        consent_domain: Option<String>,
+    ) -> Result<
+        (
+            OpenPage,
+            PageId,
+            Option<String>,
+            Option<String>,
+            tokio::time::Instant,
+            PauseGap,
+            Result<PauseOutcome, CallError>,
+        ),
+        CallError,
+    > {
         let compiled_until = params.until.map(CompiledUntil::compile).transpose()?;
         let page = self.sessions.page(&params.page_id).await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
@@ -585,6 +604,7 @@ impl Pages {
         };
 
         let pauses = self.pauses.clone();
+        let watched = self.sessions.watched();
         let page_id = params.page_id.clone();
         let reason = params.reason.clone();
         let until_for_progress = until_text.clone();
@@ -595,6 +615,7 @@ impl Pages {
             Box::pin(wait_for_resolution(
                 &page,
                 &pauses,
+                watched,
                 &page_id,
                 reason,
                 until_for_progress,
@@ -602,23 +623,23 @@ impl Pages {
                 deadline.as_ref(),
                 form,
                 raised_by,
+                consent_domain,
                 withheld,
+                self.blocks.as_ref(),
             )),
         ))
         .await;
 
         cancel_trace.recorded = true;
-        self.finish_pause(
-            &page,
-            &params.page_id,
-            params.reason.as_deref(),
-            until_text.as_deref(),
+        Ok((
+            page,
+            params.page_id,
+            params.reason,
+            until_text,
             started,
-            &gap,
+            gap,
             call_result,
-            judge,
-        )
-        .await
+        ))
     }
 
     #[expect(
@@ -766,23 +787,8 @@ impl Pages {
                 Err(error)
             }
             Err(error) => {
-                let waited = millis(page.clock.now() - started);
-                let (ended, extra, browser_closed) = stopped_details(&error);
-                record_trace(
-                    page,
-                    page_id,
-                    reason,
-                    until_text,
-                    ended,
-                    waited,
-                    gap,
-                    extra.clone(),
-                )
-                .await;
-                if browser_closed {
-                    let audit_details = json!({ "session": page.session.0, "page": page_id.0, "ended": "stopped", "by": "browser", "closed": extra.get("closed") });
-                    record_audit(page, page_id, Actor::Engine, audit_details).await;
-                }
+                record_stopped_error(page, page_id, (reason, until_text), started, gap, &error)
+                    .await;
                 Err(error)
             }
         }
@@ -829,7 +835,7 @@ impl Pages {
         ) {
             return Ok(answered);
         }
-        let Some(sender) = self.pauses.sender(&params.page_id) else {
+        let Some((_, sender)) = self.pauses.by_page(&params.page_id) else {
             return Ok(PagePauseAnswered {
                 accepted: false,
                 reason: Some(format!(
@@ -843,6 +849,7 @@ impl Pages {
             answer: params.answer,
             person: context.person(),
             note: params.note,
+            require_condition_or_page_check: false,
             reply,
         };
         if sender.send(request).await.is_err() {
@@ -851,10 +858,98 @@ impl Pages {
                 reason: Some("the Human pause already ended".to_owned()),
             });
         }
-        Ok(answered.await.unwrap_or_else(|_| PagePauseAnswered {
-            accepted: false,
-            reason: Some("the Human pause ended before accepting the answer".to_owned()),
-        }))
+        Ok(match answered.await {
+            Ok(AnswerReply::Accepted) => PagePauseAnswered {
+                accepted: true,
+                reason: None,
+            },
+            Ok(AnswerReply::ConditionUnmet { .. }) => PagePauseAnswered {
+                accepted: false,
+                reason: Some("the pause's `until` condition does not hold yet".to_owned()),
+            },
+            Ok(AnswerReply::PageCheckFailed) => PagePauseAnswered {
+                accepted: false,
+                reason: Some("the Session's Page check does not pass yet".to_owned()),
+            },
+            Err(_) => PagePauseAnswered {
+                accepted: false,
+                reason: Some("the Human pause ended before accepting the answer".to_owned()),
+            },
+        })
+    }
+
+    /// Delivers a person's answer through `human_pause.answer` (ADRs 0048,
+    /// 0056 and 0092): `done` returns `human_pause_condition_unmet` while
+    /// `until` does not hold; `always` writes `consent.domains` in user
+    /// configuration before resolving a consent-wall pause; `this_run` resolves
+    /// it without modifying user configuration.
+    async fn answer_human_pause(
+        &self,
+        params: HumanPauseAnswerParams,
+        context: CallContext,
+    ) -> Result<HumanPauseAnswered, CallError> {
+        if params.note.as_deref().is_some_and(|note| {
+            note.contains(goodfetch_protocol::settings::WALL_REFETCH_DOMAINS.name)
+        }) {
+            return Err(crate::walls::refuse_refetch_answer_widening(
+                SettingsLayer::Run,
+            ));
+        }
+        let Some((consent_domain, sender)) = self.pauses.by_id(&params.pause) else {
+            if let Some(result) = self.approvals.answer_human_pause(
+                &params.pause,
+                params.answer,
+                context.person(),
+                params.note,
+            ) {
+                return result;
+            }
+            return Err(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                format!("no Human pause `{}` is waiting", params.pause),
+            ));
+        };
+        let (pause_answer, persisted_domain) =
+            resolve_human_pause_choice(&params.pause, params.answer, consent_domain, &context)
+                .await?;
+        let (reply, answered) = oneshot::channel();
+        let request = AnswerRequest {
+            answer: pause_answer,
+            person: context.person(),
+            note: params.note,
+            require_condition_or_page_check: false,
+            reply,
+        };
+        if sender.send(request).await.is_err() {
+            return Err(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                format!("Human pause `{}` already ended", params.pause),
+            ));
+        }
+        match answered.await {
+            Ok(AnswerReply::Accepted) => Ok(HumanPauseAnswered {
+                pause: params.pause,
+                accepted: true,
+                persisted_domain,
+            }),
+            Ok(AnswerReply::ConditionUnmet { until }) => {
+                Err(condition_unmet(&params.pause, &until))
+            }
+            Ok(AnswerReply::PageCheckFailed) => Err(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                format!(
+                    "Human pause `{}` cannot end yet: the Session's Page check does not pass",
+                    params.pause
+                ),
+            )),
+            Err(_) => Err(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                format!(
+                    "Human pause `{}` ended before accepting the answer",
+                    params.pause
+                ),
+            )),
+        }
     }
 
     /// Delivers a person's answer to a pending `approval_requested` Human pause.
@@ -895,6 +990,52 @@ impl<P> Drop for ActivePauseHold<P> {
     }
 }
 
+/// Maps a `human_pause.answer` choice to a `PauseAnswer` and persists
+/// `consent.domains` when `always` is selected for a consent-wall pause.
+async fn resolve_human_pause_choice(
+    pause: &str,
+    choice: HumanPauseAnswerChoice,
+    consent_domain: Option<String>,
+    context: &CallContext,
+) -> Result<(PauseAnswer, Option<String>), CallError> {
+    match choice {
+        HumanPauseAnswerChoice::Done => Ok((PauseAnswer::Done, None)),
+        HumanPauseAnswerChoice::Decline => Ok((PauseAnswer::Decline, None)),
+        HumanPauseAnswerChoice::ThisRun => {
+            if consent_domain.is_none() {
+                return Err(CallError::protocol(
+                    ProtocolFailure::InvalidParams,
+                    format!(
+                        "Human pause `{pause}` is not a consent-wall pause and does not accept `this_run`"
+                    ),
+                ));
+            }
+            Ok((PauseAnswer::Done, None))
+        }
+        HumanPauseAnswerChoice::Always => {
+            let Some(domain) = consent_domain else {
+                return Err(CallError::protocol(
+                    ProtocolFailure::InvalidParams,
+                    format!(
+                        "Human pause `{pause}` is not a consent-wall pause and does not accept `always`"
+                    ),
+                ));
+            };
+            let allowed =
+                goodfetch_engine::allow_consent_domain_for_context(&domain, context).await?;
+            Ok((PauseAnswer::Done, Some(allowed.domain)))
+        }
+        HumanPauseAnswerChoice::Approve
+        | HumanPauseAnswerChoice::AddDomain
+        | HumanPauseAnswerChoice::ApproveReimport => Err(CallError::protocol(
+            ProtocolFailure::InvalidParams,
+            format!(
+                "Human pause `{pause}` is not an approval pause and does not accept `{choice:?}`"
+            ),
+        )),
+    }
+}
+
 /// Holds the page's browser, lease, and progress entry while waiting for
 /// `until`, a person's answer, or `deadline`.
 #[expect(
@@ -904,6 +1045,7 @@ impl<P> Drop for ActivePauseHold<P> {
 async fn wait_for_resolution(
     page: &OpenPage,
     pauses: &ActivePauses,
+    watched: WatchedTabs,
     page_id: &PageId,
     reason: Option<String>,
     until_for_progress: Option<String>,
@@ -911,7 +1053,9 @@ async fn wait_for_resolution(
     deadline: Option<&Deadline>,
     form: Form,
     raised_by: PauseOrigin,
+    consent_domain: Option<String>,
     withheld: Arc<Mutex<u64>>,
+    blocks: &dyn crate::blocks::BlockClassifier,
 ) -> Result<PauseOutcome, CallError> {
     let _pool_hold = page.hold(PageHold::Held);
     let lease_hold = page.lease().map(|lease| lease.pause_wait());
@@ -928,22 +1072,12 @@ async fn wait_for_resolution(
     let since = page.run.identity.point_in_time();
     let pause_started = page.clock.now();
     let deadline_at = deadline.map(|limit| since + limit.duration());
-    let needs_you_item = pause_needs_you_item(PauseItemArgs {
-        id: String::new(),
-        page,
-        page_id,
-        reason: reason.as_deref(),
-        until: until_for_progress.as_deref(),
-        raised_by: &raised_by,
-        since,
-        deadline: deadline_at,
-    });
     let progress_held = page.run.progress.pause(HumanPause {
         session: page.session.0.clone(),
         page: page_id.0.clone(),
-        reason,
-        until: until_for_progress,
-        raised_by,
+        reason: reason.clone(),
+        until: until_for_progress.clone(),
+        raised_by: raised_by.clone(),
         since,
         deadline: deadline_at,
     });
@@ -951,7 +1085,28 @@ async fn wait_for_resolution(
         lease: lease_hold,
         _progress: progress_held,
     };
-    let (mut answers, _slot) = pauses.register(page_id.clone(), needs_you_item);
+    let (pause_id, mut answers, _slot) = pauses.register(
+        PauseRegistration {
+            run_id: page.run.identity.id().clone(),
+            session_id: page.session.clone(),
+            page_id: page_id.clone(),
+            reason: reason.clone(),
+            until: until_for_progress.clone(),
+            raised_by,
+            since,
+            deadline: deadline_at,
+            consent_domain,
+        },
+        watched,
+    );
+    dispatch_pause_waiting_notification(
+        page,
+        page_id,
+        &pause_id,
+        reason.as_deref(),
+        until_for_progress.as_deref(),
+        since,
+    );
 
     let mut until_fut = std::pin::pin!(async {
         if let Some(until) = compiled_until {
@@ -977,8 +1132,16 @@ async fn wait_for_resolution(
                 return Ok(PauseOutcome::Condition { waited });
             }
             Some(req) = answers.recv() => {
-                if let Some(outcome) =
-                    handle_pause_answer(req, page, compiled_until, form, pause_started).await
+                if let Some(outcome) = handle_answer_request(
+                    page,
+                    page_id,
+                    form,
+                    compiled_until,
+                    pause_started,
+                    blocks,
+                    req,
+                )
+                .await
                 {
                     return Ok(outcome);
                 }
@@ -997,21 +1160,78 @@ async fn wait_for_resolution(
     }
 }
 
-/// Handles one person's answer to an active Human pause, returning `Some`
-/// when the answer resolves the pause or `None` when `until` still fails.
-async fn handle_pause_answer(
-    req: AnswerRequest,
+async fn record_stopped_error(
     page: &OpenPage,
-    compiled_until: Option<&CompiledUntil>,
+    page_id: &PageId,
+    (reason, until_text): (Option<&str>, Option<&str>),
+    started: tokio::time::Instant,
+    gap: &PauseGap,
+    error: &CallError,
+) {
+    let waited = millis(page.clock.now() - started);
+    let (ended, extra, browser_closed) = stopped_details(error);
+    record_trace(
+        page,
+        page_id,
+        reason,
+        until_text,
+        ended,
+        waited,
+        gap,
+        extra.clone(),
+    )
+    .await;
+    if browser_closed {
+        let audit_details = json!({
+            "session": page.session.0,
+            "page": page_id.0,
+            "ended": "stopped",
+            "by": "browser",
+            "closed": extra.get("closed"),
+        });
+        record_audit(page, page_id, Actor::Engine, audit_details).await;
+    }
+}
+
+fn dispatch_pause_waiting_notification(
+    page: &OpenPage,
+    page_id: &PageId,
+    pause_id: &str,
+    reason: Option<&str>,
+    until: Option<&str>,
+    since: std::time::SystemTime,
+) {
+    let notification = goodfetch_engine::notification::human_pause_waiting_notification(
+        pause_id,
+        page.run.identity.id(),
+        page.run.engine.product(),
+        &page.session,
+        page_id,
+        reason,
+        until,
+        since,
+    );
+    let engine = page.run.engine.clone();
+    page.run.identity.spawn(async move {
+        let _ = engine.dispatch_notification(notification).await;
+    });
+}
+
+/// Handles one person's answer to an active Human pause, returning `Some`
+/// when the answer resolves the pause or `None` when `until` or the Session's
+/// Page check still fails.
+async fn handle_answer_request(
+    page: &OpenPage,
+    page_id: &PageId,
     form: Form,
+    compiled_until: Option<&CompiledUntil>,
     pause_started: tokio::time::Instant,
+    blocks: &dyn crate::blocks::BlockClassifier,
+    req: registry::AnswerRequest,
 ) -> Option<PauseOutcome> {
     match req.answer {
         PauseAnswer::Decline => {
-            let _ = req.reply.send(PagePauseAnswered {
-                accepted: true,
-                reason: None,
-            });
+            let _ = req.reply.send(AnswerReply::Accepted);
             let waited = millis(page.clock.now() - pause_started);
             Some(PauseOutcome::Declined {
                 person: req.person,
@@ -1024,25 +1244,97 @@ async fn handle_pause_answer(
                 Some(until) => until.holds_now(page, form).await,
                 None => true,
             };
-            if holds {
-                let _ = req.reply.send(PagePauseAnswered {
-                    accepted: true,
-                    reason: None,
-                });
-                let waited = millis(page.clock.now() - pause_started);
-                return Some(PauseOutcome::Person {
-                    answer: req.answer,
-                    person: req.person,
-                    waited,
-                });
+            if !holds {
+                let until = compiled_until
+                    .map(CompiledUntil::description)
+                    .unwrap_or_default();
+                let _ = req.reply.send(AnswerReply::ConditionUnmet { until });
+                return None;
             }
-            let _ = req.reply.send(PagePauseAnswered {
-                accepted: false,
-                reason: Some("the pause's `until` condition does not hold yet".to_owned()),
-            });
-            None
+            if req.answer == PauseAnswer::HandBack {
+                let status = page_check_status_now(page, page_id, blocks).await;
+                let allowed = hand_back_allowed(
+                    compiled_until.is_some(),
+                    status,
+                    req.require_condition_or_page_check,
+                );
+                if !allowed {
+                    let _ = req.reply.send(AnswerReply::PageCheckFailed);
+                    return None;
+                }
+            }
+            let _ = req.reply.send(AnswerReply::Accepted);
+            let waited = millis(page.clock.now() - pause_started);
+            Some(PauseOutcome::Person {
+                answer: req.answer,
+                person: req.person,
+                waited,
+            })
         }
     }
+}
+
+/// Decides whether a `hand_back` whose `until` (when present) already holds
+/// may resolve the waiting Human pause (ADRs 0031, 0092; F-03).
+const fn hand_back_allowed(
+    has_until: bool,
+    page_check: crate::recovery::DeclaredPageCheckStatus,
+    require_condition_or_page_check: bool,
+) -> bool {
+    use crate::recovery::DeclaredPageCheckStatus;
+    match page_check {
+        DeclaredPageCheckStatus::Failed => false,
+        DeclaredPageCheckStatus::Passed => true,
+        DeclaredPageCheckStatus::NotDeclared => !require_condition_or_page_check || has_until,
+    }
+}
+
+/// Evaluates `page`'s current document against its Session's declared
+/// `session.page_check` (ADRs 0031 and 0092; F-03, F-04).
+///
+/// Returns `NotDeclared` without touching CDP when no active check is declared,
+/// and fails closed (`Failed`) when an active check is declared and
+/// `document_url` cannot be read.
+async fn page_check_status_now(
+    page: &OpenPage,
+    page_id: &PageId,
+    blocks: &dyn crate::blocks::BlockClassifier,
+) -> crate::recovery::DeclaredPageCheckStatus {
+    let has_active = page.page_check.has_active_declared();
+    let url = if has_active {
+        crate::page_reads::document_url(&CdpPage::of(&page.driver))
+            .await
+            .ok()
+    } else {
+        None
+    };
+    let Some(url) = resolve_page_check_url(has_active, url) else {
+        return if has_active {
+            crate::recovery::DeclaredPageCheckStatus::Failed
+        } else {
+            crate::recovery::DeclaredPageCheckStatus::NotDeclared
+        };
+    };
+    let response = goodfetch_protocol::page::PageResponse {
+        url: url.clone(),
+        status: 200,
+        status_text: "OK".to_owned(),
+        headers: std::collections::BTreeMap::new(),
+        encoding: None,
+        from_service_worker: false,
+        request_id: format!("hand-back-{}", page_id.0),
+        redirect_chain: Vec::new(),
+    };
+    let judging =
+        super::arrival::judging_unsent(page, page_id, &url, Some(PAGE_PAUSE.name), blocks);
+    crate::recovery::declared_page_check_status(&judging, &response).await
+}
+
+fn resolve_page_check_url(has_active_check: bool, url: Option<String>) -> Option<String> {
+    if !has_active_check {
+        return None;
+    }
+    url
 }
 
 /// Resolves the deadline for `page.pause` from the call's `timeout` argument,
@@ -1236,20 +1528,33 @@ fn millis(elapsed: Duration) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod page_check_tests {
+    use std::sync::Arc;
+
+    use goodfetch_engine::lease::PermitWait;
+    use goodfetch_protocol::page::SessionId;
+
+    use super::{
+        ActivePauseHold, ActivePauses, hand_back_allowed, registry::PauseSlot,
+        resolve_page_check_url,
+    };
+    use crate::cdp::live_view::WatchedTabs;
+    use crate::recovery::DeclaredPageCheckStatus;
+    use crate::sync::Mutex;
 
     #[test]
     fn pause_slot_drop_does_not_abort_when_unwinding_with_poisoned_state_mutex() {
         let pauses = ActivePauses::default();
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = pauses.0.state.lock();
-            panic!("poison ActivePausesShared::state");
+            let _guard = pauses.inner.entries.lock();
+            panic!("poison ActivePausesInner::entries");
         }));
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _slot = PauseSlot {
                 pauses: pauses.clone(),
-                page_id: PageId("page-1".to_owned()),
+                pause_id: "human-pause:page-1:1".to_owned(),
+                session_id: SessionId("session-1".to_owned()),
+                watched: WatchedTabs::default(),
             };
             panic!("unwind while dropping PauseSlot");
         }));
@@ -1284,5 +1589,59 @@ mod tests {
         };
         drop(hold);
         assert_eq!(*order.lock(), vec!["lease", "progress"]);
+    }
+
+    #[test]
+    fn active_page_check_fails_closed_when_document_url_cannot_be_read() {
+        // Active check declared + document_url read failed (None) -> no URL,
+        // so page_check_status_now returns Failed (never Passed/NotDeclared).
+        assert_eq!(resolve_page_check_url(true, None), None);
+        assert_eq!(
+            resolve_page_check_url(true, Some("https://example.test/dashboard".to_owned())),
+            Some("https://example.test/dashboard".to_owned())
+        );
+        // No active check declared -> skips URL read cleanly.
+        assert_eq!(
+            resolve_page_check_url(false, Some("https://example.test".to_owned())),
+            None
+        );
+    }
+
+    #[test]
+    fn hand_back_allowed_enforces_control_grant_and_page_check_rules() {
+        // Any Failed page check blocks hand_back regardless of caller or until.
+        for has_until in [false, true] {
+            for require_check in [false, true] {
+                assert!(!hand_back_allowed(
+                    has_until,
+                    DeclaredPageCheckStatus::Failed,
+                    require_check
+                ));
+            }
+        }
+        // Any Passed page check allows hand_back even for ControlGrant with until: None.
+        assert!(hand_back_allowed(
+            false,
+            DeclaredPageCheckStatus::Passed,
+            true
+        ));
+        // Bare pause (no until, no declared page check): allowed for Member/Operator,
+        // refused for ControlGrant.
+        assert!(hand_back_allowed(
+            false,
+            DeclaredPageCheckStatus::NotDeclared,
+            false
+        ));
+        assert!(!hand_back_allowed(
+            false,
+            DeclaredPageCheckStatus::NotDeclared,
+            true
+        ));
+        // Pause with `until` already holding and no declared page check: allowed for ControlGrant.
+        assert!(hand_back_allowed(
+            true,
+            DeclaredPageCheckStatus::NotDeclared,
+            true
+        ));
     }
 }

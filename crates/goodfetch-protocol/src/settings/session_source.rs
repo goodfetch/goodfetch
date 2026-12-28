@@ -16,6 +16,17 @@ use serde_json::json;
 use crate::catalog::ValueShape;
 use crate::secret_reference::SecretReference;
 
+/// The closed list of `session.source` `kind` values (ADR 0056).
+pub const SESSION_SOURCE_KINDS: &[&str] = &[
+    "saved_identity",
+    "state_file",
+    "cookie_header",
+    "profile_directory",
+    "installed_browser",
+    "running_browser",
+    "cdp_url",
+];
+
 /// A browser family, as ADR 0056 names them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -77,12 +88,19 @@ pub enum SessionSource {
         #[schemars(extend("arrived_in" = "0.1"))]
         name: String,
     },
-    /// A file of cookies and storage, read on the program's machine and
-    /// sent over the connection.
+    /// A file of cookies and storage, read on the program's machine or
+    /// uploaded over the connection.
     StateFile {
-        /// The file.
+        /// The file's path on a single-user engine's machine. Mutually
+        /// exclusive with `upload`; refused on a Daemon with accounts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(extend("arrived_in" = "0.1"))]
-        path: String,
+        path: Option<String>,
+        /// The state file's uploaded contents, required on a Daemon with
+        /// accounts instead of `path`. Mutually exclusive with `path`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("arrived_in" = "0.1"))]
+        upload: Option<String>,
         /// Its format, detected when left out.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(extend("arrived_in" = "0.1"))]
@@ -188,12 +206,14 @@ impl fmt::Debug for SessionSource {
                 .finish(),
             Self::StateFile {
                 path,
+                upload,
                 format,
                 key,
                 domains,
             } => formatter
                 .debug_struct("StateFile")
                 .field("path", path)
+                .field("upload", &upload.as_ref().map(|_| REDACTED_COOKIE_HEADER))
                 .field("format", format)
                 .field("key", key)
                 .field("domains", domains)
@@ -318,6 +338,32 @@ impl SessionSource {
         )
     }
 
+    /// Whether this source kind reads from the engine's own machine unless
+    /// served by a Browser host (ADR 0056): off by default on a Daemon with
+    /// accounts unless Operator policy allows it or a Browser host serves it.
+    #[must_use]
+    pub const fn reads_on_daemon_machine(&self) -> bool {
+        matches!(
+            self,
+            Self::ProfileDirectory { .. }
+                | Self::InstalledBrowser { .. }
+                | Self::RunningBrowser { .. }
+                | Self::CdpUrl { .. }
+        )
+    }
+
+    /// Whether this source kind always requires a non-empty `domains` list
+    /// (`profile_directory`, `installed_browser`, `running_browser`, ADR 0056).
+    #[must_use]
+    pub const fn requires_domains(&self) -> bool {
+        matches!(
+            self,
+            Self::ProfileDirectory { .. }
+                | Self::InstalledBrowser { .. }
+                | Self::RunningBrowser { .. }
+        )
+    }
+
     /// The registrable domains its kind lists in `domains`, as written;
     /// none for a kind without them or a source that leaves them out.
     pub fn domains(&self) -> &[String] {
@@ -334,8 +380,8 @@ impl SessionSource {
 
     /// A copy of this source safe to retain for inspection or show in
     /// explanations: replaces raw cookie material (`cookie_header`'s
-    /// `header`) with `[REDACTED]` while preserving `kind` and non-secret
-    /// metadata (ADRs 0056 and 0092).
+    /// `header` and `state_file`'s uploaded body) with `[REDACTED]` while
+    /// preserving `kind` and non-secret metadata (ADRs 0056 and 0092).
     #[must_use]
     pub fn redacted(&self) -> Self {
         match self {
@@ -343,48 +389,135 @@ impl SessionSource {
                 header: REDACTED_COOKIE_HEADER.to_owned(),
                 domain: domain.clone(),
             },
+            Self::StateFile {
+                path,
+                upload,
+                format,
+                key,
+                domains,
+            } => Self::StateFile {
+                path: path.clone(),
+                upload: upload.as_ref().map(|_| REDACTED_COOKIE_HEADER.to_owned()),
+                format: *format,
+                key: key.clone(),
+                domains: domains.clone(),
+            },
             other => other.clone(),
         }
     }
 
     /// Returns a copy of a `session.source` JSON value with any raw
-    /// `cookie_header` `header` replaced by `[REDACTED]` (ADRs 0056 and 0092).
+    /// `cookie_header` `header` or uploaded `state_file` body replaced by
+    /// `[REDACTED]` (ADRs 0056 and 0092).
     #[must_use]
     pub fn redact_json_value(value: &serde_json::Value) -> serde_json::Value {
-        if let Some(object) = value.as_object()
-            && object.get("kind").and_then(serde_json::Value::as_str) == Some("cookie_header")
-        {
-            let mut redacted = object.clone();
-            if redacted.contains_key("header") {
-                redacted.insert(
-                    "header".to_owned(),
-                    serde_json::Value::String(REDACTED_COOKIE_HEADER.to_owned()),
-                );
+        if let Some(object) = value.as_object() {
+            match object.get("kind").and_then(serde_json::Value::as_str) {
+                Some("cookie_header") => {
+                    let mut redacted = object.clone();
+                    if redacted.contains_key("header") {
+                        redacted.insert(
+                            "header".to_owned(),
+                            serde_json::Value::String(REDACTED_COOKIE_HEADER.to_owned()),
+                        );
+                    }
+                    return serde_json::Value::Object(redacted);
+                }
+                Some("state_file")
+                    if object
+                        .get("upload")
+                        .is_some_and(serde_json::Value::is_string) =>
+                {
+                    let mut redacted = object.clone();
+                    redacted.insert(
+                        "upload".to_owned(),
+                        serde_json::Value::String(REDACTED_COOKIE_HEADER.to_owned()),
+                    );
+                    return serde_json::Value::Object(redacted);
+                }
+                _ => {}
             }
-            return serde_json::Value::Object(redacted);
         }
         value.clone()
     }
+
+    /// Validates this `SessionSource`'s structural invariants (ADR 0056).
+    ///
+    /// # Errors
+    ///
+    /// Returns an actionable reason string when the source violates any
+    /// structural, secret-reference, or wildcard rule.
+    pub fn validate_shape(&self) -> Result<(), String> {
+        if let Self::StateFile {
+            path, upload, key, ..
+        } = self
+        {
+            match (path.as_deref(), upload.as_deref()) {
+                (Some(_), Some(_)) => {
+                    return Err(
+                        "set either `path` or `upload` on `state_file`, not both".to_owned()
+                    );
+                }
+                (None, None) => {
+                    return Err(
+                        "`state_file` requires `path` or an uploaded body in `upload`".to_owned(),
+                    );
+                }
+                (Some(path), None) if path.trim().is_empty() => {
+                    return Err("`state_file.path` must not be empty".to_owned());
+                }
+                _ => {}
+            }
+            if let Some(key) = key {
+                SecretReference::parse(key).map(drop).map_err(|error| {
+                    format!(
+                        "a `state_file`'s `key` is the Secret reference of the bundle's identity or passphrase, such as `env:LOGIN_PASSPHRASE`: {error}; a passphrase is never taken in its place"
+                    )
+                })?;
+            }
+        }
+        if self.requires_domains() && self.domains().is_empty() {
+            return Err(format!(
+                "`{}` requires at least one registrable domain in `domains`, or write `[\"*\"]` explicitly to allow all domains",
+                self.kind()
+            ));
+        }
+        if let Self::CdpUrl {
+            domains: Some(domains),
+            ..
+        } = self
+            && domains.is_empty()
+        {
+            return Err(
+                "`cdp_url.domains`, when given, must list at least one registrable domain or `\"*\"`"
+                    .to_owned(),
+            );
+        }
+        for domain in self.domains() {
+            if domain == "*" {
+                continue;
+            }
+            if domain.trim().is_empty() || domain.contains('*') {
+                return Err(format!(
+                    "`{domain}` is not a registrable domain: list registrable domains such as `example.com`, or write `*` explicitly to allow all domains"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Validates a `SessionSource`'s structural invariants (ADR 0056).
+fn check_session_source_shape(value: &serde_json::Value) -> Result<(), String> {
+    let source = serde_json::from_value::<SessionSource>(value.clone())
+        .map_err(|error| format!("expected a Session source, one `kind` of ADR 0056's: {error}"))?;
+    source.validate_shape()
 }
 
 /// `session.source`'s values: a [`SessionSource`].
 pub const SESSION_SOURCE_SHAPE: ValueShape = ValueShape {
     name: "SessionSource",
-    check: |value| {
-        let source = serde_json::from_value::<SessionSource>(value.clone()).map_err(|error| {
-            format!("expected a Session source, one `kind` of ADR 0056's: {error}")
-        })?;
-        match source {
-            SessionSource::StateFile { key: Some(key), .. } => SecretReference::parse(&key)
-                .map(drop)
-                .map_err(|error| {
-                    format!(
-                        "a `state_file`'s `key` is the Secret reference of the bundle's identity or passphrase, such as `env:LOGIN_PASSPHRASE`: {error}; a passphrase is never taken in its place"
-                    )
-                }),
-            _ => Ok(()),
-        }
-    },
+    check: check_session_source_shape,
     schema: ValueShape::inline_schema::<SessionSource>,
     examples: || {
         vec![
@@ -394,6 +527,12 @@ pub const SESSION_SOURCE_SHAPE: ValueShape = ValueShape {
                 "path": "state.json",
                 "format": "storage_state",
                 "key": "env:EXAMPLE",
+                "domains": ["example.com"],
+            }),
+            json!({
+                "kind": "state_file",
+                "upload": "{\"cookies\":[],\"origins\":[]}",
+                "format": "storage_state",
                 "domains": ["example.com"],
             }),
             json!({ "kind": "cookie_header", "header": "id=1", "domain": "example.com" }),
@@ -507,7 +646,8 @@ mod tests {
                 name: "account".to_owned(),
             },
             SessionSource::StateFile {
-                path: "state.json".to_owned(),
+                path: Some("state.json".to_owned()),
+                upload: None,
                 format: None,
                 key: None,
                 domains: None,

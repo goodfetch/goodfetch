@@ -531,6 +531,26 @@ export interface Settings {
     readonly signingKey?: string | null;
   };
   readonly liveView?: {
+    readonly control?: {
+      /**
+       * How long a person in control of a Session may go without sending input before losing control back to `waiting`, never to `automation`: 3 minutes. Settable at every layer.
+       *
+       * `live_view.control.idle_release`.
+       */
+      readonly idleRelease?: number;
+      /**
+       * How long a person in control of a Session may go without sending input before the Live view sends an `idle_warning`: 2 minutes. Settable at every layer.
+       *
+       * `live_view.control.idle_warning`.
+       */
+      readonly idleWarning?: number;
+      /**
+       * How long a queued control request waits for the current holder's answer before control passes to the requester automatically: 30 seconds. Settable at every layer.
+       *
+       * `live_view.control.request_timeout`.
+       */
+      readonly requestTimeout?: number;
+    };
     /**
      * Whether a Session's pages hide, on the live page, the elements the Filter lists' cosmetic rules match: `auto` (the default) and `always` hide them through a style sheet the site cannot see on Chromium, in every frame and every new document; `off` leaves the live page as served. When the guard finds an action's target hidden, it lifts the rule for the Session and acts. Extracted content has the elements removed whatever this says.
      *
@@ -904,7 +924,7 @@ export interface Settings {
      *
      * `session.source`.
      */
-    readonly source?: { readonly kind: "saved_identity"; readonly name: string } | { readonly domains?: readonly string[] | null; readonly format?: "storage_state" | "cookies_txt" | "cdp_cookies" | "session_export" | null; readonly key?: string | null; readonly kind: "state_file"; readonly path: string } | { readonly domain: string; readonly header: string; readonly kind: "cookie_header" } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly kind: "profile_directory"; readonly path: string } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly executable?: string | null; readonly kind: "installed_browser"; readonly path?: string | null } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly domains: readonly string[]; readonly kind: "running_browser"; readonly path?: string | null } | { readonly domains?: readonly string[] | null; readonly exclusive?: boolean | null; readonly headers?: { readonly [key: string]: string } | null; readonly kind: "cdp_url"; readonly url: string } | null;
+    readonly source?: { readonly kind: "saved_identity"; readonly name: string } | { readonly domains?: readonly string[] | null; readonly format?: "storage_state" | "cookies_txt" | "cdp_cookies" | "session_export" | null; readonly key?: string | null; readonly kind: "state_file"; readonly path?: string | null; readonly upload?: string | null } | { readonly domain: string; readonly header: string; readonly kind: "cookie_header" } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly kind: "profile_directory"; readonly path: string } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly executable?: string | null; readonly kind: "installed_browser"; readonly path?: string | null } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly domains: readonly string[]; readonly kind: "running_browser"; readonly path?: string | null } | { readonly domains?: readonly string[] | null; readonly exclusive?: boolean | null; readonly headers?: { readonly [key: string]: string } | null; readonly kind: "cdp_url"; readonly url: string } | null;
   };
   readonly sitePreferences?: {
     /**
@@ -1629,6 +1649,26 @@ export interface RunSettings {
     readonly signingKey?: string | null;
   };
   readonly liveView?: {
+    readonly control?: {
+      /**
+       * How long a person in control of a Session may go without sending input before losing control back to `waiting`, never to `automation`: 3 minutes. Settable at every layer.
+       *
+       * `live_view.control.idle_release`.
+       */
+      readonly idleRelease?: number;
+      /**
+       * How long a person in control of a Session may go without sending input before the Live view sends an `idle_warning`: 2 minutes. Settable at every layer.
+       *
+       * `live_view.control.idle_warning`.
+       */
+      readonly idleWarning?: number;
+      /**
+       * How long a queued control request waits for the current holder's answer before control passes to the requester automatically: 30 seconds. Settable at every layer.
+       *
+       * `live_view.control.request_timeout`.
+       */
+      readonly requestTimeout?: number;
+    };
     /**
      * Whether a Session's pages hide, on the live page, the elements the Filter lists' cosmetic rules match: `auto` (the default) and `always` hide them through a style sheet the site cannot see on Chromium, in every frame and every new document; `off` leaves the live page as served. When the guard finds an action's target hidden, it lifts the rule for the Session and acts. Extracted content has the elements removed whatever this says.
      *
@@ -2002,7 +2042,7 @@ export interface RunSettings {
      *
      * `session.source`.
      */
-    readonly source?: { readonly kind: "saved_identity"; readonly name: string } | { readonly domains?: readonly string[] | null; readonly format?: "storage_state" | "cookies_txt" | "cdp_cookies" | "session_export" | null; readonly key?: string | null; readonly kind: "state_file"; readonly path: string } | { readonly domain: string; readonly header: string; readonly kind: "cookie_header" } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly kind: "profile_directory"; readonly path: string } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly executable?: string | null; readonly kind: "installed_browser"; readonly path?: string | null } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly domains: readonly string[]; readonly kind: "running_browser"; readonly path?: string | null } | { readonly domains?: readonly string[] | null; readonly exclusive?: boolean | null; readonly headers?: { readonly [key: string]: string } | null; readonly kind: "cdp_url"; readonly url: string } | null;
+    readonly source?: { readonly kind: "saved_identity"; readonly name: string } | { readonly domains?: readonly string[] | null; readonly format?: "storage_state" | "cookies_txt" | "cdp_cookies" | "session_export" | null; readonly key?: string | null; readonly kind: "state_file"; readonly path?: string | null; readonly upload?: string | null } | { readonly domain: string; readonly header: string; readonly kind: "cookie_header" } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly kind: "profile_directory"; readonly path: string } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly executable?: string | null; readonly kind: "installed_browser"; readonly path?: string | null } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly domains: readonly string[]; readonly kind: "running_browser"; readonly path?: string | null } | { readonly domains?: readonly string[] | null; readonly exclusive?: boolean | null; readonly headers?: { readonly [key: string]: string } | null; readonly kind: "cdp_url"; readonly url: string } | null;
   };
   readonly sitePreferences?: {
     /**
@@ -2389,6 +2429,26 @@ export interface SessionSettings {
     readonly signingKey?: string | null;
   };
   readonly liveView?: {
+    readonly control?: {
+      /**
+       * How long a person in control of a Session may go without sending input before losing control back to `waiting`, never to `automation`: 3 minutes. Settable at every layer.
+       *
+       * `live_view.control.idle_release`.
+       */
+      readonly idleRelease?: number;
+      /**
+       * How long a person in control of a Session may go without sending input before the Live view sends an `idle_warning`: 2 minutes. Settable at every layer.
+       *
+       * `live_view.control.idle_warning`.
+       */
+      readonly idleWarning?: number;
+      /**
+       * How long a queued control request waits for the current holder's answer before control passes to the requester automatically: 30 seconds. Settable at every layer.
+       *
+       * `live_view.control.request_timeout`.
+       */
+      readonly requestTimeout?: number;
+    };
     /**
      * Whether a Session's pages hide, on the live page, the elements the Filter lists' cosmetic rules match: `auto` (the default) and `always` hide them through a style sheet the site cannot see on Chromium, in every frame and every new document; `off` leaves the live page as served. When the guard finds an action's target hidden, it lifts the rule for the Session and acts. Extracted content has the elements removed whatever this says.
      *

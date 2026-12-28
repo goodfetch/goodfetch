@@ -171,6 +171,7 @@ impl Harness {
                     on_wall_cache_tag: Some(Arc::new(move |domain: &str| {
                         cache_tags.lock().push(domain.to_owned());
                     })),
+                    control_holder: watch::channel(None).1,
                 },
                 &sheets,
                 &walls,
@@ -4683,5 +4684,78 @@ fn nested_same_origin_child_frames_project_hop_by_hop_to_top_document() {
             .await;
 
         h.finish().await;
+    });
+}
+
+/// Rapid take (`Some("alice")`) followed immediately by release (`None`)
+/// must serialize through the single per-page watcher task so the slow
+/// takeover snapshot can never race past release and leave the Consent
+/// prompt runner permanently paused (F-07).
+#[test]
+fn control_watch_serializes_rapid_take_then_release_ending_unheld() {
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
+
+    #[derive(Default)]
+    struct WatchState {
+        in_flight: usize,
+        max_concurrent: usize,
+        applied: Vec<bool>,
+        snapshot: Option<String>,
+    }
+
+    runtime().block_on(async {
+        let (tx, rx) = watch::channel::<Option<String>>(None);
+        let cancel = CancellationToken::new();
+
+        let state = Arc::new(crate::sync::Mutex::new(WatchState::default()));
+        let entered_take = Arc::new(Notify::new());
+        let finish_take = Arc::new(Notify::new());
+        let done_release = Arc::new(Notify::new());
+
+        let driver = async {
+            tx.send_replace(Some("alice".to_owned()));
+            entered_take.notified().await;
+            tx.send_replace(None);
+            finish_take.notify_one();
+            done_release.notified().await;
+            cancel.cancel();
+        };
+
+        let watcher = super::drive_control_watch(rx, cancel.cancelled(), |held| {
+            let state = Arc::clone(&state);
+            let entered_take = Arc::clone(&entered_take);
+            let finish_take = Arc::clone(&finish_take);
+            let done_release = Arc::clone(&done_release);
+            async move {
+                {
+                    let mut guard = state.lock();
+                    guard.in_flight += 1;
+                    guard.max_concurrent = guard.max_concurrent.max(guard.in_flight);
+                }
+                if held {
+                    entered_take.notify_one();
+                    finish_take.notified().await;
+                    state.lock().snapshot = Some("snap".to_owned());
+                } else {
+                    state.lock().snapshot = None;
+                }
+                {
+                    let mut guard = state.lock();
+                    guard.applied.push(held);
+                    guard.in_flight -= 1;
+                }
+                if !held {
+                    done_release.notify_one();
+                }
+            }
+        });
+
+        tokio::join!(watcher, driver);
+
+        let guard = state.lock();
+        assert_eq!(guard.max_concurrent, 1);
+        assert_eq!(guard.applied, vec![true, false]);
+        assert_eq!(guard.snapshot, None);
     });
 }

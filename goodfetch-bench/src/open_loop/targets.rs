@@ -37,7 +37,8 @@ use goodfetch_engine::daemon::{DaemonOptions, Drain, Holds, LiveViewAt, NoHandov
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::{Home, RunStateLocation};
 use goodfetch_engine::live_view::{
-    FrameSize, FrameSource, SourceFrame, WatchFailure, WatchedSession, WatchedSessions, Watching,
+    FrameSize, FrameSource, SourceFrame, WatchFailure, WatchedPause, WatchedSession,
+    WatchedSessions, Watching,
 };
 use goodfetch_engine::ops::Ops;
 use goodfetch_engine::politeness::{
@@ -621,6 +622,7 @@ impl FrameSource for ScheduledLiveViewSource {
 struct BenchWatchedSessions {
     session_id: SessionId,
     tabs: watch::Receiver<Vec<PageId>>,
+    pause: watch::Receiver<Option<WatchedPause>>,
     #[expect(
         clippy::disallowed_types,
         reason = "one-shot synchronous handoff of FrameSource into LiveView::watch outside loom scope"
@@ -637,6 +639,11 @@ impl WatchedSessions for BenchWatchedSessions {
         Some(WatchedSession {
             tabs: self.tabs.clone(),
             sources: vec![source],
+            pause: self.pause.clone(),
+            pause_responder: None,
+            input_dispatcher: None,
+            control_timings: None,
+            run_id: None,
         })
     }
 }
@@ -914,6 +921,7 @@ fn run_live_view_trial_isolated(
         payload: "A".repeat(24 * 1024),
     };
     let (_tabs_tx, tabs_rx) = watch::channel(vec![PageId("page-live-bench".to_owned())]);
+    let (_pause_tx, pause_rx) = watch::channel(None);
     #[expect(
         clippy::disallowed_types,
         reason = "one-shot synchronous handoff of FrameSource into LiveView::watch outside loom scope"
@@ -921,6 +929,7 @@ fn run_live_view_trial_isolated(
     let watched = Arc::new(BenchWatchedSessions {
         session_id: SessionId(LIVE_VIEW_SESSION.to_owned()),
         tabs: tabs_rx,
+        pause: pause_rx,
         source: std::sync::Mutex::new(Some(Box::new(source))),
     });
 

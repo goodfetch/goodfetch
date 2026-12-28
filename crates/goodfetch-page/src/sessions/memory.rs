@@ -37,11 +37,15 @@ impl Sessions {
                     continue;
                 }
                 for (page_id, page) in sessions.index.pages_of(&run_id) {
+                    if page.in_browser.is_held_by_person() {
+                        continue;
+                    }
                     let Ok(memory) = CdpPage::of(&page.driver).memory_held().await else {
                         continue;
                     };
                     let cap: u64 = value_as(&BROWSER_PAGE_MEMORY_CAP, &limit.value);
-                    if memory > cap && page.life.past_cap() {
+                    if memory > cap && !page.in_browser.is_held_by_person() && page.life.past_cap()
+                    {
                         let ending = sessions.clone();
                         let limit = limit.clone();
                         page.run.identity.clone().spawn(async move {

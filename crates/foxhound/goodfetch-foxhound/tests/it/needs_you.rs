@@ -59,6 +59,7 @@ const ANSWERS: &[ItemPrompt] = &[ItemPrompt {
     answers: &[ItemAnswer {
         label: "Settle it",
         operation: &TOY_SETTLE,
+        applies: |_| true,
         input: |_| None,
         confirmation: |item, _| {
             Ok(Confirmation {

@@ -2093,3 +2093,86 @@ fn lent_saved_identity_records_provenance_audit_stealth_warning_and_persists_on_
         ended.unwrap();
     });
 }
+
+/// Importing from an uploaded `state_file` body and exporting clear-text
+/// `storageState` on a single-user engine need no passkey and record the
+/// clear-text export in the Audit log with `clear_text: true` and `domains`
+/// (ADR 0056; ticket #1075).
+/// Covers: story:12-91, story:12-92, operation:identity.import, operation:identity.export_storage_state
+#[test]
+fn state_file_upload_import_and_clear_text_export_audit() {
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).expect("Chrome for Testing is installed");
+    let mut canaries = Canaries::new(env.seed());
+    let cookie_canary = canaries.plant(SecretKind::TypedPassword).value().to_owned();
+    let engine = real_collie_engine(RecordingGate::new());
+
+    let upload_body = serde_json::to_string(&json!({
+        "cookies": [{
+            "name": "uploaded_tok",
+            "value": cookie_canary,
+            "domain": "shop.test",
+            "path": "/",
+            "expires": -1,
+            "httpOnly": true,
+            "secure": false,
+            "sameSite": "Lax"
+        }],
+        "origins": []
+    }))
+    .unwrap();
+
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("invariant: the runtime starts");
+    rt.block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut cli = RealRpcClient::connect(&dialer, "cli").await;
+            let imported = cli
+                .call(
+                    "identity.import",
+                    &json!({
+                        "name": "uploaded-shop",
+                        "source": {
+                            "kind": "state_file",
+                            "upload": upload_body,
+                            "format": "storage_state",
+                        }
+                    }),
+                )
+                .await;
+            assert_eq!(imported["name"], "uploaded-shop");
+            assert_eq!(imported["cookie_count"], 1);
+
+            let exported = cli
+                .call(
+                    "identity.export_storage_state",
+                    &json!({ "name": "uploaded-shop" }),
+                )
+                .await;
+            let state: Value =
+                serde_json::from_str(exported["storage_state"].as_str().unwrap()).unwrap();
+            assert_eq!(state["cookies"][0]["name"], "uploaded_tok");
+            assert_eq!(state["cookies"][0]["value"], cookie_canary);
+            cli.close().await;
+        };
+        let deps = dependencies(env.home(), &cache, Clock::system());
+        let (ended, ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), deps),
+            driver
+        );
+        ended.unwrap();
+    });
+
+    let exported_audits: Vec<Value> = audit_entries(env.home())
+        .into_iter()
+        .filter(|entry| entry["kind"] == json!("saved_identity_exported"))
+        .collect();
+    assert_eq!(exported_audits.len(), 1, "{exported_audits:?}");
+    let details = &exported_audits[0]["details"];
+    assert_eq!(details["format"], "storage_state");
+    assert_eq!(details["clear_text"], true);
+    assert_eq!(details["domains"], json!(["shop.test"]));
+}

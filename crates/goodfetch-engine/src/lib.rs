@@ -165,6 +165,7 @@ pub use engine_context::{
 pub use forward::DaemonReach;
 pub use info::{browser_host_contribution, contribution};
 pub use kept_by_the_daemon::kept_by_the_daemon;
+pub use needs_you_operations::allow_consent_domain_for_context;
 pub use parsed_url::ParsedUrl;
 pub use product::{Channel, Identity, Requested};
 pub use run_index::{RefetchStopped, RunIndex};

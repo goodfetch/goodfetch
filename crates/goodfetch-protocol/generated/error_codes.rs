@@ -424,6 +424,12 @@ impl ErrorCode {
     /// A Hook raised, so its work failed: an attempt commits nothing, and one that failed at the Record stage commits none of what it staged. The message always names the exception. The details name the stage, the Hook, the request's Label (`null` at a lifecycle stage or outside a crawl), the exception's type, message and stack, and the Goodfetch code raised inside (`null` for the program's own exception). A wrapped code is retried when its own retryable flag says so; in a crawl, the program's own exception only when `crawl.retry.handler_failed` is on, since a bug fails the same way every time, and either retry draws on `crawl.retry.max`.
     pub const HOOK_FAILED: Self = ErrorCode::from_static("hook_failed");
 
+    /// `human_pause_condition_unmet`, in the `refused` group, retryable.
+    ///
+    /// A person answered `done` (or `hand_back`) on a Human pause whose `until` condition does not hold yet. The pause stays waiting; finish the step until the condition holds, or answer `decline`.
+    pub const HUMAN_PAUSE_CONDITION_UNMET: Self =
+        ErrorCode::from_static("human_pause_condition_unmet");
+
     /// `human_pause_declined`, in the `refused` group, not retryable.
     ///
     /// A person declined the step `page.pause()` asked for, rather than finishing it. The details name the person and their note, when they gave one; the page stays open.
@@ -483,6 +489,11 @@ impl ErrorCode {
     ///
     /// A listener the program registered with `on` threw, or its awaitable failed, so the SDK removed it. Raised once, by the next call on the value it listened to, which is not sent and leaves the value open, or by the `close()` that closes that value, its own or one above it, after closing it; when the value is released first, the SDK logs it at error instead. Its details name the event, and its cause is the listener's exception: fix the listener and listen again.
     pub const LISTENER_FAILED: Self = ErrorCode::from_static("listener_failed");
+
+    /// `live_view_grant_invalid`, in the `refused` group, not retryable.
+    ///
+    /// The Live view grant cannot open this channel: `reason` names `origin`, `used`, `revoked` or `expired`. Mint a fresh grant for the Session and allowed origins.
+    pub const LIVE_VIEW_GRANT_INVALID: Self = ErrorCode::from_static("live_view_grant_invalid");
 
     /// `live_view_viewer_limit`, in the `refused` group, retryable.
     ///
@@ -626,6 +637,11 @@ impl ErrorCode {
     ///
     /// A URL pattern the engine cannot match: a regular expression with look-around, a back-reference or another construct outside the `regex` crate's syntax, or a glob with nested or unmatched braces. The details name the construct; match the URL with a predicate instead, which runs in the program.
     pub const PATTERN_UNSUPPORTED: Self = ErrorCode::from_static("pattern_unsupported");
+
+    /// `permission_denied`, in the `refused` group, not retryable.
+    ///
+    /// The caller's role, Named token scope, or Live view control-lock status does not allow the action. `required` names what is needed.
+    pub const PERMISSION_DENIED: Self = ErrorCode::from_static("permission_denied");
 
     /// `person_required`, in the `refused` group, not retryable.
     ///
@@ -1196,6 +1212,7 @@ impl ErrorCode {
         Self::HEADER_VALUE_INVALID,
         Self::HOOK_DUPLICATE,
         Self::HOOK_FAILED,
+        Self::HUMAN_PAUSE_CONDITION_UNMET,
         Self::HUMAN_PAUSE_DECLINED,
         Self::INTERNAL,
         Self::JOIN_TOKEN_REFUSED,
@@ -1208,6 +1225,7 @@ impl ErrorCode {
         Self::LIMIT_REACHED,
         Self::LISTENER_EVENTS_LOST,
         Self::LISTENER_FAILED,
+        Self::LIVE_VIEW_GRANT_INVALID,
         Self::LIVE_VIEW_VIEWER_LIMIT,
         Self::LOCAL_ADDRESS_UNAVAILABLE,
         Self::LOGGED_OUT,
@@ -1236,6 +1254,7 @@ impl ErrorCode {
         Self::PATH_NOT_WRITABLE,
         Self::PATH_UNSAFE,
         Self::PATTERN_UNSUPPORTED,
+        Self::PERMISSION_DENIED,
         Self::PERSON_REQUIRED,
         Self::PLUGIN_ARTIFACT_REFUSED,
         Self::PLUGIN_ATTESTATION_INVALID,

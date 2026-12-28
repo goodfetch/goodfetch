@@ -40,13 +40,10 @@ use goodfetch_engine::CallError;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::Values;
 use goodfetch_protocol::page::{
-    JudgedBy, LOGGED_OUT, LoggedOutDetails, PAGE_CHECK_FAILED, PageCheckFailedDetails, PageId,
-    PageResponse, SessionId,
+    JudgedBy, PAGE_CHECK_FAILED, PageCheckFailedDetails, PageId, PageResponse, SessionId,
 };
 use goodfetch_protocol::settings::page_check::{PageCheck, PageMatch};
-use goodfetch_protocol::settings::{
-    SESSION_PAGE_CHECK, SETTING_INVALID, SettingInvalidDetails, SettingsLayer,
-};
+use goodfetch_protocol::settings::{SESSION_PAGE_CHECK, SettingsLayer};
 use serde::{Deserialize, Serialize};
 
 use crate::browser_run::BrowserRun;
@@ -65,20 +62,11 @@ use crate::walls::{self, WallObservation, WallPolicy};
 /// What the Page check reads of the document, in the guard's world.
 const READ: &str = include_str!("recovery/page_check.js");
 
-/// The last path segments the built-in detector reads as a login page's,
-/// any extension aside.
-const LOGIN_SEGMENTS: [&str; 8] = [
-    "login",
-    "log-in",
-    "log_in",
-    "logon",
-    "signin",
-    "sign-in",
-    "sign_in",
-    "authenticate",
-];
+mod errors;
+pub(crate) use errors::logged_out_with_ladder;
+pub use errors::{is_login_path, is_login_redirect};
+use errors::{logged_out, login_path, refused};
 
-/// One compiled matcher of a Page check: URL patterns compiled once when its
 /// Session opens (ADR 0140's C4, #3240), and document matchers kept beside
 /// their index in `in_document` for `page_check.js`.
 #[derive(Clone, Debug)]
@@ -263,6 +251,29 @@ pub(crate) struct Checking {
     pub(crate) declared: Option<Arc<Declared>>,
     /// Whether the Session holds a login (ADR 0006's built-in detector).
     pub(crate) login: Arc<LoginState>,
+}
+
+impl Checking {
+    /// Whether the Session has an active declared `session.page_check`.
+    pub(crate) fn has_active_declared(&self) -> bool {
+        matches!(
+            self.declared.as_ref().map(|declared| &declared.check),
+            Some(CompiledPageCheck::Active { .. })
+        )
+    }
+}
+
+/// Three-state verdict of a Session's declared `session.page_check` on the
+/// current document (ADRs 0031 and 0092).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeclaredPageCheckStatus {
+    /// No active `session.page_check` is declared on the Session.
+    NotDeclared,
+    /// An active `session.page_check` is declared and the current page passes it.
+    Passed,
+    /// An active `session.page_check` is declared and the current page fails it
+    /// or could not be read.
+    Failed,
 }
 
 /// One judgement: the page, its Session and Run, its Page check if it
@@ -561,6 +572,59 @@ struct ActivePageCheck<'a> {
     layer: SettingsLayer,
 }
 
+/// Evaluates `judging`'s declared `session.page_check` on `response` (ADRs
+/// 0031 and 0092): returns [`DeclaredPageCheckStatus::NotDeclared`] when no
+/// active Page check is declared, [`DeclaredPageCheckStatus::Passed`] when
+/// `login_page` does not match and `expected_page` matches, and
+/// [`DeclaredPageCheckStatus::Failed`] when the check fails or cannot be read.
+pub(crate) async fn declared_page_check_status(
+    judging: &Judging<'_>,
+    response: &PageResponse,
+) -> DeclaredPageCheckStatus {
+    let Some(declared) = &judging.checking.declared else {
+        return DeclaredPageCheckStatus::NotDeclared;
+    };
+    let CompiledPageCheck::Active {
+        login_page,
+        expected_page,
+        ..
+    } = &declared.check
+    else {
+        return DeclaredPageCheckStatus::NotDeclared;
+    };
+    let Ok(detected) = detect(
+        judging,
+        response,
+        DetectionPlan {
+            markers: &[],
+            consent: ConsentCheck::Off,
+            read_encoding: false,
+            loader: None,
+        },
+    )
+    .await
+    else {
+        return DeclaredPageCheckStatus::Failed;
+    };
+    let matches = |matcher: &CompiledMatch| -> Option<bool> {
+        match matcher {
+            CompiledMatch::Url(pattern) => Some(pattern.matches(&response.url)),
+            CompiledMatch::Document { index, .. } => detected.read.found.get(*index).copied()?,
+        }
+    };
+    if let Some(login) = login_page.as_ref()
+        && matches(login) != Some(false)
+    {
+        return DeclaredPageCheckStatus::Failed;
+    }
+    if let Some(expected) = expected_page.as_ref()
+        && matches(expected) != Some(true)
+    {
+        return DeclaredPageCheckStatus::Failed;
+    }
+    DeclaredPageCheckStatus::Passed
+}
+
 /// The verdict of the Session's own precompiled Page check (zero glob or
 /// regex compilations per navigation, ADR 0140's C4).
 async fn by_page_check(
@@ -849,120 +913,6 @@ async fn read_robots(judging: &Judging<'_>) -> Result<Vec<String>, CallError> {
         (Err(_), None) => Read::default(),
     };
     Ok(read.robots)
-}
-
-/// `logged_out` for the login page `response` answered, judged by `by`.
-fn logged_out(response: &PageResponse, by: JudgedBy) -> CallError {
-    logged_out_with_ladder(&response.url, response.status, by, Vec::new(), None, 0)
-}
-
-/// `logged_out` after the recovery ladder finished without restoring the
-/// login (ADRs 0006 and 0092; ticket #747).
-pub(crate) fn logged_out_with_ladder(
-    url: &str,
-    status: u16,
-    by: JudgedBy,
-    steps: Vec<goodfetch_protocol::page::recovery::RecoveryStepRecord>,
-    login_error: Option<String>,
-    recoveries: u32,
-) -> CallError {
-    let judged = match by {
-        JudgedBy::PageCheck => format!("its Session's Page check, `{}`", SESSION_PAGE_CHECK.name),
-        JudgedBy::BuiltIn => {
-            "the built-in detector, since the Session declares no Page check".to_owned()
-        }
-    };
-    let summary = if steps.is_empty() {
-        String::new()
-    } else {
-        let listed: Vec<String> = steps
-            .iter()
-            .map(|step| format!("{}: {}", step.step.as_str(), step.reason))
-            .collect();
-        format!(" Recovery steps: {}.", listed.join("; "))
-    };
-    CallError::new(
-        &LOGGED_OUT,
-        format!(
-            "The page `{url}`, answered with {status}, is a login page, judged by {judged}: the Session's login is lost.{summary} Log in again on this page, or open the Session from a source that holds the login."
-        ),
-        &LoggedOutDetails {
-            url: url.to_owned(),
-            status,
-            judged_by: by,
-            steps,
-            login_error,
-            recoveries,
-        },
-    )
-}
-
-/// `setting_invalid` for `matcher`, a selector or an expression the
-/// document refused, set in `layer`.
-fn refused(matcher: &PageMatch, layer: SettingsLayer) -> CallError {
-    let reason = format!(
-        "the page match {} is no selector or expression a document takes",
-        serde_json::to_string(matcher).unwrap_or_default()
-    );
-    CallError::new(
-        &SETTING_INVALID,
-        format!(
-            "`{}` is invalid in {}: {reason}.",
-            SESSION_PAGE_CHECK.name,
-            layer.as_str()
-        ),
-        &SettingInvalidDetails {
-            key: SESSION_PAGE_CHECK.name.to_owned(),
-            layer: Some(layer),
-            reason,
-            limit: None,
-            fix: None,
-        },
-    )
-}
-
-/// Whether a navigation requested for `requested` and arriving at `reached`
-/// redirected onto a login path, per ADR 0006's built-in login detector.
-#[must_use]
-pub fn is_login_redirect(requested: &str, reached: &str) -> bool {
-    login_path(reached) && !same_document(requested, reached)
-}
-
-/// Whether `url`'s last path segment, any extension aside, is a login page's
-/// (ADR 0006).
-pub fn is_login_path(url: &str) -> bool {
-    login_path(url)
-}
-
-/// Whether `url`'s last path segment, any extension aside, is a login
-/// page's.
-fn login_path(url: &str) -> bool {
-    let Ok(url) = url::Url::parse(url) else {
-        return false;
-    };
-    let last = url
-        .path()
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .unwrap_or_default();
-    let stem = last.split('.').next().unwrap_or_default();
-    LOGIN_SEGMENTS
-        .iter()
-        .any(|segment| stem.eq_ignore_ascii_case(segment))
-}
-
-/// Whether `requested` and `reached` name one document, their fragments
-/// aside.
-fn same_document(requested: &str, reached: &str) -> bool {
-    match (url::Url::parse(requested), url::Url::parse(reached)) {
-        (Ok(mut requested), Ok(mut reached)) => {
-            requested.set_fragment(None);
-            reached.set_fragment(None);
-            requested == reached
-        }
-        _ => requested == reached,
-    }
 }
 
 #[cfg(test)]

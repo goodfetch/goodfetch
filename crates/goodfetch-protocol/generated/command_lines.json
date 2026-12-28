@@ -240,6 +240,35 @@
         "commands": [
           {
             "commands": [],
+            "name": "new-page"
+          },
+          {
+            "commands": [],
+            "name": "close"
+          },
+          {
+            "commands": [],
+            "name": "pages"
+          },
+          {
+            "commands": [],
+            "name": "save-identity"
+          },
+          {
+            "commands": [],
+            "name": "focus-window"
+          },
+          {
+            "commands": [],
+            "name": "live"
+          }
+        ],
+        "name": "session"
+      },
+      {
+        "commands": [
+          {
+            "commands": [],
             "name": "install"
           }
         ],
@@ -383,27 +412,6 @@
           }
         ],
         "name": "run"
-      },
-      {
-        "commands": [
-          {
-            "commands": [],
-            "name": "new-page"
-          },
-          {
-            "commands": [],
-            "name": "close"
-          },
-          {
-            "commands": [],
-            "name": "pages"
-          },
-          {
-            "commands": [],
-            "name": "save-identity"
-          }
-        ],
-        "name": "session"
       },
       {
         "commands": [
@@ -966,6 +974,35 @@
         "commands": [
           {
             "commands": [],
+            "name": "new-page"
+          },
+          {
+            "commands": [],
+            "name": "close"
+          },
+          {
+            "commands": [],
+            "name": "pages"
+          },
+          {
+            "commands": [],
+            "name": "save-identity"
+          },
+          {
+            "commands": [],
+            "name": "focus-window"
+          },
+          {
+            "commands": [],
+            "name": "live"
+          }
+        ],
+        "name": "session"
+      },
+      {
+        "commands": [
+          {
+            "commands": [],
             "name": "install"
           }
         ],
@@ -1169,27 +1206,6 @@
           }
         ],
         "name": "run"
-      },
-      {
-        "commands": [
-          {
-            "commands": [],
-            "name": "new-page"
-          },
-          {
-            "commands": [],
-            "name": "close"
-          },
-          {
-            "commands": [],
-            "name": "pages"
-          },
-          {
-            "commands": [],
-            "name": "save-identity"
-          }
-        ],
-        "name": "session"
       },
       {
         "commands": [

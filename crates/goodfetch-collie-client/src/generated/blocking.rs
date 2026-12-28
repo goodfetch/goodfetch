@@ -337,6 +337,43 @@ impl Session {
         crate::blocking::Call::new(self.inner.cookies(), self.inner.host.runtime())
     }
 
+    /// Brings a headful desktop browser Session's real window to the front (the Live view `window` tier, ADR 0031) and records the takeover in the Audit log. Refused on a headless Session or a Session with no open page.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn focus_window(
+        &self,
+    ) -> crate::blocking::Call<
+        crate::Answer<::goodfetch_protocol::live_view::SessionWindowFocused>,
+        ::goodfetch_protocol::page::session::SessionParams,
+    > {
+        crate::blocking::Call::new(self.inner.focus_window(), self.inner.host.runtime())
+    }
+
+    /// Issues a short-lived, single-use Live view grant scoped to one Session and its allowed origins (ADRs 0031 and 0149). View-only is enforced by the engine; a control grant resolves a Human pause only through `until` or a Page check, never by "Done", confirmation or reconciliation. Refused past `live_view.grant.max_ttl`, and kept off MCP, Framework adapters, Integrations, skills and Code mode.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn grant_live_view(
+        &self,
+        mode: ::goodfetch_protocol::live_view::LiveViewGrantMode,
+        ttl: ::std::time::Duration,
+    ) -> crate::blocking::Call<
+        crate::Answer<::goodfetch_protocol::live_view::LiveViewGrant>,
+        ::goodfetch_protocol::live_view::SessionGrantLiveViewParams,
+    > {
+        crate::blocking::Call::new(
+            self.inner.grant_live_view(mode, ttl),
+            self.inner.host.runtime(),
+        )
+    }
+
     /// Opens a page in the Session, with its cookies and storage, and its own settings. Once the Session is closed, it raises `closed`.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
@@ -368,6 +405,26 @@ impl Session {
         ::goodfetch_protocol::page::session::SessionParams,
     > {
         crate::blocking::Call::new(self.inner.pages(), self.inner.host.runtime())
+    }
+
+    /// Revokes a Live view grant issued for a Session, closing its open channel if one is active (ADR 0031). Idempotent when the grant has already ended, and kept off MCP, Framework adapters, Integrations, skills and Code mode.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn revoke_live_view(
+        &self,
+        grant_id: ::goodfetch_protocol::live_view::LiveViewGrantId,
+    ) -> crate::blocking::Call<
+        crate::Answer<::goodfetch_protocol::live_view::LiveViewGrantRevoked>,
+        ::goodfetch_protocol::live_view::SessionRevokeLiveViewParams,
+    > {
+        crate::blocking::Call::new(
+            self.inner.revoke_live_view(grant_id),
+            self.inner.host.runtime(),
+        )
     }
 
     /// Saves the Session's cookies and storage as a named Saved identity (ADR 0092). Refused with `session_not_savable` on a Profile directory used in place, naming the import that would work.
@@ -1792,6 +1849,16 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::checkpoint::RunMigratePar
     /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn location(self, location: impl Into<String>) -> Self {
         self.edit(move |request| request.location = Some(location.into()))
+    }
+}
+
+impl<T> crate::blocking::Call<T, ::goodfetch_protocol::live_view::SessionGrantLiveViewParams> {
+    /// The origins admitted on the channel WebSocket handshake's `Origin`
+    /// header; an empty list admits only a viewer that sends no `Origin`.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn origins(self, origins: Vec<String>) -> Self {
+        self.edit(move |request| request.origins = origins)
     }
 }
 

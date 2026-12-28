@@ -203,7 +203,15 @@ const SPELLING: Spelling = {
     signingKey: "signing_key",
   }],
   liveView: ["live_view", {
+    control: ["control", {
+      idleRelease: "idle_release",
+      idleWarning: "idle_warning",
+      requestTimeout: "request_timeout",
+    }],
     enabled: "enabled",
+    grant: ["grant", {
+      maxTtl: "max_ttl",
+    }],
     hiding: "hiding",
     maxViewers: "max_viewers",
     tier: "tier",
@@ -370,6 +378,7 @@ const SPELLING: Spelling = {
     secureDelete: "secure_delete",
   }],
   session: ["session", {
+    allowedSources: "allowed_sources",
     httpCredentials: "http_credentials",
     pageCheck: { setting: "page_check", value: { fields: { "expected_page": "expectedPage", "login_page": "loginPage" } } },
     recovery: ["recovery", {

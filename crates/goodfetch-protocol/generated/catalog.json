@@ -1262,6 +1262,16 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "A person answered `done` (or `hand_back`) on a Human pause whose `until` condition does not hold yet. The pause stays waiting; finish the step until the condition holds, or answer `decline`.",
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "human_pause_condition_unmet",
+      "product": "collie",
+      "retryable": true
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A person declined the step `page.pause()` asked for, rather than finishing it. The details name the person and their note, when they gave one; the page stays open.",
       "details": {
         "$ref": "#/$defs/HumanPauseDeclinedDetails"
@@ -1441,6 +1451,19 @@
       "group": "program",
       "json_rpc_class": -32001,
       "name": "listener_failed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The Live view grant cannot open this channel: `reason` names `origin`, `used`, `revoked` or `expired`. Mint a fresh grant for the Session and allowed origins.",
+      "details": {
+        "$ref": "#/$defs/LiveViewGrantInvalidDetails"
+      },
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "live_view_grant_invalid",
       "product": "collie",
       "retryable": false
     },
@@ -1853,6 +1876,19 @@
       "json_rpc_class": -32001,
       "name": "payload_schema_changed",
       "product": "foxhound",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The caller's role, Named token scope, or Live view control-lock status does not allow the action. `required` names what is needed.",
+      "details": {
+        "$ref": "#/$defs/PermissionDeniedDetails"
+      },
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "permission_denied",
+      "product": "collie",
       "retryable": false
     },
     {
@@ -5768,6 +5804,27 @@
       "cancellable": false,
       "class": "effect",
       "deprecated": null,
+      "description": "Answers a waiting Human pause as a person: `done` (accepted only while `until` holds, else `human_pause_condition_unmet`), `decline` (carrying an optional note), `this_run` or `always` for a consent-wall pause, `approve` for a login import, borrow, save, delete or export approval pause, `add_domain` to widen a bound Session source's `domains`, or `approve_reimport` to approve a login re-import. Offered only on a person's Client.",
+      "events": [
+        "needs_you.changed"
+      ],
+      "kind": "round_trip",
+      "name": "human_pause.answer",
+      "params": {
+        "$ref": "#/$defs/HumanPauseAnswerParams"
+      },
+      "product": "collie",
+      "reach": "person_only",
+      "result": {
+        "$ref": "#/$defs/HumanPauseAnswered"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "effect",
+      "deprecated": null,
       "description": "Deletes the named Saved identity from this Product major's encrypted store, wiping its secret fields and recording the deletion in the Audit log (ADR 0035).",
       "events": [],
       "kind": "round_trip",
@@ -8610,6 +8667,44 @@
       "cancellable": false,
       "class": "effect",
       "deprecated": null,
+      "description": "Brings a headful desktop browser Session's real window to the front (the Live view `window` tier, ADR 0031) and records the takeover in the Audit log. Refused on a headless Session or a Session with no open page.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "session.focus_window",
+      "params": {
+        "$ref": "#/$defs/SessionParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/SessionWindowFocused"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Issues a short-lived, single-use Live view grant scoped to one Session and its allowed origins (ADRs 0031 and 0149). View-only is enforced by the engine; a control grant resolves a Human pause only through `until` or a Page check, never by \"Done\", confirmation or reconciliation. Refused past `live_view.grant.max_ttl`, and kept off MCP, Framework adapters, Integrations, skills and Code mode.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "session.grant_live_view",
+      "params": {
+        "$ref": "#/$defs/SessionGrantLiveViewParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/LiveViewGrant"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "effect",
+      "deprecated": null,
       "description": "Opens a page in the Session, with its cookies and storage, and its own settings. Once the Session is closed, it raises `closed`.",
       "events": [],
       "kind": "round_trip",
@@ -8680,6 +8775,25 @@
       "reach": "all_surfaces",
       "result": {
         "$ref": "#/$defs/SessionPages"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "idempotent_write",
+      "deprecated": null,
+      "description": "Revokes a Live view grant issued for a Session, closing its open channel if one is active (ADR 0031). Idempotent when the grant has already ended, and kept off MCP, Framework adapters, Integrations, skills and Code mode.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "session.revoke_live_view",
+      "params": {
+        "$ref": "#/$defs/SessionRevokeLiveViewParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/LiveViewGrantRevoked"
       },
       "stability": "experimental"
     },
@@ -16080,6 +16194,87 @@
     },
     {
       "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": 180000,
+      "deprecated": null,
+      "description": "How long a person in control of a Session may go without sending input before losing control back to `waiting`, never to `automation`: 3 minutes. Settable at every layer.",
+      "fixed_for_run": false,
+      "name": "live_view.control.idle_release",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run",
+        "session"
+      ],
+      "value": {
+        "description": "A duration in milliseconds.",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": 120000,
+      "deprecated": null,
+      "description": "How long a person in control of a Session may go without sending input before the Live view sends an `idle_warning`: 2 minutes. Settable at every layer.",
+      "fixed_for_run": false,
+      "name": "live_view.control.idle_warning",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run",
+        "session"
+      ],
+      "value": {
+        "description": "A duration in milliseconds.",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": 30000,
+      "deprecated": null,
+      "description": "How long a queued control request waits for the current holder's answer before control passes to the requester automatically: 30 seconds. Settable at every layer.",
+      "fixed_for_run": false,
+      "name": "live_view.control.request_timeout",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run",
+        "session"
+      ],
+      "value": {
+        "description": "A duration in milliseconds.",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
       "authority": "machine",
       "clearable": false,
       "default": true,
@@ -16095,6 +16290,29 @@
       "scopes": [],
       "value": {
         "type": "boolean"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "machine",
+      "clearable": false,
+      "default": 3600000,
+      "deprecated": null,
+      "description": "Maximum lifetime of a Live view grant issued by `session.grant_live_view`: 1 hour (3,600,000 ms). Requests past this ceiling are refused. Set in user configuration or an Operator policy only.",
+      "fixed_for_run": false,
+      "name": "live_view.grant.max_ttl",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "description": "A duration in milliseconds.",
+        "minimum": 0,
+        "type": "integer"
       },
       "weakening": null,
       "weakens": false
@@ -20319,6 +20537,38 @@
     },
     {
       "arrived_in": "0.1",
+      "authority": "operator_policy_alone",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "Which `session.source` kinds this engine allows, set only in an Operator policy: unset (`null`), every kind is allowed on an Attached engine or single-user Daemon, while a Daemon with accounts refuses the kinds read on its own machine (`profile_directory`, `installed_browser`, `running_browser`, `cdp_url`) unless this list allows them or a Browser host serves the Run. On a Daemon with accounts `state_file` always requires an uploaded body (`upload`) rather than a server `path`.",
+      "fixed_for_run": false,
+      "name": "session.allowed_sources",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "items": {
+          "enum": [
+            "saved_identity",
+            "state_file",
+            "cookie_header",
+            "profile_directory",
+            "installed_browser",
+            "running_browser",
+            "cdp_url"
+          ]
+        },
+        "type": "array"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
       "authority": "not_by_recipe_or_model",
       "clearable": false,
       "default": [],
@@ -20853,7 +21103,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "A file of cookies and storage, read on the program's machine and\nsent over the connection.",
+              "description": "A file of cookies and storage, read on the program's machine or\nuploaded over the connection.",
               "properties": {
                 "domains": {
                   "arrived_in": "0.1",
@@ -20914,13 +21164,23 @@
                 },
                 "path": {
                   "arrived_in": "0.1",
-                  "description": "The file.",
-                  "type": "string"
+                  "description": "The file's path on a single-user engine's machine. Mutually\nexclusive with `upload`; refused on a Daemon with accounts.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "upload": {
+                  "arrived_in": "0.1",
+                  "description": "The state file's uploaded contents, required on a Daemon with\naccounts instead of `path`. Mutually exclusive with `path`.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [
-                "kind",
-                "path"
+                "kind"
               ],
               "type": "object"
             },
@@ -21381,7 +21641,7 @@
           },
           {
             "additionalProperties": false,
-            "description": "A file of cookies and storage, read on the program's machine and\nsent over the connection.",
+            "description": "A file of cookies and storage, read on the program's machine or\nuploaded over the connection.",
             "properties": {
               "domains": {
                 "arrived_in": "0.1",
@@ -21442,13 +21702,23 @@
               },
               "path": {
                 "arrived_in": "0.1",
-                "description": "The file.",
-                "type": "string"
+                "description": "The file's path on a single-user engine's machine. Mutually\nexclusive with `upload`; refused on a Daemon with accounts.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "upload": {
+                "arrived_in": "0.1",
+                "description": "The state file's uploaded contents, required on a Daemon with\naccounts instead of `path`. Mutually exclusive with `path`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             },
             "required": [
-              "kind",
-              "path"
+              "kind"
             ],
             "type": "object"
           },
@@ -24580,7 +24850,7 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "A page waits in a Human pause for a person to act in the headful window or the Live view and answer `page.pause_answer` (ADRs 0006, 0092 and 0102); `details` give `session`, `page`, `raised_by`, and for an engine-raised pause its `step` (such as `challenge` for the Challenge ladder or `approval` for a `consent.on_wall: ask` pause on the affected Page).",
+      "description": "A Session or Client waits in a Human pause for a person to finish a step in the headful window or the Live view, answer a consent wall, approve a login import, borrow, save, deletion, export, domain widening or re-import, or decline via `human_pause.answer` or `page.pause_answer`; details carry `raised_by`, `since`, optional `session`, `page`, `step`, `reason`, `until`, `deadline`, `consent_domain`, and for approval pauses `action`, `domains`, optional `target_domain` and `widens_domains` (ADRs 0006, 0031, 0048, 0056, 0092, 0102, 0113 and 0149).",
       "name": "human_pause",
       "product": "collie",
       "type": "needs_you_kind"
@@ -24682,6 +24952,55 @@
       "name": "limit_threshold",
       "product": "collie",
       "type": "notification_event"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A person handed back or lost control of a Session in the Live view (ADR 0031).",
+      "name": "live_view_control_handed_back",
+      "product": "collie",
+      "type": "audit_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A person took or forced control of a Session through the Live view or `session focus-window` (ADR 0031).",
+      "name": "live_view_control_taken",
+      "product": "collie",
+      "type": "audit_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A short-lived Live view grant was issued for a Session; the grant token is never recorded (ADRs 0031 and 0149).",
+      "name": "live_view_grant_issued",
+      "product": "collie",
+      "type": "audit_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A viewer opened a Live view channel using a Live view grant (ADRs 0031 and 0149).",
+      "name": "live_view_grant_opened",
+      "product": "collie",
+      "type": "audit_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A Live view grant was revoked, expired, or ended with its Session (ADRs 0031 and 0149).",
+      "name": "live_view_grant_revoked",
+      "product": "collie",
+      "type": "audit_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A person's input on a controlled Session ended when control was released or the Session ended; keystrokes and typed text are never recorded (ADRs 0031 and 0113).",
+      "name": "live_view_input_ended",
+      "product": "collie",
+      "type": "audit_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A person in control of a Session sent their first input event; keystrokes and typed text are never recorded (ADRs 0031 and 0113).",
+      "name": "live_view_input_started",
+      "product": "collie",
+      "type": "audit_kind"
     },
     {
       "arrived_in": "0.1",
@@ -25270,6 +25589,13 @@
       "name": "session_recovery_unconfirmed",
       "product": "collie",
       "type": "run_warning_code"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A person widened a Session source's allowed `domains` in configuration or on a live Session (ADRs 0056 and 0092).",
+      "name": "session_source_domains_widened",
+      "product": "collie",
+      "type": "audit_kind"
     },
     {
       "arrived_in": "0.1",

@@ -86,9 +86,12 @@ pub const KEPT_OFF_OPERATIONS: &[&str] = &[
     "token.rotate",
     "step_up.start",
     "step_up.verify",
-    // Live view grants (#1014)
+    // Live view grants (#1014) and headful desktop window focus (#974)
     "live_view.grant",
     "live_view.revoke",
+    "session.grant_live_view",
+    "session.revoke_live_view",
+    "session.focus_window",
     // Config & policy writes, certs, consent/wall/pay widening, prices
     "config.user_write",
     "config.policy_write",
@@ -300,6 +303,10 @@ impl McpToolSpec {
 #[must_use]
 pub fn is_live_view_grant(canonical_name: &str) -> bool {
     canonical_name.starts_with("live_view.")
+        || matches!(
+            canonical_name,
+            "session.grant_live_view" | "session.revoke_live_view"
+        )
 }
 
 /// Converts a canonical catalog operation name (`namespace.member`) to its MCP

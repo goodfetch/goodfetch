@@ -1029,3 +1029,26 @@ fn admit_existing_adopts_popup_without_deadlocking_at_browser_page_floor_of_one(
     assert_eq!(run.usage(BrowserPage), (0, 1));
     assert!(run.try_admit(BrowserPage).is_some());
 }
+
+#[test]
+fn blocking_admissions_stops_new_work_for_that_run_without_starving_other_runs() {
+    let shares = Shares::new([2, 2, 2]);
+    let held_run = shares.join(100);
+    let other_run = shares.join(100);
+
+    let _existing = held_run.try_admit(BrowserPage).unwrap();
+    held_run.set_admissions_blocked(true);
+
+    // Held run admits nothing new of any kind while blocked.
+    assert!(held_run.try_admit(Http).is_none());
+    assert!(held_run.try_admit(BrowserPage).is_none());
+    assert!(held_run.try_admit(ModelCall).is_none());
+
+    // Other runs still receive admissions normally.
+    let _other_http = other_run.try_admit(Http).unwrap();
+    let _other_page = other_run.try_admit(BrowserPage).unwrap();
+
+    // Unblocking restores admissions for the run.
+    held_run.set_admissions_blocked(false);
+    let _resumed_http = held_run.try_admit(Http).unwrap();
+}

@@ -769,15 +769,21 @@ impl CookieReplayPolicy {
             }
             SessionSource::StateFile {
                 path,
+                upload,
                 format,
                 domains,
                 ..
-            } => self.check_state_file(
-                key,
-                *format,
-                domains.as_deref(),
-                state_file_domains.get(path).map(Vec::as_slice),
-            ),
+            } => {
+                let uploaded_domains = upload
+                    .as_deref()
+                    .and_then(extract_domains_from_state_file_text);
+                let file_domains = path
+                    .as_deref()
+                    .and_then(|path| state_file_domains.get(path))
+                    .map(Vec::as_slice)
+                    .or(uploaded_domains.as_deref());
+                self.check_state_file(key, *format, domains.as_deref(), file_domains)
+            }
             SessionSource::SavedIdentity { name } => self.check_saved_identity(key, name),
             SessionSource::ProfileDirectory { domains, .. }
             | SessionSource::InstalledBrowser { domains, .. }

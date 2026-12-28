@@ -1,8 +1,9 @@
 //! The driver: one task, the feed, per Session somebody watches, which
-//! captures it by its best tier that works and publishes the newest frame;
-//! each viewer's [`Viewing`] takes that frame once it acknowledged the one
-//! before, so a slow viewer holds up neither the capture nor another
-//! viewer, and no frame waits behind another.
+//! captures it by its best tier that works, owns its control lock and idle /
+//! request timers, and publishes the newest frame; each viewer's [`Viewing`]
+//! takes that frame once it acknowledged the one before, so a slow viewer
+//! holds up neither the capture nor another viewer, and no frame waits behind
+//! another.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, OnceLock};
@@ -10,14 +11,26 @@ use std::time::Duration;
 
 use crate::sync::{Mutex, MutexGuard};
 
+use goodfetch_protocol::accounts::{PERMISSION_DENIED, PermissionDeniedDetails};
+use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::live_view::{
-    LiveViewEnd, LiveViewEngineMessage, LiveViewScreen, LiveViewTab, LiveViewTier,
+    LiveViewControlAct, LiveViewControlOutcome, LiveViewEnd, LiveViewEngineMessage, LiveViewInput,
+    LiveViewPauseAnswer, LiveViewReleaseReason, LiveViewScreen, LiveViewTab, LiveViewTier,
 };
 use goodfetch_protocol::page::{PageId, SessionId};
-use tokio::sync::watch;
+use goodfetch_protocol::run::RunId;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Utf8Bytes;
 
-use super::{FrameSize, FrameSource, SourceFrame, VideoOutput, WatchFailure, WatchedSessions};
+use super::control_lock::{ControlLockState, Holder, TakeOutcome};
+use super::grants::Grants;
+use super::{
+    ControlTimings, LiveViewPauseResponder, SourceFrame, VideoOutput, ViewerRole, WatchFailure,
+    WatchedPause, WatchedSessions,
+};
+use crate::audit::AuditLog;
+use crate::call_error::CallError;
 use crate::clock::Clock;
 use crate::tasks::{OwnerKind, TaskOwner};
 
@@ -37,7 +50,9 @@ struct Inner {
     owner: TaskOwner,
     clock: Clock,
     settings: Option<crate::settings::Settings>,
+    audit: Arc<OnceLock<AuditLog>>,
     watches: Mutex<Watches>,
+    grants: Grants,
 }
 
 impl Inner {
@@ -72,6 +87,7 @@ impl Watches {
         viewer: u64,
         screen: LiveViewScreen,
         limit: u64,
+        person: String,
     ) -> Option<Result<Viewing, NotWatched>> {
         let watch = self.open.get(session)?;
         let mut admitted = false;
@@ -83,7 +99,12 @@ impl Watches {
             admitted
         });
         Some(if admitted {
-            Ok(Viewing::new(viewer, watch))
+            let (mailbox_tx, mailbox_rx) = mpsc::unbounded_channel();
+            let _ = watch.commands.send(FeedCommand::ViewerJoined {
+                viewer,
+                mailbox: mailbox_tx,
+            });
+            Ok(Viewing::new(viewer, person, watch, mailbox_rx))
         } else {
             Err(NotWatched::ViewerLimit)
         })
@@ -115,11 +136,40 @@ impl Watches {
     }
 }
 
-/// A watched Session: its feed's number, its viewers and what it shows.
+/// Commands routed from viewer channels to the single per-Session [`Feed`]
+/// actor that owns the control lock (ADR 0128).
+enum FeedCommand {
+    /// A new viewer joined the Session.
+    ViewerJoined {
+        viewer: u64,
+        mailbox: mpsc::UnboundedSender<LiveViewEngineMessage>,
+    },
+    /// A viewer disconnected from the Session.
+    ViewerLeft { holder: Holder },
+    /// A viewer sent a control act (`take`, `hand_back`, `force`, `grant`, `deny`).
+    Control {
+        holder: Holder,
+        role: ViewerRole,
+        act: LiveViewControlAct,
+        reply: oneshot::Sender<Option<CallError>>,
+    },
+    /// A viewer sent an input event.
+    Input {
+        holder: Holder,
+        role: ViewerRole,
+        input: LiveViewInput,
+        done: oneshot::Sender<()>,
+    },
+}
+
+/// A watched Session: its feed's number, its viewers, control commands, and
+/// what it shows.
 struct Watch {
     feed: u64,
     viewers: Arc<watch::Sender<Viewers>>,
     showing: watch::Receiver<Showing>,
+    pause_responder: Option<Arc<dyn LiveViewPauseResponder>>,
+    commands: mpsc::UnboundedSender<FeedCommand>,
 }
 
 /// Why a viewer was not admitted.
@@ -200,6 +250,7 @@ struct Showing {
     tier: LiveViewTier,
     tabs: Arc<[PageId]>,
     shown: Option<PageId>,
+    pause: Option<WatchedPause>,
     frame: Option<Arc<Frame>>,
     ended: Option<LiveViewEnd>,
 }
@@ -216,13 +267,47 @@ impl LiveView {
     ) -> Self {
         let live_owner = owner.child_for(OwnerKind::LiveView);
         let watches = Mutex::owned(Watches::default(), live_owner.state_owner());
+        let audit = Arc::new(OnceLock::new());
+        let grants = Grants::new(
+            live_owner.clone(),
+            live_owner.state_owner(),
+            clock,
+            Arc::clone(&audit),
+        );
         Self(Arc::new(Inner {
             sessions,
             owner: live_owner,
             clock,
             settings,
+            audit,
             watches,
+            grants,
         }))
+    }
+
+    /// Attaches the Daemon's Audit log so control-lock takeovers, hand-backs,
+    /// input start/end, and Live view grants are recorded through E2's single
+    /// owner (ADRs 0031 and 0140).
+    pub(crate) fn with_audit(self, audit: AuditLog) -> Self {
+        let _ = self.0.audit.set(audit);
+        self
+    }
+
+    /// The Daemon's Live view grants store (ADRs 0031, 0128 and 0149).
+    pub(crate) fn grants(&self) -> &Grants {
+        &self.0.grants
+    }
+
+    /// Returns a Session's tab watch receiver and Run ID if open on this
+    /// Daemon, so a grant can observe Session closure without polling.
+    pub(crate) fn session_tabs_and_run(
+        &self,
+        session: &SessionId,
+    ) -> Option<(watch::Receiver<Vec<PageId>>, Option<RunId>)> {
+        self.0.sessions.iter().find_map(|sessions| {
+            let watched = sessions.watch(session)?;
+            Some((watched.tabs, watched.run_id))
+        })
     }
 
     /// Whether this Live view currently knows an open Session with ID `session`
@@ -249,17 +334,25 @@ impl LiveView {
         screen: LiveViewScreen,
         limit: u64,
         tiers: Tiers,
+        person: String,
+        control_timings: ControlTimings,
     ) -> Result<Viewing, NotWatched> {
         let mut watches = self.0.watches();
         let viewer = watches.next_number();
-        if let Some(admitted) = watches.admit_existing(session, viewer, screen, limit) {
+        if let Some(admitted) =
+            watches.admit_existing(session, viewer, screen, limit, person.clone())
+        {
             return admitted;
         }
-        let found = self
+        let (found, control_observer) = self
             .0
             .sessions
             .iter()
-            .find_map(|sessions| sessions.watch(session))
+            .find_map(|sessions| {
+                let entry = sessions.watch(session)?;
+                let observer = sessions.control_observer(session);
+                Some((entry, observer))
+            })
             .ok_or(NotWatched::UnknownSession)?;
         let mut sources: VecDeque<_> = found
             .sources
@@ -268,28 +361,39 @@ impl LiveView {
             .collect();
         let source = sources.pop_front().ok_or(NotWatched::NoTier)?;
         let mut tabs = found.tabs;
+        let mut pause = found.pause;
         let open: Arc<[PageId]> = tabs.borrow_and_update().as_slice().into();
+        let initial_pause = pause.borrow_and_update().clone();
         let (showing, shown) = watch::channel(Showing {
             tier: source.tier(),
             shown: open.last().cloned(),
             tabs: open,
+            pause: initial_pause,
             frame: None,
             ended: None,
         });
         let (viewers, watching) = watch::channel(Viewers::from([(viewer, screen)]));
+        let (commands_tx, commands_rx) = mpsc::unbounded_channel();
+        let (mailbox_tx, mailbox_rx) = mpsc::unbounded_channel();
         let watch = Watch {
             feed: watches.next_number(),
             viewers: Arc::new(viewers),
             showing: shown,
+            pause_responder: found.pause_responder.clone(),
+            commands: commands_tx,
         };
-        let viewing = Viewing::new(viewer, &watch);
+        let viewing = Viewing::new(viewer, person, &watch, mailbox_rx);
+        let mut mailboxes = BTreeMap::new();
+        mailboxes.insert(viewer, mailbox_tx);
         let feed = Feed {
             kept: Kept {
                 inner: Arc::clone(&self.0),
                 session: session.clone(),
                 feed: watch.feed,
             },
+            run_id: found.run_id,
             tabs,
+            pause: Some(pause),
             gone: BTreeSet::new(),
             source,
             sources,
@@ -298,6 +402,18 @@ impl LiveView {
             frames: 0,
             viewers: watching,
             showing,
+            pause_responder: found.pause_responder,
+            input_dispatcher: found.input_dispatcher,
+            control_observer,
+            timings: found.control_timings.unwrap_or(control_timings),
+            control_lock: ControlLockState::Free,
+            waiting_after_release: false,
+            input_started: false,
+            idle_warning_at: None,
+            idle_release_at: None,
+            request_timeout_at: None,
+            commands: commands_rx,
+            mailboxes,
         };
         watches.insert(session.clone(), watch);
         drop(watches);
@@ -342,225 +458,39 @@ impl Drop for Kept {
     }
 }
 
-/// What feeds one watched Session.
-struct Feed {
-    kept: Kept,
-    tabs: watch::Receiver<Vec<PageId>>,
-    /// The tabs whose page its browser said is gone, until the Session
-    /// drops them.
-    gone: BTreeSet<PageId>,
-    source: Box<dyn FrameSource>,
-    /// The tiers left, the best first.
-    sources: VecDeque<Box<dyn FrameSource>>,
-    /// What the source captures, once it started.
-    capturing: Option<(PageId, FrameSize)>,
-    /// Consecutive `FellBehind` restarts on the current tier with no frame
-    /// published since.
-    fell_behind_restarts: u32,
-    /// How many frames it published, which numbers the next.
-    frames: u64,
-    viewers: watch::Receiver<Viewers>,
-    showing: watch::Sender<Showing>,
+mod feed;
+use feed::Feed;
+
+/// The tab list state last sent to a viewer.
+struct ToldTabs {
+    tabs: Arc<[PageId]>,
+    shown: Option<PageId>,
+    paused: Option<PageId>,
 }
 
-impl Feed {
-    async fn run(mut self) {
-        let ended = self.feed().await;
-        self.stop_capture().await;
-        let Self { kept, showing, .. } = self;
-        // The entry goes first, so a viewer told of the end and back again
-        // starts another feed.
-        drop(kept);
-        if let Some(ended) = ended {
-            showing.send_modify(|showing| showing.ended = Some(ended));
-        }
-    }
-
-    /// Feeds the viewers until the last left, or until the end it answers.
-    async fn feed(&mut self) -> Option<LiveViewEnd> {
-        let stopping = self.kept.inner.owner.token().clone();
-        loop {
-            let size = FrameSize::filling(self.viewers.borrow_and_update().values());
-            let Some(size) = size else {
-                self.stop_capture().await;
-                if self.kept.retire() {
-                    return None;
-                }
-                continue;
-            };
-            let shown = self.read_tabs();
-            let wanted = shown.map(|page| (page, size));
-            if wanted != self.capturing {
-                self.stop_capture().await;
-                if let Some((page, size)) = wanted {
-                    let started = tokio::select! {
-                        biased;
-                        () = stopping.cancelled() => return Some(LiveViewEnd::DaemonStopping),
-                        started = self.start(&page, size) => started,
-                    };
-                    if let Err(failure) = started {
-                        if let Some(ended) = self.failed(page, failure).await {
-                            return Some(ended);
-                        }
-                        continue;
-                    }
-                    self.capturing = Some((page, size));
-                }
-            }
-            let next = tokio::select! {
-                biased;
-                () = stopping.cancelled() => return Some(LiveViewEnd::DaemonStopping),
-                changed = self.tabs.changed() => match changed {
-                    Ok(()) => continue,
-                    Err(_) => return Some(LiveViewEnd::SessionClosed),
-                },
-                // Its sender is the entry's, which this feed removes.
-                _ = self.viewers.changed() => continue,
-                next = self.source.next(), if self.capturing.is_some() => next,
-            };
-            match next {
-                Ok(frame) => self.publish(frame),
-                Err(failure) => {
-                    if let Some((page, _)) = self.capturing.clone()
-                        && let Some(ended) = self.failed(page, failure).await
-                    {
-                        return Some(ended);
-                    }
-                }
-            }
-        }
-    }
-
-    /// The tab to show, the newest whose page is not gone, every viewer
-    /// told the tabs and it when either changed. A frame of another page
-    /// is never sent after it.
-    fn read_tabs(&mut self) -> Option<PageId> {
-        let tabs: Vec<PageId> = self.tabs.borrow_and_update().clone();
-        self.gone.retain(|page| tabs.contains(page));
-        let shown = tabs
-            .iter()
-            .rev()
-            .find(|page| !self.gone.contains(*page))
-            .cloned();
-        self.showing.send_if_modified(|showing| {
-            let changed = *showing.tabs != *tabs || showing.shown != shown;
-            if changed {
-                showing.tabs = tabs.into();
-                showing.shown.clone_from(&shown);
-                showing
-                    .frame
-                    .take_if(|frame| !frame.is_for(showing.shown.as_ref()));
-            }
-            changed
-        });
-        shown
-    }
-
-    /// Starts capturing `page` at `size`, within the derived capture timeout.
-    async fn start(&mut self, page: &PageId, size: FrameSize) -> Result<(), WatchFailure> {
-        let clock = self.kept.inner.clock;
-        let within = self.kept.inner.start_within();
-        tokio::select! {
-            biased;
-            started = self.source.start(page, size) => started,
-            () = clock.sleep(within) => Err(WatchFailure::CaptureTimedOut),
-        }
-    }
-
-    /// Stops the capture, if one started, waiting at most the derived capture
-    /// timeout.
-    async fn stop_capture(&mut self) {
-        if self.capturing.take().is_some() {
-            self.stop_source().await;
-        }
-    }
-
-    async fn stop_source(&mut self) {
-        let clock = self.kept.inner.clock;
-        let within = self.kept.inner.start_within();
-        tokio::select! {
-            biased;
-            () = self.source.stop() => {}
-            () = clock.sleep(within) => {}
-        }
-    }
-
-    /// What a failed capture of `page` comes to: another tab, another tier,
-    /// or the end it answers.
-    async fn failed(&mut self, page: PageId, failure: WatchFailure) -> Option<LiveViewEnd> {
-        self.capturing = None;
-        self.stop_source().await;
-        if self.tabs.has_changed().is_err() {
-            return Some(LiveViewEnd::SessionClosed);
-        }
-        match failure {
-            WatchFailure::PageGone => {
-                self.gone.insert(page);
-                None
-            }
-            WatchFailure::FellBehind => {
-                if self.fell_behind_restarts < MAX_FELL_BEHIND_RESTARTS {
-                    self.fell_behind_restarts += 1;
-                    tracing::debug!(
-                        %failure,
-                        restart = self.fell_behind_restarts,
-                        "a Live view starts its capture again",
-                    );
-                    None
-                } else {
-                    self.fall_back(&failure)
-                }
-            }
-            WatchFailure::CaptureRefused(_)
-            | WatchFailure::CaptureTimedOut
-            | WatchFailure::Unrecognized(_) => self.fall_back(&failure),
-            // No source knows a viewer; a tier that says one is gone lost
-            // its capture as much.
-            WatchFailure::BrowserGone | WatchFailure::ViewerGone => {
-                tracing::warn!(%failure, "a Live view lost its Session's capture");
-                Some(LiveViewEnd::CaptureLost)
-            }
-        }
-    }
-
-    /// Takes the next tier after `failure`, telling every viewer; the end
-    /// when none is left.
-    fn fall_back(&mut self, failure: &WatchFailure) -> Option<LiveViewEnd> {
-        let failed = self.source.tier();
-        let Some(source) = self.sources.pop_front() else {
-            tracing::warn!(%failure, tier = ?failed, "a Live view lost its Session's capture");
-            return Some(LiveViewEnd::CaptureLost);
-        };
-        self.source = source;
-        self.fell_behind_restarts = 0;
-        let tier = self.source.tier();
-        tracing::warn!(%failure, tier = ?failed, next = ?tier, "a Live view falls back to another tier");
-        self.showing.send_modify(|showing| showing.tier = tier);
-        None
-    }
-
-    /// Publishes `frame` as the newest.
-    fn publish(&mut self, frame: SourceFrame) {
-        let Some((page, _)) = &self.capturing else {
-            return;
-        };
-        self.fell_behind_restarts = 0;
-        self.frames += 1;
-        let frame = Arc::new(Frame::new(self.frames, page.clone(), frame));
-        self.showing
-            .send_modify(|showing| showing.frame = Some(frame));
-    }
+/// The Human pause state last sent to a viewer.
+enum ToldPause {
+    Unsent,
+    Sent(Option<WatchedPause>),
 }
 
 /// One viewer's side of a watched Session: what it was told and how far it
 /// acknowledged. Dropping it leaves.
 pub(super) struct Viewing {
     viewer: u64,
+    person: String,
     viewers: Arc<watch::Sender<Viewers>>,
     showing: watch::Receiver<Showing>,
+    pause_responder: Option<Arc<dyn LiveViewPauseResponder>>,
+    commands: mpsc::UnboundedSender<FeedCommand>,
+    mailbox: mpsc::UnboundedReceiver<LiveViewEngineMessage>,
+    buffered: VecDeque<LiveViewEngineMessage>,
     tier: LiveViewTier,
-    /// The tabs and the page shown it was told; none before the first.
-    tabs: Option<(Arc<[PageId]>, Option<PageId>)>,
+    /// The tabs, the page shown, and the paused page it was told; none before
+    /// the first.
+    tabs: Option<ToldTabs>,
+    /// The pause state last told to this viewer.
+    pause: ToldPause,
     /// The last frame sent to it, 0 before the first.
     sent: u64,
     /// Whether it has that frame to acknowledge still.
@@ -568,19 +498,95 @@ pub(super) struct Viewing {
 }
 
 impl Viewing {
-    fn new(viewer: u64, watch: &Watch) -> Self {
+    fn new(
+        viewer: u64,
+        person: String,
+        watch: &Watch,
+        mailbox: mpsc::UnboundedReceiver<LiveViewEngineMessage>,
+    ) -> Self {
         let mut showing = watch.showing.clone();
         showing.mark_changed();
         let tier = showing.borrow().tier;
         Self {
             viewer,
+            person,
             viewers: Arc::clone(&watch.viewers),
             showing,
+            pause_responder: watch.pause_responder.clone(),
+            commands: watch.commands.clone(),
+            mailbox,
+            buffered: VecDeque::new(),
             tier,
             tabs: None,
+            pause: ToldPause::Unsent,
             sent: 0,
             unacknowledged: false,
         }
+    }
+
+    fn holder(&self) -> Holder {
+        Holder::new(self.viewer, self.person.clone())
+    }
+
+    /// Routes a viewer's control act through the Feed's control lock actor.
+    pub(super) async fn control(
+        &self,
+        act: LiveViewControlAct,
+        role: ViewerRole,
+    ) -> Option<CallError> {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .commands
+            .send(FeedCommand::Control {
+                holder: self.holder(),
+                role,
+                act,
+                reply: tx,
+            })
+            .is_err()
+        {
+            return None;
+        }
+        rx.await.unwrap_or(None)
+    }
+
+    /// Routes a viewer's input event through the Feed's control lock actor.
+    pub(super) async fn input(&self, input: LiveViewInput, role: ViewerRole) {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .commands
+            .send(FeedCommand::Input {
+                holder: self.holder(),
+                role,
+                input,
+                done: tx,
+            })
+            .is_ok()
+        {
+            let _ = rx.await;
+        }
+    }
+
+    /// Delivers a viewer's pause answer (`done` or `decline`) to the Session's
+    /// waiting Human pause. Refused for Live view grant holders (`ControlGrant`
+    /// and `Viewer`), whose pauses resolve only through `until` or a Page check
+    /// (ADRs 0031 and 0092).
+    pub(super) async fn answer_pause(
+        &self,
+        answer: LiveViewPauseAnswer,
+        person: String,
+        role: ViewerRole,
+    ) -> Result<(), CallError> {
+        if matches!(role, ViewerRole::ControlGrant | ViewerRole::Viewer) {
+            return Err(permission_denied("person"));
+        }
+        let Some(responder) = &self.pause_responder else {
+            return Err(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                "no Human pause is waiting on this Session",
+            ));
+        };
+        responder.answer(answer, person).await
     }
 
     /// The tier it was last told.
@@ -604,14 +610,27 @@ impl Viewing {
         }
     }
 
-    /// Waits until the Session shows something it was not told.
+    /// Waits until the Session shows something it was not told, or a directed
+    /// control message arrives in this viewer's mailbox.
     ///
     /// # Cancel safety
     ///
-    /// Dropping the future loses no change.
+    /// Dropping the future loses no change or message.
     pub(super) async fn changed(&mut self) {
-        // With no feed left, what it ended with is what `news` tells next.
-        let _ = self.showing.changed().await;
+        if !self.buffered.is_empty() {
+            return;
+        }
+        tokio::select! {
+            biased;
+            msg = self.mailbox.recv() => {
+                if let Some(msg) = msg {
+                    self.buffered.push_back(msg);
+                } else {
+                    let _ = self.showing.changed().await;
+                }
+            }
+            _ = self.showing.changed() => {}
+        }
     }
 
     /// What the viewer was not told yet but its frames, an `ended` last.
@@ -623,20 +642,44 @@ impl Viewing {
             self.tier = showing.tier;
             news.push(LiveViewEngineMessage::Tier { tier: self.tier });
         }
-        let told = self
-            .tabs
-            .as_ref()
-            .is_some_and(|(tabs, shown)| *tabs == showing.tabs && *shown == showing.shown);
+        let paused_page = showing.pause.as_ref().map(|pause| pause.page.clone());
+        let told = self.tabs.as_ref().is_some_and(|told| {
+            told.tabs == showing.tabs && told.shown == showing.shown && told.paused == paused_page
+        });
         if !told {
             let (tabs, shown) = (Arc::clone(&showing.tabs), showing.shown.clone());
             news.push(LiveViewEngineMessage::Tabs {
                 tabs: tabs
                     .iter()
-                    .map(|page| LiveViewTab { page: page.clone() })
+                    .map(|page| LiveViewTab {
+                        page: page.clone(),
+                        paused: paused_page.as_ref() == Some(page),
+                    })
                     .collect(),
                 shown: shown.clone(),
             });
-            self.tabs = Some((tabs, shown));
+            self.tabs = Some(ToldTabs {
+                tabs,
+                shown,
+                paused: paused_page,
+            });
+        }
+        let pause_changed = match &self.pause {
+            ToldPause::Unsent => showing.pause.is_some(),
+            ToldPause::Sent(told_pause) => *told_pause != showing.pause,
+        };
+        if pause_changed {
+            let current = showing.pause.clone();
+            news.push(pause_message(current.as_ref()));
+            self.pause = ToldPause::Sent(current);
+        } else if matches!(self.pause, ToldPause::Unsent) {
+            self.pause = ToldPause::Sent(None);
+        }
+        while let Some(msg) = self.buffered.pop_front() {
+            news.push(msg);
+        }
+        while let Ok(msg) = self.mailbox.try_recv() {
+            news.push(msg);
         }
         // A feed gone without a word panicked.
         let ended = showing
@@ -678,9 +721,75 @@ impl Viewing {
 
 impl Drop for Viewing {
     fn drop(&mut self) {
+        let _ = self.commands.send(FeedCommand::ViewerLeft {
+            holder: self.holder(),
+        });
         self.viewers.send_if_modified(|viewers| {
             viewers.remove(&self.viewer);
             true
         });
+    }
+}
+
+fn permission_denied(required: &str) -> CallError {
+    CallError::new(
+        &PERMISSION_DENIED,
+        format!("Live view control action requires `{required}`"),
+        &PermissionDeniedDetails {
+            required: required.to_owned(),
+        },
+    )
+}
+
+fn protocol_take_outcome(outcome: TakeOutcome) -> LiveViewControlOutcome {
+    match outcome {
+        TakeOutcome::Granted => LiveViewControlOutcome::Granted,
+        TakeOutcome::Queued {
+            holder,
+            pending_requester,
+        } => LiveViewControlOutcome::Queued {
+            holder: holder.principal,
+            pending_requester: pending_requester.map(|r| r.principal),
+        },
+    }
+}
+
+fn release_reason_name(reason: LiveViewReleaseReason) -> &'static str {
+    match reason {
+        LiveViewReleaseReason::Idle => "idle_release",
+        LiveViewReleaseReason::Forced => "forced",
+        LiveViewReleaseReason::Granted => "granted",
+        LiveViewReleaseReason::PauseResolved => "pause_resolved",
+    }
+}
+
+async fn sleep_until_opt(clock: Clock, deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => clock.sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Converts an optional [`WatchedPause`] to `LiveViewEngineMessage::Pause`.
+fn pause_message(pause: Option<&WatchedPause>) -> LiveViewEngineMessage {
+    match pause {
+        Some(pause) => LiveViewEngineMessage::Pause {
+            pause: Some(pause.id.clone()),
+            page: Some(pause.page.clone()),
+            reason: pause.reason.clone(),
+            until: pause.until.clone(),
+            raised_by: Some(pause.raised_by.clone()),
+            since: Some(pause.since),
+            deadline: pause.deadline,
+        },
+        None => LiveViewEngineMessage::Pause {
+            pause: None,
+            page: None,
+            reason: None,
+            until: None,
+            raised_by: None,
+            since: None,
+            deadline: None,
+        },
     }
 }

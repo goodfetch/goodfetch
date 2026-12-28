@@ -441,3 +441,59 @@ prefix = "settings_audit_unconfirmed"
 number = 12
 kind = "error"
 prefix = "token_not_authorized"
+
+# Area 12's Session source rules (#1075, spec #1937, ADR 0056).
+[[area]]
+number = 12
+kind = "setting"
+prefix = "session.allowed_sources"
+
+# Area 12's Human pauses in "Needs you" and the Live view (#967, spec #1937).
+[[area]]
+number = 12
+kind = "operation"
+prefix = "human_pause.answer"
+
+[[area]]
+number = 12
+kind = "error"
+prefix = "human_pause_condition_unmet"
+
+# Area 12's Live view control lock (#974, spec #1937): timings, headful
+# desktop window focus, and permission refusals.
+[[area]]
+number = 12
+kind = "setting"
+prefix = "live_view.control."
+
+[[area]]
+number = 12
+kind = "operation"
+prefix = "session.focus_window"
+
+[[area]]
+number = 12
+kind = "error"
+prefix = "permission_denied"
+
+# Area 12's Live view grants (#1014, spec #1937): short-lived single-use grants
+# tied to origins, max TTL setting, and invalid-grant refusal code.
+[[area]]
+number = 12
+kind = "setting"
+prefix = "live_view.grant."
+
+[[area]]
+number = 12
+kind = "operation"
+prefix = "session.grant_live_view"
+
+[[area]]
+number = 12
+kind = "operation"
+prefix = "session.revoke_live_view"
+
+[[area]]
+number = 12
+kind = "error"
+prefix = "live_view_grant_invalid"

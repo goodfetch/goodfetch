@@ -3,7 +3,8 @@
 #![expect(
     clippy::disallowed_methods,
     clippy::disallowed_types,
-    reason = "the tests run on the test Clock (ADR 0059), and the fakes' logs are read and written in one step each"
+    clippy::doc_markdown,
+    reason = "the tests run on the test Clock (ADR 0059), the fakes' logs are read and written in one step each, and Covers lines name Feature IDs"
 )]
 
 use std::collections::{BTreeMap, VecDeque};
@@ -27,8 +28,9 @@ use tokio_tungstenite::tungstenite::{Error, Message};
 
 use super::driver::Frame;
 use super::{
-    Admission, Channel, Diagnosis, FrameSize, FrameSource, LiveView, NotWatched, SourceFrame,
-    Tiers, VideoOutput, Viewing, WatchFailure, WatchedSession, WatchedSessions, Watching,
+    Admission, Channel, ControlTimings, Diagnosis, FrameSize, FrameSource, LiveView, NotWatched,
+    SourceFrame, Tiers, VideoOutput, ViewerRole, Viewing, WatchFailure, WatchedSession,
+    WatchedSessions, Watching,
 };
 use crate::clock::Clock;
 use crate::mask::Masks;
@@ -141,6 +143,7 @@ struct Watched {
     owner: TaskOwner,
     log: Arc<Mutex<Log>>,
     tabs: watch::Sender<Vec<PageId>>,
+    _pause: watch::Sender<Option<super::WatchedPause>>,
     frames: Vec<mpsc::UnboundedSender<Result<SourceFrame, WatchFailure>>>,
     clock: Clock,
 }
@@ -162,11 +165,17 @@ impl Watched {
             }));
         }
         let sessions = Sessions::default();
+        let (pause_tx, pause_rx) = watch::channel(None);
         sessions.0.lock().unwrap().insert(
             session(),
             VecDeque::from([WatchedSession {
                 tabs: tabs_now,
                 sources,
+                pause: pause_rx,
+                pause_responder: None,
+                input_dispatcher: None,
+                control_timings: None,
+                run_id: None,
             }]),
         );
         let owner = TaskOwner::root(BlockingPolicy::Inline);
@@ -178,6 +187,7 @@ impl Watched {
             owner,
             log,
             tabs,
+            _pause: pause_tx,
             frames,
             clock,
         }
@@ -185,7 +195,14 @@ impl Watched {
 
     fn viewer(&self, screen: LiveViewScreen) -> Viewing {
         self.live_view
-            .watch(&session(), screen, 10, Tiers::Any)
+            .watch(
+                &session(),
+                screen,
+                10,
+                Tiers::Any,
+                "tester".to_owned(),
+                ControlTimings::default(),
+            )
             .unwrap()
     }
 
@@ -229,8 +246,14 @@ async fn told(viewing: &mut Viewing, output: &mut Collected) -> Vec<LiveViewEngi
 fn tabs_message(shown: &str) -> LiveViewEngineMessage {
     LiveViewEngineMessage::Tabs {
         tabs: vec![
-            LiveViewTab { page: page("p1") },
-            LiveViewTab { page: page("p2") },
+            LiveViewTab {
+                page: page("p1"),
+                paused: false,
+            },
+            LiveViewTab {
+                page: page("p2"),
+                paused: false,
+            },
         ],
         shown: Some(page(shown)),
     }
@@ -309,9 +332,14 @@ fn a_viewer_past_the_limit_is_refused_until_one_leaves() {
     goodfetch_test_support::runtime().block_on(async {
         let watched = Watched::new(&[Start::Answers]);
         let watch = || {
-            watched
-                .live_view
-                .watch(&session(), screen(800, 600, 1.0), 2, Tiers::Any)
+            watched.live_view.watch(
+                &session(),
+                screen(800, 600, 1.0),
+                2,
+                Tiers::Any,
+                "tester".to_owned(),
+                ControlTimings::default(),
+            )
         };
         let first = watch().unwrap();
         let _second = watch().unwrap();
@@ -331,7 +359,14 @@ fn a_session_no_driver_offers_or_no_tier_takes_is_not_watched() {
         assert_eq!(
             watched
                 .live_view
-                .watch(&other, screen, 10, Tiers::Any)
+                .watch(
+                    &other,
+                    screen,
+                    10,
+                    Tiers::Any,
+                    "tester".to_owned(),
+                    ControlTimings::default(),
+                )
                 .err(),
             Some(NotWatched::UnknownSession)
         );
@@ -339,7 +374,14 @@ fn a_session_no_driver_offers_or_no_tier_takes_is_not_watched() {
         let none = Watched::new(&[]);
         assert_eq!(
             none.live_view
-                .watch(&session(), screen, 10, Tiers::Any)
+                .watch(
+                    &session(),
+                    screen,
+                    10,
+                    Tiers::Any,
+                    "tester".to_owned(),
+                    ControlTimings::default(),
+                )
                 .err(),
             Some(NotWatched::NoTier)
         );
@@ -364,7 +406,14 @@ fn the_capture_stops_once_the_last_viewer_left() {
         assert_eq!(
             watched
                 .live_view
-                .watch(&session(), screen(800, 600, 1.0), 10, Tiers::Any)
+                .watch(
+                    &session(),
+                    screen(800, 600, 1.0),
+                    10,
+                    Tiers::Any,
+                    "tester".to_owned(),
+                    ControlTimings::default(),
+                )
                 .err(),
             Some(NotWatched::UnknownSession),
             "a viewer after the end asks the driver of Sessions again"
@@ -652,12 +701,20 @@ fn a_session_closing_ends_the_watch() {
             live_view,
             log,
             tabs,
+            _pause,
             clock,
             owner: _owner,
             frames: _frames,
         } = Watched::new(&[Start::Answers]);
         let mut viewing = live_view
-            .watch(&session(), screen(800, 600, 1.0), 10, Tiers::Any)
+            .watch(
+                &session(),
+                screen(800, 600, 1.0),
+                10,
+                Tiers::Any,
+                "tester".to_owned(),
+                ControlTimings::default(),
+            )
             .unwrap();
         let mut output = Collected::default();
         clock.sleep(Duration::from_millis(1)).await;
@@ -736,6 +793,20 @@ impl Viewer {
         }
         heard
     }
+
+    /// Waits for the next JSON text message from the engine.
+    async fn hear(&mut self) -> Value {
+        loop {
+            let message = self
+                .receives
+                .recv()
+                .await
+                .expect("expected engine message on Live view channel");
+            if let Message::Text(text) = message {
+                return serde_json::from_str(text.as_str()).unwrap();
+            }
+        }
+    }
 }
 
 fn socket() -> (Socket, Viewer) {
@@ -748,6 +819,8 @@ fn channel(watched: &Watched, admission: Admission) -> Channel {
     Channel {
         live_view: watched.live_view.clone(),
         token: Arc::from(TOKEN),
+        person: Arc::from("tester"),
+        role: ViewerRole::Operator,
         masks: Masks::new(),
         clock: watched.clock,
         admission,
@@ -755,6 +828,8 @@ fn channel(watched: &Watched, admission: Admission) -> Channel {
         deadline: Some(watched.clock.now() + Duration::from_secs(5)),
         max_open_size: 4096,
         group_router: None,
+        origin: None,
+        origin_matches_daemon: true,
     }
 }
 
@@ -928,6 +1003,1307 @@ fn a_frame_is_encoded_once_for_every_viewer() {
             json!({"kind": "frame", "frame": 1, "page": "p2", "width": 800.0, "height": 600.0, "data": "one"})
         );
     });
+}
+
+/// A paused Session announces its Human pause and `paused: true` tab on the
+/// channel, routes Done (refusing unmet `until` with
+/// `human_pause_condition_unmet`) and Decline, refuses any close-page message,
+/// and leaves the pause waiting when the viewer disconnects.
+///
+struct PauseSessions {
+    tabs: watch::Sender<Vec<PageId>>,
+    pause: watch::Sender<Option<super::WatchedPause>>,
+    responder: Arc<dyn super::LiveViewPauseResponder>,
+    frame_senders: Mutex<Vec<mpsc::UnboundedSender<Result<SourceFrame, WatchFailure>>>>,
+}
+
+impl WatchedSessions for PauseSessions {
+    fn watch(&self, id: &SessionId) -> Option<WatchedSession> {
+        if *id != session() {
+            return None;
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.frame_senders.lock().unwrap().push(tx);
+        Some(WatchedSession {
+            tabs: self.tabs.subscribe(),
+            sources: vec![Box::new(Source {
+                name: "s",
+                log: Arc::new(Mutex::new(Log::default())),
+                start: Start::Answers,
+                frames: rx,
+            })],
+            pause: self.pause.subscribe(),
+            pause_responder: Some(Arc::clone(&self.responder)),
+            input_dispatcher: None,
+            control_timings: None,
+            run_id: None,
+        })
+    }
+}
+
+struct FakePauseResponder {
+    until_met: Arc<Mutex<bool>>,
+    received: Arc<Mutex<Vec<(goodfetch_protocol::live_view::LiveViewPauseAnswer, String)>>>,
+    pause_tx: watch::Sender<Option<super::WatchedPause>>,
+}
+
+impl super::LiveViewPauseResponder for FakePauseResponder {
+    fn answer(
+        &self,
+        answer: goodfetch_protocol::live_view::LiveViewPauseAnswer,
+        person: String,
+    ) -> Watching<'_, Result<(), crate::call_error::CallError>> {
+        use goodfetch_protocol::live_view::LiveViewPauseAnswer;
+        use goodfetch_protocol::page::pause::{
+            HUMAN_PAUSE_CONDITION_UNMET, HumanPauseConditionUnmetDetails,
+        };
+
+        Box::pin(async move {
+            self.received.lock().unwrap().push((answer.clone(), person));
+            match answer {
+                LiveViewPauseAnswer::Done if !*self.until_met.lock().unwrap() => {
+                    Err(crate::call_error::CallError::new(
+                        &HUMAN_PAUSE_CONDITION_UNMET,
+                        "condition unmet",
+                        &HumanPauseConditionUnmetDetails {
+                            pause: "human-pause:p1:1".to_owned(),
+                            until: "url: **/done".to_owned(),
+                        },
+                    ))
+                }
+                LiveViewPauseAnswer::Done | LiveViewPauseAnswer::Decline { .. } => {
+                    let _ = self.pause_tx.send(None);
+                    Ok(())
+                }
+            }
+        })
+    }
+}
+
+fn pause_channel(live_view: &LiveView, clock: Clock, person: &str) -> Channel {
+    Channel {
+        live_view: live_view.clone(),
+        token: Arc::from(TOKEN),
+        person: Arc::from(person),
+        role: ViewerRole::Operator,
+        masks: Masks::new(),
+        clock,
+        linger: crate::waits::Waits::catalog_defaults().connection_linger,
+        admission: Admission::of(None),
+        deadline: Some(clock.now() + Duration::from_secs(5)),
+        max_open_size: 4096,
+        group_router: None,
+        origin: None,
+        origin_matches_daemon: true,
+    }
+}
+
+/// Covers: story:12-33, story:12-34, story:12-35, story:12-36
+#[test]
+fn channel_publishes_answers_and_survives_lost_viewer_for_human_pause() {
+    use goodfetch_protocol::run::PauseOrigin;
+
+    use super::WatchedPause;
+
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let (tabs_tx, _) = watch::channel(vec![page("p1")]);
+        let initial_pause = WatchedPause {
+            id: "human-pause:p1:1".to_owned(),
+            page: page("p1"),
+            reason: Some("finish MFA".to_owned()),
+            until: Some("url: **/done".to_owned()),
+            raised_by: PauseOrigin::Program,
+            since: clock.point_in_time(),
+            deadline: None,
+        };
+        let (pause_tx, _) = watch::channel(Some(initial_pause.clone()));
+        let until_met = Arc::new(Mutex::new(false));
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let responder = Arc::new(FakePauseResponder {
+            until_met: Arc::clone(&until_met),
+            received: Arc::clone(&received),
+            pause_tx: pause_tx.clone(),
+        });
+        let sessions: Arc<dyn WatchedSessions> = Arc::new(PauseSessions {
+            tabs: tabs_tx,
+            pause: pause_tx.clone(),
+            responder,
+            frame_senders: Mutex::new(Vec::new()),
+        });
+        let live_view = LiveView::with_settings(Arc::from([sessions]), &owner, clock, None);
+
+        let (sock1, mut v1) = socket();
+        let serve1 = super::serve(
+            pause_channel(&live_view, clock, "alice"),
+            sock1,
+            std::future::pending(),
+        );
+        let drive1 = async {
+            v1.say(&open(TOKEN));
+            assert_eq!(v1.hear().await["kind"], "opened");
+            let tabs = v1.hear().await;
+            assert_eq!(tabs["tabs"][0]["paused"], json!(true));
+            let paused = v1.hear().await;
+            assert_eq!(paused["pause"], json!("human-pause:p1:1"));
+            assert_eq!(paused["reason"], json!("finish MFA"));
+            assert_eq!(paused["until"], json!("url: **/done"));
+
+            v1.say(&json!({"kind": "close", "page": "p1"}));
+            assert_eq!(v1.hear().await["kind"], "error");
+
+            v1.say(&json!({"kind": "pause", "answer": {"answer": "done"}}));
+            let unmet = v1.hear().await;
+            assert_eq!(
+                unmet["error"]["data"]["code"],
+                json!("human_pause_condition_unmet")
+            );
+            drop(v1);
+        };
+        let (res1, ()) = tokio::join!(serve1, drive1);
+        assert_eq!(res1, Ok(()));
+        assert_eq!(*pause_tx.borrow(), Some(initial_pause));
+
+        *until_met.lock().unwrap() = true;
+        let (sock2, mut v2) = socket();
+        let serve2 = super::serve(
+            pause_channel(&live_view, clock, "bob"),
+            sock2,
+            std::future::pending(),
+        );
+        let drive2 = async {
+            v2.say(&open(TOKEN));
+            let _ = (v2.hear().await, v2.hear().await, v2.hear().await);
+            v2.say(&json!({"kind": "pause", "answer": {"answer": "done"}}));
+            let mut saw_cleared = false;
+            for _ in 0..4 {
+                let msg = v2.hear().await;
+                if msg["kind"] == "pause" && msg.get("pause").is_none() {
+                    saw_cleared = true;
+                    break;
+                }
+            }
+            assert!(saw_cleared, "expected Pause cleared message");
+            drop(v2);
+        };
+        let (res2, ()) = tokio::join!(serve2, drive2);
+        assert_eq!(res2, Ok(()));
+        assert!(pause_tx.borrow().is_none());
+        {
+            let calls = received.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0].1, "alice");
+            assert_eq!(calls[1].1, "bob");
+        }
+        live_view.stop().await;
+    });
+}
+
+struct RecordingDispatcher(Arc<Mutex<Vec<(PageId, goodfetch_protocol::live_view::LiveViewInput)>>>);
+
+impl super::LiveViewInputDispatcher for RecordingDispatcher {
+    fn dispatch<'a>(
+        &'a self,
+        page: &'a PageId,
+        input: goodfetch_protocol::live_view::LiveViewInput,
+    ) -> Watching<'a, Result<(), crate::call_error::CallError>> {
+        self.0.lock().unwrap().push((page.clone(), input));
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct ControlSessions {
+    tabs: watch::Sender<Vec<PageId>>,
+    dispatcher: Arc<RecordingDispatcher>,
+    timings: ControlTimings,
+    frame_senders: Mutex<Vec<mpsc::UnboundedSender<Result<SourceFrame, WatchFailure>>>>,
+}
+
+impl WatchedSessions for ControlSessions {
+    fn watch(&self, id: &SessionId) -> Option<WatchedSession> {
+        if *id != session() {
+            return None;
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.frame_senders.lock().unwrap().push(tx);
+        let (_pause_tx, pause) = watch::channel(None);
+        Some(WatchedSession {
+            tabs: self.tabs.subscribe(),
+            sources: vec![Box::new(Source {
+                name: "s",
+                log: Arc::new(Mutex::new(Log::default())),
+                start: Start::Answers,
+                frames: rx,
+            })],
+            pause,
+            pause_responder: None,
+            input_dispatcher: Some(
+                Arc::clone(&self.dispatcher) as Arc<dyn super::LiveViewInputDispatcher>
+            ),
+            control_timings: Some(self.timings),
+            run_id: Some(serde_json::from_value(json!("run-control")).unwrap()),
+        })
+    }
+}
+
+fn viewer_channel(live_view: &LiveView, clock: Clock, person: &str, role: ViewerRole) -> Channel {
+    Channel {
+        live_view: live_view.clone(),
+        token: Arc::from(TOKEN),
+        person: Arc::from(person),
+        role,
+        masks: Masks::new(),
+        clock,
+        linger: crate::waits::Waits::catalog_defaults().connection_linger,
+        admission: Admission::of(None),
+        deadline: Some(clock.now() + Duration::from_secs(5)),
+        max_open_size: 4096,
+        group_router: None,
+        origin: None,
+        origin_matches_daemon: true,
+    }
+}
+
+async fn hear_kind(viewer: &mut Viewer, expected: &str) -> Value {
+    for _ in 0..16 {
+        let msg = viewer.hear().await;
+        if msg["kind"] == expected {
+            return msg;
+        }
+    }
+    panic!("did not receive Live view message of kind `{expected}`");
+}
+
+/// Exercises the Live view control lock end to end over in-memory WebSocket
+/// channels on a paused `Clock` with a real `AuditLog`: `take` returning
+/// `granted` and `queued`, `hand_back` refused with `permission_denied`,
+/// `force` refused for non-operators (`Member`) and allowed for operators,
+/// non-holder input dropped, holder input dispatched and resetting idle timers,
+/// `idle_warning` then `idle_release` returning to `waiting` (never
+/// `automation`), `request_timeout`, `deny`, and Audit entries carrying no
+/// keystrokes.
+///
+/// Covers: story:12-50, story:12-52, story:12-53, story:12-54, story:12-56, error:permission_denied
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential end-to-end control-lock scenario across three viewers and audit assertions"
+)]
+fn control_lock_channel_lifecycle_roles_timers_input_and_audit() {
+    use crate::audit::AuditLog;
+    use crate::home::Home;
+
+    goodfetch_test_support::runtime().block_on(async {
+        let env = goodfetch_test_support::TestEnv::new();
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let home = Home::new(env.home().to_path_buf());
+        let audit = AuditLog::of(&home, None, Arc::clone(&owner));
+
+        let dispatched = Arc::new(Mutex::new(Vec::new()));
+        let (tabs_tx, _) = watch::channel(vec![page("p1")]);
+        let timings = ControlTimings {
+            idle_warning: Duration::from_secs(2),
+            idle_release: Duration::from_secs(3),
+            request_timeout: Duration::from_secs(1),
+        };
+        let sessions: Arc<dyn WatchedSessions> = Arc::new(ControlSessions {
+            tabs: tabs_tx,
+            dispatcher: Arc::new(RecordingDispatcher(Arc::clone(&dispatched))),
+            timings,
+            frame_senders: Mutex::new(Vec::new()),
+        });
+        let live_view =
+            LiveView::with_settings(Arc::from([sessions]), &owner, clock, None)
+                .with_audit(audit.clone());
+
+        let (s1, mut v1) = socket();
+        let (s2, mut v2) = socket();
+        let (s3, mut v3) = socket();
+        let serve1 = super::serve(
+            viewer_channel(&live_view, clock, "alice", ViewerRole::Member),
+            s1,
+            std::future::pending(),
+        );
+        let serve2 = super::serve(
+            viewer_channel(&live_view, clock, "bob", ViewerRole::Operator),
+            s2,
+            std::future::pending(),
+        );
+        let serve3 = super::serve(
+            viewer_channel(&live_view, clock, "carol", ViewerRole::Viewer),
+            s3,
+            std::future::pending(),
+        );
+
+        let drive = async {
+            v1.say(&open(TOKEN));
+            assert_eq!(hear_kind(&mut v1, "opened").await["kind"], "opened");
+            assert_eq!(hear_kind(&mut v1, "tabs").await["kind"], "tabs");
+
+            v2.say(&open(TOKEN));
+            assert_eq!(hear_kind(&mut v2, "opened").await["kind"], "opened");
+            assert_eq!(hear_kind(&mut v2, "tabs").await["kind"], "tabs");
+
+            v3.say(&open(TOKEN));
+            assert_eq!(hear_kind(&mut v3, "opened").await["kind"], "opened");
+            assert_eq!(hear_kind(&mut v3, "tabs").await["kind"], "tabs");
+
+            // View-only viewer cannot take control.
+            v3.say(&json!({"kind": "control", "act": "take"}));
+            let viewer_err = hear_kind(&mut v3, "error").await;
+            assert_eq!(viewer_err["error"]["data"]["code"], "permission_denied");
+
+            // Alice (Member) takes control -> granted.
+            v1.say(&json!({"kind": "control", "act": "take"}));
+            let res = hear_kind(&mut v1, "control_result").await;
+            assert_eq!(res["outcome"]["status"], "granted");
+            assert_eq!(hear_kind(&mut v1, "control").await["holder"], "you");
+            let v2_ctrl = hear_kind(&mut v2, "control").await;
+            assert_eq!(v2_ctrl["holder"], "another");
+            assert_eq!(v2_ctrl["holder_name"], "alice");
+
+            // Non-holder hand_back refused with permission_denied.
+            v2.say(&json!({"kind": "control", "act": "hand_back"}));
+            let err = hear_kind(&mut v2, "error").await;
+            assert_eq!(err["error"]["data"]["code"], "permission_denied");
+
+            // Non-holder input dropped.
+            v2.say(&json!({
+                "kind": "input",
+                "input": { "device": "key", "press": "down", "code": "KeyX", "key": "x" }
+            }));
+            clock.sleep(Duration::from_millis(50)).await;
+            assert!(dispatched.lock().unwrap().is_empty());
+
+            // Holder sends input -> dispatched and restarts idle timers.
+            v1.say(&json!({
+                "kind": "input",
+                "input": { "device": "key", "press": "down", "code": "KeyS", "key": "secret-keystroke" }
+            }));
+            clock.sleep(Duration::from_millis(50)).await;
+            assert_eq!(dispatched.lock().unwrap().len(), 1);
+
+            // Idle warning then idle release -> waiting (never automation).
+            clock.sleep(Duration::from_secs(2)).await;
+            assert_eq!(hear_kind(&mut v1, "idle_warning").await["kind"], "idle_warning");
+            clock.sleep(Duration::from_secs(1)).await;
+            let rel = hear_kind(&mut v1, "released").await;
+            assert_eq!(rel["reason"], "idle");
+            let after_idle = hear_kind(&mut v1, "control").await;
+            assert_eq!(after_idle["holder"], "waiting");
+
+            // Alice takes again; Bob requests -> queued; Alice denies -> denied.
+            v1.say(&json!({"kind": "control", "act": "take"}));
+            assert_eq!(hear_kind(&mut v1, "control_result").await["outcome"]["status"], "granted");
+            let _ = hear_kind(&mut v1, "control").await;
+            let _ = hear_kind(&mut v2, "control").await;
+
+            v2.say(&json!({"kind": "control", "act": "take"}));
+            let queued = hear_kind(&mut v2, "control_result").await;
+            assert_eq!(queued["outcome"]["status"], "queued");
+            assert_eq!(queued["outcome"]["holder"], "alice");
+            let req = hear_kind(&mut v1, "control_request").await;
+            assert_eq!(req["requester"], "bob");
+
+            v1.say(&json!({"kind": "control", "act": "deny"}));
+            let denied = hear_kind(&mut v2, "control_request_ended").await;
+            assert_eq!(denied["reason"], "denied");
+
+            // Bob requests again and request_timeout passes control to Bob.
+            v2.say(&json!({"kind": "control", "act": "take"}));
+            assert_eq!(hear_kind(&mut v2, "control_result").await["outcome"]["status"], "queued");
+            let _ = hear_kind(&mut v1, "control_request").await;
+            clock.sleep(Duration::from_secs(1)).await;
+            assert_eq!(hear_kind(&mut v1, "released").await["reason"], "granted");
+            assert_eq!(hear_kind(&mut v2, "control").await["holder"], "you");
+            assert_eq!(hear_kind(&mut v1, "control").await["holder"], "another");
+
+            // Member Alice cannot force -> permission_denied.
+            v1.say(&json!({"kind": "control", "act": "force"}));
+            let force_err = hear_kind(&mut v1, "error").await;
+            assert_eq!(force_err["error"]["data"]["code"], "permission_denied");
+
+            // Bob hands back; Alice takes; Operator Bob forces -> forced.
+            v2.say(&json!({"kind": "control", "act": "hand_back"}));
+            assert_eq!(hear_kind(&mut v2, "control").await["holder"], "automation");
+            let _ = hear_kind(&mut v1, "control").await;
+
+            v1.say(&json!({"kind": "control", "act": "take"}));
+            assert_eq!(hear_kind(&mut v1, "control_result").await["outcome"]["status"], "granted");
+            let _ = hear_kind(&mut v1, "control").await;
+            let _ = hear_kind(&mut v2, "control").await;
+
+            v2.say(&json!({"kind": "control", "act": "force"}));
+            assert_eq!(hear_kind(&mut v1, "released").await["reason"], "forced");
+            assert_eq!(hear_kind(&mut v2, "control").await["holder"], "you");
+
+            v2.say(&json!({"kind": "control", "act": "hand_back"}));
+            assert_eq!(hear_kind(&mut v2, "control").await["holder"], "automation");
+
+            drop(v1);
+            drop(v2);
+            drop(v3);
+        };
+
+        let (r1, r2, r3, ()) = tokio::join!(serve1, serve2, serve3, drive);
+        assert_eq!((r1, r2, r3), (Ok(()), Ok(()), Ok(())));
+        live_view.stop().await;
+
+        let entries = audit.export().unwrap();
+        let kinds: Vec<&str> = entries.iter().map(|e| e.entry.kind.as_str()).collect();
+        assert!(kinds.contains(&"live_view_control_taken"), "{kinds:?}");
+        assert!(kinds.contains(&"live_view_input_started"), "{kinds:?}");
+        assert!(kinds.contains(&"live_view_input_ended"), "{kinds:?}");
+        assert!(kinds.contains(&"live_view_control_handed_back"), "{kinds:?}");
+        let serialized = serde_json::to_string(&entries).unwrap();
+        assert!(
+            !serialized.contains("secret-keystroke"),
+            "Audit log must never record keystrokes: {serialized}"
+        );
+    });
+}
+
+struct RecordingObserver(Arc<Mutex<Vec<String>>>);
+
+impl super::LiveViewControlObserver for RecordingObserver {
+    fn control_taken(&self, holder: &str) {
+        self.0.lock().unwrap().push(format!("taken:{holder}"));
+    }
+
+    fn control_released(&self) {
+        self.0.lock().unwrap().push("released".to_owned());
+    }
+}
+
+struct HandBackResponder {
+    allow_resume: Arc<Mutex<bool>>,
+    pause: watch::Sender<Option<super::WatchedPause>>,
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl super::LiveViewPauseResponder for HandBackResponder {
+    fn answer(
+        &self,
+        _answer: goodfetch_protocol::live_view::LiveViewPauseAnswer,
+        _person: String,
+    ) -> Watching<'_, Result<(), crate::call_error::CallError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn hand_back(
+        &self,
+        person: String,
+        _require_condition_or_page_check: bool,
+    ) -> Watching<'_, super::HandBackOutcome> {
+        self.calls.lock().unwrap().push(person);
+        let ok = *self.allow_resume.lock().unwrap();
+        if ok {
+            self.pause.send_replace(None);
+            Box::pin(async { super::HandBackOutcome::Resumed })
+        } else {
+            Box::pin(async { super::HandBackOutcome::StillWaiting })
+        }
+    }
+}
+
+struct ObservedSessions {
+    tabs: watch::Sender<Vec<PageId>>,
+    pause: watch::Sender<Option<super::WatchedPause>>,
+    responder: Arc<dyn super::LiveViewPauseResponder>,
+    observer: Arc<dyn super::LiveViewControlObserver>,
+    frame_senders: Mutex<Vec<mpsc::UnboundedSender<Result<SourceFrame, WatchFailure>>>>,
+}
+
+impl WatchedSessions for ObservedSessions {
+    fn watch(&self, id: &SessionId) -> Option<WatchedSession> {
+        if *id != session() {
+            return None;
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.frame_senders.lock().unwrap().push(tx);
+        Some(WatchedSession {
+            tabs: self.tabs.subscribe(),
+            sources: vec![Box::new(Source {
+                name: "s",
+                log: Arc::new(Mutex::new(Log::default())),
+                start: Start::Answers,
+                frames: rx,
+            })],
+            pause: self.pause.subscribe(),
+            pause_responder: Some(Arc::clone(&self.responder)),
+            input_dispatcher: None,
+            control_timings: None,
+            run_id: None,
+        })
+    }
+
+    fn control_observer(&self, id: &SessionId) -> Option<Arc<dyn super::LiveViewControlObserver>> {
+        (*id == session()).then(|| Arc::clone(&self.observer))
+    }
+}
+
+/// Hand back on a paused Session runs the pause responder's `hand_back` check
+/// (returning control to `waiting` when unmet and resuming automation once it
+/// passes), while resolving the pause externally releases the lock with
+/// `pause_resolved` and notifies the control observer at every ownership change
+/// (ADRs 0031, 0048, 0092).
+///
+/// Covers: story:12-51
+#[test]
+fn hand_back_and_pause_resolution_drive_control_observer_and_resume() {
+    goodfetch_test_support::runtime().block_on(async {
+        let (tabs, _) = watch::channel(vec![page("p1")]);
+        let initial_pause = super::WatchedPause {
+            id: "pause-1".to_owned(),
+            page: page("p1"),
+            reason: Some("Log in".to_owned()),
+            until: Some("url: **/dashboard".to_owned()),
+            raised_by: goodfetch_protocol::run::PauseOrigin::Program,
+            since: SystemTime::UNIX_EPOCH,
+            deadline: None,
+        };
+        let (pause_tx, _) = watch::channel(Some(initial_pause.clone()));
+        let allow_resume = Arc::new(Mutex::new(false));
+        let hand_back_calls = Arc::new(Mutex::new(Vec::new()));
+        let observer_log = Arc::new(Mutex::new(Vec::new()));
+
+        let responder: Arc<dyn super::LiveViewPauseResponder> = Arc::new(HandBackResponder {
+            allow_resume: Arc::clone(&allow_resume),
+            pause: pause_tx.clone(),
+            calls: Arc::clone(&hand_back_calls),
+        });
+        let observer: Arc<dyn super::LiveViewControlObserver> =
+            Arc::new(RecordingObserver(Arc::clone(&observer_log)));
+        let sessions: Arc<dyn WatchedSessions> = Arc::new(ObservedSessions {
+            tabs,
+            pause: pause_tx.clone(),
+            responder,
+            observer,
+            frame_senders: Mutex::new(Vec::new()),
+        });
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let live_view = LiveView::with_settings(Arc::from([sessions]), &owner, clock, None);
+
+        let (socket, mut viewer) = socket();
+        let serve = super::serve(
+            viewer_channel(&live_view, clock, "alice", ViewerRole::Operator),
+            socket,
+            std::future::pending(),
+        );
+
+        let drive = async {
+            viewer.say(&open(TOKEN));
+            assert_eq!(hear_kind(&mut viewer, "opened").await["kind"], "opened");
+            assert_eq!(hear_kind(&mut viewer, "pause").await["pause"], "pause-1");
+
+            // Take control -> observer sees taken:alice.
+            viewer.say(&json!({"kind": "control", "act": "take"}));
+            assert_eq!(
+                hear_kind(&mut viewer, "control_result").await["outcome"]["status"],
+                "granted"
+            );
+            assert_eq!(hear_kind(&mut viewer, "control").await["holder"], "you");
+
+            // Hand back while until/Page check fails -> control returns to waiting, observer sees released.
+            viewer.say(&json!({"kind": "control", "act": "hand_back"}));
+            assert_eq!(hear_kind(&mut viewer, "control").await["holder"], "waiting");
+
+            // Take control again, allow resume, hand back -> control returns to automation.
+            viewer.say(&json!({"kind": "control", "act": "take"}));
+            assert_eq!(
+                hear_kind(&mut viewer, "control_result").await["outcome"]["status"],
+                "granted"
+            );
+            assert_eq!(hear_kind(&mut viewer, "control").await["holder"], "you");
+            *allow_resume.lock().unwrap() = true;
+            viewer.say(&json!({"kind": "control", "act": "hand_back"}));
+            assert_eq!(
+                hear_kind(&mut viewer, "control").await["holder"],
+                "automation"
+            );
+
+            // A second pause resolves via `until` while control is held -> released(pause_resolved) + observer released.
+            pause_tx.send_replace(Some(initial_pause));
+            assert_eq!(hear_kind(&mut viewer, "pause").await["pause"], "pause-1");
+            viewer.say(&json!({"kind": "control", "act": "take"}));
+            assert_eq!(
+                hear_kind(&mut viewer, "control_result").await["outcome"]["status"],
+                "granted"
+            );
+            assert_eq!(hear_kind(&mut viewer, "control").await["holder"], "you");
+            pause_tx.send_replace(None);
+            assert_eq!(
+                hear_kind(&mut viewer, "released").await["reason"],
+                "pause_resolved"
+            );
+            assert_eq!(
+                hear_kind(&mut viewer, "control").await["holder"],
+                "automation"
+            );
+
+            drop(viewer);
+        };
+
+        let (served, ()) = tokio::join!(serve, drive);
+        assert_eq!(served, Ok(()));
+        live_view.stop().await;
+
+        assert_eq!(*hand_back_calls.lock().unwrap(), vec!["alice", "alice"]);
+        assert_eq!(
+            *observer_log.lock().unwrap(),
+            vec![
+                "taken:alice",
+                "released",
+                "taken:alice",
+                "released",
+                "taken:alice",
+                "released",
+            ]
+        );
+    });
+}
+
+/// Exercises grant issuance, Origin enforcement, single-use, view-only input
+/// drop, control grant refusing "Done" and never resolving a pause on
+/// hand-back, expiry bounding an open channel, revocation closing an open
+/// channel, Session end revoking issued grants, and Audit log entries with
+/// zero token leaks on a paused `Clock`.
+///
+/// Covers: story:12-59, story:12-61, story:12-62, story:12-63, story:12-64, error:live_view_grant_invalid
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single paused-clock test covering grant lifecycle, origin, mode, expiry, revocation, and audit"
+)]
+fn live_view_grant_lifecycle_origin_modes_expiry_revocation_and_audit() {
+    use goodfetch_protocol::audit::Actor;
+    use goodfetch_protocol::live_view::{LiveViewGrantMode, LiveViewPauseAnswer};
+    use goodfetch_protocol::run::PauseOrigin;
+
+    use super::{HandBackOutcome, LiveViewInputDispatcher, LiveViewPauseResponder, WatchedPause};
+    use crate::CallError;
+    use crate::audit::{AuditLog, Origin};
+    use crate::home::Home;
+
+    struct NeverResolvedPause {
+        answers: Arc<Mutex<Vec<String>>>,
+        hand_backs: Arc<Mutex<Vec<(String, bool)>>>,
+    }
+
+    impl LiveViewPauseResponder for NeverResolvedPause {
+        fn answer(
+            &self,
+            _answer: LiveViewPauseAnswer,
+            person: String,
+        ) -> Watching<'_, Result<(), CallError>> {
+            self.answers.lock().unwrap().push(person);
+            Box::pin(async { Ok(()) })
+        }
+
+        fn hand_back(
+            &self,
+            person: String,
+            require_condition_or_page_check: bool,
+        ) -> Watching<'_, HandBackOutcome> {
+            self.hand_backs
+                .lock()
+                .unwrap()
+                .push((person, require_condition_or_page_check));
+            let outcome = if require_condition_or_page_check {
+                HandBackOutcome::StillWaiting
+            } else {
+                HandBackOutcome::Resumed
+            };
+            Box::pin(async move { outcome })
+        }
+    }
+
+    struct GrantSessionProvider {
+        tabs: watch::Receiver<Vec<PageId>>,
+        pause: watch::Receiver<Option<WatchedPause>>,
+        responder: Arc<dyn LiveViewPauseResponder>,
+        input_dispatcher: Arc<dyn LiveViewInputDispatcher>,
+        frame_senders: Mutex<Vec<mpsc::UnboundedSender<Result<SourceFrame, WatchFailure>>>>,
+    }
+
+    impl WatchedSessions for GrantSessionProvider {
+        fn watch(&self, s: &SessionId) -> Option<WatchedSession> {
+            if *s != session() {
+                return None;
+            }
+            let (tx, rx) = mpsc::unbounded_channel();
+            self.frame_senders.lock().unwrap().push(tx);
+            Some(WatchedSession {
+                tabs: self.tabs.clone(),
+                sources: vec![Box::new(Source {
+                    name: "s",
+                    log: Arc::new(Mutex::new(Log::default())),
+                    start: Start::Answers,
+                    frames: rx,
+                })],
+                pause: self.pause.clone(),
+                pause_responder: Some(Arc::clone(&self.responder)),
+                input_dispatcher: Some(Arc::clone(&self.input_dispatcher)),
+                control_timings: None,
+                run_id: None,
+            })
+        }
+    }
+
+    goodfetch_test_support::runtime().block_on(async {
+        let env = goodfetch_test_support::TestEnv::new();
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let home = Home::new(env.home().to_path_buf());
+        let audit = AuditLog::of(&home, None, Arc::clone(&owner));
+
+        let (tabs_tx, tabs_rx) = watch::channel(vec![page("p1")]);
+        let (_pause_tx, pause_rx) = watch::channel(Some(WatchedPause {
+            id: "pause-grant".to_owned(),
+            page: page("p1"),
+            reason: Some("finish login".to_owned()),
+            until: Some("url:https://example.test/home".to_owned()),
+            raised_by: PauseOrigin::Program,
+            since: SystemTime::UNIX_EPOCH,
+            deadline: None,
+        }));
+        let answers = Arc::new(Mutex::new(Vec::new()));
+        let hand_backs = Arc::new(Mutex::new(Vec::new()));
+        let dispatched = Arc::new(Mutex::new(Vec::new()));
+        let responder: Arc<dyn LiveViewPauseResponder> = Arc::new(NeverResolvedPause {
+            answers: Arc::clone(&answers),
+            hand_backs: Arc::clone(&hand_backs),
+        });
+        let input_dispatcher: Arc<dyn LiveViewInputDispatcher> =
+            Arc::new(RecordingDispatcher(Arc::clone(&dispatched)));
+
+        let live_view = LiveView::with_settings(
+            Arc::from([Arc::new(GrantSessionProvider {
+                tabs: tabs_rx.clone(),
+                pause: pause_rx,
+                responder,
+                input_dispatcher,
+                frame_senders: Mutex::new(Vec::new()),
+            }) as Arc<dyn WatchedSessions>]),
+            &owner,
+            clock,
+            None,
+        )
+        .with_audit(audit.clone());
+
+        let actor = Origin {
+            actor: Actor::Person {
+                name: "dev".to_owned(),
+            },
+            surface: None,
+            layer: None,
+            run_id: None,
+        };
+
+        // 1. View-only grant tied to one origin: wrong origin gets
+        //    `live_view_grant_invalid(origin)`, right origin opens, input is
+        //    dropped and control refused, second open gets `used`, expiry
+        //    closes the open channel with `grant_expired`.
+        let view_grant = live_view
+            .grants()
+            .issue(
+                session(),
+                None,
+                tabs_rx.clone(),
+                LiveViewGrantMode::View,
+                Duration::from_secs(10),
+                vec!["http://app.test:4321".to_owned()],
+                "ws://127.0.0.1:7878/live-view".to_owned(),
+                actor.clone(),
+            )
+            .await
+            .unwrap();
+
+        let make_grant_channel = |origin: Option<&str>| Channel {
+            live_view: live_view.clone(),
+            token: Arc::from(TOKEN),
+            person: Arc::from("os-user"),
+            role: ViewerRole::Operator,
+            masks: Masks::new(),
+            clock,
+            linger: crate::waits::Waits::catalog_defaults().connection_linger,
+            admission: Admission::of(None),
+            deadline: Some(clock.now() + Duration::from_secs(5)),
+            max_open_size: 4096,
+            group_router: None,
+            origin: origin.map(ToOwned::to_owned),
+            origin_matches_daemon: false,
+        };
+
+        // Wrong origin -> live_view_grant_invalid(origin), grant stays Issued.
+        let (bad_sock, mut bad_viewer) = socket();
+        let bad_serve = super::serve(
+            make_grant_channel(Some("http://evil.test:9999")),
+            bad_sock,
+            std::future::pending(),
+        );
+        let bad_drive = async {
+            bad_viewer.say(&open(view_grant.token.expose()));
+            let err = bad_viewer.hear().await;
+            assert_eq!(err["kind"], "error");
+            assert_eq!(err["error"]["data"]["code"], "live_view_grant_invalid");
+            assert_eq!(err["error"]["data"]["reason"], "origin");
+            assert_eq!(bad_viewer.receives.recv().await, None);
+        };
+        let (bad_res, ()) = tokio::join!(bad_serve, bad_drive);
+        assert_eq!(bad_res, Ok(()));
+
+        // Listed origin -> opens; second open -> `used`; input dropped; expiry closes.
+        let (v_sock, mut v_viewer) = socket();
+        let v_serve = super::serve(
+            make_grant_channel(Some("http://app.test:4321")),
+            v_sock,
+            std::future::pending(),
+        );
+        let v_drive = async {
+            v_viewer.say(&open(view_grant.token.expose()));
+            assert_eq!(hear_kind(&mut v_viewer, "opened").await["kind"], "opened");
+
+            // Second open while active -> refused with `used`.
+            let (dup_sock, mut dup_viewer) = socket();
+            let dup_serve = super::serve(
+                make_grant_channel(Some("http://app.test:4321")),
+                dup_sock,
+                std::future::pending(),
+            );
+            let dup_drive = async {
+                dup_viewer.say(&open(view_grant.token.expose()));
+                let err = dup_viewer.hear().await;
+                assert_eq!(err["error"]["data"]["code"], "live_view_grant_invalid");
+                assert_eq!(err["error"]["data"]["reason"], "used");
+            };
+            let (dup_res, ()) = tokio::join!(dup_serve, dup_drive);
+            assert_eq!(dup_res, Ok(()));
+
+            // View-only control refused and input dropped.
+            v_viewer.say(&json!({ "kind": "control", "act": "take" }));
+            let denied = hear_kind(&mut v_viewer, "error").await;
+            assert_eq!(denied["error"]["data"]["code"], "permission_denied");
+            v_viewer.say(&json!({
+                "kind": "input",
+                "input": { "device": "composition", "text": "ignored", "ended": true }
+            }));
+
+            // Advance past TTL -> open channel closes with `grant_expired`.
+            tokio::time::advance(Duration::from_secs(11)).await;
+            let ended = hear_kind(&mut v_viewer, "ended").await;
+            assert_eq!(ended["reason"], "grant_expired");
+        };
+        let (v_res, ()) = tokio::join!(v_serve, v_drive);
+        assert_eq!(v_res, Ok(()));
+        assert!(dispatched.lock().unwrap().is_empty());
+
+        // 2. Control grant with empty origins (admits no Origin): can take
+        //    control and send input, cannot send Pause "done", hand_back does
+        //    not call pause_responder.hand_back, revocation closes channel.
+        let ctrl_grant = live_view
+            .grants()
+            .issue(
+                session(),
+                None,
+                tabs_rx.clone(),
+                LiveViewGrantMode::Control,
+                Duration::from_secs(60),
+                vec![],
+                "ws://127.0.0.1:7878/live-view".to_owned(),
+                actor.clone(),
+            )
+            .await
+            .unwrap();
+
+        let (c_sock, mut c_viewer) = socket();
+        let c_serve = super::serve(make_grant_channel(None), c_sock, std::future::pending());
+        let c_drive = async {
+            c_viewer.say(&open(ctrl_grant.token.expose()));
+            assert_eq!(hear_kind(&mut c_viewer, "opened").await["kind"], "opened");
+
+            c_viewer.say(&json!({ "kind": "control", "act": "take" }));
+            assert_eq!(
+                hear_kind(&mut c_viewer, "control_result").await["outcome"]["status"],
+                "granted"
+            );
+
+            // Pause "done" refused with permission_denied.
+            c_viewer.say(&json!({ "kind": "pause", "answer": { "answer": "done" } }));
+            let denied = hear_kind(&mut c_viewer, "error").await;
+            assert_eq!(denied["error"]["data"]["code"], "permission_denied");
+
+            // Input dispatched when holding control.
+            c_viewer.say(&json!({
+                "kind": "input",
+                "input": { "device": "composition", "text": "ok", "ended": true }
+            }));
+            // Hand back does NOT end pause (stays `waiting`).
+            c_viewer.say(&json!({ "kind": "control", "act": "hand_back" }));
+            let ctrl = hear_kind(&mut c_viewer, "control").await;
+            assert_eq!(ctrl["holder"], "waiting");
+
+            // Revocation closes the open channel with `grant_revoked`.
+            let revoked = live_view
+                .grants()
+                .revoke(&session(), &ctrl_grant.id, actor.clone())
+                .await;
+            assert!(revoked);
+            let ended = hear_kind(&mut c_viewer, "ended").await;
+            assert_eq!(ended["reason"], "grant_revoked");
+        };
+        let (c_res, ()) = tokio::join!(c_serve, c_drive);
+        assert_eq!(c_res, Ok(()));
+        assert!(answers.lock().unwrap().is_empty());
+        assert_eq!(
+            *hand_backs.lock().unwrap(),
+            vec![(format!("grant:{}", ctrl_grant.id.0), true)]
+        );
+        assert_eq!(dispatched.lock().unwrap().len(), 1);
+
+        // 3. Session end revokes an issued grant.
+        let end_grant = live_view
+            .grants()
+            .issue(
+                session(),
+                None,
+                tabs_rx,
+                LiveViewGrantMode::View,
+                Duration::from_secs(60),
+                vec![],
+                "ws://127.0.0.1:7878/live-view".to_owned(),
+                actor,
+            )
+            .await
+            .unwrap();
+        drop(tabs_tx);
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        let (e_sock, mut e_viewer) = socket();
+        let e_serve = super::serve(make_grant_channel(None), e_sock, std::future::pending());
+        let e_drive = async {
+            e_viewer.say(&open(end_grant.token.expose()));
+            let err = e_viewer.hear().await;
+            assert_eq!(err["error"]["data"]["code"], "live_view_grant_invalid");
+            assert_eq!(err["error"]["data"]["reason"], "revoked");
+        };
+        let (e_res, ()) = tokio::join!(e_serve, e_drive);
+        assert_eq!(e_res, Ok(()));
+
+        // Audit log recorded issued/opened/revoked and contains zero grant tokens.
+        let exported = audit.export().unwrap();
+        let serialized = serde_json::to_string(&exported).unwrap();
+        assert!(!serialized.contains(view_grant.token.expose()));
+        assert!(!serialized.contains(ctrl_grant.token.expose()));
+        assert!(!serialized.contains(end_grant.token.expose()));
+        assert!(
+            exported
+                .iter()
+                .any(|e| e.entry.kind == "live_view_grant_issued")
+        );
+        assert!(
+            exported
+                .iter()
+                .any(|e| e.entry.kind == "live_view_grant_opened")
+        );
+        assert!(
+            exported
+                .iter()
+                .any(|e| e.entry.kind == "live_view_grant_revoked")
+        );
+
+        live_view.stop().await;
+    });
+}
+
+#[test]
+fn malformed_open_does_not_burn_grant() {
+    use goodfetch_protocol::audit::Actor;
+    use goodfetch_protocol::live_view::LiveViewGrantMode;
+
+    goodfetch_test_support::runtime().block_on(async {
+        let (_tabs_tx, tabs_rx) = watch::channel(vec![page("p1")]);
+        let (_pause_tx, pause_rx) = watch::channel(None);
+        let provider: Arc<dyn WatchedSessions> = Arc::new(SingleSessionProvider {
+            tabs: tabs_rx.clone(),
+            pause: pause_rx,
+        });
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let live_view = LiveView::with_settings(Arc::from([provider]), &owner, clock, None);
+        let actor = crate::audit::Origin {
+            actor: Actor::Engine,
+            surface: None,
+            layer: None,
+            run_id: None,
+        };
+
+        let grant = live_view
+            .grants()
+            .issue(
+                session(),
+                None,
+                tabs_rx,
+                LiveViewGrantMode::View,
+                Duration::from_secs(60),
+                vec!["https://app.example".to_owned()],
+                "ws://127.0.0.1:7878/live-view".to_owned(),
+                actor,
+            )
+            .await
+            .unwrap();
+        assert_eq!(grant.session_id, session());
+
+        let make_channel = || Channel {
+            origin: Some("https://app.example".to_owned()),
+            origin_matches_daemon: false,
+            ..viewer_channel(&live_view, clock, "viewer", ViewerRole::Operator)
+        };
+
+        let (bad_sock, mut bad_viewer) = socket();
+        let bad_serve = super::serve(make_channel(), bad_sock, std::future::pending());
+        let bad_drive = async {
+            bad_viewer.say(&json!({
+                "kind": "open",
+                "token": grant.token.expose(),
+                "session": session().0,
+                "screen": "not-an-object"
+            }));
+            let err = bad_viewer.hear().await;
+            assert!(err.get("error").is_some(), "expected error frame: {err}");
+        };
+        let (bad_res, ()) = tokio::join!(bad_serve, bad_drive);
+        assert_eq!(bad_res, Ok(()));
+
+        // Subsequent valid open with the same grant token must still succeed.
+        let (ok_sock, mut ok_viewer) = socket();
+        let ok_serve = super::serve(make_channel(), ok_sock, std::future::pending());
+        let ok_drive = async {
+            ok_viewer.say(&open(grant.token.expose()));
+            let opened = hear_kind(&mut ok_viewer, "opened").await;
+            assert_eq!(opened["session"], session().0);
+            drop(ok_viewer);
+        };
+        let (ok_res, ()) = tokio::join!(ok_serve, ok_drive);
+        assert_eq!(ok_res, Ok(()));
+
+        live_view.stop().await;
+    });
+}
+
+#[test]
+fn active_grant_cap_refuses_excess_grants() {
+    use super::grants::MAX_ACTIVE_GRANTS;
+    use goodfetch_protocol::audit::Actor;
+    use goodfetch_protocol::live_view::LiveViewGrantMode;
+
+    goodfetch_test_support::runtime().block_on(async {
+        let (_tabs_tx, tabs_rx) = watch::channel(vec![page("p1")]);
+        let (_pause_tx, pause_rx) = watch::channel(None);
+        let provider: Arc<dyn WatchedSessions> = Arc::new(SingleSessionProvider {
+            tabs: tabs_rx.clone(),
+            pause: pause_rx,
+        });
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let live_view = LiveView::with_settings(Arc::from([provider]), &owner, clock, None);
+        let actor = crate::audit::Origin {
+            actor: Actor::Engine,
+            surface: None,
+            layer: None,
+            run_id: None,
+        };
+
+        let mut issued_ids = Vec::with_capacity(MAX_ACTIVE_GRANTS);
+        for _ in 0..MAX_ACTIVE_GRANTS {
+            let g = live_view
+                .grants()
+                .issue(
+                    session(),
+                    None,
+                    tabs_rx.clone(),
+                    LiveViewGrantMode::View,
+                    Duration::from_secs(60),
+                    vec![],
+                    "ws://127.0.0.1:7878/live-view".to_owned(),
+                    actor.clone(),
+                )
+                .await
+                .unwrap();
+            issued_ids.push(g.id);
+        }
+        let overflow = live_view
+            .grants()
+            .issue(
+                session(),
+                None,
+                tabs_rx.clone(),
+                LiveViewGrantMode::View,
+                Duration::from_secs(60),
+                vec![],
+                "ws://127.0.0.1:7878/live-view".to_owned(),
+                actor.clone(),
+            )
+            .await;
+        assert!(overflow.is_err(), "expected active grant cap refusal");
+
+        assert!(
+            live_view
+                .grants()
+                .revoke(&session(), &issued_ids[0], actor.clone())
+                .await
+        );
+        let after_revoke = live_view
+            .grants()
+            .issue(
+                session(),
+                None,
+                tabs_rx,
+                LiveViewGrantMode::View,
+                Duration::from_secs(60),
+                vec![],
+                "ws://127.0.0.1:7878/live-view".to_owned(),
+                actor,
+            )
+            .await;
+        assert!(after_revoke.is_ok(), "{after_revoke:?}");
+
+        live_view.stop().await;
+    });
+}
+
+struct SingleSessionProvider {
+    tabs: watch::Receiver<Vec<PageId>>,
+    pause: watch::Receiver<Option<super::WatchedPause>>,
+}
+
+impl WatchedSessions for SingleSessionProvider {
+    fn watch(&self, s: &SessionId) -> Option<WatchedSession> {
+        if *s != session() {
+            return None;
+        }
+        let (_tx, rx) = mpsc::unbounded_channel();
+        Some(WatchedSession {
+            tabs: self.tabs.clone(),
+            sources: vec![Box::new(Source {
+                name: "s",
+                log: Arc::new(Mutex::new(Log::default())),
+                start: Start::Answers,
+                frames: rx,
+            })],
+            pause: self.pause.clone(),
+            pause_responder: None,
+            input_dispatcher: None,
+            control_timings: None,
+            run_id: None,
+        })
+    }
+}
+
+#[test]
+fn observer_records_control_taken_on_both_take_and_force() {
+    goodfetch_test_support::runtime().block_on(async {
+        let (tabs_tx, _tabs_rx) = watch::channel(vec![page("p1")]);
+        let (pause_tx, _pause_rx) = watch::channel(None);
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let provider: Arc<dyn WatchedSessions> = Arc::new(ObservedSessions {
+            tabs: tabs_tx,
+            pause: pause_tx.clone(),
+            responder: Arc::new(HandBackResponder {
+                allow_resume: Arc::new(Mutex::new(true)),
+                pause: pause_tx,
+                calls: Arc::new(Mutex::new(Vec::new())),
+            }),
+            observer: Arc::new(RecordingObserver(Arc::clone(&events))),
+            frame_senders: Mutex::new(Vec::new()),
+        });
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let live_view = LiveView::with_settings(Arc::from([provider]), &owner, clock, None);
+
+        let (s1, mut v1) = socket();
+        let (s2, mut v2) = socket();
+        let serve1 = super::serve(
+            viewer_channel(&live_view, clock, "alice", ViewerRole::Member),
+            s1,
+            std::future::pending(),
+        );
+        let serve2 = super::serve(
+            viewer_channel(&live_view, clock, "operator", ViewerRole::Operator),
+            s2,
+            std::future::pending(),
+        );
+        let drive = async {
+            v1.say(&open(TOKEN));
+            let _ = hear_kind(&mut v1, "opened").await;
+            v2.say(&open(TOKEN));
+            let _ = hear_kind(&mut v2, "opened").await;
+
+            // 1. Force from Free triggers observer.control_taken("operator").
+            v2.say(&json!({ "kind": "control", "act": "force" }));
+            let ctrl = hear_kind(&mut v2, "control").await;
+            assert_eq!(ctrl["holder"], "you");
+            v2.say(&json!({ "kind": "control", "act": "hand_back" }));
+            let _ = hear_kind(&mut v2, "control").await;
+
+            // 2. Take from Free triggers observer.control_taken("alice").
+            v1.say(&json!({ "kind": "control", "act": "take" }));
+            let _ = hear_kind(&mut v1, "control_result").await;
+            let _ = hear_kind(&mut v1, "control").await;
+
+            // 3. Force from Held triggers observer.control_taken("operator").
+            v2.say(&json!({ "kind": "control", "act": "force" }));
+            let _ = hear_kind(&mut v2, "control").await;
+            drop(v1);
+            drop(v2);
+        };
+        let (r1, r2, ()) = tokio::join!(serve1, serve2, drive);
+        assert_eq!(r1, Ok(()));
+        assert_eq!(r2, Ok(()));
+        live_view.stop().await;
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "taken:operator",
+                "released",
+                "taken:alice",
+                "taken:operator",
+                "released",
+            ]
+        );
+    });
+}
+
+#[test]
+fn fuzz_viewer_message_exercises_production_open_and_grant_paths() {
+    let valid_daemon = serde_json::to_vec(&json!({
+        "kind": "open",
+        "token": "fuzz-token",
+        "session": "s1",
+        "screen": { "width": 800, "height": 600, "device_pixel_ratio": 1.0 }
+    }))
+    .unwrap();
+    let valid_grant = serde_json::to_vec(&json!({
+        "kind": "open",
+        "token": "fuzz-grant-token",
+        "session": "s1",
+        "screen": { "width": 800, "height": 600, "device_pixel_ratio": 1.0 }
+    }))
+    .unwrap();
+    let malformed_grant = serde_json::to_vec(&json!({
+        "kind": "open",
+        "token": "fuzz-grant-token",
+        "session": "s1",
+        "screen": "bad"
+    }))
+    .unwrap();
+    super::fuzz_viewer_message(&valid_daemon);
+    super::fuzz_viewer_message(&valid_grant);
+    super::fuzz_viewer_message(&malformed_grant);
+    super::fuzz_viewer_message(b"not json at all");
 }
 
 mod live_view_viewer_message {

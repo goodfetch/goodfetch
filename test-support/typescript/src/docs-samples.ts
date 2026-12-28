@@ -1,7 +1,8 @@
 // Runs extracted TypeScript docs code samples from `target/docs-samples/`
 // against a local Proving ground origin (ADR 0068, ADR 0097).
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import {
+  appendFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -376,6 +377,10 @@ function prepareRunDirectory(repoRoot: string): string {
   if (existsSync(rootVitest)) {
     symlinkSync(rootVitest, join(runDir, "node_modules/vitest"), linkType);
   }
+  const reactPkg = join(repoRoot, "sdks/typescript/collie-live-view-react/node_modules/react");
+  if (existsSync(reactPkg)) {
+    symlinkSync(reactPkg, join(runDir, "node_modules/react"), "dir");
+  }
   return runDir;
 }
 
@@ -652,12 +657,36 @@ export function defineDocsSamplesSuite(options: DocsSamplesSuiteOptions): void {
         const sourcePath = join(manifestDir, sample.file ?? "");
         const origin = provingGroundDocsOrigin(provingGround.address);
         const env = productEnv(testEnv, product);
-        await runTypeScriptSample(sourcePath, {
-          origin,
-          repoRoot,
-          env,
-        });
-        executed += 1;
+        const needsLiveViewDaemon =
+          product === "collie" &&
+          (sample.page.includes("live-view") || sample.page.includes("live_view"));
+        const collieBin = env["GOODFETCH_COLLIE_ENGINE_PATH"];
+        if (needsLiveViewDaemon && collieBin !== undefined) {
+          const home = env["GOODFETCH_HOME"];
+          if (home !== undefined) {
+            const configPath = join(home, "0.0", "configuration.toml");
+            if (existsSync(configPath)) {
+              appendFileSync(configPath, '\n[settings.daemon]\naddress = "127.0.0.1:0"\n');
+            }
+          }
+          execFileSync(collieBin, ["daemon", "start"], { env, stdio: "pipe" });
+        }
+        try {
+          await runTypeScriptSample(sourcePath, {
+            origin,
+            repoRoot,
+            env,
+          });
+          executed += 1;
+        } finally {
+          if (needsLiveViewDaemon && collieBin !== undefined) {
+            try {
+              execFileSync(collieBin, ["daemon", "stop"], { env, stdio: "pipe" });
+            } catch {
+              // Ignore if already stopped.
+            }
+          }
+        }
       });
     }
 

@@ -1925,8 +1925,32 @@ class ConnectionIdentifiedSettings(TypedDict):
     """
 
 
+class ConnectionLiveViewControlSettings(TypedDict):
+    """The `live_view.control` settings of `FoxhoundSettings`."""
+
+    idle_release: NotRequired[timedelta]
+    """How long a person in control of a Session may go without sending input before losing control back to `waiting`, never to `automation`: 3 minutes. Settable at every layer.
+
+    `live_view.control.idle_release`.
+    """
+
+    idle_warning: NotRequired[timedelta]
+    """How long a person in control of a Session may go without sending input before the Live view sends an `idle_warning`: 2 minutes. Settable at every layer.
+
+    `live_view.control.idle_warning`.
+    """
+
+    request_timeout: NotRequired[timedelta]
+    """How long a queued control request waits for the current holder's answer before control passes to the requester automatically: 30 seconds. Settable at every layer.
+
+    `live_view.control.request_timeout`.
+    """
+
+
 class ConnectionLiveViewSettings(TypedDict):
     """The `live_view` settings of `FoxhoundSettings`."""
+
+    control: NotRequired[ConnectionLiveViewControlSettings]
 
     hiding: NotRequired[Literal["auto", "off", "always"]]
     """Whether a Session's pages hide, on the live page, the elements the Filter lists' cosmetic rules match: `auto` (the default) and `always` hide them through a style sheet the site cannot see on Chromium, in every frame and every new document; `off` leaves the live page as served. When the guard finds an action's target hidden, it lifts the rule for the Session and acts. Extracted content has the elements removed whatever this says.
@@ -2781,8 +2805,8 @@ class SessionPoolSourcesSavedIdentity(TypedDict):
 
 
 class SessionPoolSourcesStateFile(TypedDict):
-    """A file of cookies and storage, read on the program's machine and
-    sent over the connection.
+    """A file of cookies and storage, read on the program's machine or
+    uploaded over the connection.
     """
 
     domains: NotRequired[list[str] | None]
@@ -2798,8 +2822,15 @@ class SessionPoolSourcesStateFile(TypedDict):
 
     kind: Literal["state_file"]
 
-    path: str
-    """The file."""
+    path: NotRequired[str | None]
+    """The file's path on a single-user engine's machine. Mutually
+    exclusive with `upload`; refused on a Daemon with accounts.
+    """
+
+    upload: NotRequired[str | None]
+    """The state file's uploaded contents, required on a Daemon with
+    accounts instead of `path`. Mutually exclusive with `path`.
+    """
 
 
 class SessionPoolSourcesCookieHeader(TypedDict):
@@ -2986,8 +3017,8 @@ class SessionSourceSavedIdentity(TypedDict):
 
 
 class SessionSourceStateFile(TypedDict):
-    """A file of cookies and storage, read on the program's machine and
-    sent over the connection.
+    """A file of cookies and storage, read on the program's machine or
+    uploaded over the connection.
     """
 
     domains: NotRequired[list[str] | None]
@@ -3003,8 +3034,15 @@ class SessionSourceStateFile(TypedDict):
 
     kind: Literal["state_file"]
 
-    path: str
-    """The file."""
+    path: NotRequired[str | None]
+    """The file's path on a single-user engine's machine. Mutually
+    exclusive with `upload`; refused on a Daemon with accounts.
+    """
+
+    upload: NotRequired[str | None]
+    """The state file's uploaded contents, required on a Daemon with
+    accounts instead of `path`. Mutually exclusive with `path`.
+    """
 
 
 class SessionSourceCookieHeader(TypedDict):
@@ -5048,8 +5086,32 @@ class RunIdentifiedSettings(TypedDict):
     """
 
 
+class RunLiveViewControlSettings(TypedDict):
+    """The `live_view.control` settings of `CrawlSettings`."""
+
+    idle_release: NotRequired[timedelta]
+    """How long a person in control of a Session may go without sending input before losing control back to `waiting`, never to `automation`: 3 minutes. Settable at every layer.
+
+    `live_view.control.idle_release`.
+    """
+
+    idle_warning: NotRequired[timedelta]
+    """How long a person in control of a Session may go without sending input before the Live view sends an `idle_warning`: 2 minutes. Settable at every layer.
+
+    `live_view.control.idle_warning`.
+    """
+
+    request_timeout: NotRequired[timedelta]
+    """How long a queued control request waits for the current holder's answer before control passes to the requester automatically: 30 seconds. Settable at every layer.
+
+    `live_view.control.request_timeout`.
+    """
+
+
 class RunLiveViewSettings(TypedDict):
     """The `live_view` settings of `CrawlSettings`."""
+
+    control: NotRequired[RunLiveViewControlSettings]
 
     hiding: NotRequired[Literal["auto", "off", "always"]]
     """Whether a Session's pages hide, on the live page, the elements the Filter lists' cosmetic rules match: `auto` (the default) and `always` hide them through a style sheet the site cannot see on Chromium, in every frame and every new document; `off` leaves the live page as served. When the guard finds an action's target hidden, it lifts the rule for the Session and acts. Extracted content has the elements removed whatever this says.

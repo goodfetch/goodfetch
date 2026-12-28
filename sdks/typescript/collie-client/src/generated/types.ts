@@ -1813,7 +1813,21 @@ export type PauseOrigin =
        * The step.
        */
       step: EngineStep;
+    }
+  | {
+      by: "agent";
     };
+/**
+ * A person's answer to a waiting Human pause through `human_pause.answer`
+ * (ADRs 0048, 0056 and 0092).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "HumanPauseAnswerChoice".
+ */
+export type HumanPauseAnswerChoice =
+  "done" | "decline" | "this_run" | "always" | "approve" | "add_domain" | "approve_reimport";
 /**
  * What ended a Human pause that succeeded (ADR 0092).
  *
@@ -1865,9 +1879,15 @@ export type SessionSource =
       key?: string | null;
       kind: "state_file";
       /**
-       * The file.
+       * The file's path on a single-user engine's machine. Mutually
+       * exclusive with `upload`; refused on a Daemon with accounts.
        */
-      path: string;
+      path?: string | null;
+      /**
+       * The state file's uploaded contents, required on a Daemon with
+       * accounts instead of `path`. Mutually exclusive with `path`.
+       */
+      upload?: string | null;
     }
   | {
       /**
@@ -2123,6 +2143,40 @@ export type UrlMatcher =
  * via the `definition` "ListEnded".
  */
 export type ListEnded = "end_of_list" | "max_rows" | (string & {});
+/**
+ * A Live view grant's identifier (ADR 0031; issue 1014).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LiveViewGrantId".
+ */
+export type LiveViewGrantId = string;
+/**
+ * Why a Live view grant was refused (ADRs 0031, 0128 and 0149; issue 1014).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LiveViewGrantRefusalReason".
+ */
+export type LiveViewGrantRefusalReason = "origin" | "used" | "revoked" | "expired";
+/**
+ * What a Live view grant allows its holder to do (ADR 0031; issue 1014).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LiveViewGrantMode".
+ */
+export type LiveViewGrantMode = "view" | "control";
+/**
+ * A tier a Session is captured by.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LiveViewTier".
+ */
+export type LiveViewTier = "window" | "screencast";
 /**
  * A state the page's document reaches (Playwright's `LoadState`).
  *
@@ -9009,6 +9063,52 @@ export interface HumanPause {
   until?: string | null;
 }
 /**
+ * What `human_pause.answer` takes: the waiting pause's ID, the person's
+ * answer, and an optional note for `decline` (ADRs 0048, 0056 and 0092).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "HumanPauseAnswerParams".
+ */
+export interface HumanPauseAnswerParams {
+  /**
+   * The person's answer.
+   */
+  answer: HumanPauseAnswerChoice;
+  /**
+   * Optional note carried by `human_pause_declined` when declining.
+   */
+  note?: string | null;
+  /**
+   * The waiting Human pause's ID from `needs_you.list`.
+   */
+  pause: string;
+}
+/**
+ * What `human_pause.answer` answers.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "HumanPauseAnswered".
+ */
+export interface HumanPauseAnswered {
+  /**
+   * Whether the waiting pause accepted the answer.
+   */
+  accepted: boolean;
+  /**
+   * The pause ID that was answered.
+   */
+  pause: string;
+  /**
+   * When `always` persisted a consent domain to user configuration, that
+   * domain.
+   */
+  persistedDomain?: string | null;
+}
+/**
  * What `human_pause_declined` details.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -10141,6 +10241,67 @@ export interface ListenerEventsLostDetails {
    * How many of its events the listener lost.
    */
   lost: number;
+}
+/**
+ * A short-lived, single-use Live view grant returned by
+ * `session.grant_live_view` (ADRs 0031 and 0149; issue 1014).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LiveViewGrant".
+ */
+export interface LiveViewGrant {
+  /**
+   * When the grant expires and closes any open channel it authorized.
+   */
+  expiresAt: PointInTime;
+  /**
+   * The grant's identifier, passed to `session.revoke_live_view`.
+   */
+  id: LiveViewGrantId;
+  /**
+   * The Session this grant opens, passed as `session` to `<goodfetch-live-view>`.
+   */
+  sessionId: SessionId;
+  /**
+   * The single-use secret token sent in the channel's `open` message.
+   */
+  token: string;
+  /**
+   * The WebSocket address of the Live view channel (never carrying a token).
+   */
+  url: string;
+}
+/**
+ * What `live_view_grant_invalid` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LiveViewGrantInvalidDetails".
+ */
+export interface LiveViewGrantInvalidDetails {
+  /**
+   * Why the grant was refused (`origin`, `used`, `revoked` or `expired`).
+   */
+  reason: LiveViewGrantRefusalReason;
+}
+/**
+ * What `session.revoke_live_view` answers (ADR 0031; issue 1014).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LiveViewGrantRevoked".
+ */
+export interface LiveViewGrantRevoked {
+  /**
+   * The grant identifier.
+   */
+  id: LiveViewGrantId;
+  /**
+   * Whether an active grant was revoked; `false` when it had already ended.
+   */
+  revoked: boolean;
 }
 /**
  * What `live_view_viewer_limit` details.
@@ -12908,6 +13069,20 @@ export interface PatternUnsupportedDetails {
    * The pattern as the call passed it.
    */
   pattern: string;
+}
+/**
+ * What `permission_denied` details: the role, scope, or holder requirement
+ * that the caller did not meet (ADRs 0031, 0079 and 0149).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PermissionDeniedDetails".
+ */
+export interface PermissionDeniedDetails {
+  /**
+   * The role, Named token scope, or control-holder requirement that the
+   * call needs.
+   */
+  required: string;
 }
 /**
  * The diff of permissions between an installed Plugin manifest and a target
@@ -17633,6 +17808,35 @@ export interface SessionExportOpenFailedDetails {
   reference: string;
 }
 /**
+ * What `session.grant_live_view` takes (ADRs 0031 and 0149; issue 1014).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SessionGrantLiveViewParams".
+ */
+export interface SessionGrantLiveViewParams {
+  /**
+   * Whether the grant holder may only view (`view`) or also take control
+   * (`control`).
+   */
+  mode: LiveViewGrantMode;
+  /**
+   * The origins admitted on the channel WebSocket handshake's `Origin`
+   * header; an empty list admits only a viewer that sends no `Origin`.
+   */
+  origins?: string[];
+  /**
+   * The Session the grant is scoped to.
+   */
+  sessionId: SessionId;
+  /**
+   * How long the grant stays valid, in milliseconds; must be positive and
+   * at most `live_view.grant.max_ttl`.
+   */
+  ttl: Milliseconds;
+}
+/**
  * What `session.on_login` answers when its Session closes.
  *
  * @experimental
@@ -17830,6 +18034,24 @@ export interface SessionReservedDetails {
   sessionId: SessionId;
 }
 /**
+ * What `session.revoke_live_view` takes (ADR 0031; issue 1014).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SessionRevokeLiveViewParams".
+ */
+export interface SessionRevokeLiveViewParams {
+  /**
+   * The grant to revoke.
+   */
+  grantId: LiveViewGrantId;
+  /**
+   * The Session the grant was issued for.
+   */
+  sessionId: SessionId;
+}
+/**
  * What `session.route` takes: the Session, and the URLs whose requests its
  * handler answers, on every page of the Session.
  *
@@ -17847,6 +18069,29 @@ export interface SessionRouteParams {
    * The URLs it answers.
    */
   url: UrlMatcher;
+}
+/**
+ * What `session.focus_window` answers once the headful browser window is brought
+ * to the front (ADR 0031, `window` tier).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SessionWindowFocused".
+ */
+export interface SessionWindowFocused {
+  /**
+   * The tab brought to the front.
+   */
+  pageId: PageId;
+  /**
+   * The Session whose window was brought to the front.
+   */
+  sessionId: SessionId;
+  /**
+   * The Live view tier used (`window`).
+   */
+  tier: LiveViewTier;
 }
 /**
  * What `locator.set_checked` takes: the locator, the desired checked state,

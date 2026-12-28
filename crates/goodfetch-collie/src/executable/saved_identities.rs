@@ -371,7 +371,8 @@ fn build_import_source(
             Some(other) => return Err(format!("unknown `--format` `{other}`")),
         };
         return Ok(SessionSource::StateFile {
-            path: path.to_string_lossy().into_owned(),
+            path: Some(path.to_string_lossy().into_owned()),
+            upload: None,
             format: parsed_format,
             key,
             domains: (!domains.is_empty()).then_some(domains),

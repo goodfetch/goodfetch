@@ -9,7 +9,7 @@
 //! file, which both Products share, and refused with `not_in_product`
 //! anywhere else.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use goodfetch_protocol::catalog::{Product, Setting, ValueKind};
 use goodfetch_protocol::entries::others_part;
@@ -21,9 +21,10 @@ use goodfetch_protocol::secrets::placeholders::SECRETS_PLACEHOLDERS;
 use goodfetch_protocol::settings::http_credentials::HttpCredential;
 use goodfetch_protocol::settings::session_source::{SESSION_SOURCE_SHAPE, SessionSource};
 use goodfetch_protocol::settings::{
-    RunOrigin, SESSION_HTTP_CREDENTIALS, SESSION_SOURCE, SettingsLayer,
+    RunOrigin, SESSION_ALLOWED_SOURCES, SESSION_HTTP_CREDENTIALS, SESSION_SOURCE, SettingLimit,
+    SettingsLayer,
 };
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::error::SettingsError;
 use super::keys::{self, Key};
@@ -400,15 +401,17 @@ fn check_test_id_attribute(name: &str, layer: Option<SettingsLayer>) -> Result<(
     })
 }
 
-/// Checks that each of `source`'s `domains` is a registrable domain (ADR
-/// 0056), an address or a host the Public Suffix List gives none: the rule
-/// `session.source` meets in every layer, and a Session's own `source`
-/// meets where the Session opens, `source` set in `layer`.
+/// Checks that `source` satisfies ADR 0056's structural and domain rules:
+/// `state_file` sets either `path` or `upload`, browser and Profile directory
+/// sources list at least one domain, `*` is accepted only when written
+/// explicitly, and every other domain is a registrable domain, address, or
+/// host without a Public Suffix List registrable domain.
 ///
 /// # Errors
 ///
-/// [`SettingsError::NotRegistrable`] for the first domain that lies below
-/// its registrable domain, naming that registrable domain.
+/// [`SettingsError::Invalid`] when `source` violates the structural or
+/// wildcard rules, or [`SettingsError::NotRegistrable`] for the first domain
+/// that lies below its registrable domain, naming that registrable domain.
 pub fn check_session_source(
     source: &SessionSource,
     layer: Option<SettingsLayer>,
@@ -416,19 +419,31 @@ pub fn check_session_source(
     check_session_source_for_key(SESSION_SOURCE.name, source, layer)
 }
 
-/// Checks that each of `source`'s `domains` is a registrable domain (ADR
-/// 0056), naming `key` in any [`SettingsError::NotRegistrable`] refusal.
+/// Checks that `source` satisfies ADR 0056's structural and registrable-domain
+/// rules, naming `key` in any [`SettingsError::Invalid`] or
+/// [`SettingsError::NotRegistrable`] refusal.
 ///
 /// # Errors
 ///
-/// [`SettingsError::NotRegistrable`] for the first domain that lies below
-/// its registrable domain, naming that registrable domain.
+/// [`SettingsError::Invalid`] when `source` violates structural or wildcard
+/// rules, or [`SettingsError::NotRegistrable`] for the first domain that lies
+/// below its registrable domain, naming that registrable domain.
 pub fn check_session_source_for_key(
     key: &str,
     source: &SessionSource,
     layer: Option<SettingsLayer>,
 ) -> Result<(), SettingsError> {
+    source
+        .validate_shape()
+        .map_err(|reason| SettingsError::Invalid {
+            key: key.to_owned(),
+            layer,
+            reason,
+        })?;
     source.domains().iter().try_for_each(|domain| {
+        if domain == "*" {
+            return Ok(());
+        }
         let Some(host_key) = host_name::key(domain) else {
             return Ok(());
         };
@@ -442,6 +457,181 @@ pub fn check_session_source_for_key(
             _ => Ok(()),
         }
     })
+}
+
+/// The runtime environment under which an engine judges a [`SessionSource`]
+/// where a Run starts, a Session opens, or `identity.import` runs (ADR 0056).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionSourcePolicy {
+    /// Whether this engine is a Daemon with accounts (including an Exposed
+    /// Daemon with accounts and any member of a Daemon group).
+    pub daemon_with_accounts: bool,
+    /// Operator policy's `session.allowed_sources` allowlist, when set.
+    pub allowed_sources: Option<Vec<String>>,
+    /// Whether a Browser host (`browser.host`) serves the Run's Sessions.
+    pub browser_host_served: bool,
+    /// Whether `cdp_url` must name explicit `domains` (required for
+    /// `identity.import`, a Client acting for a model, or a Recipe run).
+    pub require_cdp_url_domains: bool,
+}
+
+/// Checks `source` (set in `layer`) against ADR 0056's rules for this engine's
+/// [`SessionSourcePolicy`]:
+///
+/// - Structural and domain rules ([`check_session_source`]), plus `cdp_url`'s
+///   `domains` requirement for imports, model Clients, and Recipe runs.
+/// - Operator policy's `session.allowed_sources`, when set, locks which kinds
+///   may be used on any engine.
+/// - On a Daemon with accounts, `state_file` is accepted only as an uploaded
+///   body (`upload`), never a server `path`.
+/// - On a Daemon with accounts, the kinds read on the Daemon's own machine
+///   (`profile_directory`, `installed_browser`, `running_browser`, `cdp_url`)
+///   are refused unless Operator policy allows them in
+///   `session.allowed_sources` or a Browser host serves the Run.
+///
+/// # Errors
+///
+/// [`SettingsError::Invalid`], [`SettingsError::NotRegistrable`],
+/// [`SettingsError::NotApplicable`], or [`SettingsError::Locked`], each naming
+/// its fix.
+pub fn check_session_source_policy(
+    source: &SessionSource,
+    layer: SettingsLayer,
+    policy: &SessionSourcePolicy,
+) -> Result<(), SettingsError> {
+    check_session_source(source, Some(layer))?;
+    let kind = source.kind();
+    if matches!(source, SessionSource::CdpUrl { domains: None, .. })
+        && policy.require_cdp_url_domains
+    {
+        return Err(SettingsError::Invalid {
+            key: SESSION_SOURCE.name.to_owned(),
+            layer: Some(layer),
+            reason: "`cdp_url` requires `domains` for an import, a model Client, or a Recipe run: list registrable domains or write `[\"*\"]` explicitly".to_owned(),
+        });
+    }
+    if let Some(allowed) = &policy.allowed_sources
+        && !allowed.iter().any(|entry| entry == kind)
+    {
+        return Err(SettingsError::Locked {
+            key: SESSION_SOURCE.name.to_owned(),
+            layer,
+            limit: SettingLimit {
+                key: SESSION_ALLOWED_SOURCES.name.to_owned(),
+                layer: SettingsLayer::OperatorPolicy,
+                value: json!(allowed),
+                origin: None,
+            },
+            fix: format!(
+                "use one of the allowed `session.source` kinds ({}), or ask an operator to add `{kind}` to `session.allowed_sources` in Operator policy",
+                if allowed.is_empty() {
+                    "none".to_owned()
+                } else {
+                    allowed.join(", ")
+                }
+            ),
+        });
+    }
+    if policy.daemon_with_accounts {
+        if matches!(source, SessionSource::StateFile { path: Some(_), .. }) {
+            return Err(SettingsError::NotApplicable {
+                key: SESSION_SOURCE.name.to_owned(),
+                layer,
+                fix: "on a Daemon with accounts, upload the state file's contents in `session.source.upload` instead of passing a server `path`".to_owned(),
+            });
+        }
+        let allowed_by_policy = policy
+            .allowed_sources
+            .as_ref()
+            .is_some_and(|allowed| allowed.iter().any(|entry| entry == kind));
+        if source.reads_on_daemon_machine() && !allowed_by_policy && !policy.browser_host_served {
+            return Err(SettingsError::Locked {
+                key: SESSION_SOURCE.name.to_owned(),
+                layer,
+                limit: SettingLimit {
+                    key: SESSION_ALLOWED_SOURCES.name.to_owned(),
+                    layer: SettingsLayer::OperatorPolicy,
+                    value: json!(["saved_identity", "state_file", "cookie_header"]),
+                    origin: None,
+                },
+                fix: format!(
+                    "`{kind}` reads from the Daemon's own machine, which is off by default on a Daemon with accounts: serve the Run through a Browser host (`browser.host`), use `saved_identity` or an uploaded `state_file`, or ask an operator to allow `{kind}` in `session.allowed_sources` in Operator policy"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// What changed when a person's configuration edit widened a `session.source`'s
+/// allowed `domains` (ADR 0056).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WidenedSourceDomains {
+    /// The `session.source` kind after the edit.
+    pub source_kind: &'static str,
+    /// The normalized domains allowed before the edit (sorted).
+    pub before: Vec<String>,
+    /// The normalized domains allowed after the edit (sorted).
+    pub after: Vec<String>,
+    /// The newly added domains (or `"*"`), sorted.
+    pub added: Vec<String>,
+}
+
+/// Returns [`Some`] when editing `session.source` from `before` to `after`
+/// widens its allowed `domains` (adds a domain not previously allowed, adds
+/// `"*"`, or removes an explicit `domains` filter on `cdp_url`/`state_file`).
+#[must_use]
+pub fn widened_source_domains(
+    before: Option<&SessionSource>,
+    after: Option<&SessionSource>,
+) -> Option<WidenedSourceDomains> {
+    let after = after?;
+    let after_domains = effective_domains(after)?;
+    let before_domains = before.and_then(effective_domains).unwrap_or_default();
+    if before_domains.contains("*") {
+        return None;
+    }
+    let added: Vec<String> = after_domains.difference(&before_domains).cloned().collect();
+    if added.is_empty() {
+        return None;
+    }
+    Some(WidenedSourceDomains {
+        source_kind: after.kind(),
+        before: before_domains.into_iter().collect(),
+        after: after_domains.into_iter().collect(),
+        added,
+    })
+}
+
+fn effective_domains(source: &SessionSource) -> Option<BTreeSet<String>> {
+    match source {
+        SessionSource::ProfileDirectory { domains, .. }
+        | SessionSource::InstalledBrowser { domains, .. }
+        | SessionSource::RunningBrowser { domains, .. } => Some(normalize_domain_set(domains)),
+        SessionSource::CdpUrl { domains, .. } | SessionSource::StateFile { domains, .. } => {
+            match domains {
+                Some(list) => Some(normalize_domain_set(list)),
+                None => Some(BTreeSet::from(["*".to_owned()])),
+            }
+        }
+        SessionSource::CookieHeader { domain, .. } => {
+            Some(normalize_domain_set(std::slice::from_ref(domain)))
+        }
+        SessionSource::SavedIdentity { .. } => None,
+    }
+}
+
+fn normalize_domain_set(domains: &[String]) -> BTreeSet<String> {
+    domains
+        .iter()
+        .filter_map(|domain| {
+            if domain == "*" {
+                return Some("*".to_owned());
+            }
+            let key = host_name::key(domain)?;
+            Some(host_name::registrable(&key).unwrap_or(&key).to_owned())
+        })
+        .collect()
 }
 
 /// Checks that each entry of `session.http_credentials` lists only registrable

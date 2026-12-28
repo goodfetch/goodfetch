@@ -161,6 +161,7 @@ impl Primitives for NoopPrimitives {
         Ok(Probe {
             class: GuaranteeClass::Keyed,
             delivered: BTreeMap::new(),
+            superseded_by: None,
         })
     }
 

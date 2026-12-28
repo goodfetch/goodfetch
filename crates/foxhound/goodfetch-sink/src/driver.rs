@@ -52,6 +52,21 @@ const INITIAL_CONCURRENCY: usize = 4;
 /// Default upper adaptive concurrency limit.
 const MAX_CONCURRENCY: usize = 16;
 
+/// Outcome of [`Driver::probe`]: either the destination proved a Guarantee
+/// class and is ready for delivery, or a newer copy of the Run already holds
+/// the destination fence (ADR 0026).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeOutcome {
+    /// The destination is ready and proved this Guarantee class.
+    Ready(GuaranteeClass),
+    /// A later copy of the Run holds the destination fence at `run_epoch`;
+    /// this copy is a zombie and stops without recording a failure.
+    Superseded {
+        /// The later copy's run epoch.
+        run_epoch: u64,
+    },
+}
+
 /// Where a Sink's delivery stands after [`Driver::deliver`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -487,20 +502,26 @@ impl<S: Primitives> Driver<S> {
             .collect()
     }
 
-    /// Probes the Sink now, as the first delivery would, and answers the
-    /// guarantee class its destination proves; the next delivery takes up
-    /// after what the probe found the destination holds (ADR 0026).
+    /// Probes the Sink now, as the first delivery would, and answers either
+    /// [`ProbeOutcome::Ready`] with the guarantee class its destination proves
+    /// (the next delivery taking up after what the probe found) or
+    /// [`ProbeOutcome::Superseded`] when a newer copy already holds the fence
+    /// (ADR 0026).
     ///
     /// # Errors
     ///
     /// The probe's failure, as the Sink's translation point maps it; the
     /// next delivery probes again.
-    pub fn probe(&mut self) -> Result<GuaranteeClass, Failure> {
+    pub fn probe(&mut self) -> Result<ProbeOutcome, Failure> {
         match self.sink.probe(&self.run) {
             Ok(probe) => {
+                if let Some(run_epoch) = probe.superseded_by {
+                    self.delivered = None;
+                    return Ok(ProbeOutcome::Superseded { run_epoch });
+                }
                 self.class = Some(probe.class);
                 self.delivered = Some(probe.delivered);
-                Ok(probe.class)
+                Ok(ProbeOutcome::Ready(probe.class))
             }
             Err(error) => {
                 self.delivered = None;
@@ -543,6 +564,9 @@ impl<S: Primitives> Driver<S> {
             Some(delivered) => Ok(delivered),
             None => match self.sink.probe(&self.run) {
                 Ok(probe) => {
+                    if let Some(run_epoch) = probe.superseded_by {
+                        return Err(Status::Superseded { run_epoch });
+                    }
                     self.class = Some(probe.class);
                     Ok(probe.delivered)
                 }
@@ -635,51 +659,13 @@ impl<S: Primitives> Driver<S> {
         &mut self,
         run_file: &Connection,
         finished: bool,
-        mut should_continue: impl FnMut() -> bool,
+        should_continue: impl FnMut() -> bool,
     ) -> rusqlite::Result<Option<Status>> {
-        if !should_continue() {
-            return Ok(None);
-        }
-        let mut delivered = match self.begin_delivery_pass() {
-            Ok(delivered) => delivered,
-            Err(early) => return Ok(Some(early)),
+        let mut access = BorrowedRunFile {
+            connection: run_file,
+            should_continue,
         };
-        let rejected_before = self.dead_letters.len();
-        for index in 0..self.datasets.len() {
-            if !should_continue() {
-                return Ok(None);
-            }
-            let dataset = self.datasets[index].clone();
-            let fields = match self.keying.as_mut() {
-                Some(keying) => Some(keying.fields(run_file, &dataset)?),
-                None => None,
-            };
-            let declared_schema = self.declared_schema(run_file, &dataset)?;
-            let delivered_before = self.delivered_count;
-            match self.deliver_dataset(
-                run_file,
-                &dataset,
-                fields.as_deref(),
-                declared_schema.as_ref(),
-                &mut delivered,
-                &mut should_continue,
-            )? {
-                DatasetStep::Done => {}
-                DatasetStep::Stopped => return Ok(None),
-                DatasetStep::Early(early) => {
-                    self.restore_quota_progress(&early, delivered_before, delivered);
-                    return Ok(Some(early));
-                }
-            }
-        }
-        if !should_continue() {
-            return Ok(None);
-        }
-        Ok(Some(self.finish_delivery_pass(
-            finished,
-            delivered,
-            rejected_before,
-        )))
+        self.deliver_pass_with(finished, &mut access)
     }
 
     /// Like [`Self::deliver_pass_while`], but opens the run file through
@@ -690,12 +676,23 @@ impl<S: Primitives> Driver<S> {
     pub(crate) fn deliver_pass_fenced(
         &mut self,
         finished: bool,
-        mut open_fenced: impl FnMut() -> rusqlite::Result<Option<Connection>>,
+        open_fenced: impl FnMut() -> rusqlite::Result<Option<Connection>>,
     ) -> rusqlite::Result<Option<Status>> {
-        let Some(initial) = open_fenced()? else {
+        let mut access = FencedRunFile { open_fenced };
+        self.deliver_pass_with(finished, &mut access)
+    }
+
+    /// Unified delivery-pass routine parameterized over [`RunFileAccess`] so
+    /// live passes borrow a held read-only connection while fenced backlog
+    /// passes open and drop a checked connection around every SQLite read.
+    fn deliver_pass_with(
+        &mut self,
+        finished: bool,
+        access: &mut impl RunFileAccess,
+    ) -> rusqlite::Result<Option<Status>> {
+        if !access.is_live()? {
             return Ok(None);
-        };
-        drop(initial);
+        }
         let mut delivered = match self.begin_delivery_pass() {
             Ok(delivered) => delivered,
             Err(early) => return Ok(Some(early)),
@@ -704,24 +701,24 @@ impl<S: Primitives> Driver<S> {
         let run = self.run.clone();
         for index in 0..self.datasets.len() {
             let dataset = self.datasets[index].clone();
-            let (fields, declared_schema) = {
-                let Some(run_file) = open_fenced()? else {
-                    return Ok(None);
-                };
+            let Some((fields, declared_schema)) = access.with_connection(|run_file| {
                 let fields = match self.keying.as_mut() {
-                    Some(keying) => Some(keying.fields(&run_file, &dataset)?),
+                    Some(keying) => Some(keying.fields(run_file, &dataset)?),
                     None => None,
                 };
-                let declared_schema = self.declared_schema(&run_file, &dataset)?;
-                (fields, declared_schema)
+                let declared_schema = self.declared_schema(run_file, &dataset)?;
+                Ok((fields, declared_schema))
+            })?
+            else {
+                return Ok(None);
             };
             let delivered_before = self.delivered_count;
             loop {
-                let next = {
-                    let Some(run_file) = open_fenced()? else {
-                        return Ok(None);
-                    };
-                    self.next_chunk(&run_file, &dataset, fields.as_deref(), &mut delivered)?
+                let Some(next) = access.with_connection(|run_file| {
+                    self.next_chunk(run_file, &dataset, fields.as_deref(), &mut delivered)
+                })?
+                else {
+                    return Ok(None);
                 };
                 let Some((batch, last)) = next else {
                     break;
@@ -731,7 +728,7 @@ impl<S: Primitives> Driver<S> {
                     &dataset,
                     declared_schema.as_ref(),
                     batch,
-                    &mut || Ok(open_fenced()?.is_some()),
+                    &mut || access.is_live(),
                 )? {
                     DatasetStep::Done => {}
                     DatasetStep::Stopped => return Ok(None),
@@ -743,10 +740,9 @@ impl<S: Primitives> Driver<S> {
                 delivered.insert(dataset.clone(), last);
             }
         }
-        let Some(final_check) = open_fenced()? else {
+        if !access.is_live()? {
             return Ok(None);
-        };
-        drop(final_check);
+        }
         Ok(Some(self.finish_delivery_pass(
             finished,
             delivered,
@@ -967,36 +963,6 @@ impl<S: Primitives> Driver<S> {
                     next_at,
                 })
             }
-        }
-    }
-
-    /// Delivers every committed page of `dataset` past `delivered`,
-    /// returning early on fence stop, supersession, rate limit or a non-record
-    /// failure.
-    fn deliver_dataset(
-        &mut self,
-        run_file: &Connection,
-        dataset: &str,
-        fields: Option<&[String]>,
-        declared_schema: Option<&Value>,
-        delivered: &mut BTreeMap<String, u64>,
-        should_continue: &mut impl FnMut() -> bool,
-    ) -> rusqlite::Result<DatasetStep> {
-        let run = self.run.clone();
-        loop {
-            if !should_continue() {
-                return Ok(DatasetStep::Stopped);
-            }
-            let Some((batch, last)) = self.next_chunk(run_file, dataset, fields, delivered)? else {
-                return Ok(DatasetStep::Done);
-            };
-            match self.write_or_split(&run, dataset, declared_schema, batch, &mut || {
-                Ok(should_continue())
-            })? {
-                DatasetStep::Done => {}
-                other => return Ok(other),
-            }
-            delivered.insert(dataset.to_owned(), last);
         }
     }
 
@@ -1269,7 +1235,64 @@ impl<S: Primitives> Driver<S> {
     }
 }
 
-/// Result of delivering one Dataset inside [`Driver::deliver_pass_while`].
+/// How a delivery pass checks its liveness fence and reads `run.sqlite`
+/// without holding a SQLite file handle across outbound I/O on fenced backlog
+/// passes.
+trait RunFileAccess {
+    /// Checks whether the pass may continue, dropping any transient connection
+    /// before returning.
+    fn is_live(&mut self) -> rusqlite::Result<bool>;
+
+    /// Executes one SQLite read against `run.sqlite` if still live, returning
+    /// `Ok(None)` when stopped or fenced out.
+    fn with_connection<T>(
+        &mut self,
+        read: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<Option<T>>;
+}
+
+struct BorrowedRunFile<'a, F> {
+    connection: &'a Connection,
+    should_continue: F,
+}
+
+impl<F: FnMut() -> bool> RunFileAccess for BorrowedRunFile<'_, F> {
+    fn is_live(&mut self) -> rusqlite::Result<bool> {
+        Ok((self.should_continue)())
+    }
+
+    fn with_connection<T>(
+        &mut self,
+        read: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<Option<T>> {
+        if !(self.should_continue)() {
+            return Ok(None);
+        }
+        read(self.connection).map(Some)
+    }
+}
+
+struct FencedRunFile<F> {
+    open_fenced: F,
+}
+
+impl<F: FnMut() -> rusqlite::Result<Option<Connection>>> RunFileAccess for FencedRunFile<F> {
+    fn is_live(&mut self) -> rusqlite::Result<bool> {
+        Ok((self.open_fenced)()?.is_some())
+    }
+
+    fn with_connection<T>(
+        &mut self,
+        read: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<Option<T>> {
+        let Some(connection) = (self.open_fenced)()? else {
+            return Ok(None);
+        };
+        read(&connection).map(Some)
+    }
+}
+
+/// Result of delivering one batch inside [`Driver::deliver_pass_with`].
 enum DatasetStep {
     Done,
     Stopped,

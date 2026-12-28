@@ -141,6 +141,9 @@ pub struct Probe {
     /// holds from this copy of the Run; a Dataset it holds none of is
     /// missing.
     pub delivered: BTreeMap<String, u64>,
+    /// Set when the destination already holds a higher run epoch for this Run
+    /// and refused this copy as a zombie (ADR 0003).
+    pub superseded_by: Option<u64>,
 }
 
 /// What a write did.

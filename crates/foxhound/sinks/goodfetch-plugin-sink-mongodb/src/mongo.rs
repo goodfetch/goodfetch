@@ -136,6 +136,7 @@ impl MongoBackend {
         Ok(SinkPluginProbeResult {
             guarantee_class: conn.guarantee_class,
             delivered,
+            superseded_run_epoch: None,
         })
     }
 

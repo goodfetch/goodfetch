@@ -20,6 +20,7 @@ use goodfetch_protocol::run::{Presence, RunId, RunKind, RunListParams};
 use goodfetch_protocol::settings::{ProjectSettings, SettingsLayer};
 
 use crate::contract::RunCopy;
+use crate::driver::ProbeOutcome;
 use crate::report;
 use crate::throughput::DEFAULT_WRITE_TIMEOUT;
 
@@ -113,7 +114,10 @@ async fn probe_configured(
     };
     let outcome = match destination.open(&secrets, owner, clock, run).await {
         Ok(mut driver) => match owner.blocking(move || driver.probe()).await {
-            Ok(class) => Ok(SinkProbeOutcome::Proved { class }),
+            Ok(ProbeOutcome::Ready(class)) => Ok(SinkProbeOutcome::Proved { class }),
+            Ok(ProbeOutcome::Superseded { run_epoch }) => Ok(SinkProbeOutcome::Failed {
+                cause: format!("a later copy of the Run (epoch {run_epoch}) holds this Sink"),
+            }),
             Err(failure) => Ok(SinkProbeOutcome::Failed {
                 cause: probe_failed(&failure),
             }),

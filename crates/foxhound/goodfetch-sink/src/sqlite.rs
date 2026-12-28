@@ -637,6 +637,7 @@ impl Primitives for SqliteSink {
         Ok(Probe {
             class: GuaranteeClass::Fenced,
             delivered,
+            superseded_by: None,
         })
     }
 

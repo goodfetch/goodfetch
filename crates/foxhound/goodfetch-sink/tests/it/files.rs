@@ -37,8 +37,9 @@ use goodfetch_engine::clock::Clock;
 use goodfetch_protocol::foxhound::export::{ExportCompression, ExportFormat};
 use goodfetch_protocol::foxhound::report::SinkStatus;
 use goodfetch_sink::{
-    Driver, Failure, FailureKind, FileDestination, FileProbe, FilesConfig, FilesSink,
-    GuaranteeClass, PutOutcome, RunCopy, SinkNotificationEvent, Status,
+    DeliveryId, Driver, Failure, FailureKind, FileDestination, FileProbe, FilesConfig, FilesSink,
+    GuaranteeClass, ProbeOutcome, PutOutcome, RunCopy, SinkNotificationEvent, Status,
+    dead_letters::DeadLetter,
 };
 #[cfg(target_os = "linux")]
 use goodfetch_sink::{ObjectStoreBackend, ObjectStoreDestination};
@@ -1160,4 +1161,91 @@ async fn files_mode_avro_part_preserves_exact_mixed_integers() {
             .any(|w| w == b"9007199254740993"),
         "exact lossy integer text must be preserved in Avro data block"
     );
+}
+
+#[derive(Clone, Default)]
+struct SupersededFiles {
+    superseded_by: u64,
+    puts: Arc<Mutex<usize>>,
+}
+
+impl FileDestination for SupersededFiles {
+    type Error = String;
+
+    fn probe(&mut self, _run: &RunCopy) -> Result<FileProbe, Self::Error> {
+        Ok(FileProbe {
+            class: GuaranteeClass::Fenced,
+            delivered: BTreeMap::new(),
+            next_parts: BTreeMap::new(),
+            superseded_by: Some(self.superseded_by),
+        })
+    }
+
+    fn put_part_chunks(
+        &mut self,
+        _key: &str,
+        _chunks: Vec<bytes::Bytes>,
+        _run: &RunCopy,
+    ) -> Result<PutOutcome, Self::Error> {
+        *self.puts.lock().unwrap() += 1;
+        Ok(PutOutcome::Written)
+    }
+
+    fn map_failure(&self, error: Self::Error) -> Failure {
+        Failure::new(FailureKind::Transient, error)
+    }
+}
+
+/// Probe-time supersession on [`FilesSink`] stops [`Driver`] cleanly across
+/// `probe`, `deliver`, `retry_dead_letters`, and `backfill` without writing
+/// any part or emitting any failure Notification (ADR 0026; #5162).
+#[test]
+fn files_sink_probe_supersession_stops_driver_cleanly() {
+    let clock = Clock::system();
+    let dest = SupersededFiles {
+        superseded_by: 3,
+        puts: Arc::default(),
+    };
+    let sink = FilesSink::new(
+        SINK,
+        "superseded",
+        FilesConfig::default(),
+        clock,
+        dest.clone(),
+    );
+    let mut driver = Driver::new(SINK, sink, copy(1), vec!["items".to_owned()]).with_clock(clock);
+    let records = run_file(&[("items", items("k-", 3))]);
+
+    assert_eq!(
+        driver.probe().unwrap(),
+        ProbeOutcome::Superseded { run_epoch: 3 }
+    );
+    assert_eq!(
+        driver.deliver(&records).unwrap(),
+        Status::Superseded { run_epoch: 3 }
+    );
+    let dl = DeadLetter {
+        sink: SINK.to_owned(),
+        delivery_id: DeliveryId::new("run-1", SINK, "items", 1),
+        run: copy(1),
+        dataset: "items".to_owned(),
+        number: 1,
+        committed_at: "2026-12-28T00:00:00Z".to_owned(),
+        value: json!({ "id": "k-1" }),
+        reason: "prior rejection".to_owned(),
+        attempts: 1,
+    };
+    let retry = driver.retry_dead_letters(&records, &[dl]).unwrap();
+    assert_eq!(retry.delivered, []);
+    assert_eq!(retry.still_rejected, []);
+    assert_eq!(retry.status, Status::Superseded { run_epoch: 3 });
+    assert_eq!(
+        driver.backfill(&records).unwrap(),
+        Status::Superseded { run_epoch: 3 }
+    );
+
+    let side_effects = driver.drain_side_effects();
+    assert_eq!(side_effects.notifications, []);
+    assert_eq!(side_effects.dead_letters, []);
+    assert_eq!(*dest.puts.lock().unwrap(), 0);
 }

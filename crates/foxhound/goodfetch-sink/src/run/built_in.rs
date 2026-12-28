@@ -177,12 +177,7 @@ impl Primitives for BuiltInSink {
     }
 
     fn unacknowledged_from(&self, dataset: &str) -> Option<u64> {
-        match self {
-            Self::ObjectStore(sink) => sink.unacknowledged_from(dataset),
-            Self::Sftp(sink) => sink.unacknowledged_from(dataset),
-            Self::Ftp(sink) => sink.unacknowledged_from(dataset),
-            _ => None,
-        }
+        delegate_built_in!(plain self, |sink| sink.unacknowledged_from(dataset))
     }
 
     fn published_records(&self) -> Option<u64> {
@@ -206,21 +201,11 @@ impl Primitives for BuiltInSink {
     }
 
     fn flush_expired(&mut self, run: &RunCopy) -> Result<Written, BuiltInError> {
-        match self {
-            Self::ObjectStore(sink) => sink.flush_expired(run).map_err(BuiltInError::ObjectStore),
-            Self::Sftp(sink) => sink.flush_expired(run).map_err(BuiltInError::Sftp),
-            Self::Ftp(sink) => sink.flush_expired(run).map_err(BuiltInError::Ftp),
-            _ => Ok(Written::Delivered),
-        }
+        delegate_built_in!(map_err self, |sink| sink.flush_expired(run))
     }
 
     fn next_flush_after(&self) -> Option<Duration> {
-        match self {
-            Self::ObjectStore(sink) => sink.next_flush_after(),
-            Self::Sftp(sink) => sink.next_flush_after(),
-            Self::Ftp(sink) => sink.next_flush_after(),
-            _ => None,
-        }
+        delegate_built_in!(plain self, |sink| sink.next_flush_after())
     }
 
     fn dedup_window(&self) -> Option<Duration> {

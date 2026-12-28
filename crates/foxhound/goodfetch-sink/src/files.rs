@@ -576,6 +576,7 @@ impl<D: FileDestination> Primitives for FilesSink<D> {
         Ok(Probe {
             class: probed.class,
             delivered: probed.delivered,
+            superseded_by: probed.superseded_by,
         })
     }
 

@@ -33,6 +33,12 @@ struct ProbeResultShape {
         reason = "deserialized to enforce that `delivered` is a map of dataset -> u64"
     )]
     delivered: BTreeMap<String, u64>,
+    #[serde(default)]
+    #[expect(
+        dead_code,
+        reason = "deserialized to enforce that `superseded_run_epoch` is an optional u64"
+    )]
+    superseded_run_epoch: Option<u64>,
 }
 
 /// Local wire shape matching `SinkPluginDeliverResult`.
@@ -108,7 +114,7 @@ pub(super) fn probe_checks(answer: &Value) -> Vec<CaseCheck> {
         .and_then(|value| ProbeResultShape::deserialize(value).ok());
     vec![
         CaseCheck {
-            name: "the probe answer is `{ guarantee_class, delivered? }` and no other field"
+            name: "the probe answer is `{ guarantee_class, delivered?, superseded_run_epoch? }` and no other field"
                 .to_owned(),
             passed: result.is_some(),
         },
@@ -153,4 +159,30 @@ pub(super) fn finish_checks(answer: &Value) -> Vec<CaseCheck> {
             .as_ref()
             .is_some_and(|r| r.delivered && r.superseded_run_epoch.is_none()),
     }]
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::probe_checks;
+
+    #[test]
+    fn probe_checks_accept_optional_superseded_run_epoch_and_refuse_unknown_fields() {
+        let superseded = json!({
+            "result": {
+                "guarantee_class": "fenced",
+                "superseded_run_epoch": 2
+            }
+        });
+        assert!(probe_checks(&superseded).iter().all(|check| check.passed));
+
+        let unknown = json!({
+            "result": {
+                "guarantee_class": "fenced",
+                "unexpected": true
+            }
+        });
+        assert!(!probe_checks(&unknown)[0].passed);
+    }
 }

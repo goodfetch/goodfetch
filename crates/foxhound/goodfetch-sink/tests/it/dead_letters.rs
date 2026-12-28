@@ -60,6 +60,7 @@ impl Primitives for RejectingDestination {
         Ok(Probe {
             class: GuaranteeClass::Fenced,
             delivered: self.delivered.clone(),
+            superseded_by: None,
         })
     }
 

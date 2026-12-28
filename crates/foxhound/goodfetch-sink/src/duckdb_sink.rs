@@ -336,6 +336,7 @@ impl Primitives for DuckDbSink {
                 Ok(Probe {
                     class: GuaranteeClass::Fenced,
                     delivered,
+                    superseded_by: None,
                 })
             }
             Err(err) => {

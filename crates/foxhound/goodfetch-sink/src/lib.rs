@@ -44,7 +44,9 @@ pub use contract::{
     Batch, Delivered, DeliveryId, Failure, FailureKind, GuaranteeClass, Primitives, Probe, RunCopy,
     Written,
 };
-pub use driver::{DeliverySideEffects, Driver, RedeliverOutcome, RetryOutcome, Status};
+pub use driver::{
+    DeliverySideEffects, Driver, ProbeOutcome, RedeliverOutcome, RetryOutcome, Status,
+};
 pub use duckdb_sink::{DEFAULT_DUCKDB_TARGET, DuckDbError, DuckDbSink, map_duckdb_error};
 pub use files::{
     CONTINUOUS_DEFAULT_ROTATE_AFTER, CONTINUOUS_DEFAULT_ROTATE_SIZE, DEFAULT_MAX_AGE,

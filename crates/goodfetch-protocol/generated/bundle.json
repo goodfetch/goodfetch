@@ -43122,6 +43122,16 @@
           "$ref": "#/$defs/GuaranteeClass",
           "arrived_in": "0.1",
           "description": "The Guarantee class the destination holds."
+        },
+        "superseded_run_epoch": {
+          "arrived_in": "0.1",
+          "description": "Set when the destination holds a higher run epoch and refused this copy\nas a zombie (ADR 0003).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [

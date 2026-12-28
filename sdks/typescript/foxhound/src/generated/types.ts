@@ -8043,6 +8043,11 @@ export interface SinkPluginProbeResult {
    * The Guarantee class the destination holds.
    */
   guaranteeClass: GuaranteeClass;
+  /**
+   * Set when the destination holds a higher run epoch and refused this copy
+   * as a zombie (ADR 0003).
+   */
+  supersededRunEpoch?: number | null;
 }
 /**
  * What `sink.probe` answers.

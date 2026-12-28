@@ -33,9 +33,9 @@ use goodfetch_protocol::foxhound::sink::{
 use goodfetch_protocol::plugin::PluginManifest;
 use goodfetch_protocol::run::PluginConfinement;
 use goodfetch_sink::{
-    Driver, ENGINE_VERSION, ENV_DESTINATION, ENV_TARGET, FailureKind, PluginSink, Sha256Digest,
-    SinkProcessCache, SinkProcessError, SinkProcessLaunch, SinkProcessSink, Status, dead_letters,
-    first_party_sink_process, map_sink_process_failure,
+    DeliveryId, Driver, ENGINE_VERSION, ENV_DESTINATION, ENV_TARGET, FailureKind, PluginSink,
+    ProbeOutcome, Sha256Digest, SinkProcessCache, SinkProcessError, SinkProcessLaunch,
+    SinkProcessSink, Status, dead_letters, first_party_sink_process, map_sink_process_failure,
 };
 use goodfetch_test_support::StrictStdout;
 use rstest::rstest;
@@ -121,15 +121,28 @@ fn handle_plugin_request(msg: &Value, state: &Mutex<PluginDestinationState>) -> 
         Some("sink.probe") => {
             let params: SinkPluginProbeParams =
                 serde_json::from_value(msg["params"].clone()).unwrap();
-            let delivered = state.lock().unwrap().watermarks(params.run_epoch);
-            json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "guarantee_class": "fenced",
-                    "delivered": delivered,
-                }
-            })
+            let store = state.lock().unwrap();
+            if params.run_epoch < store.highest_epoch {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "guarantee_class": "fenced",
+                        "delivered": {},
+                        "superseded_run_epoch": store.highest_epoch,
+                    }
+                })
+            } else {
+                let delivered = store.watermarks(params.run_epoch);
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "guarantee_class": "fenced",
+                        "delivered": delivered,
+                    }
+                })
+            }
         }
         Some("sink.deliver") => handle_plugin_deliver(&id, &msg["params"], state),
         Some("sink.finish") => handle_plugin_finish(&id, &msg["params"], state),
@@ -902,4 +915,61 @@ fn sink_process_restarts_after_crash_and_refuses_tampered_restart() {
             "work_dir must be removed on final SinkProcessSink shutdown"
         );
     });
+}
+
+/// Probe-time supersession returned by a Sink Plugin (`superseded_run_epoch`)
+/// stops [`Driver`] cleanly across `probe`, `deliver`, `retry_dead_letters`,
+/// and `backfill` with zero writes and zero failure Notifications (ADR 0026;
+/// #5162).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_sink_probe_supersession_stops_driver_cleanly() {
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+    let clock = Clock::system();
+    let state = Arc::new(Mutex::new(PluginDestinationState {
+        highest_epoch: 2,
+        ..PluginDestinationState::default()
+    }));
+    let sink = start_plugin_sink(&owner, clock, Arc::clone(&state), WriteMode::Append);
+    let records = run_file(&[("items", items("k-", 3))]);
+
+    let (probe_out, deliver_out, retry_out, backfill_out, side_effects) = owner
+        .blocking(move || {
+            let mut d = driver(sink, 1, &["items"]);
+            let probe_out = d.probe().unwrap();
+            let deliver_out = d.deliver(&records).unwrap();
+            let dl = dead_letters::DeadLetter {
+                sink: SINK.to_owned(),
+                delivery_id: DeliveryId::new("run-1", SINK, "items", 1),
+                run: copy(1),
+                dataset: "items".to_owned(),
+                number: 1,
+                committed_at: "2026-12-28T00:00:00Z".to_owned(),
+                value: json!({ "item": "k-1" }),
+                reason: "prior rejection".to_owned(),
+                attempts: 1,
+            };
+            let retry_out = d.retry_dead_letters(&records, &[dl]).unwrap();
+            let backfill_out = d.backfill(&records).unwrap();
+            let side_effects = d.drain_side_effects();
+            (
+                probe_out,
+                deliver_out,
+                retry_out,
+                backfill_out,
+                side_effects,
+            )
+        })
+        .await;
+
+    assert_eq!(probe_out, ProbeOutcome::Superseded { run_epoch: 2 });
+    assert_eq!(deliver_out, Status::Superseded { run_epoch: 2 });
+    assert_eq!(retry_out.delivered, []);
+    assert_eq!(retry_out.still_rejected, []);
+    assert_eq!(retry_out.status, Status::Superseded { run_epoch: 2 });
+    assert_eq!(backfill_out, Status::Superseded { run_epoch: 2 });
+    assert_eq!(side_effects.notifications, []);
+    assert_eq!(side_effects.dead_letters, []);
+    assert!(state.lock().unwrap().rows.is_empty());
+
+    owner.stop().await;
 }

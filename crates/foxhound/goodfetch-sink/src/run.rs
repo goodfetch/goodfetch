@@ -49,7 +49,7 @@ use tokio::sync::{OnceCell, watch};
 
 use crate::contract::{Failure, FailureKind, GuaranteeClass, RunCopy};
 use crate::dead_letters;
-use crate::driver::{Driver, RetryOutcome};
+use crate::driver::{Driver, ProbeOutcome, RetryOutcome};
 use crate::guarantee;
 use crate::plugin_sink::SinkAccounts;
 use crate::report::{self, SinkExplainPart, SinkReportPart, SinkStateRow};
@@ -373,7 +373,16 @@ impl Delivery {
             return Ok(());
         }
         let probed = match sink.probe().await {
-            Ok(class) => Ok(class),
+            Ok(ProbeOutcome::Ready(class)) => Ok(class),
+            Ok(ProbeOutcome::Superseded { run_epoch }) => {
+                tracing::info!(
+                    sink = %sink.name,
+                    run_epoch,
+                    "a later copy of the Run delivers to this Sink: this copy stops"
+                );
+                sink.stop();
+                return Ok(());
+            }
             Err(ProbeError::Refused(error)) => return Err(error),
             Err(ProbeError::Failed { cause, is_auth }) => Err((cause, is_auth)),
         };
@@ -622,9 +631,10 @@ impl Sink {
         }
     }
 
-    /// Probes its destination, opening it first: the class it proves, or
-    /// why it proved none (preserving `FailureKind::Auth` and policy refusals).
-    async fn probe(&self) -> Result<GuaranteeClass, ProbeError> {
+    /// Probes its destination, opening it first: the class it proves,
+    /// whether a newer copy already holds the fence, or why it proved none
+    /// (preserving `FailureKind::Auth` and policy refusals).
+    async fn probe(&self) -> Result<ProbeOutcome, ProbeError> {
         // Opening can suspend while resolving Secrets. Recheck before
         // resuming it and on the blocking thread before the actual probe.
         let activation = &self.notifier.activation;

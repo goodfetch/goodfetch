@@ -3959,6 +3959,11 @@ class SinkPluginProbeResult(BaseModel):
     """
     guarantee_class: GuaranteeClass
     """The Guarantee class the destination holds."""
+    superseded_run_epoch: Annotated[int | None, Field(ge=0)] = None
+    """
+    Set when the destination holds a higher run epoch and refused this copy
+    as a zombie (ADR 0003).
+    """
 
 
 class SinkPluginRecord(BaseModel):

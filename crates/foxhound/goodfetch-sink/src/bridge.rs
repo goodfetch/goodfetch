@@ -789,6 +789,7 @@ impl BridgeSink {
                     AirbyteCheckOutcome::Succeeded => Ok(Probe {
                         class: GuaranteeClass::Keyed,
                         delivered: BTreeMap::new(),
+                        superseded_by: None,
                     }),
                     AirbyteCheckOutcome::Failed(message) => Err(BridgeSinkError::Protocol(
                         PartyText::new(message, self.masks.clone()),
@@ -819,6 +820,7 @@ impl BridgeSink {
                 Ok(Probe {
                     class,
                     delivered: BTreeMap::new(),
+                    superseded_by: None,
                 })
             }
         }

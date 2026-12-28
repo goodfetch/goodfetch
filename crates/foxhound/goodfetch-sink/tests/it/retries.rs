@@ -95,6 +95,7 @@ impl Primitives for ScriptedHttpSink {
         Ok(Probe {
             class: GuaranteeClass::Keyed,
             delivered: self.delivered.clone(),
+            superseded_by: None,
         })
     }
 
@@ -470,6 +471,7 @@ impl Primitives for DedupWindowSink {
         Ok(Probe {
             class: GuaranteeClass::Keyed,
             delivered: self.delivered.clone(),
+            superseded_by: None,
         })
     }
 

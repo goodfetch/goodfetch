@@ -2297,7 +2297,13 @@ impl BrowserPages for Opener {
                     Some(context),
                 )
                 .await?;
-            discovery::run(&self.pages.sessions, &page, locator, context).await
+            Box::pin(discovery::run(
+                &self.pages.sessions,
+                &page,
+                locator,
+                context,
+            ))
+            .await
         })
     }
 }

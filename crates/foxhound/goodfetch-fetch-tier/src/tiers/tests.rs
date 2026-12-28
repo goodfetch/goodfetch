@@ -5991,7 +5991,7 @@ async fn start_live_with_pages(tiers: super::FetchTiers) -> LiveRun {
     )
     .unwrap();
 
-    let dependencies = test_live_dependencies(&env);
+    let dependencies = test_live_dependencies(&env, std::collections::BTreeMap::new());
     let (network, dialer) = transport::in_memory();
     let server = tokio::spawn(async move {
         engine

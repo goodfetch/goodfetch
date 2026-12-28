@@ -2417,29 +2417,7 @@ fn take_in_locked(
             multiple,
             backend_node_id,
         } => {
-            if let Some(permit) = will_emit(state, PageEventName::FileChooser) {
-                state.next_file_chooser += 1;
-                let page_id = shared.page_id();
-                let file_chooser_id = FileChooserId::of(&page_id, state.next_file_chooser);
-                state.file_choosers.keep(
-                    file_chooser_id.0.clone(),
-                    PendingFileChooser {
-                        session: session.cloned(),
-                        backend_node_id,
-                        is_multiple: multiple,
-                    },
-                );
-                send_encoded(
-                    state,
-                    permit,
-                    &PAGE_FILE_CHOOSER,
-                    &PageFileChooser {
-                        page_id,
-                        file_chooser_id,
-                        is_multiple: multiple,
-                    },
-                );
-            }
+            file_chooser_opened(shared, state, session, multiple, backend_node_id);
         }
         event @ (FollowedEvent::FrameNavigated(_)
         | FollowedEvent::NavigatedWithinDocument { .. }
@@ -2465,6 +2443,39 @@ fn take_in_locked(
         event => take_in_other(shared, state, event),
     }
     (None, None)
+}
+
+/// Records and emits one `Page.fileChooserOpened` event under `state`'s lock.
+fn file_chooser_opened(
+    shared: &Arc<Shared>,
+    state: &mut State,
+    session: Option<&TargetSession>,
+    multiple: bool,
+    backend_node_id: Option<i64>,
+) {
+    if let Some(permit) = will_emit(state, PageEventName::FileChooser) {
+        state.next_file_chooser += 1;
+        let page_id = shared.page_id();
+        let file_chooser_id = FileChooserId::of(&page_id, state.next_file_chooser);
+        state.file_choosers.keep(
+            file_chooser_id.0.clone(),
+            PendingFileChooser {
+                session: session.cloned(),
+                backend_node_id,
+                is_multiple: multiple,
+            },
+        );
+        send_encoded(
+            state,
+            permit,
+            &PAGE_FILE_CHOOSER,
+            &PageFileChooser {
+                page_id,
+                file_chooser_id,
+                is_multiple: multiple,
+            },
+        );
+    }
 }
 
 /// Builds a [`TimelineRecord`] for a completed browser request directly from

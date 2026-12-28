@@ -18,7 +18,6 @@ from goodfetch_collie_client.connection import closed_error
 from goodfetch_collie_client.generated.models import (
     Lifecycle,
     Product,
-    RecordingMode,
     RunFinishParams,
     RunId,
     RunInstance,
@@ -28,7 +27,6 @@ from goodfetch_collie_client.generated.models import (
     StartedAs,
 )
 from goodfetch_collie_client.handle import NotGiven, not_given, timeout_of
-from goodfetch_collie_client.limits import limit_list
 from goodfetch_collie_client.markers import (
     warn_deprecated_settings,
     warn_entry,
@@ -39,6 +37,7 @@ from goodfetch_collie_client.run import AsyncRun, Run
 from goodfetch_collie_client.run_view import AsyncRunView, RunView
 from goodfetch_collie_client.settings import settings_on_wire
 
+from goodfetch_foxhound._run_inputs import async_prepare_run_inputs
 from goodfetch_foxhound.generated.models import (
     BatchAppended,
     BatchAppendParams,
@@ -250,39 +249,25 @@ async def async_start_batch(
 ) -> AsyncBatchRun:
     """Sends `batch.start` on `connection` and returns an `AsyncBatchRun`."""
     warn_entry("batch.start", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-    warn_deprecated_settings(settings, FOXHOUND_DEPRECATED_SETTINGS)
     connection.ensure_owner("batch.start")
+    prepared = await async_prepare_run_inputs(
+        connection,
+        run_id=run_id,
+        checkpoint=checkpoint,
+        tags=tags,
+        limits=limits,
+        timeout=timeout,
+        settings=settings,
+        recording=recording,
+        detached=detached,
+    )
     params_fields: dict[str, Any] = {
-        "inputs": [_normalize_input(item) for item in inputs]
+        "inputs": [_normalize_input(item) for item in inputs],
+        **prepared.fields,
     }
-    if run_id is not None:
-        params_fields["run_id"] = run_id
-    if checkpoint is not None:
-        params_fields["checkpoint"] = str(checkpoint)
-    if tags is not None:
-        params_fields["tags"] = list(tags)
     if extraction is not None:
         params_fields["extraction"] = extraction
-    run_limits = limit_list(limits)
-    if run_limits:
-        params_fields["limits"] = run_limits
-    if not isinstance(timeout, NotGiven):
-        params_fields["timeout"] = timeout_of(timeout, "timeout.run")
-    if settings is not None:
-        params_fields["settings"] = settings_on_wire(settings)
-    prepared_recording, recording_bytes = await connection.prepare_recording(recording)
-    record_path: str | None = None
-    if prepared_recording is not None:
-        params_fields["recording"] = prepared_recording
-        if prepared_recording.mode == RecordingMode.record:
-            record_path = prepared_recording.path
-    if recording_bytes is not None:
-        params_fields["recording_bytes"] = recording_bytes
-    project = connection.project
-    if project is not None:
-        params_fields["project"] = project
-    if detached:
-        params_fields["detached"] = True
+    record_path = prepared.record_path
     params = BatchStartParams.model_construct(None, **params_fields)
 
     started_box: list[BatchStarted] = []

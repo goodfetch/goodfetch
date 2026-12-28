@@ -35,7 +35,7 @@ from goodfetch_collie_client.generated.operations import (
 )
 from goodfetch_collie_client.handle import NotGiven, not_given
 from goodfetch_collie_client.listeners import MAX_LISTENER_QUEUE
-from goodfetch_collie_client.markers import warn_deprecated_settings, warn_entry
+from goodfetch_collie_client.markers import warn_entry
 from goodfetch_collie_client.portal import LoopStopped, PrivateLoop
 from goodfetch_collie_client.product_connection import (
     ProductPackage,
@@ -88,9 +88,6 @@ from goodfetch_foxhound.generated.operations import (
     OPERATION_CLASSES as FOXHOUND_OPERATION_CLASSES,
 )
 from goodfetch_foxhound.generated.operations import AsyncFoxhoundOperations
-from goodfetch_foxhound.generated.settings import (
-    DEPRECATED_SETTINGS as FOXHOUND_DEPRECATED_SETTINGS,
-)
 from goodfetch_foxhound.map import async_map as _async_map
 from goodfetch_foxhound.read import async_read as _async_read
 
@@ -395,7 +392,6 @@ class AsyncFoxhound(AsyncConnection):
             FOXHOUND_EXPERIMENTAL_OPERATIONS,
             FOXHOUND_DEPRECATED_OPERATIONS,
         )
-        warn_deprecated_settings(settings, FOXHOUND_DEPRECATED_SETTINGS)
         return await self._crawls.start(
             crawl,
             seeds=seeds,
@@ -793,7 +789,6 @@ class Foxhound(Connection):
             FOXHOUND_EXPERIMENTAL_OPERATIONS,
             FOXHOUND_DEPRECATED_OPERATIONS,
         )
-        warn_deprecated_settings(settings, FOXHOUND_DEPRECATED_SETTINGS)
         starting = functools.partial(
             self._crawls.start_threaded,
             self._loop,

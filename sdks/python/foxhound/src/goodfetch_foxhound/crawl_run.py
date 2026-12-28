@@ -58,7 +58,6 @@ from goodfetch_collie_client.generated.models import (
     PageId,
     PageResponse,
     Product,
-    RecordingMode,
     RunFinishParams,
     RunParams,
     RunStarted,
@@ -68,7 +67,6 @@ from goodfetch_collie_client.generated.models import (
 )
 from goodfetch_collie_client.goodfetch_error import GoodfetchError
 from goodfetch_collie_client.handle import NotGiven, not_given, timeout_of
-from goodfetch_collie_client.limits import limit_list
 from goodfetch_collie_client.listeners import CREDITS, REGRANT, spawner
 from goodfetch_collie_client.markers import warn_entry, warn_experimental
 from goodfetch_collie_client.portal import CallGroup, LoopStopped
@@ -83,6 +81,7 @@ from goodfetch_foxhound._internal import (
     crawl_run_internals,
     register_crawl_run,
 )
+from goodfetch_foxhound._run_inputs import async_prepare_run_inputs
 from goodfetch_foxhound.crawl import (
     AfterResponseContext,
     AsyncAfterResponseContext,
@@ -2504,38 +2503,19 @@ class CrawlRuns:
         sent_seeds = list(seeds)
         fields = _crawl_shape(crawl, sent_seeds)
         fields["seeds"] = [_wire(sent) for sent in sent_seeds]
-        if run_id is not None:
-            fields["run_id"] = run_id
-        if checkpoint is not None:
-            fields["checkpoint"] = os.fspath(checkpoint)
-        if tags is not None:
-            fields["tags"] = list(tags)
-        run_limits = limit_list(limits)
-        if run_limits:
-            fields["limits"] = run_limits
-        if not isinstance(timeout, NotGiven):
-            fields["timeout"] = timeout_of(timeout, "timeout.run")
-        if settings is not None:
-            fields["settings"] = settings_on_wire(settings)
-        prepared_recording, recording_bytes = await self._connection.prepare_recording(
-            recording
+        prepared = await async_prepare_run_inputs(
+            self._connection,
+            run_id=run_id,
+            checkpoint=checkpoint,
+            tags=tags,
+            limits=limits,
+            timeout=timeout,
+            settings=settings,
+            recording=recording,
+            detached=detached,
         )
-        if prepared_recording is not None:
-            fields["recording"] = prepared_recording
-        if recording_bytes is not None:
-            fields["recording_bytes"] = recording_bytes
-        record_path = (
-            prepared_recording.path
-            if prepared_recording is not None
-            and prepared_recording.mode == RecordingMode.record
-            else None
-        )
-        # The start carries the project file `connect()` read (ADR 0083).
-        project = self._connection.project
-        if project is not None:
-            fields["project"] = project
-        if detached:
-            fields["detached"] = True
+        fields.update(prepared.fields)
+        record_path = prepared.record_path
         params = CrawlStartParams.model_construct(None, **fields)
         starting = anyio.Event()
         self._starting.add(starting)

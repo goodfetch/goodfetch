@@ -6532,9 +6532,9 @@ async fn fetch_response_body_rpc(
 #[case::untyped_xhtml_xml_declaration(
     "http://shop.test/doc.xhtml",
     None,
-    b"<?xml version=\"1.0\" encoding=\"windows-1252\"?><html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>caf\xe9</p></body></html>",
+    b"<?xml version=\"1.0\" encoding=\"windows-1252\"?><html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>hello \xe9</p></body></html>",
     "windows-1252",
-    "café"
+    "hello é"
 )]
 fn served_handler_navigation_caches_resolved_document_encoding_for_response_body(
     #[case] target_url: &'static str,
@@ -6770,7 +6770,7 @@ fn light_browser_replace_body_stores_canonical_body_handle_encoding() {
                 &live.browser,
                 &page_id,
                 Some("req-light-doc"),
-                b"<html><body>caf\xe9</body></html>".to_vec(),
+                b"<html><body>hello \xe9</body></html>".to_vec(),
                 goodfetch_engine::run_files::BodyEncodingHint::new(
                     Some("latin1"),
                     Some("text/html; charset=utf-8"),
@@ -6783,7 +6783,7 @@ fn light_browser_replace_body_stores_canonical_body_handle_encoding() {
         assert_eq!(handle.encoding, "windows-1252");
         assert_eq!(
             decode_stored_body(&handle),
-            "<html><body>café</body></html>"
+            "<html><body>hello é</body></html>"
         );
 
         drop(attempt_pages);
@@ -6807,7 +6807,8 @@ fn browser_not_document_response_body_dispatched_through_on_browser_resolves_enc
         let lease: Arc<dyn goodfetch_engine::lease::LeaseCheck> = Arc::new(ToggleLease {
             released: crate::sync::Mutex::new(false),
         });
-        let mut ho = (*test_hand_over(&of_run, &second_copies, "req-nd-rpc", 1, lease)).clone();
+        let mut ho =
+            (*test_hand_over(&of_run, &second_copies, "req-not-doc-rpc", 1, lease)).clone();
         ho.content_types =
             crate::content_types::ContentTypes::of(&serde_json::json!(["text/html", "text/plain"]))
                 .unwrap();

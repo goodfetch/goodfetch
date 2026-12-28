@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from goodfetch_collie_client.sequence import AsyncSequence
     from goodfetch_collie_client.testing import EmptyReplayCapable
 
+    from goodfetch_foxhound._attempt import Attempt
     from goodfetch_foxhound.crawl import (
         AsyncCrawl,
         Crawl,
@@ -117,10 +118,12 @@ class CrawlRunInternals:
     rejected: RejectedFn
     set_workers: Callable[[AsyncCrawlRun, WorkerPool], None]
     handle: Callable[
-        [AsyncCrawlRun, CrawlRequestHandleParams, Any], Awaitable[dict[str, object]]
+        [AsyncCrawlRun, CrawlRequestHandleParams, Attempt],
+        Awaitable[dict[str, object]],
     ]
     handle_hook: Callable[
-        [AsyncCrawlRun, CrawlHookHandleParams, Any], Awaitable[dict[str, object]]
+        [AsyncCrawlRun, CrawlHookHandleParams, Attempt],
+        Awaitable[dict[str, object]],
     ]
 
 

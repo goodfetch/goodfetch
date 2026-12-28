@@ -16,12 +16,9 @@ TypeScript's `crawl-run.ts` is its twin.
 
 from __future__ import annotations
 
-import base64
 import functools
 import os
-import traceback
-import weakref
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -31,51 +28,44 @@ from typing import (
     TypeAlias,
     TypeVar,
     cast,
-    final,
     overload,
 )
 
 import anyio
-import anyio.to_thread
 from goodfetch_collie_client.caller import result_of
 from goodfetch_collie_client.connection import closed_error
 from goodfetch_collie_client.generated.errors import (
     ClosedError,
-    HookFailedError,
     RunNotFoundError,
 )
-from goodfetch_collie_client.generated.handles import (
-    AsyncPage,
-    AsyncSession,
-    Page,
-    Session,
-)
 from goodfetch_collie_client.generated.models import (
-    KeyValueStoreAttempt,
     Lifecycle,
-    NewSessionPageParams,
-    PageAttempt,
-    PageId,
-    PageResponse,
     Product,
     RunFinishParams,
     RunParams,
     RunStarted,
     RunStopParams,
-    SessionId,
     StartedAs,
 )
-from goodfetch_collie_client.goodfetch_error import GoodfetchError
 from goodfetch_collie_client.handle import NotGiven, not_given, timeout_of
 from goodfetch_collie_client.listeners import CREDITS, REGRANT, spawner
 from goodfetch_collie_client.markers import warn_entry, warn_experimental
-from goodfetch_collie_client.portal import CallGroup, LoopStopped
-from goodfetch_collie_client.response import AsyncResponse, Response
+from goodfetch_collie_client.portal import LoopStopped
 from goodfetch_collie_client.run import AsyncRun, Run
-from goodfetch_collie_client.sequence import Sequence
 from goodfetch_collie_client.settings import settings_on_wire
 from pydantic import BaseModel, ConfigDict
 
+from goodfetch_foxhound._attempt import (
+    Attempt,
+    ThreadedAttemptHost,
+    handle_crawl_hook,
+    handle_crawl_request,
+    on_thread,
+    register_threaded_attempt_host,
+)
+from goodfetch_foxhound._attempt import (
+    handler_failed as handler_failed,
+)
 from goodfetch_foxhound._internal import (
     CrawlRunInternals,
     crawl_run_internals,
@@ -83,38 +73,14 @@ from goodfetch_foxhound._internal import (
 )
 from goodfetch_foxhound._run_inputs import async_prepare_run_inputs
 from goodfetch_foxhound.crawl import (
-    AfterResponseContext,
-    AsyncAfterResponseContext,
-    AsyncAttemptRun,
-    AsyncBeforeRecordCommitContext,
-    AsyncBeforeRequestContext,
-    AsyncCrawlContext,
-    AsyncPageHookContext,
-    AttemptEnding,
-    AttemptRun,
-    BeforeRecordCommitContext,
-    BeforeRequestContext,
     Crawl,
-    CrawlContext,
-    CrawlRequest,
     DatasetRecord,
-    HandlerAttempt,
-    HookEndedError,
-    HookEnding,
     Label,
-    PageHookContext,
     build_seed_for_crawl,
     check_startable,
     crawl_declaration,
     crawl_hooks,
-    encode_hook_result,
-    handler_of,
-    hook_of,
-    payload_of,
-    read_hook_record,
     read_record,
-    retry_requested_error,
-    snapshot_hook_record,
 )
 from goodfetch_foxhound.export import (
     AsyncExport,
@@ -123,9 +89,7 @@ from goodfetch_foxhound.export import (
     StaticExport,
 )
 from goodfetch_foxhound.generated.errors import (
-    AttemptEndedError,
     CrawlNotImportableError,
-    HandlerFailedError,
     RecordInvalidError,
 )
 from goodfetch_foxhound.generated.models import (
@@ -149,7 +113,6 @@ from goodfetch_foxhound.generated.models import (
     ExportCompression,
     ExportFormat,
     FailedRequests,
-    HookPageRef,
     Now,
     OutcomesAfter,
     OutcomesAfter1,
@@ -177,7 +140,6 @@ from goodfetch_foxhound.generated.operations import (
     DEPRECATED_OPERATIONS,
     EXPERIMENTAL_OPERATIONS,
     AsyncFoxhoundOperations,
-    FoxhoundOperations,
 )
 from goodfetch_foxhound.seed_stream import SeedStreamReading
 from goodfetch_foxhound.workers import WorkerPool, prepare_workers, spawn_workers
@@ -188,21 +150,10 @@ if TYPE_CHECKING:
 
     from goodfetch_collie_client.connection import ClientConnection
     from goodfetch_collie_client.generated.models import Recording, RunId
-    from goodfetch_collie_client.handle import (
-        AsyncHandleHost,
-        AsyncListener,
-        AsyncOpens,
-        HandleHost,
-        Listener,
-        Opens,
-        Subscription,
-    )
     from goodfetch_collie_client.json_values import JSONObject
-    from goodfetch_collie_client.key_value_store import KeyValueStore
     from goodfetch_collie_client.limits import Limits
     from goodfetch_collie_client.portal import PrivateLoop
-    from goodfetch_collie_client.sequence import AsyncSequence
-    from pydantic import JsonValue
+    from goodfetch_collie_client.sequence import AsyncSequence, Sequence
 
     from goodfetch_foxhound.crawl import AsyncCrawl, Dataset
     from goodfetch_foxhound.generated.models import (
@@ -214,11 +165,11 @@ if TYPE_CHECKING:
     from goodfetch_foxhound.generated.settings import CrawlSettings
 
     _Handle: TypeAlias = Callable[
-        [CrawlRequestHandleParams, "_Attempt"], Awaitable[dict[str, object]]
+        [CrawlRequestHandleParams, Attempt], Awaitable[dict[str, object]]
     ]
     """What runs one attempt on the crawl's Run its request names."""
     _HandleHook: TypeAlias = Callable[
-        [CrawlHookHandleParams, "_Attempt"], Awaitable[dict[str, object]]
+        [CrawlHookHandleParams, Attempt], Awaitable[dict[str, object]]
     ]
     """What runs one Hook call on the crawl's Run its request names."""
 
@@ -241,9 +192,6 @@ R = TypeVar("R")
 M = TypeVar("M", bound=BaseModel)
 """What a Pydantic Payload model types as."""
 
-_Item = TypeVar("_Item")
-"""What a read hands the program, one at a time."""
-
 _EphemeralParams = TypeVar("_EphemeralParams", bound=BaseModel)
 _EphemeralResult = TypeVar("_EphemeralResult")
 
@@ -259,32 +207,6 @@ class _Served(Protocol):
     async def serve(self, work: Callable[[], Awaitable[object]]) -> None:
         """Runs `work` and answers the engine with what it returns or raises."""
         ...
-
-
-@dataclass(eq=False)
-class _Attempt:
-    """One attempt at a work item: what cancels it, and when it is answered."""
-
-    scope: anyio.CancelScope = field(default_factory=anyio.CancelScope)
-    """What closing its Run cancels its handler through."""
-    answered: anyio.Event = field(default_factory=anyio.Event)
-    """Set once its answer is written, or once it ended unanswered."""
-    held_by: set[_Attempt] | None = None
-    """The attempts of its Run, which hold it until it is answered."""
-    calls: CallGroup | None = None
-    """Its sync handler's calls, which run outside `scope`; none for an async one."""
-
-    def cancel(self) -> None:
-        """Cancels its handler, and each call its sync handler has in flight."""
-        self.scope.cancel()
-        if self.calls is not None:
-            self.calls.cancel()
-
-    def end(self) -> None:
-        """Marks it answered, and lets its Run forget it."""
-        if self.held_by is not None:
-            self.held_by.discard(self)
-        self.answered.set()
 
 
 class AsyncCrawlRun(AsyncRun):
@@ -318,7 +240,7 @@ class AsyncCrawlRun(AsyncRun):
         self._crawl = crawl
         self._crawls = crawls
         self._seeds: list[Enqueued] = list(seeds or [])
-        self._attempts: set[_Attempt] = set()
+        self._attempts: set[Attempt] = set()
         self._workers: WorkerPool | None = None
         self._stopping = False
         register_crawl_run(
@@ -1020,7 +942,7 @@ class AsyncCrawlRun(AsyncRun):
                 await self._crawls.forget(self)
 
     async def _handle(
-        self, request: CrawlRequestHandleParams, attempt: _Attempt
+        self, request: CrawlRequestHandleParams, attempt: Attempt
     ) -> dict[str, object]:
         """Runs the handler of the request's Label on its attempt.
 
@@ -1029,421 +951,32 @@ class AsyncCrawlRun(AsyncRun):
                 raised an exception of its own.
             ClosedError: The Run is closed, which stopped the attempt.
         """
-        label = request.crawl_request.label
-        crawl = self._crawl
-        handler = None if crawl is None else handler_of(crawl, label)
-        if crawl is None or handler is None:
-            message = f"the Crawl attaches no handler to the Label {label}"
-            raise HandlerFailedError(
-                message,
-                fix="Attach one with `@crawl.handle(label)` before starting the crawl.",
-                details={"label": label},
-            )
-        if self._stopping:
-            raise self._stopped()
-        self._attempts.add(attempt)
-        attempt.held_by = self._attempts
-        ending = AttemptEnding()
-        finish_reason = "run_closed"
-        with attempt.scope:
-            try:
-                await self._run_handler(crawl, handler, request, attempt, ending)
-                finish_reason = "returned"
-            except AttemptEndedError as ended_error:
-                ended_reason = (
-                    ended_error.details.get("reason")
-                    if isinstance(ended_error.details, dict)
-                    else None
-                )
-                finish_reason = (
-                    ended_reason if isinstance(ended_reason, str) else "ended"
-                )
-                if ending.kind == "skipped":
-                    return {"skipped": {"message": ending.message}}
-                if ending.kind == "retry":
-                    raise retry_requested_error(ending.message) from None
-                raise
-            except GoodfetchError:
-                finish_reason = "handler_failed"
-                if ending.kind == "skipped":
-                    return {"skipped": {"message": ending.message}}
-                if ending.kind == "retry":
-                    raise retry_requested_error(ending.message) from None
-                raise
-            except Exception as error:
-                finish_reason = "handler_failed"
-                if ending.kind == "skipped":
-                    return {"skipped": {"message": ending.message}}
-                if ending.kind == "retry":
-                    raise retry_requested_error(ending.message) from None
-                raise handler_failed(label, error) from error
-            finally:
-                ending.finish(finish_reason)
-            if ending.kind == "skipped":
-                return {"skipped": {"message": ending.message}}
-            if ending.kind == "retry":
-                raise retry_requested_error(ending.message)
-            return {}
-        # Only closing the Run cancels the attempt's scope.
-        ending.finish("run_closed")
-        raise self._stopped()
+        return await handle_crawl_request(
+            self,
+            crawl=self._crawl,
+            request=request,
+            attempt=attempt,
+            attempts=self._attempts,
+            stopping=self._stopping,
+            run_host=self._host,
+            async_key_value_store=self._attempt_key_value_store,
+            stopped=self._stopped,
+        )
 
     async def _handle_hook(
-        self, request: CrawlHookHandleParams, attempt: _Attempt
+        self, request: CrawlHookHandleParams, attempt: Attempt
     ) -> dict[str, object]:
         """Runs the declared Hook in code named by `request.hook` (ADR 0104)."""
-        label = request.crawl_request.label
-        crawl = self._crawl
-        hook = None if crawl is None else hook_of(crawl, request.hook)
-        if crawl is None or hook is None:
-            raise HookFailedError(
-                f"the Crawl declares no Hook named `{request.hook}` "
-                f"at stage `{request.stage}`",
-                fix="Declare the Hook on the Crawl before starting the crawl.",
-                details={
-                    "stage": str(request.stage),
-                    "hook": request.hook,
-                    "label": label,
-                    "exception_type": "LookupError",
-                    "exception_message": (
-                        f"the Crawl declares no Hook named `{request.hook}`"
-                    ),
-                    "exception_stack": "",
-                    "wrapped_code": None,
-                },
-            )
-        if self._stopping:
-            raise self._stopped()
-        self._attempts.add(attempt)
-        attempt.held_by = self._attempts
-        ending = HookEnding()
-        with attempt.scope:
-            try:
-                returned, initial_record_json = await self._run_hook(
-                    crawl, hook, request, attempt, ending
-                )
-            except HookEndedError:
-                if ending.wire is not None:
-                    return {"ending": ending.wire}
-                return {}
-            except GoodfetchError as error:
-                if ending.wire is not None:
-                    return {"ending": ending.wire}
-                if error.code in ("call_cancelled", "closed"):
-                    raise
-                raise _hook_failed(
-                    str(request.stage), request.hook, label, error
-                ) from error
-            except Exception as error:
-                if ending.wire is not None:
-                    return {"ending": ending.wire}
-                raise _hook_failed(
-                    str(request.stage), request.hook, label, error
-                ) from error
-            finally:
-                ending.close(request.crawl_request.id)
-            if ending.wire is not None:
-                return {"ending": ending.wire}
-            return encode_hook_result(str(request.stage), returned, initial_record_json)
-        raise self._stopped()
-
-    async def _run_hook(
-        self,
-        crawl: AsyncCrawl | Crawl,
-        hook: Callable[..., object],
-        request: CrawlHookHandleParams,
-        attempt: _Attempt,
-        ending: HookEnding,
-    ) -> tuple[object, str | None]:
-        """Builds the stage context and runs an async or sync Hook."""
-        wire_req = request.crawl_request
-        raw_body = (
-            None if wire_req.body is None else base64.b64decode(wire_req.body.root)
-        )
-        crawl_request: CrawlRequest[Any] = CrawlRequest(
-            id=wire_req.id,
-            url=wire_req.url,
-            label=wire_req.label,
-            method=wire_req.method.root,
-            payload=payload_of(crawl, wire_req.label, wire_req.payload),
-            headers=dict(wire_req.headers or {}),
-            depth=wire_req.depth or 0,
-            attempt=request.attempt,
-            body=raw_body,
-        )
-        seed_attempt = SeedAttempt(
-            crawl_request_id=wire_req.id, lease_epoch=request.lease_epoch
-        )
-        page_attempt = PageAttempt(
-            crawl_request_id=wire_req.id, lease_epoch=request.lease_epoch
-        )
-        kv_attempt = KeyValueStoreAttempt(
-            crawl_request_id=wire_req.id, lease_epoch=request.lease_epoch
-        )
-        page_response = request.response or PageResponse(
-            url=wire_req.url,
-            status=0,
-            status_text="",
-            headers={},
-            request_id="",
-            from_service_worker=False,
-        )
-        stage = request.stage
-        initial_record_json: str | None = None
-        if not isinstance(crawl, Crawl):
-            store = self._attempt_key_value_store(kv_attempt)
-            run = AsyncAttemptRun(self.id, store, _AttemptReads(self, seed_attempt))
-            if stage == "before_request":
-                ctx: object = AsyncBeforeRequestContext(
-                    crawl_request, run, request.tier, request.previous_error, ending
-                )
-            elif stage == "after_response":
-                page_ref = _require_hook_page(request)
-                page_host, _ = self._page_of(
-                    page_ref.page_id, page_ref.session_id, page_attempt
-                )
-                ctx = AsyncAfterResponseContext(
-                    crawl_request,
-                    run,
-                    request.tier,
-                    AsyncResponse(page_host, page_response),
-                    ending,
-                )
-            elif stage in ("before_navigation", "after_navigation", "page_ready"):
-                page_ref = _require_hook_page(request)
-                _, page = self._page_of(
-                    page_ref.page_id, page_ref.session_id, page_attempt
-                )
-                ctx = AsyncPageHookContext(
-                    crawl_request, run, request.tier, stage, page
-                )
-            elif stage == "before_record_commit":
-                dataset_name = "" if request.record is None else request.record.dataset
-                initial_record = (
-                    None
-                    if request.record is None
-                    else read_hook_record(crawl, dataset_name, request.record.data)
-                )
-                initial_record_json = snapshot_hook_record(initial_record)
-                ctx = AsyncBeforeRecordCommitContext(
-                    crawl_request, run, dataset_name, initial_record, ending
-                )
-            else:
-                message = f"unsupported Hook stage `{stage}`"
-                error = HookFailedError(
-                    message,
-                    details={
-                        "stage": stage,
-                        "hook": request.hook,
-                        "label": wire_req.label,
-                        "exception_type": "HookFailedError",
-                        "exception_message": message,
-                        "exception_stack": "",
-                        "wrapped_code": "invalid_params",
-                    },
-                )
-                error.retryable = False
-                raise error
-            returned = await cast("Callable[[object], Awaitable[object]]", hook)(ctx)
-            return returned, initial_record_json
-        threaded = _threaded.get(self)
-        if threaded is None:
-            message = "invariant: a sync crawl's Run has its `CrawlRun`"
-            raise RuntimeError(message)
-        sync_run = AttemptRun(
-            self.id,
-            threaded.key_value_store(kv_attempt),
-            _ThreadedReads(threaded.loop, _AttemptReads(self, seed_attempt)),
-        )
-        if stage == "before_request":
-            sync_ctx: object = BeforeRequestContext(
-                crawl_request, sync_run, request.tier, request.previous_error, ending
-            )
-        elif stage == "after_response":
-            page_ref = _require_hook_page(request)
-            sync_page_host, _ = threaded.page_of(
-                page_ref.page_id, page_ref.session_id, page_attempt
-            )
-            sync_ctx = AfterResponseContext(
-                crawl_request,
-                sync_run,
-                request.tier,
-                Response(sync_page_host, page_response),
-                ending,
-            )
-        elif stage in ("before_navigation", "after_navigation", "page_ready"):
-            page_ref = _require_hook_page(request)
-            _, sync_page = threaded.page_of(
-                page_ref.page_id, page_ref.session_id, page_attempt
-            )
-            sync_ctx = PageHookContext(
-                crawl_request, sync_run, request.tier, stage, sync_page
-            )
-        elif stage == "before_record_commit":
-            dataset_name = "" if request.record is None else request.record.dataset
-            initial_record = (
-                None
-                if request.record is None
-                else read_hook_record(crawl, dataset_name, request.record.data)
-            )
-            initial_record_json = snapshot_hook_record(initial_record)
-            sync_ctx = BeforeRecordCommitContext(
-                crawl_request, sync_run, dataset_name, initial_record, ending
-            )
-        else:
-            message = f"unsupported Hook stage `{stage}`"
-            error = HookFailedError(
-                message,
-                details={
-                    "stage": stage,
-                    "hook": request.hook,
-                    "label": wire_req.label,
-                    "exception_type": "HookFailedError",
-                    "exception_message": message,
-                    "exception_stack": "",
-                    "wrapped_code": "invalid_params",
-                },
-            )
-            error.retryable = False
-            raise error
-        attempt.calls = CallGroup(self._stopped)
-        with attempt.calls.bound():
-            returned = await anyio.to_thread.run_sync(
-                cast("Callable[[object], object]", hook), sync_ctx
-            )
-        return returned, initial_record_json
-
-    async def _run_handler(
-        self,
-        crawl: AsyncCrawl | Crawl,
-        handler: Callable[..., object],
-        request: CrawlRequestHandleParams,
-        attempt: _Attempt,
-        ending: AttemptEnding,
-    ) -> None:
-        """Runs `crawl`'s async handler here, or its sync one on a worker thread."""
-        crawl_request = self._request_of(crawl, request)
-        lease = self._lease_of(crawl, request, ending)
-        page_id = request.page_id
-        page_response = request.response or PageResponse(
-            url=request.crawl_request.url,
-            status=0,
-            status_text="",
-            headers={},
-            request_id="",
-            from_service_worker=False,
-        )
-        seed_attempt = SeedAttempt(
-            crawl_request_id=lease.crawl_request_id, lease_epoch=lease.lease_epoch
-        )
-        page_attempt = PageAttempt(
-            crawl_request_id=lease.crawl_request_id, lease_epoch=lease.lease_epoch
-        )
-        if not isinstance(crawl, Crawl):
-            page_host, page = self._page_of(page_id, request.session.id, page_attempt)
-            operations = AsyncFoxhoundOperations(self._host)
-            store = self._attempt_key_value_store(lease.key_value_store_attempt())
-            run = AsyncAttemptRun(self.id, store, _AttemptReads(self, seed_attempt))
-            response = AsyncResponse(page_host, page_response)
-            context = AsyncCrawlContext(
-                crawl_request,
-                lease,
-                run,
-                operations,
-                page,
-                page_host,
-                self._host,
-                response,
-                request.tier,
-            )
-            await cast("Callable[[AsyncCrawlContext[Any]], Awaitable[None]]", handler)(
-                context
-            )
-            return
-        threaded = _threaded.get(self)
-        if threaded is None:
-            message = "invariant: a sync crawl's Run has its `CrawlRun`"
-            raise RuntimeError(message)
-        sync_page_host, sync_page = threaded.page_of(
-            page_id, request.session.id, page_attempt
-        )
-        sync_run = AttemptRun(
-            self.id,
-            threaded.key_value_store(lease.key_value_store_attempt()),
-            _ThreadedReads(threaded.loop, _AttemptReads(self, seed_attempt)),
-        )
-        sync_response = Response(sync_page_host, page_response)
-        sync_context = CrawlContext(
-            crawl_request,
-            lease,
-            sync_run,
-            FoxhoundOperations(threaded.host),
-            sync_page,
-            sync_page_host,
-            threaded.host,
-            sync_response,
-            request.tier,
-        )
-        # The thread's calls run on the loop outside the attempt's scope,
-        # which waits for the thread, so closing the Run cancels them apart.
-        attempt.calls = CallGroup(self._stopped)
-        with attempt.calls.bound():
-            await anyio.to_thread.run_sync(
-                cast("Callable[[CrawlContext[Any]], None]", handler), sync_context
-            )
-
-    def _page_of(
-        self, page_id: PageId, session_id: SessionId, attempt: PageAttempt
-    ) -> tuple[AsyncHandleHost[PageId], AsyncPage]:
-        """The page of ID `page_id` the engine lends a handler, in its serving Session.
-
-        Its Session handle is bound directly to `attempt`'s
-        `(crawl_request_id, lease_epoch)` so every `session.new_page` carries
-        that attempt even if retained after handler return or used across
-        concurrent attempts (ADR 0092; #2288).
-        """
-        attempt_host: AsyncHandleHost[SessionId] = _AttemptAsyncHost(
-            self._host.child(session_id), attempt
-        )
-        page_host = attempt_host.child(page_id)
-        return page_host, AsyncPage(page_host, AsyncSession(attempt_host))
-
-    def _request_of(
-        self, crawl: AsyncCrawl | Crawl, request: CrawlRequestHandleParams
-    ) -> CrawlRequest[Any]:
-        """The crawl request the handler reads, its Payload typed by its Label."""
-        crawl_request = request.crawl_request
-        return CrawlRequest(
-            id=crawl_request.id,
-            url=crawl_request.url,
-            label=crawl_request.label,
-            method=crawl_request.method.root,
-            payload=payload_of(crawl, crawl_request.label, crawl_request.payload),
-            headers=dict(crawl_request.headers or {}),
-            depth=crawl_request.depth or 0,
-            attempt=request.attempt,
-            body=(
-                None
-                if crawl_request.body is None
-                else base64.b64decode(crawl_request.body.root)
-            ),
-        )
-
-    def _lease_of(
-        self,
-        crawl: AsyncCrawl | Crawl,
-        request: CrawlRequestHandleParams,
-        ending: AttemptEnding,
-    ) -> HandlerAttempt:
-        """The lease the attempt's context calls the engine with, on this Run."""
-        return HandlerAttempt(
-            run_id=self.id,
-            crawl_request_id=request.crawl_request.id,
-            lease_epoch=request.lease_epoch,
-            crawl=crawl,
-            page_id=request.page_id,
-            attempt_number=request.attempt,
-            ending=ending,
+        return await handle_crawl_hook(
+            self,
+            crawl=self._crawl,
+            request=request,
+            attempt=attempt,
+            attempts=self._attempts,
+            stopping=self._stopping,
+            run_host=self._host,
+            async_key_value_store=self._attempt_key_value_store,
+            stopped=self._stopped,
         )
 
     def _stopped(self) -> ClosedError:
@@ -1474,7 +1007,10 @@ class CrawlRun(Run):
         """
         super().__init__(loop, run)
         self._crawl_run = run
-        _threaded[run] = _Threaded(loop, self._host, self._attempt_key_value_store)
+        register_threaded_attempt_host(
+            run,
+            ThreadedAttemptHost(loop, self._host, self._attempt_key_value_store),
+        )
 
     def seeds(self) -> list[Enqueued]:
         """Each seed's original answer in order, with no round trip (ADR 0102).
@@ -1612,7 +1148,7 @@ class CrawlRun(Run):
         async def opening() -> AsyncSequence[Enqueued]:
             return crawl_run_internals(run).add_seeds(run, seeds, attempt=None)
 
-        return _on_thread(self._loop, "run.add_seeds", opening)
+        return on_thread(self._loop, "run.add_seeds", opening)
 
     def records(
         self, dataset: Dataset[R], *, after: int | None = None, fresh: bool = False
@@ -1644,7 +1180,7 @@ class CrawlRun(Run):
         async def reading() -> AsyncSequence[DatasetRecord[R]]:
             return run.records(dataset, after=after, fresh=fresh)
 
-        return _on_thread(self._loop, "run.records", reading)
+        return on_thread(self._loop, "run.records", reading)
 
     def rejected_records(
         self, dataset: Dataset[Any], *, after: int | None = None
@@ -1678,7 +1214,7 @@ class CrawlRun(Run):
         async def reading() -> AsyncSequence[RejectedRecord]:
             return run.rejected_records(dataset, after=after)
 
-        return _on_thread(self._loop, "run.rejected_records", reading)
+        return on_thread(self._loop, "run.rejected_records", reading)
 
     def export(
         self,
@@ -1790,7 +1326,7 @@ class CrawlRun(Run):
                 kinds=kind_list, labels=label_list, codes=code_list, after=after
             )
 
-        return _on_thread(self._loop, "run.outcomes", reading)
+        return on_thread(self._loop, "run.outcomes", reading)
 
     def failed_requests(self, *, blocked: bool = False) -> list[CrawlRequestOutcome]:
         """Lists the requests `retry_failed` would re-admit, each with its outcome.
@@ -1973,300 +1509,6 @@ class _CommittedRecords(Generic[R]):
     """The next page's `after`."""
     ended: bool
     """Whether no Record follows and none was refused."""
-
-
-@final
-class _AttemptReads:
-    """What an `AsyncAttemptRun` reads and seeds its Run through."""
-
-    def __init__(self, run: AsyncCrawlRun, attempt: SeedAttempt) -> None:
-        """Takes the crawl's Run and attempt lease."""
-        self._run = run
-        self._attempt = attempt
-
-    @property
-    def crawl(self) -> AsyncCrawl | Crawl | None:
-        """The crawl whose Labels the handler can use."""
-        return crawl_run_internals(self._run).crawl
-
-    def records(
-        self, dataset: Dataset[R], after: int | None
-    ) -> AsyncSequence[DatasetRecord[R]]:
-        """The Records of `dataset` committed when it is sent, past `after`."""
-        return crawl_run_internals(self._run).committed_records(
-            self._run, dataset, after
-        )
-
-    def rejected_records(
-        self, dataset: Dataset[Any], after: int | None
-    ) -> AsyncSequence[RejectedRecord]:
-        """The rejected Records of `dataset` committed when it is sent, past `after`."""
-        return crawl_run_internals(self._run).rejected(
-            self._run, dataset, after, committed=True
-        )
-
-    async def add_seed(
-        self, candidate: RequestSeed | SitemapSeed | SyndicationSeed
-    ) -> Enqueued:
-        """Adds one seed staged with this attempt."""
-        return await crawl_run_internals(self._run).add_seed(
-            self._run, candidate, attempt=self._attempt
-        )
-
-    def add_seeds(
-        self,
-        seeds: Iterable[RequestSeed | SitemapSeed | SyndicationSeed]
-        | AsyncIterable[RequestSeed | SitemapSeed | SyndicationSeed],
-    ) -> AsyncSequence[Enqueued]:
-        """Streams seeds staged with this attempt."""
-        return crawl_run_internals(self._run).add_seeds(
-            self._run, seeds, attempt=self._attempt
-        )
-
-
-@final
-class _ThreadedReads:
-    """What an `AttemptRun` reads and seeds its Run through, on the loop."""
-
-    def __init__(self, loop: PrivateLoop, reads: _AttemptReads) -> None:
-        """Takes the Connection's private loop and the async reads it drives there."""
-        self._loop = loop
-        self._reads = reads
-
-    @property
-    def crawl(self) -> AsyncCrawl | Crawl | None:
-        """Validate single seeds on the handler's thread before entering the loop."""
-        return self._reads.crawl
-
-    def records(
-        self, dataset: Dataset[R], after: int | None
-    ) -> Sequence[DatasetRecord[R]]:
-        """The Records of `dataset` committed when it is sent, past `after`."""
-        reads = self._reads
-
-        async def reading() -> AsyncSequence[DatasetRecord[R]]:
-            return reads.records(dataset, after)
-
-        return _on_thread(self._loop, "run.records", reading)
-
-    def rejected_records(
-        self, dataset: Dataset[Any], after: int | None
-    ) -> Sequence[RejectedRecord]:
-        """The rejected Records of `dataset` committed when it is sent, past `after`."""
-        reads = self._reads
-
-        async def reading() -> AsyncSequence[RejectedRecord]:
-            return reads.rejected_records(dataset, after)
-
-        return _on_thread(self._loop, "run.rejected_records", reading)
-
-    def add_seed(
-        self, candidate: RequestSeed | SitemapSeed | SyndicationSeed
-    ) -> Enqueued:
-        """Adds one seed staged with this attempt, on the loop."""
-        reads = self._reads
-        try:
-            return self._loop.call(lambda: reads.add_seed(candidate))
-        except LoopStopped:
-            raise closed_error("run.add_seed") from None
-
-    def add_seeds(
-        self, seeds: Iterable[RequestSeed | SitemapSeed | SyndicationSeed]
-    ) -> Sequence[Enqueued]:
-        """Streams seeds staged with this attempt, on the loop."""
-        reads = self._reads
-
-        async def opening() -> AsyncSequence[Enqueued]:
-            return reads.add_seeds(seeds)
-
-        return _on_thread(self._loop, "run.add_seeds", opening)
-
-
-def _on_thread(
-    loop: PrivateLoop,
-    operation: str,
-    reading: Callable[[], Awaitable[AsyncSequence[_Item]]],
-) -> Sequence[_Item]:
-    """The async read `reading` opens on `loop`, read from the calling thread.
-
-    Raises:
-        ClosedError: The Connection is closed; nothing is sent.
-    """
-    try:
-        sequence = loop.call(reading)
-    except LoopStopped:
-        raise closed_error(operation) from None
-    return Sequence(loop, sequence, lambda: closed_error(operation))
-
-
-_HostId = TypeVar("_HostId")
-_ChildHostId = TypeVar("_ChildHostId")
-_EventModel = TypeVar("_EventModel", bound=BaseModel)
-
-
-def _with_page_attempt(params: BaseModel, attempt: PageAttempt) -> BaseModel:
-    """Attaches the bound handler attempt to `session.new_page` params when absent."""
-    if isinstance(params, NewSessionPageParams) and params.attempt is None:
-        return params.model_copy(update={"attempt": attempt})
-    return params
-
-
-class _AttemptAsyncHost(Generic[_HostId]):
-    """Async handle host bound to one attempt's `(crawl_request_id, lease_epoch)`."""
-
-    def __init__(self, inner: AsyncHandleHost[_HostId], attempt: PageAttempt) -> None:
-        self._inner = inner
-        self._attempt = attempt
-
-    @property
-    def id(self) -> _HostId:
-        return self._inner.id
-
-    @property
-    def connection(self) -> ClientConnection:
-        return self._inner.connection
-
-    async def call(
-        self, operation: str, params: BaseModel, *, timeout_setting: str | None = None
-    ) -> object:
-        return await self._inner.call(
-            operation,
-            _with_page_attempt(params, self._attempt),
-            timeout_setting=timeout_setting,
-        )
-
-    async def raw(self, operation: str, params: Mapping[str, object]) -> JsonValue:
-        return await self._inner.raw(operation, params)
-
-    def child(self, id: _ChildHostId) -> AsyncHandleHost[_ChildHostId]:
-        return _AttemptAsyncHost(self._inner.child(id), self._attempt)
-
-    async def close(self, operation: str, params: BaseModel) -> None:
-        await self._inner.close(operation, params)
-
-    def listen(
-        self,
-        operation: str,
-        params: BaseModel,
-        event: str,
-        payload: type[_EventModel],
-        listener: AsyncListener[Any],
-        opens: AsyncOpens[Any, Any] | None = None,
-    ) -> Subscription:
-        return self._inner.listen(operation, params, event, payload, listener, opens)
-
-    def listen_published(
-        self,
-        operation: str,
-        params: BaseModel,
-        event: str,
-        param: str,
-        payload: type[_EventModel],
-        listener: AsyncListener[_EventModel],
-    ) -> Subscription:
-        return self._inner.listen_published(
-            operation, params, event, param, payload, listener
-        )
-
-
-class _AttemptSyncHost(Generic[_HostId]):
-    """Sync handle host bound to one attempt's `(crawl_request_id, lease_epoch)`."""
-
-    def __init__(self, inner: HandleHost[_HostId], attempt: PageAttempt) -> None:
-        self._inner = inner
-        self._attempt = attempt
-
-    @property
-    def id(self) -> _HostId:
-        return self._inner.id
-
-    @property
-    def connection(self) -> ClientConnection:
-        return self._inner.connection
-
-    @property
-    def loop(self) -> PrivateLoop:
-        return self._inner.loop
-
-    def call(
-        self, operation: str, params: BaseModel, *, timeout_setting: str | None = None
-    ) -> object:
-        return self._inner.call(
-            operation,
-            _with_page_attempt(params, self._attempt),
-            timeout_setting=timeout_setting,
-        )
-
-    def raw(self, operation: str, params: Mapping[str, object]) -> JsonValue:
-        return self._inner.raw(operation, params)
-
-    def child(self, id: _ChildHostId) -> HandleHost[_ChildHostId]:
-        return _AttemptSyncHost(self._inner.child(id), self._attempt)
-
-    def close(self, operation: str, params: BaseModel) -> None:
-        self._inner.close(operation, params)
-
-    def listen(
-        self,
-        operation: str,
-        params: BaseModel,
-        event: str,
-        payload: type[_EventModel],
-        listener: Listener[Any],
-        opens: Opens[Any, Any] | None = None,
-    ) -> Subscription:
-        return self._inner.listen(operation, params, event, payload, listener, opens)
-
-    def listen_published(
-        self,
-        operation: str,
-        params: BaseModel,
-        event: str,
-        param: str,
-        payload: type[_EventModel],
-        listener: Listener[_EventModel],
-    ) -> Subscription:
-        return self._inner.listen_published(
-            operation, params, event, param, payload, listener
-        )
-
-
-@dataclass(frozen=True)
-class _Threaded:
-    """What a sync crawl's handlers reach its Run through, from the loop.
-
-    It holds the `CrawlRun`'s host, not the `CrawlRun`, which holds the async
-    Run that keys it in `_threaded`.
-    """
-
-    loop: PrivateLoop
-    """The Connection's private loop, which its handlers' reads run on."""
-    host: HandleHost[RunId]
-    """The sync host its handlers call through."""
-    key_value_store: Callable[[KeyValueStoreAttempt], KeyValueStore]
-    """Opens the Run's Key-value store bound to one of its handlers' attempts."""
-
-    def page_of(
-        self, page_id: PageId, session_id: SessionId, attempt: PageAttempt
-    ) -> tuple[HandleHost[PageId], Page]:
-        """The page of ID `page_id` the engine lends a handler, in its serving Session.
-
-        Its Session handle is bound directly to `attempt`'s
-        `(crawl_request_id, lease_epoch)` so every `session.new_page` carries
-        that attempt even if retained after handler return, called from another
-        thread, or preceded by a program `run.new_page()` (ADR 0092; #2288).
-        """
-        attempt_host: HandleHost[SessionId] = _AttemptSyncHost(
-            self.host.child(session_id), attempt
-        )
-        page_host = attempt_host.child(page_id)
-        return page_host, Page(page_host, Session(attempt_host))
-
-
-_threaded: weakref.WeakKeyDictionary[AsyncCrawlRun, _Threaded] = (
-    weakref.WeakKeyDictionary()
-)
-"""What the handlers of each Run a `CrawlRun` drives reach it through."""
 
 
 class CrawlRuns:
@@ -2641,7 +1883,7 @@ class CrawlRuns:
         spawner()(functools.partial(self._serve_hook, request))
 
     async def _serve(self, request: _Served) -> None:
-        attempt = _Attempt()
+        attempt = Attempt()
         try:
             await request.serve(
                 functools.partial(self._handle, request.params, attempt)
@@ -2650,7 +1892,7 @@ class CrawlRuns:
             attempt.end()
 
     async def _serve_hook(self, request: _Served) -> None:
-        attempt = _Attempt()
+        attempt = Attempt()
         try:
             await request.serve(
                 functools.partial(self._handle_hook, request.params, attempt)
@@ -2706,7 +1948,7 @@ class CrawlRuns:
             raise RunNotFoundError(not_found_message, details={"run_id": key})
         return await run_held(held)
 
-    async def _handle(self, params: object, attempt: _Attempt) -> dict[str, object]:
+    async def _handle(self, params: object, attempt: Attempt) -> dict[str, object]:
         """Hands the request to the Run it names, once its start is answered.
 
         Raises:
@@ -2728,9 +1970,7 @@ class CrawlRuns:
             run_held=lambda held: held[1](request, attempt),
         )
 
-    async def _handle_hook(
-        self, params: object, attempt: _Attempt
-    ) -> dict[str, object]:
+    async def _handle_hook(self, params: object, attempt: Attempt) -> dict[str, object]:
         """Hands a `crawl_hook.handle` call to the Run it names."""
         request = result_of(CrawlHookHandleParams, params)
         run_id = request.run_id.root
@@ -2747,81 +1987,6 @@ class CrawlRuns:
             ),
             run_held=lambda held: held[2](request, attempt),
         )
-
-
-def _require_hook_page(request: CrawlHookHandleParams) -> HookPageRef:
-    """Returns `request.page`, or fails with `hook_failed`/`invalid_params`."""
-    page = request.page
-    if page is None:
-        stage = str(request.stage)
-        message = f"a `{stage}` Hook call carried no `page`"
-        error = HookFailedError(
-            message,
-            details={
-                "stage": stage,
-                "hook": request.hook,
-                "label": request.crawl_request.label,
-                "exception_type": "HookFailedError",
-                "exception_message": message,
-                "exception_stack": "",
-                "wrapped_code": "invalid_params",
-            },
-        )
-        error.retryable = False
-        raise error
-    return page
-
-
-def _hook_failed(
-    stage: str, hook: str, label: str, error: Exception
-) -> HookFailedError:
-    """The `hook_failed` of a Hook that raised `error` (ADRs 0079 and 0104)."""
-    kind = type(error).__name__
-    message = str(error)
-    if isinstance(error, GoodfetchError) and error.code == "hook_failed":
-        inner = (
-            error.details.get("wrapped_code")
-            if isinstance(error.details, dict)
-            else None
-        )
-        wrapped_code: str | None = inner if isinstance(inner, str) else None
-    elif isinstance(error, GoodfetchError):
-        wrapped_code = error.code
-    else:
-        wrapped_code = None
-    failed = HookFailedError(
-        f"the `{stage}` Hook `{hook}` failed with {kind}: {message}",
-        details={
-            "stage": stage,
-            "hook": hook,
-            "label": label,
-            "exception_type": kind,
-            "exception_message": message,
-            "exception_stack": "".join(traceback.format_tb(error.__traceback__)),
-            "wrapped_code": wrapped_code,
-        },
-    )
-    if isinstance(error, GoodfetchError):
-        failed.retryable = error.retryable
-    return failed
-
-
-def handler_failed(label: str, error: Exception) -> HandlerFailedError:
-    """The `handler_failed` of a handler that raised `error`, its own (ADR 0109).
-
-    The message names the exception's type and message, and the details
-    carry them with the frames of its traceback.
-    """
-    kind = type(error).__name__
-    message = str(error)
-    return HandlerFailedError(
-        f"the handler of the Label {label} failed with {kind}: {message}",
-        details={
-            "exception_type": kind,
-            "exception_message": message,
-            "exception_stack": "".join(traceback.format_tb(error.__traceback__)),
-        },
-    )
 
 
 def _finish_params(

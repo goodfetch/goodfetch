@@ -57,6 +57,7 @@ use crate::tasks::TaskOwner;
 use crate::transport;
 use delegation::FileBackend;
 
+mod coordinator;
 mod delegation;
 mod live;
 mod memory;
@@ -1349,9 +1350,17 @@ impl Politeness {
         let opened = path.clone();
         let work = options.work.clone();
         let busy_timeout = options.busy_timeout;
+        let wake_grace = options.wake_grace;
         let (connection, folder, (mut listener, endpoint)) = owner
             .blocking(move || -> Result<_, PolitenessError> {
-                let connection = open_file(&opened, vfs.as_deref(), busy_timeout, &work, &tables)?;
+                let connection = open_file(
+                    &opened,
+                    vfs.as_deref(),
+                    busy_timeout,
+                    wake_grace,
+                    &work,
+                    &tables,
+                )?;
                 let endpoint =
                     |error: std::io::Error| PolitenessError::WakeEndpoint(error.to_string());
                 let folder =
@@ -2191,6 +2200,7 @@ fn open_file(
     path: &Path,
     vfs: Option<&str>,
     busy_timeout: std::time::Duration,
+    wake_grace: std::time::Duration,
     work: &CountedWork,
     tables: &[PolitenessTables],
 ) -> Result<FileBackend, PolitenessError> {
@@ -2216,7 +2226,7 @@ fn open_file(
         .and_then(|connection| {
             prepare_statements(&connection, tables)
                 .and_then(|()| delegation::Commits::count(&connection, work))
-                .map(|commits| FileBackend::new(connection, commits, work.clone()))
+                .map(|commits| FileBackend::new(connection, commits, work.clone(), wake_grace))
                 .map_err(|error| sqlite_error(path, &error))
         })
 }

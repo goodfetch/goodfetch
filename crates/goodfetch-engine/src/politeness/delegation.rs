@@ -1,39 +1,27 @@
-//! The Politeness file's Delegations (ADR 0142, issue 2172): a key whose
-//! engine holds its Delegation is served from memory, its Permits granted
-//! and given back in [`memory::Store`] with no transaction, whichever of
-//! the engine's Runs takes them. The file records each Delegation, its key,
-//! Run, run epoch and folder, and the engine's wake endpoint. Another
-//! engine's take of that key waits in turn and recalls the Delegation
-//! through that endpoint: the holder writes the key's state and a row for
-//! each of its Permits in flight to the file, in one transaction, puts its
-//! own Runs' waiters ahead of the recaller's turn, gives the Delegation
-//! back and wakes the waiter whose turn it is; from then on
-//! both engines take the key's Permits in the file, until a give back
-//! finds no other engine's Permit or waiter of it. A Delegation whose Run
-//! is gone is reclaimed, its delay counted from the reclaim.
-//!
-//! Delegations are taken by group commit, with no timer: the keys asked
-//! for while the actor runs a group of jobs are delegated after it, at most
-//! [`DELEGATIONS_PER_TRANSACTION`] in one transaction. A Delegation is
-//! given back lazily, once every Run of the engine that took one of its
-//! Permits has stopped and none is in flight; a site's ask, such as a
-//! backoff or a Crawl-delay, is written to the file as soon as it is
-//! learned.
+//! The SQLite Politeness file adapter (ADRs 0129 and 0142, issue 2172):
+//! pairs synchronous SQLite `IMMEDIATE` transaction primitives, `Commits`
+//! row accounting, dead-holder reclaim, `REHOLD` holder updates, `JOIN_AHEAD`
+//! waiter preservation, wake-endpoint turns, and partially delegated
+//! `KeyState::load_delegated` reads with the shared internal
+//! [`DelegationCoordinator`].
 
-use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem;
 use std::path::Path;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use goodfetch_counted_work::{CountedWork, Row};
 use rusqlite::{Connection, OptionalExtension as _};
 use tokio::sync::oneshot;
 
+use super::coordinator::{
+    AskedTakeDispatch, ChangeDecision, ChunkAcquisition, DelegationCoordinator, GiveBackDecision,
+    KeyAcquisition, RecallSnapshot, RecordEndingDecision, ReleaseCommit, StopWaitingPlan,
+    TakeDecision,
+};
 use super::{
-    Context, DELEGATE, DELEGATION, DELEGATIONS_PER_TRANSACTION, Ending, Erased, GONE_WAITERS,
-    Holder, KeyState, NEXT_GENERATION, Permit, PolitenessError, REHOLD, STOP_WAITING, SharedRule,
-    TAKE, Take, Taken, Turn, UNDELEGATE, WAITERS_OF, changed, in_flight, memory, milliseconds,
-    next_turn, reclaim, sqlite_error,
+    Context, DELEGATE, DELEGATION, Ending, Erased, GONE_WAITERS, Holder, KeyState, NEXT_GENERATION,
+    Permit, PolitenessError, REHOLD, STOP_WAITING, SharedRule, TAKE, Take, Taken, Turn, UNDELEGATE,
+    WAITERS_OF, changed, in_flight, memory, milliseconds, next_turn, reclaim, sqlite_error,
 };
 use crate::sqlite_store;
 use crate::sync::{Arc, Mutex};
@@ -73,38 +61,18 @@ impl Commits {
     }
 }
 
-/// A key's Delegation this engine holds.
-struct Delegation {
-    /// The Run the file's row names, live while the engine holds it.
-    holder: Holder,
-    /// The engine's Runs that took a Permit of it and have not stopped.
-    runs: Vec<Holder>,
-    /// The rule whose state it holds in memory, which writes it back.
-    rule: SharedRule,
-}
-
 /// A take waiting for its group's Delegations.
 struct Asked {
     take: Take<'static>,
     answer: Answer,
 }
 
-/// The Politeness file's connection, and the keys its Delegations hold in
-/// memory.
+/// The Politeness file's connection and shared local Delegation coordinator.
 pub(super) struct FileBackend {
     connection: Connection,
     commits: Commits,
-    work: CountedWork,
-    store: memory::Store,
-    tables: memory::MemoryTables,
-    delegations: BTreeMap<String, Delegation>,
+    coordinator: DelegationCoordinator<Holder, i64>,
     asked: Vec<Asked>,
-    /// The file's row of each Permit a recalled Delegation granted and
-    /// wrote to the file, by the ID its grant gave it.
-    recalled: HashMap<i64, i64>,
-    /// The keys another engine also uses, whose Permits are taken in the
-    /// file without asking for their Delegation.
-    shared: HashSet<String>,
 }
 
 /// Runs `work` in one `IMMEDIATE` transaction of `connection`, its commit
@@ -120,35 +88,33 @@ fn transaction<T>(
 }
 
 impl FileBackend {
-    pub(super) fn new(connection: Connection, commits: Commits, work: CountedWork) -> Self {
+    pub(super) fn new(
+        connection: Connection,
+        commits: Commits,
+        work: CountedWork,
+        wake_grace: Duration,
+    ) -> Self {
         Self {
             connection,
             commits,
-            work,
-            store: memory::Store::default(),
-            tables: memory::MemoryTables::default(),
-            delegations: BTreeMap::new(),
+            coordinator: DelegationCoordinator::new(wake_grace, work),
             asked: Vec::new(),
-            recalled: HashMap::new(),
-            shared: HashSet::new(),
         }
     }
 
-    /// Takes a Permit as `take` says and sends the answer to `answer`: from
-    /// memory when the engine holds the key's Delegation, whatever its
-    /// holder's `politeness.delegation`, so the key's limits hold across
-    /// its Runs; after the group's Delegations are taken
-    /// ([`take_asked_delegations`](Self::take_asked_delegations)) when its
-    /// holder delegates and its rule may; otherwise in one transaction of
-    /// the file.
+    /// Takes a Permit as `take` says and sends the answer to `answer`,
+    /// routing through the shared Delegation coordinator.
     pub(super) fn take(&mut self, context: &Context, take: Take<'static>, answer: Answer) {
-        let delegates = take.rule.0.delegates();
-        if delegates && self.delegations.contains_key(&*take.key) {
-            let _ = answer.send(Ok(self.taken_delegated(context, &take)));
-        } else if delegates && take.holder.delegates && !self.shared.contains(&*take.key) {
-            self.asked.push(Asked { take, answer });
-        } else {
-            let _ = answer.send(self.taken_in_file(context, &take));
+        match self.coordinator.take(&take, |_| true, true) {
+            TakeDecision::Delegated { taken, wake } => {
+                let _ = answer.send(Ok((taken, wake.map(|turn| context.local(turn)))));
+            }
+            TakeDecision::AskDelegation => {
+                self.asked.push(Asked { take, answer });
+            }
+            TakeDecision::BackingStore => {
+                let _ = answer.send(self.taken_in_file(context, &take));
+            }
         }
     }
 
@@ -167,113 +133,86 @@ impl FileBackend {
         .map_err(|error| sqlite_error(&context.path, &error))
     }
 
-    /// A take under the key's Delegation, in memory: its waiter is woken
-    /// within the engine.
-    fn taken_delegated(&mut self, context: &Context, take: &Take<'_>) -> (Taken, Option<Turn>) {
-        let holder = &*take.holder;
-        if let Some(delegation) = self.delegations.get_mut(&*take.key)
-            && !delegation
-                .runs
-                .iter()
-                .any(|run| run.run_id == holder.run_id)
-        {
-            delegation.runs.push(holder.clone());
-        }
-        let (mut taken, turn) = take.in_memory(&mut self.store, &mut self.tables);
-        if let Taken::Granted(permit) = &mut taken {
-            permit.delegated = true;
-        }
-        (taken, turn.map(|turn| context.local(turn)))
-    }
-
-    /// Takes the Delegations of the keys asked for since the last group, at
-    /// most [`DELEGATIONS_PER_TRANSACTION`] in one transaction counted on
-    /// `E6.delegation_transactions`, then answers each take: from memory
-    /// under its key's Delegation, otherwise in the file.
+    /// Takes the Delegations of the keys asked for since the last group in
+    /// bounded SQLite transactions counted on `E6.delegation_transactions`,
+    /// then answers each take in arrival order.
     pub(super) fn take_asked_delegations(&mut self, context: &Context) {
         if self.asked.is_empty() {
             return;
         }
         let asked = mem::take(&mut self.asked);
-        let mut seen = HashSet::new();
-        let keys: Vec<&Asked> = asked
-            .iter()
-            .filter(|asked| {
-                !self.delegations.contains_key(&*asked.take.key) && seen.insert(&*asked.take.key)
-            })
-            .collect();
-        for group in keys.chunks(DELEGATIONS_PER_TRANSACTION) {
-            self.delegate(context, group);
+        let batch = self
+            .coordinator
+            .plan_delegation_chunks(&asked, |item| &item.take, |_| true);
+        for chunk in batch.chunks() {
+            self.delegate(context, &asked, chunk);
         }
         for asked in asked {
-            let answer = if self.delegations.contains_key(&*asked.take.key) {
-                Ok(self.taken_delegated(context, &asked.take))
-            } else {
-                self.taken_in_file(context, &asked.take)
+            let answer = match self.coordinator.dispatch_asked_take(&asked.take, |_| true) {
+                AskedTakeDispatch::Delegated { taken, wake } => {
+                    Ok((taken, wake.map(|turn| context.local(turn))))
+                }
+                AskedTakeDispatch::BackingStore => self.taken_in_file(context, &asked.take),
             };
             let _ = asked.answer.send(answer);
         }
     }
 
-    /// Takes in one transaction the Delegation of each key `group` asks
-    /// for that no other engine's live Run holds, and that has no Permit
-    /// in the file or waiter; a failed transaction takes none, and their
-    /// takes go to the file. A key it could not take is shared: its
-    /// takes go to the file until a give back finds it no longer is.
-    fn delegate(&mut self, context: &Context, group: &[&Asked]) {
+    /// Takes in one SQLite transaction the Delegation of each key in `chunk`
+    /// that no other engine's live Run holds and that has no Permit or waiter
+    /// in the file; rolls back partial table loads if the transaction fails.
+    fn delegate(&mut self, context: &Context, asked: &[Asked], chunk: &[usize]) {
         let Some(endpoint) = &context.endpoint else {
             return;
         };
-        let tables = &mut self.tables;
-        let mut delegated = Vec::new();
-        let taken = transaction(
-            &self.connection,
-            &self.commits,
-            Row::PolitenessDelegationTransactions,
-            |transaction| {
-                for asked in group {
-                    if delegated_in(transaction, context, endpoint, asked, tables)? {
-                        delegated.push(*asked);
+        let mut granted = vec![false; chunk.len()];
+        let mut loaded = Vec::new();
+        let taken = {
+            let tables = self.coordinator.tables_mut();
+            transaction(
+                &self.connection,
+                &self.commits,
+                Row::PolitenessDelegationTransactions,
+                |transaction| {
+                    for (pos, &idx) in chunk.iter().enumerate() {
+                        if delegated_in(transaction, context, endpoint, &asked[idx].take, tables)? {
+                            granted[pos] = true;
+                            loaded.push(idx);
+                        }
                     }
-                }
-                Ok(())
-            },
-        );
-        match taken {
+                    Ok(())
+                },
+            )
+        };
+        let outcome = match taken {
             Ok(()) => {
-                for asked in group {
-                    if !delegated
-                        .iter()
-                        .any(|taken| taken.take.key == asked.take.key)
-                    {
-                        self.shared.insert(asked.take.key.clone().into_owned());
-                    }
-                }
-                for asked in delegated {
-                    self.work.count(Row::PolitenessDelegations);
-                    self.delegations.insert(
-                        asked.take.key.clone().into_owned(),
-                        Delegation {
-                            holder: asked.take.holder.clone().into_owned(),
-                            runs: Vec::new(),
-                            rule: asked.take.rule.clone().into_owned(),
-                        },
-                    );
-                }
+                let results = chunk
+                    .iter()
+                    .enumerate()
+                    .map(|(pos, &idx)| {
+                        let key_outcome = if granted[pos] {
+                            KeyAcquisition::Granted(asked[idx].take.holder.clone().into_owned())
+                        } else {
+                            KeyAcquisition::Contested
+                        };
+                        (idx, key_outcome)
+                    })
+                    .collect();
+                ChunkAcquisition::Completed(results)
             }
             Err(error) => {
-                for asked in delegated {
-                    asked.take.rule.0.forget(&mut self.tables, &asked.take.key);
-                }
                 tracing::warn!(%error, "the Politeness file's Delegations were not taken; their Permits are taken in the file");
+                ChunkAcquisition::RolledBack { loaded }
             }
-        }
+        };
+        self.coordinator
+            .commit_delegation_chunk(asked, |item| &item.take, outcome);
     }
 
     /// Gives `permit` back at `now` after its request ended as `ending`:
-    /// in memory when its key's Delegation granted it, a site's ask then
-    /// written to the file in one transaction, otherwise in one
-    /// transaction of the file.
+    /// in memory when its key's live Delegation granted it, a site's ask
+    /// written back immediately on `E6.origin_transactions`, otherwise in
+    /// one transaction of the file.
     pub(super) fn give_back(
         &mut self,
         context: &Context,
@@ -282,66 +221,67 @@ impl FileBackend {
         ending: Ending,
         now: SystemTime,
     ) -> Result<(Option<SystemTime>, Option<Turn>), PolitenessError> {
-        let filed = if permit.delegated {
-            self.recalled.remove(&permit.id).map(|id| Permit {
-                id,
-                key: permit.key.clone(),
-                send_at: permit.send_at,
-                delegated: false,
-            })
-        } else {
-            None
-        };
-        if let Some(permit) = filed.as_ref().or((!permit.delegated).then_some(permit)) {
-            let shared = self.shared.contains(&permit.key);
-            let (given, alone) = transaction(
-                &self.connection,
-                &self.commits,
-                Row::PolitenessTransactions,
-                |transaction| {
-                    let given = rule.0.given_back(transaction, permit, ending, now)?;
-                    let alone =
-                        shared && used_by_this_engine_alone(transaction, context, &permit.key)?;
-                    Ok((given, alone))
-                },
-            )
-            .map_err(|error| sqlite_error(&context.path, &error))?;
-            if alone {
-                self.shared.remove(&permit.key);
+        match self.coordinator.give_back(permit, rule, ending, now) {
+            GiveBackDecision::BackingStore { promoted } => {
+                let filed = promoted.map(|id| Permit {
+                    id,
+                    key: permit.key.clone(),
+                    send_at: permit.send_at,
+                    delegated: false,
+                });
+                let effective = filed.as_ref().unwrap_or(permit);
+                let shared = self.coordinator.is_shared(&effective.key);
+                let (given, alone) = transaction(
+                    &self.connection,
+                    &self.commits,
+                    Row::PolitenessTransactions,
+                    |transaction| {
+                        let given = rule.0.given_back(transaction, effective, ending, now)?;
+                        let alone = shared
+                            && used_by_this_engine_alone(transaction, context, &effective.key)?;
+                        Ok((given, alone))
+                    },
+                )
+                .map_err(|error| sqlite_error(&context.path, &error))?;
+                if alone {
+                    self.coordinator.mark_unshared(&effective.key);
+                }
+                Ok(given)
             }
-            return Ok(given);
+            GiveBackDecision::Delegated {
+                ready_at,
+                wake,
+                needs_write_back,
+                idle,
+            } => {
+                // An ending other than done is what the site asked, a back-off
+                // or a wait: an origin's work, as a site's ask is (#1899).
+                if needs_write_back {
+                    let tables = self.coordinator.tables();
+                    transaction(
+                        &self.connection,
+                        &self.commits,
+                        Row::PolitenessOriginTransactions,
+                        |transaction| rule.0.write_back(tables, &permit.key, transaction),
+                    )
+                    .map_err(|error| sqlite_error(&context.path, &error))?;
+                }
+                if let Some(turn) = wake {
+                    return Ok((ready_at, Some(context.local(turn))));
+                }
+                if !idle {
+                    return Ok((ready_at, None));
+                }
+                let plan = StopWaitingPlan {
+                    idle: vec![permit.key.clone()],
+                    rehold: Vec::new(),
+                };
+                let mut released = self
+                    .release(now, plan)
+                    .map_err(|error| sqlite_error(&context.path, &error))?;
+                Ok((ready_at, released.pop()))
+            }
         }
-        let (ready_at, turn) =
-            rule.0
-                .given_back_in_memory(&mut self.store, &mut self.tables, permit, ending, now);
-        // An ending other than done is what the site asked, a back-off or
-        // a wait: an origin's work, as a site's ask is (#1899).
-        if ending != Ending::Done {
-            let tables = &self.tables;
-            transaction(
-                &self.connection,
-                &self.commits,
-                Row::PolitenessOriginTransactions,
-                |transaction| rule.0.write_back(tables, &permit.key, transaction),
-            )
-            .map_err(|error| sqlite_error(&context.path, &error))?;
-        }
-        if let Some(turn) = turn {
-            return Ok((ready_at, Some(context.local(turn))));
-        }
-        // The last Permit in flight of a Delegation whose Runs all stopped
-        // gives it back.
-        let idle = self
-            .delegations
-            .get(&permit.key)
-            .is_some_and(|delegation| delegation.runs.is_empty());
-        if !idle {
-            return Ok((ready_at, None));
-        }
-        let mut released = self
-            .release(now, vec![permit.key.clone()])
-            .map_err(|error| sqlite_error(&context.path, &error))?;
-        Ok((ready_at, released.pop()))
     }
 
     /// Applies `ending` to `key`'s rule state without returning a Permit or
@@ -355,34 +295,40 @@ impl FileBackend {
         ending: Ending,
         now: SystemTime,
     ) -> Result<Option<SystemTime>, PolitenessError> {
-        if self.delegations.contains_key(key) {
-            let ready_at =
-                rule.0
-                    .recorded_ending_in_memory(&self.store, &mut self.tables, key, ending, now);
-            if ending != Ending::Done {
-                let tables = &self.tables;
-                transaction(
-                    &self.connection,
-                    &self.commits,
-                    Row::PolitenessOriginTransactions,
-                    |transaction| rule.0.write_back(tables, key, transaction),
-                )
-                .map_err(|error| sqlite_error(&context.path, &error))?;
+        match self
+            .coordinator
+            .record_ending(key, rule, ending, now, |_| true)
+        {
+            RecordEndingDecision::Delegated {
+                ready_at,
+                needs_write_back,
+            } => {
+                if needs_write_back {
+                    let tables = self.coordinator.tables();
+                    transaction(
+                        &self.connection,
+                        &self.commits,
+                        Row::PolitenessOriginTransactions,
+                        |transaction| rule.0.write_back(tables, key, transaction),
+                    )
+                    .map_err(|error| sqlite_error(&context.path, &error))?;
+                }
+                Ok(ready_at)
             }
-            return Ok(ready_at);
+            RecordEndingDecision::BackingStore => transaction(
+                &self.connection,
+                &self.commits,
+                Row::PolitenessOriginTransactions,
+                |transaction| rule.0.recorded_ending(transaction, key, ending, now),
+            )
+            .map_err(|error| sqlite_error(&context.path, &error)),
         }
-        transaction(
-            &self.connection,
-            &self.commits,
-            Row::PolitenessOriginTransactions,
-            |transaction| rule.0.recorded_ending(transaction, key, ending, now),
-        )
-        .map_err(|error| sqlite_error(&context.path, &error))
     }
 
     /// Changes the state `S` keeps under `key` as
     /// [`Politeness::change`](super::Politeness::change) does: in memory
-    /// while the engine holds the Delegation it is kept under, a site's
+    /// while the engine holds the Delegation it is kept under (loading
+    /// non-delegated SQLite state via [`KeyState::load_delegated`]), a site's
     /// ask then written to the file; otherwise in one transaction of the
     /// file, counted on [`KeyState::TRANSACTIONS`], or with the
     /// Delegation's asks when it reads a site's ask
@@ -395,37 +341,46 @@ impl FileBackend {
         change: impl FnOnce(&mut S) -> (T, S::Writes),
     ) -> Result<T, PolitenessError> {
         let failed = |error: rusqlite::Error| sqlite_error(&context.path, &error);
-        let delegated =
-            S::delegated_under(key).is_some_and(|under| self.delegations.contains_key(under));
-        if !delegated {
-            let commits = &self.commits;
-            return transaction(&self.connection, commits, S::TRANSACTIONS, |transaction| {
-                changed(transaction, key, reads, |state: &mut S| {
-                    let (answer, writes) = change(state);
-                    if S::read_an_ask(&writes) {
-                        // A site's ask is no Permit's work, as under a
-                        // Delegation (#1899).
-                        commits.count_on(Row::PolitenessOriginTransactions);
-                    }
-                    (answer, writes)
-                })
-            })
-            .map_err(failed);
-        }
-        let mut state =
-            S::load_delegated(&self.connection, &self.tables, key, reads).map_err(failed)?;
-        let (answer, writes) = change(&mut state);
-        state.save_to(&mut self.tables, key, &writes);
-        if S::asked(&writes) {
-            transaction(
-                &self.connection,
-                &self.commits,
-                Row::PolitenessOriginTransactions,
-                |transaction| state.save(transaction, key, &writes),
+        let connection = &self.connection;
+        match self
+            .coordinator
+            .change::<S, _, _, _, _>(
+                key,
+                reads,
+                |_| true,
+                |tables, key, reads| S::load_delegated(connection, tables, key, reads),
+                change,
             )
-            .map_err(failed)?;
+            .map_err(failed)?
+        {
+            ChangeDecision::Delegated { answer, asked } => {
+                if let Some((state, writes)) = asked {
+                    transaction(
+                        &self.connection,
+                        &self.commits,
+                        Row::PolitenessOriginTransactions,
+                        |transaction| state.save(transaction, key, &writes),
+                    )
+                    .map_err(failed)?;
+                }
+                Ok(answer)
+            }
+            ChangeDecision::BackingStore(change) => {
+                let commits = &self.commits;
+                transaction(&self.connection, commits, S::TRANSACTIONS, |transaction| {
+                    changed(transaction, key, reads, |state: &mut S| {
+                        let (answer, writes) = change(state);
+                        if S::read_an_ask(&writes) {
+                            // A site's ask is no Permit's work, as under a
+                            // Delegation (#1899).
+                            commits.count_on(Row::PolitenessOriginTransactions);
+                        }
+                        (answer, writes)
+                    })
+                })
+                .map_err(failed)
+            }
         }
-        Ok(answer)
     }
 
     /// Gives back the Delegation of `key`, which another engine recalled
@@ -440,18 +395,23 @@ impl FileBackend {
         key: &str,
         now: SystemTime,
     ) -> Result<Vec<Turn>, PolitenessError> {
-        let Some(delegation) = self.delegations.get(key) else {
+        let Some(RecallSnapshot {
+            meta: holder,
+            rule,
+            tables,
+            permits,
+            waiting,
+        }) = self.coordinator.recall_snapshot(key)
+        else {
             return Ok(Vec::new());
         };
-        let (permits, waiting) = self.store.recall_view(key);
-        let (holder, tables) = (&delegation.holder, &self.tables);
         let endpoint = context.endpoint.as_deref().unwrap_or_default();
         let (rows, turn) = transaction(
             &self.connection,
             &self.commits,
             Row::PolitenessRunTransactions,
             |transaction| {
-                delegation.rule.0.write_back(tables, key, transaction)?;
+                rule.0.write_back(tables, key, transaction)?;
                 let mut rows = Vec::with_capacity(permits.len());
                 for _ in &permits {
                     transaction.prepare_cached(TAKE)?.execute((
@@ -485,12 +445,9 @@ impl FileBackend {
             in_flight = rows.len(),
             "a recalled Delegation is given back"
         );
-        self.recalled.extend(permits.into_iter().zip(rows));
-        if let Some(delegation) = self.delegations.remove(key) {
-            delegation.rule.0.forget(&mut self.tables, key);
-        }
-        self.store.recall(key);
-        self.shared.insert(key.to_owned());
+        let promoted = permits.into_iter().zip(rows).collect();
+        self.coordinator
+            .finish_delegation_release(key, ReleaseCommit::Recalled { promoted });
         Ok(turn.into_iter().collect())
     }
 
@@ -517,56 +474,31 @@ impl FileBackend {
             },
         )
         .map_err(failed)?;
-        self.store.stop_waiting(run_id);
-        let mut stopped = Vec::new();
-        for (key, delegation) in &mut self.delegations {
-            let before = delegation.runs.len();
-            delegation.runs.retain(|run| run.run_id != run_id);
-            if delegation.runs.len() < before || delegation.holder.run_id == run_id {
-                stopped.push(key.clone());
-            }
-        }
-        self.release(now, stopped).map_err(failed)
+        let plan = self.coordinator.stop_waiting(run_id, |holder, runs| {
+            !runs.iter().any(|run| run.run_id == holder.run_id)
+        });
+        self.release(now, plan).map_err(failed)
     }
 
-    /// Gives back, in one transaction, each Delegation of `keys` no
-    /// running Run of the engine took a Permit of with none in flight, its
-    /// state written back to the file, and names another running Run in
-    /// the row of one whose Run stopped; answers the waiters of the keys
-    /// given back whose turn came.
-    fn release(&mut self, now: SystemTime, keys: Vec<String>) -> rusqlite::Result<Vec<Turn>> {
-        let mut idle = Vec::new();
-        let mut rehold = Vec::new();
-        for key in keys {
-            let Some(delegation) = self.delegations.get(&key) else {
-                continue;
-            };
-            if delegation.runs.is_empty() {
-                if self.store.in_flight(&key) == 0 {
-                    idle.push(key);
-                }
-            } else if !delegation
-                .runs
-                .iter()
-                .any(|run| run.run_id == delegation.holder.run_id)
-                && let Some(run) = delegation.runs.first()
-            {
-                rehold.push((key, run.clone()));
-            }
-        }
-        if idle.is_empty() && rehold.is_empty() {
+    /// Gives back, in one transaction, each idle Delegation in `plan`, its
+    /// state written back to the file, and names another running Run in the
+    /// row of each Delegation needing `REHOLD`; answers the waiters of the
+    /// keys given back whose turn came.
+    fn release(&mut self, now: SystemTime, plan: StopWaitingPlan) -> rusqlite::Result<Vec<Turn>> {
+        if plan.is_empty() {
             return Ok(Vec::new());
         }
-        let (delegations, tables) = (&self.delegations, &self.tables);
+        let coordinator = &self.coordinator;
+        let tables = coordinator.tables();
         let turns = transaction(
             &self.connection,
             &self.commits,
             Row::PolitenessRunTransactions,
             |transaction| {
                 let mut turns = Vec::new();
-                for key in &idle {
-                    if let Some(delegation) = delegations.get(key) {
-                        delegation.rule.0.write_back(tables, key, transaction)?;
+                for key in &plan.idle {
+                    if let Some(rule) = coordinator.delegation_rule(key) {
+                        rule.0.write_back(tables, key, transaction)?;
                     }
                     transaction.prepare_cached(UNDELEGATE)?.execute([key])?;
                     let generation: i64 = transaction
@@ -574,7 +506,7 @@ impl FileBackend {
                         .query_row([key], |row| row.get(0))?;
                     turns.extend(next_turn(transaction, key, generation, now)?);
                 }
-                for (key, holder) in &rehold {
+                for (key, holder) in &plan.rehold {
                     transaction.prepare_cached(REHOLD)?.execute((
                         key,
                         &holder.run_id,
@@ -585,16 +517,16 @@ impl FileBackend {
                 Ok(turns)
             },
         )?;
-        for key in idle {
-            if let Some(delegation) = self.delegations.remove(&key) {
-                delegation.rule.0.forget(&mut self.tables, &key);
-                self.store.forget(&key);
-            }
+        for key in plan.idle {
+            self.coordinator.finish_delegation_release(
+                &key,
+                ReleaseCommit::Idle {
+                    promoted: Vec::new(),
+                },
+            );
         }
-        for (key, holder) in rehold {
-            if let Some(delegation) = self.delegations.get_mut(&key) {
-                delegation.holder = holder;
-            }
+        for (key, holder) in plan.rehold {
+            self.coordinator.update_meta(&key, holder);
         }
         Ok(turns)
     }
@@ -731,7 +663,7 @@ pub(super) const JOIN_AHEAD: &str =
     "INSERT OR IGNORE INTO waiters (key, run_id, endpoint, turn, woken, woken_at)
     VALUES (?1, ?2, ?3, (SELECT coalesce(min(turn), 1) FROM waiters WHERE key = ?1) - 1, ?4, 0)";
 
-/// Takes the Delegation of `asked`'s key in `transaction`, its state loaded
+/// Takes the Delegation of `take`'s key in `transaction`, its state loaded
 /// into `tables`, when no other engine's live Run holds it and the file
 /// holds no Permit or waiter of it, the Permits of gone Runs reclaimed
 /// first; answers whether it did.
@@ -739,10 +671,9 @@ fn delegated_in(
     transaction: &Connection,
     context: &Context,
     endpoint: &str,
-    asked: &Asked,
+    take: &Take<'_>,
     tables: &mut memory::MemoryTables,
 ) -> rusqlite::Result<bool> {
-    let take = &asked.take;
     let key = &*take.key;
     if held_elsewhere(transaction, context, key, &*take.rule.0, take.now)?.is_some() {
         return Ok(false);

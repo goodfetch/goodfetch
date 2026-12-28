@@ -717,9 +717,17 @@ pub(super) async fn after_response(
             let bytes = body.bytes().to_vec();
             let new_len = bytes.len();
             let request_id = current_response.as_ref().map(|r| r.request_id.as_str());
+            let encoding = goodfetch_engine::run_files::BodyEncodingHint::new(
+                current_response
+                    .as_ref()
+                    .and_then(|r| r.encoding.as_deref()),
+                current_response
+                    .as_ref()
+                    .and_then(|r| r.headers.get("content-type").map(String::as_str)),
+            );
             if let Some(facts) = target
                 .run
-                .replace_body(tiers, page.page_id, request_id, bytes)
+                .replace_body(tiers, page.page_id, request_id, bytes, encoding)
                 .await
             {
                 if let Some(response) = facts.response.clone() {

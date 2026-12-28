@@ -1051,6 +1051,7 @@ impl FetchTiers {
         page_id: &PageId,
         request_id: Option<&str>,
         body: Vec<u8>,
+        encoding: goodfetch_engine::run_files::BodyEncodingHint<'_>,
     ) -> Option<PageFacts> {
         let body = bytes::Bytes::from(body);
         if let Some(page) = self.served.served_page(page_id) {
@@ -1064,7 +1065,7 @@ impl FetchTiers {
         }
         if self.served.is_light_page(page_id) {
             if let Some(request_id) = request_id {
-                match run.files.store_body(body.clone()).await {
+                match run.files.store_body(body.clone(), encoding).await {
                     Ok(stored) => {
                         self.served
                             .keep_light_body(page_id, request_id.to_owned(), stored);
@@ -1083,6 +1084,7 @@ impl FetchTiers {
                 page_id,
                 request_id.to_owned(),
                 body.clone(),
+                encoding,
                 Arc::clone(run),
             );
         }

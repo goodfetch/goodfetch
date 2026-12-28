@@ -97,7 +97,10 @@ impl KeptResponsesConfig {
 enum KeptBody {
     /// Whole decoded body held in memory for the attempt's life; stored in
     /// the Run's folder lazily on the first `response.body` call (ADR 0140).
-    Bytes(Bytes),
+    Bytes {
+        body: Bytes,
+        content_type: Option<String>,
+    },
     /// Already stored in the Run's folder by an earlier `response.body` call.
     Stored(BodyHandle),
     /// Omitted because keeping it would exceed `fetch.kept_responses.max_size`.
@@ -178,7 +181,7 @@ impl KeptResponses {
         let mut state = self.0.state.lock();
         state.own_request_id = Some(request_id.to_owned());
         state.entries.retain(|entry| entry.request_id != request_id);
-        if let Some(KeptBody::Bytes(bytes)) = state.by_request_id.remove(request_id) {
+        if let Some(KeptBody::Bytes { body: bytes, .. }) = state.by_request_id.remove(request_id) {
             state.used_bytes = state
                 .used_bytes
                 .saturating_sub(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
@@ -295,11 +298,20 @@ impl KeptResponses {
         let request_id = request_id.to_owned();
         match held {
             KeptBody::Stored(handle) => Some(Box::pin(std::future::ready(Ok(handle)))),
-            KeptBody::Bytes(bytes) => {
+            KeptBody::Bytes { body, content_type } => {
                 let kept = self.clone();
                 let run = Arc::clone(run);
                 Some(Box::pin(async move {
-                    let stored = run.files.store_body(bytes).await.map_err(|error| {
+                    let stored = run
+                        .files
+                        .store_body(
+                            body,
+                            goodfetch_engine::run_files::BodyEncodingHint::content_type(
+                                content_type.as_deref(),
+                            ),
+                        )
+                        .await
+                        .map_err(|error| {
                         CallError::new(
                             &BODY_UNAVAILABLE,
                             format!(
@@ -371,6 +383,11 @@ impl ResponseObserver for KeptResponses {
             if state.own_request_id.as_deref() == Some(response.request_id) {
                 return;
             }
+            let content_type = response
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                .map(|(_, value)| value.clone());
             let headers = response
                 .headers
                 .iter()
@@ -407,7 +424,10 @@ impl ResponseObserver for KeptResponses {
                         }
                     } else {
                         state.used_bytes = next_total;
-                        KeptBody::Bytes(Bytes::copy_from_slice(bytes))
+                        KeptBody::Bytes {
+                            body: Bytes::copy_from_slice(bytes),
+                            content_type,
+                        }
                     }
                 }
                 None => KeptBody::Unavailable {

@@ -296,7 +296,12 @@ pub(super) async fn answered(
 ) -> Result<PageResponse, CallError> {
     let request_id = tiers.next_request(page_id);
     let stored = files
-        .store_body(fetched.body)
+        .store_body(
+            fetched.body,
+            goodfetch_engine::run_files::BodyEncodingHint::content_type(
+                fetched.headers.get("content-type"),
+            ),
+        )
         .await
         .map_err(|error| failed(fetched.url.as_str(), &error))?;
     tiers.keep_body(page_id, &request_id, stored);

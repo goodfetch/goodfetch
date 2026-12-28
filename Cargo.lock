@@ -3497,6 +3497,7 @@ dependencies = [
  "goodfetch-confinement",
  "goodfetch-counted-work",
  "goodfetch-dev-workspace-hack",
+ "goodfetch-encoding",
  "goodfetch-protocol",
  "goodfetch-runtime",
  "goodfetch-saved-file",

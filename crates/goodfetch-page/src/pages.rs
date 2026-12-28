@@ -3341,27 +3341,37 @@ impl Pages {
         // says, beside the call, never before it (ADR 0086).
         self.sessions
             .read_robots_txt_for_response(&page, steps, &fetched.response.url);
-        let kept =
-            match fetched.body {
-                browser_fetch::Body::Whole(bytes) => {
-                    let handle = page.run.files.store_body(bytes.into()).await.map_err(
-                        |error| {
-                            CallError::protocol(
-                                ProtocolFailure::InternalError,
-                                format!(
-                                    "the response's body was not kept in the Run's folder: {error}"
-                                ),
-                            )
-                        },
-                    )?;
-                    Requested::Whole(handle)
-                }
-                browser_fetch::Body::Cut { received, expected } => Requested::Cut {
-                    url: fetched.response.url.clone(),
-                    received,
-                    expected,
-                },
-            };
+        let kept = match fetched.body {
+            browser_fetch::Body::Whole(bytes) => {
+                let content_type = fetched
+                    .response
+                    .headers
+                    .get("content-type")
+                    .map(String::as_str);
+                let handle = page
+                    .run
+                    .files
+                    .store_body(
+                        bytes.into(),
+                        goodfetch_engine::run_files::BodyEncodingHint::content_type(content_type),
+                    )
+                    .await
+                    .map_err(|error| {
+                        CallError::protocol(
+                            ProtocolFailure::InternalError,
+                            format!(
+                                "the response's body was not kept in the Run's folder: {error}"
+                            ),
+                        )
+                    })?;
+                Requested::Whole(handle)
+            }
+            browser_fetch::Body::Cut { received, expected } => Requested::Cut {
+                url: fetched.response.url.clone(),
+                received,
+                expected,
+            },
+        };
         page.owner
             .keep_requested_body(fetched.response.request_id.clone(), kept);
         self.sessions
@@ -3692,6 +3702,10 @@ impl Pages {
         .await?;
         if read_encoding {
             response.encoding = read.take_encoding();
+            if let Some(encoding) = response.encoding.as_deref() {
+                page.owner
+                    .record_document_encoding(&response.request_id, encoding);
+            }
         }
         let consent_observed = if read.consent_detected() {
             ConsentObserved::Detected {

@@ -2037,6 +2037,75 @@ mod replayed_tests {
 
         live.finish().await;
     }
+
+    struct ShiftJisJsonTransport;
+
+    impl Transport for ShiftJisJsonTransport {
+        fn send<'a>(&'a self, _hop: &'a Hop, _reuse: Reuse) -> Sending<'a, Sent> {
+            Box::pin(async move {
+                let mut headers = Headers::new();
+                headers.push("content-type", "application/json; charset=sjis");
+                Ok(Sent {
+                    status: 200,
+                    headers,
+                    body: Box::new(WholeBody(Some(Bytes::from_static(br#"{"items":["x"]}"#)))),
+                    reused: false,
+                    decoded: true,
+                    certificate_exception: None,
+                    custom_tls: false,
+                    origin: None,
+                    forwarded: false,
+                })
+            })
+        }
+    }
+
+    /// `discovered_api` replayed responses (`deliver_replayed`) preserve their
+    /// `Content-Type` header for `BodyHandle.encoding` resolution (ADR 0119).
+    /// Covers: `story:11-85`
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tokio::test drives async discovered_api replay encoding test"
+    )]
+    #[tokio::test]
+    async fn replayed_body_handle_resolves_content_type_charset() {
+        let live = LiveRun::start().await;
+        let transport: Arc<dyn Transport> = Arc::new(ShiftJisJsonTransport);
+        let doc = Url::parse("http://127.0.0.1/feed").unwrap();
+        let plan = infer(
+            &doc,
+            &[ApiCall {
+                url: Url::parse("http://127.0.0.1/api/sjis").unwrap(),
+                json: json!({ "items": ["x"] }),
+            }],
+        )
+        .expect("once plan");
+        let kept_config =
+            KeptResponsesConfig::compile(&[KeptResponseUrl::Glob("**/api/sjis*".to_owned())], 1024)
+                .unwrap();
+        let (tiers, page_id) = open_discovered_api_page(&live, transport, plan, kept_config);
+
+        let pattern = UrlPattern::glob("**/api/sjis*").unwrap();
+        let response = tiers
+            .replayed_kept_response(&page_id, &pattern)
+            .await
+            .expect("replayed response arrives");
+        let page = tiers.served_page(&page_id).expect("served page open");
+        let raw_handle = calls::body(
+            &tiers.served,
+            &page_id,
+            page,
+            RESPONSE_BODY.name,
+            &response.request_id,
+        )
+        .await
+        .expect("replayed response.body succeeds");
+        let handle: goodfetch_protocol::page::BodyHandle =
+            serde_json::from_str(raw_handle.get()).expect("BodyHandle JSON");
+        assert_eq!(handle.encoding, "Shift_JIS");
+
+        live.finish().await;
+    }
 }
 
 /// Proof for F2 + F3: browser document `record_own_document` entries in
@@ -2616,7 +2685,16 @@ fn replace_body_updates_live_browser_response_and_skips_document_write_for_non_d
         let doc_page = PageId("doc-page".to_owned());
         let html = b"<html><body>replaced</body></html>";
         tiers
-            .replace_body(&live.browser, &doc_page, Some("req-doc"), html.to_vec())
+            .replace_body(
+                &live.browser,
+                &doc_page,
+                Some("req-doc"),
+                html.to_vec(),
+                goodfetch_engine::run_files::BodyEncodingHint::new(
+                    Some("sjis"),
+                    Some("text/html; charset=utf-8"),
+                ),
+            )
             .await;
         assert_eq!(reads.lock().len(), 1);
         assert_eq!(
@@ -2631,9 +2709,14 @@ fn replace_body_updates_live_browser_response_and_skips_document_write_for_non_d
             .replaced_body
             .expect("replaced_body recorded for live browser document page");
         assert!(replaced.matches_request("req-doc"));
-        let (_, req_id, stored_bytes) = replaced.into_store_parts();
-        assert_eq!(req_id, "req-doc");
-        assert_eq!(stored_bytes.as_ref(), html);
+        let store = replaced.into_store_parts();
+        assert_eq!(store.request_id, "req-doc");
+        assert_eq!(store.body.as_ref(), html);
+        assert_eq!(store.document_encoding.as_deref(), Some("sjis"));
+        assert_eq!(
+            store.content_type.as_deref(),
+            Some("text/html; charset=utf-8")
+        );
 
         let (of_run, second_copies) = test_run_hand_over(&live);
         let lease: Arc<dyn goodfetch_engine::lease::LeaseCheck> = Arc::new(ToggleLease {
@@ -2647,6 +2730,7 @@ fn replace_body_updates_live_browser_response_and_skips_document_write_for_non_d
             &bin_page,
             super::served::NotDocument::new(
                 "application/octet-stream".to_owned(),
+                Some("application/octet-stream; charset=windows-1252".to_owned()),
                 "req-bin".to_owned(),
                 bytes::Bytes::from_static(b"orig"),
                 None,
@@ -2661,6 +2745,7 @@ fn replace_body_updates_live_browser_response_and_skips_document_write_for_non_d
                 &bin_page,
                 Some("req-bin"),
                 replacement.clone(),
+                goodfetch_engine::run_files::BodyEncodingHint::default(),
             )
             .await;
         assert_eq!(
@@ -2676,9 +2761,13 @@ fn replace_body_updates_live_browser_response_and_skips_document_write_for_non_d
             .not_document
             .expect("not_document state preserved");
         assert!(not_doc.matches_request("req-bin"));
-        let (_, bin_req_id, bin_bytes) = not_doc.into_store_parts();
-        assert_eq!(bin_req_id, "req-bin");
-        assert_eq!(bin_bytes.as_ref(), replacement.as_slice());
+        let bin_store = not_doc.into_store_parts();
+        assert_eq!(bin_store.request_id, "req-bin");
+        assert_eq!(bin_store.body.as_ref(), replacement.as_slice());
+        assert_eq!(
+            bin_store.content_type_header.as_deref(),
+            Some("application/octet-stream; charset=windows-1252")
+        );
 
         live.finish().await;
     });
@@ -5977,4 +6066,226 @@ fn selected_plugin_doc_counts_zero_document_parses_and_zero_file_opens() {
 
         live.finish().await;
     });
+}
+
+/// Every Foxhound Fetch tier `BodyHandle` path (`ServedPage` own body,
+/// `BrowserReader` `NotDocument`, and `KeptResponses`) resolves canonical
+/// WHATWG `BodyHandle.encoding` (ADR 0119).
+/// Covers: `story:11-85`
+#[test]
+fn fetch_tier_body_handle_encoding_parity() {
+    use goodfetch_page::page_value::{
+        DocumentReader as _, ObservedResponse, ReadDocument, ResponseObserver as _,
+    };
+    use goodfetch_protocol::foxhound::crawl::CrawlRequest;
+    use goodfetch_protocol::foxhound::fetch::KeptResponseUrl;
+    use goodfetch_protocol::foxhound::frontier::HttpMethod;
+    use goodfetch_protocol::page::events::RESPONSE_BODY;
+    use goodfetch_protocol::page::{BodyHandle, PageId, SessionId};
+
+    const SHIFT_JIS: [u8; 6] = [0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA];
+
+    goodfetch_test_support::runtime().block_on(async {
+        let live = LiveRun::start().await;
+        let tiers = super::FetchTiers::new();
+        let (of_run, second_copies) = test_run_hand_over(&live);
+        let lease: Arc<dyn goodfetch_engine::lease::LeaseCheck> = Arc::new(ToggleLease {
+            released: crate::sync::Mutex::new(false),
+        });
+        let mut ho = (*test_hand_over(&of_run, &second_copies, "req-enc", 1, lease)).clone();
+        ho.content_types =
+            crate::content_types::ContentTypes::of(&serde_json::json!(["text/html", "text/plain"]))
+                .unwrap();
+        let hand_over = Arc::new(ho);
+        let _attempt_pages = tiers.attempt_pages(Arc::clone(&hand_over));
+
+        // 1. BrowserReader::record_not_document preserves raw Content-Type header.
+        let reader =
+            super::reading::BrowserReader::new(Arc::clone(&tiers.served), Arc::clone(&hand_over));
+        let nd_page = PageId("nd-enc-page".to_owned());
+        let nd_headers = vec![(
+            "Content-Type".to_owned(),
+            "text/plain; charset=windows-1252".to_owned(),
+        )];
+        let nd_doc = ReadDocument {
+            page_id: &nd_page,
+            request_id: "net-nd-1",
+            own: true,
+            url: "https://shop.test/note.txt",
+            status: 200,
+            headers: &nd_headers,
+        };
+        let _ = reader.read(&nd_doc, Some(b"caf\xe9"));
+        let not_doc = tiers
+            .served
+            .browser_page_state(&nd_page)
+            .and_then(|state| state.not_document)
+            .expect("not_document recorded");
+        assert_eq!(not_doc.content_type(), "text/plain");
+        let nd_store = not_doc.into_store_parts();
+        assert_eq!(
+            nd_store.content_type_header.as_deref(),
+            Some("text/plain; charset=windows-1252")
+        );
+        let nd_handle = nd_store
+            .run
+            .files
+            .store_body(
+                nd_store.body,
+                goodfetch_engine::run_files::BodyEncodingHint::content_type(
+                    nd_store.content_type_header.as_deref(),
+                ),
+            )
+            .await
+            .expect("store NotDocument body");
+        assert_eq!(nd_handle.encoding, "windows-1252");
+
+        // 2. KeptResponses preserves Content-Type header (case-insensitively) and resolves lazily.
+        let kept_cfg = crate::kept_responses::KeptResponsesConfig::compile(
+            &[KeptResponseUrl::Glob("**/api/*".to_owned())],
+            1024,
+        )
+        .unwrap();
+        let kept = crate::kept_responses::KeptResponses::new("req-enc".to_owned(), kept_cfg, None);
+        let kept_page = PageId("kept-enc-page".to_owned());
+        kept.bind_page(&kept_page);
+        let kept_headers = [(
+            "Content-Type".to_owned(),
+            "text/plain; charset=sjis".to_owned(),
+        )];
+        kept.on_response(
+            &ObservedResponse {
+                page_id: &kept_page,
+                request_id: "r-kept-sjis",
+                url: "https://shop.test/api/label",
+                method: "GET",
+                request_headers: &[],
+                request_body: None,
+                resource_type: "fetch",
+                is_main_frame_document: false,
+                from_the_network: true,
+                body_length: SHIFT_JIS.len(),
+                status: 200,
+                status_text: "OK",
+                headers: &kept_headers,
+                from_service_worker: false,
+            },
+            Some(&SHIFT_JIS),
+        );
+        let kept_handle = kept
+            .body("r-kept-sjis", &live.browser)
+            .expect("kept body future")
+            .await
+            .expect("store kept body");
+        assert_eq!(kept_handle.encoding, "Shift_JIS");
+
+        // 3. ServedPage own body (`calls::body`) resolves from response.encoding / Content-Type.
+        let transport: Arc<dyn crate::driver::Transport> =
+            Arc::new(struct_shift_jis_transport(&SHIFT_JIS));
+        let resolved = goodfetch_engine::settings::resolve(
+            &goodfetch_engine::settings::Layers::default(),
+            goodfetch_protocol::catalog::Product::Foxhound,
+            goodfetch_protocol::catalog::Product::Foxhound,
+        )
+        .unwrap();
+        let (mut http, _) = loopback_browser_run_tier(&resolved);
+        http.with_test_transport(transport);
+        let choice = crate::choice::TierChoice {
+            tier: goodfetch_protocol::foxhound::fetch::FetchTier::Http,
+            forced: Some(crate::choice::Forced {
+                label: Some("default".to_owned()),
+                strict_http: false,
+            }),
+        };
+        let crawl_req = CrawlRequest {
+            id: "req-enc".to_owned(),
+            url: "http://127.0.0.1/sjis".to_owned(),
+            label: "default".to_owned(),
+            method: HttpMethod::parse("GET").unwrap(),
+            headers: std::collections::BTreeMap::new(),
+            body: None,
+            payload: None,
+            depth: 0,
+        };
+        let session = SessionId("session-enc".to_owned());
+        let requester = crate::redundant::Requester {
+            request_id: "req-enc",
+            session: &session,
+            label: "default",
+            domain_key: "127.0.0.1",
+            second_copies: &second_copies,
+            declares_effect: false,
+            paid: false,
+        };
+        let own_page_id = tiers
+            .serve(
+                &http,
+                &live.browser,
+                super::ServeRequest {
+                    request: &crawl_req,
+                    parsed_url: None,
+                },
+                &requester,
+                &choice,
+                &hand_over,
+            )
+            .await
+            .expect("serve sjis page");
+        let own_page = tiers.served.served_page(&own_page_id).expect("served page");
+        let own_req_id = own_page
+            .own_response()
+            .expect("own response")
+            .request_id
+            .clone();
+        let raw_handle = super::calls::body(
+            &tiers.served,
+            &own_page_id,
+            own_page,
+            RESPONSE_BODY.name,
+            &own_req_id,
+        )
+        .await
+        .expect("calls::body succeeds");
+        let own_handle: BodyHandle =
+            serde_json::from_str(raw_handle.get()).expect("BodyHandle JSON");
+        assert_eq!(own_handle.encoding, "Shift_JIS");
+
+        live.finish().await;
+    });
+}
+
+fn struct_shift_jis_transport(bytes: &[u8]) -> impl crate::driver::Transport {
+    struct ShiftJisTransport(bytes::Bytes);
+    struct OneChunk(Option<bytes::Bytes>);
+    impl crate::driver::Body for OneChunk {
+        fn chunk(&mut self) -> crate::driver::Sending<'_, Option<bytes::Bytes>> {
+            let chunk = self.0.take();
+            Box::pin(async move { Ok(chunk) })
+        }
+    }
+    impl crate::driver::Transport for ShiftJisTransport {
+        fn send<'a>(
+            &'a self,
+            _hop: &'a crate::driver::Hop,
+            _reuse: crate::driver::Reuse,
+        ) -> crate::driver::Sending<'a, crate::driver::Sent> {
+            let body = self.0.clone();
+            Box::pin(async move {
+                let mut headers = crate::headers::Headers::new();
+                headers.push("content-type", "text/html; charset=sjis");
+                Ok(crate::driver::Sent {
+                    status: 200,
+                    headers,
+                    body: Box::new(OneChunk(Some(body))),
+                    reused: false,
+                    decoded: true,
+                    certificate_exception: None,
+                    custom_tls: false,
+                    origin: None,
+                    forwarded: false,
+                })
+            })
+        }
+    }
+    ShiftJisTransport(bytes::Bytes::copy_from_slice(bytes))
 }

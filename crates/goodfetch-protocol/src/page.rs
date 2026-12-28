@@ -130,7 +130,8 @@ pub const CHUNK_BYTES: usize = 64 * 1024;
 /// The characters of a body's ID: the lowercase hex SHA-256 of its bytes.
 pub const BODY_ID_PATTERN: &str = "^[0-9a-f]{64}$";
 
-/// A page body as a handle: its ID, the file that holds it and its size.
+/// A page body as a handle: its ID, the file that holds it, its size and its
+/// canonical WHATWG Encoding name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BodyHandle {
     /// The Run whose folder holds it.
@@ -145,6 +146,11 @@ pub struct BodyHandle {
     /// Its size in bytes.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub size: u64,
+    /// The canonical WHATWG Encoding name resolved by the Engine for this body
+    /// (one of `encoding_rs`'s 39 canonical names, such as `"UTF-8"`,
+    /// `"Shift_JIS"`, or `"windows-1252"`, ADR 0119).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub encoding: String,
 }
 
 /// What `page.body` takes: the body to read.

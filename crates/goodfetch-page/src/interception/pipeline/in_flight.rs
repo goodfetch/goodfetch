@@ -961,33 +961,6 @@ impl InFlightState {
 }
 
 #[cfg(test)]
-mod test_inspect {
-    use super::InFlightState;
-
-    impl InFlightState {
-        pub(crate) fn sent_at_len(&self) -> usize {
-            self.lock().paused.sent_at_count
-        }
-
-        pub(crate) fn has_permit(&self) -> bool {
-            self.lock().active_hop.permit.is_some()
-        }
-
-        pub(crate) fn has_proxy_permit(&self) -> bool {
-            self.lock().active_hop.proxy_permit.is_some()
-        }
-
-        pub(crate) fn has_carried_redirect(&self, key: &str) -> bool {
-            self.lock().network.carried_redirects.contains_key(key)
-        }
-
-        pub(crate) fn carried_redirects_is_empty(&self) -> bool {
-            self.lock().network.carried_redirects.is_empty()
-        }
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
     use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -1008,15 +981,16 @@ mod tests {
     };
     use crate::cdp::{NetworkId, PausedId, PausedRequest};
     use crate::interception::pipeline::cached::Storing;
-    use crate::sync::{AtomicBool, Ordering};
+    use crate::page_value::Permit;
+    use crate::sync::{AtomicBool, AtomicUsize, Ordering};
 
-    fn test_network_id(id: &str) -> NetworkId {
-        let paused = PausedRequest::of(
+    fn test_paused_request(request_id: &str, network_id: &str) -> PausedRequest {
+        PausedRequest::of(
             serde_json::from_value(json!({
-                "requestId": "req-helper",
+                "requestId": request_id,
                 "frameId": "frame-1",
                 "resourceType": "Document",
-                "networkId": id,
+                "networkId": network_id,
                 "request": {
                     "url": "https://example.test/",
                     "method": "GET",
@@ -1026,8 +1000,14 @@ mod tests {
                 }
             }))
             .unwrap(),
-        );
-        paused.network_id().unwrap().clone()
+        )
+    }
+
+    fn test_network_id(id: &str) -> NetworkId {
+        test_paused_request("req-helper", id)
+            .network_id()
+            .unwrap()
+            .clone()
     }
 
     fn test_owner() -> (StateOwner, Arc<AtomicBool>) {
@@ -1156,7 +1136,7 @@ mod tests {
             Err(oneshot::error::TryRecvError::Empty)
         ));
         // Lock is usable immediately while `outcome.released` is still live.
-        assert_eq!(state.sent_at_len(), 1);
+        assert_eq!(state.lock().paused.sent_at_count, 1);
         assert!(state.in_flight_request("net-fail").is_none());
         assert!(state.in_flight_request("net-keep").is_some());
         assert!(state.secret_headers("net-fail").is_none());
@@ -1206,24 +1186,93 @@ mod tests {
                 main_document: true,
             },
         );
+        state.arm_carried_redirect(Some(&net), &paused, std::sync::Weak::new());
+        let live_permits = Arc::new(AtomicUsize::new(1));
+        let permit_counter = Arc::clone(&live_permits);
+        drop(state.set_permit(
+            Some(net),
+            Permit::new(move || {
+                permit_counter.fetch_sub(1, Ordering::SeqCst);
+            }),
+        ));
+        assert!(!state.lock().network.carried_redirects.is_empty());
 
         let outcome = state.clear_on_close();
-        assert_eq!(state.sent_at_len(), 0);
+        assert_eq!(state.lock().paused.sent_at_count, 0);
         assert!(state.in_flight_request("net-1").is_none());
-        assert!(state.carried_redirects_is_empty());
+        assert!(state.lock().network.carried_redirects.is_empty());
         assert!(state.lock().paused.entries.is_empty());
         assert!(state.lock().network.recorded_responses.is_empty());
         assert!(state.lock().network.secret_headers.is_empty());
+        assert_eq!(live_permits.load(Ordering::SeqCst), 1);
         assert!(matches!(
             rx.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
 
         drop(outcome.released);
+        assert_eq!(live_permits.load(Ordering::SeqCst), 0);
         assert!(matches!(
             rx.try_recv(),
             Err(oneshot::error::TryRecvError::Closed)
         ));
+    }
+
+    #[test]
+    fn take_on_fetch_end_and_abort_sent_on_clear_sent_at_and_release_permit_outside_lock() {
+        let (owner, _) = test_owner();
+        let state = InFlightState::owned(owner);
+        let now = Clock::system().now();
+
+        // 1. `take_on_fetch_end` clears `sent_at`, zeroes `sent_at_count`, and
+        //    prunes the empty `PausedEntry`.
+        let fetch_id = PausedId::new("p-fetch".to_owned());
+        let fetch_net = test_network_id("net-fetch");
+        let (tx, _rx) = oneshot::channel();
+        drop(state.insert_fetching(
+            fetch_id.clone(),
+            Fetching {
+                network_id: Some(fetch_net.clone()),
+                response: tx,
+            },
+        ));
+        state.record_sent_at(&fetch_id, Some(fetch_net), now);
+        assert_eq!(state.lock().paused.sent_at_count, 1);
+
+        let taken = state.take_on_fetch_end(&fetch_id);
+        assert_eq!(taken.sent_at, Some(now));
+        assert!(taken.fetching.is_some());
+        assert_eq!(state.lock().paused.sent_at_count, 0);
+        assert!(state.lock().paused.entries.is_empty());
+
+        // 2. `abort_sent_on` removes `sent_at` and detaches only the matching
+        //    hop permit so it drops strictly outside the lock.
+        let paused = test_paused_request("p-abort", "net-abort");
+        let other_paused = test_paused_request("p-other", "net-other");
+        let live_permits = Arc::new(AtomicUsize::new(1));
+        let counter = Arc::clone(&live_permits);
+        drop(state.set_permit(
+            paused.network_id().cloned(),
+            Permit::new(move || {
+                counter.fetch_sub(1, Ordering::SeqCst);
+            }),
+        ));
+        state.record_sent_at(paused.id(), paused.network_id().cloned(), now);
+        assert_eq!(state.lock().paused.sent_at_count, 1);
+
+        let unrelated = state.abort_sent_on(&other_paused, true, true, false);
+        drop(unrelated);
+        assert_eq!(live_permits.load(Ordering::SeqCst), 1);
+        assert_eq!(state.lock().paused.sent_at_count, 1);
+
+        let aborted = state.abort_sent_on(&paused, true, true, false);
+        assert_eq!(state.lock().paused.sent_at_count, 0);
+        assert!(state.lock().paused.entries.is_empty());
+        assert!(state.lock().active_hop.permit.is_none());
+        assert_eq!(live_permits.load(Ordering::SeqCst), 1);
+
+        drop(aborted);
+        assert_eq!(live_permits.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -1251,7 +1300,7 @@ mod tests {
                 base + Duration::from_millis(i as u64),
             );
         }
-        assert_eq!(state.sent_at_len(), SENT_AT_LIMIT);
+        assert_eq!(state.lock().paused.sent_at_count, SENT_AT_LIMIT);
         // Oldest `sent_at` was evicted, but its sibling `fetching` waiter survived.
         assert!(matches!(
             rx_oldest.try_recv(),
@@ -1261,7 +1310,7 @@ mod tests {
         // Updating an existing `sent_at` with `network_id: None` keeps its original `network_id`.
         let kept_id = PausedId::new("sent-1".to_owned());
         state.record_sent_at(&kept_id, None, base + Duration::from_secs(10));
-        assert_eq!(state.sent_at_len(), SENT_AT_LIMIT);
+        assert_eq!(state.lock().paused.sent_at_count, SENT_AT_LIMIT);
         assert_eq!(
             state
                 .lock()
@@ -1341,8 +1390,20 @@ mod tests {
             std::sync::Weak::new(),
         );
         assert!(state.lock().network.carried_redirects.len() <= CARRIED_REDIRECT_LIMIT);
-        assert!(state.has_carried_redirect("net-live"));
-        assert!(state.has_carried_redirect("paused-live"));
+        assert!(
+            state
+                .lock()
+                .network
+                .carried_redirects
+                .contains_key("net-live")
+        );
+        assert!(
+            state
+                .lock()
+                .network
+                .carried_redirects
+                .contains_key("paused-live")
+        );
     }
 
     #[test]

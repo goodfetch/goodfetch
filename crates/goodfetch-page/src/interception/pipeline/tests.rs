@@ -83,6 +83,53 @@ impl NavigationGate for BodyReadingGate {
 }
 
 #[derive(Debug)]
+struct CountingPermitGate {
+    issued: Arc<AtomicUsize>,
+    live: Arc<AtomicUsize>,
+}
+
+impl CountingPermitGate {
+    fn new() -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let issued = Arc::new(AtomicUsize::new(0));
+        let live = Arc::new(AtomicUsize::new(0));
+        (
+            Self {
+                issued: Arc::clone(&issued),
+                live: Arc::clone(&live),
+            },
+            issued,
+            live,
+        )
+    }
+}
+
+impl NavigationGate for CountingPermitGate {
+    fn admit<'a>(&'a self, _navigation: &'a Navigation) -> Admission<'a> {
+        self.issued
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.live.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let live = Arc::clone(&self.live);
+        Box::pin(async move {
+            Ok(Permit::new(move || {
+                live.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }))
+        })
+    }
+
+    fn sending<'a>(&'a self, _url: &'a str) -> crate::page_value::Sending<'a> {
+        Box::pin(async {})
+    }
+
+    fn judge_document<'a>(&'a self, _response: &'a DocumentResponse<'a>) -> DocumentJudgment<'a> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn reads_document_body(&self) -> bool {
+        true
+    }
+}
+
+#[derive(Debug)]
 struct ScriptedReader {
     after_body: Reading,
 }
@@ -1156,7 +1203,7 @@ fn navigation_gate_marks_own_document_once_and_skips_duplicate_sending() {
 #[test]
 fn route_fetch_on_gated_navigation_reports_answered_and_clears_sent_at() {
     let latency = std::time::Duration::from_millis(175);
-    let (answered, remaining_sent_at) = runtime().block_on(async {
+    let answered = runtime().block_on(async {
         let env = TestEnv::new();
         let (live, mut engine) = LiveRun::start_with_settings(&env, Map::new()).await;
         let gate = Arc::new(RecordingLatencyGate::default());
@@ -1234,6 +1281,31 @@ fn route_fetch_on_gated_navigation_reports_answered_and_clears_sent_at() {
             let ((reply, routed), ()) = tokio::join!(act_fut, cdp_fut);
             assert!(reply.is_ok(), "route.fetch must succeed: {reply:?}");
             assert!(routed.is_none());
+
+            // A follow-up response event for the same `req-fetch` must not
+            // report latency a second time, proving `act_fetch` cleared `sent_at`.
+            tokio::time::advance(std::time::Duration::from_millis(50)).await;
+            let followup = send_paused(
+                &cdp,
+                &mut played,
+                paused_response_params(
+                    "req-fetch",
+                    "net-fetch",
+                    replay::FRAME,
+                    url,
+                    200,
+                    &[("Content-Type", "text/html")],
+                ),
+            )
+            .await;
+            tokio::join!(
+                context.responded(&followup),
+                reply_body_and_next(
+                    &mut played,
+                    "Fetch.continueResponse",
+                    Some(b"<html></html>"),
+                ),
+            );
         };
 
         tokio::select! {
@@ -1244,17 +1316,15 @@ fn route_fetch_on_gated_navigation_reports_answered_and_clears_sent_at() {
         }
 
         let answered = gate.answered.lock().clone();
-        let remaining = context.in_flight.sent_at_len();
         drop((context, cdp, events, driver, played, live));
         tokio::join!(engine, connection);
-        (answered, remaining)
+        answered
     });
 
     assert_eq!(
         answered,
         vec![("https://pacing.test/articles/fetch".to_owned(), latency)]
     );
-    assert_eq!(remaining_sent_at, 0);
 }
 
 /// Builds a `PageState` in clean non-`Fetch` mode (uninitialized
@@ -3403,9 +3473,10 @@ fn proxy_permit_store_open_failure_withholds_initial_and_redirect_hops_unsent() 
                 .expect("SessionProxy opens with OpenFailed"),
             );
 
+            let (gate, site_permits_issued, site_permits_live) = CountingPermitGate::new();
             let (driver, mut played, mut connection) = played_page();
             let driver = driver.with_proxy(proxy).with_value(
-                PageValue::new(BodyReadingGate { refuse: None }, AlwaysHoldLease),
+                PageValue::new(gate, AlwaysHoldLease),
                 live.run.identity.clock(),
             );
             let cell = watch::Sender::new(PageId("page-1".to_owned()));
@@ -3471,8 +3542,14 @@ fn proxy_permit_store_open_failure_withholds_initial_and_redirect_hops_unsent() 
                     1,
                     "withheld !waiting initial hop must record Run outcome exactly once"
                 );
-                assert!(
-                    !context.in_flight.has_permit(),
+                assert_eq!(
+                    site_permits_issued.load(std::sync::atomic::Ordering::SeqCst),
+                    1,
+                    "site gate must have issued a permit for the initial hop"
+                );
+                assert_eq!(
+                    site_permits_live.load(std::sync::atomic::Ordering::SeqCst),
+                    0,
                     "site gate permit must be released when proxy permit fails"
                 );
 
@@ -3526,8 +3603,14 @@ fn proxy_permit_store_open_failure_withholds_initial_and_redirect_hops_unsent() 
                     2,
                     "withheld !waiting redirect hop must record Run outcome exactly once more"
                 );
-                assert!(
-                    !context.in_flight.has_permit(),
+                assert_eq!(
+                    site_permits_issued.load(std::sync::atomic::Ordering::SeqCst),
+                    3,
+                    "site gate must have issued permits for initial, direct, and redirect hops"
+                );
+                assert_eq!(
+                    site_permits_live.load(std::sync::atomic::Ordering::SeqCst),
+                    0,
                     "site gate permit must be released when redirect proxy permit fails"
                 );
             };
@@ -3605,9 +3688,10 @@ fn proxy_permit_take_failure_and_cancellation_contrast_ordinary_grant() {
             .expect("SessionProxy opens cleanly"),
         );
 
+        let (gate, site_permits_issued, site_permits_live) = CountingPermitGate::new();
         let (driver, mut played, mut connection) = played_page();
         let driver = driver.with_proxy(Arc::clone(&proxy)).with_value(
-            PageValue::new(BodyReadingGate { refuse: None }, AlwaysHoldLease),
+            PageValue::new(gate, AlwaysHoldLease),
             live.run.identity.clock(),
         );
         let cell = watch::Sender::new(PageId("page-1".to_owned()));
@@ -3651,7 +3735,12 @@ fn proxy_permit_take_failure_and_cancellation_contrast_ordinary_grant() {
                 context.intercept(hop1),
                 ack_command(&mut played, "Fetch.continueRequest"),
             );
-            assert!(context.in_flight.has_proxy_permit());
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), proxy.permit())
+                    .await
+                    .is_err(),
+                "hop 1 must hold the concurrency: 1 proxy permit"
+            );
 
             // 2. Ordinary grant on permitted redirect hop 2 -> previous Permit released,
             //    new Permit taken, continued cleanly.
@@ -3665,7 +3754,12 @@ fn proxy_permit_take_failure_and_cancellation_contrast_ordinary_grant() {
                 context.intercept(hop2),
                 ack_command(&mut played, "Fetch.continueRequest"),
             );
-            assert!(context.in_flight.has_proxy_permit());
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(50), proxy.permit())
+                    .await
+                    .is_err(),
+                "redirect hop 2 must hold the concurrency: 1 proxy permit"
+            );
 
             // 3. Permit-take failure after permitted redirect: inject a real SQLite
             //    storage fault (`IoFault::Full`) before hop 3 arrives -> hop 3 is
@@ -3699,8 +3793,16 @@ fn proxy_permit_take_failure_and_cancellation_contrast_ordinary_grant() {
                 redirect_take_failed["failure"]["error"]["code"],
                 RUN_STATE_UNAVAILABLE.name
             );
-            assert!(!context.in_flight.has_proxy_permit());
-            assert!(!context.in_flight.has_permit());
+            assert_eq!(
+                site_permits_issued.load(std::sync::atomic::Ordering::SeqCst),
+                3,
+                "site gate must have issued permits for hops 1, 2, and 3"
+            );
+            assert_eq!(
+                site_permits_live.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "site gate permit must be released when redirect proxy permit fails"
+            );
             tokio::task::yield_now().await;
             assert!(
                 storage_failed.load(std::sync::atomic::Ordering::SeqCst),
@@ -3735,6 +3837,16 @@ fn proxy_permit_take_failure_and_cancellation_contrast_ordinary_grant() {
             assert_eq!(
                 initial_take_failed["failure"]["error"]["code"],
                 RUN_STATE_UNAVAILABLE.name
+            );
+            assert_eq!(
+                site_permits_issued.load(std::sync::atomic::Ordering::SeqCst),
+                4,
+                "site gate must have issued a permit for the fresh initial hop"
+            );
+            assert_eq!(
+                site_permits_live.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "site gate permit must be released when initial proxy permit fails"
             );
 
             // 5. Contrast cancellation: cancelling the Session's owner produces `call_cancelled`,
@@ -4151,9 +4263,10 @@ fn proxy_permit_sent_on_continue_request_error_releases_permits() {
             .expect("SessionProxy opens cleanly"),
         );
 
+        let (gate, site_permits_issued, site_permits_live) = CountingPermitGate::new();
         let (driver, mut played, mut connection) = played_page();
         let driver = driver.with_proxy(Arc::clone(&proxy)).with_value(
-            PageValue::new(BodyReadingGate { refuse: None }, AlwaysHoldLease),
+            PageValue::new(gate, AlwaysHoldLease),
             live.run.identity.clock(),
         );
         let cell = watch::Sender::new(PageId("page-sent-err".to_owned()));
@@ -4186,12 +4299,14 @@ fn proxy_permit_sent_on_continue_request_error_releases_permits() {
             };
             tokio::join!(context.intercept(paused), reject_continue);
 
-            assert!(
-                !context.in_flight.has_proxy_permit(),
-                "proxy_permit must be released on continue_request error"
+            assert_eq!(
+                site_permits_issued.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "site gate must have issued a permit for the paused navigation"
             );
-            assert!(
-                !context.in_flight.has_permit(),
+            assert_eq!(
+                site_permits_live.load(std::sync::atomic::Ordering::SeqCst),
+                0,
                 "site gate permit must be released on continue_request error"
             );
 
@@ -4873,17 +4988,82 @@ fn proxy_permit_sw_carried_error_close_and_route_fetch_release() {
                     "stream-rf1",
                 )
                 .await;
-                assert!(
-                    fx.sw_context.in_flight.has_carried_redirect("net-rf1"),
-                    "act_fetch on carried 302 must arm carried_redirects for Hop 2"
-                );
                 let slot2 = tokio::time::timeout(std::time::Duration::from_secs(2), proxy.permit())
                     .await
                     .expect("act_fetch on carried 302 must release concurrency: 1 permit")
                     .expect("permit must succeed");
                 drop(slot2);
+                tokio::task::yield_now().await;
+
+                // Prove `act_fetch` on carried 302 armed `carried_redirects` for `net-rf1`/`req-rf1`:
+                // a redirected hop carrying that network/request ID (with a URL distinct from
+                // `Location` so `pending.take(url)` cannot match) must still be admitted as carried
+                // and take the `concurrency: 1` proxy permit.
+                let rf2_req = send_paused(
+                    &fx.sw_cdp,
+                    &mut fx.sw_played,
+                    paused_sw_redirect_params(
+                        "req-rf2",
+                        "net-rf1",
+                        "http://proxied.test/rf2-carried",
+                        Some("req-rf1"),
+                    ),
+                )
+                .await;
+                tokio::join!(fx.sw_context.intercept(rf2_req), async {
+                    let cmd = fx.sw_played.command().await;
+                    assert_eq!(cmd["method"], "Fetch.continueRequest", "{cmd}");
+                    assert_eq!(
+                        cmd["params"]["interceptResponse"],
+                        json!(true),
+                        "act_fetch on carried 302 must arm carried_redirects for Hop 2"
+                    );
+                    assert!(fx.sw_played.send(&[answer(&cmd, json!({}))]).await);
+                });
+                assert!(
+                    tokio::time::timeout(std::time::Duration::from_millis(50), proxy.permit())
+                        .await
+                        .is_err(),
+                    "carried Hop 2 matched via carried_redirects must hold the concurrency: 1 permit"
+                );
+                fx.page_state.navigation.ended();
+                tokio::task::yield_now().await;
 
                 // 3. S3: `clear_on_close()` releases carried permit and clears `carried_redirects`.
+                fx.page_state
+                    .navigation
+                    .started("http://proxied.test/close-redir");
+                let close_redir_req = send_paused(
+                    &fx.sw_cdp,
+                    &mut fx.sw_played,
+                    paused_sw_redirect_params(
+                        "req-close-1",
+                        "net-close-1",
+                        "http://proxied.test/close-redir",
+                        None,
+                    ),
+                )
+                .await;
+                tokio::join!(
+                    fx.sw_context.intercept(close_redir_req),
+                    ack_command(&mut fx.sw_played, "Fetch.continueRequest"),
+                );
+                let close_redir_resp = send_paused(
+                    &fx.sw_cdp,
+                    &mut fx.sw_played,
+                    paused_sw_response_params(
+                        "req-close-1",
+                        "net-close-1",
+                        "http://proxied.test/close-redir",
+                        302,
+                        &[("Location", "http://proxied.test/close-next")],
+                    ),
+                )
+                .await;
+                tokio::join!(
+                    fx.sw_context.responded(&close_redir_resp),
+                    ack_command(&mut fx.sw_played, "Fetch.continueResponse"),
+                );
                 fx.page_state
                     .navigation
                     .started("http://proxied.test/close");
@@ -4903,12 +5083,42 @@ fn proxy_permit_sw_carried_error_close_and_route_fetch_release() {
                     ack_command(&mut fx.sw_played, "Fetch.continueRequest"),
                 );
                 fx.sw_context.clear_on_close();
-                assert!(fx.sw_context.in_flight.carried_redirects_is_empty());
                 let slot3 = tokio::time::timeout(std::time::Duration::from_secs(2), proxy.permit())
                     .await
                     .expect("clear_on_close must release carried concurrency: 1 permit")
                     .expect("permit must succeed");
                 drop(slot3);
+                tokio::task::yield_now().await;
+
+                // A redirect referencing the pre-close `net-close-1`/`req-close-1` key must no
+                // longer be treated as carried after `clear_on_close()`.
+                let stale_redir = send_paused(
+                    &fx.sw_cdp,
+                    &mut fx.sw_played,
+                    paused_sw_redirect_params(
+                        "req-close-after",
+                        "net-close-1",
+                        "http://proxied.test/close-stale",
+                        Some("req-close-1"),
+                    ),
+                )
+                .await;
+                tokio::join!(fx.sw_context.intercept(stale_redir), async {
+                    let cmd = fx.sw_played.command().await;
+                    assert_eq!(cmd["method"], "Fetch.continueRequest", "{cmd}");
+                    assert_ne!(
+                        cmd["params"].get("interceptResponse"),
+                        Some(&json!(true)),
+                        "clear_on_close must clear carried_redirects so stale hops are not carried"
+                    );
+                    assert!(fx.sw_played.send(&[answer(&cmd, json!({}))]).await);
+                });
+                let slot4 = tokio::time::timeout(std::time::Duration::from_secs(2), proxy.permit())
+                    .await
+                    .expect("non-carried stale redirect after clear_on_close must not take a permit")
+                    .expect("permit must succeed");
+                drop(slot4);
+                tokio::task::yield_now().await;
 
                 // 4. NIT 4: `Sender::Page(_)` with `waiting == true` and NO `networkId`
                 //    withholds via `proxy_refused` with 0 duplicate Run outcomes.

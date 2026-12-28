@@ -649,3 +649,13 @@ class Connection:
     def __exit__(self, *_: object) -> None:
         """Closes the Connection."""
         self.close()
+
+
+def sync_connection_parts(
+    connection: Connection,
+) -> tuple[PrivateLoop, ClientConnection]:
+    """Returns a sync `Connection`'s internal `(PrivateLoop, ClientConnection)`."""
+    return (
+        connection._loop,  # pyright: ignore[reportPrivateUsage]
+        connection._connection,  # pyright: ignore[reportPrivateUsage]
+    )

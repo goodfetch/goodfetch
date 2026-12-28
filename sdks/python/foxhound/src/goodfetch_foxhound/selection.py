@@ -7,6 +7,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, TypedDict
 
 from goodfetch_collie_client.handle import NotGiven, not_given
+from goodfetch_collie_client.markers import warn_deprecated_settings, warn_entry
 from goodfetch_collie_client.selection import (
     BaseSelection,
     DispatchDecision,
@@ -21,8 +22,18 @@ from goodfetch_collie_client.selection import (
     invalid_selection_params,
 )
 
+from goodfetch_foxhound._internal import foxhound_internals
 from goodfetch_foxhound.crawl import AsyncCrawl, Crawl
 from goodfetch_foxhound.generated.models import CrawlDeclaration, CrawlExtraction
+from goodfetch_foxhound.generated.operations import (
+    DEPRECATED_OPERATIONS as FOXHOUND_DEPRECATED_OPERATIONS,
+)
+from goodfetch_foxhound.generated.operations import (
+    EXPERIMENTAL_OPERATIONS as FOXHOUND_EXPERIMENTAL_OPERATIONS,
+)
+from goodfetch_foxhound.generated.settings import (
+    DEPRECATED_SETTINGS as FOXHOUND_DEPRECATED_SETTINGS,
+)
 
 if TYPE_CHECKING:
     import os
@@ -263,13 +274,30 @@ class CrawlSelection(BaseSelection[SelectedCrawlSpec]):
         """Starts every selected crawl Run in `review` with `resend=False`."""
         self.verify_review(review)
         opts = StartCrawlSelectionOptions() if options is None else options
+        internals = foxhound_internals(foxhound)
+        loop = internals.loop
+        if loop is None:
+            message = "invariant: sync Foxhound registers its PrivateLoop"
+            raise RuntimeError(message)
+        crawls = internals.crawls
 
-        def send_one(entry: PlannedCrawl, on_dispatch: Callable[[], None]) -> CrawlRun:
+        async def send_one(
+            entry: PlannedCrawl, on_dispatch: Callable[[], None]
+        ) -> CrawlRun:
             spec = entry.spec
             common = _start_call_spec(entry, opts, on_dispatch)
             if isinstance(spec.crawl, CrawlDeclaration | CrawlExtraction):
-                return foxhound.start_crawl(
-                    spec.crawl, detached=spec.detached, **common
+                warn_entry(
+                    "crawl.start",
+                    FOXHOUND_EXPERIMENTAL_OPERATIONS,
+                    FOXHOUND_DEPRECATED_OPERATIONS,
+                )
+                warn_deprecated_settings(spec.settings, FOXHOUND_DEPRECATED_SETTINGS)
+                return await crawls.start_threaded(
+                    loop,
+                    spec.crawl,
+                    detached=spec.detached,
+                    **common,
                 )
             if not isinstance(spec.crawl, Crawl):
                 raise invalid_selection_params(
@@ -278,9 +306,22 @@ class CrawlSelection(BaseSelection[SelectedCrawlSpec]):
                     "Pass a sync `Crawl` or use `AsyncCrawlSelection`"
                     " for an `AsyncCrawl`.",
                 )
-            return foxhound.start_crawl(spec.crawl, workers=spec.workers, **common)
+            warn_entry(
+                "crawl.start",
+                FOXHOUND_EXPERIMENTAL_OPERATIONS,
+                FOXHOUND_DEPRECATED_OPERATIONS,
+            )
+            warn_deprecated_settings(spec.settings, FOXHOUND_DEPRECATED_SETTINGS)
+            return await crawls.start_threaded(
+                loop,
+                spec.crawl,
+                detached=False,
+                workers=spec.workers,
+                **common,
+            )
 
         return dispatch_sync_selection(
+            loop,
             review.planned,
             max_concurrency=opts.max_concurrency,
             cancel=opts.cancel,
@@ -289,4 +330,5 @@ class CrawlSelection(BaseSelection[SelectedCrawlSpec]):
             send=send_one,
             sync_caller="CrawlSelection.start",
             async_caller="AsyncCrawlSelection",
+            closed_operation="crawl.start",
         )

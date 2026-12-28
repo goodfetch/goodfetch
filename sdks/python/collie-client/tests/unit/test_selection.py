@@ -3,16 +3,22 @@
 from __future__ import annotations
 
 import contextlib
+import gc
 import json
 import math
+import queue
 import re
+import threading
+import warnings
 from datetime import timedelta
 from typing import TYPE_CHECKING, cast
 
 import anyio
+import anyio.from_thread
 import anyio.lowlevel
 import pytest
 from anyio.abc import ByteStream
+from goodfetch_collie_client._lifecycle import open_sync
 from goodfetch_collie_client._relink import ChannelRelinking
 from goodfetch_collie_client._rpc import (
     Channel,
@@ -21,16 +27,19 @@ from goodfetch_collie_client._rpc import (
     TransportEnd,
 )
 from goodfetch_collie_client.connection import ClientConnection
+from goodfetch_collie_client.connection_type import Connection
 from goodfetch_collie_client.generated.errors import (
     ERROR_CLASSES,
     CallCancelledError,
+    ClosedError,
     ConnectionLostError,
     ConnectionOverloadedError,
     ProgramError,
 )
-from goodfetch_collie_client.generated.models import NeedsYouItem, RunId, RunReport
+from goodfetch_collie_client.generated.models import NeedsYouItem, RunId
 from goodfetch_collie_client.generated.operations import OPERATION_CLASSES
 from goodfetch_collie_client.handlerless import PlanReplayTarget
+from goodfetch_collie_client.run import Run
 from goodfetch_collie_client.run_view import AsyncRunView, RunView
 from goodfetch_collie_client.selection import (
     AsyncRunSelection,
@@ -50,12 +59,13 @@ from goodfetch_collie_client.selection import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Generator, Mapping
 
     from goodfetch_collie_client.goodfetch_error import GoodfetchError
     from goodfetch_collie_client.run import AsyncRun
     from goodfetch_collie_client.selection import (
         InspectRunOutcome,
+        PlannedRun,
         StartRunOutcome,
         StopRunOutcome,
     )
@@ -100,6 +110,159 @@ class _ScriptedPeer(ByteStream):
     async def aclose(self) -> None:
         self._out_send.close()
         self._in_send.close()
+
+
+class _SyncScriptedPeer(ByteStream):
+    """Thread-safe in-memory peer driving a real sync `Connection` on `PrivateLoop`."""
+
+    def __init__(
+        self,
+        *,
+        max_calls_in_flight: int | None = None,
+        auto_abort: bool = True,
+    ) -> None:
+        self._max_calls_in_flight = max_calls_in_flight
+        self._auto_abort = auto_abort
+        self._lock = threading.Lock()
+        self.written: list[dict[str, object]] = []
+        self._frames: queue.Queue[dict[str, object]] = queue.Queue()
+        self._out_send, self._out_recv = anyio.create_memory_object_stream[bytes](
+            math.inf
+        )
+        self._token: anyio.lowlevel.EventLoopToken | None = None
+        self._closed = False
+
+    def _enqueue_reply_on_loop(self, payload: Mapping[str, object]) -> None:
+        if self._closed:
+            return
+        encoded = (json.dumps(payload) + "\n").encode()
+        with contextlib.suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):
+            self._out_send.send_nowait(encoded)
+
+    async def receive(self, max_bytes: int = 65536) -> bytes:
+        del max_bytes
+        if self._token is None:
+            self._token = anyio.lowlevel.current_token()
+        try:
+            return await self._out_recv.receive()
+        except anyio.ClosedResourceError:
+            raise anyio.EndOfStream from None
+
+    async def send(self, item: bytes) -> None:
+        if self._token is None:
+            self._token = anyio.lowlevel.current_token()
+        await anyio.lowlevel.checkpoint()
+        for line in item.decode().splitlines():
+            frame = cast("dict[str, object]", json.loads(line))
+            with self._lock:
+                self.written.append(frame)
+            method = frame.get("method")
+            if method == "hello":
+                result: dict[str, object] = {
+                    "protocol_version": "0.1",
+                    "product": "collie",
+                    "product_version": "0.0.0",
+                    "engine_instance": "0123456789abcdef",
+                }
+                if self._max_calls_in_flight is not None:
+                    result["max_calls_in_flight"] = self._max_calls_in_flight
+                self._enqueue_reply_on_loop(
+                    {"jsonrpc": "2.0", "id": frame["id"], "result": result}
+                )
+            elif method == "bye":
+                self._enqueue_reply_on_loop(
+                    {"jsonrpc": "2.0", "id": frame["id"], "result": {}}
+                )
+                self._closed = True
+                self._out_send.close()
+            elif method == "run.abort" and self._auto_abort:
+                params = cast("dict[str, object]", frame.get("params", {}))
+                run_id = str(params.get("run_id", ""))
+                self._enqueue_reply_on_loop(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": frame["id"],
+                        "result": _wire_report(run_id, "stopped"),
+                    }
+                )
+            else:
+                self._frames.put(frame)
+
+    def next_frame(self, *, timeout: float = 5.0) -> dict[str, object]:
+        return self._frames.get(timeout=timeout)
+
+    def reply(self, payload: Mapping[str, object]) -> None:
+        assert self._token is not None
+        anyio.from_thread.run_sync(
+            self._enqueue_reply_on_loop, payload, token=self._token
+        )
+
+    def settle_loop(self, turns: int = 10) -> None:
+        assert self._token is not None
+
+        async def _spin() -> None:
+            for _ in range(turns):
+                await anyio.lowlevel.checkpoint()
+
+        anyio.from_thread.run(_spin, token=self._token)
+
+    def written_methods(self) -> list[object]:
+        with self._lock:
+            return [frame.get("method") for frame in self.written]
+
+    def close_from_thread(self) -> None:
+        if self._token is None:
+            return
+        with contextlib.suppress(RuntimeError, anyio.EndOfStream):
+            anyio.from_thread.run_sync(self._close_on_loop, token=self._token)
+
+    def _close_on_loop(self) -> None:
+        self._closed = True
+        self._out_send.close()
+
+    async def send_eof(self) -> None:
+        self._closed = True
+        self._out_send.close()
+
+    async def aclose(self) -> None:
+        self._closed = True
+        self._out_send.close()
+        self._out_recv.close()
+
+
+def _open_sync_connection(peer: _SyncScriptedPeer) -> Connection:
+    async def opening() -> ClientConnection:
+        return await ClientConnection.open(
+            peer,
+            needs="collie",
+            error_classes=ERROR_CLASSES,
+        )
+
+    return open_sync(opening, Connection)
+
+
+@contextlib.contextmanager
+def _drive_in_thread(
+    peer: _SyncScriptedPeer,
+    target: Callable[[], None],
+) -> Generator[None, None, None]:
+    errors: list[BaseException] = []
+
+    def _runner() -> None:
+        try:
+            target()
+        except BaseException as err:
+            errors.append(err)
+            peer.close_from_thread()
+
+    thread = threading.Thread(target=_runner, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        thread.join(timeout=5.0)
+    assert not thread.is_alive()
+    assert errors == []
 
 
 class _FakeAsyncConnection:
@@ -509,78 +672,95 @@ def test_sort_needs_you_items_by_parsed_instant_then_id() -> None:
 
 
 def test_sync_inspect_and_stop_runs_parity() -> None:
-    """Sync inspect_runs and stop_runs mirror async behavior cleanly."""
+    """Sync inspect_runs and stop_runs drive real `Connection` over `PrivateLoop`."""
+    peer = _SyncScriptedPeer()
+    with _open_sync_connection(peer) as conn:
+        assert inspect_runs(conn, []) == []
+        assert stop_runs(conn, []) == []
+        assert peer.written_methods() == ["hello"]
 
-    class _SyncFakeView:
-        def __init__(self, run_id: str) -> None:
-            self.run_id = run_id
-
-        def stop(
-            self,
-            *,
-            timeout: int | None = None,
-            expected_instance: str | None = None,
-            resend: bool = True,
-        ) -> RunReport:
-            assert resend is False
-            assert expected_instance == "00000000000000000000000000000009"
-            del timeout
-            return RunReport.model_validate(_wire_report(self.run_id, "stopped"))
-
-        def close(self) -> None:
-            pass
-
-    class _SyncFakeConn:
-        def call(
-            self,
-            operation: str,
-            params: Mapping[str, object] | None = None,
-            *,
-            timeout: int | None = None,
-        ) -> object:
-            del timeout
-            assert operation == "run.list"
-            assert params == {"run_ids": ["r-1"]}
+        def drive_inspect() -> None:
+            req = peer.next_frame()
+            assert req["method"] == "run.list"
+            assert cast("dict[str, object]", req["params"])["run_ids"] == ["r-1"]
             empty_tags: list[str] = []
-            return {
-                "runs": [
-                    {
-                        "run_id": "r-1",
-                        "location": "runs/r-1",
-                        "kind": "collie",
-                        "needs": "collie",
-                        "tags": empty_tags,
-                        "lifecycle": "running",
-                        "started_at": "2026-12-01T09:00:00Z",
-                        "presence": "present",
-                        "replayed": False,
-                        "run_instance": "00000000000000000000000000000009",
-                    }
-                ]
-            }
-
-        def open_run(self, run_id: str) -> _SyncFakeView:
-            return _SyncFakeView(run_id)
-
-    conn = _SyncFakeConn()
-    inspected = inspect_runs(conn, ["r-1"])  # type: ignore[arg-type]
-    assert len(inspected) == 1
-    assert inspected[0].kind == "inspected"
-    assert inspected[0].row is not None
-    assert inspected[0].row.run_instance is not None
-    assert inspected[0].row.run_instance.root == "00000000000000000000000000000009"
-
-    stopped = stop_runs(
-        conn,  # type: ignore[arg-type]
-        [
-            StopRunTarget(
-                run_id="r-1", expected_instance="00000000000000000000000000000009"
+            peer.reply(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "result": {
+                        "runs": [
+                            {
+                                "run_id": "r-1",
+                                "location": "runs/r-1",
+                                "kind": "collie",
+                                "needs": "collie",
+                                "tags": empty_tags,
+                                "lifecycle": "finished",
+                                "verdict": "verified",
+                                "completeness": "complete",
+                                "started_at": "2026-12-01T09:00:00Z",
+                                "ended_at": "2026-12-01T09:05:00Z",
+                                "presence": "present",
+                                "replayed": False,
+                                "run_instance": "00000000000000000000000000000009",
+                            }
+                        ]
+                    },
+                }
             )
-        ],
-    )
-    assert len(stopped) == 1
-    assert stopped[0].kind == "stopped"
-    # Verify unused imports kept clean by ruff
+            rep = peer.next_frame()
+            assert rep["method"] == "run.report"
+            assert rep["params"] == {"run_id": "r-1"}
+            peer.reply(
+                {
+                    "jsonrpc": "2.0",
+                    "id": rep["id"],
+                    "result": _wire_report("r-1", "finished"),
+                }
+            )
+
+        with _drive_in_thread(peer, drive_inspect):
+            inspected = inspect_runs(conn, ["r-1"], include_report=True)
+
+        assert len(inspected) == 1
+        assert inspected[0].kind == "inspected"
+        assert inspected[0].row is not None
+        assert inspected[0].row.run_instance is not None
+        assert inspected[0].row.run_instance.root == "00000000000000000000000000000009"
+        assert inspected[0].report is not None
+        assert inspected[0].report.lifecycle == "finished"
+
+        def drive_stop() -> None:
+            req = peer.next_frame()
+            assert req["method"] == "run.stop"
+            assert req["params"] == {
+                "run_id": "r-1",
+                "expected_instance": "00000000000000000000000000000009",
+            }
+            peer.reply(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "result": _wire_report("r-1", "stopped"),
+                }
+            )
+
+        with _drive_in_thread(peer, drive_stop):
+            stopped = stop_runs(
+                conn,
+                [
+                    StopRunTarget(
+                        run_id="r-1",
+                        expected_instance="00000000000000000000000000000009",
+                    )
+                ],
+            )
+
+        assert len(stopped) == 1
+        assert stopped[0].kind == "stopped"
+        assert stopped[0].report is not None
+        assert stopped[0].report.lifecycle == "stopped"
     assert RunView is not None and RunId is not None
 
 
@@ -954,49 +1134,58 @@ async def test_async_run_selection_4870_queue_expiry_and_overload() -> None:
 
 
 def test_sync_run_selection_parity() -> None:
-    """Sync RunSelection reviews, checks revision freshness, and sets resend=False."""
-    started_calls: list[dict[str, object]] = []
+    """Sync RunSelection drives real `Connection`, returns `Run`, checks review."""
+    peer = _SyncScriptedPeer()
+    with _open_sync_connection(peer) as conn:
+        selection = RunSelection()
+        p0 = selection.add(SelectedRunSpec.run(label="a"))
+        p1 = selection.add(SelectedRunSpec.recipe_run("sync-rec", detached=True))
+        stale = selection.review()
+        selection.set_session_name(p0, "sess-sync")
 
-    class _SyncStartConn:
-        def start(self, **kwargs: object) -> str:
-            on_dispatch = kwargs.get("on_dispatch")
-            assert kwargs.get("resend") is False
-            if callable(on_dispatch):
-                on_dispatch()
-            started_calls.append({"op": "run.start", **kwargs})
-            return f"run:{kwargs['run_id']}"
+        with pytest.raises(ProgramError) as exc_info:
+            selection.start(stale, conn)
+        assert exc_info.value.code == "invalid_params"
+        assert peer.written_methods() == ["hello"]
 
-        def start_recipe(self, recipe: str, **kwargs: object) -> str:
-            on_dispatch = kwargs.get("on_dispatch")
-            assert kwargs.get("resend") is False
-            assert kwargs.get("detached") is True
-            if callable(on_dispatch):
-                on_dispatch()
-            started_calls.append({"op": "recipe.start", "recipe": recipe, **kwargs})
-            return f"recipe:{kwargs['run_id']}"
+        review = selection.review()
+        expected_ids = {entry.run_id for entry in review.planned}
+        seen_ops: dict[str, dict[str, object]] = {}
 
-    selection = RunSelection()
-    p0 = selection.add(SelectedRunSpec.run(label="a"))
-    p1 = selection.add(SelectedRunSpec.recipe_run("sync-rec", detached=True))
-    stale = selection.review()
-    selection.set_session_name(p0, "sess-sync")
+        def drive_starts() -> None:
+            for _ in range(2):
+                req = peer.next_frame()
+                method = str(req["method"])
+                params = cast("dict[str, object]", req["params"])
+                seen_ops[method] = params
+                run_id = str(params["run_id"])
+                assert run_id in expected_ids
+                peer.reply(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": _wire_run_started(run_id),
+                    }
+                )
 
-    with pytest.raises(ProgramError) as exc_info:
-        selection.start(stale, _SyncStartConn())  # type: ignore[arg-type]
-    assert exc_info.value.code == "invalid_params"
-    assert started_calls == []
+        with _drive_in_thread(peer, drive_starts):
+            outcomes = selection.start(
+                review,
+                conn,
+                StartSelectionOptions(max_concurrency=2),
+            )
 
-    review = selection.review()
-    outcomes = selection.start(
-        review,
-        _SyncStartConn(),  # type: ignore[arg-type]
-        StartSelectionOptions(max_concurrency=2),
-    )
-    assert [(o.position, o.kind) for o in outcomes] == [
-        (p0, "started"),
-        (p1, "started"),
-    ]
-    assert len(started_calls) == 2
+        assert [(o.position, o.kind) for o in outcomes] == [
+            (p0, "started"),
+            (p1, "started"),
+        ]
+        assert isinstance(outcomes[0].run, Run)
+        assert isinstance(outcomes[1].run, Run)
+        assert outcomes[0].run.id == review.planned[0].run_id
+        assert outcomes[1].run.id == review.planned[1].run_id
+        assert seen_ops["recipe.start"]["detached"] is True
+        outcomes[0].run.close()
+        outcomes[1].run.close()
 
 
 @pytest.mark.anyio
@@ -1116,3 +1305,431 @@ async def test_async_stop_runs_mid_flight_cancel_aborts_and_leaves_rest_unsent()
     await peer.aclose()
     with contextlib.suppress(Exception):
         await conn.close()
+
+
+def test_sync_inspect_runs_cross_thread_cancel_aborts_list_and_report() -> None:
+    """Cross-thread SelectionCancel aborts in-flight run.list and run.report."""
+    # 1. Cancel while `run.list` is in flight.
+    peer1 = _SyncScriptedPeer()
+    with _open_sync_connection(peer1) as conn1:
+        cancel1 = SelectionCancel()
+
+        def drive_list_cancel() -> None:
+            req = peer1.next_frame()
+            assert req["method"] == "run.list"
+            cancel1.cancel()
+            cancel_frame = peer1.next_frame()
+            assert cancel_frame["method"] == "$/cancel"
+
+        with _drive_in_thread(peer1, drive_list_cancel):
+            outcomes1 = inspect_runs(conn1, ["r-1", "r-2"], cancel=cancel1)
+
+        assert [(o.run_id, o.kind) for o in outcomes1] == [
+            ("r-1", "cancelled"),
+            ("r-2", "cancelled"),
+        ]
+        assert isinstance(outcomes1[0].error, CallCancelledError)
+        assert isinstance(outcomes1[1].error, CallCancelledError)
+
+    # 2. Cancel while `run.report` is in flight; second run stays unsent.
+    peer2 = _SyncScriptedPeer()
+    with _open_sync_connection(peer2) as conn2:
+        cancel2 = SelectionCancel()
+
+        def drive_report_cancel() -> None:
+            req = peer2.next_frame()
+            assert req["method"] == "run.list"
+            empty_tags: list[str] = []
+            peer2.reply(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "result": {
+                        "runs": [
+                            {
+                                "run_id": rid,
+                                "location": f"runs/{rid}",
+                                "kind": "collie",
+                                "needs": "collie",
+                                "tags": empty_tags,
+                                "lifecycle": "finished",
+                                "verdict": "verified",
+                                "completeness": "complete",
+                                "started_at": "2026-12-01T09:00:00Z",
+                                "ended_at": "2026-12-01T09:05:00Z",
+                                "presence": "present",
+                                "replayed": False,
+                            }
+                            for rid in ("r-1", "r-2")
+                        ]
+                    },
+                }
+            )
+            rep1 = peer2.next_frame()
+            assert rep1["method"] == "run.report"
+            assert rep1["params"] == {"run_id": "r-1"}
+            cancel2.cancel()
+            cancel_frame = peer2.next_frame()
+            assert cancel_frame["method"] == "$/cancel"
+
+        with _drive_in_thread(peer2, drive_report_cancel):
+            outcomes2 = inspect_runs(
+                conn2, ["r-1", "r-2"], include_report=True, cancel=cancel2
+            )
+
+        assert [(o.run_id, o.kind) for o in outcomes2] == [
+            ("r-1", "cancelled"),
+            ("r-2", "cancelled"),
+        ]
+        assert isinstance(outcomes2[0].error, CallCancelledError)
+        assert outcomes2[1].error is None
+        assert peer2.written_methods().count("run.report") == 1
+
+
+def test_sync_stop_runs_cross_thread_cancel_aborts_in_flight() -> None:
+    """Cross-thread SelectionCancel aborts in-flight run.stop & leaves rest unsent."""
+    peer = _SyncScriptedPeer()
+    with _open_sync_connection(peer) as conn:
+        cancel = SelectionCancel()
+
+        def drive_stop() -> None:
+            stop1 = peer.next_frame()
+            assert stop1["method"] == "run.stop"
+            peer.reply(
+                {
+                    "jsonrpc": "2.0",
+                    "id": stop1["id"],
+                    "result": _wire_report("r-done", "stopped"),
+                }
+            )
+            stop2 = peer.next_frame()
+            assert stop2["method"] == "run.stop"
+            cancel.cancel()
+            cancel_frame = peer.next_frame()
+            assert cancel_frame["method"] == "$/cancel"
+
+        with _drive_in_thread(peer, drive_stop):
+            outcomes = stop_runs(
+                conn,
+                [
+                    StopRunTarget(run_id="r-done"),
+                    StopRunTarget(run_id="r-inflight"),
+                    StopRunTarget(run_id="r-remaining"),
+                ],
+                cancel=cancel,
+            )
+
+        assert [(o.run_id, o.kind) for o in outcomes] == [
+            ("r-done", "stopped"),
+            ("r-inflight", "uncertain"),
+            ("r-remaining", "unsent"),
+        ]
+        assert isinstance(outcomes[1].error, CallCancelledError)
+        assert peer.written_methods().count("run.stop") == 2
+
+
+def test_sync_run_selection_cross_thread_cancel_queued_and_in_flight() -> None:
+    """Sync RunSelection cancels queued and in-flight starts via SelectionCancel."""
+    # 1. Queued behind `max_calls_in_flight=1` with `max_concurrency=2`.
+    peer1 = _SyncScriptedPeer(max_calls_in_flight=1)
+    with _open_sync_connection(peer1) as conn1:
+        sel1 = RunSelection()
+        sel1.add(SelectedRunSpec.run(label="already-started"))
+        sel1.add(SelectedRunSpec.run(label="in-flight"))
+        sel1.add(SelectedRunSpec.run(label="queued-behind-cap"))
+        review1 = sel1.review()
+        cancel1 = SelectionCancel()
+
+        def drive_cap_cancel() -> None:
+            first = peer1.next_frame()
+            assert first["method"] == "run.start"
+            first_id = str(cast("dict[str, object]", first["params"])["run_id"])
+            peer1.reply(
+                {
+                    "jsonrpc": "2.0",
+                    "id": first["id"],
+                    "result": _wire_run_started(first_id),
+                }
+            )
+            second = peer1.next_frame()
+            assert second["method"] == "run.start"
+            peer1.settle_loop(10)
+            cancel1.cancel()
+            cancel_frame = peer1.next_frame()
+            assert cancel_frame["method"] == "$/cancel"
+            peer1.reply(
+                {
+                    "jsonrpc": "2.0",
+                    "id": second["id"],
+                    "error": {
+                        "code": -32000,
+                        "message": "cancelled",
+                        "data": {
+                            "code": "call_cancelled",
+                            "group": "cancelled",
+                            "retryable": False,
+                            "by": "client",
+                        },
+                    },
+                }
+            )
+
+        with _drive_in_thread(peer1, drive_cap_cancel):
+            outcomes1 = sel1.start(
+                review1,
+                conn1,
+                StartSelectionOptions(max_concurrency=2, cancel=cancel1),
+            )
+
+        assert len(outcomes1) == 3
+        started1 = [o for o in outcomes1 if o.kind == "started"]
+        uncertain1 = [o for o in outcomes1 if o.kind == "uncertain"]
+        unsent1 = [o for o in outcomes1 if o.kind == "unsent"]
+        assert len(started1) == 1
+        assert isinstance(started1[0].run, Run)
+        assert len(uncertain1) == 1
+        assert isinstance(uncertain1[0].error, CallCancelledError)
+        assert len(unsent1) == 1
+        assert unsent1[0].reason == UnsentReason.cancelled()
+        assert peer1.written_methods().count("run.start") == 2
+
+    # 2. Queued behind `max_concurrency=2` with 3 entries.
+    peer2 = _SyncScriptedPeer()
+    with _open_sync_connection(peer2) as conn2:
+        sel2 = RunSelection()
+        sel2.add(SelectedRunSpec.run(label="slot-1"))
+        sel2.add(SelectedRunSpec.run(label="slot-2"))
+        sel2.add(SelectedRunSpec.run(label="waiting-slot"))
+        review2 = sel2.review()
+        cancel2 = SelectionCancel()
+
+        def drive_concurrency_cancel() -> None:
+            req1 = peer2.next_frame()
+            req2 = peer2.next_frame()
+            assert req1["method"] == "run.start"
+            assert req2["method"] == "run.start"
+            peer2.settle_loop(10)
+            cancel2.cancel()
+
+        with _drive_in_thread(peer2, drive_concurrency_cancel):
+            outcomes2 = sel2.start(
+                review2,
+                conn2,
+                StartSelectionOptions(max_concurrency=2, cancel=cancel2),
+            )
+
+        assert [o.kind for o in outcomes2] == ["uncertain", "uncertain", "unsent"]
+        assert isinstance(outcomes2[0].error, CallCancelledError)
+        assert isinstance(outcomes2[1].error, CallCancelledError)
+        assert outcomes2[2].reason == UnsentReason.cancelled()
+        assert peer2.written_methods().count("run.start") == 2
+
+
+def test_sync_run_selection_authorize_calls_connection_and_cancels_cleanly() -> None:
+    """Sync authorize runs off PrivateLoop so sync Connection calls never deadlock."""
+    peer = _SyncScriptedPeer()
+    with _open_sync_connection(peer) as conn:
+        sel = RunSelection()
+        p0 = sel.add(SelectedRunSpec.run(label="allowed"))
+        p1 = sel.add(SelectedRunSpec.run(label="denied"))
+        review = sel.review()
+
+        def drive_auth_roundtrip() -> None:
+            explain1 = peer.next_frame()
+            assert explain1["method"] == "config.explain"
+            peer.reply(
+                {"jsonrpc": "2.0", "id": explain1["id"], "result": {"allow": True}}
+            )
+            start0 = peer.next_frame()
+            assert start0["method"] == "run.start"
+            id0 = str(cast("dict[str, object]", start0["params"])["run_id"])
+            peer.reply(
+                {
+                    "jsonrpc": "2.0",
+                    "id": start0["id"],
+                    "result": _wire_run_started(id0),
+                }
+            )
+            explain2 = peer.next_frame()
+            assert explain2["method"] == "config.explain"
+            peer.reply(
+                {"jsonrpc": "2.0", "id": explain2["id"], "result": {"allow": False}}
+            )
+
+        def authorize_with_connection(entry: PlannedRun) -> DispatchDecision:
+            raw = cast(
+                "dict[str, object]",
+                conn.call("config.explain", {"run_id": entry.run_id}),
+            )
+            if raw.get("allow") is True:
+                return DispatchDecision.allow()
+            return DispatchDecision.permission_revoked("denied by engine check")
+
+        with _drive_in_thread(peer, drive_auth_roundtrip):
+            outcomes = sel.start(
+                review,
+                conn,
+                StartSelectionOptions(
+                    max_concurrency=1,
+                    authorize=authorize_with_connection,
+                ),
+            )
+
+        assert [(o.position, o.kind) for o in outcomes] == [
+            (p0, "started"),
+            (p1, "unsent"),
+        ]
+        assert outcomes[1].reason == UnsentReason.permission_revoked(
+            "denied by engine check"
+        )
+        assert peer.written_methods().count("run.start") == 1
+
+        # Blocked sync `authorize` aborts promptly when `SelectionCancel` fires.
+        entered_auth = threading.Event()
+        release_auth = threading.Event()
+        cancel = SelectionCancel()
+
+        def blocking_authorize(entry: PlannedRun) -> DispatchDecision:
+            del entry
+            entered_auth.set()
+            release_auth.wait(timeout=5.0)
+            return DispatchDecision.allow()
+
+        def drive_cancel_during_auth() -> None:
+            assert entered_auth.wait(timeout=5.0)
+            cancel.cancel()
+
+        sel_block = RunSelection()
+        sel_block.add(SelectedRunSpec.run(label="blocked-auth"))
+        review_block = sel_block.review()
+        try:
+            with _drive_in_thread(peer, drive_cancel_during_auth):
+                blocked_outcomes = sel_block.start(
+                    review_block,
+                    conn,
+                    StartSelectionOptions(
+                        max_concurrency=1,
+                        cancel=cancel,
+                        authorize=blocking_authorize,
+                    ),
+                )
+        finally:
+            release_auth.set()
+
+        assert [o.kind for o in blocked_outcomes] == ["unsent"]
+        assert blocked_outcomes[0].reason == UnsentReason.cancelled()
+
+
+@pytest.mark.parametrize("max_concurrency", [1, 2])
+def test_sync_run_selection_rejects_async_and_awaitable_authorize_cleanly(
+    max_concurrency: int,
+) -> None:
+    """Async or awaitable authorize raises invalid_params with zero leaked warnings."""
+    peer = _SyncScriptedPeer()
+    with _open_sync_connection(peer) as conn:
+        sel = RunSelection()
+        sel.add(SelectedRunSpec.run(label="a"))
+        sel.add(SelectedRunSpec.run(label="b"))
+        review = sel.review()
+
+        async def async_auth(entry: PlannedRun) -> DispatchDecision:
+            del entry
+            return DispatchDecision.allow()
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(ProgramError) as exc1:
+                sel.start(
+                    review,
+                    conn,
+                    StartSelectionOptions(
+                        max_concurrency=max_concurrency,
+                        authorize=async_auth,
+                    ),
+                )
+            with pytest.raises(ProgramError) as exc2:
+                sel.start(
+                    review,
+                    conn,
+                    StartSelectionOptions(
+                        max_concurrency=max_concurrency,
+                        authorize=lambda entry: async_auth(entry),
+                    ),
+                )
+            gc.collect()
+
+        assert exc1.value.code == "invalid_params"
+        assert exc2.value.code == "invalid_params"
+        runtime_warnings = [
+            w
+            for w in caught
+            if issubclass(w.category, RuntimeWarning)
+            and "was never awaited" in str(w.message)
+        ]
+        assert runtime_warnings == []
+        assert peer.written_methods() == ["hello"]
+
+
+def test_sync_selection_closed_connection_and_stateful_cancelled_parity() -> None:
+    """Closed sync Connection translates LoopStopped; stateful cancelled runs once."""
+    peer = _SyncScriptedPeer()
+    conn = _open_sync_connection(peer)
+
+    # Stateful `cancelled` callable must not be double-invoked before entering loop.
+    calls = 0
+
+    def cancel_on_second_call() -> bool:
+        nonlocal calls
+        calls += 1
+        return calls >= 2
+
+    def drive_single_list() -> None:
+        req = peer.next_frame()
+        assert req["method"] == "run.list"
+        peer.reply({"jsonrpc": "2.0", "id": req["id"], "result": {"runs": []}})
+
+    with _drive_in_thread(peer, drive_single_list):
+        listed = inspect_runs(conn, ["r-missing"], cancelled=cancel_on_second_call)
+    assert [o.kind for o in listed] == ["cancelled"]
+    assert calls == 2  # Once before run.list, once in _before_report.
+    assert peer.written_methods().count("run.list") == 1
+
+    conn.close()
+
+    # Empty input stays silent even on closed Connection.
+    assert inspect_runs(conn, []) == []
+    assert stop_runs(conn, []) == []
+    empty = RunSelection()
+    assert empty.start(empty.review(), conn) == []
+
+    # Pre-cancelled `SelectionCancel` short-circuits without ClosedError.
+    pre_cancel = SelectionCancel()
+    pre_cancel.cancel()
+    cancelled_inspect = inspect_runs(conn, ["r-1"], cancel=pre_cancel)
+    assert [(o.run_id, o.kind, o.error) for o in cancelled_inspect] == [
+        ("r-1", "cancelled", None)
+    ]
+    cancelled_stop = stop_runs(conn, ["r-1"], cancel=pre_cancel)
+    assert [(o.run_id, o.kind) for o in cancelled_stop] == [("r-1", "unsent")]
+
+    sel = RunSelection()
+    sel.add(SelectedRunSpec.run(label="closed"))
+    review = sel.review()
+    cancelled_start = sel.start(review, conn, StartSelectionOptions(cancel=pre_cancel))
+    assert [o.kind for o in cancelled_start] == ["unsent"]
+    assert cancelled_start[0].reason == UnsentReason.cancelled()
+
+    # Uncancelled calls on closed Connection translate LoopStopped consistently.
+    closed_inspect = inspect_runs(conn, ["r-1", "r-2"])
+    assert [o.kind for o in closed_inspect] == ["failed", "failed"]
+    assert isinstance(closed_inspect[0].error, ClosedError)
+    assert closed_inspect[0].error.operation == "run.list"
+
+    with pytest.raises(ClosedError) as stop_exc:
+        stop_runs(conn, ["r-1"])
+    assert stop_exc.value.operation == "open_run"
+
+    closed_starts = sel.start(review, conn)
+    assert [o.kind for o in closed_starts] == ["uncertain"]
+    assert isinstance(closed_starts[0].error, ClosedError)
+    assert closed_starts[0].error.operation == "run.start"

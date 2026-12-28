@@ -13,7 +13,6 @@ import inspect
 import os
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Generic, Literal, Protocol, Self, TypedDict, TypeVar
@@ -21,8 +20,14 @@ from typing import TYPE_CHECKING, Generic, Literal, Protocol, Self, TypedDict, T
 import anyio
 import anyio.from_thread
 import anyio.lowlevel
+import anyio.to_thread
 
 from goodfetch_collie_client.caller import result_of
+from goodfetch_collie_client.connection import closed_error
+from goodfetch_collie_client.connection_type import (
+    AsyncConnection,
+    sync_connection_parts,
+)
 from goodfetch_collie_client.generated.errors import (
     CallCancelledError,
     ConnectionLostError,
@@ -34,6 +39,8 @@ from goodfetch_collie_client.goodfetch_error import (
     is_engine_reply_error,
 )
 from goodfetch_collie_client.handle import NotGiven, not_given
+from goodfetch_collie_client.portal import LoopStopped
+from goodfetch_collie_client.run import Run
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -45,7 +52,7 @@ if TYPE_CHECKING:
         Sequence,
     )
 
-    from goodfetch_collie_client.connection_type import AsyncConnection, Connection
+    from goodfetch_collie_client.connection_type import Connection
     from goodfetch_collie_client.generated.models import (
         NeedsYouItem,
         Recording,
@@ -55,7 +62,8 @@ if TYPE_CHECKING:
     from goodfetch_collie_client.generated.settings import RunSettings
     from goodfetch_collie_client.handlerless import CatalogTarget
     from goodfetch_collie_client.limits import Limits
-    from goodfetch_collie_client.run import AsyncRun, Run
+    from goodfetch_collie_client.portal import PrivateLoop
+    from goodfetch_collie_client.run import AsyncRun
 
 __all__ = [
     "AsyncRunSelection",
@@ -394,51 +402,29 @@ def inspect_runs(
     if not run_ids:
         return []
     handle = _resolve_cancel(cancel, cancelled)
-    if _is_cancelled(handle, cancelled):
+    if handle is not None and handle.is_cancelled:
         return [
             InspectRunOutcome(kind="cancelled", run_id=run_id) for run_id in run_ids
         ]
+    loop, client = sync_connection_parts(connection)
 
-    from goodfetch_collie_client.generated.models import RunList
+    async def _run() -> list[InspectRunOutcome]:
+        return await async_inspect_runs(
+            AsyncConnection(client),
+            run_ids,
+            include_report=include_report,
+            cancel=cancel,
+            cancelled=cancelled,
+        )
 
     try:
-        raw = connection.call("run.list", {"run_ids": list(run_ids)})
-        listed = result_of(RunList, raw)
-        rows_by_id = {row.run_id.root: row for row in listed.runs}
-    except Exception as error:
-        return _list_failure(run_ids, error, cancelled=_is_cancelled(handle, cancelled))
-
-    outcomes: list[InspectRunOutcome] = []
-    for run_id in run_ids:
-        row = _before_report(
-            run_id,
-            rows_by_id,
-            include_report=include_report,
+        return loop.call(_run)
+    except LoopStopped:
+        return _list_failure(
+            run_ids,
+            closed_error("run.list"),
             cancelled=_is_cancelled(handle, cancelled),
         )
-        if isinstance(row, InspectRunOutcome):
-            outcomes.append(row)
-            continue
-        view = connection.open_run(run_id)
-        try:
-            report = view.report()
-            outcomes.append(
-                InspectRunOutcome(
-                    kind="inspected", run_id=run_id, row=row, report=report
-                )
-            )
-        except Exception as report_error:
-            outcomes.append(
-                _inspection_failure(
-                    run_id,
-                    report_error,
-                    cancelled=_is_cancelled(handle, cancelled),
-                    row=row,
-                )
-            )
-        finally:
-            view.close()
-    return outcomes
 
 
 async def async_stop_runs(
@@ -504,27 +490,30 @@ def stop_runs(
     if not targets:
         return []
     handle = _resolve_cancel(cancel, cancelled)
-    outcomes: list[StopRunOutcome] = []
-    for entry in targets:
-        target = _target_of(entry)
+    if handle is not None and handle.is_cancelled:
+        return [
+            StopRunOutcome(kind="unsent", run_id=_target_of(entry).run_id)
+            for entry in targets
+        ]
+    loop, client = sync_connection_parts(connection)
+
+    async def _run() -> list[StopRunOutcome]:
+        return await async_stop_runs(
+            AsyncConnection(client),
+            targets,
+            cancel=cancel,
+            cancelled=cancelled,
+        )
+
+    try:
+        return loop.call(_run)
+    except LoopStopped:
         if _is_cancelled(handle, cancelled):
-            outcomes.append(StopRunOutcome(kind="unsent", run_id=target.run_id))
-            continue
-        view = connection.open_run(target.run_id)
-        try:
-            report = view.stop(
-                timeout=target.timeout,
-                expected_instance=target.expected_instance,
-                resend=False,
-            )
-            outcomes.append(
-                StopRunOutcome(kind="stopped", run_id=target.run_id, report=report)
-            )
-        except Exception as error:
-            outcomes.append(_stop_failure(target.run_id, error))
-        finally:
-            view.close()
-    return outcomes
+            return [
+                StopRunOutcome(kind="unsent", run_id=_target_of(entry).run_id)
+                for entry in targets
+            ]
+        raise closed_error("open_run") from None
 
 
 def _parsed_since(since: datetime | str) -> datetime:
@@ -1271,7 +1260,27 @@ async def dispatch_async_selection(
     return [outcome for outcome in results if outcome is not None]
 
 
+class _InvalidSyncAuthorize(Exception):
+    """Sentinel carrying `invalid_params` out of a TaskGroup worker thread."""
+
+    def __init__(self, error: ProgramError) -> None:
+        super().__init__(str(error))
+        self.error = error
+
+
+def _first_invalid_sync_authorize(
+    group: BaseExceptionGroup[_InvalidSyncAuthorize],
+) -> _InvalidSyncAuthorize:
+    for exc in group.exceptions:
+        if isinstance(exc, _InvalidSyncAuthorize):
+            return exc
+        return _first_invalid_sync_authorize(exc)
+    message = "invariant: matched BaseExceptionGroup is non-empty"
+    raise RuntimeError(message)
+
+
 def dispatch_sync_selection(
+    loop: PrivateLoop,
     planned: Sequence[PlannedEntry[_TSpec]],
     *,
     max_concurrency: int,
@@ -1281,73 +1290,90 @@ def dispatch_sync_selection(
         Callable[[PlannedEntry[_TSpec]], DispatchDecision | Awaitable[DispatchDecision]]
         | None
     ),
-    send: Callable[[PlannedEntry[_TSpec], Callable[[], None]], _TRun],
+    send: Callable[[PlannedEntry[_TSpec], Callable[[], None]], Awaitable[_TRun]],
     sync_caller: str = "RunSelection.start",
     async_caller: str = "AsyncRunSelection",
+    closed_operation: str = "run.start",
 ) -> list[StartRunOutcome[_TRun]]:
-    """Dispatches reviewed selection entries synchronously with bounded concurrency."""
+    """Dispatches reviewed selection entries synchronously via `PrivateLoop`."""
+    if authorize is not None and inspect.iscoroutinefunction(authorize):
+        raise invalid_selection_params(
+            "selection.start",
+            f"sync `{sync_caller}` received an async `authorize` callback",
+            f"Return a `DispatchDecision` sync, or use `{async_caller}`.",
+        )
     if not planned:
         return []
     handle = _resolve_cancel(cancel, cancelled)
-
-    def start_one(entry: PlannedEntry[_TSpec]) -> StartRunOutcome[_TRun]:
-        if _is_cancelled(handle, cancelled):
-            return StartRunOutcome(
+    if handle is not None and handle.is_cancelled:
+        return [
+            StartRunOutcome(
                 kind="unsent",
                 position=entry.position,
                 run_id=entry.run_id,
                 reason=UnsentReason.cancelled(),
             )
-        if authorize is not None:
-            decision = authorize(entry)
+            for entry in planned
+        ]
+
+    async_authorize: (
+        Callable[[PlannedEntry[_TSpec]], Awaitable[DispatchDecision]] | None
+    ) = None
+    if authorize is not None:
+        sync_authorize = authorize
+
+        def _run_sync_authorize(entry: PlannedEntry[_TSpec]) -> DispatchDecision:
+            decision = sync_authorize(entry)
             if inspect.isawaitable(decision):
-                raise invalid_selection_params(
-                    "selection.start",
-                    f"sync `{sync_caller}` received an async `authorize` callback",
-                    f"Return a `DispatchDecision` sync, or use `{async_caller}`.",
+                if inspect.iscoroutine(decision):
+                    decision.close()
+                raise _InvalidSyncAuthorize(
+                    invalid_selection_params(
+                        "selection.start",
+                        f"sync `{sync_caller}` received an async `authorize` callback",
+                        f"Return a `DispatchDecision` sync, or use `{async_caller}`.",
+                    )
                 )
-            if not decision.allowed:
-                return StartRunOutcome(
-                    kind="unsent",
-                    position=entry.position,
-                    run_id=entry.run_id,
-                    reason=decision.reason
-                    or UnsentReason.permission_revoked("authorization denied"),
-                )
-        dispatched = False
+            return decision
 
-        def mark_dispatched() -> None:
-            nonlocal dispatched
-            dispatched = True
+        async def _authorize_in_thread(
+            entry: PlannedEntry[_TSpec],
+        ) -> DispatchDecision:
+            return await anyio.to_thread.run_sync(
+                _run_sync_authorize, entry, abandon_on_cancel=True
+            )
 
-        try:
-            run = send(entry, mark_dispatched)
-            return StartRunOutcome(
-                kind="started",
+        async_authorize = _authorize_in_thread
+
+    async def _run() -> list[StartRunOutcome[_TRun]]:
+        return await dispatch_async_selection(
+            planned,
+            max_concurrency=max_concurrency,
+            cancel=cancel,
+            cancelled=cancelled,
+            authorize=async_authorize,
+            send=send,
+        )
+
+    try:
+        return loop.call(_run)
+    except _InvalidSyncAuthorize as invalid:
+        raise invalid.error from None
+    except BaseExceptionGroup as group:
+        matched, rest = group.split(_InvalidSyncAuthorize)
+        if matched is not None and rest is None:
+            raise _first_invalid_sync_authorize(matched).error from None
+        raise
+    except LoopStopped:
+        return [
+            StartRunOutcome(
+                kind="uncertain",
                 position=entry.position,
                 run_id=entry.run_id,
-                run=run,
+                error=closed_error(closed_operation),
             )
-        except Exception as error:
-            kind, reason = classify_start_error(
-                error,
-                dispatched=dispatched,
-                cancelled=_is_cancelled(handle, cancelled),
-            )
-            return StartRunOutcome(
-                kind=kind,
-                position=entry.position,
-                run_id=entry.run_id,
-                reason=reason,
-                error=error,
-            )
-
-    limit = max(1, max_concurrency)
-    if limit == 1:
-        return [start_one(entry) for entry in planned]
-
-    with ThreadPoolExecutor(max_workers=min(limit, len(planned))) as pool:
-        return list(pool.map(start_one, planned))
+            for entry in planned
+        ]
 
 
 class _CommonStartKwargs(TypedDict):
@@ -1429,6 +1455,28 @@ def _start_call_spec(
     )
 
 
+async def _send_async_run_start(
+    connection: AsyncConnection,
+    entry: PlannedRun,
+    opts: StartSelectionOptions,
+    on_dispatch: Callable[[], None],
+) -> AsyncRun:
+    call = _start_call_spec(entry, opts, on_dispatch)
+    if isinstance(call, _RecipeStartSpec):
+        return await connection.start_recipe(
+            call.recipe, detached=call.detached, **call.common
+        )
+    if isinstance(call, _CatalogStartSpec):
+        return await connection.start_catalog_run(
+            call.target, detached=call.detached, **call.common
+        )
+    return await connection.start(
+        plan=call.plan,
+        accept_plugin_change=call.accept_plugin_change,
+        **call.common,
+    )
+
+
 class AsyncRunSelection(BaseSelection[SelectedRunSpec]):
     """Async editable selection of independent Runs reviewed before dispatch."""
 
@@ -1449,20 +1497,7 @@ class AsyncRunSelection(BaseSelection[SelectedRunSpec]):
         async def send_one(
             entry: PlannedRun, on_dispatch: Callable[[], None]
         ) -> AsyncRun:
-            call = _start_call_spec(entry, opts, on_dispatch)
-            if isinstance(call, _RecipeStartSpec):
-                return await connection.start_recipe(
-                    call.recipe, detached=call.detached, **call.common
-                )
-            if isinstance(call, _CatalogStartSpec):
-                return await connection.start_catalog_run(
-                    call.target, detached=call.detached, **call.common
-                )
-            return await connection.start(
-                plan=call.plan,
-                accept_plugin_change=call.accept_plugin_change,
-                **call.common,
-            )
+            return await _send_async_run_start(connection, entry, opts, on_dispatch)
 
         return await dispatch_async_selection(
             review.planned,
@@ -1490,24 +1525,17 @@ class RunSelection(BaseSelection[SelectedRunSpec]):
         """Starts every selected Run in `review` with `resend=False`."""
         self.verify_review(review)
         opts = StartSelectionOptions() if options is None else options
+        loop, client = sync_connection_parts(connection)
+        async_connection = AsyncConnection(client)
 
-        def send_one(entry: PlannedRun, on_dispatch: Callable[[], None]) -> Run:
-            call = _start_call_spec(entry, opts, on_dispatch)
-            if isinstance(call, _RecipeStartSpec):
-                return connection.start_recipe(
-                    call.recipe, detached=call.detached, **call.common
-                )
-            if isinstance(call, _CatalogStartSpec):
-                return connection.start_catalog_run(
-                    call.target, detached=call.detached, **call.common
-                )
-            return connection.start(
-                plan=call.plan,
-                accept_plugin_change=call.accept_plugin_change,
-                **call.common,
+        async def send_one(entry: PlannedRun, on_dispatch: Callable[[], None]) -> Run:
+            async_run = await _send_async_run_start(
+                async_connection, entry, opts, on_dispatch
             )
+            return Run(loop, async_run)
 
         return dispatch_sync_selection(
+            loop,
             review.planned,
             max_concurrency=opts.max_concurrency,
             cancel=opts.cancel,

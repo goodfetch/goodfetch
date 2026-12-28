@@ -955,6 +955,441 @@ async fn mysql_mariadb_sink_conformance_against_mariadb_container() {
     );
 }
 
+#[cfg(target_os = "linux")]
+struct MariaDbParityBackend {
+    dsn: String,
+    rt: tokio::runtime::Handle,
+    pool: mysql_async::Pool,
+}
+
+#[cfg(target_os = "linux")]
+impl crate::write_modes::row_store_parity::RowStoreParityBackend for MariaDbParityBackend {
+    type Sink = MySqlSink;
+
+    fn expected_class(&self) -> GuaranteeClass {
+        GuaranteeClass::Fenced
+    }
+
+    fn open_sink(&self, target: &str, mode: WriteMode, _key: Option<Vec<String>>) -> Self::Sink {
+        MySqlSink::new(&self.dsn, target, mode, SchemaContract::Evolve, false).unwrap()
+    }
+
+    fn seed_closed_only_history_row(
+        &self,
+        target: &str,
+        delivery_id: &str,
+        run_id: &str,
+        sku: &str,
+        v: i64,
+        valid_from: &str,
+        valid_to: &str,
+    ) {
+        let key_json = format!(r#"["{sku}"]"#);
+        let sql = format!(
+            "INSERT INTO `{target}` (
+                `_goodfetch_delivery_id`, `_goodfetch_dataset`, `_goodfetch_record_number`,
+                `_goodfetch_run_id`, `_goodfetch_run_epoch`, `_goodfetch_committed_at`,
+                `_goodfetch_meta`, `_goodfetch_key`, `_goodfetch_deleted`,
+                `_goodfetch_valid_from`, `_goodfetch_valid_to`, `sku`, `v`
+            ) VALUES (
+                ?, 'products', 1, ?, 1, ?, NULL, ?, 0, ?, ?, ?, ?
+            )"
+        );
+        self.rt.block_on(async {
+            let mut conn = self.pool.get_conn().await.unwrap();
+            conn.exec_drop(
+                sql,
+                (
+                    delivery_id,
+                    run_id,
+                    valid_from,
+                    key_json,
+                    valid_from,
+                    valid_to,
+                    sku,
+                    v,
+                ),
+            )
+            .await
+            .unwrap();
+        });
+    }
+
+    fn seed_open_tombstone_history_row(
+        &self,
+        target: &str,
+        delivery_id: &str,
+        run_id: &str,
+        run_epoch: u64,
+        record_number: u64,
+        sku: &str,
+        v: i64,
+        at: &str,
+    ) {
+        let key_json = format!(r#"["{sku}"]"#);
+        let close_sql = format!(
+            "UPDATE `{target}` SET `_goodfetch_valid_to` = ?
+             WHERE `_goodfetch_dataset` = 'products' AND `_goodfetch_key` = ? AND `_goodfetch_valid_to` IS NULL"
+        );
+        let insert_sql = format!(
+            "INSERT INTO `{target}` (
+                `_goodfetch_delivery_id`, `_goodfetch_dataset`, `_goodfetch_record_number`,
+                `_goodfetch_run_id`, `_goodfetch_run_epoch`, `_goodfetch_committed_at`,
+                `_goodfetch_meta`, `_goodfetch_key`, `_goodfetch_deleted`,
+                `_goodfetch_valid_from`, `_goodfetch_valid_to`, `sku`, `v`
+            ) VALUES (
+                ?, 'products', ?, ?, ?, ?, NULL, ?, 1, ?, NULL, ?, ?
+            )"
+        );
+        self.rt.block_on(async {
+            let mut conn = self.pool.get_conn().await.unwrap();
+            conn.exec_drop(close_sql, (at, &key_json)).await.unwrap();
+            conn.exec_drop(
+                insert_sql,
+                (
+                    delivery_id,
+                    i64::try_from(record_number).unwrap(),
+                    run_id,
+                    i64::try_from(run_epoch).unwrap(),
+                    at,
+                    &key_json,
+                    at,
+                    sku,
+                    v,
+                ),
+            )
+            .await
+            .unwrap();
+        });
+    }
+
+    fn read_history_rows(
+        &self,
+        target: &str,
+    ) -> Vec<crate::write_modes::row_store_parity::HistoryRow> {
+        let sql = format!(
+            "SELECT `sku`, `v`, `_goodfetch_deleted`, `_goodfetch_valid_to`
+             FROM `{target}`
+             ORDER BY `sku`, `v`"
+        );
+        self.rt.block_on(async {
+            let mut conn = self.pool.get_conn().await.unwrap();
+            let rows: Vec<(String, i64, i8, Option<String>)> = conn.query(sql).await.unwrap();
+            rows.into_iter()
+                .map(|(sku, v, deleted, valid_to)| {
+                    crate::write_modes::row_store_parity::HistoryRow {
+                        sku,
+                        v,
+                        deleted: deleted != 0,
+                        valid_to,
+                    }
+                })
+                .collect()
+        })
+    }
+
+    fn read_replace_rows(&self, target: &str) -> Vec<(String, String)> {
+        let sql = format!("SELECT `sku`, `owner` FROM `{target}` ORDER BY `sku`");
+        self.rt.block_on(async {
+            let mut conn = self.pool.get_conn().await.unwrap();
+            conn.query(sql).await.unwrap()
+        })
+    }
+
+    fn count_empty_run_deliveries(&self, target: &str) -> u64 {
+        self.rt.block_on(async {
+            let mut conn = self.pool.get_conn().await.unwrap();
+            let exists: Option<i64> = conn
+                .exec_first(
+                    "SELECT 1 FROM INFORMATION_SCHEMA.TABLES
+                     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '_goodfetch_deliveries'
+                     LIMIT 1",
+                    (),
+                )
+                .await
+                .unwrap();
+            if exists.is_none() {
+                return 0;
+            }
+            let count: i64 = conn
+                .exec_first(
+                    "SELECT COUNT(*) FROM `_goodfetch_deliveries` WHERE `target` = ? AND `run_id` = ''",
+                    (target,),
+                )
+                .await
+                .unwrap()
+                .unwrap_or(0);
+            u64::try_from(count).unwrap()
+        })
+    }
+}
+
+/// MariaDB/MySQL row-store parity and DDL-fencing against pinned
+/// `mariadb:11-ubi9`: verifies canonical 11-column / 3-metadata-table schema,
+/// scoped `history` takeover reopening, concurrent multi-Run `replace` staging
+/// isolation plus superseded `finish`, read-only ad-hoc `probe`, 0-Record
+/// Run-scoped `probe` fencing, zombie-DDL refusal BEFORE implicit-commit
+/// `ALTER TABLE` on BOTH `write` and `finish`, and zero repeated `CREATE TABLE`
+/// statements per steady-state batch via `Com_create_table`
+/// (ADRs 0026 and 0129; issues #5164 and #5166).
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mariadb_row_store_parity_history_replace_probe_and_ddl_fencing() {
+    use goodfetch_sink::ProbeOutcome;
+
+    use crate::run_files::commit_at;
+    use crate::write_modes::row_store_parity::{
+        T1, T2, assert_canonical_sql_schema, copy as run_copy, run_full_row_store_parity,
+    };
+
+    let db = MariaDbContainer::start("parity-maria-pass").await;
+    let dsn = db.dsn.clone();
+    let pool = mysql_async::Pool::new(mysql_async::Opts::from_url(&dsn).unwrap());
+    let pool_cleanup = pool.clone();
+    let rt = tokio::runtime::Handle::current();
+
+    tokio::task::spawn_blocking(move || {
+        let backend = MariaDbParityBackend {
+            dsn: dsn.clone(),
+            rt: rt.clone(),
+            pool: pool.clone(),
+        };
+        run_full_row_store_parity(&backend, "my_parity");
+
+        // 1. Canonical 11 system columns and 3 metadata tables.
+        let cols_of = |table: &str| -> Vec<String> {
+            rt.block_on(async {
+                let mut conn = pool.get_conn().await.unwrap();
+                conn.exec(
+                    "SELECT COLUMN_NAME
+                     FROM INFORMATION_SCHEMA.COLUMNS
+                     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?
+                     ORDER BY ORDINAL_POSITION",
+                    (table,),
+                )
+                .await
+                .unwrap()
+            })
+        };
+        assert_canonical_sql_schema(
+            "mariadb",
+            &cols_of("my_parity_history"),
+            &cols_of("_goodfetch_deliveries"),
+            &cols_of("_goodfetch_delivery_log"),
+            &cols_of("_goodfetch_swaps"),
+        );
+
+        let column_types = |table: &str| -> std::collections::BTreeMap<String, String> {
+            rt.block_on(async {
+                let mut conn = pool.get_conn().await.unwrap();
+                let rows: Vec<(String, String)> = conn
+                    .exec(
+                        "SELECT COLUMN_NAME, DATA_TYPE
+                         FROM INFORMATION_SCHEMA.COLUMNS
+                         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?",
+                        (table,),
+                    )
+                    .await
+                    .unwrap();
+                rows.into_iter()
+                    .map(|(k, v)| (k, v.to_ascii_lowercase()))
+                    .collect()
+            })
+        };
+
+        // 2. Zombie-DDL refusal BEFORE implicit-commit `ALTER TABLE` on `write`
+        //    (both ADD COLUMN and MODIFY COLUMN widening).
+        let r_write = run_file(&[]);
+        commit_at(
+            &r_write,
+            "products",
+            1,
+            &[json!({ "sku": "a", "qty": 1 })],
+            T1,
+        );
+        let mut zombie_write = Driver::new(
+            "my_ddl_w",
+            MySqlSink::new(
+                &dsn,
+                "ddl_fence_write",
+                WriteMode::Append,
+                SchemaContract::Evolve,
+                false,
+            )
+            .unwrap(),
+            run_copy("run-ddl-w", 1),
+            vec!["products".to_owned()],
+        );
+        assert_eq!(zombie_write.deliver(&r_write).unwrap(), Status::Complete);
+
+        let mut taker_write = Driver::new(
+            "my_ddl_w",
+            MySqlSink::new(
+                &dsn,
+                "ddl_fence_write",
+                WriteMode::Append,
+                SchemaContract::Evolve,
+                false,
+            )
+            .unwrap(),
+            run_copy("run-ddl-w", 2),
+            vec!["products".to_owned()],
+        );
+        assert_eq!(
+            taker_write.probe().unwrap(),
+            ProbeOutcome::Ready(GuaranteeClass::Fenced)
+        );
+
+        // Zombie epoch 1 attempts to write a new column AND widen `qty` to float.
+        commit_at(
+            &r_write,
+            "products",
+            2,
+            &[json!({ "sku": "b", "qty": 1.5, "zombie_write_col": "leaked" })],
+            T2,
+        );
+        assert_eq!(
+            zombie_write.deliver(&r_write).unwrap(),
+            Status::Superseded { run_epoch: 2 }
+        );
+        let write_cols = column_types("ddl_fence_write");
+        assert!(
+            !write_cols.contains_key("zombie_write_col"),
+            "superseded zombie write must not ADD COLUMN via implicit-commit ALTER TABLE"
+        );
+        assert_eq!(
+            write_cols.get("qty").map(String::as_str),
+            Some("bigint"),
+            "superseded zombie write must not MODIFY COLUMN via implicit-commit ALTER TABLE"
+        );
+
+        // 3. Zombie-DDL refusal BEFORE implicit-commit `ALTER TABLE` on `finish`
+        //    (when staging diverges from target via new or widened columns).
+        let r_fin = run_file(&[]);
+        commit_at(
+            &r_fin,
+            "products",
+            1,
+            &[json!({ "sku": "a", "qty": 1 })],
+            T1,
+        );
+        let mut zombie_fin = Driver::new(
+            "my_ddl_f",
+            MySqlSink::new(
+                &dsn,
+                "ddl_fence_finish",
+                WriteMode::Replace,
+                SchemaContract::Evolve,
+                false,
+            )
+            .unwrap(),
+            run_copy("run-ddl-f", 1),
+            vec!["products".to_owned()],
+        )
+        .keyed(Some(vec!["sku".to_owned()]));
+        assert_eq!(zombie_fin.deliver(&r_fin).unwrap(), Status::Complete);
+
+        let mut taker_fin = Driver::new(
+            "my_ddl_f",
+            MySqlSink::new(
+                &dsn,
+                "ddl_fence_finish",
+                WriteMode::Replace,
+                SchemaContract::Evolve,
+                false,
+            )
+            .unwrap(),
+            run_copy("run-ddl-f", 2),
+            vec!["products".to_owned()],
+        )
+        .keyed(Some(vec!["sku".to_owned()]));
+        assert_eq!(
+            taker_fin.probe().unwrap(),
+            ProbeOutcome::Ready(GuaranteeClass::Fenced)
+        );
+
+        // Simulate a column addition and widening present in staging but not target.
+        rt.block_on(async {
+            let mut conn = pool.get_conn().await.unwrap();
+            conn.query_drop(
+                "ALTER TABLE `ddl_fence_finish__goodfetch_staging`
+                 ADD COLUMN `zombie_finish_col` BIGINT,
+                 MODIFY COLUMN `qty` DOUBLE",
+            )
+            .await
+            .unwrap();
+        });
+
+        assert_eq!(zombie_fin.finish(), Status::Superseded { run_epoch: 2 });
+        let finish_cols = column_types("ddl_fence_finish");
+        assert!(
+            !finish_cols.contains_key("zombie_finish_col"),
+            "superseded zombie finish must not ADD COLUMN on live target table"
+        );
+        assert_eq!(
+            finish_cols.get("qty").map(String::as_str),
+            Some("bigint"),
+            "superseded zombie finish must not MODIFY COLUMN on live target table"
+        );
+
+        // 4. Zero repeated `CREATE TABLE` per steady-state batch via `Com_create_table`.
+        let com_create_table = || -> u64 {
+            rt.block_on(async {
+                let mut conn = pool.get_conn().await.unwrap();
+                let row: Option<(String, String)> = conn
+                    .query_first("SHOW GLOBAL STATUS LIKE 'Com_create_table'")
+                    .await
+                    .unwrap();
+                row.expect("Com_create_table status row")
+                    .1
+                    .parse::<u64>()
+                    .unwrap()
+            })
+        };
+        let r_steady = run_file(&[]);
+        commit_at(
+            &r_steady,
+            "products",
+            1,
+            &[json!({ "sku": "warm", "n": 1 })],
+            T1,
+        );
+        let mut steady = Driver::new(
+            "my_steady",
+            MySqlSink::new(
+                &dsn,
+                "steady_create_check",
+                WriteMode::Append,
+                SchemaContract::Evolve,
+                false,
+            )
+            .unwrap(),
+            run_copy("run-steady", 1),
+            vec!["products".to_owned()],
+        );
+        assert_eq!(steady.deliver(&r_steady).unwrap(), Status::Complete);
+        let before_create_tables = com_create_table();
+        for seq in 2_i64..=4 {
+            commit_at(
+                &r_steady,
+                "products",
+                seq,
+                &[json!({ "sku": format!("item-{seq}"), "n": seq })],
+                T2,
+            );
+            assert_eq!(steady.deliver(&r_steady).unwrap(), Status::Complete);
+        }
+        let after_create_tables = com_create_table();
+        assert_eq!(
+            after_create_tables, before_create_tables,
+            "steady-state MySQL/MariaDB batches must execute 0 CREATE TABLE statements (before={before_create_tables}, after={after_create_tables})"
+        );
+    })
+    .await
+    .unwrap();
+    let _ = pool_cleanup.disconnect().await;
+}
+
 /// Live check against a real MySQL/MariaDB server (disabled until owner
 /// approves a real account; ADRs 0064 and 0076).
 #[test]

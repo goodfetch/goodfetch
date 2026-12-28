@@ -796,6 +796,239 @@ async fn postgres_batched_writes_bounded_round_trips_and_upsert_dedup() {
     check_sparse_column_upsert_invariance(&proxied_dsn, &pg.dsn).await;
 }
 
+#[cfg(target_os = "linux")]
+struct PostgresParityBackend {
+    dsn: String,
+    rt: tokio::runtime::Handle,
+    client: tokio_postgres::Client,
+}
+
+#[cfg(target_os = "linux")]
+impl crate::write_modes::row_store_parity::RowStoreParityBackend for PostgresParityBackend {
+    type Sink = PostgresSink;
+
+    fn expected_class(&self) -> GuaranteeClass {
+        GuaranteeClass::Fenced
+    }
+
+    fn open_sink(&self, target: &str, mode: WriteMode, _key: Option<Vec<String>>) -> Self::Sink {
+        PostgresSink::new(&self.dsn, target, mode, SchemaContract::Evolve, false).unwrap()
+    }
+
+    fn seed_closed_only_history_row(
+        &self,
+        target: &str,
+        delivery_id: &str,
+        run_id: &str,
+        sku: &str,
+        v: i64,
+        valid_from: &str,
+        valid_to: &str,
+    ) {
+        let key_json = format!(r#"["{sku}"]"#);
+        let sql = format!(
+            "INSERT INTO \"{target}\" (
+                _goodfetch_delivery_id, _goodfetch_dataset, _goodfetch_record_number,
+                _goodfetch_run_id, _goodfetch_run_epoch, _goodfetch_committed_at,
+                _goodfetch_meta, _goodfetch_key, _goodfetch_deleted,
+                _goodfetch_valid_from, _goodfetch_valid_to, sku, v
+            ) VALUES (
+                $1, 'products', 1, $2, 1, $3, NULL, $4, FALSE, $3, $5, $6, $7
+            )"
+        );
+        self.rt.block_on(async {
+            self.client
+                .execute(
+                    &sql,
+                    &[
+                        &delivery_id,
+                        &run_id,
+                        &valid_from,
+                        &key_json,
+                        &valid_to,
+                        &sku,
+                        &v,
+                    ],
+                )
+                .await
+                .unwrap();
+        });
+    }
+
+    fn seed_open_tombstone_history_row(
+        &self,
+        target: &str,
+        delivery_id: &str,
+        run_id: &str,
+        run_epoch: u64,
+        record_number: u64,
+        sku: &str,
+        v: i64,
+        at: &str,
+    ) {
+        let key_json = format!(r#"["{sku}"]"#);
+        let rec_i64 = i64::try_from(record_number).unwrap();
+        let epoch_i64 = i64::try_from(run_epoch).unwrap();
+        let close_sql = format!(
+            "UPDATE \"{target}\" SET _goodfetch_valid_to = $1
+             WHERE _goodfetch_dataset = 'products' AND _goodfetch_key = $2 AND _goodfetch_valid_to IS NULL"
+        );
+        let insert_sql = format!(
+            "INSERT INTO \"{target}\" (
+                _goodfetch_delivery_id, _goodfetch_dataset, _goodfetch_record_number,
+                _goodfetch_run_id, _goodfetch_run_epoch, _goodfetch_committed_at,
+                _goodfetch_meta, _goodfetch_key, _goodfetch_deleted,
+                _goodfetch_valid_from, _goodfetch_valid_to, sku, v
+            ) VALUES (
+                $1, 'products', $2, $3, $4, $5, NULL, $6, TRUE, $5, NULL, $7, $8
+            )"
+        );
+        self.rt.block_on(async {
+            self.client
+                .execute(&close_sql, &[&at, &key_json])
+                .await
+                .unwrap();
+            self.client
+                .execute(
+                    &insert_sql,
+                    &[
+                        &delivery_id,
+                        &rec_i64,
+                        &run_id,
+                        &epoch_i64,
+                        &at,
+                        &key_json,
+                        &sku,
+                        &v,
+                    ],
+                )
+                .await
+                .unwrap();
+        });
+    }
+
+    fn read_history_rows(
+        &self,
+        target: &str,
+    ) -> Vec<crate::write_modes::row_store_parity::HistoryRow> {
+        let sql = format!(
+            "SELECT sku, v, _goodfetch_deleted, _goodfetch_valid_to
+             FROM \"{target}\"
+             ORDER BY sku, v"
+        );
+        self.rt.block_on(async {
+            self.client
+                .query(&sql, &[])
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| crate::write_modes::row_store_parity::HistoryRow {
+                    sku: r.get(0),
+                    v: r.get(1),
+                    deleted: r.get(2),
+                    valid_to: r.get(3),
+                })
+                .collect()
+        })
+    }
+
+    fn read_replace_rows(&self, target: &str) -> Vec<(String, String)> {
+        let sql = format!("SELECT sku, owner FROM \"{target}\" ORDER BY sku");
+        self.rt.block_on(async {
+            self.client
+                .query(&sql, &[])
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.get(0), r.get(1)))
+                .collect()
+        })
+    }
+
+    fn count_empty_run_deliveries(&self, target: &str) -> u64 {
+        self.rt.block_on(async {
+            let exists: bool = self
+                .client
+                .query_one(
+                    "SELECT EXISTS (
+                        SELECT 1 FROM information_schema.tables
+                        WHERE table_schema = current_schema() AND table_name = '_goodfetch_deliveries'
+                    )",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if !exists {
+                return 0;
+            }
+            let count: i64 = self
+                .client
+                .query_one(
+                    "SELECT COUNT(*) FROM _goodfetch_deliveries WHERE target = $1 AND run_id = ''",
+                    &[&target],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            u64::try_from(count).unwrap()
+        })
+    }
+}
+
+/// PostgreSQL row-store parity against pinned `postgres:17-alpine`: verifies
+/// canonical 11-column / 3-metadata-table schema, scoped `history` takeover
+/// reopening (prior Run, untouched keys, concurrent rewrites, open tombstones),
+/// concurrent multi-Run `replace` staging isolation plus superseded `finish`,
+/// strictly read-only ad-hoc `probe`, and 0-Record Run-scoped `probe` fencing
+/// (ADRs 0026 and 0129; issues #5164 and #5166).
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_row_store_parity_history_replace_and_probe_fencing() {
+    use crate::write_modes::row_store_parity::{
+        assert_canonical_sql_schema, run_full_row_store_parity,
+    };
+
+    let pg = PostgresContainer::start("parity-pg-pass").await;
+    let client = connect_pg(&pg.dsn).await;
+    let dsn = pg.dsn.clone();
+    let rt = tokio::runtime::Handle::current();
+
+    tokio::task::spawn_blocking(move || {
+        let backend = PostgresParityBackend { dsn, rt, client };
+        run_full_row_store_parity(&backend, "pg_parity");
+
+        // Verify PostgreSQL canonical 11 system columns and 3 metadata tables.
+        let cols_of = |table: &str| -> Vec<String> {
+            backend.rt.block_on(async {
+                backend
+                    .client
+                    .query(
+                        "SELECT column_name
+                         FROM information_schema.columns
+                         WHERE table_schema = current_schema() AND table_name = $1
+                         ORDER BY ordinal_position",
+                        &[&table],
+                    )
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.get(0))
+                    .collect()
+            })
+        };
+        assert_canonical_sql_schema(
+            "postgres",
+            &cols_of("pg_parity_history"),
+            &cols_of("_goodfetch_deliveries"),
+            &cols_of("_goodfetch_delivery_log"),
+            &cols_of("_goodfetch_swaps"),
+        );
+    })
+    .await
+    .unwrap();
+}
+
 /// Live check against a real PostgreSQL instance (disabled until owner approves;
 /// ADRs 0064 and 0076).
 #[test]

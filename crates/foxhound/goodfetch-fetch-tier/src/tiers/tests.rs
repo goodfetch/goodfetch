@@ -5361,17 +5361,104 @@ fn selected_pdf_formats_offloads_cpu_work_without_reparse_or_plain_handler_hando
     });
 }
 
+#[derive(Clone, Copy)]
+enum NonPdfPreParseRefusal {
+    Passages,
+    Resolve,
+    Selection,
+}
+
 /// Non-PDF built-in documents on `SelectedBuiltinDoc` refuse `passages`,
 /// `resolve`, and `selection` before parsing (zero `PageDocumentParses` and
-/// zero `PageAnalysisHandoffs`), offload cold parse + projection in one
-/// `owner().analysis` handoff, serve warm plain reads synchronously with zero
-/// extra handoff, and offload warm `numbered_links: true` reads onto
-/// `owner().handler_analysis` (`#5152`, `#5160`).
-#[test]
-fn selected_non_pdf_builtin_doc_offloads_analysis_and_numbered_links_and_refuses_passages_pre_parse()
- {
+/// zero `PageAnalysisHandoffs`) (`#5152`, `#5160`).
+#[rstest::rstest]
+#[case::passages(NonPdfPreParseRefusal::Passages)]
+#[case::resolve(NonPdfPreParseRefusal::Resolve)]
+#[case::selection(NonPdfPreParseRefusal::Selection)]
+fn selected_non_pdf_builtin_doc_refuses_passages_resolve_and_selection_pre_parse(
+    #[case] refusal: NonPdfPreParseRefusal,
+) {
     use goodfetch_counted_work::Row;
     use goodfetch_protocol::page::passages::{PassageRef, PassageSelection, RangeUnit};
+    use goodfetch_protocol::page::{Asked, FormatsRequest};
+
+    let (req, resolve, selection) = match refusal {
+        NonPdfPreParseRefusal::Passages => (
+            FormatsRequest {
+                passages: Some(Asked),
+                ..FormatsRequest::default()
+            },
+            None,
+            None,
+        ),
+        NonPdfPreParseRefusal::Resolve => (
+            FormatsRequest::default(),
+            Some(PassageRef {
+                source_sha256: "0".repeat(64),
+                extraction: "pdf_reader@1|full|full|rules:1|clean:none".to_owned(),
+                start: 0,
+                end: 5,
+                unit: RangeUnit::Utf8Bytes,
+                page: None,
+                excerpt: None,
+            }),
+            None,
+        ),
+        NonPdfPreParseRefusal::Selection => (
+            FormatsRequest::default(),
+            None,
+            Some(PassageSelection {
+                query: Some("guide".to_owned()),
+                rank: None,
+                max_tokens: Some(32),
+                token_count: None,
+                numbered_links: false,
+            }),
+        ),
+    };
+
+    goodfetch_test_support::runtime().block_on(async {
+        let live = LiveRun::start().await;
+        let md_bytes = bytes::Bytes::from_static(
+            b"# Notes\n\nRead [Guide](https://example.test/guide) and [API](https://example.test/api).\n",
+        );
+        let selected = super::selected_doc::SelectedBuiltinDoc::new(
+            "text/markdown".to_owned(),
+            "https://docs.test/notes.md".to_owned(),
+            Some("utf-8".to_owned()),
+            None,
+            md_bytes,
+            Arc::clone(&live.browser),
+        );
+        let work = live.browser.identity.metrics().counted_work().clone();
+
+        let err = selected
+            .formats_with_options(req, resolve, selection)
+            .await
+            .expect_err("passages/resolve/selection must be refused on non-PDF");
+        assert_eq!(err.code(), "convert_format_unsupported");
+        assert_eq!(
+            err.details()
+                .and_then(|d| d.get("reason"))
+                .and_then(|v| v.as_str()),
+            Some("incompatible_formats")
+        );
+        assert_eq!(work.read(Row::PageDocumentParses), 0);
+        assert_eq!(work.read(Row::PageAnalysisHandoffs), 0);
+        assert_eq!(work.read(Row::HandlerAnalysisHandoffs), 0);
+
+        live.finish().await;
+    });
+}
+
+/// Non-PDF built-in documents on `SelectedBuiltinDoc` offload cold parse +
+/// projection in one `owner().analysis` handoff, serve warm plain reads
+/// synchronously with zero extra handoff, and offload warm
+/// `numbered_links: true` reads onto `owner().handler_analysis` (`#5152`,
+/// `#5160`).
+#[test]
+fn selected_non_pdf_builtin_doc_offloads_analysis_and_numbered_links() {
+    use goodfetch_counted_work::Row;
     use goodfetch_protocol::page::{
         Asked, FormatsRequest, MarkdownContent, MarkdownFormat, MarkdownOptions,
     };
@@ -5391,56 +5478,7 @@ fn selected_non_pdf_builtin_doc_offloads_analysis_and_numbered_links_and_refuses
         );
         let work = live.browser.identity.metrics().counted_work().clone();
 
-        // 1. Pre-parse refusals for passages / resolve / selection perform zero parses and zero handoffs.
-        let fake_ref = PassageRef {
-            source_sha256: "0".repeat(64),
-            extraction: "pdf_reader@1|full|full|rules:1|clean:none".to_owned(),
-            start: 0,
-            end: 5,
-            unit: RangeUnit::Utf8Bytes,
-            page: None,
-            excerpt: None,
-        };
-        for (req, resolve, selection) in [
-            (
-                FormatsRequest {
-                    passages: Some(Asked),
-                    ..FormatsRequest::default()
-                },
-                None,
-                None,
-            ),
-            (FormatsRequest::default(), Some(fake_ref), None),
-            (
-                FormatsRequest::default(),
-                None,
-                Some(PassageSelection {
-                    query: Some("guide".to_owned()),
-                    rank: None,
-                    max_tokens: Some(32),
-                    token_count: None,
-                    numbered_links: false,
-                }),
-            ),
-        ] {
-            let err = selected
-                .clone()
-                .formats_with_options(req, resolve, selection)
-                .await
-                .expect_err("passages/resolve/selection must be refused on non-PDF");
-            assert_eq!(err.code(), "convert_format_unsupported");
-            assert_eq!(
-                err.details()
-                    .and_then(|d| d.get("reason"))
-                    .and_then(|v| v.as_str()),
-                Some("incompatible_formats")
-            );
-        }
-        assert_eq!(work.read(Row::PageDocumentParses), 0);
-        assert_eq!(work.read(Row::PageAnalysisHandoffs), 0);
-        assert_eq!(work.read(Row::HandlerAnalysisHandoffs), 0);
-
-        // 2. Cold-cache plain read: single `analysis` handoff parses AND projects unnumbered Markdown.
+        // 1. Cold-cache plain read: single `analysis` handoff parses AND projects unnumbered Markdown.
         let cold = selected
             .clone()
             .formats_with_options(
@@ -5460,7 +5498,7 @@ fn selected_non_pdf_builtin_doc_offloads_analysis_and_numbered_links_and_refuses
         assert_eq!(work.read(Row::PageAnalysisHandoffs), 1);
         assert_eq!(work.read(Row::HandlerAnalysisHandoffs), 0);
 
-        // 3. Warm-cache plain read stays synchronous with zero extra handoff.
+        // 2. Warm-cache plain read stays synchronous with zero extra handoff.
         let warm_plain = selected
             .clone()
             .formats_with_options(
@@ -5479,7 +5517,7 @@ fn selected_non_pdf_builtin_doc_offloads_analysis_and_numbered_links_and_refuses
         assert_eq!(work.read(Row::PageAnalysisHandoffs), 1);
         assert_eq!(work.read(Row::HandlerAnalysisHandoffs), 0);
 
-        // 4. Warm-cache `numbered_links: true` offloads onto `handler_analysis` without re-parsing.
+        // 3. Warm-cache `numbered_links: true` offloads onto `handler_analysis` without re-parsing.
         let numbered = selected
             .clone()
             .formats_with_options(

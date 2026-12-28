@@ -61,14 +61,17 @@ fn collies_composition_includes_document_convert() {
 }
 
 #[cfg(feature = "executable")]
-#[test]
-fn browser_host_composition_excludes_document_convert() {
-    for (single_session, allow_raw_cdp) in [(false, false), (true, true)] {
-        assert!(
-            !super::browser_host_composition(single_session, allow_raw_cdp)
-                .operations()
-                .any(|operation| operation == "document.convert"),
-            "Browser host composition (single_session={single_session}, allow_raw_cdp={allow_raw_cdp}) must exclude document.convert (ADR 0096)"
-        );
-    }
+#[rstest::rstest]
+#[case::multi_session_no_raw_cdp(false, false)]
+#[case::single_session_with_raw_cdp(true, true)]
+fn browser_host_composition_excludes_document_convert(
+    #[case] single_session: bool,
+    #[case] allow_raw_cdp: bool,
+) {
+    assert!(
+        !super::browser_host_composition(single_session, allow_raw_cdp)
+            .operations()
+            .any(|operation| operation == "document.convert"),
+        "Browser host composition (single_session={single_session}, allow_raw_cdp={allow_raw_cdp}) must exclude document.convert (ADR 0096)"
+    );
 }

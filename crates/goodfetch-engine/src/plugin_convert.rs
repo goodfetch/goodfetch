@@ -63,6 +63,13 @@ pub struct OfflineDocument<'a> {
 /// Protocol [`CallError`] for absent/incompatible/conflicting content-type
 /// claims, same-name SDK handler non-substitution, or an unknown explicitly
 /// requested Extractor.
+///
+/// # Cancel safety
+///
+/// Cancel-safe: dropping the future abandons awaiting the read-only Plugin
+/// store scan without starting any Plugin process, creating files, or mutating
+/// any state; any already-dispatched blocking scan runs to completion and its
+/// result is discarded.
 pub async fn select_offline_extractor(
     context: &CallContext,
     resolved: Option<&Resolved>,

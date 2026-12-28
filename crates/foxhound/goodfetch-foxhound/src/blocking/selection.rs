@@ -38,3 +38,114 @@ pub fn start_crawl_selection(
         })
         .collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use goodfetch_collie_client::{DispatchDecision, SelectionCancel, StartOutcome, UnsentReason};
+    use goodfetch_protocol::foxhound::crawl::{CrawlExtraction, ExtractionFollow};
+    use goodfetch_protocol::foxhound::declaration::ExtractionFields;
+    use goodfetch_protocol::page::{Asked, FormatsRequest, MarkdownFormat};
+    use goodfetch_test_support::TestEnv;
+
+    use super::start_crawl_selection;
+    use crate::blocking::Foxhound;
+    use crate::{
+        ConnectOptions, CrawlSelection, Seed, SelectedCrawlSpec, StartCrawlSelectionOptions,
+    };
+
+    fn code_free_spec() -> SelectedCrawlSpec {
+        let extraction = CrawlExtraction {
+            formats: FormatsRequest {
+                markdown: Some(MarkdownFormat::Asked(Asked)),
+                ..FormatsRequest::default()
+            },
+            follow: ExtractionFollow::default(),
+            fields: ExtractionFields::default(),
+        };
+        SelectedCrawlSpec::new(
+            extraction,
+            [Seed::named("https://example.test/start", "page")],
+        )
+        .expect("valid code-free crawl spec")
+    }
+
+    #[test]
+    fn blocking_start_crawl_selection_enforces_stale_review_empty_cancel_and_authorize() {
+        let env = TestEnv::new();
+        let foxhound =
+            Foxhound::connect(ConnectOptions::default().environment(env.env_os())).unwrap();
+
+        let empty_sel = CrawlSelection::new();
+        let empty_review = empty_sel.review();
+        assert!(
+            start_crawl_selection(
+                &foxhound,
+                &empty_sel,
+                &empty_review,
+                StartCrawlSelectionOptions::new(),
+            )
+            .unwrap()
+            .is_empty()
+        );
+
+        let mut selection = CrawlSelection::new();
+        selection.add(code_free_spec().label("first"));
+        let stale_review = selection.review();
+        selection.add(code_free_spec().label("second"));
+        let err = start_crawl_selection(
+            &foxhound,
+            &selection,
+            &stale_review,
+            StartCrawlSelectionOptions::new(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code().as_str(), "invalid_params");
+
+        let fresh_review = selection.review();
+        let pre_cancel = SelectionCancel::new();
+        pre_cancel.cancel();
+        let cancelled = start_crawl_selection(
+            &foxhound,
+            &selection,
+            &fresh_review,
+            StartCrawlSelectionOptions::new()
+                .max_concurrency(2)
+                .cancel(pre_cancel),
+        )
+        .unwrap();
+        assert_eq!(cancelled.len(), 2);
+        assert!(cancelled.iter().all(|outcome| {
+            matches!(
+                outcome,
+                StartOutcome::Unsent {
+                    reason: UnsentReason::Cancelled,
+                    error: None,
+                    ..
+                }
+            )
+        }));
+
+        let denied = start_crawl_selection(
+            &foxhound,
+            &selection,
+            &fresh_review,
+            StartCrawlSelectionOptions::new()
+                .max_concurrency(2)
+                .authorize(|_| DispatchDecision::permission_revoked("blocked in test")),
+        )
+        .unwrap();
+        assert_eq!(denied.len(), 2);
+        assert!(denied.iter().all(|outcome| {
+            matches!(
+                outcome,
+                StartOutcome::Unsent {
+                    reason: UnsentReason::PermissionRevoked { .. },
+                    error: None,
+                    ..
+                }
+            )
+        }));
+
+        foxhound.close().unwrap();
+    }
+}

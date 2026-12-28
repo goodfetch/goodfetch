@@ -12,18 +12,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::future::IntoFuture as _;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::future::join_all;
 use goodfetch_collie_client::{
-    ClientConnection, DispatchDecision, DispatchFlag, Error, Limits, SelectionCancel,
-    SelectionCore, StartOutcome, UnsentReason, verify_review_header,
+    ClientConnection, DispatchDecision, DispatchFlag, Error, Limits, PlannedEntry, SelectionCancel,
+    SelectionCore, StartOutcome, dispatch_planned_starts, verify_review_header,
 };
 use goodfetch_protocol::foxhound::crawl::CrawlStartParams;
 use goodfetch_protocol::run::{Recording, RunId, Tags};
-use tokio::sync::Semaphore;
 
 use crate::crawl::{CrawlId, StartCrawl, target};
 use crate::crawl_requests::CrawlRequests;
@@ -219,6 +216,16 @@ pub struct PlannedCrawl {
     pub spec: SelectedCrawlSpec,
 }
 
+impl PlannedEntry for PlannedCrawl {
+    fn position(&self) -> usize {
+        self.position
+    }
+
+    fn run_id(&self) -> &RunId {
+        &self.run_id
+    }
+}
+
 /// Immutable review snapshot of the selected entries in a [`CrawlSelection`].
 #[derive(Clone, Debug)]
 pub struct CrawlSelectionReview {
@@ -330,11 +337,11 @@ impl CrawlSelection {
         options: StartCrawlSelectionOptions,
     ) -> Result<Vec<StartCrawlOutcome>, Error> {
         self.verify_review(review)?;
-        Ok(start_planned_crawls(
+        Ok(dispatch_crawls(
             &review.planned,
             foxhound.as_ref(),
             foxhound.crawl_requests(),
-            options,
+            &options,
         )
         .await)
     }
@@ -428,79 +435,13 @@ impl StartCrawlSelectionOptions {
 /// [`CrawlSelection`].
 pub type StartCrawlOutcome = StartOutcome<CrawlRun>;
 
-async fn start_planned_crawls(
-    planned: &[PlannedCrawl],
-    connection: &ClientConnection,
-    crawl_requests: &Arc<CrawlRequests>,
-    options: StartCrawlSelectionOptions,
-) -> Vec<StartCrawlOutcome> {
-    if planned.is_empty() {
-        return Vec::new();
-    }
-    let concurrency = options.max_concurrency.max(1);
-    if concurrency == 1 {
-        let mut outcomes = Vec::with_capacity(planned.len());
-        for entry in planned {
-            outcomes.push(start_one_crawl(entry, connection, crawl_requests, &options).await);
-        }
-        return outcomes;
-    }
-
-    let semaphore = Arc::new(Semaphore::new(concurrency));
-    let options_ref = &options;
-    let futures = planned.iter().map(|entry| {
-        let semaphore = Arc::clone(&semaphore);
-        async move {
-            let permit = match options_ref.cancel.as_ref() {
-                Some(cancel) => tokio::select! {
-                    biased;
-                    () = cancel.wait() => None,
-                    permit = semaphore.acquire_owned() => permit.ok(),
-                },
-                None => semaphore.acquire_owned().await.ok(),
-            };
-            let Some(_permit) = permit else {
-                return StartCrawlOutcome::Unsent {
-                    position: entry.position,
-                    run_id: entry.run_id.clone(),
-                    reason: UnsentReason::Cancelled,
-                    error: None,
-                };
-            };
-            start_one_crawl(entry, connection, crawl_requests, options_ref).await
-        }
-    });
-    join_all(futures).await
-}
-
-async fn start_one_crawl(
+fn open_planned_crawl(
     planned: &PlannedCrawl,
     connection: &ClientConnection,
     crawl_requests: &Arc<CrawlRequests>,
-    options: &StartCrawlSelectionOptions,
-) -> StartCrawlOutcome {
-    if options
-        .cancel
-        .as_ref()
-        .is_some_and(SelectionCancel::is_cancelled)
-    {
-        return StartCrawlOutcome::Unsent {
-            position: planned.position,
-            run_id: planned.run_id.clone(),
-            reason: UnsentReason::Cancelled,
-            error: None,
-        };
-    }
-    if let DispatchDecision::Deny(reason) = options.check_authorize(planned) {
-        return StartCrawlOutcome::Unsent {
-            position: planned.position,
-            run_id: planned.run_id.clone(),
-            reason,
-            error: None,
-        };
-    }
-
-    let dispatched = DispatchFlag::new();
+    dispatch_timeout: Option<Duration>,
+    dispatched: DispatchFlag,
+) -> StartCrawl {
     let mut builder =
         StartCrawl::from_started(connection, crawl_requests, planned.spec.to_started())
             .run_id(&planned.run_id)
@@ -508,7 +449,7 @@ async fn start_one_crawl(
             .limits(planned.spec.limits.clone())
             .settings(planned.spec.settings.clone())
             .no_resend()
-            .on_dispatch(dispatched.clone());
+            .on_dispatch(dispatched);
     if planned.spec.detached {
         builder = builder.detached();
     }
@@ -523,20 +464,34 @@ async fn start_one_crawl(
         Some(None) => builder = builder.no_timeout(),
         None => {}
     }
-    if let Some(timeout) = options.dispatch_timeout {
+    if let Some(timeout) = dispatch_timeout {
         builder = builder.dispatch_timeout(timeout);
     }
+    builder
+}
 
-    let result = match options.cancel.as_ref() {
-        Some(cancel) => cancel.race(builder).await,
-        None => builder.into_future().await,
-    };
-    StartCrawlOutcome::from_result(
-        planned.position,
-        planned.run_id.clone(),
-        result,
-        dispatched.is_marked(),
+async fn dispatch_crawls(
+    planned: &[PlannedCrawl],
+    connection: &ClientConnection,
+    crawl_requests: &Arc<CrawlRequests>,
+    options: &StartCrawlSelectionOptions,
+) -> Vec<StartCrawlOutcome> {
+    dispatch_planned_starts(
+        planned,
+        options.max_concurrency,
+        options.cancel.as_ref(),
+        |entry| options.check_authorize(entry),
+        |entry, dispatched| {
+            open_planned_crawl(
+                entry,
+                connection,
+                crawl_requests,
+                options.dispatch_timeout,
+                dispatched,
+            )
+        },
     )
+    .await
 }
 
 /// C-SEND-SYNC: crawl selection types move across threads freely (ADR 0081).
@@ -564,7 +519,7 @@ mod tests {
 
     use goodfetch_collie_client::transport::{Dial, Endpoint, Link, Network};
     use goodfetch_collie_client::{
-        ClientConnection, ConnectionRuntime, SelectionCancel, UnsentReason,
+        ClientConnection, ConnectionRuntime, DispatchDecision, SelectionCancel, UnsentReason,
     };
     use goodfetch_protocol::catalog::PROTOCOL_VERSION;
     use goodfetch_protocol::connection::HelloParams;
@@ -577,7 +532,7 @@ mod tests {
 
     use super::{
         CrawlSelection, SelectedCrawlSpec, StartCrawlOutcome, StartCrawlSelectionOptions,
-        start_planned_crawls,
+        dispatch_crawls,
     };
     use crate::Seed;
     use crate::crawl_requests::CrawlRequests;
@@ -651,72 +606,34 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn cancel_races_semaphore_wait_queue_wait_and_in_flight_crawl_start() {
-        let (client_end, server_end) = tokio::io::duplex(64 * 1024);
-        let crawl_starts_sent: Arc<Mutex<Vec<String>>> = Arc::default();
-        let second_arrived = Arc::new(Notify::new());
-
-        let peer_sent = Arc::clone(&crawl_starts_sent);
-        let peer_notify = Arc::clone(&second_arrived);
-        let peer = tokio::spawn(async move {
-            let (reader, mut writer) = tokio::io::split(server_end);
-            let mut lines = BufReader::new(reader).lines();
-            let mut start_count = 0usize;
-            while let Ok(Some(line)) = lines.next_line().await {
-                let msg: Value = serde_json::from_str(&line).unwrap();
-                let method = msg["method"].as_str().unwrap_or("");
-                let id = msg.get("id").cloned();
-                match method {
-                    "hello" => {
-                        write_line(
-                            &mut writer,
-                            &json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": {
-                                    "protocol_version": PROTOCOL_VERSION,
-                                    "product": "foxhound",
-                                    "product_version": "0.1.0",
-                                    "engine_instance": "test-engine",
-                                    "max_calls_in_flight": 1,
-                                }
-                            }),
-                        )
-                        .await;
-                    }
-                    "crawl.start" => {
-                        let run_id = msg["params"]["run_id"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .to_owned();
-                        peer_sent.lock().push(run_id.clone());
-                        start_count += 1;
-                        if start_count == 1 {
-                            write_line(
-                                &mut writer,
-                                &json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id,
-                                    "result": {
-                                        "run_id": run_id,
-                                        "lifecycle": "running",
-                                        "started_as": "new",
-                                        "needs": "foxhound",
-                                    }
-                                }),
-                            )
-                            .await;
-                        } else {
-                            // Hold the single max_calls_in_flight=1 slot open.
-                            peer_notify.notify_one();
-                        }
-                    }
-                    _ => {}
-                }
+    fn hello_reply(id: &Value, max_calls_in_flight: u64) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocol_version": PROTOCOL_VERSION,
+                "product": "foxhound",
+                "product_version": "0.1.0",
+                "engine_instance": "test-engine",
+                "max_calls_in_flight": max_calls_in_flight,
             }
-        });
+        })
+    }
 
+    fn crawl_started_reply(id: &Value, run_id: &str) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "run_id": run_id,
+                "lifecycle": "running",
+                "started_as": "new",
+                "needs": "foxhound",
+            }
+        })
+    }
+
+    async fn open_in_memory_connection(client_end: DuplexStream) -> ClientConnection {
         let dial = OnceDial(Mutex::new(Some(client_end)));
         let hello: HelloParams = serde_json::from_value(json!({
             "protocol_version": PROTOCOL_VERSION,
@@ -733,6 +650,47 @@ mod tests {
         )
         .await
         .expect("connect over in-memory duplex");
+        connection
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancel_races_semaphore_wait_queue_wait_and_in_flight_crawl_start() {
+        let (client_end, server_end) = tokio::io::duplex(64 * 1024);
+        let crawl_starts_sent: Arc<Mutex<Vec<String>>> = Arc::default();
+        let second_arrived = Arc::new(Notify::new());
+
+        let peer_sent = Arc::clone(&crawl_starts_sent);
+        let peer_notify = Arc::clone(&second_arrived);
+        let peer = tokio::spawn(async move {
+            let (reader, mut writer) = tokio::io::split(server_end);
+            let mut lines = BufReader::new(reader).lines();
+            let mut start_count = 0usize;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                let method = msg["method"].as_str().unwrap_or("");
+                let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                match method {
+                    "hello" => write_line(&mut writer, &hello_reply(&id, 1)).await,
+                    "crawl.start" => {
+                        let run_id = msg["params"]["run_id"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned();
+                        peer_sent.lock().push(run_id.clone());
+                        start_count += 1;
+                        if start_count == 1 {
+                            write_line(&mut writer, &crawl_started_reply(&id, &run_id)).await;
+                        } else {
+                            // Hold the single max_calls_in_flight=1 slot open.
+                            peer_notify.notify_one();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let connection = open_in_memory_connection(client_end).await;
 
         let mut selection = CrawlSelection::new();
         for _ in 0..4 {
@@ -752,11 +710,11 @@ mod tests {
         });
 
         let crawl_requests = Arc::new(CrawlRequests::default());
-        let outcomes = start_planned_crawls(
+        let outcomes = dispatch_crawls(
             review.planned(),
             &connection,
             &crawl_requests,
-            StartCrawlSelectionOptions::new()
+            &StartCrawlSelectionOptions::new()
                 .max_concurrency(2)
                 .cancel(cancel),
         )
@@ -792,6 +750,104 @@ mod tests {
         // Only 2 crawl.start requests were ever written to the wire.
         assert_eq!(crawl_starts_sent.lock().len(), 2);
 
+        drop(connection);
+        peer.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn concurrent_dispatch_honors_max_concurrency_authorize_and_detached() {
+        let (client_end, server_end) = tokio::io::duplex(64 * 1024);
+        let seen: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
+        let peer_seen = Arc::clone(&seen);
+
+        let peer = tokio::spawn(async move {
+            let (reader, mut writer) = tokio::io::split(server_end);
+            let mut lines = BufReader::new(reader).lines();
+            let mut held: Vec<(Value, String)> = Vec::new();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                let method = msg["method"].as_str().unwrap_or("");
+                let id = msg.get("id").cloned().unwrap_or(Value::Null);
+                match method {
+                    "hello" => write_line(&mut writer, &hello_reply(&id, 4)).await,
+                    "crawl.start" => {
+                        let run_id = msg["params"]["run_id"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned();
+                        let detached = msg["params"]["detached"].as_bool().unwrap_or(false);
+                        peer_seen.lock().push((run_id.clone(), detached));
+                        // Hold the first crawl.start until a second arrives concurrently.
+                        held.push((id, run_id));
+                        if held.len() == 2 {
+                            for (held_id, held_run_id) in held.drain(..) {
+                                write_line(
+                                    &mut writer,
+                                    &crawl_started_reply(&held_id, &held_run_id),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let connection = open_in_memory_connection(client_end).await;
+
+        let mut selection = CrawlSelection::new();
+        selection.add(code_free_spec().label("allow-0"));
+        selection.add(code_free_spec().label("allow-1"));
+        selection.add(code_free_spec().label("deny-2"));
+        let review = selection.review();
+        let denied_id = review.planned()[2].run_id.as_str().to_owned();
+
+        let crawl_requests = Arc::new(CrawlRequests::default());
+        let outcomes = dispatch_crawls(
+            review.planned(),
+            &connection,
+            &crawl_requests,
+            &StartCrawlSelectionOptions::new()
+                .max_concurrency(2)
+                .dispatch_timeout(std::time::Duration::from_secs(2))
+                .authorize(|planned| {
+                    if planned.spec.label.as_deref() == Some("deny-2") {
+                        DispatchDecision::permission_revoked("revoked before crawl dispatch")
+                    } else {
+                        DispatchDecision::allow()
+                    }
+                }),
+        )
+        .await;
+
+        assert_eq!(outcomes.len(), 3);
+        assert!(matches!(
+            &outcomes[0],
+            StartCrawlOutcome::Started { position: 0, .. }
+        ));
+        assert!(matches!(
+            &outcomes[1],
+            StartCrawlOutcome::Started { position: 1, .. }
+        ));
+        assert!(matches!(
+            &outcomes[2],
+            StartCrawlOutcome::Unsent {
+                position: 2,
+                reason: UnsentReason::PermissionRevoked { .. },
+                error: None,
+                ..
+            }
+        ));
+
+        let sent = seen.lock().clone();
+        assert_eq!(sent.len(), 2, "denied crawl must not be sent: {sent:?}");
+        assert!(
+            sent.iter()
+                .all(|(id, detached)| id != &denied_id && *detached)
+        );
+
+        drop(outcomes);
         drop(connection);
         peer.abort();
     }

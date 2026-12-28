@@ -6,16 +6,20 @@
     reason = "loopback tests write Lead Daemon TOML files from the test thread"
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use goodfetch_counted_work::CountedWork;
 use goodfetch_protocol::browser_cache::BROWSER_EXECUTABLE_PATH;
 use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::connection::{CALL_CANCELLED, EngineInstance};
 use goodfetch_protocol::group::{
-    CONTROL_STATE_PUSH, ControlStateSnapshot, LeadEpoch, PEER_PROTOCOL_VERSION,
+    CONTROL_STATE_PUSH, ControlStateSnapshot, GROUP_MEMBER_RE_REPORT, GROUP_MEMBER_UNREACHABLE,
+    GROUP_RE_REPORTING, HELLO, LEAD_EPOCH_STALE, LeadEpoch, NOT_LEAD_DAEMON, PEER_PROTOCOL_VERSION,
     PeerControlStatePushParams, PeerControlStatePushResult, PeerControlStateSyncParams,
-    PeerControlStateSyncResult, WireStoredLimit,
+    PeerControlStateSyncResult, PeerHelloParams, PeerHelloResult, PeerMemberReReportParams,
+    PeerMemberReReportResult, StoredMember, StoredReplicatedStore, WireStoredLimit,
 };
 use goodfetch_protocol::run::{LimitScope, LimitSetter};
 use goodfetch_protocol::settings::{SettingsLayer, TIMEOUT_NAVIGATION};
@@ -24,14 +28,18 @@ use goodfetch_test_support::{TestEnv, real_time_runtime};
 use jiff::Timestamp;
 use rstest::rstest;
 use serde_json::json;
+use tokio_util::sync::CancellationToken;
 
 use super::super::loopback::{clock_at, identity, name, now};
 use super::super::wire::ask_peer;
 use super::super::{PeerServices, Peering};
 use super::{replicate_control_state, sync_control_state};
-use crate::control_state::{STORE_OPERATOR_POLICY, STORE_USAGE_LIMITS, STORE_USER_CONFIGURATION};
+use crate::control_state::{
+    STORE_NAMED_TOKENS, STORE_OPERATOR_POLICY, STORE_USAGE_LIMITS, STORE_USER_CONFIGURATION,
+};
+use crate::events::{Events, EventsOptions};
 use crate::group::identity::KeptIdentity;
-use crate::group::store::{self, Certified, Joining, STORE};
+use crate::group::store::{self, Certified, Joining, PromotionRestore, STORE};
 use crate::group::{CERTIFICATE_LIFETIME, GroupAuthority, GroupMemberKey};
 use crate::home::Home;
 use crate::ledger::Ledger;
@@ -1157,4 +1165,718 @@ fn control_push_retry_backoff_doubles_and_caps(
         super::retry_backoff_delay(base, consecutive_failures),
         Duration::from_millis(expected_ms)
     );
+}
+
+fn re_report_params(
+    member: &str,
+    lead_epoch: LeadEpoch,
+    snapshots: Vec<ControlStateSnapshot>,
+    writeback_only: bool,
+) -> PeerMemberReReportParams {
+    PeerMemberReReportParams {
+        protocol_version: PEER_PROTOCOL_VERSION,
+        product: Product::Collie,
+        product_version: identity().product_version,
+        lead_epoch,
+        member: member.to_owned(),
+        slices: Vec::new(),
+        charges: Vec::new(),
+        journaled_usage: Vec::new(),
+        audit_entries: Vec::new(),
+        control_state_snapshots: snapshots,
+        run_index_rows: Vec::new(),
+        writebacks: Vec::new(),
+        writeback_only,
+    }
+}
+
+struct PromotedPeerNode {
+    _env: TestEnv,
+    owner: Arc<TaskOwner>,
+    peering: Arc<Peering>,
+    kept: KeptIdentity,
+    store: UserStore,
+}
+
+async fn start_promoted_node_from_backup(
+    lead: &PeerNode,
+    member_name: &str,
+    backup_members: Vec<StoredMember>,
+    backup_stores: Vec<StoredReplicatedStore>,
+    local_policy_on_disk: Option<&str>,
+    clock: crate::clock::Clock,
+) -> PromotedPeerNode {
+    let env = TestEnv::new();
+    let id = identity();
+    let home = Home::new(env.home().to_path_buf());
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let settings = Settings::new(
+        SettingsFiles::of(&home, &id.product_version),
+        Product::Collie,
+        owner.part("settings"),
+    );
+    settings.set_group_member(Some(member_name.to_owned()));
+    if let Some(policy) = local_policy_on_disk {
+        std::fs::create_dir_all(settings.files().operator_policy().parent().unwrap()).unwrap();
+        std::fs::write(settings.files().operator_policy(), policy).unwrap();
+    }
+    let store = UserStore::open(
+        home.per_major(&id.product_version).join(STORE.file()),
+        &STORE,
+        None,
+        Arc::clone(&owner),
+    );
+    let listener = listen_peer("127.0.0.1:0").await.unwrap();
+    let address = listener.local_address().unwrap().to_string();
+
+    let authority = lead.authority.as_ref().unwrap();
+    let key = GroupMemberKey::generate().unwrap();
+    let signed = authority
+        .sign(&name(member_name), &key.public_key(), now())
+        .unwrap();
+    let initial_kept = KeptIdentity {
+        name: member_name.to_owned(),
+        key: key.kept(),
+        certificate: signed.certificate,
+        authority: authority.certificate().clone(),
+        revocations: lead.kept.revocations.clone(),
+        peer_address: address.clone(),
+        lead_address: lead.kept.peer_address.clone(),
+        lead_name: lead.kept.name.clone(),
+        certificate_expires_at: now() + CERTIFICATE_LIFETIME,
+        renew_at: now() + CERTIFICATE_LIFETIME,
+    };
+    assert!(
+        store::joined(&store, initial_kept, LeadEpoch::new(1))
+            .await
+            .unwrap()
+    );
+
+    let mut members = backup_members;
+    if let Some(self_entry) = members.iter_mut().find(|m| m.name == member_name) {
+        self_entry.peer_address = address;
+    }
+    let previous_names: Vec<String> = members.iter().map(|m| m.name.clone()).collect();
+    let expected_re_report: BTreeSet<String> = previous_names
+        .iter()
+        .filter(|m| m.as_str() != member_name && m.as_str() != lead.kept.name)
+        .cloned()
+        .collect();
+    let promoted_kept = store::restore_from_promotion(
+        &store,
+        PromotionRestore {
+            authority: authority.kept(),
+            new_epoch: LeadEpoch::new(2),
+            revocations: lead.kept.revocations.clone(),
+            members,
+            certificates: Vec::new(),
+            replicated_stores: backup_stores,
+            pending_erasures: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let peering = Arc::new(
+        Peering::new_with_mode(
+            id,
+            store.clone(),
+            &promoted_kept,
+            LeadEpoch::new(2),
+            previous_names,
+            true,
+            expected_re_report,
+            clock,
+            PeerServices {
+                settings: Some(settings),
+                owner: Some(Arc::clone(&owner)),
+                ..PeerServices::default()
+            },
+        )
+        .unwrap(),
+    );
+    peering.hydrate_control_state().await;
+    owner.spawn(replicate_control_state(
+        Arc::clone(&peering),
+        owner.part("control state replication"),
+    ));
+    owner.spawn(Arc::clone(&peering).serve(listener, owner.part("peer link")));
+    PromotedPeerNode {
+        _env: env,
+        owner,
+        peering,
+        kept: promoted_kept,
+        store,
+    }
+}
+
+/// Protected control-state publication waits for strict-majority durable
+/// persistence, refuses when protection is unavailable or cancelled, never
+/// treats non-lead cached authority as sufficient, confirms once delayed
+/// replication reaches a majority, and aborts immediately on fencing
+/// (ADR 0055, `## Confirmation across promotion`).
+///
+/// Covers: `story:3-113`, `error:group_member_unreachable`, `error:call_cancelled`, `error:not_lead_daemon`, `error:lead_epoch_stale`
+#[test]
+fn protected_control_store_waits_confirms_refuses_and_rejects_cached_authority() {
+    real_time_runtime().block_on(async {
+        let clock = clock_at(now());
+        let lead = start_lead_node(clock).await;
+        let stalling = StallingListener::start(true).await;
+
+        // 3-member group `{lead, worker-a, worker-b}`: both peers unreachable.
+        let _dead_b = admit_member(&lead, "worker-b", stalling.address.clone()).await;
+        let worker_a_listener = listen_peer("127.0.0.1:0").await.unwrap();
+        let worker_a_addr = worker_a_listener.local_address().unwrap().to_string();
+        let worker_a_kept = admit_member(&lead, "worker-a", worker_a_addr).await;
+
+        // Hold `worker-a` closed before starting its peer listener so both
+        // peers are initially unreachable.
+        drop(worker_a_listener);
+        let cancel = CancellationToken::new();
+        let v1 = "version = \"0.1\"\n\n[settings.timeout]\nnavigation = 51000\n";
+        let err = lead
+            .peering
+            .publish_protected_control_store(
+                STORE_OPERATOR_POLICY,
+                Some(v1.to_owned()),
+                clock.now() + Duration::from_millis(250),
+                &cancel,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), GROUP_MEMBER_UNREACHABLE.name);
+
+        // Retrying the identical content while still lacking majority must
+        // refuse rather than confirming locally cached v1.
+        let retry_err = lead
+            .peering
+            .publish_protected_control_store(
+                STORE_OPERATOR_POLICY,
+                Some(v1.to_owned()),
+                clock.now() + Duration::from_millis(150),
+                &cancel,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(retry_err.code(), GROUP_MEMBER_UNREACHABLE.name);
+
+        // Cancelling while waiting fails immediately with `call_cancelled`.
+        let cancelled = CancellationToken::new();
+        let cancel_trigger = cancelled.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            cancel_trigger.cancel();
+        });
+        let cancel_err = lead
+            .peering
+            .publish_protected_control_store(
+                STORE_OPERATOR_POLICY,
+                Some(v1.to_owned()),
+                clock.now() + Duration::from_secs(5),
+                &cancelled,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(cancel_err.code(), CALL_CANCELLED.name);
+
+        // Bring `worker-a` up on a live address (delayed replication) and start
+        // a waiting protected publish: once `worker-a` persists v1, 2/3 confirms!
+        let _ = store::revoke(&lead.store, "worker-a".to_owned(), now())
+            .await
+            .unwrap();
+        lead.peering.on_member_removed("worker-a");
+        let worker_a = start_push_only_worker_node(&lead, "worker-a", clock).await;
+        let confirmed = lead
+            .peering
+            .publish_protected_control_store(
+                STORE_OPERATOR_POLICY,
+                Some(v1.to_owned()),
+                clock.now() + Duration::from_secs(5),
+                &cancel,
+            )
+            .await
+            .expect("protected change must confirm once strict majority persists it")
+            .expect("snapshot");
+        assert_eq!(confirmed.version, 1);
+        assert_eq!(
+            worker_a
+                .peering
+                .control_state
+                .lock()
+                .await
+                .version(STORE_OPERATOR_POLICY),
+            1
+        );
+
+        // Cached authority on non-lead `worker-a` cannot satisfy protected
+        // actions or protected writes.
+        assert_eq!(
+            worker_a
+                .peering
+                .require_protected_action_allowed()
+                .unwrap_err()
+                .code(),
+            NOT_LEAD_DAEMON.name
+        );
+        assert_eq!(
+            worker_a
+                .peering
+                .publish_protected_control_store(
+                    STORE_OPERATOR_POLICY,
+                    Some(v1.to_owned()),
+                    clock.now() + Duration::from_secs(1),
+                    &cancel,
+                )
+                .await
+                .unwrap_err()
+                .code(),
+            NOT_LEAD_DAEMON.name
+        );
+
+        // Fencing `lead` while waiting on an unreachable v2 aborts immediately
+        // with `lead_epoch_stale` without waiting for the long deadline.
+        worker_a.owner.stop().await;
+        let lead_for_fence = Arc::clone(&lead.peering);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let _ = lead_for_fence.admit_epoch(LeadEpoch::new(2)).await;
+        });
+        let v2 = "version = \"0.1\"\n\n[settings.timeout]\nnavigation = 52000\n";
+        let fenced_err = tokio::time::timeout(
+            Duration::from_secs(2),
+            lead.peering.publish_protected_control_store(
+                STORE_OPERATOR_POLICY,
+                Some(v2.to_owned()),
+                clock.now() + Duration::from_secs(30),
+                &cancel,
+            ),
+        )
+        .await
+        .expect("fencing must wake protected publish immediately")
+        .unwrap_err();
+        assert_eq!(fenced_err.code(), LEAD_EPOCH_STALE.name);
+        let _ = worker_a_kept;
+
+        lead.owner.stop().await;
+        stalling.owner.stop().await;
+    });
+}
+
+/// A promoted Lead Daemon restored from an older backup suspends disputed
+/// actions, blocks protected writes, skips local disk refreshes (preventing
+/// version collisions), and gates `control_state.sync` (without flipping a
+/// syncing peer's lead reachability to `false`) even after hand `--confirm`,
+/// until a strict majority of the previous membership re-reports and
+/// monotonically restores the acknowledged change (ADR 0055).
+///
+/// Covers: `story:3-113`, `error:group_re_reporting`
+#[test]
+fn promoted_lead_suspends_actions_and_recovers_from_re_reporting_peer_even_when_hand_confirmed() {
+    real_time_runtime().block_on(async {
+        let clock = clock_at(now());
+        let lead = start_lead_node(clock).await;
+        let worker_b = start_push_only_worker_node(&lead, "worker-b", clock).await;
+
+        let v1 = "version = \"0.1\"\n\n[settings.timeout]\nnavigation = 11000\n";
+        let v2 = "version = \"0.1\"\n\n[settings.timeout]\nnavigation = 22000\n";
+        let v3 = "version = \"0.1\"\n\n[settings.timeout]\nnavigation = 33000\n";
+
+        // Backup predates v2 (contains v1); worker-b cached v2 before promotion.
+        worker_b
+            .peering
+            .apply_snapshots(vec![ControlStateSnapshot {
+                store: STORE_OPERATOR_POLICY.to_owned(),
+                version: 2,
+                content: Some(v2.to_owned()),
+            }])
+            .await
+            .unwrap();
+
+        let backup_members = vec![
+            StoredMember {
+                name: "lead".to_owned(),
+                peer_address: lead.kept.peer_address.clone(),
+                joined_at: now(),
+            },
+            StoredMember {
+                name: "worker-a".to_owned(),
+                peer_address: "127.0.0.1:1".to_owned(),
+                joined_at: now(),
+            },
+            StoredMember {
+                name: "worker-b".to_owned(),
+                peer_address: worker_b.kept.peer_address.clone(),
+                joined_at: now(),
+            },
+        ];
+        let backup_stores = vec![StoredReplicatedStore {
+            store: STORE_OPERATOR_POLICY.to_owned(),
+            version: 1,
+            content: Some(v1.to_owned()),
+        }];
+
+        // Give promoted `worker-a` a conflicting local policy on disk to prove
+        // `run_publish_control_state` skips disk refresh until recovery finishes.
+        let local_stale = "version = \"0.1\"\n\n[settings.timeout]\nnavigation = 99999\n";
+        let promoted = start_promoted_node_from_backup(
+            &lead,
+            "worker-a",
+            backup_members,
+            backup_stores,
+            Some(local_stale),
+            clock,
+        )
+        .await;
+
+        // Hand `--confirm` confirms leadership but MUST NOT bypass recovery!
+        let snap = promoted.peering.confirm_by_operator().unwrap();
+        assert!(snap.confirmed && snap.confirmed_by_operator);
+
+        // Give the background control-state publisher a moment to tick.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            promoted
+                .peering
+                .control_state
+                .lock()
+                .await
+                .version(STORE_OPERATOR_POLICY),
+            1,
+            "unreconciled promoted lead must not bump local disk version before recovery"
+        );
+        assert_eq!(
+            promoted
+                .peering
+                .require_protected_action_allowed()
+                .unwrap_err()
+                .code(),
+            GROUP_RE_REPORTING.name
+        );
+        let cancel = CancellationToken::new();
+        assert_eq!(
+            promoted
+                .peering
+                .publish_protected_control_store(
+                    STORE_OPERATOR_POLICY,
+                    Some(v3.to_owned()),
+                    clock.now() + Duration::from_secs(1),
+                    &cancel,
+                )
+                .await
+                .unwrap_err()
+                .code(),
+            GROUP_RE_REPORTING.name
+        );
+
+        // `answer_control_state_sync` refuses with `group_re_reporting`, and
+        // `run_sync_control_state` must not flip lead reachability to false.
+        let sync_params = PeerControlStateSyncParams {
+            protocol_version: PEER_PROTOCOL_VERSION,
+            product: Product::Collie,
+            product_version: identity().product_version,
+            lead_epoch: LeadEpoch::new(2),
+            versions: BTreeMap::new(),
+        };
+        assert_eq!(
+            promoted
+                .peering
+                .answer_control_state_sync(PEER_PROTOCOL_VERSION, sync_params)
+                .await
+                .unwrap_err()
+                .code(),
+            GROUP_RE_REPORTING.name
+        );
+
+        let sync_env = TestEnv::new();
+        let sync_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let sync_events = Events::start(
+            EventsOptions::default(),
+            EngineInstance::new("sync-test"),
+            &sync_owner,
+            CountedWork::default(),
+        );
+        let mut reach_sub = sync_events
+            .subscribe_for_run(None, None, false, false)
+            .await
+            .expect("event subscription opens");
+        let mut sync_kept = worker_b.kept.clone();
+        sync_kept.lead_name = "worker-a".to_owned();
+        sync_kept.lead_address = promoted.kept.peer_address.clone();
+        let sync_store = UserStore::open(
+            Home::new(sync_env.home().to_path_buf())
+                .per_major(&identity().product_version)
+                .join(STORE.file()),
+            &STORE,
+            None,
+            Arc::clone(&sync_owner),
+        );
+        assert!(
+            store::joined(&sync_store, sync_kept.clone(), LeadEpoch::new(2))
+                .await
+                .unwrap()
+        );
+        let sync_peering = Arc::new(
+            Peering::new(
+                identity(),
+                sync_store,
+                &sync_kept,
+                LeadEpoch::new(2),
+                Vec::new(),
+                clock,
+                PeerServices {
+                    events: Some(sync_events),
+                    ..PeerServices::default()
+                },
+            )
+            .unwrap(),
+        );
+        let sync_task = sync_owner.part("sync");
+        sync_task.spawn(sync_control_state(
+            Arc::clone(&sync_peering),
+            sync_task.part("loop"),
+        ));
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        sync_task.stop().await;
+        let maybe_event = tokio::time::timeout(Duration::from_millis(40), reach_sub.next(8)).await;
+        assert!(
+            maybe_event.is_err(),
+            "live group_re_reporting refusal must not flip lead reachability to false: {maybe_event:?}"
+        );
+
+        // A `writeback_only` re-report from `worker-b` must NOT complete recovery.
+        let wb_reply: PeerMemberReReportResult = ask_peer(
+            &worker_b.kept,
+            "worker-a",
+            &promoted.kept.peer_address,
+            clock,
+            Duration::from_secs(5),
+            GROUP_MEMBER_RE_REPORT,
+            &re_report_params("worker-b", LeadEpoch::new(2), Vec::new(), true),
+        )
+        .await
+        .unwrap();
+        assert!(!wb_reply.re_reporting_complete);
+        assert_eq!(
+            promoted
+                .peering
+                .require_protected_action_allowed()
+                .unwrap_err()
+                .code(),
+            GROUP_RE_REPORTING.name
+        );
+
+        // Full re-report from `worker-b` carries v2: recovers v2 monotonically
+        // and lifts disputed-action suspension (2/3 of previous members).
+        let recovered: PeerMemberReReportResult = ask_peer(
+            &worker_b.kept,
+            "worker-a",
+            &promoted.kept.peer_address,
+            clock,
+            Duration::from_secs(5),
+            GROUP_MEMBER_RE_REPORT,
+            &re_report_params(
+                "worker-b",
+                LeadEpoch::new(2),
+                vec![ControlStateSnapshot {
+                    store: STORE_OPERATOR_POLICY.to_owned(),
+                    version: 2,
+                    content: Some(v2.to_owned()),
+                }],
+                false,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(recovered.re_reporting_complete);
+        assert_eq!(
+            promoted.peering.require_protected_action_allowed().unwrap(),
+            LeadEpoch::new(2)
+        );
+        {
+            let state = promoted.peering.control_state.lock().await;
+            let entry = state.get(STORE_OPERATOR_POLICY).unwrap();
+            assert_eq!(entry.version, 2);
+            assert_eq!(entry.content.as_deref(), Some(v2));
+        }
+
+        // Update worker-b's lead pointer so promoted `worker-a` can push v3 and
+        // confirm it across the 2/3 majority (`worker-a` + `worker-b`).
+        let _ = store::switch_lead(
+            &worker_b.store,
+            "worker-a".to_owned(),
+            promoted.kept.peer_address.clone(),
+            LeadEpoch::new(2),
+        )
+        .await
+        .unwrap();
+        let confirmed_v3 = promoted
+            .peering
+            .publish_protected_control_store(
+                STORE_OPERATOR_POLICY,
+                Some(v3.to_owned()),
+                clock.now() + Duration::from_secs(5),
+                &cancel,
+            )
+            .await
+            .expect("reconciled promoted lead must confirm v3 once worker-b persists it")
+            .expect("v3 snapshot");
+        assert_eq!(confirmed_v3.version, 3);
+
+        sync_owner.stop().await;
+        promoted.owner.stop().await;
+        worker_b.owner.stop().await;
+        lead.owner.stop().await;
+    });
+}
+
+/// When the other peer is offline after promotion from an older backup, a
+/// returning former Lead Daemon is fenced (`lead_epoch_stale`), demotes itself
+/// while preserving its `replicated_stores`, and re-reports its newer
+/// acknowledged snapshot so the promoted Lead Daemon recovers it and lifts
+/// disputed-action suspension (ADR 0055).
+///
+/// Covers: `story:3-113`, `error:lead_epoch_stale`, `error:group_re_reporting`, `error:not_lead_daemon`
+#[test]
+fn promoted_lead_recovers_acknowledged_change_from_returning_fenced_former_lead() {
+    real_time_runtime().block_on(async {
+        let clock = clock_at(now());
+        let lead = start_lead_node(clock).await;
+
+        let v1 = "tokens=v1-active";
+        let v2 = "tokens=v2-revoked";
+
+        // Former lead durably persisted v1 then v2 after the backup at v1.
+        let _ = lead
+            .peering
+            .publish_control_store(STORE_NAMED_TOKENS, Some(v1.to_owned()))
+            .await
+            .unwrap();
+        let snap_v2 = lead
+            .peering
+            .publish_control_store(STORE_NAMED_TOKENS, Some(v2.to_owned()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snap_v2.version, 2);
+
+        let backup_members = vec![
+            StoredMember {
+                name: "lead".to_owned(),
+                peer_address: lead.kept.peer_address.clone(),
+                joined_at: now(),
+            },
+            StoredMember {
+                name: "worker-a".to_owned(),
+                peer_address: "127.0.0.1:1".to_owned(),
+                joined_at: now(),
+            },
+            StoredMember {
+                name: "worker-b".to_owned(),
+                peer_address: "127.0.0.1:2".to_owned(),
+                joined_at: now(),
+            },
+        ];
+        let backup_stores = vec![StoredReplicatedStore {
+            store: STORE_NAMED_TOKENS.to_owned(),
+            version: 1,
+            content: Some(v1.to_owned()),
+        }];
+
+        // Promote `worker-a` from the older backup (v1) while `worker-b` is
+        // offline, and hand-confirm leadership.
+        let promoted = start_promoted_node_from_backup(
+            &lead,
+            "worker-a",
+            backup_members,
+            backup_stores,
+            None,
+            clock,
+        )
+        .await;
+        promoted.peering.confirm_by_operator().unwrap();
+        assert_eq!(
+            promoted
+                .peering
+                .require_protected_action_allowed()
+                .unwrap_err()
+                .code(),
+            GROUP_RE_REPORTING.name
+        );
+
+        // Returning former Lead Daemon `lead` contacts `worker-a` at stale
+        // epoch 1: refused with `lead_epoch_stale` carrying epoch 2!
+        let hello_err = ask_peer::<PeerHelloResult>(
+            &lead.kept,
+            "worker-a",
+            &promoted.kept.peer_address,
+            clock,
+            Duration::from_secs(5),
+            HELLO,
+            &PeerHelloParams {
+                protocol_version: PEER_PROTOCOL_VERSION,
+                product: Product::Collie,
+                product_version: identity().product_version,
+                lead_epoch: LeadEpoch::new(1),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(hello_err.code(), LEAD_EPOCH_STALE.name);
+
+        // Former lead admits epoch 2 (fencing itself) and transitions to a
+        // member, preserving its `replicated_stores` and re-reporting v2!
+        let _ = lead.peering.admit_epoch(LeadEpoch::new(2)).await.unwrap();
+        assert_eq!(
+            lead.peering.require_confirmed_lead().unwrap_err().code(),
+            LEAD_EPOCH_STALE.name
+        );
+        lead.peering
+            .transition_fenced_lead_to_member(
+                "worker-a",
+                &promoted.kept.peer_address,
+                LeadEpoch::new(2),
+            )
+            .await;
+
+        // Returning former lead is now demoted and can never act as lead.
+        assert_eq!(
+            lead.peering
+                .require_protected_action_allowed()
+                .unwrap_err()
+                .code(),
+            NOT_LEAD_DAEMON.name
+        );
+
+        // Promoted `worker-a` recovered v2 monotonically from the returning
+        // fenced former lead and reached 2/3 of `previous_members` -> Ready!
+        assert_eq!(
+            promoted.peering.require_protected_action_allowed().unwrap(),
+            LeadEpoch::new(2)
+        );
+        let recovered_entry = promoted
+            .peering
+            .control_state
+            .lock()
+            .await
+            .get(STORE_NAMED_TOKENS)
+            .cloned()
+            .expect("recovered tokens");
+        assert_eq!(recovered_entry.version, 2);
+        assert_eq!(recovered_entry.content.as_deref(), Some(v2));
+
+        // Verify persisted SQLite store on `worker-a` also durably holds v2.
+        let persisted = store::load_replicated_stores(&promoted.store)
+            .await
+            .unwrap();
+        assert!(
+            persisted
+                .iter()
+                .any(|s| s.store == STORE_NAMED_TOKENS && s.version == 2),
+            "promoted lead must durably persist recovered v2: {persisted:?}"
+        );
+
+        promoted.owner.stop().await;
+        lead.owner.stop().await;
+    });
 }

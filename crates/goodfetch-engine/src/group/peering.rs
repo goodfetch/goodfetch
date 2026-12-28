@@ -52,10 +52,12 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
 use super::errors::{
-    internal, lead_unconfirmed, membership_change_blocked, not_lead, store_failed,
+    internal, lead_unconfirmed, membership_change_blocked, not_lead, protection_refusal,
+    store_failed,
 };
 use super::identity::KeptIdentity;
 use super::leadership::{ExchangeOutcome, LeadRefusal, LeadSnapshot, Leadership};
+use super::protection::ControlProtection;
 use super::store::{self, Admission, Certified, Joining};
 use super::{
     Answer, GroupAuthority, GroupMemberName, GroupMemberPublicKey, LeadEpochs, PeerLink,
@@ -201,6 +203,12 @@ pub(super) struct Peering {
     re_reporting: backup::ReReportingGate,
     /// Replicated read-mostly control-state snapshots and versions (ADR 0055).
     control_state: AsyncMutex<ReplicatedState>,
+    /// Quorum protection and post-promotion recovery state for replicated
+    /// control-state stores (ADR 0055, `## Confirmation across promotion`).
+    control_protection: Mutex<ControlProtection>,
+    /// Wakes callers waiting for a protected control-state version to reach
+    /// majority durable persistence or for recovery/leadership changes.
+    control_protection_notify: Arc<tokio::sync::Notify>,
     /// Wakes the Lead Daemon's control-state replicator on new writes or joins.
     control_wake: Arc<tokio::sync::Notify>,
     /// Single-owner refresh channel to the Lead Daemon's control-state publisher.
@@ -982,10 +990,13 @@ impl Peering {
             }
         };
         if expired {
-            let _ = self
+            if self
                 .leadership
                 .lock()
-                .self_fence("Kubernetes StatefulSet lease period expired");
+                .self_fence("Kubernetes StatefulSet lease period expired")
+            {
+                self.control_protection_notify.notify_waiters();
+            }
         }
     }
 
@@ -1020,7 +1031,11 @@ impl Peering {
             store::save_replicated_store(&self.store, published.clone())
                 .await
                 .map_err(|error| store_failed(&error))?;
+            self.control_protection
+                .lock()
+                .record_local_durable(&published.store, published.version);
             self.control_wake.notify_one();
+            self.control_protection_notify.notify_waiters();
         }
         Ok(snapshot)
     }
@@ -1040,14 +1055,23 @@ impl Peering {
         clock: Clock,
         services: PeerServices,
     ) -> Result<Self, PeerTlsError> {
-        let leadership = if kept.is_lead() {
+        let (leadership, control_protection) = if kept.is_lead() {
             if promoted {
-                Leadership::promoted(&kept.name, lead_epoch, members)
+                (
+                    Leadership::promoted(&kept.name, lead_epoch, members.clone()),
+                    ControlProtection::promoted(&kept.name, members),
+                )
             } else {
-                Leadership::starting(&kept.name, lead_epoch, members)
+                (
+                    Leadership::starting(&kept.name, lead_epoch, members.clone()),
+                    ControlProtection::starting(&kept.name, members),
+                )
             }
         } else {
-            Leadership::not_lead(&kept.name)
+            (
+                Leadership::not_lead(&kept.name),
+                ControlProtection::not_lead(&kept.name),
+            )
         };
         let control_state = ReplicatedState::new(Arc::clone(&services.control_stores));
         let state_owner = services.owner.as_ref().map(|owner| owner.state_owner());
@@ -1065,6 +1089,8 @@ impl Peering {
                 state_owner.clone(),
             ),
             control_state: AsyncMutex::new(control_state),
+            control_protection: owned_mutex(control_protection, state_owner.as_ref()),
+            control_protection_notify: Arc::new(tokio::sync::Notify::new()),
             control_wake: Arc::new(tokio::sync::Notify::new()),
             control_refresh: owned_mutex(
                 control_state::ControlRefreshSlot::default(),
@@ -1152,20 +1178,56 @@ impl Peering {
         peer: &str,
         peer_epoch: LeadEpoch,
     ) -> ExchangeOutcome {
-        self.leadership
+        let outcome = self
+            .leadership
             .lock()
-            .record_peer_exchange(peer, peer_epoch)
+            .record_peer_exchange(peer, peer_epoch);
+        if matches!(
+            outcome,
+            ExchangeOutcome::Confirmed | ExchangeOutcome::Fenced(_)
+        ) {
+            self.control_protection_notify.notify_waiters();
+        }
+        outcome
     }
 
     /// Fences this Lead Daemon when a higher lead epoch is observed.
     fn fence_if_higher(&self, higher: LeadEpoch) {
         self.leadership.lock().fence_if_higher(higher);
+        self.control_protection_notify.notify_waiters();
+    }
+
+    /// Demotes this Lead Daemon's in-memory leadership and control-protection
+    /// state and wakes any callers waiting for protected confirmation.
+    pub(super) fn demote_leadership(&self) {
+        self.leadership.lock().demote();
+        self.control_protection.lock().demote();
+        self.control_protection_notify.notify_waiters();
     }
 
     /// Requires that this Daemon is a confirmed Lead Daemon before acting.
     pub(super) fn require_confirmed_lead(&self) -> Result<LeadEpoch, CallError> {
         self.enforce_kubernetes_lease();
         self.leadership.lock().can_act().map_err(lead_refusal)
+    }
+
+    /// Requires that this Daemon is a confirmed Lead Daemon AND that any
+    /// post-promotion control-state recovery has reached a strict majority of
+    /// the previous membership (ADR 0055, `## Confirmation across promotion`).
+    pub(super) fn require_protected_action_allowed(&self) -> Result<LeadEpoch, CallError> {
+        let epoch = self.require_confirmed_lead()?;
+        self.require_control_state_reconciled()?;
+        Ok(epoch)
+    }
+
+    /// Checks whether this Lead Daemon's control-state stores are reconciled
+    /// after promotion (non-lead returns `not_lead_daemon`, unreconciled
+    /// promoted lead returns `group_re_reporting`).
+    pub(super) fn require_control_state_reconciled(&self) -> Result<(), CallError> {
+        self.control_protection
+            .lock()
+            .require_action_allowed()
+            .map_err(protection_refusal)
     }
 
     /// Requires that this Daemon is a confirmed Lead Daemon AND (when promoted)
@@ -1181,10 +1243,13 @@ impl Peering {
 
     /// Confirms this Lead Daemon by hand (`group lead --confirm`).
     pub(super) fn confirm_by_operator(&self) -> Result<LeadSnapshot, CallError> {
-        self.leadership
+        let snapshot = self
+            .leadership
             .lock()
             .confirm_by_operator()
-            .map_err(lead_refusal)
+            .map_err(lead_refusal)?;
+        self.control_protection_notify.notify_waiters();
+        Ok(snapshot)
     }
 
     /// Current Lead Daemon confirmation status (`group lead`).
@@ -1215,7 +1280,9 @@ impl Peering {
 
     /// Records an admitted Group member once confirmed.
     pub(super) fn on_member_added(&self, member: String) {
-        self.leadership.lock().on_member_added(member);
+        self.leadership.lock().on_member_added(member.clone());
+        self.control_protection.lock().on_member_added(member);
+        self.control_protection_notify.notify_waiters();
     }
 
     /// Notifies contribution membership hooks after a Group member is admitted.
@@ -1242,6 +1309,8 @@ impl Peering {
         self.close_links_for_member(member);
         self.directory.remove(member);
         self.leadership.lock().on_member_removed(member);
+        self.control_protection.lock().on_member_removed(member);
+        self.control_protection_notify.notify_waiters();
         self.notify_control_state();
         if self.services.group_membership_hooks.is_empty() {
             return;

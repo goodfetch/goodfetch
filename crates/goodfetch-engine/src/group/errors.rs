@@ -1,13 +1,15 @@
 //! Shared `CallError` builders for Daemon group operations and peer handlers
 //! (ADR 0055).
 
+use goodfetch_protocol::connection::{CALL_CANCELLED, CallCancelledDetails, CancelledBy};
 use goodfetch_protocol::group::{
-    FORMER_LEAD_RUNNING, GROUP_MEMBER_UNKNOWN, GROUP_RE_REPORTING, LEAD_CANNOT_LEAVE,
-    LEAD_UNCONFIRMED, LeadEpoch, MEMBERSHIP_CHANGE_BLOCKED, NOT_LEAD_DAEMON,
+    FORMER_LEAD_RUNNING, GROUP_MEMBER_UNKNOWN, GROUP_MEMBER_UNREACHABLE, GROUP_RE_REPORTING,
+    LEAD_CANNOT_LEAVE, LEAD_UNCONFIRMED, LeadEpoch, MEMBERSHIP_CHANGE_BLOCKED, NOT_LEAD_DAEMON,
 };
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 
 use super::authority::GroupMemberName;
+use super::protection::ProtectionRefusal;
 use super::store::{self, Revocation};
 use crate::CallError;
 use crate::user_store::UserStoreError;
@@ -103,6 +105,41 @@ pub(super) fn membership_change_blocked(
             lead_epoch.get()
         ),
         &(),
+    )
+}
+
+/// Maps a [`ProtectionRefusal`] to its wire [`CallError`].
+pub(super) fn protection_refusal(refusal: ProtectionRefusal) -> CallError {
+    match refusal {
+        ProtectionRefusal::NotLead => not_lead(),
+        ProtectionRefusal::Recovering {
+            pending_members, ..
+        } => group_re_reporting(&pending_members),
+        ProtectionRefusal::InsufficientReplication {
+            store,
+            version,
+            acked_by,
+            total_members,
+        } => CallError::new(
+            &GROUP_MEMBER_UNREACHABLE,
+            format!(
+                "Control-state change `{store}` version {version} could not be confirmed across a strict majority of Group members ({acked_by} of {total_members} persisted): wait for Group members to become reachable and retry."
+            ),
+            &(),
+        ),
+    }
+}
+
+/// The refusal when waiting for control-state protection is cancelled.
+pub(super) fn protection_cancelled() -> CallError {
+    CallError::new(
+        &CALL_CANCELLED,
+        "Waiting for control-state protection across Group members was cancelled before a strict majority persisted the change.",
+        &CallCancelledDetails {
+            by: CancelledBy::Client,
+            closed: None,
+            person: None,
+        },
     )
 }
 

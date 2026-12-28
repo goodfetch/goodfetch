@@ -39,6 +39,7 @@ mod operations;
 mod peer_tls;
 mod peering;
 pub mod placement;
+mod protection;
 mod store;
 
 pub use crate::control_state::{
@@ -65,6 +66,59 @@ pub use peering::{
     AdoptedSummary, TOKEN_CHECK_CACHE_MAX_TTL, TokenCheckCache, adopt_runs, adopt_runs_with_hooks,
     reindex_to_lead,
 };
+pub use protection::{ControlProtection, ProtectionRefusal, RecoveryState};
+
+/// Checks whether a protected control-state action (ADR 0055,
+/// `## Confirmation across promotion`) may proceed on `engine` right now:
+/// allows standalone Daemons outside a group, requires a confirmed and
+/// reconciled Lead Daemon when in a group, and refuses non-lead cached
+/// authority or unreconciled promoted Lead Daemons.
+///
+/// # Errors
+///
+/// `not_lead_daemon`, `lead_unconfirmed`, `lead_epoch_stale`, or
+/// `group_re_reporting`.
+pub fn require_protected_action_allowed(
+    engine: &crate::engine_context::EngineContext,
+) -> Result<(), CallError> {
+    let Some(peering) = peering::running(engine) else {
+        return Ok(());
+    };
+    peering.require_protected_action_allowed().map(|_| ())
+}
+
+/// Publishes a protected control-state change for `store_name` on `engine` and
+/// confirms it only once a strict majority of current Group members (the Lead
+/// Daemon included) has durably persisted at least the published version
+/// (ADR 0055, `## Confirmation across promotion`).
+///
+/// Returns `Ok(None)` when `engine` is standalone (not in a Daemon group) or
+/// when `content` is `None` for a store that has never been published.
+///
+/// # Errors
+///
+/// `not_lead_daemon`, `lead_unconfirmed`, `lead_epoch_stale`,
+/// `group_re_reporting`, `group_member_unreachable` (when protection is
+/// unavailable before `deadline`), or `call_cancelled`.
+pub async fn publish_protected_control_store(
+    engine: &crate::engine_context::EngineContext,
+    store_name: &str,
+    content: Option<String>,
+    deadline: tokio::time::Instant,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<Option<goodfetch_protocol::group::ControlStateSnapshot>, CallError> {
+    let Some(peering) = peering::running(engine) else {
+        if let Some(store) = engine.user_store(&store::STORE)
+            && store::is_in_a_group(store).await.unwrap_or(false)
+        {
+            return Err(errors::not_lead());
+        }
+        return Ok(None);
+    };
+    peering
+        .publish_protected_control_store(store_name, content, deadline, cancel)
+        .await
+}
 
 /// Retains an encrypted Saved identity write-back on a non-lead Group member
 /// until the Lead Daemon announces a covering Group backup (ADR 0055).

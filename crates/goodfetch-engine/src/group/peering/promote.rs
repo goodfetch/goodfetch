@@ -565,7 +565,7 @@ pub(in crate::group) async fn demote_lead(
     params: GroupDemoteParams,
 ) -> Result<GroupDemoted, CallError> {
     if let Some(peering) = super::running(engine) {
-        peering.leadership.lock().demote();
+        peering.demote_leadership();
     }
     let Some((demoted_identity, final_epoch, was_lead)) = store::demote_to_member(
         &store,

@@ -89,12 +89,22 @@ impl Peering {
                 if named_as_lead {
                     let deadline = self.clock.now() + lease_period;
                     *self.k8s_lease_deadline.lock() = Some(deadline);
-                    let _ = self.leadership.lock().confirm_from_kubernetes();
+                    let became_confirmed = {
+                        let mut leadership = self.leadership.lock();
+                        let was_unconfirmed = leadership.is_unconfirmed();
+                        let _ = leadership.confirm_from_kubernetes();
+                        was_unconfirmed
+                    };
+                    if became_confirmed {
+                        self.control_protection_notify.notify_waiters();
+                    }
                 } else {
                     *self.k8s_lease_deadline.lock() = None;
-                    let _ = self.leadership.lock().self_fence(
+                    if self.leadership.lock().self_fence(
                         "Kubernetes StatefulSet spec.template no longer names this pod as lead",
-                    );
+                    ) {
+                        self.control_protection_notify.notify_waiters();
+                    }
                 }
             }
             Err(error) => {
@@ -107,9 +117,11 @@ impl Peering {
                 };
                 if expired {
                     *self.k8s_lease_deadline.lock() = None;
-                    let _ = self.leadership.lock().self_fence(&format!(
+                    if self.leadership.lock().self_fence(&format!(
                         "could not re-read Kubernetes StatefulSet within lease period: {error}"
-                    ));
+                    )) {
+                        self.control_protection_notify.notify_waiters();
+                    }
                 } else {
                     tracing::warn!(
                         %error,

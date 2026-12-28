@@ -117,7 +117,7 @@ pub(super) async fn backup_periodically(peering: Arc<Peering>, owner: TaskOwner)
         if owner.token().is_cancelled() {
             return;
         }
-        if peering.require_confirmed_lead().is_err() {
+        if peering.require_protected_action_allowed().is_err() {
             continue;
         }
         let configured = peering.configured_backup_destination().await;
@@ -231,7 +231,7 @@ impl Peering {
         &self,
         destination: Option<String>,
     ) -> Result<GroupBackupTaken, CallError> {
-        let lead_epoch = self.require_confirmed_lead()?;
+        let lead_epoch = self.require_protected_action_allowed()?;
         let engine = self
             .services
             .engine
@@ -549,7 +549,7 @@ impl Peering {
             }
         };
         if was_lead {
-            self.leadership.lock().demote();
+            self.demote_leadership();
             self.swap_to_member_tasks().await;
             if let Some(engine) = &self.services.engine
                 && let Some(peering) = super::running(engine)
@@ -754,9 +754,17 @@ impl Peering {
 
         // Rebuild read-mostly control-state stores from the newest version any
         // Group member cached (ADR 0055).
+        let mut peer_control_versions = BTreeMap::new();
+        for snapshot in &params.control_state_snapshots {
+            if snapshot.version > 0 {
+                peer_control_versions
+                    .entry(snapshot.store.clone())
+                    .and_modify(|existing: &mut u64| *existing = (*existing).max(snapshot.version))
+                    .or_insert(snapshot.version);
+            }
+        }
         if !params.control_state_snapshots.is_empty() {
             let _ = self.apply_snapshots(params.control_state_snapshots).await?;
-            self.notify_control_state();
         }
 
         if let Some(index) = &self.services.run_index {
@@ -803,6 +811,12 @@ impl Peering {
             },
         )
         .await;
+
+        self.record_re_report_control_protection(
+            member.as_str(),
+            &peer_control_versions,
+            params.writeback_only,
+        );
 
         let re_reporting_complete = if params.writeback_only {
             self.re_reporting.snapshot().0
@@ -890,7 +904,7 @@ impl Peering {
                 return;
             }
         }
-        self.leadership.lock().demote();
+        self.demote_leadership();
         self.swap_to_member_tasks().await;
         if let Some(engine) = &self.services.engine
             && let Some(peering) = super::running(engine)
@@ -904,6 +918,37 @@ impl Peering {
         }
         if let Err(error) = self.re_report_to_lead().await {
             tracing::debug!(%error, "returning former Lead Daemon re-report deferred");
+        }
+    }
+
+    fn record_re_report_control_protection(
+        &self,
+        member: &str,
+        peer_control_versions: &BTreeMap<String, u64>,
+        writeback_only: bool,
+    ) {
+        let mut wake_protection = false;
+        let mut became_reconciled = false;
+        {
+            let mut protection = self.control_protection.lock();
+            if !peer_control_versions.is_empty()
+                && protection.record_peer_versions(member, peer_control_versions)
+            {
+                wake_protection = true;
+            }
+            if !writeback_only {
+                let was_reconciled = protection.is_reconciled();
+                if protection.record_recovery_member(member) && !was_reconciled {
+                    became_reconciled = true;
+                    wake_protection = true;
+                }
+            }
+        }
+        if became_reconciled || !peer_control_versions.is_empty() {
+            self.notify_control_state();
+        }
+        if wake_protection {
+            self.control_protection_notify.notify_waiters();
         }
     }
 }

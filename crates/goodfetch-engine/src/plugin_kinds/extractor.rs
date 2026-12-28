@@ -6,6 +6,7 @@
 //! Everything an Extractor answers is page content (ADR 0014): the driver
 //! hands it on as such and never reads an instruction in it.
 
+use data_encoding::BASE64;
 use futures_util::future::BoxFuture;
 use goodfetch_counted_work::{CountedWork, Row as CountedRow};
 use goodfetch_protocol::connection::WaitedFor;
@@ -389,13 +390,52 @@ impl<'a> ExtractorDriver<'a> {
         &self,
         params: ExtractContentParams,
     ) -> Result<ExtractContentResult, Failure> {
+        self.run_params(params, self.forbid_network_callbacks).await
+    }
+
+    /// Runs `extract.content` for a non-HTML document supplied as raw `bytes`,
+    /// Base64-encoding the payload into [`ExtractContentParams`] with empty
+    /// `html`, `handler: None`, `content_type`, and optional `filename`, while
+    /// unconditionally forbidding outbound network call backs
+    /// (`forbid_network_callbacks = true`, #4860, #5152).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::content`].
+    ///
+    /// # Cancel safety
+    ///
+    /// As [`Self::content`].
+    pub async fn content_for_document(
+        &self,
+        url: &str,
+        content_type: &str,
+        bytes: &[u8],
+        filename: Option<&str>,
+    ) -> Result<ExtractContentResult, Failure> {
+        let params = ExtractContentParams {
+            url: url.to_owned(),
+            html: String::new(),
+            handler: None,
+            content_type: Some(content_type.to_owned()),
+            bytes: Some(BASE64.encode(bytes)),
+            filename: filename.map(str::to_owned),
+        };
+        self.run_params(params, true).await
+    }
+
+    async fn run_params(
+        &self,
+        params: ExtractContentParams,
+        forbid_network_callbacks: bool,
+    ) -> Result<ExtractContentResult, Failure> {
         let call = PluginCall::of(self.implementation.name(), Primitive::ExtractContent);
         self.accounts
             .call_starts(&call)
             .await
             .map_err(Failure::Refused)?;
         let started = self.clock.now();
-        let read = self.read_params(params).await;
+        let read = self.read_params(params, forbid_network_callbacks).await;
         let failed = read.as_ref().err().map(|failure| failure.error().code());
         let ended = call.ended(self.clock.now().duration_since(started), failed);
         match (read, self.accounts.call_ended(&ended).await) {
@@ -409,13 +449,14 @@ impl<'a> ExtractorDriver<'a> {
     async fn read_params(
         &self,
         params: ExtractContentParams,
+        forbid_network_callbacks: bool,
     ) -> Result<ExtractContentResult, Failure> {
         if let Some(work) = self.counted_work {
             work.count(CountedRow::PagePluginSerializations);
         }
         let handler_failed = || self.handler_failed(&params.url);
         let mut options = CallOptions::read(self.deadline.clone())
-            .with_forbid_network_callbacks(self.forbid_network_callbacks);
+            .with_forbid_network_callbacks(forbid_network_callbacks);
         if let Some(cancel) = &self.cancel {
             options = options.with_cancel(cancel.clone());
         }
@@ -497,4 +538,148 @@ pub fn unavailable(extractor: &str) -> CallError {
             extractor: extractor.to_owned(),
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use data_encoding::BASE64;
+    use goodfetch_counted_work::{CountedWork, Row as CountedRow};
+    use goodfetch_protocol::settings::TIMEOUT_PLUGIN;
+
+    use super::*;
+    use crate::sync::Mutex;
+
+    struct NoopAccounts;
+
+    impl Accounts for NoopAccounts {
+        fn call_starts<'call>(
+            &'call self,
+            _call: &'call PluginCall<'call>,
+        ) -> BoxFuture<'call, Result<(), CallError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn call_ended<'call>(
+            &'call self,
+            _call: &'call PluginCall<'call>,
+        ) -> BoxFuture<'call, Result<(), CallError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct CapturingExtractor {
+        captured: Arc<Mutex<Option<(ExtractContentParams, CallOptions)>>>,
+    }
+
+    impl ExtractPrimitives for CapturingExtractor {
+        fn name(&self) -> &'static str {
+            "capturing-ext"
+        }
+
+        fn content<'call>(
+            &'call self,
+            _params: &'call ExtractContentParams,
+        ) -> BoxFuture<'call, Result<Received, CallFailure>> {
+            unreachable!("content_for_document must invoke content_with_options when implemented")
+        }
+
+        fn content_with_options<'call>(
+            &'call self,
+            params: &'call ExtractContentParams,
+            options: CallOptions,
+        ) -> Option<BoxFuture<'call, Result<Received, CallFailure>>> {
+            let captured = Arc::clone(&self.captured);
+            let params = params.clone();
+            Some(Box::pin(async move {
+                *captured.lock() = Some((params, options));
+                let result = ExtractContentResult {
+                    title: Some("Doc Title".to_owned()),
+                    text: "Extracted text".to_owned(),
+                    markdown: "# Doc Title\n\nExtracted text".to_owned(),
+                    metadata: BTreeMap::from([("reader".to_owned(), "capturing".to_owned())]),
+                };
+                Ok(Received::of_json(serde_json::to_string(&result).unwrap()))
+            }))
+        }
+    }
+
+    #[test]
+    fn content_for_document_enforces_network_forbidden_and_non_html_params() {
+        let rt = goodfetch_test_support::runtime();
+        rt.block_on(async {
+            let captured = Arc::new(Mutex::new(None));
+            let extractor = CapturingExtractor {
+                captured: Arc::clone(&captured),
+            };
+            let accounts = NoopAccounts;
+            let clock = Clock::system();
+            let deadline = Deadline::of_resolved(None, &TIMEOUT_PLUGIN);
+            let work = CountedWork::default();
+            let raw_bytes = b"binary-\x00-\xff-payload";
+
+            // Even if a caller explicitly disabled forbid_network_callbacks,
+            // `content_for_document` must unconditionally enforce `true`.
+            let driver = ExtractorDriver::new(&extractor, &accounts, &clock, &deadline)
+                .with_counted_work(&work)
+                .with_forbid_network_callbacks(false);
+
+            let out = driver
+                .content_for_document(
+                    "https://docs.test/report.acme",
+                    "application/x-acme",
+                    raw_bytes,
+                    Some("report.acme"),
+                )
+                .await
+                .expect("content_for_document must succeed");
+
+            assert_eq!(out.title.as_deref(), Some("Doc Title"));
+            assert_eq!(out.text, "Extracted text");
+            assert_eq!(work.read(CountedRow::PagePluginSerializations), 1);
+            assert_eq!(work.read(CountedRow::PagePluginAnswerParses), 1);
+
+            let (params, options) = captured
+                .lock()
+                .take()
+                .expect("content_with_options must have been called");
+            assert!(
+                options.forbid_network_callbacks,
+                "content_for_document must enforce forbid_network_callbacks(true)"
+            );
+            assert_eq!(params.url, "https://docs.test/report.acme");
+            assert_eq!(
+                params.html, "",
+                "non-HTML document helper must pass empty html"
+            );
+            assert_eq!(params.handler, None);
+            assert_eq!(params.content_type.as_deref(), Some("application/x-acme"));
+            assert_eq!(
+                params.bytes.as_deref(),
+                Some(BASE64.encode(raw_bytes).as_str())
+            );
+            assert_eq!(params.filename.as_deref(), Some("report.acme"));
+
+            // Also verify `filename: None` and empty `url` (offline conversion without base_url).
+            driver
+                .content_for_document("", "application/x-acme", b"abc", None)
+                .await
+                .expect("offline document without base_url/filename must succeed");
+            let (params_no_file, options_no_file) = captured
+                .lock()
+                .take()
+                .expect("second call must invoke content_with_options");
+            assert!(options_no_file.forbid_network_callbacks);
+            assert_eq!(params_no_file.url, "");
+            assert_eq!(params_no_file.html, "");
+            assert_eq!(params_no_file.handler, None);
+            assert_eq!(
+                params_no_file.bytes.as_deref(),
+                Some(BASE64.encode(b"abc").as_str())
+            );
+            assert_eq!(params_no_file.filename, None);
+        });
+    }
 }

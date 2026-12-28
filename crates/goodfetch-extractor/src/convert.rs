@@ -27,6 +27,11 @@ pub use self::document::{
 };
 use crate::bounded_io::{ExpansionLimits, decode_text_bytes_for};
 pub use crate::convert_error::ConvertError;
+use crate::doc_formats::effective_convert_formats;
+pub use crate::doc_formats::{
+    plugin_convert_result, plugin_page_formats, validate_html_page_formats,
+    validate_plugin_convert_formats, validate_plugin_convert_request, validate_plugin_page_formats,
+};
 use crate::formats::{Context, Document, Serialization, measured_formats_of, parse_html_document};
 
 /// Inputs to pure offline conversion.
@@ -101,7 +106,7 @@ pub fn convert_bytes(
         None => None,
     };
 
-    let formats = effective_formats(input.formats, input.fields);
+    let formats = effective_convert_formats(input.formats, input.fields);
 
     if formats.ocr == Some(true) {
         return Err(ConvertError::Unsupported {
@@ -142,20 +147,6 @@ pub fn convert_bytes(
         parsed_base_url.map(String::from),
         raw_bytes_length,
     )
-}
-
-fn effective_formats(
-    requested: Option<ConvertFormats>,
-    fields: &BTreeMap<String, String>,
-) -> ConvertFormats {
-    match requested {
-        Some(formats) if !formats.is_empty() => formats,
-        _ if !fields.is_empty() => ConvertFormats::default(),
-        _ => ConvertFormats {
-            markdown: Some(true),
-            ..ConvertFormats::default()
-        },
-    }
 }
 
 #[expect(

@@ -654,8 +654,9 @@ pub(crate) fn read(
 }
 
 /// Validates each declared Label's session-scoped settings (`secrets.placeholders`,
-/// `session.source`, `session.pool.sources`) beneath the Run's resolved settings
-/// and returns the validated Label names and per-Label resolved views.
+/// `session.http_credentials`, `session.source`, `session.pool.sources`) beneath
+/// the Run's resolved settings and returns the validated Label names and
+/// per-Label resolved views.
 ///
 /// # Errors
 ///

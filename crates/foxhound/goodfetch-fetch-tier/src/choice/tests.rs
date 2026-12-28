@@ -641,3 +641,180 @@ fn secret_placeholder_bindings_resolve_nearest_scope_session_over_label_over_run
         json!("env:RUN_ONLY")
     );
 }
+
+/// Invalid Label `session.http_credentials` values (raw password, subdomain
+/// below its registrable domain, non-list string/object, or malformed list
+/// entry) fail with `setting_invalid` naming `session.http_credentials` and
+/// never quote any raw secret value in the error message or details (ADR 0092).
+#[rstest::rstest]
+#[case::raw_password(
+    json!({
+        "session": {
+            "http_credentials": [{
+                "username": "alice",
+                "password": "SUPER_SECRET_RAW_PASSWORD",
+                "domains": ["example.com"],
+            }]
+        }
+    }),
+    "SUPER_SECRET_RAW_PASSWORD"
+)]
+#[case::subdomain(
+    json!({
+        "session": {
+            "http_credentials": [{
+                "username": "alice",
+                "password": "env:SITE_PASSWORD",
+                "domains": ["www.example.com"],
+            }]
+        }
+    }),
+    "SITE_PASSWORD"
+)]
+#[case::non_list_string(
+    json!({ "session": { "http_credentials": "SUPER_SECRET_NON_LIST" } }),
+    "SUPER_SECRET_NON_LIST"
+)]
+#[case::non_list_object(
+    json!({ "session": { "http_credentials": { "username": "alice", "password": "SUPER_SECRET_OBJ_PASSWORD", "domains": ["example.com"] } } }),
+    "SUPER_SECRET_OBJ_PASSWORD"
+)]
+#[case::non_object_entry(
+    json!({ "session": { "http_credentials": ["SUPER_SECRET_ARRAY_ELEM"] } }),
+    "SUPER_SECRET_ARRAY_ELEM"
+)]
+fn label_http_credentials_refuses_invalid_values_without_quoting_raw_secrets(
+    #[case] settings: Value,
+    #[case] forbidden_fragment: &str,
+) {
+    let error = LabelSettings::of(&declared(&[("account", settings)])).unwrap_err();
+    let details_json = error
+        .details()
+        .map(|details| Value::Object(details.clone()).to_string())
+        .unwrap_or_default();
+
+    assert_eq!(
+        (
+            error.code(),
+            error.details().and_then(|details| details["key"].as_str()),
+            error.message().contains(forbidden_fragment),
+            details_json.contains(forbidden_fragment),
+        ),
+        (
+            "setting_invalid",
+            Some("session.http_credentials"),
+            false,
+            false,
+        ),
+        "unexpected error: message={} details={details_json}",
+        error.message()
+    );
+}
+
+/// Nearest-scope resolution for `session.http_credentials` (ADRs 0092 and
+/// 0093): a valid Label entry is accepted, layers over the Run's
+/// credentials, is overridden by a Session's credentials (`Session > Label >
+/// Run`), and is emitted alongside `secrets.placeholders` in
+/// `labels_with_session_values`.
+#[test]
+fn label_http_credentials_resolve_nearest_scope_session_over_label_over_run() {
+    use goodfetch_protocol::secrets::placeholders::SECRETS_PLACEHOLDERS;
+    use goodfetch_protocol::settings::SESSION_HTTP_CREDENTIALS;
+
+    let run_creds = json!([{
+        "username": "run-user",
+        "password": "env:RUN_HTTP_PASS",
+        "domains": ["example.com"],
+    }]);
+    let label_creds = json!([{
+        "username": "label-user",
+        "password": "env:LABEL_HTTP_PASS",
+        "domains": ["example.com"],
+    }]);
+    let session_creds = json!([{
+        "username": "session-user",
+        "password": "env:SESSION_HTTP_PASS",
+        "domains": ["example.com"],
+    }]);
+
+    let run_map = json!({
+        "session": { "http_credentials": run_creds }
+    })
+    .as_object()
+    .cloned()
+    .unwrap();
+    let run_resolved = resolve(
+        &Layers {
+            run: Values::read(SettingsLayer::Run, &run_map, Product::Foxhound).unwrap(),
+            ..Layers::default()
+        },
+        Product::Foxhound,
+        Product::Foxhound,
+    )
+    .unwrap();
+
+    let labels = LabelSettings::of(&declared(&[
+        (
+            "account",
+            json!({ "session": { "http_credentials": label_creds } }),
+        ),
+        (
+            "both",
+            json!({
+                "session": { "http_credentials": label_creds },
+                "secrets": {
+                    "placeholders": {
+                        "api_token": { "reference": "env:BOTH_TOKEN", "domains": ["example.com"] },
+                    }
+                }
+            }),
+        ),
+        ("anonymous", json!({})),
+    ]))
+    .unwrap();
+
+    let exported: Vec<&str> = labels
+        .labels_with_session_values()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(exported, vec!["account", "both"]);
+
+    // Anonymous Label inherits the Run's credentials unchanged.
+    let anon_resolved = run_resolved
+        .beneath(&labels.session_values("anonymous"))
+        .unwrap();
+    assert_eq!(anon_resolved.value(&SESSION_HTTP_CREDENTIALS), &run_creds);
+
+    // Account Label overrides the Run's credentials.
+    let label_resolved = run_resolved
+        .beneath(&labels.session_values("account"))
+        .unwrap();
+    assert_eq!(
+        label_resolved.value(&SESSION_HTTP_CREDENTIALS),
+        &label_creds
+    );
+
+    // Combined Label emits both `session.http_credentials` and `secrets.placeholders`.
+    let both_resolved = run_resolved
+        .beneath(&labels.session_values("both"))
+        .unwrap();
+    assert_eq!(both_resolved.value(&SESSION_HTTP_CREDENTIALS), &label_creds);
+    assert_eq!(
+        both_resolved.value(&SECRETS_PLACEHOLDERS)["api_token"]["reference"],
+        json!("env:BOTH_TOKEN")
+    );
+
+    // Session scope overrides the Label's credentials.
+    let session_map = json!({
+        "session": { "http_credentials": session_creds }
+    })
+    .as_object()
+    .cloned()
+    .unwrap();
+    let session_values = Values::read(SettingsLayer::Run, &session_map, Product::Foxhound).unwrap();
+    let session_resolved = label_resolved.beneath(&session_values).unwrap();
+    assert_eq!(
+        session_resolved.value(&SESSION_HTTP_CREDENTIALS),
+        &session_creds
+    );
+}

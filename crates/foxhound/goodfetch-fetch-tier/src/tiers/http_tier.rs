@@ -1152,8 +1152,7 @@ impl HttpTier {
             // The Run's own transport, already answering from its source.
             return Ok(self.clone());
         }
-        let mut tier =
-            self.with_base_transport(uncached, backend, session_upstream, session_proxy);
+        let mut tier = self.with_base_transport(uncached, backend, session_upstream, session_proxy);
         if let Some(accept_language) = accept_language {
             tier.accept_language = Some(accept_language);
         }

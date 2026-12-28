@@ -42940,6 +42940,7 @@
       "scopes": [
         "connection",
         "run",
+        "label",
         "session"
       ],
       "value": {

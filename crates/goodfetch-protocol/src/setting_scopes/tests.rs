@@ -13,8 +13,8 @@ use crate::page::proxy::{PROXY_PROVIDERS, PROXY_SERVER};
 use crate::page::{ACTION_FORCE, BROWSER_HEADLESS, CONTENT_EXTRACTOR, LOCATOR_TEST_ID_ATTRIBUTE};
 use crate::secrets::placeholders::SECRETS_PLACEHOLDERS;
 use crate::settings::{
-    CONSENT_GPC, FILTER_LISTS_ADS, SESSION_PAGE_CHECK, SESSION_SOURCE, TIMEOUT_CHALLENGE,
-    TIMEOUT_CHALLENGE_WAIT, TIMEOUT_NAVIGATION, TIMEOUT_RUN,
+    CONSENT_GPC, FILTER_LISTS_ADS, SESSION_HTTP_CREDENTIALS, SESSION_PAGE_CHECK, SESSION_SOURCE,
+    TIMEOUT_CHALLENGE, TIMEOUT_CHALLENGE_WAIT, TIMEOUT_NAVIGATION, TIMEOUT_RUN,
 };
 
 /// Every Setting the catalog declares.
@@ -29,6 +29,7 @@ fn every_setting() -> impl Iterator<Item = &'static Setting> {
 #[case::a_clean_up_choice_applies_to_a_session(&FILTER_LISTS_ADS, &[Connection, Run, Session])]
 #[case::gpc_applies_to_a_session(&CONSENT_GPC, &[Connection, Run, Session])]
 #[case::the_page_check_applies_to_a_session(&SESSION_PAGE_CHECK, &[Connection, Run, Label, Session])]
+#[case::http_credentials_apply_to_a_label_and_a_session(&SESSION_HTTP_CREDENTIALS, &[Connection, Run, Label, Session])]
 #[case::the_access_mode_is_chosen_as_a_session_opens(&BROWSER_ACCESS_MODE, &[Connection, Run, Session])]
 #[case::headless_is_chosen_as_a_session_opens(&BROWSER_HEADLESS, &[Connection, Run, Session])]
 #[case::an_identity_item_is_chosen_as_a_session_opens(STEALTH_ITEMS[0], &[Connection, Run, Session])]

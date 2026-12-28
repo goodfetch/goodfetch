@@ -2161,6 +2161,7 @@ pub mod session {
         &[
             ::goodfetch_protocol::catalog::SettingScope::Connection,
             ::goodfetch_protocol::catalog::SettingScope::Run,
+            ::goodfetch_protocol::catalog::SettingScope::Label,
             ::goodfetch_protocol::catalog::SettingScope::Session,
         ],
     );

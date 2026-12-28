@@ -871,6 +871,29 @@ export type LocatorBy =
  */
 export type LocatorText = string | LocatorRegex;
 /**
+ * One frame boundary crossed before resolving a locator (ADR 0085):
+ * `frameLocator(selector)`, `locator.contentFrame()`, or the selector-less
+ * `frameLocator()` / `frame_locator(None)` that searches every descendant
+ * frame (same-origin and out-of-process alike).
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LocatorFrame".
+ */
+export type LocatorFrame =
+  | {
+      kind: "owner";
+      /**
+       * Locator query matching the frame owner element (`<iframe>` or
+       * `<frame>`) in the enclosing frame.
+       */
+      locator: LocatorQuery;
+    }
+  | {
+      kind: "any";
+    };
+/**
  * One composition step in a locator chain (ADR 0085).
  *
  * @experimental
@@ -1841,6 +1864,15 @@ export type PauseOrigin =
  */
 export type PauseResolvedBy = "condition" | "person";
 /**
+ * A duration, in milliseconds.
+ *
+ * @experimental
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "Milliseconds".
+ */
+export type Milliseconds = number;
+/**
  * A proxy kind, the pool a Session's proxy is drawn from (ADR 0021), in
  * the order of the proxy tiers, cheapest first.
  *
@@ -2181,15 +2213,6 @@ export type RecoveryStep = "refresh" | "reimport" | "login" | "agent" | "human_p
  */
 export type MediaKind = "video" | "audio";
 /**
- * A duration, in milliseconds.
- *
- * @experimental
- *
- * This interface was referenced by `CollieTypes`'s JSON-Schema
- * via the `definition` "Milliseconds".
- */
-export type Milliseconds = number;
-/**
  * Why a Model provider could not answer (ADR 0101), open (ADR 0079).
  *
  * A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
@@ -2377,9 +2400,9 @@ export type PauseUntil =
   | {
       kind: "visible";
       /**
-       * The locator's selector.
+       * The page-independent locator query evaluated on the paused page.
        */
-      selector: string;
+      locator: LocatorQuery;
     }
   | {
       kind: "url";
@@ -5380,6 +5403,11 @@ export interface Locator {
    * the root of this locator instead of `selector`.
    */
   by?: LocatorBy | null;
+  /**
+   * Ordered frame hops crossed before matching this locator (ADR 0085).
+   * Empty for a main-frame locator.
+   */
+  frames?: LocatorFrame[];
   /**
    * The page it looks on.
    */
@@ -8532,8 +8560,7 @@ export interface GotoParams {
  */
 export interface GroupBackupParams {
   /**
-   * Destination file path, local directory, or object-storage URL (`s3://`,
-   * `gs://`, `az://`); defaults to `group.backup.destination`.
+   * Destination path, directory, or object-storage URL; defaults to group.backup.destination.
    */
   destination?: string | null;
 }
@@ -8589,15 +8616,15 @@ export interface GroupBackupTaken {
  */
 export interface GroupDemoteParams {
   /**
-   * Optional higher lead epoch to record durably on demotion.
+   * Higher lead epoch to record on demotion.
    */
   leadEpoch?: LeadEpoch | null;
   /**
-   * Optional peer address of the replacement Lead Daemon.
+   * Replacement Lead Daemon peer address.
    */
   newLeadAddress?: string | null;
   /**
-   * Optional name of the replacement Lead Daemon.
+   * Replacement Lead Daemon name.
    */
   newLeadName?: string | null;
 }
@@ -8677,33 +8704,27 @@ export interface GroupInitParams {
  */
 export interface GroupJoinParams {
   /**
-   * The SHA-256 of the group's certificate authority's public key, as
-   * `group token` answered it: `sha256/` and its standard base64.
+   * Pinned group CA public key SHA-256 (sha256/...).
    */
   authorityKey: string;
   /**
-   * Path to a projected Kubernetes `ServiceAccount` token file with audience
-   * `goodfetch-group` (ADR 0055); used when `token` is omitted.
+   * Projected Kubernetes ServiceAccount token file path.
    */
   kubernetesTokenFile?: string | null;
   /**
-   * The `host:port` of the Lead Daemon's peer listener.
+   * Lead Daemon peer host:port.
    */
   lead: string;
   /**
-   * The Group member name this Daemon takes: one lowercase DNS label,
-   * such as its host's or pod's name.
+   * Lowercase DNS label for this Group member.
    */
   name: string;
   /**
-   * The `host:port` its own peer listener takes, which the other Group
-   * members dial; port 0 takes a free one, which the answer names.
+   * Peer listener host:port (port 0 chooses a free port).
    */
   peerAddress: string;
   /**
-   * The join token `group token` minted on the Lead Daemon; omitted on
-   * Kubernetes when joining with a projected `ServiceAccount` token
-   * (`kubernetes_token_file` or `group.kubernetes.join_token_path`).
+   * Join token from group token; omit on Kubernetes.
    */
   token?: string | null;
 }
@@ -8865,27 +8886,19 @@ export interface GroupMemberRevoked {
  */
 export interface GroupPromoteParams {
   /**
-   * Hand confirmation when no strict majority of the previous membership
-   * can be reached (ADR 0055); warns that the former Lead Daemon must not
-   * restart with its lead configuration.
+   * Confirm lead epoch by hand when no majority is reachable.
    */
   confirm?: boolean;
   /**
-   * On Kubernetes, whether the former Lead Daemon's pod was force-deleted
-   * because its node was unreachable; when set, the promoted pod waits one
-   * lease period (`group.kubernetes.lease_period`) before taking the new
-   * lead epoch (ADR 0055).
+   * Former Kubernetes Lead Daemon pod was force-deleted; wait one lease period.
    */
   formerLeadForceDeleted?: boolean;
   /**
-   * Operator confirmation that the former Lead Daemon has been stopped (or
-   * demoted via `group demote`). Promotion refuses when false or when the
-   * former Lead Daemon still answers as Lead Daemon.
+   * Confirm the former Lead Daemon is stopped or demoted.
    */
   formerLeadStopped?: boolean;
   /**
-   * Path or object-storage URL (`s3://`, `gs://`, `az://`) of the Group
-   * backup to promote from.
+   * Path or object-storage URL of the Group backup.
    */
   fromBackup: string;
 }
@@ -9262,9 +9275,10 @@ export interface HumanPauseResult {
    */
   resolvedBy: PauseResolvedBy;
   /**
-   * How long the pause waited, in milliseconds.
+   * How long the pause waited, in milliseconds on the wire (`Duration` in
+   * Rust, `timedelta` in Python, `number` in TypeScript; ADRs 0080 and 0092).
    */
-  waited: number;
+  waited: Milliseconds;
 }
 /**
  * What `identity.delete` takes: the Saved identity's name.

@@ -135,7 +135,7 @@ pub const MEMBERSHIP_CHANGE_BLOCKED: ErrorCodeDefinition = ErrorCodeDefinition {
 /// `group.backup` operation (ADR 0055).
 pub const GROUP_BACKUP: Operation = Operation {
     name: "group.backup",
-    description: "Writes a consistent Group backup of the Lead Daemon's control stores to `destination` (or `group.backup.destination`), with the group's certificate authority key wrapped by the shared Secret provider's key-encryption key, and announces the covering backup to every Group member. A Daemon that is not a confirmed Lead Daemon fails with `not_lead_daemon` or `lead_unconfirmed`; a local-only key provider fails with `secret_provider_not_shared`.",
+    description: "Write a Group backup of the Lead Daemon's control stores to destination (or group.backup.destination) and announce it to Group members.",
     class: OperationClass::Effect,
     kind: OperationKind::RoundTrip,
     reach: Reach::AllSurfaces,
@@ -153,7 +153,7 @@ pub const GROUP_BACKUP: Operation = Operation {
 /// `group.promote` operation (ADR 0055).
 pub const GROUP_PROMOTE: Operation = Operation {
     name: "group.promote",
-    description: "Promotes this Group member to Lead Daemon from the Group backup at `from_backup`, only once the former Lead Daemon is confirmed stopped (`former_lead_stopped` and unreachable or already demoted). Unwraps the group CA key through the shared Secret provider, restores the group's stores at a strictly higher lead epoch, appends a promotion record to the Audit log, asks Group members to re-report before granting any Slice, and blocks membership changes until a majority of the previous membership has recorded its lead epoch.",
+    description: "Promote this Group member to Lead Daemon from a Group backup once the former Lead Daemon is stopped, then wait for Group member re-reports.",
     class: OperationClass::Effect,
     kind: OperationKind::RoundTrip,
     reach: Reach::AllSurfaces,
@@ -171,7 +171,7 @@ pub const GROUP_PROMOTE: Operation = Operation {
 /// `group.demote` operation (ADR 0055).
 pub const GROUP_DEMOTE: Operation = Operation {
     name: "group.demote",
-    description: "Demotes a reachable Lead Daemon into an ordinary Group member: drops its local CA authority, stops granting Slices and single-writer control actions, optionally records the replacement Lead Daemon's name, peer address and higher lead epoch, and switches to following the new Lead Daemon.",
+    description: "Demote a reachable Lead Daemon to a Group member and optionally follow a replacement Lead Daemon.",
     class: OperationClass::Effect,
     kind: OperationKind::RoundTrip,
     reach: Reach::AllSurfaces,
@@ -190,8 +190,7 @@ pub const GROUP_DEMOTE: Operation = Operation {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GroupBackupParams {
-    /// Destination file path, local directory, or object-storage URL (`s3://`,
-    /// `gs://`, `az://`); defaults to `group.backup.destination`.
+    /// Destination path, directory, or object-storage URL; defaults to group.backup.destination.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub destination: Option<String>,
@@ -233,26 +232,18 @@ pub struct GroupBackupTaken {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GroupPromoteParams {
-    /// Path or object-storage URL (`s3://`, `gs://`, `az://`) of the Group
-    /// backup to promote from.
+    /// Path or object-storage URL of the Group backup.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub from_backup: String,
-    /// Operator confirmation that the former Lead Daemon has been stopped (or
-    /// demoted via `group demote`). Promotion refuses when false or when the
-    /// former Lead Daemon still answers as Lead Daemon.
+    /// Confirm the former Lead Daemon is stopped or demoted.
     #[serde(default)]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub former_lead_stopped: bool,
-    /// Hand confirmation when no strict majority of the previous membership
-    /// can be reached (ADR 0055); warns that the former Lead Daemon must not
-    /// restart with its lead configuration.
+    /// Confirm lead epoch by hand when no majority is reachable.
     #[serde(default)]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub confirm: bool,
-    /// On Kubernetes, whether the former Lead Daemon's pod was force-deleted
-    /// because its node was unreachable; when set, the promoted pod waits one
-    /// lease period (`group.kubernetes.lease_period`) before taking the new
-    /// lead epoch (ADR 0055).
+    /// Former Kubernetes Lead Daemon pod was force-deleted; wait one lease period.
     #[serde(default)]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub former_lead_force_deleted: bool,
@@ -294,15 +285,15 @@ pub struct GroupPromoted {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GroupDemoteParams {
-    /// Optional name of the replacement Lead Daemon.
+    /// Replacement Lead Daemon name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub new_lead_name: Option<String>,
-    /// Optional peer address of the replacement Lead Daemon.
+    /// Replacement Lead Daemon peer address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub new_lead_address: Option<String>,
-    /// Optional higher lead epoch to record durably on demotion.
+    /// Higher lead epoch to record on demotion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub lead_epoch: Option<LeadEpoch>,

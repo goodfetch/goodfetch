@@ -247,7 +247,7 @@ class AsyncCollieOperations:
         return result_of(SubscriptionEnded, await self._caller.call("events.subscribe", params))
 
     async def group_backup(self, params: GroupBackupParams) -> GroupBackupTaken:
-        """Writes a consistent Group backup of the Lead Daemon's control stores to `destination` (or `group.backup.destination`), with the group's certificate authority key wrapped by the shared Secret provider's key-encryption key, and announces the covering backup to every Group member. A Daemon that is not a confirmed Lead Daemon fails with `not_lead_daemon` or `lead_unconfirmed`; a local-only key provider fails with `secret_provider_not_shared`.
+        """Write a Group backup of the Lead Daemon's control stores to destination (or group.backup.destination) and announce it to Group members.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -256,7 +256,7 @@ class AsyncCollieOperations:
         return result_of(GroupBackupTaken, await self._caller.call("group.backup", params))
 
     async def group_demote(self, params: GroupDemoteParams) -> GroupDemoted:
-        """Demotes a reachable Lead Daemon into an ordinary Group member: drops its local CA authority, stops granting Slices and single-writer control actions, optionally records the replacement Lead Daemon's name, peer address and higher lead epoch, and switches to following the new Lead Daemon.
+        """Demote a reachable Lead Daemon to a Group member and optionally follow a replacement Lead Daemon.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -274,7 +274,7 @@ class AsyncCollieOperations:
         return result_of(GroupFormed, await self._caller.call("group.init", params))
 
     async def group_join(self, params: GroupJoinParams) -> GroupJoined:
-        """Joins this Daemon to the Daemon group whose Lead Daemon listens at `lead`: makes the Daemon's key from the OS generator, opens a peer link that checks the Lead Daemon's certificate authority against `authority_key`, sends the join token, the name and the public key, and keeps the certificate the Lead Daemon signs, then listens for peer links at `peer_address`. The token works once, so a refusal of anything but the token leaves it valid. A Daemon in a group already fails with `group_exists`; a token the Lead Daemon does not hold with `join_token_refused`; a name taken with `group_member_exists`; another authority with `authority_key_mismatch`; a Lead Daemon out of reach with `group_lead_unreachable`.
+        """Join this Daemon to the Daemon group at lead using a join token or Kubernetes ServiceAccount token, pinning authority_key.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -301,7 +301,7 @@ class AsyncCollieOperations:
         return result_of(GroupLeft, await self._caller.call("group.leave", params))
 
     async def group_promote(self, params: GroupPromoteParams) -> GroupPromoted:
-        """Promotes this Group member to Lead Daemon from the Group backup at `from_backup`, only once the former Lead Daemon is confirmed stopped (`former_lead_stopped` and unreachable or already demoted). Unwraps the group CA key through the shared Secret provider, restores the group's stores at a strictly higher lead epoch, appends a promotion record to the Audit log, asks Group members to re-report before granting any Slice, and blocks membership changes until a majority of the previous membership has recorded its lead epoch.
+        """Promote this Group member to Lead Daemon from a Group backup once the former Lead Daemon is stopped, then wait for Group member re-reports.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -1747,7 +1747,7 @@ class CollieOperations:
         return result_of(SubscriptionEnded, self._caller.call("events.subscribe", params))
 
     def group_backup(self, params: GroupBackupParams) -> GroupBackupTaken:
-        """Writes a consistent Group backup of the Lead Daemon's control stores to `destination` (or `group.backup.destination`), with the group's certificate authority key wrapped by the shared Secret provider's key-encryption key, and announces the covering backup to every Group member. A Daemon that is not a confirmed Lead Daemon fails with `not_lead_daemon` or `lead_unconfirmed`; a local-only key provider fails with `secret_provider_not_shared`.
+        """Write a Group backup of the Lead Daemon's control stores to destination (or group.backup.destination) and announce it to Group members.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -1756,7 +1756,7 @@ class CollieOperations:
         return result_of(GroupBackupTaken, self._caller.call("group.backup", params))
 
     def group_demote(self, params: GroupDemoteParams) -> GroupDemoted:
-        """Demotes a reachable Lead Daemon into an ordinary Group member: drops its local CA authority, stops granting Slices and single-writer control actions, optionally records the replacement Lead Daemon's name, peer address and higher lead epoch, and switches to following the new Lead Daemon.
+        """Demote a reachable Lead Daemon to a Group member and optionally follow a replacement Lead Daemon.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -1774,7 +1774,7 @@ class CollieOperations:
         return result_of(GroupFormed, self._caller.call("group.init", params))
 
     def group_join(self, params: GroupJoinParams) -> GroupJoined:
-        """Joins this Daemon to the Daemon group whose Lead Daemon listens at `lead`: makes the Daemon's key from the OS generator, opens a peer link that checks the Lead Daemon's certificate authority against `authority_key`, sends the join token, the name and the public key, and keeps the certificate the Lead Daemon signs, then listens for peer links at `peer_address`. The token works once, so a refusal of anything but the token leaves it valid. A Daemon in a group already fails with `group_exists`; a token the Lead Daemon does not hold with `join_token_refused`; a name taken with `group_member_exists`; another authority with `authority_key_mismatch`; a Lead Daemon out of reach with `group_lead_unreachable`.
+        """Join this Daemon to the Daemon group at lead using a join token or Kubernetes ServiceAccount token, pinning authority_key.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -1801,7 +1801,7 @@ class CollieOperations:
         return result_of(GroupLeft, self._caller.call("group.leave", params))
 
     def group_promote(self, params: GroupPromoteParams) -> GroupPromoted:
-        """Promotes this Group member to Lead Daemon from the Group backup at `from_backup`, only once the former Lead Daemon is confirmed stopped (`former_lead_stopped` and unreachable or already demoted). Unwraps the group CA key through the shared Secret provider, restores the group's stores at a strictly higher lead epoch, appends a promotion record to the Audit log, asks Group members to re-report before granting any Slice, and blocks membership changes until a majority of the previous membership has recorded its lead epoch.
+        """Promote this Group member to Lead Daemon from a Group backup once the former Lead Daemon is stopped, then wait for Group member re-reports.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """

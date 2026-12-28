@@ -119,6 +119,21 @@ pub(crate) enum Matches {
     One,
 }
 
+/// Prepares `function` with `arg` for `world` when a frame-scoped
+/// `locator.evaluate_all` resolves to no matching frames, so the user's
+/// function still runs with an empty element array `[]` and its argument.
+pub(crate) fn prepare_empty_locator_all(
+    function: &str,
+    arg: Option<&Value>,
+    world: World,
+) -> Prepared {
+    let empty_targets = "() => ({ __proto__: null, target: [] })";
+    match world {
+        World::Main => Prepared::Main(called(function, arg, empty_targets)),
+        World::Isolated => Prepared::Isolated(on_handle(function, arg, empty_targets, "undefined")),
+    }
+}
+
 /// Prepares `function` for `locator`, with `arg`, in `world`: the locator's
 /// `matches` are found in the same world and handed to the function before its
 /// argument.

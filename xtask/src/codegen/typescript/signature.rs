@@ -2,7 +2,7 @@
 //! parameter list, positional parameters then the options object, and the
 //! object it sends; an overload's narrows the types to its forms.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::handles::{Overload, Parameters};
 use super::super::naming::{camel, pascal};
@@ -100,6 +100,7 @@ pub(super) fn signature(
     settings_type: Option<&str>,
     secret_params: &BTreeMap<String, String>,
     handle_params: &BTreeMap<String, &'static str>,
+    pause_until_params: &BTreeSet<String>,
     overload: Overload<'_>,
 ) -> (String, String) {
     let mut declared = Vec::new();
@@ -156,6 +157,9 @@ pub(super) fn signature(
         let spelled = if let Some(settings) = settings_type.filter(|_| name == SETTINGS) {
             entries.push(format!("{field}: {}({given})", settings::SETTINGS_ON_WIRE));
             settings.to_owned()
+        } else if pause_until_params.contains(name) {
+            entries.push(format!("{field}: pauseUntilOnWire({given})"));
+            "PauseUntilInput | null".to_owned()
         } else {
             entries.push(match timeout_setting.filter(|_| name == TIMEOUT) {
                 Some(setting) => format!("{field}: {TIMEOUT_OF}({given}, {setting:?})"),

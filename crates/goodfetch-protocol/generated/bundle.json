@@ -16672,7 +16672,7 @@
         },
         "destination": {
           "arrived_in": "0.1",
-          "description": "Destination file path, local directory, or object-storage URL (`s3://`,\n`gs://`, `az://`); defaults to `group.backup.destination`.",
+          "description": "Destination path, directory, or object-storage URL; defaults to group.backup.destination.",
           "type": [
             "string",
             "null"
@@ -16763,11 +16763,11 @@
             }
           ],
           "arrived_in": "0.1",
-          "description": "Optional higher lead epoch to record durably on demotion."
+          "description": "Higher lead epoch to record on demotion."
         },
         "new_lead_address": {
           "arrived_in": "0.1",
-          "description": "Optional peer address of the replacement Lead Daemon.",
+          "description": "Replacement Lead Daemon peer address.",
           "type": [
             "string",
             "null"
@@ -16775,7 +16775,7 @@
         },
         "new_lead_name": {
           "arrived_in": "0.1",
-          "description": "Optional name of the replacement Lead Daemon.",
+          "description": "Replacement Lead Daemon name.",
           "type": [
             "string",
             "null"
@@ -16871,12 +16871,12 @@
         },
         "authority_key": {
           "arrived_in": "0.1",
-          "description": "The SHA-256 of the group's certificate authority's public key, as\n`group token` answered it: `sha256/` and its standard base64.",
+          "description": "Pinned group CA public key SHA-256 (sha256/...).",
           "type": "string"
         },
         "kubernetes_token_file": {
           "arrived_in": "0.1",
-          "description": "Path to a projected Kubernetes `ServiceAccount` token file with audience\n`goodfetch-group` (ADR 0055); used when `token` is omitted.",
+          "description": "Projected Kubernetes ServiceAccount token file path.",
           "type": [
             "string",
             "null"
@@ -16884,22 +16884,22 @@
         },
         "lead": {
           "arrived_in": "0.1",
-          "description": "The `host:port` of the Lead Daemon's peer listener.",
+          "description": "Lead Daemon peer host:port.",
           "type": "string"
         },
         "name": {
           "arrived_in": "0.1",
-          "description": "The Group member name this Daemon takes: one lowercase DNS label,\nsuch as its host's or pod's name.",
+          "description": "Lowercase DNS label for this Group member.",
           "type": "string"
         },
         "peer_address": {
           "arrived_in": "0.1",
-          "description": "The `host:port` its own peer listener takes, which the other Group\nmembers dial; port 0 takes a free one, which the answer names.",
+          "description": "Peer listener host:port (port 0 chooses a free port).",
           "type": "string"
         },
         "token": {
           "arrived_in": "0.1",
-          "description": "The join token `group token` minted on the Lead Daemon; omitted on\nKubernetes when joining with a projected `ServiceAccount` token\n(`kubernetes_token_file` or `group.kubernetes.join_token_path`).",
+          "description": "Join token from group token; omit on Kubernetes.",
           "type": [
             "string",
             "null"
@@ -17107,24 +17107,24 @@
         "confirm": {
           "arrived_in": "0.1",
           "default": false,
-          "description": "Hand confirmation when no strict majority of the previous membership\ncan be reached (ADR 0055); warns that the former Lead Daemon must not\nrestart with its lead configuration.",
+          "description": "Confirm lead epoch by hand when no majority is reachable.",
           "type": "boolean"
         },
         "former_lead_force_deleted": {
           "arrived_in": "0.1",
           "default": false,
-          "description": "On Kubernetes, whether the former Lead Daemon's pod was force-deleted\nbecause its node was unreachable; when set, the promoted pod waits one\nlease period (`group.kubernetes.lease_period`) before taking the new\nlead epoch (ADR 0055).",
+          "description": "Former Kubernetes Lead Daemon pod was force-deleted; wait one lease period.",
           "type": "boolean"
         },
         "former_lead_stopped": {
           "arrived_in": "0.1",
           "default": false,
-          "description": "Operator confirmation that the former Lead Daemon has been stopped (or\ndemoted via `group demote`). Promotion refuses when false or when the\nformer Lead Daemon still answers as Lead Daemon.",
+          "description": "Confirm the former Lead Daemon is stopped or demoted.",
           "type": "boolean"
         },
         "from_backup": {
           "arrived_in": "0.1",
-          "description": "Path or object-storage URL (`s3://`, `gs://`, `az://`) of the Group\nbackup to promote from.",
+          "description": "Path or object-storage URL of the Group backup.",
           "type": "string"
         }
       },
@@ -18139,11 +18139,9 @@
           "description": "Whether the `until` condition or a person's answer ended the pause."
         },
         "waited": {
+          "$ref": "#/$defs/Milliseconds",
           "arrived_in": "0.1",
-          "description": "How long the pause waited, in milliseconds.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
+          "description": "How long the pause waited, in milliseconds on the wire (`Duration` in\nRust, `timedelta` in Python, `number` in TypeScript; ADRs 0080 and 0092)."
         }
       },
       "required": [
@@ -22106,6 +22104,15 @@
           "catalog_only": true,
           "description": "Optional Playwright semantic constructor (`getBy*`, ADR 0085) used as\nthe root of this locator instead of `selector`."
         },
+        "frames": {
+          "arrived_in": "0.1",
+          "catalog_only": true,
+          "description": "Ordered frame hops crossed before matching this locator (ADR 0085).\nEmpty for a main-frame locator.",
+          "items": {
+            "$ref": "#/$defs/LocatorFrame"
+          },
+          "type": "array"
+        },
         "page_id": {
           "$ref": "#/$defs/PageId",
           "arrived_in": "0.1",
@@ -22517,6 +22524,45 @@
         "function"
       ],
       "type": "object"
+    },
+    "LocatorFrame": {
+      "description": "One frame boundary crossed before resolving a locator (ADR 0085):\n`frameLocator(selector)`, `locator.contentFrame()`, or the selector-less\n`frameLocator()` / `frame_locator(None)` that searches every descendant\nframe (same-origin and out-of-process alike).",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Enters the content frame of the `<iframe>` / `<frame>` matched by\n`locator` in the enclosing frame.",
+          "properties": {
+            "kind": {
+              "const": "owner",
+              "type": "string"
+            },
+            "locator": {
+              "$ref": "#/$defs/LocatorQuery",
+              "arrived_in": "0.1",
+              "description": "Locator query matching the frame owner element (`<iframe>` or\n`<frame>`) in the enclosing frame."
+            }
+          },
+          "required": [
+            "kind",
+            "locator"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Selector-less `frameLocator()` / `frame_locator(None)`: searches every\ndescendant frame (same-origin and out-of-process) of the enclosing\nframe (ADR 0085).",
+          "properties": {
+            "kind": {
+              "const": "any",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "LocatorQuery": {
       "additionalProperties": false,
@@ -29223,25 +29269,27 @@
       "description": "The condition that ends a Human pause by itself (ADR 0092): a locator\nbecoming visible on the page, or the page's URL matching a `UrlMatcher`.",
       "oneOf": [
         {
-          "description": "A locator on the page becomes visible.",
+          "additionalProperties": false,
+          "description": "A locator on the page becomes visible (supports plain CSS/XPath,\nsemantic `getBy*`, and composed locator chains; ADRs 0085 and 0092).",
           "properties": {
             "kind": {
               "const": "visible",
               "type": "string"
             },
-            "selector": {
+            "locator": {
+              "$ref": "#/$defs/LocatorQuery",
               "arrived_in": "0.1",
-              "description": "The locator's selector.",
-              "type": "string"
+              "description": "The page-independent locator query evaluated on the paused page."
             }
           },
           "required": [
             "kind",
-            "selector"
+            "locator"
           ],
           "type": "object"
         },
         {
+          "additionalProperties": false,
           "description": "The page's URL matches `url`.",
           "properties": {
             "kind": {

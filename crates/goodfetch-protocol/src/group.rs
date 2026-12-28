@@ -607,7 +607,7 @@ pub const GROUP_TOKEN: Operation = Operation {
 /// `group.join`.
 pub const GROUP_JOIN: Operation = Operation {
     name: "group.join",
-    description: "Joins this Daemon to the Daemon group whose Lead Daemon listens at `lead`: makes the Daemon's key from the OS generator, opens a peer link that checks the Lead Daemon's certificate authority against `authority_key`, sends the join token, the name and the public key, and keeps the certificate the Lead Daemon signs, then listens for peer links at `peer_address`. The token works once, so a refusal of anything but the token leaves it valid. A Daemon in a group already fails with `group_exists`; a token the Lead Daemon does not hold with `join_token_refused`; a name taken with `group_member_exists`; another authority with `authority_key_mismatch`; a Lead Daemon out of reach with `group_lead_unreachable`.",
+    description: "Join this Daemon to the Daemon group at lead using a join token or Kubernetes ServiceAccount token, pinning authority_key.",
     class: OperationClass::Effect,
     kind: OperationKind::RoundTrip,
     reach: Reach::AllSurfaces,
@@ -792,30 +792,24 @@ pub struct GroupFormed {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GroupJoinParams {
-    /// The `host:port` of the Lead Daemon's peer listener.
+    /// Lead Daemon peer host:port.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub lead: String,
-    /// The join token `group token` minted on the Lead Daemon; omitted on
-    /// Kubernetes when joining with a projected `ServiceAccount` token
-    /// (`kubernetes_token_file` or `group.kubernetes.join_token_path`).
+    /// Join token from group token; omit on Kubernetes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub token: Option<DaemonToken>,
-    /// Path to a projected Kubernetes `ServiceAccount` token file with audience
-    /// `goodfetch-group` (ADR 0055); used when `token` is omitted.
+    /// Projected Kubernetes ServiceAccount token file path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub kubernetes_token_file: Option<String>,
-    /// The SHA-256 of the group's certificate authority's public key, as
-    /// `group token` answered it: `sha256/` and its standard base64.
+    /// Pinned group CA public key SHA-256 (sha256/...).
     #[schemars(extend("arrived_in" = "0.1"))]
     pub authority_key: String,
-    /// The Group member name this Daemon takes: one lowercase DNS label,
-    /// such as its host's or pod's name.
+    /// Lowercase DNS label for this Group member.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub name: String,
-    /// The `host:port` its own peer listener takes, which the other Group
-    /// members dial; port 0 takes a free one, which the answer names.
+    /// Peer listener host:port (port 0 chooses a free port).
     #[schemars(extend("arrived_in" = "0.1"))]
     pub peer_address: String,
 }

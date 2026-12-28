@@ -939,3 +939,180 @@ fn a_crawl_with_hooks_resumes_from_a_checkpoint_on_a_second_engine_through_start
         "no_run_id={no_run_id}\nresume_refused={resume_refused}\nstart_without_hooks={start_without_hooks}\nresumed={resumed}\nfinished={finished}"
     );
 }
+
+/// Proof for #5167: on `light_browser` backed by a `BrowserPages` adapter,
+/// `before_navigation` Hooks in code run after `before_request`, receive the
+/// opened `PageId` before navigation (matching `browser` under ADR 0104), and
+/// stop the attempt before navigation when the Hook fails.
+///
+/// Covers: `story:3-168`, `setting:fetch.light_browser`
+#[test]
+fn a_light_browser_before_navigation_code_hook_receives_the_opened_page_id() {
+    use std::sync::Arc;
+
+    use goodfetch_page::page_value::{BrowserPages, HandlerPages as _};
+
+    use super::scripted_browser::{ScriptedBrowserPages, ScriptedPageResponse};
+
+    let has_light_browser_build = goodfetch_engine::browser_cache::Platform::current()
+        .build_platform()
+        .is_some_and(|platform| {
+            goodfetch_fetch_tier::light_browser_pins()
+                .iter()
+                .any(|pin| pin.platform == Some(platform))
+        });
+    if !has_light_browser_build {
+        return;
+    }
+
+    let env = TestEnv::new();
+    let scripted = Arc::new(ScriptedBrowserPages::new(|url| {
+        ScriptedPageResponse::html(
+            url,
+            200,
+            "<!doctype html><html><body><h1>Light</h1></body></html>",
+        )
+    }));
+    let tiers = super::tiers();
+    tiers.opened(Arc::clone(&scripted) as Arc<dyn BrowserPages>);
+    let engine = super::engine_with(tiers.clone());
+
+    let (hooked, handled_page_id, report) = super::crawl_on(
+        &engine,
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let start = json!({
+                "run_id": "light-before-nav",
+                "seeds": seeds(1),
+                "labels": { "page": {} },
+                "settings": {
+                    "fetch": { "tier": "light_browser", "light_browser": true },
+                    "consent": { "handling": "off" },
+                },
+                "hooks": [
+                    { "name": "req", "stage": "before_request" },
+                    { "name": "steer", "stage": "before_navigation" },
+                    { "name": "landed", "stage": "after_navigation" },
+                    { "name": "ready", "stage": "page_ready" },
+                ],
+            });
+            let mut handler = |_: &Value| Reply::Records(vec![json!({ "ok": true })]);
+            let started = client.call("crawl.start", start, &mut handler).await;
+            assert!(started.get("result").is_some(), "{started}");
+            let report = client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "light-before-nav" }),
+                    &mut handler,
+                )
+                .await;
+            let handled_page_id = client
+                .handled
+                .first()
+                .and_then(|params| params["page_id"].as_str())
+                .map(str::to_owned);
+            (client.hooked.clone(), handled_page_id, report)
+        },
+    )
+    .0;
+
+    assert_eq!(report["result"]["lifecycle"], "finished", "{report}");
+    let opened = scripted.opened_ids.lock().unwrap().clone();
+    assert_eq!(opened.len(), 1, "expected 1 opened light_browser page");
+    let opened_id = opened[0].0.clone();
+    assert_eq!(handled_page_id.as_deref(), Some(opened_id.as_str()));
+
+    let before_nav = hooked
+        .iter()
+        .find(|params| params["stage"] == "before_navigation")
+        .expect("before_navigation Hook must run");
+    assert_eq!(before_nav["hook"], "steer");
+    assert_eq!(before_nav["tier"], "light_browser");
+    assert_eq!(
+        before_nav["page"]["page_id"],
+        json!(opened_id),
+        "before_navigation Hook on light_browser must receive the opened PageId: {before_nav}"
+    );
+    assert!(
+        before_nav["page"]["session_id"].is_string(),
+        "before_navigation Hook must include session_id: {before_nav}"
+    );
+
+    let stages: Vec<&str> = hooked
+        .iter()
+        .filter_map(|params| params["stage"].as_str())
+        .collect();
+    assert_eq!(
+        stages,
+        vec![
+            "before_request",
+            "before_navigation",
+            "after_navigation",
+            "page_ready"
+        ]
+    );
+    assert!(
+        tiers.table_counts().is_empty(),
+        "scripted light_browser run must leave zero table entries: {:?}",
+        tiers.table_counts()
+    );
+
+    // When a before_navigation code Hook fails, navigation does not proceed.
+    let env_fail = TestEnv::new();
+    let scripted_fail = Arc::new(ScriptedBrowserPages::new(|url| {
+        ScriptedPageResponse::html(url, 200, "<html></html>")
+    }));
+    let tiers_fail = super::tiers();
+    tiers_fail.opened(Arc::clone(&scripted_fail) as Arc<dyn BrowserPages>);
+    let engine_fail = super::engine_with(tiers_fail.clone());
+
+    let fail_report = super::crawl_on(
+        &engine_fail,
+        || dependencies(&env_fail, RunStateOptions::default()),
+        async |client| {
+            let start = json!({
+                "run_id": "light-before-nav-fail",
+                "seeds": seeds(1),
+                "labels": { "page": {} },
+                "settings": {
+                    "fetch": { "tier": "light_browser", "light_browser": true },
+                    "consent": { "handling": "off" },
+                },
+                "hooks": [
+                    { "name": "steer", "stage": "before_navigation" },
+                ],
+            });
+            let mut handler = |params: &Value| {
+                if is_hook(params) {
+                    Reply::FailsWith(
+                        "hook_failed",
+                        false,
+                        json!({ "exception_type": "Error", "exception_message": "stop before nav" }),
+                    )
+                } else {
+                    Reply::Records(Vec::new())
+                }
+            };
+            let started = client.call("crawl.start", start, &mut handler).await;
+            assert!(started.get("result").is_some(), "{started}");
+            client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "light-before-nav-fail" }),
+                    &mut handler,
+                )
+                .await
+        },
+    )
+    .0;
+
+    assert_eq!(
+        fail_report["result"]["requests"]["failed"], 1,
+        "{fail_report}"
+    );
+    assert!(
+        scripted_fail.navigated_urls.lock().unwrap().is_empty(),
+        "failing before_navigation Hook must stop before navigation"
+    );
+    assert!(tiers_fail.table_counts().is_empty());
+}

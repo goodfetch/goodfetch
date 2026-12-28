@@ -3209,6 +3209,7 @@ dependencies = [
  "goodfetch-fetch-tier",
  "goodfetch-frontier",
  "goodfetch-memory-site",
+ "goodfetch-page",
  "goodfetch-protocol",
  "goodfetch-saved-file",
  "goodfetch-session-pool",

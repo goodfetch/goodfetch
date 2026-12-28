@@ -860,6 +860,23 @@ impl FetchTiers {
         self.served.has_transport_override()
     }
 
+    /// Whether a [`BrowserPages`] adapter has been registered on these fetch
+    /// tiers (real `goodfetch-page` in production or a scripted in-memory
+    /// adapter in tests and benchmarks).
+    #[must_use]
+    pub fn has_browser(&self) -> bool {
+        self.served.browser().is_some()
+    }
+
+    /// Whether `light_browser` opens through the browser-backed
+    /// [`Self::open_light`] path (live Lightpanda or a registered in-memory
+    /// [`BrowserPages`] adapter) rather than the transport-only in-memory
+    /// document fixture path.
+    #[must_use]
+    pub fn light_uses_browser(&self) -> bool {
+        !self.serves_in_memory() || self.has_browser()
+    }
+
     /// Loads `request`'s URL on the `light_browser` tier from the in-memory
     /// [`Transport`] fixture (for B1's `light_browser` counts cell, issue
     /// 936/1653), serving the page through [`Self::open_served`]'s one-analysis
@@ -885,16 +902,22 @@ impl FetchTiers {
             .await
     }
 
-    /// Opens a live Lightpanda CDP page (`lightpanda serve`, one process per
-    /// Session) for `request` through `goodfetch-cdp` and `goodfetch-page`'s
-    /// driver and interception (issue 1653).
+    /// Opens a `light_browser` CDP page for `request` through `goodfetch-cdp`
+    /// and `goodfetch-page`'s driver and interception (`lightpanda serve`, one
+    /// process per Session in production; directly over the registered
+    /// in-memory [`BrowserPages`] adapter when [`Self::serves_in_memory`] and
+    /// [`Self::has_browser`] are both true; issue 1653, #5167). When
+    /// `before_navigate` is `Some`, invokes it with the opened [`PageId`] after
+    /// settings-named `before_navigation` Hooks and before navigation (ADR
+    /// 0104).
     ///
     /// # Errors
     ///
     /// The Browser cache's Error codes, `navigation_failed`,
     /// `certificate_invalid`, `certificate_changed`, a client-certificate
-    /// error when the bridge refuses upstream TLS (issue 1657), or
-    /// `goodfetch-page`'s navigation errors.
+    /// error when the bridge refuses upstream TLS (issue 1657),
+    /// `goodfetch-page`'s navigation errors, or the error returned by
+    /// `before_navigate`.
     ///
     /// # Cancel safety
     ///
@@ -913,6 +936,7 @@ impl FetchTiers {
         choice: &TierChoice,
         hand_over: &Arc<HandOver>,
         (home, pinned_by): (&Home, &PinnedBy),
+        before_navigate: Option<BeforeNavigate<'_>>,
         context: &CallContext,
     ) -> Result<(PageId, Navigated), CallError> {
         let unsent = crate::light_browser::unsent(request).or_else(|| {
@@ -927,28 +951,50 @@ impl FetchTiers {
             };
             return Err(error);
         }
-        let session = self
-            .served
-            .open_light_session(
-                &run.identity,
-                &pooled.id,
-                home,
-                pinned_by,
-                tier.bridge_upstream(),
+        let (light_pooled, live) = if self.serves_in_memory() && self.has_browser() {
+            (
+                PooledSession {
+                    id: light_session_id(&pooled.id),
+                    source: Some(None),
+                    source_origin: None,
+                    address_ordinal: pooled.address_ordinal,
+                    proxy_kind: pooled.proxy_kind,
+                    place: pooled.place.clone(),
+                    local_cdp: None,
+                },
+                None,
             )
-            .await?;
-        let permit = session.acquire_page().await;
-        // Clear any TLS failure left over from a prior failed navigation on
-        // this Session before starting a new navigation.
-        let _ = session.tls_failure();
-        let light_pooled = PooledSession {
-            id: light_session_id(&pooled.id),
-            source: Some(None),
-            source_origin: None,
-            address_ordinal: pooled.address_ordinal,
-            proxy_kind: pooled.proxy_kind,
-            place: pooled.place.clone(),
-            local_cdp: Some(session.ws_url().to_owned()),
+        } else {
+            let session = self
+                .served
+                .open_light_session(
+                    &run.identity,
+                    &pooled.id,
+                    home,
+                    pinned_by,
+                    tier.bridge_upstream(),
+                )
+                .await?;
+            let permit = session.acquire_page().await;
+            // Clear any TLS failure left over from a prior failed navigation on
+            // this Session before starting a new navigation.
+            let _ = session.tls_failure();
+            let ws_url = session.ws_url().to_owned();
+            (
+                PooledSession {
+                    id: light_session_id(&pooled.id),
+                    source: Some(None),
+                    source_origin: None,
+                    address_ordinal: pooled.address_ordinal,
+                    proxy_kind: pooled.proxy_kind,
+                    place: pooled.place.clone(),
+                    local_cdp: Some(ws_url),
+                },
+                Some(served::LiveLightSession {
+                    session,
+                    _permit: permit,
+                }),
+            )
         };
         let opened = self
             .browser_opening(
@@ -958,7 +1004,7 @@ impl FetchTiers {
                 context,
                 false,
                 false,
-                None,
+                before_navigate,
             )
             .await;
         match opened {
@@ -968,13 +1014,14 @@ impl FetchTiers {
                     choice,
                     tier.without_backend(),
                     hand_over,
-                    session,
-                    permit,
+                    live,
                 );
                 Ok((page_id, navigated))
             }
             Err(error) => {
-                if let Some(tls_failure) = session.tls_failure() {
+                if let Some(live) = live
+                    && let Some(tls_failure) = live.session.tls_failure()
+                {
                     return Err(tls_failure.error(&request.url));
                 }
                 Err(error)

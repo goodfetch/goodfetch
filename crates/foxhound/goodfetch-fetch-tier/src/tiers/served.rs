@@ -91,7 +91,15 @@ pub(in crate::tiers) struct Served {
     transport: Option<Arc<dyn Transport>>,
 }
 
-/// A live `light_browser` page tracked by [`Served`].
+/// An out-of-process Lightpanda session and its open-page slot permit, held
+/// while a live `light_browser` page is open.
+pub(super) struct LiveLightSession {
+    pub(super) session: Arc<LightSession>,
+    /// Held until `close_light` finishes closing the target in Lightpanda.
+    pub(super) _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+/// A live or scripted `light_browser` page tracked by [`Served`].
 pub(super) struct LightPage {
     choice: TierChoice,
     escalated: Option<&'static str>,
@@ -99,9 +107,7 @@ pub(super) struct LightPage {
     hand_over: Arc<HandOver>,
     bodies: BTreeMap<String, BodyHandle>,
     requests: u64,
-    session: Arc<LightSession>,
-    /// Held until `close_light` finishes closing the target in Lightpanda.
-    _permit: tokio::sync::OwnedSemaphorePermit,
+    live: Option<LiveLightSession>,
 }
 
 /// Whether `crawl.browser.page_reuse` is enabled for `run` (ADR 0143).
@@ -659,8 +665,7 @@ impl Served {
         choice: &TierChoice,
         http: HttpTier,
         hand_over: &Arc<HandOver>,
-        session: Arc<LightSession>,
-        permit: tokio::sync::OwnedSemaphorePermit,
+        live: Option<LiveLightSession>,
     ) {
         lock(&self.light_pages).insert(
             page_id.clone(),
@@ -671,8 +676,7 @@ impl Served {
                 hand_over: Arc::clone(hand_over),
                 bodies: BTreeMap::new(),
                 requests: 0,
-                session,
-                _permit: permit,
+                live,
             },
         );
         let lookup = BorrowedAttemptKey::from_hand_over(hand_over);
@@ -699,7 +703,12 @@ impl Served {
         let host = parsed.host_str()?;
         let pages = lock(&self.light_pages);
         let page = pages.get(page_id)?;
-        page.session.exception(host).as_ref().map(mark)
+        page.live
+            .as_ref()?
+            .session
+            .exception(host)
+            .as_ref()
+            .map(mark)
     }
 
     pub(super) fn take_light_page(&self, page_id: &PageId) -> Option<LightPage> {

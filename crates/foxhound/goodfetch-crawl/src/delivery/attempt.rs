@@ -2623,7 +2623,7 @@ impl On<'_> {
             plan,
             no_wall_test,
         } = fetch;
-        if choice.tier == FetchTier::LightBrowser && !tiering.tiers.serves_in_memory() {
+        if choice.tier == FetchTier::LightBrowser && tiering.tiers.light_uses_browser() {
             return self
                 .on_light(tiering, http, choice, no_wall_test, how)
                 .await;
@@ -2768,7 +2768,10 @@ impl On<'_> {
         let tiers = &tiering.tiers;
         let http = &self.client(tiers, http);
         let before_ctx = hook_call::StageContext::before_tier(&choice.tier);
-        if let Some(ended) = self.ended_in(before_fetch(true), before_ctx).await {
+        if let Some(ended) = self
+            .ended_in(&[CrawlHookStage::BeforeRequest], before_ctx)
+            .await
+        {
             return Err(ended);
         }
         let (request, parsed_url, hand_over) = self.effective_request(self.hand_over).await;
@@ -3428,6 +3431,36 @@ impl On<'_> {
         opened
     }
 
+    async fn run_before_navigation_code_hook(
+        &self,
+        tier: &FetchTier,
+        page_id: PageId,
+        ended_slot: &Mutex<Option<Answer>>,
+    ) -> Result<(), CallError> {
+        let before = self.before_request.lock().await.clone();
+        let ctx = hook_call::StageContext {
+            tier: Some(tier),
+            page: Some(hook_call::CallingPage::new(&page_id, &self.session.id)),
+            settings_hooks_already_ran: true,
+            ..hook_call::StageContext::default()
+        };
+        if let Some(answer) = hook_call::ended_in_stage(
+            self.hook_target(),
+            before,
+            &CrawlHookStage::BeforeNavigation,
+            ctx,
+        )
+        .await
+        {
+            *ended_slot.lock().await = Some(answer);
+            return Err(CallError::protocol(
+                goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                "before_navigation Hook ended the attempt",
+            ));
+        }
+        Ok(())
+    }
+
     /// Opens this attempt's `light_browser` page under its lease, running
     /// pre-flight address and site-preference checks and mapping browser gate
     /// stops and egress refusals just as [`Self::open_browser_page`] does.
@@ -3472,6 +3505,20 @@ impl On<'_> {
             product_version: identity.product_version.clone(),
         };
         let _ = hand_over.browser_stop.take();
+        let has_before_nav = self.hooks.has_code_hook(
+            &CrawlHookStage::BeforeNavigation,
+            self.leased.crawl_request.label.as_str(),
+        );
+        let hook_ended: Mutex<Option<Answer>> = Mutex::new(None);
+        let before_nav_cb = |page_id: PageId| {
+            let ended_slot = &hook_ended;
+            Box::pin(async move {
+                self.run_before_navigation_code_hook(&FetchTier::LightBrowser, page_id, ended_slot)
+                    .await
+            }) as goodfetch_fetch_tier::Opening<'_, Result<(), CallError>>
+        };
+        let before_nav_arg: Option<goodfetch_fetch_tier::BeforeNavigate<'_>> =
+            has_before_nav.then_some(&before_nav_cb as goodfetch_fetch_tier::BeforeNavigate<'_>);
         tokio::select! {
             biased;
             opened = self.run.open_light(
@@ -3482,10 +3529,18 @@ impl On<'_> {
                 choice,
                 hand_over,
                 (self.context.engine().home(), &pinned_by),
+                before_nav_arg,
                 self.context,
-            ) => opened.map_err(|error| {
-                self.map_browser_open_error(hand_over, &error, FetchTier::LightBrowser)
-            }),
+            ) => match opened {
+                Ok(opened) => Ok(opened),
+                Err(error) => {
+                    if let Some(answer) = hook_ended.lock().await.take() {
+                        Err(answer.into())
+                    } else {
+                        Err(self.map_browser_open_error(hand_over, &error, FetchTier::LightBrowser))
+                    }
+                }
+            },
             _ = self.lease.ended() => Err(Answer::LeaseEnded.into()),
         }
     }
@@ -3578,28 +3633,8 @@ impl On<'_> {
         let before_nav_cb = |page_id: PageId| {
             let ended_slot = &hook_ended;
             Box::pin(async move {
-                let before = self.before_request.lock().await.clone();
-                let ctx = hook_call::StageContext {
-                    tier: Some(&FetchTier::Browser),
-                    page: Some(hook_call::CallingPage::new(&page_id, &self.session.id)),
-                    settings_hooks_already_ran: true,
-                    ..hook_call::StageContext::default()
-                };
-                if let Some(answer) = hook_call::ended_in_stage(
-                    self.hook_target(),
-                    before,
-                    &CrawlHookStage::BeforeNavigation,
-                    ctx,
-                )
-                .await
-                {
-                    *ended_slot.lock().await = Some(answer);
-                    return Err(CallError::protocol(
-                        goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
-                        "before_navigation Hook ended the attempt",
-                    ));
-                }
-                Ok(())
+                self.run_before_navigation_code_hook(&FetchTier::Browser, page_id, ended_slot)
+                    .await
             }) as goodfetch_fetch_tier::Opening<'_, Result<(), CallError>>
         };
         let before_nav_arg: Option<goodfetch_fetch_tier::BeforeNavigate<'_>> =

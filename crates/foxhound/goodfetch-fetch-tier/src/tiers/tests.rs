@@ -5356,3 +5356,505 @@ fn selected_pdf_formats_offloads_cpu_work_without_reparse_or_plain_handler_hando
         live.finish().await;
     });
 }
+
+struct ScriptedLightPages {
+    html: String,
+    next_id: crate::sync::AtomicU64,
+    plain_opens: crate::sync::AtomicU64,
+    before_nav_opens: crate::sync::AtomicU64,
+    closed: crate::sync::Mutex<Vec<goodfetch_protocol::page::PageId>>,
+}
+
+impl ScriptedLightPages {
+    fn new(html: impl Into<String>) -> Self {
+        Self {
+            html: html.into(),
+            next_id: crate::sync::AtomicU64::new(1),
+            plain_opens: crate::sync::AtomicU64::new(0),
+            before_nav_opens: crate::sync::AtomicU64::new(0),
+            closed: crate::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn navigated(url: &str) -> goodfetch_protocol::page::Navigated {
+        let mut headers = std::collections::BTreeMap::new();
+        headers.insert(
+            "content-type".to_owned(),
+            "text/html; charset=utf-8".to_owned(),
+        );
+        goodfetch_protocol::page::Navigated {
+            response: Some(goodfetch_protocol::page::PageResponse {
+                url: url.to_owned(),
+                status: 200,
+                status_text: "OK".to_owned(),
+                headers,
+                encoding: Some("UTF-8".to_owned()),
+                request_id: "light-doc-1".to_owned(),
+                from_service_worker: false,
+                redirect_chain: Vec::new(),
+            }),
+        }
+    }
+
+    fn next_page_id(&self) -> goodfetch_protocol::page::PageId {
+        let n = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        goodfetch_protocol::page::PageId(format!("scripted-light-{n}"))
+    }
+}
+
+impl goodfetch_page::page_value::BrowserPages for ScriptedLightPages {
+    fn open<'a>(
+        &'a self,
+        _run_id: &'a goodfetch_protocol::run::RunId,
+        _pooled: &'a goodfetch_page::page_value::PooledSession,
+        own: goodfetch_page::page_value::OwnFetch<'a>,
+        _context: &'a goodfetch_engine::CallContext,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Result<
+            (
+                goodfetch_protocol::page::PageId,
+                goodfetch_protocol::page::Navigated,
+            ),
+            goodfetch_engine::CallError,
+        >,
+    > {
+        self.plain_opens
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let page_id = self.next_page_id();
+        let navigated = Self::navigated(own.url);
+        Box::pin(std::future::ready(Ok((page_id, navigated))))
+    }
+
+    fn open_with_before_navigation<'a, 'b: 'a>(
+        &'a self,
+        _run_id: &'a goodfetch_protocol::run::RunId,
+        _pooled: &'a goodfetch_page::page_value::PooledSession,
+        own: goodfetch_page::page_value::OwnFetch<'a>,
+        before_navigate: Option<goodfetch_page::page_value::BeforeNavigate<'b>>,
+        _context: &'a goodfetch_engine::CallContext,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Result<
+            (
+                goodfetch_protocol::page::PageId,
+                goodfetch_protocol::page::Navigated,
+            ),
+            goodfetch_engine::CallError,
+        >,
+    > {
+        self.before_nav_opens
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let page_id = self.next_page_id();
+        let navigated = Self::navigated(own.url);
+        Box::pin(async move {
+            if let Some(before_navigate) = before_navigate {
+                before_navigate(page_id.clone()).await?;
+            }
+            Ok((page_id, navigated))
+        })
+    }
+
+    fn close<'a>(
+        &'a self,
+        page_id: &'a goodfetch_protocol::page::PageId,
+    ) -> goodfetch_page::page_value::Opening<'a, ()> {
+        self.closed.lock().push(page_id.clone());
+        Box::pin(std::future::ready(()))
+    }
+
+    fn retire<'a>(
+        &'a self,
+        _run_id: &'a goodfetch_protocol::run::RunId,
+        _pooled: &'a goodfetch_protocol::page::SessionId,
+        _context: &'a goodfetch_engine::CallContext,
+    ) -> goodfetch_page::page_value::Opening<'a, Result<(), goodfetch_engine::CallError>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn fetch<'a>(
+        &'a self,
+        _run_id: &'a goodfetch_protocol::run::RunId,
+        _pooled: &'a goodfetch_page::page_value::PooledSession,
+        _value: goodfetch_page::page_value::PageValue,
+        request: &'a goodfetch_page::page_value::EngineFetch,
+        _context: &'a goodfetch_engine::CallContext,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Result<goodfetch_page::page_value::EngineFetched, goodfetch_engine::CallError>,
+    > {
+        let url = request.url.clone();
+        Box::pin(std::future::ready(Ok(
+            goodfetch_page::page_value::EngineFetched {
+                url,
+                status: 200,
+                headers: Vec::new(),
+                body: goodfetch_page::page_value::FetchedBody::Whole(Vec::new()),
+                forwarded: false,
+                observation: goodfetch_page::page_value::FetchObservation::Live,
+            },
+        )))
+    }
+
+    fn document_request<'a>(
+        &'a self,
+        _run: &'a goodfetch_engine::run_identity::RunIdentity,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Result<
+            Option<goodfetch_page::document_request::DocumentRequest>,
+            goodfetch_page::document_request::Unread,
+        >,
+    > {
+        Box::pin(std::future::ready(Ok(None)))
+    }
+
+    fn certificate_exception<'a>(
+        &'a self,
+        _page_id: &'a goodfetch_protocol::page::PageId,
+        _host: &'a str,
+    ) -> goodfetch_page::page_value::Opening<'a, Option<goodfetch_engine::tls::ExceptionUsed>> {
+        Box::pin(std::future::ready(None))
+    }
+
+    fn read<'a>(
+        &'a self,
+        _page_id: &'a goodfetch_protocol::page::PageId,
+        _function: &'static str,
+        _argument: serde_json::Value,
+        _cosmetic: goodfetch_page::page_value::CosmeticSelectors,
+        operation: &'static str,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Result<Option<serde_json::Value>, goodfetch_engine::CallError>,
+    > {
+        let answer = if operation == "revisit.signature" {
+            Some(serde_json::json!({
+                "html": self.html,
+                "base": "https://shop.test/light",
+            }))
+        } else {
+            None
+        };
+        Box::pin(std::future::ready(Ok(answer)))
+    }
+
+    fn formats<'a>(
+        &'a self,
+        _page_id: &'a goodfetch_protocol::page::PageId,
+        _request: goodfetch_protocol::page::FormatsRequest,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Result<goodfetch_protocol::page::PageFormats, goodfetch_engine::CallError>,
+    > {
+        unreachable!("not called by open_light test")
+    }
+
+    fn served_formats<'a>(
+        &'a self,
+        _run: &'a goodfetch_page::BrowserRun,
+        _request: goodfetch_protocol::page::FormatsRequest,
+        _label: Option<crate::BuiltIn>,
+    ) -> goodfetch_page::page_value::Opening<
+        'a,
+        Option<Arc<dyn goodfetch_page::page_value::ServedFormatsAhead>>,
+    > {
+        Box::pin(std::future::ready(None))
+    }
+
+    fn prepare_served_formats(&self, _run: &goodfetch_page::BrowserRun) {}
+
+    fn classify(
+        &self,
+        _response: &goodfetch_protocol::page::PageResponse,
+        _markup: &str,
+    ) -> Option<goodfetch_page::blocks::Block> {
+        None
+    }
+}
+
+struct UnusedTransport;
+
+impl crate::driver::Transport for UnusedTransport {
+    fn send<'a>(
+        &'a self,
+        _hop: &'a crate::driver::Hop,
+        _reuse: crate::driver::Reuse,
+    ) -> crate::driver::Sending<'a, crate::driver::Sent> {
+        unreachable!("scripted BrowserPages open_light must not use HTTP transport")
+    }
+}
+
+/// Proof for #5167: when `FetchTiers::serves_in_memory` and a `BrowserPages`
+/// adapter is registered, `FetchTiers::open_light` opens directly on that
+/// `BrowserPages` without launching `lightpanda serve`, forwards
+/// `BeforeNavigate` with the opened `PageId`, registers `LightPage` for
+/// `browser_signature` / `light_escalated` / `light_exception`, cleans up on
+/// `close_light`, `release_light`, and `AttemptPages` drop, and rejects
+/// unsendable requests before opening.
+#[test]
+fn open_light_over_scripted_browser_pages_forwards_before_navigate_serves_signature_and_cleans_up()
+{
+    use std::sync::atomic::Ordering;
+
+    use goodfetch_page::page_value::{HandlerPages as _, PooledSession};
+    use goodfetch_protocol::browser_cache::PinnedBy;
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::ProductVersion;
+    use goodfetch_protocol::foxhound::fetch::FetchTier;
+    use goodfetch_protocol::foxhound::frontier::{CrawlRequest, HttpBody, HttpMethod};
+    use goodfetch_protocol::page::request::SecretHeader;
+    use goodfetch_protocol::page::{Locator, PageId};
+
+    goodfetch_test_support::runtime().block_on(async {
+        let live = LiveRun::start().await;
+        let resolved = live
+            .browser
+            .identity
+            .settings()
+            .expect("live run has settings")
+            .resolved();
+        let (http, _) = loopback_browser_run_tier(resolved);
+        let transport: Arc<dyn crate::driver::Transport> = Arc::new(UnusedTransport);
+        let tiers = super::FetchTiers::serving(transport);
+        assert!(tiers.serves_in_memory());
+        assert!(!tiers.has_browser());
+        assert!(!tiers.light_uses_browser());
+
+        let html = "<!doctype html><html><body><main><h1>Light</h1></main></body></html>";
+        let scripted = Arc::new(ScriptedLightPages::new(html));
+        tiers.opened(Arc::clone(&scripted) as Arc<dyn goodfetch_page::page_value::BrowserPages>);
+        assert!(tiers.has_browser());
+        assert!(tiers.light_uses_browser());
+
+        let (of_run, second_copies) = test_run_hand_over(&live);
+        let lease: Arc<dyn goodfetch_engine::lease::LeaseCheck> = Arc::new(ToggleLease {
+            released: crate::sync::Mutex::new(false),
+        });
+        let pooled = PooledSession {
+            id: session("pool-1"),
+            source: None,
+            source_origin: None,
+            address_ordinal: None,
+            proxy_kind: None,
+            place: goodfetch_page::page_value::HeldPlace::default(),
+            local_cdp: None,
+        };
+        let pinned_by = PinnedBy {
+            product: Product::Foxhound,
+            product_version: ProductVersion::parse("1.4.0").unwrap(),
+        };
+        let home = live.context.engine().home();
+        let auto_choice = crate::choice::TierChoice {
+            tier: FetchTier::LightBrowser,
+            forced: None,
+        };
+        let request = CrawlRequest {
+            id: "req-1".to_owned(),
+            url: "https://shop.test/light".to_owned(),
+            label: "page".to_owned(),
+            payload: None,
+            depth: 0,
+            method: HttpMethod::get(),
+            headers: std::collections::BTreeMap::new(),
+            body: None,
+        };
+
+        // 1. BeforeNavigate receives the opened PageId; browser_signature hashes
+        // rendered HTML; light_exception is None; light_escalated records an
+        // unserved call; close_light clears light_pages.
+        let hand_over = test_hand_over(&of_run, &second_copies, "req-1", 1, Arc::clone(&lease));
+        let attempt_pages = tiers.attempt_pages(Arc::clone(&hand_over));
+        let seen_before_nav = crate::sync::Mutex::new(Vec::<PageId>::new());
+        let before_nav_cb = |page_id: PageId| {
+            let slot = &seen_before_nav;
+            Box::pin(async move {
+                slot.lock().push(page_id);
+                Ok(())
+            })
+                as goodfetch_page::page_value::Opening<'_, Result<(), goodfetch_engine::CallError>>
+        };
+        let (page_id, navigated) = tiers
+            .open_light(
+                &http,
+                &live.browser,
+                &pooled,
+                &request,
+                &auto_choice,
+                &hand_over,
+                (home, &pinned_by),
+                Some(&before_nav_cb),
+                &live.context,
+            )
+            .await
+            .expect("scripted open_light with BeforeNavigate succeeds");
+        assert_eq!(
+            navigated.response.as_ref().map(|r| r.url.as_str()),
+            Some("https://shop.test/light")
+        );
+        assert_eq!(
+            seen_before_nav.lock().as_slice(),
+            std::slice::from_ref(&page_id)
+        );
+        assert_eq!(scripted.before_nav_opens.load(Ordering::SeqCst), 1);
+        assert_eq!(scripted.plain_opens.load(Ordering::SeqCst), 0);
+        assert_eq!(tiers.table_counts().light_pages, 1);
+        assert!(
+            tiers
+                .light_exception(&page_id, "https://shop.test/light")
+                .is_none()
+        );
+        assert!(tiers.light_escalated(&page_id).is_none());
+
+        let sig = tiers
+            .browser_signature(
+                &live.browser.identity,
+                &page_id,
+                "https://shop.test/light",
+                None,
+            )
+            .await
+            .expect("browser_signature succeeds")
+            .expect("scripted read returns signature");
+        let expected_sig = goodfetch_extractor::page_signature(
+            &goodfetch_extractor::Document {
+                html,
+                url: "https://shop.test/light",
+                base_url: "https://shop.test/light",
+                serialization: goodfetch_extractor::Serialization::Served,
+            },
+            super::provenance::chosen_extractor(&live.browser.identity, None).extractor(),
+            live.browser.identity.metrics().counted_work(),
+        );
+        assert_eq!(sig, expected_sig);
+
+        let locator = Locator::new(page_id.clone(), "a.more");
+        let _ = tiers
+            .discover_links_by_clicking(&locator, &live.context)
+            .await
+            .expect_err("clicking links on light_browser under auto escalates");
+        assert!(tiers.light_escalated(&page_id).is_some());
+
+        tiers.close_light(&page_id).await;
+        assert_eq!(tiers.table_counts().light_pages, 0);
+        assert_eq!(tiers.table_counts().own_browser_owners, 0);
+        assert!(scripted.closed.lock().contains(&page_id));
+        drop(attempt_pages);
+        assert!(tiers.table_counts().is_empty());
+
+        // 2. Without BeforeNavigate, open() is called (zero hook overhead), and
+        // release_light clears light_pages.
+        let hand_over_2 = test_hand_over(&of_run, &second_copies, "req-2", 1, Arc::clone(&lease));
+        let attempt_pages_2 = tiers.attempt_pages(Arc::clone(&hand_over_2));
+        let (page_id_2, _) = tiers
+            .open_light(
+                &http,
+                &live.browser,
+                &pooled,
+                &request,
+                &auto_choice,
+                &hand_over_2,
+                (home, &pinned_by),
+                None,
+                &live.context,
+            )
+            .await
+            .expect("scripted open_light without BeforeNavigate succeeds");
+        assert_eq!(scripted.plain_opens.load(Ordering::SeqCst), 1);
+        assert_eq!(tiers.table_counts().light_pages, 1);
+        tiers.release_light(&page_id_2);
+        assert_eq!(tiers.table_counts().light_pages, 0);
+        drop(attempt_pages_2);
+        assert!(tiers.table_counts().is_empty());
+
+        // 3. Dropping AttemptPages without close_light/release_light leaves zero
+        // table entries.
+        let hand_over_3 = test_hand_over(&of_run, &second_copies, "req-3", 1, Arc::clone(&lease));
+        let attempt_pages_3 = tiers.attempt_pages(Arc::clone(&hand_over_3));
+        let (_page_id_3, _) = tiers
+            .open_light(
+                &http,
+                &live.browser,
+                &pooled,
+                &request,
+                &auto_choice,
+                &hand_over_3,
+                (home, &pinned_by),
+                None,
+                &live.context,
+            )
+            .await
+            .expect("scripted open_light for drop test succeeds");
+        assert_eq!(tiers.table_counts().light_pages, 1);
+        drop(attempt_pages_3);
+        assert!(tiers.table_counts().is_empty());
+
+        // 4. Unsendable requests (non-GET, body, custom header, secret header)
+        // fail before opening a page.
+        let opens_before = scripted.plain_opens.load(Ordering::SeqCst)
+            + scripted.before_nav_opens.load(Ordering::SeqCst);
+        let forced_choice = crate::choice::TierChoice {
+            tier: FetchTier::LightBrowser,
+            forced: Some(crate::choice::Forced {
+                label: None,
+                strict_http: false,
+            }),
+        };
+        let mut post_req = request.clone();
+        post_req.method = HttpMethod::parse("POST").unwrap();
+        let mut body_req = request.clone();
+        body_req.body = Some(HttpBody::new(b"payload".to_vec()));
+        let mut header_req = request.clone();
+        header_req
+            .headers
+            .insert("x-custom".to_owned(), "1".to_owned());
+        let mut secret_ho =
+            (*test_hand_over(&of_run, &second_copies, "req-secret", 1, Arc::clone(&lease))).clone();
+        secret_ho.secret_headers.insert(
+            "authorization".to_owned(),
+            SecretHeader::Value {
+                placeholder: "token".to_owned(),
+                prefix: Some("Bearer ".to_owned()),
+            },
+        );
+        let secret_ho = Arc::new(secret_ho);
+
+        for (bad_req, bad_ho) in [
+            (&post_req, &hand_over),
+            (&body_req, &hand_over),
+            (&header_req, &hand_over),
+            (&request, &secret_ho),
+        ] {
+            let err = tiers
+                .open_light(
+                    &http,
+                    &live.browser,
+                    &pooled,
+                    bad_req,
+                    &forced_choice,
+                    bad_ho,
+                    (home, &pinned_by),
+                    None,
+                    &live.context,
+                )
+                .await
+                .expect_err("unsendable light_browser request must fail before opening");
+            assert_eq!(
+                err.code(),
+                goodfetch_protocol::foxhound::fetch::BROWSER_REQUIRED.name,
+                "{err}"
+            );
+        }
+        let opens_after = scripted.plain_opens.load(Ordering::SeqCst)
+            + scripted.before_nav_opens.load(Ordering::SeqCst);
+        assert_eq!(
+            opens_before, opens_after,
+            "unsendable requests must not open a page"
+        );
+        assert!(tiers.table_counts().is_empty());
+
+        live.finish().await;
+    });
+}

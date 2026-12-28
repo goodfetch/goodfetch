@@ -23,7 +23,10 @@ use super::{
     HandoffInstall, HandoffOrigin, execute_domain_handoffs, publish_assignment,
     reconcile_withdrawn_target_moves, remove_member,
 };
-use crate::coordinator::{Incoming, PEER_REGISTER, State, registration_payload};
+use crate::coordinator::balance::{
+    registration_payload, validate_incomplete_report_ingress, validate_recovery_ingress,
+};
+use crate::coordinator::{Incoming, PEER_REGISTER, State};
 use crate::handoff::{
     ActivateDomainRequest, ArchivePartitionRequest, DomainMove, DrainDomainsRequest,
     DrainDomainsResponse, EndedSourceError, ForwardStatusRequest, HandoffDomainRequest,
@@ -1051,6 +1054,7 @@ impl PeerExtensionHandler for ReportIncompleteForwardHandler {
                         format!("invalid `partition.report_incomplete_forward` payload: {error}"),
                     )
                 })?;
+            validate_incomplete_report_ingress(&req)?;
             state.hydrate().await?;
             state
                 .record_forwarding(&req.crawl_id, Some(req.record), req.settlement)
@@ -1078,6 +1082,7 @@ impl PeerExtensionHandler for ForwardRecoveredHandler {
                         format!("invalid forwarding recovery: {error}"),
                     )
                 })?;
+            validate_recovery_ingress(&req)?;
             state.hydrate().await?;
             state
                 .record_forwarding(&req.crawl_id, None, Some(req.settlement))

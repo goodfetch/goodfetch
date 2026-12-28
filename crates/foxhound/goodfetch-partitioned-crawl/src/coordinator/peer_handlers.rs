@@ -10,6 +10,7 @@ use goodfetch_protocol::home::RUN_FILE;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use serde_json::{Value, json};
 
+use super::balance::validate_registration_ingress;
 use super::{
     PREPARED_MARKER_CAPABILITY, PrepareMemberRequest, ReadRecordsRequest, ReadRecordsResponse,
     ReleaseMemberRequest, StartTicket, State, UnprepareMemberRequest, UnregisterCrawlRequest,
@@ -39,16 +40,7 @@ impl PeerExtensionHandler for RegisterHandler {
                         format!("invalid `partition.register` payload: {error}"),
                     )
                 })?;
-            if record
-                .forwarding_settlements
-                .iter()
-                .any(|worker| worker.deferred.is_some())
-            {
-                return Err(CallError::protocol(
-                    ProtocolFailure::InvalidParams,
-                    "a registration cannot supply a deferred forwarding outcome",
-                ));
-            }
+            validate_registration_ingress(&record)?;
             state.hydrate().await?;
             let local_member = state.peer().map(|peer| peer.member_name().to_owned());
             let (existed, _merged) = state

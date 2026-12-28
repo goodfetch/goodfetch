@@ -6,6 +6,7 @@
 //! The registry owns assignment changes. Peer handlers enter through the
 //! same State as the guards.
 
+mod balance;
 mod forwarder;
 mod handoff;
 mod handoff_table;
@@ -61,10 +62,10 @@ use goodfetch_protocol::home::{RUN_FILE, RUNS};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::proxy::{PROXY_PROVIDER, PROXY_SERVER};
 use goodfetch_protocol::run::{
-    AxisReason, Checkpoint, Completeness, EndingError, Lifecycle, LimitScope, RUN_ABORT, RUN_BUSY,
-    RUN_IN_USE, RUN_NOT_FOUND, RUN_PROGRESS_READ, RUN_REPORT, RUN_STOP, RUN_USAGE, RunAbortParams,
-    RunDetails, RunId, RunParams, RunProgress, RunProgressParams, RunReport, RunStarted,
-    RunStopParams, RunUsage, StartedAs,
+    AxisReason, Checkpoint, Completeness, Lifecycle, LimitScope, RUN_ABORT, RUN_BUSY, RUN_IN_USE,
+    RUN_NOT_FOUND, RUN_PROGRESS_READ, RUN_REPORT, RUN_STOP, RUN_USAGE, RunAbortParams, RunDetails,
+    RunId, RunParams, RunProgress, RunProgressParams, RunReport, RunStarted, RunStopParams,
+    RunUsage, StartedAs,
 };
 use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{SESSION_SOURCE, TIMEOUT_RUN};
@@ -72,10 +73,14 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use self::balance::{
+    DomainBudget, ForwardingEvidence, ForwardingUpdate, apply_incomplete_forwards_to_report,
+    registration_payload, report_domain_bytes_for_record, report_domain_bytes_from_resolved,
+    validate_forward_status_response,
+};
 use self::forwarder::{
-    DEFAULT_FORWARD_DELIVERY_DEADLINE, DomainBudget, ForwardDurabilityPolicy, ForwarderHandle,
-    ForwarderTarget, prepare_forwarder, report_domain_bytes_for_record,
-    report_domain_bytes_from_resolved,
+    DEFAULT_FORWARD_DELIVERY_DEADLINE, ForwardDurabilityPolicy, ForwarderHandle, ForwarderTarget,
+    prepare_forwarder,
 };
 use self::handoff::{
     ActivateDomainHandler, ArchivePartitionHandler, DrainDomainsHandler, ForwardStatusHandler,
@@ -88,8 +93,8 @@ use self::peer_handlers::{
     ReleaseMemberHandler, UnprepareMemberHandler, UnregisterHandler,
 };
 use self::registry::{
-    CrawlRegistry, ForwardingUpdate, MemberStart, OpeningPartition, OpeningState, StartPhase,
-    UnregisterOutcome, store_error,
+    CrawlRegistry, MemberStart, OpeningPartition, OpeningState, StartPhase, UnregisterOutcome,
+    store_error,
 };
 use crate::aggregation::{
     aggregate_lifecycle, aggregate_reports_with_availability, refresh_yield_comparison,
@@ -105,9 +110,8 @@ use crate::handoff::{
 };
 use crate::rendezvous::{PartitionMap, PartitionSlot};
 use crate::store::{
-    self, FailedStartGuard, ForwardingIncompleteRecord, ForwardingSettlement,
-    PartitionedCrawlRecord, RUN_STATE_TABLES, STORE, read_partition_limit_scopes,
-    write_partition_membership,
+    self, FailedStartGuard, PartitionedCrawlRecord, RUN_STATE_TABLES, STORE,
+    read_partition_limit_scopes, write_partition_membership,
 };
 use crate::sync::{AsyncMutex, AtomicU64, Mutex, Ordering, RwLock};
 use crate::validation::{
@@ -2118,35 +2122,6 @@ where
         .collect())
 }
 
-/// Remove a typed pair without dropping independent unclassified losses
-/// or the cumulative refusals of a closed router.
-fn discard_worker_balances(
-    failures: &mut Vec<ForwardingIncompleteRecord>,
-    settlements: &mut Vec<ForwardingSettlement>,
-    discard: impl Fn(&ForwardingSettlement) -> bool,
-) {
-    for worker in settlements.extract_if(.., |worker| discard(worker)) {
-        if !worker.recovered {
-            failures.retain(|entry| !worker.same_worker(entry));
-        }
-        if let Some(legacy) = worker.unclassified {
-            failures.push(*legacy);
-        }
-    }
-}
-
-/// A registration carries actual source reports. Only the Lead's local
-/// store owns a balance synthesized while waiting for confirmation.
-fn registration_payload(mut record: PartitionedCrawlRecord) -> (PartitionMap, Value) {
-    discard_worker_balances(
-        &mut record.incomplete_forwards,
-        &mut record.forwarding_settlements,
-        |worker| worker.deferred.is_some(),
-    );
-    let payload = serde_json::to_value(&record).expect("invariant: PartitionedCrawlRecord encodes");
-    (record.map, payload)
-}
-
 struct RegistrationStatus {
     /// Whether `crawl_id` already existed locally or on the Lead before this
     /// attempt registered (strictly kept for `allow_uncertain_older_abort`).
@@ -2752,9 +2727,7 @@ async fn query_slot_forward_status(
     peer: &Arc<dyn GroupPeer>,
     slot: &PartitionSlot,
 ) -> Option<ForwardStatusResponse> {
-    use store::ForwardingIncompleteReason::ForwarderClosed;
-
-    let mut status = if slot.member == peer.member_name() {
+    let status = if slot.member == peer.member_name() {
         state.forwarder_status(&slot.run_id)?
     } else {
         let payload = serde_json::to_value(ForwardStatusRequest {
@@ -2772,43 +2745,7 @@ async fn query_slot_forward_status(
             .ok()?;
         serde_json::from_value(raw).ok()?
     };
-    // A single refusal can occupy the original slot for earlier peers.
-    // The second slot is exclusively for a separate refusal total.
-    let worker_failure = status
-        .incomplete
-        .as_ref()
-        .filter(|entry| entry.reason != ForwarderClosed);
-    if status.refused.as_ref().is_some_and(|entry| {
-        entry.reason != ForwarderClosed || (status.incomplete.is_some() && worker_failure.is_none())
-    }) || status
-        .incomplete
-        .iter()
-        .chain(&status.refused)
-        .any(|entry| entry.source_run_id != slot.run_id || entry.source_partition != slot.partition)
-        || status.settlement.as_ref().is_some_and(|worker| {
-            worker.deferred.is_some()
-                || worker.source_run_id != slot.run_id
-                || worker.source_partition != slot.partition
-                || !worker.matches(worker_failure)
-        })
-    {
-        return None;
-    }
-    if let Some(recovery) = status.recovery.take() {
-        if status.pending != 0
-            || status.settlement.is_some()
-            || !recovery.same_worker(worker_failure?)
-            || recovery.deferred.is_some()
-            || recovery.lost_domains_truncated
-            || !recovery.matches(None)
-        {
-            return None;
-        }
-        // A recovery consumes no failure. Merge the remaining legacy loss
-        // and any cumulative refusal through the usual independent slots.
-        status.settlement = Some(recovery);
-    }
-    Some(status)
+    validate_forward_status_response(status, &slot.run_id, slot.partition).ok()
 }
 
 #[derive(PartialEq, Eq)]
@@ -2818,237 +2755,49 @@ enum ForwardingProgress {
     Unavailable,
 }
 
-fn take_worker_failure(
-    worker: &ForwardingSettlement,
-    failures: &mut Vec<ForwardingIncompleteRecord>,
-) -> Option<ForwardingIncompleteRecord> {
-    if worker.recovered {
-        return None;
-    }
-    let index = failures
-        .iter()
-        .position(|entry| worker.same_worker(entry))?;
-    Some(failures.remove(index))
-}
-
-/// Never put a later revision on an uncommitted peak. A recovery can
-/// still be committed between these results before the next write.
-struct WorkerObservation {
-    settlement: ForwardingSettlement,
-    failure: Option<ForwardingIncompleteRecord>,
-}
-
-impl WorkerObservation {
-    fn pending(&self) -> u64 {
-        self.failure
-            .as_ref()
-            .map_or(0, |entry| self.settlement.pending(entry))
-    }
-
-    fn covers(&self, older: &Self) -> bool {
-        // A failed inspection can count zero rows. Only a confirmed
-        // recovery may retire that failure, just as on the writer.
-        (older.settlement.recovered || !self.settlement.recovered)
-            && self.pending() >= older.pending()
-            && (self.settlement.count_unknown || !older.settlement.count_unknown)
-    }
-
-    fn trim(&mut self, budget: &mut DomainBudget) {
-        if let Some(entry) = &mut self.failure {
-            State::trim_failure(entry, Some(&mut self.settlement), budget);
-        }
-    }
-}
-
-struct UnpublishedWorker {
-    peak: Option<WorkerObservation>,
-    latest: WorkerObservation,
-}
-
-impl UnpublishedWorker {
-    fn trim(&mut self, budget: &mut DomainBudget) {
-        let Some(peak) = &mut self.peak else {
-            return self.latest.trim(budget);
-        };
-        // Keep new permanent loss names if the pending peak is retired.
-        // Otherwise the older pending report owns the names.
-        let (first, second) = if self.latest.settlement.lost.is_empty() {
-            (peak, &mut self.latest)
+async fn commit_forwarding_evidence(
+    evidence: ForwardingEvidence,
+    state: &Arc<State>,
+    id: &RunId,
+    progress: &ForwardingProgress,
+    unpublished: &mut Option<ForwardingEvidence>,
+) -> Result<Option<PartitionedCrawlRecord>, CallError> {
+    let earlier = unpublished.take();
+    let pending = *progress == ForwardingProgress::Pending;
+    if earlier.is_none() && evidence.is_empty() {
+        return if pending {
+            Ok(None)
         } else {
-            (&mut self.latest, peak)
+            state.committed_record(id).await.map(Some)
         };
-        first.trim(budget);
-        second.trim(budget);
     }
 
-    fn observe(&mut self, next: WorkerObservation) -> Option<()> {
-        if !next.settlement.advances(&self.latest.settlement) {
-            return Some(());
-        }
-        if self.peak.as_ref().is_some_and(|peak| next.covers(peak)) {
-            self.peak = None;
-        }
-        let previous = std::mem::replace(&mut self.latest, next);
-        if !self.latest.covers(&previous) {
-            // A second decrease can make the intermediate balance relevant
-            // after a delayed recovery. Return the actual storage error.
-            if self.peak.is_some() {
-                return None;
+    // The same writer orders completed polls and direct acknowledgements.
+    // Only a current result from the final round may reduce a balance.
+    let update = if pending {
+        ForwardingUpdate::Observed
+    } else {
+        ForwardingUpdate::Confirmed
+    };
+    let observed = evidence.clone();
+    let previous = earlier.clone();
+    let result = state
+        .commit_known_record(id, move |latest, _| {
+            observed.apply(previous, latest, update);
+        })
+        .await;
+    match result {
+        Ok(((), committed)) => Ok((!pending).then_some(committed)),
+        Err(error) if error.code() == ProtocolFailure::InvalidParams.name() => Err(error),
+        Err(error) => {
+            tracing::warn!(%error, "could not commit forwarding status on the Lead");
+            let mut latest = state.committed_record(id).await?;
+            if pending {
+                *unpublished = Some(evidence.for_retry(earlier, latest).ok_or(error)?);
+                return Ok(None);
             }
-            self.peak = Some(previous);
-        }
-        Some(())
-    }
-}
-
-/// Validated source snapshots for a round or retry, bounded by the map
-/// and one domain budget. The writer consumes each raw pair in order.
-#[derive(Clone, Default)]
-struct ForwardingEvidence {
-    failures: Vec<ForwardingIncompleteRecord>,
-    settlements: Vec<ForwardingSettlement>,
-}
-
-impl ForwardingEvidence {
-    fn observe(&mut self, mut status: ForwardStatusResponse, budget: &mut DomainBudget) {
-        if let Some(mut failure) = status.incomplete {
-            State::trim_failure(&mut failure, status.settlement.as_mut(), budget);
-            self.failures.push(failure);
-        }
-        if let Some(mut refused) = status.refused {
-            State::trim_failure(&mut refused, None, budget);
-            self.failures.push(refused);
-        }
-        self.settlements.extend(status.settlement);
-    }
-
-    fn merge(mut self, current: &mut PartitionedCrawlRecord, update: ForwardingUpdate) {
-        // A waiting member can cause many identical polls. Compare the
-        // complete pairs on the writer, including deferred outcomes and
-        // legacy evidence, before rebuilding and trimming the same row.
-        if self.settlements == current.forwarding_settlements
-            && self.failures == current.incomplete_forwards
-        {
-            return;
-        }
-        self.failures
-            .retain(|entry| current.has_source(&entry.source_run_id, entry.source_partition));
-        State::merge_forwarding(current, self.failures, self.settlements, update);
-    }
-
-    fn for_retry(self, earlier: Option<Self>, mut current: PartitionedCrawlRecord) -> Option<Self> {
-        let mut workers = Vec::<UnpublishedWorker>::new();
-        let bytes = report_domain_bytes_for_record(&current);
-        let committed = std::mem::take(&mut current.forwarding_settlements);
-        current.incomplete_forwards.clear();
-        for mut round in earlier.into_iter().chain([self]) {
-            for mut settlement in round.settlements {
-                let failure = take_worker_failure(&settlement, &mut round.failures);
-                if let Some(legacy) = settlement.unclassified.take() {
-                    round.failures.push(*legacy);
-                }
-                if !settlement.belongs_to(&current)
-                    || committed
-                        .iter()
-                        .any(|saved| settlement.same_source(saved) && !settlement.advances(saved))
-                {
-                    continue;
-                }
-                let next = WorkerObservation {
-                    settlement,
-                    failure,
-                };
-                if let Some(worker) = workers
-                    .iter_mut()
-                    .find(|worker| worker.latest.settlement.same_source(&next.settlement))
-                {
-                    worker.observe(next)?;
-                } else {
-                    workers.push(UnpublishedWorker {
-                        peak: None,
-                        latest: next,
-                    });
-                }
-            }
-            for entry in round.failures {
-                if current.has_source(&entry.source_run_id, entry.source_partition) {
-                    State::merge_unversioned(&mut current, entry);
-                }
-            }
-        }
-        let mut retry = Self::default();
-        let mut budget = DomainBudget::new(bytes);
-        for mut worker in workers {
-            worker.trim(&mut budget);
-            for observation in worker.peak.into_iter().chain([worker.latest]) {
-                retry.settlements.push(observation.settlement);
-                retry.failures.extend(observation.failure);
-            }
-        }
-        // A typed failure must precede any independent loss for its source.
-        for mut entry in current.incomplete_forwards {
-            State::trim_failure(&mut entry, None, &mut budget);
-            retry.failures.push(entry);
-        }
-        Some(retry)
-    }
-
-    fn apply(
-        self,
-        earlier: Option<Self>,
-        current: &mut PartitionedCrawlRecord,
-        update: ForwardingUpdate,
-    ) {
-        if let Some(previous) = earlier {
-            previous.merge(current, ForwardingUpdate::Observed);
-        }
-        self.merge(current, update);
-    }
-
-    async fn commit(
-        self,
-        state: &Arc<State>,
-        id: &RunId,
-        progress: &ForwardingProgress,
-        unpublished: &mut Option<Self>,
-    ) -> Result<Option<PartitionedCrawlRecord>, CallError> {
-        let earlier = unpublished.take();
-        let pending = *progress == ForwardingProgress::Pending;
-        if earlier.is_none() && self.failures.is_empty() && self.settlements.is_empty() {
-            return if pending {
-                Ok(None)
-            } else {
-                state.committed_record(id).await.map(Some)
-            };
-        }
-
-        // The same writer orders completed polls and direct acknowledgements.
-        // Only a current result from the final round may reduce a balance.
-        let update = if pending {
-            ForwardingUpdate::Observed
-        } else {
-            ForwardingUpdate::Confirmed
-        };
-        let observed = self.clone();
-        let previous = earlier.clone();
-        let result = state
-            .commit_known_record(id, move |latest, _| {
-                observed.apply(previous, latest, update);
-            })
-            .await;
-        match result {
-            Ok(((), committed)) => Ok((!pending).then_some(committed)),
-            Err(error) if error.code() == ProtocolFailure::InvalidParams.name() => Err(error),
-            Err(error) => {
-                tracing::warn!(%error, "could not commit forwarding status on the Lead");
-                let mut latest = state.committed_record(id).await?;
-                if pending {
-                    *unpublished = Some(self.for_retry(earlier, latest).ok_or(error)?);
-                    return Ok(None);
-                }
-                self.apply(earlier, &mut latest, ForwardingUpdate::Observed);
-                Ok(Some(latest))
-            }
+            evidence.apply(earlier, &mut latest, ForwardingUpdate::Observed);
+            Ok(Some(latest))
         }
     }
 }
@@ -3069,143 +2818,15 @@ async fn poll_forwarders(
         if response.is_none() && progress != ForwardingProgress::Pending {
             progress = ForwardingProgress::Unavailable;
         }
-        let mut status = response.unwrap_or_default();
+        let status = response.unwrap_or_default();
         if status.pending > 0 {
             progress = ForwardingProgress::Pending;
-            // A live overflow is still settling. A closed router's refusal
-            // total is final for those links even while its successor works.
-            if status.settlement.is_none() {
-                status.incomplete = status.incomplete.filter(|entry| {
-                    entry.reason == store::ForwardingIncompleteReason::ForwarderClosed
-                });
-            }
         }
         if let Some(observed) = &mut observations {
             observed.observe(status, &mut budget);
         }
     }
     progress
-}
-
-struct ForwardingCause {
-    reason: store::ForwardingIncompleteReason,
-    count: u64,
-    uncertain: bool,
-}
-
-fn forwarding_causes(
-    entry: &ForwardingIncompleteRecord,
-    worker: Option<&ForwardingSettlement>,
-) -> impl Iterator<Item = ForwardingCause> {
-    let mut totals = worker.map_or_else(BTreeMap::new, |s| s.lost.clone());
-    let pending = worker.map_or(entry.undelivered_count, |s| s.pending(entry));
-    let uncertain = worker.is_some_and(|s| s.count_unknown || s.recovered);
-    if pending > 0 || totals.is_empty() || uncertain {
-        let total = totals.entry(entry.reason).or_default();
-        *total = total.saturating_add(pending);
-    }
-    // The snapshots can overlap. Only count the excess as an additional
-    // lower bound, without attributing it to a known worker loss.
-    let legacy = worker
-        .and_then(|worker| worker.unclassified.as_ref())
-        .map(|previous| ForwardingCause {
-            reason: previous.reason,
-            count: previous
-                .undelivered_count
-                .saturating_sub(entry.undelivered_count),
-            uncertain: true,
-        });
-    totals
-        .into_iter()
-        .map(move |(reason, count)| ForwardingCause {
-            reason,
-            count,
-            uncertain: uncertain && reason == entry.reason,
-        })
-        .chain(legacy)
-}
-
-fn apply_incomplete_forwards_to_report(report: &mut RunReport, current: &PartitionedCrawlRecord) {
-    use goodfetch_protocol::foxhound::crawl::PARTITION_FORWARD_INCOMPLETE;
-
-    if current.incomplete_forwards.is_empty() {
-        return;
-    }
-    report.completeness = Completeness::Incomplete;
-    let domain_bytes = report_domain_bytes_for_record(current);
-    let mut domains = forwarder::ReportDomains::new(domain_bytes);
-    let mut count = 0u64;
-    let mut unknown = false;
-    let mut causes = Vec::new();
-    for entry in &current.incomplete_forwards {
-        domains.extend(&entry.domains);
-        domains.truncated |= entry.domains_truncated;
-        let worker = current
-            .forwarding_settlements
-            .iter()
-            .find(|worker| worker.same_worker(entry));
-        if let Some(legacy) = worker.and_then(|worker| worker.unclassified.as_ref()) {
-            domains.extend(&legacy.domains);
-            domains.truncated |= legacy.domains_truncated;
-        }
-        for ForwardingCause {
-            reason,
-            count: total,
-            uncertain,
-        } in forwarding_causes(entry, worker)
-        {
-            count = count.saturating_add(total);
-            unknown |= uncertain;
-            // Earlier peers may include domain keys in free-form messages.
-            // Retain names exclusively in the budgeted array.
-            report.completeness_reasons.push(AxisReason {
-                code: PARTITION_FORWARD_INCOMPLETE.name.to_owned(),
-                message: format!("Forwarding ended with reason {reason}"),
-                count: (!uncertain).then_some(total),
-                call_id: None,
-            });
-            let mut cause = json!({
-                "source_partition": entry.source_partition,
-                "source_run_id": entry.source_run_id,
-                "reason": reason,
-                "undelivered_count": total,
-            });
-            if uncertain {
-                cause["undelivered_count_unknown"] = Value::Bool(true);
-            }
-            causes.push(cause);
-        }
-    }
-    let mut details = if causes.len() == 1
-        && let Some(Value::Object(cause)) = causes.pop()
-    {
-        cause
-    } else {
-        Map::from_iter([("causes".to_owned(), Value::Array(causes))])
-    };
-    details.insert("undelivered_count".to_owned(), Value::from(count));
-    if unknown {
-        details.insert("undelivered_count_unknown".to_owned(), Value::Bool(true));
-    }
-    details.insert("domains".to_owned(), json!(domains.keys));
-    if domains.truncated {
-        details.insert("domains_truncated".to_owned(), Value::Bool(true));
-    }
-    let code = PARTITION_FORWARD_INCOMPLETE.name.to_owned();
-    if let Some(primary) = &mut report.error {
-        primary.details.insert(code, Value::Object(details));
-    } else {
-        let message = if unknown {
-            "The number of undelivered forwarded links could not be determined".to_owned()
-        } else {
-            format!("Forwarding ended with {count} undelivered links")
-        };
-        report.error = Some(EndingError {
-            code,
-            message,
-            details,
-        });
-    }
 }
 
 async fn wait_for_partitions(
@@ -3236,9 +2857,14 @@ async fn wait_for_partitions(
         if !any_running {
             let mut observed = ForwardingEvidence::default();
             let poll = poll_forwarders(state, peer, &current, Some(&mut observed)).await;
-            if let Some(committed) = observed
-                .commit(state, &current.crawl_id, &poll, &mut unpublished)
-                .await?
+            if let Some(committed) = commit_forwarding_evidence(
+                observed,
+                state,
+                &current.crawl_id,
+                &poll,
+                &mut unpublished,
+            )
+            .await?
             {
                 return Ok((committed, poll == ForwardingProgress::Unavailable));
             }

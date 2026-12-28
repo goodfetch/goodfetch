@@ -20,23 +20,22 @@ use goodfetch_engine::GroupPeer;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_state::{BatchSync, Durability};
-use goodfetch_engine::settings::{Resolved, Values};
+use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::tasks::TaskStarter;
 use goodfetch_frontier::{DomainKeys, host_of};
-use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::StoppedBy;
-use goodfetch_protocol::foxhound::crawl::{
-    CRAWL_FORWARDING_MAX_REPORT_DOMAIN_BYTES, DEFAULT_REPORT_DOMAIN_BYTES, MAX_REPORT_DOMAIN_BYTES,
-    PARTITION_FORWARD_INCOMPLETE,
-};
+use goodfetch_protocol::foxhound::crawl::DEFAULT_REPORT_DOMAIN_BYTES;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::durability::{MEMORY_BUDGET, RUN_STATE_MEMORY_BUDGET};
 use goodfetch_protocol::run::{RunId, StopReason};
-use goodfetch_protocol::settings::SettingsLayer;
 use serde_json::Value;
 use tokio::sync::{Notify, mpsc, watch};
 
 use self::outbox::{DeleteFailure, ForwardOutbox, PriorOutbox, SpillFailure};
+use super::balance::{
+    self, IncompleteSettlementInput, PreviousBalance, PriorBalanceEvidence, ReportDomains,
+    report_domain_bytes_from_resolved,
+};
 use super::{PREPARED_TTL, StartTicket, State};
 use crate::forwarding::{
     ForwardLinksRequest, ForwardLinksResponse, ForwardedLink, PEER_FORWARD_LINKS,
@@ -118,111 +117,6 @@ impl ForwardDurabilityPolicy {
                 Durability::from_resolved(resolved),
                 resolved.get(&RUN_STATE_MEMORY_BUDGET),
             )
-        }
-    }
-}
-
-/// Forwarding report domain-byte budget from resolved settings, decoupled from
-/// durability policy resolution (#5141).
-pub(super) fn report_domain_bytes_from_resolved(resolved: &Resolved) -> u64 {
-    resolved.get(&CRAWL_FORWARDING_MAX_REPORT_DOMAIN_BYTES)
-}
-
-/// Forwarding report domain-byte budget for a Crawl record without parsing
-/// durability settings (#5141).
-pub(super) fn report_domain_bytes_for_record(record: &crate::store::PartitionedCrawlRecord) -> u64 {
-    if let Some(bytes) = record.report_domain_bytes {
-        return bytes.min(MAX_REPORT_DOMAIN_BYTES);
-    }
-    record
-        .start_params
-        .as_ref()
-        .and_then(|params| {
-            Values::read(SettingsLayer::Run, &params.settings, Product::Foxhound).ok()
-        })
-        .and_then(|values| {
-            values
-                .get(CRAWL_FORWARDING_MAX_REPORT_DOMAIN_BYTES.name)
-                .and_then(Value::as_u64)
-        })
-        .map_or(DEFAULT_REPORT_DOMAIN_BYTES, |bytes| {
-            bytes.min(MAX_REPORT_DOMAIN_BYTES)
-        })
-}
-
-/// Count the same UTF-8 bytes the peer will see without allocating an escaped key.
-struct JsonBytes(u64);
-
-impl std::io::Write for JsonBytes {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 = self
-            .0
-            .saturating_add(u64::try_from(buf.len()).unwrap_or(u64::MAX));
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// One compact JSON array. Reserve the closing bracket up front, then
-/// charge the opening bracket or a comma with every retained key.
-#[derive(Clone, Debug)]
-pub(super) struct DomainBudget(u64);
-
-impl DomainBudget {
-    pub(super) fn new(bytes: u64) -> Self {
-        Self(bytes.saturating_sub(1))
-    }
-
-    pub(super) fn take(&mut self, key: &str) -> bool {
-        if u64::try_from(key.len()).unwrap_or(u64::MAX) >= self.0 {
-            return false;
-        }
-        let mut size = JsonBytes(1);
-        serde_json::to_writer(&mut size, key)
-            .expect("invariant: counting a JSON string is infallible");
-        let Some(left) = self.0.checked_sub(size.0) else {
-            return false;
-        };
-        self.0 = left;
-        true
-    }
-}
-
-/// Retain whole, distinct keys as they arrive. A large key can be skipped
-/// without denying space to a later small one. Routing uses the full keys.
-#[derive(Clone, Debug)]
-pub(super) struct ReportDomains {
-    budget: DomainBudget,
-    pub(super) keys: BTreeSet<String>,
-    pub(super) truncated: bool,
-}
-
-impl ReportDomains {
-    pub(super) fn new(bytes: u64) -> Self {
-        Self {
-            budget: DomainBudget::new(bytes),
-            keys: BTreeSet::new(),
-            truncated: false,
-        }
-    }
-
-    pub(super) fn insert(&mut self, key: &str) {
-        if self.keys.contains(key) {
-            return;
-        }
-        if self.budget.take(key) {
-            self.keys.insert(key.to_owned());
-        } else {
-            self.truncated = true;
-        }
-    }
-
-    pub(super) fn extend(&mut self, keys: impl IntoIterator<Item = impl AsRef<str>>) {
-        for key in keys {
-            self.insert(key.as_ref());
         }
     }
 }
@@ -690,16 +584,14 @@ impl ForwarderHandle {
         undelivered_count: usize,
         domains: ReportDomains,
     ) -> ForwardingIncompleteRecord {
-        ForwardingIncompleteRecord {
-            code: PARTITION_FORWARD_INCOMPLETE.name.to_owned(),
-            message,
-            source_partition: self.source_partition,
-            source_run_id: self.source_run_id.clone(),
-            undelivered_count: u64::try_from(undelivered_count).unwrap_or(u64::MAX),
-            domains: domains.keys.into_iter().collect(),
-            domains_truncated: domains.truncated,
+        balance::build_incomplete_record(
+            self.source_partition,
+            self.source_run_id.clone(),
             reason,
-        }
+            message,
+            undelivered_count,
+            domains,
+        )
     }
 
     fn rejected_record(&self, rejected: &SourceEvidence) -> Option<ForwardingIncompleteRecord> {
@@ -1432,7 +1324,7 @@ impl ForwardingReport<'_> {
         let mut record = record.clone();
         let mut settlement = settlement.cloned();
         if let Some(bytes) = budget {
-            State::trim_diagnostic(&mut record, settlement.as_mut(), bytes);
+            balance::trim_diagnostic(&mut record, settlement.as_mut(), bytes);
         }
         (
             PEER_REPORT_INCOMPLETE_FORWARD,
@@ -1604,41 +1496,26 @@ async fn publish_incomplete(
     }
     domains.extend(buffered.into_iter().map(|item| item.domain_key));
     outbox.collect_unpersisted_domains(&mut domains);
-    let (mut settlement, prior) = next_settlement(ctx, Some(&mut domains));
-    settlement.count_unknown = outbox.prior_state() == PriorOutbox::Uncounted;
-    if lost > 0 {
-        let total = settlement.lost.entry(reason).or_default();
-        *total = total.saturating_add(u64::try_from(lost).unwrap_or(u64::MAX));
-    }
-    settlement.lost_domains_truncated = domains.truncated && !settlement.lost.is_empty();
-    let mut all = outbox.collect_unacked_domains(domains.clone()).await;
-    // A missing or unreadable file says nothing about the previous rows.
-    // Fresh losses are disjoint from that lower bound.
-    let mut count = lost_count(&settlement).saturating_add(pending);
-    if outbox.prior_state() != PriorOutbox::Counted
-        && let PreviousBalance::Pending(lower) = prior
-    {
-        count = count.saturating_add(lower);
-        settlement.count_unknown = true;
-        all.truncated = true;
-    }
-    settlement.lost_domains = all
-        .keys
-        .iter()
-        .map(|key| domains.keys.contains(key))
-        .collect();
-    let message = match reason {
-        ForwardingIncompleteReason::Cancelled => {
-            format!("forwarding cancelled {detail} with {count} undelivered link(s)")
-        }
-        ForwardingIncompleteReason::DeadlineExceeded => format!(
-            "forwarding delivery deadline exceeded with {count} undelivered link(s): {detail}"
-        ),
-        _ => detail,
+    let (settlement, prior) = next_settlement_for_ctx(ctx, Some(&mut domains));
+    let all_domains = outbox.collect_unacked_domains(domains.clone()).await;
+    let prior_evidence = match outbox.prior_state() {
+        PriorOutbox::Missing => PriorBalanceEvidence::Missing,
+        PriorOutbox::Uncounted => PriorBalanceEvidence::Uncounted,
+        PriorOutbox::Counted => PriorBalanceEvidence::Counted,
     };
-    let record = ctx
-        .handle
-        .build_incomplete_record(reason, message, count, all);
+    let (record, settlement) = balance::finish_incomplete_settlement(IncompleteSettlementInput {
+        source_partition: ctx.target.local_partition,
+        source_run_id: ctx.target.local_run_id.clone(),
+        reason,
+        detail,
+        lost,
+        pending,
+        prior_evidence,
+        prior,
+        settlement,
+        lost_domains: domains,
+        all_domains,
+    });
     ctx.handle.record_terminal(&record, settlement.clone());
     tracing::warn!(
         crawl_id = %ctx.target.crawl_id,
@@ -1673,128 +1550,60 @@ impl WorkerFailure {
         if let Some(mut failure) = previous {
             let limit = ctx.target.durability.report_domain_bytes;
             let current = ctx.state.report_limit(&ctx.target.crawl_id);
-            if let Some(bytes) = current {
-                State::trim_diagnostic(
-                    &mut failure.record,
-                    Some(&mut failure.settlement),
-                    bytes.min(limit),
-                );
-            } else {
-                State::trim_failure(
-                    &mut failure.record,
-                    Some(&mut failure.settlement),
-                    &mut DomainBudget::new(limit),
-                );
-            }
+            balance::trim_retry_failure(
+                &mut failure.record,
+                &mut failure.settlement,
+                limit,
+                current,
+            );
             failure.publish(ctx).await;
         }
     }
 }
 
-fn lost_count(settlement: &ForwardingSettlement) -> usize {
-    usize::try_from(settlement.lost_count()).unwrap_or(usize::MAX)
-}
-
-enum PreviousBalance {
-    Settled,
-    /// An earlier inspection counted an empty table but could not read it.
-    Empty,
-    /// The lower bound can be zero when even the row count was unavailable.
-    Pending(usize),
-}
-
-/// Read the previous outcome only after the predecessor released its outbox.
-/// Keep permanent losses separate from rows a successor may recover.
-fn next_settlement(
+fn next_settlement_for_ctx(
     ctx: &ForwarderDrainContext<'_>,
     domains: Option<&mut ReportDomains>,
 ) -> (ForwardingSettlement, PreviousBalance) {
-    let mut next = ForwardingSettlement {
-        source_partition: ctx.target.local_partition,
-        source_run_id: ctx.target.local_run_id.clone(),
-        revision: 1,
-        recovered: false,
-        lost: BTreeMap::new(),
-        lost_domains: Vec::new(),
-        lost_domains_truncated: false,
-        count_unknown: false,
-        unclassified: None,
-        deferred: None,
-    };
     let registry = ctx.state.registry.read();
-    let Some(crawl) = registry.known.get(&ctx.target.crawl_id) else {
-        return (next, PreviousBalance::Settled);
-    };
-    let prior = crawl
-        .incomplete_forwards
-        .iter()
-        .find(|f| next.same_worker(f));
-    let committed = crawl
-        .forwarding_settlements
-        .iter()
-        .find(|s| next.same_source(s));
+    let crawl = registry.known.get(&ctx.target.crawl_id);
     let source = ctx.handle.source.lock();
-    let (previous, prior) = if let Some(failure) = &source.uncommitted
-        && committed.is_none_or(|saved| saved.revision < failure.settlement.revision)
-    {
-        (&failure.settlement, Some(&failure.record))
-    } else if let Some(saved) = committed {
-        (saved, prior)
-    } else {
-        // An older peer recorded no distinction between durable rows and
-        // lost links. An empty outbox cannot disprove that failure.
-        return (next, PreviousBalance::Settled);
-    };
-    next.revision = previous.revision.saturating_add(1);
-    next.lost.clone_from(&previous.lost);
-    if let Some(previous_failure) = prior.filter(|_| !previous.recovered) {
-        if let Some(domains) = domains {
-            domains.truncated |= previous.lost_domains_truncated;
-            domains.extend(
-                previous_failure
-                    .domains
-                    .iter()
-                    .zip(&previous.lost_domains)
-                    .filter(|(_, lost)| **lost)
-                    .map(|(name, _)| name),
-            );
-        }
-        let pending = previous.pending(previous_failure);
-        if pending > 0 || previous.count_unknown {
-            return (
-                next,
-                PreviousBalance::Pending(usize::try_from(pending).unwrap_or(usize::MAX)),
-            );
-        }
-        if previous_failure.undelivered_count == 0 {
-            return (next, PreviousBalance::Empty);
-        }
-    }
-    (next, PreviousBalance::Settled)
+    let uncommitted = source
+        .uncommitted
+        .as_ref()
+        .map(|failure| (&failure.settlement, &failure.record));
+    balance::next_settlement(
+        ctx.target.local_partition,
+        ctx.target.local_run_id.clone(),
+        crawl,
+        uncommitted,
+        domains,
+    )
 }
 
 /// Only a successful drain can retire a pending balance. Keep recovery
 /// visible until both the local writer and the Lead have answered.
 async fn confirm_recovery(ctx: &ForwarderDrainContext<'_>) {
-    let mut domains = ReportDomains::new(ctx.target.durability.report_domain_bytes);
-    let (mut next, prior) = next_settlement(ctx, Some(&mut domains));
-    if matches!(prior, PreviousBalance::Settled) {
-        return;
-    }
-    let id = &ctx.target.crawl_id;
-    let failure = if let Some(&reason) = next.lost.keys().next() {
-        next.lost_domains = vec![true; domains.keys.len()];
-        next.lost_domains_truncated = domains.truncated;
-        Some(ctx.handle.build_incomplete_record(
-            reason,
-            "Some forwarded links could not be recovered".to_owned(),
-            lost_count(&next),
-            domains,
-        ))
-    } else {
-        next.recovered = true;
-        None
+    let outcome = {
+        let registry = ctx.state.registry.read();
+        let crawl = registry.known.get(&ctx.target.crawl_id);
+        let source = ctx.handle.source.lock();
+        let uncommitted = source
+            .uncommitted
+            .as_ref()
+            .map(|failure| (&failure.settlement, &failure.record));
+        balance::build_recovery_settlement(
+            ctx.target.local_partition,
+            ctx.target.local_run_id.clone(),
+            crawl,
+            uncommitted,
+            ctx.target.durability.report_domain_bytes,
+        )
     };
+    let Some((failure, next)) = outcome else {
+        return;
+    };
+    let id = &ctx.target.crawl_id;
     if report_terminal(
         id,
         Some(ctx.peer),
@@ -2302,7 +2111,10 @@ async fn start_forwarding(
     // could mistake for proof of delivery.
     if outbox.prior_state() == PriorOutbox::Missing
         && outbox.has_store()
-        && matches!(next_settlement(ctx, None).1, PreviousBalance::Pending(_))
+        && matches!(
+            next_settlement_for_ctx(ctx, None).1,
+            PreviousBalance::Pending(_)
+        )
     {
         return Err(SpillFailure {
             reason: ForwardingIncompleteReason::OutboxSpillFailed,
@@ -2508,9 +2320,15 @@ mod tests {
 
     use goodfetch_engine::CallError;
     use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::settings::Values;
     use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::foxhound::crawl::{
+        MAX_REPORT_DOMAIN_BYTES, PARTITION_FORWARD_INCOMPLETE,
+    };
     use goodfetch_protocol::foxhound::frontier::HttpMethod;
     use goodfetch_protocol::run::RUN_NOT_FOUND;
+    use goodfetch_protocol::settings::SettingsLayer;
     use goodfetch_test_support::TestEnv;
     use rusqlite::Connection;
     use serde_json::json;

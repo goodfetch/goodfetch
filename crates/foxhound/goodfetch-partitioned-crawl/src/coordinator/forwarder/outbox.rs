@@ -10,7 +10,8 @@ use goodfetch_crawl::partition::ForwardedItem;
 use goodfetch_engine::tasks::BlockingThreads;
 
 use self::store::OutboxStore;
-use super::{ForwardDurabilityPolicy, ReportDomains};
+use super::ForwardDurabilityPolicy;
+use crate::coordinator::balance::ReportDomains;
 use crate::forwarding::{CreditWindow, ForwardedLink, MAX_BATCH_LINKS};
 use crate::rendezvous::PartitionMap;
 use crate::store::ForwardingIncompleteReason;

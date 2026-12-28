@@ -37,11 +37,11 @@ use goodfetch_engine::response_cache::{
     CacheRequest, EntryScope, KeptOut, ResponseHead, Source, Stale,
 };
 use goodfetch_engine::response_limits::Decoding;
-use goodfetch_engine::response_recording::not_recorded_error;
 use goodfetch_protocol::page::PageResponse;
 use goodfetch_protocol::page::route::{AbortReason, RouteFetched};
 
 use super::super::answers::Reply;
+use super::super::hop_steps::{self, RecordingLookup};
 use super::{COOKIE, Held, PageContext, ReadBody, Routed, Sender, Stage, Taken, lock};
 use crate::cdp::driver::cdp_response;
 use crate::cdp::{ContinueRequest, Header, NetworkId, PausedRequest};
@@ -256,26 +256,16 @@ impl PageContext {
         status: u16,
         recorded_at: Option<std::time::SystemTime>,
     ) {
-        if !self.run.lists.trace.logs_provenance() {
-            return;
-        }
-        let mut origin = serde_json::json!({ "kind": "response_recording" });
-        if let Some(at) = recorded_at
-            && let Ok(ts) = goodfetch_protocol::point_in_time::to_rfc3339(at)
-        {
-            origin["recorded_at"] = serde_json::json!(ts);
-        }
-        let mut entry = serde_json::json!({
-            "action": "response_recording",
-            "method": held.method(),
-            "url": held.url(),
-            "status": status,
-            "origin": origin,
-        });
-        if let Some(page_id) = self.sender.page_id() {
-            entry["page_id"] = serde_json::json!(page_id);
-        }
-        crate::trace::provenance(&self.run.lists.trace, entry).await;
+        let page_id = self.sender.page_id();
+        hop_steps::record_recording_provenance(
+            &self.run.lists.trace,
+            held.method(),
+            held.url(),
+            status,
+            recorded_at,
+            page_id.as_ref(),
+        )
+        .await;
     }
 
     /// Records the observation timestamp for a route-fulfilled main-frame
@@ -375,19 +365,16 @@ impl PageContext {
             self.queue_wall_refetch_store(held, command, asked, &domain);
             return Ok(false);
         }
-        let stale = match caching.source(&asked.request, asked.kept_out).await {
-            Source::Routed(served) => {
-                return Ok(self.serve(held, served.head, &served.body).await);
-            }
-            Source::Recorded {
+        let stale = match hop_steps::classify_recording_source(
+            caching.source(&asked.request, asked.kept_out).await,
+        ) {
+            Ok(RecordingLookup::Recorded {
                 served,
                 recorded_at,
-            } => return self.serve_recorded(held, &served, recorded_at).await,
-            Source::RecordedCut(served) => {
-                let expected = cdp_response::declared_length(&cdp_response::headers_of_list(
-                    &served.head.headers,
-                ));
-                let received = u64::try_from(served.body.len()).unwrap_or(u64::MAX);
+            }) => return self.serve_recorded(held, &served, recorded_at).await,
+            Ok(RecordingLookup::RecordedCut {
+                received, expected, ..
+            }) => {
                 self.fail(held.paused.id(), AbortReason::Failed).await;
                 if held.navigation {
                     let error = truncated(held.url(), received, expected);
@@ -396,9 +383,8 @@ impl PageContext {
                 }
                 return Ok(true);
             }
-            Source::NotRecorded(miss) => {
+            Ok(RecordingLookup::NotRecorded(error)) => {
                 if held.navigation {
-                    let error = not_recorded_error(&miss);
                     self.state.leave(error.clone());
                     self.fail(held.paused.id(), AbortReason::BlockedByClient)
                         .await;
@@ -407,12 +393,18 @@ impl PageContext {
                 self.fail(held.paused.id(), AbortReason::Failed).await;
                 return Ok(true);
             }
-            Source::Fresh(hit) => return Ok(self.serve_fresh_hit(held, hit).await),
-            Source::Network if caching.may_store(&asked.request, asked.kept_out) => None,
-            Source::Network => return Ok(false),
-            Source::Stale(stale) => {
+            Err(Source::Routed(served)) => {
+                return Ok(self.serve(held, served.head, &served.body).await);
+            }
+            Err(Source::Fresh(hit)) => return Ok(self.serve_fresh_hit(held, hit).await),
+            Err(Source::Network) if caching.may_store(&asked.request, asked.kept_out) => None,
+            Err(Source::Network) => return Ok(false),
+            Err(Source::Stale(stale)) => {
                 command.headers = Some(conditional(sent(held, command), &stale.conditions));
                 Some(stale)
+            }
+            Err(Source::Recorded { .. } | Source::RecordedCut(_) | Source::NotRecorded(_)) => {
+                unreachable!("invariant: recording variants classified above")
             }
         };
         command.intercept_response = true;
@@ -451,11 +443,13 @@ impl PageContext {
                 Some(Routed::Ended),
             );
         };
-        match caching.source(&asked.request, asked.kept_out).await {
-            Source::Recorded {
+        match hop_steps::lookup_recording(&caching, &asked.request, asked.kept_out, held.url())
+            .await
+        {
+            Ok(RecordingLookup::Recorded {
                 served,
                 recorded_at,
-            } => {
+            }) => {
                 self.record_recording_provenance(held, served.head.status, recorded_at)
                     .await;
                 let Some((status, headers, decoded)) =
@@ -499,28 +493,23 @@ impl PageContext {
                 };
                 (Ok(reply), None)
             }
-            Source::RecordedCut(served) => {
-                let expected = cdp_response::declared_length(&cdp_response::headers_of_list(
-                    &served.head.headers,
-                ));
-                let received = u64::try_from(served.body.len()).unwrap_or(u64::MAX);
+            Ok(RecordingLookup::RecordedCut {
+                received, expected, ..
+            }) => {
                 self.fail(held.paused.id(), AbortReason::Failed).await;
                 (
                     Err(truncated(held.url(), received, expected)),
                     Some(Routed::Ended),
                 )
             }
-            Source::NotRecorded(miss) => {
+            Ok(RecordingLookup::NotRecorded(error)) => {
                 self.fail(held.paused.id(), AbortReason::BlockedByClient)
                     .await;
-                (Err(not_recorded_error(&miss)), Some(Routed::Ended))
+                (Err(error), Some(Routed::Ended))
             }
-            _ => {
+            Err(error) => {
                 self.fail(held.paused.id(), AbortReason::Failed).await;
-                (
-                    Err(network_error(held.url(), "net::ERR_FAILED")),
-                    Some(Routed::Ended),
-                )
+                (Err(error), Some(Routed::Ended))
             }
         }
     }
@@ -541,16 +530,19 @@ impl PageContext {
             && paused.responded()
         {
             if cdp_response::redirects(paused.status()) {
-                if let Some(caching) = self.state.caching.as_ref()
-                    && caching.recording()
-                {
+                if let Some(caching) = self.state.caching.as_ref() {
                     let head = ResponseHead {
                         status: paused.status(),
                         headers: paused.response_header_list(),
                     };
-                    caching
-                        .record(storing.request, head, Bytes::new(), false)
-                        .await;
+                    let _ = hop_steps::record_completed_hop(
+                        caching,
+                        storing.request,
+                        head,
+                        Bytes::new(),
+                        false,
+                    )
+                    .await;
                 }
             } else {
                 match self.answered_from_store(paused, storing, read.take()).await {
@@ -809,18 +801,10 @@ impl PageContext {
             return;
         }
         let head = self.response_head_with_cookies(paused, storing.network_id.as_ref());
-        let recorded_head = if truncated {
-            head
-        } else {
-            ResponseHead {
-                status: head.status,
-                headers: cdp_response::strip_decoded_headers(head.headers),
-            }
-        };
         let body_bytes = Bytes::copy_from_slice(body);
-        if let Some(sequence) = caching
-            .record(storing.request, recorded_head, body_bytes, truncated)
-            .await
+        if let Some(sequence) =
+            hop_steps::record_completed_hop(caching, storing.request, head, body_bytes, truncated)
+                .await
             && !truncated
             && let Some(network_id) = storing.network_id.as_ref()
         {
@@ -913,19 +897,25 @@ impl PageContext {
             }
             ReadBody::PastAMessage => {
                 self.stage_read_paused(paused, &ReadBody::PastAMessage);
-                if recording {
-                    caching
-                        .record(storing.request, head, Bytes::new(), true)
-                        .await;
-                }
+                let _ = hop_steps::record_completed_hop(
+                    caching,
+                    storing.request,
+                    head,
+                    Bytes::new(),
+                    true,
+                )
+                .await;
                 StoreOutcome::ReadBody
             }
             ReadBody::Missing => {
-                if recording {
-                    caching
-                        .record(storing.request, head, Bytes::new(), true)
-                        .await;
-                }
+                let _ = hop_steps::record_completed_hop(
+                    caching,
+                    storing.request,
+                    head,
+                    Bytes::new(),
+                    true,
+                )
+                .await;
                 StoreOutcome::ReadBody
             }
         }
@@ -949,30 +939,20 @@ impl PageContext {
             &headers,
             body_bytes.len(),
         );
-        let decoded_head = ResponseHead {
-            status: head.status,
-            headers: cdp_response::strip_decoded_headers(head.headers.clone()),
-        };
         self.stage_read_paused_with_headers(paused, &headers, &ReadBody::Whole(body_bytes.clone()));
-        if recording {
-            let recorded_head = if short {
-                head.clone()
-            } else {
-                decoded_head.clone()
-            };
-            if let Some(sequence) = caching
-                .record(
-                    storing.request.clone(),
-                    recorded_head,
-                    body_bytes.clone(),
-                    short,
-                )
-                .await
-                && !short
-                && let Some(network_id) = storing.network_id.as_ref()
-            {
-                self.note_recorded_response(network_id, sequence);
-            }
+        if recording
+            && let Some(sequence) = hop_steps::record_completed_hop(
+                caching,
+                storing.request.clone(),
+                head.clone(),
+                body_bytes.clone(),
+                short,
+            )
+            .await
+            && !short
+            && let Some(network_id) = storing.network_id.as_ref()
+        {
+            self.note_recorded_response(network_id, sequence);
         }
         if store_in_cache && !short {
             if self.is_blocked(paused.url(), &head, &body_bytes, storing.navigation)
@@ -980,6 +960,7 @@ impl PageContext {
             {
                 return;
             }
+            let decoded_head = hop_steps::recorded_response_head(head, false);
             if storing.navigation {
                 // Hold main-frame navigations until Block classification,
                 // Page check and consent handling pass so a failed page never

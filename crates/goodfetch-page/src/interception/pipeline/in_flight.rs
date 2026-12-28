@@ -809,14 +809,6 @@ impl InFlightState {
             .map(|(_, previous)| previous)
     }
 
-    pub(super) fn take_permit(&self) -> Option<Permit> {
-        self.lock()
-            .active_hop
-            .permit
-            .take()
-            .map(|(_, permit)| permit)
-    }
-
     pub(super) fn take_proxy_permit(&self) -> Option<ProxyPermit> {
         self.lock()
             .active_hop

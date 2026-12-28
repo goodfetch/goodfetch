@@ -79,6 +79,7 @@ mod answers;
 pub(crate) mod authentication;
 mod clean_up;
 pub(crate) use self::clean_up::ConsentHandling;
+pub(crate) mod hop_steps;
 pub(crate) mod hops;
 mod hosts;
 mod lookups;

@@ -13,6 +13,7 @@
 //! their own modules.
 
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -53,6 +54,7 @@ use tokio::sync::{oneshot, watch};
 
 use super::answers::{Answer, Answers, Fulfillment, Reply, already_handled};
 use super::authentication;
+use super::hop_steps::{self, HopAdmissionError, HopSecretFillError, HopSecrets};
 use super::hops;
 use super::lookups::Lookups;
 use super::navigations::Pending;
@@ -73,7 +75,7 @@ use crate::page_value::{
     RedirectAction, RedirectResponse, Refusal, SiteResponse,
 };
 use crate::paused_body;
-use crate::proxy::{self, PROXY_STATUS, ProxyPermit};
+use crate::proxy::ProxyPermit;
 
 mod cached;
 mod in_flight;
@@ -1396,13 +1398,9 @@ impl PageContext {
                 // Step 7: Secret placeholder headers from before-request Hooks
                 // or the crawl request, added after routes and navigation gate
                 // on every admitted hop (ADRs 0092 and 0104).
-                if let Some((secrets, drop_authorization)) = &own_secrets
-                    && let Err(error) = self
-                        .fill_own_secrets(held, secrets, *drop_authorization, &mut command)
-                        .await
-                {
-                    self.release_hop_permits(held, &gated);
-                    return Err(error);
+                if let Some((secrets, drop_authorization)) = &own_secrets {
+                    self.fill_own_secrets(held, secrets, *drop_authorization, &mut command, &gated)
+                        .await?;
                 }
                 self.trace_service_worker(held, None);
                 (command, gated)
@@ -1435,10 +1433,7 @@ impl PageContext {
         };
         // Step 7: route-override Secret placeholders and cross-domain
         // redirect stripping (ADR 0092, ticket #733).
-        if let Err(error) = self.step_seven_secrets(held, &mut command).await {
-            self.release_hop_permits(held, &gated);
-            return Err(error);
-        }
+        self.step_seven_secrets(held, &mut command, &gated).await?;
         if self.sender.is_pages()
             && !held.paused.loads_document()
             && self.state.bodies.wants_response_body(held.url())
@@ -1536,13 +1531,15 @@ impl PageContext {
         Ok(())
     }
 
-    /// Runs [`Self::apply_secret_headers`] and fails `held` if it refuses.
+    /// Runs [`Self::apply_secret_headers`] and fails `held` if it refuses,
+    /// rolling back any admitted hop Permits on refusal.
     async fn step_seven_secrets(
         &self,
         held: &Held,
         command: &mut ContinueRequest,
+        gated: &GateAdmitted,
     ) -> Result<(), CallError> {
-        let Err(refused) = self.apply_secret_headers(held, command).await else {
+        let Err(refused) = self.apply_secret_headers(held, command, gated).await else {
             return Ok(());
         };
         if held.navigation {
@@ -1562,6 +1559,7 @@ impl PageContext {
         &self,
         held: &Held,
         command: &mut ContinueRequest,
+        gated: &GateAdmitted,
     ) -> Result<(), CallError> {
         // First, if an earlier hop of this network request received secret
         // headers, drop any whose bound domains do not include this hop's host.
@@ -1608,19 +1606,31 @@ impl PageContext {
                 .beneath(&self.state.own_settings)
                 .expect("invariant: the Session's own settings opened beneath its Run's")
         });
-        let Some(placeholders) = crate::placeholders::Placeholders::bind_headers(
+        let placeholders = match crate::placeholders::Placeholders::bind_headers(
             (self.run.identity(), &self.run.secrets),
             settings.as_ref(),
             held.overrides.headers.as_deref(),
             secret_headers,
-        )?
-        else {
-            return Ok(());
+        ) {
+            Ok(Some(placeholders)) => placeholders,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                self.release_hop_permits(held, gated);
+                return Err(error);
+            }
         };
-        placeholders.admit_driver(&self.driver, held.url(), false)?;
-        placeholders
-            .fill(held.url(), false, held.paused.headers(), command)
-            .await?;
+        hop_steps::admit_and_fill_admitted_hop_secrets(
+            &self.driver,
+            held.url(),
+            &held.paused,
+            command,
+            HopSecrets::Placeholders {
+                placeholders: &placeholders,
+                carries_body: false,
+            },
+            || self.release_hop_permits(held, gated),
+        )
+        .await?;
         if let Some(net_id) = held.paused.network_id() {
             self.in_flight
                 .record_secret_headers(net_id.as_str(), placeholders.header_domains());
@@ -1643,34 +1653,49 @@ impl PageContext {
         else {
             return Ok(None);
         };
-        if let Err(error) = secrets.admit_for_hop(held.url(), drop_authorization) {
+        if let Err(error) = hop_steps::admit_hop_secrets(
+            &self.driver,
+            held.url(),
+            HopSecrets::Headers {
+                placeholders: &secrets,
+                drop_authorization,
+            },
+        ) {
             return Err(self.fail_own_secrets(held, error).await);
         }
         Ok(Some((secrets, drop_authorization)))
     }
 
     /// Resolves and injects `secrets` into `command` for an admitted hop,
-    /// failing the navigation with `BlockedByClient` on resolution or header
-    /// refusal.
+    /// rolling back admitted Permits and failing the navigation with
+    /// `BlockedByClient` on resolution or header refusal.
     async fn fill_own_secrets(
         &self,
         held: &Held,
         secrets: &crate::placeholders::HeaderPlaceholders,
         drop_authorization: bool,
         command: &mut ContinueRequest,
+        gated: &GateAdmitted,
     ) -> Result<(), CallError> {
-        if let Err(error) = secrets
-            .fill_command_for_hop(
-                held.url(),
+        match hop_steps::fill_admitted_hop_secrets(
+            held.url(),
+            &held.paused,
+            command,
+            HopSecrets::Headers {
+                placeholders: secrets,
                 drop_authorization,
-                held.paused.headers(),
-                command,
-            )
-            .await
+            },
+            || self.release_hop_permits(held, gated),
+            || Ok::<(), Infallible>(()),
+        )
+        .await
         {
-            return Err(self.fail_own_secrets(held, error).await);
+            Ok(()) => Ok(()),
+            Err(HopSecretFillError::Refused(error)) => {
+                Err(self.fail_own_secrets(held, error).await)
+            }
+            Err(HopSecretFillError::Lease(never)) => match never {},
         }
-        Ok(())
     }
 
     /// Records `error` on the navigation state and fails `held` in CDP so the
@@ -1683,9 +1708,10 @@ impl PageContext {
         error
     }
 
-    /// Runs Step 6 (the page's or carried service worker's navigation gate)
-    /// for `held`, returning whether `OwnDocument` already settled the send
-    /// or a carried service worker page's response must also be intercepted.
+    /// Runs Step 6 (the page's or carried service worker's navigation gate and
+    /// mandatory proxy Permit admission) for `held`, returning whether
+    /// `OwnDocument` already settled the send or a carried service worker
+    /// page's response must also be intercepted.
     async fn admit_gate(
         &self,
         held: &Held,
@@ -1697,20 +1723,38 @@ impl PageContext {
         }
 
         let admitted = if held.navigation {
-            match self.admit_by_gate(held).await {
-                Ok(own_document) => match self.admit_through_proxy(held).await {
-                    Ok(()) => Ok(if own_document {
+            let network_id = held.paused.network_id().cloned();
+            let (navigation, own_document) =
+                self.prepare_main_navigation(held, network_id.as_ref());
+            match hop_steps::admit_live_hop(
+                &self.driver,
+                navigation.as_ref(),
+                held.url(),
+                || {
+                    if self.driver.proxy().is_some() {
+                        drop(self.in_flight.take_proxy_permit());
+                    }
+                },
+                || Ok::<(), Infallible>(()),
+            )
+            .await
+            {
+                Ok(admitted) => {
+                    if let Some(permit) = admitted.site {
+                        drop(self.in_flight.set_permit(network_id.clone(), permit));
+                    }
+                    if let Some(permit) = admitted.proxy {
+                        drop(self.in_flight.set_proxy_permit(network_id, permit));
+                    }
+                    Ok(if own_document {
                         GateAdmitted::OwnDocument
                     } else {
                         GateAdmitted::None
-                    }),
-                    Err(error) => {
-                        // Release any site gate Permit just acquired: this hop is withheld unsent.
-                        drop(self.in_flight.take_permit());
-                        Err(AdmitError::Proxy(error, None))
-                    }
-                },
-                Err(refusal) => Err(AdmitError::Gate(refusal, None)),
+                    })
+                }
+                Err(HopAdmissionError::Gate(refusal)) => Err(AdmitError::Gate(refusal, None)),
+                Err(HopAdmissionError::Proxy(error)) => Err(AdmitError::Proxy(error, None)),
+                Err(HopAdmissionError::Lease(never)) => match never {},
             }
         } else {
             match self.admit_for_worker(held).await {
@@ -1834,21 +1878,26 @@ impl PageContext {
         carried: Option<&PageState>,
         sent_at: Option<tokio::time::Instant>,
     ) {
-        if paused.responded()
-            && let Some(sent) = sent_at
-        {
-            let latency = self.run.identity().clock().now().duration_since(sent);
-            if document {
-                self.driver.answered(paused.url(), latency).await;
-            } else if let Some(carried) = carried {
-                carried
-                    .navigating
-                    .as_ref()
-                    .map_or(&self.driver, |navigating| &navigating.driver)
-                    .answered(paused.url(), latency)
-                    .await;
-            }
+        if !paused.responded() {
+            return;
         }
+        let driver = if document {
+            &self.driver
+        } else if let Some(carried) = carried {
+            carried
+                .navigating
+                .as_ref()
+                .map_or(&self.driver, |navigating| &navigating.driver)
+        } else {
+            return;
+        };
+        hop_steps::report_answered(
+            driver,
+            Some(self.run.identity().clock()),
+            paused.url(),
+            sent_at,
+        )
+        .await;
     }
 
     /// Sends `held` on with `command`, a main-frame navigation's URL
@@ -2037,25 +2086,6 @@ impl PageContext {
         }
     }
 
-    /// Takes a mandatory Permit of the Session's proxy's limits for `held`, a
-    /// hop of the main frame's navigation, a program's own included, keeping it
-    /// until the hop ends, once the limits admit it (ADRs 0053 and 0088):
-    /// the hop before gives its Permit back first. The wait counts against
-    /// no deadline of the page. A page without a proxy, and a hop
-    /// `proxy.bypass` sends around it, go at once; a proxied hop whose Permit
-    /// cannot be obtained fails closed unsent instead of going unlimited.
-    async fn admit_through_proxy(&self, held: &Held) -> Result<(), CallError> {
-        if self.driver.proxy().is_none() {
-            return Ok(());
-        }
-        let network_id = held.paused.network_id().cloned();
-        drop(self.in_flight.take_proxy_permit());
-        if let Some(permit) = self.driver.proxy_permit(held.url()).await? {
-            drop(self.in_flight.set_proxy_permit(network_id, permit));
-        }
-        Ok(())
-    }
-
     /// The Permit of the Session's proxy's limits the main frame's
     /// navigation holds for the hop the network ID `network_id` names, or
     /// for its latest hop when `network_id` is `None`, taken off the page.
@@ -2132,16 +2162,7 @@ impl PageContext {
     /// refused the tunnel, lowering the proxy's ceiling, and as a request
     /// that ended otherwise.
     fn proxy_hop_failed(&self, failed: &LoadingFailed, document: &str, permit: ProxyPermit) {
-        let refused = self.driver.proxy().is_some_and(|proxy| {
-            proxy.refusal(
-                document,
-                proxy::Answer::Failure {
-                    error: &failed.error(),
-                },
-                None,
-            )
-        });
-        if refused {
+        if hop_steps::is_proxy_failure_refusal(&self.driver, document, &failed.error()) {
             self.run.identity().spawn(permit.refused());
         }
     }
@@ -2153,17 +2174,14 @@ impl PageContext {
     /// lowered by the time the navigation's call answers. A site's
     /// response, of any status, leaves the Permit to its hop's end.
     async fn proxy_answered(&self, paused: &PausedRequest, status: u16) {
-        let Some(proxy) = self.driver.proxy() else {
-            return;
-        };
-        let proxy_status = paused.response_header(PROXY_STATUS);
-        let answer = proxy.response(paused.url(), proxy_status);
-        if !proxy.refusal(paused.url(), answer, Some(status)) {
-            return;
-        }
-        if let Some(permit) = self.proxy_hop(paused.network_id().map(NetworkId::as_str)) {
-            permit.refused().await;
-        }
+        let _ = hop_steps::report_proxy_response_refusal(
+            &self.driver,
+            paused.url(),
+            paused,
+            status,
+            || self.proxy_hop(paused.network_id().map(NetworkId::as_str)),
+        )
+        .await;
     }
 
     /// Gives back, as the proxy's refusal, the proxy's Permit held on `carried`
@@ -2179,33 +2197,26 @@ impl PageContext {
             .navigating
             .as_ref()
             .map_or(&self.driver, |navigating| &navigating.driver);
-        let Some(proxy) = driver.proxy() else {
-            return;
-        };
-        let proxy_status = paused.response_header(PROXY_STATUS);
-        let answer = proxy.response(paused.url(), proxy_status);
-        if !proxy.refusal(paused.url(), answer, Some(status)) {
-            return;
-        }
-        if let Some(permit) = carried.navigation.take_proxy() {
-            permit.refused().await;
-        }
+        let _ =
+            hop_steps::report_proxy_response_refusal(driver, paused.url(), paused, status, || {
+                carried.navigation.take_proxy()
+            })
+            .await;
     }
 
-    /// Asks the page's navigation gate to admit `held`, a hop of the main
-    /// frame's navigation, keeping its permit until the hop ends: the
-    /// permit of the hop before is released first, since its 3xx or its
-    /// refresh stub ended it. The wait counts against no deadline of the
-    /// page, and its lease check holds the lease through it. A page with no
-    /// gate admits it at once.
-    async fn admit_by_gate(&self, held: &Held) -> Result<bool, Refusal> {
+    /// Releases the previous hop's site gate permit and builds the
+    /// [`Navigation`] for `held` when the page carries a navigation gate.
+    fn prepare_main_navigation(
+        &self,
+        held: &Held,
+        network_id: Option<&NetworkId>,
+    ) -> (Option<Navigation>, bool) {
         if self.driver.value().gate().is_none() {
-            return Ok(false);
+            return (None, false);
         }
-        let network_id = held.paused.network_id().cloned();
         let (before, redirect) = self
             .in_flight
-            .take_permit_for_admit(network_id.as_ref(), held.paused.redirected());
+            .take_permit_for_admit(network_id, held.paused.redirected());
         drop(before);
         let navigation = Navigation {
             url: held.url().to_owned(),
@@ -2223,10 +2234,7 @@ impl PageContext {
             },
         };
         let own_document = navigation.kind == NavigationKind::OwnDocument;
-        if let Some(permit) = self.driver.admit(&navigation).await? {
-            drop(self.in_flight.set_permit(network_id, permit));
-        }
-        Ok(own_document)
+        (Some(navigation), own_document)
     }
 
     /// Releases the current hop's permits on `carried` and arms redirect
@@ -2356,21 +2364,28 @@ impl PageContext {
             method: held.method().to_owned(),
             kind: NavigationKind::ServiceWorker,
         };
-        let site_permit = match driver.admit(&navigation).await {
-            Ok(permit) => permit,
-            Err(refusal) => return Err(WorkerAdmitError::Gate(refusal, Some(carried))),
-        };
-        let proxy_permit = match driver.proxy_permit(held.url()).await {
-            Ok(permit) => permit,
-            Err(error) => {
-                drop(site_permit);
+        let admitted = match hop_steps::admit_live_hop(
+            driver,
+            Some(&navigation),
+            held.url(),
+            || {},
+            || Ok::<(), Infallible>(()),
+        )
+        .await
+        {
+            Ok(admitted) => admitted,
+            Err(HopAdmissionError::Gate(refusal)) => {
+                return Err(WorkerAdmitError::Gate(refusal, Some(carried)));
+            }
+            Err(HopAdmissionError::Proxy(error)) => {
                 return Err(WorkerAdmitError::Proxy(error, carried));
             }
+            Err(HopAdmissionError::Lease(never)) => match never {},
         };
-        if let Some(permit) = site_permit {
+        if let Some(permit) = admitted.site {
             carried.navigation.hold(permit);
         }
-        if let Some(permit) = proxy_permit {
+        if let Some(permit) = admitted.proxy {
             carried.navigation.hold_proxy(permit);
         }
         Ok(Some(carried))

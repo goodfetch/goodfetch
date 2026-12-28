@@ -73,7 +73,7 @@ fn with_pending(
             .open(Entropy::seeded(env.seed()), continuous)
             .await
             .unwrap();
-        let admission = test_admission(&env, &owner, BOUND, continuous);
+        let admission = test_admission(&env, &writer, BOUND, continuous).await;
         let mut state = RunState::owned(
             admission,
             pool,

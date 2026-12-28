@@ -6,17 +6,25 @@ mod pending;
 mod queued_revisits;
 mod revisits;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use goodfetch_counted_work::{CountedWork, Row};
-use goodfetch_engine::admission::{Admission, Keys, Waiting};
+use goodfetch_engine::admission::{self, Admission, Gate, Gates, Keys, Waiting};
+use goodfetch_engine::audit::AuditLog;
 use goodfetch_engine::clock::Clock;
-use goodfetch_engine::entropy::Entropy;
+use goodfetch_engine::entropy::{Entropy, RunEntropy};
+use goodfetch_engine::home::Home;
 use goodfetch_engine::metrics::Metrics;
+use goodfetch_engine::politeness::{
+    PolitenessOptions, RunPoliteness, RunPolitenessParts, SharedPoliteness, SharedPolitenessParts,
+};
 use goodfetch_engine::run_state::{
     BatchRows, BatchWriter, RunState as EngineRunState, RunStateOptions,
 };
-use goodfetch_engine::settings::{Layers, resolve};
+use goodfetch_engine::secrets::{Carried, Keychain, Secrets};
+use goodfetch_engine::settings::{Layers, Resolved, resolve};
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_fetch_tier::{HttpFrom, TierChoice};
 use goodfetch_frontier::{DomainKeys, DomainQueues};
@@ -185,22 +193,94 @@ fn the_items_known_pending_merge_in_the_order_the_run_file_reads() {
     );
 }
 
+struct TestGates {
+    bound: usize,
+    continuous: bool,
+}
+
+impl Gates for TestGates {
+    fn keys(&self, _settings: &Resolved) -> Keys {
+        let keys = DomainKeys::default();
+        Keys::new(move |url| keys.key(url))
+    }
+
+    fn open(
+        &self,
+        _settings: &Resolved,
+        _journal: &Connection,
+        _wall: SystemTime,
+        _now: tokio::time::Instant,
+        entropy: Entropy,
+    ) -> rusqlite::Result<Box<dyn Gate>> {
+        let mut gate = DomainQueues::new(DomainKeys::default(), self.bound, entropy);
+        if self.continuous {
+            gate = gate.with_revisit_turn(RevisitOrder::DEFAULT, RevisitDomainShare::DEFAULT.get());
+        }
+        Ok(Box::new(gate))
+    }
+}
+
 #[expect(
     clippy::disallowed_methods,
-    reason = "tests construct DomainQueues with seeded Entropy (ADR 0059)"
+    reason = "tests use the deterministic Clock and Entropy (ADR 0059)"
 )]
-pub(super) fn test_admission(
+pub(super) async fn test_admission(
     env: &TestEnv,
-    owner: &TaskOwner,
+    writer: &EngineRunState,
     bound: usize,
     continuous: bool,
 ) -> Admission {
-    let mut gate = DomainQueues::new(DomainKeys::default(), bound, Entropy::seeded(env.seed()));
-    if continuous {
-        gate = gate.with_revisit_turn(RevisitOrder::DEFAULT, RevisitDomainShare::DEFAULT.get());
-    }
     let resolved = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
-    Admission::owned(Box::new(gate), &resolved, owner.state_owner())
+    let clock = Clock::paused(env.start_time());
+    let local_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let home = Home::new(env.home().to_path_buf());
+    let secrets = Secrets::new(
+        Carried {
+            environment: BTreeMap::new(),
+            keychain: Keychain::absent(),
+            home: home.clone(),
+            entropy: Entropy::seeded(env.seed()),
+        },
+        Arc::new(AuditLog::of(&home, None, Arc::clone(&local_owner))),
+        Arc::clone(&local_owner),
+        clock,
+    );
+    let shared = Arc::new(SharedPoliteness::new(SharedPolitenessParts {
+        path: env.folder().join("politeness.sqlite"),
+        options: PolitenessOptions::default(),
+        tables: Vec::new(),
+        holder_gone: |_, _| false,
+        engine: "test-run-state".to_owned(),
+        clock,
+        secrets,
+        owner: local_owner.part("Politeness store"),
+    }));
+    let politeness = RunPoliteness::new(RunPolitenessParts {
+        shared,
+        run_id: "test-run".to_owned(),
+        epoch: 1,
+        folder: env.folder().to_path_buf(),
+        admits: false,
+        on_storage_failures: Box::new(|_, _| {}),
+        on_store_degraded: None,
+        owner: local_owner.state_owner(),
+    });
+    let entropy = RunEntropy::owned(Entropy::seeded(env.seed()), writer.state_owner());
+    let gates: Arc<dyn Gates> = Arc::new(TestGates { bound, continuous });
+    let admission = admission::of_run(
+        Some(&gates),
+        (writer, clock),
+        &entropy,
+        &politeness,
+        &resolved,
+        true,
+    )
+    .await
+    .unwrap()
+    .expect("TestGates always opens an Admission");
+    drop(politeness);
+    local_owner.wait().await;
+    admission
 }
 
 #[expect(
@@ -307,7 +387,7 @@ fn learned_tier_choices_stay_in_memory_across_spill() {
                 choices.classify(&sampled, Weighed::Matched, false, NOW);
             }
 
-            let admission = test_admission(&env, &owner, 64, false);
+            let admission = test_admission(&env, &writer, 64, false).await;
             let mut state = RunState::owned(
                 admission,
                 pool,

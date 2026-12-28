@@ -99,7 +99,7 @@ async fn reopened(
         .open(Entropy::seeded(env.seed()), true)
         .await
         .unwrap();
-    let admission = test_admission(env, owner, 64, true);
+    let admission = test_admission(env, &writer, 64, true).await;
     let state = RunState::owned(
         admission,
         pool,

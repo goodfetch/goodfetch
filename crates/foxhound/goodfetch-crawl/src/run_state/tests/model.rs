@@ -1355,7 +1355,7 @@ impl Subject {
             let (pool, opening) = stored.open(Entropy::seeded(seed), false).await.unwrap();
             let (asking, asked) = mailbox(CountedWork::default());
             let state_owner = owner.state_owner();
-            let admission = super::test_admission(&self.env, &owner, 64, false);
+            let admission = super::test_admission(&self.env, &writer, 64, false).await;
             Crawl {
                 owner,
                 writer,

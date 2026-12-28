@@ -85,7 +85,7 @@ fn with_queue_bound(
             .open(Entropy::seeded(env.seed()), true)
             .await
             .unwrap();
-        let admission = test_admission(&env, &owner, bound, true);
+        let admission = test_admission(&env, &writer, bound, true).await;
         let mut state = RunState::owned(
             admission,
             pool,

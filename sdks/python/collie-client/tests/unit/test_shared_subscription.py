@@ -37,6 +37,7 @@ from pydantic import BaseModel
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
 
+    from goodfetch_collie_client._relink import ResumableStream
     from goodfetch_collie_client.goodfetch_error import (
         BaseGoodfetchError,
         GoodfetchError,
@@ -68,8 +69,9 @@ class _Engine:
         notified: Callable[[str, object], None] | None,
         *,
         sent: Callable[[int], None] | None = None,
+        resume: ResumableStream | None = None,
     ) -> object:
-        del params  # Each call is told apart by its id.
+        del params, resume  # Each call is told apart by its id.
         call_id = self._next_id
         self._next_id += 1
         if method == "events.subscribe":

@@ -162,36 +162,56 @@ pub(super) async fn navigate(
     if opened.is_guess_only() {
         return Err(tiers.unserved(page_id, operation, false));
     }
-    if let Some(document) = opened.document_if_html() {
-        let reached = page_response(
-            &fetched.url,
-            fetched.status,
-            fetched.headers.clone(),
-            String::new(),
-        );
-        // A Challenge or a captcha a handler's own navigation meets is met
-        // as the crawl request's own document's is (spec #600): under
-        // `auto` the request moves to the browser, under a forced tier the
-        // call fails with `blocked`.
-        if let Some((_, error)) = tiers
-            .classified(&run.identity, reached, document)
-            .await
-            .filter(|(block, _)| block.checks_the_browser())
-        {
-            return Err(if forced {
-                error
-            } else {
-                tiers.unserved(page_id, BLOCKED.name, false)
-            });
-        }
-    }
+    check_block(tiers, page_id, &run, &fetched, &opened, forced).await?;
     let observed_at = fetched.observed_at;
-    let mut response = answered(tiers, page_id, &run.files, fetched).await?;
-    response.encoding = opened.encoding_name();
+    let document_encoding = opened.encoding_name();
+    let mut response = answered(
+        tiers,
+        page_id,
+        &run.files,
+        fetched,
+        document_encoding.as_deref(),
+    )
+    .await?;
+    response.encoding = document_encoding;
     tiers.navigated(page_id, opened, observed_at, at);
     Ok(Navigated {
         response: Some(response),
     })
+}
+
+/// Checks whether a handler navigation's HTML document hits a Challenge or
+/// captcha (spec #600): escalates under `auto` or raises `blocked` under a
+/// forced tier.
+async fn check_block(
+    tiers: &Served,
+    page_id: &PageId,
+    run: &BrowserRun,
+    fetched: &Fetched,
+    opened: &Opened,
+    forced: bool,
+) -> Result<(), CallError> {
+    let Some(document) = opened.document_if_html() else {
+        return Ok(());
+    };
+    let reached = page_response(
+        &fetched.url,
+        fetched.status,
+        fetched.headers.clone(),
+        String::new(),
+    );
+    if let Some((_, error)) = tiers
+        .classified(&run.identity, reached, document)
+        .await
+        .filter(|(block, _)| block.checks_the_browser())
+    {
+        return Err(if forced {
+            error
+        } else {
+            tiers.unserved(page_id, BLOCKED.name, false)
+        });
+    }
+    Ok(())
 }
 
 /// The document `fetched` answered a handler's own navigation of `run`,

@@ -3,4 +3,5 @@
 declaration = ["media_type"]
 media_type = []
 offline = ["declaration", "media_type"]
+response = ["declaration", "media_type"]
 sniffing = []

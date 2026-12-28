@@ -302,18 +302,25 @@ pub(super) fn body(
     // `unserved` and `keep_body` change the page, which this call no longer
     // holds, so that it is changed without a copy.
     drop(page);
-    let Some((run, url, request_id, body)) = own else {
+    let Some(own) = own else {
         return ready(Err(tiers.unserved(page_id, operation, false)));
     };
     let tiers = Arc::clone(tiers);
     let page_id = page_id.clone();
     Box::pin(async move {
-        let stored = run
+        let stored = own
+            .run
             .files
-            .store_body(body)
+            .store_body(
+                own.body,
+                goodfetch_engine::run_files::BodyEncodingHint::new(
+                    own.document_encoding.as_deref(),
+                    own.content_type.as_deref(),
+                ),
+            )
             .await
-            .map_err(|error| failed(&url, &error))?;
-        tiers.keep_body(&page_id, &request_id, stored.clone());
+            .map_err(|error| failed(&own.url, &error))?;
+        tiers.keep_body(&page_id, &own.request_id, stored.clone());
         Ok(encoded(&stored))
     })
 }
@@ -361,13 +368,19 @@ pub(super) fn on_browser(
             && let Some(asked) = read::<ResponseBodyParams>(params)
             && held.matches_request(&asked.request_id)
         {
-            let (run, request_id, body) = held.into_store_parts();
+            let store = held.into_store_parts();
             return Some(Box::pin(async move {
-                let stored = run
+                let stored = store
+                    .run
                     .files
-                    .store_body(body)
+                    .store_body(
+                        store.body,
+                        goodfetch_engine::run_files::BodyEncodingHint::content_type(
+                            store.content_type_header.as_deref(),
+                        ),
+                    )
                     .await
-                    .map_err(|error| failed(&request_id, &error))?;
+                    .map_err(|error| failed(&store.request_id, &error))?;
                 Ok(encoded(&stored))
             }));
         }
@@ -377,13 +390,20 @@ pub(super) fn on_browser(
         && let Some(asked) = read::<ResponseBodyParams>(params)
         && replaced.matches_request(&asked.request_id)
     {
-        let (run, request_id, body) = replaced.into_store_parts();
+        let store = replaced.into_store_parts();
         return Some(Box::pin(async move {
-            let stored = run
+            let stored = store
+                .run
                 .files
-                .store_body(body)
+                .store_body(
+                    store.body,
+                    goodfetch_engine::run_files::BodyEncodingHint::new(
+                        store.document_encoding.as_deref(),
+                        store.content_type.as_deref(),
+                    ),
+                )
                 .await
-                .map_err(|error| failed(&request_id, &error))?;
+                .map_err(|error| failed(&store.request_id, &error))?;
             Ok(encoded(&stored))
         }));
     }
@@ -727,7 +747,12 @@ fn answer_light(
             let request_id = tiers.next_light_request(&page_id)?;
             let stored = run
                 .files
-                .store_body(fetched.body)
+                .store_body(
+                    fetched.body,
+                    goodfetch_engine::run_files::BodyEncodingHint::content_type(
+                        fetched.headers.get("content-type"),
+                    ),
+                )
                 .await
                 .map_err(|error| failed(fetched.url.as_str(), &error))?;
             tiers.keep_light_body(&page_id, request_id.clone(), stored);

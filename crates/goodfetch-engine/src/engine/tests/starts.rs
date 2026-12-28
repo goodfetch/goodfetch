@@ -1847,3 +1847,394 @@ fn remote_object_checkpoint_resume_preserves_not_in_product_for_others_part_sett
         "expected no leftover staged checkpoint files on Collie"
     );
 }
+
+const PROBE_PREPARED_RECORDING: Operation = Operation {
+    name: "test.probe_prepared_recording",
+    description: "Exercises public PreparedRecording and open_replay_bytes_or_path seams.",
+    class: OperationClass::Effect,
+    kind: OperationKind::RoundTrip,
+    reach: Reach::AllSurfaces,
+    params: schema_of::<Value>,
+    result: schema_of::<Value>,
+    events: &[],
+    cancellable: false,
+    input: None,
+    bound: None,
+    stability: Stability::Experimental,
+    deprecated: None,
+    arrived_in: PROTOCOL_VERSION,
+};
+
+/// `goodfetch_engine::run` exposes `open_replay_bytes_or_path`,
+/// `prepare_recording`, `prepare_recording_with_strict_check`, and
+/// `PreparedRecording`:
+/// - `open_replay_bytes_or_path` decodes Base64 (preserving path metadata for
+///   empty archives) and rejects invalid Base64 with `recording_invalid`;
+/// - `prepare_recording_with_strict_check` runs the caller strict check only
+///   for `strict_replay` and pins its returned label fingerprint in both
+///   `strict_input()` and `recording_input()`;
+/// - `PreparedRecording::attach` attaches replay archives and binds live
+///   `RunState` onto recorders so non-staged captures persist directly into
+///   SQLite (#5145).
+#[test]
+fn prepared_recording_public_seam_handles_strict_check_base64_and_attach() {
+    use bytes::Bytes;
+    use goodfetch_protocol::run::{Recording, RecordingMode};
+
+    use crate::response_cache::{CacheRequest, Capture as _, ResponseHead};
+    use crate::run::{
+        open_replay_bytes_or_path, prepare_recording, prepare_recording_with_strict_check,
+    };
+
+    let env = TestEnv::new();
+    let warc_file = env.folder().join("prepared.warc");
+    std::fs::write(&warc_file, MINIMAL_WARC).unwrap();
+    let warc_path = warc_file.to_string_lossy().into_owned();
+    let out_warc = env.folder().join("recorded-out.warc");
+    let out_path = out_warc.to_string_lossy().into_owned();
+
+    let contribution = Contribution::new("test-prepared-recording").with_handler(Handler::new(
+        &PROBE_PREPARED_RECORDING,
+        |params: Value, context: CallContext| async move {
+            let warc_path = params["warc_path"].as_str().unwrap().to_owned();
+            let out_path = params["out_path"].as_str().unwrap().to_owned();
+            let settings = crate::settings::resolve(
+                &crate::settings::Layers::default(),
+                Product::Collie,
+                Product::Collie,
+            )
+            .expect("default settings resolve");
+
+            // 1. open_replay_bytes_or_path: empty Base64 preserves path metadata; bad Base64 fails.
+            let empty =
+                open_replay_bytes_or_path("/virtual/empty.warc", Some(""), &settings, &context)
+                    .await?;
+            assert_eq!(empty.report().file, "/virtual/empty.warc");
+            let bad = open_replay_bytes_or_path(
+                "bad.warc",
+                Some("!!!not-base64!!!"),
+                &settings,
+                &context,
+            )
+            .await
+            .expect_err("invalid Base64 must fail");
+            assert_eq!(bad.code(), "recording_invalid");
+
+            // 2. prepare_recording_with_strict_check skips caller check in plain replay mode.
+            let replay_rec = Recording {
+                mode: RecordingMode::Replay,
+                path: warc_path.clone(),
+                allow_remote_transfer: false,
+            };
+            let plain = prepare_recording_with_strict_check(
+                Some(&replay_rec),
+                None,
+                &settings,
+                None,
+                &context,
+                |_| async {
+                    Err::<Option<String>, CallError>(CallError::protocol(
+                        goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                        "strict check must not run for plain replay",
+                    ))
+                },
+            )
+            .await?;
+            assert!(plain.is_replaying());
+            assert!(plain.strict_input().is_none());
+            assert_eq!(
+                plain.recording_input().and_then(|v| v.get("mode")),
+                Some(&json!("replay"))
+            );
+
+            // 3. prepare_recording_with_strict_check pins label fingerprint for strict_replay.
+            let strict_rec = Recording {
+                mode: RecordingMode::StrictReplay,
+                path: warc_path.clone(),
+                allow_remote_transfer: false,
+            };
+            let strict_prepared = prepare_recording_with_strict_check(
+                Some(&strict_rec),
+                None,
+                &settings,
+                None,
+                &context,
+                |_| async { Ok(Some("abc123label".to_owned())) },
+            )
+            .await?;
+            assert!(strict_prepared.is_replaying());
+            assert_eq!(
+                strict_prepared
+                    .strict_input()
+                    .and_then(|s| s.label_restrictions_fingerprint.as_deref()),
+                Some("abc123label")
+            );
+            assert_eq!(
+                strict_prepared
+                    .recording_input()
+                    .and_then(|v| v.get("label_restrictions_fingerprint")),
+                Some(&json!("abc123label"))
+            );
+
+            // 4. PreparedRecording::attach attaches strict replay archives cleanly.
+            let replay_id = RunId::parse("prepared-attach-replay").unwrap();
+            strict_prepared.attach(&context, &replay_id, true, None);
+            assert!(
+                context
+                    .engine()
+                    .recordings()
+                    .is_strict_replaying(&replay_id)
+            );
+            let _ = context.engine().recordings().take_report_of(&replay_id);
+
+            // 5. Attaching a recorder with live RunState binds state so captures persist directly.
+            let record_rec = Recording {
+                mode: RecordingMode::Record,
+                path: out_path.clone(),
+                allow_remote_transfer: false,
+            };
+            let live_id = RunId::parse("guard-commit-record").unwrap();
+            let live_run = context
+                .runs()
+                .live(live_id.clone())
+                .await
+                .expect("live Run must exist");
+            let commit_prepared =
+                prepare_recording(Some(&record_rec), None, &settings, None, &context).await?;
+            assert!(!commit_prepared.is_replaying());
+            commit_prepared.attach(&context, &live_id, false, Some(live_run.state.clone()));
+            let recorder = context
+                .engine()
+                .recordings()
+                .recorder(&live_id)
+                .expect("attached recorder stays present");
+            let bound_url = url::Url::parse("https://example.test/bound").unwrap();
+            let seq = recorder
+                .capture(
+                    CacheRequest::new("GET", &bound_url, &[], Bytes::new()),
+                    ResponseHead {
+                        status: 200,
+                        headers: vec![("content-type".to_owned(), "text/plain".to_owned())],
+                    },
+                    Bytes::from_static(b"bound"),
+                    false,
+                    context.engine().clock().timestamp().into(),
+                )
+                .await;
+            // When RunState is bound and stage_for_attempt is false, capture writes directly
+            // to SQLite and returns a positive rowid without STAGED_BIT (high bit clear).
+            assert!(
+                seq > 0 && (seq & (1_u64 << 63)) == 0,
+                "expected persisted seq, got {seq:#x}"
+            );
+
+            Ok::<Value, CallError>(json!({ "ok": true }))
+        },
+    ));
+
+    let (probe, finished) = attached_on(
+        &engine_with(Product::Collie, Some(contribution)),
+        &env,
+        |mut client| async move {
+            client.send(&[hello("collie", "0.1")]).await;
+            client.next().await;
+            let started = call(
+                &mut client,
+                1,
+                "run.start",
+                json!({ "run_id": "guard-commit-record" }),
+            )
+            .await;
+            assert!(started["result"].is_object(), "start failed: {started}");
+            let probe = call(
+                &mut client,
+                2,
+                "test.probe_prepared_recording",
+                json!({ "warc_path": warc_path, "out_path": out_path }),
+            )
+            .await;
+            let finished = call(
+                &mut client,
+                3,
+                "run.finish",
+                json!({ "run_id": "guard-commit-record" }),
+            )
+            .await;
+            (probe, finished)
+        },
+    );
+
+    assert_eq!(probe["result"]["ok"], json!(true), "probe failed: {probe}");
+    assert_eq!(
+        finished["result"]["recording"]["responses_used"],
+        json!(1),
+        "finish report: {finished}"
+    );
+    assert!(
+        out_warc.is_file(),
+        "expected WARC written at {}",
+        out_warc.display()
+    );
+}
+
+const PROBE_COLLIE_RECORDING: Operation = Operation {
+    name: "test.probe_collie_recording",
+    description: "Inspects whether a live Collie Run has a recorder attached and records one response.",
+    class: OperationClass::Effect,
+    kind: OperationKind::RoundTrip,
+    reach: Reach::AllSurfaces,
+    params: schema_of::<Value>,
+    result: schema_of::<Value>,
+    events: &[],
+    cancellable: false,
+    input: None,
+    bound: None,
+    stability: Stability::Experimental,
+    deprecated: None,
+    arrived_in: PROTOCOL_VERSION,
+};
+
+/// Two concurrent pipelined Collie `run.start` calls resuming the same paused
+/// `mode: "record"` Run result in one `started_as: "resumed"` winner and one
+/// `run_in_use` loser without clobbering or evicting the winner's live
+/// recorder, so captures succeed and `run.finish` writes the WARC (#5137 B3).
+#[test]
+fn concurrent_collie_run_start_run_in_use_preserves_live_run_recording() {
+    use bytes::Bytes;
+
+    use crate::response_cache::{CacheRequest, Capture as _, ResponseHead};
+
+    let env = TestEnv::new();
+    let out_warc = env.folder().join("collie-race-record.warc");
+    let out_path = out_warc.to_string_lossy().into_owned();
+
+    let contribution = Contribution::new("test-probe-collie-recording").with_handler(Handler::new(
+        &PROBE_COLLIE_RECORDING,
+        |params: Value, context: CallContext| async move {
+            let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+            let recs = context.engine().recordings();
+            let Some(recorder) = recs.recorder(&run_id) else {
+                return Ok::<Value, CallError>(json!({ "recording": false }));
+            };
+            let url = url::Url::parse("https://example.test/after-race").unwrap();
+            let seq = recorder
+                .capture(
+                    CacheRequest::new("GET", &url, &[], Bytes::new()),
+                    ResponseHead {
+                        status: 200,
+                        headers: vec![("content-type".to_owned(), "text/plain".to_owned())],
+                    },
+                    Bytes::from_static(b"after-race"),
+                    false,
+                    context.engine().clock().timestamp().into(),
+                )
+                .await;
+            Ok::<Value, CallError>(json!({
+                "recording": true,
+                "persisted": seq > 0 && (seq & (1_u64 << 63)) == 0,
+            }))
+        },
+    ));
+
+    let (race_replies, probe, finished) = attached_on(
+        &engine_with(Product::Collie, Some(contribution)),
+        &env,
+        |mut client| async move {
+            client.send(&[hello("collie", "0.1")]).await;
+            client.next().await;
+
+            let start_params = json!({
+                "run_id": "collie-race-record",
+                "recording": { "mode": "record", "path": out_path },
+            });
+            let started = call(&mut client, 1, "run.start", start_params.clone()).await;
+            assert_eq!(started["result"]["started_as"], json!("new"), "{started}");
+
+            let paused = call(
+                &mut client,
+                2,
+                "run.pause",
+                json!({ "run_id": "collie-race-record" }),
+            )
+            .await;
+            assert!(paused["error"].is_null(), "pause failed: {paused}");
+
+            // Pipeline two concurrent `run.start` calls for the paused Run.
+            client
+                .send(&[
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "run.start",
+                        "params": start_params,
+                    }),
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "run.start",
+                        "params": start_params,
+                    }),
+                ])
+                .await;
+            let mut race_replies = Vec::with_capacity(2);
+            while race_replies.len() < 2 {
+                let message = client
+                    .next()
+                    .await
+                    .expect("engine closed before replying to pipelined run.start");
+                if message["id"] == json!(3) || message["id"] == json!(4) {
+                    race_replies.push(message);
+                }
+            }
+
+            let probe = call(
+                &mut client,
+                5,
+                "test.probe_collie_recording",
+                json!({ "run_id": "collie-race-record" }),
+            )
+            .await;
+            let finished = call(
+                &mut client,
+                6,
+                "run.finish",
+                json!({ "run_id": "collie-race-record" }),
+            )
+            .await;
+            (race_replies, probe, finished)
+        },
+    );
+
+    let resumed_count = race_replies
+        .iter()
+        .filter(|reply| reply["result"]["started_as"] == json!("resumed"))
+        .count();
+    let in_use_count = race_replies
+        .iter()
+        .filter(|reply| reply["error"]["data"]["code"] == json!("run_in_use"))
+        .count();
+    assert_eq!(
+        (resumed_count, in_use_count),
+        (1, 1),
+        "expected one resumed winner and one run_in_use loser: {race_replies:?}"
+    );
+    assert_eq!(
+        probe["result"],
+        json!({ "recording": true, "persisted": true }),
+        "losing concurrent run.start evicted live Run's recorder: {probe}"
+    );
+    assert_eq!(
+        (
+            &finished["result"]["lifecycle"],
+            &finished["result"]["recording"]["mode"],
+            &finished["result"]["recording"]["responses_used"],
+        ),
+        (&json!("finished"), &json!("record"), &json!(1)),
+        "finish report lost recording: {finished}"
+    );
+    assert!(
+        out_warc.is_file(),
+        "expected WARC written at {}",
+        out_warc.display()
+    );
+}

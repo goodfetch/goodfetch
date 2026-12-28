@@ -70,7 +70,7 @@ impl Collection<'_> {
                 .call(PageEvent::read(self.for_model), async {
                     self.page
                         .owner
-                        .reads(CdpPage::of(&self.page.driver))
+                        .reads()
                         .await?
                         .evaluate(&self.prepared, operation)
                         .await
@@ -105,7 +105,7 @@ impl Collection<'_> {
     ) -> Result<Option<page_functions::Returned>, CallError> {
         let locator_ref = crate::locator::LocatorRef::of(self.locator);
         let cdp = CdpPage::of(&self.page.driver);
-        let reads = self.page.owner.reads(cdp.clone()).await?;
+        let reads = self.page.owner.reads().await?;
         let frames = match crate::guard::frames::resolve(
             &cdp,
             &reads,
@@ -252,16 +252,16 @@ impl Pages {
         let (page, spent) = self
             .open(
                 page_id,
-                |_| {
-                    let deadline = self.events(page_id)?.wait_deadline(params.timeout)?;
+                |page| {
+                    let deadline = page.owner.wait_deadline(params.timeout)?;
                     Ok(deadline.deadline().cloned())
                 },
                 Some(context),
             )
             .await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
-        let deadline = self
-            .events(page_id)?
+        let deadline = page
+            .owner
             .wait_deadline(params.timeout)?
             .having_spent(spent);
         let world = params.world.unwrap_or(World::Isolated);

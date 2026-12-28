@@ -53,6 +53,12 @@ impl Reads {
         }
     }
 
+    /// The underlying CDP handle granted with these reads, for child-frame
+    /// resolution and discovery tied to the same owner grant.
+    pub(crate) fn cdp(&self) -> &CdpPage {
+        &self.cdp
+    }
+
     /// Calls `function`, a JavaScript function's source, with `argument` in
     /// the guard's isolated world of the frame `frame`'s document, made on
     /// the frame's first read in that document and kept in [`PageWorlds`]

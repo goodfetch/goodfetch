@@ -3080,13 +3080,14 @@ dependencies = [
  "encoding_rs",
  "futures-core",
  "futures-util",
+ "getrandom 0.3.4",
  "goodfetch-collie",
  "goodfetch-collie-client",
  "goodfetch-conformance",
  "goodfetch-dev-workspace-hack",
- "goodfetch-encoding",
  "goodfetch-engine",
  "goodfetch-protocol",
+ "goodfetch-rpc-client",
  "goodfetch-runtime",
  "goodfetch-saved-file",
  "goodfetch-sync",
@@ -3209,6 +3210,7 @@ dependencies = [
  "goodfetch-fetch-tier",
  "goodfetch-frontier",
  "goodfetch-memory-site",
+ "goodfetch-page",
  "goodfetch-protocol",
  "goodfetch-saved-file",
  "goodfetch-session-pool",
@@ -3496,6 +3498,7 @@ dependencies = [
  "goodfetch-confinement",
  "goodfetch-counted-work",
  "goodfetch-dev-workspace-hack",
+ "goodfetch-encoding",
  "goodfetch-protocol",
  "goodfetch-runtime",
  "goodfetch-saved-file",
@@ -3854,6 +3857,7 @@ dependencies = [
  "getrandom 0.3.4",
  "goodfetch-dev-workspace-hack",
  "goodfetch-protocol",
+ "goodfetch-rpc-client",
  "goodfetch-runtime",
  "goodfetch-sync",
  "goodfetch-workspace-hack",
@@ -4169,6 +4173,23 @@ dependencies = [
  "goodfetch-protocol",
  "goodfetch-workspace-hack",
  "tokio",
+]
+
+[[package]]
+name = "goodfetch-rpc-client"
+version = "0.0.0"
+dependencies = [
+ "goodfetch-dev-workspace-hack",
+ "goodfetch-protocol",
+ "goodfetch-runtime",
+ "goodfetch-sync",
+ "goodfetch-workspace-hack",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]

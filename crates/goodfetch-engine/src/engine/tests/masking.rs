@@ -481,10 +481,14 @@ const STORE_BODY: Operation = Operation {
 async fn store_body(params: Value, context: CallContext) -> Result<Value, CallError> {
     let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
     let text = params["text"].as_str().unwrap().to_owned();
+    let hint = crate::run_files::BodyEncodingHint::new(
+        params.get("document_encoding").and_then(Value::as_str),
+        params.get("content_type").and_then(Value::as_str),
+    );
     let run = context.runs().live(run_id).await.unwrap();
     let handle = run
         .files
-        .store_body(text.into_bytes().into())
+        .store_body(text.into_bytes().into(), hint)
         .await
         .unwrap();
     Ok(serde_json::to_value(handle).unwrap())
@@ -557,6 +561,7 @@ fn a_stored_response_body_masks_resolved_secrets_before_writing_to_disk() {
 
     let path = handle_value["path"].as_str().expect("BodyHandle.path");
     let size = handle_value["size"].as_u64().expect("BodyHandle.size");
+    assert_eq!(handle_value["encoding"], json!("UTF-8"));
     let disk_bytes = std::fs::read(path).expect("stored body exists on disk");
     assert_eq!(disk_bytes.len() as u64, size);
     let disk_text = String::from_utf8(disk_bytes.clone()).expect("masked body is valid UTF-8");
@@ -569,4 +574,134 @@ fn a_stored_response_body_masks_resolved_secrets_before_writing_to_disk() {
         Vec::<String>::new(),
         "canary leaked into stored body or run folder"
     );
+}
+
+/// `RunFiles::store_body` resolves canonical WHATWG `BodyHandle.encoding` on
+/// the post-masking bytes written to disk (ADR 0119).
+/// Covers: `story:11-85`
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test reads back the stored body file directly from disk to verify post-masking bytes"
+)]
+fn a_stored_response_body_resolves_canonical_encoding_on_post_masking_bytes() {
+    let env = TestEnv::new();
+    let mut canaries = Canaries::new(env.seed());
+    let key = canaries.plant(SecretKind::RunDataKey).value().to_owned();
+    let placeholder = "%run_state.key_reference%";
+    assert!(
+        key.len() > placeholder.len(),
+        "expected RunDataKey canary ({}) to be longer than placeholder ({})",
+        key.len(),
+        placeholder.len()
+    );
+    let engine = engine_with(
+        Product::Collie,
+        Some(
+            Contribution::new("test-store-body")
+                .with_handler(Handler::new(&STORE_BODY, store_body)),
+        ),
+    );
+    // Position `<meta charset="sjis">` past 1,024 bytes after `<body>` before
+    // masking, and within 1,024 bytes after masking replaces each `key` with
+    // the shorter placeholder, proving resolution runs on post-masking bytes.
+    let diff = key.len() - placeholder.len();
+    let reps = 80_usize.div_ceil(diff);
+    let masked_before_meta = "<html><body><p>".len() + reps * placeholder.len() + "</p>".len();
+    let pad_len = 980 - masked_before_meta;
+    let body_text = format!(
+        "<html><body><p>{}{}</p><meta charset=\"sjis\"></body></html>",
+        key.repeat(reps),
+        "a".repeat(pad_len)
+    );
+    assert_eq!(
+        goodfetch_encoding::response_encoding(body_text.as_bytes(), None, Some("text/html")).name(),
+        "UTF-8",
+        "pre-masking bytes must resolve to UTF-8"
+    );
+
+    let (meta_handle, doc_handle, header_handle) = attached_with(
+        &engine,
+        || keyed(&env, &key),
+        |mut client: Client| async move {
+            client
+                .send(&[json!({
+                    "jsonrpc": "2.0", "id": 0, "method": "hello",
+                    "params": {
+                        "protocol_version": "0.1", "surface": "sdk_typescript",
+                        "needs": "collie", "product_version": "1.4.0",
+                    },
+                })])
+                .await;
+            client.next().await;
+            client
+                .send(&[json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "run.start",
+                    "params": { "run_id": "body-encoding" },
+                })])
+                .await;
+            loop {
+                let message = client.next().await.expect("run.start replies");
+                if message["id"] == json!(1) {
+                    break;
+                }
+            }
+            let call = |id: i64, params: Value| {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "test.store_body",
+                    "params": params,
+                })
+            };
+            client
+                .send(&[
+                    call(
+                        2,
+                        json!({
+                            "run_id": "body-encoding",
+                            "text": body_text,
+                            "content_type": "text/html",
+                        }),
+                    ),
+                    call(
+                        3,
+                        json!({
+                            "run_id": "body-encoding",
+                            "text": "<p>hi</p>",
+                            "document_encoding": "latin1",
+                            "content_type": "text/html; charset=utf-8",
+                        }),
+                    ),
+                    call(
+                        4,
+                        json!({
+                            "run_id": "body-encoding",
+                            "text": "plain",
+                            "content_type": "text/plain; charset=sjis",
+                        }),
+                    ),
+                ])
+                .await;
+            let mut replies = std::collections::BTreeMap::new();
+            while replies.len() < 3 {
+                let message = client.next().await.expect("test.store_body replies");
+                if let Some(id) = message["id"].as_i64() {
+                    replies.insert(id, message["result"].clone());
+                }
+            }
+            (
+                replies.remove(&2).unwrap(),
+                replies.remove(&3).unwrap(),
+                replies.remove(&4).unwrap(),
+            )
+        },
+    );
+
+    assert_eq!(meta_handle["encoding"], json!("Shift_JIS"));
+    assert_eq!(doc_handle["encoding"], json!("windows-1252"));
+    assert_eq!(header_handle["encoding"], json!("Shift_JIS"));
+    let disk = std::fs::read_to_string(meta_handle["path"].as_str().unwrap()).unwrap();
+    assert!(disk.contains(placeholder));
+    assert_eq!(leaks(&canaries, &env, &[]), Vec::<String>::new());
 }

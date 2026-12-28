@@ -1,177 +1,67 @@
-"""A response's body as text and as JSON (ADR 0119), as Rust's client reads it.
+"""A response's body as text and as JSON (ADR 0119), decoded from `BodyHandle.encoding`.
 
-`text()` decodes with the response's own encoding, a navigation's document
-with the one its document was decoded with, any other with its BOM, its
-`Content-Type` charset, Chrome's `<meta>` prescan for HTML or the XML
-declaration for an XML type, then UTF-8; `json()` decodes UTF-8 and
-ignores a BOM. Rust's `response/tests.rs` and `goodfetch_encoding`'s tests
-are its twins, and TypeScript's `decoding.test.ts`.
+The Engine resolves canonical WHATWG Encoding precedence once in Rust
+(`goodfetch-encoding`). These tests verify Python's `decode` codec bridge,
+`json_of`, and single-RPC `BodyHandle.encoding` dispatch on `AsyncResponse`
+and `Response`.
 """
 
 from __future__ import annotations
 
+import hashlib
+from typing import TYPE_CHECKING, cast
+
 import pytest
-from goodfetch_collie_client._decoding import (
-    UTF_8,
-    WINDOWS_1252,
-    Kind,
-    decode,
-    json_of,
-    kind_of,
-    media_type,
-    prescan,
-    text,
-    xml_declaration,
+from goodfetch_collie_client._decoding import UTF_8, decode, json_of
+from goodfetch_collie_client.generated import models
+from goodfetch_collie_client.generated.errors import (
+    BodyUnavailableError,
+    ResponseNotJSONError,
 )
+from goodfetch_collie_client.response import AsyncResponse, Response
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from goodfetch_collie_client.handle import AsyncHandleHost, HandleHost
+    from pydantic import BaseModel
 
 SHIFT_JIS_BYTES = bytes([0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA])
 """日本語 in `Shift_JIS`."""
 
-E_ACUTE = bytes([0xE9])
-"""`é` in windows-1252."""
-
-NIHON = bytes([0x93, 0xFA, 0x96, 0x7B])
-"""日本 in `Shift_JIS`, which is no UTF-8."""
-
 SHIFT_JIS = "Shift_JIS"
-WINDOWS_1251 = "windows-1251"
-
-
-def with_shift_jis(head: str, tail: str) -> bytes:
-    """`head`, then the `Shift_JIS` bytes of 日本語, then `tail`."""
-    return head.encode() + SHIFT_JIS_BYTES + tail.encode()
-
-
-def with_e_acute(head: str, tail: str) -> bytes:
-    """`head`, then the windows-1252 byte of `é`, then `tail`."""
-    return head.encode() + E_ACUTE + tail.encode()
-
-
-def past_1024(line: str) -> str:
-    """`line` repeated past the first 1,024 bytes of a document."""
-    return line * (1024 // len(line) + 2)
-
-
-def html(head: str, body: str) -> bytes:
-    """An HTML document of `head` and `body`, with the `Shift_JIS` 日本 in its body."""
-    start = f"<!doctype html><html><head>{head}</head><body>{body}<p>"
-    return start.encode() + NIHON + b"</p></body></html>"
-
-
-@pytest.mark.covers("story:11-85")
-def test_a_navigations_document_decodes_with_the_encoding_the_browser_used() -> None:
-    """The document's own encoding wins over the `Content-Type` charset."""
-    body = with_shift_jis("<p>", "</p>")
-
-    assert text(body, "Shift_JIS", "text/html; charset=utf-8") == "<p>日本語</p>"
-
-
-@pytest.mark.covers("story:11-85")
-def test_a_bom_wins_over_the_content_type_charset_and_is_left_out() -> None:
-    """A UTF-8 BOM names the encoding and is no text."""
-    body = b"\xef\xbb\xbf" + "café".encode()
-
-    assert text(body, None, "text/plain; charset=windows-1252") == "café"
-
-
-@pytest.mark.covers("story:11-85")
-@pytest.mark.parametrize(
-    "content_type",
-    [
-        pytest.param("text/plain; charset=Shift_JIS", id="plain"),
-        pytest.param('text/plain; charset="shift_jis"', id="quoted"),
-        pytest.param("text/plain; format=flowed; Charset=sjis", id="among parameters"),
-    ],
-)
-def test_a_legacy_content_type_charset_decodes_the_body(content_type: str) -> None:
-    """A `Content-Type` charset in any spelling decodes the body."""
-    assert text(SHIFT_JIS_BYTES, None, content_type) == "日本語"
-
-
-@pytest.mark.covers("story:11-85")
-@pytest.mark.parametrize(
-    ("head", "tail"),
-    [
-        pytest.param(
-            '<!doctype html><html><head><meta charset="shift_jis"><title>',
-            "</title>",
-            id="charset attribute",
-        ),
-        pytest.param(
-            '<html><head><meta http-equiv="Content-Type"'
-            ' content="text/html; charset=Shift_JIS"><title>',
-            "</title>",
-            id="pragma",
-        ),
-        pytest.param(
-            f"<html><head>{'<meta name=k content=v>' * 50}<meta charset=sjis><title>",
-            "</title>",
-            id="late among head tags",
-        ),
-    ],
-)
-def test_an_html_body_declaring_its_encoding_in_a_meta_decodes_with_it(
-    head: str, tail: str
-) -> None:
-    """The `<meta>` reads as Chrome's prescan does, past 1,024 bytes among head tags."""
-    body = with_shift_jis(head, tail)
-
-    assert text(body, None, "text/html") == f"{head}日本語{tail}"
-
-
-@pytest.mark.covers("story:11-85")
-def test_a_content_type_charset_no_encoding_has_gives_way_to_the_meta() -> None:
-    """An unknown `Content-Type` charset reads as none."""
-    head = '<meta charset="windows-1252"><p>'
-    body = with_e_acute(head, "</p>")
-
-    assert text(body, None, "text/html; charset=no-such-encoding") == f"{head}é</p>"
-
-
-@pytest.mark.covers("story:11-85")
-@pytest.mark.parametrize(
-    "content_type",
-    [
-        pytest.param("application/xml", id="xml"),
-        pytest.param("text/xml", id="text xml"),
-        pytest.param("application/atom+xml", id="suffixed"),
-        pytest.param("text/html", id="html without a meta"),
-    ],
-)
-def test_an_xml_declaration_at_the_start_decodes_the_body(content_type: str) -> None:
-    """An XML type, or HTML with no `<meta>`, reads the XML declaration."""
-    head = '<?xml version="1.0" encoding="windows-1252"?><a>'
-    body = with_e_acute(head, "</a>")
-
-    assert text(body, None, content_type) == f"{head}é</a>"
-
-
-@pytest.mark.covers("story:11-85")
-@pytest.mark.parametrize(
-    "content_type",
-    [pytest.param("text/plain", id="another type"), pytest.param(None, id="no type")],
-)
-def test_a_body_of_another_type_reads_no_declaration_and_decodes_as_utf_8(
-    content_type: str | None,
-) -> None:
-    """Any other type decodes as UTF-8, a byte that does not decode U+FFFD."""
-    head = '<?xml version="1.0" encoding="windows-1252"?><a>'
-    body = with_e_acute(head, "</a>")
-
-    assert text(body, None, content_type) == f"{head}�</a>"
 
 
 @pytest.mark.covers("story:11-85")
 @pytest.mark.parametrize(
     ("body", "encoding", "decoded"),
     [
+        pytest.param(
+            b"\xef\xbb\xbf" + "café".encode(),
+            "UTF-8",
+            "café",
+            id="a UTF-8 BOM is left out",
+        ),
         pytest.param(b"\xff\xfea\x00", "UTF-16LE", "a", id="a UTF-16 BOM is left out"),
+        pytest.param(
+            b"\xfe\xff\x00a", "UTF-16BE", "a", id="a UTF-16BE BOM is left out"
+        ),
+        pytest.param(SHIFT_JIS_BYTES, "Shift_JIS", "日本語", id="Shift_JIS"),
         pytest.param(b"\x80\x81", "windows-1252", "€\x81", id="a C1 control"),
         pytest.param(b"\xae", "KOI8-U", "ў", id="the standard's KOI8-U"),
+        pytest.param(b"\xbe", "KOI8-U", "Ў", id="the standard's KOI8-U uppercase"),
+        pytest.param(b"\xca", "windows-1255", "ֺ", id="the standard's windows-1255"),
         pytest.param(b"\xf8", "x-user-defined", "", id="x-user-defined"),
-        pytest.param(b"abc", "replacement", "�", id="replacement"),
+        pytest.param(b"abc", "replacement", "\ufffd", id="replacement"),
+        pytest.param(b"", "replacement", "", id="empty replacement"),
         pytest.param(
-            b"\xa1", "ISO-8859-6", "�", id="a byte the encoding leaves undefined"
+            b"\xa1", "ISO-8859-6", "\ufffd", id="a byte the encoding leaves undefined"
+        ),
+        pytest.param(
+            b"\xef\xbb\xbf" + "café".encode() + b"\xff",
+            "no-such-encoding",
+            "café\ufffd",
+            id="unrecognized encoding falls back to UTF-8",
         ),
     ],
 )
@@ -201,152 +91,302 @@ def test_json_of_a_body_that_is_no_json_fails(body: bytes) -> None:
         json_of(body)
 
 
-@pytest.mark.covers("story:6-233")
-@pytest.mark.parametrize(
-    ("value", "essence", "charset"),
-    [
-        pytest.param(
-            "text/html; charset=Shift_JIS", "text/html", "Shift_JIS", id="a charset"
-        ),
-        pytest.param(
-            'Text/HTML;Charset="shift_jis"',
-            "text/html",
-            "shift_jis",
-            id="quoted in another case",
-        ),
-        pytest.param(
-            "application/xhtml+xml; q=1 ; charset = utf-8",
-            "application/xhtml+xml",
-            "utf-8",
-            id="another parameter first",
-        ),
-        pytest.param(" text/plain ", "text/plain", None, id="none"),
-    ],
-)
-def test_a_content_type_names_its_essence_and_charset(
-    value: str, essence: str, charset: str | None
+def _body_handle_wire(path: Path, body: bytes, encoding: str) -> dict[str, object]:
+    """Builds a valid wire `BodyHandle` payload for `path` holding `body`."""
+    return {
+        "run_id": "run-1",
+        "body": hashlib.sha256(body).hexdigest(),
+        "path": str(path),
+        "size": len(body),
+        "encoding": encoding,
+    }
+
+
+def _page_response(
+    *,
+    url: str = "https://example.test/page",
+    encoding: str | None = None,
+    headers: dict[str, str] | None = None,
+    request_id: str = "req-1",
+) -> models.PageResponse:
+    """Builds a `PageResponse` with controllable head fields."""
+    return models.PageResponse(
+        url=url,
+        status=200,
+        status_text="OK",
+        headers=headers if headers is not None else {},
+        encoding=encoding,
+        request_id=request_id,
+        from_service_worker=False,
+    )
+
+
+class _AsyncBodyHost:
+    """Local `AsyncHandleHost` stand-in recording `response.body` calls."""
+
+    def __init__(self, reply: dict[str, object]) -> None:
+        self.id = models.PageId("page-1")
+        self._reply = reply
+        self.calls: list[tuple[str, BaseModel, str | None]] = []
+
+    async def call(
+        self, operation: str, params: BaseModel, *, timeout_setting: str | None = None
+    ) -> object:
+        self.calls.append((operation, params, timeout_setting))
+        return self._reply
+
+
+class _SyncBodyHost:
+    """Local `HandleHost` stand-in recording `response.body` calls."""
+
+    def __init__(self, reply: dict[str, object]) -> None:
+        self.id = models.PageId("page-1")
+        self._reply = reply
+        self.calls: list[tuple[str, BaseModel, str | None]] = []
+
+    def call(
+        self, operation: str, params: BaseModel, *, timeout_setting: str | None = None
+    ) -> object:
+        self.calls.append((operation, params, timeout_setting))
+        return self._reply
+
+
+@pytest.mark.anyio
+@pytest.mark.covers("story:11-85", "operation:response.body")
+async def test_async_response_text_decodes_from_body_handle_encoding_in_one_rpc(
+    tmp_path: Path,
 ) -> None:
-    """The essence, lowercase, and the `charset` parameter, in any case and unquoted."""
-    assert media_type(value) == (essence, charset)
-
-
-@pytest.mark.covers("story:5-129")
-@pytest.mark.parametrize(
-    ("essence", "kind"),
-    [
-        pytest.param("text/html", "html", id="html"),
-        pytest.param("application/xhtml+xml", "xml", id="xhtml"),
-        pytest.param("text/xml", "xml", id="text xml"),
-        pytest.param("image/svg+xml", "xml", id="a plus xml type"),
-        pytest.param("application/json", "other", id="json"),
-    ],
-)
-def test_a_type_reads_its_own_declaration(essence: str, kind: Kind) -> None:
-    """HTML reads the `<meta>` prescan, an XML type its declaration, any other none."""
-    assert kind_of(essence) == kind
-
-
-@pytest.mark.covers("story:5-129")
-@pytest.mark.parametrize(
-    ("body", "expected"),
-    [
-        pytest.param(html("<meta charset=shift_jis>", ""), SHIFT_JIS, id="a charset"),
-        pytest.param(
-            html("<META CharSet='Shift_JIS'>", ""),
-            SHIFT_JIS,
-            id="a quoted charset in any case",
+    """`AsyncResponse.text()` uses `BodyHandle.encoding` via one `response.body` RPC."""
+    body_file = tmp_path / "body.bin"
+    body_file.write_bytes(SHIFT_JIS_BYTES)
+    host = _AsyncBodyHost(_body_handle_wire(body_file, SHIFT_JIS_BYTES, SHIFT_JIS))
+    response = AsyncResponse(
+        cast("AsyncHandleHost[models.PageId]", host),
+        _page_response(
+            encoding="UTF-8",
+            headers={"content-type": "text/plain; charset=utf-8"},
+            request_id="req-async-1",
         ),
-        pytest.param(
-            html(
-                "<meta content=\"text/html;charset='shift_jis'\""
-                " http-equiv=content-type>",
-                "",
+    )
+
+    decoded = await response.text()
+
+    assert decoded == "日本語"
+    assert response.encoding == "UTF-8"
+    assert host.calls == [
+        (
+            "response.body",
+            models.ResponseBodyParams(
+                page_id=models.PageId("page-1"), request_id="req-async-1"
             ),
-            SHIFT_JIS,
-            id="a pragma",
+            "timeout.wait",
+        )
+    ]
+
+
+@pytest.mark.covers("story:11-85", "operation:response.body")
+def test_sync_response_text_decodes_from_body_handle_encoding_in_one_rpc(
+    tmp_path: Path,
+) -> None:
+    """`Response.text()` uses `BodyHandle.encoding` via one `response.body` RPC."""
+    body_file = tmp_path / "body.bin"
+    body_file.write_bytes(SHIFT_JIS_BYTES)
+    host = _SyncBodyHost(_body_handle_wire(body_file, SHIFT_JIS_BYTES, SHIFT_JIS))
+    response = Response(
+        cast("HandleHost[models.PageId]", host),
+        _page_response(
+            encoding=None,
+            headers={"content-type": "text/plain; charset=utf-8"},
+            request_id="req-sync-1",
         ),
-        pytest.param(
-            html('<meta content="text/html; charset=shift_jis">', ""),
-            None,
-            id="a content without its pragma",
-        ),
-        pytest.param(html("<meta charset=utf-16le>", ""), UTF_8, id="a UTF-16 label"),
-        pytest.param(
-            html("<meta charset=x-user-defined>", ""), WINDOWS_1252, id="x-user-defined"
-        ),
-        pytest.param(
-            html("<meta charset=klingon><meta charset=windows-1251>", ""),
-            WINDOWS_1251,
-            id="an unknown label then a known one",
-        ),
-        pytest.param(
-            html("<!-- <meta charset=shift_jis> -->", ""), None, id="in a comment"
-        ),
-        pytest.param(
-            html("<title><meta charset=shift_jis></title>", ""), None, id="in a title"
-        ),
-        pytest.param(
-            html("<script>'<meta charset=shift_jis>'</script>", ""),
-            None,
-            id="in a script",
-        ),
-        pytest.param(
-            html(
-                f"{past_1024('<meta name=k content=v>')}<meta charset=windows-1251>", ""
+    )
+
+    decoded = response.text()
+
+    assert decoded == "日本語"
+    assert response.encoding is None
+    assert host.calls == [
+        (
+            "response.body",
+            models.ResponseBodyParams(
+                page_id=models.PageId("page-1"), request_id="req-sync-1"
             ),
-            WINDOWS_1251,
-            id="late among head tags",
-        ),
-        pytest.param(
-            html("", "<meta charset=windows-1251>"),
-            WINDOWS_1251,
-            id="after the body in the first 1024 bytes",
-        ),
-        pytest.param(
-            html("", f"{past_1024('<p>filler</p>')}<meta charset=windows-1251>"),
-            None,
-            id="after the body past 1024 bytes",
-        ),
-        pytest.param(b"<meta charset=shift_jis", None, id="an unclosed tag"),
-    ],
-)
-def test_the_prescan_reads_a_meta_as_chrome_does(
-    body: bytes, expected: str | None
+            "timeout.wait",
+        )
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.covers("story:11-85", "operation:response.body")
+async def test_async_response_body_returns_raw_bytes_in_one_rpc(
+    tmp_path: Path,
 ) -> None:
-    """Blink's `HTMLMetaCharsetParser`: 1,024 bytes, then on while head tags appear.
+    """`AsyncResponse.body()` returns raw bytes via one `response.body` RPC."""
+    body_file = tmp_path / "raw.bin"
+    body_file.write_bytes(SHIFT_JIS_BYTES)
+    host = _AsyncBodyHost(_body_handle_wire(body_file, SHIFT_JIS_BYTES, SHIFT_JIS))
+    response = AsyncResponse(
+        cast("AsyncHandleHost[models.PageId]", host),
+        _page_response(request_id="req-async-raw"),
+    )
 
-    UTF-16 reads as UTF-8 and `x-user-defined` as windows-1252; a
-    declaration in a comment, a title or a script is none, and an unknown
-    label is skipped.
-    """
-    assert prescan(body) == expected
+    raw = await response.body()
+
+    assert raw == SHIFT_JIS_BYTES
+    assert host.calls == [
+        (
+            "response.body",
+            models.ResponseBodyParams(
+                page_id=models.PageId("page-1"), request_id="req-async-raw"
+            ),
+            "timeout.wait",
+        )
+    ]
 
 
-@pytest.mark.covers("story:5-129")
-@pytest.mark.parametrize(
-    ("body", "expected"),
-    [
-        pytest.param(
-            b'<?xml version="1.0" encoding="Shift_JIS"?><a/>',
-            SHIFT_JIS,
-            id="double quoted",
-        ),
-        pytest.param(
-            b"<?xml version='1.0' encoding = 'windows-1251' ?>",
-            WINDOWS_1251,
-            id="single quoted with spaces",
-        ),
-        pytest.param(b'<?xml version="1.0" encoding="UTF-16"?>', UTF_8, id="UTF-16"),
-        pytest.param(b'<?xml version="1.0"?><a/>', None, id="no encoding"),
-        pytest.param(b'<?xml version="1.0" encoding=Shift_JIS?>', None, id="unquoted"),
-        pytest.param(
-            b' <?xml version="1.0" encoding="Shift_JIS"?>', None, id="not at the start"
-        ),
-        pytest.param(b'<?xml version="1.0" encoding="Shift_JIS"', None, id="unclosed"),
-    ],
-)
-def test_the_xml_declaration_names_an_encoding(
-    body: bytes, expected: str | None
+@pytest.mark.covers("story:11-85", "operation:response.body")
+def test_sync_response_body_returns_raw_bytes_in_one_rpc(tmp_path: Path) -> None:
+    """`Response.body()` returns raw bytes via one `response.body` RPC."""
+    body_file = tmp_path / "raw.bin"
+    body_file.write_bytes(SHIFT_JIS_BYTES)
+    host = _SyncBodyHost(_body_handle_wire(body_file, SHIFT_JIS_BYTES, SHIFT_JIS))
+    response = Response(
+        cast("HandleHost[models.PageId]", host),
+        _page_response(request_id="req-sync-raw"),
+    )
+
+    raw = response.body()
+
+    assert raw == SHIFT_JIS_BYTES
+    assert host.calls == [
+        (
+            "response.body",
+            models.ResponseBodyParams(
+                page_id=models.PageId("page-1"), request_id="req-sync-raw"
+            ),
+            "timeout.wait",
+        )
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.covers("story:11-85", "operation:response.body")
+async def test_async_response_json_decodes_utf8_ignoring_bom_and_handle_encoding(
+    tmp_path: Path,
 ) -> None:
-    """Blink's `TextResourceDecoder`: at the start, quoted, UTF-16 as UTF-8."""
-    assert xml_declaration(body) == expected
+    """`AsyncResponse.json()` parses UTF-8 ignoring a BOM and handle encoding."""
+    raw = b"\xef\xbb\xbf" + '{"name":"café"}'.encode()
+    body_file = tmp_path / "data.json"
+    body_file.write_bytes(raw)
+    host = _AsyncBodyHost(_body_handle_wire(body_file, raw, "windows-1252"))
+    response = AsyncResponse(
+        cast("AsyncHandleHost[models.PageId]", host),
+        _page_response(url="https://example.test/data.json"),
+    )
+
+    parsed = await response.json()
+
+    assert parsed == {"name": "café"}
+    assert len(host.calls) == 1
+
+
+@pytest.mark.covers("story:11-85", "operation:response.body")
+def test_sync_response_json_decodes_utf8_ignoring_bom_and_handle_encoding(
+    tmp_path: Path,
+) -> None:
+    """`Response.json()` parses UTF-8 ignoring a BOM and handle encoding."""
+    raw = b"\xef\xbb\xbf" + '{"name":"café"}'.encode()
+    body_file = tmp_path / "data.json"
+    body_file.write_bytes(raw)
+    host = _SyncBodyHost(_body_handle_wire(body_file, raw, "windows-1252"))
+    response = Response(
+        cast("HandleHost[models.PageId]", host),
+        _page_response(url="https://example.test/data.json"),
+    )
+
+    parsed = response.json()
+
+    assert parsed == {"name": "café"}
+    assert len(host.calls) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.covers("story:11-85", "operation:response.body", "error:response_not_json")
+async def test_async_response_json_raises_response_not_json_naming_url(
+    tmp_path: Path,
+) -> None:
+    """`AsyncResponse.json()` raises `ResponseNotJSONError` naming the URL."""
+    invalid = b"<html></html>"
+    body_file = tmp_path / "invalid.json"
+    body_file.write_bytes(invalid)
+    host = _AsyncBodyHost(_body_handle_wire(body_file, invalid, UTF_8))
+    response = AsyncResponse(
+        cast("AsyncHandleHost[models.PageId]", host),
+        _page_response(url="https://example.test/not-json"),
+    )
+
+    with pytest.raises(ResponseNotJSONError) as exc_info:
+        await response.json()
+
+    assert exc_info.value.code == "response_not_json"
+    assert exc_info.value.url == "https://example.test/not-json"
+
+
+@pytest.mark.covers("story:11-85", "operation:response.body", "error:response_not_json")
+def test_sync_response_json_raises_response_not_json_naming_url(
+    tmp_path: Path,
+) -> None:
+    """`Response.json()` raises `ResponseNotJSONError` naming the URL."""
+    invalid = b"[NaN]"
+    body_file = tmp_path / "nan.json"
+    body_file.write_bytes(invalid)
+    host = _SyncBodyHost(_body_handle_wire(body_file, invalid, UTF_8))
+    response = Response(
+        cast("HandleHost[models.PageId]", host),
+        _page_response(url="https://example.test/nan"),
+    )
+
+    with pytest.raises(ResponseNotJSONError) as exc_info:
+        response.json()
+
+    assert exc_info.value.code == "response_not_json"
+    assert exc_info.value.url == "https://example.test/nan"
+
+
+@pytest.mark.anyio
+@pytest.mark.covers("story:11-85", "operation:response.body", "error:body_unavailable")
+async def test_async_response_text_raises_body_unavailable_when_file_size_mismatches(
+    tmp_path: Path,
+) -> None:
+    """An async handle whose on-disk size disagrees raises `BodyUnavailableError`."""
+    body_file = tmp_path / "short.bin"
+    body_file.write_bytes(b"abc")
+    wire = _body_handle_wire(body_file, b"abc", UTF_8)
+    wire["size"] = 99
+    host = _AsyncBodyHost(wire)
+    response = AsyncResponse(
+        cast("AsyncHandleHost[models.PageId]", host), _page_response()
+    )
+
+    with pytest.raises(BodyUnavailableError) as exc_info:
+        await response.text()
+
+    assert exc_info.value.code == "body_unavailable"
+
+
+@pytest.mark.covers("story:11-85", "operation:response.body", "error:body_unavailable")
+def test_sync_response_text_raises_body_unavailable_when_file_size_mismatches(
+    tmp_path: Path,
+) -> None:
+    """A sync handle whose on-disk size disagrees raises `BodyUnavailableError`."""
+    body_file = tmp_path / "short.bin"
+    body_file.write_bytes(b"abc")
+    wire = _body_handle_wire(body_file, b"abc", UTF_8)
+    wire["size"] = 99
+    host = _SyncBodyHost(wire)
+    response = Response(cast("HandleHost[models.PageId]", host), _page_response())
+
+    with pytest.raises(BodyUnavailableError) as exc_info:
+        response.text()
+
+    assert exc_info.value.code == "body_unavailable"

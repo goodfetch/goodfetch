@@ -60,6 +60,8 @@ fn tables() -> Vec<RunStateTables> {
         crate::invariants::fixture::PAGE_DECLARED,
         goodfetch_frontier::sitemap::TABLES,
         goodfetch_frontier::syndication::TABLES,
+        goodfetch_frontier::revisit::TABLES,
+        goodfetch_frontier::lastmod_trust::TABLES,
         goodfetch_frontier::trap_links::TABLES,
         goodfetch_frontier::RULES_TABLES,
     ]
@@ -711,4 +713,1103 @@ fn a_chosen_tier_rides_the_run_state_batch_with_zero_page_waits_and_no_extra_tra
             })
         );
     }
+}
+
+/// Fixture input for one already-visited URL in a Standing source claim test.
+struct VisitedFixture {
+    url: &'static str,
+    label: &'static str,
+    last_fetched_at: Option<u64>,
+    next_visit_at: Option<u64>,
+    floor_at_ms: Option<u64>,
+}
+
+/// Standing source kind tested against the shared revisit-claim contract.
+#[derive(Clone, Copy)]
+enum ClaimSourceKind {
+    Sitemap,
+    Syndication,
+}
+
+fn seed_with_label(url: &str, label: &str) -> Seed {
+    Seed::Request(RequestSeed {
+        url: url.to_owned(),
+        label: label.to_owned(),
+        payload: None,
+        priority: 0,
+        forefront: false,
+        method: HttpMethod::get(),
+        body: None,
+        headers: std::collections::BTreeMap::new(),
+        secret_headers: std::collections::BTreeMap::new(),
+        key: None,
+    })
+}
+
+fn test_resolved_settings() -> goodfetch_engine::settings::Resolved {
+    goodfetch_engine::settings::resolve(
+        &goodfetch_engine::settings::Layers::default(),
+        goodfetch_protocol::catalog::Product::Foxhound,
+        goodfetch_protocol::catalog::Product::Foxhound,
+    )
+    .unwrap()
+}
+
+fn label_declaration(
+    settings: &serde_json::Value,
+) -> goodfetch_protocol::foxhound::crawl::LabelDeclaration {
+    goodfetch_protocol::foxhound::crawl::LabelDeclaration {
+        payload: None,
+        settings: settings.as_object().cloned().unwrap(),
+    }
+}
+
+fn test_domain_keys() -> goodfetch_engine::admission::Keys {
+    goodfetch_engine::admission::Keys::new(|url| {
+        goodfetch_frontier::Url::parse(url)
+            .ok()
+            .and_then(|parsed| parsed.host_str().map(str::to_owned))
+            .unwrap_or_default()
+    })
+}
+
+fn default_standing_source_plan(
+    source_url: &str,
+    now_ms: u64,
+    labels: Arc<crate::labels::Declared>,
+    run_policy: goodfetch_protocol::foxhound::continuous::RevisitPolicy,
+    run_hint: goodfetch_protocol::foxhound::continuous::LastmodHint,
+) -> super::SourceRevisitPlan {
+    use goodfetch_protocol::foxhound::continuous::RevisitPolicy;
+
+    super::SourceRevisitPlan {
+        sitemap_policy: RevisitPolicy::Every { interval: 60_000 },
+        news_policy: RevisitPolicy::Every { interval: 60_000 },
+        syndication_policy: RevisitPolicy::Every { interval: 60_000 },
+        site_hints: goodfetch_frontier::revisit::SiteHintSwitches::default(),
+        use_ttl: true,
+        use_sy_update_period: true,
+        now_ms,
+        url: source_url.to_owned(),
+        domain_key: goodfetch_frontier::Url::parse(source_url)
+            .unwrap()
+            .host_str()
+            .unwrap()
+            .to_owned(),
+        previous: None,
+        let_finish: false,
+        lastmod: Some(Arc::new(super::LastmodClaimConfig {
+            labels,
+            run_policy,
+            run_hint,
+        })),
+        subscription: None,
+    }
+}
+
+struct StandingSourceResult {
+    ended: Ended,
+    next_visits: std::collections::BTreeMap<String, Option<u64>>,
+    open_claims: std::collections::BTreeMap<String, String>,
+    batch_counts: (u64, u64, u64),
+}
+
+fn read_source_claim_state(
+    connection: &Connection,
+) -> (
+    std::collections::BTreeMap<String, Option<u64>>,
+    std::collections::BTreeMap<String, String>,
+) {
+    let next_visits = connection
+        .prepare("SELECT identity, next_visit_at FROM revisits")
+        .unwrap()
+        .query_map([], |row| {
+            let identity: String = row.get(0)?;
+            let next: Option<i64> = row.get(1)?;
+            Ok((identity, next.map(|value| u64::try_from(value).unwrap())))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let open_claims = connection
+        .prepare(
+            "SELECT r.identity, c.kind
+             FROM open_lastmod_claims c
+             JOIN revisits r ON r.work_item = c.work_item",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    (next_visits, open_claims)
+}
+
+struct StandingSourceInput {
+    source_seed: Seed,
+    source_url: &'static str,
+    labels:
+        std::collections::BTreeMap<String, goodfetch_protocol::foxhound::crawl::LabelDeclaration>,
+    visited: Vec<VisitedFixture>,
+    trusted_hosts: Vec<&'static str>,
+    document: super::SourceDocument,
+    plan: super::SourceRevisitPlan,
+}
+
+fn run_standing_source(env: &TestEnv, input: StandingSourceInput) -> StandingSourceResult {
+    use goodfetch_frontier::lastmod_trust::{self, ClaimKind, TrustThresholds};
+    use goodfetch_frontier::revisit::{self, RevisitRow};
+
+    let StandingSourceInput {
+        source_seed,
+        source_url,
+        labels,
+        visited,
+        trusted_hosts,
+        document,
+        plan,
+    } = input;
+    let work = CountedWork::default();
+    let resolved = test_resolved_settings();
+
+    let (ended, batch_counts) = goodfetch_test_support::runtime().block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let state = RunState::open(
+            env.folder().join("run.sqlite"),
+            &RunStateOptions {
+                durability: Durability::BATCH,
+                work: work.clone(),
+                ..RunStateOptions::default()
+            },
+            tables(),
+            1,
+            &owner,
+        )
+        .await
+        .unwrap();
+
+        let (invariants, source_leased) = state
+            .write(move |connection| {
+                let frontier = goodfetch_frontier::Invariants::new(
+                    goodfetch_frontier::Scope::default(),
+                    goodfetch_frontier::Bounds::default(),
+                )
+                .unwrap();
+                let payloads =
+                    goodfetch_frontier::payload::PayloadRules::of(&resolved, &labels).unwrap();
+                let invariants = crate::invariants::Invariants::new(
+                    frontier,
+                    payloads,
+                    crate::labels::Fragments::default(),
+                );
+                invariants.record(connection)?;
+                let mut seeds: Vec<Seed> = visited
+                    .iter()
+                    .map(|item| seed_with_label(item.url, item.label))
+                    .collect();
+                seeds.push(source_seed);
+                work_items::admit_seeds(
+                    connection,
+                    &mut work_items::Positions::of(connection)?,
+                    &invariants,
+                    &goodfetch_engine::egress::Policy::new(&["*"], &[] as &[&str]).unwrap(),
+                    &fixture::checked(&invariants, seeds),
+                )?;
+                let mut id_by_url: std::collections::BTreeMap<String, String> = connection
+                    .prepare("SELECT url, id FROM work_items")?
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                for item in &visited {
+                    let id = id_by_url.remove(item.url).unwrap();
+                    let host = goodfetch_frontier::Url::parse(item.url)
+                        .unwrap()
+                        .host_str()
+                        .unwrap()
+                        .to_owned();
+                    revisit::upsert(
+                        connection,
+                        &RevisitRow {
+                            work_item: id,
+                            identity: item.url.to_owned(),
+                            domain_key: host,
+                            next_visit_at: item.next_visit_at,
+                            last_fetched_at: item.last_fetched_at,
+                            visits: u64::from(item.last_fetched_at.is_some()),
+                            floor_at_ms: item.floor_at_ms,
+                            ..RevisitRow::default()
+                        },
+                    )?;
+                }
+                let thresholds = TrustThresholds {
+                    min_claims: 1,
+                    min_precision: 1.0,
+                    window: 1,
+                };
+                for host in &trusted_hosts {
+                    let seed_item = format!("trust-seed-{host}");
+                    lastmod_trust::open_claim(
+                        connection,
+                        &seed_item,
+                        host,
+                        host,
+                        ClaimKind::Lastmod,
+                        1_000,
+                    )?;
+                    lastmod_trust::judge_visit(
+                        connection, &seed_item, host, host, true, true, thresholds,
+                    )?;
+                }
+                let source_id = id_by_url.remove(source_url).unwrap();
+                let source_leased = work_items::lease(connection, &[source_id])?
+                    .pop()
+                    .expect("invariant: source seed is pending");
+                Ok((invariants.shared_frontier(), source_leased))
+            })
+            .await
+            .unwrap();
+        state.seal().await.unwrap();
+
+        let waits_before = work.read(Row::RunPageWaits);
+        let txs_before = work.read(Row::RunTransactions);
+        let outcome = Outcome {
+            scored: goodfetch_session_pool::Changes::default(),
+            chosen: None,
+            revisit: None,
+            touch_visited: false,
+            claim_judgement: None,
+            discovered_feeds: None,
+            warc_files: Vec::new(),
+            ending: Ending::Source {
+                attempt: work_items::AttemptKey::new(
+                    source_leased.crawl_request.id,
+                    source_leased.lease_epoch,
+                ),
+                egress: Arc::new(
+                    goodfetch_engine::egress::Policy::new(&["*"], &[] as &[&str]).unwrap(),
+                ),
+                invariants,
+                document,
+                options: Box::new(super::SourceReadOptions {
+                    sitemap: goodfetch_frontier::sitemap::ReadOptions::default(),
+                    hints: work_items::SitemapHintPolicy::default(),
+                    revisit: Some(plan),
+                }),
+                keys: test_domain_keys(),
+                work: work.clone(),
+            },
+        };
+        let written = state
+            .reserve()
+            .await
+            .unwrap()
+            .write_with(Syncing::Attempt { ended: 1, bytes: 0 }, move |connection| {
+                outcome.write_with_batch(connection, false)
+            })
+            .await
+            .unwrap();
+        let queued_waits = work.read(Row::RunPageWaits) - waits_before;
+        let queued_txs = work.read(Row::RunTransactions) - txs_before;
+        state.seal().await.unwrap();
+        let sealed_txs = work.read(Row::RunTransactions) - txs_before;
+        drop(state);
+        owner.wait().await;
+        (written.ended, (queued_waits, queued_txs, sealed_txs))
+    });
+
+    let connection = Connection::open(env.folder().join("run.sqlite")).unwrap();
+    let (next_visits, open_claims) = read_source_claim_state(&connection);
+    StandingSourceResult {
+        ended,
+        next_visits,
+        open_claims,
+        batch_counts,
+    }
+}
+
+/// Sitemap claim evaluation enforces `LastmodHint::{Off, Learned, Always}`,
+/// per-host trust learning, `<news:publication_date>` precedence over
+/// `<lastmod>` (even on untrusted hosts with `lastmod: off`), fallback to
+/// `<lastmod>` when `<news:publication_date>` is not later, relative URL
+/// resolution, and skipping entries without `last_fetched_at` (ADR 0139).
+#[test]
+fn sitemap_source_claims_enforce_lastmod_hint_modes_news_precedence_and_trust_learning() {
+    use std::collections::BTreeMap;
+
+    use goodfetch_frontier::sitemap::{Document, SitemapDate, SitemapEntry};
+    use goodfetch_protocol::foxhound::continuous::{LastmodHint, RevisitPolicy};
+    use goodfetch_protocol::foxhound::crawl::{LabelDeclaration, SitemapRule, SitemapSeed};
+    use goodfetch_protocol::foxhound::frontier::LinkPattern;
+
+    const LAST_FETCHED: u64 = 1_000_000;
+    const LATER_CLAIM: u64 = 1_500_000;
+    const OLDER_CLAIM: u64 = 900_000;
+    const NOW: u64 = 2_000_000;
+    const FAR_DUE: u64 = 90_000_000;
+
+    let env = TestEnv::new();
+    let resolved = test_resolved_settings();
+    let label_map = BTreeMap::from([
+        ("page".to_owned(), LabelDeclaration::default()),
+        (
+            "off_hint".to_owned(),
+            label_declaration(&json!({ "revisit": { "site_hints": { "lastmod": "off" } } })),
+        ),
+        (
+            "always_hint".to_owned(),
+            label_declaration(&json!({ "revisit": { "site_hints": { "lastmod": "always" } } })),
+        ),
+    ]);
+    let declared = Arc::new(
+        crate::labels::Declared::of(&label_map, crate::labels::Fragments::default(), &resolved)
+            .unwrap(),
+    );
+    let source_url = "https://trusted.test/sitemap.xml";
+    let source_seed = Seed::Sitemap(SitemapSeed {
+        sitemap: source_url.to_owned(),
+        rules: vec![SitemapRule {
+            pattern: LinkPattern::glob("**"),
+            label: "page".to_owned(),
+        }],
+    });
+    let visited = [
+        VisitedFixture {
+            url: "https://trusted.test/learned",
+            label: "page",
+            last_fetched_at: Some(LAST_FETCHED),
+            next_visit_at: Some(FAR_DUE),
+            floor_at_ms: None,
+        },
+        VisitedFixture {
+            url: "https://untrusted.test/learned",
+            label: "page",
+            last_fetched_at: Some(LAST_FETCHED),
+            next_visit_at: Some(FAR_DUE),
+            floor_at_ms: None,
+        },
+        VisitedFixture {
+            url: "https://untrusted.test/off",
+            label: "off_hint",
+            last_fetched_at: Some(LAST_FETCHED),
+            next_visit_at: Some(FAR_DUE),
+            floor_at_ms: None,
+        },
+        VisitedFixture {
+            url: "https://untrusted.test/always",
+            label: "always_hint",
+            last_fetched_at: Some(LAST_FETCHED),
+            next_visit_at: Some(FAR_DUE),
+            floor_at_ms: None,
+        },
+        VisitedFixture {
+            url: "https://untrusted.test/news-wins",
+            label: "off_hint",
+            last_fetched_at: Some(LAST_FETCHED),
+            next_visit_at: Some(FAR_DUE),
+            floor_at_ms: None,
+        },
+        VisitedFixture {
+            url: "https://trusted.test/news-old-falls-back",
+            label: "page",
+            last_fetched_at: Some(LAST_FETCHED),
+            next_visit_at: Some(FAR_DUE),
+            floor_at_ms: None,
+        },
+        VisitedFixture {
+            url: "https://trusted.test/relative",
+            label: "page",
+            last_fetched_at: Some(LAST_FETCHED),
+            next_visit_at: Some(FAR_DUE),
+            floor_at_ms: None,
+        },
+        VisitedFixture {
+            url: "https://trusted.test/unfetched",
+            label: "page",
+            last_fetched_at: None,
+            next_visit_at: Some(FAR_DUE),
+            floor_at_ms: None,
+        },
+    ];
+    let later = Some(SitemapDate {
+        ms: LATER_CLAIM,
+        date_only: false,
+    });
+    let older = Some(SitemapDate {
+        ms: OLDER_CLAIM,
+        date_only: false,
+    });
+    let document = super::SourceDocument::Sitemap(Document::Entries {
+        is_news: true,
+        entries: vec![
+            SitemapEntry {
+                loc: "https://trusted.test/learned".to_owned(),
+                lastmod: later,
+                ..SitemapEntry::loc("")
+            },
+            SitemapEntry {
+                loc: "https://untrusted.test/learned".to_owned(),
+                lastmod: later,
+                ..SitemapEntry::loc("")
+            },
+            SitemapEntry {
+                loc: "https://untrusted.test/off".to_owned(),
+                lastmod: later,
+                ..SitemapEntry::loc("")
+            },
+            SitemapEntry {
+                loc: "https://untrusted.test/always".to_owned(),
+                lastmod: later,
+                ..SitemapEntry::loc("")
+            },
+            SitemapEntry {
+                loc: "https://untrusted.test/news-wins".to_owned(),
+                lastmod: later,
+                news_publication_date: later,
+                ..SitemapEntry::loc("")
+            },
+            SitemapEntry {
+                loc: "https://trusted.test/news-old-falls-back".to_owned(),
+                lastmod: later,
+                news_publication_date: older,
+                ..SitemapEntry::loc("")
+            },
+            SitemapEntry {
+                loc: "/relative".to_owned(),
+                lastmod: later,
+                ..SitemapEntry::loc("")
+            },
+            SitemapEntry {
+                loc: "https://trusted.test/unfetched".to_owned(),
+                lastmod: later,
+                ..SitemapEntry::loc("")
+            },
+        ],
+    });
+    let plan = default_standing_source_plan(
+        source_url,
+        NOW,
+        declared,
+        RevisitPolicy::Every {
+            interval: 86_400_000,
+        },
+        LastmodHint::Learned,
+    );
+
+    let result = run_standing_source(
+        &env,
+        StandingSourceInput {
+            source_seed,
+            source_url,
+            labels: label_map,
+            visited: visited.into(),
+            trusted_hosts: vec!["trusted.test"],
+            document,
+            plan,
+        },
+    );
+
+    let Ended::SourceRead {
+        brought_forward,
+        lastmod_generated,
+        ..
+    } = result.ended
+    else {
+        panic!("expected SourceRead, got {:?}", result.ended);
+    };
+    assert!(!lastmod_generated);
+    assert_eq!(result.batch_counts, (0, 0, 1));
+    let brought: BTreeMap<String, Option<u64>> = brought_forward
+        .into_iter()
+        .map(|item| (item.row.identity, item.row.next_visit_at))
+        .collect();
+    assert_eq!(
+        brought,
+        BTreeMap::from([
+            ("https://trusted.test/learned".to_owned(), Some(NOW)),
+            (
+                "https://trusted.test/news-old-falls-back".to_owned(),
+                Some(NOW),
+            ),
+            ("https://trusted.test/relative".to_owned(), Some(NOW)),
+            ("https://untrusted.test/always".to_owned(), Some(NOW)),
+            ("https://untrusted.test/news-wins".to_owned(), Some(NOW)),
+        ])
+    );
+    assert_eq!(
+        result.next_visits.get("https://untrusted.test/learned"),
+        Some(&Some(FAR_DUE))
+    );
+    assert_eq!(
+        result.next_visits.get("https://untrusted.test/off"),
+        Some(&Some(FAR_DUE))
+    );
+    assert_eq!(
+        result.next_visits.get("https://trusted.test/unfetched"),
+        Some(&Some(FAR_DUE))
+    );
+    assert_eq!(
+        result.open_claims,
+        BTreeMap::from([
+            (
+                "https://trusted.test/learned".to_owned(),
+                "lastmod".to_owned()
+            ),
+            (
+                "https://trusted.test/news-old-falls-back".to_owned(),
+                "lastmod".to_owned(),
+            ),
+            (
+                "https://trusted.test/relative".to_owned(),
+                "lastmod".to_owned()
+            ),
+            (
+                "https://untrusted.test/always".to_owned(),
+                "lastmod".to_owned()
+            ),
+            (
+                "https://untrusted.test/learned".to_owned(),
+                "lastmod".to_owned()
+            ),
+            (
+                "https://untrusted.test/news-wins".to_owned(),
+                "news".to_owned()
+            ),
+        ])
+    );
+}
+
+/// A stamped sitemap (`>= 10` entries with `>= 90 %` sharing one `<lastmod>`)
+/// flags `lastmod_generated`, opens no `<lastmod>` claims even on a trusted
+/// host, and still honours `<news:publication_date>` claims (ADR 0139).
+#[test]
+fn stamped_sitemap_suppresses_lastmod_claims_while_preserving_news_publication_date() {
+    use std::collections::BTreeMap;
+
+    use goodfetch_frontier::sitemap::{Document, SitemapDate, SitemapEntry};
+    use goodfetch_protocol::foxhound::continuous::{LastmodHint, RevisitPolicy};
+    use goodfetch_protocol::foxhound::crawl::{LabelDeclaration, SitemapRule, SitemapSeed};
+    use goodfetch_protocol::foxhound::frontier::LinkPattern;
+
+    const LAST_FETCHED: u64 = 1_000_000;
+    const STAMP: u64 = 1_500_000;
+    const NOW: u64 = 2_000_000;
+    const FAR_DUE: u64 = 90_000_000;
+
+    let env = TestEnv::new();
+    let resolved = test_resolved_settings();
+    let label_map = BTreeMap::from([("page".to_owned(), LabelDeclaration::default())]);
+    let declared = Arc::new(
+        crate::labels::Declared::of(&label_map, crate::labels::Fragments::default(), &resolved)
+            .unwrap(),
+    );
+    let source_url = "https://stamped.test/sitemap.xml";
+    let source_seed = Seed::Sitemap(SitemapSeed {
+        sitemap: source_url.to_owned(),
+        rules: vec![SitemapRule {
+            pattern: LinkPattern::glob("**"),
+            label: "page".to_owned(),
+        }],
+    });
+    let visited = [
+        VisitedFixture {
+            url: "https://stamped.test/p1",
+            label: "page",
+            last_fetched_at: Some(LAST_FETCHED),
+            next_visit_at: Some(FAR_DUE),
+            floor_at_ms: None,
+        },
+        VisitedFixture {
+            url: "https://stamped.test/p10",
+            label: "page",
+            last_fetched_at: Some(LAST_FETCHED),
+            next_visit_at: Some(FAR_DUE),
+            floor_at_ms: None,
+        },
+    ];
+    let stamp = Some(SitemapDate {
+        ms: STAMP,
+        date_only: false,
+    });
+    let mut entries: Vec<SitemapEntry> = (1..=9)
+        .map(|i| SitemapEntry {
+            loc: format!("https://stamped.test/p{i}"),
+            lastmod: stamp,
+            ..SitemapEntry::loc("")
+        })
+        .collect();
+    entries.push(SitemapEntry {
+        loc: "https://stamped.test/p10".to_owned(),
+        lastmod: stamp,
+        news_publication_date: stamp,
+        ..SitemapEntry::loc("")
+    });
+    let document = super::SourceDocument::Sitemap(Document::Entries {
+        is_news: true,
+        entries,
+    });
+    let plan = default_standing_source_plan(
+        source_url,
+        NOW,
+        declared,
+        RevisitPolicy::Every {
+            interval: 86_400_000,
+        },
+        LastmodHint::Always,
+    );
+
+    let result = run_standing_source(
+        &env,
+        StandingSourceInput {
+            source_seed,
+            source_url,
+            labels: label_map,
+            visited: visited.into(),
+            trusted_hosts: vec!["stamped.test"],
+            document,
+            plan,
+        },
+    );
+
+    let Ended::SourceRead {
+        brought_forward,
+        lastmod_generated,
+        ..
+    } = result.ended
+    else {
+        panic!("expected SourceRead, got {:?}", result.ended);
+    };
+    assert!(lastmod_generated);
+    let brought: Vec<(String, Option<u64>)> = brought_forward
+        .into_iter()
+        .map(|item| (item.row.identity, item.row.next_visit_at))
+        .collect();
+    assert_eq!(
+        brought,
+        vec![("https://stamped.test/p10".to_owned(), Some(NOW))]
+    );
+    assert_eq!(
+        result.next_visits.get("https://stamped.test/p1"),
+        Some(&Some(FAR_DUE))
+    );
+    assert_eq!(
+        result.open_claims,
+        BTreeMap::from([("https://stamped.test/p10".to_owned(), "news".to_owned())])
+    );
+}
+
+/// Both sitemap and syndication Standing source claims clamp brought-forward
+/// due times by site floors and `policy.min`, leave `never` policies
+/// unscheduled, only update `next_visit_at` when strictly earlier, resolve
+/// relative URLs against the source URL, and skip hostless or unfetched
+/// entries (ADR 0139).
+#[rstest::rstest]
+#[case::sitemap(ClaimSourceKind::Sitemap)]
+#[case::syndication(ClaimSourceKind::Syndication)]
+fn standing_source_claims_clamp_by_floor_and_min_preserve_never_and_update_earlier_only(
+    #[case] kind: ClaimSourceKind,
+) {
+    use std::collections::BTreeMap;
+
+    use goodfetch_frontier::sitemap::{Document, SitemapDate, SitemapEntry};
+    use goodfetch_frontier::syndication::{FeedDocument, FeedEntry};
+    use goodfetch_protocol::foxhound::continuous::{LastmodHint, RevisitPolicy};
+    use goodfetch_protocol::foxhound::crawl::{SitemapRule, SitemapSeed, SyndicationSeed};
+    use goodfetch_protocol::foxhound::frontier::LinkPattern;
+
+    const LAST_FETCHED: u64 = 1_000_000;
+    const CLAIM_AT: u64 = 1_050_000;
+    const NOW: u64 = 1_100_000;
+    const MIN_MS: u64 = 200_000; // last_fetched + min = 1_200_000 (> NOW)
+    const FLOOR_AT: u64 = 1_300_000; // > last_fetched + min
+    const FAR_DUE: u64 = 90_000_000;
+    const EARLIER_DUE: u64 = 1_150_000; // < last_fetched + min (1_200_000)
+    const EQUAL_DUE: u64 = 1_200_000; // == last_fetched + min
+
+    let env = TestEnv::new();
+    let resolved = test_resolved_settings();
+    let label_map = BTreeMap::from([
+        (
+            "adaptive".to_owned(),
+            label_declaration(&json!({
+                "revisit": {
+                    "policy": {
+                        "kind": "adaptive",
+                        "initial": 3_600_000,
+                        "min": MIN_MS,
+                        "max": 86_400_000
+                    }
+                }
+            })),
+        ),
+        (
+            "never_page".to_owned(),
+            label_declaration(&json!({ "revisit": { "policy": { "kind": "never" } } })),
+        ),
+    ]);
+    let declared = Arc::new(
+        crate::labels::Declared::of(&label_map, crate::labels::Fragments::default(), &resolved)
+            .unwrap(),
+    );
+    let rules = vec![SitemapRule {
+        pattern: LinkPattern::glob("**"),
+        label: "adaptive".to_owned(),
+    }];
+    let (source_url, source_seed) = match kind {
+        ClaimSourceKind::Sitemap => (
+            "https://shared.test/sitemap.xml",
+            Seed::Sitemap(SitemapSeed {
+                sitemap: "https://shared.test/sitemap.xml".to_owned(),
+                rules,
+            }),
+        ),
+        ClaimSourceKind::Syndication => (
+            "https://shared.test/feed.xml",
+            Seed::Syndication(SyndicationSeed {
+                syndication: "https://shared.test/feed.xml".to_owned(),
+                rules,
+            }),
+        ),
+    };
+    let visited = [
+        VisitedFixture {
+            url: "https://shared.test/min-clamped",
+            label: "adaptive",
+            last_fetched_at: Some(LAST_FETCHED),
+            next_visit_at: Some(FAR_DUE),
+            floor_at_ms: None,
+        },
+        VisitedFixture {
+            url: "https://shared.test/floor-clamped",
+            label: "adaptive",
+            last_fetched_at: Some(LAST_FETCHED),
+            next_visit_at: Some(FAR_DUE),
+            floor_at_ms: Some(FLOOR_AT),
+        },
+        VisitedFixture {
+            url: "https://shared.test/never",
+            label: "never_page",
+            last_fetched_at: Some(LAST_FETCHED),
+            next_visit_at: None,
+            floor_at_ms: None,
+        },
+        VisitedFixture {
+            url: "https://shared.test/already-earlier",
+            label: "adaptive",
+            last_fetched_at: Some(LAST_FETCHED),
+            next_visit_at: Some(EARLIER_DUE),
+            floor_at_ms: None,
+        },
+        VisitedFixture {
+            url: "https://shared.test/already-equal",
+            label: "adaptive",
+            last_fetched_at: Some(LAST_FETCHED),
+            next_visit_at: Some(EQUAL_DUE),
+            floor_at_ms: None,
+        },
+        VisitedFixture {
+            url: "https://shared.test/relative",
+            label: "adaptive",
+            last_fetched_at: Some(LAST_FETCHED),
+            next_visit_at: Some(FAR_DUE),
+            floor_at_ms: None,
+        },
+        VisitedFixture {
+            url: "https://shared.test/unfetched",
+            label: "adaptive",
+            last_fetched_at: None,
+            next_visit_at: Some(FAR_DUE),
+            floor_at_ms: None,
+        },
+    ];
+    let claim_date = Some(SitemapDate {
+        ms: CLAIM_AT,
+        date_only: false,
+    });
+    let raw_urls = [
+        "https://shared.test/min-clamped",
+        "https://shared.test/floor-clamped",
+        "https://shared.test/never",
+        "https://shared.test/already-earlier",
+        "https://shared.test/already-equal",
+        "/relative",
+        "https://shared.test/unfetched",
+        "mailto:news@shared.test",
+    ];
+    let document = match kind {
+        ClaimSourceKind::Sitemap => super::SourceDocument::Sitemap(Document::Entries {
+            is_news: false,
+            entries: raw_urls
+                .iter()
+                .map(|&loc| SitemapEntry {
+                    loc: loc.to_owned(),
+                    lastmod: claim_date,
+                    ..SitemapEntry::loc("")
+                })
+                .collect(),
+        }),
+        ClaimSourceKind::Syndication => {
+            super::SourceDocument::Syndication(Box::new(super::FeedRead {
+                document: Some(FeedDocument {
+                    entries: raw_urls
+                        .iter()
+                        .map(|&link| FeedEntry {
+                            link: link.to_owned(),
+                            updated_at: claim_date,
+                        })
+                        .collect(),
+                    ..FeedDocument::default()
+                }),
+                headers: goodfetch_fetch_tier::SourceHeaders::default(),
+            }))
+        }
+    };
+    let plan = default_standing_source_plan(
+        source_url,
+        NOW,
+        declared,
+        RevisitPolicy::Every {
+            interval: 86_400_000,
+        },
+        LastmodHint::Always,
+    );
+
+    let result = run_standing_source(
+        &env,
+        StandingSourceInput {
+            source_seed,
+            source_url,
+            labels: label_map,
+            visited: visited.into(),
+            trusted_hosts: Vec::new(),
+            document,
+            plan,
+        },
+    );
+
+    let Ended::SourceRead {
+        brought_forward, ..
+    } = result.ended
+    else {
+        panic!("expected SourceRead, got {:?}", result.ended);
+    };
+    assert_eq!(result.batch_counts, (0, 0, 1));
+    let brought: BTreeMap<String, Option<u64>> = brought_forward
+        .into_iter()
+        .map(|item| (item.row.identity, item.row.next_visit_at))
+        .collect();
+    assert_eq!(
+        brought,
+        BTreeMap::from([
+            (
+                "https://shared.test/floor-clamped".to_owned(),
+                Some(FLOOR_AT)
+            ),
+            (
+                "https://shared.test/min-clamped".to_owned(),
+                Some(1_200_000)
+            ),
+            ("https://shared.test/relative".to_owned(), Some(1_200_000)),
+        ])
+    );
+    assert_eq!(
+        result.next_visits.get("https://shared.test/never"),
+        Some(&None)
+    );
+    assert_eq!(
+        result
+            .next_visits
+            .get("https://shared.test/already-earlier"),
+        Some(&Some(EARLIER_DUE))
+    );
+    assert_eq!(
+        result.next_visits.get("https://shared.test/already-equal"),
+        Some(&Some(EQUAL_DUE))
+    );
+    assert_eq!(
+        result.next_visits.get("https://shared.test/unfetched"),
+        Some(&Some(FAR_DUE))
+    );
+    assert!(
+        !result
+            .open_claims
+            .contains_key("https://shared.test/unfetched")
+    );
+}
+
+/// Syndication feed update claims open `ClaimKind::News` and bring revisits
+/// forward regardless of `LastmodHint::Off` or host trust, and an unchanged
+/// revisit increments `news_false_claims` without `<lastmod>` trust learning
+/// (ADR 0139).
+#[test]
+fn syndication_update_claims_bring_forward_unlearned_and_count_news_false_claims() {
+    use std::collections::BTreeMap;
+
+    use goodfetch_frontier::lastmod_trust::{self, TrustThresholds};
+    use goodfetch_frontier::sitemap::SitemapDate;
+    use goodfetch_frontier::syndication::{FeedDocument, FeedEntry};
+    use goodfetch_protocol::foxhound::continuous::{LastmodHint, RevisitPolicy};
+    use goodfetch_protocol::foxhound::crawl::{LabelDeclaration, SitemapRule, SyndicationSeed};
+    use goodfetch_protocol::foxhound::frontier::LinkPattern;
+
+    const LAST_FETCHED: u64 = 1_000_000;
+    const LATER_UPDATE: u64 = 1_500_000;
+    const OLDER_UPDATE: u64 = 900_000;
+    const NOW: u64 = 2_000_000;
+    const FAR_DUE: u64 = 90_000_000;
+
+    let env = TestEnv::new();
+    let resolved = test_resolved_settings();
+    let label_map = BTreeMap::from([("page".to_owned(), LabelDeclaration::default())]);
+    let declared = Arc::new(
+        crate::labels::Declared::of(&label_map, crate::labels::Fragments::default(), &resolved)
+            .unwrap(),
+    );
+    let source_url = "https://feeds.test/rss.xml";
+    let source_seed = Seed::Syndication(SyndicationSeed {
+        syndication: source_url.to_owned(),
+        rules: vec![SitemapRule {
+            pattern: LinkPattern::glob("**"),
+            label: "page".to_owned(),
+        }],
+    });
+    let visited = [
+        VisitedFixture {
+            url: "https://feeds.test/updated",
+            label: "page",
+            last_fetched_at: Some(LAST_FETCHED),
+            next_visit_at: Some(FAR_DUE),
+            floor_at_ms: None,
+        },
+        VisitedFixture {
+            url: "https://feeds.test/stale",
+            label: "page",
+            last_fetched_at: Some(LAST_FETCHED),
+            next_visit_at: Some(FAR_DUE),
+            floor_at_ms: None,
+        },
+        VisitedFixture {
+            url: "https://feeds.test/undated",
+            label: "page",
+            last_fetched_at: Some(LAST_FETCHED),
+            next_visit_at: Some(FAR_DUE),
+            floor_at_ms: None,
+        },
+    ];
+    let document = super::SourceDocument::Syndication(Box::new(super::FeedRead {
+        document: Some(FeedDocument {
+            entries: vec![
+                FeedEntry {
+                    link: "https://feeds.test/updated".to_owned(),
+                    updated_at: Some(SitemapDate {
+                        ms: LATER_UPDATE,
+                        date_only: false,
+                    }),
+                },
+                FeedEntry {
+                    link: "https://feeds.test/stale".to_owned(),
+                    updated_at: Some(SitemapDate {
+                        ms: OLDER_UPDATE,
+                        date_only: false,
+                    }),
+                },
+                FeedEntry::link("https://feeds.test/undated"),
+            ],
+            ..FeedDocument::default()
+        }),
+        headers: goodfetch_fetch_tier::SourceHeaders::default(),
+    }));
+    let plan = default_standing_source_plan(
+        source_url,
+        NOW,
+        declared,
+        RevisitPolicy::Every {
+            interval: 86_400_000,
+        },
+        LastmodHint::Off,
+    );
+
+    let result = run_standing_source(
+        &env,
+        StandingSourceInput {
+            source_seed,
+            source_url,
+            labels: label_map,
+            visited: visited.into(),
+            trusted_hosts: Vec::new(),
+            document,
+            plan,
+        },
+    );
+
+    let Ended::SourceRead {
+        brought_forward,
+        lastmod_generated,
+        ..
+    } = result.ended
+    else {
+        panic!("expected SourceRead, got {:?}", result.ended);
+    };
+    assert!(!lastmod_generated);
+    assert_eq!(result.batch_counts, (0, 0, 1));
+    assert_eq!(brought_forward.len(), 1);
+    let updated_row = brought_forward[0].row.clone();
+    assert_eq!(updated_row.identity, "https://feeds.test/updated");
+    assert_eq!(updated_row.next_visit_at, Some(NOW));
+    assert_eq!(
+        result.next_visits.get("https://feeds.test/stale"),
+        Some(&Some(FAR_DUE))
+    );
+    assert_eq!(
+        result.next_visits.get("https://feeds.test/undated"),
+        Some(&Some(FAR_DUE))
+    );
+    assert_eq!(
+        result.open_claims,
+        BTreeMap::from([("https://feeds.test/updated".to_owned(), "news".to_owned())])
+    );
+
+    // Judging the brought-forward revisit as unchanged counts one news false
+    // claim for `feeds.test` without learning `<lastmod>` trust.
+    let connection = Connection::open(env.folder().join("run.sqlite")).unwrap();
+    let leased = work_items::lease(&connection, std::slice::from_ref(&updated_row.work_item))
+        .unwrap()
+        .pop()
+        .expect("invariant: visited work item can be leased for revisit");
+    let judge_outcome = Outcome {
+        scored: goodfetch_session_pool::Changes::default(),
+        chosen: None,
+        revisit: Some(updated_row),
+        touch_visited: false,
+        claim_judgement: Some(super::ClaimJudgement {
+            host: "feeds.test".to_owned(),
+            domain_key: "feeds.test".to_owned(),
+            changed: false,
+            is_revisit: true,
+            thresholds: TrustThresholds {
+                min_claims: 1,
+                min_precision: 0.5,
+                window: 4,
+            },
+        }),
+        discovered_feeds: None,
+        warc_files: Vec::new(),
+        ending: Ending::End {
+            work_item: leased.crawl_request.id,
+            lease_epoch: leased.lease_epoch,
+            unsuccessful: Unsuccessful::Unchanged,
+            ended_at: ended_at(),
+        },
+    };
+    let written = judge_outcome.write_with_batch(&connection, false).unwrap();
+    assert!(matches!(
+        written.ended,
+        Ended::Unsuccessful {
+            ended: true,
+            again: work_items::Again::Not,
+            ..
+        }
+    ));
+    let summary = lastmod_trust::summary(&connection).unwrap();
+    assert_eq!(summary.trusted_hosts, Vec::<String>::new());
+    assert_eq!(summary.hosts, Vec::new());
+    assert_eq!(summary.news_false_claims.get("feeds.test"), Some(&1));
 }

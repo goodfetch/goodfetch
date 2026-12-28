@@ -288,7 +288,7 @@ export const foxhoundWire: Wire<keyof FoxhoundOperationTypes & string, keyof Fox
     "SinkPluginFinishParams": { fields: { "run_epoch": "runEpoch", "run_id": "runId" } },
     "SinkPluginFinishResult": { fields: { "superseded_run_epoch": "supersededRunEpoch" } },
     "SinkPluginProbeParams": { fields: { "run_epoch": "runEpoch", "run_id": "runId", "write_mode": "writeMode" } },
-    "SinkPluginProbeResult": { fields: { "guarantee_class": "guaranteeClass" } },
+    "SinkPluginProbeResult": { fields: { "guarantee_class": "guaranteeClass", "superseded_run_epoch": "supersededRunEpoch" } },
     "SinkPluginRecord": { fields: { "committed_at": "committedAt", "delivery_id": "deliveryId" } },
     "SinkPluginRejectedRecord": { fields: { "delivery_id": "deliveryId" } },
     "SinkReport": { fields: { "dead_letters": "deadLetters", "guarantee_class": "guaranteeClass", "outside_dedup_window": "outsideDedupWindow", "undeclared_datasets": "undeclaredDatasets" } },

@@ -14,18 +14,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use goodfetch_engine::admission::{Placement, Waiting};
+use goodfetch_engine::admission::Placement;
 use goodfetch_frontier::queue_position::QueuePosition;
 use goodfetch_frontier::revisit::{
     self, DUE_WINDOW_LIMIT, DueEntry, DueKey, DueWindow, RevisitRow, ScheduledRevisit,
 };
-use goodfetch_frontier::{Place, SharedBudget};
+use goodfetch_frontier::{BudgetGuard, BudgetHolder, Place, SharedBudget};
 use rusqlite::Connection;
 
-use super::{
-    ResidentBytes, ResidentMap, RunState, StateError, lease_heap_bytes, revisit_text_bytes,
-    tree_bytes,
-};
+use super::overlay::CommitOverlay;
+use super::{ResidentMap, RunState, StateError, lease_heap_bytes, revisit_text_bytes, tree_bytes};
 use crate::work_items::{CountedAs, Failure, Leased};
 
 /// A visit and the lease it prepared. The complete schedule and the open
@@ -80,13 +78,8 @@ pub(super) struct RevisitTracker {
     /// once spilled (or when `budget == 0`), in which case due windows are
     /// read from the run file through a reader.
     whole: Option<WholeRevisits>,
-    /// Only changes made at `seen_commits` can still be invisible to readers.
-    unwritten: BTreeMap<Arc<str>, Arc<Visit>>,
-    /// What a spill leaves behind. Budget checks must stay independent
-    /// of the number of visits in the open batch.
-    unwritten_bytes: u64,
-    /// Prune once per acknowledged batch, even when no visit is due.
-    seen_commits: u64,
+    /// Shared commit-visibility watermark and uncommitted-change overlay.
+    overlay: CommitOverlay<Arc<str>, Arc<Visit>>,
     /// First schedule date not offered to the gate. An empty schedule
     /// stays asleep until a visit, a site hint or a push supplies a date.
     next_due: Option<u64>,
@@ -122,7 +115,7 @@ fn domain_bytes(key: &str, count: usize) -> u64 {
 
 /// Full in-memory revisit schedule within the Run's memory budget.
 struct WholeRevisits {
-    resident: ResidentBytes,
+    resident: BudgetGuard,
     /// Visits, index text and per-domain trees. The sizes of the three
     /// top-level collections are available directly when reporting.
     held: u64,
@@ -134,9 +127,9 @@ struct WholeRevisits {
 }
 
 impl WholeRevisits {
-    fn new(budget: SharedBudget) -> Self {
+    fn new(budget: &SharedBudget) -> Self {
         Self {
-            resident: ResidentBytes::new(budget),
+            resident: budget.holder(BudgetHolder::ScheduledRevisits),
             held: 0,
             rows: ResidentMap::default(),
             due_global: BTreeSet::new(),
@@ -177,7 +170,7 @@ impl WholeRevisits {
         }
     }
 
-    fn insert(&mut self, id: Arc<str>, visit: Arc<Visit>, beside: u64) -> bool {
+    fn insert(&mut self, id: Arc<str>, visit: Arc<Visit>) {
         let row = &visit.scheduled.row;
         self.remove(&row.work_item);
         self.held = self.held.saturating_add(visit.indexed_bytes());
@@ -196,7 +189,6 @@ impl WholeRevisits {
         }
         self.rows.insert(id, visit);
         self.report();
-        self.resident.fits(beside)
     }
 
     fn arrivals(&self, from: DueKey, now_ms: u64) -> DueWindow {
@@ -257,15 +249,15 @@ impl OpenedRevisits {
     }
 
     /// Reads persisted `revisits` rows on Continuous crawl open/resume,
-    /// keeping them in memory when within `budget` beside `beside` bytes.
+    /// keeping them in memory when within `budget` beside what the Frontier
+    /// and pending work items already loaded.
     ///
     /// # Errors
     ///
     /// Returns SQLite errors from reading `revisits`.
     pub(super) fn read(
         connection: &Connection,
-        budget: Option<SharedBudget>,
-        beside: u64,
+        budget: Option<&SharedBudget>,
     ) -> rusqlite::Result<Self> {
         let Some(budget) = budget else {
             return Ok(Self {
@@ -273,24 +265,25 @@ impl OpenedRevisits {
                 whole: None,
             });
         };
-        let mut whole = WholeRevisits::new(budget);
-        if !whole.resident.fits(beside) {
+        if !budget.fits() {
             return Ok(Self {
                 enabled: true,
                 whole: None,
             });
         }
+        let mut whole = WholeRevisits::new(budget);
         let complete = revisit::load_schedule(connection, |scheduled| {
             let (id, visit) = Visit {
                 scheduled,
                 next: None,
             }
             .indexed();
-            whole.insert(id, visit, beside)
+            whole.insert(id, visit);
+            whole.resident.fits()
         })?;
         Ok(Self {
             enabled: true,
-            whole: complete.then_some(whole),
+            whole: (complete && whole.resident.fits()).then_some(whole),
         })
     }
 }
@@ -301,9 +294,7 @@ impl RevisitTracker {
         Self {
             enabled: opened.enabled,
             whole: opened.whole,
-            unwritten: BTreeMap::new(),
-            unwritten_bytes: 0,
-            seen_commits: 0,
+            overlay: CommitOverlay::new(),
             next_due: opened.enabled.then_some(0),
             outside: HashMap::new(),
             active: HashMap::new(),
@@ -311,41 +302,41 @@ impl RevisitTracker {
         }
     }
 
-    /// Drops unwritten-batch overlay entries that readers can now see.
-    fn seen(&mut self, committed: u64) {
-        if committed > self.seen_commits {
-            self.sealed();
-            self.seen_commits = committed;
-        }
+    /// Drops uncommitted-batch overlay entries that readers can now see.
+    pub(super) fn seen(&mut self, committed: u64) {
+        self.overlay.seen(committed);
     }
 
-    /// Drops all unwritten-batch overlay entries after `seal()`.
+    /// Drops all uncommitted-batch overlay entries after `seal()`.
     pub(super) fn sealed(&mut self) {
-        self.unwritten.clear();
-        self.unwritten_bytes = 0;
+        self.overlay.sealed();
     }
 
     /// Spills the cached in-memory revisit schedule under memory pressure or
-    /// budget exhaustion, keeping the unwritten-batch overlay until sealed.
+    /// budget exhaustion, keeping the uncommitted-batch overlay until sealed.
     pub(super) fn spill(&mut self) {
         self.whole = None;
     }
 
-    /// Approximate bytes retained by the in-memory revisit schedule and
-    /// unwritten-batch overlay.
-    pub(super) fn bytes(&self) -> u64 {
-        // The schedule already counts every shared visit and lookup key.
-        let held = self
-            .whole
-            .as_ref()
-            .map_or(self.unwritten_bytes, |whole| whole.resident.bytes());
-        let tree = tree_bytes::<(Arc<str>, Arc<Visit>)>(self.unwritten.len());
-        held.saturating_add(tree as u64)
+    /// Approximate bytes retained by the uncommitted overlay alone, excluding
+    /// shared `Arc<str>` and `Arc<Visit>` allocations already accounted for by
+    /// `whole`.
+    pub(super) fn overlay_bytes(&self) -> u64 {
+        let table = u64::try_from(self.overlay.table_bytes()).unwrap_or(u64::MAX);
+        if self.whole.is_some() {
+            return table;
+        }
+        let entries = self
+            .overlay
+            .uncommitted_values()
+            .map(|visit| visit.bytes())
+            .fold(0_u64, u64::saturating_add);
+        table.saturating_add(entries)
     }
 
     fn visit(&self, work_item: &str) -> Option<&Visit> {
-        self.unwritten
-            .get(work_item)
+        self.overlay
+            .get_uncommitted(work_item)
             .or_else(|| self.whole.as_ref()?.rows.get(work_item))
             .map(Arc::as_ref)
     }
@@ -358,7 +349,6 @@ impl RevisitTracker {
         row: RevisitRow,
         outcome: CountedAs,
         committed: u64,
-        beside: impl FnOnce() -> u64,
     ) {
         if !self.enabled {
             return;
@@ -372,7 +362,7 @@ impl RevisitTracker {
             scheduled: ScheduledRevisit { row, position },
             next: Some(Arc::new(next)),
         };
-        self.update(visit, committed, beside);
+        self.update(visit, committed);
     }
 
     pub(super) fn settled(&mut self, work_item: &str) {
@@ -380,11 +370,11 @@ impl RevisitTracker {
     }
 
     /// Recheck the schedule after other parts of the Frontier grow.
-    pub(super) fn spill_if_over_budget(&mut self, beside: impl FnOnce() -> u64) {
+    pub(super) fn spill_if_over_budget(&mut self) {
         if self
             .whole
             .as_ref()
-            .is_some_and(|whole| !whole.resident.fits(beside()))
+            .is_some_and(|whole| !whole.resident.fits_or_prune())
         {
             self.spill();
         }
@@ -392,7 +382,7 @@ impl RevisitTracker {
 
     /// A file window can still contain the previous date of a changed visit.
     fn shadows(&self, id: &str) -> bool {
-        self.whole.is_none() && self.unwritten.contains_key(id)
+        self.whole.is_none() && self.overlay.contains_key(id)
     }
 
     /// A committed row cannot compete with the same ID's newer date. Offer
@@ -402,7 +392,7 @@ impl RevisitTracker {
         if self.whole.is_some() {
             return window;
         }
-        for visit in self.unwritten.values() {
+        for visit in self.overlay.uncommitted_values() {
             let scheduled = &visit.scheduled;
             if domain.is_some_and(|key| scheduled.row.domain_key != key) {
                 continue;
@@ -423,7 +413,7 @@ impl RevisitTracker {
 
     /// Retain the earliest missing place in each of the two kinds of
     /// scheduled work. A pending source can displace a scheduled source.
-    fn defer(&mut self, key: String, position: QueuePosition) {
+    pub(super) fn defer(&mut self, key: String, position: QueuePosition) {
         let tails = self.outside.entry(key).or_default();
         let first = if position.source {
             &mut tails.sources
@@ -435,6 +425,14 @@ impl RevisitTracker {
         }
     }
 
+    pub(super) fn is_active(&self, id: &str) -> bool {
+        self.active.contains_key(id)
+    }
+
+    pub(super) fn mark_queued(&mut self, id: String, key: String, position: QueuePosition) {
+        self.active.insert(id, ActiveRevisit::Queued(key, position));
+    }
+
     pub(super) fn enqueued(&mut self, placement: Placement) {
         if let Placement::Displaced(id) = placement
             && let Some((key, position)) = self.dequeue(&id)
@@ -443,20 +441,25 @@ impl RevisitTracker {
         }
     }
 
-    fn queue_due(&mut self, entry: DueEntry, place: impl FnOnce(Waiting) -> Placement) {
-        if self.active.contains_key(&entry.work_item) {
-            return;
-        }
-        let id = entry.work_item.clone();
-        let key = entry.domain_key.clone();
-        let position = entry.position;
-        match place(entry.into_waiting()) {
-            Placement::Declined => self.defer(key, position),
-            accepted => {
-                self.enqueued(accepted);
-                self.active.insert(id, ActiveRevisit::Queued(key, position));
+    /// Removes all queued (unleased) revisits and clears deferred tails,
+    /// returning `(withdrawn_id_key_pairs, affected_source_domains)` so
+    /// [`RunState`] can withdraw them from `Admission` and refill pending
+    /// sources for affected domains.
+    pub(super) fn drain_unleased(&mut self) -> (Vec<(String, String)>, BTreeSet<String>) {
+        let mut withdrawn = Vec::new();
+        let mut source_keys = BTreeSet::new();
+        self.active.retain(|id, active| match active {
+            ActiveRevisit::Queued(key, position) => {
+                withdrawn.push((key.clone(), id.clone()));
+                if position.source {
+                    source_keys.insert(key.clone());
+                }
+                false
             }
-        }
+            ActiveRevisit::InFlight => true,
+        });
+        self.outside.clear();
+        (withdrawn, source_keys)
     }
 
     /// An admitted revisit is outside the queue, even if the corresponding
@@ -495,47 +498,29 @@ impl RevisitTracker {
     }
 
     /// A site hint changes the date while keeping the prepared lease.
-    fn update_schedule(
-        &mut self,
-        scheduled: ScheduledRevisit,
-        committed: u64,
-        beside: impl FnOnce() -> u64,
-    ) {
+    fn update_schedule(&mut self, scheduled: ScheduledRevisit, committed: u64) {
         if !self.enabled {
             return;
         }
         let next = self
             .visit(&scheduled.row.work_item)
             .and_then(|visit| visit.next.clone());
-        self.update(Visit { scheduled, next }, committed, beside);
+        self.update(Visit { scheduled, next }, committed);
     }
 
-    fn update(&mut self, visit: Visit, committed: u64, beside: impl FnOnce() -> u64) {
-        self.seen(committed);
+    fn update(&mut self, visit: Visit, committed: u64) {
+        self.overlay.advance_seen(committed);
         if let Some(due) = visit.scheduled.row.next_visit_at {
             self.next_due = Some(self.next_due.map_or(due, |next| next.min(due)));
         }
         let (id, visit) = visit.indexed();
-        if let Some(whole) = &mut self.whole
-            && !whole.insert(Arc::clone(&id), Arc::clone(&visit), beside())
-        {
-            self.spill();
+        if let Some(whole) = &mut self.whole {
+            whole.insert(Arc::clone(&id), Arc::clone(&visit));
+            if !whole.resident.fits_or_prune() {
+                self.spill();
+            }
         }
-        // A late answer may already be visible to readers.
-        if committed < self.seen_commits {
-            return;
-        }
-        self.unwritten_bytes = self.unwritten_bytes.saturating_add(visit.bytes());
-        // A map replacement keeps the old key. Remove it first so that
-        // the overlay and the schedule still share the new allocation.
-        self.remove_unwritten(&id);
-        self.unwritten.insert(id, visit);
-    }
-
-    fn remove_unwritten(&mut self, id: &str) {
-        if let Some(visit) = self.unwritten.remove(id) {
-            self.unwritten_bytes = self.unwritten_bytes.saturating_sub(visit.bytes());
-        }
+        self.overlay.insert(id, visit, committed);
     }
 
     /// Removes forgotten work items from the in-memory revisit schedule
@@ -548,7 +533,7 @@ impl RevisitTracker {
             if let Some(whole) = &mut self.whole {
                 whole.remove(id);
             }
-            self.remove_unwritten(id);
+            self.overlay.remove(id.as_str());
             self.active.remove(id);
         }
     }
@@ -580,48 +565,11 @@ impl RunState {
         committed: u64,
     ) {
         self.revisits
-            .record_committed(leased, row, outcome, committed, || {
-                self.stored.frontier_bytes()
-            });
-    }
-
-    /// A pending request can displace an accepted revisit. Save its place
-    /// for the next refill before offering another request to the gate.
-    pub(crate) fn enqueue_pending(
-        &mut self,
-        items: impl IntoIterator<Item = Waiting>,
-        mut place: impl FnMut(Waiting) -> Placement,
-    ) {
-        for item in items {
-            self.revisits.enqueued(place(item));
-        }
-    }
-
-    /// A due source can displace a pending one. Restore each affected
-    /// queue before the next admission, even if a page still waits there.
-    #[must_use]
-    pub(crate) fn drop_unleased_revisits(
-        &mut self,
-        mut withdraw: impl FnMut(&str, &str),
-    ) -> BTreeSet<String> {
-        let mut keys = BTreeSet::new();
-        self.revisits.active.retain(|id, active| match active {
-            ActiveRevisit::Queued(key, position) => {
-                withdraw(key, id);
-                if position.source {
-                    keys.insert(key.clone());
-                }
-                false
-            }
-            ActiveRevisit::InFlight => true,
-        });
-        self.revisits.outside.clear();
-        keys
+            .record_committed(leased, row, outcome, committed);
     }
 
     pub(crate) fn bring_revisit_forward(&mut self, scheduled: ScheduledRevisit, committed: u64) {
-        self.revisits
-            .update_schedule(scheduled, committed, || self.stored.frontier_bytes());
+        self.revisits.update_schedule(scheduled, committed);
     }
 
     pub(crate) fn forget_revisits(&mut self, work_items: &[String]) {
@@ -683,17 +631,12 @@ impl RunState {
 
     /// Offer every expiry before choosing a domain. A held key retains
     /// its own queue, without blocking the next time window.
-    pub(crate) async fn enqueue_due_revisits(
-        &mut self,
-        now_ms: u64,
-        mut place: impl FnMut(Waiting) -> Placement,
-    ) -> Result<(), StateError> {
+    pub(crate) async fn enqueue_due_revisits(&mut self, now_ms: u64) -> Result<(), StateError> {
         self.revisits.seen(self.stored.commits());
         let Some(first) = self.revisits.next_due.filter(|&due| due <= now_ms) else {
             return Ok(());
         };
-        self.revisits
-            .spill_if_over_budget(|| self.stored.frontier_bytes());
+        self.revisits.spill_if_over_budget();
         let batch = self.revisits.unwritten_window(None, first, now_ms);
         let mut changes = batch.entries.into_iter().peekable();
         let mut from = (first, String::new(), String::new());
@@ -710,9 +653,9 @@ impl RunState {
                 while let Some(earlier) =
                     changes.next_if(|item| due_order(item) < due_order(&entry))
                 {
-                    self.revisits.queue_due(earlier, &mut place);
+                    self.offer_due_revisit(earlier);
                 }
-                self.revisits.queue_due(entry, &mut place);
+                self.offer_due_revisit(entry);
             }
             match window.next {
                 Some(cursor) if cursor.0 <= now_ms => from = cursor,
@@ -720,29 +663,27 @@ impl RunState {
             }
         };
         for entry in changes {
-            self.revisits.queue_due(entry, &mut place);
+            self.offer_due_revisit(entry);
         }
         self.revisits.next_due = next.into_iter().chain(batch.next).min();
         Ok(())
     }
 
-    pub(crate) fn has_deferred_revisits(&self, key: &str) -> bool {
+    pub(super) fn has_deferred_revisits(&self, key: &str) -> bool {
         self.revisits.outside.contains_key(key)
     }
 
-    /// The gate still owns the other lanes, their share and the next turn.
-    pub(crate) async fn refill_revisits(
+    /// Refills deferred revisits for `key` through the single gate-offer seam.
+    pub(super) async fn refill_revisits(
         &mut self,
         key: &str,
         now_ms: u64,
-        mut place: impl FnMut(Waiting) -> Placement,
     ) -> Result<(), StateError> {
         self.revisits.seen(self.stored.commits());
         let Some(tails) = self.revisits.outside.remove(key) else {
             return Ok(());
         };
-        self.revisits
-            .spill_if_over_budget(|| self.stored.frontier_bytes());
+        self.revisits.spill_if_over_budget();
         for mut from in [tails.sources, tails.pages].into_iter().flatten() {
             let mut offered = 0;
             loop {
@@ -755,12 +696,12 @@ impl RunState {
                         .inspect_err(|_| self.revisits.recheck())?
                 };
                 for entry in window.entries {
-                    if self.revisits.active.contains_key(&entry.work_item)
+                    if self.revisits.is_active(&entry.work_item)
                         || self.revisits.shadows(&entry.work_item)
                     {
                         continue;
                     }
-                    self.revisits.queue_due(entry, &mut place);
+                    self.offer_due_revisit(entry);
                     offered += 1;
                 }
                 let Some(next) = window.next else { break };
@@ -772,7 +713,7 @@ impl RunState {
             }
         }
         for entry in self.revisits.unwritten_window(Some(key), 0, now_ms).entries {
-            self.revisits.queue_due(entry, &mut place);
+            self.offer_due_revisit(entry);
         }
         Ok(())
     }

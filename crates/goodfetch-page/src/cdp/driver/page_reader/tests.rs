@@ -101,7 +101,6 @@ use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 use tokio::sync::{oneshot, watch};
 
-use crate::cdp::CdpPage;
 use crate::cdp::driver::PageDriver;
 use crate::cdp::driver::replay::{self, Played, SESSION};
 use crate::dialogs::{Answer, Dialogs};
@@ -111,8 +110,42 @@ use crate::interception::tests::{hold_serving, session_side};
 use crate::live_run::LiveRun;
 use crate::page_events::Listening;
 use crate::page_events::tests::started;
+use crate::page_owner::PageOwner;
 use crate::page_owner::tests::parts;
-use crate::page_owner::{PageOwner, PageOwners};
+
+/// Test-local open-page owner map replacing the retired `PageOwners` table
+/// inside the `page_reader` state-machine tests.
+#[derive(Default)]
+struct OpenOwners(std::collections::BTreeMap<PageId, PageOwner>);
+
+impl OpenOwners {
+    fn kept(&mut self, page_id: PageId, owner: PageOwner) {
+        self.0.insert(page_id, owner);
+    }
+
+    fn get(&self, page_id: &PageId) -> Option<PageOwner> {
+        self.0.get(page_id).cloned()
+    }
+
+    fn take(&mut self, page_id: &PageId) -> Option<PageOwner> {
+        self.0.remove(page_id)
+    }
+
+    fn settling(
+        &self,
+        page_id: &PageId,
+    ) -> Option<impl std::future::Future<Output = ()> + Send + use<>> {
+        self.0.get(page_id)?.init_scripts_settling()
+    }
+
+    fn close(&mut self, pages: &[PageId]) {
+        for page in pages {
+            if let Some(owner) = self.0.remove(page) {
+                owner.close_parts();
+            }
+        }
+    }
+}
 
 /// How many out-of-process frames the page has.
 const FRAMES: usize = 2;
@@ -1293,7 +1326,7 @@ struct SubjectState {
     connection: Connection,
     played: Played,
     driver: PageDriver,
-    owners: PageOwners,
+    owners: OpenOwners,
     /// The Page ID of the request the page serves now.
     page_id: PageId,
     /// How many times its request part was replaced, which numbers the
@@ -1610,28 +1643,29 @@ impl Subject {
     fn release(&mut self) {
         self.releases += 1;
         let next = PageId(format!("{}-request-{}", page_id().0, self.releases));
+        let current = self.page_id.clone();
         let owner = self
             .owners
-            .get(&self.page_id)
+            .take(&current)
             .expect("invariant: a page is released while it is open");
-        {
-            // The replacement removes the earlier request's scripts on a
+        let next_owner = {
+            // The activation removes the earlier request's scripts on a
             // task of the Run's.
             let _entered = self.runtime.enter();
-            self.owners
-                .renamed(&self.page_id, next.clone(), owner.for_request(&next));
-        }
+            owner.activate_for_request(next.clone(), None)
+        };
+        self.owners.kept(next.clone(), next_owner);
         let earlier = std::mem::replace(&mut self.page_id, next);
         self.scripts_released();
-        let Err(refused) = self.owners.events(&earlier) else {
-            panic!("a call on the earlier request's Page ID found the page");
-        };
-        assert_eq!(refused.code(), CLOSED.name, "{refused:?}");
+        assert!(
+            self.owners.get(&earlier).is_none(),
+            "a call on the earlier request's Page ID found the page"
+        );
         self.sync = self
             .owners
-            .events(&self.page_id)
+            .get(&self.page_id)
             .expect("invariant: the released page is open")
-            .listen(PageEventName::Request, false);
+            .listen_event(PageEventName::Request, false);
     }
 
     /// The earlier request's init scripts' calls end, as their request
@@ -1681,13 +1715,10 @@ impl Subject {
 
     /// Listens to the page's requests, unless the page closed.
     fn listen(&mut self) {
-        let listening = match self.owners.events(&self.page_id) {
-            Ok(events) => Some(events.listen(PageEventName::Request, false)),
-            Err(error) => {
-                assert_eq!(error.code(), CLOSED.name, "{error:?}");
-                None
-            }
-        };
+        let listening = self
+            .owners
+            .get(&self.page_id)
+            .map(|owner| owner.listen_event(PageEventName::Request, false));
         let listened = if listening.is_some() {
             Listened::Going
         } else {
@@ -1704,17 +1735,14 @@ impl Subject {
 
     /// Waits for the page's next request, unless the page closed.
     fn wait(&mut self) {
-        let wait = match self.owners.events(&self.page_id) {
-            Ok(events) => {
-                let deadline = events
+        let wait = match self.owners.get(&self.page_id) {
+            Some(owner) => {
+                let deadline = owner
                     .wait_deadline(Some(None))
                     .expect("invariant: a wait without a deadline has one");
-                Wait::Waiting(Box::pin(events.wait_for_request(None, deadline, false)))
+                Wait::Waiting(Box::pin(owner.wait_for_request(None, deadline, false)))
             }
-            Err(error) => {
-                assert_eq!(error.code(), CLOSED.name, "{error:?}");
-                Wait::Done(Waited::Refused)
-            }
+            None => Wait::Done(Waited::Refused),
         };
         self.waits.push(wait);
     }
@@ -1725,8 +1753,9 @@ impl Subject {
         self.armed += 1;
         let armed = self
             .owners
-            .dialogs(&self.page_id)
-            .and_then(|dialogs| dialogs.arm(&self.live.client, &RequestId::Number(call)));
+            .get(&self.page_id)
+            .ok_or_else(|| crate::errors::page_closed(&self.page_id))
+            .and_then(|owner| owner.arm_dialog(&self.live.client, &RequestId::Number(call)));
         let (ended, handled) = match armed {
             Ok(armed) => (Some(Box::pin(armed.ended()) as HandlerEnd), Handled::Armed),
             Err(error) => {
@@ -1744,18 +1773,15 @@ impl Subject {
 
     /// Takes a handler's failure, unless the page closed.
     fn take_failure(&mut self) {
-        let took = match self.owners.dialogs(&self.page_id) {
-            Ok(dialogs) => match dialogs.take_failure() {
+        let took = match self.owners.get(&self.page_id) {
+            Some(owner) => match owner.take_dialog_failure() {
                 Some(error) => {
                     assert_eq!(error.code(), PAGE_HANDLER_FAILED.name, "{error:?}");
                     Took::Failure
                 }
                 None => Took::Nothing,
             },
-            Err(error) => {
-                assert_eq!(error.code(), CLOSED.name, "{error:?}");
-                Took::Refused
-            }
+            None => Took::Refused,
         };
         self.took.push(took);
     }
@@ -1765,10 +1791,11 @@ impl Subject {
     fn add_script(&mut self) {
         let n = self.added;
         self.added += 1;
-        let scripts = self.owner.init_scripts().clone();
         let adding = {
             let _entered = self.runtime.enter();
-            scripts.register(source(n), scripts.begin(), &self.page_id)
+            let pending = self.owner.begin_init_script();
+            self.owner
+                .register_init_script(source(n), pending, &self.page_id)
         };
         self.scripts.push(ScriptCall {
             n,
@@ -1842,9 +1869,8 @@ impl Subject {
             }
             OrderStep::Read => {
                 let owner = (!self.closed).then(|| self.owner.clone());
-                let cdp = CdpPage::of(&self.driver);
                 self.reads.push(Asking::of(async move {
-                    match owner?.reads(cdp).await {
+                    match owner?.reads().await {
                         Ok(_) => Some(()),
                         Err(error) => {
                             assert_eq!(error.code(), CLOSED.name, "{error:?}");
@@ -1987,7 +2013,7 @@ impl StateMachineTest for Subject {
         let driver = PageDriver::played(connection.clone());
         let reading = driver.reading(None);
         let session = TaskOwner::root(BlockingPolicy::Inline);
-        let owners = PageOwners::default();
+        let mut owners = OpenOwners::default();
         let metrics = Metrics::default();
         let owner_work = metrics.counted_work().clone();
         let (order, pointer) = GestureOrder::new();
@@ -2123,7 +2149,8 @@ impl StateMachineTest for Subject {
             }
             Transition::FallBehind => subject.flood(),
             Transition::Close => {
-                subject.owners.close(&[subject.page_id.clone()]);
+                let current = subject.page_id.clone();
+                subject.owners.close(&[current]);
                 subject.closed = true;
             }
             Transition::Release => subject.release(),

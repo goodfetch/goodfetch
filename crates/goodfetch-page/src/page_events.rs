@@ -90,7 +90,7 @@ use goodfetch_engine::events::{Envelope, EventData};
 use goodfetch_engine::net_error::NetError;
 use goodfetch_engine::response_limits::{LimitExceeded, Limits};
 use goodfetch_engine::rpc::send_events;
-use goodfetch_engine::run_files::RunFiles;
+use goodfetch_engine::run_files::{BodyEncodingHint, RunFiles, canonical_encoding};
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_trace::{NetworkTraceDetail, RequestLog, RunTrace, TimelineRecord};
 use goodfetch_engine::runs::Progress;
@@ -1574,6 +1574,26 @@ impl PageEvents {
         lock(&self.shared.state).requested.keep(request_id, body);
     }
 
+    /// Records a navigation document's `document.characterSet` on the tracked
+    /// request `request_id` and updates any already-kept [`BodyHandle`] in
+    /// place without re-reading disk (ADR 0119).
+    pub(crate) fn record_document_encoding(&self, request_id: &str, encoding: &str) {
+        let mut state = lock(&self.shared.state);
+        if let Some(tracked) = state
+            .requests
+            .get_mut(browser_id(request_id))
+            .filter(|tracked| tracked.request.request_id == request_id)
+            && let Some(response) = &mut tracked.response
+        {
+            response.encoding = Some(encoding.to_owned());
+        }
+        if let Some(canonical) = canonical_encoding(encoding)
+            && let Some(Ok(handle)) = state.kept.get_mut(request_id)
+        {
+            canonical.clone_into(&mut handle.encoding);
+        }
+    }
+
     /// The body the page keeps for the request `request_id`, a file in the
     /// Run's folder that reading needs no browser for: one a waiter or
     /// `page.request` kept, or the error it keeps instead.
@@ -1621,9 +1641,18 @@ impl PageEvents {
     /// The body of the response to the request `request_id`, once it
     /// ended, as [`body`](Self::body) answers it, with no deadline.
     async fn ended_body(&self, request_id: &str, form: Form) -> Result<BodyHandle, CallError> {
+        struct EndedRequest {
+            url: String,
+            ended: Ended,
+            received: u64,
+            expected: Option<u64>,
+            document_encoding: Option<String>,
+            content_type: Option<String>,
+        }
+
         let shared = &self.shared;
         let mut waits = false;
-        let (url, ended, received, expected) = loop {
+        let finished = loop {
             let changed = shared.changed.notified();
             {
                 let state = lock(&shared.state);
@@ -1641,15 +1670,16 @@ impl PageEvents {
                     return Err(unavailable("", request_id, form));
                 };
                 if let Some(ended) = &tracked.ended {
-                    break (
-                        tracked.request.url.clone(),
-                        ended.clone(),
-                        tracked.received,
-                        tracked
-                            .response
-                            .as_ref()
-                            .and_then(|response| declared_length(&response.headers)),
-                    );
+                    let response = tracked.response.as_ref();
+                    break EndedRequest {
+                        url: tracked.request.url.clone(),
+                        ended: ended.clone(),
+                        received: tracked.received,
+                        expected: response.and_then(|resp| declared_length(&resp.headers)),
+                        document_encoding: response.and_then(|resp| resp.encoding.clone()),
+                        content_type: response
+                            .and_then(|resp| resp.headers.get("content-type").cloned()),
+                    };
                 }
             }
             if *shared.gone.borrow() {
@@ -1671,20 +1701,51 @@ impl PageEvents {
             .requests
             .get(browser_id(request_id))
             .is_some_and(|tracked| tracked.response.is_some());
-        match ended {
-            Ended::Cut => Err(cut(&url, received, expected)),
+        match finished.ended {
+            Ended::Cut => Err(cut(&finished.url, finished.received, finished.expected)),
             Ended::Failed(error) if responded && cut_by(&error) => {
-                Err(cut(&url, received, expected))
+                Err(cut(&finished.url, finished.received, finished.expected))
             }
-            Ended::Failed(_) => Err(unavailable(&url, request_id, form)),
+            Ended::Failed(_) => Err(unavailable(&finished.url, request_id, form)),
             Ended::Finished => {
-                match read_body(shared, request_id, &url, (received, expected), None).await {
-                    Ok(handle) => Ok(handle),
+                let hint = BodyEncodingHint::new(
+                    finished.document_encoding.as_deref(),
+                    finished.content_type.as_deref(),
+                );
+                match read_body(
+                    shared,
+                    request_id,
+                    &finished.url,
+                    (finished.received, finished.expected),
+                    None,
+                    hint,
+                )
+                .await
+                {
+                    Ok(mut handle) => {
+                        reconcile_handle_encoding(&lock(&shared.state), request_id, &mut handle);
+                        Ok(handle)
+                    }
                     Err(Unread::PastLimit(exceeded)) => Err(exceeded),
-                    Err(Unread::Gone) => Err(unavailable(&url, request_id, form)),
+                    Err(Unread::Gone) => Err(unavailable(&finished.url, request_id, form)),
                 }
             }
         }
+    }
+}
+
+/// Reconciles `handle.encoding` against a navigation document encoding recorded
+/// on `request_id` while `read_body` was in flight (ADR 0119).
+fn reconcile_handle_encoding(state: &State, request_id: &str, handle: &mut BodyHandle) {
+    if let Some(canonical) = state
+        .requests
+        .get(browser_id(request_id))
+        .filter(|tracked| tracked.request.request_id == request_id)
+        .and_then(|tracked| tracked.response.as_ref())
+        .and_then(|response| response.encoding.as_deref())
+        .and_then(canonical_encoding)
+    {
+        canonical.clone_into(&mut handle.encoding);
     }
 }
 
@@ -1723,9 +1784,10 @@ async fn read_body(
     url: &str,
     counted: (u64, Option<u64>),
     preloaded: Option<StagedBody>,
+    hint: BodyEncodingHint<'_>,
 ) -> Result<BodyHandle, Unread> {
     let bytes = judged_body(shared, request_id, url, counted, preloaded, None).await?;
-    match shared.run.files.store_body(bytes).await {
+    match shared.run.files.store_body(bytes, hint).await {
         Ok(handle) => Ok(handle),
         Err(error) => {
             tracing::warn!(%error, "a response's body was not stored");
@@ -2978,6 +3040,10 @@ fn answer_waiters(
     let stopping = identity.owner().child_token();
     identity.spawn(async move {
         let request_id = request.request_id.clone();
+        let hint = BodyEncodingHint::new(
+            response.encoding.as_deref(),
+            response.headers.get("content-type").map(String::as_str),
+        );
         let kept = tokio::select! {
             biased;
             () = stopping.cancelled() => return,
@@ -2987,12 +3053,14 @@ fn answer_waiters(
                 &request.url,
                 (received, declared),
                 staged,
+                hint,
             ) => kept,
         };
         let gone = matches!(kept, Err(Unread::Gone));
         match kept {
-            Ok(handle) => {
+            Ok(mut handle) => {
                 let mut state = lock(&shared.state);
+                reconcile_handle_encoding(&state, &request_id, &mut handle);
                 state.kept.keep(request_id.clone(), Ok(handle));
                 state.staged.remove(browser_id(&request_id));
             }

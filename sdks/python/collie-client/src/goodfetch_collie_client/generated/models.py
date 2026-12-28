@@ -12034,7 +12034,8 @@ class ArtifactId(BaseModel):
 
 class BodyHandle(BaseModel):
     """
-    A page body as a handle: its ID, the file that holds it and its size.
+    A page body as a handle: its ID, the file that holds it, its size and its
+    canonical WHATWG Encoding name.
 
     Experimental: outside semver until it is promoted (ADR 0030).
     """
@@ -12044,6 +12045,12 @@ class BodyHandle(BaseModel):
     )
     body: Annotated[str, Field(pattern="^[0-9a-f]{64}$")]
     """Its ID, the lowercase hex SHA-256 of its bytes."""
+    encoding: str
+    """
+    The canonical WHATWG Encoding name resolved by the Engine for this body
+    (one of `encoding_rs`'s 39 canonical names, such as `"UTF-8"`,
+    `"Shift_JIS"`, or `"windows-1252"`, ADR 0119).
+    """
     path: str
     """The file that holds it, which a Client on the same machine reads."""
     run_id: RunId

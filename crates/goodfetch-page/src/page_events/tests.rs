@@ -2348,3 +2348,272 @@ fn file_chooser_oopif_clears_on_navigation_and_disarms_on_drop() {
         tokio::join!(engine, connection);
     });
 }
+
+/// `record_document_encoding` updates both the tracked request's response
+/// encoding and any already-kept `BodyHandle` in place without re-reading disk,
+/// while ignoring unrecognized labels (ADR 0119).
+/// Covers: `story:11-85`
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test removes the stored body file to prove record_document_encoding never re-reads disk"
+)]
+fn record_document_encoding_updates_tracked_request_and_kept_handle_without_rereading_disk() {
+    const SHIFT_JIS: [u8; 6] = [0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA];
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-1".to_owned()));
+        let events = started(cell.subscribe(), &driver, &live);
+        let deadline = || {
+            events
+                .wait_deadline(Some(Some(5_000)))
+                .expect("invariant: five seconds is a valid wait")
+        };
+
+        let check = async {
+            let url = "https://site.test/unlabelled-sjis";
+            let waiter = events.wait_for_request_finished(
+                Some(UrlPattern::glob("**/unlabelled-sjis").expect("valid glob")),
+                Form::Catalog,
+                deadline(),
+                false,
+            );
+            events.bodies().stage(
+                "req-doc".to_owned(),
+                StagedBody::Whole(Bytes::from_static(&SHIFT_JIS)),
+            );
+            assert!(
+                played
+                    .send(&network_events(
+                        "req-doc",
+                        url,
+                        &json!({ "Content-Type": "text/html" }),
+                        64.0,
+                    ))
+                    .await
+            );
+
+            let exchange = waiter.await.expect("waiter resolves");
+            let initial = events
+                .kept(&exchange.response.request_id)
+                .expect("waiter kept body")
+                .expect("body stored");
+            assert_eq!(initial.encoding, "UTF-8");
+
+            // Remove the body file from disk: reconciling the kept handle must
+            // update `encoding` in memory without re-reading or rewriting disk.
+            std::fs::remove_file(&initial.path).expect("remove stored body file");
+
+            // An unrecognized label must not overwrite the kept handle's encoding.
+            events.record_document_encoding(&exchange.response.request_id, "no-such-encoding");
+            let after_unknown = events
+                .kept(&exchange.response.request_id)
+                .expect("handle stays kept")
+                .expect("handle stays Ok");
+            assert_eq!(after_unknown.encoding, "UTF-8");
+
+            // A recognized alias normalizes to canonical WHATWG encoding in place.
+            events.record_document_encoding(&exchange.response.request_id, "sjis");
+            let reconciled = events
+                .body(&exchange.response.request_id, Form::Catalog, deadline())
+                .await
+                .expect("reconciled handle returned from state.kept");
+            assert_eq!(reconciled.encoding, "Shift_JIS");
+            assert_eq!(reconciled.path, initial.path);
+            assert_eq!(reconciled.body, initial.body);
+
+            let tracked_encoding = lock(&events.shared.state)
+                .requests
+                .get("req-doc")
+                .and_then(|tracked| tracked.response.as_ref())
+                .and_then(|response| response.encoding.clone());
+            assert_eq!(tracked_encoding.as_deref(), Some("sjis"));
+        };
+
+        tokio::select! {
+            biased;
+            () = check => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+        drop((events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
+}
+
+/// When `record_document_encoding` runs while `wait_for_request_finished`'s
+/// `read_body` is still in flight awaiting `Network.getResponseBody`,
+/// `answer_waiters` reconciles `handle.encoding` against the tracked
+/// `document.characterSet` under the page state lock before storing into
+/// `state.kept` (ADR 0119).
+/// Covers: `story:11-85`
+#[test]
+fn wait_for_request_finished_reconciles_in_flight_body_with_concurrent_document_encoding() {
+    use data_encoding::BASE64;
+
+    const SHIFT_JIS: [u8; 6] = [0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA];
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-1".to_owned()));
+        let events = started(cell.subscribe(), &driver, &live);
+        let deadline = || {
+            events
+                .wait_deadline(Some(Some(5_000)))
+                .expect("invariant: five seconds is a valid wait")
+        };
+
+        let check = async {
+            let url = "https://site.test/in-flight-sjis";
+            let waiter = events.wait_for_request_finished(
+                Some(UrlPattern::glob("**/in-flight-sjis").expect("valid glob")),
+                Form::Catalog,
+                deadline(),
+                false,
+            );
+            assert!(
+                played
+                    .send(&network_events(
+                        "req-race",
+                        url,
+                        &json!({ "Content-Type": "text/html" }),
+                        64.0,
+                    ))
+                    .await
+            );
+
+            // Wait until `answer_waiters` has entered `read_body` and sent
+            // `Network.getResponseBody` to CDP, then record `document.characterSet`
+            // before answering CDP.
+            let command = played.command().await;
+            assert_eq!(command["method"], json!("Network.getResponseBody"));
+            events.record_document_encoding("req-race", "Shift_JIS");
+
+            assert!(
+                played
+                    .send(&[answer(
+                        &command,
+                        json!({
+                            "body": BASE64.encode(&SHIFT_JIS),
+                            "base64Encoded": true,
+                        }),
+                    )])
+                    .await
+            );
+
+            let exchange = waiter.await.expect("waiter resolves");
+            let handle = events
+                .body(&exchange.response.request_id, Form::Catalog, deadline())
+                .await
+                .expect("reconciled kept body handle");
+            assert_eq!(handle.encoding, "Shift_JIS");
+            assert_eq!(read_body_handle(&live, &handle).await, SHIFT_JIS);
+        };
+
+        tokio::select! {
+            biased;
+            () = check => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+        drop((events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
+}
+
+/// `PageEvents::body` (`ended_body`) resolves canonical `BodyHandle.encoding`
+/// from `Content-Type` charsets, HTML `<meta>` prescans, and recorded
+/// `document.characterSet` (ADR 0119).
+/// Covers: `story:11-85`
+#[test]
+fn ended_body_resolves_canonical_encoding_from_headers_meta_and_document_encoding() {
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-1".to_owned()));
+        let events = started(cell.subscribe(), &driver, &live);
+        let deadline = || {
+            events
+                .wait_deadline(Some(Some(5_000)))
+                .expect("invariant: five seconds is a valid wait")
+        };
+
+        let check = async {
+            let mut loaded = events.listen(PageEventName::Load, false);
+            events.bodies().stage(
+                "req-header".to_owned(),
+                StagedBody::Whole(Bytes::from_static(&[0x93, 0xFA])),
+            );
+            events.bodies().stage(
+                "req-meta".to_owned(),
+                StagedBody::Whole(Bytes::from_static(
+                    b"<!doctype html><meta charset=\"windows-1252\"><p>\xe9</p>",
+                )),
+            );
+            events.bodies().stage(
+                "req-ced".to_owned(),
+                StagedBody::Whole(Bytes::from_static(&[0x93, 0xFA])),
+            );
+            let mut batch = Vec::new();
+            batch.extend(network_events(
+                "req-header",
+                "https://site.test/header",
+                &json!({ "Content-Type": "text/plain; charset=sjis" }),
+                2.0,
+            ));
+            batch.extend(network_events(
+                "req-meta",
+                "https://site.test/meta",
+                &json!({ "Content-Type": "text/html" }),
+                53.0,
+            ));
+            batch.extend(network_events(
+                "req-ced",
+                "https://site.test/ced",
+                &json!({ "Content-Type": "text/html; charset=utf-8" }),
+                2.0,
+            ));
+            batch.push(event("Page.loadEventFired", json!({ "timestamp": 2.0 })));
+            assert!(played.send(&batch).await);
+            assert!(loaded.heard().await.is_some());
+
+            events.record_document_encoding("req-ced", "Shift_JIS");
+
+            let header_handle = events
+                .body("req-header", Form::Catalog, deadline())
+                .await
+                .expect("header body");
+            assert_eq!(header_handle.encoding, "Shift_JIS");
+
+            let meta_handle = events
+                .body("req-meta", Form::Catalog, deadline())
+                .await
+                .expect("meta body");
+            assert_eq!(meta_handle.encoding, "windows-1252");
+
+            let ced_handle = events
+                .body("req-ced", Form::Catalog, deadline())
+                .await
+                .expect("ced body");
+            assert_eq!(ced_handle.encoding, "Shift_JIS");
+        };
+
+        tokio::select! {
+            biased;
+            () = check => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
+        drop((events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
+}

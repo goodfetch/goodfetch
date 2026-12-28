@@ -38,6 +38,11 @@ impl<V, const LIMIT: usize> Latest<V, LIMIT> {
         self.values.get(key)
     }
 
+    /// The value under `key`, while it is kept, to change.
+    pub(super) fn get_mut(&mut self, key: &str) -> Option<&mut V> {
+        self.values.get_mut(key)
+    }
+
     /// Removes and returns the value under `key`, if kept.
     pub(super) fn remove(&mut self, key: &str) -> Option<V> {
         let removed = self.values.remove(key)?;

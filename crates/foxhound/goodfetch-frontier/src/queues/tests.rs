@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use goodfetch_engine::admission::{Ended, Gate, Gates, Held, Placement, Waiting};
+use goodfetch_engine::admission::{Ended, Gate, Gates, Held, Placement, Refill, Waiting};
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::run_state::BatchWriter;
 use goodfetch_engine::settings::{Layers, Values, resolve};
@@ -194,7 +194,7 @@ fn a_full_queue_puts_out_its_last_request_for_one_that_goes_ahead() {
     taken.push(enqueue(&mut queues, "2", "https://heavy.test/2", 0));
 
     assert_eq!(
-        (taken, first.id, second.id, second.drained),
+        (taken, first.id, first.refill, second.id, second.refill),
         (
             vec![
                 Placement::Queued,
@@ -204,8 +204,9 @@ fn a_full_queue_puts_out_its_last_request_for_one_that_goes_ahead() {
                 Placement::Queued
             ],
             "front".to_owned(),
+            Refill::None,
             "1".to_owned(),
-            true
+            Refill::QueueEmpty
         )
     );
 }
@@ -304,8 +305,8 @@ fn a_drained_domain_is_released_once_its_last_request_ended() {
     queues.ended(&last.key, now, Ended::Done);
 
     assert_eq!(
-        ((first.drained, last.drained), held, queues.domains()),
-        ((false, true), 1, 0)
+        ((first.refill, last.refill), held, queues.domains()),
+        ((Refill::None, Refill::QueueEmpty), 1, 0)
     );
 }
 
@@ -611,7 +612,13 @@ proptest! {
                         prop_assert_eq!(&admitted.id, &next.id);
                         next.admitted = true;
                         in_flight.push((domain, waiting));
-                        if admitted.drained {
+                        let expected_refill = if queues.waiting_under(&admitted.key) == 0 {
+                            Refill::QueueEmpty
+                        } else {
+                            Refill::None
+                        };
+                        prop_assert_eq!(admitted.refill, expected_refill);
+                        if admitted.refill.needed() {
                             let outside: Vec<Waiting> = pending
                                 .values()
                                 .rev()

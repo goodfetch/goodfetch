@@ -132,7 +132,7 @@ impl Pages {
                 Some(context),
             )
             .await?;
-        let Some(chooser) = page.owner.events().file_chooser(&params.file_chooser_id) else {
+        let Some(chooser) = page.owner.file_chooser(&params.file_chooser_id) else {
             return Err(CallError::protocol(
                 ProtocolFailure::InvalidParams,
                 format!("unknown file chooser `{}`", params.file_chooser_id.0),
@@ -172,11 +172,7 @@ impl Pages {
             .life
             .call(PageEvent::Gesture, async {
                 let _turn = page.owner.turn().await?;
-                let Some(chooser) = page
-                    .owner
-                    .events()
-                    .take_file_chooser(&params.file_chooser_id)
-                else {
+                let Some(chooser) = page.owner.take_file_chooser(&params.file_chooser_id) else {
                     return Err(CallError::protocol(
                         ProtocolFailure::InvalidParams,
                         format!("unknown file chooser `{}`", params.file_chooser_id.0),
@@ -200,7 +196,7 @@ impl Pages {
                     .await
             })
             .await;
-        if let Some(failure) = page.owner.dialogs().take_failure() {
+        if let Some(failure) = page.owner.take_dialog_failure() {
             staged.cleanup(&page.run.identity).await;
             return Err(failure);
         }

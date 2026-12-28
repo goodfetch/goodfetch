@@ -1,0 +1,90 @@
+{
+  "description": "Python Foxhound Client: non-resumable `key_value_store.keys` fails with `connection_lost` when a remote WebSocket Daemon drops the link, while a subsequent `run.list` succeeds on the reconnected link.",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_python",
+          "form": "python",
+          "needs": "foxhound",
+          "product_version": "0.0.0",
+          "log_level": "warn",
+          "token": "remote-daemon-token"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "foxhound",
+          "product_version": "0.0.0",
+          "engine_instance": "0123456789abcdef"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "key_value_store.keys",
+        "params": {
+          "run_id": "nightly"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "$/credit",
+        "params": {
+          "id": 1,
+          "credits": 16
+        }
+      }
+    },
+    {
+      "drop": {}
+    },
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_python",
+          "form": "python",
+          "needs": "foxhound",
+          "product_version": "0.0.0",
+          "log_level": "warn",
+          "token": "remote-daemon-token"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "foxhound",
+          "product_version": "0.0.0",
+          "engine_instance": "0123456789abcdef"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.list",
+        "params": {
+          "_meta": {
+            "raw": true
+          }
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "runs": []
+        }
+      }
+    }
+  ]
+}

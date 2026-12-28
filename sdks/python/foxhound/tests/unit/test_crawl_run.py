@@ -1584,6 +1584,7 @@ class _ContentTypesAndKeptEngine(ByteStream):
                         "body": ("a" if is_pdf else "b") * 64,
                         "path": self.pdf_path if is_pdf else self.json_path,
                         "size": self.pdf_len if is_pdf else self.json_len,
+                        "encoding": "UTF-8",
                     },
                 }
             )

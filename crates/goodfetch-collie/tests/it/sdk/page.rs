@@ -700,6 +700,79 @@ fn a_finished_requests_response_reads_whole_after_the_page_moves_on() {
     });
 }
 
+/// On an unlabelled legacy page with neither a `Content-Type` charset nor a
+/// `<meta>`, Chrome's detected `document.characterSet` propagates to
+/// `BodyHandle.encoding` so both `goto().text()` and a concurrently armed
+/// `wait_for_request_finished().response().text()` (read after navigating
+/// away) decode the document identically (ADR 0119).
+/// Covers: `story:11-85`, `operation:page.goto`, `operation:page.wait_for_request_finished`, `operation:response.body`
+#[test]
+fn navigation_and_finished_waiter_decode_browser_detected_document_charset() {
+    let env = TestEnv::new();
+    let proving_ground = proving_ground(&env);
+    let undeclared = proving_ground.url("1.encodings.test", "/pages/undeclared-legacy");
+    let then = proving_ground.start_url("actionability/20").unwrap();
+    real_time_runtime().block_on(async {
+        let collie = Collie::connect(options(&env)).await.unwrap();
+        let run = collie.start().await.unwrap();
+        let page = run.new_page().await.unwrap();
+
+        let waiting_finished = page.wait_for_request_finished().url(UrlMatcher::Glob {
+            pattern: "**/pages/undeclared-legacy".to_owned(),
+        });
+        let (finished, went) = tokio::join!(waiting_finished, page.goto(&undeclared));
+        let finished = finished.unwrap();
+        let went = went.unwrap().expect("a document");
+
+        let goto_encoding = went.encoding().map(str::to_owned);
+        let goto_text = went.text().await.unwrap();
+        page.goto(&then).await.unwrap();
+        let finished_text = finished.response().text().await.unwrap();
+
+        run.finish().await.unwrap();
+        collie.close().await.unwrap();
+
+        assert_eq!(goto_encoding.as_deref(), Some("Shift_JIS"));
+        assert!(goto_text.contains("日本語"), "{goto_text}");
+        assert!(finished_text.contains("日本語"), "{finished_text}");
+    });
+}
+
+/// `page.request` responses whose encoding is declared only in a late HTML
+/// `<meta>` past 1,024 bytes or in an XML declaration are decoded through the
+/// Engine-resolved `BodyHandle.encoding` while `encoding()` remains `None`
+/// (ADR 0119).
+/// Covers: `story:11-85`, `operation:page.request`, `operation:response.body`
+#[test]
+fn page_request_decodes_html_meta_prescan_and_xml_declaration_through_the_engine() {
+    let env = TestEnv::new();
+    let proving_ground = proving_ground(&env);
+    let late_meta = proving_ground.url("1.encodings.test", "/pages/late-meta-in-head");
+    let xhtml = proving_ground.url("1.encodings.test", "/xhtml/declared");
+    real_time_runtime().block_on(async {
+        let collie = Collie::connect(options(&env)).await.unwrap();
+        let run = collie.start().await.unwrap();
+        let page = run.new_page().await.unwrap();
+
+        let meta_response = page.request(&late_meta).await.unwrap();
+        let meta_encoding = meta_response.encoding().map(str::to_owned);
+        let meta_text = meta_response.text().await.unwrap();
+
+        let xml_response = page.request(&xhtml).await.unwrap();
+        let xml_encoding = xml_response.encoding().map(str::to_owned);
+        let xml_text = xml_response.text().await.unwrap();
+
+        run.finish().await.unwrap();
+        collie.close().await.unwrap();
+
+        assert_eq!(meta_encoding, None);
+        assert!(meta_text.contains("Русский язык"), "{meta_text}");
+        assert_eq!(xml_encoding, None);
+        assert!(xml_text.contains("Русский язык"), "{xml_text}");
+        assert!(xml_text.contains("Москва — столица России."), "{xml_text}");
+    });
+}
+
 /// A body cut mid-transfer raises `response_truncated` from `body()`,
 /// `text()` and `json()`, never read as whole.
 /// Covers: `story:11-85`, `operation:response.body`, `error:response_truncated`

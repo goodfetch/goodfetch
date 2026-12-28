@@ -52,10 +52,10 @@ fn with_armed_handlers(contribution: Contribution, pages: &Pages) -> Contributio
             move |params: WaitForExchangeParams, context: CallContext| {
                 let pages = requesting.clone();
                 let for_model = context.acts_for_model();
-                let armed = pages.events(&params.page_id).and_then(|events| {
+                let armed = pages.owner(&params.page_id).and_then(|owner| {
                     let pattern = params.url.as_ref().map(pattern_of).transpose()?;
-                    let deadline = events.wait_deadline(params.timeout)?;
-                    Ok(events.wait_for_request(pattern, deadline, for_model))
+                    let deadline = owner.wait_deadline(params.timeout)?;
+                    Ok(owner.wait_for_request(pattern, deadline, for_model))
                 });
                 in_call((PAGE_WAIT_FOR_REQUEST.name, context.form()), async move {
                     let request = Box::pin(pages.waited(&params.page_id, armed?, &context)).await?;
@@ -72,15 +72,18 @@ fn with_armed_handlers(contribution: Contribution, pages: &Pages) -> Contributio
                 let pages = responding.clone();
                 let for_model = context.acts_for_model();
                 let owner = pages.sessions.page_owner(&params.page_id);
-                let armed = pages.events(&params.page_id).and_then(|events| {
-                    let pattern = params.url.as_ref().map(pattern_of).transpose()?;
-                    let deadline = events.wait_deadline(params.timeout)?;
-                    Ok(events.wait_for_response(pattern, deadline, for_model))
-                });
+                let armed = owner
+                    .as_ref()
+                    .ok_or_else(|| crate::sessions::page_closed(&params.page_id))
+                    .and_then(|owner| {
+                        let pattern = params.url.as_ref().map(pattern_of).transpose()?;
+                        let deadline = owner.wait_deadline(params.timeout)?;
+                        Ok(owner.wait_for_response(pattern, deadline, for_model))
+                    });
                 in_call((PAGE_WAIT_FOR_RESPONSE.name, context.form()), async move {
                     let armed = armed?;
                     if let Some(owner) = owner {
-                        owner.interception().ensure_fetch().await?;
+                        owner.ensure_fetch().await?;
                     }
                     let response = Box::pin(pages.waited(&params.page_id, armed, &context)).await?;
                     pages
@@ -95,10 +98,10 @@ fn with_armed_handlers(contribution: Contribution, pages: &Pages) -> Contributio
             move |params: WaitForUrlParams, context: CallContext| {
                 let pages = locating.clone();
                 let for_model = context.acts_for_model();
-                let armed = pages.events(&params.page_id).and_then(|events| {
+                let armed = pages.owner(&params.page_id).and_then(|owner| {
                     let pattern = pattern_of(&params.url)?;
-                    let deadline = events.wait_deadline(params.timeout)?;
-                    Ok(events.wait_for_url_for(
+                    let deadline = owner.wait_deadline(params.timeout)?;
+                    Ok(owner.wait_for_url_for(
                         pattern,
                         params.wait_until.unwrap_or_default(),
                         deadline,
@@ -122,9 +125,9 @@ fn with_armed_handlers(contribution: Contribution, pages: &Pages) -> Contributio
             move |params: WaitForLoadStateParams, context: CallContext| {
                 let pages = loading.clone();
                 let for_model = context.acts_for_model();
-                let armed = pages.events(&params.page_id).and_then(|events| {
-                    let deadline = events.wait_deadline(params.timeout)?;
-                    Ok(events.wait_for_load_state_for(
+                let armed = pages.owner(&params.page_id).and_then(|owner| {
+                    let deadline = owner.wait_deadline(params.timeout)?;
+                    Ok(owner.wait_for_load_state(
                         params.state.unwrap_or_default(),
                         deadline,
                         for_model,
@@ -158,7 +161,7 @@ fn with_checking_handlers(contribution: Contribution, pages: &Pages) -> Contribu
                 let awaited = Awaited::State(params.state.unwrap_or_default());
                 in_call((LOCATOR_WAIT_FOR.name, context.form()), async move {
                     let deadline = pages
-                        .events(&params.locator.page_id)?
+                        .owner(&params.locator.page_id)?
                         .wait_deadline(params.timeout)?;
                     pages
                         .wait_on_locator(
@@ -179,7 +182,7 @@ fn with_checking_handlers(contribution: Contribution, pages: &Pages) -> Contribu
                 in_call((LOCATOR_WAIT_FOR_COUNT.name, context.form()), async move {
                     let count = count_of(params.count)?;
                     let deadline = pages
-                        .events(&params.locator.page_id)?
+                        .owner(&params.locator.page_id)?
                         .wait_deadline(params.timeout)?;
                     let waited = pages
                         .wait_on_locator(
@@ -335,18 +338,15 @@ impl Pages {
         let (page, spent) = self
             .open(
                 wait.page_id,
-                |_| {
-                    let deadline = self.events(wait.page_id)?.wait_deadline(wait.timeout)?;
+                |page| {
+                    let deadline = page.owner.wait_deadline(wait.timeout)?;
                     Ok(deadline.deadline().cloned())
                 },
                 Some(context),
             )
             .await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
-        let deadline = self
-            .events(wait.page_id)?
-            .wait_deadline(wait.timeout)?
-            .having_spent(spent);
+        let deadline = page.owner.wait_deadline(wait.timeout)?.having_spent(spent);
         if wait.prepared.world() == World::Main {
             page.injections
                 .mark(&page.run.trace, &page.session, wait.page_id, injection)
@@ -355,7 +355,7 @@ impl Pages {
         page.life
             .call(PageEvent::read(context.acts_for_model()), async {
                 let cdp = CdpPage::of(&page.driver);
-                let reads = page.owner.reads(cdp.clone()).await?;
+                let reads = page.owner.reads().await?;
                 let frame_locator = wait.locator.filter(|locator| !locator.frames.is_empty());
                 let test_id_attribute = page.test_id_attribute.as_ref();
                 let probed = goodfetch_engine::sync::AtomicBool::new(false);

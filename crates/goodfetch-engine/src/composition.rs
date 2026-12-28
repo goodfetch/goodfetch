@@ -352,6 +352,15 @@ impl CallContext {
         self.id.clone()
     }
 
+    /// Whether `self` and `other` belong to the same RPC call invocation on
+    /// the same Connection.
+    #[must_use]
+    pub fn same_call(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.connection, &other.connection)
+            && self.id == other.id
+            && std::ptr::eq(self.operation, other.operation)
+    }
+
     /// The call's stream of input from its Client, which only a handler
     /// built with [`Handler::taking_input`] reads.
     ///
@@ -1116,7 +1125,8 @@ impl PreparedHandler<'_> {
 
 pub use crate::engine_context::{
     AdoptHookOutcome, AdoptPeerClient, GroupMembershipContext, GroupMembershipHook,
-    LocalRunCoordinator, PeerExtensionAnswer, PeerExtensionHandler, RunAdoptHook,
+    GroupRuntimeHandles, LocalRunCoordinator, PeerExtensionAnswer, PeerExtensionHandler,
+    RunAdoptHook,
 };
 pub(crate) use crate::engine_context::{NotificationDispatcher, TracePageCapturer};
 pub use crate::run_state::LimitScopeReader;

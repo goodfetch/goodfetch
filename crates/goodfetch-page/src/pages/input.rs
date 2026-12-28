@@ -258,7 +258,7 @@ impl Pages {
         };
         // A dialog handler that failed on a dialog the input opened fails
         // the input, which the dialog blocked.
-        if let Some(failure) = page.owner.dialogs().take_failure() {
+        if let Some(failure) = page.owner.take_dialog_failure() {
             return Err(failure);
         }
         sent?;

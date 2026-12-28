@@ -122,12 +122,8 @@ impl SessionSpares {
 }
 
 /// Closes a Spare page's owner parts synchronously (without touching the open
-/// `PageOwners` table, which already dropped its old ID at release).
+/// page membership table, which already dropped its old ID at release).
 pub(super) fn close_spare_parts(spare: &SparePage) {
     spare.cancel.cancel();
-    let owner = &spare.page.owner;
-    owner.consent_walls().close();
-    owner.events().close();
-    owner.dialogs().close();
-    owner.interception().close();
+    spare.page.owner.close_parts();
 }

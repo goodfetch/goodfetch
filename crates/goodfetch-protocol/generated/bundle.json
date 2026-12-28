@@ -2750,12 +2750,17 @@
       ]
     },
     "BodyHandle": {
-      "description": "A page body as a handle: its ID, the file that holds it and its size.",
+      "description": "A page body as a handle: its ID, the file that holds it, its size and its\ncanonical WHATWG Encoding name.",
       "properties": {
         "body": {
           "arrived_in": "0.1",
           "description": "Its ID, the lowercase hex SHA-256 of its bytes.",
           "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        },
+        "encoding": {
+          "arrived_in": "0.1",
+          "description": "The canonical WHATWG Encoding name resolved by the Engine for this body\n(one of `encoding_rs`'s 39 canonical names, such as `\"UTF-8\"`,\n`\"Shift_JIS\"`, or `\"windows-1252\"`, ADR 0119).",
           "type": "string"
         },
         "path": {
@@ -2780,7 +2785,8 @@
         "run_id",
         "body",
         "path",
-        "size"
+        "size",
+        "encoding"
       ],
       "type": "object"
     },
@@ -43986,6 +43992,16 @@
           "$ref": "#/$defs/GuaranteeClass",
           "arrived_in": "0.1",
           "description": "The Guarantee class the destination holds."
+        },
+        "superseded_run_epoch": {
+          "arrived_in": "0.1",
+          "description": "Set when the destination holds a higher run epoch and refused this copy\nas a zombie (ADR 0003).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [

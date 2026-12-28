@@ -241,6 +241,10 @@ goodfetch-protocol = { path = "crates/goodfetch-protocol" }
 # The page's recording navigation gate, lease check and response observer, a
 # test adapter: only ever a dev-dependency (ADR 0125).
 goodfetch-recording-gate = { path = "crates/goodfetch-recording-gate" }
+# Shared bounded JSON-RPC client transport primitives, local deadline horizon,
+# and single-hop run_moved redirect orchestrator for Collie's client crate and
+# the MCP server (ADRs 0038, 0055 and 0080).
+goodfetch-rpc-client = { path = "crates/goodfetch-rpc-client" }
 # The one place a Tokio runtime is built (ADR 0081, spec #606): `main`, the
 # SDK crates' Connections, test helpers and bench targets take it.
 goodfetch-runtime = { path = "crates/goodfetch-runtime" }

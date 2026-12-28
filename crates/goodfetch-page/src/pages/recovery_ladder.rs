@@ -208,7 +208,7 @@ impl Pages {
         if initial_error.code() != LOGGED_OUT.name {
             return Err(initial_error);
         }
-        let Some(_in_recovery) = page.owner.recovery().enter() else {
+        let Some(_in_recovery) = page.owner.enter_recovery() else {
             return Err(initial_error);
         };
         let initial = initial_error
@@ -235,11 +235,7 @@ impl Pages {
 
         // Declared `session.recovery.refresh` via `page.request` (`browser_fetch`).
         if let Some(refresh) = &settings.refresh {
-            if let Some(attempt) = page
-                .owner
-                .recovery()
-                .record_attempt(MAX_RECOVERIES_PER_PAGE)
-            {
+            if let Some(attempt) = page.owner.record_recovery_attempt(MAX_RECOVERIES_PER_PAGE) {
                 match self
                     .try_refresh_step(
                         page_id,
@@ -291,11 +287,7 @@ impl Pages {
         // `cookie_header`, `saved_identity`, or `installed_browser`).
         if self.sessions.has_reimportable_source(&page.session) {
             if let Some(context) = context {
-                if let Some(attempt) = page
-                    .owner
-                    .recovery()
-                    .record_attempt(MAX_RECOVERIES_PER_PAGE)
-                {
+                if let Some(attempt) = page.owner.record_recovery_attempt(MAX_RECOVERIES_PER_PAGE) {
                     match self
                         .try_reimport_step(
                             page_id,
@@ -352,11 +344,7 @@ impl Pages {
 
         // Program's scripted `login` function (`session.on_login` / `session.login`).
         if let Some(handler) = self.recovery.handler(&page.session) {
-            if let Some(attempt) = page
-                .owner
-                .recovery()
-                .record_attempt(MAX_RECOVERIES_PER_PAGE)
-            {
+            if let Some(attempt) = page.owner.record_recovery_attempt(MAX_RECOVERIES_PER_PAGE) {
                 let params = SessionLoginHandleParams {
                     id: handler.call_id.clone(),
                     session_id: page.session.clone(),
@@ -477,11 +465,7 @@ impl Pages {
                 outcome: RecoveryStepOutcome::Skipped,
                 reason: "`session.recovery.human_pause` is false".to_owned(),
             });
-        } else if let Some(attempt) = page
-            .owner
-            .recovery()
-            .record_attempt(MAX_RECOVERIES_PER_PAGE)
-        {
+        } else if let Some(attempt) = page.owner.record_recovery_attempt(MAX_RECOVERIES_PER_PAGE) {
             let pause_params = PagePauseParams {
                 page_id: page_id.clone(),
                 reason: Some(format!(
@@ -553,7 +537,7 @@ impl Pages {
             });
         }
 
-        let recoveries = page.owner.recovery().count();
+        let recoveries = page.owner.recovery_attempts();
         Err(recovery::logged_out_with_ladder(
             &initial.url,
             initial.status,
@@ -622,7 +606,6 @@ impl Pages {
     ) -> Result<Navigated, RejudgeError> {
         let steps = page
             .owner
-            .interception()
             .engine_requests()
             .map_err(|e| RejudgeError::StepFailed(e.to_string()))?;
         let limits = Limits::of_run(page.run.identity.settings());
@@ -731,9 +714,7 @@ impl Pages {
         let Some(ArrivedDocument { response, loader }) = arrived else {
             return Ok(Navigated { response: None });
         };
-        if let Ok(page_events) = self.events(page_id) {
-            page_events.judged(&response.request_id);
-        }
+        page.owner.mark_document_judged(&response.request_id);
         self.detect_and_judge_recovered(
             page,
             page_id,
@@ -777,16 +758,13 @@ impl Pages {
         .await
         .map_err(|error| RejudgeError::StepFailed(error.to_string()))?;
         if let Some(block) = block {
-            page.owner.interception().discard_cached_navigation();
-            return Err(RejudgeError::Fatal(
-                self.blocked_error(page_id, page, block, &response),
-            ));
+            page.owner.discard_cached_navigation();
+            return Err(RejudgeError::Fatal(Self::blocked_error(
+                page, block, &response,
+            )));
         }
         if let super::ConsentObserved::Detected { loader } = consent_observed {
-            match loader.as_deref() {
-                Some(loader) => page.owner.consent_walls().detected_for(loader),
-                None => page.owner.consent_walls().detected(),
-            }
+            page.owner.note_consent_detected(loader.as_deref());
         }
         match Box::pin(recovery::judge_with_read(&judging, &response, read)).await {
             Ok(()) => Ok(Navigated {

@@ -10,10 +10,11 @@ use goodfetch_protocol::home::RUN_FILE;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use serde_json::{Value, json};
 
+use super::balance::validate_registration_ingress;
 use super::{
-    HostHandles, PREPARED_MARKER_CAPABILITY, PrepareMemberRequest, ReadRecordsRequest,
-    ReadRecordsResponse, ReleaseMemberRequest, StartTicket, State, UnprepareMemberRequest,
-    UnregisterCrawlRequest, partition_in_use, start_conflict,
+    PREPARED_MARKER_CAPABILITY, PrepareMemberRequest, ReadRecordsRequest, ReadRecordsResponse,
+    ReleaseMemberRequest, StartTicket, State, UnprepareMemberRequest, UnregisterCrawlRequest,
+    partition_in_use, start_conflict,
 };
 use crate::forwarding::{
     ForwardLinksRequest, ForwardLinksResponse, ForwardedLink, PEER_FORWARD_LINKS, classify_incoming,
@@ -39,16 +40,7 @@ impl PeerExtensionHandler for RegisterHandler {
                         format!("invalid `partition.register` payload: {error}"),
                     )
                 })?;
-            if record
-                .forwarding_settlements
-                .iter()
-                .any(|worker| worker.deferred.is_some())
-            {
-                return Err(CallError::protocol(
-                    ProtocolFailure::InvalidParams,
-                    "a registration cannot supply a deferred forwarding outcome",
-                ));
-            }
+            validate_registration_ingress(&record)?;
             state.hydrate().await?;
             let local_member = state.peer().map(|peer| peer.member_name().to_owned());
             let (existed, _merged) = state
@@ -201,10 +193,13 @@ async fn reroute_forwarded_links(
         ));
     };
     let Some(peer) = state.peer() else {
-        return Err(HostHandles::uninitialized(format_args!(
-            " when rerouting forwarded links for `{}`",
-            req.target_run_id
-        )));
+        return Err(CallError::protocol(
+            ProtocolFailure::InternalError,
+            format!(
+                "Partitioned crawl peer handle is not bound when rerouting forwarded links for `{}`",
+                req.target_run_id
+            ),
+        ));
     };
     let from_member = peer.member_name().to_owned();
     let mut rerouted = 0_usize;
@@ -327,10 +322,13 @@ impl PeerExtensionHandler for ReadRecordsHandler {
             })?;
             let Some(folder) = state.resolve_run_folder(&req.run_id).await else {
                 if state.per_major().is_none() {
-                    return Err(HostHandles::uninitialized(format_args!(
-                        " when reading records for Partition `{}`",
-                        req.run_id
-                    )));
+                    return Err(CallError::protocol(
+                        ProtocolFailure::InternalError,
+                        format!(
+                            "Partitioned crawl host handles are not bound when reading records for Partition `{}`",
+                            req.run_id
+                        ),
+                    ));
                 }
                 return Ok(serde_json::to_value(ReadRecordsResponse {
                     records: Vec::new(),

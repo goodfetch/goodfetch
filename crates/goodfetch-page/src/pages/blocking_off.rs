@@ -22,11 +22,11 @@ use super::blocked::blocked;
 use super::{ConsentDeadline, ConsentObserved, DetectedNavigation, Pages};
 use crate::blocks::Block;
 use crate::cdp::driver::ArrivedDocument;
-use crate::consent_walls::VerdictWait;
 use crate::interception::{self, Lists};
 use crate::navigation_provenance::NavigationKey;
 use crate::page_events::PageEvents;
 use crate::page_navigation::{self, Destination, NavigationArrived};
+use crate::page_owner::VerdictWait;
 use crate::recovery;
 use crate::sessions::{OpenPage, PageEvent};
 use crate::trace;
@@ -100,7 +100,7 @@ impl Pages {
             ConsentObserved::Detected {
                 loader: Some(loader),
             } => loader.clone(),
-            _ => page.owner.events().document().map_or_else(
+            _ => page.owner.current_document().map_or_else(
                 || PageEvents::loader_of(&response.request_id).to_owned(),
                 |(loader, _, _)| loader,
             ),
@@ -112,7 +112,7 @@ impl Pages {
             url: &response.url,
             domain,
         };
-        match page.owner.interception().lists_for(&response.url) {
+        match page.owner.filter_lists_for(&response.url) {
             Lists::On => {
                 if let Some(reason) = reason(block.as_ref(), judged, *touched) {
                     return self
@@ -167,7 +167,7 @@ impl Pages {
             Destination::Url(url) => Destination::Url(url),
             Destination::Reload | Destination::Back | Destination::Forward => Destination::Reload,
         };
-        let lists_off = page.owner.interception().lists_off();
+        let lists_off = page.owner.suspend_filter_lists();
         let navigated = page
             .life
             .call(
@@ -208,8 +208,7 @@ impl Pages {
                 .unwrap_or_else(|| PageEvents::loader_of(&retried.response.request_id).to_owned()),
             _ => page
                 .owner
-                .events()
-                .document()
+                .current_document()
                 .map(|(loader, _, _)| loader)
                 .unwrap_or_default(),
         };
@@ -259,20 +258,16 @@ impl Pages {
         consent_observed: ConsentObserved,
         consent_deadline: &ConsentDeadline,
     ) -> Result<(), CallError> {
-        let walls = page.owner.consent_walls();
         let detected_loader = if let ConsentObserved::Detected { loader } = consent_observed {
-            if walls.mark_detected(loader.as_deref()) {
-                page.owner
-                    .hiding()
-                    .consent_detected(page.driver.main_frame(), loader.as_deref());
-            }
+            page.owner
+                .note_consent_detected_in_frame(page.driver.main_frame(), loader.as_deref());
             loader
         } else {
             None
         };
         let waited = tokio::select! {
             biased;
-            waited = walls.verdict_until(
+            waited = page.owner.await_consent_verdict_until(
                 detected_loader.as_deref(),
                 consent_deadline.end(),
                 page.clock,
@@ -335,7 +330,7 @@ impl Pages {
                 ))
             }),
         );
-        self.events(page_id)?.judged(&response.request_id);
+        page.owner.mark_document_judged(&response.request_id);
         let judging_ctx = judging(page, page_id, again, self.blocks.as_ref());
         let DetectedNavigation {
             block,
@@ -382,7 +377,7 @@ impl Pages {
             Destination::Reload | Destination::Back | Destination::Forward => Destination::Reload,
         };
         let deadline = page.driver.navigation_deadline(first.timeout)?;
-        let lists_off = page.owner.interception().lists_off();
+        let lists_off = page.owner.suspend_filter_lists();
         let navigated = page
             .life
             .call(
@@ -442,9 +437,9 @@ impl Pages {
             recovery::flush_deferred_provenance(&page.run, page_id, Some(&retry_loader)).await;
         }
         if let Some(block) = block {
-            let received = self
-                .events(page_id)?
-                .answered_at(&response.request_id)
+            let received = page
+                .owner
+                .response_answered_at(&response.request_id)
                 .unwrap_or_else(|| page.clock.wall());
             return Err(blocked(block, &response, received));
         }
@@ -496,7 +491,7 @@ impl Pages {
         passed: bool,
     ) {
         let domain = if passed {
-            page.owner.interception().learn_off(url)
+            page.owner.learn_filter_lists_off(url)
         } else {
             interception::domain_key(url)
         };

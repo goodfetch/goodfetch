@@ -97,7 +97,7 @@ fn non_html_documents_refuse_expand_grid_explicitly(#[case] content_type: &str) 
         })),
         ..FormatsRequest::default()
     };
-    let err = crate::validate_document_page_formats(content_type, &expand_req)
+    let err = crate::validate_document_page_formats(content_type, &expand_req, None, None)
         .expect_err("non-HTML document must refuse expand_grid");
     assert!(
         matches!(
@@ -125,7 +125,7 @@ fn pdf_documents_refuse_expand_grid_explicitly() {
         })),
         ..FormatsRequest::default()
     };
-    let pdf_err = crate::validate_pdf_page_formats(&expand_req)
+    let pdf_err = crate::validate_document_page_formats("application/pdf", &expand_req, None, None)
         .expect_err("PDF must refuse tables.expand_grid");
     assert!(matches!(
         pdf_err,
@@ -146,7 +146,7 @@ fn csv_accepts_ordinary_tables_and_expand_grid_false() {
         tables: Some(TablesFormat::Asked(Asked)),
         ..FormatsRequest::default()
     };
-    assert!(crate::validate_document_page_formats("text/csv", &ordinary_req).is_ok());
+    assert!(crate::validate_document_page_formats("text/csv", &ordinary_req, None, None).is_ok());
 
     let false_req = FormatsRequest {
         tables: Some(TablesFormat::Options(TablesOptions {
@@ -155,5 +155,5 @@ fn csv_accepts_ordinary_tables_and_expand_grid_false() {
         })),
         ..FormatsRequest::default()
     };
-    assert!(crate::validate_document_page_formats("text/csv", &false_req).is_ok());
+    assert!(crate::validate_document_page_formats("text/csv", &false_req, None, None).is_ok());
 }

@@ -6,7 +6,6 @@
 
 mod actor;
 mod admission;
-mod write_queue;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -17,7 +16,7 @@ use std::sync::Arc;
 use actor::Actor;
 pub(crate) use admission::invalid_params_error;
 use admission::{
-    Admission, CancelReply, ValidatedBounds, cancelled_call_error, connection_closed_error,
+    Admission, CancelReply, cancelled_call_error, connection_closed_error, validate_bounds,
 };
 pub use admission::{CallMeta, EngineLinkBounds};
 use goodfetch_protocol::catalog::Product;
@@ -25,13 +24,13 @@ use goodfetch_protocol::connection::{CancelledBy, HelloResult, ProductVersion};
 use goodfetch_protocol::jsonrpc::{ErrorObject, TraceContext};
 use goodfetch_protocol::run::HumanPause;
 use goodfetch_protocol::settings::SettingLimit;
+use goodfetch_rpc_client::write_queue::{Unwritten, write_queue};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use url::Url;
-use write_queue::Unwritten;
 
 /// Initial credits granted to `events.subscribe`.
 pub(super) const EVENT_CREDITS: u32 = 16;
@@ -210,6 +209,7 @@ pub(crate) struct SequenceSpec {
     pub(super) max_items: usize,
 }
 
+#[derive(Debug)]
 pub(crate) struct CallOutcome {
     pub(super) result: Value,
     pub(super) items: Vec<Value>,
@@ -341,12 +341,14 @@ impl EngineLink {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        let validated = ValidatedBounds::from_config(bounds).map_err(EngineLinkError::Refused)?;
-        let unwritten = Unwritten::new();
+        let validated = validate_bounds(bounds).map_err(EngineLinkError::Refused)?;
+        let queued_unwritten = Unwritten::new();
+        let (writes, writer_rx) = write_queue();
+        let writer_unwritten = writes.unwritten();
         let (wake_tx, wake_rx) = mpsc::channel(1);
         // Request ID 1 is reserved for `hello` and 2 for `events.subscribe`;
         // admitted tool calls start at 3.
-        let admission = Admission::new(validated, unwritten, wake_tx, 3);
+        let admission = Admission::new(validated, queued_unwritten, writer_unwritten, wake_tx, 3);
         let tasks = TaskTracker::new();
         let (hello_tx, hello_rx) = oneshot::channel();
 
@@ -357,7 +359,7 @@ impl EngineLink {
             tasks.clone(),
             CancellationToken::new(),
         );
-        tasks.spawn(actor.run(read_half, write_half, hello_tx));
+        tasks.spawn(actor.run(read_half, write_half, writes, writer_rx, hello_tx));
 
         let (hello_result, hello_timeouts) = hello_rx.await.map_err(|_| {
             EngineLinkError::Transport("engine link stopped before hello".to_owned())

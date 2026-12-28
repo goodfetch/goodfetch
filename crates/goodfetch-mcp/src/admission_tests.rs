@@ -2349,3 +2349,181 @@ fn queued_cancel_race_skips_progress_call_before_events_subscribe() {
         tasks.wait().await;
     });
 }
+
+#[test]
+fn control_frames_charge_writer_bytes_and_pass_saturation() {
+    let rt = paused_runtime();
+    rt.block_on(async {
+        let tasks = TaskTracker::new();
+        let nav_meta = CallMeta {
+            cancellable: true,
+            timeout_setting: Some("timeout.navigation"),
+        };
+        // Small 256-byte pipe so a ~330-byte frame stalls `run_writer` inside `write_all`.
+        // Bound of 400 bytes allows the ~330-byte frame plus ~70 bytes of headroom,
+        // so adding a ~49-byte `$/cancel` control frame to `writer` pushes a ~60-byte
+        // follow-up call over the 400-byte ceiling.
+        let bounds = EngineLinkBounds {
+            max_pending_calls: None,
+            max_queued_write_bytes: Some(400),
+        };
+        let (link, mut engine) = connect_direct_link(&tasks, 256, bounds, Some(2)).await;
+
+        let stall_url = format!("https://example.com/{}", "s".repeat(220));
+        let cancel1 = CancellationToken::new();
+        let cancel1_child = cancel1.clone();
+        let link1 = link.clone();
+        let mut call1 = tasks.spawn(async move {
+            link1
+                .call(
+                    "page.goto",
+                    page_goto_args("p1", &stall_url, None)
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                    TraceContext::default(),
+                    None,
+                    nav_meta,
+                    cancel1_child,
+                )
+                .await
+        });
+        pump(16).await;
+
+        // Cancel `call1` while `run_writer` is stalled on `call1`'s bytes: `$/cancel`
+        // passes even under pressure AND charges `writer` unwritten bytes.
+        cancel1.cancel();
+        let err1 = await_handle(&mut call1, "call1 cancelled")
+            .await
+            .expect_err("call1 cancelled");
+        assert_eq!(err1.data.code, "call_cancelled");
+        pump(16).await;
+
+        // With `call1` (~310 B) + `$/cancel` (~49 B) charged to `writer`, a ~60 B
+        // follow-up call exceeds the 400 B bound and is refused synchronously.
+        assert_queued_bytes_overloaded(&link, "r1", 400).await;
+
+        // Drain `call1` and `$/cancel` from the pipe: both must arrive in order,
+        // proving `$/cancel` passed write pressure and was flushed.
+        let req1 = engine.read_request().await;
+        assert_eq!(req1.method, "page.goto");
+        engine.expect_cancel(&req1.id).await;
+        engine
+            .reply_error(
+                &req1.id,
+                -32004,
+                "call_cancelled",
+                false,
+                "cancelled",
+                &json!({ "by": "client" }),
+            )
+            .await;
+        pump(16).await;
+
+        // Now saturate `writer` ALREADY past 400 B with a single oversized frame
+        // (admitted at waiting == 0) and prove `$/cancel` STILL passes saturation.
+        let oversized_url = format!("https://example.com/{}", "x".repeat(460));
+        let cancel2 = CancellationToken::new();
+        let cancel2_child = cancel2.clone();
+        let link2 = link.clone();
+        let mut call2 = tasks.spawn(async move {
+            link2
+                .call(
+                    "page.goto",
+                    page_goto_args("p1", &oversized_url, None)
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                    TraceContext::default(),
+                    None,
+                    nav_meta,
+                    cancel2_child,
+                )
+                .await
+        });
+        pump(16).await;
+        assert_queued_bytes_overloaded(&link, "saturated", 400).await;
+
+        cancel2.cancel();
+        let err2 = await_handle(&mut call2, "oversized call2 cancelled")
+            .await
+            .expect_err("call2 cancelled");
+        assert_eq!(err2.data.code, "call_cancelled");
+
+        let req2 = engine.read_request().await;
+        assert_eq!(req2.method, "page.goto");
+        engine.expect_cancel(&req2.id).await;
+        engine.reply_ok(&req2.id, json!({})).await;
+        pump(16).await;
+
+        // After draining all frames, `writer` bytes are back to 0 and a normal call succeeds.
+        let mut ok_call = spawn_direct_call(
+            &tasks,
+            &link,
+            "run.report",
+            &json!({ "run_id": "ok-after-drain" }),
+            CallMeta::default(),
+        );
+        let ok_req = engine.read_request().await;
+        engine.reply_ok(&ok_req.id, json!({ "ok": true })).await;
+        let ok_reply = await_handle(&mut ok_call, "post-drain call")
+            .await
+            .expect("call succeeds after writer drained");
+        assert_eq!(ok_reply["ok"], true);
+
+        link.close().await;
+        drop(engine);
+        tasks.close();
+        tasks.wait().await;
+    });
+}
+
+#[test]
+fn empty_delay_queue_resets_wheel_after_multi_year_uptime() {
+    let rt = paused_runtime();
+    rt.block_on(async {
+        let mut harness = Harness::start(
+            Product::Collie,
+            ProfileName::Browser,
+            EngineLinkBounds::default(),
+            Some(1),
+            Vec::new(),
+        )
+        .await;
+
+        // Arm and complete one timed queued call to establish an initial DelayQueue epoch.
+        let mut hold1 = harness.spawn_tool("run_report", &json!({ "run_id": "h1" }));
+        let hold1_req = harness.engine.read_request().await;
+        let mut first = harness.spawn_tool(
+            "page_goto",
+            &page_goto_args("p1", "https://example.com/first", Some(json!(500))),
+        );
+        pump(16).await;
+        harness.engine.reply_ok(&hold1_req.id, json!({})).await;
+        let _ = await_handle(&mut hold1, "hold1").await;
+        let first_req = harness.engine.read_request().await;
+        harness.engine.reply_ok(&first_req.id, json!({})).await;
+        let _ = await_handle(&mut first, "first").await;
+
+        // Advance clock past DelayQueue's (1 << 36) - 1 ms (~2.17-year) wheel horizon.
+        tokio::time::advance(Duration::from_millis((1_u64 << 36) + 60_000)).await;
+
+        let mut hold2 = harness.spawn_tool("run_report", &json!({ "run_id": "h2" }));
+        let hold2_req = harness.engine.read_request().await;
+        let mut after_horizon = harness.spawn_tool(
+            "page_goto",
+            &page_goto_args("p1", "https://example.com/after-horizon", Some(json!(500))),
+        );
+        pump(16).await;
+        assert!(!after_horizon.is_finished());
+
+        tokio::time::advance(Duration::from_millis(500)).await;
+        let out = await_handle(&mut after_horizon, "post-horizon deadline expiry").await;
+        let err = expect_error_code(&out, "deadline_exceeded");
+        assert_eq!(err["waited_for"], "calls_in_flight");
+
+        harness.engine.reply_ok(&hold2_req.id, json!({})).await;
+        let _ = await_handle(&mut hold2, "hold2").await;
+        harness.shutdown().await;
+    });
+}

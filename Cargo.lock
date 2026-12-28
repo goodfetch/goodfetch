@@ -3855,6 +3855,7 @@ dependencies = [
  "getrandom 0.3.4",
  "goodfetch-dev-workspace-hack",
  "goodfetch-protocol",
+ "goodfetch-rpc-client",
  "goodfetch-runtime",
  "goodfetch-sync",
  "goodfetch-workspace-hack",

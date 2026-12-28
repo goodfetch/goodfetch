@@ -1,27 +1,21 @@
-//! Synchronous caller-side admission control, local bounds validation,
-//! in-flight cap tracking, queued call deadline accounting, and typed MCP
-//! error builders (ADRs 0038, 0079, 0080; #4908).
+//! Synchronous caller-side admission control, off-lock request encoding,
+//! dual-counter write-byte accounting (`queued` + `writer`), and typed MCP
+//! error builders delegating shared transport primitives to
+//! `goodfetch-rpc-client` (ADRs 0038, 0079, 0080; #4908, #5157).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::num::NonZeroU64;
+use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::Duration;
 
-use goodfetch_protocol::catalog::{ErrorCodeDefinition, Setting, wire_millis};
-use goodfetch_protocol::connection::{
-    CONNECTION_LOST, CONNECTION_MAX_PENDING_CALLS, CONNECTION_MAX_QUEUED_WRITE_BYTES,
-    CONNECTION_OVERLOADED, CancelledBy, ConnectionOverloadedDetails, DEADLINE_EXCEEDED,
-    DeadlineExceededDetails, OverloadedBound, WaitedFor, cancelled_call,
-};
+use goodfetch_protocol::catalog::ErrorCodeDefinition;
+use goodfetch_protocol::connection::{CONNECTION_LOST, CancelledBy, cancelled_call};
 use goodfetch_protocol::jsonrpc::{ErrorData, ErrorObject, META, RequestMeta, TraceContext};
-use goodfetch_protocol::settings::{
-    RunOrigin, SETTING_INVALID, SettingInvalidDetails, SettingLimit, SettingsLayer,
-};
+use goodfetch_rpc_client::call_bounds::CallBounds;
+use goodfetch_rpc_client::deadline::Deadline;
+use goodfetch_rpc_client::wire::{BorrowedRequest, encode_line};
+use goodfetch_rpc_client::write_queue::{Frame, Unwritten};
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::Instant;
 
-use super::write_queue::{Frame, Unwritten, encode_request};
 use super::{CallOutcome, ProgressUpdate, SequenceSpec};
 use crate::sync::{AtomicUsize, Mutex, Ordering};
 
@@ -51,308 +45,17 @@ pub struct CallMeta {
     pub timeout_setting: Option<&'static str>,
 }
 
-/// Validated local admission bounds enforced synchronously before dispatch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ValidatedBounds {
-    max_pending_calls: usize,
-    max_queued_write_bytes: usize,
+/// Validates caller-supplied [`EngineLinkBounds`] via
+/// [`CallBounds::from_overrides`], mapping invalid bounds into a canonical
+/// `setting_invalid` [`ErrorObject`].
+pub(super) fn validate_bounds(bounds: EngineLinkBounds) -> Result<CallBounds, ErrorObject> {
+    CallBounds::from_overrides(bounds.max_pending_calls, bounds.max_queued_write_bytes)
+        .map_err(|err| err.to_error_object())
 }
 
-impl ValidatedBounds {
-    /// Validates caller-supplied [`EngineLinkBounds`], substituting catalog
-    /// defaults for `None` and refusing `0` with `setting_invalid`.
-    pub(super) fn from_config(bounds: EngineLinkBounds) -> Result<Self, ErrorObject> {
-        let max_pending_calls =
-            validate_positive_bound(&CONNECTION_MAX_PENDING_CALLS, bounds.max_pending_calls)?;
-        let max_queued_write_bytes = validate_positive_bound(
-            &CONNECTION_MAX_QUEUED_WRITE_BYTES,
-            bounds.max_queued_write_bytes,
-        )?;
-        Ok(Self {
-            max_pending_calls,
-            max_queued_write_bytes,
-        })
-    }
-
-    /// Refuses admission when `pending` has reached `max_pending_calls`.
-    pub(super) fn check_pending(self, pending: usize) -> Option<ErrorObject> {
-        (pending >= self.max_pending_calls).then(|| {
-            connection_overloaded_error(
-                OverloadedBound::PendingCalls,
-                self.max_pending_calls,
-                format!(
-                    "The Connection already holds {pending} calls waiting for their answer, reaching its bound of {}, so this call was not sent.",
-                    self.max_pending_calls
-                ),
-                format!(
-                    "Wait for earlier calls to finish, or raise `{}`.",
-                    CONNECTION_MAX_PENDING_CALLS.name
-                ),
-            )
-        })
-    }
-
-    /// Refuses admission when `waiting > 0` and adding `frame_len` exceeds
-    /// `max_queued_write_bytes`. A single oversized message is always admitted
-    /// while `waiting == 0`.
-    pub(super) fn check_bytes(self, waiting: usize, frame_len: usize) -> Option<ErrorObject> {
-        (waiting > 0 && waiting.saturating_add(frame_len) > self.max_queued_write_bytes).then(
-            || {
-                connection_overloaded_error(
-                    OverloadedBound::QueuedWriteBytes,
-                    self.max_queued_write_bytes,
-                    format!(
-                        "The Connection already holds {waiting} bytes waiting to be written, and this call's {frame_len} bytes would exceed its bound of {}, so it was not sent.",
-                        self.max_queued_write_bytes
-                    ),
-                    format!(
-                        "Wait for the engine to read queued traffic, or raise `{}`.",
-                        CONNECTION_MAX_QUEUED_WRITE_BYTES.name
-                    ),
-                )
-            },
-        )
-    }
-}
-
-fn validate_positive_bound(setting: &Setting, given: Option<u64>) -> Result<usize, ErrorObject> {
-    let raw = match given {
-        Some(value) => value,
-        None => (setting.default)()
-            .as_u64()
-            .expect("invariant: connection bound default is u64"),
-    };
-    if raw < 1 {
-        let default = (setting.default)();
-        let reason = format!("{raw} is not a whole number of 1 or more");
-        let fix = format!(
-            "Set `{}` to a whole number of 1 or more, or leave it unset for the default ({default}).",
-            setting.name
-        );
-        let details = serde_json::to_value(SettingInvalidDetails {
-            key: setting.name.to_owned(),
-            layer: Some(SettingsLayer::Run),
-            reason: reason.clone(),
-            limit: None,
-            fix: Some(fix.clone()),
-        })
-        .ok()
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default();
-        return Err(error_from_definition(
-            &SETTING_INVALID,
-            format!("`{}` is invalid: {reason}; {fix}", setting.name),
-            details,
-        ));
-    }
-    Ok(usize::try_from(raw).unwrap_or(usize::MAX))
-}
-
-/// Reads the current Tokio clock instant without calling the disallowed
-/// `tokio::time::Instant::now` directly (honors paused Tokio clocks).
-pub(super) fn now() -> Instant {
-    tokio::time::sleep(Duration::ZERO).deadline()
-}
-
-/// Classification of a caller-supplied `"timeout"` argument before resolving
-/// `hello.timeouts`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ExplicitTimeout {
-    /// `"timeout"` was omitted from tool arguments (eligible for `hello.timeouts`).
-    Missing,
-    /// `"timeout"` is a positive whole millisecond count `>= 1`.
-    Positive(u64),
-    /// `"timeout"` is `null` (unbounded) or `0`/invalid (passed untouched to the
-    /// engine for `setting_invalid`).
-    PassThrough,
-}
-
-impl ExplicitTimeout {
-    /// Inspects `"timeout"` inside raw tool `arguments`.
-    fn parse(arguments: &Map<String, Value>) -> Self {
-        match arguments.get("timeout") {
-            None => Self::Missing,
-            Some(value) => match value.as_u64().filter(|&ms| ms >= 1) {
-                Some(ms) => Self::Positive(ms),
-                None => Self::PassThrough,
-            },
-        }
-    }
-}
-
-/// Upper bound on local queue-wait timers in milliseconds.
-///
-/// Stays well below `tokio_util::time::DelayQueue`'s maximum wheel horizon
-/// (`(1 << 36) - 1` ms, ~2.17 years) so huge caller or `hello.timeouts` values
-/// never overflow `Instant` or panic the timer wheel; larger timeouts stay
-/// untimed locally and pass through untouched to the engine.
-const MAX_LOCAL_DEADLINE_MS: u64 = 1 << 35;
-
-/// Computes a bounded local queue-wait expiry instant, returning `None` when
-/// `ms` exceeds [`MAX_LOCAL_DEADLINE_MS`] or overflows [`Instant`].
-fn resolve_expires_at(started_at: Instant, ms: u64) -> Option<Instant> {
-    if ms > MAX_LOCAL_DEADLINE_MS {
-        return None;
-    }
-    started_at.checked_add(Duration::from_millis(ms))
-}
-
-/// Active queue-wait deadline for one queued call.
-#[derive(Clone, Debug)]
-pub(super) struct ActiveDeadline {
-    /// Setting limit attributed in `DeadlineExceededDetails`.
-    pub(super) limit: SettingLimit,
-    /// Original timeout in milliseconds (`limit.value` as `u64`).
-    pub(super) orig_ms: u64,
-    /// `true` when explicitly supplied by the call (`params.timeout`), `false`
-    /// when inherited from `hello.timeouts`.
-    pub(super) own: bool,
-    /// Instant at which the call entered the queue.
-    pub(super) started_at: Instant,
-    /// Instant at or after which the call must expire unsent.
-    pub(super) expires_at: Instant,
-}
-
-impl ActiveDeadline {
-    /// Resolves the queue deadline for a call given its catalog [`CallMeta`],
-    /// parsed explicit timeout argument, and the engine's `hello.timeouts`.
-    ///
-    /// Run-lifetime openers (`meta.timeout_setting == None`) never receive a
-    /// queue deadline or wire-timeout rewrite (ADR 0080). Timeouts beyond
-    /// [`MAX_LOCAL_DEADLINE_MS`] or overflowing [`Instant`] are also treated as
-    /// untimed locally so `DelayQueue` never panics.
-    pub(super) fn resolve(
-        meta: CallMeta,
-        explicit: ExplicitTimeout,
-        hello_timeouts: &BTreeMap<String, SettingLimit>,
-        started_at: Instant,
-    ) -> Option<Self> {
-        let setting_key = meta.timeout_setting?;
-        match explicit {
-            ExplicitTimeout::Positive(ms) => {
-                let expires_at = resolve_expires_at(started_at, ms)?;
-                Some(Self {
-                    limit: SettingLimit {
-                        key: setting_key.to_owned(),
-                        value: Value::from(ms),
-                        layer: SettingsLayer::Run,
-                        origin: Some(RunOrigin::Argument),
-                    },
-                    orig_ms: ms,
-                    own: true,
-                    started_at,
-                    expires_at,
-                })
-            }
-            ExplicitTimeout::PassThrough => None,
-            ExplicitTimeout::Missing => {
-                let setting = hello_timeouts.get(setting_key)?;
-                let ms = setting.value.as_u64().filter(|&v| v >= 1)?;
-                let expires_at = resolve_expires_at(started_at, ms)?;
-                Some(Self {
-                    limit: setting.clone(),
-                    orig_ms: ms,
-                    own: false,
-                    started_at,
-                    expires_at,
-                })
-            }
-        }
-    }
-
-    /// Computes elapsed wait time in milliseconds since `started_at`.
-    pub(super) fn elapsed_ms(&self, at: Instant) -> u64 {
-        u64::try_from(at.saturating_duration_since(self.started_at).as_millis()).unwrap_or(u64::MAX)
-    }
-
-    /// Checks dispatch-time expiry (late-timer guard) and, for explicit
-    /// call-wait timeouts (`own == true`), subtracts elapsed queue wait down to
-    /// a `1 ms` floor by rewriting `frame` in place.
-    ///
-    /// Returns `Ok(Some(left_ms))` when `frame` was rewritten, `Ok(None)` when
-    /// `frame` stays unchanged, or `Err(deadline_exceeded)` when `at >= expires_at`.
-    pub(super) fn prepare_first_dispatch(
-        &self,
-        frame: &mut Frame,
-        at: Instant,
-    ) -> Result<Option<u64>, ErrorObject> {
-        if at >= self.expires_at {
-            return Err(deadline_exceeded_error(
-                self.limit.clone(),
-                self.elapsed_ms(at),
-                WaitedFor::CALLS_IN_FLIGHT,
-            ));
-        }
-        if !self.own {
-            return Ok(None);
-        }
-        let remaining = self.expires_at.saturating_duration_since(at);
-        let left_ms = wire_millis(remaining).max(1);
-        if left_ms < self.orig_ms {
-            frame.rewrite_timeout(left_ms);
-            return Ok(Some(left_ms));
-        }
-        Ok(None)
-    }
-}
-
-/// Engine `max_calls_in_flight` concurrency cap tracker (ADR 0038).
-///
-/// Tracks every active request on the wire—including `events.subscribe` when
-/// active and cancelled in-flight calls awaiting their engine reply.
-#[derive(Debug)]
-pub(super) enum InFlightCap {
-    /// Engine omitted `max_calls_in_flight`.
-    Uncapped,
-    /// Engine announced a positive cap `limit`.
-    Capped { limit: usize, active: BTreeSet<i64> },
-}
-
-impl InFlightCap {
-    /// Builds the tracker from `HelloResult.max_calls_in_flight`.
-    pub(super) fn from_hello(cap: Option<NonZeroU64>) -> Self {
-        match cap {
-            None => Self::Uncapped,
-            Some(value) => Self::Capped {
-                limit: usize::try_from(value.get()).unwrap_or(usize::MAX),
-                active: BTreeSet::new(),
-            },
-        }
-    }
-
-    /// Returns `true` when the engine announced exactly one in-flight place.
-    pub(super) const fn is_single_slot(&self) -> bool {
-        matches!(self, Self::Capped { limit: 1, .. })
-    }
-
-    /// Returns `true` when at least one in-flight place is currently free.
-    pub(super) fn has_place(&self) -> bool {
-        match self {
-            Self::Uncapped => true,
-            Self::Capped { limit, active } => active.len() < *limit,
-        }
-    }
-
-    /// Claims one in-flight place for request `id`.
-    pub(super) fn occupy(&mut self, id: i64) {
-        if let Self::Capped { active, .. } = self {
-            active.insert(id);
-        }
-    }
-
-    /// Releases the in-flight place held by request `id`, returning `true` if a
-    /// tracked place was freed.
-    pub(super) fn release(&mut self, id: i64) -> bool {
-        match self {
-            Self::Uncapped => false,
-            Self::Capped { active, .. } => active.remove(&id),
-        }
-    }
-}
-
-/// RAII guard decrementing `pending_calls` when a call completes, expires, or
-/// is cancelled. Always drop before waking the caller so an immediate follow-up
-/// call sees the freed slot.
+/// RAII guard decrementing `pending_calls` when a call completes, expires,
+/// fails admission after off-lock encoding, or is cancelled. Always drop before
+/// waking the caller so an immediate follow-up call sees the freed slot.
 pub(super) struct Permit {
     admission: Arc<Admission>,
 }
@@ -398,7 +101,7 @@ impl PendingCall {
 pub(super) struct SubmittedCall {
     pub(super) id: i64,
     pub(super) meta: CallMeta,
-    pub(super) explicit_timeout: ExplicitTimeout,
+    pub(super) deadline: Option<Deadline>,
     pub(super) call: PendingCall,
 }
 
@@ -423,7 +126,7 @@ struct AdmissionState {
     next_id: i64,
     pending_calls: usize,
     closed: bool,
-    /// Externally bounded by `ValidatedBounds.max_pending_calls` (at most
+    /// Externally bounded by `CallBounds.max_pending_calls()` (at most
     /// `max_pending_calls` submits plus cancellations for live calls and one
     /// close signal; STYLE.md).
     inbox: VecDeque<ActorEvent>,
@@ -431,9 +134,15 @@ struct AdmissionState {
 
 /// Synchronous caller-side admission gate shared between [`super::EngineLink`]
 /// handles and the single engine actor task.
+///
+/// Tracks unwritten bytes across two [`Unwritten`] counters (`queued` for
+/// frames awaiting actor dispatch and `writer` for frames handed to
+/// `run_writer` plus control frames) so control traffic counts toward future
+/// admission checks while always passing a saturated queue.
 pub(super) struct Admission {
-    bounds: ValidatedBounds,
-    unwritten: Unwritten,
+    bounds: CallBounds,
+    queued: Unwritten,
+    writer: Unwritten,
     wake: mpsc::Sender<()>,
     shared_across_callers: AtomicUsize,
     state: Mutex<AdmissionState>,
@@ -444,7 +153,8 @@ impl std::fmt::Debug for Admission {
         formatter
             .debug_struct("Admission")
             .field("bounds", &self.bounds)
-            .field("unwritten_bytes", &self.unwritten.bytes())
+            .field("queued_bytes", &self.queued.bytes())
+            .field("writer_bytes", &self.writer.bytes())
             .finish_non_exhaustive()
     }
 }
@@ -452,14 +162,16 @@ impl std::fmt::Debug for Admission {
 impl Admission {
     /// Creates a new admission gate whose request IDs start at `first_id`.
     pub(super) fn new(
-        bounds: ValidatedBounds,
-        unwritten: Unwritten,
+        bounds: CallBounds,
+        queued: Unwritten,
+        writer: Unwritten,
         wake: mpsc::Sender<()>,
         first_id: i64,
     ) -> Arc<Self> {
         Arc::new(Self {
             bounds,
-            unwritten,
+            queued,
+            writer,
             wake,
             shared_across_callers: AtomicUsize::new(0),
             state: Mutex::new(AdmissionState {
@@ -492,55 +204,74 @@ impl Admission {
         id
     }
 
-    /// Synchronously validates local admission bounds, encodes and charges the
-    /// request [`Frame`], and enqueues the call for the actor.
-    ///
-    /// Never awaits; returns `connection_overloaded` immediately when past
-    /// either bound or `connection_lost` once closed.
-    pub(super) fn submit(
-        self: &Arc<Self>,
-        method: &str,
-        arguments: Map<String, Value>,
-        trace: TraceContext,
-        meta: CallMeta,
-        progress: Option<mpsc::Sender<ProgressUpdate>>,
-        sequence: Option<SequenceSpec>,
-    ) -> Result<(i64, oneshot::Receiver<Result<CallOutcome, ErrorObject>>), ErrorObject> {
-        let explicit_timeout = ExplicitTimeout::parse(&arguments);
-        let run_id = arguments
-            .get("run_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let params = attach_trace_meta(arguments, trace);
+    /// Atomically transfers a dispatched frame's byte charge from `queued` to
+    /// `writer` under the admission lock so concurrent admission checks observe
+    /// one continuous total across `queued + writer`.
+    pub(super) fn dispatch_frame(&self, frame: &mut Frame) {
+        let _state = self.state.lock();
+        frame.dispatch(&self.writer);
+    }
+
+    /// Reserves a pending-call slot and unique request ID under lock, then
+    /// releases the lock before off-lock JSON-RPC encoding.
+    fn reserve_slot(self: &Arc<Self>) -> Result<(i64, Permit), ErrorObject> {
         let mut state = self.state.lock();
         if state.closed {
+            drop(state);
             return Err(connection_closed_error("The engine connection is closed."));
         }
-        if let Some(refused) = self.bounds.check_pending(state.pending_calls) {
-            return Err(refused);
+        if let Some(refused) = self.bounds.refuses_pending(state.pending_calls) {
+            drop(state);
+            return Err(refused().to_error_object());
         }
         let id = state.next_id;
-        let encoded = encode_request(id, method, params)
-            .map_err(|err| connection_closed_error(&format!("failed to encode request: {err}")))?;
-
-        let waiting = self.unwritten.bytes();
-        if let Some(refused) = self.bounds.check_bytes(waiting, encoded.len()) {
-            return Err(refused);
-        }
-
         state.next_id += 1;
         state.pending_calls += 1;
-        let frame = self.unwritten.charge(encoded);
-        let (reply_tx, reply_rx) = oneshot::channel();
+        drop(state);
         let permit = Permit {
             admission: Arc::clone(self),
         };
+        Ok((id, permit))
+    }
+
+    /// Re-acquires the admission lock after off-lock encoding, checks `closed`
+    /// and `queued + writer` byte bounds, charges `queued`, and enqueues the
+    /// submission for the actor.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal commit step pairs off-lock encoded frame with reserved Permit and call metadata"
+    )]
+    fn commit_submission(
+        &self,
+        id: i64,
+        permit: Permit,
+        encoded: Vec<u8>,
+        meta: CallMeta,
+        deadline: Option<Deadline>,
+        run_id: Option<String>,
+        progress: Option<mpsc::Sender<ProgressUpdate>>,
+        sequence: Option<SequenceSpec>,
+    ) -> Result<(i64, oneshot::Receiver<Result<CallOutcome, ErrorObject>>), ErrorObject> {
+        let mut state = self.state.lock();
+        if state.closed {
+            drop(state);
+            drop(permit);
+            return Err(connection_closed_error("The engine connection is closed."));
+        }
+        let waiting = self.queued.bytes().saturating_add(self.writer.bytes());
+        if let Some(refused) = self.bounds.refuses_bytes(waiting, encoded.len()) {
+            drop(state);
+            drop(permit);
+            return Err(refused().to_error_object());
+        }
+        let frame = self.queued.charge(encoded);
+        let (reply_tx, reply_rx) = oneshot::channel();
         state
             .inbox
             .push_back(ActorEvent::Submit(Box::new(SubmittedCall {
                 id,
                 meta,
-                explicit_timeout,
+                deadline,
                 call: PendingCall {
                     frame,
                     run_id,
@@ -554,6 +285,42 @@ impl Admission {
 
         let _ = self.wake.try_send(());
         Ok((id, reply_rx))
+    }
+
+    /// Synchronously validates local admission bounds, encodes the request
+    /// off-lock via [`BorrowedRequest`], charges `queued` unwritten bytes, and
+    /// enqueues the call for the actor.
+    ///
+    /// Never awaits; returns `connection_overloaded` immediately when past
+    /// either bound or `connection_lost` once closed.
+    pub(super) fn submit(
+        self: &Arc<Self>,
+        method: &str,
+        arguments: Map<String, Value>,
+        trace: TraceContext,
+        meta: CallMeta,
+        progress: Option<mpsc::Sender<ProgressUpdate>>,
+        sequence: Option<SequenceSpec>,
+    ) -> Result<(i64, oneshot::Receiver<Result<CallOutcome, ErrorObject>>), ErrorObject> {
+        let deadline = meta
+            .timeout_setting
+            .and_then(|key| Deadline::from_wire_params(key, arguments.get("timeout")));
+        let run_id = arguments
+            .get("run_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let params = attach_trace_meta(arguments, trace);
+
+        let (id, permit) = self.reserve_slot()?;
+
+        // Encode outside the admission mutex so serialization never stalls
+        // concurrent callers, cancellation, or actor inbox draining.
+        let encoded = encode_line(&BorrowedRequest::new(id, method, &params))
+            .map_err(|err| connection_closed_error(&format!("failed to encode request: {err}")))?;
+
+        self.commit_submission(
+            id, permit, encoded, meta, deadline, run_id, progress, sequence,
+        )
     }
 
     /// Withdraw a submission still in the inbox without waking the actor or
@@ -676,59 +443,14 @@ pub(crate) fn invalid_params_error(message: impl Into<String>, fix: Option<&str>
     }
 }
 
-/// Builds a canonical `connection_overloaded` [`ErrorObject`] with `bound`,
-/// `value`, and `fix`.
-pub(super) fn connection_overloaded_error(
-    bound: OverloadedBound,
-    value: usize,
-    message: String,
-    fix: String,
-) -> ErrorObject {
-    let mut details = serde_json::to_value(ConnectionOverloadedDetails {
-        bound,
-        value: u64::try_from(value).unwrap_or(u64::MAX),
-    })
-    .ok()
-    .and_then(|val| val.as_object().cloned())
-    .unwrap_or_default();
-    details.insert("fix".to_owned(), Value::String(fix));
-    error_from_definition(&CONNECTION_OVERLOADED, message, details)
-}
-
-/// Builds a canonical `deadline_exceeded` [`ErrorObject`] for an unsent queued
-/// call carrying `limit`, `elapsed`, `waited_for`, and `fix`.
-pub(super) fn deadline_exceeded_error(
-    limit: SettingLimit,
-    elapsed: u64,
-    waited_for: WaitedFor,
-) -> ErrorObject {
-    let limit_key = limit.key.clone();
-    let limit_value = limit.value.clone();
-    let message = format!(
-        "The call waited {elapsed} ms (limit `{limit_key}` = {limit_value} ms) for a place among the engine's calls in flight, so it was not sent."
-    );
-    let mut details = serde_json::to_value(DeadlineExceededDetails {
-        limit,
-        elapsed,
-        waited_for,
-        ended_by: None,
-        observed: None,
-    })
-    .ok()
-    .and_then(|val| val.as_object().cloned())
-    .unwrap_or_default();
-    details.insert(
-        "fix".to_owned(),
-        Value::String(
-            "Make fewer calls at once on this Connection, or give the call a longer `timeout`."
-                .to_owned(),
-        ),
-    );
-    error_from_definition(&DEADLINE_EXCEEDED, message, details)
-}
-
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use goodfetch_protocol::connection::WaitedFor;
+    use goodfetch_rpc_client::deadline::{Deadlines, now};
+    use goodfetch_rpc_client::wire::encode_request_line;
+
     use super::*;
 
     #[test]
@@ -740,45 +462,42 @@ mod tests {
             .unwrap();
         rt.block_on(async {
             let unwritten = Unwritten::new();
-            let raw = serde_json::to_vec(&json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "page.goto",
-                "params": { "page": "p1", "url": "https://example.com", "timeout": 1000 }
-            }))
+            let line = encode_request_line(
+                2,
+                "page.goto",
+                &json!({ "page": "p1", "url": "https://example.com", "timeout": 1000 }),
+            )
             .unwrap();
-            let mut line = raw;
-            line.push(b'\n');
             let orig_len = line.len();
             let mut frame = unwritten.charge(line);
             assert_eq!(unwritten.bytes(), orig_len);
 
             let started_at = now();
-            let deadline = ActiveDeadline::resolve(
-                CallMeta {
-                    cancellable: true,
-                    timeout_setting: Some("timeout.navigation"),
-                },
-                ExplicitTimeout::Positive(1000),
-                &BTreeMap::new(),
-                started_at,
-            )
-            .expect("explicit deadline resolved");
+            let deadlines: Deadlines<i64> = Deadlines::new();
+            let deadline = deadlines
+                .resolve(
+                    Deadline::ExplicitEngine {
+                        setting: "timeout.navigation",
+                        after: Duration::from_millis(1000),
+                    },
+                    started_at,
+                )
+                .expect("explicit deadline resolved");
 
             // Advance 400 ms in queue -> first dispatch rewrites `1000` -> `600`.
             tokio::time::advance(Duration::from_millis(400)).await;
             let rewritten = deadline
-                .prepare_first_dispatch(&mut frame, now())
+                .prepare_first_dispatch(&mut frame, now(), WaitedFor::CALLS_IN_FLIGHT)
                 .expect("still eligible at 400 ms");
             assert_eq!(rewritten, Some(600));
 
             // Byte accounting reflects exact delta (`"1000"` -> `"600"` is -1 byte).
-            assert_eq!(frame.as_bytes().len(), orig_len - 1);
+            assert_eq!(frame.len(), orig_len - 1);
             assert_eq!(unwritten.bytes(), orig_len - 1);
 
             // Any permitted resend snapshot taken from the first-dispatched frame
             // preserves `"timeout": 600` (never re-inflates to `1000`).
-            let first_wire_snapshot = frame.as_bytes().to_vec();
+            let first_wire_snapshot = frame.line().to_vec();
             let parsed: Value = serde_json::from_slice(&first_wire_snapshot).unwrap();
             assert_eq!(parsed["params"]["timeout"], 600);
 
@@ -797,39 +516,34 @@ mod tests {
         rt.block_on(async {
             let unwritten = Unwritten::new();
             let make_frame = || {
-                let mut bytes = serde_json::to_vec(&json!({
-                    "jsonrpc": "2.0",
-                    "id": 3,
-                    "method": "page.goto",
-                    "params": { "page": "p1", "timeout": 500 }
-                }))
-                .unwrap();
-                bytes.push(b'\n');
+                let bytes =
+                    encode_request_line(3, "page.goto", &json!({ "page": "p1", "timeout": 500 }))
+                        .unwrap();
                 unwritten.charge(bytes)
             };
 
             let started_at = now();
-            let deadline = ActiveDeadline::resolve(
-                CallMeta {
-                    cancellable: true,
-                    timeout_setting: Some("timeout.navigation"),
-                },
-                ExplicitTimeout::Positive(500),
-                &BTreeMap::new(),
-                started_at,
-            )
-            .unwrap();
+            let deadlines: Deadlines<i64> = Deadlines::new();
+            let deadline = deadlines
+                .resolve(
+                    Deadline::ExplicitEngine {
+                        setting: "timeout.navigation",
+                        after: Duration::from_millis(500),
+                    },
+                    started_at,
+                )
+                .unwrap();
 
             // 499.6 ms elapsed -> 0.4 ms remaining -> 1 ms floor while still eligible.
             tokio::time::advance(Duration::from_micros(499_600)).await;
             let mut frame_floor = make_frame();
             assert_eq!(
                 deadline
-                    .prepare_first_dispatch(&mut frame_floor, now())
+                    .prepare_first_dispatch(&mut frame_floor, now(), WaitedFor::CALLS_IN_FLIGHT)
                     .unwrap(),
                 Some(1)
             );
-            let parsed: Value = serde_json::from_slice(frame_floor.as_bytes()).unwrap();
+            let parsed: Value = serde_json::from_slice(frame_floor.line()).unwrap();
             assert_eq!(parsed["params"]["timeout"], 1);
             drop(frame_floor);
 
@@ -837,8 +551,9 @@ mod tests {
             tokio::time::advance(Duration::from_millis(1)).await;
             let mut frame_expired = make_frame();
             let err = deadline
-                .prepare_first_dispatch(&mut frame_expired, now())
-                .unwrap_err();
+                .prepare_first_dispatch(&mut frame_expired, now(), WaitedFor::CALLS_IN_FLIGHT)
+                .unwrap_err()
+                .to_error_object();
             assert_eq!(err.data.code, "deadline_exceeded");
             assert_eq!(err.data.details["waited_for"], "calls_in_flight");
             drop(frame_expired);
@@ -848,7 +563,7 @@ mod tests {
 
     #[test]
     fn bounds_validation_rejects_zero_with_setting_invalid() {
-        let err_pending = ValidatedBounds::from_config(EngineLinkBounds {
+        let err_pending = validate_bounds(EngineLinkBounds {
             max_pending_calls: Some(0),
             max_queued_write_bytes: None,
         })
@@ -859,7 +574,7 @@ mod tests {
             "connection.max_pending_calls"
         );
 
-        let err_bytes = ValidatedBounds::from_config(EngineLinkBounds {
+        let err_bytes = validate_bounds(EngineLinkBounds {
             max_pending_calls: None,
             max_queued_write_bytes: Some(0),
         })
@@ -869,5 +584,78 @@ mod tests {
             err_bytes.data.details["key"],
             "connection.max_queued_write_bytes"
         );
+    }
+
+    #[test]
+    fn off_lock_encoding_releases_mutex_between_reserve_and_commit_and_handles_races() {
+        let bounds = validate_bounds(EngineLinkBounds {
+            max_pending_calls: Some(1),
+            max_queued_write_bytes: Some(32),
+        })
+        .unwrap();
+        let queued = Unwritten::new();
+        let writer = Unwritten::new();
+        let (wake_tx, _wake_rx) = mpsc::channel(1);
+        let admission = Admission::new(bounds, queued.clone(), writer.clone(), wake_tx, 3);
+
+        // 1) Reserve slot under cap 1: mutex is released immediately so concurrent
+        // callers / cancel / drain are never blocked during off-lock encoding.
+        let (id, permit) = admission.reserve_slot().expect("first slot reserved");
+        assert_eq!(id, 3);
+        assert!(
+            admission.state.try_lock().is_some(),
+            "admission mutex must not be held while encoding"
+        );
+        // Concurrent second caller sees pending_calls == 1 -> overloaded immediately.
+        let overloaded = admission
+            .reserve_slot()
+            .err()
+            .expect("second caller refused while first encodes");
+        assert_eq!(overloaded.data.code, "connection_overloaded");
+        assert_eq!(overloaded.data.details["bound"], "pending_calls");
+
+        // 2) While encoding off-lock, writer absorbs 20 bytes -> commit sees
+        // `queued + writer + len > 32`, refuses with `queued_write_bytes`, and
+        // releases the reserved Permit cleanly.
+        let held_writer = writer.charge(vec![b'w'; 20]);
+        let encoded = encode_line(&BorrowedRequest::new(id, "run.report", &json!({}))).unwrap();
+        assert!(20 + encoded.len() > 32);
+        let byte_err = admission
+            .commit_submission(
+                id,
+                permit,
+                encoded.clone(),
+                CallMeta::default(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(byte_err.data.code, "connection_overloaded");
+        assert_eq!(byte_err.data.details["bound"], "queued_write_bytes");
+        assert_eq!(queued.bytes(), 0);
+        assert_eq!(admission.state.lock().pending_calls, 0);
+        drop(held_writer);
+
+        // 3) Close racing with off-lock encoding fails with `connection_lost`
+        // and leaves pending_calls and queued bytes at zero.
+        let (id2, permit2) = admission.reserve_slot().expect("slot freed after refusal");
+        admission.close();
+        let closed_err = admission
+            .commit_submission(
+                id2,
+                permit2,
+                encoded,
+                CallMeta::default(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(closed_err.data.code, "connection_lost");
+        assert_eq!(queued.bytes(), 0);
+        assert_eq!(admission.state.lock().pending_calls, 0);
     }
 }

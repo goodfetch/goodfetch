@@ -230,10 +230,7 @@ impl Failure {
                 accepted,
                 pid,
             } => &stop_timeout(major, *accepted, *pid),
-            Self::Unavailable(problem) => {
-                tracing::error!("{problem}");
-                return ExitCode::FAILURE;
-            }
+            Self::Unavailable(problem) => &unreachable(problem.clone(), UNAVAILABLE_FIX),
         };
         let fix = error.data.details.get("fix").and_then(Value::as_str);
         let text = format!("{} {}", error.message, fix.unwrap_or_default());

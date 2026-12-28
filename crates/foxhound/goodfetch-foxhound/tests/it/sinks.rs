@@ -1435,7 +1435,9 @@ fn verify_recover_since(
     assert_eq!(dls.len(), 2, "{dls:?}");
     let t1 = dls[0].committed_at.clone();
     let t2 = dls[1].committed_at.clone();
-    assert!(t1 < t2, "expected distinct timestamps: t1={t1} t2={t2}");
+    let ts1: jiff::Timestamp = t1.parse().unwrap();
+    let ts2: jiff::Timestamp = t2.parse().unwrap();
+    assert!(ts1 < ts2, "expected distinct timestamps: t1={t1} t2={t2}");
 
     setup_recover_table(recover_db, false);
     let partial = engine.call(

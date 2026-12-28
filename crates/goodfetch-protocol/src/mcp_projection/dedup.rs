@@ -112,9 +112,9 @@ fn next_fresh_def_name(schema: &Map<String, Value>) -> String {
 /// descending reference count whenever doing so strictly shrinks serialized
 /// JSON bytes.
 ///
-/// Bails out whenever the resource uses anchors/dynamic references or any local
-/// fragment `$ref` other than single-segment `#/$defs/<key>`, and never crosses
-/// embedded `$id` boundaries.
+/// Bails out whenever the root schema declares `$id`, uses anchors/dynamic
+/// references, or contains any `$ref` other than single-segment
+/// `#/$defs/<key>`, and never crosses embedded `$id` boundaries.
 pub(super) fn shorten_def_names(schema: &mut Map<String, Value>) {
     if !resource_allows_def_rewrites(schema) {
         return;

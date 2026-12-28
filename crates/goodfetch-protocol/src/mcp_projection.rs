@@ -12,6 +12,7 @@ use thiserror::Error;
 
 mod cycles;
 mod dedup;
+mod hoist;
 mod nullable;
 mod schema;
 pub use schema::input_schema_for;

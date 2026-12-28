@@ -8,12 +8,15 @@ use serde_json::{Map, Value};
 
 use super::cycles::break_ref_cycles;
 use super::dedup::{factor_repeated_subschemas, shorten_def_names};
+use super::hoist::{
+    hoist_common_additional_properties, hoist_common_object_type, hoist_common_properties,
+    hoist_common_required,
+};
 use super::nullable::{
     NON_INTERACTING_ONE_OF_SIBLINGS, collapse_nullable_any_of, collapse_nullable_ref_any_of,
     collapse_nullable_tagged_object_one_of, collapse_single_element_enum,
     def_has_forbidden_single_use_keyword, flatten_nested_any_of, fold_null_const_in_multi_any_of,
-    hoist_common_additional_properties, hoist_common_object_type, hoist_common_properties,
-    hoist_common_required, is_annotation_only_key, widen_mixed_nullable_object_defs,
+    is_annotation_only_key, widen_mixed_nullable_object_defs,
 };
 use super::{OMITTED_GRANTING_PARAMS, OMITTED_HANDLER_PARAMS};
 use crate::catalog::Operation;
@@ -329,11 +332,14 @@ pub(super) fn walk_resource_subschemas_mut(
     });
 }
 
-/// Returns `true` when every local fragment `$ref` in the root schema resource
-/// is a simple single-segment `#/$defs/<key>` pointer and no anchor or dynamic
-/// scope keywords appear, allowing lossless `$defs` key rewrites without
-/// breaking deep JSON Pointers or anchors.
+/// Returns `true` when the root schema has no `$id`, every `$ref` in the root
+/// schema resource is a simple single-segment `#/$defs/<key>` pointer, and no
+/// anchor or dynamic scope keywords appear, allowing lossless `$defs` rewrites
+/// without breaking deep JSON Pointers, anchors, or URI references.
 pub(super) fn resource_allows_def_rewrites(schema: &Map<String, Value>) -> bool {
+    if schema.contains_key("$id") {
+        return false;
+    }
     let mut allowed = true;
     walk_resource_subschemas(schema, true, &mut |sub| {
         if sub.contains_key("$anchor")
@@ -343,7 +349,6 @@ pub(super) fn resource_allows_def_rewrites(schema: &Map<String, Value>) -> bool 
             allowed = false;
         }
         if let Some(raw_ref) = sub.get("$ref").and_then(Value::as_str)
-            && raw_ref.starts_with('#')
             && decode_defs_ref(raw_ref).is_none()
         {
             allowed = false;
@@ -445,12 +450,16 @@ fn strip_property(schema: &mut Map<String, Value>, param: &str) {
 /// Applies lossless JSON Schema 2020-12 compaction to an MCP tool `inputSchema`:
 /// strips codegen-only extensions and Rust integer-width `format` hints, drops
 /// the root description and all `$defs` descriptions while keeping root
-/// property descriptions, collapses pure string-`const` `oneOf` unions to
-/// `enum`, merges structurally identical tagged-object `oneOf` branches,
-/// collapses nullable `anyOf` unions (including `const` branches and
+/// property descriptions, collapses single-element `enum`s to `const` and pure
+/// string-`const` `oneOf` unions to `enum`, merges structurally identical
+/// tagged-object `oneOf` branches, collapses nullable `anyOf` unions (including
+/// `const` branches, nested multi-branch nullable `const`s, and
 /// exclusively-nullable multi-use `oneOf` `$defs`), flattens pure nested
-/// `anyOf` unions, hoists shared `"type": "object"` out of pure-object
-/// `oneOf`/`anyOf` unions, prunes unreachable `$defs`, and inlines
+/// `anyOf` unions, hoists shared `"type": "object"`, `"required"`,
+/// `"additionalProperties": false` (into `"unevaluatedProperties": false` on
+/// mutually exclusive unions), and identical union `"properties"`, factors
+/// repeated subschemas, shortens multi-use `$defs` keys, widens mixed-nullable
+/// object `$defs` when byte-shrinking, prunes unreachable `$defs`, and inlines
 /// byte-shrinking leaf `$defs` and single-use non-cyclic `$defs`.
 fn compact_schema(schema: &mut Map<String, Value>) {
     normalize_schema_map(schema, SchemaScope::Root);
@@ -730,6 +739,9 @@ fn extract_tagged_template(branch: &Value) -> Option<(String, String, Map<String
 
 /// Drops `$defs` entries not transitively reachable from the root schema.
 fn prune_unreachable_defs(schema: &mut Map<String, Value>) {
+    if !resource_allows_def_rewrites(schema) {
+        return;
+    }
     let Some(Value::Object(defs)) = schema.remove("$defs") else {
         return;
     };
@@ -779,6 +791,9 @@ struct RefUsage {
 /// annotation siblings. Iterates to a fixed point so chained single-use `$defs`
 /// collapse completely.
 fn inline_eligible_defs(schema: &mut Map<String, Value>) {
+    if !resource_allows_def_rewrites(schema) {
+        return;
+    }
     let max_passes = schema
         .get("$defs")
         .and_then(Value::as_object)
@@ -3537,6 +3552,186 @@ mod tests {
             &multi_seg,
             &[json!({ "a": { "x": 1 }, "b": { "x": 2 }, "c": 3 })],
             &[json!({ "c": "not-an-int" })],
+        );
+
+        // Single-use `#/$defs/Named` plus a multi-segment pointer must neither
+        // inline nor prune `Named`.
+        let mut single_plus_multi: Map<String, Value> = serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "a": { "$ref": "#/$defs/Named" },
+                "c": { "$ref": "#/$defs/Named/properties/x" }
+            },
+            "$defs": {
+                "Named": {
+                    "type": "object",
+                    "required": ["x"],
+                    "properties": { "x": { "type": "integer" } }
+                }
+            }
+        }))
+        .unwrap();
+        let before_single_multi = single_plus_multi.clone();
+        compact_schema(&mut single_plus_multi);
+        assert!(
+            single_plus_multi["$defs"]
+                .as_object()
+                .is_some_and(|d| d.contains_key("Named")),
+            "multi-segment JSON Pointer must prevent single-use inlining/pruning"
+        );
+        assert_schema_equivalence(
+            &before_single_multi,
+            &single_plus_multi,
+            &[json!({ "a": { "x": 1 }, "c": 3 })],
+            &[json!({ "c": "not-an-int" })],
+        );
+    }
+
+    #[test]
+    fn widen_mixed_nullable_object_defs_preserves_escaped_rfc6901_defs_refs() {
+        for (def_key, raw_ref) in [("~", "#/$defs/~0"), ("/", "#/$defs/~1")] {
+            let mut schema: Map<String, Value> = serde_json::from_value(json!({
+                "type": "object",
+                "properties": {
+                    "req": { "$ref": raw_ref },
+                    "opt1": { "anyOf": [{ "$ref": raw_ref }, { "type": "null" }] },
+                    "opt2": { "anyOf": [{ "$ref": raw_ref }, { "type": "null" }] }
+                },
+                "$defs": {
+                    def_key: {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["x"],
+                        "properties": { "x": { "type": "string" } }
+                    }
+                }
+            }))
+            .unwrap();
+            let before = schema.clone();
+            compact_schema(&mut schema);
+
+            assert_eq!(
+                schema["properties"]["opt1"]["$ref"].as_str(),
+                Some(raw_ref),
+                "widening must preserve RFC 6901 escaped $ref for `{def_key}`: {schema:?}"
+            );
+            assert_eq!(
+                schema["properties"]["opt2"]["$ref"].as_str(),
+                Some(raw_ref),
+                "widening must preserve RFC 6901 escaped $ref for `{def_key}`: {schema:?}"
+            );
+            assert_eq!(
+                schema["properties"]["req"],
+                json!({ "$ref": raw_ref, "type": "object" }),
+                "direct site must retain escaped $ref and object type guard: {schema:?}"
+            );
+            assert_schema_equivalence(
+                &before,
+                &schema,
+                &[
+                    json!({ "req": { "x": "a" }, "opt1": null, "opt2": { "x": "b" } }),
+                    json!({ "req": { "x": "a" }, "opt1": { "x": "c" }, "opt2": null }),
+                ],
+                &[
+                    json!({ "req": null }),
+                    json!({ "opt1": 42 }),
+                    json!({ "opt2": { "x": 1 } }),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn def_rewrites_skip_root_id_and_non_fragment_uri_refs() {
+        // Root `$id` with absolute URI `$ref` from both root and an embedded
+        // `$id` subschema must prevent renaming/widening root `$defs`.
+        let mut root_id: Map<String, Value> = serde_json::from_value(json!({
+            "$id": "https://example.test/root.json",
+            "type": "object",
+            "properties": {
+                "a": { "$ref": "#/$defs/VeryLongSharedDef" },
+                "b": { "$ref": "#/$defs/VeryLongSharedDef" },
+                "uri_direct": { "$ref": "https://example.test/root.json#/$defs/VeryLongSharedDef" },
+                "opt1": { "anyOf": [{ "$ref": "#/$defs/VeryLongSharedDef" }, { "type": "null" }] },
+                "opt2": { "anyOf": [{ "$ref": "#/$defs/VeryLongSharedDef" }, { "type": "null" }] },
+                "embedded": {
+                    "$id": "https://example.test/embedded.json",
+                    "type": "object",
+                    "properties": {
+                        "back": { "$ref": "https://example.test/root.json#/$defs/VeryLongSharedDef" }
+                    }
+                }
+            },
+            "$defs": {
+                "VeryLongSharedDef": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["x"],
+                    "properties": { "x": { "type": "string" } }
+                }
+            }
+        }))
+        .unwrap();
+        let before_root_id = root_id.clone();
+        compact_schema(&mut root_id);
+
+        assert!(
+            root_id["$defs"]
+                .as_object()
+                .is_some_and(|d| d.contains_key("VeryLongSharedDef")),
+            "root $id must prevent renaming $defs keys: {root_id:?}"
+        );
+        assert_eq!(
+            root_id["$defs"]["VeryLongSharedDef"]["type"],
+            json!("object"),
+            "root $id must prevent widening $defs target: {root_id:?}"
+        );
+        assert_schema_equivalence(
+            &before_root_id,
+            &root_id,
+            &[json!({
+                "a": { "x": "1" },
+                "b": { "x": "2" },
+                "uri_direct": { "x": "3" },
+                "opt1": null,
+                "opt2": { "x": "4" },
+                "embedded": { "back": { "x": "5" } }
+            })],
+            &[
+                json!({ "uri_direct": null }),
+                json!({ "embedded": { "back": null } }),
+                json!({ "a": null }),
+            ],
+        );
+
+        // Non-`#` relative URI `$ref` without root `$id` must also block
+        // `$defs` key rewrites.
+        let mut relative_uri: Map<String, Value> = serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "a": { "$ref": "#/$defs/VeryLongSharedDef" },
+                "b": { "$ref": "#/$defs/VeryLongSharedDef" },
+                "rel": { "$ref": "./#/$defs/VeryLongSharedDef" }
+            },
+            "$defs": {
+                "VeryLongSharedDef": {
+                    "type": "object",
+                    "required": ["x"],
+                    "properties": { "x": { "type": "string" } }
+                }
+            }
+        }))
+        .unwrap();
+        compact_schema(&mut relative_uri);
+        assert!(
+            relative_uri["$defs"]
+                .as_object()
+                .is_some_and(|d| d.contains_key("VeryLongSharedDef")),
+            "relative URI $ref must prevent renaming $defs keys: {relative_uri:?}"
+        );
+        assert_eq!(
+            relative_uri["properties"]["rel"]["$ref"],
+            json!("./#/$defs/VeryLongSharedDef")
         );
     }
 }

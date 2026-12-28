@@ -5270,7 +5270,9 @@ fn fenced_lead_resume_skips_assigned_runs_startup_wires_before_serve_and_demote_
         v1: &str,
         reply_stale_error: bool,
     ) {
-        use goodfetch_protocol::group::LeadEpochStaleDetails;
+        use goodfetch_protocol::group::{
+            GROUP_LEAD_INFO, LeadEpochStaleDetails, PeerLeadInfoResult,
+        };
         use goodfetch_protocol::jsonrpc::RequestId;
 
         let mock_peer_listener = listen_peer("127.0.0.1:0").await.unwrap();
@@ -5297,6 +5299,7 @@ fn fenced_lead_resume_skips_assigned_runs_startup_wires_before_serve_and_demote_
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
         let mock_owner = TaskOwner::root(BlockingPolicy::Inline);
         let mock_stop = mock_owner.child_token();
+        let mock_addr_for_info = mock_peer_addr.clone();
         mock_owner.spawn(async move {
             loop {
                 let accepted = tokio::select! {
@@ -5314,7 +5317,19 @@ fn fenced_lead_resume_skips_assigned_runs_startup_wires_before_serve_and_demote_
                 if let Ok(Some(line)) = lines.next_line().await {
                     let req: serde_json::Value = serde_json::from_str(&line).unwrap();
                     let req_id: RequestId = serde_json::from_value(req["id"].clone()).unwrap();
-                    let out = if reply_stale_error {
+                    let method = req["method"].as_str().unwrap_or("");
+                    let out = if method == GROUP_LEAD_INFO {
+                        crate::group::result_line(
+                            &req_id,
+                            &PeerLeadInfoResult {
+                                protocol_version: PEER_PROTOCOL_VERSION,
+                                lead_epoch: LeadEpoch::new(4),
+                                is_lead: true,
+                                lead_name: "worker-b".to_owned(),
+                                lead_address: mock_addr_for_info.clone(),
+                            },
+                        )
+                    } else if reply_stale_error {
                         let err = crate::group::stale(&LeadEpochStaleDetails {
                             lead_epoch: LeadEpoch::new(2),
                             highest_lead_epoch: LeadEpoch::new(4),
@@ -5376,16 +5391,20 @@ fn fenced_lead_resume_skips_assigned_runs_startup_wires_before_serve_and_demote_
             .notify_promotion_peers_once(Some("lead"))
             .await;
 
-        let (_, persisted_epoch) = store::identity(&promoted.store).await.unwrap().unwrap();
+        let (kept, persisted_epoch) = store::identity(&promoted.store).await.unwrap().unwrap();
         assert_eq!(
             persisted_epoch,
             LeadEpoch::new(4),
             "notify_promotion_peers_once must durably admit epoch 4 (reply_stale_error={reply_stale_error})"
         );
+        assert!(
+            !kept.is_lead(),
+            "notify_promotion_peers_once must demote fenced Lead Daemon to member once peer answers group.lead.info (reply_stale_error={reply_stale_error})"
+        );
         assert_eq!(
             promoted.peering.lead_status().unwrap_err().code(),
-            LEAD_EPOCH_STALE.name,
-            "notify_promotion_peers_once must fence promoted Lead Daemon (reply_stale_error={reply_stale_error})"
+            NOT_LEAD_DAEMON.name,
+            "demoted Lead Daemon must report not_lead_daemon (reply_stale_error={reply_stale_error})"
         );
         promoted.owner.stop().await;
         mock_owner.stop().await;

@@ -346,7 +346,7 @@ impl BrowserHostLink {
         let (reader, writer) = connection.split();
         let (outgoing, outgoing_rx) = mpsc::channel::<Outbound>(OUTGOING_CAPACITY);
 
-        let (generation, previous, dropped_lends) = {
+        let (generation, previous, retired, dropped_lends) = {
             let mut calls = self.calls.lock();
             if self.shutdown.is_cancelled() {
                 let dropped_lends = self
@@ -357,22 +357,25 @@ impl BrowserHostLink {
                 for open in &dropped_lends {
                     open.stop_forwarder.cancel();
                 }
-                remote.drop_lends_for_link(self);
+                remote.drop_lends_for_link_through(self, TransportGeneration(u64::MAX));
                 return dropped_lends;
             }
             let (generation, previous) =
                 calls.attach_transport(outgoing.clone(), transport_shutdown.clone());
-            let dropped_lends = if generation.0 > 1 {
+            let (retired, dropped_lends) = if generation.0 > 1 {
                 let retired = previous
                     .as_ref()
                     .map_or(TransportGeneration(generation.0 - 1), |prev| {
                         prev.generation
                     });
-                self.lends.lock().clear_all_for_lost_generation(retired)
+                (
+                    Some(retired),
+                    self.lends.lock().clear_all_for_lost_generation(retired),
+                )
             } else {
-                Vec::new()
+                (None, Vec::new())
             };
-            (generation, previous, dropped_lends)
+            (generation, previous, retired, dropped_lends)
         };
         if let Some(previous) = previous {
             previous.transport_shutdown.cancel();
@@ -380,9 +383,9 @@ impl BrowserHostLink {
         for open in &dropped_lends {
             open.stop_forwarder.cancel();
         }
-        if generation.0 > 1 {
+        if let Some(retired) = retired {
             self.mirrored_pauses.lock().clear();
-            remote.drop_lends_for_link(self);
+            remote.drop_lends_for_link_through(self, retired);
         }
         if self.shutdown.is_cancelled() {
             let _ = self.calls.lock().detach_generation(generation);
@@ -562,18 +565,10 @@ impl BrowserHostLink {
             previous.transport_shutdown.cancel();
         }
         self.mirrored_pauses.lock().clear();
-        if !dropped.is_empty() {
-            let mut state = remote.lock_state();
-            for open in &dropped {
-                state.lends.remove(&open.cdp_endpoint_id);
-            }
-        }
+        remote.drop_lends_for_link_through(self, generation);
         // Record every open remote raw CDP attach on this link as `unconfirmed`
         // in the Audit log and Run state (ADR 0003).
         self.retire_dropped_lends(dropped).await;
-        if !self.calls.lock().has_newer_generation(generation) {
-            remote.drop_lends_for_link(self);
-        }
         if self.tracker.kind() != HostKind::Personal {
             remote.drop_page_leases_for_link(self);
         }
@@ -583,45 +578,24 @@ impl BrowserHostLink {
                 !self.shutdown.is_cancelled() && !self.calls.lock().has_newer_generation(generation)
             })
             .await
+            && matches!(
+                effect,
+                crate::sessions::lifecycle::SessionEffect::Suspend
+                    | crate::sessions::lifecycle::SessionEffect::EndAttachAndSuspend
+            )
         {
-            self.apply_offline_effect(generation, effect, remote).await;
+            self.apply_offline_effect(generation).await;
         }
     }
 
-    pub(super) async fn apply_offline_effect(
-        self: &Arc<Self>,
-        generation: TransportGeneration,
-        effect: crate::sessions::lifecycle::SessionEffect,
-        remote: &RemoteSessions,
-    ) {
-        // Re-check after awaiting `tracker.on_link_lost()`: if a newer
-        // generation attached (and possibly ran `on_host_back(true)` before
-        // `on_link_lost()` acquired the tracker lock), restore the tracker
-        // and skip raising a stuck `"your browser is offline"` Human pause.
-        let (superseded, has_active_transport) = {
-            let calls = self.calls.lock();
-            (
-                calls.has_newer_generation(generation),
-                calls.transport.is_some(),
-            )
-        };
-        if superseded {
-            if has_active_transport {
-                let _ = self.tracker.on_host_back(true).await;
-            }
+    pub(super) async fn apply_offline_effect(self: &Arc<Self>, generation: TransportGeneration) {
+        // `on_link_lost_if` already refused superseded generations under the
+        // tracker lock, so seeing a newer generation here means a reconnect
+        // attached after this generation transitioned to `Offline`. Skip
+        // raising a stale offline pause and let `handle_personal_reconnect`
+        // call `on_host_back(true)` once `start_remote_run` and setup succeed.
+        if self.shutdown.is_cancelled() || self.calls.lock().has_newer_generation(generation) {
             return;
-        }
-        if self.shutdown.is_cancelled() {
-            return;
-        }
-        // Personal Browser host went Offline: cut any active Lent
-        // attaches and put the Run in a "your browser is offline"
-        // Human pause until the host reconnects.
-        if matches!(
-            effect,
-            crate::sessions::lifecycle::SessionEffect::EndAttachAndSuspend
-        ) {
-            remote.drop_lends_for_link(self);
         }
         let session = self
             .session_id

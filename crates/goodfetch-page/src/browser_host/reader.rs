@@ -359,9 +359,9 @@ impl LinkReader {
             && let Some(link) = self.link.upgrade()
         {
             let remote_eid = notice.cdp_endpoint_id.clone();
-            let local_eid = self
-                .remote
-                .try_translate_remote_lend(self.link_id, &remote_eid);
+            let local_eid =
+                self.remote
+                    .try_translate_remote_lend(self.link_id, self.generation, &remote_eid);
             link.handle_attach_cut(self.generation, remote_eid, local_eid, notice)
                 .await;
         }

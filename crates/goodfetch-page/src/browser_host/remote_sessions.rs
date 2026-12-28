@@ -3,7 +3,7 @@
 
 mod result;
 
-pub(in crate::browser_host) use result::PendingAttachGrant;
+pub(in crate::browser_host) use result::{InternedLend, PendingAttachGrant};
 use result::{ReservedRemoteLend, remote_attach_ended_error, remote_attach_ended_from_signal};
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -43,7 +43,7 @@ use crate::page_value::PageOpening;
 use crate::sessions::lifecycle::SessionState;
 use crate::sync::{Mutex as StdMutex, MutexGuard};
 
-use super::calls::Outbound;
+use super::calls::{Outbound, TransportGeneration};
 use super::offline::HostKind;
 use super::personal::PersonalHostRegistry;
 use super::translation::{RouteKey, default_session_closed_error};
@@ -78,6 +78,8 @@ pub(super) enum DefaultSession {
 
 pub(super) type LocalHandles = BTreeMap<String, (Arc<BrowserHostLink>, String)>;
 pub(super) type RemoteHandles = BTreeMap<(u64, String), String>;
+pub(super) type LocalLends = BTreeMap<String, (Arc<BrowserHostLink>, TransportGeneration, String)>;
+pub(super) type RemoteLends = BTreeMap<(u64, String, TransportGeneration), String>;
 
 #[derive(Default)]
 pub(super) struct RemoteState {
@@ -117,8 +119,8 @@ pub(super) struct RemoteState {
     pub(super) handled_dialogs_order: VecDeque<String>,
     /// Active local CDP Session ID -> `(link, remote CDP Session ID)`.
     pub(super) cdp_sessions: LocalHandles,
-    /// Active local Lent endpoint ID -> `(link, remote Lent endpoint ID)`.
-    pub(super) lends: LocalHandles,
+    /// Active local Lent endpoint ID -> `(link, generation, remote Lent endpoint ID)`.
+    pub(super) lends: LocalLends,
     /// Reverse maps `(link_id, remote_id) -> local_id` kept until Run close so
     /// late events, errors, trace lines, warnings, pauses, and cache forgets
     /// translate consistently even after page or Session close.
@@ -127,7 +129,7 @@ pub(super) struct RemoteState {
     pub(super) remote_routes: RemoteHandles,
     pub(super) remote_dialogs: RemoteHandles,
     pub(super) remote_cdp_sessions: RemoteHandles,
-    pub(super) remote_lends: RemoteHandles,
+    pub(super) remote_lends: RemoteLends,
     /// Learned blocking-off domains per Run synced across sibling Browser hosts.
     pub(super) blocking_off_domains: BTreeMap<RunId, BTreeSet<String>>,
     /// Work-item lease checks bound to remote handler pages (ADR 0003).
@@ -172,17 +174,6 @@ impl RemoteSessions {
         }
     }
 
-    pub(super) fn try_translate_remote_lend(
-        &self,
-        link_id: u64,
-        remote_eid: &str,
-    ) -> Option<String> {
-        self.lock_state()
-            .remote_lends
-            .get(&(link_id, remote_eid.to_owned()))
-            .cloned()
-    }
-
     pub(super) fn drop_page_leases_for_link(&self, link: &Arc<BrowserHostLink>) {
         let mut state = self.lock_state();
         let doomed: Vec<PageId> = state
@@ -200,14 +191,6 @@ impl RemoteSessions {
         let mut state = self.lock_state();
         state.next_link_id = state.next_link_id.saturating_add(1);
         state.next_link_id
-    }
-
-    pub(super) fn drop_lends_for_link(&self, link: &Arc<BrowserHostLink>) {
-        let mut state = self.lock_state();
-        state.lends.retain(|_, (l, _)| !Arc::ptr_eq(l, link));
-        state
-            .remote_lends
-            .retain(|(lid, _), _| *lid != link.link_id);
     }
 
     /// Domains already learned blocking-off for `run_id` by sibling Browser hosts.
@@ -566,6 +549,20 @@ impl RemoteSessions {
             .map(|refused| refused.error())
     }
 
+    fn handler_registration(
+        operation: &'static Operation,
+        context: &CallContext,
+    ) -> Option<(RequestId, Client)> {
+        matches!(
+            operation.name,
+            name if name == PAGE_ROUTE.name
+                || name == SESSION_ROUTE.name
+                || name == PAGE_ON_DIALOG.name
+                || name == SESSION_ON_LOGIN.name
+        )
+        .then(|| (context.id(), context.client().clone()))
+    }
+
     /// Returns a `Guard` that routes any page/Session operation targeting a
     /// Browser host Session over its `BrowserHostLink` as one JSON-RPC message.
     ///
@@ -593,18 +590,19 @@ impl RemoteSessions {
                 .get("run_before_unload")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let page_attempt: Option<PageAttempt> = if operation.name == SESSION_NEW_PAGE.name {
-                parsed
-                    .get("attempt")
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-            } else {
-                None
-            };
+            let page_attempt: Option<PageAttempt> = (operation.name == SESSION_NEW_PAGE.name)
+                .then(|| parsed.get("attempt"))
+                .flatten()
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
             if operation.name == SESSION_SAVE_IDENTITY.name
                 && let Some(name) = parsed.get("name").and_then(Value::as_str)
             {
                 *link.allowed_saved_identity.lock() = Some(name.to_owned());
             }
+            let lend_generation = match &key {
+                RouteKey::Lend(eid) => state.lends.get(&eid.0).map(|(_, g, _)| *g),
+                _ => None,
+            };
             state.translate_outbound(link.link_id, &mut parsed);
             drop(state);
 
@@ -613,30 +611,19 @@ impl RemoteSessions {
             {
                 return Some(Box::pin(std::future::ready(Err(error))));
             }
-
-            let is_streaming = context.try_stream().is_some();
-            let handler = if operation.name == PAGE_ROUTE.name
-                || operation.name == SESSION_ROUTE.name
-                || operation.name == PAGE_ON_DIALOG.name
-                || operation.name == SESSION_ON_LOGIN.name
-            {
-                Some((context.id(), context.client().clone()))
-            } else {
-                None
-            };
-
             if operation.cancellable && context.is_cancelled() {
                 return Some(Box::pin(async { Err(cancelled_by_client()) }));
             }
 
+            let is_streaming = context.try_stream().is_some();
+            let handler = Self::handler_registration(operation, context);
             let needs_deferred_enqueue = operation.name == SESSION_NEW_PAGE.name
                 || operation.name == PAGE_LEND.name
-                || (link.tracker.kind() == HostKind::Personal && link.current_outgoing().is_none());
-
+                || (lend_generation.is_none()
+                    && link.tracker.kind() == HostKind::Personal
+                    && link.current_outgoing().is_none());
             if needs_deferred_enqueue {
-                let remote = Arc::clone(&remote);
-                let context = context.clone();
-                return Some(Box::pin(remote.deferred_forward(
+                return Some(Box::pin(Arc::clone(&remote).deferred_forward(
                     operation,
                     key,
                     link,
@@ -645,21 +632,27 @@ impl RemoteSessions {
                     is_streaming,
                     run_before_unload,
                     page_attempt,
-                    context,
+                    context.clone(),
                 )));
             }
 
-            let enqueued = link.enqueue_call(operation.name, parsed, true, handler, is_streaming);
+            let enqueued = link.enqueue_call_for_generation(
+                operation.name,
+                parsed,
+                true,
+                handler,
+                is_streaming,
+                lend_generation,
+            );
             let remote = Arc::clone(&remote);
             let context = context.clone();
             Some(Box::pin(async move {
-                let enqueued = enqueued?;
                 remote
                     .finish_forwarded(
                         operation,
                         key,
                         link,
-                        enqueued,
+                        enqueued?,
                         is_streaming,
                         run_before_unload,
                         None,
@@ -977,7 +970,7 @@ impl RemoteSessions {
             state.routes.retain(|_, (l, _)| &l.run_id != run_id);
             state.dialogs.retain(|_, (l, _)| &l.run_id != run_id);
             state.cdp_sessions.retain(|_, (l, _)| &l.run_id != run_id);
-            state.lends.retain(|_, (l, _)| &l.run_id != run_id);
+            state.lends.retain(|_, (l, _, _)| &l.run_id != run_id);
             (links, link_ids)
         };
         for link in links {

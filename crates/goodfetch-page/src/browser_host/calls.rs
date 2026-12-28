@@ -255,10 +255,25 @@ impl BrowserHostLink {
     pub(super) fn enqueue_call(
         self: &Arc<Self>,
         method: &'static str,
+        params: Value,
+        with_trace: bool,
+        handler: Option<(RequestId, Client)>,
+        streaming: bool,
+    ) -> Result<EnqueuedCall, CallError> {
+        self.enqueue_call_for_generation(method, params, with_trace, handler, streaming, None)
+    }
+
+    /// Like [`Self::enqueue_call`], optionally pinning enqueue atomically to
+    /// `expected_generation` under `self.calls.lock()` so a stale lend close
+    /// never crosses onto a reconnected transport generation.
+    pub(super) fn enqueue_call_for_generation(
+        self: &Arc<Self>,
+        method: &'static str,
         mut params: Value,
         with_trace: bool,
         handler: Option<(RequestId, Client)>,
         streaming: bool,
+        expected_generation: Option<TransportGeneration>,
     ) -> Result<EnqueuedCall, CallError> {
         if let Some(negotiated) = self.negotiated.get() {
             negotiated.check_call(method, &params)?;
@@ -285,7 +300,14 @@ impl BrowserHostLink {
         };
         let (outgoing, generation) = {
             let mut calls = self.calls.lock();
-            let Some(active) = calls.transport.as_ref() else {
+            if expected_generation.is_some() && self.shutdown.is_cancelled() {
+                return Err(unreachable_error(
+                    "the Browser host connection closed before the request was sent",
+                ));
+            }
+            let Some(active) = calls.transport.as_ref().filter(|active| {
+                expected_generation.is_none_or(|expected| active.generation == expected)
+            }) else {
                 return Err(unreachable_error(
                     "the Browser host connection closed before the request was sent",
                 ));
@@ -717,6 +739,21 @@ impl BrowserHostLink {
     ) -> Result<Value, CallError> {
         let enqueued = self.enqueue_call(method, params, with_trace, None, false)?;
         self.await_call(enqueued, cancel, with_trace).await
+    }
+
+    /// Sends one JSON-RPC request pinned atomically to `generation`, failing
+    /// without enqueueing if `generation` is no longer active or the link is
+    /// shutting down.
+    pub(super) async fn call_for_generation(
+        self: &Arc<Self>,
+        generation: TransportGeneration,
+        method: &'static str,
+        params: Value,
+        cancel: CancellationToken,
+    ) -> Result<Value, CallError> {
+        let enqueued =
+            self.enqueue_call_for_generation(method, params, true, None, false, Some(generation))?;
+        self.await_call(enqueued, cancel, true).await
     }
 
     /// Finishes the remote Run and closes the connection so a listening

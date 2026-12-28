@@ -103,16 +103,31 @@ pub(super) const MAX_REMOTE_EPHEMERAL_IDS: usize = 4096;
 /// `route_already_handled` / `dialog_already_handled` replies.
 pub(super) const MAX_HANDLED_EPHEMERAL_IDS: usize = 4096;
 
-struct PendingRemoteLendGuard(Option<(Arc<RemoteSessions>, u64, String, String)>);
+struct PendingRemoteLendGuard(
+    Option<(
+        Arc<RemoteSessions>,
+        u64,
+        calls::TransportGeneration,
+        String,
+        String,
+    )>,
+);
 
 impl PendingRemoteLendGuard {
     fn arm(
         remote: &Arc<RemoteSessions>,
         link_id: u64,
+        generation: calls::TransportGeneration,
         local_eid: String,
         remote_eid: String,
     ) -> Self {
-        Self(Some((Arc::clone(remote), link_id, local_eid, remote_eid)))
+        Self(Some((
+            Arc::clone(remote),
+            link_id,
+            generation,
+            local_eid,
+            remote_eid,
+        )))
     }
 
     fn disarm(&mut self) {
@@ -122,15 +137,21 @@ impl PendingRemoteLendGuard {
 
 impl Drop for PendingRemoteLendGuard {
     fn drop(&mut self) {
-        let Some((remote, link_id, local_eid, remote_eid)) = self.0.take() else {
+        let Some((remote, link_id, generation, local_eid, remote_eid)) = self.0.take() else {
             return;
         };
         let Some(mut state) = remote.state.lock_on_drop() else {
             return;
         };
-        state.lends.remove(&local_eid);
         if let std::collections::btree_map::Entry::Occupied(entry) =
-            state.remote_lends.entry((link_id, remote_eid))
+            state.lends.entry(local_eid.clone())
+            && entry.get().0.link_id == link_id
+            && entry.get().1 == generation
+        {
+            entry.remove();
+        }
+        if let std::collections::btree_map::Entry::Occupied(entry) =
+            state.remote_lends.entry((link_id, remote_eid, generation))
             && entry.get() == &local_eid
         {
             entry.remove();
@@ -185,6 +206,7 @@ impl RemoteSessions {
             operation,
             &key,
             &link,
+            generation,
             run_before_unload,
             page_permit,
             &mut result,
@@ -224,20 +246,28 @@ impl RemoteSessions {
         self: &Arc<Self>,
         link: &Arc<BrowserHostLink>,
         generation: calls::TransportGeneration,
-        lent_ids: Option<(String, String)>,
+        lent_ids: Option<remote_sessions::InternedLend>,
         lent_page_id: Option<String>,
         attach_reservation: Option<AttachReservation>,
         attach_signal_rx: Option<watch::Receiver<AttachLeaseSignal>>,
     ) -> Result<(), CallError> {
-        let mut pending_lend = lent_ids.as_ref().map(|(local_eid, remote_eid)| {
-            PendingRemoteLendGuard::arm(self, link.link_id, local_eid.clone(), remote_eid.clone())
+        let mut pending_lend = lent_ids.as_ref().and_then(|lent| {
+            lent.mapped.then(|| {
+                PendingRemoteLendGuard::arm(
+                    self,
+                    link.link_id,
+                    generation,
+                    lent.local_eid.clone(),
+                    lent.remote_eid.clone(),
+                )
+            })
         });
         if let Some(ref res) = attach_reservation
             && let Some(commit) = res.take_commit()
             && let Err(error) = commit.await
         {
             drop(pending_lend);
-            if let Some((_, ref remote_eid)) = lent_ids {
+            if let Some(ref lent) = lent_ids {
                 {
                     let calls = link.calls.lock();
                     let mut lends = link.lends.lock();
@@ -245,19 +275,18 @@ impl RemoteSessions {
                         && !lends.is_generation_lost(generation)
                         && !link.shutdown.is_cancelled()
                     {
-                        lends.mark_closed(remote_eid.clone());
+                        lends.mark_closed(lent.remote_eid.clone());
                     }
                 }
-                if link.is_generation_active(generation) {
-                    let close_params = json!({ "cdp_endpoint_id": remote_eid });
-                    let _ = link
-                        .call(
-                            CDP_ENDPOINT_CLOSE.name,
-                            close_params,
-                            CancellationToken::new(),
-                        )
-                        .await;
-                }
+                let close_params = json!({ "cdp_endpoint_id": lent.remote_eid });
+                let _ = link
+                    .call_for_generation(
+                        generation,
+                        CDP_ENDPOINT_CLOSE.name,
+                        close_params,
+                        CancellationToken::new(),
+                    )
+                    .await;
             }
             return Err(CallError::new(
                 &goodfetch_protocol::run::RUN_STATE_UNAVAILABLE,
@@ -265,12 +294,12 @@ impl RemoteSessions {
                 &json!({}),
             ));
         }
-        let registered = if let Some((local_eid, remote_eid)) = lent_ids {
+        let registered = if let Some(lent) = lent_ids {
             let pid = lent_page_id.unwrap_or_default();
             let registered = link
                 .register_remote_lend(
-                    local_eid,
-                    remote_eid,
+                    lent.local_eid,
+                    lent.remote_eid,
                     pid,
                     attach_reservation,
                     attach_signal_rx,
@@ -290,7 +319,14 @@ impl RemoteSessions {
         };
         if registered {
             link.tracker
-                .set_lifecycle_if(SessionState::Lent, || link.is_generation_active(generation))
+                .set_lifecycle_if(SessionState::Lent, || {
+                    let calls = link.calls.lock();
+                    let lends = link.lends.lock();
+                    !link.shutdown.is_cancelled()
+                        && calls.is_generation_active(generation)
+                        && !lends.is_generation_lost(generation)
+                        && !lends.open.is_empty()
+                })
                 .await;
         }
         Ok(())
@@ -364,7 +400,7 @@ impl RemoteSessions {
             state.routes.retain(|_, (l, _)| !Arc::ptr_eq(l, link));
             state.dialogs.retain(|_, (l, _)| !Arc::ptr_eq(l, link));
             state.cdp_sessions.retain(|_, (l, _)| !Arc::ptr_eq(l, link));
-            state.lends.retain(|_, (l, _)| !Arc::ptr_eq(l, link));
+            state.lends.retain(|_, (l, _, _)| !Arc::ptr_eq(l, link));
             if let Some(DefaultSession::Open(default_link)) =
                 state.default_sessions.get(&link.run_id)
                 && Arc::ptr_eq(default_link, link)

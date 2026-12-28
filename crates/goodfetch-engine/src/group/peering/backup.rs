@@ -587,6 +587,15 @@ async fn handle_promotion_notify_reply(
         Ok(answered) => {
             if answered.lead_epoch > reply.sent_epoch {
                 let _ = peering.admit_epoch(answered.lead_epoch).await;
+                let _ = peering.record_peer_exchange(&reply.member.name, answered.lead_epoch);
+                peering
+                    .transition_fenced_lead_to_member(
+                        &reply.member.name,
+                        &reply.member.peer_address,
+                        answered.lead_epoch,
+                    )
+                    .await;
+                return true;
             }
             match peering.record_peer_exchange(&reply.member.name, answered.lead_epoch) {
                 ExchangeOutcome::Fenced(higher) => {

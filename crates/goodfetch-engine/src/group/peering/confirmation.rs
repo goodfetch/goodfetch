@@ -186,6 +186,14 @@ impl Peering {
             Ok(answered) => {
                 if answered.lead_epoch > sent_epoch {
                     let _ = self.admit_epoch(answered.lead_epoch).await;
+                    let _ = self.record_peer_exchange(&member.name, answered.lead_epoch);
+                    self.transition_fenced_lead_to_member(
+                        &member.name,
+                        &member.peer_address,
+                        answered.lead_epoch,
+                    )
+                    .await;
+                    return false;
                 }
                 let outcome = self.record_peer_exchange(&member.name, answered.lead_epoch);
                 if !matches!(outcome, ExchangeOutcome::Fenced(_)) {

@@ -22,18 +22,64 @@ use tokio::sync::watch;
 
 use super::{RemoteSessions, RemoteState};
 use crate::browser_host::BrowserHostLink;
+use crate::browser_host::calls::TransportGeneration;
 use crate::browser_host::translation::{CDP_ENDPOINT_FIELD, RouteKey};
 
+/// Result of translating a remote `page.lend` reply's `cdp_endpoint_id`.
+pub(in crate::browser_host) struct InternedLend {
+    pub(in crate::browser_host) local_eid: String,
+    pub(in crate::browser_host) remote_eid: String,
+    /// `true` when `local_eid` was inserted into `RemoteState::{lends, remote_lends}`
+    /// while `generation` remained active; `false` when `generation` was already
+    /// inactive, lost, or shutting down and only a fresh unmapped ID was minted
+    /// for audit reconciliation.
+    pub(in crate::browser_host) mapped: bool,
+}
+
 impl RemoteSessions {
+    pub(in crate::browser_host) fn try_translate_remote_lend(
+        &self,
+        link_id: u64,
+        generation: TransportGeneration,
+        remote_eid: &str,
+    ) -> Option<String> {
+        self.lock_state()
+            .remote_lends
+            .get(&(link_id, remote_eid.to_owned(), generation))
+            .cloned()
+    }
+
+    /// Removes active and reverse-mapped lends on `link` belonging to any
+    /// transport generation `<= max_generation`, leaving newer generations'
+    /// live lends untouched.
+    pub(in crate::browser_host) fn drop_lends_for_link_through(
+        &self,
+        link: &Arc<BrowserHostLink>,
+        max_generation: TransportGeneration,
+    ) {
+        let mut state = self.lock_state();
+        state
+            .lends
+            .retain(|_, (l, g, _)| !(Arc::ptr_eq(l, link) && *g <= max_generation));
+        state
+            .remote_lends
+            .retain(|(lid, _, g), _| !(*lid == link.link_id && *g <= max_generation));
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "records a forwarded Browser host reply against its route key, link generation, permit, and JSON result"
+    )]
     pub(in crate::browser_host) fn record_forwarded_result(
         &self,
         operation: &'static Operation,
         key: &RouteKey,
         link: &Arc<BrowserHostLink>,
+        generation: TransportGeneration,
         run_before_unload: bool,
         page_permit: Option<Permit>,
         result: &mut Value,
-    ) -> (Option<PageId>, Option<(String, String)>) {
+    ) -> (Option<PageId>, Option<InternedLend>) {
         let mut newly_opened_page = None;
         let mut lent_ids = None;
         let mut state = self.lock_state();
@@ -100,7 +146,12 @@ impl RemoteSessions {
         } else if operation.name == CDP_ENDPOINT_CLOSE.name
             && let RouteKey::Lend(eid) = key
         {
-            state.lends.remove(&eid.0);
+            if let std::collections::btree_map::Entry::Occupied(entry) =
+                state.lends.entry(eid.0.clone())
+                && entry.get().1 == generation
+            {
+                entry.remove();
+            }
         } else if operation.name == CDP_SESSION_CLOSE.name
             && let RouteKey::CdpSession(cid) = key
         {
@@ -110,7 +161,7 @@ impl RemoteSessions {
                 *id = state.intern_cdp_session(link, id);
             }
         } else if operation.name == PAGE_LEND.name {
-            lent_ids = intern_lent_result(&mut state, link, result);
+            lent_ids = intern_lent_result(&mut state, link, generation, result);
         } else if let Some(obj) = result.as_object_mut() {
             state.translate_known_object_ids(link.link_id, obj, false);
         }
@@ -121,15 +172,32 @@ impl RemoteSessions {
 fn intern_lent_result(
     state: &mut RemoteState,
     link: &Arc<BrowserHostLink>,
+    generation: TransportGeneration,
     result: &mut Value,
-) -> Option<(String, String)> {
+) -> Option<InternedLend> {
     let Value::String(id) = result.get_mut(CDP_ENDPOINT_FIELD)? else {
         return None;
     };
     let remote_eid = id.clone();
-    let local_eid = state.intern_lend(link, &remote_eid);
+    // Strict lock order: `remote.state -> link.calls -> link.lends`.
+    let active = {
+        let calls = link.calls.lock();
+        let lends = link.lends.lock();
+        !link.shutdown.is_cancelled()
+            && calls.is_generation_active(generation)
+            && !lends.is_generation_lost(generation)
+    };
+    let (local_eid, mapped) = if active {
+        (state.intern_lend(link, generation, &remote_eid), true)
+    } else {
+        (state.alloc_lend_id(), false)
+    };
     id.clone_from(&local_eid);
-    Some((local_eid, remote_eid))
+    Some(InternedLend {
+        local_eid,
+        remote_eid,
+        mapped,
+    })
 }
 
 /// Reserved remote raw CDP attach state handed from `reserve_remote_lend` to

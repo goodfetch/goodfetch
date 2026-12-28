@@ -28,7 +28,7 @@ use crate::sessions::lifecycle::SessionState;
 
 use super::calls::{Outbound, TransportGeneration};
 use super::offline::{HostKind, OFFLINE_PAUSE_REASON};
-use super::remote_sessions::RemoteState;
+use super::remote_sessions::{InternedLend, RemoteState};
 use super::translation::RouteKey;
 use super::{BrowserHostLink, RemoteSessions};
 use harness::*;
@@ -414,41 +414,38 @@ fn on_transport_lost_recovers_tracker_when_superseded_during_await() {
         let gen1 = TransportGeneration(1);
         link.tracker.set_lifecycle(SessionState::Open).await;
 
-        // Simulate gen-2 reconnecting and running `on_host_back(true)` (a
-        // late no-op while tracker is still `Open`) before gen-1's
-        // `on_transport_lost` acquires the tracker lock and transitions it
-        // to `Offline`.
+        // Once gen 2 has attached (`next_generation == 2`), gen 1's real
+        // `on_link_lost_if` predicate rejects the stale loss under the tracker
+        // lock, leaving tracker `Open` with no pause.
         let (_peer2, link2) = in_memory_pair().await;
         link.attach_connection(link2, Arc::clone(&remote));
         let _ = link.tracker.on_host_back(true).await;
         assert_eq!(
-            link.tracker.state().await,
-            SessionState::Open,
-            "on_host_back while Open leaves tracker Open before on_link_lost runs"
+            link.tracker
+                .on_link_lost_if(|| {
+                    !link.shutdown.is_cancelled() && !link.calls.lock().has_newer_generation(gen1)
+                })
+                .await
+                .expect("superseded gen-1 on_link_lost_if succeeds as no-op"),
+            None,
+            "superseded gen-1 on_link_lost_if must not transition tracker to Offline"
         );
-
-        let effect = link
-            .tracker
-            .on_link_lost_if(|| true)
-            .await
-            .expect("personal Open transitions to Offline")
-            .expect("predicate held");
-        assert!(matches!(
-            link.tracker.state().await,
-            SessionState::Offline(_)
-        ));
-
-        link.apply_offline_effect(gen1, effect, &remote).await;
         assert_eq!(
             link.tracker.state().await,
             SessionState::Open,
-            "superseded on_transport_lost must restore tracker to Open"
+            "superseded on_transport_lost must leave tracker Open"
         );
         assert_eq!(
             link.tracker.pause_reason().await,
             None,
             "superseded on_transport_lost must not leave an offline Human pause"
         );
+
+        // A superseded `apply_offline_effect(gen1)` after gen 2 attached must
+        // skip raising a stale offline pause and never prematurely call
+        // `on_host_back(true)`.
+        link.apply_offline_effect(gen1).await;
+        assert!(!run.progress.is_paused());
 
         // A non-superseded transport loss on gen 2 still suspends normally.
         let gen2 = TransportGeneration(2);
@@ -814,6 +811,7 @@ fn lend_result(remote: &RemoteSessions, link: &Arc<BrowserHostLink>, mut result:
         &PAGE_LEND,
         &RouteKey::Page(PageId("bh-page-1".to_owned())),
         link,
+        TransportGeneration(1),
         false,
         None,
         &mut result,
@@ -828,7 +826,7 @@ fn only_the_protocol_lending_handle_routes_and_translates_a_close() {
     };
 
     run_with_context(|run, context| async move {
-        let (remote, link) = test_link(HostKind::Hosted, &run, &context);
+        let (remote, link, _outgoing, _outgoing_rx) = test_link_with_channel(&run, &context, 8);
         let opened = serde_json::to_value(CdpEndpointOpened {
             cdp_endpoint_id: CdpEndpointId("lend-7".to_owned()),
             url: "ws://localhost/devtools/browser/lend-7".to_owned(),
@@ -861,7 +859,7 @@ fn only_the_protocol_lending_handle_routes_and_translates_a_close() {
 #[test]
 fn a_lend_result_without_the_wire_handle_cannot_mint_a_lending_id() {
     run_with_context(|run, context| async move {
-        let (remote, link) = test_link(HostKind::Hosted, &run, &context);
+        let (remote, link, _outgoing, _outgoing_rx) = test_link_with_channel(&run, &context, 8);
         let trace = r#"{"cdp_endpoint_id":"lend-7"}"#;
 
         let result = lend_result(&remote, &link, json!({"endpoint_id": "lend-7"}));
@@ -875,13 +873,14 @@ fn a_lend_result_without_the_wire_handle_cannot_mint_a_lending_id() {
 #[test]
 fn a_late_trace_translates_a_closed_lending_handle_only_for_its_link() {
     run_with_context(|run, context| async move {
-        let (remote, link) = test_link(HostKind::Hosted, &run, &context);
+        let (remote, link, _outgoing, _outgoing_rx) = test_link_with_channel(&run, &context, 8);
         let opened = lend_result(&remote, &link, json!({"cdp_endpoint_id": "lend-7"}));
         let key = RouteKey::extract(&opened).expect("a lending handle");
         remote.record_forwarded_result(
             &CDP_ENDPOINT_CLOSE,
             &key,
             &link,
+            TransportGeneration(1),
             false,
             None,
             &mut json!({}),
@@ -1872,10 +1871,10 @@ fn transport_lost_before_finish_page_lend_drops_reservation_records_unconfirmed_
 
         let local_eid = "bh-cdp-lost-race".to_owned();
         let remote_eid = "remote-cdp-lost-race".to_owned();
-        remote
-            .lock_state()
-            .lends
-            .insert(local_eid.clone(), (Arc::clone(&link), remote_eid.clone()));
+        remote.lock_state().lends.insert(
+            local_eid.clone(),
+            (Arc::clone(&link), generation, remote_eid.clone()),
+        );
 
         let (_tx, rx) = tokio::sync::watch::channel(AttachLeaseSignal::Active {
             remaining: Duration::from_secs(30),
@@ -1901,7 +1900,11 @@ fn transport_lost_before_finish_page_lend_drops_reservation_records_unconfirmed_
             .finish_page_lend(
                 &link,
                 generation,
-                Some((local_eid.clone(), remote_eid.clone())),
+                Some(InternedLend {
+                    local_eid: local_eid.clone(),
+                    remote_eid: remote_eid.clone(),
+                    mapped: true,
+                }),
                 Some("bh-page-lost-race".to_owned()),
                 Some(reservation),
                 Some(rx),
@@ -1990,10 +1993,10 @@ fn personal_reconnect_before_on_transport_lost_retires_stale_gen_lends() {
 
         let local_eid = "bh-cdp-reconnect-race".to_owned();
         let remote_eid = "remote-cdp-reconnect-race".to_owned();
-        remote
-            .lock_state()
-            .lends
-            .insert(local_eid.clone(), (Arc::clone(&link), remote_eid.clone()));
+        remote.lock_state().lends.insert(
+            local_eid.clone(),
+            (Arc::clone(&link), gen1, remote_eid.clone()),
+        );
 
         let (lease_tx, lease_rx) = tokio::sync::watch::channel(AttachLeaseSignal::Active {
             remaining: Duration::from_secs(30),
@@ -2131,7 +2134,7 @@ fn personal_reconnect_before_on_transport_lost_retires_stale_gen_lends() {
         let remote_eid_2 = "remote-cdp-detached-reconnect-race".to_owned();
         remote2.lock_state().lends.insert(
             local_eid_2.clone(),
-            (Arc::clone(&link_b), remote_eid_2.clone()),
+            (Arc::clone(&link_b), gen1, remote_eid_2.clone()),
         );
         let (_tx2, rx2) = tokio::sync::watch::channel(AttachLeaseSignal::Active {
             remaining: Duration::from_secs(30),
@@ -2496,10 +2499,10 @@ fn generation_pinned_lends_reject_stale_register_attach_cut_shutdown_and_dropped
             let mut state = remote.lock_state();
             state.lends.insert(
                 "bh-lend-2".to_owned(),
-                (Arc::clone(&link), "p1.lend-live".to_owned()),
+                (Arc::clone(&link), gen2, "p1.lend-live".to_owned()),
             );
             state.remote_lends.insert(
-                (link.link_id, "p1.lend-live".to_owned()),
+                (link.link_id, "p1.lend-live".to_owned(), gen2),
                 "bh-lend-2".to_owned(),
             );
         }
@@ -2543,15 +2546,16 @@ fn generation_pinned_lends_reject_stale_register_attach_cut_shutdown_and_dropped
             let mut state = remote.lock_state();
             state.lends.insert(
                 "bh-inflight-gen2".to_owned(),
-                (Arc::clone(&link), "p1.lend-1".to_owned()),
+                (Arc::clone(&link), gen2, "p1.lend-1".to_owned()),
             );
             state.remote_lends.insert(
-                (link.link_id, "p1.lend-1".to_owned()),
+                (link.link_id, "p1.lend-1".to_owned(), gen2),
                 "bh-inflight-gen2".to_owned(),
             );
         }
         let (_peer3, link3) = in_memory_pair().await;
         let _ = link.attach_connection(link3, Arc::clone(&remote));
+        let gen3 = TransportGeneration(3);
         {
             let mut state = remote.lock_state();
             assert!(
@@ -2561,16 +2565,15 @@ fn generation_pinned_lends_reject_stale_register_attach_cut_shutdown_and_dropped
             assert!(
                 !state
                     .remote_lends
-                    .contains_key(&(link.link_id, "p1.lend-1".to_owned())),
-                "attach_connection(gen > 1) must sweep remote_lends for this link"
+                    .contains_key(&(link.link_id, "p1.lend-1".to_owned(), gen2)),
+                "attach_connection(gen > 1) must sweep remote_lends for retired generation"
             );
-            let fresh_local = state.intern_lend(&link, "p1.lend-1");
+            let fresh_local = state.intern_lend(&link, gen3, "p1.lend-1");
             assert_ne!(fresh_local, "bh-inflight-gen2");
             assert!(state.lends.contains_key(&fresh_local));
         }
 
         // Dropping `finish_page_lend` mid-`commit.await` triggers `PendingRemoteLendGuard`.
-        let gen3 = TransportGeneration(3);
         let (commit_tx, commit_rx) =
             oneshot::channel::<Result<(), goodfetch_engine::run_state::RunStateError>>();
         let (_sig_tx, sig_rx) = tokio::sync::watch::channel(AttachLeaseSignal::Active {
@@ -2584,14 +2587,18 @@ fn generation_pinned_lends_reject_stale_register_attach_cut_shutdown_and_dropped
         );
         let dropped_local = {
             let mut state = remote.lock_state();
-            state.intern_lend(&link, "p1.lend-drop")
+            state.intern_lend(&link, gen3, "p1.lend-drop")
         };
         assert!(remote.lock_state().lends.contains_key(&dropped_local));
         {
             let mut fut = Box::pin(remote.finish_page_lend(
                 &link,
                 gen3,
-                Some((dropped_local.clone(), "p1.lend-drop".to_owned())),
+                Some(InternedLend {
+                    local_eid: dropped_local.clone(),
+                    remote_eid: "p1.lend-drop".to_owned(),
+                    mapped: true,
+                }),
                 Some("bh-p1".to_owned()),
                 Some(reservation_drop),
                 Some(sig_rx),
@@ -2606,10 +2613,11 @@ fn generation_pinned_lends_reject_stale_register_attach_cut_shutdown_and_dropped
             "dropping finish_page_lend must prune remote.state.lends via PendingRemoteLendGuard"
         );
         assert!(
-            !remote
-                .lock_state()
-                .remote_lends
-                .contains_key(&(link.link_id, "p1.lend-drop".to_owned())),
+            !remote.lock_state().remote_lends.contains_key(&(
+                link.link_id,
+                "p1.lend-drop".to_owned(),
+                gen3
+            )),
             "dropping finish_page_lend must prune remote_lends via PendingRemoteLendGuard"
         );
 
@@ -2634,5 +2642,482 @@ fn generation_pinned_lends_reject_stale_register_attach_cut_shutdown_and_dropped
             .expect("peer4 read must not hang")
             .expect("peer4 read");
         assert_eq!(n, 0, "peer4 must immediately see EOF");
+    });
+}
+
+#[test]
+fn stale_gen1_page_lend_reply_never_collides_with_or_deletes_live_gen2_lend() {
+    use crate::sync::{AtomicBool, Ordering};
+    use goodfetch_engine::lease::{
+        ATTACH_CUT_NOTIFICATION, AttachCutNotice, AttachLeaseSignal, AttachReservation,
+    };
+    use goodfetch_protocol::audit::LENT_PAGE_ENDED;
+    use goodfetch_protocol::page::lend::AttachCutReason;
+    use goodfetch_protocol::run::RUN_STATE_UNAVAILABLE;
+
+    run_with_context(|run, context| async move {
+        let (remote, link, _peer1) =
+            test_link_with_in_memory_peer(HostKind::Personal, &run, &context).await;
+        let gen1 = TransportGeneration(1);
+        let gen2 = TransportGeneration(2);
+        let (_peer2, link2) = in_memory_pair().await;
+        let _ = link.attach_connection(link2, Arc::clone(&remote));
+        link.tracker.set_lifecycle(SessionState::Open).await;
+
+        // --- B1 Ordering A: gen 2 opens "p1.lend-1" BEFORE delayed gen-1 reply runs ---
+        let mut gen2_reply = json!({ "cdp_endpoint_id": "p1.lend-1" });
+        let (_, gen2_lent) = remote.record_forwarded_result(
+            &PAGE_LEND,
+            &RouteKey::Page(PageId("bh-p1".to_owned())),
+            &link,
+            gen2,
+            false,
+            None,
+            &mut gen2_reply,
+        );
+        let gen2_local_eid = gen2_reply["cdp_endpoint_id"]
+            .as_str()
+            .expect("gen2 local eid")
+            .to_owned();
+        let (_tx2, rx2) = tokio::sync::watch::channel(AttachLeaseSignal::Active {
+            remaining: Duration::from_secs(30),
+        });
+        let gen2_dropped = Arc::new(AtomicBool::new(false));
+        let gen2_res = AttachReservation::with_commit(
+            "wi-gen2-live".to_owned(),
+            rx2.clone(),
+            None,
+            DropFlag(Arc::clone(&gen2_dropped)),
+        );
+        remote
+            .finish_page_lend(
+                &link,
+                gen2,
+                gen2_lent,
+                Some("bh-p1".to_owned()),
+                Some(gen2_res),
+                Some(rx2),
+            )
+            .await
+            .expect("gen2 finish_page_lend");
+        assert!(link.lends.lock().open.contains_key(&gen2_local_eid));
+        assert_eq!(link.tracker.state().await, SessionState::Lent);
+
+        // Delayed gen-1 `page.lend` reply carries the same remote ID `"p1.lend-1"`.
+        let mut gen1_reply = json!({ "cdp_endpoint_id": "p1.lend-1" });
+        let (_, gen1_lent) = remote.record_forwarded_result(
+            &PAGE_LEND,
+            &RouteKey::Page(PageId("bh-p1".to_owned())),
+            &link,
+            gen1,
+            false,
+            None,
+            &mut gen1_reply,
+        );
+        assert!(
+            !gen1_lent.as_ref().expect("gen1 lent").mapped,
+            "stale gen-1 reply must allocate an unmapped fresh ID"
+        );
+        let gen1_local_eid = gen1_reply["cdp_endpoint_id"]
+            .as_str()
+            .expect("gen1 local eid")
+            .to_owned();
+        assert_ne!(
+            gen1_local_eid, gen2_local_eid,
+            "stale gen-1 reply must never collide with or hand out gen-2's live endpoint ID"
+        );
+        let (_tx1, rx1) = tokio::sync::watch::channel(AttachLeaseSignal::Active {
+            remaining: Duration::from_secs(30),
+        });
+        let gen1_dropped = Arc::new(AtomicBool::new(false));
+        let gen1_res = AttachReservation::with_commit(
+            "wi-gen1-stale".to_owned(),
+            rx1.clone(),
+            None,
+            DropFlag(Arc::clone(&gen1_dropped)),
+        );
+        remote
+            .finish_page_lend(
+                &link,
+                gen1,
+                gen1_lent,
+                Some("bh-p1".to_owned()),
+                Some(gen1_res),
+                Some(rx1),
+            )
+            .await
+            .expect("gen1 finish_page_lend reconciles cleanly");
+
+        assert!(gen1_dropped.load(Ordering::SeqCst));
+        assert!(
+            !gen2_dropped.load(Ordering::SeqCst),
+            "stale gen-1 lend must not drop gen-2 reservation"
+        );
+        assert!(
+            remote.lock_state().lends.contains_key(&gen2_local_eid),
+            "stale gen-1 guard drop must not delete gen-2 from state.lends"
+        );
+        assert!(
+            !remote.lock_state().lends.contains_key(&gen1_local_eid),
+            "stale gen-1 local ID must not remain in state.lends"
+        );
+        assert_eq!(
+            remote.try_translate_remote_lend(link.link_id, gen2, "p1.lend-1"),
+            Some(gen2_local_eid.clone()),
+            "stale gen-1 guard drop must not delete gen-2 reverse mapping"
+        );
+        let gen2_cut: Option<String> = link
+            .run_state
+            .read({
+                let eid = gen2_local_eid.clone();
+                move |conn| {
+                    conn.prepare_cached(
+                        "SELECT cut_reason FROM raw_cdp_attaches WHERE attach_id = ?1",
+                    )?
+                    .query_row([eid], |row| row.get(0))
+                }
+            })
+            .await
+            .expect("read gen2 cut_reason");
+        assert_eq!(
+            gen2_cut, None,
+            "stale gen-1 lend must not overwrite gen-2 raw_cdp_attaches cut_reason"
+        );
+        let bogus_audit = link
+            .audit
+            .entries_after(0)
+            .expect("audit")
+            .into_iter()
+            .any(|e| {
+                e.kind == LENT_PAGE_ENDED.name
+                    && e.details["cdp_endpoint_id"] == json!(gen2_local_eid)
+            });
+        assert!(
+            !bogus_audit,
+            "stale gen-1 lend must not emit LENT_PAGE_ENDED for gen-2's live lend"
+        );
+
+        // Gen-2 $/attach_cut must still translate via remote_lends and close cleanly.
+        let (out2, _out2_rx) = mpsc::channel::<Outbound>(8);
+        let reader2 = test_link_reader(&link, &remote, gen2, out2);
+        let cut_frame = wire::notification_line(
+            ATTACH_CUT_NOTIFICATION,
+            &AttachCutNotice {
+                cdp_endpoint_id: "p1.lend-1".to_owned(),
+                page_id: "p1".to_owned(),
+                session_id: "s1".to_owned(),
+                reason: AttachCutReason::LeaseLost,
+                work_item_id: Some("wi-gen2-live".to_owned()),
+            },
+        );
+        reader2.dispatch(cut_frame).await;
+        assert!(
+            !link.lends.lock().open.contains_key(&gen2_local_eid),
+            "gen-2 $/attach_cut must still find and close gen-2 lend"
+        );
+        assert!(gen2_dropped.load(Ordering::SeqCst));
+
+        // --- B1 Ordering B-i: stale gen-1 reply runs AFTER attach_connection(2),
+        // BEFORE gen 2 opens the reused remote ID "p1.lend-b" ---
+        let mut stale_b_reply = json!({ "cdp_endpoint_id": "p1.lend-b" });
+        let (_, stale_b_lent) = remote.record_forwarded_result(
+            &PAGE_LEND,
+            &RouteKey::Page(PageId("bh-p1".to_owned())),
+            &link,
+            gen1,
+            false,
+            None,
+            &mut stale_b_reply,
+        );
+        let stale_b_local = stale_b_reply["cdp_endpoint_id"]
+            .as_str()
+            .expect("stale_b local")
+            .to_owned();
+        assert!(!stale_b_lent.as_ref().expect("stale_b lent").mapped);
+        assert!(!remote.lock_state().lends.contains_key(&stale_b_local));
+
+        let mut gen2_b_reply = json!({ "cdp_endpoint_id": "p1.lend-b" });
+        let (_, gen2_b_lent) = remote.record_forwarded_result(
+            &PAGE_LEND,
+            &RouteKey::Page(PageId("bh-p1".to_owned())),
+            &link,
+            gen2,
+            false,
+            None,
+            &mut gen2_b_reply,
+        );
+        let gen2_b_local = gen2_b_reply["cdp_endpoint_id"]
+            .as_str()
+            .expect("gen2_b local")
+            .to_owned();
+        assert_ne!(gen2_b_local, stale_b_local);
+        remote
+            .finish_page_lend(
+                &link,
+                gen2,
+                gen2_b_lent,
+                Some("bh-p1".to_owned()),
+                None,
+                None,
+            )
+            .await
+            .expect("gen2_b finish_page_lend");
+        remote
+            .finish_page_lend(
+                &link,
+                gen1,
+                stale_b_lent,
+                Some("bh-p1".to_owned()),
+                None,
+                None,
+            )
+            .await
+            .expect("stale_b finish_page_lend");
+        assert!(remote.lock_state().lends.contains_key(&gen2_b_local));
+        assert_eq!(
+            remote.try_translate_remote_lend(link.link_id, gen2, "p1.lend-b"),
+            Some(gen2_b_local.clone())
+        );
+
+        // --- B1 Ordering B-ii + N3: gen 2 interns "p1.lend-c" while active, stalls on
+        // commit.await, gen 3 attaches and opens "p1.lend-c", then gen 2's commit fails:
+        // gen 2's guard drop & call_for_generation(gen2) must neither delete gen 3's
+        // lend nor send CDP_ENDPOINT_CLOSE over gen 3's wire ---
+        let mut stalled_reply = json!({ "cdp_endpoint_id": "p1.lend-c" });
+        let (_, stalled_lent) = remote.record_forwarded_result(
+            &PAGE_LEND,
+            &RouteKey::Page(PageId("bh-p1".to_owned())),
+            &link,
+            gen2,
+            false,
+            None,
+            &mut stalled_reply,
+        );
+        let (commit_tx, commit_rx) =
+            oneshot::channel::<Result<(), goodfetch_engine::run_state::RunStateError>>();
+        let (_sig_tx, sig_rx) = tokio::sync::watch::channel(AttachLeaseSignal::Active {
+            remaining: Duration::from_secs(30),
+        });
+        let stalled_res = AttachReservation::with_commit(
+            "wi-gen2-c".to_owned(),
+            sig_rx.clone(),
+            Some(Box::pin(async move {
+                commit_rx.await.unwrap_or_else(|_| {
+                    Err(goodfetch_engine::run_state::RunStateError::Sqlite {
+                        path: std::path::PathBuf::from("test-run.sqlite"),
+                        message: "simulated fail".to_owned(),
+                    })
+                })
+            })),
+            DropFlag(Arc::new(AtomicBool::new(false))),
+        );
+        let mut stalled_fut = Box::pin(remote.finish_page_lend(
+            &link,
+            gen2,
+            stalled_lent,
+            Some("bh-p1".to_owned()),
+            Some(stalled_res),
+            Some(sig_rx),
+        ));
+        let _ = tokio::time::timeout(Duration::from_millis(10), &mut stalled_fut).await;
+
+        let (peer3, link3) = in_memory_pair().await;
+        let _ = link.attach_connection(link3, Arc::clone(&remote));
+        let gen3 = TransportGeneration(3);
+        let mut reconnected_reply = json!({ "cdp_endpoint_id": "p1.lend-c" });
+        let (_, reconnected_lent) = remote.record_forwarded_result(
+            &PAGE_LEND,
+            &RouteKey::Page(PageId("bh-p1".to_owned())),
+            &link,
+            gen3,
+            false,
+            None,
+            &mut reconnected_reply,
+        );
+        let reconnected_local = reconnected_reply["cdp_endpoint_id"]
+            .as_str()
+            .expect("reconnected local")
+            .to_owned();
+        remote
+            .finish_page_lend(
+                &link,
+                gen3,
+                reconnected_lent,
+                Some("bh-p1".to_owned()),
+                None,
+                None,
+            )
+            .await
+            .expect("reconnected finish_page_lend");
+
+        // Now fail gen 2's commit: PendingRemoteLendGuard(gen2) drops and
+        // call_for_generation(gen2, cdp_endpoint.close) must NOT touch gen 3.
+        let _ = commit_tx.send(Err(goodfetch_engine::run_state::RunStateError::Sqlite {
+            path: std::path::PathBuf::from("test-run.sqlite"),
+            message: "commit failed after reconnect".to_owned(),
+        }));
+        let err = stalled_fut
+            .await
+            .expect_err("gen2 commit failure returns RUN_STATE_UNAVAILABLE");
+        assert_eq!(err.code(), RUN_STATE_UNAVAILABLE.name);
+        assert!(
+            remote.lock_state().lends.contains_key(&reconnected_local),
+            "gen-2 PendingRemoteLendGuard drop must not remove gen-3 state.lends entry"
+        );
+        assert_eq!(
+            remote.try_translate_remote_lend(link.link_id, gen3, "p1.lend-c"),
+            Some(reconnected_local),
+            "gen-2 PendingRemoteLendGuard drop must not remove gen-3 remote_lends entry"
+        );
+
+        link.shutdown().await;
+        let (mut peer3_reader, _peer3_writer) = peer3.split();
+        let mut written_to_gen3 = Vec::new();
+        peer3_reader
+            .read_to_end(&mut written_to_gen3)
+            .await
+            .expect("read peer3");
+        assert!(
+            written_to_gen3.is_empty(),
+            "stale gen-2 commit cleanup must never write cdp_endpoint.close onto gen-3 transport, got: {}",
+            String::from_utf8_lossy(&written_to_gen3)
+        );
+    });
+}
+
+#[test]
+fn stale_gen1_apply_offline_effect_never_calls_host_back_and_never_wipes_gen2_lends() {
+    use goodfetch_protocol::catalog::PROTOCOL_VERSION;
+
+    use super::negotiation::NegotiatedProtocol;
+    use super::personal::AcceptedPersonalHost;
+
+    run_with_context(|run, context| async move {
+        let (remote, link, _peer1) =
+            test_link_with_in_memory_peer(HostKind::Personal, &run, &context).await;
+        let gen1 = TransportGeneration(1);
+        let gen2 = TransportGeneration(2);
+        link.tracker.set_lifecycle(SessionState::Open).await;
+
+        // Gen 1 legitimately transitions Open -> Offline BEFORE gen 2 attaches.
+        let _effect = link
+            .tracker
+            .on_link_lost_if(|| {
+                !link.shutdown.is_cancelled() && !link.calls.lock().has_newer_generation(gen1)
+            })
+            .await
+            .expect("personal Open transitions to Offline")
+            .expect("gen 1 predicate held before gen 2 attached");
+        assert!(matches!(
+            link.tracker.state().await,
+            SessionState::Offline(_)
+        ));
+
+        // Gen 2 connects, but `run.start` fails with a JSON-RPC error so the
+        // connection stays open while `handle_personal_reconnect` returns early
+        // intentionally leaving the Session `Offline`.
+        let (peer2, link2) = in_memory_pair().await;
+        let peer2_tasks = tokio_util::task::TaskTracker::new();
+        peer2_tasks.spawn(async move {
+            let (reader, mut writer) = peer2.split();
+            let mut lines = BufReader::new(reader).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let parsed: Value = serde_json::from_str(&line).expect("jsonrpc line");
+                if parsed.get("method").and_then(Value::as_str) == Some(RUN_START.name) {
+                    let id = parsed.get("id").cloned().expect("run.start id");
+                    let reply = format!(
+                        "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":-32000,\"message\":\"run.start failed\",\"data\":{{\"code\":\"internal_error\",\"retryable\":false,\"details\":{{}}}}}}}}\n"
+                    );
+                    writer.write_all(reply.as_bytes()).await.unwrap();
+                }
+            }
+        });
+        peer2_tasks.close();
+
+        let negotiated =
+            NegotiatedProtocol::settle(PROTOCOL_VERSION, PROTOCOL_VERSION).expect("same minor");
+        link.handle_personal_reconnect(
+            AcceptedPersonalHost {
+                connection: link2,
+                negotiated,
+            },
+            Arc::clone(&remote),
+        )
+        .await;
+        assert!(link.calls.lock().is_generation_active(gen2));
+        assert!(
+            matches!(link.tracker.state().await, SessionState::Offline(_)),
+            "failed start_remote_run must leave tracker Offline"
+        );
+
+        // Stale gen-1 `apply_offline_effect(gen1)` must NOT flip tracker to Open!
+        link.apply_offline_effect(gen1).await;
+        assert!(
+            matches!(link.tracker.state().await, SessionState::Offline(_)),
+            "superseded apply_offline_effect must never prematurely call on_host_back(true) while gen-2 setup is pending or failed"
+        );
+        assert_eq!(
+            link.tracker.pause_reason().await,
+            Some(OFFLINE_PAUSE_REASON),
+            "offline pause_reason must remain set until handle_personal_reconnect succeeds"
+        );
+        assert!(
+            !run.progress.is_paused(),
+            "superseded apply_offline_effect must not attach a stale PauseHeld"
+        );
+
+        // Open a live gen-2 lend and verify gen-1 `drop_lends_for_link_through(gen1)`
+        // and `on_transport_lost(gen1)` NEVER wipe gen-2's live lends.
+        let mut gen2_reply = json!({ "cdp_endpoint_id": "p1.lend-live-gen2" });
+        let (_, gen2_lent) = remote.record_forwarded_result(
+            &PAGE_LEND,
+            &RouteKey::Page(PageId("bh-p1".to_owned())),
+            &link,
+            gen2,
+            false,
+            None,
+            &mut gen2_reply,
+        );
+        let gen2_local = gen2_reply["cdp_endpoint_id"]
+            .as_str()
+            .expect("gen2 local")
+            .to_owned();
+        remote
+            .finish_page_lend(&link, gen2, gen2_lent, Some("bh-p1".to_owned()), None, None)
+            .await
+            .expect("gen2 finish_page_lend");
+
+        // Also seed a lingering gen-1 entry to prove `drop_lends_for_link_through(gen1)`
+        // prunes <= gen1 while preserving gen2.
+        {
+            let mut state = remote.lock_state();
+            state.lends.insert(
+                "bh-stale-gen1".to_owned(),
+                (Arc::clone(&link), gen1, "p1.lend-live-gen2".to_owned()),
+            );
+            state.remote_lends.insert(
+                (link.link_id, "p1.lend-live-gen2".to_owned(), gen1),
+                "bh-stale-gen1".to_owned(),
+            );
+        }
+        remote.drop_lends_for_link_through(&link, gen1);
+        link.on_transport_lost(gen1, &remote).await;
+
+        assert!(
+            !remote.lock_state().lends.contains_key("bh-stale-gen1"),
+            "drop_lends_for_link_through(gen1) must remove gen-1 lends"
+        );
+        assert!(
+            remote.lock_state().lends.contains_key(&gen2_local),
+            "gen-1 drop/loss must never wipe live gen-2 state.lends"
+        );
+        assert_eq!(
+            remote.try_translate_remote_lend(link.link_id, gen2, "p1.lend-live-gen2"),
+            Some(gen2_local),
+            "gen-1 drop/loss must never wipe live gen-2 remote_lends"
+        );
+
+        link.shutdown().await;
+        peer2_tasks.wait().await;
     });
 }

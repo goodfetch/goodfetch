@@ -1,0 +1,7 @@
+﻿Action Type,Timestamp,X,Y,Button,State,Window Name
+Move,1700000000.000,-1920,-540,None,Move,
+Move,1700000000.016,-1200,-240,None,Move,
+Move,1700000000.032,0,0,None,Move,
+Move,1700000002.000,0,0,None,Move,Huge
+Move,1700000002.016,1e307,1e307,None,Move,Huge
+Move,1700000002.032,2,0,None,Move,Huge

@@ -162,6 +162,7 @@ export type CollieWireType =
   | "LocatorAriaSnapshotParams"
   | "LocatorBy"
   | "LocatorEvaluateAllParams"
+  | "LocatorFrame"
   | "LocatorQuery"
   | "LocatorQueryParams"
   | "LocatorScrollCollectParams"
@@ -239,6 +240,7 @@ export type CollieWireType =
   | "PassageSelection"
   | "Passages"
   | "PathNotWritableDetails"
+  | "PauseUntil"
   | "PaymentMark"
   | "Period"
   | "PermissionDiff"
@@ -556,11 +558,12 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "LimitUsage": f(["limit", t("Limit")], "managed_major", ["period_started_at", "time"], ["resets_at", "time"]),
     "ListField": f(["list", t("ValueField")]),
     "LiveViewGrant": f(["expires_at", "time"], "session_id"),
-    "Locator": f(["by", t("LocatorBy")], "page_id", ["steps", i(t("LocatorStep"))]),
+    "Locator": f(["by", t("LocatorBy")], ["frames", i(t("LocatorFrame"))], "page_id", ["steps", i(t("LocatorStep"))]),
     "LocatorActionParams": f(["locator", t("Locator")]),
     "LocatorAriaSnapshotParams": f(["locator", t("Locator")]),
     "LocatorBy": f("include_hidden", "test_id"),
     "LocatorEvaluateAllParams": f(["locator", t("Locator")]),
+    "LocatorFrame": f(["locator", t("LocatorQuery")]),
     "LocatorQuery": f(["by", t("LocatorBy")], ["steps", i(t("LocatorStep"))]),
     "LocatorQueryParams": f(["locator", t("Locator")]),
     "LocatorScrollCollectParams": f("idle_steps", ["locator", t("Locator")], "max_rows", "step_wait"),
@@ -622,7 +625,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "PageOpened": f("page_id", "session_id"),
     "PageParams": f("page_id"),
     "PagePauseAnswerParams": f("page_id"),
-    "PagePauseParams": f("page_id"),
+    "PagePauseParams": f("page_id", ["until", t("PauseUntil")]),
     "PagePopup": f("page_id", ["popup", t("PageOpened")]),
     "PageRead": f(["value_transforms", i(t("TransformProvenance"))]),
     "PageReadParams": f(["fields", v(t("PageField"))], "page_id"),
@@ -638,6 +641,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "PassageSelection": f("max_tokens", "numbered_links", "token_count"),
     "Passages": f(["budget", t("BudgetReport")], ["chunks", i(t("PassageChunk"))], ["extraction", t("ExtractionIdentity")], ["passages", i(t("Passage"))], "source_sha256", "unavailable_ranges"),
     "PathNotWritableDetails": f("os_code"),
+    "PauseUntil": f(["locator", t("LocatorQuery")]),
     "PaymentMark": f("payee_domain"),
     "Period": f("time_zone"),
     "PermissionDiff": f(["added", i(t("StatedPermission"))], ["removed", i(t("StatedPermission"))], "requires_approval", ["widened", i(t("WidenedPermission"))]),

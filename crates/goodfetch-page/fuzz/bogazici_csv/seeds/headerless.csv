@@ -1,0 +1,5 @@
+Move,1700000000.000,0,0,None,Move,WindowA
+Move,1700000000.020,45,15,None,Move,WindowA
+Move,1700000001.200,45,15,None,Move,WindowA
+Move,1700000001.220,140,80,None,Move,WindowB
+Move,1700000001.240,220,60,None,Move,WindowB

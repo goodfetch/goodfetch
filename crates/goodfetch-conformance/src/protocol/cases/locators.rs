@@ -9,9 +9,11 @@ use std::time::{Duration, Instant};
 use goodfetch_protocol::journey::TaskId;
 use goodfetch_protocol::page::functions::LOCATOR_EVALUATE_ALL;
 use goodfetch_protocol::page::session::{RUN_NEW_SESSION, SESSION_NEW_PAGE};
+use goodfetch_protocol::page::waits::LOCATOR_WAIT_FOR;
 use goodfetch_protocol::page::{
-    LOCATOR_CLICK, LOCATOR_COUNT, LOCATOR_IS_HIDDEN, LOCATOR_IS_VISIBLE, PAGE_GOTO, RUN_NEW_PAGE,
-    SELECTOR_INVALID, SelectorInvalidDetails, TARGET_NOT_UNIQUE, TargetNotUniqueDetails,
+    FrameLocator, LOCATOR_CLICK, LOCATOR_COUNT, LOCATOR_IS_HIDDEN, LOCATOR_IS_VISIBLE, Locator,
+    PAGE_GOTO, RUN_NEW_PAGE, SELECTOR_INVALID, SelectorInvalidDetails, TARGET_NOT_UNIQUE,
+    TargetNotUniqueDetails,
 };
 use goodfetch_protocol::result_document::OracleOutcome;
 use serde_json::{Value, json};
@@ -34,6 +36,7 @@ pub(crate) enum Case {
     WrongKindAndLabelFollowing,
     ForceAndProvenance,
     EveryActionThroughGuard,
+    FrameLocatorsAcrossFrames,
 }
 
 impl Case {
@@ -60,6 +63,9 @@ impl Case {
             }
             "every-locator-action-runs-through-the-guard-on-proving-ground-pages" => {
                 Self::EveryActionThroughGuard
+            }
+            "frame-locators-reach-same-origin-and-cross-origin-frames-and-round-trip-owner" => {
+                Self::FrameLocatorsAcrossFrames
             }
             _ => return None,
         })
@@ -94,6 +100,9 @@ impl Case {
             }
             Self::EveryActionThroughGuard => {
                 actions::every_action_through_guard(connection, site, checks)
+            }
+            Self::FrameLocatorsAcrossFrames => {
+                frame_locators_across_frames(connection, site, checks)
             }
         }
     }
@@ -723,4 +732,195 @@ fn check_locator_count(
         narrowed_count["result"]["count"] == json!(1),
     );
     Ok(())
+}
+
+/// Covers `story:5-15`: frame locators reach same-origin (`navigation/4`) and
+/// cross-origin out-of-process (`navigation/5`) iframes of the Proving ground,
+/// support selector-less `frameLocator()`, and round-trip `contentFrame()` and
+/// `owner()` across wire locators.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single conformance case exercising same-origin iframe, cross-origin OOPIF, owner/contentFrame round-trip, and selector-less frameLocator"
+)]
+fn frame_locators_across_frames(
+    connection: &mut Connection,
+    site: &Site,
+    checks: &mut Checks,
+) -> Result<(), Gone> {
+    let run_id = "conformance-frame-locators";
+    let Some(same_origin_url) = site.start_url("navigation/4").map(str::to_owned) else {
+        checks.check("the Proving ground serves `navigation/4`", false);
+        return Ok(());
+    };
+    let Some(cross_origin_url) = site.start_url("navigation/5").map(str::to_owned) else {
+        checks.check("the Proving ground serves `navigation/5`", false);
+        return Ok(());
+    };
+    start_run(
+        connection,
+        site,
+        run_id,
+        &json!({ "timeout": { "action": 10_000 } }),
+        checks,
+    )?;
+
+    if let Some(page) = new_page(connection, run_id, checks)? {
+        let page_id = page.page_id.clone();
+        let page_id_json = json!(page.page_id);
+
+        // 1. Same-origin iframe (`navigation/4`) + contentFrame()/owner() round-trip.
+        if goto_locators(connection, &page_id_json, &same_origin_url, checks)? {
+            let owner_locator = Locator::new(page_id.clone(), "#frame");
+            let frame = owner_locator.content_frame();
+            let round_tripped_owner = frame.owner();
+            checks.check(
+                "`contentFrame()` and `owner()` round-trip the owner locator",
+                round_tripped_owner == owner_locator,
+            );
+            let owner_vis = connection.call(
+                LOCATOR_IS_VISIBLE.name,
+                &json!({ "locator": round_tripped_owner }),
+            )?;
+            checks.check(
+                "round-tripped `owner()` locator finds the visible `<iframe>` element",
+                owner_vis["result"]["value"] == json!(true),
+            );
+
+            let confirm = frame.locator("#confirm");
+            let waited = connection.call(
+                LOCATOR_WAIT_FOR.name,
+                &json!({ "locator": confirm, "state": "visible" }),
+            )?;
+            checks.check(
+                "`locator.wait_for` finds `#confirm` inside the same-origin iframe",
+                waited.get("result").is_some(),
+            );
+
+            let count = connection.call(LOCATOR_COUNT.name, &json!({ "locator": confirm }))?;
+            checks.check(
+                "`locator.count` returns 1 inside the same-origin iframe",
+                count["result"]["count"] == json!(1),
+            );
+
+            let ids = eval_ids(connection, &json!(confirm))?;
+            checks.check(
+                "`locator.evaluate_all` reads `#confirm` inside the same-origin iframe",
+                ids == vec!["confirm"],
+            );
+
+            let click_id =
+                connection.request(LOCATOR_CLICK.name, &json!({ "locator": confirm }))?;
+            let clicked = connection.browser_answer(click_id)?.message;
+            checks.check(
+                "`locator.click` lands inside the same-origin iframe",
+                clicked.get("result").is_some(),
+            );
+
+            let task_id = TaskId::try_from("navigation/4".to_owned()).expect("valid task id");
+            let verdict = poll::try_until(
+                EFFECT_WAIT,
+                Duration::from_millis(100),
+                || {
+                    site.proving_ground
+                        .judge::<Value>(&Submission {
+                            task: &task_id,
+                            status: "success",
+                            records: &[],
+                        })
+                        .map(|answer| answer.outcome)
+                },
+                |outcome| *outcome == OracleOutcome::Verified,
+            );
+            checks.check(
+                "the oracle verifies the trusted click inside the same-origin iframe (`navigation/4`)",
+                verdict.ok() == Some(OracleOutcome::Verified),
+            );
+        }
+
+        // 2. Cross-origin out-of-process iframe (`navigation/5`) via selector-less & named frameLocator.
+        if goto_locators(connection, &page_id_json, &cross_origin_url, checks)? {
+            let oopif_frame = FrameLocator::new(page_id.clone(), Some("#frame"));
+            let oopif_owner = oopif_frame.owner();
+            let oopif_round_trip = oopif_owner.content_frame();
+            checks.check(
+                "OOPIF `owner().contentFrame()` round-trips the frame chain",
+                oopif_round_trip == oopif_frame,
+            );
+
+            let any_confirm = FrameLocator::new(page_id.clone(), None).locator("#confirm");
+            let waited = connection.call(
+                LOCATOR_WAIT_FOR.name,
+                &json!({ "locator": any_confirm, "state": "visible" }),
+            )?;
+            checks.check(
+                "selector-less `frameLocator()` reaches `#confirm` inside the cross-origin OOPIF",
+                waited.get("result").is_some(),
+            );
+
+            let confirm = oopif_round_trip.locator("#confirm");
+            let ids = eval_ids(connection, &json!(confirm))?;
+            checks.check(
+                "`locator.evaluate_all` reads `#confirm` inside the cross-origin OOPIF",
+                ids == vec!["confirm"],
+            );
+
+            let click_id =
+                connection.request(LOCATOR_CLICK.name, &json!({ "locator": confirm }))?;
+            let clicked = connection.browser_answer(click_id)?.message;
+            checks.check(
+                "`locator.click` lands inside the cross-origin OOPIF",
+                clicked.get("result").is_some(),
+            );
+
+            let task_id = TaskId::try_from("navigation/5".to_owned()).expect("valid task id");
+            let verdict = poll::try_until(
+                EFFECT_WAIT,
+                Duration::from_millis(100),
+                || {
+                    site.proving_ground
+                        .judge::<Value>(&Submission {
+                            task: &task_id,
+                            status: "success",
+                            records: &[],
+                        })
+                        .map(|answer| answer.outcome)
+                },
+                |outcome| *outcome == OracleOutcome::Verified,
+            );
+            checks.check(
+                "the oracle verifies the trusted click inside the cross-origin OOPIF (`navigation/5`)",
+                verdict.ok() == Some(OracleOutcome::Verified),
+            );
+
+            // 3. Invalid Playwright selector engine in a frame hop raises `selector_invalid`.
+            let bad_frame_locator =
+                FrameLocator::new(page_id.clone(), Some("text=frame")).locator("#confirm");
+            let bad_reply =
+                connection.call(LOCATOR_CLICK.name, &json!({ "locator": bad_frame_locator }))?;
+            checks.check(
+                "Playwright selector engine in a frame hop raises `selector_invalid`",
+                bad_reply["error"]["data"]["code"] == SELECTOR_INVALID.name,
+            );
+
+            // 4. Multi-frame ambiguity raises `target_not_unique` via selector-less `frameLocator()`.
+            let multi_url = format!("http://clean-up.test:{}/frame-locators", site.port);
+            if goto_locators(connection, &page_id_json, &multi_url, checks)? {
+                let wait_cross = FrameLocator::new(page_id.clone(), Some("#cross-origin"))
+                    .locator("#shared-btn");
+                let _ = connection.call(
+                    LOCATOR_WAIT_FOR.name,
+                    &json!({ "locator": wait_cross, "state": "visible" }),
+                )?;
+                let ambiguous = FrameLocator::new(page_id, None).locator("#shared-btn");
+                let reply =
+                    connection.call(LOCATOR_IS_VISIBLE.name, &json!({ "locator": ambiguous }))?;
+                checks.check(
+                    "selector-less `frameLocator()` matching both same-origin and cross-origin frames raises `target_not_unique`",
+                    reply["error"]["data"]["code"] == TARGET_NOT_UNIQUE.name,
+                );
+            }
+        }
+    }
+
+    finish_run(connection, run_id)
 }

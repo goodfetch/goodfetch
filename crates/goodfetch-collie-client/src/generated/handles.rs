@@ -1656,6 +1656,7 @@ impl Page {
                 selector: selector.into(),
                 by: None,
                 steps: <Vec<::goodfetch_protocol::page::LocatorStep>>::default(),
+                frames: <Vec<::goodfetch_protocol::page::LocatorFrame>>::default(),
             }),
         }
     }
@@ -3005,8 +3006,8 @@ impl<T> crate::Call<T, ::goodfetch_protocol::page::pause::PagePauseParams> {
     /// "Hand back" is accepted only while it holds.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
-    pub fn until(self, until: ::goodfetch_protocol::page::pause::PauseUntil) -> Self {
-        self.edit(move |request| request.until = Some(until))
+    pub fn until(self, until: impl Into<::goodfetch_protocol::page::pause::PauseUntil>) -> Self {
+        self.edit(move |request| request.until = Some(until.into()))
     }
 }
 

@@ -77,16 +77,52 @@ pub(crate) fn scripted_daemon_hearing(
 /// Starts the Scripted engine as [`scripted_daemon_hearing`] does, after
 /// applying `transform` to the parsed script JSON (for example, to substitute
 /// a test-local replay WARC path and its Base64 `recording_bytes`).
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the test writes the Scripted engine's script and reads its runtime file before any async worker runs"
-)]
 pub(crate) fn scripted_daemon_hearing_patched(
     env: &TestEnv,
     script: &str,
     hello: &HelloParams,
     transform: impl FnOnce(&mut Value),
 ) -> (goodfetch_test_support::Process, DaemonEndpoint) {
+    let (process, endpoint, _) = scripted_daemon_spawn(env, script, hello, transform, false);
+    (process, endpoint)
+}
+
+/// Starts the Scripted engine as [`scripted_daemon`] does while writing its
+/// flushed JSONL message record to a file in `env`'s folder and returning its
+/// path, for tests that synchronize on the engine having read a call before
+/// cancelling it.
+pub(crate) fn scripted_daemon_recorded(
+    env: &TestEnv,
+    script: &str,
+) -> (
+    goodfetch_test_support::Process,
+    DaemonEndpoint,
+    std::path::PathBuf,
+) {
+    let (process, endpoint, record) =
+        scripted_daemon_spawn(env, script, &daemon_hello(), |_| {}, true);
+    (
+        process,
+        endpoint,
+        record.expect("invariant: record=true always produces a record path"),
+    )
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test writes the Scripted engine's script and reads its runtime file before any async worker runs"
+)]
+fn scripted_daemon_spawn(
+    env: &TestEnv,
+    script: &str,
+    hello: &HelloParams,
+    transform: impl FnOnce(&mut Value),
+    recorded: bool,
+) -> (
+    goodfetch_test_support::Process,
+    DaemonEndpoint,
+    Option<std::path::PathBuf>,
+) {
     let mut played: Value =
         serde_json::from_slice(&std::fs::read(engine_script(script)).unwrap()).unwrap();
     played["steps"][0]["expect"]["params"] = serde_json::to_value(hello).unwrap();
@@ -104,12 +140,19 @@ pub(crate) fn scripted_daemon_hearing_patched(
         .arg(&path)
         .args(["--mode", "socket"])
         .stderr(std::process::Stdio::null());
+    let record = if recorded {
+        let record_path = env.folder().join("record.jsonl");
+        command.arg("--record").arg(&record_path);
+        Some(record_path)
+    } else {
+        None
+    };
     let process = env.spawn(&mut command).unwrap();
     let reported = reported_address(&mut process.child()).unwrap();
     let runtime_file = reported.line["runtime_file"].as_str().unwrap();
     let found = RuntimeFile::read(runtime_file.as_ref()).unwrap();
     let endpoint = serde_json::from_value(serde_json::to_value(found.endpoint).unwrap()).unwrap();
-    (process, endpoint)
+    (process, endpoint, record)
 }
 
 /// Starts the Scripted engine playing `script` as an Exposed Daemon over

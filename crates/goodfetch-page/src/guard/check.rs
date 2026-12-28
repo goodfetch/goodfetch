@@ -35,7 +35,7 @@ const BUNDLE_PARTS: [&str; 6] = [
     CHECK,
     DISARM,
     SET_VALUE,
-    "return {check(arg){return check(arg,resolveLocator);},disarm(){return disarm();},setValue(value){return setValue(value);},settled(){}};})()",
+    "return {check(arg){return check(arg,resolveLocator);},disarm(){return disarm();},setValue(value){return setValue(value);},settled(){},resolve:resolveLocator};})()",
 ];
 
 const GUARD_BUNDLE_LEN: usize = compact_bundle_into(&BUNDLE_PARTS, None);
@@ -66,6 +66,16 @@ pub(crate) static GUARD_BUNDLE: GuardBundle =
 
 /// Short invocation stub called on the kept guard bundle handle (`objectId`).
 pub(crate) const CALL_CHECK: &str = "function(arg){return this.check(arg)}";
+
+/// Invocation helper resolving a frame owner element (`<iframe>`/`<frame>`)
+/// against the current frame's kept guard bundle (`this.resolve`,
+/// `returnByValue: false`), keeping multi-match tokens lazily on `this.fm`.
+pub(crate) const CALL_FRAME_OWNER: &str = r#"function({selector:s,by,steps:st,test_id_attribute:ta,keep_matches:km}){let f;try{f=this.resolve(document,s,st,void 0,by,ta);}catch(e){return JSON.stringify({state:"invalid",selector:e?.goodfetchSelector??null,message:String(e?.message??e)});}if(!f.length)return null;if(f.length===1)return f[0];const d=e=>`<${e.localName}${[...e.attributes].filter(a=>a.name!=="style").map(a=>a.value?` ${a.name}="${a.value.length>50?a.value.slice(0,49)+"…":a.value}"`:` ${a.name}`).join("")}>`;let k=null;if(km){const m=this.fm||(this.fm=new Map());k=this.ft=(this.ft||0)+1;m.set(k,{f,t:setTimeout(()=>m.delete(k),3e4)});}return JSON.stringify({state:"many",count:f.length,token:k,matches:f.map(d)});}"#;
+
+/// Invocation helper returning one element of a tokenized multi-match
+/// `CALL_FRAME_OWNER` call (`returnByValue: false`), releasing the token on
+/// the last index.
+pub(crate) const CALL_FRAME_MATCH_AT: &str = "function({token:k,index:i,release:r}){const m=this.fm,e=m?.get(k);if(!e)return null;if(r){clearTimeout(e.t);m.delete(k);}return e.f[i]??null;}";
 
 /// The events of a click/dblclick/middle-click/right-click the interception listener checks.
 pub(crate) const CLICK_EVENTS: [&str; 8] = [
@@ -193,6 +203,83 @@ pub(crate) struct WaitArgument<'a> {
     max: Option<u64>,
 }
 
+/// Borrowed wire payload for `frameOwner` on the guard bundle.
+#[derive(Serialize)]
+pub(crate) struct FrameOwnerArgument<'a> {
+    selector: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    by: Option<&'a LocatorBy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    steps: Option<&'a [LocatorStep]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    test_id_attribute: Option<&'a str>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    keep_matches: bool,
+}
+
+/// Wire payload for `frameMatchAt` on the guard bundle.
+#[derive(Serialize)]
+pub(crate) struct FrameMatchAtArgument {
+    pub(crate) token: u64,
+    pub(crate) index: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) release: bool,
+}
+
+/// Borrowed selector, optional `getBy*` constructor, and chained steps
+/// targeting elements inside a single frame.
+#[derive(Clone, Copy)]
+pub(crate) struct LocatorQueryRef<'a> {
+    pub(crate) selector: &'a str,
+    pub(crate) by: Option<&'a LocatorBy>,
+    pub(crate) steps: &'a [LocatorStep],
+}
+
+impl<'a> LocatorQueryRef<'a> {
+    pub(crate) const fn new(
+        selector: &'a str,
+        by: Option<&'a LocatorBy>,
+        steps: &'a [LocatorStep],
+    ) -> Self {
+        Self {
+            selector,
+            by,
+            steps,
+        }
+    }
+}
+
+/// Inclusive match-count bounds for a `count` locator wait.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WaitBounds {
+    pub(crate) min: Option<u64>,
+    pub(crate) max: Option<u64>,
+}
+
+impl WaitBounds {
+    pub(crate) const fn new(min: Option<u64>, max: Option<u64>) -> Self {
+        Self { min, max }
+    }
+}
+
+/// Builds the argument for resolving a frame owner element (`LocatorQuery`) in
+/// the current frame's guard bundle.
+pub(crate) fn frame_owner_argument<'a>(
+    locator: LocatorQueryRef<'a>,
+    test_id_attribute: &'a str,
+    keep_matches: bool,
+) -> FrameOwnerArgument<'a> {
+    FrameOwnerArgument {
+        selector: locator.selector,
+        by: locator.by,
+        steps: (!locator.steps.is_empty()).then_some(locator.steps),
+        test_id_attribute: (test_id_attribute
+            != goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE)
+            .then_some(test_id_attribute),
+        keep_matches,
+    }
+}
+
 /// The check's argument: its target, the kind of action, which decides the
 /// conditions (`pointer`, `text`, `fill`, `clear`, `hover`, `tap`, `check`,
 /// `uncheck`, `select_option`, `select_text`, `set_input_files`, `focus`,
@@ -249,23 +336,23 @@ pub(crate) fn argument<'a>(
 /// within `min` and `max`), how long it may wait in the page before it
 /// answers, and the page's configured `locator.test_id_attribute`.
 pub(crate) fn wait_argument<'a>(
-    (selector, by, steps): (&'a str, Option<&'a LocatorBy>, &'a [LocatorStep]),
+    locator: LocatorQueryRef<'a>,
     state: &'a str,
-    (min, max): (Option<u64>, Option<u64>),
+    bounds: WaitBounds,
     slice: Duration,
     test_id_attribute: &'a str,
 ) -> WaitArgument<'a> {
     WaitArgument {
-        selector,
+        selector: locator.selector,
         action: state,
         slice: u64::try_from(slice.as_millis()).unwrap_or(u64::MAX),
-        by,
-        steps: (!steps.is_empty()).then_some(steps),
+        by: locator.by,
+        steps: (!locator.steps.is_empty()).then_some(locator.steps),
         test_id_attribute: (test_id_attribute
             != goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE)
             .then_some(test_id_attribute),
-        min,
-        max,
+        min: bounds.min,
+        max: bounds.max,
     }
 }
 
@@ -311,6 +398,11 @@ pub(crate) enum Seen {
         width: f64,
         #[serde(default = "default_height")]
         height: f64,
+        /// Main-viewport wheel anchor `(x, y)` when scrolling inside a child
+        /// frame; when `None`, `wheel_plan` chooses the cursor-anchored
+        /// main-viewport position.
+        #[serde(skip)]
+        anchor: Option<(f64, f64)>,
     },
     /// A text action's target is ready and has the focus, its text
     /// selected for `fill`/`clear`.

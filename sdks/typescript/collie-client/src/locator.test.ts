@@ -1,8 +1,10 @@
 // Unit tests for locator constructors, combinators, `TextMatch`, and `all()` (ADR 0085).
 import { describe, expect, test } from "vitest";
+import { PatternUnsupportedError } from "./generated/errors.ts";
 import { idOfLocator, Page, Session } from "./generated/handles.ts";
 import type { CollieOperationTypes } from "./generated/operations.ts";
 import type { HandleHost, RunCopyConnection } from "./handle.ts";
+import { pauseUntilOnWire } from "./locator.ts";
 import type * as types from "./generated/types.ts";
 
 interface RecordedCall {
@@ -25,6 +27,7 @@ function fakeHost<Id>(
     [Name in keyof CollieOperationTypes]: CollieOperationTypes[Name]["result"];
   }> = {
     "locator.count": { count: countAnswer },
+    "page.pause": { resolvedBy: "condition", waited: 0 },
   };
   return {
     id,
@@ -195,6 +198,106 @@ describe("locator constructors and combinators", () => {
       { pageId: "page-1", selector: "li", steps: [{ kind: "nth", index: 0 }] },
       { pageId: "page-1", selector: "li", steps: [{ kind: "nth", index: 1 }] },
       { pageId: "page-1", selector: "li", steps: [{ kind: "nth", index: 2 }] },
+    ]);
+  });
+
+  test("pauseUntilOnWire and page.pause({ until }) translate every PauseUntilInput form", async () => {
+    const calls: RecordedCall[] = [];
+    const page = makePage(calls);
+    const plain = page.locator("#dashboard-ready");
+    const semantic = page.getByRole("button", { name: "Continue" }).first();
+
+    expect(pauseUntilOnWire(undefined)).toBeUndefined();
+    expect(pauseUntilOnWire(null)).toBeNull();
+    expect(pauseUntilOnWire("**/dashboard**")).toEqual({
+      kind: "url",
+      url: { kind: "glob", pattern: "**/dashboard**" },
+    });
+    expect(pauseUntilOnWire(/\/dashboard$/i)).toEqual({
+      kind: "url",
+      url: { kind: "regex", pattern: "(?i:/dashboard$)" },
+    });
+    expect(pauseUntilOnWire({ kind: "glob", pattern: "**/account" })).toEqual({
+      kind: "url",
+      url: { kind: "glob", pattern: "**/account" },
+    });
+    expect(pauseUntilOnWire({ kind: "regex", pattern: "/account$" })).toEqual({
+      kind: "url",
+      url: { kind: "regex", pattern: "/account$" },
+    });
+    expect(pauseUntilOnWire(plain)).toEqual({
+      kind: "visible",
+      locator: { selector: "#dashboard-ready" },
+    });
+    expect(pauseUntilOnWire(semantic)).toEqual({
+      kind: "visible",
+      locator: {
+        by: { kind: "role", role: "button", name: "Continue" },
+        steps: [{ kind: "first" }],
+      },
+    });
+    const wireVisible: types.PauseUntil = { kind: "visible", locator: { selector: ".done" } };
+    expect(pauseUntilOnWire(wireVisible)).toBe(wireVisible);
+    const wireUrl: types.PauseUntil = { kind: "url", url: { kind: "glob", pattern: "**/done" } };
+    expect(pauseUntilOnWire(wireUrl)).toBe(wireUrl);
+    expect(() => pauseUntilOnWire(/(?=lookahead)/)).toThrow(PatternUnsupportedError);
+
+    await page.pause({ until: "**/dashboard**" });
+    await page.pause({ until: /\/dashboard$/i });
+    await page.pause({ until: { kind: "regex", pattern: "/account$" } });
+    await page.pause({ until: semantic });
+    await page.pause({ until: wireVisible });
+    await page.pause({ until: null });
+
+    expect(calls).toEqual([
+      {
+        operation: "page.pause",
+        params: {
+          pageId: "page-1",
+          until: { kind: "url", url: { kind: "glob", pattern: "**/dashboard**" } },
+        },
+      },
+      {
+        operation: "page.pause",
+        params: {
+          pageId: "page-1",
+          until: { kind: "url", url: { kind: "regex", pattern: "(?i:/dashboard$)" } },
+        },
+      },
+      {
+        operation: "page.pause",
+        params: {
+          pageId: "page-1",
+          until: { kind: "url", url: { kind: "regex", pattern: "/account$" } },
+        },
+      },
+      {
+        operation: "page.pause",
+        params: {
+          pageId: "page-1",
+          until: {
+            kind: "visible",
+            locator: {
+              by: { kind: "role", role: "button", name: "Continue" },
+              steps: [{ kind: "first" }],
+            },
+          },
+        },
+      },
+      {
+        operation: "page.pause",
+        params: {
+          pageId: "page-1",
+          until: { kind: "visible", locator: { selector: ".done" } },
+        },
+      },
+      {
+        operation: "page.pause",
+        params: {
+          pageId: "page-1",
+          until: null,
+        },
+      },
     ]);
   });
 });

@@ -5,6 +5,7 @@
 //! constructor and combinator builds a lazy value without I/O; `all()` queries
 //! `count()` once without waiting and returns `nth(0..n-1)`.
 
+use goodfetch_protocol::page::pause::PauseUntil;
 use goodfetch_protocol::page::{
     AriaRole, Locator as WireLocator, LocatorBy, LocatorQuery, LocatorQueryParams, LocatorRegex,
     LocatorStep, LocatorText,
@@ -253,6 +254,25 @@ impl From<Locator> for LocatorQuery {
     }
 }
 
+impl From<&Locator> for PauseUntil {
+    /// Converts any [`Locator`] (plain CSS/XPath, semantic `get_by_*`, or
+    /// chained) into a [`PauseUntil::Visible`] condition (ADRs 0085, 0092,
+    /// and 0099).
+    fn from(locator: &Locator) -> Self {
+        Self::Visible {
+            locator: locator.id().query(),
+        }
+    }
+}
+
+impl From<Locator> for PauseUntil {
+    /// Converts any [`Locator`] into a [`PauseUntil::Visible`] condition
+    /// (ADRs 0085, 0092, and 0099).
+    fn from(locator: Locator) -> Self {
+        Self::from(&locator)
+    }
+}
+
 impl Page {
     fn by(&self, by: LocatorBy) -> Locator {
         Locator {
@@ -482,9 +502,42 @@ impl Locator {
 
 #[cfg(test)]
 mod tests {
-    use goodfetch_protocol::page::{AriaRole, LocatorBy, LocatorRegex, LocatorStep, LocatorText};
+    use goodfetch_protocol::page::pause::PauseUntil;
+    use goodfetch_protocol::page::{
+        AriaRole, Locator as WireLocator, LocatorBy, LocatorQuery, LocatorRegex, LocatorStep,
+        LocatorText, PageId,
+    };
 
     use super::{LocatorFilterOptions, RoleOptions, TextMatch, TextOptions};
+
+    #[test]
+    fn pause_until_accepts_plain_semantic_and_chained_locator_queries() {
+        let css = WireLocator::new(PageId("p-1".to_owned()), "#dashboard-ready");
+        assert_eq!(
+            PauseUntil::from(css.query()),
+            PauseUntil::Visible {
+                locator: LocatorQuery::new("#dashboard-ready"),
+            }
+        );
+
+        let semantic = WireLocator {
+            page_id: PageId("p-1".to_owned()),
+            selector: String::new(),
+            by: Some(
+                RoleOptions::default()
+                    .name("Continue")
+                    .into_by(AriaRole::Button),
+            ),
+            steps: vec![LocatorStep::First],
+            frames: Vec::new(),
+        };
+        assert_eq!(
+            PauseUntil::from(semantic.query()),
+            PauseUntil::Visible {
+                locator: semantic.query(),
+            }
+        );
+    }
 
     #[test]
     fn text_match_converts_strings_and_regexes() {

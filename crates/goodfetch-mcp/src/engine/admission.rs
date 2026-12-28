@@ -390,6 +390,11 @@ impl Admission {
         out.append(&mut state.inbox);
     }
 
+    /// Returns whether this admission gate has already been closed.
+    pub(super) fn is_closed(&self) -> bool {
+        self.state.lock_if_live().is_none_or(|state| state.closed)
+    }
+
     /// Marks the admission gate closed and returns any unconsumed submissions
     /// so the actor can fail them with `connection_lost`.
     pub(super) fn mark_closed_and_drain(&self) -> Vec<PendingCall> {

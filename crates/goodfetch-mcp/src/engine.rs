@@ -396,6 +396,12 @@ impl EngineLink {
             .filter(|&ms| ms >= 1)
     }
 
+    /// Returns whether this link has already been closed or disconnected.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.admission.is_closed()
+    }
+
     /// Marks this link as shared across independent callers so untargeted
     /// engine warnings are never broadcast across callers.
     pub fn mark_shared_across_callers(&self) {

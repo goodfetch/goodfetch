@@ -113,6 +113,7 @@ mod command_line;
 mod config;
 mod convert;
 mod daemon;
+pub(crate) use daemon::DaemonTarget;
 mod daemon_command;
 mod doctor;
 pub mod engine_choice;

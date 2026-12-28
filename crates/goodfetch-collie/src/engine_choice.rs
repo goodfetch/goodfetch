@@ -24,16 +24,19 @@ use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
 
-use goodfetch_collie_client::transport::{Endpoint, ExposedDaemon};
+use goodfetch_collie_client::transport::Endpoint;
 use goodfetch_collie_client::{Error, ErrorCode};
 use goodfetch_engine::Channel;
-use goodfetch_engine::daemon::files::DaemonFiles;
 use goodfetch_engine::home::Home;
-use goodfetch_engine::settings::deployment_variable;
 use goodfetch_protocol::catalog::{PROTOCOL_VERSION, Product, ProtocolVersion};
 use goodfetch_protocol::connection::{DaemonEndpoint, ProductVersion};
 use goodfetch_protocol::daemon::DaemonToken;
-use goodfetch_protocol::settings::{SettingInvalidDetails, TOKEN_VARIABLE, URL_VARIABLE};
+use goodfetch_protocol::settings::{TOKEN_VARIABLE, URL_VARIABLE};
+
+use crate::discovery::{
+    self, AutoStartPolicy, DiscoveredDaemon, DiscoveryPolicy, RemoteValidationError,
+    ValidatedRemote,
+};
 
 /// The engine a connection reaches, which
 /// [`ConnectOptions::engine`](crate::ConnectOptions::engine) sets.
@@ -171,13 +174,8 @@ enum Whose {
     /// The one running in the Goodfetch home, with its process ID and the
     /// endpoint its runtime file names.
     Home { pid: u32, endpoint: DaemonEndpoint },
-    /// A remote one, at `url`, which `source` named, `engine` or
-    /// `GOODFETCH_URL`: an Exposed Daemon at `exposed`.
-    Remote {
-        url: String,
-        source: &'static str,
-        exposed: ExposedDaemon,
-    },
+    /// A remote one, validated by [`crate::discovery::ValidatedRemote`].
+    Remote(ValidatedRemote),
 }
 
 impl DaemonReach {
@@ -186,7 +184,7 @@ impl DaemonReach {
     pub(crate) fn endpoint(&self) -> Endpoint {
         match &self.whose {
             Whose::Home { endpoint, .. } => Endpoint::Daemon(endpoint.clone()),
-            Whose::Remote { exposed, .. } => Endpoint::Exposed(exposed.clone()),
+            Whose::Remote(remote) => remote.endpoint(),
         }
     }
 
@@ -194,7 +192,7 @@ impl DaemonReach {
     pub(crate) fn kind(&self) -> EngineKind {
         match self.whose {
             Whose::Home { .. } => EngineKind::Daemon,
-            Whose::Remote { .. } => EngineKind::Remote,
+            Whose::Remote(_) => EngineKind::Remote,
         }
     }
 
@@ -203,7 +201,7 @@ impl DaemonReach {
     pub(crate) fn pid(&self) -> Option<u32> {
         match self.whose {
             Whose::Home { pid, .. } => Some(pid),
-            Whose::Remote { .. } => None,
+            Whose::Remote(_) => None,
         }
     }
 
@@ -212,7 +210,7 @@ impl DaemonReach {
     pub(crate) fn home(&self, home: Option<&Home>) -> Option<PathBuf> {
         match self.whose {
             Whose::Home { .. } => home.map(|home| home.root().to_owned()),
-            Whose::Remote { .. } => None,
+            Whose::Remote(_) => None,
         }
     }
 
@@ -220,16 +218,16 @@ impl DaemonReach {
     pub(crate) fn url(&self) -> String {
         match &self.whose {
             Whose::Home { endpoint, .. } => endpoint.to_string(),
-            Whose::Remote { url, .. } => url.clone(),
+            Whose::Remote(remote) => remote.url.clone(),
         }
     }
 
     /// The remote Daemon's source, `engine` or `GOODFETCH_URL`; `None` for
     /// the Daemon running in the home.
     fn remote_source(&self) -> Option<&'static str> {
-        match self.whose {
+        match &self.whose {
             Whose::Home { .. } => None,
-            Whose::Remote { source, .. } => Some(source),
+            Whose::Remote(remote) => Some(remote.source),
         }
     }
 
@@ -270,9 +268,10 @@ impl DaemonReach {
                     ),
                 },
             ),
-            (Whose::Remote { source, .. }, false) => (
+            (Whose::Remote(remote), false) => (
                 format!(
-                    "No Daemon at {url}, which {source} names, opened a WebSocket of subprotocol {}: nothing listens there, it refused the handshake, or it speaks another protocol major",
+                    "No Daemon at {url}, which {} names, opened a WebSocket of subprotocol {}: nothing listens there, it refused the handshake, or it speaks another protocol major",
+                    remote.source,
                     PROTOCOL_VERSION.websocket_subprotocol()
                 ),
                 format!(
@@ -312,7 +311,12 @@ pub(crate) fn reach(
     let ca_file = ca_file_of(environment);
     match choice {
         EngineChoice::Linked => Ok(Reach::Linked),
-        EngineChoice::Remote(remote) => remote_reach(remote, "engine", ca_file),
+        EngineChoice::Remote(remote) => {
+            let validated =
+                ValidatedRemote::from_explicit(remote.url, remote.token, "engine", ca_file)
+                    .map_err(RemoteValidationError::into_sdk_error)?;
+            Ok(Reach::Daemon(DaemonReach::from_remote(validated)))
+        }
         EngineChoice::Daemon => {
             let Some(home) = home else {
                 return Err(Error::daemon_unreachable(
@@ -321,108 +325,74 @@ pub(crate) fn reach(
                         .to_owned(),
                 ));
             };
-            running(home, version)?
-                .map(Reach::Daemon)
-                .ok_or_else(|| none_running(home, product, version))
+            let found = discovery::discover_with_policy(
+                DiscoveryPolicy {
+                    auto_start: AutoStartPolicy::Forbidden,
+                    check_remote_env: false,
+                },
+                environment,
+                RemoteValidationError::into_sdk_error,
+                || running(home, version),
+                || unreachable!("invariant: linked SDK never auto-starts a Daemon"),
+            )?;
+            match found {
+                Some(DiscoveredDaemon::Local(daemon)) => Ok(Reach::Daemon(daemon)),
+                Some(DiscoveredDaemon::Remote(remote)) => {
+                    Ok(Reach::Daemon(DaemonReach::from_remote(remote)))
+                }
+                None => Err(none_running(home, product, version)),
+            }
         }
         EngineChoice::Auto => {
-            if let Some(remote) = remote_of_environment(environment)? {
-                return remote_reach(remote, URL_VARIABLE, ca_file);
-            }
-            match home {
-                Some(home) => Ok(running(home, version)?.map_or(Reach::Linked, Reach::Daemon)),
-                None => Ok(Reach::Linked),
-            }
+            let found = discovery::discover_with_policy(
+                DiscoveryPolicy {
+                    auto_start: AutoStartPolicy::Forbidden,
+                    check_remote_env: true,
+                },
+                environment,
+                RemoteValidationError::into_sdk_error,
+                || match home {
+                    Some(home) => running(home, version),
+                    None => Ok(None),
+                },
+                || unreachable!("invariant: linked SDK never auto-starts a Daemon"),
+            )?;
+            Ok(match found {
+                Some(DiscoveredDaemon::Remote(remote)) => {
+                    Reach::Daemon(DaemonReach::from_remote(remote))
+                }
+                Some(DiscoveredDaemon::Local(daemon)) => Reach::Daemon(daemon),
+                None => Reach::Linked,
+            })
+        }
+    }
+}
+
+impl DaemonReach {
+    fn from_remote(remote: ValidatedRemote) -> Self {
+        Self {
+            token: remote.token.clone(),
+            whose: Whose::Remote(remote),
+        }
+    }
+
+    pub(crate) fn from_runtime_file(found: goodfetch_protocol::daemon::DaemonRuntimeFile) -> Self {
+        Self {
+            token: found.token,
+            whose: Whose::Home {
+                pid: found.pid,
+                endpoint: found.endpoint,
+            },
         }
     }
 }
 
 /// Extra PEM CA bundle named by `SSL_CERT_FILE` in `environment`, if set.
-pub(crate) fn ca_file_of(environment: &BTreeMap<OsString, OsString>) -> Option<PathBuf> {
-    deployment_variable(environment, "SSL_CERT_FILE").map(PathBuf::from)
-}
+#[cfg(feature = "executable")]
+pub(crate) use crate::discovery::ca_file_of;
 
-/// The remote Daemon `GOODFETCH_URL` names with `GOODFETCH_TOKEN`'s token;
-/// `None` when it is unset or empty. Its URL is judged first, as the CLI
-/// judges it.
-fn remote_of_environment(
-    environment: &BTreeMap<OsString, OsString>,
-) -> Result<Option<RemoteDaemon>, Error> {
-    let Some(url) = deployment_variable(environment, URL_VARIABLE) else {
-        return Ok(None);
-    };
-    let url = url.to_string_lossy().into_owned();
-    remote_address(&url, URL_VARIABLE, None)?;
-    let Some(token) = deployment_variable(environment, TOKEN_VARIABLE) else {
-        return Err(Error::setting_invalid(
-            format!("{URL_VARIABLE} names a Daemon, and {TOKEN_VARIABLE} holds no token for it"),
-            &SettingInvalidDetails {
-                key: TOKEN_VARIABLE.to_owned(),
-                layer: None,
-                reason: format!("{URL_VARIABLE} names a Daemon, and it holds no token"),
-                limit: None,
-                fix: Some(format!(
-                    "Set {TOKEN_VARIABLE} to the token the Daemon {URL_VARIABLE} names takes, or unset {URL_VARIABLE} to use this machine's engine."
-                )),
-            },
-        ));
-    };
-    Ok(Some(RemoteDaemon::new(url, token.to_string_lossy())))
-}
-
-/// The remote Daemon `remote`, which `source` named, once its URL is
-/// checked.
-fn remote_reach(
-    remote: RemoteDaemon,
-    source: &'static str,
-    ca_file: Option<PathBuf>,
-) -> Result<Reach, Error> {
-    let exposed = remote_address(&remote.url, source, ca_file)?;
-    Ok(Reach::Daemon(DaemonReach {
-        token: remote.token,
-        whose: Whose::Remote {
-            url: remote.url,
-            source,
-            exposed,
-        },
-    }))
-}
-
-/// The Exposed Daemon a remote Daemon's URL, which `source` gave, names:
-/// `wss://<host>[:<port>]` (default port 443) or `ws://` with a loopback IP
-/// address or `localhost` and a port, and nothing else, so no credential in
-/// it reaches a log, an error or [`EngineInfo`].
-///
-/// # Errors
-///
-/// `setting_invalid` naming `source` otherwise, without the URL when it is
-/// no URL or holds more than a scheme and an address: a user, a password,
-/// a path, a query or a fragment, which may be a secret.
-fn remote_address(
-    url: &str,
-    source: &str,
-    ca_file: Option<PathBuf>,
-) -> Result<ExposedDaemon, Error> {
-    ExposedDaemon::parse_remote_url(url, ca_file).map_err(|error| {
-        let what = if error.shown {
-            format!("{url} {}", error.why)
-        } else {
-            error.why.to_owned()
-        };
-        Error::setting_invalid(
-            format!("{source} {what}"),
-            &SettingInvalidDetails {
-                key: source.to_owned(),
-                layer: None,
-                reason: what,
-                limit: None,
-                fix: Some(format!(
-                    "Give {source} a TLS Daemon's address, wss://<host>[:<port>], or a loopback Daemon's address, ws://<address>:<port> (such as ws://127.0.0.1:7878)."
-                )),
-            },
-        )
-    })
-}
+#[cfg(not(feature = "executable"))]
+use crate::discovery::ca_file_of;
 
 /// The Daemon of `version`'s major running in `home`, whose runtime file
 /// names it and which holds its serving lock; `None` when none runs.
@@ -431,29 +401,9 @@ fn remote_address(
 ///
 /// `daemon_unreachable` when its files cannot be read.
 pub(crate) fn running(home: &Home, version: &ProductVersion) -> Result<Option<DaemonReach>, Error> {
-    let files = DaemonFiles::of(home, version);
-    match files.running() {
-        Ok(found) => Ok(found.map(|found| DaemonReach {
-            token: found.token,
-            whose: Whose::Home {
-                pid: found.pid,
-                endpoint: found.endpoint,
-            },
-        })),
-        Err(error) => {
-            let file = files.runtime_file();
-            Err(Error::daemon_unreachable(
-                format!(
-                    "The Daemon's runtime file {} cannot be read: {error}",
-                    file.display()
-                ),
-                format!(
-                    "Stop the Daemon with `daemon stop`, or remove {} when none runs, then connect again.",
-                    file.display()
-                ),
-            ))
-        }
-    }
+    discovery::running_local_daemon(home, version)
+        .map(|found| found.map(DaemonReach::from_runtime_file))
+        .map_err(|error| discovery::unreadable_runtime_file_error(home, version, &error))
 }
 
 /// `daemon_unreachable` for `Daemon` when none of `version`'s major runs in

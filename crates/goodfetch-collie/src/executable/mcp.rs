@@ -10,8 +10,6 @@
 mod connector;
 mod docs;
 
-use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
@@ -20,9 +18,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use connector::{
-    DaemonConnector, InMemoryConnector, daemon_link_config, in_memory_link_config,
+    DaemonConnector, DiscoveredMcpDaemon, InMemoryConnector, McpDaemonContext,
+    handle_mcp_daemon_open_error, in_memory_link_config, open_verified_daemon_link,
     resolve_connect_timeout,
 };
+use goodfetch_collie_client::ConnectTimeout;
 use goodfetch_engine::audit::{AuditLog, Origin};
 use goodfetch_engine::daemon::{DaemonOptions, Drain, Holds, NoHandover};
 use goodfetch_engine::endpoint::{Refusals, Termination};
@@ -33,7 +33,7 @@ use goodfetch_engine::tls::ServingCertificate;
 use goodfetch_engine::transport::{self, Network};
 use goodfetch_engine::{Dependencies, Engine};
 use goodfetch_mcp::continuation::{ContinuationClock, ContinuationConfig, ContinuationLimits};
-use goodfetch_mcp::engine::{EngineConnector, SharedEngineConnector};
+use goodfetch_mcp::engine::{EngineConnector, EngineLink, SharedEngineConnector};
 use goodfetch_mcp::oauth::{
     EpochSecondsClock, OAuthConfig, OAuthResourceServer, SharedOAuthMetadataFetcher,
 };
@@ -47,7 +47,7 @@ use goodfetch_mcp::transports::{
 use goodfetch_protocol::audit::{Actor, Listener, RefusalReason, TLS_TERMINATED_UPSTREAM};
 use goodfetch_protocol::catalog::{Product, Setting};
 use goodfetch_protocol::connection::ProductVersion;
-use goodfetch_protocol::daemon::{DaemonToken, TLS_CERT_FILE, TLS_KEY_FILE, TLS_UPSTREAM};
+use goodfetch_protocol::daemon::{TLS_CERT_FILE, TLS_KEY_FILE, TLS_UPSTREAM};
 use goodfetch_protocol::mcp::{
     CONTINUATION_ENABLED, CONTINUATION_MAX_CONCURRENT_CALLS, CONTINUATION_MAX_READ_BYTES,
     CONTINUATION_MAX_RETAINED_BYTES, CONTINUATION_MAX_WAIT_MS, CONTINUATION_RETENTION_MS,
@@ -56,9 +56,10 @@ use goodfetch_protocol::mcp::{
 use goodfetch_protocol::settings::SettingsLayer;
 use secrecy::SecretString;
 use serde::Serialize;
+use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 
-use super::daemon::{Machine, tls as daemon_tls};
+use super::daemon::{Failure, Machine, tls as daemon_tls};
 use super::engine_choice::{Choice, EngineFlags};
 use super::output;
 use super::skills::Skills;
@@ -388,21 +389,26 @@ pub(super) fn run(
             }
         };
 
+    let connect_timeout = match resolve_connect_timeout(settings, std::env::current_dir()) {
+        Ok(timeout) => timeout,
+        Err(error) => return Failure::of(error.to_error_object()).report(),
+    };
+
     let daemon = match choice {
         Choice::Attached => None,
         Choice::Daemon => match machine.daemon_for_mcp(true) {
-            Ok(Some(found)) => Some(found),
+            Ok(Some(found)) => Some(DiscoveredMcpDaemon::from(found)),
             Ok(None) => {
                 tracing::error!("no Daemon could be started or reached");
                 return ExitCode::FAILURE;
             }
             Err(failure) => return failure.report(),
         },
-        Choice::Auto => machine.daemon_for_mcp(false).ok().flatten(),
+        Choice::Auto => match machine.daemon_for_mcp(false) {
+            Ok(found) => found.map(DiscoveredMcpDaemon::from),
+            Err(failure) => return failure.report(),
+        },
     };
-
-    let cwd = std::env::current_dir().ok();
-    let connect_timeout = resolve_connect_timeout(settings, cwd.as_deref());
 
     if let Some(raw_bind) = arguments.http.as_deref() {
         return run_http(
@@ -426,11 +432,17 @@ pub(super) fn run(
         engine,
         dependencies,
         settings,
-        machine.environment,
+        machine,
         product,
         product_version,
         connect_timeout,
     )
+}
+
+enum McpServeOutcome {
+    Ok,
+    Failure(Failure),
+    Error(String),
 }
 
 #[expect(
@@ -439,44 +451,33 @@ pub(super) fn run(
 )]
 fn run_stdio(
     choice: Choice,
-    daemon: Option<(super::daemon::DaemonTarget, DaemonToken)>,
+    daemon: Option<DiscoveredMcpDaemon>,
     server_options: ServerOptions,
     engine: &Engine,
     dependencies: Dependencies,
     settings: Option<&goodfetch_engine::settings::Resolved>,
-    environment: &BTreeMap<OsString, OsString>,
+    machine: &Machine<'_>,
     product: Product,
     product_version: ProductVersion,
-    connect_timeout: Duration,
+    connect_timeout: ConnectTimeout,
 ) -> ExitCode {
+    let daemon_context = McpDaemonContext::from_machine(machine, connect_timeout);
     let rt = runtime::multi_thread(Threads::of(settings));
 
     let served = rt.block_on(async {
-        if let Some((target, token)) = daemon {
-            let config = daemon_link_config(
-                product,
-                product_version.clone(),
-                &token,
-                &target,
-                environment,
-                connect_timeout,
-            );
-            let connector = DaemonConnector {
-                target: target.clone(),
-                config,
-            };
-            match connector.connect().await {
-                Ok(link) => {
+        if let Some(discovered) = daemon {
+            match open_verified_daemon_link(discovered, &daemon_context, &Handle::current()).await {
+                Ok((link, _resolved)) => {
                     let server = McpServer::new(server_options, link);
-                    return transports::serve_stdio(server)
-                        .await
-                        .map_err(|err| err.to_string());
-                }
-                Err(error) if choice == Choice::Daemon => {
-                    return Err(error.to_string());
+                    return match transports::serve_stdio(server).await {
+                        Ok(()) => McpServeOutcome::Ok,
+                        Err(err) => McpServeOutcome::Error(err.to_string()),
+                    };
                 }
                 Err(error) => {
-                    tracing::warn!(%error, %target, "Daemon connection failed; running engine in-process");
+                    if let Err(failure) = handle_mcp_daemon_open_error(choice, error) {
+                        return McpServeOutcome::Failure(failure);
+                    }
                 }
             }
         }
@@ -500,14 +501,18 @@ fn run_stdio(
         if let Err(error) = engine_res {
             tracing::debug!(%error, "in-process engine stopped");
         }
-        mcp_res
+        match mcp_res {
+            Ok(()) => McpServeOutcome::Ok,
+            Err(err) => McpServeOutcome::Error(err),
+        }
     });
 
     // Tokio's stdin reads on a blocking thread that only new input wakes.
     rt.shutdown_background();
     match served {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
+        McpServeOutcome::Ok => ExitCode::SUCCESS,
+        McpServeOutcome::Failure(failure) => failure.report(),
+        McpServeOutcome::Error(error) => {
             tracing::error!(%error, "the MCP server failed");
             ExitCode::FAILURE
         }
@@ -586,21 +591,18 @@ async fn activate_http_tls(
 
 async fn probe_daemon_for_http(
     choice: Choice,
-    daemon: Option<(super::daemon::DaemonTarget, DaemonToken)>,
-) -> Option<(super::daemon::DaemonTarget, DaemonToken)> {
-    match daemon {
-        Some((target, token)) if choice == Choice::Daemon => Some((target, token)),
-        Some((target, token)) => match super::daemon::connect_target(&target).await {
-            Ok(connection) => {
-                drop(connection);
-                Some((target, token))
-            }
-            Err(error) => {
-                tracing::warn!(%error, %target, "Daemon unreachable; running engine in-process");
-                None
-            }
-        },
-        None => None,
+    daemon: Option<DiscoveredMcpDaemon>,
+    context: &McpDaemonContext,
+) -> Result<Option<(EngineLink, DiscoveredMcpDaemon)>, Failure> {
+    let Some(discovered) = daemon else {
+        return Ok(None);
+    };
+    match open_verified_daemon_link(discovered, context, &Handle::current()).await {
+        Ok((link, resolved)) => Ok(Some((link, resolved))),
+        Err(error) => {
+            handle_mcp_daemon_open_error(choice, error)?;
+            Ok(None)
+        }
     }
 }
 
@@ -611,14 +613,14 @@ async fn probe_daemon_for_http(
 fn run_http(
     raw_bind: &str,
     choice: Choice,
-    daemon: Option<(super::daemon::DaemonTarget, DaemonToken)>,
+    daemon: Option<DiscoveredMcpDaemon>,
     server_options: ServerOptions,
     engine: &Engine,
     dependencies: Dependencies,
     machine: &Machine<'_>,
     product: Product,
     product_version: ProductVersion,
-    connect_timeout: Duration,
+    connect_timeout: ConnectTimeout,
 ) -> ExitCode {
     let bind = match parse_http_bind(raw_bind) {
         Ok(addr) => addr,
@@ -646,6 +648,7 @@ fn run_http(
         }
     };
 
+    let daemon_context = McpDaemonContext::from_machine(machine, connect_timeout);
     let rt = runtime::multi_thread(Threads::of(Some(settings)));
     let served = rt.block_on(async {
         let audit_owner = TaskOwner::root(dependencies.blocking);
@@ -671,27 +674,26 @@ fn run_http(
             signal_ct.cancel();
         });
 
-        let use_daemon = probe_daemon_for_http(choice, daemon).await;
-
-        let result = if let Some((endpoint, token)) = use_daemon {
-            serve_http_on_daemon(
+        let result = match probe_daemon_for_http(choice, daemon, &daemon_context).await {
+            Err(failure) => McpServeOutcome::Failure(failure),
+            Ok(Some((verified_link, resolved_daemon))) => match serve_http_on_daemon(
                 bind,
                 auth,
                 tls,
                 startup_token,
-                endpoint,
-                token,
-                machine.environment,
-                connect_timeout,
+                verified_link,
+                resolved_daemon,
+                daemon_context,
                 server_options,
-                product,
-                product_version,
                 refusal_recorder,
                 shutdown.clone(),
             )
             .await
-        } else {
-            Box::pin(serve_http_in_process(
+            {
+                Ok(()) => McpServeOutcome::Ok,
+                Err(err) => McpServeOutcome::Error(err),
+            },
+            Ok(None) => match Box::pin(serve_http_in_process(
                 bind,
                 auth,
                 tls,
@@ -705,6 +707,10 @@ fn run_http(
                 shutdown.clone(),
             ))
             .await
+            {
+                Ok(()) => McpServeOutcome::Ok,
+                Err(err) => McpServeOutcome::Error(err),
+            },
         };
 
         shutdown.cancel();
@@ -714,8 +720,9 @@ fn run_http(
 
     rt.shutdown_background();
     match served {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
+        McpServeOutcome::Ok => ExitCode::SUCCESS,
+        McpServeOutcome::Failure(failure) => failure.report(),
+        McpServeOutcome::Error(error) => {
             tracing::error!(%error, "the MCP HTTP server failed");
             ExitCode::FAILURE
         }
@@ -724,32 +731,27 @@ fn run_http(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "binds and serves the Streamable HTTP MCP server backed by an existing Daemon"
+    reason = "binds and serves the Streamable HTTP MCP server backed by a hello-verified Daemon"
 )]
 async fn serve_http_on_daemon(
     bind: SocketAddr,
     auth: HttpAuth,
     tls: HttpTls,
     startup_token: Option<String>,
-    target: super::daemon::DaemonTarget,
-    daemon_token: DaemonToken,
-    environment: &BTreeMap<OsString, OsString>,
-    connect_timeout: Duration,
+    verified_link: EngineLink,
+    resolved_daemon: DiscoveredMcpDaemon,
+    daemon_context: McpDaemonContext,
     server_options: ServerOptions,
-    product: Product,
-    product_version: ProductVersion,
     refusal_recorder: SharedRefusalRecorder,
     shutdown: CancellationToken,
 ) -> Result<(), String> {
-    let config = daemon_link_config(
-        product,
-        product_version,
-        &daemon_token,
-        &target,
-        environment,
-        connect_timeout,
+    let (daemon_connector, initial_link) = DaemonConnector::new(
+        resolved_daemon,
+        daemon_context,
+        Handle::current(),
+        Some(verified_link),
     );
-    let connector = SharedEngineConnector::new(DaemonConnector { target, config });
+    let connector = SharedEngineConnector::new(daemon_connector);
     let bound = BoundHttpServer::bind(
         HttpServerConfig {
             bind,
@@ -767,7 +769,11 @@ async fn serve_http_on_daemon(
         address: bound.url().to_owned(),
         token: startup_token,
     });
-    bound.serve().await.map_err(|err| err.to_string())
+    let result = bound.serve().await.map_err(|err| err.to_string());
+    if let Some(unused) = initial_link.lock().await.take() {
+        unused.close().await;
+    }
+    result
 }
 
 #[expect(

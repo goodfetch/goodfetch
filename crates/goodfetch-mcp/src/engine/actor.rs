@@ -130,7 +130,7 @@ impl Actor {
         mut write_half: W,
         writes: WriteQueue,
         writer_rx: QueuedLines,
-        hello_tx: oneshot::Sender<HelloOutcome>,
+        mut hello_tx: oneshot::Sender<HelloOutcome>,
     ) where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
@@ -140,14 +140,28 @@ impl Actor {
         let hello_params = build_hello_params(&self.config);
         let hello_value =
             serde_json::to_value(&hello_params).expect("invariant: HelloParams serializes");
-        if let Err(err) = write_request_direct(&mut write_half, HELLO_ID, HELLO, &hello_value).await
-        {
+        let wrote = tokio::select! {
+            result = write_request_direct(&mut write_half, HELLO_ID, HELLO, &hello_value) => result,
+            () = hello_tx.closed() => {
+                let _ = self.admission.mark_closed_and_drain();
+                let _ = write_half.shutdown().await;
+                return;
+            }
+        };
+        if let Err(err) = wrote {
             let _ = self.admission.mark_closed_and_drain();
             let _ = hello_tx.send(Err(EngineLinkError::Transport(err)));
             return;
         }
 
-        let hello_outcome = await_hello(&mut lines, HELLO_ID).await;
+        let hello_outcome = tokio::select! {
+            outcome = await_hello(&mut lines, HELLO_ID) => outcome,
+            () = hello_tx.closed() => {
+                let _ = self.admission.mark_closed_and_drain();
+                let _ = write_half.shutdown().await;
+                return;
+            }
+        };
         let hello = match hello_outcome {
             Ok(result) => result,
             Err(err) => {

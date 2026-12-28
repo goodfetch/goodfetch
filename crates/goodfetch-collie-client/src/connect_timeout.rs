@@ -252,6 +252,16 @@ impl ConnectTimeout {
         })
     }
 
+    /// How long the current opening step may still wait; `None` for
+    /// [`ConnectTimeout::off`].
+    #[must_use]
+    pub const fn remaining(self) -> Option<Duration> {
+        match self.0 {
+            State::Off => None,
+            State::Bounded { remaining, .. } => Some(remaining),
+        }
+    }
+
     /// The deadline of `hello`'s answer, its configured total duration, and
     /// the setting that set it; none for [`ConnectTimeout::off`].
     pub(crate) fn deadline(self) -> Option<ConnectDeadline> {

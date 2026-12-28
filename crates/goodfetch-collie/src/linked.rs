@@ -304,9 +304,8 @@ impl ConnectOptions {
         };
         check_environment(&environment).map_err(environment_refused)?;
         let project = self.project.read()?;
-        let timeout = self
-            .timeout
-            .with_project(project.as_ref().and_then(Project::connect_timeout))?;
+        let timeout =
+            crate::discovery::resolve_connect_timeout_with_project(self.timeout, project.as_ref())?;
         Ok(Parts {
             environment,
             environment_source,
@@ -637,9 +636,7 @@ impl ProductConnection {
                     }
                     let product = engine.product;
                     let given = refused.fix().unwrap_or_default();
-                    let fix = format!("{given} {}", refusable::linked_fix(product))
-                        .trim()
-                        .to_owned();
+                    let fix = refusable::linked_fix(given, product);
                     let Some(environment) = auto else {
                         return Err(refused.with_fix(fix));
                     };

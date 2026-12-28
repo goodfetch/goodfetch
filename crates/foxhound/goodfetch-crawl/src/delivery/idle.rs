@@ -1,135 +1,33 @@
 //! Idle, keep-alive, wait, and drain lifecycle handling when a crawl's
-//! delivery loop has no attempts in flight (RT-12, ADRs 0102, 0139 and 0142).
+//! delivery driver has no attempts in flight (RT-12, ADRs 0102, 0139 and 0142).
 
 use std::time::Duration;
 
 use goodfetch_engine::runs::Ending;
-use goodfetch_engine::settings::Resolved;
 use goodfetch_protocol::foxhound::continuous::CRAWL_CONTINUOUS;
 use goodfetch_protocol::foxhound::crawl::CRAWL_KEEP_ALIVE;
 use goodfetch_protocol::run::StopReason;
 use tokio::time::Instant;
 
-use super::continuous::{due_instant, handle_websub_event, next_websub_event, wake_with_websub};
+use super::continuous::next_websub_event;
 use super::failure::AttemptFailure;
-use super::partition::answered;
-use super::websub;
 use super::{
-    ContinuousHandles, DeliveryState, Halt, PressureWatch, Serving, apply_memory_pressure, end,
-    failed, is_memory_pressure, release, show_counted, sleep_until, wall_ms,
+    Driver, Halt, Serving, effective_resolved, failed, is_memory_pressure, sleep_until, wall_ms,
 };
-use crate::crawl_run::CrawlRun;
 use crate::policy::CrawlPolicy;
-use crate::progress::{self, Room, SharedInFlight};
-use crate::run_state::{RunState, StateError, Unkeyed};
-use crate::serving::Opened;
+use crate::progress::{self, Room};
+use crate::run_state::{StateError, Unkeyed};
 use crate::work_items::Failure;
 
-/// What the delivery's loop does once no page is open and no settlement
+/// What the delivery driver does once no page is open and no settlement
 /// is being written.
 pub(super) enum Idled {
     /// The Run ended: the loop returns.
     Ended,
-    /// The loop looks for work again, stopping for the reason it holds.
-    Again(Option<Halt>),
+    /// The loop looks for work again.
+    Again,
     /// The loop waits for its next event.
     Waits,
-}
-
-pub(super) struct IdledArgs<'a> {
-    pub(super) run: &'a CrawlRun,
-    pub(super) resolved: &'a Resolved,
-    pub(super) delivery: DeliveryState<'a>,
-    pub(super) servers: &'a mut Vec<Serving>,
-    pub(super) arrivals: &'a mut Opened,
-    pub(super) in_flight: &'a SharedInFlight,
-    pub(super) continuous: ContinuousHandles<'a>,
-    pub(super) halt: Option<Halt>,
-    pub(super) starved: bool,
-}
-
-/// Run, waits for a Connection while none serves, and otherwise asks the
-/// work items whether to admit more, wait, or drain the Run.
-pub(super) async fn idled(args: IdledArgs<'_>) -> Idled {
-    let IdledArgs {
-        run,
-        resolved,
-        delivery: DeliveryState { state, handoffs },
-        servers,
-        arrivals,
-        in_flight,
-        continuous:
-            ContinuousHandles {
-                maintenance,
-                mut websub,
-                pressure,
-            },
-        halt,
-        starved,
-    } = args;
-    handoffs.resolve_ready_drains(run, state, in_flight).await;
-    match halt {
-        Some(Halt::Stop(reason)) => {
-            end(run, state, Ending::Stopped(reason)).await;
-            return Idled::Ended;
-        }
-        Some(Halt::SinkFailed(reason)) => {
-            end(run, state, failed(run.identity(), &reason)).await;
-            return Idled::Ended;
-        }
-        None => {}
-    }
-    let again = |waited| match waited {
-        Waited::Ended => Idled::Ended,
-        Waited::Stop(reason) => Idled::Again(Some(Halt::Stop(reason))),
-        Waited::SinkFailed(reason) => Idled::Again(Some(Halt::SinkFailed(reason))),
-        Waited::Again => Idled::Again(None),
-    };
-    if !servers.iter_mut().any(Serving::serves) {
-        return again(
-            waited(WaitedArgs {
-                run,
-                delivery: DeliveryState { state, handoffs },
-                servers,
-                arrivals,
-                in_flight,
-                websub: websub.as_deref_mut(),
-                pressure,
-                until_finish: false,
-                wake_at: None,
-            })
-            .await,
-        );
-    }
-    if handoffs.is_busy() {
-        return Idled::Waits;
-    }
-    let continuous: bool = resolved.get(&CRAWL_CONTINUOUS);
-    match when_idle(run, state, continuous).await {
-        Ok(Idle::Admit) if !starved => Idled::Again(None),
-        Ok(Idle::Admit | Idle::Wait) => Idled::Waits,
-        Ok(Idle::Done) => again(
-            drained(DrainedArgs {
-                run,
-                resolved,
-                delivery: DeliveryState { state, handoffs },
-                servers,
-                arrivals,
-                in_flight,
-                continuous: ContinuousHandles {
-                    maintenance,
-                    websub,
-                    pressure,
-                },
-            })
-            .await,
-        ),
-        Err(error) => {
-            tracing::error!(%error, run_id = %run.identity().id(), "the crawl's work items could not be read");
-            end(run, state, failed(run.identity(), &error)).await;
-            Idled::Ended
-        }
-    }
 }
 
 /// What a crawl with nothing to deliver now does next.
@@ -145,219 +43,6 @@ enum Waited {
     Again,
 }
 
-struct DrainedArgs<'a> {
-    run: &'a CrawlRun,
-    resolved: &'a Resolved,
-    delivery: DeliveryState<'a>,
-    servers: &'a mut Vec<Serving>,
-    arrivals: &'a mut Opened,
-    in_flight: &'a SharedInFlight,
-    continuous: ContinuousHandles<'a>,
-}
-
-/// Finishes a crawl with no work item left, with what its bounds and caps
-/// cut as its Completeness reasons, unless `crawl.keep_alive`, one of the
-/// settings the Run resolved as it opened, holds it until `run.finish` lets
-/// it finish: until then it waits for new work, as the Run's own timeout
-/// and a stop still end it (RT-12). Before it finishes, it closes its
-/// intake in a job of the Run state's writer that looks once more for a
-/// pending work item: a re-admission or a seed added since its last look is
-/// delivered, and one coming later is refused (#914, #1005). That job first
-/// gives back each work item still leased, whose attempt ended with its
-/// outcome unwritten: retried, it is delivered, and the crawl does not
-/// finish over it. That job, or a batch of its own while the crawl is kept
-/// alive, also writes the tier choices' counts `state` holds that the run
-/// file has not heard of: no lease follows the last draws to carry them
-/// (ADR 0142). A crawl kept alive seals the open batch before it waits, so
-/// what it did is in the file while it waits (ADR 0142). What that job
-/// changed of the crawl's requests by state is counted and shown with the
-/// requests `in_flight`.
-async fn drained(args: DrainedArgs<'_>) -> Waited {
-    let continuous: bool = args.resolved.get(&CRAWL_CONTINUOUS);
-    let keeps_alive = args.resolved.get::<bool>(&CRAWL_KEEP_ALIVE) || continuous;
-    if keeps_alive && !args.run.is_let_finish() {
-        return wait_kept_alive(args, continuous).await;
-    }
-    let counted = args.delivery.state.counted();
-    let lost = AttemptFailure::outcome_not_written("its attempt ended and left it leased");
-    let unwritten = Failure {
-        code: lost.code,
-        message: lost.message,
-        details: lost.details,
-    };
-    let retry_max = CrawlPolicy::of(args.resolved).retry_max;
-    let ended_at = args.run.identity().point_in_time();
-    // Its answer promises nothing outside (#2117): the Run's end, which
-    // follows it, syncs, and so does a later call's refusal, as its own
-    // write commits after the close.
-    let closed = args
-        .delivery
-        .state
-        .close_if_drained(counted, (unwritten, retry_max), ended_at)
-        .await;
-    let ending = match closed {
-        Ok((short, changed)) => {
-            args.delivery.state.changed(changed);
-            show_counted(args.run, args.delivery.state, args.in_flight, []).await;
-            match short {
-                Some(reasons) => Ending::Finished(reasons),
-                // A work item it gave back is pending in a batch the
-                // next reads must see (ADR 0142), and memory missed it.
-                None => match args.delivery.state.spill().seal().await {
-                    Ok(()) => return Waited::Again,
-                    Err(error) => failed(args.run.identity(), &error),
-                },
-            }
-        }
-        Err(error) => {
-            tracing::error!(%error, run_id = %args.run.identity().id(), "the crawl's work items could not be read");
-            failed(args.run.identity(), &error)
-        }
-    };
-    end(args.run, args.delivery.state, ending).await;
-    Waited::Ended
-}
-
-async fn wait_kept_alive(args: DrainedArgs<'_>, continuous: bool) -> Waited {
-    let counted = args.delivery.state.counted();
-    if !counted.is_empty()
-        && let Err(error) = args.delivery.state.flush_counted(counted).await
-    {
-        tracing::warn!(%error, run_id = %args.run.identity().id(), "the tier choices' counts were not written");
-    }
-    // It waits for new work, for as long as none comes: what it did is
-    // sealed into the file first, so a reader sees it now rather than
-    // once the open batch's interval passed (ADR 0142).
-    if let Err(error) = args.delivery.state.seal().await {
-        tracing::warn!(%error, run_id = %args.run.identity().id(), "the open batch was not sealed");
-    }
-    let next_due = if continuous && let Some(due_ms) = args.delivery.state.next_revisit_due_at() {
-        if due_ms <= wall_ms(args.run.identity()) {
-            return Waited::Again;
-        }
-        let wall = std::time::UNIX_EPOCH + Duration::from_millis(due_ms);
-        let instant = due_instant(args.run, args.run.identity().clock().now(), due_ms);
-        Some((wall, instant))
-    } else {
-        None
-    };
-    let mut wake_at = wake_with_websub(
-        args.run,
-        next_due.map(|(_, instant)| instant),
-        args.continuous.websub.as_deref(),
-    );
-    if let Some(maint) = args.continuous.maintenance {
-        let sweep_wake = due_instant(
-            args.run,
-            args.run.identity().clock().now(),
-            maint.next_idle_sweep_at_ms(),
-        );
-        wake_at = Some(wake_at.map_or(sweep_wake, |w| w.min(sweep_wake)));
-    }
-    progress::show_waits(
-        args.run,
-        &[],
-        args.resolved,
-        args.run.identity().clock().now(),
-        Room::None,
-        &[],
-        args.in_flight,
-    )
-    .await;
-    progress::show_idle(args.run, true, next_due.map(|(wall, _)| wall));
-    waited(WaitedArgs {
-        run: args.run,
-        delivery: args.delivery,
-        servers: args.servers,
-        arrivals: args.arrivals,
-        in_flight: args.in_flight,
-        websub: args.continuous.websub,
-        pressure: args.continuous.pressure,
-        until_finish: true,
-        wake_at,
-    })
-    .await
-}
-
-struct WaitedArgs<'a> {
-    run: &'a CrawlRun,
-    delivery: DeliveryState<'a>,
-    servers: &'a mut Vec<Serving>,
-    arrivals: &'a mut Opened,
-    in_flight: &'a SharedInFlight,
-    websub: Option<&'a mut websub::WebSubManager>,
-    pressure: &'a mut PressureWatch,
-    until_finish: bool,
-    wake_at: Option<Instant>,
-}
-
-/// Waits, with nothing to deliver now, until the Run stops at once, is
-/// asked to stop at its next safe point, a Connection joins to serve it, a
-/// seed is added or failures are re-admitted, a Continuous crawl's next
-/// revisit becomes due (`wake_at`), or, `until_finish`,
-/// `run.finish` lets it finish; meanwhile it answers what other tasks ask
-/// of the crawl's Run state, `state`, serves what they send its
-/// admission's Politeness, and shows what a write it waited
-/// for changed of the crawl's requests by state, with the requests
-/// `in_flight`.
-async fn waited(args: WaitedArgs<'_>) -> Waited {
-    let WaitedArgs {
-        run,
-        delivery: DeliveryState { state, handoffs },
-        servers,
-        arrivals,
-        in_flight,
-        mut websub,
-        pressure,
-        until_finish,
-        wake_at,
-    } = args;
-    let has_websub = websub.is_some();
-    loop {
-        let per_attempt = state.per_attempt();
-        tokio::select! {
-            biased;
-            () = run.identity().owner().cancelled() => {
-                state.close_admission().await;
-                release(run, state).await;
-                return Waited::Ended;
-            }
-            reason = run.identity().stopping() => return Waited::Stop(reason),
-            reason = run.sink_failed() => return Waited::SinkFailed(reason),
-            Ok(()) = pressure.changed(), if !per_attempt => {
-                let (level, source) = *pressure.borrow_and_update();
-                apply_memory_pressure(run, state, is_memory_pressure(level, source)).await;
-            }
-            Some(event) = next_websub_event(websub.as_deref_mut()), if has_websub => {
-                handle_websub_event(run, state, websub.as_deref_mut(), event).await;
-                return Waited::Again;
-            }
-            () = run.let_finish(), if until_finish => return Waited::Again,
-            () = sleep_until(run.identity().clock(), wake_at), if wake_at.is_some() => return Waited::Again,
-            Some(server) = arrivals.joined.recv() => {
-                servers.push(Serving::joined(server));
-                return Waited::Again;
-            }
-            Some(ask) = arrivals.asked.next() => {
-                if answered(
-                    run,
-                    DeliveryState {
-                        state: &mut *state,
-                        handoffs: &mut *handoffs,
-                    },
-                    in_flight,
-                    ask,
-                )
-                .await
-                {
-                    return Waited::Again;
-                }
-            }
-            () = state.serve_politeness() => {}
-        }
-    }
-}
-
 /// What a crawl with no attempt in flight does next.
 enum Idle {
     /// Admit the work items its queues now hold.
@@ -368,34 +53,248 @@ enum Idle {
     Done,
 }
 
-/// What a crawl with no attempt in flight does next: its queues filled
-/// again from the pending work items when they hold none ready, once any
-/// work item an admission left with no domain key is keyed, which lets
-/// the pending work items go from memory (#2169). Its reads decide with no
-/// seal, knowing in memory each change of the open batch (ADR 0142).
-async fn when_idle(
-    run: &CrawlRun,
-    state: &mut RunState,
-    continuous: bool,
-) -> Result<Idle, StateError> {
-    if state.ready_at(run.identity().clock().now()).is_some() {
-        return Ok(Idle::Wait);
+impl Driver {
+    /// Handles a turn with nothing in flight: ends a stopped Run, waits for a
+    /// Connection while none serves, and otherwise asks the work items whether
+    /// to admit more, wait, or drain the Run.
+    pub(super) async fn idled(&mut self, starved: bool) -> Idled {
+        self.resolve_ready_drains().await;
+        match self.halt.take() {
+            Some(Halt::Stop(reason)) => {
+                self.end(Ending::Stopped(reason)).await;
+                return Idled::Ended;
+            }
+            Some(Halt::SinkFailed(reason)) => {
+                self.end(failed(self.run.identity(), &reason)).await;
+                return Idled::Ended;
+            }
+            None => {}
+        }
+        if !self.servers.iter_mut().any(Serving::serves) {
+            let waited = self.waited(false, None).await;
+            return self.after_waited(waited);
+        }
+        if self.handoffs.is_busy() {
+            return Idled::Waits;
+        }
+        let continuous: bool = effective_resolved(&self.settings, self.tightened_resolved.as_ref())
+            .get(&CRAWL_CONTINUOUS);
+        match self.when_idle(continuous).await {
+            Ok(Idle::Admit) if !starved => Idled::Again,
+            Ok(Idle::Admit | Idle::Wait) => Idled::Waits,
+            Ok(Idle::Done) => {
+                let waited = self.drained().await;
+                self.after_waited(waited)
+            }
+            Err(error) => {
+                tracing::error!(%error, run_id = %self.run.identity().id(), "the crawl's work items could not be read");
+                self.end(failed(self.run.identity(), &error)).await;
+                Idled::Ended
+            }
+        }
     }
-    if state.key_unkeyed(Unkeyed::Running).await? {
-        state.spill();
+
+    fn after_waited(&mut self, waited: Waited) -> Idled {
+        match waited {
+            Waited::Ended => Idled::Ended,
+            Waited::Stop(reason) => {
+                self.halt = Some(Halt::Stop(reason));
+                Idled::Again
+            }
+            Waited::SinkFailed(reason) => {
+                self.halt = Some(Halt::SinkFailed(reason));
+                Idled::Again
+            }
+            Waited::Again => Idled::Again,
+        }
     }
-    let let_finish = run.is_let_finish();
-    let now_ms = wall_ms(run.identity());
-    state.fill(None, now_ms, !let_finish).await?;
-    if continuous && !let_finish {
-        state.enqueue_due_revisits(now_ms).await?;
+
+    /// Finishes a crawl with no work item left, with what its bounds and caps
+    /// cut as its Completeness reasons, unless `crawl.keep_alive`, one of the
+    /// settings the Run resolved as it opened, holds it until `run.finish`
+    /// lets it finish: until then it waits for new work, as the Run's own
+    /// timeout and a stop still end it (RT-12). Before it finishes, it closes
+    /// its intake in a job of the Run state's writer that looks once more for
+    /// a pending work item: a re-admission or a seed added since its last look
+    /// is delivered, and one coming later is refused (#914, #1005). That job
+    /// first gives back each work item still leased, whose attempt ended with
+    /// its outcome unwritten: retried, it is delivered, and the crawl does not
+    /// finish over it. That job, or a batch of its own while the crawl is kept
+    /// alive, also writes the tier choices' counts `state` holds that the run
+    /// file has not heard of: no lease follows the last draws to carry them
+    /// (ADR 0142). A crawl kept alive seals the open batch before it waits, so
+    /// what it did is in the file while it waits (ADR 0142). What that job
+    /// changed of the crawl's requests by state is counted and shown with the
+    /// requests `in_flight`.
+    async fn drained(&mut self) -> Waited {
+        let resolved = effective_resolved(&self.settings, self.tightened_resolved.as_ref());
+        let continuous: bool = resolved.get(&CRAWL_CONTINUOUS);
+        let keeps_alive = resolved.get::<bool>(&CRAWL_KEEP_ALIVE) || continuous;
+        let retry_max = CrawlPolicy::of(resolved).retry_max;
+        if keeps_alive && !self.run.is_let_finish() {
+            return self.wait_kept_alive(continuous).await;
+        }
+        let counted = self.state.counted();
+        let lost = AttemptFailure::outcome_not_written("its attempt ended and left it leased");
+        let unwritten = Failure {
+            code: lost.code,
+            message: lost.message,
+            details: lost.details,
+        };
+        let ended_at = self.run.identity().point_in_time();
+        // Its answer promises nothing outside (#2117): the Run's end, which
+        // follows it, syncs, and so does a later call's refusal, as its own
+        // write commits after the close.
+        let closed = self
+            .state
+            .close_if_drained(counted, (unwritten, retry_max), ended_at)
+            .await;
+        let ending = match closed {
+            Ok((short, changed)) => {
+                self.state.changed(changed);
+                self.show_counted([]).await;
+                match short {
+                    Some(reasons) => Ending::Finished(reasons),
+                    // A work item it gave back is pending in a batch the
+                    // next reads must see (ADR 0142), and memory missed it.
+                    None => match self.state.spill().seal().await {
+                        Ok(()) => return Waited::Again,
+                        Err(error) => failed(self.run.identity(), &error),
+                    },
+                }
+            }
+            Err(error) => {
+                tracing::error!(%error, run_id = %self.run.identity().id(), "the crawl's work items could not be read");
+                failed(self.run.identity(), &error)
+            }
+        };
+        self.end(ending).await;
+        Waited::Ended
     }
-    if state.ready_at(run.identity().clock().now()).is_some() {
-        return Ok(Idle::Admit);
+
+    async fn wait_kept_alive(&mut self, continuous: bool) -> Waited {
+        let counted = self.state.counted();
+        if !counted.is_empty()
+            && let Err(error) = self.state.flush_counted(counted).await
+        {
+            tracing::warn!(%error, run_id = %self.run.identity().id(), "the tier choices' counts were not written");
+        }
+        // It waits for new work, for as long as none comes: what it did is
+        // sealed into the file first, so a reader sees it now rather than
+        // once the open batch's interval passed (ADR 0142).
+        if let Err(error) = self.state.seal().await {
+            tracing::warn!(%error, run_id = %self.run.identity().id(), "the open batch was not sealed");
+        }
+        let next_due = if continuous && let Some(due_ms) = self.state.next_revisit_due_at() {
+            if due_ms <= wall_ms(self.run.identity()) {
+                return Waited::Again;
+            }
+            let wall = std::time::UNIX_EPOCH + Duration::from_millis(due_ms);
+            let instant = self.due_instant(self.run.identity().clock().now(), due_ms);
+            Some((wall, instant))
+        } else {
+            None
+        };
+        let mut wake_at = self.wake_with_websub(next_due.map(|(_, instant)| instant));
+        if let Some(maint) = &self.maintenance {
+            let sweep_wake = self.due_instant(
+                self.run.identity().clock().now(),
+                maint.next_idle_sweep_at_ms(),
+            );
+            wake_at = Some(wake_at.map_or(sweep_wake, |w| w.min(sweep_wake)));
+        }
+        let resolved = effective_resolved(&self.settings, self.tightened_resolved.as_ref());
+        progress::show_waits(
+            &self.run,
+            &[],
+            resolved,
+            self.run.identity().clock().now(),
+            Room::None,
+            &[],
+            &self.fetching.in_flight,
+        )
+        .await;
+        progress::show_idle(&self.run, true, next_due.map(|(wall, _)| wall));
+        self.waited(true, wake_at).await
     }
-    Ok(if state.any_pending().await? {
-        Idle::Wait
-    } else {
-        Idle::Done
-    })
+
+    /// Waits, with nothing to deliver now, until the Run stops at once, is
+    /// asked to stop at its next safe point, a Connection joins to serve it, a
+    /// seed is added or failures are re-admitted, a Continuous crawl's next
+    /// revisit becomes due (`wake_at`), or, `until_finish`, `run.finish` lets
+    /// it finish; meanwhile it answers what other tasks ask of the crawl's Run
+    /// state, serves what they send its admission's Politeness, and shows what
+    /// a write it waited for changed of the crawl's requests by state.
+    async fn waited(&mut self, until_finish: bool, wake_at: Option<Instant>) -> Waited {
+        let has_websub = self.websub.is_some();
+        loop {
+            let per_attempt = self.state.per_attempt();
+            tokio::select! {
+                biased;
+                () = self.run.identity().owner().cancelled() => {
+                    self.state.close_admission().await;
+                    self.release().await;
+                    return Waited::Ended;
+                }
+                reason = self.run.identity().stopping() => return Waited::Stop(reason),
+                reason = self.run.sink_failed() => return Waited::SinkFailed(reason),
+                Ok(()) = self.pressure.changed(), if !per_attempt => {
+                    let (level, source) = *self.pressure.borrow_and_update();
+                    self.apply_memory_pressure(is_memory_pressure(level, source)).await;
+                }
+                Some(event) = next_websub_event(self.websub.as_deref_mut()), if has_websub => {
+                    self.handle_websub_event(event).await;
+                    return Waited::Again;
+                }
+                () = self.run.let_finish(), if until_finish => return Waited::Again,
+                () = sleep_until(self.run.identity().clock(), wake_at), if wake_at.is_some() => return Waited::Again,
+                Some(server) = self.arrivals.joined.recv() => {
+                    self.servers.push(Serving::joined(server));
+                    return Waited::Again;
+                }
+                Some(ask) = self.arrivals.asked.next() => {
+                    if self.answered(ask).await {
+                        return Waited::Again;
+                    }
+                }
+                () = self.state.serve_politeness() => {}
+            }
+        }
+    }
+
+    /// What a crawl with no attempt in flight does next: its queues filled
+    /// again from the pending work items when they hold none ready, once any
+    /// work item an admission left with no domain key is keyed, which lets
+    /// the pending work items go from memory (#2169). Its reads decide with no
+    /// seal, knowing in memory each change of the open batch (ADR 0142).
+    async fn when_idle(&mut self, continuous: bool) -> Result<Idle, StateError> {
+        if self
+            .state
+            .ready_at(self.run.identity().clock().now())
+            .is_some()
+        {
+            return Ok(Idle::Wait);
+        }
+        if self.state.key_unkeyed(Unkeyed::Running).await? {
+            self.state.spill();
+        }
+        let let_finish = self.run.is_let_finish();
+        let now_ms = wall_ms(self.run.identity());
+        self.state.fill(None, now_ms, !let_finish).await?;
+        if continuous && !let_finish {
+            self.state.enqueue_due_revisits(now_ms).await?;
+        }
+        if self
+            .state
+            .ready_at(self.run.identity().clock().now())
+            .is_some()
+        {
+            return Ok(Idle::Admit);
+        }
+        Ok(if self.state.any_pending().await? {
+            Idle::Wait
+        } else {
+            Idle::Done
+        })
+    }
 }

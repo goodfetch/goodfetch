@@ -8,9 +8,9 @@ use goodfetch_protocol::foxhound::continuous::{RevisitChangeCheck, RevisitOnUnch
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::report::REVISIT_BROWSER_SIGNATURE;
 
-use super::attempt::{self, Answer, Attempt, PageRead, Tiering};
+use super::attempt::{self, Answer, Attempt, PageRead};
 use super::failure::Why;
-use super::fetching::{Fetching, Read};
+use super::fetching::{Fetching, LeaseRevisit, Read};
 use super::warn_switched_off;
 use super::websub;
 use crate::attempt_outcome;
@@ -23,12 +23,11 @@ use crate::work_items::{self, Leased};
 /// [`REVISIT_BROWSER_SIGNATURE`] once when a browser-tier URL falls back to
 /// `signature` (ADR 0139).
 pub(super) async fn plan_revisit_for_lease(
-    run: &std::sync::Arc<CrawlRun>,
-    fetching: &Fetching<'_>,
-    state: &mut RunState,
+    run: &CrawlRun,
+    fetching: &Fetching,
+    prev_row: Option<&RevisitRow>,
     leased: &Leased,
-    tiering: Tiering,
-) -> (Tiering, Option<ConditionalRevisit>) {
+) -> LeaseRevisit {
     if let Some(source) = leased.source {
         // A feed's validators belong to the source, independently of
         // change_check and on_unchanged on the Labels it feeds (ADR 0139).
@@ -36,10 +35,16 @@ pub(super) async fn plan_revisit_for_lease(
             SourceKind::Sitemap => None,
             SourceKind::Syndication => leased.revisit_row.as_ref().and_then(validators),
         };
-        return (tiering, conditional);
+        return LeaseRevisit {
+            plan: None,
+            conditional,
+        };
     }
     if !fetching.continuous {
-        return (tiering, None);
+        return LeaseRevisit {
+            plan: None,
+            conditional: None,
+        };
     }
     let label = leased.crawl_request.label.as_str();
     let configured_check = fetching
@@ -51,10 +56,7 @@ pub(super) async fn plan_revisit_for_lease(
     let gone_after = fetching
         .labels
         .revisit_gone_after(label, fetching.run_gone_after);
-    let prev_row = leased
-        .revisit_row
-        .as_ref()
-        .or_else(|| state.revisit_row(&leased.crawl_request.id));
+    let prev_row = leased.revisit_row.as_ref().or(prev_row);
     let was_browser = prev_row
         .and_then(|row| row.last_tier.as_deref())
         .is_some_and(|tier| tier == "browser" || tier == "light_browser");
@@ -83,8 +85,8 @@ pub(super) async fn plan_revisit_for_lease(
     } else {
         None
     };
-    (
-        tiering.revisiting(attempt::RevisitPlan {
+    LeaseRevisit {
+        plan: Some(attempt::RevisitPlan {
             continuous: true,
             change_check: effective_check,
             on_unchanged,
@@ -93,7 +95,7 @@ pub(super) async fn plan_revisit_for_lease(
             previous_signature: prev_row.and_then(|row| row.signature.clone()),
         }),
         conditional,
-    )
+    }
 }
 
 fn validators(row: &RevisitRow) -> Option<ConditionalRevisit> {
@@ -109,7 +111,7 @@ pub(super) fn source_read_options(
     run: &CrawlRun,
     read: Read,
     state: &RunState,
-    fetching: &Fetching<'_>,
+    fetching: &Fetching,
     websub: Option<&websub::WebSubManager>,
     attempt: &Attempt,
     now_ms: u64,
@@ -172,7 +174,7 @@ pub(super) fn source_read_options(
 /// the Label's (or Run's) `revisit.site_hints.*` switches (ADR 0139).
 fn site_hints_for(
     read: Read,
-    fetching: &Fetching<'_>,
+    fetching: &Fetching,
     label: &str,
     meta: Option<&attempt::RevisitMeta>,
     initial_interval_ms: Option<u64>,
@@ -220,7 +222,7 @@ fn completed_page(attempt: &Attempt) -> Option<VisitResult> {
 /// completed Continuous page visit (ADR 0139, spec #1836).
 pub(super) fn planned_claim_judgement(
     read: Read,
-    fetching: &Fetching<'_>,
+    fetching: &Fetching,
     attempt: &Attempt,
     revisit_row: Option<&RevisitRow>,
 ) -> Option<attempt_outcome::ClaimJudgement> {
@@ -249,7 +251,7 @@ pub(super) fn planned_claim_judgement(
 /// Only an actual fetch can advance the gone streak.
 fn unsuccessful_visit(
     read: Read,
-    fetching: &Fetching<'_>,
+    fetching: &Fetching,
     attempt: &Attempt,
     mut row: RevisitRow,
     now_ms: u64,
@@ -316,7 +318,7 @@ pub(super) fn planned_revisit(
     run: &CrawlRun,
     read: Read,
     state: &RunState,
-    fetching: &Fetching<'_>,
+    fetching: &Fetching,
     attempt: &Attempt,
     now_ms: u64,
     held: Option<std::time::SystemTime>,

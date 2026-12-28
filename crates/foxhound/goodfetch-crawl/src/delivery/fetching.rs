@@ -6,13 +6,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use goodfetch_engine::CallContext;
-use goodfetch_engine::admission::SecondCopies;
+use goodfetch_engine::governor::Permit;
 use goodfetch_engine::run_identity::RunIdentity;
-use goodfetch_engine::settings::{Resolved, RunSettings};
+use goodfetch_engine::settings::Resolved;
 use goodfetch_fetch_tier::{
-    AttemptBytes, ConditionalRevisit, ContentTypes, FetchAdmission, FetchTiers, HandOver, HttpFrom,
-    HttpTier, KeptResponsesConfig, LocalSource, ReservedSend, RunHandOver, RunTier, TierChoice,
-    UntouchedDemand, UntouchedReaders,
+    ConditionalRevisit, ContentTypes, FetchAdmission, FetchTiers, HandOver, HttpFrom, HttpTier,
+    KeptResponsesConfig, LocalSource, PooledSession, ReservedSend, RunHandOver, RunTier,
+    TierChoice, UntouchedDemand, UntouchedReaders,
 };
 use goodfetch_frontier::lastmod_trust::TrustThresholds;
 use goodfetch_frontier::revisit::SiteHintSwitches;
@@ -41,7 +41,10 @@ use goodfetch_protocol::settings::page_check::PageCheck;
 use goodfetch_protocol::settings::{CLEAN_UP_FOLLOW_LATEST, CONSENT_HANDLING};
 use goodfetch_session_pool::{PoolSettings, SendsFrom};
 
-use super::attempt::{self, Escalating, Handling, Tiering, TransportSession, handler_lease};
+use super::attempt::{
+    self, Escalating, Handling, Tiering, TransportSession, handler_lease, leased_count,
+};
+use super::pages::Start;
 use super::watch::Watch;
 use crate::code_free::{self, CodeFree};
 use crate::crawl_run::CrawlRun;
@@ -50,7 +53,7 @@ use crate::labels;
 use crate::lease::WorkItemLease;
 use crate::policy::CrawlPolicy;
 use crate::progress::{PausedRequests, SharedInFlight};
-use crate::run_state::{Asking, Chosen, DrawnSession, Local, RunState};
+use crate::run_state::{Asking, Chosen, Drawing, Drawn, DrawnSession, Local, RunState};
 use crate::tier_choice::{AttemptPlan, ForcedWallTest};
 use crate::tier_race::Raced;
 use crate::work_items::Leased;
@@ -264,7 +267,7 @@ impl Read {
 
     /// Applies any Operator policy caps tightened in `resolved` downward-only
     /// without widening any bound this crawl already holds (ADR 0031).
-    fn tighten_from(&mut self, resolved: &Resolved) {
+    pub(super) fn tighten_from(&mut self, resolved: &Resolved) {
         self.policy.tighten_from(resolved);
         self.pool.tighten_from(resolved);
         if let (Some(current), Some(next)) = (
@@ -276,38 +279,69 @@ impl Read {
     }
 }
 
-/// Refreshes `read`, `state`'s `Admission`, and `wakes` from the engine's
-/// settings snapshot when its read counter advanced, applying only tightened
-/// Operator policy caps downward-only and reading no file (ADRs 0031 and 0140).
-pub(super) async fn refresh_tightened_caps(
-    settings: &RunSettings,
-    seen_snapshot: &mut u64,
-    effective_resolved: &mut std::borrow::Cow<'_, Resolved>,
-    read: &mut Read,
-    state: &mut RunState,
-    wakes: &mut Option<goodfetch_engine::admission::Wakes>,
-) {
-    let current = settings.snapshot_read();
-    if current == *seen_snapshot {
-        return;
+/// Continuous-crawl revisit plan and conditional validators for one leased
+/// work item (ADR 0139).
+pub(super) struct LeaseRevisit {
+    pub(super) plan: Option<attempt::RevisitPlan>,
+    pub(super) conditional: Option<ConditionalRevisit>,
+}
+
+/// An attempt assembled from a [`Drawn`] work item with its tiering, WARC
+/// capture, revisit plan, `HandOver`, and handling ready to start on a
+/// serving Connection.
+pub(super) struct PreparedAttempt {
+    leased: Leased,
+    session: ServingSession,
+    in_browser: PooledSession,
+    lease: WorkItemLease,
+    watch: Watch,
+    tiering: Tiering,
+    handling: Handling,
+    admission: FetchAdmission,
+}
+
+impl PreparedAttempt {
+    pub(super) fn leased(&self) -> &Leased {
+        &self.leased
     }
-    *seen_snapshot = current;
-    if let Some(tightened) = settings.apply_snapshot_caps(effective_resolved.as_ref()) {
-        read.tighten_from(&tightened);
-        state.apply_tightened_caps(&tightened).await;
-        if wakes.is_none() {
-            *wakes = state.take_wakes();
-        }
-        *effective_resolved = std::borrow::Cow::Owned(tightened);
+
+    pub(super) fn fetches(&self) -> Option<FetchTier> {
+        self.tiering
+            .tier()
+            .or(self.leased.is_source().then_some(FetchTier::Http))
+    }
+
+    pub(super) fn into_start(
+        self,
+        server: usize,
+        context: CallContext,
+        run: &RunIdentity,
+    ) -> Box<Start> {
+        Box::new(Start {
+            server,
+            context,
+            leased: self.leased,
+            session: self.session,
+            in_browser: self.in_browser,
+            counted: leased_count(run),
+            lease: self.lease,
+            watch: self.watch,
+            tiering: self.tiering,
+            handling: self.handling,
+            admission: self.admission,
+        })
     }
 }
 
 /// The tiers a Run's crawl requests are fetched on: its HTTP tier, and the
 /// browser's pages through `tiers`, each request on the tier its Label and
 /// the Run's `fetch.tier` choose.
-pub(super) struct Fetching<'a> {
-    pub(super) tiers: &'a FetchTiers,
-    pub(super) http: Option<&'a HttpTier>,
+pub(super) struct Fetching {
+    pub(super) run: std::sync::Arc<CrawlRun>,
+    pub(super) tiers: FetchTiers,
+    pub(super) http: Option<HttpTier>,
+    /// What every attempt of the Run hands over alike, built once (ADR 0138).
+    pub(super) of_run: std::sync::Arc<RunHandOver>,
     /// The interface `egress.local_addresses` names, whose device each
     /// Session's sockets bind (ADR 0044).
     pub(super) interface: Option<String>,
@@ -461,11 +495,33 @@ impl Untouched {
     }
 }
 
-impl Fetching<'_> {
+impl Fetching {
+    /// What the Run's settings say of a Session draw under `settings`, at the
+    /// Run's wall clock now.
+    pub(super) fn drawing(&self, settings: PoolSettings) -> Drawing<'_> {
+        let wall = self.run.identity().clock().wall();
+        Drawing {
+            labels: &self.labels,
+            settings,
+            run_tier: self.run_tier.clone(),
+            http_from: self.http_from,
+            wall_test: self.wall_test,
+            races: self.races,
+            hooks: &self.hooks,
+            reads_site_files: self.http.is_some()
+                && self
+                    .of_run
+                    .site_preferences
+                    .reads_robots_txt(goodfetch_fetch_tier::Request::CrawlRequest),
+            wall: (wall, goodfetch_frontier::revisit::timestamp_ms(wall)),
+            places: self.run.governor().share(),
+        }
+    }
+
     /// What an attempt that hands `hand_over` over is handled with: the
     /// crawl's code-free handling, if any, its Hooks in code, and its Label's
     /// feed staging config when `crawl.feed_dataset` is configured.
-    pub(super) fn handling(&self, label: &str, hand_over: std::sync::Arc<HandOver>) -> Handling {
+    fn handling(&self, label: &str, hand_over: std::sync::Arc<HandOver>) -> Handling {
         let feed_staging = self.feed_staging.as_ref().and_then(|(crawls, source)| {
             self.labels
                 .feed_staging(label)
@@ -483,165 +539,153 @@ impl Fetching<'_> {
         }
     }
 
-    /// What the attempt of `leased` of the crawl's live Run `run`, holding
-    /// `lease` and watched by `watch`, hands over with its Run's pages,
-    /// built once as it is leased: `of_run`, what every attempt of the Run
-    /// hands over alike,
-    /// with its own room beside the Run's requests, `second_copies`, its
-    /// HTTP admission, the send its Permit's grant reserved, what its
-    /// request's Label declares, and the tier of
-    /// the Session that reads its site files, `site_files`.
-    pub(super) fn hand_over(&self, args: HandOverArgs<'_>) -> std::sync::Arc<HandOver> {
-        let HandOverArgs {
-            run,
-            of_run,
+    /// Assembles a [`PreparedAttempt`] directly from a [`Drawn`] work item:
+    /// resolves its tiering, session transport, site-file reader, WARC tap,
+    /// Continuous-crawl revisit plan, [`HandOver`], and [`Handling`] in one
+    /// pass (ADRs 0040, 0044, 0105, 0122, 0138 and 0139).
+    pub(super) fn prepare(
+        &self,
+        state: &RunState,
+        pool: PoolSettings,
+        drawn: Drawn,
+        lease: WorkItemLease,
+        permit: Permit,
+        revisit: LeaseRevisit,
+    ) -> PreparedAttempt {
+        let Drawn {
             leased,
-            lease,
-            watch,
-            second_copies,
-            fetch_admission,
-            reserved_send,
-            attempt_bytes,
+            session,
+            chosen,
+            transport,
             site_files,
-            conditional_revisit,
-            warc,
-        } = args;
-        let label = leased.crawl_request.label.as_str();
-        let label_overrides = self.labels.hand_over_settings(
+            attempt_bytes,
+        } = drawn;
+        let second_copies = state.second_copies();
+        let reserved_send = ReservedSend::at(state.reserved_send(&leased.crawl_request.id));
+        let request = &leased.crawl_request;
+        let label = request.label.as_str();
+        let plan = attempt_plan(state, &leased, chosen);
+        let http = self.session_tier(&session.session, session.local);
+        let transport = transport.map(|drawn| self.transport_session(drawn));
+        let site_files = site_files.map(|drawn| self.site_file_session(drawn));
+        let reader = select_reader(
+            session.sends_from,
+            &session.session,
+            http.as_ref(),
+            transport.as_ref(),
+            site_files.as_ref(),
+        );
+        let tiering = Tiering::of(
+            &self.tiers,
+            http.as_ref(),
+            plan,
+            self.light,
+            self.labels.page_check(label).cloned(),
+            &second_copies,
+        )
+        .blocking_off(state.blocking_off(label, &leased.waiting.key))
+        .sending(session.sends_from, transport)
+        .reading_site_files(site_files.map(|(drawn, _)| drawn))
+        .escalating(self.escalating_for(session.sends_from, label, pool))
+        // Its Permit is asked once its before-request Hooks ran (#2905).
+        .permitting(state.permits_after_hooks().then(|| self.asking.clone()))
+        .session_flags(session.status, session.holds_login);
+        let (tiering, reader) = attach_warc(&self.run, tiering, reader);
+        let tiering = if let Some(plan) = revisit.plan {
+            tiering.revisiting(plan)
+        } else {
+            tiering
+        };
+        let admission = FetchAdmission::holding(permit);
+        let watch = Watch::new(self.run.identity().metrics());
+        let overrides = self.labels.hand_over_settings(
             label,
             self.run_encoding.as_deref(),
             &self.run_content_types,
         );
-        std::sync::Arc::new(HandOver {
-            of_run: std::sync::Arc::clone(of_run),
-            crawl_request: leased.crawl_request.id.clone(),
+        let hand_over = std::sync::Arc::new(HandOver {
+            of_run: std::sync::Arc::clone(&self.of_run),
+            crawl_request: request.id.clone(),
             lease_epoch: leased.lease_epoch,
             domain_key: leased.waiting.key.clone(),
             second_copies,
-            lease: handler_lease(run, leased, lease, watch, &self.in_flight, &self.paused),
-            fetch_admission,
+            lease: handler_lease(
+                &self.run,
+                &leased,
+                &lease,
+                &watch,
+                &self.in_flight,
+                &self.paused,
+            ),
+            fetch_admission: admission.clone(),
             reserved_send,
-            page_check: label_overrides.page_check,
-            extractor: label_overrides.extractor,
-            encoding: label_overrides.encoding,
-            content_types: label_overrides.content_types,
+            page_check: overrides.page_check,
+            extractor: overrides.extractor,
+            encoding: overrides.encoding,
+            content_types: overrides.content_types,
             handle_statuses: self
                 .labels
-                .handle_statuses(label, &of_run.following.handled),
+                .handle_statuses(label, &self.of_run.following.handled),
             untouched: std::sync::Arc::clone(self.untouched.of_label(label)),
             capture: None,
-            kept_config: {
-                let config = self
-                    .label_kept_responses
-                    .get(label)
-                    .unwrap_or(&self.run_kept_responses);
-                (!config.is_empty()).then(|| config.clone())
-            },
+            kept_config: self.kept_config_for(label),
             kept_responses: None,
-            warc,
-            site_files: site_files.map(HttpTier::robots_txt_fetch),
-            conditional_revisit,
-            label_settings: label_overrides.label_settings,
+            warc: tiering.warc().cloned(),
+            site_files: reader.as_ref().map(HttpTier::robots_txt_fetch),
+            conditional_revisit: revisit.conditional,
+            label_settings: overrides.label_settings,
             secret_headers: BTreeMap::new(),
             browser_stop: goodfetch_fetch_tier::BrowserStop::default(),
             browser_chain: goodfetch_fetch_tier::BrowserChain::default(),
             attempt_bytes,
             navigation_cancelled: None,
-        })
+        });
+        let handling = self.handling(label, hand_over);
+        PreparedAttempt {
+            leased,
+            session: session.session,
+            in_browser: session.in_browser,
+            lease,
+            watch,
+            tiering,
+            handling,
+            admission,
+        }
     }
 
-    /// How `leased`'s attempt runs in the pool Session `session`, sending
-    /// from `sends_from`, as `chosen` (its Label and the Run's `fetch.tier`
-    /// chose it as its Session was drawn): a race is timed by the
-    /// latencies of its Label on its domain's first requests; and what it
-    /// fetches its document with, a sample's `http` run or a race's first
-    /// request on `transport`'s Session when one was drawn for it (#2421);
-    /// and the tier its site files are read on, from the own transport of
-    /// the first of its Sessions that sends from one, the attempt's,
-    /// `transport` or `site_files`, else of the attempt's Session, keeping
-    /// that Session's cookies (#2422); it asks for its Permit once its
-    /// before-request Hooks ran when `permits_after_hooks` (#2905).
-    pub(super) fn served(&self, args: ServedArgs<'_>) -> (Tiering, Option<HttpTier>) {
-        let ServedArgs {
-            state,
-            leased,
-            session,
-            local,
-            sends_from,
-            chosen,
-            transport,
-            site_files,
-            second_copies,
-            settings,
-            permits_after_hooks,
-        } = args;
-        let request = &leased.crawl_request;
-        let plan = match chosen {
-            Chosen::Planned(plan) => plan,
-            // Until the sample comparison weighs a race's runs (#768), a
-            // race learns nothing: a Label on its domain due a sample takes
-            // it, so a racing Run learns its choice as any other (ADR
-            // 0040's #945 note).
-            Chosen::Racing(sample @ AttemptPlan::Sample(_)) => sample,
-            Chosen::Racing(learned) => AttemptPlan::Race(Raced {
-                label: request.label.clone(),
-                domain_key: leased.waiting.key.clone(),
-                delay: state.race_delay(&request.label, &leased.waiting.key),
-                agrees: !matches!(
-                    learned,
-                    AttemptPlan::On(TierChoice {
-                        tier: FetchTier::Browser,
-                        ..
-                    })
-                ),
-            }),
-        };
-        let http = self.session_tier(session, local);
-        let transport = transport.map(|drawn| TransportSession {
+    fn transport_session(&self, drawn: DrawnSession) -> TransportSession {
+        TransportSession {
             http: self.session_tier(&drawn.session, drawn.local),
             session: drawn.session,
             in_browser: drawn.in_browser,
-        });
-        let site_files = site_files.map(|drawn| {
-            let http = self.session_tier(&drawn.session, drawn.local);
-            (drawn.session, http)
-        });
-        let reader = match (sends_from, &transport, &site_files) {
-            (SendsFrom::Browser, Some(sample), _) => {
-                sample.http.as_ref().map(|http| (&sample.session.id, http))
-            }
-            (SendsFrom::Browser, None, Some((drawn, http))) => {
-                http.as_ref().map(|http| (&drawn.id, http))
-            }
-            (SendsFrom::Transport, _, _) | (SendsFrom::Browser, None, None) => {
-                http.as_ref().map(|http| (&session.id, http))
-            }
         }
-        .map(|(session, http)| http.keeping_cookies_of(session));
-        let blocking_off = state.blocking_off(&request.label, &leased.waiting.key);
-        let tiering = Tiering::of(
-            self.tiers,
-            http.as_ref(),
-            plan,
-            self.light,
-            self.labels.page_check(&request.label).cloned(),
-            second_copies,
-        )
-        .blocking_off(blocking_off)
-        .sending(sends_from, transport)
-        .reading_site_files(site_files.map(|(drawn, _)| drawn))
-        .escalating((sends_from == SendsFrom::Transport).then(|| {
-            let pool = self.labels.pool(&request.label);
-            Escalating {
-                asking: self.asking.clone(),
-                labels: std::sync::Arc::clone(&self.labels),
-                pool,
-                settings,
-            }
-        }))
-        // Its Permit is asked once its before-request Hooks ran (#2905).
-        .permitting(permits_after_hooks.then(|| self.asking.clone()));
-        (tiering, reader)
+    }
+
+    fn site_file_session(&self, drawn: DrawnSession) -> (ServingSession, Option<HttpTier>) {
+        let http = self.session_tier(&drawn.session, drawn.local);
+        (drawn.session, http)
+    }
+
+    fn escalating_for(
+        &self,
+        sends_from: SendsFrom,
+        label: &str,
+        settings: PoolSettings,
+    ) -> Option<Escalating> {
+        (sends_from == SendsFrom::Transport).then(|| Escalating {
+            asking: self.asking.clone(),
+            labels: std::sync::Arc::clone(&self.labels),
+            pool: self.labels.pool(label),
+            settings,
+        })
+    }
+
+    fn kept_config_for(&self, label: &str) -> Option<KeptResponsesConfig> {
+        let config = self
+            .label_kept_responses
+            .get(label)
+            .unwrap_or(&self.run_kept_responses);
+        (!config.is_empty()).then(|| config.clone())
     }
 
     /// The Run's HTTP tier as the pool Session `session`, holding `local`,
@@ -650,7 +694,7 @@ impl Fetching<'_> {
     /// Session's addresses are no longer held or its transport cannot be
     /// built, rather than sending from an address the OS chooses.
     fn session_tier(&self, session: &ServingSession, local: Local) -> Option<HttpTier> {
-        let http = self.http?;
+        let http = self.http.as_ref()?;
         let source = match local {
             None => None,
             Some(Ok(addresses)) => Some(LocalSource::new(addresses, self.interface.clone())),
@@ -666,14 +710,10 @@ impl Fetching<'_> {
 
     /// Closes the browser contexts and HTTP transports of retired Sessions
     /// no attempt holds any more, for the call `context`.
-    pub(super) async fn close_sessions(
-        &self,
-        run: &RunIdentity,
-        sessions: Vec<SessionId>,
-        context: &CallContext,
-    ) {
+    pub(super) async fn close_sessions(&self, sessions: Vec<SessionId>, context: &CallContext) {
+        let run = self.run.identity();
         for session in sessions {
-            if let Some(http) = self.http {
+            if let Some(http) = &self.http {
                 http.forget_session(&session).await;
             }
             if let Err(error) = self.tiers.retire_browser(run.id(), &session, context).await {
@@ -683,33 +723,68 @@ impl Fetching<'_> {
     }
 }
 
-pub(super) struct HandOverArgs<'a> {
-    pub(super) run: &'a std::sync::Arc<CrawlRun>,
-    pub(super) of_run: &'a std::sync::Arc<RunHandOver>,
-    pub(super) leased: &'a Leased,
-    pub(super) lease: &'a WorkItemLease,
-    pub(super) watch: &'a Watch,
-    pub(super) second_copies: SecondCopies,
-    pub(super) fetch_admission: FetchAdmission,
-    pub(super) reserved_send: ReservedSend,
-    pub(super) attempt_bytes: AttemptBytes,
-    pub(super) site_files: Option<&'a HttpTier>,
-    pub(super) conditional_revisit: Option<ConditionalRevisit>,
-    pub(super) warc: Option<goodfetch_fetch_tier::WarcCapture>,
+/// Resolves the tier-execution plan for `leased` from its [`Chosen`] outcome
+/// and the Run state's learned race latency (ADR 0040's #945 note).
+fn attempt_plan(state: &RunState, leased: &Leased, chosen: Chosen) -> AttemptPlan {
+    let request = &leased.crawl_request;
+    match chosen {
+        Chosen::Planned(plan) => plan,
+        // Until the sample comparison weighs a race's runs (#768), a
+        // race learns nothing: a Label on its domain due a sample takes
+        // it, so a racing Run learns its choice as any other (ADR
+        // 0040's #945 note).
+        Chosen::Racing(sample @ AttemptPlan::Sample(_)) => sample,
+        Chosen::Racing(learned) => AttemptPlan::Race(Raced {
+            label: request.label.clone(),
+            domain_key: leased.waiting.key.clone(),
+            delay: state.race_delay(&request.label, &leased.waiting.key),
+            agrees: !matches!(
+                learned,
+                AttemptPlan::On(TierChoice {
+                    tier: FetchTier::Browser,
+                    ..
+                })
+            ),
+        }),
+    }
 }
 
-pub(super) struct ServedArgs<'a> {
-    pub(super) state: &'a RunState,
-    pub(super) leased: &'a Leased,
-    pub(super) session: &'a ServingSession,
-    pub(super) local: Local,
-    pub(super) sends_from: SendsFrom,
-    pub(super) chosen: Chosen,
-    pub(super) transport: Option<DrawnSession>,
-    pub(super) site_files: Option<DrawnSession>,
-    pub(super) second_copies: &'a SecondCopies,
-    pub(super) settings: PoolSettings,
-    pub(super) permits_after_hooks: bool,
+/// Picks the HTTP tier whose own transport reads the attempt's site files,
+/// keeping that Session's cookies (#2422).
+fn select_reader(
+    sends_from: SendsFrom,
+    session: &ServingSession,
+    http: Option<&HttpTier>,
+    transport: Option<&TransportSession>,
+    site_files: Option<&(ServingSession, Option<HttpTier>)>,
+) -> Option<HttpTier> {
+    match (sends_from, transport, site_files) {
+        (SendsFrom::Browser, Some(sample), _) => {
+            sample.http.as_ref().map(|http| (&sample.session.id, http))
+        }
+        (SendsFrom::Browser, None, Some((drawn, http))) => {
+            http.as_ref().map(|http| (&drawn.id, http))
+        }
+        (SendsFrom::Transport, _, _) | (SendsFrom::Browser, None, None) => {
+            http.map(|http| (&session.id, http))
+        }
+    }
+    .map(|(session_id, http)| http.keeping_cookies_of(session_id))
+}
+
+/// Attaches a per-attempt WARC capture tap to `tiering` and `reader` when
+/// `warc.enabled` is true for `run` (ADRs 0105 and 0122).
+fn attach_warc(
+    run: &CrawlRun,
+    tiering: Tiering,
+    reader: Option<HttpTier>,
+) -> (Tiering, Option<HttpTier>) {
+    let Some(capture) = run.warc_capture() else {
+        return (tiering, reader);
+    };
+    let tiering = tiering.with_warc(capture.clone());
+    let reader = reader.map(|r| r.with_warc_capture(capture));
+    (tiering, reader)
 }
 
 #[cfg(test)]

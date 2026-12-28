@@ -74,7 +74,6 @@ use goodfetch_engine::metrics::Level;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::runs::Ending;
 use goodfetch_engine::settings::{Resolved, RunSettings};
-use goodfetch_fetch_tier::RunHandOver;
 use goodfetch_protocol::foxhound::crawl::{
     ANALYSIS_HELD_SECONDS, WORK_ITEM_QUEUED, WORK_ITEM_RETRIED,
 };
@@ -86,13 +85,14 @@ use goodfetch_protocol::run::{
 };
 use goodfetch_session_pool::Rotated;
 use serde_json::{Map, Value};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch as tokio_watch};
 use tokio::time::Instant;
 
 use crate::crawl_run::CrawlRun;
-use crate::policy::CrawlPolicy;
-use crate::progress::{self, SharedInFlight};
-use crate::run_state::{AnalysisAdmission, RunState};
+use crate::lease::Leases;
+use crate::progress;
+use crate::run_state::teacher::Taught;
+use crate::run_state::{AnalysisAdmission, AnalysisWake, RunState};
 use crate::serving::{Opened, Server};
 use crate::tier_choice::TierChoices;
 
@@ -120,22 +120,17 @@ pub(crate) use attempt::{
     unexpected_ending_failure, validate_before_request_headers,
 };
 pub(crate) use failure::{AttemptFailure, reported_block};
-pub(crate) use open::{DriveArgs, ResumeArgs, drive, resume};
+pub(crate) use open::{Launch, OpenedCrawl, drive, resume};
 pub(crate) use websub::check_websub_listener;
 
 use attempt::Lessons;
-use continuous::{
-    ContinuousMaintenance, handle_websub_event, next_wake_at, next_websub_event, start_continuous,
-    wake_with_websub,
-};
-use fetching::{Fetching, Read, refresh_tightened_caps};
-use idle::{Idled, IdledArgs, idled};
-use leasing::{PrepareAndLeaseArgs, prepare_and_lease};
-use merged::merged;
+use continuous::{ContinuousMaintenance, next_websub_event, start_continuous};
+use fetching::{Fetching, Read};
+use idle::Idled;
 use open::{leases_of, opened};
 use pages::Pages;
-use partition::{PartitionHandoffs, answered};
-use settlement::{CompletedArgs, SettledArgs, Settlements, abandoned, completed, settled};
+use partition::PartitionHandoffs;
+use settlement::Settlements;
 
 /// A Connection serving the crawl's handler requests, as the delivery
 /// keeps it.
@@ -203,363 +198,497 @@ enum Halt {
     SinkFailed(String),
 }
 
-/// The delivery loop's turn once nothing is in flight: it ends a stopped
-/// Governor memory-pressure watch receiver threaded through the delivery loop
-/// and its idle waits so transitions between `deliver` and `waited` are never
-/// missed or observed redundantly.
-type PressureWatch = tokio::sync::watch::Receiver<(
+/// Governor memory-pressure watch receiver owned by the delivery driver
+/// across active and idle waits so transitions are never missed or observed
+/// redundantly.
+type PressureWatch = tokio_watch::Receiver<(
     goodfetch_protocol::governor::GovernorLevel,
     Option<goodfetch_protocol::governor::PressureSource>,
 )>;
-
-struct DeliveryState<'a> {
-    state: &'a mut RunState,
-    handoffs: &'a mut PartitionHandoffs,
-}
-
-struct ContinuousHandles<'a> {
-    maintenance: Option<&'a ContinuousMaintenance>,
-    websub: Option<&'a mut websub::WebSubManager>,
-    pressure: &'a mut PressureWatch,
-}
 
 /// Persisted Run times are rounded to the millisecond (ADR 0102).
 fn now_ms_of(run: &CrawlRun) -> u64 {
     goodfetch_frontier::revisit::timestamp_ms(run.identity().point_in_time())
 }
 
-struct DeliverArgs<'a> {
-    run: &'a std::sync::Arc<CrawlRun>,
-    servers: &'a mut Vec<Serving>,
-    arrivals: &'a mut Opened,
+/// Returns the effective resolved settings from `settings` and any tightened
+/// Operator policy snapshot without borrowing `RunState` across `.await`.
+fn effective_resolved<'a>(
     settings: &'a RunSettings,
-    choices: TierChoices,
-    fetching: &'a Fetching<'a>,
-    handing: &'a std::sync::Arc<RunHandOver>,
-    yield_policy: Option<crate::yield_check::YieldPolicy>,
+    tightened: Option<&'a Resolved>,
+) -> &'a Resolved {
+    tightened.unwrap_or_else(|| settings.resolved())
 }
 
-/// The delivery loop owns the Run's Session pool, choices and pending
-/// work. Other tasks ask it for state through the Run's inbox (ADR 0142).
-#[expect(
-    clippy::too_many_lines,
-    reason = "central select! loop coordinating delivery, politeness, settlements, revisits, and WebSub"
-)]
-async fn deliver(args: DeliverArgs<'_>) {
-    let DeliverArgs {
-        run,
-        servers,
-        arrivals,
-        settings,
-        choices,
-        fetching,
-        handing,
-        yield_policy,
-    } = args;
-    let Some(mut state) = opened(run, settings, choices, arrivals, &fetching.labels).await else {
-        return;
-    };
-    state.configure_analysis_budget(handing.pending_bytes.clone());
-    let analysis_wake = state.analysis_wake();
-    let held_seconds = run.identity().metrics().f64_counter(&ANALYSIS_HELD_SECONDS);
-    let mut held_since: Option<Instant> = None;
-    let mut handoffs = PartitionHandoffs::open(
-        &mut state,
-        std::mem::take(&mut arrivals.initial_held_domains),
-    );
-    // Its before-request Hooks run before each request's Permit is taken
-    // (#2905, the owner's decision of 2026-11-07 on #1546).
-    if fetching.hooks.before_request() {
-        state.permit_after_hooks();
-    }
-    let (in_flight, mut halt) = (
-        &fetching.in_flight,
-        run.identity()
+/// Per-turn select guards computed before blocking in [`Driver::run`].
+struct TurnGates {
+    free: bool,
+    budget_held: bool,
+    wake: Option<Instant>,
+}
+
+/// Stateful delivery driver owning a crawl Run's [`RunState`],
+/// [`PartitionHandoffs`], serving Connections, opened arrivals, active
+/// [`Pages`], [`Settlements`], pending rate-limit retries, Continuous-crawl
+/// maintenance and `WebSub` handles, effective resolved settings, and
+/// memory-pressure watch receiver (ADRs 0003, 0004, 0024, 0093 and 0142).
+///
+/// Other tasks ask it for state through the Run's inbox (ADR 0142). Because
+/// [`RunState`] is `Send` and `!Sync`, async methods take `&mut self`.
+struct Driver {
+    run: std::sync::Arc<CrawlRun>,
+    servers: Vec<Serving>,
+    arrivals: Opened,
+    settings: RunSettings,
+    seen_snapshot: u64,
+    tightened_resolved: Option<Resolved>,
+    read: Read,
+    fetching: Fetching,
+    state: RunState,
+    handoffs: PartitionHandoffs,
+    run_leases: Leases,
+    wakes: Option<Wakes>,
+    queued: Level,
+    pages: Pages,
+    taught: goodfetch_sync::Arc<Taught>,
+    settling: Settlements,
+    pending_rate_limit: Vec<settlement::PendingRateLimitRetry>,
+    synced_commits: tokio_watch::Receiver<u64>,
+    synced_writer_closed: bool,
+    maintenance: Option<ContinuousMaintenance>,
+    websub: Option<Box<websub::WebSubManager>>,
+    pressure: PressureWatch,
+    analysis_wake: AnalysisWake,
+    held_seconds: goodfetch_engine::metrics::F64Counter,
+    held_since: Option<Instant>,
+    halt: Option<Halt>,
+}
+
+impl Driver {
+    /// Opens the Run's admission, [`RunState`], Continuous-crawl maintenance,
+    /// and `WebSub` handles, returning `None` if opening failed and ended the
+    /// Run.
+    async fn open(
+        run: std::sync::Arc<CrawlRun>,
+        servers: Vec<Serving>,
+        mut arrivals: Opened,
+        settings: RunSettings,
+        choices: TierChoices,
+        fetching: Fetching,
+        yield_policy: Option<crate::yield_check::YieldPolicy>,
+    ) -> Option<Self> {
+        let mut state = opened(&run, &settings, choices, &arrivals, &fetching.labels).await?;
+        state.configure_analysis_budget(fetching.of_run.pending_bytes.clone());
+        let analysis_wake = state.analysis_wake();
+        let held_seconds = run.identity().metrics().f64_counter(&ANALYSIS_HELD_SECONDS);
+        let handoffs = PartitionHandoffs::open(
+            &mut state,
+            std::mem::take(&mut arrivals.initial_held_domains),
+        );
+        // Its before-request Hooks run before each request's Permit is taken
+        // (#2905, the owner's decision of 2026-11-07 on #1546).
+        if fetching.hooks.before_request() {
+            state.permit_after_hooks();
+        }
+        let halt = run
+            .identity()
             .stop_reason()
             .map(Halt::Stop)
-            .or_else(|| run.sink_failure_reason().map(Halt::SinkFailed)),
-    );
-    show_counted(run, &mut state, in_flight, []).await;
-    let run_leases = leases_of(run, arrivals, &state, yield_policy);
-    let mut wakes = state.take_wakes();
-    let mut queued = run.identity().metrics().level(&WORK_ITEM_QUEUED);
-    let lessons = Lessons::of(run.identity(), state.frontier());
-    let mut pages = Pages::new(run, in_flight, lessons);
-    let (taught, mut settling) = (state.taught(), Settlements::new());
-    let mut pending_rate_limit: Vec<settlement::PendingRateLimitRetry> = Vec::new();
-    let mut synced_commits = state.synced_commits();
-    let mut synced_writer_closed = false;
-    // Opened with the Run's resolved settings; tightened Operator policy caps
-    // reach the loop through the engine's settings snapshot with zero file
-    // reads per admission (ADRs 0031 and 0140). Initialize `seen_snapshot` from
-    // the snapshot read the Run opened under so caps written between
-    // `Settings::open` and loop entry are never skipped.
-    let mut seen_snapshot = settings.opened_snapshot_read();
-    let mut effective_resolved = std::borrow::Cow::Borrowed(settings.resolved());
-    let mut read = Read::of(&effective_resolved);
-    let websub_registry = std::sync::Arc::clone(servers[0].context.engine().websub());
-    let (mut maintenance, mut websub) = start_continuous(
-        run,
-        read.continuous,
-        effective_resolved.as_ref(),
-        websub_registry,
-    )
-    .await;
-    let mut pressure = run.governor().share().sample_pressure();
-    {
-        let (level, source) = *pressure.borrow_and_update();
-        if is_memory_pressure(level, source) {
-            apply_memory_pressure(run, &mut state, true).await;
+            .or_else(|| run.sink_failure_reason().map(Halt::SinkFailed));
+        {
+            let tally = state.tally();
+            fetching
+                .in_flight
+                .lock()
+                .await
+                .settled(&run, std::iter::empty::<&str>(), tally);
         }
-    }
-    loop {
-        refresh_tightened_caps(
-            settings,
-            &mut seen_snapshot,
-            &mut effective_resolved,
-            &mut read,
-            &mut state,
-            &mut wakes,
-        )
-        .await;
-        if let Some(maint) = &mut maintenance {
-            maint.maybe_run(run, &mut state).await;
-        }
-        if let Some(ws) = &mut websub {
-            let http = fetching.http.cloned().map(std::sync::Arc::new);
-            ws.renew_expiring(run, http.as_ref(), now_ms_of(run)).await;
-        }
-        if !pending_rate_limit.is_empty() {
-            settlement::resolve_pending_rate_limit(settlement::ResolvePendingRateLimitArgs {
-                run,
-                state: &mut state,
-                in_flight,
-                pending: &mut pending_rate_limit,
-                synced_commits: &mut synced_commits,
-                halting: halt.is_some(),
-                writer_closed: synced_writer_closed,
-            })
-            .await;
-        }
-        if !prepare_and_lease(PrepareAndLeaseArgs {
+        let run_leases = leases_of(&run, &arrivals, &state, yield_policy);
+        let wakes = state.take_wakes();
+        let queued = run.identity().metrics().level(&WORK_ITEM_QUEUED);
+        let lessons = Lessons::of(run.identity(), state.frontier());
+        let pages = Pages::new(&run, &fetching.in_flight, lessons);
+        let taught = state.taught();
+        let synced_commits = state.synced_commits();
+        // Opened with the Run's resolved settings; tightened Operator policy
+        // caps reach the loop through the engine's settings snapshot with zero
+        // file reads per admission (ADRs 0031 and 0140). Initialize
+        // `seen_snapshot` from the snapshot read the Run opened under so caps
+        // written between `Settings::open` and loop entry are never skipped.
+        let seen_snapshot = settings.opened_snapshot_read();
+        let read = Read::of(settings.resolved());
+        let websub_registry = std::sync::Arc::clone(servers[0].context.engine().websub());
+        let (maintenance, websub) =
+            start_continuous(&run, read.continuous, settings.resolved(), websub_registry).await;
+        let pressure = run.governor().share().sample_pressure();
+        let mut driver = Self {
             run,
-            read: &read,
-            run_leases: &run_leases,
-            state: &mut state,
             servers,
-            pages: &mut pages,
+            arrivals,
+            settings,
+            seen_snapshot,
+            tightened_resolved: None,
+            read,
             fetching,
-            handing,
-            stopping: halt.is_some(),
-            settling_empty: settling.is_empty(),
-        })
-        .await
-        {
-            return;
+            state,
+            handoffs,
+            run_leases,
+            wakes,
+            queued,
+            pages,
+            taught,
+            settling: Settlements::new(),
+            pending_rate_limit: Vec::new(),
+            synced_commits,
+            synced_writer_closed: false,
+            maintenance,
+            websub,
+            pressure,
+            analysis_wake,
+            held_seconds,
+            held_since: None,
+            halt,
+        };
+        let (level, source) = *driver.pressure.borrow_and_update();
+        if is_memory_pressure(level, source) {
+            driver.apply_memory_pressure(true).await;
         }
-        let starved = run.governor().share().waits(WorkKind::Http);
-        pages.dismiss();
-        count_queued(&state, servers, &mut queued);
-        // A work item leased whose Session waits to be drawn keeps the
-        // crawl from idling, unless it stops: then it goes back to pending
-        // uncounted, as the program's own stop counts nothing (#2178).
-        let undrawn = state.undrawn() > 0;
-        if pages.idle()
-            && settling.is_empty()
-            && pending_rate_limit.is_empty()
-            && (halt.is_some() || !undrawn)
-        {
-            if undrawn {
-                release(run, &mut state).await;
+        Some(driver)
+    }
+
+    /// Runs the crawl's delivery loop until every work item is settled or the
+    /// Run stops.
+    async fn run(&mut self) {
+        loop {
+            self.refresh_tightened_caps().await;
+            self.run_continuous_housekeeping().await;
+            if !self.pending_rate_limit.is_empty() {
+                self.resolve_pending_rate_limit().await;
             }
-            match idled(IdledArgs {
-                run,
-                resolved: effective_resolved.as_ref(),
-                delivery: DeliveryState {
-                    state: &mut state,
-                    handoffs: &mut handoffs,
-                },
-                servers: &mut *servers,
-                arrivals: &mut *arrivals,
-                in_flight,
-                continuous: ContinuousHandles {
-                    maintenance: maintenance.as_ref(),
-                    websub: websub.as_deref_mut(),
-                    pressure: &mut pressure,
-                },
-                halt: halt.take(),
-                starved,
-            })
-            .await
-            {
-                Idled::Ended => {
-                    flush_analysis_held(
-                        run.identity().clock().now(),
-                        &mut held_since,
-                        &held_seconds,
-                    );
-                    return;
-                }
-                Idled::Again(reason) => {
-                    halt = reason;
-                    continue;
-                }
+            if !self.prepare_and_lease().await {
+                return;
+            }
+            let starved = self.run.governor().share().waits(WorkKind::Http);
+            self.pages.dismiss();
+            self.count_queued();
+            // A work item leased whose Session waits to be drawn keeps the
+            // crawl from idling, unless it stops: then it goes back to pending
+            // uncounted, as the program's own stop counts nothing (#2178).
+            let undrawn = self.state.undrawn() > 0;
+            match self.maybe_idle(starved, undrawn).await {
+                Idled::Ended => return,
+                Idled::Again => continue,
                 Idled::Waits => {}
             }
+            let Some(TurnGates {
+                free,
+                budget_held,
+                wake,
+            }) = self.prepare_select_turn(starved).await
+            else {
+                continue;
+            };
+            let settles = !self.settling.is_empty();
+            let has_websub = self.websub.is_some();
+            let has_pending_rate_limit = !self.pending_rate_limit.is_empty();
+            let can_end_pages = !self.run.has_warc() || self.settling.is_empty();
+            let pages_idle = self.pages.idle();
+            let per_attempt = self.state.per_attempt();
+            tokio::select! {
+                biased;
+                () = self.run.identity().owner().cancelled() => {
+                    self.cancel_shutdown().await;
+                    return;
+                }
+                reason = self.run.identity().stopping(), if self.halt.is_none() => {
+                    self.halt = Some(Halt::Stop(reason));
+                }
+                reason = self.run.sink_failed(), if self.halt.is_none() => {
+                    self.halt = Some(Halt::SinkFailed(reason));
+                }
+                Some(event) = next_websub_event(self.websub.as_deref_mut()), if has_websub => {
+                    self.handle_websub_event(event).await;
+                }
+                Some(server) = self.arrivals.joined.recv() => {
+                    self.servers.push(Serving::joined(server));
+                }
+                Some(ask) = self.arrivals.asked.next() => {
+                    self.answered(ask).await;
+                    self.enforce_memory_budget().await;
+                }
+                () = self.state.serve_politeness() => {}
+                Some(written) = self.settling.next(), if settles => {
+                    self.completed(written).await;
+                    self.enforce_memory_budget().await;
+                    self.resolve_ready_drains().await;
+                }
+                changed = self.synced_commits.changed(), if has_pending_rate_limit && !self.synced_writer_closed => {
+                    if changed.is_err() {
+                        self.synced_writer_closed = true;
+                    }
+                }
+                Ok(()) = self.pressure.changed(), if !per_attempt => {
+                    let (level, source) = *self.pressure.borrow_and_update();
+                    self.apply_memory_pressure(is_memory_pressure(level, source)).await;
+                }
+                moved = self.taught.taken() => {
+                    if let Err(error) = self.merged(moved).await {
+                        self.end(failed(self.run.identity(), &error)).await;
+                        return;
+                    }
+                }
+                ended = self.pages.ended(), if can_end_pages => {
+                    self.refresh_tightened_caps().await;
+                    let settlement = Box::pin(self.settled(ended)).await;
+                    self.settling.push(settlement);
+                }
+                () = self.analysis_wake.notified(), if budget_held => {}
+                () = sleep_until(self.run.identity().clock(), wake), if wake.is_some() => {}
+                () = self.run.governor().share().turn(WorkKind::Http), if free && starved => {}
+                // With no attempt running, nothing else settles a Session of
+                // the browser client: a browser-page place given to the Run is
+                // what draws the work items that wait. While one runs, a page's
+                // own admission may wait for that turn, so the loop leaves it
+                // to the page and draws again as an attempt ends (#2178).
+                () = self.run.governor().share().turn(WorkKind::BrowserPage), if undrawn && pages_idle => {}
+                key = next_wake(self.wakes.as_mut()) => self.state.wake(key.as_deref()),
+            }
         }
-        let free = halt.is_none() && has_room(servers, read.policy);
-        let in_flight_total = active_in_flight(servers);
-        let needed_bodies = state.needed_analysis_bodies(fetching.races);
-        let budget_held = match state.check_analysis_admission(
+    }
+
+    async fn maybe_idle(&mut self, starved: bool, undrawn: bool) -> Idled {
+        if !self.pages.idle()
+            || !self.settling.is_empty()
+            || !self.pending_rate_limit.is_empty()
+            || (self.halt.is_none() && undrawn)
+        {
+            return Idled::Waits;
+        }
+        if undrawn {
+            self.release().await;
+        }
+        let outcome = self.idled(starved).await;
+        if matches!(outcome, Idled::Ended) {
+            self.flush_analysis_held(self.run.identity().clock().now());
+        }
+        outcome
+    }
+
+    async fn cancel_shutdown(&mut self) {
+        self.flush_analysis_held(self.run.identity().clock().now());
+        self.pages.shutdown().await;
+        self.abandon_settlements().await;
+        self.state.close_admission().await;
+        self.release().await;
+    }
+
+    /// Computes room gates, analysis-budget hold timing, and wake deadline for
+    /// the next `select!` iteration, updating live progress. Returns `None`
+    /// when the analysis budget requests an immediate admission re-check.
+    async fn prepare_select_turn(&mut self, starved: bool) -> Option<TurnGates> {
+        let free = self.halt.is_none() && self.has_room();
+        let in_flight_total = self.active_in_flight();
+        let needed_bodies = self.state.needed_analysis_bodies(self.fetching.races);
+        let budget_held = match self.state.check_analysis_admission(
             in_flight_total,
             needed_bodies,
-            halt.is_none() && free && !starved,
+            self.halt.is_none() && free && !starved,
         ) {
             AnalysisAdmission::Allowed => false,
             AnalysisAdmission::Held => true,
-            AnalysisAdmission::RetryCheck => continue,
+            AnalysisAdmission::RetryCheck => return None,
         };
-        let now = run.identity().clock().now();
-        flush_analysis_held(now, &mut held_since, &held_seconds);
+        let now = self.run.identity().clock().now();
+        self.flush_analysis_held(now);
         if budget_held
-            && (state.undrawn() > 0 || state.ready_at(now).is_some_and(|ready| ready <= now))
+            && (self.state.undrawn() > 0
+                || self.state.ready_at(now).is_some_and(|ready| ready <= now))
         {
-            held_since = Some(now);
+            self.held_since = Some(now);
         }
-        let mut wake = wake_with_websub(
-            run,
-            next_wake_at(run, &read, &state, free && !starved && !budget_held),
-            websub.as_deref(),
-        );
-        let has_pending_rate_limit = !pending_rate_limit.is_empty();
-        if has_pending_rate_limit
-            && let Some(proof_wake) = pending_rate_limit.iter().map(|p| p.deadline).min()
-        {
+        let mut wake = self.wake_with_websub(self.next_wake_at(free && !starved && !budget_held));
+        if let Some(proof_wake) = self.pending_rate_limit.iter().map(|p| p.deadline).min() {
             wake = Some(wake.map_or(proof_wake, |existing| existing.min(proof_wake)));
         }
-        let handlers = if halt.is_some() {
+        let handlers = if self.halt.is_some() {
             progress::HandlerRoom::Held
         } else if free {
             progress::HandlerRoom::Free
         } else {
             progress::HandlerRoom::Full
         };
-        let gates = progress::RoomGates {
+        self.show_progress(progress::RoomGates {
             handlers,
             starved,
             budget_held,
-        };
-        show(ShowProgressArgs {
-            run,
-            resolved: effective_resolved.as_ref(),
-            policy: read.policy,
-            servers,
-            gates,
-            state: &mut state,
-            in_flight,
         })
         .await;
-        let settles = !settling.is_empty();
-        let has_websub = websub.is_some();
-        let per_attempt = state.per_attempt();
-        tokio::select! {
-            biased;
-            () = run.identity().owner().cancelled() => {
-                flush_analysis_held(
-                    run.identity().clock().now(),
-                    &mut held_since,
-                    &held_seconds,
-                );
-                pages.shutdown().await;
-                abandoned(&mut settling).await;
-                state.close_admission().await;
-                release(run, &mut state).await;
-                return;
+        Some(TurnGates {
+            free,
+            budget_held,
+            wake,
+        })
+    }
+
+    /// Refreshes `read`, `state`'s `Admission`, and `wakes` from the engine's
+    /// settings snapshot when its read counter advanced, applying only
+    /// tightened Operator policy caps downward-only and reading no file
+    /// (ADRs 0031 and 0140).
+    async fn refresh_tightened_caps(&mut self) {
+        let current = self.settings.snapshot_read();
+        if current == self.seen_snapshot {
+            return;
+        }
+        self.seen_snapshot = current;
+        let resolved = effective_resolved(&self.settings, self.tightened_resolved.as_ref());
+        if let Some(tightened) = self.settings.apply_snapshot_caps(resolved) {
+            self.read.tighten_from(&tightened);
+            self.state.apply_tightened_caps(&tightened).await;
+            if self.wakes.is_none() {
+                self.wakes = self.state.take_wakes();
             }
-            reason = run.identity().stopping(), if halt.is_none() => halt = Some(Halt::Stop(reason)),
-            reason = run.sink_failed(), if halt.is_none() => halt = Some(Halt::SinkFailed(reason)),
-            Some(event) = next_websub_event(websub.as_deref_mut()), if has_websub => {
-                handle_websub_event(run, &mut state, websub.as_deref_mut(), event).await;
+            self.tightened_resolved = Some(tightened);
+        }
+    }
+
+    async fn apply_memory_pressure(&mut self, under_pressure: bool) {
+        if let Err(error) = self.state.handle_memory_pressure(under_pressure).await {
+            tracing::warn!(
+                %error,
+                run_id = %self.run.identity().id(),
+                "memory-pressure handling on Run state failed"
+            );
+        }
+    }
+
+    async fn enforce_memory_budget(&mut self) {
+        if let Err(error) = self.state.enforce_memory_budget().await {
+            tracing::warn!(
+                %error,
+                run_id = %self.run.identity().id(),
+                "memory-budget enforcement on Run state failed"
+            );
+        }
+    }
+
+    /// Total attempts actively running across all serving Connections
+    /// (excluding leased items parked in `undrawn` awaiting Session draw, so
+    /// `waiting` with `max_pending_bytes == 0` can still redraw an undrawn
+    /// item when nothing runs).
+    fn active_in_flight(&self) -> usize {
+        self.servers.iter().map(|server| server.in_flight).sum()
+    }
+
+    /// Flushes elapsed time held back by the analysis byte budget into
+    /// `goodfetch.crawl.analysis_held_seconds`.
+    fn flush_analysis_held(&mut self, now: Instant) {
+        if let Some(since) = self.held_since.take() {
+            let elapsed = now.saturating_duration_since(since).as_secs_f64();
+            if elapsed > 0.0 {
+                self.held_seconds.add(elapsed);
             }
-            Some(server) = arrivals.joined.recv() => {
-                servers.push(Serving::joined(server));
-            }
-            Some(ask) = arrivals.asked.next() => {
-                answered(
-                    run,
-                    DeliveryState {
-                        state: &mut state,
-                        handoffs: &mut handoffs,
-                    },
-                    in_flight,
-                    ask,
-                )
-                .await;
-                enforce_memory_budget(run, &mut state).await;
-            }
-            () = state.serve_politeness() => {}
-            Some(written) = settling.next(), if settles => {
-                completed(CompletedArgs {
-                    run,
-                    servers: servers.as_mut_slice(),
-                    state: &mut state,
-                    fetching,
-                    websub: websub.as_deref_mut(),
-                    pending_rate_limit: &mut pending_rate_limit,
-                    synced_commits: &synced_commits,
-                    written,
-                })
-                .await;
-                enforce_memory_budget(run, &mut state).await;
-                handoffs.resolve_ready_drains(run, &mut state, in_flight).await;
-            }
-            changed = synced_commits.changed(), if has_pending_rate_limit && !synced_writer_closed => {
-                if changed.is_err() {
-                    synced_writer_closed = true;
-                }
-            }
-            Ok(()) = pressure.changed(), if !per_attempt => {
-                let (level, source) = *pressure.borrow_and_update();
-                apply_memory_pressure(run, &mut state, is_memory_pressure(level, source)).await;
-            }
-            moved = taught.taken() => {
-                if let Err(error) = merged(run, &mut state, in_flight, moved).await {
-                    end(run, &mut state, failed(run.identity(), &error)).await;
-                    return;
-                }
-            }
-            ended = pages.ended(), if !run.has_warc() || settling.is_empty() => {
-                refresh_tightened_caps(
-                    settings,
-                    &mut seen_snapshot,
-                    &mut effective_resolved,
-                    &mut read,
-                    &mut state,
-                    &mut wakes,
-                )
-                .await;
-                let settlement = Box::pin(settled(SettledArgs {
-                    run,
-                    read,
-                    state: &mut state,
-                    fetching,
-                    servers,
-                    websub: websub.as_deref(),
-                    ended,
-                }))
-                .await;
-                settling.push(settlement);
-            }
-            () = analysis_wake.notified(), if budget_held => {}
-            () = sleep_until(run.identity().clock(), wake), if wake.is_some() => {}
-            () = run.governor().share().turn(WorkKind::Http), if free && starved => {}
-            // With no attempt running, nothing else settles a Session of
-            // the browser client: a browser-page place given to the Run is
-            // what draws the work items that wait. While one runs, a page's
-            // own admission may wait for that turn, so the loop leaves it
-            // to the page and draws again as an attempt ends (#2178).
-            () = run.governor().share().turn(WorkKind::BrowserPage), if undrawn && pages.idle() => {}
-            key = next_wake(wakes.as_mut()) => state.wake(key.as_deref()),
+        }
+    }
+
+    /// Whether one of `servers` serves with fewer attempts in flight than
+    /// `policy`'s handler concurrency.
+    fn has_room(&mut self) -> bool {
+        let concurrency = self.read.policy.handler_concurrency;
+        self.servers
+            .iter_mut()
+            .any(|server| server.serves() && server.in_flight < concurrency)
+    }
+
+    /// Sets the crawl's live parts of its Run's progress (ADR 0102) as its
+    /// `servers` stand, given whether it stops, whether a serving Connection
+    /// has room, whether the governor starves it, and whether the analysis
+    /// byte budget holds it, with its admission's rate cap.
+    async fn show_progress(&mut self, mut gates: progress::RoomGates) {
+        let serving = self.servers.iter_mut().any(Serving::serves);
+        let handlers = self.active_in_flight();
+        let now = self.run.identity().clock().now();
+        let rate = self.state.rate_held(now);
+        if !serving {
+            gates.handlers = progress::HandlerRoom::Held;
+        }
+        let room = progress::room(gates, rate);
+        let concurrency = self.read.policy.handler_concurrency;
+        let queued = self.state.queued(now, HELD_DOMAINS);
+        let waiting_for_session = self.state.undrawn_domains();
+        let resolved = effective_resolved(&self.settings, self.tightened_resolved.as_ref());
+        progress::show(
+            &self.run,
+            (&queued, now),
+            resolved,
+            room,
+            (handlers, concurrency),
+            &waiting_for_session,
+            &self.fetching.in_flight,
+        )
+        .await;
+    }
+
+    /// Sets `queued`, the crawl's `goodfetch.work_item.queued`, to the
+    /// Frontier's whole depth (ADR 0050's note of 2026-11-23): the work items
+    /// its Run state has pending, as its progress counts them, those leased to
+    /// the attempts its `servers` hold left out.
+    fn count_queued(&mut self) {
+        let leased = self.active_in_flight();
+        self.queued
+            .set(usize::try_from(self.state.tally().pending(leased)).unwrap_or(usize::MAX));
+    }
+
+    /// Shows the crawl's requests by state as its Run state counts them now
+    /// and, in the same change of the Run's progress, that the attempts of the
+    /// work items `ended` left the requests `in_flight`, their outcomes
+    /// written (ADR 0102; #2167).
+    async fn show_counted<'a>(&mut self, ended: impl IntoIterator<Item = &'a str>) {
+        let tally = self.state.tally();
+        self.fetching
+            .in_flight
+            .lock()
+            .await
+            .settled(&self.run, ended, tally);
+    }
+
+    /// Ends the Run as `ending` says, once its admission gave back what it
+    /// held.
+    async fn end(&mut self, ending: Ending) {
+        self.state.close_admission().await;
+        self.run.end(ending).await;
+    }
+
+    /// Hands the Run's report the warning that `rotated` took an address
+    /// within a block blocked on its domain (ADR 0044).
+    async fn warn_rotated(&mut self, rotated: Rotated) {
+        let warning = RunWarning {
+            code: LOCAL_ADDRESS_ROTATED_WITHIN_BLOCK.to_owned(),
+            message: format!(
+                "Every block of `egress.local_addresses` was blocked on {} during the run, so the Session that replaced a blocked one took an address within a blocked block.",
+                rotated.domain_key
+            ),
+            sessions: vec![rotated.session.0],
+            folder: None,
+            path: None,
+            details: None,
+        };
+        if let Err(error) = self.run.warnings().warn(warning).await {
+            tracing::warn!(%error, run_id = %self.run.identity().id(), "the warning of a Session rotating within a block was not kept");
+        }
+    }
+
+    /// Writes what the gate changed into the run file.
+    async fn journal(&mut self) {
+        let clock = self.run.identity().clock();
+        if let Err(error) = self.state.journal(clock.wall(), clock.now()).await {
+            tracing::warn!(%error, run_id = %self.run.identity().id(), "the crawl's per-domain queues were not journaled");
+        }
+    }
+
+    /// Returns the leased work items to pending, without counting them.
+    async fn release(&mut self) {
+        if let Err(error) = self.state.release().await {
+            tracing::warn!(%error, run_id = %self.run.identity().id(), "the crawl's leases were not released");
         }
     }
 }
@@ -574,126 +703,6 @@ fn is_memory_pressure(
             source,
             Some(PressureSource::Memory | PressureSource::HostMemory) | None
         )
-}
-
-async fn apply_memory_pressure(run: &CrawlRun, state: &mut RunState, under_pressure: bool) {
-    if let Err(error) = state.handle_memory_pressure(under_pressure).await {
-        tracing::warn!(
-            %error,
-            run_id = %run.identity().id(),
-            "memory-pressure handling on Run state failed"
-        );
-    }
-}
-
-async fn enforce_memory_budget(run: &CrawlRun, state: &mut RunState) {
-    if let Err(error) = state.enforce_memory_budget().await {
-        tracing::warn!(
-            %error,
-            run_id = %run.identity().id(),
-            "memory-budget enforcement on Run state failed"
-        );
-    }
-}
-
-/// Total attempts actively running across all serving Connections (excluding
-/// leased items parked in `undrawn` awaiting Session draw, so `waiting` with
-/// `max_pending_bytes == 0` can still redraw an undrawn item when nothing runs).
-fn active_in_flight(servers: &[Serving]) -> usize {
-    servers.iter().map(|server| server.in_flight).sum()
-}
-
-/// Flushes elapsed time held back by the analysis byte budget into
-/// `goodfetch.crawl.analysis_held_seconds`.
-fn flush_analysis_held(
-    now: Instant,
-    held_since: &mut Option<Instant>,
-    held_seconds: &goodfetch_engine::metrics::F64Counter,
-) {
-    if let Some(since) = held_since.take() {
-        let elapsed = now.saturating_duration_since(since).as_secs_f64();
-        if elapsed > 0.0 {
-            held_seconds.add(elapsed);
-        }
-    }
-}
-
-/// Whether one of `servers` serves with fewer attempts in flight than
-/// `policy`'s handler concurrency.
-fn has_room(servers: &mut [Serving], policy: CrawlPolicy) -> bool {
-    servers
-        .iter_mut()
-        .any(|server| server.serves() && server.in_flight < policy.handler_concurrency)
-}
-
-struct ShowProgressArgs<'a> {
-    run: &'a CrawlRun,
-    resolved: &'a Resolved,
-    policy: CrawlPolicy,
-    servers: &'a mut [Serving],
-    gates: progress::RoomGates,
-    state: &'a mut RunState,
-    in_flight: &'a SharedInFlight,
-}
-
-/// Sets the crawl's live parts of its Run's progress (ADR 0102) as its
-/// `servers` stand, given whether it stops, whether a serving Connection
-/// has room, whether the governor starves it, and whether the analysis byte
-/// budget holds it, with its admission's rate cap.
-async fn show(args: ShowProgressArgs<'_>) {
-    let ShowProgressArgs {
-        run,
-        resolved,
-        policy,
-        servers,
-        mut gates,
-        state,
-        in_flight,
-    } = args;
-    let serving = servers.iter_mut().any(Serving::serves);
-    let handlers = servers.iter().map(|server| server.in_flight).sum();
-    let now = run.identity().clock().now();
-    let rate = state.rate_held(now);
-    if !serving {
-        gates.handlers = progress::HandlerRoom::Held;
-    }
-    let room = progress::room(gates, rate);
-    let concurrency = policy.handler_concurrency;
-    let queued = state.queued(now, HELD_DOMAINS);
-    let waiting_for_session = state.undrawn_domains();
-    progress::show(
-        run,
-        (&queued, now),
-        resolved,
-        room,
-        (handlers, concurrency),
-        &waiting_for_session,
-        in_flight,
-    )
-    .await;
-}
-
-/// Sets `count`, the crawl's `goodfetch.work_item.queued`, to the
-/// Frontier's whole depth (ADR 0050's note of 2026-11-23): the work items
-/// its Run state `state` has pending, as its progress counts them, those
-/// leased to the attempts its `servers` hold left out.
-fn count_queued(state: &RunState, servers: &[Serving], count: &mut Level) {
-    let leased = servers.iter().map(|server| server.in_flight).sum();
-    count.set(usize::try_from(state.tally().pending(leased)).unwrap_or(usize::MAX));
-}
-
-/// Shows the crawl's requests by state as its Run state `state` counts
-/// them now and, in the same change of the Run's progress, that the
-/// attempts of the work items `ended` left the requests `in_flight`, their
-/// outcomes written (ADR 0102; #2167).
-async fn show_counted<'a>(
-    run: &CrawlRun,
-    state: &mut RunState,
-    in_flight: &SharedInFlight,
-    ended: impl IntoIterator<Item = &'a str>,
-) {
-    let tally = state.tally();
-    in_flight.lock().await.settled(run, ended, tally);
 }
 
 /// The ending of a crawl whose state or admission failed with `error`, or
@@ -714,45 +723,12 @@ pub(crate) fn failed(run: &RunIdentity, error: &dyn std::fmt::Display) -> Ending
     })
 }
 
-/// Ends the Run as `ending` says, once its admission gave back what it held.
-async fn end(run: &CrawlRun, state: &mut RunState, ending: Ending) {
-    state.close_admission().await;
-    run.end(ending).await;
-}
-
 /// The next key of the Run that a Permit given back woke, `None` for every
 /// held key; never, when the Run shares no Politeness.
 async fn next_wake(wakes: Option<&mut Wakes>) -> Option<String> {
     match wakes {
         Some(wakes) => wakes.next().await,
         None => std::future::pending().await,
-    }
-}
-
-/// Hands the Run's report the warning that `rotated` took an address within
-/// a block blocked on its domain (ADR 0044).
-async fn warn_rotated(run: &CrawlRun, rotated: Rotated) {
-    let warning = RunWarning {
-        code: LOCAL_ADDRESS_ROTATED_WITHIN_BLOCK.to_owned(),
-        message: format!(
-            "Every block of `egress.local_addresses` was blocked on {} during the run, so the Session that replaced a blocked one took an address within a blocked block.",
-            rotated.domain_key
-        ),
-        sessions: vec![rotated.session.0],
-        folder: None,
-        path: None,
-        details: None,
-    };
-    if let Err(error) = run.warnings().warn(warning).await {
-        tracing::warn!(%error, run_id = %run.identity().id(), "the warning of a Session rotating within a block was not kept");
-    }
-}
-
-/// Writes what the gate changed into the run file.
-async fn journal(run: &CrawlRun, state: &mut RunState) {
-    let clock = run.identity().clock();
-    if let Err(error) = state.journal(clock.wall(), clock.now()).await {
-        tracing::warn!(%error, run_id = %run.identity().id(), "the crawl's per-domain queues were not journaled");
     }
 }
 
@@ -772,13 +748,6 @@ fn count_retry(run: &RunIdentity) {
         .with_unit(WORK_ITEM_RETRIED.unit)
         .build()
         .add(1, &[]);
-}
-
-/// Returns the leased work items to pending, without counting them.
-async fn release(run: &CrawlRun, state: &mut RunState) {
-    if let Err(error) = state.release().await {
-        tracing::warn!(%error, run_id = %run.identity().id(), "the crawl's leases were not released");
-    }
 }
 
 #[cfg(test)]

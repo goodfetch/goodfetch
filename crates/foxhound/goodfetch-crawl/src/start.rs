@@ -897,16 +897,18 @@ async fn drive_resumed_crawl(args: ResumedCrawlArgs) {
     };
     let hooks = redeclared.record(run.identity().id(), run.state()).await;
     // Boxed: the resumed delivery's future is large.
-    Box::pin(delivery::resume(delivery::ResumeArgs {
-        run,
-        context,
-        settings,
-        crawls,
-        tiers,
+    Box::pin(delivery::resume(
+        delivery::Launch {
+            run,
+            context,
+            settings,
+            crawls,
+            tiers,
+            hooks,
+            feed_row_source,
+        },
         opening,
-        hooks,
-        feed_row_source,
-    }))
+    ))
     .await;
 }
 
@@ -2492,22 +2494,27 @@ async fn start_new(args: StartNewArgs<'_>) -> Result<CrawlStarted, CallError> {
     mark_initial_idle(&run, &settings, &seeds);
     let code_free = CodeFree::of(crawl, &crawls, &tiers, run.identity());
     let yield_policy = crate::yield_check::YieldPolicy::from_resolved(Some(settings.resolved()));
-    run.identity().spawn(delivery::drive(delivery::DriveArgs {
-        run: Arc::clone(&run),
-        context: context.clone(),
-        arrivals: crawls
-            .open_with_held(&run, egress, serving, opening, initial_held_domains)
-            .await,
-        crawls,
-        settings,
-        tiers,
-        labels,
-        choices: TierChoices::default(),
-        code_free,
-        hooks,
-        yield_policy,
-        feed_row_source,
-    }));
+    let arrivals = crawls
+        .open_with_held(&run, egress, serving, opening, initial_held_domains)
+        .await;
+    run.identity().spawn(delivery::drive(
+        delivery::Launch {
+            run: Arc::clone(&run),
+            context: context.clone(),
+            settings,
+            crawls,
+            tiers,
+            hooks,
+            feed_row_source,
+        },
+        delivery::OpenedCrawl {
+            arrivals,
+            labels,
+            choices: TierChoices::default(),
+            code_free,
+            yield_policy,
+        },
+    ));
     Ok(CrawlStarted {
         started,
         seeds,

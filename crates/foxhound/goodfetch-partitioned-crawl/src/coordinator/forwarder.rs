@@ -2326,7 +2326,6 @@ mod tests {
     use goodfetch_protocol::foxhound::crawl::{
         MAX_REPORT_DOMAIN_BYTES, PARTITION_FORWARD_INCOMPLETE,
     };
-    use goodfetch_protocol::foxhound::frontier::HttpMethod;
     use goodfetch_protocol::run::RUN_NOT_FOUND;
     use goodfetch_protocol::settings::SettingsLayer;
     use goodfetch_test_support::TestEnv;
@@ -2334,39 +2333,13 @@ mod tests {
     use serde_json::json;
 
     use super::outbox::FORWARD_OUTBOX_FILE;
+    use super::outbox::tests::{forwarded_items, slot};
     use super::*;
     use crate::coordinator::handoff_tests::{
         ScriptedPeer, deduplicating_owner, durable_links_with_refused_delete, idle_forwarder,
         inline_store, observing_owner,
     };
     use crate::rendezvous::PartitionSlot;
-
-    fn slot(partition: u32, member: &str, run_id: &str) -> PartitionSlot {
-        PartitionSlot {
-            partition,
-            member: member.to_owned(),
-            run_id: RunId::parse(run_id).unwrap(),
-            peer_address: format!("{member}:9671"),
-        }
-    }
-
-    fn forwarded_items(count: usize, domain: &str, target_partition: u32) -> Vec<ForwardedItem> {
-        (1..=count)
-            .map(|i| ForwardedItem {
-                url: format!("https://{domain}/page-{i}"),
-                label: "page".to_owned(),
-                payload: None,
-                method: HttpMethod::get(),
-                body: None,
-                key: None,
-                priority: 0,
-                forefront: false,
-                domain_key: domain.to_owned(),
-                target_partition,
-                map_epoch: 1,
-            })
-            .collect()
-    }
 
     fn test_handle() -> (Arc<ForwarderHandle>, watch::Receiver<ForwarderStop>) {
         idle_forwarder(

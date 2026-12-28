@@ -823,7 +823,7 @@ pub(super) mod tests {
     use super::*;
     use crate::rendezvous::PartitionSlot;
 
-    fn slot(partition: u32, member: &str, run_id: &str) -> PartitionSlot {
+    pub(in super::super) fn slot(partition: u32, member: &str, run_id: &str) -> PartitionSlot {
         PartitionSlot {
             partition,
             member: member.to_owned(),
@@ -832,7 +832,11 @@ pub(super) mod tests {
         }
     }
 
-    fn forwarded_items(count: usize, domain: &str, target_partition: u32) -> Vec<ForwardedItem> {
+    pub(in super::super) fn forwarded_items(
+        count: usize,
+        domain: &str,
+        target_partition: u32,
+    ) -> Vec<ForwardedItem> {
         (1..=count)
             .map(|i| ForwardedItem {
                 url: format!("https://{domain}/page-{i}"),

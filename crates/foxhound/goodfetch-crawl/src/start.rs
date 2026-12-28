@@ -49,8 +49,9 @@ use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::egress::Policy;
 use goodfetch_engine::response_limits::check_analysis_budget;
 use goodfetch_engine::run::{
-    InProgram, ResumeSource, StartLimits, check_detached_resolved, checkpoint_interval,
-    client_start_preflight, resume_run, run_error, run_id, run_layer, start_error,
+    InProgram, ResumeSource, StartLimits, StartResume, check_detached_resolved,
+    checkpoint_interval, client_start_preflight, resume_run, run_error, run_id, run_layer,
+    start_error,
 };
 use goodfetch_engine::run_state::run_row;
 use goodfetch_engine::runs::{
@@ -2775,15 +2776,15 @@ async fn resume_started(args: ResumeStartedArgs<'_>) -> Result<CrawlStarted, Cal
         .map(|attach| start_resume_attachments.stage(run_id.clone(), context.clone(), attach));
     let resume_outcome = resume_run(
         context,
-        run_id,
         from_checkpoint,
-        settings,
-        timeout,
-        ResumeSource::Start {
+        ResumeSource::Start(Box::new(StartResume {
+            run_id,
+            settings,
+            timeout,
             redeclared,
             detached,
-            recorded,
-        },
+            recorded: recorded.map(|recorded| *recorded),
+        })),
         Vec::new(),
     )
     .await;

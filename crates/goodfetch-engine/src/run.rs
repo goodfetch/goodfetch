@@ -1311,15 +1311,15 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
         Started::Interrupted(run_id) => {
             let started = resume_run(
                 &context,
-                run_id,
                 None,
-                settings,
-                timeout,
-                ResumeSource::Start {
+                ResumeSource::Start(Box::new(StartResume {
+                    run_id,
+                    settings,
+                    timeout,
                     redeclared: ReopenRedeclared::ALL,
                     detached: false,
                     recorded: None,
-                },
+                })),
                 params.accept_plugin_change,
             )
             .await?;
@@ -1925,7 +1925,7 @@ async fn resume_with_recipe(
     checkpoint_path: Option<PathBuf>,
     raw_checkpoint: Option<String>,
 ) -> Result<RunStarted, CallError> {
-    let (settings, checked) = prepare_resume(
+    let checked = prepare_resume(
         &context,
         &params.run_id,
         &params.settings,
@@ -1942,23 +1942,52 @@ async fn resume_with_recipe(
         surface: context.surface(),
     });
     let checkpoint = checkpoint_path.map(|path| FromCheckpoint { path, rollback });
-    let timeout = settings.resolved().get(&TIMEOUT_RUN);
     resume_run(
         &context,
-        params.run_id,
         checkpoint,
-        settings,
-        timeout,
         ResumeSource::Resume(Box::new(checked)),
         Vec::new(),
     )
     .await
 }
 
-/// The preflight that checked the state a resume or retry must still find.
+/// The preflight that checked the Run ID, resolved settings, derived opening
+/// parameters, persisted state, and any verified `strict_replay` archive a
+/// resume or retry must still find.
 pub struct ResumePreflight {
+    run_id: RunId,
+    settings: RunSettings,
+    checkpoint_interval: Option<std::time::Duration>,
+    timeout: Option<std::time::Duration>,
     recorded: RecordedResume,
     replayed: Option<crate::response_recording::Replayed>,
+}
+
+/// Caller-owned reopen options passed to [`ResumePreflight::reopen`].
+#[derive(Debug, Default)]
+pub struct ReopenOptions {
+    /// A Checkpoint to restore from, with optional rollback attribution.
+    pub checkpoint: Option<FromCheckpoint>,
+    /// Whether reopening under the `RetryFailed` lifecycle event.
+    pub retry_failed: bool,
+    /// Persisted declarations the caller redeclared.
+    pub redeclared: ReopenRedeclared,
+    /// Whether the reopened Run outlives the Connection that opened it.
+    pub detached: bool,
+    /// Plugins whose changed digest the caller explicitly accepted.
+    pub accept_plugin_change: Vec<String>,
+    /// Who accepted plugin digest changes, when `accept_plugin_change` is non-empty.
+    pub accepted_by: Option<RollbackBy>,
+}
+
+/// Outcome of [`ResumePreflight::reopen`], carrying both the activated
+/// [`Resumed`] result and the checked [`RunSettings`] needed for driver
+/// startup.
+pub struct Reopened {
+    /// Outcome of reopening the Run in the registry.
+    pub resumed: Resumed,
+    /// Checked resolved settings retained from [`prepare_resume`].
+    pub settings: RunSettings,
 }
 
 /// Resolve and validate the settings and recording before reopening or
@@ -1979,7 +2008,7 @@ pub async fn prepare_resume(
     project: Option<goodfetch_protocol::settings::ProjectSettings>,
     checkpoint: Option<(&std::path::Path, &str)>,
     origin: RunOrigin,
-) -> Result<(RunSettings, ResumePreflight), CallError> {
+) -> Result<ResumePreflight, CallError> {
     let (path, raw) = checkpoint.unzip();
     let recorded = match context.runs().recorded_for_resume(run_id, path).await {
         Ok(recorded) => Ok(recorded),
@@ -2042,11 +2071,36 @@ pub async fn prepare_resume(
         }
         _ => None,
     };
-    Ok((settings, ResumePreflight { recorded, replayed }))
+    let checkpoint_interval = checkpoint_interval(settings.resolved());
+    let timeout = settings.resolved().get(&TIMEOUT_RUN);
+    Ok(ResumePreflight {
+        run_id: run_id.clone(),
+        settings,
+        checkpoint_interval,
+        timeout,
+        recorded,
+        replayed,
+    })
 }
 
 impl ResumePreflight {
-    /// Reopen only the checked state, attaching the recording to a new writer.
+    /// Checked resolved settings retained from [`prepare_resume`].
+    #[must_use]
+    pub const fn settings(&self) -> &RunSettings {
+        &self.settings
+    }
+
+    /// Read-only view of the checked effective settings for pre-activation
+    /// checks.
+    #[must_use]
+    pub fn resolved(&self) -> &Resolved {
+        self.settings.resolved()
+    }
+
+    /// Reopen only the checked state, constructing the registry [`Resume`]
+    /// request from this preflight's checked `RunId`, `RunSettings`,
+    /// `checkpoint_interval`, and `timeout`, and attaching any verified or
+    /// persisted recording to the reopened Run.
     ///
     /// # Errors
     ///
@@ -2059,11 +2113,22 @@ impl ResumePreflight {
     pub async fn reopen(
         mut self,
         context: &CallContext,
-        settings: &RunSettings,
-        resume: Resume,
-    ) -> Result<Resumed, CallError> {
-        let retry = resume.retry_failed;
+        options: ReopenOptions,
+    ) -> Result<Reopened, CallError> {
+        let retry = options.retry_failed;
         let recording = self.recorded.recording.take();
+        let resume = Resume {
+            run_id: self.run_id,
+            checkpoint: options.checkpoint,
+            checkpoint_interval: self.checkpoint_interval,
+            timeout: self.timeout,
+            settings: Some(self.settings.clone()),
+            retry_failed: options.retry_failed,
+            redeclared: options.redeclared,
+            detached: options.detached,
+            accept_plugin_change: options.accept_plugin_change,
+            accepted_by: options.accepted_by,
+        };
         let resumed = context
             .runs()
             .resume_checked(resume, Some(self.recorded))
@@ -2079,67 +2144,80 @@ impl ResumePreflight {
                 && let Some(value) = recording
                 && let Ok(recording) = serde_json::from_value::<Recording>(value)
             {
-                let prepared =
-                    prepare_recording(Some(recording), None, settings.resolved(), None, context)
-                        .await?;
+                let prepared = prepare_recording(
+                    Some(recording),
+                    None,
+                    self.settings.resolved(),
+                    None,
+                    context,
+                )
+                .await?;
                 prepared.attach(context, run.identity.id(), Some(run.state.clone()));
             }
         }
-        Ok(resumed)
+        Ok(Reopened {
+            resumed,
+            settings: self.settings,
+        })
     }
 }
 
-/// How [`resume_run`] was reached: directly from `run.resume` (which runs
-/// [`Driving::reopen_check`](crate::runs::Driving::reopen_check) and restores
-/// any persisted Response recording), or from a `*.start` operation (which
-/// owns its own Response recording and skips `reopen_check` only when
-/// `redeclared` is `true`).
-pub enum ResumeSource {
-    /// `run.resume` uses the settings and recording from its preflight.
-    Resume(Box<ResumePreflight>),
-    /// `run.start` or `crawl.start`: owns its own recording; skips individual
-    /// persisted checks in `reopen_check` according to `redeclared`, and
-    /// detaches the resumed Run from its Connection when `detached` is `true`.
-    Start {
-        /// Which persisted declarations this start redeclared.
-        redeclared: ReopenRedeclared,
-        /// Whether the resumed Run outlives the Connection that started it.
-        detached: bool,
-        /// A local Checkpoint already checked against the start's recording.
-        recorded: Option<Box<RecordedResume>>,
-    },
+/// Start-owned parameters for resuming an interrupted Run from `run.start` or
+/// `crawl.start`.
+pub struct StartResume {
+    /// Run ID to resume.
+    pub run_id: RunId,
+    /// Resolved settings from the start call.
+    pub settings: RunSettings,
+    /// Optional per-call timeout override (on a fresh clock, ADR 0102).
+    pub timeout: Option<std::time::Duration>,
+    /// Which persisted declarations this start redeclared.
+    pub redeclared: ReopenRedeclared,
+    /// Whether the resumed Run outlives the Connection that started it.
+    pub detached: bool,
+    /// A local Checkpoint already checked against the start's recording.
+    pub recorded: Option<RecordedResume>,
 }
 
-/// Resumes the Run `run_id` from its run file, or the Checkpoint at
-/// `checkpoint`, under `settings`, bounded by `timeout` on a fresh clock,
-/// and starts its kind's driver, as `run.resume` does and a start under
-/// the ID of an interrupted Run does (ADR 0102), `source` naming whether
-/// a start redeclared what its program holds: a Run this engine runs
-/// already raises `run_in_use`, a finished one is answered as it ended,
-/// and one its kind's
+/// How [`resume_run`] was reached: directly from `run.resume` (which uses the
+/// checked settings, opening parameters, and recording from
+/// [`ResumePreflight`]), or from a `*.start` operation (which supplies its own
+/// start settings, per-call timeout override, and Response recording, and skips
+/// individual persisted checks in `reopen_check` according to `redeclared`).
+pub enum ResumeSource {
+    /// `run.resume` uses the Run ID, settings, opening parameters, and
+    /// recording retained in its preflight.
+    Resume(Box<ResumePreflight>),
+    /// `run.start` or `crawl.start`: owns its own start settings, timeout
+    /// override, and recording; skips individual persisted checks in
+    /// `reopen_check` according to `redeclared`, and detaches the resumed Run
+    /// from its Connection when `detached` is `true`.
+    Start(Box<StartResume>),
+}
+
+/// Resumes the Run named by `source` from its run file, or the Checkpoint at
+/// `checkpoint`, under its checked settings and timeout on a fresh clock, and
+/// starts its kind's driver, as `run.resume` does and a start under the ID of
+/// an interrupted Run does (ADR 0102), `source` naming whether a start
+/// redeclared what its program holds: a Run this engine runs already raises
+/// `run_in_use`, a finished one is answered as it ended, and one its kind's
 /// [`Driving::reopen_check`](crate::runs::Driving::reopen_check) refuses
 /// when no start redeclared stays as it is.
 ///
 /// # Errors
 ///
 /// As [`run_error`] maps the resume's failure.
+///
+/// # Cancel safety
+///
+/// Called only from non-cancellable openers. Once sent, the resume may take
+/// the writer role even if the caller stops waiting.
 pub async fn resume_run(
     context: &CallContext,
-    run_id: RunId,
     checkpoint: Option<FromCheckpoint>,
-    settings: RunSettings,
-    timeout: Option<std::time::Duration>,
     source: ResumeSource,
     accept_plugin_change: Vec<String>,
 ) -> Result<RunStarted, CallError> {
-    let (redeclared, detached) = match &source {
-        ResumeSource::Resume(_) => (ReopenRedeclared::NONE, false),
-        ResumeSource::Start {
-            redeclared,
-            detached,
-            ..
-        } => (*redeclared, *detached),
-    };
     let accepted_by = (!accept_plugin_change.is_empty()).then(|| RollbackBy {
         actor: if context.answers_as_a_person() {
             Actor::Person {
@@ -2152,25 +2230,50 @@ pub async fn resume_run(
         },
         surface: context.surface(),
     });
-    let request = Resume {
-        run_id,
-        checkpoint,
-        checkpoint_interval: checkpoint_interval(settings.resolved()),
-        timeout,
-        settings: Some(settings.clone()),
-        retry_failed: false,
-        redeclared,
-        detached,
-        accept_plugin_change,
-        accepted_by,
-    };
-    let resumed = match source {
-        ResumeSource::Resume(checked) => checked.reopen(context, &settings, request).await?,
-        ResumeSource::Start { recorded, .. } => context
-            .runs()
-            .resume_checked(request, recorded.map(|recorded| *recorded))
-            .await
-            .map_err(|error| run_error(error, context))?,
+    let Reopened { resumed, settings } = match source {
+        ResumeSource::Resume(checked) => {
+            checked
+                .reopen(
+                    context,
+                    ReopenOptions {
+                        checkpoint,
+                        retry_failed: false,
+                        redeclared: ReopenRedeclared::NONE,
+                        detached: false,
+                        accept_plugin_change,
+                        accepted_by,
+                    },
+                )
+                .await?
+        }
+        ResumeSource::Start(start) => {
+            let StartResume {
+                run_id,
+                settings,
+                timeout,
+                redeclared,
+                detached,
+                recorded,
+            } = *start;
+            let request = Resume {
+                run_id,
+                checkpoint,
+                checkpoint_interval: checkpoint_interval(settings.resolved()),
+                timeout,
+                settings: Some(settings.clone()),
+                retry_failed: false,
+                redeclared,
+                detached,
+                accept_plugin_change,
+                accepted_by,
+            };
+            let resumed = context
+                .runs()
+                .resume_checked(request, recorded)
+                .await
+                .map_err(|error| run_error(error, context))?;
+            Reopened { resumed, settings }
+        }
     };
     match resumed {
         Resumed::New {

@@ -112,6 +112,12 @@ Untraced ==
                      ELSE IF e = Line.lead_epoch THEN Members ELSE {}
                  IN \E m \in candidates, S \in SUBSET Members :
                      StartLead(m, e, S)
+       \/ /\ Line.transition = "raise"
+          /\ "member" \in DOMAIN Line
+          /\ role[Line.member] = "follower"
+          /\ \E e \in 1..(Line.lead_epoch - 1) :
+              /\ assigned[e] = {Line.member}
+              /\ StartLead(Line.member, e, {Line.member})
        \/ /\ Line.transition = "refuse_stale"
           /\ \E e \in 1..Line.highest_lead_epoch :
               /\ assigned[e] = {}

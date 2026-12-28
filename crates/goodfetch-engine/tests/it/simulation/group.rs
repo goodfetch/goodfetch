@@ -1056,7 +1056,8 @@ fn vm_promotion_demotion_and_returning_lead_across_membership_change_hold_one_le
         //    from the Group backup at epoch 2 (`group promote --from-backup`).
         assert!(lead_a.demote());
         let mut lead_b = Leadership::promoted("member-b", LeadEpoch::new(2), all_member_names());
-        epochs_b.admit(LeadEpoch::new(2)).unwrap();
+        epochs_b = LeadEpochs::for_member("member-b", LeadEpoch::new(2));
+        assert_eq!(epochs_b.highest(), LeadEpoch::new(2));
         ledger_b.restore_from_backup(&backup_ledger).unwrap();
 
         // 3. Before a majority of previous members `{member-a, member-b, member-c}`

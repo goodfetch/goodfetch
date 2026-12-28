@@ -216,16 +216,15 @@ impl ControlState {
     }
 
     /// Records a fail-closed pending handoff session (`state: None`) in
-    /// bounded `history` without setting `active` and advances `stale_armed`
-    /// tracking to `capture_epoch`, so frames armed under a prior holder's
-    /// `controlSeq` can be updated before the new holder's baseline capture
-    /// runs (ADR 0048).
+    /// bounded `history` without setting `active` and without pre-marking
+    /// unsent frames (each frame advances in `armed_contexts` only once its
+    /// `SET_CONTROL(true, pending_seq)` completes on `capture_epoch`), so
+    /// frames armed under a prior holder's `controlSeq` can be updated before
+    /// the new holder's baseline capture runs (ADR 0048).
     pub(super) fn commit_pending_handoff(
         &mut self,
         navigation: NavigationKey,
         holder: String,
-        capture_epoch: u64,
-        stale_armed: &[(TargetSession, ExecutionContextId)],
     ) -> u64 {
         if self.navigation.as_ref() != Some(&navigation) {
             self.navigation = Some(navigation);
@@ -243,9 +242,6 @@ impl ControlState {
             let _ = self.history.pop_front();
         }
         self.history.push_back(entry);
-        for (session, context) in stale_armed {
-            self.mark_armed(session.clone(), *context, capture_epoch);
-        }
         seq
     }
 

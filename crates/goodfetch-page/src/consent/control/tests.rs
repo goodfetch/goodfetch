@@ -308,16 +308,17 @@ fn pending_handoff_tracks_stale_armed_contexts_and_stale_release_preserves_commi
     let stale_contexts = state.stale_armed_contexts(&live, bob_epoch);
     assert_eq!(stale_contexts, vec![sub_ctx.clone()]);
 
-    let s_pending = state.commit_pending_handoff(
-        current_nav.clone(),
-        "grant:g-bob".to_owned(),
-        bob_epoch,
-        &stale_contexts,
-    );
+    let s_pending = state.commit_pending_handoff(current_nav.clone(), "grant:g-bob".to_owned());
     assert!(s_pending > s_alice);
     // `active` stays `None` so Bob's real baseline capture still proceeds.
     assert_eq!(state.active_seq_for(&current_nav), None);
-    // `sub_ctx` is now at `bob_epoch`, so a concurrent check at `bob_epoch` finds no stale frames.
+    // N1: `commit_pending_handoff` does NOT pre-mark unsent frames before
+    // `dispatch_control_command` actually completes `SET_CONTROL(true, s_pending)`.
+    assert_eq!(
+        state.stale_armed_contexts(&live, bob_epoch),
+        vec![sub_ctx.clone()]
+    );
+    state.mark_armed(sub_ctx.0.clone(), sub_ctx.1, bob_epoch);
     assert_eq!(
         state.stale_armed_contexts(&live, bob_epoch),
         Vec::<(TargetSession, i64)>::new()

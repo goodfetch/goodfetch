@@ -489,10 +489,13 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const runnerSrc = fs.readFileSync(0, "utf8");
 
-function makeHarness({ readable = false, top = true } = {}) {
+function makeHarness({ readable = false, top = true, withReject = false, inputRejectInLabel = false } = {}) {
   const sent = [];
   const initConfigs = [];
+  const evalResps = [];
   const listeners = new Map();
+  let now = 0;
+  let mutationCb = null;
   let savedCallback = null;
   let lastDomActions = null;
 
@@ -509,6 +512,7 @@ function makeHarness({ readable = false, top = true } = {}) {
       return node === this || this.children.includes(node);
     }
     closest(sel) {
+      if (sel === "label" && this._label) return this._label;
       return sel.includes("button") && this._isButton ? this : null;
     }
     getAttribute() { return null; }
@@ -549,18 +553,43 @@ function makeHarness({ readable = false, top = true } = {}) {
       _isButton: true,
       _innerText: "Accept all",
     });
+    const children = [btn];
+    let rejectBtn = null;
+    if (withReject) {
+      if (inputRejectInLabel) {
+        const label = Object.assign(new HTMLElement(), {
+          localName: "label",
+          _innerText: "Reject all",
+        });
+        rejectBtn = Object.assign(new HTMLInputElement(), {
+          localName: "input",
+          _isButton: true,
+          value: "Reject all",
+          labels: [label],
+          _label: label,
+        });
+      } else {
+        rejectBtn = Object.assign(new HTMLElement(), {
+          localName: "button",
+          _isButton: true,
+          _innerText: "Reject all",
+        });
+      }
+      children.push(rejectBtn);
+    }
     const dlg = Object.assign(new HTMLElement(), {
       id,
       localName: "dialog",
       _isDialog: true,
       _innerText: "We use cookies",
-      children: [btn],
+      children,
       _rect: readable
         ? { left: 0, top: 620, right: 200, bottom: 720, width: 200, height: 100 }
         : { left: 0, top: 0, right: 1280, bottom: 720, width: 1280, height: 720 },
     });
     btn.parentElement = dlg;
-    return { dialog: dlg, acceptBtn: btn };
+    if (rejectBtn) rejectBtn.parentElement = dlg;
+    return { dialog: dlg, acceptBtn: btn, rejectBtn };
   };
   const firstPrompt = makePrompt("cmp-wall");
   const prompts = [firstPrompt];
@@ -568,7 +597,7 @@ function makeHarness({ readable = false, top = true } = {}) {
   const acceptBtn = firstPrompt.acceptBtn;
 
   const document = {
-    documentElement: null,
+    documentElement: new Element(),
     body: dialog,
     addEventListener(type, fn, capture) {
       if (type === "click" && capture) listeners.set(fn, true);
@@ -612,6 +641,8 @@ function makeHarness({ readable = false, top = true } = {}) {
       if (msg.type === "initResp") {
         initConfigs.push(msg.config);
         lastDomActions = this.domActions;
+      } else if (msg.type === "evalResp") {
+        evalResps.push(msg);
       }
     }
   }
@@ -623,9 +654,12 @@ function makeHarness({ readable = false, top = true } = {}) {
     Node,
     ShadowRoot,
     NodeFilter: { SHOW_ELEMENT: 1, FILTER_SKIP: 3, FILTER_REJECT: 2 },
-    MutationObserver: class { observe() {} },
+    MutationObserver: class {
+      constructor(cb) { mutationCb = cb; }
+      observe() {}
+    },
     CSS: { escape: (s) => s },
-    performance: { now: () => 0 },
+    performance: { now: () => now },
     location: { href: "https://consent.test/seq" },
     innerWidth: 1280,
     innerHeight: 720,
@@ -646,7 +680,10 @@ function makeHarness({ readable = false, top = true } = {}) {
       checkHeuristicPatterns: (t) => ({ patterns: t.includes("cookies") ? ["cookies"] : [] }),
       classifyButtons: (btns) => {
         for (const b of btns) {
-          b.regexClassification = b.text.toLowerCase().includes("accept") ? "accept" : "unknown";
+          const lower = b.text.toLowerCase();
+          if (lower.includes("reject")) b.regexClassification = "reject";
+          else if (lower.includes("accept")) b.regexClassification = "accept";
+          else b.regexClassification = "unknown";
         }
       },
     },
@@ -670,12 +707,19 @@ function makeHarness({ readable = false, top = true } = {}) {
     prompts.push(extra);
     return extra;
   };
+  const triggerMutation = (node = dialog) => {
+    mutationCb?.([{ type: "childList", addedNodes: [node] }]);
+  };
   const flush = () => new Promise((r) => global.setTimeout(r, 10));
   return {
     api,
     sent,
     initConfigs,
+    evalResps,
     listeners,
+    firstPrompt,
+    setNow: (v) => { now = v; },
+    triggerMutation,
     emit: (msg) => savedCallback(msg),
     domActions: () => lastDomActions,
     fireTrustedAcceptClick,
@@ -925,6 +969,315 @@ function assertEq(actual, expected, label) {
       true,
       "case10 emits Outcome(Hidden) once Sheet is actually applied",
     );
+  }
+
+  // 11. R8 B1: out-of-order Sheet answers (req2 false before req1 true, and setControl(true)
+  //     while req1 is still in flight) must NEVER skip unprehide's clearing Sheet(""), and
+  //     an older req1(true) resolving after a newer req3("") must never clobber hiding.applied.
+  {
+    // 11a: req2(false) resolves first, req1(true) resolves second, then setControl(true) arrives.
+    const h = makeHarness();
+    assertEq(h.api.start("__bind", true, false, 1), "started", "case11a start");
+    h.domActions().prehide("#cmp");
+    h.domActions().hide("#other", "display");
+    const sheetsBefore = h.sent.filter((m) => m.kind === "sheet");
+    assertEq(sheetsBefore.length, 2, "case11a two in-flight sheets");
+    h.api.answer(sheetsBefore[1].id, false);
+    h.api.answer(sheetsBefore[0].id, true);
+    await h.flush();
+    assertEq(h.api.setControl(true, 2), "paused", "case11a setControl(true)");
+    const sheetsAfter = h.sent.filter((m) => m.kind === "sheet");
+    assertEq(sheetsAfter.length, 3, "case11a unprehide must send clearing Sheet");
+    assertEq(sheetsAfter[2].text, "", "case11a clearing Sheet text must be empty");
+
+    // 11b: req2(false) resolves first, setControl(true) arrives WHILE req1 is still in flight,
+    //      req3("") resolves true BEFORE req1(true) resolves -> applied must NOT revert to prehide.
+    const h2 = makeHarness();
+    assertEq(h2.api.start("__bind", true, false, 1), "started", "case11b start");
+    h2.domActions().prehide("#cmp");
+    h2.domActions().hide("#other", "display");
+    const s2 = h2.sent.filter((m) => m.kind === "sheet");
+    h2.api.answer(s2[1].id, false);
+    await h2.flush();
+    assertEq(h2.api.setControl(true, 2), "paused", "case11b setControl(true) mid-flight");
+    const s2After = h2.sent.filter((m) => m.kind === "sheet");
+    assertEq(s2After.length, 3, "case11b must send clearing Sheet while req1 still in flight");
+    assertEq(s2After[2].text, "", "case11b clearing Sheet text");
+    h2.api.answer(s2After[2].id, true);
+    h2.api.answer(s2[0].id, true);
+    await h2.flush();
+    assertEq(h2.api.setControl(false, 3), "resumed", "case11b release");
+    h2.domActions().prehide("#cmp");
+    const s2Final = h2.sent.filter((m) => m.kind === "sheet");
+    assertEq(s2Final.length, 4, "case11b must re-send prehide (applied not clobbered by stale req1)");
+
+    // 11c: after a blocked hide resolves false, unprehide when synced === "" && pendingSheets === 0
+    //      returns a Promise resolving to true (not stale Promise<false> from rolled-back sync).
+    const h3 = makeHarness();
+    assertEq(h3.api.start("__bind", true, false, 1), "started", "case11c start");
+    h3.domActions().hide("#other", "display");
+    const s3 = h3.sent.filter((m) => m.kind === "sheet");
+    h3.api.answer(s3[0].id, false);
+    await h3.flush();
+    // Clicking a connected button after a failed hide calls unprehide/sync only if prehide set;
+    // directly exercise undoPrehide() and ensure hiding recovers cleanly on retry.
+    h3.domActions().undoPrehide();
+    const retryOk = h3.domActions().hide("#other", "display");
+    assertEq(retryOk, true, "case11c hide returns true synchronously");
+    const s3After = h3.sent.filter((m) => m.kind === "sheet");
+    assertEq(s3After.length, 2, "case11c retries identical hide after rollback");
+  }
+
+  // 12. R8 B2: approved consent.domains wall — Message::Click replies "paused" BEFORE
+  //     SET_CONTROL(true) arrives. Must NOT emit false Outcome(Wall) or premature settled,
+  //     and must remove prompt from answered so release retries and accepts.
+  {
+    const h = makeHarness();
+    assertEq(h.api.start("__bind", true, false, 1), "started", "case12 start");
+    h.emit({ type: "report", state: { findCmpAttempts: 2, lifecycle: "nothingDetected" } });
+    await h.flush();
+    const wall1 = h.sent.find((m) => m.kind === "wall");
+    h.api.answer(wall1.id, "accept");
+    await h.flush();
+    const click1 = h.sent.find((m) => m.kind === "click");
+    if (!click1) throw new Error(`case12 missing click1: ${JSON.stringify(h.sent)}`);
+    h.api.answer(click1.id, "paused");
+    await h.flush();
+    assertEq(
+      h.sent.some((m) => m.kind === "outcome"),
+      false,
+      "case12 paused click must not emit false Outcome(Wall)",
+    );
+    assertEq(
+      h.sent.some((m) => m.kind === "settled"),
+      false,
+      "case12 paused click before setControl(true) must not settle prematurely",
+    );
+    assertEq(h.api.setControl(true, 2), "paused", "case12 setControl(true)");
+    assertEq(
+      h.sent.some((m) => m.kind === "settled"),
+      true,
+      "case12 settles once setControl(true) arrives",
+    );
+    assertEq(h.api.setControl(false, 3), "resumed", "case12 setControl(false)");
+    h.emit({ type: "report", state: { findCmpAttempts: 2, lifecycle: "nothingDetected" } });
+    await h.flush();
+    const walls = h.sent.filter((m) => m.kind === "wall");
+    assertEq(walls.length, 2, "case12 retries wall after release (not stranded in answered)");
+    h.api.answer(walls[1].id, "accept");
+    await h.flush();
+    const clicks = h.sent.filter((m) => m.kind === "click");
+    assertEq(clicks.length, 2, "case12 retries accept click");
+    h.firstPrompt.dialog.isConnected = false;
+    h.api.answer(clicks[1].id, true);
+    await h.flush();
+    assertEq(
+      h.sent.some((m) => m.kind === "outcome" && m.action === "accepted"),
+      true,
+      "case12 emits Outcome(Accepted) after release",
+    );
+  }
+
+  // 13. R8 B2: heuristic reject click on <input> inside <label> replies "paused" BEFORE
+  //     SET_CONTROL(true) arrives -> must NOT retry <label>, must NOT emit Outcome(Failed)/Left
+  //     or premature settled, and fast-release setControl(false) ("unchanged") retries and refuses.
+  {
+    const h = makeHarness({ withReject: true, inputRejectInLabel: true });
+    assertEq(h.api.start("__bind", true, false, 1), "started", "case13 start");
+    h.emit({ type: "report", state: { findCmpAttempts: 2, lifecycle: "nothingDetected" } });
+    await h.flush();
+    const click1 = h.sent.find((m) => m.kind === "click");
+    if (!click1) throw new Error(`case13 missing click1: ${JSON.stringify(h.sent)}`);
+    h.api.answer(click1.id, "paused");
+    await h.flush();
+    assertEq(
+      h.sent.filter((m) => m.kind === "click").length,
+      1,
+      "case13 paused click must not retry <label>",
+    );
+    assertEq(
+      h.sent.some((m) => m.kind === "outcome"),
+      false,
+      "case13 paused reject must not emit Outcome(Failed) or Outcome(Left)",
+    );
+    assertEq(
+      h.sent.some((m) => m.kind === "settled"),
+      false,
+      "case13 must not settle before control transition",
+    );
+    assertEq(h.api.setControl(false, 2), "unchanged", "case13 fast-release setControl(false)");
+    h.emit({ type: "report", state: { findCmpAttempts: 2, lifecycle: "nothingDetected" } });
+    await h.flush();
+    const clicks = h.sent.filter((m) => m.kind === "click");
+    assertEq(clicks.length, 2, "case13 retries reject click after release");
+    h.firstPrompt.dialog.isConnected = false;
+    h.api.answer(clicks[1].id, true);
+    await h.flush();
+    assertEq(
+      h.sent.some((m) => m.kind === "outcome" && m.action === "refused"),
+      true,
+      "case13 emits Outcome(Refused) after release",
+    );
+  }
+
+  // 14. R8 B2: vendor optOutResult(false) while controlHeld === true, or after clickElement/eval
+  //     received "paused" before SET_CONTROL(true), must NEVER emit Outcome(Failed) or fallBack.
+  {
+    // 14a: controlHeld === true when optOutResult(false) arrives.
+    const h = makeHarness();
+    assertEq(h.api.start("__bind", true, false, 1), "started", "case14a start");
+    h.emit({ type: "popupFound", cmp: "vendor-a" });
+    assertEq(h.api.setControl(true, 2), "paused", "case14a setControl(true)");
+    h.emit({ type: "optOutResult", cmp: "vendor-a", result: false });
+    await h.flush();
+    assertEq(
+      h.sent.some((m) => m.kind === "outcome"),
+      false,
+      "case14a optOutResult(false) during control must not emit Outcome(Failed)",
+    );
+    assertEq(h.sent.some((m) => m.kind === "settled"), true, "case14a settles under control");
+    assertEq(h.sent.some((m) => m.kind === "wall"), false, "case14a does not fallBack to heuristics");
+    assertEq(h.api.setControl(false, 3), "resumed", "case14a release starts retry pass");
+    assertEq(h.initConfigs.length, 2, "case14a retry pass started");
+
+    // 14b: GuardActions.clickElement + main-world eval receive "paused" BEFORE setControl(true).
+    const h2 = makeHarness();
+    assertEq(h2.api.start("__bind", true, false, 1), "started", "case14b start");
+    h2.emit({ type: "popupFound", cmp: "vendor-b" });
+    const clickPromise = h2.domActions().clickElement(h2.firstPrompt.acceptBtn);
+    await h2.flush();
+    const click1 = h2.sent.find((m) => m.kind === "click");
+    h2.api.answer(click1.id, "paused");
+    const clickReturn = await clickPromise;
+    assertEq(clickReturn, false, "case14b clickElement must return boolean false on paused");
+    h2.emit({ type: "eval", id: 77, snippetId: "EVAL_MAIN_1", code: "(() => true)()" });
+    await h2.flush();
+    const eval1 = h2.sent.find((m) => m.kind === "eval");
+    h2.api.answer(eval1.id, "paused");
+    await h2.flush();
+    assertEq(h2.evalResps[0].result, false, "case14b evalResp must pass boolean false on paused");
+    h2.emit({ type: "optOutResult", cmp: "vendor-b", result: false });
+    await h2.flush();
+    assertEq(
+      h2.sent.some((m) => m.kind === "outcome"),
+      false,
+      "case14b optOutResult(false) after paused click/eval must not emit Outcome(Failed)",
+    );
+    assertEq(
+      h2.sent.some((m) => m.kind === "settled"),
+      false,
+      "case14b waits for control transition before settling",
+    );
+    assertEq(h2.api.setControl(true, 2), "paused", "case14b setControl(true)");
+    assertEq(h2.sent.some((m) => m.kind === "settled"), true, "case14b settles on setControl(true)");
+    assertEq(h2.api.setControl(false, 3), "resumed", "case14b release retries pass");
+    assertEq(h2.initConfigs.length, 2, "case14b retry pass started");
+
+    // 14c: main-world eval returns "paused" during detectCmp before popupFound -> nothingDetected
+    //      must wait for control transition rather than running heuristics or settling prematurely.
+    const h3 = makeHarness();
+    assertEq(h3.api.start("__bind", true, false, 1), "started", "case14c start");
+    h3.emit({ type: "eval", id: 88, snippetId: "EVAL_MAIN_1", code: "(() => true)()" });
+    await h3.flush();
+    const evalDetect = h3.sent.find((m) => m.kind === "eval");
+    h3.api.answer(evalDetect.id, "paused");
+    await h3.flush();
+    h3.emit({ type: "report", state: { findCmpAttempts: 2, lifecycle: "nothingDetected" } });
+    await h3.flush();
+    assertEq(h3.sent.some((m) => m.kind === "wall"), false, "case14c skips heuristic fallback");
+    assertEq(h3.sent.some((m) => m.kind === "settled"), false, "case14c waits for control transition");
+    assertEq(h3.api.setControl(false, 2), "unchanged", "case14c fast-release triggers retry pass");
+    assertEq(h3.initConfigs.length, 2, "case14c retry pass started");
+  }
+
+  // 15. R8 B3: vendor autoconsentDone after blocked Sheet (isCosmetic: true) or paused
+  //     HTMLElement.prototype.click (isCosmetic: false) must NOT emit false Outcome(Hidden)/Refused
+  //     and must preserve resumePassPending / pausedPendingControl.
+  {
+    // 15a: cosmetic hide blocked + release while acting -> retry pass starts, zero Outcome(Hidden).
+    const h = makeHarness();
+    assertEq(h.api.start("__bind", true, false, 1), "started", "case15a start");
+    h.emit({ type: "popupFound", cmp: "cosmetic-cmp" });
+    h.domActions().hide("#cmp-wall", "display");
+    h.emit({ type: "autoconsentDone", cmp: "cosmetic-cmp", isCosmetic: true });
+    const sheet1 = h.sent.find((m) => m.kind === "sheet");
+    assertEq(h.api.setControl(true, 2), "paused", "case15a setControl(true)");
+    assertEq(h.api.setControl(false, 3), "resumed", "case15a setControl(false) while acting");
+    h.api.answer(sheet1.id, false);
+    await h.flush();
+    assertEq(
+      h.sent.some((m) => m.kind === "outcome" && m.action === "hidden"),
+      false,
+      "case15a blocked cosmetic Sheet must never emit false Outcome(Hidden)",
+    );
+    assertEq(
+      h.sent.some((m) => m.kind === "settled"),
+      false,
+      "case15a must not settle prematurely when retry pass is queued",
+    );
+    assertEq(h.initConfigs.length, 2, "case15a starts queued retry pass");
+
+    // 15b: non-cosmetic fire-and-forget HTMLElement.prototype.click paused before setControl.
+    const h2 = makeHarness();
+    assertEq(h2.api.start("__bind", true, false, 1), "started", "case15b start");
+    h2.emit({ type: "popupFound", cmp: "coded-cmp" });
+    h2.firstPrompt.acceptBtn.click();
+    h2.emit({ type: "autoconsentDone", cmp: "coded-cmp", isCosmetic: false });
+    await h2.flush();
+    const click1 = h2.sent.find((m) => m.kind === "click");
+    h2.api.answer(click1.id, "paused");
+    await h2.flush();
+    assertEq(
+      h2.sent.some((m) => m.kind === "outcome" && m.action === "refused"),
+      false,
+      "case15b paused coded click must never emit false Outcome(Refused)",
+    );
+    assertEq(
+      h2.sent.some((m) => m.kind === "settled"),
+      false,
+      "case15b waits for control transition before settling",
+    );
+    assertEq(h2.api.setControl(false, 2), "unchanged", "case15b fast-release triggers retry pass");
+    assertEq(h2.initConfigs.length, 2, "case15b retry pass started");
+  }
+
+  // 16. R8 N2: blocked prehide rolls back hiding.prehide so a later hide() does not leak
+  //     stale opacity CSS, and restart()/recheck() do not churn pass() while pausedPendingControl.
+  {
+    const h = makeHarness();
+    assertEq(h.api.start("__bind", true, false, 1), "started", "case16a start");
+    h.domActions().prehide("#cmp");
+    const sheet1 = h.sent.find((m) => m.kind === "sheet");
+    h.api.answer(sheet1.id, false);
+    await h.flush();
+    assertEq(h.api.setControl(false, 2), "unchanged", "case16a fast release without setControl(true)");
+    h.domActions().hide("#other", "display");
+    const sheets = h.sent.filter((m) => m.kind === "sheet");
+    assertEq(sheets.length, 2, "case16a later hide sends sheet");
+    assertEq(
+      sheets[1].text.includes("opacity: 0"),
+      false,
+      "case16a blocked prehide must not leak into subsequent hide sheet",
+    );
+
+    const h2 = makeHarness();
+    assertEq(h2.api.start("__bind", true, false, 1), "started", "case16b start");
+    h2.emit({ type: "report", state: { findCmpAttempts: 2, lifecycle: "nothingDetected" } });
+    await h2.flush();
+    const wall1 = h2.sent.find((m) => m.kind === "wall");
+    h2.api.answer(wall1.id, "paused");
+    await h2.flush();
+    h2.setNow(2000);
+    h2.api.restart();
+    h2.triggerMutation();
+    await h2.flush();
+    assertEq(
+      h2.initConfigs.length,
+      1,
+      "case16b restart/recheck must not churn pass while pausedPendingControl",
+    );
+    assertEq(h2.api.setControl(false, 2), "unchanged", "case16b release resumes pass");
+    assertEq(h2.initConfigs.length, 2, "case16b pass starts once control resolves");
   }
 })().catch((err) => {
   console.error(err);

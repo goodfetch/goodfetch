@@ -7816,13 +7816,12 @@ fn control_baseline_capture_discards_stale_snapshot_on_release_retake_aba_and_wa
     });
 }
 
-/// Regression for Section 3.7 + `apply_control_change(false)` retake skip:
-/// while Live view control is held, `answer()` returns `false` for `Eval`,
-/// skips non-empty `Sheet` updates, permits empty `Sheet ""` unprehide clears,
-/// and replies `"paused"` to `Wall` and `FramePrompt` with zero CDP side
-/// effects; and a release overtaken by a retake aborts remaining stale
-/// `SET_CONTROL(false)` commands and skips stale release emission when already
-/// retaken.
+/// Regression for Section 3.7 + R8 B2 + `apply_control_change(false)` retake
+/// skip: while Live view control is held, `answer()` returns `"paused"` for
+/// `Eval`, `Click`, `Wall`, and `FramePrompt` with zero CDP side effects, skips
+/// non-empty `Sheet` updates, permits empty `Sheet ""` unprehide clears; and a
+/// release overtaken by a retake aborts remaining stale `SET_CONTROL(false)`
+/// commands and skips stale release emission when already retaken.
 #[test]
 fn answer_blocks_eval_non_empty_sheet_and_wall_actions_while_control_held_but_allows_unprehide_clear()
  {
@@ -7911,7 +7910,7 @@ fn answer_blocks_eval_non_empty_sheet_and_wall_actions_while_control_held_but_al
                 .await;
         }
 
-        // 1. `Message::Eval` -> immediate `ANSWER(false)` with zero main-world CDP call.
+        // 1. `Message::Eval` -> immediate `ANSWER("paused")` with zero main-world CDP call.
         h.played
             .send(&[binding_called(
                 91,
@@ -7928,11 +7927,39 @@ fn answer_blocks_eval_non_empty_sheet_and_wall_actions_while_control_held_but_al
         assert_eq!(eval_ans["params"]["arguments"][0]["value"]["id"], json!(11));
         assert_eq!(
             eval_ans["params"]["arguments"][0]["value"]["value"],
-            json!(false)
+            json!("paused")
         );
         h.played
             .send(&[replay::answer(
                 &eval_ans,
+                json!({ "result": { "type": "boolean", "value": true } }),
+            )])
+            .await;
+
+        // 1b. `Message::Click` -> immediate `ANSWER("paused")` with zero guard/pointer CDP call.
+        h.played
+            .send(&[binding_called(
+                91,
+                &json!({
+                    "kind": "click",
+                    "id": 111,
+                    "handle": 1,
+                }),
+            )])
+            .await;
+        let click_ans = h.next_command().await;
+        assert_eq!(click_ans["method"], "Runtime.callFunctionOn");
+        assert_eq!(
+            click_ans["params"]["arguments"][0]["value"]["id"],
+            json!(111)
+        );
+        assert_eq!(
+            click_ans["params"]["arguments"][0]["value"]["value"],
+            json!("paused")
+        );
+        h.played
+            .send(&[replay::answer(
+                &click_ans,
                 json!({ "result": { "type": "boolean", "value": true } }),
             )])
             .await;
@@ -8167,12 +8194,13 @@ fn answer_blocks_eval_non_empty_sheet_and_wall_actions_while_control_held_but_al
     });
 }
 
-/// Regression for R7 B2: when Live view control is taken after
-/// `guard::check_element` returns `Readiness::Ready` (both on the main frame
-/// before `pointer_press` and on a child frame before `offset()`/`sheets.lift()`
-/// or inside `reach()`), `click()` MUST call `guard::landed_on` (`this.disarm()`)
-/// before returning `ANSWER(false)` and MUST NOT dispatch `mousePressed`,
-/// `DOM.scrollIntoViewIfNeeded`, or `mouseMoved` while control is held.
+/// Regression for R7 B2 + R8 B2: when Live view control is taken after
+/// `guard::check_element` returns `Readiness::Ready` (on the main frame before
+/// `pointer_press`, on a child frame inside `offset()` before scrolling, or on
+/// a child frame inside `reach()`), `click()` MUST call `guard::landed_on`
+/// (`this.disarm()`) before returning `ANSWER("paused")` and MUST NOT dispatch
+/// `mousePressed`, `DOM.scrollIntoViewIfNeeded`, or `mouseMoved` while control
+/// is held.
 #[test]
 fn click_disarms_guard_on_control_held_and_aborts_before_offset_lift_and_reach() {
     runtime().block_on(async {
@@ -8239,7 +8267,7 @@ fn click_disarms_guard_on_control_held_and_aborts_before_offset_lift_and_reach()
                         } else if decl.contains("function answer(") {
                             assert!(
                                 saw_disarm,
-                                "guard::landed_on (this.disarm()) must complete BEFORE ANSWER(false)"
+                                "guard::landed_on (this.disarm()) must complete BEFORE ANSWER(\"paused\")"
                             );
                             click_answer =
                                 Some(cmd["params"]["arguments"][0]["value"]["value"].clone());
@@ -8262,7 +8290,7 @@ fn click_disarms_guard_on_control_held_and_aborts_before_offset_lift_and_reach()
                 }
             }
             assert!(saw_disarm);
-            assert_eq!(click_answer, Some(json!(false)));
+            assert_eq!(click_answer, Some(json!("paused")));
             h.finish().await;
         }
 
@@ -8395,7 +8423,118 @@ fn click_disarms_guard_on_control_held_and_aborts_before_offset_lift_and_reach()
                 }
             }
             assert!(saw_disarm);
-            assert_eq!(click_answer, Some(json!(false)));
+            assert_eq!(click_answer, Some(json!("paused")));
+            h.finish().await;
+        }
+
+        // Subcase C: child frame takes control during `offset()` (`DOM.getFrameOwner`)
+        // and immediately releases before `disarm` finishes — must still skip
+        // `DOM.scrollIntoViewIfNeeded`, disarm guard, and reply `ANSWER("paused")`.
+        {
+            let env = TestEnv::new();
+            let (control_tx, control_rx) = watch::channel(None);
+            let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+
+            h.played
+                .send(&[frame_navigated("loader-b2-offset", WALL_URL)])
+                .await;
+            let create_main = h.next_command().await;
+            assert_eq!(create_main["method"], "Page.createIsolatedWorld");
+            h.answer_bind_and_start(&create_main, 91).await;
+
+            h.played
+                .send(&[child_frame_navigated(
+                    "subframe-b2-offset",
+                    FRAME,
+                    "loader-sub-b2-offset",
+                    "https://consent.test/sub",
+                )])
+                .await;
+            let create_sub = h.next_command().await;
+            assert_eq!(create_sub["method"], "Page.createIsolatedWorld");
+            h.answer_bind_and_start(&create_sub, 92).await;
+
+            h.played
+                .send(&[binding_called(
+                    92,
+                    &json!({ "kind": "click", "id": 3, "handle": 11 }),
+                )])
+                .await;
+
+            let mut saw_disarm = false;
+            let mut click_answer: Option<Value> = None;
+            while click_answer.is_none() {
+                let cmd = h.next_command().await;
+                match cmd["method"].as_str().unwrap_or("") {
+                    "Runtime.evaluate" => {
+                        h.played
+                            .send(&[replay::answer(
+                                &cmd,
+                                json!({ "result": { "type": "object", "objectId": "guard-b2-offset" } }),
+                            )])
+                            .await;
+                    }
+                    "DOM.getFrameOwner" => {
+                        // Control taken mid-offset; `frame_owner_origin` fails and offset returns Paused.
+                        control_tx.send_replace(Some("alice".to_owned()));
+                        h.played
+                            .send(&[json!({
+                                "id": cmd["id"],
+                                "error": { "code": -32000, "message": "owner busy" },
+                            })])
+                            .await;
+                    }
+                    "DOM.scrollIntoViewIfNeeded" | "Input.dispatchMouseEvent" => {
+                        panic!("offset() abort must never scroll or click: {cmd}");
+                    }
+                    "Storage.getCookies" => {
+                        h.played
+                            .send(&[replay::answer(&cmd, json!({ "cookies": [] }))])
+                            .await;
+                    }
+                    "Runtime.callFunctionOn" => {
+                        let decl = cmd["params"]["functionDeclaration"].as_str().unwrap_or("");
+                        if decl.contains("this.check(") {
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "object", "value": { "state": "armed", "x": 20.0, "y": 30.0 } } }),
+                                )])
+                                .await;
+                        } else if decl.contains("this.disarm()") {
+                            // Release control right before disarm resolves: Paused must survive!
+                            control_tx.send_replace(None);
+                            saw_disarm = true;
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "object", "value": { "state": "uncertain", "observed": "aborted" } } }),
+                                )])
+                                .await;
+                        } else if decl.contains("function answer(") {
+                            assert!(saw_disarm, "offset abort must disarm guard first");
+                            click_answer =
+                                Some(cmd["params"]["arguments"][0]["value"]["value"].clone());
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "boolean", "value": true } }),
+                                )])
+                                .await;
+                        } else {
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    origin_storage_value("https://consent.test", &[]),
+                                )])
+                                .await;
+                        }
+                    }
+                    other => panic!("unexpected CDP command during B2 Subcase C: {other} ({cmd})"),
+                }
+            }
+            assert!(saw_disarm);
+            assert_eq!(click_answer, Some(json!("paused")));
             h.finish().await;
         }
     });
@@ -8996,5 +9135,301 @@ fn superseded_subframe_prepare_begin_control_skips_unpaused_start_during_control
         h.assert_no_command().await;
 
         h.finish().await;
+    });
+}
+
+/// Regression for R8 B2 (`Message::Eval` TOCTOU) + R8 N1 (`PendingHandoff`
+/// does not pre-mark unsent stale frames before `SET_CONTROL(true, s_pending)`
+/// completes).
+#[test]
+fn eval_toctou_replies_paused_and_pending_handoff_marks_armed_only_on_completion() {
+    runtime().block_on(async {
+        // Part A: `Message::Eval` enters `main_world` while unheld; person takes
+        // control while `main_world` is in flight and snippet evaluates to `false`
+        // -> must reply `ANSWER("paused")` so runner does not emit false `Failed`.
+        {
+            let env = TestEnv::new();
+            let (control_tx, control_rx) = watch::channel(None);
+            let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+
+            h.played
+                .send(&[frame_navigated("loader-r8-eval", WALL_URL)])
+                .await;
+            let create = h.next_command().await;
+            assert_eq!(create["method"], "Page.createIsolatedWorld");
+            h.answer_bind_and_start(&create, 91).await;
+
+            h.played
+                .send(&[binding_called(
+                    91,
+                    &json!({
+                        "kind": "eval",
+                        "id": 51,
+                        "snippet": "EVAL_COOKIEBOT_3",
+                        "code": "(() => false)()",
+                    }),
+                )])
+                .await;
+
+            let mut eval_reply: Option<Value> = None;
+            while eval_reply.is_none() {
+                let cmd = h.next_command().await;
+                match cmd["method"].as_str().unwrap_or("") {
+                    "Runtime.evaluate" => {
+                        h.played
+                            .send(&[replay::answer(
+                                &cmd,
+                                json!({ "result": { "type": "object", "objectId": "doc-obj-1" } }),
+                            )])
+                            .await;
+                    }
+                    "DOM.describeNode" => {
+                        h.played
+                            .send(&[replay::answer(
+                                &cmd,
+                                json!({
+                                    "node": {
+                                        "nodeId": 1,
+                                        "backendNodeId": 77,
+                                        "nodeType": 9,
+                                        "nodeName": "#document",
+                                        "localName": "",
+                                        "nodeValue": "",
+                                    }
+                                }),
+                            )])
+                            .await;
+                    }
+                    "DOM.resolveNode" => {
+                        h.played
+                            .send(&[replay::answer(
+                                &cmd,
+                                json!({ "object": { "type": "object", "objectId": "main-doc-1" } }),
+                            )])
+                            .await;
+                    }
+                    "Runtime.releaseObject" => {
+                        h.played.send(&[replay::answer(&cmd, json!({}))]).await;
+                    }
+                    "Storage.getCookies" => {
+                        h.played
+                            .send(&[replay::answer(&cmd, json!({ "cookies": [] }))])
+                            .await;
+                    }
+                    "Runtime.callFunctionOn" => {
+                        let decl = cmd["params"]["functionDeclaration"].as_str().unwrap_or("");
+                        if decl.contains("function answer(") {
+                            eval_reply =
+                                Some(cmd["params"]["arguments"][0]["value"]["value"].clone());
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "boolean", "value": true } }),
+                                )])
+                                .await;
+                        } else if decl.contains("function setControl(") {
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "string", "value": "paused" } }),
+                                )])
+                                .await;
+                        } else if cmd["params"]["objectId"] == json!("main-doc-1") {
+                            // Control taken while main-world eval is in flight; eval returns false.
+                            control_tx.send_replace(Some("alice".to_owned()));
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "boolean", "value": false } }),
+                                )])
+                                .await;
+                        } else {
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    origin_storage_value("https://consent.test", &[]),
+                                )])
+                                .await;
+                        }
+                    }
+                    other => panic!("unexpected CDP command during R8 Eval TOCTOU: {other} ({cmd})"),
+                }
+            }
+            assert_eq!(eval_reply, Some(json!("paused")));
+            h.finish().await;
+        }
+
+        // Part B (N1): Alice arms main (91) + subframe-1 (92). Bob force-takes
+        // control; hold Bob's first pending `SET_CONTROL(true, s_pending_1)` on
+        // the first frame while subframe-2 (93) finishes `Runtime.addBinding`
+        // and enters `prepare_begin_control`. Because `commit_pending_handoff`
+        // does not pre-mark unsent frames, `prepare_begin_control` MUST NOT
+        // jump straight to `Storage.getCookies` while a stale armed frame is
+        // still unadvanced.
+        {
+            let env = TestEnv::new();
+            let (control_tx, control_rx) = watch::channel(None);
+            let mut h = Harness::start_with_control_holder(&env, control_rx).await;
+
+            h.played
+                .send(&[frame_navigated("loader-n1", WALL_URL)])
+                .await;
+            let create_main = h.next_command().await;
+            assert_eq!(create_main["method"], "Page.createIsolatedWorld");
+            h.answer_bind_and_start(&create_main, 91).await;
+
+            h.played
+                .send(&[child_frame_navigated(
+                    "subframe-n1-a",
+                    FRAME,
+                    "loader-sub-n1-a",
+                    "https://consent.test/sub-a",
+                )])
+                .await;
+            let create_sub_a = h.next_command().await;
+            assert_eq!(create_sub_a["method"], "Page.createIsolatedWorld");
+            h.answer_bind_and_start(&create_sub_a, 92).await;
+
+            // Alice takes control and arms both 91 and 92.
+            control_tx.send_replace(Some("grant:g-alice".to_owned()));
+            answer_snapshot_commands(
+                &mut h,
+                vec![],
+                origin_storage_value("https://consent.test", &[]),
+            )
+            .await;
+            for _ in 0..2 {
+                let cmd = h.next_command().await;
+                assert_eq!(cmd["method"], "Runtime.callFunctionOn");
+                assert_eq!(cmd["params"]["arguments"][0]["value"]["held"], json!(true));
+                h.played
+                    .send(&[replay::answer(
+                        &cmd,
+                        json!({ "result": { "type": "string", "value": "paused" } }),
+                    )])
+                    .await;
+            }
+
+            // Subframe-2 attaches under `loader-n1` and pauses on `Runtime.addBinding`.
+            h.played
+                .send(&[child_frame_navigated(
+                    "subframe-n1-b",
+                    FRAME,
+                    "loader-sub-n1-b",
+                    "https://consent.test/sub-b",
+                )])
+                .await;
+            let create_sub_b = h.next_command().await;
+            assert_eq!(create_sub_b["method"], "Page.createIsolatedWorld");
+            h.played
+                .send(&[replay::answer(
+                    &create_sub_b,
+                    json!({ "executionContextId": 93 }),
+                )])
+                .await;
+            let bind_sub_b = h.next_command().await;
+            assert_eq!(bind_sub_b["method"], "Runtime.addBinding");
+
+            // Bob force-takes control: hold Bob's FIRST pending `SET_CONTROL(true)`.
+            control_tx.send_replace(Some("grant:g-bob".to_owned()));
+            let bob_pending_1 = h.next_command().await;
+            assert_eq!(bob_pending_1["method"], "Runtime.callFunctionOn");
+            assert!(
+                bob_pending_1["params"]["functionDeclaration"]
+                    .as_str()
+                    .is_some_and(|src| src.starts_with("function setControl("))
+            );
+            assert_eq!(
+                bob_pending_1["params"]["arguments"][0]["value"]["held"],
+                json!(true)
+            );
+
+            // Release subframe-2's `Runtime.addBinding` while `bob_pending_1` is still in flight
+            // and the second armed frame has not been sent yet. Next command MUST be another
+            // pending `SET_CONTROL(true)` (NOT `Storage.getCookies`!).
+            h.played
+                .send(&[replay::answer(&bind_sub_b, json!({}))])
+                .await;
+            let next_cmd = h.next_command().await;
+            assert_eq!(
+                next_cmd["method"], "Runtime.callFunctionOn",
+                "concurrent prepare_begin_control must not jump to Storage.getCookies before unsent stale frames complete pending handoff: {next_cmd}"
+            );
+            assert!(
+                next_cmd["params"]["functionDeclaration"]
+                    .as_str()
+                    .is_some_and(|src| src.starts_with("function setControl(")),
+                "expected pending SET_CONTROL before capture, got {next_cmd}"
+            );
+            assert_eq!(
+                next_cmd["params"]["arguments"][0]["value"]["held"],
+                json!(true)
+            );
+
+            // Complete both held pending handoffs and drain Bob's remaining commands cleanly.
+            h.played
+                .send(&[
+                    replay::answer(
+                        &bob_pending_1,
+                        json!({ "result": { "type": "string", "value": "unchanged" } }),
+                    ),
+                    replay::answer(
+                        &next_cmd,
+                        json!({ "result": { "type": "string", "value": "unchanged" } }),
+                    ),
+                ])
+                .await;
+
+            let mut started_93 = false;
+            let mut bob_committed_sent = 0usize;
+            while !started_93 || bob_committed_sent < 3 {
+                let cmd = h.next_command().await;
+                match cmd["method"].as_str().unwrap_or("") {
+                    "Storage.getCookies" => {
+                        h.played
+                            .send(&[replay::answer(&cmd, json!({ "cookies": [] }))])
+                            .await;
+                    }
+                    "Runtime.callFunctionOn" => {
+                        let decl = cmd["params"]["functionDeclaration"].as_str().unwrap_or("");
+                        if decl.starts_with("function start(") {
+                            assert_eq!(cmd["params"]["executionContextId"], json!(93));
+                            started_93 = true;
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "string", "value": "started" } }),
+                                )])
+                                .await;
+                        } else if decl.starts_with("function setControl(") {
+                            let seq = cmd["params"]["arguments"][0]["value"]["seq"]
+                                .as_u64()
+                                .unwrap_or(0);
+                            if seq > next_cmd["params"]["arguments"][0]["value"]["seq"]
+                                .as_u64()
+                                .unwrap_or(0)
+                            {
+                                bob_committed_sent += 1;
+                            }
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "string", "value": "paused" } }),
+                                )])
+                                .await;
+                        } else {
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    origin_storage_value("https://consent.test", &[]),
+                                )])
+                                .await;
+                        }
+                    }
+                    other => panic!("unexpected CDP command draining N1 test: {other} ({cmd})"),
+                }
+            }
+            h.finish().await;
+        }
     });
 }

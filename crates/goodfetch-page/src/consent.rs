@@ -576,32 +576,47 @@ async fn drive_control_watch<F, Fut>(
     }
 }
 
+/// Mode of one `SET_CONTROL` broadcast across frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlDispatch {
+    /// Committed takeover (`mark_armed` before send so a concurrent
+    /// force-takeover treats an in-flight frame as armed).
+    Takeover,
+    /// Pending handoff advancing previously-armed frames off an older holder's
+    /// `controlSeq` (`mark_armed` only after `call_in` succeeds on
+    /// `planned_epoch`, so concurrent callers never skip unsent frames).
+    PendingHandoff,
+    /// Release (`mark_disarmed` on completion or `WorldGone`).
+    Release,
+}
+
 /// One planned `SET_CONTROL` broadcast pinned to the `release_epoch` that
 /// planned it so any subsequent holder/epoch change aborts remaining frames.
 struct PlannedControl {
-    held: bool,
+    mode: ControlDispatch,
     seq: u64,
     epoch: u64,
     contexts: Vec<(TargetSession, ExecutionContextId)>,
 }
 
 /// Dispatches `SET_CONTROL(held, seq)` across `contexts`, pinning each frame to
-/// `planned_epoch` and `target_held` so a force-takeover or release-retake
-/// immediately aborts sending a stale sequence to remaining frames (ADR 0048).
-/// Returns `true` if all frames completed without an epoch/holder change.
+/// `planned_epoch` and `mode` so a force-takeover or release-retake immediately
+/// aborts sending a stale sequence to remaining frames (ADR 0048). Returns
+/// `true` if all frames completed without an epoch/holder change.
 async fn dispatch_control_command(
     shared: &Shared,
-    target_held: bool,
+    mode: ControlDispatch,
     seq: u64,
     planned_epoch: u64,
     contexts: Vec<(TargetSession, ExecutionContextId)>,
 ) -> bool {
+    let target_held = !matches!(mode, ControlDispatch::Release);
     for (target_session, context) in contexts {
         let proceed = {
             let mut control = shared.control_state.lock().await;
             let current = control.observe_holder();
             let ok = current.is_some() == target_held && control.epoch_matches(planned_epoch);
-            if ok && target_held {
+            if ok && mode == ControlDispatch::Takeover {
                 control.mark_armed(target_session.clone(), context, planned_epoch);
             }
             ok
@@ -618,10 +633,30 @@ async fn dispatch_control_command(
                 json!({ "held": target_held, "seq": seq }),
             )
             .await;
-        if !target_held && (result.is_ok() || matches!(result, Err(ref err) if err.is_world_gone()))
-        {
-            let mut control = shared.control_state.lock().await;
-            control.mark_disarmed(&target_session, context, planned_epoch);
+        match mode {
+            ControlDispatch::Takeover => {
+                if matches!(result, Err(ref err) if err.is_world_gone()) {
+                    let mut control = shared.control_state.lock().await;
+                    control.mark_disarmed(&target_session, context, planned_epoch);
+                }
+            }
+            ControlDispatch::PendingHandoff => {
+                if result.is_ok() {
+                    let mut control = shared.control_state.lock().await;
+                    if control.epoch_matches(planned_epoch) {
+                        control.mark_armed(target_session.clone(), context, planned_epoch);
+                    }
+                } else if matches!(result, Err(ref err) if err.is_world_gone()) {
+                    let mut control = shared.control_state.lock().await;
+                    control.mark_disarmed(&target_session, context, planned_epoch);
+                }
+            }
+            ControlDispatch::Release => {
+                if result.is_ok() || matches!(result, Err(ref err) if err.is_world_gone()) {
+                    let mut control = shared.control_state.lock().await;
+                    control.mark_disarmed(&target_session, context, planned_epoch);
+                }
+            }
         }
     }
     true
@@ -647,7 +682,7 @@ async fn plan_takeover_command(shared: &Shared) -> Option<PlannedControl> {
             }
             if let Some(seq) = control.active_seq_for(&main_nav) {
                 return Some(PlannedControl {
-                    held: true,
+                    mode: ControlDispatch::Takeover,
                     seq,
                     epoch: control.release_epoch(),
                     contexts,
@@ -663,7 +698,7 @@ async fn plan_takeover_command(shared: &Shared) -> Option<PlannedControl> {
             match control.advance_baseline(main_nav.clone(), holder.clone(), taken, attempts) {
                 BaselineStep::Ready(seq) => {
                     return Some(PlannedControl {
-                        held: true,
+                        mode: ControlDispatch::Takeover,
                         seq,
                         epoch: control.release_epoch(),
                         contexts,
@@ -673,12 +708,7 @@ async fn plan_takeover_command(shared: &Shared) -> Option<PlannedControl> {
                     attempts += 1;
                     let stale_armed = control.stale_armed_contexts(&contexts, capture_epoch);
                     let handoff = (!stale_armed.is_empty()).then(|| {
-                        let pending_seq = control.commit_pending_handoff(
-                            main_nav.clone(),
-                            holder,
-                            capture_epoch,
-                            &stale_armed,
-                        );
+                        let pending_seq = control.commit_pending_handoff(main_nav.clone(), holder);
                         (pending_seq, stale_armed)
                     });
                     (main_nav, capture_epoch, handoff)
@@ -686,8 +716,14 @@ async fn plan_takeover_command(shared: &Shared) -> Option<PlannedControl> {
             }
         };
         if let Some((pending_seq, stale_armed)) = pending_handoff
-            && !dispatch_control_command(shared, true, pending_seq, capture_epoch, stale_armed)
-                .await
+            && !dispatch_control_command(
+                shared,
+                ControlDispatch::PendingHandoff,
+                pending_seq,
+                capture_epoch,
+                stale_armed,
+            )
+            .await
         {
             continue;
         }
@@ -716,7 +752,7 @@ async fn plan_release_command(shared: &Shared) -> Option<PlannedControl> {
     drop(frames);
     let seq = control.next_seq();
     Some(PlannedControl {
-        held: false,
+        mode: ControlDispatch::Release,
         seq,
         epoch,
         contexts,
@@ -739,7 +775,7 @@ async fn apply_control_change(shared: &Shared, held: bool) {
     };
     let _ = dispatch_control_command(
         shared,
-        planned.held,
+        planned.mode,
         planned.seq,
         planned.epoch,
         planned.contexts,
@@ -1205,12 +1241,7 @@ async fn prepare_begin_control(
                     attempts += 1;
                     let stale_armed = control.stale_armed_contexts(&live_contexts, capture_epoch);
                     let handoff = (!stale_armed.is_empty()).then(|| {
-                        let pending_seq = control.commit_pending_handoff(
-                            nav.clone(),
-                            holder,
-                            capture_epoch,
-                            &stale_armed,
-                        );
+                        let pending_seq = control.commit_pending_handoff(nav.clone(), holder);
                         (pending_seq, stale_armed)
                     });
                     (nav, capture_epoch, handoff)
@@ -1218,8 +1249,14 @@ async fn prepare_begin_control(
             }
         };
         if let Some((pending_seq, stale_armed)) = pending_handoff
-            && !dispatch_control_command(shared, true, pending_seq, capture_epoch, stale_armed)
-                .await
+            && !dispatch_control_command(
+                shared,
+                ControlDispatch::PendingHandoff,
+                pending_seq,
+                capture_epoch,
+                stale_armed,
+            )
+            .await
         {
             continue;
         }
@@ -1295,33 +1332,9 @@ async fn answer(
     in_flight: InFlightGuard,
 ) {
     let (id, value) = match message {
-        Message::Click { id, handle } => {
-            let landed = shared.answering && click(shared, frame, handle).await;
-            if landed {
-                shared.navigation_provenance.record_witness(
-                    &frame.navigation,
-                    RunnerInterventionWitness::DeliveredInput {
-                        frame_id: frame.id.clone(),
-                    },
-                );
-            }
-            (id, json!(landed))
-        }
+        Message::Click { id, handle } => (id, answer_click(shared, frame, handle).await),
         Message::Eval { id, snippet, code } => {
-            let ran = shared.answering
-                && shared.control_holder.borrow().is_none()
-                && bundle::world(&snippet) == Some(World::Main)
-                && main_world(shared, frame, &code).await.unwrap_or(false);
-            if ran && is_vendor_state_changing_snippet(&snippet) {
-                shared.navigation_provenance.record_witness(
-                    &frame.navigation,
-                    RunnerInterventionWitness::VendorStateChange {
-                        frame_id: frame.id.clone(),
-                        detail: snippet,
-                    },
-                );
-            }
-            (id, json!(ran))
+            (id, answer_eval(shared, frame, snippet, code).await)
         }
         Message::Sheet { id, text } => {
             // A sheet for a document that went is never written into the
@@ -1406,6 +1419,53 @@ async fn answer(
             json!({ "id": id, "value": value }),
         )
         .await;
+}
+
+/// The engine's answer to a runner click request in `frame`.
+async fn answer_click(shared: &Shared, frame: &Frame, handle: u64) -> Value {
+    if !shared.answering {
+        return json!(false);
+    }
+    match click(shared, frame, handle).await {
+        ClickOutcome::Landed => {
+            shared.navigation_provenance.record_witness(
+                &frame.navigation,
+                RunnerInterventionWitness::DeliveredInput {
+                    frame_id: frame.id.clone(),
+                },
+            );
+            json!(true)
+        }
+        ClickOutcome::Failed => json!(false),
+        ClickOutcome::Paused => json!("paused"),
+    }
+}
+
+/// The engine's answer to a runner main-world eval request in `frame`.
+async fn answer_eval(shared: &Shared, frame: &Frame, snippet: String, code: String) -> Value {
+    if !shared.answering || bundle::world(&snippet) != Some(World::Main) {
+        return json!(false);
+    }
+    if shared.control_holder.borrow().is_some() {
+        return json!("paused");
+    }
+    let ran = main_world(shared, frame, &code).await.unwrap_or(false);
+    if ran {
+        if is_vendor_state_changing_snippet(&snippet) {
+            shared.navigation_provenance.record_witness(
+                &frame.navigation,
+                RunnerInterventionWitness::VendorStateChange {
+                    frame_id: frame.id.clone(),
+                    detail: snippet,
+                },
+            );
+        }
+        json!(true)
+    } else if shared.control_holder.borrow().is_some() {
+        json!("paused")
+    } else {
+        json!(false)
+    }
 }
 
 /// The engine's answer to a top-frame consent wall in `frame`'s document:
@@ -2307,6 +2367,40 @@ async fn restore_lifted_sheets(shared: &Shared) {
     }
 }
 
+/// Outcome of attempting one guard-backed trusted click for the Consent prompt
+/// runner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClickOutcome {
+    Landed,
+    Failed,
+    Paused,
+}
+
+/// Outcome of delivering one pointer click to a `Readiness::Ready` element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadyClickOutcome {
+    Landed,
+    Suppressed,
+    Uncertain,
+    Paused,
+}
+
+/// Outcome of moving the pointer until it reaches a child-frame click target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReachOutcome {
+    Reached,
+    NotReached,
+    Paused,
+}
+
+/// Outcome of computing a child frame's viewport offset relative to the page.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum OffsetOutcome {
+    Origin(f64, f64),
+    Unavailable,
+    Paused,
+}
+
 /// Delivers one pointer click to a `Readiness::Ready` element at `(x, y)` in
 /// `frame`, lifting hiding sheets while reaching and pressing, disarming the
 /// guard listener on every abort path while `frame` remains current (ADR 0048),
@@ -2317,57 +2411,87 @@ async fn deliver_ready_click(
     element: &Element<'_>,
     (x, y): (f64, f64),
     end: tokio::time::Instant,
-) -> guard::ElementLanded {
+) -> ReadyClickOutcome {
     if shared.control_holder.borrow().is_some() {
         disarm_if_current(shared, frame, element).await;
-        return guard::ElementLanded::Uncertain;
+        return ReadyClickOutcome::Paused;
     }
     let Some(chain) = shared.frames.lock().await.owner_chain(frame) else {
+        let paused = shared.control_holder.borrow().is_some();
         disarm_if_current(shared, frame, element).await;
-        return guard::ElementLanded::Uncertain;
+        return if paused {
+            ReadyClickOutcome::Paused
+        } else {
+            ReadyClickOutcome::Uncertain
+        };
     };
-    let Some((dx, dy)) = offset(shared, &chain).await else {
-        disarm_if_current(shared, frame, element).await;
-        return guard::ElementLanded::Uncertain;
+    let (dx, dy) = match offset(shared, &chain).await {
+        OffsetOutcome::Origin(dx, dy) => (dx, dy),
+        OffsetOutcome::Paused => {
+            disarm_if_current(shared, frame, element).await;
+            return ReadyClickOutcome::Paused;
+        }
+        OffsetOutcome::Unavailable => {
+            let paused = shared.control_holder.borrow().is_some();
+            disarm_if_current(shared, frame, element).await;
+            return if paused {
+                ReadyClickOutcome::Paused
+            } else {
+                ReadyClickOutcome::Uncertain
+            };
+        }
     };
     if shared.control_holder.borrow().is_some() {
         disarm_if_current(shared, frame, element).await;
-        return guard::ElementLanded::Uncertain;
+        return ReadyClickOutcome::Paused;
     }
     let lift_guard = (!main(shared, frame)).then(|| begin_lift(shared));
     shared.sheets.lift(&frame.session, &frame.id).await;
-    let reached = if shared.control_holder.borrow().is_some() {
-        false
+    let reach_outcome = if shared.control_holder.borrow().is_some() {
+        ReachOutcome::Paused
+    } else if chain.is_empty() {
+        ReachOutcome::Reached
     } else {
-        chain.is_empty() || reach(shared, element, (x + dx, y + dy), end).await
+        reach(shared, element, (x + dx, y + dy), end).await
     };
-    let control_held = shared.control_holder.borrow().is_some();
-    let pressed = if reached && !control_held {
+    let paused_before_press =
+        reach_outcome == ReachOutcome::Paused || shared.control_holder.borrow().is_some();
+    let pressed = if reach_outcome == ReachOutcome::Reached && !paused_before_press {
         shared.cdp.pointer_press(x + dx, y + dy).await
     } else {
         Ok(())
     };
     // Disarm the armed guard listener on every exit path after
-    // `Readiness::Ready` (`control_held`, `!reached`,
+    // `Readiness::Ready` (`paused_before_press`, `!reached`,
     // `pressed.is_err()`) while the document is still tracked so
     // `world[ARM]` never lingers for 10 s and swallows a person's
     // Live view clicks (ADR 0048), without stalling for `GRACE` on
     // an already-detached frame. A frame gone with a delivered
     // click never answers the disarm: the click landed, as when its
     // document went away.
-    let outcome = if control_held {
+    let outcome = if paused_before_press {
         disarm_if_current(shared, frame, element).await;
-        guard::ElementLanded::Uncertain
-    } else if !reached {
+        ReadyClickOutcome::Paused
+    } else if reach_outcome != ReachOutcome::Reached {
         disarm_if_current(shared, frame, element).await;
-        guard::ElementLanded::Suppressed
+        ReadyClickOutcome::Suppressed
     } else if pressed.is_err() {
+        let paused = shared.control_holder.borrow().is_some();
         disarm_if_current(shared, frame, element).await;
-        guard::ElementLanded::Uncertain
+        if paused {
+            ReadyClickOutcome::Paused
+        } else {
+            ReadyClickOutcome::Uncertain
+        }
     } else {
-        tokio::time::timeout(GRACE, guard::landed_on(&shared.driver, element))
+        match tokio::time::timeout(GRACE, guard::landed_on(&shared.driver, element))
             .await
             .unwrap_or(guard::ElementLanded::Landed)
+        {
+            guard::ElementLanded::Landed => ReadyClickOutcome::Landed,
+            guard::ElementLanded::Suppressed => ReadyClickOutcome::Suppressed,
+            guard::ElementLanded::Uncertain => ReadyClickOutcome::Uncertain,
+        }
     };
     restore_lifted_sheets(shared).await;
     drop(lift_guard);
@@ -2375,11 +2499,12 @@ async fn deliver_ready_click(
 }
 
 /// Clicks the element `handle` of `frame`'s guard world through the guard,
-/// within [`CLICK_WINDOW`]; whether it landed on it. Never clicks while a
-/// person holds Live view control of the Session (ADR 0048).
-async fn click(shared: &Shared, frame: &Frame, handle: u64) -> bool {
+/// within [`CLICK_WINDOW`]; whether it landed, failed, or paused for Live
+/// view control. Never clicks while a person holds Live view control of the
+/// Session (ADR 0048).
+async fn click(shared: &Shared, frame: &Frame, handle: u64) -> ClickOutcome {
     if shared.control_holder.borrow().is_some() {
-        return false;
+        return ClickOutcome::Paused;
     }
     let driver = &shared.driver;
     let element = Element {
@@ -2391,17 +2516,21 @@ async fn click(shared: &Shared, frame: &Frame, handle: u64) -> bool {
     let end = shared.clock.now() + CLICK_WINDOW;
     loop {
         if shared.control_holder.borrow().is_some() {
-            return false;
+            return ClickOutcome::Paused;
         }
         let remaining = end.saturating_duration_since(shared.clock.now());
         if remaining.is_zero() {
-            return false;
+            return ClickOutcome::Failed;
         }
         let Some(pointer) = shared.pointer.lent().await else {
-            return false;
+            return if shared.control_holder.borrow().is_some() {
+                ClickOutcome::Paused
+            } else {
+                ClickOutcome::Failed
+            };
         };
         if shared.control_holder.borrow().is_some() {
-            return false;
+            return ClickOutcome::Paused;
         }
         let slice = remaining.min(SLICE);
         // A frame that goes away with its document may never answer: the
@@ -2415,29 +2544,42 @@ async fn click(shared: &Shared, frame: &Frame, handle: u64) -> bool {
                 let outcome = deliver_ready_click(shared, frame, &element, (x, y), end).await;
                 drop(pointer);
                 match outcome {
-                    guard::ElementLanded::Landed => return true,
-                    guard::ElementLanded::Suppressed => {}
-                    guard::ElementLanded::Uncertain => return false,
+                    ReadyClickOutcome::Landed => return ClickOutcome::Landed,
+                    ReadyClickOutcome::Paused => return ClickOutcome::Paused,
+                    ReadyClickOutcome::Suppressed => {}
+                    ReadyClickOutcome::Uncertain => {
+                        return if shared.control_holder.borrow().is_some() {
+                            ClickOutcome::Paused
+                        } else {
+                            ClickOutcome::Failed
+                        };
+                    }
                 }
             }
             Readiness::Waiting => {}
-            Readiness::Gone => return false,
+            Readiness::Gone => {
+                return if shared.control_holder.borrow().is_some() {
+                    ClickOutcome::Paused
+                } else {
+                    ClickOutcome::Failed
+                };
+            }
         }
     }
 }
 
 /// Moves the pointer to (`x`, `y`) of the page's viewport until a move reaches
-/// `element` in its frame, within `end`; whether one did. The browser routes
-/// each move as it would route a press, so a press that follows one goes
-/// where it went.
+/// `element` in its frame, within `end`; whether it reached, missed, or paused
+/// for Live view control. The browser routes each move as it would route a
+/// press, so a press that follows one goes where it went.
 async fn reach(
     shared: &Shared,
     element: &Element<'_>,
     (x, y): (f64, f64),
     end: tokio::time::Instant,
-) -> bool {
+) -> ReachOutcome {
     if shared.control_holder.borrow().is_some() {
-        return false;
+        return ReachOutcome::Paused;
     }
     let driver = &shared.driver;
     let watch = |wait: Duration| {
@@ -2451,42 +2593,65 @@ async fn reach(
         )
     };
     if !matches!(watch(Duration::ZERO).await, Ok(Ok(Value::String(seen))) if seen != "gone") {
-        return false;
+        return if shared.control_holder.borrow().is_some() {
+            ReachOutcome::Paused
+        } else {
+            ReachOutcome::NotReached
+        };
     }
     loop {
         if shared.control_holder.borrow().is_some() {
-            return false;
+            return ReachOutcome::Paused;
         }
         let remaining = end.saturating_duration_since(shared.clock.now());
-        if remaining.is_zero() || shared.cdp.pointer_move(x, y).await.is_err() {
-            return false;
+        if remaining.is_zero() {
+            return ReachOutcome::NotReached;
+        }
+        if shared.cdp.pointer_move(x, y).await.is_err() {
+            return if shared.control_holder.borrow().is_some() {
+                ReachOutcome::Paused
+            } else {
+                ReachOutcome::NotReached
+            };
         }
         if shared.control_holder.borrow().is_some() {
-            return false;
+            return ReachOutcome::Paused;
         }
         match watch(remaining.min(MOVE_WAIT)).await {
-            Ok(Ok(Value::String(seen))) if seen == "over" => return true,
+            Ok(Ok(Value::String(seen))) if seen == "over" => return ReachOutcome::Reached,
             Ok(Ok(Value::String(seen))) if seen != "gone" => {}
-            _ => return false,
+            _ => {
+                return if shared.control_holder.borrow().is_some() {
+                    ReachOutcome::Paused
+                } else {
+                    ReachOutcome::NotReached
+                };
+            }
         }
     }
 }
 
 /// The distance of `frame`'s viewport from the page's: the content box of
 /// each owner element on the way up, `chain`, read on its parent's target,
-/// each owner scrolled into its parent's view first. Returns `None` if an
-/// owner lookup fails or Live view control is taken before scrolling.
-async fn offset(shared: &Shared, chain: &[(TargetSession, String)]) -> Option<(f64, f64)> {
+/// each owner scrolled into its parent's view first. Returns `Paused` when
+/// Live view control is taken before or during scrolling.
+async fn offset(shared: &Shared, chain: &[(TargetSession, String)]) -> OffsetOutcome {
     let (mut x, mut y) = (0.0, 0.0);
     for (session, frame) in chain {
         if shared.control_holder.borrow().is_some() {
-            return None;
+            return OffsetOutcome::Paused;
         }
-        let (dx, dy) = shared.cdp.frame_owner_origin((session, frame)).await.ok()?;
+        let Ok((dx, dy)) = shared.cdp.frame_owner_origin((session, frame)).await else {
+            return if shared.control_holder.borrow().is_some() {
+                OffsetOutcome::Paused
+            } else {
+                OffsetOutcome::Unavailable
+            };
+        };
         x += dx;
         y += dy;
     }
-    Some((x, y))
+    OffsetOutcome::Origin(x, y)
 }
 
 /// Runs `code` in `frame`'s main world with `Runtime` off: the guard's

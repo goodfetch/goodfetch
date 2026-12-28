@@ -2022,7 +2022,8 @@ fn personal_reconnect_before_on_transport_lost_retires_stale_gen_lends() {
         let (peer2, link2) = in_memory_pair().await;
         let saw_stale_lease = Arc::new(AtomicBool::new(false));
         let saw_stale_lease_bg = Arc::clone(&saw_stale_lease);
-        let peer2_task = tokio::spawn(async move {
+        let peer2_tasks = tokio_util::task::TaskTracker::new();
+        peer2_tasks.spawn(async move {
             let (reader, mut writer) = peer2.split();
             let mut lines = BufReader::new(reader).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -2038,6 +2039,7 @@ fn personal_reconnect_before_on_transport_lost_retires_stale_gen_lends() {
                 }
             }
         });
+        peer2_tasks.close();
 
         let negotiated =
             NegotiatedProtocol::settle(PROTOCOL_VERSION, PROTOCOL_VERSION).expect("same minor");
@@ -2116,7 +2118,7 @@ fn personal_reconnect_before_on_transport_lost_retires_stale_gen_lends() {
         );
 
         link.shutdown().await;
-        let _ = peer2_task.await;
+        peer2_tasks.wait().await;
 
         // --- Subcase 2: `LinkReader(1)` already detached gen-1 transport
         // (`calls.transport == None`), then gen-2 `attach_connection` runs

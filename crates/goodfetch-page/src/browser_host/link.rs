@@ -510,10 +510,10 @@ impl BrowserHostLink {
                 page_id,
                 session_id,
                 work_item_id,
-                _reservation,
+                _reservation: reservation,
                 ..
             } = open;
-            drop(_reservation);
+            drop(reservation);
             self.record_remote_attach_cut(
                 &cdp_endpoint_id,
                 &page_id,

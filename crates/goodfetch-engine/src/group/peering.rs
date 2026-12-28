@@ -1203,33 +1203,6 @@ impl Peering {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "Peering construction binds identity, store, epoch, member roster, durable recovery state, and services"
-    )]
-    pub(super) fn new_with_recovery(
-        identity: Identity,
-        store: UserStore,
-        kept: &KeptIdentity,
-        lead_epoch: LeadEpoch,
-        members: Vec<String>,
-        promoted_fresh: bool,
-        recovery: Option<store::PromotionRecovery>,
-        clock: Clock,
-        services: PeerServices,
-    ) -> Result<Self, PeerTlsError> {
-        let startup = if promoted_fresh {
-            LeadStartup::PromotedFresh(recovery)
-        } else if let Some(rec) = recovery {
-            LeadStartup::ResumingPromoted(rec)
-        } else {
-            LeadStartup::Normal
-        };
-        Self::new_with_startup(
-            identity, store, kept, lead_epoch, members, startup, clock, services,
-        )
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
         reason = "Peering construction binds identity, store, epoch, member roster, startup mode, and services"
     )]
     pub(super) fn new_with_startup(

@@ -19,6 +19,7 @@ fn refusal(message: &str) -> Refusal {
 #[case::context_destroyed("Execution context was destroyed.", Refusal::ContextGone)]
 #[case::context_navigated("Inspected target navigated or closed", Refusal::ContextGone)]
 #[case::object_gone("Could not find object with given id", Refusal::ContextGone)]
+#[case::frame_gone("No frame for given id found", Refusal::ContextGone)]
 #[case::no_resource("No resource with given identifier found", Refusal::ResourceGone)]
 #[case::no_data_for_resource(
     "No data found for resource with given identifier",

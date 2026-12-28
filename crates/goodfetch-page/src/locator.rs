@@ -10,8 +10,8 @@ use goodfetch_engine::CallError;
 use goodfetch_protocol::connection::Form;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::{
-    Locator, LocatorBy, LocatorQuery, LocatorRegex, LocatorStep, LocatorText, PATTERN_UNSUPPORTED,
-    PatternUnsupportedDetails, SELECTOR_INVALID, SelectorInvalidDetails,
+    Locator, LocatorBy, LocatorFrame, LocatorQuery, LocatorRegex, LocatorStep, LocatorText,
+    PATTERN_UNSUPPORTED, PatternUnsupportedDetails, SELECTOR_INVALID, SelectorInvalidDetails,
 };
 
 use crate::url_pattern;
@@ -27,8 +27,8 @@ const MAX_STEPS: usize = 256;
 pub(crate) const RESOLVE_JS: &str = include_str!("locator/resolve.js");
 
 /// Borrowed view of a locator's root (CSS/XPath selector or `getBy*`
-/// constructor) and composed steps (no page ID), avoiding clones on the guard,
-/// wait, hiding, link, and page-function paths.
+/// constructor), composed steps, and optional frame hops (no page ID),
+/// avoiding clones on the guard, wait, hiding, link, and page-function paths.
 #[derive(Clone, Copy, Debug)]
 pub struct LocatorRef<'a> {
     /// Root CSS selector or XPath expression; empty when `by` is `Some`.
@@ -37,35 +37,41 @@ pub struct LocatorRef<'a> {
     pub by: Option<&'a LocatorBy>,
     /// Ordered composition steps after the root.
     pub steps: &'a [LocatorStep],
+    /// Ordered frame hops crossed before resolving the root.
+    pub frames: &'a [LocatorFrame],
 }
 
 impl<'a> LocatorRef<'a> {
-    /// Borrows `locator`'s root and steps.
+    /// Borrows `locator`'s root, steps, and frame hops.
     #[must_use]
     pub fn of(locator: &'a Locator) -> Self {
         Self {
             selector: &locator.selector,
             by: locator.by.as_ref(),
             steps: &locator.steps,
+            frames: &locator.frames,
         }
     }
 
-    /// Borrows a plain selector with no composition steps.
+    /// Borrows a plain selector with no composition steps or frame hops.
     #[must_use]
     pub const fn plain(selector: &'a str) -> Self {
         Self {
             selector,
             by: None,
             steps: &[],
+            frames: &[],
         }
     }
 
-    /// Borrows a `LocatorQuery`.
-    fn of_query(query: &'a LocatorQuery) -> Self {
+    /// Borrows a `LocatorQuery` (with no frame hops).
+    #[must_use]
+    pub fn of_query(query: &'a LocatorQuery) -> Self {
         Self {
             selector: &query.selector,
             by: query.by.as_ref(),
             steps: &query.steps,
+            frames: &[],
         }
     }
 }
@@ -115,7 +121,28 @@ pub fn unparsed(selector: Option<&str>, message: &str) -> CallError {
 /// `pattern_unsupported` when a regex uses syntax outside the `regex` crate's
 /// subset (such as look-around or back-references).
 pub fn validate(locator: LocatorRef<'_>) -> Result<(), CallError> {
+    if locator.frames.len() > MAX_DEPTH {
+        return Err(CallError::protocol(
+            ProtocolFailure::InvalidParams,
+            format!("frame locator nesting exceeds the maximum depth of {MAX_DEPTH}"),
+        ));
+    }
     let mut total_steps = 0;
+    for frame in locator.frames {
+        total_steps += 1;
+        if total_steps > MAX_STEPS {
+            return Err(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                format!("locator exceeds the maximum of {MAX_STEPS} composition steps"),
+            ));
+        }
+        match frame {
+            LocatorFrame::Owner { locator: owner } => {
+                validate_query(LocatorRef::of_query(owner), 1, &mut total_steps)?;
+            }
+            LocatorFrame::Any => {}
+        }
+    }
     validate_query(locator, 0, &mut total_steps)
 }
 
@@ -518,9 +545,45 @@ pub fn render(form: Form, locator: LocatorRef<'_>, nth: Option<usize>) -> String
 
 fn write_chain(out: &mut String, form: Form, locator: LocatorRef<'_>) {
     out.push_str("page");
+    for frame in locator.frames {
+        write_frame(out, form, frame);
+    }
     write_root(out, form, locator.selector, locator.by);
     for step in locator.steps {
         write_step(out, form, step);
+    }
+}
+
+fn write_frame(out: &mut String, form: Form, frame: &LocatorFrame) {
+    let frame_method = if form == Form::Typescript {
+        "frameLocator"
+    } else {
+        "frame_locator"
+    };
+    let content_frame = if form == Form::Typescript {
+        "contentFrame"
+    } else {
+        "content_frame"
+    };
+    match frame {
+        LocatorFrame::Any => {
+            if form == Form::Rust {
+                out.push_str(".frame_locator(None)");
+            } else {
+                let _ = write!(out, ".{frame_method}()");
+            }
+        }
+        LocatorFrame::Owner { locator } => {
+            if locator.by.is_none() && locator.steps.is_empty() {
+                let _ = write!(out, ".{frame_method}({})", quote(form, &locator.selector));
+            } else {
+                write_root(out, form, &locator.selector, locator.by.as_ref());
+                for step in &locator.steps {
+                    write_step(out, form, step);
+                }
+                let _ = write!(out, ".{content_frame}()");
+            }
+        }
     }
 }
 
@@ -874,7 +937,8 @@ fn single_quoted(text: &str) -> String {
 mod tests {
     use goodfetch_protocol::connection::Form;
     use goodfetch_protocol::page::{
-        AriaRole, Locator, LocatorBy, LocatorQuery, LocatorRegex, LocatorStep, LocatorText, PageId,
+        AriaRole, FrameLocator, Locator, LocatorBy, LocatorFrame, LocatorQuery, LocatorRegex,
+        LocatorStep, LocatorText, PageId,
     };
     use rstest::rstest;
 
@@ -986,6 +1050,7 @@ mod tests {
             selector: "li".to_owned(),
             by: None,
             steps,
+            frames: Vec::new(),
         };
         assert_eq!(render(form, LocatorRef::of(&locator), nth), expected);
     }
@@ -1056,6 +1121,7 @@ mod tests {
                 test_id: LocatorText::Text("btn".to_owned()),
             }),
             steps: Vec::new(),
+            frames: Vec::new(),
         };
         let error = validate(LocatorRef::of(&locator)).unwrap_err();
         assert_eq!(error.code(), "invalid_params");
@@ -1077,6 +1143,7 @@ mod tests {
             page_id: PageId("p1".to_owned()),
             selector: "li".to_owned(),
             by: None,
+            frames: Vec::new(),
             steps: vec![LocatorStep::Filter {
                 has_text: Some(LocatorText::Regex(LocatorRegex {
                     pattern: "abc".to_owned(),
@@ -1101,6 +1168,7 @@ mod tests {
             page_id: PageId("p1".to_owned()),
             selector: "li".to_owned(),
             by: None,
+            frames: Vec::new(),
             steps: vec![LocatorStep::Filter {
                 has_text: Some(LocatorText::Regex(LocatorRegex {
                     pattern: pattern.to_owned(),
@@ -1133,6 +1201,7 @@ mod tests {
             selector: "div".to_owned(),
             by: None,
             steps: query.steps,
+            frames: Vec::new(),
         };
         let error = validate(LocatorRef::of(&locator)).unwrap_err();
         assert_eq!(error.code(), "invalid_params");
@@ -1145,6 +1214,7 @@ mod tests {
             selector: "li".to_owned(),
             by: None,
             steps: vec![LocatorStep::First; MAX_STEPS],
+            frames: Vec::new(),
         };
         assert!(validate(LocatorRef::of(&at_limit)).is_ok());
 
@@ -1153,6 +1223,7 @@ mod tests {
             selector: "li".to_owned(),
             by: None,
             steps: vec![LocatorStep::First; MAX_STEPS + 1],
+            frames: Vec::new(),
         };
         let error = validate(LocatorRef::of(&over_limit)).unwrap_err();
         assert_eq!(error.code(), "invalid_params");
@@ -1216,5 +1287,77 @@ mod tests {
         assert!(xpath.message().contains("no XPath expression"));
         let xpath_prefix = super::unparsed(Some("xpath=//div["), "invalid xpath");
         assert!(xpath_prefix.message().contains("no XPath expression"));
+    }
+
+    #[rstest]
+    #[case::ts_plain_frame(
+        Form::Typescript,
+        vec![LocatorFrame::selector("#frame")],
+        "page.frameLocator('#frame').locator('#confirm')"
+    )]
+    #[case::py_plain_frame(
+        Form::Python,
+        vec![LocatorFrame::selector("#frame")],
+        "page.frame_locator(\"#frame\").locator(\"#confirm\")"
+    )]
+    #[case::rust_plain_frame(
+        Form::Rust,
+        vec![LocatorFrame::selector("#frame")],
+        "page.frame_locator(\"#frame\").locator(\"#confirm\")"
+    )]
+    #[case::ts_any_frame(
+        Form::Typescript,
+        vec![LocatorFrame::Any],
+        "page.frameLocator().locator('#confirm')"
+    )]
+    #[case::py_any_frame(
+        Form::Python,
+        vec![LocatorFrame::Any],
+        "page.frame_locator().locator(\"#confirm\")"
+    )]
+    #[case::rust_any_frame(
+        Form::Rust,
+        vec![LocatorFrame::Any],
+        "page.frame_locator(None).locator(\"#confirm\")"
+    )]
+    #[case::ts_composed_content_frame(
+        Form::Typescript,
+        vec![LocatorFrame::owner(LocatorQuery::by(LocatorBy::Title {
+            text: LocatorText::Text("Payment".to_owned()),
+            exact: None,
+        }))],
+        "page.getByTitle('Payment').contentFrame().locator('#confirm')"
+    )]
+    #[case::py_nested_frames(
+        Form::Python,
+        vec![LocatorFrame::selector("#outer"), LocatorFrame::selector("#inner")],
+        "page.frame_locator(\"#outer\").frame_locator(\"#inner\").locator(\"#confirm\")"
+    )]
+    fn frame_locators_render_in_each_surface_form(
+        #[case] form: Form,
+        #[case] frames: Vec<LocatorFrame>,
+        #[case] expected: &str,
+    ) {
+        let locator =
+            FrameLocator::from_frames(PageId("p1".to_owned()), frames).locator("#confirm");
+        assert_eq!(render(form, LocatorRef::of(&locator), None), expected);
+    }
+
+    #[test]
+    fn validate_checks_frame_owner_selectors_and_depth() {
+        let bad_frame = FrameLocator::new(PageId("p1".to_owned()), "text=Frame").locator("#btn");
+        let error = validate(LocatorRef::of(&bad_frame)).unwrap_err();
+        assert_eq!(error.code(), "selector_invalid");
+
+        let too_deep = FrameLocator::from_frames(
+            PageId("p1".to_owned()),
+            vec![LocatorFrame::selector("iframe"); super::MAX_DEPTH + 1],
+        )
+        .locator("#btn");
+        let error = validate(LocatorRef::of(&too_deep)).unwrap_err();
+        assert_eq!(error.code(), "invalid_params");
+
+        let valid = FrameLocator::new(PageId("p1".to_owned()), None).locator("#btn");
+        assert!(validate(LocatorRef::of(&valid)).is_ok());
     }
 }

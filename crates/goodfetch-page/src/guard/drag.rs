@@ -54,6 +54,7 @@ pub(super) async fn run(
     let mut should_yield = false;
     let mut last_source = Seen::waiting(Step::Attached, "the drag source was not checked yet");
     let mut answered_source = false;
+    let mut isolated_probed_source = false;
     let (sx, sy, mut held) = loop {
         if should_yield {
             turn = yield_if_routed(
@@ -80,6 +81,11 @@ pub(super) async fn run(
             return Err(deadline_error(request, last_source, budget.spent()));
         }
         let slice = remaining.min(check_slice(&routed));
+        let extras = CheckExtras {
+            force: request.force,
+            events: &DRAG_SOURCE_EVENTS,
+            ..CheckExtras::default()
+        };
         let argument = check::argument(
             Target::Locator(
                 request.locator.selector,
@@ -90,25 +96,50 @@ pub(super) async fn run(
             slice,
             false,
             request.test_id_attribute,
-            CheckExtras {
-                force: request.force,
-                events: &DRAG_SOURCE_EVENTS,
-                ..CheckExtras::default()
-            },
+            extras,
         );
-        let seen = match check_once(
-            &mut turn,
-            &argument,
-            budget,
-            CheckTiming {
-                clock,
-                progress: progress.as_ref(),
-                remaining,
-            },
-            &mut answered_source,
-        )
-        .await?
-        {
+        let outcome = if request.locator.frames.is_empty() {
+            check_once(
+                &mut turn,
+                &argument,
+                budget,
+                CheckTiming {
+                    clock,
+                    progress: progress.as_ref(),
+                    remaining,
+                },
+                &mut answered_source,
+            )
+            .await?
+        } else {
+            super::frames::check_action(
+                page,
+                &mut turn,
+                super::frames::FrameCheckContext {
+                    locator: request.locator,
+                    operation: request.operation,
+                    test_id_attribute: request.test_id_attribute,
+                    kind: "drag_source",
+                    human_scroll: false,
+                    mutates_in_check: false,
+                    extras,
+                },
+                &argument,
+                budget,
+                CheckTiming {
+                    clock,
+                    progress: progress.as_ref(),
+                    remaining,
+                },
+                super::frames::FrameCheckState {
+                    answered: &mut answered_source,
+                    isolated_probed: &mut isolated_probed_source,
+                    tracker,
+                },
+            )
+            .await?
+        };
+        let seen = match outcome {
             CheckOutcome::Seen(seen) => seen,
             CheckOutcome::WorldGone => continue,
             CheckOutcome::TimedOut => {
@@ -245,36 +276,67 @@ pub(super) async fn run(
     let target_result = async {
         let mut last_target = Seen::waiting(Step::Attached, "the drag target was not checked yet");
         let mut answered_target = false;
+        let mut isolated_probed_target = false;
         let (tx, ty) = loop {
             let remaining = budget.remaining();
             if remaining.is_zero() {
                 return Err(target_deadline(request, target_ref, last_target, budget));
             }
             let slice = remaining.min(SLICE);
+            let target_extras = CheckExtras {
+                force: request.force,
+                ..CheckExtras::default()
+            };
             let argument = check::argument(
                 Target::Locator(target_ref.selector, target_ref.by, target_ref.steps),
                 "drag_target",
                 slice,
                 false,
                 request.test_id_attribute,
-                CheckExtras {
-                    force: request.force,
-                    ..CheckExtras::default()
-                },
+                target_extras,
             );
-            let seen = match check_once(
-                &mut turn,
-                &argument,
-                budget,
-                CheckTiming {
-                    clock,
-                    progress: progress.as_ref(),
-                    remaining,
-                },
-                &mut answered_target,
-            )
-            .await?
-            {
+            let outcome = if target_ref.frames.is_empty() {
+                check_once(
+                    &mut turn,
+                    &argument,
+                    budget,
+                    CheckTiming {
+                        clock,
+                        progress: progress.as_ref(),
+                        remaining,
+                    },
+                    &mut answered_target,
+                )
+                .await?
+            } else {
+                super::frames::check_action(
+                    page,
+                    &mut turn,
+                    super::frames::FrameCheckContext {
+                        locator: target_ref,
+                        operation: request.operation,
+                        test_id_attribute: request.test_id_attribute,
+                        kind: "drag_target",
+                        human_scroll: false,
+                        mutates_in_check: false,
+                        extras: target_extras,
+                    },
+                    &argument,
+                    budget,
+                    CheckTiming {
+                        clock,
+                        progress: progress.as_ref(),
+                        remaining,
+                    },
+                    super::frames::FrameCheckState {
+                        answered: &mut answered_target,
+                        isolated_probed: &mut isolated_probed_target,
+                        tracker,
+                    },
+                )
+                .await?
+            };
+            let seen = match outcome {
                 CheckOutcome::Seen(seen) => seen,
                 CheckOutcome::WorldGone => continue,
                 CheckOutcome::TimedOut => {

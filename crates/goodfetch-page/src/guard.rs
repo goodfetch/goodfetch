@@ -33,6 +33,7 @@
 
 pub(crate) mod check;
 mod drag;
+pub(crate) mod frames;
 mod human;
 #[cfg(test)]
 mod tests;
@@ -192,7 +193,7 @@ impl<'a> DispatchTracker<'a> {
 
 /// Whether `seen` proves a `mutates_in_check` invocation returned before
 /// mutating the page.
-const fn is_pre_mutation_seen(seen: &Seen) -> bool {
+pub(super) const fn is_pre_mutation_seen(seen: &Seen) -> bool {
     matches!(
         seen,
         Seen::Waiting { .. }
@@ -1188,86 +1189,129 @@ async fn attempt(
             request.test_id_attribute,
             extras,
         );
-        if mutates_in_check {
-            tracker.mark_tentative();
-        }
-        let check_outcome = match check_once(
-            &mut turn,
-            &argument,
-            &mut budget,
-            CheckTiming {
-                clock,
-                progress: progress.as_ref(),
-                remaining,
-            },
-            &mut answered_any,
-        )
-        .await
-        {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                return Err(tracker.map_error(error, &request, budget.spent()));
-            }
-        };
-        let mut seen = match check_outcome {
-            CheckOutcome::Seen(seen) => {
-                if mutates_in_check && is_pre_mutation_seen(&seen) {
-                    tracker.clear_tentative();
-                }
-                seen
-            }
-            CheckOutcome::WorldGone => {
-                if mutates_in_check {
-                    tracker.mark_irrevocable();
-                }
-                continue;
-            }
-            CheckOutcome::TimedOut => {
-                return Err(tracker.deadline_error(&request, last, budget.spent()));
-            }
-        };
-        if request.handle.is_none()
-            && matches!(
-                seen,
-                Seen::Waiting {
-                    step: Step::Attached,
-                    ..
-                }
-            )
-        {
-            let probe_slice = budget.remaining().min(check_slice(&routed));
-            if probe_slice.is_zero() {
-                return Err(tracker.deadline_error(&request, seen, budget.spent()));
-            }
-            let sync_mode = SyncMode::from_probed(isolated_probed);
-            isolated_probed = true;
-            let Some(isolated) = budget
-                .run_before_deadline(Box::pin(probe_isolated_action(
-                    page,
-                    &mut turn,
-                    &request,
+        let seen = if request.handle.is_none() && !request.locator.frames.is_empty() {
+            let check_outcome = match frames::check_action(
+                page,
+                &mut turn,
+                frames::FrameCheckContext {
+                    locator: request.locator,
+                    operation: request.operation,
+                    test_id_attribute: request.test_id_attribute,
+                    kind: request.action.kind(),
                     human_scroll,
+                    mutates_in_check,
                     extras,
-                    IsolatedProbeConfig {
-                        slice: probe_slice,
-                        sync_mode,
-                    },
-                    &mut tracker,
-                )))
-                .await
-            else {
-                return Err(tracker.deadline_error(&request, seen, budget.spent()));
-            };
-            let isolated = match isolated {
-                Ok(isolated) => isolated,
+                },
+                &argument,
+                &mut budget,
+                CheckTiming {
+                    clock,
+                    progress: progress.as_ref(),
+                    remaining,
+                },
+                frames::FrameCheckState {
+                    answered: &mut answered_any,
+                    isolated_probed: &mut isolated_probed,
+                    tracker: &mut tracker,
+                },
+            )
+            .await
+            {
+                Ok(outcome) => outcome,
                 Err(error) => {
                     return Err(tracker.map_error(error, &request, budget.spent()));
                 }
             };
-            if let Some(found) = isolated {
-                seen = found;
+            match check_outcome {
+                CheckOutcome::Seen(seen) => seen,
+                CheckOutcome::WorldGone => continue,
+                CheckOutcome::TimedOut => {
+                    return Err(tracker.deadline_error(&request, last, budget.spent()));
+                }
             }
-        }
+        } else {
+            if mutates_in_check {
+                tracker.mark_tentative();
+            }
+            let check_outcome = match check_once(
+                &mut turn,
+                &argument,
+                &mut budget,
+                CheckTiming {
+                    clock,
+                    progress: progress.as_ref(),
+                    remaining,
+                },
+                &mut answered_any,
+            )
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    return Err(tracker.map_error(error, &request, budget.spent()));
+                }
+            };
+            let mut seen = match check_outcome {
+                CheckOutcome::Seen(seen) => {
+                    if mutates_in_check && is_pre_mutation_seen(&seen) {
+                        tracker.clear_tentative();
+                    }
+                    seen
+                }
+                CheckOutcome::WorldGone => {
+                    if mutates_in_check {
+                        tracker.mark_irrevocable();
+                    }
+                    continue;
+                }
+                CheckOutcome::TimedOut => {
+                    return Err(tracker.deadline_error(&request, last, budget.spent()));
+                }
+            };
+            if request.handle.is_none()
+                && matches!(
+                    seen,
+                    Seen::Waiting {
+                        step: Step::Attached,
+                        ..
+                    }
+                )
+            {
+                let probe_slice = budget.remaining().min(check_slice(&routed));
+                if probe_slice.is_zero() {
+                    return Err(tracker.deadline_error(&request, seen, budget.spent()));
+                }
+                let sync_mode = SyncMode::from_probed(isolated_probed);
+                isolated_probed = true;
+                let Some(isolated) = budget
+                    .run_before_deadline(Box::pin(probe_isolated_action(
+                        page,
+                        &mut turn,
+                        &request,
+                        human_scroll,
+                        extras,
+                        IsolatedProbeConfig {
+                            slice: probe_slice,
+                            sync_mode,
+                        },
+                        &mut tracker,
+                    )))
+                    .await
+                else {
+                    return Err(tracker.deadline_error(&request, seen, budget.spent()));
+                };
+                let isolated = match isolated {
+                    Ok(isolated) => isolated,
+                    Err(error) => {
+                        return Err(tracker.map_error(error, &request, budget.spent()));
+                    }
+                };
+                if let Some(found) = isolated {
+                    seen = found;
+                }
+            }
+            seen
+        };
         match seen {
             Seen::Unsupported { accepts, found } => {
                 return Err(tracker.map_error(
@@ -1291,12 +1335,14 @@ async fn attempt(
                 dy,
                 width,
                 height,
+                anchor,
             } => {
                 let remaining_after = budget.remaining();
                 if remaining_after.is_zero() {
                     return Err(tracker.deadline_error(&request, last, budget.spent()));
                 }
                 let step_end = clock.now() + remaining_after;
+                let viewport = Viewport { width, height };
                 human_scrolled = true;
                 if let Some(input) = &request.human_input {
                     if let Err(error) = request.sent.mark(request.operation).await {
@@ -1310,7 +1356,7 @@ async fn attempt(
                             &turn,
                             input,
                             (dx, dy),
-                            Viewport { width, height },
+                            (viewport, anchor),
                             (clock, step_end),
                         ))
                         .await
@@ -1889,8 +1935,7 @@ async fn type_sequentially(
                 cdp.press_each(&run, turn.devices(), &call).await?;
                 run.clear();
             }
-            cdp.insert_text(character.encode_utf8(&mut [0; 4]), &call)
-                .await?;
+            turn.insert_text(character.encode_utf8(&mut [0; 4])).await?;
         }
         if !run.is_empty() {
             cdp.press_each(&run, turn.devices(), &call).await?;
@@ -1906,8 +1951,7 @@ async fn type_sequentially(
                     .await?;
             } else {
                 clock.sleep(delay).await;
-                cdp.insert_text(character.encode_utf8(&mut [0; 4]), &call)
-                    .await?;
+                turn.insert_text(character.encode_utf8(&mut [0; 4])).await?;
             }
         }
     }
@@ -2498,6 +2542,13 @@ pub(crate) async fn wait(
     clock: &Clock,
 ) -> Result<Waited, CallError> {
     locator::validate(wait.locator)?;
+    let (step, bounds) = match wait.awaited {
+        Awaited::State(state) => (Step::waiting_for(state), (None, None)),
+        Awaited::Count(count) => (Step::Count, (count.min, count.max)),
+    };
+    if !wait.locator.frames.is_empty() {
+        return frames::wait(page, &wait, step, bounds, clock).await;
+    }
     let window_left = wait.window.as_ref().map(Window::left);
     let window_progress = wait.window.as_ref().and_then(|w| w.progress.clone());
     let mut expired = std::pin::pin!(async {
@@ -2506,10 +2557,6 @@ pub(crate) async fn wait(
             None => std::future::pending::<()>().await,
         }
     });
-    let (step, bounds) = match wait.awaited {
-        Awaited::State(state) => (Step::waiting_for(state), (None, None)),
-        Awaited::Count(count) => (Step::Count, (count.min, count.max)),
-    };
     let mut last = Seen::Waiting {
         step,
         observed: "the page was not checked yet".to_owned(),
@@ -2646,6 +2693,18 @@ pub(crate) async fn ask(
     question: Question,
 ) -> Result<bool, CallError> {
     locator::validate(locator)?;
+    if !locator.frames.is_empty() {
+        return frames::ask(
+            page,
+            owner,
+            operation,
+            locator,
+            test_id_attribute,
+            form,
+            question,
+        )
+        .await;
+    }
     let argument = check::wait_argument(
         (locator.selector, locator.by, locator.steps),
         question.action_name(),
@@ -2660,6 +2719,16 @@ pub(crate) async fn ask(
     else {
         return Ok(question.when_missing());
     };
+    interpret_answer(seen, form, locator)
+}
+
+/// Converts a guard question check outcome (`is_visible` / `is_hidden`) into
+/// its boolean answer or immediate protocol error.
+pub(super) fn interpret_answer(
+    seen: Seen,
+    form: Form,
+    locator: LocatorRef<'_>,
+) -> Result<bool, CallError> {
     match seen {
         Seen::Answer { value } => Ok(value),
         Seen::Waiting {
@@ -2690,6 +2759,9 @@ pub(crate) async fn count(
     test_id_attribute: &str,
 ) -> Result<u64, CallError> {
     locator::validate(locator)?;
+    if !locator.frames.is_empty() {
+        return frames::count(page, owner, operation, locator, test_id_attribute).await;
+    }
     let argument = check::wait_argument(
         (locator.selector, locator.by, locator.steps),
         "count_now",
@@ -2735,7 +2807,11 @@ fn render_target_matches(
     (target, matches, listed)
 }
 
-fn target_not_unique_now(form: Form, locator: LocatorRef<'_>, matches: Vec<String>) -> CallError {
+pub(crate) fn target_not_unique_now(
+    form: Form,
+    locator: LocatorRef<'_>,
+    matches: Vec<String>,
+) -> CallError {
     let (target, matches, listed) = render_target_matches(form, locator, matches);
     CallError::new(
         &TARGET_NOT_UNIQUE,

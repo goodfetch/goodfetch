@@ -1516,7 +1516,8 @@ fn human_scroll_anchors_near_tracked_pointer_instead_of_viewport_center() {
 
         let mut wheel_events: Vec<(f64, f64, f64)> = Vec::new();
         let outcome = {
-            let action = human::scroll(&turn, &input, (0.0, 600.0), viewport, (&clock, end));
+            let action =
+                human::scroll(&turn, &input, (0.0, 600.0), (viewport, None), (&clock, end));
             tokio::pin!(action);
             loop {
                 tokio::select! {

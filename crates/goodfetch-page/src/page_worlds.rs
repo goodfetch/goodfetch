@@ -573,9 +573,58 @@ impl PageWorlds {
     /// `frame` on the page's main session (e.g. after Chromium dropped it),
     /// unless another call has kept a newer context since.
     pub(crate) fn forget_main_page_function(&self, frame: &str, context: i64) {
+        self.forget_page_function(&self.main_session, frame, context);
+    }
+
+    /// The page-functions isolated world context and installed walker handle
+    /// in `frame` on `session`, when kept, paired with that frame's current
+    /// generation token.
+    pub(crate) fn page_function(
+        &self,
+        session: &str,
+        frame: &str,
+    ) -> (Option<i64>, Option<Arc<str>>, WorldGeneration) {
+        self.state.lock().page_function(session, frame)
+    }
+
+    /// Keeps `context` as the page-functions isolated world in `frame` on
+    /// `session`, unless that frame navigated or detached (or its session
+    /// detached) since `generation` was read.
+    pub(crate) fn keep_page_function_world(
+        &self,
+        session: &str,
+        frame: &str,
+        context: i64,
+        generation: WorldGeneration,
+    ) -> bool {
         self.state
             .lock()
-            .forget_page_function(&self.main_session, frame, context);
+            .keep_page_function_world(session, frame, context, generation)
+    }
+
+    /// Keeps `walker`, the remote-object handle of the installed walker
+    /// bundle, for `context` in `frame` on `session`, unless that frame
+    /// navigated/detached or `context` was replaced since `generation`.
+    pub(crate) fn keep_page_function_walker(
+        &self,
+        session: &str,
+        frame: &str,
+        context: i64,
+        walker: Arc<str>,
+        generation: WorldGeneration,
+    ) -> bool {
+        self.state
+            .lock()
+            .keep_page_function_walker(session, frame, context, walker, generation)
+    }
+
+    /// Forgets the page-functions world `context` and its walker handle in
+    /// `frame` on `session` (e.g. after Chromium dropped it), unless another
+    /// call has kept a newer context since.
+    pub(crate) fn forget_page_function(&self, session: &str, frame: &str, context: i64) {
+        self.state
+            .lock()
+            .forget_page_function(session, frame, context);
     }
 
     /// Returns the guard world context for `frame` on `session`, creating it

@@ -203,6 +203,25 @@ pub(crate) fn call_handle_typed<'a, A: Serialize, R: DeserializeOwned>(
     }
 }
 
+/// The command that invokes `function` on `object_id` with `argument` and
+/// returns the raw `Runtime.RemoteObject` (`returnByValue: false`) so DOM
+/// element handles (`objectId`) can be described via `DOM.describeNode`.
+pub(crate) fn call_handle_raw<'a, A: Serialize>(
+    object_id: &'a str,
+    function: &'a str,
+    argument: A,
+) -> HandleCall<'a, A> {
+    HandleCall {
+        function_declaration: function,
+        object_id,
+        arguments: [Argument { value: argument }],
+        silent: true,
+        return_by_value: false,
+        await_promise: false,
+        returns: PhantomData,
+    }
+}
+
 /// Borrowed `Runtime.callFunctionOn` params invoking a zero-argument method on
 /// a kept remote-object handle (`objectId`).
 #[derive(Serialize)]

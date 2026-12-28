@@ -174,6 +174,39 @@ impl Turn {
         .await
     }
 
+    /// Calls the guard's check on the kept guard helper bundle (`installer`)
+    /// in `(session, frame_id)` (ADR 0140's C1 and C3), returning the frame's
+    /// guard world context ID alongside the decoded check result.
+    pub(crate) async fn check_in_frame<A: Serialize + Sync, R: DeserializeOwned>(
+        &mut self,
+        (session, frame_id): (&TargetSession, &str),
+        installer: &str,
+        call: &str,
+        argument: &A,
+    ) -> Result<Option<(i64, R)>, Unanswered> {
+        self.target_frame = None;
+        let context = match self.cdp.guard_world_on((session, frame_id)).await {
+            Ok(context) => context,
+            Err(not_taken) => return Err(self.unanswered_on(Some(session), &not_taken).await),
+        };
+        let bundle = self
+            .guard_bundle_in(Some(session), frame_id, context, installer)
+            .await?;
+        self.cdp.work().count(Row::ActionCheckCommands);
+        let value = self
+            .called_on_bundle(
+                Some(session),
+                frame_id,
+                context,
+                &bundle,
+                call,
+                argument,
+                true,
+            )
+            .await?;
+        Ok(value.map(|seen| (context, seen)))
+    }
+
     /// Invokes a one-argument helper `call` on the kept guard helper bundle
     /// (`installer`) of the active target frame (or the page's main frame),
     /// evaluating the bundle once per guard world context (case C3-5) and
@@ -349,7 +382,7 @@ impl Turn {
             .await
         {
             Ok((context, _)) => Ok(context),
-            Err(not_taken) => Err(self.unanswered(&not_taken).await),
+            Err(not_taken) => Err(self.unanswered_on(None, &not_taken).await),
         }
     }
 
@@ -538,7 +571,7 @@ impl Turn {
         not_taken: &NotTaken,
         context: i64,
     ) -> Result<T, Unanswered> {
-        let unanswered = self.unanswered(not_taken).await;
+        let unanswered = self.unanswered_on(target, not_taken).await;
         if matches!(unanswered, Unanswered::WorldGone) {
             match target {
                 Some(session) => self.worlds.forget_guard(&session.0, frame, context),
@@ -550,11 +583,17 @@ impl Turn {
 
     /// Why a command of the guard's world did not answer, from what the
     /// browser said of it.
-    async fn unanswered(&self, not_taken: &NotTaken) -> Unanswered {
-        if not_taken.context_gone() {
+    async fn unanswered_on(
+        &self,
+        target: Option<&TargetSession>,
+        not_taken: &NotTaken,
+    ) -> Unanswered {
+        if self.cdp.is_frame_gone(target, not_taken) {
             Unanswered::WorldGone
         } else {
-            Unanswered::Failed(self.cdp.raised(&self.call, not_taken).await)
+            Unanswered::Failed(
+                super::raise_for_target(&self.cdp, target, &self.call, not_taken).await,
+            )
         }
     }
 }

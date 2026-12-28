@@ -172,6 +172,7 @@ export abstract class LocatorMethods extends Handle {
         selector: current.selector,
         by: current.by ?? undefined,
         steps,
+        frames: current.frames ?? undefined,
       }),
     );
   }

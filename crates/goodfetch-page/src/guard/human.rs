@@ -94,19 +94,20 @@ pub(super) async fn click(
 }
 
 /// Scrolls the viewport by `delta` using cursor-anchored human-like wheel
-/// notches.
+/// notches, or anchored at `anchor_override` in main-viewport CSS pixels when
+/// scrolling inside a child frame.
 pub(super) async fn scroll(
     turn: &Turn,
     input: &PageHumanInput,
     delta: (f64, f64),
-    viewport: Viewport,
+    (viewport, anchor_override): (Viewport, Option<(f64, f64)>),
     (clock, end): (&Clock, tokio::time::Instant),
 ) -> Result<(), CallError> {
     let budget = end
         .saturating_duration_since(clock.now())
         .min(HUMAN_MOTION_CAP);
     let plan = input.wheel_plan(delta, viewport, budget).await;
-    let anchor = (plan.anchor.x, plan.anchor.y);
+    let anchor = anchor_override.unwrap_or((plan.anchor.x, plan.anchor.y));
     for notch in plan.notches {
         pace(clock, end, notch.after).await;
         turn.pointer_wheel(anchor, notch.delta).await?;

@@ -150,18 +150,16 @@ def append_step(current: models.Locator, step: models.LocatorStep) -> models.Loc
     from goodfetch_collie_client.generated import models
 
     steps = [*current.steps, step] if current.steps else [step]
+    payload: dict[str, object] = {
+        "page_id": current.page_id,
+        "selector": current.selector,
+        "steps": steps,
+    }
     if current.by is not None:
-        return models.Locator(
-            page_id=current.page_id,
-            selector=current.selector,
-            by=current.by,
-            steps=steps,
-        )
-    return models.Locator(
-        page_id=current.page_id,
-        selector=current.selector,
-        steps=steps,
-    )
+        payload["by"] = current.by
+    if current.frames:
+        payload["frames"] = list(current.frames)
+    return models.Locator.model_validate(payload)
 
 
 def nested_by_step(by: models.LocatorBy) -> models.LocatorStep:

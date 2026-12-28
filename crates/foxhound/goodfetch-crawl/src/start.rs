@@ -101,7 +101,9 @@ use crate::hooks;
 use crate::invariants::Invariants;
 use crate::labels;
 use crate::outcomes;
-use crate::partition::{MembershipWriter, PartitionRouter, PartitionStartOptions};
+use crate::partition::{
+    MembershipWriter, PartitionRouter, PartitionStartOptions, StartResumeAttach,
+};
 use crate::policy::crawl_domain_policy;
 use crate::push;
 use crate::redeclare::Redeclared;
@@ -113,10 +115,12 @@ use crate::serving::{Crawls, OpeningGuard};
 use crate::tier_choice::{self, TierChoices};
 use crate::work_items::{self, CheckedSeed};
 
-/// Callback invoked when a crawl starts or resumes with its [`CallContext`] so
-/// sibling contributions (such as `goodfetch-partitioned-crawl`) can capture
-/// host engine handles during auto-resume on Daemon restart (#4504).
-pub type CallContextObserver = Arc<dyn Fn(&RunId, &CallContext) + Send + Sync>;
+/// Callback invoked when a crawl resumes with its [`CallContext`] and resolved
+/// settings so sibling contributions (such as `goodfetch-partitioned-crawl`)
+/// can attach runtime forwarders under the Engine's authoritative settings
+/// resolution (#4504, #5141).
+pub type CallContextObserver =
+    Arc<dyn Fn(&RunId, &CallContext, &goodfetch_engine::settings::Resolved) + Send + Sync>;
 
 /// A place in a live Partition's mailbox for a hold on incoming domains.
 /// Dropping it unused releases the place without fencing any domain.
@@ -154,6 +158,73 @@ impl IncomingHold {
     }
 }
 
+#[derive(Clone, Default)]
+struct StartResumeAttachments(Arc<crate::sync::Mutex<StartResumeState>>);
+
+#[derive(Default)]
+struct StartResumeState {
+    next_token: u64,
+    staged: Vec<StagedStartResume>,
+}
+
+struct StagedStartResume {
+    token: u64,
+    run_id: RunId,
+    call: CallContext,
+    attach: StartResumeAttach,
+}
+
+struct StartResumeGuard {
+    attachments: StartResumeAttachments,
+    token: u64,
+    active: bool,
+}
+
+impl Drop for StartResumeGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        if let Some(mut state) = self.attachments.0.lock_on_drop() {
+            state.staged.retain(|entry| entry.token != self.token);
+        }
+    }
+}
+
+impl StartResumeAttachments {
+    fn stage(
+        &self,
+        run_id: RunId,
+        call: CallContext,
+        attach: StartResumeAttach,
+    ) -> StartResumeGuard {
+        let mut state = self.0.lock();
+        state.next_token = state.next_token.wrapping_add(1);
+        let token = state.next_token;
+        state.staged.push(StagedStartResume {
+            token,
+            run_id,
+            call,
+            attach,
+        });
+        StartResumeGuard {
+            attachments: self.clone(),
+            token,
+            active: true,
+        }
+    }
+
+    fn take(&self, run_id: &RunId, call: &CallContext) -> Option<StartResumeAttach> {
+        let mut state = self.0.lock();
+        let index = state
+            .staged
+            .iter()
+            .position(|entry| entry.run_id == *run_id && entry.call.same_call(call))?;
+        Some(state.staged.swap_remove(index).attach)
+    }
+}
+
 /// Shared runtime handle for Foxhound's crawl contribution, allowing
 /// `goodfetch-partitioned-crawl` to start Partition Runs, route forwarded links
 /// through Run-state admission, flush Run-state batches before handoff, and
@@ -166,6 +237,7 @@ pub struct CrawlRuntime {
     redeclared: Redeclared,
     pages: code_free::Pages,
     context_observer: Arc<OnceLock<CallContextObserver>>,
+    start_resume_attachments: StartResumeAttachments,
     feed_row_source: crate::feed_staging::FeedRowSource,
 }
 
@@ -187,6 +259,7 @@ impl CrawlRuntime {
             redeclared: Redeclared::default(),
             pages: code_free::Pages::default(),
             context_observer: Arc::new(OnceLock::new()),
+            start_resume_attachments: StartResumeAttachments::default(),
             feed_row_source,
         }
     }
@@ -1000,6 +1073,7 @@ fn attach_tables_and_driver(contribution: Contribution, runtime: &CrawlRuntime) 
     let tiers = runtime.tiers.clone();
     let sinks = runtime.sinks;
     let context_observer = Arc::clone(&runtime.context_observer);
+    let start_resume_attachments = runtime.start_resume_attachments.clone();
     let redeclaring = runtime.redeclared.clone();
     let resuming = crawls.clone();
     let feed_row_source = Arc::clone(&runtime.feed_row_source);
@@ -1030,8 +1104,10 @@ fn attach_tables_and_driver(contribution: Contribution, runtime: &CrawlRuntime) 
         .with_driver(
             RunKind::Crawl,
             Arc::new(move |run, context, settings| {
-                if let Some(observer) = context_observer.get() {
-                    observer(run.identity.id(), &context);
+                if let Some(attach) = start_resume_attachments.take(run.identity.id(), &context) {
+                    attach(run.identity.id(), &context);
+                } else if let Some(observer) = context_observer.get() {
+                    observer(run.identity.id(), &context, settings.resolved());
                 }
                 let (redeclared, crawls, tiers, feed_row_source) = (
                     redeclaring.clone(),
@@ -1209,6 +1285,7 @@ struct UnpackedPartitionOptions {
     router: Option<Arc<dyn PartitionRouter>>,
     membership_writer: Option<MembershipWriter>,
     initial_held_domains: Vec<String>,
+    start_resume_attach: Option<StartResumeAttach>,
 }
 
 impl UnpackedPartitionOptions {
@@ -1219,12 +1296,14 @@ impl UnpackedPartitionOptions {
                 router: Some(opts.router),
                 membership_writer: opts.membership_writer,
                 initial_held_domains: opts.initial_held_domains,
+                start_resume_attach: opts.start_resume_attach,
             },
             None => Self {
                 extra_limit_scopes: Vec::new(),
                 router: None,
                 membership_writer: None,
                 initial_held_domains: Vec::new(),
+                start_resume_attach: None,
             },
         }
     }
@@ -1528,8 +1607,10 @@ async fn start_from_checkpoint(
         budget,
         runtime.redeclared,
         &runtime.crawls,
+        &runtime.start_resume_attachments,
         setup.declarations,
         setup.existing_seeds,
+        setup.unpacked.start_resume_attach,
     )
     .await
 }
@@ -1603,14 +1684,20 @@ async fn prepare_start_budget(
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "threads explicit start-resume attachment alongside checkpoint resume inputs into resume_from_start"
+)]
 async fn resume_from_checkpoint(
     target: ResumeTarget<'_>,
     recording: RecordingSetup,
     budget: StartBudget,
     redeclared: Redeclared,
     crawls: &Crawls,
+    start_resume_attachments: &StartResumeAttachments,
     declarations: StartDeclarations,
     existing_seeds: Option<Vec<Enqueued>>,
+    start_resume_attach: Option<StartResumeAttach>,
 ) -> Result<CrawlStarted, CallError> {
     let software = software_label(target.context);
     let (kept, hooks) = declarations.into_kept();
@@ -1621,9 +1708,11 @@ async fn resume_from_checkpoint(
         budget,
         redeclared,
         crawls,
+        start_resume_attachments,
         kept,
         hooks,
         seeds: existing_seeds.unwrap_or_default(),
+        start_resume_attach,
     })
     .await
 }
@@ -1701,6 +1790,7 @@ async fn open_and_finish_start(args: OpenAndFinishStartArgs) -> Result<CrawlStar
         partition: PartitionTarget {
             router: args.unpacked.router,
             initial_held_domains: args.unpacked.initial_held_domains,
+            start_resume_attach: args.unpacked.start_resume_attach,
         },
         context: args.context,
         runtime: args.runtime,
@@ -2007,6 +2097,7 @@ struct StartBudget {
 struct PartitionTarget {
     router: Option<Arc<dyn PartitionRouter>>,
     initial_held_domains: Vec<String>,
+    start_resume_attach: Option<StartResumeAttach>,
 }
 
 struct StartDeclarations {
@@ -2107,6 +2198,7 @@ async fn finish_started(args: FinishStartedArgs) -> Result<CrawlStarted, CallErr
                 tiers,
                 sinks,
                 redeclared,
+                start_resume_attachments,
                 feed_row_source,
                 ..
             },
@@ -2121,7 +2213,7 @@ async fn finish_started(args: FinishStartedArgs) -> Result<CrawlStarted, CallErr
     match started {
         Started::New(run) => {
             attach_start_recording(&context, &run, recording, software);
-            start_new(StartNewArgs {
+            Box::pin(start_new(StartNewArgs {
                 run,
                 context: &context,
                 limits: budget.limits,
@@ -2139,7 +2231,7 @@ async fn finish_started(args: FinishStartedArgs) -> Result<CrawlStarted, CallErr
                 crawl: declarations.crawl,
                 hooks: declarations.hooks,
                 feed_row_source,
-            })
+            }))
             .await
         }
         // An interrupted Run resumes under the declarations this start
@@ -2159,9 +2251,11 @@ async fn finish_started(args: FinishStartedArgs) -> Result<CrawlStarted, CallErr
                 budget,
                 redeclared,
                 crawls: &crawls,
+                start_resume_attachments: &start_resume_attachments,
                 kept,
                 hooks,
                 seeds: existing_seeds.unwrap_or_default(),
+                start_resume_attach: partition.start_resume_attach,
             })
             .await
         }
@@ -2379,6 +2473,7 @@ async fn start_new(args: StartNewArgs<'_>) -> Result<CrawlStarted, CallError> {
             PartitionTarget {
                 router: partition_router,
                 initial_held_domains,
+                start_resume_attach: _,
             },
         tiers,
         labels,
@@ -2479,9 +2574,11 @@ struct ResumeFromStartArgs<'a> {
     budget: StartBudget,
     redeclared: Redeclared,
     crawls: &'a Crawls,
+    start_resume_attachments: &'a StartResumeAttachments,
     kept: KeptDeclarations,
     hooks: Vec<CrawlHookDeclaration>,
     seeds: Vec<Enqueued>,
+    start_resume_attach: Option<StartResumeAttach>,
 }
 
 /// Attaches any Response recording for a resuming `crawl.start`, resumes the
@@ -2495,9 +2592,11 @@ async fn resume_from_start(args: ResumeFromStartArgs<'_>) -> Result<CrawlStarted
         budget,
         redeclared,
         crawls,
+        start_resume_attachments,
         kept,
         hooks,
         seeds,
+        start_resume_attach,
     } = args;
     let run_id = target.run_id.clone();
     let context = target.context;
@@ -2524,9 +2623,11 @@ async fn resume_from_start(args: ResumeFromStartArgs<'_>) -> Result<CrawlStarted
         budget,
         redeclared,
         crawls,
+        start_resume_attachments,
         kept,
         hooks,
         seeds,
+        start_resume_attach,
     })
     .await
     {
@@ -2543,9 +2644,11 @@ struct ResumeStartedArgs<'a> {
     budget: StartBudget,
     redeclared: Redeclared,
     crawls: &'a Crawls,
+    start_resume_attachments: &'a StartResumeAttachments,
     kept: KeptDeclarations,
     hooks: Vec<CrawlHookDeclaration>,
     seeds: Vec<Enqueued>,
+    start_resume_attach: Option<StartResumeAttach>,
 }
 
 /// Resumes an interrupted crawl under the declarations checked by `crawl.start`.
@@ -2567,9 +2670,11 @@ async fn resume_started(args: ResumeStartedArgs<'_>) -> Result<CrawlStarted, Cal
             },
         redeclared,
         crawls,
+        start_resume_attachments,
         kept,
         hooks,
         seeds,
+        start_resume_attach,
     } = args;
     let has_hooks = !hooks.is_empty();
     // A crawl still ending the Run keeps nothing: the reopen is then
@@ -2594,7 +2699,9 @@ async fn resume_started(args: ResumeStartedArgs<'_>) -> Result<CrawlStarted, Cal
         rollback: None,
     });
     let opening_guard = crawls.begin_opening(run_id.clone());
-    let resumed = match resume_run(
+    let start_resume_guard = start_resume_attach
+        .map(|attach| start_resume_attachments.stage(run_id.clone(), context.clone(), attach));
+    let resume_outcome = resume_run(
         context,
         run_id,
         from_checkpoint,
@@ -2607,8 +2714,9 @@ async fn resume_started(args: ResumeStartedArgs<'_>) -> Result<CrawlStarted, Cal
         },
         Vec::new(),
     )
-    .await
-    {
+    .await;
+    drop(start_resume_guard);
+    let resumed = match resume_outcome {
         Ok(resumed) => {
             // `with_driver` already installed the driver's own token-keyed
             // opening barrier synchronously before `resume_run` returned

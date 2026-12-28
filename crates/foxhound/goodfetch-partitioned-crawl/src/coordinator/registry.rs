@@ -19,12 +19,13 @@ use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::{RUN_BUSY, RUN_NOT_FOUND, RunDetails, RunId};
 use serde_json::{Map, Value};
 
-use super::forwarder::{DomainBudget, ForwardDurabilityPolicy, ForwarderHandle, ForwardingSources};
+use super::balance::{self, ForwardingUpdate};
+use super::forwarder::{ForwardDurabilityPolicy, ForwarderHandle, ForwardingSources};
+use super::handoff_table::{DomainHandoffTable, OutboundHandoffKey, OutboundHandoffPhase};
 use super::{
-    Incoming, MAX_HANDOFF_HISTORY_ENTRIES, MAX_KNOWN_CRAWLS, MAX_KNOWN_DOMAINS_PER_CRAWL,
-    MAX_PARTITION_RUN_ENTRIES, MAX_PREPARED_ENTRIES, OutboundHandoffKey, OutboundHandoffPhase,
-    PENDING_PARTITION_START_TTL, PREPARED_TTL, PendingPartitionStart, PreparedPartition,
-    StartTicket, State, epoch_millis, start_conflict, take_worker_failure,
+    Incoming, MAX_KNOWN_CRAWLS, MAX_KNOWN_DOMAINS_PER_CRAWL, MAX_PARTITION_RUN_ENTRIES,
+    MAX_PREPARED_ENTRIES, PENDING_PARTITION_START_TTL, PREPARED_TTL, PendingPartitionStart,
+    PreparedPartition, StartTicket, State, epoch_millis, start_conflict,
 };
 use crate::handoff::{
     FencedDomainMove, ForwardStatusResponse, lookup_run_folder_in_index,
@@ -36,7 +37,7 @@ use crate::store::{
     MAX_START_ATTEMPTS, PartitionedCrawlRecord, PendingRebalance, RegistrationAttempts,
     SUPERSEDED_START_TOKEN, StartAttempt,
 };
-use crate::sync::{Mutex, RwLock};
+use crate::sync::RwLock;
 
 /// One slot owns the Run from preparation through the Engine's open. A
 /// confirmed release keeps only a short-lived receipt for a lost reply.
@@ -68,7 +69,6 @@ pub(super) enum StartPhase {
 
 pub(super) struct OpeningPartition {
     registry: Arc<RwLock<CrawlRegistry>>,
-    active_forwarders: Arc<Mutex<BTreeMap<RunId, Arc<ForwarderHandle>>>>,
     run_id: RunId,
     ticket: Option<StartTicket>,
     attached: Option<Arc<ForwarderHandle>>,
@@ -101,58 +101,63 @@ impl OpeningPartition {
 
     pub(super) fn admitted(mut self, now: tokio::time::Instant) -> bool {
         self.settled = true;
-        let forwarders = self.active_forwarders.lock();
-        let mut registry = self.registry.write();
-        let matches_open = registry
-            .prepared
-            .get(&self.run_id)
-            .is_some_and(|entry| entry.admission == self.ticket);
-        let admitted = if matches_open {
-            match registry.prepared.get_mut(&self.run_id) {
-                Some(entry)
-                    if matches!(
-                        entry.phase,
-                        StartPhase::Opening(OpeningState::Cancellable { cancelled: false })
-                    ) =>
-                {
-                    if entry.admission.is_some() {
-                        entry.phase = StartPhase::Waiting(now + PREPARED_TTL);
-                    } else {
-                        registry.prepared.remove(&self.run_id);
-                    }
-                    true
-                }
-                Some(entry)
-                    if matches!(
-                        entry.phase,
-                        StartPhase::Opening(OpeningState::UnheldLaunched)
-                    ) =>
-                {
-                    registry.prepared.remove(&self.run_id);
-                    true
-                }
-                Some(entry)
-                    if matches!(
-                        entry.phase,
-                        StartPhase::Opening(OpeningState::Cancellable { cancelled: true })
-                    ) =>
-                {
-                    if let Some(ticket) = self.ticket.as_ref()
-                        && let Some(handle) = forwarders.get(&self.run_id)
+        let (admitted, cancel_handle) = {
+            let mut registry = self.registry.write();
+            let matches_open = registry
+                .prepared
+                .get(&self.run_id)
+                .is_some_and(|entry| entry.admission == self.ticket);
+            let (admitted, cancel_handle) = if matches_open {
+                match registry.prepared.get_mut(&self.run_id) {
+                    Some(entry)
+                        if matches!(
+                            entry.phase,
+                            StartPhase::Opening(OpeningState::Cancellable { cancelled: false })
+                        ) =>
                     {
-                        let _ = handle.cancel_start(ticket);
+                        if entry.admission.is_some() {
+                            entry.phase = StartPhase::Waiting(now + PREPARED_TTL);
+                        } else {
+                            registry.prepared.remove(&self.run_id);
+                        }
+                        (true, None)
                     }
-                    registry.prepared.remove(&self.run_id);
-                    false
+                    Some(entry)
+                        if matches!(
+                            entry.phase,
+                            StartPhase::Opening(OpeningState::UnheldLaunched)
+                        ) =>
+                    {
+                        registry.prepared.remove(&self.run_id);
+                        (true, None)
+                    }
+                    Some(entry)
+                        if matches!(
+                            entry.phase,
+                            StartPhase::Opening(OpeningState::Cancellable { cancelled: true })
+                        ) =>
+                    {
+                        let handle = self
+                            .ticket
+                            .as_ref()
+                            .and_then(|_| registry.active_forwarders.get(&self.run_id).cloned());
+                        registry.prepared.remove(&self.run_id);
+                        (false, handle)
+                    }
+                    _ => (false, None),
                 }
-                _ => false,
+            } else {
+                (false, None)
+            };
+            if !admitted && !self.inserted_held_domains.is_empty() {
+                registry
+                    .handoffs
+                    .remove_unmodified_incoming_holds(&self.run_id, &self.inserted_held_domains);
             }
-        } else {
-            false
+            (admitted, cancel_handle)
         };
-        if !admitted && !self.inserted_held_domains.is_empty() {
-            registry
-                .remove_unmodified_held_incoming_fences(&self.run_id, &self.inserted_held_domains);
+        if let Some((handle, ticket)) = cancel_handle.zip(self.ticket.as_ref()) {
+            let _ = handle.cancel_start(ticket);
         }
         admitted
     }
@@ -163,50 +168,57 @@ impl Drop for OpeningPartition {
         if self.settled {
             return;
         }
-        let Some(mut forwarders) = self.active_forwarders.lock_on_drop() else {
-            return;
-        };
-        let Some(mut registry) = self.registry.write_if_live() else {
-            return;
-        };
-        let is_unheld_launched = registry
-            .prepared
-            .get(&self.run_id)
-            .filter(|entry| {
-                entry.admission == self.ticket && matches!(entry.phase, StartPhase::Opening(_))
-            })
-            .map(|entry| {
-                matches!(
-                    entry.phase,
-                    StartPhase::Opening(OpeningState::UnheldLaunched)
-                )
-            });
-        if is_unheld_launched.is_some() {
-            registry.prepared.remove(&self.run_id);
-        }
-        if is_unheld_launched != Some(true) {
-            let owns_current = forwarders.get(&self.run_id).is_some_and(|current| {
-                self.attached
-                    .as_ref()
-                    .is_some_and(|attached| Arc::ptr_eq(current, attached))
-                    || self
-                        .ticket
-                        .as_ref()
-                        .is_some_and(|ticket| current.has_start_ticket_on_drop(ticket))
-            });
-            if owns_current {
-                if let Some(current) = forwarders.remove(&self.run_id) {
-                    current.cancel_on_drop();
+        let detached = {
+            let Some(mut registry) = self.registry.write_if_live() else {
+                return;
+            };
+            let is_unheld_launched = registry
+                .prepared
+                .get(&self.run_id)
+                .filter(|entry| {
+                    entry.admission == self.ticket && matches!(entry.phase, StartPhase::Opening(_))
+                })
+                .map(|entry| {
+                    matches!(
+                        entry.phase,
+                        StartPhase::Opening(OpeningState::UnheldLaunched)
+                    )
+                });
+            if is_unheld_launched.is_some() {
+                registry.prepared.remove(&self.run_id);
+            }
+            if is_unheld_launched == Some(true) {
+                None
+            } else {
+                let owns_current =
+                    registry
+                        .active_forwarders
+                        .get(&self.run_id)
+                        .is_some_and(|current| {
+                            self.attached
+                                .as_ref()
+                                .is_some_and(|attached| Arc::ptr_eq(current, attached))
+                                || self
+                                    .ticket
+                                    .as_ref()
+                                    .is_some_and(|ticket| current.has_start_ticket_on_drop(ticket))
+                        });
+                let detached = if owns_current {
+                    registry.active_forwarders.remove(&self.run_id)
+                } else {
+                    self.attached.take()
+                };
+                if !self.inserted_held_domains.is_empty() {
+                    registry.handoffs.remove_unmodified_incoming_holds(
+                        &self.run_id,
+                        &self.inserted_held_domains,
+                    );
                 }
-            } else if let Some(attached) = &self.attached {
-                attached.cancel_on_drop();
+                detached
             }
-            if !self.inserted_held_domains.is_empty() {
-                registry.remove_unmodified_held_incoming_fences(
-                    &self.run_id,
-                    &self.inserted_held_domains,
-                );
-            }
+        };
+        if let Some(handle) = detached {
+            handle.cancel_on_drop();
         }
     }
 }
@@ -243,51 +255,6 @@ impl Drop for UnregisterLease {
     }
 }
 
-/// Unactivated source provenance accumulated across `held_incoming` fence
-/// placements on `(partition_run_id, domain_key)` until the fence is lifted
-/// or activated (#4512).
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum FenceSourceProvenance {
-    /// Every still-unactivated fence placement came from this single member.
-    Single(String),
-    /// At least one still-unactivated fence placement had an unknown source
-    /// (`None`) or multiple distinct members placed unactivated fences.
-    MultipleOrUnknown,
-}
-
-impl FenceSourceProvenance {
-    fn from_option(from_member: Option<String>) -> Self {
-        match from_member {
-            Some(member) => Self::Single(member),
-            None => Self::MultipleOrUnknown,
-        }
-    }
-
-    fn merge(&mut self, incoming: Option<String>) {
-        match (&*self, incoming) {
-            (Self::Single(existing), Some(member)) if *existing == member => {}
-            _ => *self = Self::MultipleOrUnknown,
-        }
-    }
-
-    fn is_sole_member(&self, member: &str) -> bool {
-        matches!(self, Self::Single(sole) if sole == member)
-    }
-}
-
-/// Tracked `held_incoming` fence metadata for `(partition_run_id, domain_key)`
-/// so delayed activations, older-epoch drained-source cleanups, and unacked
-/// withdrawn-target reconciliations never lift a newer epoch's or different
-/// source's `held_incoming` fence (#4512).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct HeldIncomingFence {
-    map_epoch: u64,
-    earliest_epoch: u64,
-    sources: FenceSourceProvenance,
-    snapshot_installed_epoch: Option<u64>,
-    revision: u64,
-}
-
 /// While a Lead fans out a resume it may also resume its own Partition.
 /// Keep the stricter limit through both commits and any partial failure.
 struct ReportLimit {
@@ -297,8 +264,9 @@ struct ReportLimit {
 }
 
 /// Logically coupled in-memory Partitioned crawl and local Partition metadata,
-/// kept under one `RwLock` so `cache_record`, reverse lookups, and domain
-/// queries observe a single consistent snapshot without nested locks.
+/// kept under one `RwLock` so `cache_record`, reverse lookups, forwarder
+/// lifecycle, and epoch-fenced handoff queries observe a single consistent
+/// snapshot without nested locks.
 #[derive(Default)]
 pub(super) struct CrawlRegistry {
     /// Known Partitioned crawls keyed by Partitioned crawl ID.
@@ -313,6 +281,9 @@ pub(super) struct CrawlRegistry {
     /// Pending Partition start preparations keyed by Partition Run ID, bounded
     /// by [`PREPARED_TTL`] and [`MAX_PREPARED_ENTRIES`] (#4426).
     pub(super) prepared: BTreeMap<RunId, MemberStart>,
+    /// Active per-Partition link forwarder handles keyed by Partition Run ID
+    /// (#4478, #5142), bounded by [`MAX_PARTITION_RUN_ENTRIES`].
+    pub(super) active_forwarders: BTreeMap<RunId, Arc<ForwarderHandle>>,
     /// Short-lived fail-closed markers for freshly registered Partition Run
     /// IDs awaiting Phase 2 `crawl.start`, bounded by
     /// [`PENDING_PARTITION_START_TTL`] and [`MAX_PARTITION_RUN_ENTRIES`]
@@ -331,51 +302,15 @@ pub(super) struct CrawlRegistry {
     /// Group member joins to hold incoming moving domains on the new Partition),
     /// bounded by [`MAX_KNOWN_CRAWLS`] x [`MAX_KNOWN_DOMAINS_PER_CRAWL`] (#4426).
     pub(super) known_domains: BTreeMap<RunId, BTreeSet<String>>,
-    /// Source-scoped handoff keys already acknowledged via `trace_ack_handoff`
-    /// during live/removal-drain handoff (`handoffState[d] = "acked"`), so a
-    /// subsequent `runs adopt` after an `activate_domain` failure skips
-    /// `adopt_handoff` and recovers straight via `activate_domain` (`admit_domain`)
-    /// (ADRs 0054 and 0060, #4505).
-    pub(super) acked_domains: BTreeSet<ActivatedHandoffKey>,
-    /// Empty adoptions committed directly to an ended Run. Retain the
-    /// exact source until activation records a durable receipt.
-    offline_installs: BTreeSet<ActivatedHandoffKey>,
-    /// Source-scoped handoff keys already activated by `ActivateDomainHandler`
-    /// so retried/fallback activations for the exact same source Partition stay
-    /// idempotent without short-circuiting a different departing source carrying
-    /// pending work at the same `map_epoch` (ADR 0054, #4505).
-    pub(super) activated_domains: BTreeSet<ActivatedHandoffKey>,
-    /// Domain handoffs already fenced during `on_removal_drain`, keyed by
-    /// Partitioned crawl ID, so a later `runs adopt` emits `adopt_handoff`
-    /// directly without duplicating `fence_domain` (ADRs 0054 and 0060).
-    fenced_removals: BTreeMap<RunId, BTreeSet<FencedDomainMove>>,
-    /// Source-side outbound handoff phases so repeated `partition.drain_domains`
-    /// calls after a lost drain or activate reply resume idempotently (#4512).
-    pub(super) outbound_handoffs: BTreeMap<OutboundHandoffKey, OutboundHandoffPhase>,
-    /// Unconfirmed member-addition domain handoffs awaiting Lead reconciliation
-    /// (#4512).
-    pub(super) pending_added_handoffs: BTreeMap<RunId, PendingRebalance>,
-    /// Unconfirmed ended-owner forwarding reroute handoffs keyed by
-    /// `(crawl_id, domain_key)` -> `(ended_slot, target_slot, map_epoch)` so
-    /// retries finish draining seen fingerprints + ADR 0052 refetch stops
-    /// before exposing `target_slot` (#4478).
-    pending_ended_owner_handoffs: BTreeMap<(RunId, String), (PartitionSlot, PartitionSlot, u64)>,
+    /// Unified bounded, epoch-fenced domain-handoff state (incoming holds,
+    /// draining-out epochs, receiver ack/offline-install/activation receipts,
+    /// outbound handoff phases, and crawl-scoped rebalance/removal queues)
+    /// (#5142).
+    pub(super) handoffs: DomainHandoffTable,
     /// Effective forwarding durability policy cached per Partition Run ID so
     /// `run.resume` and auto-resume preserve the Run's durability/spill policy
     /// (#4478), bounded by [`MAX_PARTITION_RUN_ENTRIES`] (#4426).
     pub(super) durability_policies: BTreeMap<RunId, ForwardDurabilityPolicy>,
-    /// Highest `map_epoch` and source metadata for an active `held_incoming`
-    /// fence on `(partition_run_id, domain_key)`, bounded by
-    /// [`MAX_HANDOFF_HISTORY_ENTRIES`], so delayed activations, older-epoch
-    /// drained-source cleanups, and unacked withdrawn-target reconciliations
-    /// never lift a newer epoch's `held_incoming` fence (#4512).
-    pub(super) held_incoming_fences: BTreeMap<(RunId, String), HeldIncomingFence>,
-    /// Highest `map_epoch` that placed a `draining_out` fence on
-    /// `(partition_run_id, domain_key)`, bounded by
-    /// [`MAX_HANDOFF_HISTORY_ENTRIES`], so delayed activations never clear a
-    /// newer epoch's outbound drain and newer activations safely clear stale
-    /// older-epoch `draining_out` fences (#4512).
-    pub(super) draining_out_epochs: BTreeMap<(RunId, String), u64>,
     /// Crawl currently executing SQLite `DELETE` + `COMMIT` on the single
     /// `UserStore` writer (`UnregisterLease`), blocking concurrent prepares and
     /// resumes until memory is reconciled.
@@ -384,30 +319,9 @@ pub(super) struct CrawlRegistry {
     /// so `ForwarderFor::Start` never displaces a concurrent `StandaloneResume`
     /// that attached after `start_prepared_partition`'s liveness check.
     pub(super) forwarder_seq: u64,
-    /// Strictly increasing sequence stamped on every `HeldIncomingFence`
-    /// insert or update so `cleanup_failed_partition_start` removes an initial
-    /// hold only if no concurrent `PublishMap` or handoff touched it.
-    fence_seq: u64,
 }
 
 impl CrawlRegistry {
-    fn remove_unmodified_held_incoming_fences(
-        &mut self,
-        part_run_id: &RunId,
-        inserted_held_domains: &[(String, u64)],
-    ) {
-        for (domain, inserted_revision) in inserted_held_domains {
-            let key = (part_run_id.clone(), domain.clone());
-            let removable = self
-                .held_incoming_fences
-                .get(&key)
-                .is_some_and(|fence| fence.revision == *inserted_revision);
-            if removable {
-                self.held_incoming_fences.remove(&key);
-            }
-        }
-    }
-
     fn report_limit(&self, id: &RunId) -> Option<u64> {
         let stored = self
             .known
@@ -424,7 +338,6 @@ impl CrawlRegistry {
         crawl_id: &RunId,
         failed_token: Option<&str>,
         now: tokio::time::Instant,
-        forwarders: &BTreeMap<RunId, Arc<ForwarderHandle>>,
     ) -> bool {
         if self
             .known
@@ -450,7 +363,7 @@ impl CrawlRegistry {
                 return false;
             }
         }
-        !forwarders.values().any(|handle| {
+        !self.active_forwarders.values().any(|handle| {
             handle.crawl_id() == crawl_id && handle.blocks_failed_start_removal(failed_token, now)
         })
     }
@@ -502,25 +415,7 @@ impl CrawlRegistry {
         }
         self.live_maps.remove(crawl_id);
         self.known_domains.remove(crawl_id);
-        self.fenced_removals.remove(crawl_id);
-        self.pending_added_handoffs.remove(crawl_id);
-        self.pending_ended_owner_handoffs
-            .retain(|(cid, _), _| cid != crawl_id);
-        if !part_ids.is_empty() {
-            self.acked_domains
-                .retain(|key| !part_ids.contains(&key.target_run_id));
-            self.offline_installs
-                .retain(|key| !part_ids.contains(&key.target_run_id));
-            self.activated_domains
-                .retain(|key| !part_ids.contains(&key.target_run_id));
-            self.outbound_handoffs.retain(|key, _| {
-                !part_ids.contains(&key.source_run_id) && !part_ids.contains(&key.to_run_id)
-            });
-            self.held_incoming_fences
-                .retain(|(run_id, _), _| !part_ids.contains(run_id));
-            self.draining_out_epochs
-                .retain(|(run_id, _), _| !part_ids.contains(run_id));
-        }
+        self.handoffs.remove_crawl(crawl_id, &part_ids);
         if removed_record.is_some() || !part_ids.is_empty() {
             Some(part_ids.into_iter().collect())
         } else {
@@ -528,12 +423,37 @@ impl CrawlRegistry {
         }
     }
 
+    fn detach_forwarders(&mut self, part_ids: &[RunId]) -> Vec<Arc<ForwarderHandle>> {
+        let mut removed = Vec::new();
+        for part_id in part_ids {
+            if let Some(handle) = self.active_forwarders.remove(part_id) {
+                removed.push(handle);
+            }
+        }
+        removed
+    }
+
+    fn prune_finished_forwarders(&mut self, part_ids: &[RunId]) -> Vec<Arc<ForwarderHandle>> {
+        let mut removed = Vec::new();
+        for part_id in part_ids {
+            if self
+                .active_forwarders
+                .get(part_id)
+                .is_some_and(|handle| handle.is_finished())
+                && let Some(handle) = self.active_forwarders.remove(part_id)
+            {
+                removed.push(handle);
+            }
+        }
+        removed
+    }
+
     fn evict_oldest_known_if_full(
         &mut self,
         incoming_crawl_id: &RunId,
         protected_crawls: &BTreeSet<RunId>,
         now: tokio::time::Instant,
-    ) -> Vec<RunId> {
+    ) -> Vec<Arc<ForwarderHandle>> {
         if self.known.contains_key(incoming_crawl_id) || self.known.len() < MAX_KNOWN_CRAWLS {
             return Vec::new();
         }
@@ -547,24 +467,13 @@ impl CrawlRegistry {
         for entry in self.pending_partition_starts.values() {
             registry_protected.insert(entry.crawl_id.clone());
         }
-        for (cid, items) in &self.pending_added_handoffs {
-            if !items.is_empty() {
-                registry_protected.insert(cid.clone());
+        for handle in self.active_forwarders.values() {
+            if !handle.is_finished() {
+                registry_protected.insert(handle.crawl_id().clone());
             }
         }
-        for (cid, _) in self.pending_ended_owner_handoffs.keys() {
-            registry_protected.insert(cid.clone());
-        }
-        for (key, phase) in &self.outbound_handoffs {
-            if !matches!(phase, OutboundHandoffPhase::Completed) {
-                if let Some((cid, _)) = self.by_partition_run.get(&key.source_run_id) {
-                    registry_protected.insert(cid.clone());
-                }
-                if let Some((cid, _)) = self.by_partition_run.get(&key.to_run_id) {
-                    registry_protected.insert(cid.clone());
-                }
-            }
-        }
+        self.handoffs
+            .collect_protected_crawls(&self.by_partition_run, &mut registry_protected);
         for (cid, handle) in &self.live_maps {
             if Arc::strong_count(handle) > 1 {
                 registry_protected.insert(cid.clone());
@@ -590,7 +499,7 @@ impl CrawlRegistry {
                 evicted_parts.extend(parts);
             }
         }
-        evicted_parts
+        self.prune_finished_forwarders(&evicted_parts)
     }
 
     fn bound_crawl_map<V>(
@@ -626,59 +535,6 @@ impl CrawlRegistry {
             map.remove(&oldest);
         }
     }
-
-    fn bound_activated_set(
-        set: &mut BTreeSet<ActivatedHandoffKey>,
-        by_partition_run: &BTreeMap<RunId, (RunId, u32)>,
-    ) {
-        if set.len() < MAX_HANDOFF_HISTORY_ENTRIES {
-            return;
-        }
-        set.retain(|key| by_partition_run.contains_key(&key.target_run_id));
-        while set.len() >= MAX_HANDOFF_HISTORY_ENTRIES {
-            let Some(victim) = set.iter().min_by_key(|k| k.map_epoch).cloned() else {
-                break;
-            };
-            set.remove(&victim);
-        }
-    }
-
-    fn bound_outbound_handoffs(&mut self) {
-        if self.outbound_handoffs.len() < MAX_HANDOFF_HISTORY_ENTRIES {
-            return;
-        }
-        self.outbound_handoffs.retain(|key, phase| {
-            !matches!(phase, OutboundHandoffPhase::Completed)
-                || self.by_partition_run.contains_key(&key.source_run_id)
-        });
-        while self.outbound_handoffs.len() >= MAX_HANDOFF_HISTORY_ENTRIES {
-            let victim = self
-                .outbound_handoffs
-                .iter()
-                .filter(|(_, phase)| matches!(phase, OutboundHandoffPhase::Completed))
-                .min_by_key(|(key, _)| key.map_epoch)
-                .map(|(key, _)| key.clone())
-                .or_else(|| {
-                    self.outbound_handoffs
-                        .keys()
-                        .min_by_key(|key| key.map_epoch)
-                        .cloned()
-                });
-            let Some(victim) = victim else {
-                break;
-            };
-            self.outbound_handoffs.remove(&victim);
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum ForwardingUpdate {
-    /// A poll can reveal losses before it can establish delivery.
-    Observed,
-    /// Direct reports, settled sources in a final poll, and the publication
-    /// of an already committed result can confirm a deferred outcome.
-    Confirmed,
 }
 
 enum RecordChange {
@@ -729,9 +585,8 @@ impl State {
     ) -> Option<(PartitionSlot, PartitionSlot, u64)> {
         self.registry
             .read()
-            .pending_ended_owner_handoffs
-            .get(&(crawl_id.clone(), domain_key.to_owned()))
-            .cloned()
+            .handoffs
+            .pending_ended_owner(crawl_id, domain_key)
     }
 
     pub(super) fn set_pending_ended_owner_handoff(
@@ -743,35 +598,17 @@ impl State {
         map_epoch: u64,
     ) {
         let mut registry = self.registry.write();
-        let key = (crawl_id, domain_key);
         let CrawlRegistry {
-            known,
-            pending_ended_owner_handoffs,
-            ..
+            known, handoffs, ..
         } = &mut *registry;
-        if !pending_ended_owner_handoffs.contains_key(&key)
-            && pending_ended_owner_handoffs.len() >= MAX_HANDOFF_HISTORY_ENTRIES
-        {
-            pending_ended_owner_handoffs.retain(|(cid, _), _| known.contains_key(cid));
-            while pending_ended_owner_handoffs.len() >= MAX_HANDOFF_HISTORY_ENTRIES {
-                let Some(victim) = pending_ended_owner_handoffs
-                    .iter()
-                    .min_by_key(|(_, (_, _, epoch))| *epoch)
-                    .map(|(k, _)| k.clone())
-                else {
-                    break;
-                };
-                pending_ended_owner_handoffs.remove(&victim);
-            }
-        }
-        pending_ended_owner_handoffs.insert(key, (ended, target, map_epoch));
+        handoffs.set_pending_ended_owner(crawl_id, domain_key, ended, target, map_epoch, known);
     }
 
     pub(super) fn clear_pending_ended_owner_handoff(&self, crawl_id: &RunId, domain_key: &str) {
         self.registry
             .write()
-            .pending_ended_owner_handoffs
-            .remove(&(crawl_id.clone(), domain_key.to_owned()));
+            .handoffs
+            .clear_pending_ended_owner(crawl_id, domain_key);
     }
 
     pub(super) fn set_durability_policy(&self, run_id: RunId, policy: ForwardDurabilityPolicy) {
@@ -785,56 +622,33 @@ impl State {
         durability_policies.insert(run_id, policy);
     }
 
-    pub(super) fn durability_policy_for(
-        &self,
-        record: &PartitionedCrawlRecord,
-        run_id: &RunId,
-        settings: &Map<String, Value>,
-    ) -> ForwardDurabilityPolicy {
-        let previous = self
-            .registry
-            .read()
-            .durability_policies
-            .get(run_id)
-            .copied()
-            .unwrap_or_else(|| ForwardDurabilityPolicy::for_record(record));
-        let policy = previous.with_settings(settings);
-        if policy != previous {
-            self.set_durability_policy(run_id.clone(), policy);
-        }
-        policy
-    }
-
     pub(super) fn report_limit(&self, id: &RunId) -> Option<u64> {
         self.registry.read().report_limit(id)
     }
 
     pub(super) fn forwarder_status(&self, run_id: &RunId) -> Option<ForwardStatusResponse> {
-        let mut status = self.sample_forwarder(run_id)?;
         let registry = self.registry.read();
+        let mut status = Self::sample_forwarder(&registry, run_id)?;
         let limit = registry
             .by_partition_run
             .get(run_id)
             .and_then(|(id, _)| registry.report_limit(id));
         if let Some(bytes) = limit {
-            if let Some(failure) = &mut status.incomplete {
-                Self::trim_diagnostic(failure, status.settlement.as_mut(), bytes);
-            }
-            if let Some(failure) = &mut status.refused {
-                Self::trim_diagnostic(failure, None, bytes);
-            }
+            balance::trim_forward_status(&mut status, bytes);
         }
         Some(status)
     }
 
-    fn sample_forwarder(&self, run_id: &RunId) -> Option<ForwardStatusResponse> {
-        // A replacement must not retire this handle between lookup and sampling.
-        let forwarders = self.active_forwarders.lock();
-        let live = forwarders.get(run_id).map(|handle| handle.status());
+    fn sample_forwarder(registry: &CrawlRegistry, run_id: &RunId) -> Option<ForwardStatusResponse> {
+        // The unified registry read lock prevents a replacement from retiring
+        // this handle between lookup and sampling.
+        let live = registry
+            .active_forwarders
+            .get(run_id)
+            .map(|handle| handle.status());
         if live.as_ref().is_some_and(|s| s.pending > 0) {
             return live;
         }
-        let registry = self.registry.read();
         let Some((crawl, partition)) = registry
             .by_partition_run
             .get(run_id)
@@ -842,61 +656,7 @@ impl State {
         else {
             return live;
         };
-        let known = live.is_some();
-        let mut status = live.unwrap_or_default();
-        let saved = crawl
-            .forwarding_settlements
-            .iter()
-            .find(|s| s.source_run_id == *run_id && s.source_partition == partition);
-        // A Lead can also serve as a source. Its conservative balance is
-        // not a worker result and cannot confirm its own deferred drain.
-        let deferred = saved.filter(|s| s.deferred.is_some());
-        let saved = saved.filter(|s| s.deferred.is_none());
-        // The live worker may retain more names than the shared crawl
-        // budget allowed on disk. Prefer it at equal revision unless the
-        // store also carries an unclassified loss or a drain watermark.
-        if let Some(worker) = &status.settlement
-            && saved.is_none_or(|s| {
-                s.revision < worker.revision
-                    || (s.revision == worker.revision && !s.recovered && s.unclassified.is_none())
-            })
-        {
-            return Some(status);
-        }
-        status.settlement = saved.cloned();
-        let mut refused = status.refused.take().or_else(|| {
-            status
-                .incomplete
-                .take()
-                .filter(|entry| entry.reason == store::ForwardingIncompleteReason::ForwarderClosed)
-        });
-        status.incomplete = deferred.and_then(|s| s.unclassified.as_deref().cloned());
-        for failure in &crawl.incomplete_forwards {
-            if failure.source_run_id == *run_id && failure.source_partition == partition {
-                if failure.reason != store::ForwardingIncompleteReason::ForwarderClosed {
-                    if deferred.is_some() {
-                        continue;
-                    }
-                    status.incomplete = Some(failure.clone());
-                    // This unversioned remainder is independent of the
-                    // recovery. A delayed notice must not revive the drain.
-                    if saved.is_some_and(|s| s.recovered) {
-                        status.recovery = status.settlement.take();
-                    }
-                } else if refused
-                    .as_ref()
-                    .is_none_or(|current| current.undelivered_count < failure.undelivered_count)
-                {
-                    refused = Some(failure.clone());
-                }
-            }
-        }
-        if status.incomplete.is_none() {
-            status.incomplete = refused;
-        } else {
-            status.refused = refused;
-        }
-        (known || status.incomplete.is_some() || status.settlement.is_some()).then_some(status)
+        balance::project_forwarder_status(live, crawl, run_id, partition)
     }
 
     pub(super) async fn restrict_reports<R>(
@@ -955,7 +715,7 @@ impl State {
                         record.report_domain_bytes = Some(bytes);
                         record.report_budget_revision =
                             record.report_budget_revision.saturating_add(1);
-                        Self::trim_forwarding(record, bytes);
+                        balance::trim_forwarding(record, bytes);
                     }
                     true
                 })
@@ -978,37 +738,16 @@ impl State {
         entry: Option<ForwardingIncompleteRecord>,
         settlement: Option<ForwardingSettlement>,
     ) -> Result<bool, CallError> {
-        if settlement
-            .as_ref()
-            .is_some_and(|worker| worker.deferred.is_some() || !worker.matches(entry.as_ref()))
-        {
-            return Err(CallError::protocol(
-                ProtocolFailure::InvalidParams,
-                "invalid forwarding settlement",
-            ));
-        }
+        balance::validate_confirmed_settlement(entry.as_ref(), settlement.as_ref())?;
         let error_code = entry.as_ref().map(|e| e.code.clone());
         // A report may outlive registration. Only the writer can tell whether
         // the crawl still exists when the report reaches its turn.
         let (advanced, _) = self
             .commit_known_record(crawl_id, move |record, _| {
-                if settlement.as_ref().is_some_and(|s| !s.belongs_to(record)) {
-                    return None;
-                }
-                Some(Self::merge_forwarding(
-                    record,
-                    entry,
-                    settlement,
-                    ForwardingUpdate::Confirmed,
-                ))
+                balance::merge_confirmed_forwarding(record, entry, settlement)
             })
             .await?;
-        let Some(advanced) = advanced else {
-            return Err(CallError::protocol(
-                ProtocolFailure::InvalidParams,
-                "unknown forwarding source",
-            ));
-        };
+        let advanced = advanced?;
         let Some(error_code) = error_code else {
             return Ok(advanced);
         };
@@ -1021,236 +760,11 @@ impl State {
         Ok(advanced)
     }
 
-    pub(super) fn merge_forwarding(
-        record: &mut PartitionedCrawlRecord,
-        incoming: impl IntoIterator<Item = ForwardingIncompleteRecord>,
-        settlements: impl IntoIterator<Item = ForwardingSettlement>,
-        update: ForwardingUpdate,
-    ) -> bool {
-        let domain_bytes = ForwardDurabilityPolicy::for_record(record).report_domain_bytes;
-        let mut remaining: Vec<_> = incoming.into_iter().collect();
-        let mut advanced = false;
-        for mut next in settlements {
-            // Consume both halves before checking the revision. Rejecting a
-            // stale pair must never transform its failure into a legacy one.
-            let failure = take_worker_failure(&next, &mut remaining);
-            if !next.belongs_to(record) || !next.matches(failure.as_ref()) {
-                continue;
-            }
-            if let Some(legacy) = next.unclassified.take() {
-                remaining.push(*legacy);
-            }
-            advanced |= Self::merge_worker(record, next, failure, update);
-        }
-        for entry in remaining {
-            Self::merge_unversioned(record, entry);
-        }
-        Self::trim_forwarding(record, domain_bytes);
-        advanced
-    }
-
-    fn merge_worker(
-        record: &mut PartitionedCrawlRecord,
-        mut next: ForwardingSettlement,
-        failure: Option<ForwardingIncompleteRecord>,
-        update: ForwardingUpdate,
-    ) -> bool {
-        let previous = record
-            .forwarding_settlements
-            .iter()
-            .position(|saved| next.same_source(saved));
-        let prior = record
-            .incomplete_forwards
-            .iter()
-            .position(|entry| next.same_worker(entry));
-        if let Some(index) = previous {
-            let saved = &mut record.forwarding_settlements[index];
-            let confirms = matches!(update, ForwardingUpdate::Confirmed)
-                && next.confirms(saved, failure.as_ref());
-            if !next.advances(saved) && !confirms {
-                return false;
-            }
-            if matches!(update, ForwardingUpdate::Observed)
-                && !saved.recovered
-                && let Some(entry) = prior
-            {
-                let old = &mut record.incomplete_forwards[entry];
-                let pending = failure.as_ref().map_or(0, |new| next.pending(new));
-                if next.recovered || pending < saved.pending(old) {
-                    saved.revision = next.revision;
-                    saved.deferred = Some(next.outcome(failure.as_ref()));
-                    if let Some(new) = failure {
-                        Self::retain_losses(saved, old, next, new);
-                    }
-                    return false;
-                }
-                if saved.count_unknown && !next.count_unknown {
-                    next.deferred = Some(next.outcome(failure.as_ref()));
-                    next.count_unknown = true;
-                }
-            }
-        }
-        // A recovery advances the revision even when the remaining failure
-        // has no typed predecessor. Such a loss survives independently.
-        let previous = previous.map(|index| record.forwarding_settlements.remove(index));
-        let prior = prior.map(|index| record.incomplete_forwards.remove(index));
-        let legacy = match previous {
-            Some(saved) if !saved.recovered => saved.unclassified,
-            _ => prior.map(Box::new),
-        };
-        if let Some(entry) = failure {
-            next.unclassified = legacy;
-            record.incomplete_forwards.push(entry);
-        } else if let Some(entry) = legacy {
-            record.incomplete_forwards.push(*entry);
-        }
-        record.forwarding_settlements.push(next);
-        true
-    }
-
-    fn retain_losses(
-        saved: &mut ForwardingSettlement,
-        old: &mut ForwardingIncompleteRecord,
-        next: ForwardingSettlement,
-        new: ForwardingIncompleteRecord,
-    ) {
-        saved.count_unknown |= next.count_unknown;
-        if next.lost == saved.lost {
-            return;
-        }
-        old.undelivered_count = saved.pending(old).saturating_add(next.lost_count());
-        saved.lost = next.lost;
-        saved.lost_domains_truncated |= next.lost_domains_truncated;
-        old.domains_truncated |= saved.lost_domains_truncated;
-        let mut append = next.lost_domains;
-        let mut losses: BTreeSet<_> = new
-            .domains
-            .iter()
-            .zip(&append)
-            .filter_map(|(name, lost)| lost.then_some(name.as_str()))
-            .collect();
-        for (name, flag) in old.domains.iter().zip(&mut saved.lost_domains) {
-            if losses.remove(name.as_str()) {
-                *flag = true;
-            }
-        }
-        // Reuse the flags to move each new name once in source order.
-        for (name, keep) in new.domains.iter().zip(&mut append) {
-            *keep = losses.remove(name.as_str());
-        }
-        for (name, keep) in new.domains.into_iter().zip(append) {
-            if keep {
-                old.domains.push(name);
-                saved.lost_domains.push(true);
-            }
-        }
-    }
-
-    pub(super) fn merge_unversioned(
-        record: &mut PartitionedCrawlRecord,
-        mut entry: ForwardingIncompleteRecord,
-    ) {
-        use store::ForwardingIncompleteReason::ForwarderClosed;
-
-        if let Some(worker) = record
-            .forwarding_settlements
-            .iter_mut()
-            .find(|worker| !worker.recovered && worker.same_worker(&entry))
-        {
-            worker.unclassified = Some(Box::new(entry));
-            return;
-        }
-        let cumulative = entry.reason == ForwarderClosed;
-        if let Some(existing) = record.incomplete_forwards.iter_mut().find(|e| {
-            e.source_run_id == entry.source_run_id
-                && e.source_partition == entry.source_partition
-                && (e.reason == ForwarderClosed) == cumulative
-        }) {
-            // A legacy worker may report fewer outstanding links after a
-            // retry. Refusals, in contrast, never entered the outbox.
-            if cumulative && entry.undelivered_count < existing.undelivered_count {
-                existing.domains_truncated |= entry.domains_truncated;
-                return;
-            }
-            if cumulative || entry.undelivered_count == existing.undelivered_count {
-                entry.domains_truncated |= existing.domains_truncated;
-            }
-            *existing = entry;
-        } else {
-            record.incomplete_forwards.push(entry);
-        }
-    }
-
-    fn trim_forwarding(record: &mut PartitionedCrawlRecord, domain_bytes: u64) {
-        // Charge every copy held across sources against one array budget.
-        // Keeping a key in one snapshot cannot make its other copies free.
-        let mut budget = DomainBudget::new(domain_bytes);
-        for failure in &mut record.incomplete_forwards {
-            let settlement = record
-                .forwarding_settlements
-                .iter_mut()
-                .find(|s| !s.recovered && s.same_worker(failure));
-            Self::trim_failure(failure, settlement, &mut budget);
-            if domain_bytes == 0 {
-                failure.message = format!("Forwarding ended with reason {}", failure.reason);
-            }
-        }
-    }
-
-    pub(super) fn trim_diagnostic(
-        failure: &mut ForwardingIncompleteRecord,
-        settlement: Option<&mut ForwardingSettlement>,
-        bytes: u64,
-    ) {
-        // A previous peer's free-form text can carry names outside the array.
-        failure.message = format!("Forwarding ended with reason {}", failure.reason);
-        Self::trim_failure(failure, settlement, &mut DomainBudget::new(bytes));
-    }
-
-    pub(super) fn trim_failure(
-        failure: &mut ForwardingIncompleteRecord,
-        mut settlement: Option<&mut ForwardingSettlement>,
-        budget: &mut DomainBudget,
-    ) {
-        if let Some(legacy) = settlement
-            .as_mut()
-            .and_then(|worker| worker.unclassified.as_mut())
-        {
-            legacy.message = format!("Forwarding ended with reason {}", legacy.reason);
-            Self::trim_failure(legacy, None, budget);
-        }
-        let before = failure.domains.len();
-        let mut index = 0;
-        let mut retained = 0;
-        failure.domains.retain(|key| {
-            let keep = budget.take(key);
-            if let Some(worker) = settlement.as_mut()
-                && let Some(lost) = worker.lost_domains.get(index).copied()
-            {
-                if keep {
-                    worker.lost_domains[retained] = lost;
-                    retained += 1;
-                } else {
-                    worker.lost_domains_truncated |= lost;
-                }
-            }
-            index += 1;
-            keep
-        });
-        if let Some(worker) = settlement {
-            worker.lost_domains.truncate(retained);
-        }
-        if before != failure.domains.len() {
-            failure.domains_truncated = true;
-            failure.domains.shrink_to_fit();
-        }
-    }
-
     pub(super) fn outbound_handoff_phase(
         &self,
         key: &OutboundHandoffKey,
     ) -> Option<OutboundHandoffPhase> {
-        self.registry.read().outbound_handoffs.get(key).cloned()
+        self.registry.read().handoffs.outbound_phase(key)
     }
 
     pub(super) fn set_outbound_handoff_phase(
@@ -1259,93 +773,79 @@ impl State {
         phase: OutboundHandoffPhase,
     ) {
         let mut registry = self.registry.write();
-        if !registry.outbound_handoffs.contains_key(&key) {
-            registry.bound_outbound_handoffs();
-        }
-        registry.outbound_handoffs.insert(key, phase);
+        let CrawlRegistry {
+            by_partition_run,
+            handoffs,
+            ..
+        } = &mut *registry;
+        handoffs.set_outbound_phase(key, phase, by_partition_run);
     }
 
     pub(super) fn pending_publication(
         &self,
         crawl_id: &RunId,
     ) -> Option<store::PendingPublication> {
-        self.registry
-            .read()
-            .pending_added_handoffs
-            .get(crawl_id)?
-            .publication
-            .clone()
+        self.registry.read().handoffs.pending_publication(crawl_id)
     }
 
     pub(super) fn cache_rebalance(&self, crawl_id: &RunId, pending: PendingRebalance) {
         let mut registry = self.registry.write();
         let CrawlRegistry {
-            known,
-            pending_added_handoffs,
-            ..
+            known, handoffs, ..
         } = &mut *registry;
-        if pending.is_empty() {
-            pending_added_handoffs.remove(crawl_id);
-        } else {
-            CrawlRegistry::bound_crawl_map(pending_added_handoffs, known, crawl_id);
-            pending_added_handoffs.insert(crawl_id.clone(), pending);
-        }
+        handoffs.cache_rebalance(crawl_id, pending, known);
     }
 
     pub(super) fn pending_added_handoffs(&self, crawl_id: &RunId) -> PendingRebalance {
         self.registry
             .read()
-            .pending_added_handoffs
-            .get(crawl_id)
-            .cloned()
-            .unwrap_or_default()
+            .handoffs
+            .pending_added_handoffs(crawl_id)
     }
 
     pub(super) fn clear_pending_added_handoffs(&self, crawl_id: &RunId) {
         self.registry
             .write()
-            .pending_added_handoffs
-            .remove(crawl_id);
+            .handoffs
+            .clear_pending_added_handoffs(crawl_id);
     }
 
     pub(super) fn has_pending_added_handoffs(&self, crawl_id: &RunId) -> bool {
         self.registry
             .read()
-            .pending_added_handoffs
-            .get(crawl_id)
-            .is_some_and(|items| !items.is_empty())
+            .handoffs
+            .has_pending_added_handoffs(crawl_id)
+    }
+
+    pub(super) fn crawls_with_pending_rebalance(&self) -> Vec<RunId> {
+        self.registry
+            .read()
+            .handoffs
+            .crawls_with_pending_rebalance()
     }
 
     pub(super) fn is_acked(&self, key: &ActivatedHandoffKey) -> bool {
-        self.registry.read().acked_domains.contains(key)
+        self.registry.read().handoffs.is_acked(key)
     }
 
     pub(super) fn record_acked(&self, key: ActivatedHandoffKey) -> bool {
         let mut registry = self.registry.write();
-        if !registry.acked_domains.contains(&key) {
-            let CrawlRegistry {
-                acked_domains,
-                by_partition_run,
-                ..
-            } = &mut *registry;
-            CrawlRegistry::bound_activated_set(acked_domains, by_partition_run);
-        }
-        registry.acked_domains.insert(key)
+        let CrawlRegistry {
+            by_partition_run,
+            handoffs,
+            ..
+        } = &mut *registry;
+        handoffs.record_acked(key, by_partition_run)
     }
 
     pub(super) fn record_install(&self, key: &ActivatedHandoffKey, offline: bool) {
         let mut registry = self.registry.write();
-        if !offline {
-            registry.offline_installs.remove(key);
-        } else if !registry.offline_installs.contains(key) {
-            let CrawlRegistry {
-                offline_installs,
-                by_partition_run,
-                ..
-            } = &mut *registry;
-            CrawlRegistry::bound_activated_set(offline_installs, by_partition_run);
-            offline_installs.insert(key.clone());
-        }
+        let CrawlRegistry {
+            by_partition_run,
+            handoffs,
+            ..
+        } = &mut *registry;
+        handoffs.record_install(key, offline, by_partition_run);
     }
 
     // Only a withdrawn-source probe may accept a later adoption from
@@ -1355,19 +855,8 @@ impl State {
         crawl_id: &RunId,
         key: &ActivatedHandoffKey,
     ) -> Result<Option<u64>, CallError> {
-        let end = ActivatedHandoffKey {
-            map_epoch: u64::MAX,
-            from_partition: u32::MAX,
-            ..key.clone()
-        };
-        if let Some(done) = self
-            .registry
-            .read()
-            .activated_domains
-            .range(key.clone()..=end)
-            .rfind(|done| done.from_partition == key.from_partition)
-        {
-            return Ok(Some(done.map_epoch));
+        if let Some(epoch) = self.registry.read().handoffs.local_activation_epoch(key) {
+            return Ok(Some(epoch));
         }
         let store = self.bound_store()?;
         key.clone()
@@ -1397,19 +886,10 @@ impl State {
         from: &str,
         epoch: u64,
     ) -> bool {
-        let key = |from_partition| ActivatedHandoffKey {
-            target_run_id: run_id.clone(),
-            from_member: from.to_owned(),
-            domain_key: domain.to_owned(),
-            map_epoch: epoch,
-            from_partition,
-        };
         self.registry
             .read()
-            .activated_domains
-            .range(key(0)..=key(u32::MAX))
-            .next()
-            .is_some()
+            .handoffs
+            .activated_from(run_id, domain, from, epoch)
     }
 
     pub(super) fn record_held_incoming_fences(
@@ -1419,61 +899,19 @@ impl State {
         domains: impl IntoIterator<Item = (String, Option<String>)>,
         snapshot_installed: bool,
     ) -> Vec<(String, u64)> {
-        let mut inserted = Vec::new();
         let mut registry = self.registry.write();
         let CrawlRegistry {
-            held_incoming_fences,
             by_partition_run,
-            fence_seq,
+            handoffs,
             ..
         } = &mut *registry;
-        *fence_seq = fence_seq.wrapping_add(1);
-        let revision = *fence_seq;
-        for (domain_key, from_member) in domains {
-            let key = (run_id.clone(), domain_key.clone());
-            let is_new = !held_incoming_fences.contains_key(&key);
-            if is_new && held_incoming_fences.len() >= MAX_HANDOFF_HISTORY_ENTRIES {
-                held_incoming_fences.retain(|(rid, _), _| by_partition_run.contains_key(rid));
-                while held_incoming_fences.len() >= MAX_HANDOFF_HISTORY_ENTRIES {
-                    let Some(victim) = held_incoming_fences
-                        .iter()
-                        .min_by_key(|(_, fence)| fence.map_epoch)
-                        .map(|(k, _)| k.clone())
-                    else {
-                        break;
-                    };
-                    held_incoming_fences.remove(&victim);
-                }
-            }
-            let snapshot_installed_epoch = snapshot_installed.then_some(map_epoch);
-            let incoming_from = from_member;
-            held_incoming_fences
-                .entry(key)
-                .and_modify(|existing| {
-                    existing.map_epoch = existing.map_epoch.max(map_epoch);
-                    existing.earliest_epoch = existing.earliest_epoch.min(map_epoch);
-                    if let Some(installed_epoch) = snapshot_installed_epoch {
-                        existing.snapshot_installed_epoch = Some(
-                            existing
-                                .snapshot_installed_epoch
-                                .map_or(installed_epoch, |prev| prev.max(installed_epoch)),
-                        );
-                    }
-                    existing.sources.merge(incoming_from.clone());
-                    existing.revision = revision;
-                })
-                .or_insert_with(|| HeldIncomingFence {
-                    map_epoch,
-                    earliest_epoch: map_epoch,
-                    sources: FenceSourceProvenance::from_option(incoming_from),
-                    snapshot_installed_epoch,
-                    revision,
-                });
-            if is_new {
-                inserted.push((domain_key, revision));
-            }
-        }
-        inserted
+        handoffs.record_incoming_hold(
+            run_id,
+            map_epoch,
+            domains,
+            snapshot_installed,
+            by_partition_run,
+        )
     }
 
     pub(super) fn has_newer_held_incoming(
@@ -1484,19 +922,10 @@ impl State {
     ) -> bool {
         self.registry
             .read()
-            .held_incoming_fences
-            .get(&(run_id.clone(), domain_key.to_owned()))
-            .is_some_and(|fence| fence.map_epoch > map_epoch)
+            .handoffs
+            .has_newer_held_incoming(run_id, domain_key, map_epoch)
     }
 
-    /// Returns `Some(lift_epoch)` when `reconcile_withdrawn_target_moves`'s
-    /// unacked (`None`) branch for `(source_run_id -> withdrawn_member,
-    /// domain_key, map_epoch)` may safely lift a `PublishMap` `held_incoming`
-    /// fence on `source_run_id`: refuses if a newer outbound handoff or
-    /// `draining_out` exists, if `domain_key` moved away from `source_run_id`
-    /// at a newer epoch, if a real snapshot was installed, or if the active
-    /// `held_incoming` fence came from a newer epoch with a different or
-    /// unknown source member (#4512).
     pub(super) fn can_lift_withdrawn_target_hold(
         &self,
         crawl_id: &RunId,
@@ -1506,36 +935,14 @@ impl State {
         map_epoch: u64,
     ) -> Option<u64> {
         let registry = self.registry.read();
-        if registry.outbound_handoffs.keys().any(|key| {
-            key.source_run_id == *source_run_id
-                && key.domain_key == domain_key
-                && key.map_epoch > map_epoch
-        }) {
-            return None;
-        }
-        if registry
-            .draining_out_epochs
-            .get(&(source_run_id.clone(), domain_key.to_owned()))
-            .is_some_and(|&draining_epoch| draining_epoch > map_epoch)
-        {
-            return None;
-        }
-        if registry.known.get(crawl_id).is_some_and(|record| {
-            record.map.map_epoch > map_epoch
-                && record.map.owner_of(domain_key).run_id != *source_run_id
-        }) {
-            return None;
-        }
-        let fence = registry
-            .held_incoming_fences
-            .get(&(source_run_id.clone(), domain_key.to_owned()))?;
-        if fence.earliest_epoch <= map_epoch || fence.snapshot_installed_epoch.is_some() {
-            return None;
-        }
-        fence
-            .sources
-            .is_sole_member(withdrawn_member)
-            .then_some(fence.map_epoch)
+        let current_map = registry.known.get(crawl_id).map(|record| &record.map);
+        registry.handoffs.can_lift_withdrawn_target_hold(
+            current_map,
+            source_run_id,
+            domain_key,
+            withdrawn_member,
+            map_epoch,
+        )
     }
 
     pub(super) fn clear_held_incoming_epoch(
@@ -1544,15 +951,10 @@ impl State {
         domain_key: &str,
         max_epoch: Option<u64>,
     ) {
-        let mut registry = self.registry.write();
-        let key = (run_id.clone(), domain_key.to_owned());
-        let should_remove = registry
-            .held_incoming_fences
-            .get(&key)
-            .is_some_and(|fence| max_epoch.is_none_or(|limit| fence.map_epoch <= limit));
-        if should_remove {
-            registry.held_incoming_fences.remove(&key);
-        }
+        self.registry
+            .write()
+            .handoffs
+            .clear_held_incoming(run_id, domain_key, max_epoch);
     }
 
     pub(super) fn record_draining_out_epochs(
@@ -1563,32 +965,11 @@ impl State {
     ) {
         let mut registry = self.registry.write();
         let CrawlRegistry {
-            draining_out_epochs,
             by_partition_run,
+            handoffs,
             ..
         } = &mut *registry;
-        for domain_key in domains {
-            let key = (run_id.clone(), domain_key);
-            if !draining_out_epochs.contains_key(&key)
-                && draining_out_epochs.len() >= MAX_HANDOFF_HISTORY_ENTRIES
-            {
-                draining_out_epochs.retain(|(rid, _), _| by_partition_run.contains_key(rid));
-                while draining_out_epochs.len() >= MAX_HANDOFF_HISTORY_ENTRIES {
-                    let Some(victim) = draining_out_epochs
-                        .iter()
-                        .min_by_key(|(_, epoch)| **epoch)
-                        .map(|(k, _)| k.clone())
-                    else {
-                        break;
-                    };
-                    draining_out_epochs.remove(&victim);
-                }
-            }
-            draining_out_epochs
-                .entry(key)
-                .and_modify(|existing| *existing = (*existing).max(map_epoch))
-                .or_insert(map_epoch);
-        }
+        handoffs.record_draining_out(run_id, map_epoch, domains, by_partition_run);
     }
 
     pub(super) fn has_newer_draining_out(
@@ -1599,9 +980,8 @@ impl State {
     ) -> bool {
         self.registry
             .read()
-            .draining_out_epochs
-            .get(&(run_id.clone(), domain_key.to_owned()))
-            .is_some_and(|&draining_epoch| draining_epoch > map_epoch)
+            .handoffs
+            .has_newer_draining_out(run_id, domain_key, map_epoch)
     }
 
     pub(super) fn clear_draining_out_epoch(
@@ -1610,50 +990,22 @@ impl State {
         domain_key: &str,
         max_epoch: Option<u64>,
     ) {
-        let mut registry = self.registry.write();
-        let key = (run_id.clone(), domain_key.to_owned());
-        let should_remove = registry
-            .draining_out_epochs
-            .get(&key)
-            .is_some_and(|&draining_epoch| max_epoch.is_none_or(|limit| draining_epoch <= limit));
-        if should_remove {
-            registry.draining_out_epochs.remove(&key);
-        }
+        self.registry
+            .write()
+            .handoffs
+            .clear_draining_out(run_id, domain_key, max_epoch);
     }
 
-    /// Returns `true` when `source_run_id` has already installed a newer-epoch
-    /// snapshot or activated `domain_key` at a strictly newer `map_epoch` than
-    /// `map_epoch`, so delayed epoch-`map_epoch` source cleanup MUST NOT delete
-    /// `source_run_id`'s live `work_items`, `visited`, `payloads`,
-    /// `partition_domain_state`, or `refetch_stops` (#4512).
-    ///
-    /// A bare `record.map` owner change or `PublishMap` `held_incoming` fence
-    /// without a newer-epoch snapshot install is NOT enough: while awaiting
-    /// `runs adopt`, `source_run_id` still holds only stale pre-`map_epoch`
-    /// rows that must be commit-drained while keeping `held_incoming` fenced.
     pub(super) fn domain_reassigned_to_source_since(
         &self,
         source_run_id: &RunId,
         domain_key: &str,
         map_epoch: u64,
     ) -> bool {
-        let registry = self.registry.read();
-        if registry
-            .held_incoming_fences
-            .get(&(source_run_id.clone(), domain_key.to_owned()))
-            .is_some_and(|fence| {
-                fence
-                    .snapshot_installed_epoch
-                    .is_some_and(|epoch| epoch > map_epoch)
-            })
-        {
-            return true;
-        }
-        registry.activated_domains.iter().any(|key| {
-            key.target_run_id == *source_run_id
-                && key.domain_key == domain_key
-                && key.map_epoch > map_epoch
-        })
+        self.registry
+            .read()
+            .handoffs
+            .domain_reassigned_to_source_since(source_run_id, domain_key, map_epoch)
     }
 
     /// Returns `Some(current_epoch)` when `crawl_id`'s current map advanced
@@ -1698,16 +1050,12 @@ impl State {
 
     pub(super) fn record_activated(&self, key: ActivatedHandoffKey) -> bool {
         let mut registry = self.registry.write();
-        registry.offline_installs.remove(&key);
-        if !registry.activated_domains.contains(&key) {
-            let CrawlRegistry {
-                activated_domains,
-                by_partition_run,
-                ..
-            } = &mut *registry;
-            CrawlRegistry::bound_activated_set(activated_domains, by_partition_run);
-        }
-        registry.activated_domains.insert(key)
+        let CrawlRegistry {
+            by_partition_run,
+            handoffs,
+            ..
+        } = &mut *registry;
+        handoffs.record_activated(key, by_partition_run)
     }
 
     pub(super) fn record_fenced_removals(
@@ -1717,18 +1065,9 @@ impl State {
     ) {
         let mut registry = self.registry.write();
         let CrawlRegistry {
-            known,
-            fenced_removals,
-            ..
+            known, handoffs, ..
         } = &mut *registry;
-        CrawlRegistry::bound_crawl_map(fenced_removals, known, crawl_id);
-        let set = fenced_removals.entry(crawl_id.clone()).or_default();
-        for mv in moves {
-            if set.len() >= MAX_KNOWN_DOMAINS_PER_CRAWL {
-                break;
-            }
-            set.insert(mv);
-        }
+        handoffs.record_fenced_removals(crawl_id, moves, known);
     }
 
     pub(super) fn fenced_removals_for(
@@ -1738,16 +1077,8 @@ impl State {
     ) -> Vec<FencedDomainMove> {
         self.registry
             .read()
-            .fenced_removals
-            .get(crawl_id)
-            .map(|entries| {
-                entries
-                    .iter()
-                    .filter(|entry| entry.from_member == from_member)
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default()
+            .handoffs
+            .fenced_removals_for(crawl_id, from_member)
     }
 
     pub(super) fn live_map_handle(
@@ -1855,28 +1186,13 @@ impl State {
     pub(super) fn active_protected_crawls(&self) -> BTreeSet<RunId> {
         let mut protected: BTreeSet<RunId> =
             self.reconcilers.lock().active.keys().cloned().collect();
-        let forwarders = self.active_forwarders.lock();
-        for handle in forwarders.values() {
+        let registry = self.registry.read();
+        for handle in registry.active_forwarders.values() {
             if !handle.is_finished() {
                 protected.insert(handle.crawl_id().clone());
             }
         }
         protected
-    }
-
-    fn prune_finished_forwarders(&self, part_ids: &[RunId]) {
-        if part_ids.is_empty() {
-            return;
-        }
-        let mut guard = self.active_forwarders.lock();
-        for part_id in part_ids {
-            if guard
-                .get(part_id)
-                .is_some_and(|handle| handle.is_finished())
-            {
-                guard.remove(part_id);
-            }
-        }
     }
 
     pub(super) fn remove_crawl_metadata(
@@ -1885,8 +1201,7 @@ impl State {
         guard: Option<&FailedStartGuard>,
     ) -> UnregisterOutcome {
         let now = self.monotonic_now();
-        {
-            let mut forwarders = self.active_forwarders.lock();
+        let cancelled = {
             let mut registry = self.registry.write();
             if let Some(failed_guard) = guard {
                 let Some(record) = registry.known.get(crawl_id) else {
@@ -1897,7 +1212,6 @@ impl State {
                         crawl_id,
                         failed_guard.expected_start_token(),
                         now,
-                        &forwarders,
                     )
                 {
                     return UnregisterOutcome::Protected;
@@ -1906,11 +1220,10 @@ impl State {
             let Some(part_ids) = registry.remove_crawl(crawl_id, guard) else {
                 return UnregisterOutcome::Missing;
             };
-            for part_id in &part_ids {
-                if let Some(handle) = forwarders.remove(part_id) {
-                    handle.cancel();
-                }
-            }
+            registry.detach_forwarders(&part_ids)
+        };
+        for handle in cancelled {
+            handle.cancel();
         }
         self.cancel_reconciler(crawl_id);
         UnregisterOutcome::Deleted
@@ -1923,27 +1236,30 @@ impl State {
         failed_ticket: Option<&StartTicket>,
         inserted_held_domains: &[(String, u64)],
     ) {
-        let owns_active = {
-            let mut forwarders = self.active_forwarders.lock();
-            let matches = forwarders.get(part_run_id).is_some_and(|current| {
-                Arc::ptr_eq(current, failed_handle)
-                    || failed_ticket.is_some_and(|ticket| current.has_start_ticket(ticket))
-            });
-            if matches {
-                if let Some(current) = forwarders.remove(part_run_id) {
-                    current.cancel();
-                }
-                true
+        let detached = {
+            let mut registry = self.registry.write();
+            let matches = registry
+                .active_forwarders
+                .get(part_run_id)
+                .is_some_and(|current| {
+                    Arc::ptr_eq(current, failed_handle)
+                        || failed_ticket.is_some_and(|ticket| current.has_start_ticket(ticket))
+                });
+            let detached = if matches {
+                registry.active_forwarders.remove(part_run_id)
             } else {
-                false
+                None
+            };
+            if !inserted_held_domains.is_empty() {
+                registry
+                    .handoffs
+                    .remove_unmodified_incoming_holds(part_run_id, inserted_held_domains);
             }
+            detached
         };
-        if !inserted_held_domains.is_empty() {
-            self.registry
-                .write()
-                .remove_unmodified_held_incoming_fences(part_run_id, inserted_held_domains);
-        }
-        if !owns_active {
+        if let Some(current) = detached {
+            current.cancel();
+        } else {
             failed_handle.cancel();
         }
     }
@@ -1954,12 +1270,22 @@ impl State {
         attached_handle: &Arc<ForwarderHandle>,
         ticket: Option<&StartTicket>,
     ) {
-        let mut forwarders = self.active_forwarders.lock();
-        if forwarders.get(part_run_id).is_some_and(|current| {
-            Arc::ptr_eq(current, attached_handle)
-                || ticket.is_some_and(|t| current.has_start_ticket(t))
-        }) && let Some(current) = forwarders.remove(part_run_id)
-        {
+        let detached = {
+            let mut registry = self.registry.write();
+            let matches = registry
+                .active_forwarders
+                .get(part_run_id)
+                .is_some_and(|current| {
+                    Arc::ptr_eq(current, attached_handle)
+                        || ticket.is_some_and(|t| current.has_start_ticket(t))
+                });
+            if matches {
+                registry.active_forwarders.remove(part_run_id)
+            } else {
+                None
+            }
+        };
+        if let Some(current) = detached {
             current.cancel();
         } else {
             attached_handle.cancel();
@@ -2050,7 +1376,7 @@ impl State {
             existing.known_domains.insert(domain);
         }
         Self::merge_departed(&mut existing.departed, record.departed);
-        Self::merge_forwarding(
+        balance::merge_forwarding(
             existing,
             record.incomplete_forwards,
             record.forwarding_settlements,
@@ -2061,7 +1387,7 @@ impl State {
     pub(super) fn cache_record(&self, record: PartitionedCrawlRecord) -> PartitionedCrawlRecord {
         let mut now = self.monotonic_now();
         let mut protected: Option<BTreeSet<RunId>> = None;
-        let (merged, live_map, evicted_parts) = loop {
+        let (merged, live_map, _evicted_forwarders) = loop {
             let mut registry = self.registry.write();
             let needs_eviction = !registry.known.contains_key(&record.crawl_id)
                 && registry.known.len() >= MAX_KNOWN_CRAWLS;
@@ -2071,7 +1397,7 @@ impl State {
                 now = self.monotonic_now();
                 continue;
             }
-            let evicted_parts = match protected.as_ref() {
+            let evicted_forwarders = match protected.as_ref() {
                 Some(protected) => {
                     registry.evict_oldest_known_if_full(&record.crawl_id, protected, now)
                 }
@@ -2083,19 +1409,15 @@ impl State {
                 existing.clone()
             } else {
                 let mut record = record;
-                if !record.incomplete_forwards.is_empty() {
-                    let budget = ForwardDurabilityPolicy::for_record(&record).report_domain_bytes;
-                    Self::trim_forwarding(&mut record, budget);
-                }
+                balance::trim_record_forwarding(&mut record);
                 registry
                     .known
                     .insert(record.crawl_id.clone(), record.clone());
                 record
             };
             Self::sync_registry_indexes(&mut registry, &updated);
-            break (updated, live_map, evicted_parts);
+            break (updated, live_map, evicted_forwarders);
         };
-        self.prune_finished_forwarders(&evicted_parts);
         Self::advance_live_map(live_map, merged.map.clone());
         merged
     }
@@ -2115,11 +1437,7 @@ impl State {
             move |current, _pending, attempts, _receipts| {
                 let Some(existing) = current else {
                     let mut record = record;
-                    if !record.incomplete_forwards.is_empty() {
-                        let budget =
-                            ForwardDurabilityPolicy::for_record(&record).report_domain_bytes;
-                        Self::trim_forwarding(&mut record, budget);
-                    }
+                    balance::trim_record_forwarding(&mut record);
                     *attempts = if force_committed
                         || record.map.map_epoch != 1
                         || record.start_token.as_deref() == Some(SUPERSEDED_START_TOKEN)
@@ -2457,14 +1775,12 @@ impl State {
             guard,
             move |_stored| {
                 let now = state_for_acquire.monotonic_now();
-                let forwarders = state_for_acquire.active_forwarders.lock();
                 let mut registry = state_for_acquire.registry.write();
                 if let Some(expected) = expected_for_acquire.as_ref()
                     && !registry.allows_live_failed_start_removal(
                         &id_for_acquire,
                         expected.expected_start_token(),
                         now,
-                        &forwarders,
                     )
                 {
                     return None;
@@ -2480,19 +1796,19 @@ impl State {
                 store::Removal::Changed => UnregisterOutcome::Protected,
                 store::Removal::RetiredAttempt => UnregisterOutcome::RetiredAttempt,
                 store::Removal::Deleted => {
-                    {
-                        let mut forwarders = state_for_commit.active_forwarders.lock();
+                    let cancelled = {
                         let mut registry = state_for_commit.registry.write();
                         if let Some(mut lease) = lease {
                             lease.clear_locked(&mut registry);
                         }
                         if let Some(part_ids) = registry.remove_crawl(&id_for_commit, None) {
-                            for part_id in &part_ids {
-                                if let Some(handle) = forwarders.remove(part_id) {
-                                    handle.cancel();
-                                }
-                            }
+                            registry.detach_forwarders(&part_ids)
+                        } else {
+                            Vec::new()
                         }
+                    };
+                    for handle in cancelled {
+                        handle.cancel();
                     }
                     state_for_commit.cancel_reconciler(&id_for_commit);
                     UnregisterOutcome::Deleted
@@ -2525,14 +1841,16 @@ impl State {
             Err(error) if error.code() == RUN_NOT_FOUND.name => {
                 // A pause between install and activation leaves a durable
                 // hold. Only an ended Run's verified offline install is safe.
-                if !self.registry.read().offline_installs.contains(key) {
+                if !self.registry.read().handoffs.is_offline_installed(key) {
                     return Ok(false);
                 }
             }
             Err(error) => return Err(error),
         }
-        self.clear_held_incoming_epoch(run_id, &key.domain_key, Some(key.map_epoch));
-        self.clear_draining_out_epoch(run_id, &key.domain_key, Some(key.map_epoch));
+        self.registry
+            .write()
+            .handoffs
+            .clear_fences(run_id, &key.domain_key, Some(key.map_epoch));
         Ok(true)
     }
 
@@ -2715,9 +2033,13 @@ impl State {
 
     pub(super) fn release_start(&self, run_id: &RunId, ticket: &StartTicket) -> bool {
         let now = self.monotonic_now();
-        let forwarders = self.active_forwarders.lock();
         let mut registry = self.registry.write();
-        let Some(entry) = registry.prepared.get_mut(run_id) else {
+        let CrawlRegistry {
+            prepared,
+            active_forwarders,
+            ..
+        } = &mut *registry;
+        let Some(entry) = prepared.get_mut(run_id) else {
             return false;
         };
         if entry.admission.as_ref() != Some(ticket) {
@@ -2726,7 +2048,7 @@ impl State {
         match entry.phase {
             StartPhase::Released(deadline) => now < deadline,
             StartPhase::Waiting(_)
-                if forwarders
+                if active_forwarders
                     .get(run_id)
                     .is_some_and(|handle| handle.release_start(ticket, now)) =>
             {
@@ -2775,7 +2097,6 @@ impl State {
             admission.clone(),
             OpeningPartition {
                 registry: Arc::clone(&self.registry),
-                active_forwarders: Arc::clone(&self.active_forwarders),
                 run_id: run_id.clone(),
                 ticket: admission,
                 attached: None,
@@ -2793,50 +2114,60 @@ impl State {
             }
         }
         let now = self.monotonic_now();
-        let forwarders = self.active_forwarders.lock();
-        let mut registry = self.registry.write();
-        Self::sweep_expired_prepared(&mut registry.prepared, now);
-        Self::sweep_expired_pending_partition_starts(&mut registry.pending_partition_starts, now);
-        match registry.prepared.get_mut(run_id) {
-            Some(entry) if entry.admission.as_ref() != ticket => false,
-            Some(entry) => match &mut entry.phase {
-                StartPhase::Prepared(..) => {
-                    registry.prepared.remove(run_id);
-                    registry.pending_partition_starts.remove(run_id);
-                    true
-                }
-                StartPhase::Opening(OpeningState::Cancellable { cancelled }) => {
-                    if *cancelled {
-                        return false;
+        let (removed, cancel_handle) = {
+            let mut registry = self.registry.write();
+            Self::sweep_expired_prepared(&mut registry.prepared, now);
+            Self::sweep_expired_pending_partition_starts(
+                &mut registry.pending_partition_starts,
+                now,
+            );
+            let CrawlRegistry {
+                prepared,
+                pending_partition_starts,
+                active_forwarders,
+                ..
+            } = &mut *registry;
+            match prepared.get_mut(run_id) {
+                Some(entry) if entry.admission.as_ref() != ticket => (false, None),
+                Some(entry) => match &mut entry.phase {
+                    StartPhase::Prepared(..) => {
+                        prepared.remove(run_id);
+                        pending_partition_starts.remove(run_id);
+                        (true, None)
                     }
-                    *cancelled = true;
-                    if let Some(ticket) = ticket
-                        && let Some(handle) = forwarders.get(run_id)
-                    {
-                        let _ = handle.cancel_start(ticket);
+                    StartPhase::Opening(OpeningState::Cancellable { cancelled }) => {
+                        if *cancelled {
+                            return false;
+                        }
+                        *cancelled = true;
+                        let handle = ticket.and_then(|_| active_forwarders.get(run_id).cloned());
+                        pending_partition_starts.remove(run_id);
+                        (true, handle)
                     }
-                    registry.pending_partition_starts.remove(run_id);
-                    true
-                }
-                StartPhase::Opening(OpeningState::UnheldLaunched) | StartPhase::Released(_) => {
-                    false
-                }
-                StartPhase::Waiting(_) => {
-                    if !ticket.is_some_and(|ticket| {
-                        forwarders
-                            .get(run_id)
-                            .is_some_and(|handle| handle.cancel_start(ticket))
-                    }) {
-                        return false;
+                    StartPhase::Opening(OpeningState::UnheldLaunched) | StartPhase::Released(_) => {
+                        (false, None)
                     }
-                    registry.prepared.remove(run_id);
-                    registry.pending_partition_starts.remove(run_id);
-                    true
-                }
-            },
-            None if ticket.is_some() => false,
-            None => registry.pending_partition_starts.remove(run_id).is_some(),
+                    StartPhase::Waiting(_) => {
+                        if !ticket.is_some_and(|ticket| {
+                            active_forwarders
+                                .get(run_id)
+                                .is_some_and(|handle| handle.cancel_start(ticket))
+                        }) {
+                            return false;
+                        }
+                        prepared.remove(run_id);
+                        pending_partition_starts.remove(run_id);
+                        (true, None)
+                    }
+                },
+                None if ticket.is_some() => (false, None),
+                None => (pending_partition_starts.remove(run_id).is_some(), None),
+            }
+        };
+        if let Some((handle, ticket)) = cancel_handle.zip(ticket) {
+            let _ = handle.cancel_start(ticket);
         }
+        removed
     }
 
     pub(super) fn domain_keys_for(

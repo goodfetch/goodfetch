@@ -155,6 +155,21 @@ pub struct GroupMembershipContext {
     pub task_starter: crate::tasks::TaskStarter,
 }
 
+/// Engine runtime handles handed to a [`GroupMembershipHook`] immediately
+/// after startup wiring completes, without forming an `EngineContext` or
+/// `Runs` strong reference cycle (ADRs 0054, 0055 and 0087).
+#[derive(Clone)]
+pub struct GroupRuntimeHandles {
+    /// Local Run index (for reading/writing per-domain Wall allowance state).
+    pub run_index: RunIndex,
+    /// Engine clock.
+    pub clock: Clock,
+    /// Tracked task starter owned by this engine.
+    pub task_starter: crate::tasks::TaskStarter,
+    /// Weak reference to the current Daemon group peer, if already active.
+    pub peer: Option<Weak<dyn GroupPeer>>,
+}
+
 /// Contribution callback invoked when Daemon group membership changes or when a
 /// Group member drains for removal (ADRs 0054, 0055 and 0087).
 pub trait GroupMembershipHook: Send + Sync {
@@ -167,9 +182,15 @@ pub trait GroupMembershipHook: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<(), CallError>> + Send>>;
 
     /// Bind contributed stores before any peer message or operation can
-    /// arrive. Retain individual store and task handles for recovery, never
-    /// the engine context.
+    /// arrive. Retain individual store handles for recovery, never the engine
+    /// context; runtime handles arrive in [`Self::bind_runtime`] once startup
+    /// wiring finishes.
     fn bind_stores(&self, engine: &EngineContext) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+
+    /// Bind runtime handles eagerly immediately after startup wiring finishes,
+    /// or clear them on shutdown when `handles` is `None`. Retain only these
+    /// individual handles, never `EngineContext` or `Runs`.
+    fn bind_runtime(&self, handles: Option<GroupRuntimeHandles>);
 
     /// Follow the Daemon's peer across startup and shutdown. A membership
     /// callback's temporary peer is only guaranteed to live for that call.
@@ -1701,6 +1722,22 @@ impl EngineContext {
         Arc::clone(&self.held.live_view_handle)
     }
 
+    /// Eagerly binds engine runtime handles onto every registered
+    /// [`GroupMembershipHook`] immediately after startup wiring completes
+    /// (ADRs 0054, 0055 and 0087).
+    pub(crate) fn bind_group_runtime_handles(&self) {
+        let peer = self.held.group_peer.lock().as_ref().map(Arc::downgrade);
+        let handles = GroupRuntimeHandles {
+            run_index: self.run_index().clone(),
+            clock: self.clock(),
+            task_starter: self.task_starter().clone(),
+            peer,
+        };
+        for hook in self.held.group_membership_hooks.iter() {
+            hook.bind_runtime(Some(handles.clone()));
+        }
+    }
+
     /// Clears the runtime handles (`group_router`, `local_dispatcher`,
     /// `runs_handle`, `live_view_handle`, `erasure`, `peer_link`, and ledger
     /// group authority) when an engine shuts down so no `Arc` cycle keeps
@@ -1716,6 +1753,10 @@ impl EngineContext {
         *self.held.erasure.lock() = None;
         *self.held.peer_link.lock() = None;
         self.ledger().set_authority(None);
+        for hook in self.held.group_membership_hooks.iter() {
+            hook.bind_peer(None);
+            hook.bind_runtime(None);
+        }
     }
 
     /// Registers or clears the Daemon group erasure broadcaster (ADR 0055).

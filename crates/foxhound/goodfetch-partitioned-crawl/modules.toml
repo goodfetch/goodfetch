@@ -10,10 +10,23 @@ sync = []
 validation = []
 
 [submodules.coordinator]
-forwarder = []
-handoff = []
-peer_handlers = []
-registry = ["forwarder"]
+balance = []
+forwarder = ["balance"]
+handoff = ["balance", "handoff_table"]
+handoff_table = []
+peer_handlers = ["balance"]
+registry = ["balance", "forwarder", "handoff_table"]
+
+[submodules."coordinator::balance"]
+budget = []
+evidence = ["budget"]
+report = ["budget"]
+
+[submodules."coordinator::forwarder"]
+outbox = []
+
+[submodules."coordinator::forwarder::outbox"]
+store = []
 
 [submodules."coordinator::handoff"]
 handlers = ["membership"]

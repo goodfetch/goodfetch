@@ -88,8 +88,6 @@ use goodfetch_protocol::jsonrpc::ErrorObject;
 use goodfetch_protocol::run::{
     AxisReason, Checkpoint, Completeness, EndingError, Lifecycle, LimitScope,
     MAX_PROGRESS_MESSAGE_CHARACTERS, NothingDone, Presence, ProgressMessage, RUN_IN_USE,
-    RUN_STATE_BATCH_BYTES, RUN_STATE_BATCH_INTERVAL, RUN_STATE_BATCH_PAGES,
-    RUN_STATE_BATCH_PER_ATTEMPT, RUN_STATE_BATCH_SYNC, RUN_STATE_COMMIT_INTERVAL,
     RUN_STATE_MEMORY_BUDGET, ReachedLimit, RunAxes, RunConflictReason, RunId, RunIndexRow,
     RunInstance, RunKind, RunListParams, RunOwner, RunProgress, RunReport, RunStarted, RunStorage,
     RunUsage, RunWarning, RunWriter, StartInput, StartedAs, StopReason, Tags,
@@ -194,8 +192,7 @@ use crate::run_index::RunIndex;
 use crate::run_key::{KeyError, RunKey, StoredKey};
 use crate::run_state::install::InstallDatabase;
 use crate::run_state::{
-    BatchSync, Durability, RUN_FILE, RunState, RunStateError, RunStateOptions, RunStateTables,
-    Syncing,
+    Durability, RUN_FILE, RunState, RunStateError, RunStateOptions, RunStateTables, Syncing,
 };
 use crate::run_trace::{self, CallLog, RawCallLine, RunTrace};
 use crate::secrets::{Purpose, RunSecrets, SecretError, Secrets};
@@ -10216,17 +10213,7 @@ fn watch_politeness_store_degraded(
 /// when it has none.
 fn durability_of(settings: Option<&RunSettings>) -> Durability {
     settings.map_or_else(Durability::default, |settings| {
-        let resolved = settings.resolved();
-        let interval = resolved.get(&RUN_STATE_COMMIT_INTERVAL);
-        Durability {
-            per_attempt: resolved.get(&RUN_STATE_BATCH_PER_ATTEMPT),
-            pages: resolved.get(&RUN_STATE_BATCH_PAGES),
-            interval: resolved.get(&RUN_STATE_BATCH_INTERVAL),
-            bytes: resolved.get(&RUN_STATE_BATCH_BYTES),
-            sync: BatchSync::named(resolved.get(&RUN_STATE_BATCH_SYNC), interval).expect(
-                "invariant: the settings resolver lets only `run_state.batch.sync`'s choices through",
-            ),
-        }
+        Durability::from_resolved(settings.resolved())
     })
 }
 

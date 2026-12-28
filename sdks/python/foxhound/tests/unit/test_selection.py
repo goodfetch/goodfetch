@@ -657,9 +657,11 @@ def test_sync_crawl_selection_closed_foxhound_translates_loop_stopped() -> None:
     assert callable_cancelled[0].error is None
 
     outcomes = sel.start(review, foxhound)
-    assert [o.kind for o in outcomes] == ["uncertain"]
+    assert [o.kind for o in outcomes] == ["unsent"]
+    assert outcomes[0].reason is None
     assert isinstance(outcomes[0].error, ClosedError)
     assert outcomes[0].error.operation == "crawl.start"
+    assert peer.written_methods() == ["hello"]
 
 
 def test_sync_crawl_selection_emits_crawl_start_experimental_warning() -> None:

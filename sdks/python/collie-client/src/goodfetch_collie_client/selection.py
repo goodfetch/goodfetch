@@ -23,7 +23,6 @@ import anyio.lowlevel
 import anyio.to_thread
 
 from goodfetch_collie_client.caller import result_of
-from goodfetch_collie_client.connection import closed_error
 from goodfetch_collie_client.connection_type import (
     AsyncConnection,
     sync_connection_parts,
@@ -39,7 +38,7 @@ from goodfetch_collie_client.goodfetch_error import (
     is_engine_reply_error,
 )
 from goodfetch_collie_client.handle import NotGiven, not_given
-from goodfetch_collie_client.portal import LoopStopped
+from goodfetch_collie_client.portal import LoopStopped, closed_error
 from goodfetch_collie_client.run import Run
 
 if TYPE_CHECKING:
@@ -1381,9 +1380,10 @@ def dispatch_sync_selection(
             ]
         return [
             StartRunOutcome(
-                kind="uncertain",
+                kind="unsent",
                 position=entry.position,
                 run_id=entry.run_id,
+                reason=None,
                 error=closed_error(closed_operation),
             )
             for entry in planned

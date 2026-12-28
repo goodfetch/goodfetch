@@ -77,6 +77,7 @@ from goodfetch_collie_client.host_logging import (
 from goodfetch_collie_client.limits import Limits, limit_list
 from goodfetch_collie_client.listeners import MAX_LISTENER_QUEUE, ResumedEvents
 from goodfetch_collie_client.markers import warn_deprecated_settings, warn_entry
+from goodfetch_collie_client.portal import closed_error
 from goodfetch_collie_client.run import AsyncRun, explain_params
 from goodfetch_collie_client.run_view import AsyncRunView
 from goodfetch_collie_client.secrets import (
@@ -1976,12 +1977,6 @@ def _deadline_of(
     if allow_setting:
         return CallDeadline(key, None)
     return None
-
-
-def closed_error(operation: str) -> ClosedError:
-    """The error a call on a closed Connection fails with."""
-    message = runtime_message(_CLOSED, operation=operation, fix=_CONNECT_AGAIN)
-    return ClosedError(message, operation=operation, fix=_CONNECT_AGAIN)
 
 
 def _product_of(value: object) -> Product | str:

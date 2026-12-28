@@ -28,7 +28,7 @@ import anyio
 from goodfetch_collie_client.goodfetch_error import BaseGoodfetchError
 from goodfetch_collie_client.host_logging import CLIENT_LOGGER
 from goodfetch_collie_client.listeners import CREDITS, REGRANT, wait_for
-from goodfetch_collie_client.portal import LoopStopped
+from goodfetch_collie_client.portal import call_sync, close_sync
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -338,6 +338,7 @@ class Sequence(Generic[_Item_co]):
         self._loop = loop
         self._sequence = sequence
         self._stopped = stopped
+        self._on_closed: Callable[[str], Exception] = lambda _: stopped()
         self._release = weakref.finalize(self, _close_on, loop, sequence)
         self._release.atexit = False
 
@@ -356,12 +357,14 @@ class Sequence(Generic[_Item_co]):
                 attempt ended (ADR 0093), raised in the same way.
         """
         try:
-            return self._loop.call(self._sequence.__anext__)
+            return call_sync(
+                self._loop,
+                "",
+                self._sequence.__anext__,
+                closed=self._on_closed,
+            )
         except StopAsyncIteration:
             raise StopIteration from None
-        except LoopStopped:
-            # Its Connection closed the Run before stopping the loop.
-            raise self._stopped() from None
 
     def close(self) -> None:
         """Stops reading at once, cancelling the call before the Run's next one."""
@@ -382,13 +385,4 @@ def _close_on(loop: PrivateLoop, sequence: AsyncSequence[_Item]) -> None:
     Released on the loop's own thread, it cannot wait there: the async
     twin, released right after, closes itself.
     """
-
-    async def closing() -> None:
-        sequence.close()
-
-    try:
-        loop.call(closing)
-    except LoopStopped:
-        # Its Connection closed the Run, and the sequence with it; or this
-        # is the loop's own thread.
-        return
+    close_sync(loop, sequence.close)

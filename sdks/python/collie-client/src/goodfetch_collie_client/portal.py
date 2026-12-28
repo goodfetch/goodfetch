@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextlib
+import functools
 import threading
+from collections.abc import Awaitable
 from contextvars import Context, ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypeVar
@@ -22,12 +24,28 @@ from anyio.from_thread import BlockingPortal
 
 from goodfetch_collie_client._interruption import Interruption
 from goodfetch_collie_client._opening_process import OpeningProcess
-from goodfetch_collie_client.goodfetch_error import BaseGoodfetchError
+from goodfetch_collie_client.generated.errors import ClosedError
+from goodfetch_collie_client.goodfetch_error import BaseGoodfetchError, runtime_message
+from goodfetch_collie_client.markers import warn_entry
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Generator
+    from collections.abc import Callable, Generator, Mapping
+    from collections.abc import Set as AbstractSet
+    from typing import TypeAlias
 
-__all__ = ["CallGroup", "LoopStopped", "PrivateLoop"]
+    from goodfetch_collie_client.sequence import AsyncSequence, Sequence
+
+    EntryWarning: TypeAlias = tuple[str, AbstractSet[str], Mapping[str, str]]
+
+__all__ = [
+    "CallGroup",
+    "LoopStopped",
+    "PrivateLoop",
+    "call_sync",
+    "close_sync",
+    "closed_error",
+    "open_sequence",
+]
 
 _T = TypeVar("_T")
 
@@ -48,6 +66,16 @@ once, so it adds nothing to the call's own time (ADR 0081).
 
 class LoopStopped(Exception):
     """The private loop has stopped: its Connection is closed."""
+
+
+_CONNECT_AGAIN = "Connect again: a closed Connection never reopens."
+_CLOSED = "this Connection is closed"
+
+
+def closed_error(operation: str) -> ClosedError:
+    """The error a call on a closed Connection fails with."""
+    message = runtime_message(_CLOSED, operation=operation, fix=_CONNECT_AGAIN)
+    return ClosedError(message, operation=operation, fix=_CONNECT_AGAIN)
 
 
 @dataclass(frozen=True)
@@ -291,3 +319,99 @@ class PrivateLoop:
             raise RuntimeError(message)
         self._portal.call(self._portal.stop)
         self._thread.join()
+
+
+def call_sync(
+    loop: PrivateLoop,
+    operation: str,
+    function: Callable[[], Awaitable[_T]],
+    *,
+    closed: Callable[[str], Exception] = closed_error,
+    warn: EntryWarning | None = None,
+    extra_frames: int = 0,
+) -> _T:
+    """Runs `function` on `loop` and translates `LoopStopped` into a closed error.
+
+    When `warn` is given as `(entry, experimental, deprecated)`, emits ADR 0030
+    runtime markers on the caller thread attributed to the calling method's
+    caller (`extra_frames` adjusts for additional internal wrapper frames).
+
+    Raises:
+        ClosedError: The private loop has stopped (built by `closed(operation)`).
+        ConnectionForkedError: Called from another process than the loop's opener.
+        BaseGoodfetchError: `AttemptEndedError` raised on the loop (ADR 0093).
+    """
+    if warn is not None:
+        warn_entry(warn[0], warn[1], warn[2], extra_frames=1 + extra_frames)
+    try:
+        return loop.call(function)
+    except LoopStopped:
+        raise closed(operation) from None
+
+
+def open_sequence(
+    loop: PrivateLoop,
+    operation: str,
+    opening: Callable[[], AsyncSequence[_T] | Awaitable[AsyncSequence[_T]]],
+    *,
+    closed: Callable[[str], Exception] = closed_error,
+    warn: EntryWarning | None = None,
+    extra_frames: int = 0,
+) -> Sequence[_T]:
+    """Opens an `AsyncSequence` on `loop` and wraps it as a sync `Sequence`.
+
+    `opening` runs on the private loop thread and may return an `AsyncSequence`
+    directly or an awaitable resolving to one. Both open and iteration
+    translate `LoopStopped` via `closed(operation)`. When `warn` is given as
+    `(entry, experimental, deprecated)`, emits ADR 0030 runtime markers on the
+    caller thread attributed to the calling method's caller.
+
+    Raises:
+        ClosedError: The private loop has stopped (built by `closed(operation)`).
+    """
+    if warn is not None:
+        warn_entry(warn[0], warn[1], warn[2], extra_frames=1 + extra_frames)
+
+    async def open_on_loop() -> AsyncSequence[_T]:
+        opened = opening()
+        if isinstance(opened, Awaitable):
+            return await opened
+        return opened
+
+    try:
+        sequence = loop.call(open_on_loop)
+    except LoopStopped:
+        raise closed(operation) from None
+
+    from goodfetch_collie_client.sequence import Sequence
+
+    return Sequence(loop, sequence, functools.partial(closed, operation))
+
+
+def close_sync(
+    loop: PrivateLoop,
+    closing: Callable[[], Awaitable[object] | None],
+    *,
+    warn: EntryWarning | None = None,
+    extra_frames: int = 0,
+) -> None:
+    """Runs `closing` on `loop` and returns cleanly when `loop` has already stopped.
+
+    Used by idempotent `close()` methods and `Sequence` finalizers: a stopped
+    loop means the owning Connection has already closed the underlying resource.
+    Non-`LoopStopped` exceptions propagate unchanged. When `warn` is given as
+    `(entry, experimental, deprecated)`, emits ADR 0030 runtime markers on the
+    caller thread attributed to the calling method's caller.
+    """
+    if warn is not None:
+        warn_entry(warn[0], warn[1], warn[2], extra_frames=1 + extra_frames)
+
+    async def close_on_loop() -> None:
+        outcome = closing()
+        if isinstance(outcome, Awaitable):
+            await outcome
+
+    try:
+        loop.call(close_on_loop)
+    except LoopStopped:
+        return

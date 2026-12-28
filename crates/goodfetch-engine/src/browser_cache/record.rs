@@ -162,8 +162,14 @@ pub(super) fn write(folder: &Path, digest: &str, entries: Vec<FileStat>) -> io::
     Ok(())
 }
 
+/// Reads metadata of `path` following symbolic links, so callers can detect
+/// whether a source file changed around a copy even when `path` is a symlink.
+pub(super) fn stat_target(path: &Path) -> io::Result<TargetStat> {
+    platform::stat(path, true)
+}
+
 fn stat_entry(path: &Path, relative: String, is_symlink: bool) -> io::Result<FileStat> {
-    let raw = platform::stat(path)?;
+    let raw = platform::stat(path, false)?;
     let (kind, link_target) = if is_symlink {
         let target = fs::read_link(path)?;
         let target = target.to_str().ok_or_else(|| {
@@ -184,8 +190,9 @@ fn stat_entry(path: &Path, relative: String, is_symlink: bool) -> io::Result<Fil
     })
 }
 
-struct RawStat {
-    size: u64,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TargetStat {
+    pub(super) size: u64,
     mtime: Timestamp,
     ctime: Timestamp,
     identity: FileIdentity,
@@ -198,11 +205,19 @@ mod platform {
     use std::os::unix::fs::MetadataExt as _;
     use std::path::Path;
 
-    use super::{FileIdentity, RawStat, Timestamp};
+    use super::{FileIdentity, TargetStat, Timestamp};
 
-    pub(super) fn stat(path: &Path) -> io::Result<RawStat> {
-        let metadata = fs::symlink_metadata(path)?;
-        Ok(RawStat {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "reads file metadata under the caller's blocking policy"
+    )]
+    pub(super) fn stat(path: &Path, follow_symlinks: bool) -> io::Result<TargetStat> {
+        let metadata = if follow_symlinks {
+            fs::metadata(path)?
+        } else {
+            fs::symlink_metadata(path)?
+        };
+        Ok(TargetStat {
             size: metadata.len(),
             mtime: Timestamp {
                 secs: metadata.mtime(),
@@ -241,7 +256,7 @@ mod platform {
         OPEN_EXISTING,
     };
 
-    use super::{FileIdentity, RawStat, Timestamp};
+    use super::{FileIdentity, TargetStat, Timestamp};
 
     struct OwnedHandle(HANDLE);
 
@@ -306,11 +321,16 @@ mod platform {
         Ok(wide)
     }
 
-    pub(super) fn stat(path: &Path) -> io::Result<RawStat> {
+    pub(super) fn stat(path: &Path, follow_symlinks: bool) -> io::Result<TargetStat> {
         let wide = verbatim_wide(path)?;
+        let flags = FILE_FLAG_BACKUP_SEMANTICS
+            | if follow_symlinks {
+                0
+            } else {
+                FILE_FLAG_OPEN_REPARSE_POINT
+            };
         // SAFETY: `wide` is NUL-terminated; `FILE_READ_ATTRIBUTES` reads only
-        // metadata without opening file contents, and
-        // `FILE_FLAG_OPEN_REPARSE_POINT` does not follow symbolic links.
+        // metadata without opening file contents.
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
@@ -318,7 +338,7 @@ mod platform {
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 null(),
                 OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                flags,
                 std::ptr::null_mut(),
             )
         };
@@ -356,7 +376,7 @@ mod platform {
             (u64::from(by_handle.nFileSizeHigh) << 32) | u64::from(by_handle.nFileSizeLow);
         let file_index =
             (u64::from(by_handle.nFileIndexHigh) << 32) | u64::from(by_handle.nFileIndexLow);
-        Ok(RawStat {
+        Ok(TargetStat {
             size: file_size,
             mtime: windows_timestamp(basic.LastWriteTime),
             ctime: windows_timestamp(basic.ChangeTime),

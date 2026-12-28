@@ -19,7 +19,7 @@ use super::{
     dumping_dom_platform_disabled_features, dumping_dom_platform_switches, dumping_dom_switches,
     empty_browser_cache, lightpanda_asset_for, linux_host_is_glibc_from_ldd,
     linux_x64_platform_folder, prepare_served_browser_download_with, resolve_headless_executable,
-    seed_quiet_profile_preferences,
+    seed_quiet_profile_preferences, stage_executable_copy_at, stage_executable_copy_in_home,
 };
 
 const PLATFORM: &str = "chrome-linux64";
@@ -610,4 +610,125 @@ fn seed_quiet_profile_preferences_resets_unreadable_or_non_object_preferences(
         reset,
         serde_json::json!({ "alternate_error_pages": { "enabled": false } })
     );
+}
+
+#[rstest]
+#[case::direct_link(false)]
+#[case::shared_copy(true)]
+fn stage_executable_copy_shares_one_inode_and_omits_digest_record(#[case] force_copy: bool) {
+    let env = TestEnv::create(
+        "browsers::tests::stage_executable_copy",
+        &Variables::default(),
+    )
+    .unwrap();
+    let source = env.folder().join("goodfetch-collie");
+    fs::write(&source, b"fake collie executable bytes").unwrap();
+    let tests_folder = env.folder().join("tests");
+    let cache_a = env.folder().join("cache-a");
+    let cache_b = env.folder().join("cache-b");
+
+    let entry_a = stage_executable_copy_at(
+        &cache_a,
+        &tests_folder,
+        &source,
+        "goodfetch-collie",
+        "0.0.0",
+        force_copy,
+    )
+    .unwrap();
+    let entry_b = stage_executable_copy_at(
+        &cache_b,
+        &tests_folder,
+        &source,
+        "goodfetch-collie",
+        "0.0.0",
+        force_copy,
+    )
+    .unwrap();
+    // Second call on the same cache is idempotent and leaves files intact.
+    let entry_a_again = stage_executable_copy_at(
+        &cache_a,
+        &tests_folder,
+        &source,
+        "goodfetch-collie",
+        "0.0.0",
+        force_copy,
+    )
+    .unwrap();
+
+    assert_eq!(entry_a, entry_a_again);
+    let bin_a = entry_a.join("files").join("goodfetch-collie");
+    let bin_b = entry_b.join("files").join("goodfetch-collie");
+    assert_eq!(fs::read(&bin_a).unwrap(), b"fake collie executable bytes");
+    assert_eq!(fs::read(&bin_b).unwrap(), b"fake collie executable bytes");
+    assert!(entry_a.join("lock").is_file());
+    assert!(!entry_a.join("digest-record.json").exists());
+    assert!(!cache_a.join("installed-executables.json").exists());
+
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&fs::read(entry_a.join("entry.json")).unwrap()).unwrap();
+    assert_eq!(parsed["format_version"], "0.1");
+    assert_eq!(parsed["artifact"]["kind"], "executable_copy");
+    assert_eq!(parsed["artifact"]["name"], "goodfetch-collie");
+    assert!(
+        parsed["artifact"]["build"]
+            .as_str()
+            .unwrap()
+            .starts_with("0.0.0-")
+    );
+    assert!(parsed["digest"].as_str().unwrap().starts_with("sha256:"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let meta_source = fs::metadata(&source).unwrap();
+        let meta_a = fs::metadata(&bin_a).unwrap();
+        let meta_b = fs::metadata(&bin_b).unwrap();
+        assert_eq!((meta_a.dev(), meta_a.ino()), (meta_b.dev(), meta_b.ino()));
+        if force_copy {
+            assert_ne!(meta_a.ino(), meta_source.ino());
+        } else {
+            assert_eq!(meta_a.ino(), meta_source.ino());
+        }
+    }
+}
+
+#[test]
+fn stage_executable_copy_cleans_stale_partial_directories_and_uses_env_home() {
+    let env = TestEnv::create(
+        "browsers::tests::stage_executable_copy_partial",
+        &Variables::default(),
+    )
+    .unwrap();
+    let source = env.folder().join("goodfetch-collie");
+    fs::write(&source, b"fake collie executable").unwrap();
+    let tests_folder = env.folder().join("tests");
+    let meta = fs::metadata(&source).unwrap();
+    let key = super::executable_source_key(&source, "goodfetch-collie", &meta);
+    let shared_name = format!("goodfetch-executable-copy-goodfetch-collie-0.0.0-{key}");
+    let stale = tests_folder.join(format!(".{shared_name}-killed"));
+    fs::create_dir_all(stale.join("staged")).unwrap();
+    fs::write(stale.join("staged").join("partial"), "half").unwrap();
+
+    let cache = env.folder().join("cache");
+    stage_executable_copy_at(
+        &cache,
+        &tests_folder,
+        &source,
+        "goodfetch-collie",
+        "0.0.0",
+        true,
+    )
+    .unwrap();
+
+    assert_eq!(
+        names(&tests_folder),
+        [shared_name.clone(), format!("{shared_name}.lock")]
+    );
+
+    let in_home =
+        stage_executable_copy_in_home(&env, &source, "goodfetch-collie", "0.0.0").unwrap();
+    assert!(in_home.starts_with(env.home().join("browsers").join("executable_copy")));
+    assert!(!env.home().join("installed-executables.json").exists());
 }

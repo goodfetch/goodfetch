@@ -15,8 +15,9 @@
 //! link can be made.
 //!
 //! Size: one concern — laying out prepared test Browser cache entries (Chrome
-//! for Testing, headless shell, Lightpanda, Proving ground, and distribution
-//! Chromium fallback), hard-linking their files, and launching test browsers.
+//! for Testing, headless shell, Lightpanda, Proving ground, versioned
+//! `executable_copy` entries, and distribution Chromium fallback),
+//! hard-linking their files, and launching test browsers.
 #![expect(
     clippy::disallowed_methods,
     reason = "test support lays out the cache in the test's thread, never on an async worker"
@@ -1300,13 +1301,9 @@ fn create_tempdir_in(parent: &Path, prefix: &str) -> io::Result<tempfile::TempDi
     tempfile::Builder::new().prefix(prefix).tempdir_in(parent)
 }
 
-/// Whether a file of the tree at `source` can be hard-linked into
-/// `tests_folder`: tried on its first file, in a folder of its own that
-/// goes with the answer. A tree with no file has nothing to link.
-fn links_allowed(source: &Path, tests_folder: &Path) -> io::Result<bool> {
-    let Some(first) = first_file(source)? else {
-        return Ok(true);
-    };
+/// Whether `file` can be hard-linked into `tests_folder`: tried in a folder
+/// of its own that goes with the answer.
+fn file_link_allowed(file: &Path, tests_folder: &Path) -> io::Result<bool> {
     let prefix = format!(".goodfetch-link-probe-{}-", std::process::id());
     let probe = match create_tempdir_in(tests_folder, &prefix) {
         Ok(probe) => probe,
@@ -1314,7 +1311,17 @@ fn links_allowed(source: &Path, tests_folder: &Path) -> io::Result<bool> {
         Err(error) if is_windows_transient_dir_error(&error) => return Ok(false),
         Err(error) => return Err(error),
     };
-    Ok(fs::hard_link(&first, probe.path().join("file")).is_ok())
+    Ok(fs::hard_link(file, probe.path().join("file")).is_ok())
+}
+
+/// Whether a file of the tree at `source` can be hard-linked into
+/// `tests_folder`: tried on its first file, in a folder of its own that
+/// goes with the answer. A tree with no file has nothing to link.
+fn links_allowed(source: &Path, tests_folder: &Path) -> io::Result<bool> {
+    let Some(first) = first_file(source)? else {
+        return Ok(true);
+    };
+    file_link_allowed(&first, tests_folder)
 }
 
 /// The first regular file of the tree at `folder`, in its folders' order.
@@ -1418,8 +1425,6 @@ pub fn lay_out_browser_entry(root: &Path, build: &str, used_at: &str) -> PathBuf
 ///
 /// When `pg_binary` cannot be read or cache files cannot be written.
 pub fn lay_out_proving_ground_entry(root: &Path, pg_binary: &Path, version: &str, seed: u64) {
-    use sha2::{Digest as _, Sha256};
-
     let platform = if cfg!(target_os = "macos") {
         if cfg!(target_arch = "aarch64") {
             "macos-arm64"
@@ -1440,28 +1445,8 @@ pub fn lay_out_proving_ground_entry(root: &Path, pg_binary: &Path, version: &str
     };
 
     let single_file_tree_digest = |name: &str, file_path: &Path| -> String {
-        let mut f = fs::File::open(file_path).expect("open file for digest");
-        let mut file_hasher = Sha256::new();
-        let mut buf = vec![0_u8; 64 * 1024];
-        loop {
-            let n = io::Read::read(&mut f, &mut buf).expect("read file for digest");
-            if n == 0 {
-                break;
-            }
-            file_hasher.update(&buf[..n]);
-        }
-        let file_digest: [u8; 32] = file_hasher.finalize().into();
-        let mut tree = Sha256::new();
-        tree.update(name.as_bytes());
-        tree.update([0, b'f', 0]);
-        tree.update(file_digest);
-        tree.update(b"\n");
-        let digest: [u8; 32] = tree.finalize().into();
-        let mut out = String::from("sha256:");
-        for byte in digest {
-            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02x}"));
-        }
-        out
+        let file_digest = sha256_file(file_path).expect("hash file for digest");
+        single_file_tree_digest_from_hash(name, file_digest)
     };
 
     let write_meta = |entry_dir: &Path, name: &str, build: &str, digest: &str| {
@@ -1504,6 +1489,314 @@ pub fn lay_out_proving_ground_entry(root: &Path, pg_binary: &Path, version: &str
     fs::write(&seed_file, format!("{seed}\n")).expect("write seed.txt");
     let seed_digest = single_file_tree_digest("seed.txt", &seed_file);
     write_meta(&seed_dir, "proving-ground-seed", version, &seed_digest);
+}
+
+/// How many lowercase hex characters of an executable's SHA-256 digest go
+/// into its `executable_copy` build ID (mirrors `goodfetch-engine`'s
+/// `browser_cache::copy::DIGEST_DIGITS`; ADR 0062 keeps this crate free of
+/// engine dependencies).
+const EXECUTABLE_COPY_DIGEST_DIGITS: usize = 16;
+
+/// Buffer size for streaming SHA-256 and single-pass copy-and-hash of
+/// multi-hundred-MiB debug executables.
+const STREAM_BUFFER_BYTES: usize = 256 * 1024;
+
+/// Cached metadata of a staged executable in `tests_folder`, shared across
+/// parallel test processes running the same build of a Product executable.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StagedExecutableMeta {
+    build: String,
+    digest: String,
+}
+
+/// Streams `file_path` and returns its raw 32-byte SHA-256 digest.
+fn sha256_file(file_path: &Path) -> io::Result<[u8; 32]> {
+    use sha2::{Digest as _, Sha256};
+
+    let mut file = fs::File::open(file_path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; STREAM_BUFFER_BYTES];
+    loop {
+        let read = io::Read::read(&mut file, &mut buffer)?;
+        if read == 0 {
+            return Ok(hasher.finalize().into());
+        }
+        hasher.update(&buffer[..read]);
+    }
+}
+
+/// Copies `source` to `dest` while streaming its SHA-256 in a single pass
+/// and restores `metadata`'s permissions once the file is closed.
+fn copy_file_and_sha256(
+    source: &Path,
+    dest: &Path,
+    metadata: &fs::Metadata,
+) -> io::Result<[u8; 32]> {
+    use sha2::{Digest as _, Sha256};
+    use std::io::{Read as _, Write as _};
+
+    let mut reader = fs::File::open(source)?;
+    let mut writer = fs::File::create(dest)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0_u8; STREAM_BUFFER_BYTES];
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        writer.write_all(&buffer[..read])?;
+        hasher.update(&buffer[..read]);
+    }
+    writer.flush()?;
+    drop(writer);
+    fs::set_permissions(dest, metadata.permissions())?;
+    Ok(hasher.finalize().into())
+}
+
+/// Computes the Browser cache tree digest (`sha256:<hex>`) of a single file
+/// named `file_name` whose content digest is `file_digest`.
+fn single_file_tree_digest_from_hash(file_name: &str, file_digest: [u8; 32]) -> String {
+    use sha2::{Digest as _, Sha256};
+
+    let mut tree = Sha256::new();
+    tree.update(file_name.as_bytes());
+    tree.update([0, b'f', 0]);
+    tree.update(file_digest);
+    tree.update(b"\n");
+    let digest: [u8; 32] = tree.finalize().into();
+    format!("sha256:{}", data_encoding::HEXLOWER.encode(&digest))
+}
+
+/// Fingerprint of `executable`'s identity and modification state (excluding
+/// `ctime`, which concurrent hard links bump), used to key the shared
+/// staging folder in `tests_folder` without colliding across worktrees or
+/// rebuilds.
+fn executable_source_key(executable: &Path, file_name: &str, metadata: &fs::Metadata) -> String {
+    use sha2::{Digest as _, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(file_name.as_bytes());
+    hasher.update([0]);
+    hasher.update(metadata.len().to_le_bytes());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let _ = executable;
+        hasher.update(metadata.dev().to_le_bytes());
+        hasher.update(metadata.ino().to_le_bytes());
+        hasher.update(metadata.mtime().to_le_bytes());
+        hasher.update(metadata.mtime_nsec().to_le_bytes());
+    }
+    #[cfg(not(unix))]
+    {
+        hasher.update(executable.to_string_lossy().as_bytes());
+        hasher.update([0]);
+        if let Ok(modified) = metadata.modified()
+            && let Ok(since_epoch) = modified.duration_since(std::time::UNIX_EPOCH)
+        {
+            hasher.update(since_epoch.as_secs().to_le_bytes());
+            hasher.update(since_epoch.subsec_nanos().to_le_bytes());
+        }
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    data_encoding::HEXLOWER.encode(&digest[..8])
+}
+
+fn read_staged_meta(path: &Path) -> Option<StagedExecutableMeta> {
+    let bytes = fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Ensures the shared staged copy/metadata for `executable` exists in
+/// `tests_folder` under lock, returning `(link_source, meta)`.
+///
+/// When hard links from `executable` into `tests_folder` are allowed (same
+/// filesystem and owner) and `force_copy` is false, `link_source` is
+/// `executable` itself and only `meta.json` is written to `tests_folder`.
+/// Otherwise (cross-filesystem worktree targets or `protected_hardlinks`),
+/// one shared copy is written atomically under lock beside the tests'
+/// folders so every parallel test hard-links that single inode (#2664).
+fn ensure_staged_executable(
+    executable: &Path,
+    tests_folder: &Path,
+    product_name: &str,
+    version: &str,
+    force_copy: bool,
+) -> io::Result<(PathBuf, StagedExecutableMeta)> {
+    let file_name = executable
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "an executable is a file"))?;
+    let file_name_str = file_name
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "a file name is not UTF-8"))?;
+    let metadata = fs::metadata(executable)?;
+    let source_key = executable_source_key(executable, file_name_str, &metadata);
+    let shared_name = format!("goodfetch-executable-copy-{product_name}-{version}-{source_key}");
+    let shared_dir = tests_folder.join(&shared_name);
+    let meta_path = shared_dir.join("meta.json");
+    let shared_bin = shared_dir.join("files").join(file_name);
+
+    let ready = |meta: StagedExecutableMeta| -> Option<(PathBuf, StagedExecutableMeta)> {
+        if shared_bin.is_file() {
+            Some((shared_bin.clone(), meta))
+        } else if !force_copy {
+            Some((executable.to_owned(), meta))
+        } else {
+            None
+        }
+    };
+
+    if let Some(found) = read_staged_meta(&meta_path).and_then(ready) {
+        return Ok(found);
+    }
+
+    fs::create_dir_all(tests_folder)?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(tests_folder.join(format!("{shared_name}.lock")))?;
+    lock.lock()?;
+
+    if let Some(found) = read_staged_meta(&meta_path).and_then(ready) {
+        return Ok(found);
+    }
+
+    let part_prefix = format!(".{shared_name}-");
+    for entry in fs::read_dir(tests_folder)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(&part_prefix)
+        {
+            match fs::remove_dir_all(entry.path()) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    if shared_dir.exists() {
+        fs::remove_dir_all(&shared_dir)?;
+    }
+
+    let laying_out = create_tempdir_in(tests_folder, &part_prefix)?;
+    let whole = laying_out.path().join("staged");
+    fs::create_dir_all(&whole)?;
+
+    let can_direct_link = !force_copy && file_link_allowed(executable, tests_folder)?;
+    let file_digest = if can_direct_link {
+        sha256_file(executable)?
+    } else {
+        let staged_files = whole.join("files");
+        fs::create_dir_all(&staged_files)?;
+        copy_file_and_sha256(executable, &staged_files.join(file_name), &metadata)?
+    };
+
+    let hex = data_encoding::HEXLOWER.encode(&file_digest);
+    let build = format!(
+        "{version}-{}",
+        &hex[..EXECUTABLE_COPY_DIGEST_DIGITS.min(hex.len())]
+    );
+    let digest = single_file_tree_digest_from_hash(file_name_str, file_digest);
+    let meta = StagedExecutableMeta { build, digest };
+    let meta_bytes = serde_json::to_vec(&meta).map_err(io::Error::other)?;
+    fs::write(whole.join("meta.json"), meta_bytes)?;
+    fs::rename(&whole, &shared_dir)?;
+
+    let link_source = if can_direct_link {
+        executable.to_owned()
+    } else {
+        shared_bin
+    };
+    Ok((link_source, meta))
+}
+
+/// Stages a prepared `executable_copy` entry for `executable` into
+/// `cache_root`, hard-linking from one shared copy in `tests_folder` when
+/// needed.
+fn stage_executable_copy_at(
+    cache_root: &Path,
+    tests_folder: &Path,
+    executable: &Path,
+    product_name: &str,
+    version: &str,
+    force_copy: bool,
+) -> io::Result<PathBuf> {
+    let file_name = executable
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "an executable is a file"))?;
+    let (link_source, meta) =
+        ensure_staged_executable(executable, tests_folder, product_name, version, force_copy)?;
+
+    let entry_dir = cache_root
+        .join("executable_copy")
+        .join(product_name)
+        .join(&meta.build);
+    let files_dir = entry_dir.join("files");
+    fs::create_dir_all(&files_dir)?;
+    link_file(&link_source, &files_dir.join(file_name))?;
+    let lock_path = entry_dir.join("lock");
+    if !lock_path.exists() {
+        fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)?;
+    }
+    let entry_path = entry_dir.join("entry.json");
+    if !entry_path.exists() {
+        let entry = serde_json::json!({
+            "format_version": "0.1",
+            "artifact": {
+                "kind": "executable_copy",
+                "name": product_name,
+                "build": meta.build,
+            },
+            "digest": meta.digest,
+            "installed_at": START_TIME,
+            "used_at": START_TIME,
+        });
+        fs::write(entry_path, entry.to_string())?;
+    }
+    Ok(entry_dir)
+}
+
+/// Stages a prepared `executable_copy` entry for `executable` (`product_name`,
+/// e.g. `"goodfetch-collie"`, at `version`) in `env`'s Browser cache
+/// (`GOODFETCH_BROWSERS_PATH`, defaulting to `<home>/browsers`), hard-linking
+/// the binary from `executable` or from one shared copy in `tests_folder(env)`
+/// (#2664).
+///
+/// Leaves `installed-executables.json` untouched and omits
+/// `digest-record.json` so concurrent `hard_link` `ctime` bumps do not force
+/// invalidation and `place_executable_copy` verifies the staged entry via
+/// page-cache content hashing with zero large disk writes. Returns the staged
+/// entry folder.
+///
+/// # Errors
+///
+/// When `executable` cannot be read or the cache entry cannot be laid out.
+pub fn stage_executable_copy_in_home(
+    env: &TestEnv,
+    executable: &Path,
+    product_name: &str,
+    version: &str,
+) -> io::Result<PathBuf> {
+    let cache_root = env
+        .env()
+        .get(BROWSERS_PATH_VARIABLE)
+        .map_or_else(|| env.home().join(HOME_BROWSERS), PathBuf::from);
+    stage_executable_copy_at(
+        &cache_root,
+        tests_folder(env),
+        executable,
+        product_name,
+        version,
+        false,
+    )
 }
 
 #[cfg(test)]

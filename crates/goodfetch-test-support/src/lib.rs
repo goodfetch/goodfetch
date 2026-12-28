@@ -155,6 +155,7 @@ pub use browsers::{
     chrome_headless_shell, chromium_background_traffic_switches, empty_browser_cache,
     lay_out_browser_entry, lay_out_proving_ground_entry, lightpanda_copy,
     prepare_served_browser_download, reported_debugging_port, skipped_without_gui_session,
+    stage_executable_copy_in_home,
 };
 pub use canaries::{
     Canaries, Canary, CanaryError, Encoding, Hit, Output, Placement, PlantAccount, SHORT_VALUE,

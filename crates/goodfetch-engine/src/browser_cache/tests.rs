@@ -1806,3 +1806,48 @@ fn place_executable_copy_follows_symlinked_source_binary() {
         json!(content_digest(&folder.join("files")).unwrap().to_string())
     );
 }
+
+#[test]
+fn place_executable_copy_reuses_entry_staged_by_test_support_without_copying() {
+    let env = TestEnv::new();
+    let cache_root = env.home().join("browsers");
+    let source = env.folder().join("goodfetch-collie");
+    let payload = b"#!/bin/sh\necho staged-collie\n".repeat(1024);
+    fs::write(&source, &payload).unwrap();
+    let version = ProductVersion::parse("1.2.3").unwrap();
+
+    let staged_dir = goodfetch_test_support::stage_executable_copy_in_home(
+        &env,
+        &source,
+        Product::Collie.executable_name(),
+        &version.to_string(),
+    )
+    .unwrap();
+    assert!(!staged_dir.join(super::record::DIGEST_RECORD).exists());
+    let marker = staged_dir.join("staged-marker");
+    fs::write(&marker, b"kept").unwrap();
+    #[cfg(unix)]
+    let staged_inode = {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = fs::metadata(staged_dir.join("files").join("goodfetch-collie")).unwrap();
+        (meta.dev(), meta.ino())
+    };
+
+    let placed =
+        super::place_executable_copy(&cache_root, &source, Product::Collie, &version, now(&env))
+            .unwrap();
+    assert_eq!(
+        super::store::entry_folder(&cache_root, &placed.id),
+        staged_dir
+    );
+    assert!(
+        marker.is_file(),
+        "place_executable_copy must reuse the staged entry without replacing it"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = fs::metadata(&placed.executable).unwrap();
+        assert_eq!((meta.dev(), meta.ino()), staged_inode);
+    }
+}

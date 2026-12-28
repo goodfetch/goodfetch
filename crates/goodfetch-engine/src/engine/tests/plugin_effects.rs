@@ -11,7 +11,6 @@
 //!   policy.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use goodfetch_protocol::catalog::{
     Operation, OperationClass, OperationKind, Product, ProtocolVersion, Reach, Stability, schema_of,
@@ -33,7 +32,6 @@ use super::{attached_on, engine_with};
 use crate::composition::{CallContext, Contribution, Handler};
 use crate::egress::{EgressClass, Policy};
 use crate::plugin_gate::{EffectsGate, PluginEffectJournal, PluginFetch};
-use crate::runs::RunEffectJournal;
 use crate::settings::{Layers, Values, resolve};
 
 fn manifest_with(grants: &[&str], domains: &[&str]) -> PluginManifest {
@@ -64,7 +62,7 @@ fn make_gate(
     manifest: PluginManifest,
     approved: Approvals,
     page_policy: Policy,
-    journal: Arc<dyn PluginEffectJournal>,
+    journal: PluginEffectJournal,
 ) -> EffectsGate {
     EffectsGate::new(
         "checkout-helper".to_owned(),
@@ -159,8 +157,7 @@ fn page_script_is_refused_without_approval_and_audited_and_journaled_when_logged
             let parts = context.runs().live(run_id.clone()).await.unwrap();
             let resolved = resolve(&Layers::default(), Product::Collie, Product::Collie).unwrap();
             let page_policy = Policy::of(&resolved).unwrap().for_plugin();
-            let journal: Arc<dyn PluginEffectJournal> =
-                RunEffectJournal::new(parts.state.clone(), context.engine().clock());
+            let journal = PluginEffectJournal::new(parts.state.clone(), context.engine().clock());
             let page_url = Url::parse("https://www.shop.test/checkout").unwrap();
             let manifest = manifest_with(&["page_script"], &["shop.test"]);
 
@@ -170,7 +167,7 @@ fn page_script_is_refused_without_approval_and_audited_and_journaled_when_logged
                 manifest.clone(),
                 Approvals::default(),
                 page_policy.clone(),
-                Arc::clone(&journal),
+                journal.clone(),
             );
             let denied = unapproved
                 .authorize_page_call("page.evaluate", None, false, &page_url, None)
@@ -308,8 +305,7 @@ fn changing_page_action_logged_in_navigation_and_non_get_fetch_need_effects_and_
             let parts = context.runs().live(run_id.clone()).await.unwrap();
             let resolved = resolve(&Layers::default(), Product::Collie, Product::Collie).unwrap();
             let page_policy = Policy::of(&resolved).unwrap().for_plugin();
-            let journal: Arc<dyn PluginEffectJournal> =
-                RunEffectJournal::new(parts.state.clone(), context.engine().clock());
+            let journal = PluginEffectJournal::new(parts.state.clone(), context.engine().clock());
             let manifest = manifest_with(&["effects"], &["shop.test"]);
             let page_url = Url::parse("https://www.shop.test/cart").unwrap();
             let confirm_url = Url::parse("https://checkout.shop.test/confirm").unwrap();
@@ -321,7 +317,7 @@ fn changing_page_action_logged_in_navigation_and_non_get_fetch_need_effects_and_
                 manifest.clone(),
                 Approvals::default(),
                 page_policy.clone(),
-                Arc::clone(&journal),
+                journal.clone(),
             );
             let denied = check_unapproved_effects(
                 unapproved,
@@ -426,8 +422,7 @@ fn navigation_scope_enforces_registrable_and_declared_domains_and_run_domain_pol
                 Policy::of(&resolve(&blocked_layers, Product::Collie, Product::Collie).unwrap())
                     .unwrap()
                     .for_plugin();
-            let journal: Arc<dyn PluginEffectJournal> =
-                RunEffectJournal::new(parts.state.clone(), context.engine().clock());
+            let journal = PluginEffectJournal::new(parts.state.clone(), context.engine().clock());
             let manifest = manifest_with(&["effects"], &["partner.test"]);
             let mut approved = Approvals::default();
             approved.effects.insert("shop.test".to_owned());
@@ -439,7 +434,7 @@ fn navigation_scope_enforces_registrable_and_declared_domains_and_run_domain_pol
                 manifest.clone(),
                 approved.clone(),
                 open_policy,
-                Arc::clone(&journal),
+                journal.clone(),
             );
             let page_url = Url::parse("https://www.shop.test/items").unwrap();
             let same_reg = Url::parse("https://checkout.shop.test/pay").unwrap();
@@ -479,7 +474,7 @@ fn navigation_scope_enforces_registrable_and_declared_domains_and_run_domain_pol
     );
 }
 
-/// Resuming a Run creates a fresh [`RunEffectJournal`] against the same
+/// Resuming a Run creates a fresh [`PluginEffectJournal`] against the same
 /// `run.sqlite` `effect_journal` table; re-running the same `(plugin, method)`
 /// Effect after resume must allocate a strictly monotonic sequence rather than
 /// colliding on `UNIQUE (namespace, key)` (ADR 0106).
@@ -500,7 +495,7 @@ fn plugin_effect_journal_continues_after_run_resume() {
             approved.effects.insert("shop.test".to_owned());
             let page_url = Url::parse("https://www.shop.test/checkout").unwrap();
 
-            let journal = RunEffectJournal::new(parts.state.clone(), context.engine().clock());
+            let journal = PluginEffectJournal::new(parts.state.clone(), context.engine().clock());
             let gate = make_gate(&context, &run_id, manifest, approved, page_policy, journal);
             let entry = gate
                 .authorize_page_call("locator.click", None, false, &page_url, None)

@@ -3,10 +3,9 @@
 //! [`super::policy`] to the Run's Audit log, Effect journal and domain policy.
 
 use std::fmt;
-use std::sync::Arc;
 
-use futures_util::future::BoxFuture;
 use goodfetch_protocol::audit::Actor;
+use goodfetch_protocol::connection::INTERNAL;
 use goodfetch_protocol::effect::UncertainReason;
 use goodfetch_protocol::plugin::approvals::{Approvals, PLUGIN_PERMISSION_USED, Permission};
 use goodfetch_protocol::plugin::{HookStageName, PluginManifest};
@@ -22,28 +21,164 @@ use crate::audit::{AuditLog, Origin};
 use crate::call_error::CallError;
 use crate::clock::Clock;
 use crate::egress::{self, EgressClass, Policy, RequestKind};
+use crate::run_state::RunState;
+use crate::stored_time::StoredTime;
 
-/// One in-flight Plugin Effect recorded in the Run's Effect journal.
-pub trait PluginEffectEntry: Send + Sync {
+/// One in-flight Plugin Effect recorded in the Run's Effect journal
+/// (`effect_journal` table in `run.sqlite`; ADRs 0010, 0033 and 0106).
+pub struct PluginEffectEntry {
+    entry: i64,
+    state: RunState,
+    clock: Clock,
+}
+
+impl fmt::Debug for PluginEffectEntry {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PluginEffectEntry")
+            .field("entry", &self.entry)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PluginEffectEntry {
     /// Marks the Effect `done` once the operation returned cleanly.
-    fn done(self: Box<Self>) -> BoxFuture<'static, Result<(), CallError>>;
+    ///
+    /// # Errors
+    ///
+    /// Returns `internal` when the `effect_journal` update fails.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future after the write is queued still closes the entry.
+    pub async fn done(self) -> Result<(), CallError> {
+        let entry = self.entry;
+        let now = StoredTime(std::time::SystemTime::from(self.clock.timestamp()));
+        self.state
+            .write(move |connection| {
+                connection
+                    .prepare_cached(
+                        "UPDATE effect_journal SET state = 'done', performed_at = ?1 \
+                         WHERE entry = ?2",
+                    )?
+                    .execute((now, entry))?;
+                Ok(())
+            })
+            .await
+            .map_err(|error| {
+                CallError::new(
+                    &INTERNAL,
+                    format!("Plugin Effect journal close failed: {error}"),
+                    &(),
+                )
+            })
+    }
 
     /// Marks the Effect `uncertain` if the operation was cancelled or failed
     /// after being sent.
-    fn uncertain(self: Box<Self>, reason: UncertainReason) -> BoxFuture<'static, ()>;
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future after the write is queued still updates the entry.
+    pub async fn uncertain(self, reason: UncertainReason) {
+        let entry = self.entry;
+        let reason = reason.as_str().to_owned();
+        if let Err(error) = self
+            .state
+            .write(move |connection| {
+                connection
+                    .prepare_cached(
+                        "UPDATE effect_journal SET state = 'uncertain', reason = ?1 \
+                         WHERE entry = ?2",
+                    )?
+                    .execute((reason, entry))?;
+                Ok(())
+            })
+            .await
+        {
+            tracing::warn!(
+                entry,
+                %error,
+                "could not mark Plugin Effect entry uncertain"
+            );
+        }
+    }
 }
 
-/// Persists Plugin Effects into the Run's Effect journal (`effect_journal`
-/// table in `run.sqlite`).
-pub trait PluginEffectJournal: Send + Sync + fmt::Debug {
+/// Persists Plugin Effects into one live Run's `effect_journal` table in
+/// `run.sqlite` (ADRs 0010, 0033 and 0106; issue 845).
+#[derive(Clone)]
+pub struct PluginEffectJournal {
+    state: RunState,
+    clock: Clock,
+}
+
+impl fmt::Debug for PluginEffectJournal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PluginEffectJournal")
+            .finish_non_exhaustive()
+    }
+}
+
+impl PluginEffectJournal {
+    /// Creates an Effect journal writer backed by `state` and `clock`.
+    #[must_use]
+    pub fn new(state: RunState, clock: Clock) -> Self {
+        Self { state, clock }
+    }
+
     /// Records a new Effect entry as `sent` (synced) before the action goes
     /// out, returning its handle for closing as `done` or `uncertain`.
-    fn begin<'a>(
-        &'a self,
-        plugin: &'a str,
-        method: &'a str,
-        target: &'a str,
-    ) -> BoxFuture<'a, Result<Box<dyn PluginEffectEntry>, CallError>>;
+    ///
+    /// # Errors
+    ///
+    /// Returns `internal` when the `effect_journal` insert fails.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future after the write is queued leaves the `sent` row in
+    /// the journal.
+    pub async fn begin(
+        &self,
+        plugin: &str,
+        method: &str,
+        target: &str,
+    ) -> Result<PluginEffectEntry, CallError> {
+        let now = StoredTime(std::time::SystemTime::from(self.clock.timestamp()));
+        let state = self.state.clone();
+        let clock = self.clock;
+        let command = format!("plugin:{plugin}:{method} {target}");
+        let plugin = plugin.to_owned();
+        let method = method.to_owned();
+        let entry: i64 = state
+            .write(move |connection| {
+                let seq: i64 = connection
+                    .prepare_cached("SELECT COALESCE(MAX(entry), 0) + 1 FROM effect_journal")?
+                    .query_row([], |row| row.get(0))?;
+                let key = format!("plugin:{plugin}:{seq}:{method}");
+                connection
+                    .prepare_cached(
+                        "INSERT INTO effect_journal \
+                         (namespace, key, repeatable, state, first_command, since) \
+                         VALUES ('', ?1, 0, 'sent', ?2, ?3) RETURNING entry",
+                    )?
+                    .query_row((key, command, now), |row| row.get(0))
+            })
+            .await
+            .map_err(|error| {
+                CallError::new(
+                    &INTERNAL,
+                    format!("Plugin Effect journal write failed: {error}"),
+                    &(),
+                )
+            })?;
+        Ok(PluginEffectEntry {
+            entry,
+            state,
+            clock,
+        })
+    }
 }
 
 /// Enforces `effects`, `page_script`, and navigation scope for one Plugin
@@ -58,7 +193,7 @@ pub struct EffectsGate {
     audit: Option<AuditLog>,
     run_id: RunId,
     clock: Clock,
-    journal: Arc<dyn PluginEffectJournal>,
+    journal: PluginEffectJournal,
 }
 
 impl fmt::Debug for EffectsGate {
@@ -88,7 +223,7 @@ impl EffectsGate {
         audit: Option<AuditLog>,
         run_id: RunId,
         clock: Clock,
-        journal: Arc<dyn PluginEffectJournal>,
+        journal: PluginEffectJournal,
     ) -> Self {
         Self {
             plugin,
@@ -119,7 +254,7 @@ impl EffectsGate {
         is_effect: bool,
         egress_class: EgressClass,
         stage: Option<HookStageName>,
-    ) -> Result<Option<Box<dyn PluginEffectEntry>>, CallError> {
+    ) -> Result<Option<PluginEffectEntry>, CallError> {
         let host = target_url.host_str().unwrap_or_default();
         let ctx = ActionContext {
             action: PluginAction::NetFetch {
@@ -159,7 +294,7 @@ impl EffectsGate {
         logged_in: bool,
         page_url: &Url,
         target_url: Option<&Url>,
-    ) -> Result<Option<Box<dyn PluginEffectEntry>>, CallError> {
+    ) -> Result<Option<PluginEffectEntry>, CallError> {
         let Some(action) = classify_page_method(method) else {
             return Err(refused(&format!(
                 "the Plugin `{}` called `{method}`, which is not an admitted page operation",
@@ -198,7 +333,7 @@ impl EffectsGate {
         method: &str,
         target: &str,
         decision: PolicyDecision,
-    ) -> Result<Option<Box<dyn PluginEffectEntry>>, CallError> {
+    ) -> Result<Option<PluginEffectEntry>, CallError> {
         match decision {
             PolicyDecision::Allow(plan) => {
                 for permission in &plan.audit {

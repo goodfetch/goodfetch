@@ -116,6 +116,7 @@ pub use run_index::CONSENT_WALL_NOTIFICATION;
 pub mod run_key;
 pub mod run_state;
 pub mod run_trace;
+pub mod run_warnings;
 pub mod runs;
 pub mod sandbox_probe;
 pub mod saved_identities;

@@ -19,12 +19,13 @@ use goodfetch_test_support::TestEnv;
 use rstest::rstest;
 use serde_json::{Map, Value, json};
 
-use super::{RunPlugins, StartError};
+use super::{InstanceSlot, PluginRunRecorder, RunPlugins, SecretStartError, StartError};
 use crate::audit::AuditLog;
 use crate::clock::Clock;
 use crate::entropy::Entropy;
 use crate::home::Home;
 use crate::mask::Redaction;
+use crate::run_state::{RunState, RunStateOptions};
 use crate::sandbox_probe::{HostFacts, SandboxProbe, UserNamespace};
 use crate::secrets::{Carried, Keychain, Secrets};
 use crate::settings::{Layers, Policy, Values, resolve};
@@ -352,8 +353,47 @@ fn write_index_with_origin(
         .unwrap();
 }
 
+/// Reads every recorded [`PluginRun`] row from `state`'s `run_plugins` table in
+/// name order, matching `RunReport::plugins`.
+async fn read_recorded_plugins(state: &RunState) -> Vec<goodfetch_protocol::run::PluginRun> {
+    use goodfetch_protocol::plugin::approvals::Origin;
+    use goodfetch_protocol::run::{PluginConfinement, PluginForm, PluginRun};
+
+    state
+        .read(|connection| {
+            let mut statement = connection.prepare_cached(
+                "SELECT name, form, kind, origin, digest, network_level, confinement, confinement_missing \
+                 FROM run_plugins ORDER BY name",
+            )?;
+            let rows = statement
+                .query_map([], |row| {
+                    let form: String = row.get(1)?;
+                    let kind: Option<String> = row.get(2)?;
+                    let origin: Option<String> = row.get(3)?;
+                    let confinement: String = row.get(6)?;
+                    let missing: String = row.get(7)?;
+                    Ok(PluginRun {
+                        name: row.get(0)?,
+                        form: PluginForm::from_stored(&form),
+                        kind,
+                        origin: origin.as_deref().and_then(Origin::from_stored),
+                        digest: row.get(4)?,
+                        network_level: row.get(5)?,
+                        confinement: PluginConfinement::from_stored(&confinement),
+                        confinement_missing: serde_json::from_str(&missing).map_err(|error| {
+                            rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+                        })?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+        .unwrap()
+}
+
 /// Starts a `direct` notification Plugin `name` through [`RunPlugins`] with
-/// real [`AuditLog`], [`PluginRunRecorder`], and [`Places`].
+/// real [`AuditLog`], [`RunState`]-backed [`PluginRunRecorder`], and [`Places`].
 fn start_direct(
     env: &TestEnv,
     home: &Home,
@@ -368,17 +408,6 @@ fn start_direct(
     Option<Vec<goodfetch_protocol::run::PluginRun>>,
 ) {
     use goodfetch_confinement::deny_list::Places;
-    use goodfetch_protocol::run::PluginRun;
-
-    struct RecordingPlugins(crate::sync::AsyncMutex<Vec<PluginRun>>);
-
-    impl super::PluginRunRecorder for RecordingPlugins {
-        fn record(&self, plugin: PluginRun) -> futures_util::future::BoxFuture<'_, ()> {
-            Box::pin(async move {
-                self.0.lock().await.push(plugin);
-            })
-        }
-    }
 
     let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
     let layers = Layers {
@@ -410,9 +439,19 @@ fn start_direct(
         local_app_data: None,
     });
     let run_id = RunId::parse("direct-run").unwrap();
-    let recorder = Arc::new(RecordingPlugins(crate::sync::AsyncMutex::new(Vec::new())));
+    let state_dir = tempfile::tempdir().unwrap();
 
     let (started, report_plugins) = goodfetch_test_support::runtime().block_on(async {
+        let state_owner = TaskOwner::root(BlockingPolicy::Inline);
+        let state = RunState::open(
+            state_dir.path().join("run.sqlite"),
+            &RunStateOptions::default(),
+            Vec::new(),
+            1,
+            &state_owner,
+        )
+        .await
+        .unwrap();
         let secrets = Secrets::new(
             Carried {
                 environment: env_vars,
@@ -433,12 +472,15 @@ fn start_direct(
             (Arc::clone(&owner), Clock::paused(env.start_time())),
         )
         .with_audit((*audit).clone())
-        .with_run_recorder(Arc::clone(&recorder) as Arc<dyn super::PluginRunRecorder>);
+        .with_run_recorder(PluginRunRecorder::new(state.clone()));
         let started = plugins
             .notification_channel(name, "alerts", Some(&resolved), &secrets, &probe)
             .await
             .map(drop);
-        let plugins_list = recorder.0.lock().await.clone();
+        let plugins_list = read_recorded_plugins(&state).await;
+        drop(plugins);
+        drop(state);
+        state_owner.wait().await;
         let report_plugins = (!plugins_list.is_empty()).then_some(plugins_list);
         (started, report_plugins)
     });
@@ -723,17 +765,6 @@ fn start_on_unconfining_host(
     Vec<goodfetch_protocol::run::PluginRun>,
 ) {
     use goodfetch_confinement::deny_list::Places;
-    use goodfetch_protocol::run::PluginRun;
-
-    struct RecordingPlugins(crate::sync::AsyncMutex<Vec<PluginRun>>);
-
-    impl super::PluginRunRecorder for RecordingPlugins {
-        fn record(&self, plugin: PluginRun) -> futures_util::future::BoxFuture<'_, ()> {
-            Box::pin(async move {
-                self.0.lock().await.push(plugin);
-            })
-        }
-    }
 
     let layers = Layers {
         operator_policy: Policy {
@@ -768,9 +799,19 @@ fn start_on_unconfining_host(
         app_data: None,
         local_app_data: None,
     });
-    let recorder = Arc::new(RecordingPlugins(crate::sync::AsyncMutex::new(Vec::new())));
+    let state_dir = tempfile::tempdir().unwrap();
     let run_id = RunId::parse(&format!("reduced-{plugin_name}")).unwrap();
     goodfetch_test_support::runtime().block_on(async {
+        let state_owner = TaskOwner::root(BlockingPolicy::Inline);
+        let state = RunState::open(
+            state_dir.path().join("run.sqlite"),
+            &RunStateOptions::default(),
+            Vec::new(),
+            1,
+            &state_owner,
+        )
+        .await
+        .unwrap();
         let secrets = Secrets::new(
             Carried {
                 environment: BTreeMap::new(),
@@ -791,12 +832,15 @@ fn start_on_unconfining_host(
             (Arc::clone(owner), Clock::paused(env.start_time())),
         )
         .with_audit((**audit).clone())
-        .with_run_recorder(Arc::clone(&recorder) as Arc<dyn super::PluginRunRecorder>);
+        .with_run_recorder(PluginRunRecorder::new(state.clone()));
         let started = plugins
             .notification_channel(plugin_name, "alerts", Some(&resolved), &secrets, &probe)
             .await
             .map(drop);
-        let entries = recorder.0.lock().await.clone();
+        let entries = read_recorded_plugins(&state).await;
+        drop(plugins);
+        drop(state);
+        state_owner.wait().await;
         (started, entries)
     })
 }
@@ -1276,12 +1320,12 @@ fn dual_type_extractor_isolates_html_and_content_type_instances_and_revokes_both
                 .exists()
         );
         assert!(
-            plugins_a
-                .content_type_extractors
+            !plugins_a
+                .registry
                 .lock()
                 .await
-                .get("dual-ext")
-                .is_none()
+                .slots
+                .contains_key(&InstanceSlot::ContentTypeExtractor("dual-ext".to_owned()))
         );
 
         let installed_a = plugins_a
@@ -1312,8 +1356,8 @@ fn dual_type_extractor_isolates_html_and_content_type_instances_and_revokes_both
         );
 
         let tracked_a: Vec<_> = {
-            let running = plugins_a.running.lock().await;
-            let entries = running.get("dual-ext").expect("dual-ext tracked");
+            let registry = plugins_a.registry.lock().await;
+            let entries = registry.running.get("dual-ext").expect("dual-ext tracked");
             assert_eq!(entries.len(), 2);
             assert!(!entries[0].instance.is_network_forbidden());
             assert!(entries[1].instance.is_network_forbidden());
@@ -1327,15 +1371,19 @@ fn dual_type_extractor_isolates_html_and_content_type_instances_and_revokes_both
             assert_eq!(ended.code(), "plugin_revoked");
         }
         assert!(!plugins_a.is_using("dual-ext").await);
-        assert!(plugins_a.extractors.lock().await.get("dual-ext").is_none());
-        assert!(
-            plugins_a
-                .content_type_extractors
-                .lock()
-                .await
-                .get("dual-ext")
-                .is_none()
-        );
+        {
+            let registry = plugins_a.registry.lock().await;
+            assert!(
+                !registry
+                    .slots
+                    .contains_key(&InstanceSlot::Extractor("dual-ext".to_owned()))
+            );
+            assert!(
+                !registry
+                    .slots
+                    .contains_key(&InstanceSlot::ContentTypeExtractor("dual-ext".to_owned()))
+            );
+        }
         let revoked_audits: Vec<_> = audit_a
             .export()
             .unwrap()
@@ -1370,7 +1418,14 @@ fn dual_type_extractor_isolates_html_and_content_type_instances_and_revokes_both
             .expect("content-type extractor starts first");
         assert!(ct_b.is_network_forbidden());
         assert!(plugins_b.is_using("dual-ext").await);
-        assert!(plugins_b.extractors.lock().await.get("dual-ext").is_none());
+        assert!(
+            !plugins_b
+                .registry
+                .lock()
+                .await
+                .slots
+                .contains_key(&InstanceSlot::Extractor("dual-ext".to_owned()))
+        );
         assert!(
             home.plugin_instances()
                 .join("dual-ct-first-dual-ext-ct")
@@ -1397,7 +1452,7 @@ fn dual_type_extractor_isolates_html_and_content_type_instances_and_revokes_both
                 .join("dual-ct-first-dual-ext")
                 .is_dir()
         );
-        assert_eq!(plugins_b.running.lock().await["dual-ext"].len(), 2);
+        assert_eq!(plugins_b.registry.lock().await.running["dual-ext"].len(), 2);
         owner_b.stop().await;
 
         // Case 3: HTML started under reduced confinement does not leak into
@@ -1440,12 +1495,905 @@ fn dual_type_extractor_isolates_html_and_content_type_instances_and_revokes_both
         );
         assert!(
             plugins_c
-                .content_type_extractors
+                .registry
                 .lock()
                 .await
-                .get("dual-ext")
+                .slots
+                .get(&InstanceSlot::ContentTypeExtractor("dual-ext".to_owned()))
                 .is_none_or(|cell| !cell.initialized())
         );
         owner_c.stop().await;
+    });
+}
+
+fn install_plugin_manifest(home: &Home, name: &str, digest: &str, manifest: &Value) {
+    let plugin_dir = home.plugins().join(name);
+    let bundle = plugin_dir.join("1.0.0");
+    std::fs::create_dir_all(&bundle).unwrap();
+    std::fs::write(bundle.join("goodfetch-plugin.json"), manifest.to_string()).unwrap();
+    std::fs::write(plugin_dir.join("1.0.0.digest"), digest).unwrap();
+}
+
+/// `RunPlugins::is_using` inspects every initialized slot kind uniformly,
+/// including Secret providers (matched by Plugin name rather than scheme) and
+/// external kinds (`other_kinds`), even when `running` has no entry masking
+/// the slot check.
+#[test]
+fn is_using_checks_initialized_secret_provider_by_plugin_name_and_other_kind_slots() {
+    use goodfetch_confinement::deny_list::Places;
+    use goodfetch_protocol::plugin::PluginKindName;
+
+    use crate::call_error::CallError;
+
+    let env = TestEnv::new();
+    let home = Home::new(env.home().to_path_buf());
+    install_plugin_manifest(
+        &home,
+        "kms-provider",
+        DIGEST,
+        &json!({
+            "manifest_version": "0.1",
+            "name": "kms-provider",
+            "version": "1.0.0",
+            "kinds": ["secret"],
+            "scheme": "acme-kms",
+            "protocol": { "min": "0.1", "max": "0.1" },
+            "entrypoint": "plugin",
+            "network_level": "none",
+        }),
+    );
+    let sink_kind = PluginKindName::from_static("sink");
+    install_plugin_manifest(
+        &home,
+        "custom-sink",
+        DIGEST,
+        &json!({
+            "manifest_version": "0.1",
+            "name": "custom-sink",
+            "version": "1.0.0",
+            "kinds": ["sink"],
+            "protocol": { "min": "0.1", "max": "0.1" },
+            "entrypoint": "plugin",
+            "network_level": "none",
+        }),
+    );
+
+    let policy = object(json!({
+        "plugins": {
+            "kms-provider": { "allow": true },
+            "custom-sink": { "allow": true },
+        }
+    }));
+    let resolved = resolve(
+        &Layers {
+            operator_policy: Policy {
+                settings: Values::read(SettingsLayer::OperatorPolicy, &policy, Product::Foxhound)
+                    .unwrap(),
+                ..Policy::default()
+            },
+            ..Layers::default()
+        },
+        Product::Foxhound,
+        Product::Foxhound,
+    )
+    .unwrap();
+    let places = Arc::new(Places {
+        home: env.folder().to_path_buf(),
+        goodfetch_home: home.root().to_path_buf(),
+        app_data: None,
+        local_app_data: None,
+    });
+    let probe = SandboxProbe::of(confining_host, BTreeMap::new());
+
+    goodfetch_test_support::runtime().block_on(async {
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let audit = Arc::new(AuditLog::of(&home, None, Arc::clone(&owner)));
+        let secrets = Secrets::new(
+            Carried {
+                environment: BTreeMap::new(),
+                keychain: Keychain::absent(),
+                home: home.clone(),
+                entropy: Entropy::seeded(env.seed()),
+            },
+            Arc::clone(&audit),
+            Arc::clone(&owner),
+            Clock::paused(env.start_time()),
+        )
+        .for_run_under(&resolved, Duration::from_secs(30), Redaction::On);
+        let plugins = RunPlugins::new(
+            &home,
+            Some(places),
+            Product::Foxhound,
+            RunId::parse("is-using-kinds").unwrap(),
+            (Arc::clone(&owner), Clock::paused(env.start_time())),
+        )
+        .with_sandbox_probe(probe.clone());
+
+        let provider = plugins
+            .secret_provider("acme-kms", Some(&resolved), &secrets, &probe)
+            .await
+            .expect("secret provider starts");
+        assert_eq!(provider.name(), "kms-provider");
+        let _ = plugins
+            .plugin_of_kind(
+                "custom-sink",
+                &sink_kind,
+                Some(&resolved),
+                &secrets,
+                &probe,
+                |name| {
+                    CallError::new(
+                        &goodfetch_protocol::plugin::extractor::EXTRACTOR_UNAVAILABLE,
+                        format!("unavailable: {name}"),
+                        &(),
+                    )
+                },
+            )
+            .await
+            .expect("external kind plugin starts");
+
+        assert!(plugins.is_using("kms-provider").await);
+        assert!(!plugins.is_using("acme-kms").await);
+        assert!(plugins.is_using("custom-sink").await);
+
+        // Clear `running` so `is_using` must observe the initialized slots
+        // directly rather than relying on `running` to mask missing kinds.
+        plugins.registry.lock().await.running.clear();
+
+        assert!(
+            plugins.is_using("kms-provider").await,
+            "is_using must observe initialized Secret provider slots by Plugin name"
+        );
+        assert!(
+            !plugins.is_using("acme-kms").await,
+            "is_using must match Secret providers by Plugin name, not scheme"
+        );
+        assert!(
+            plugins.is_using("custom-sink").await,
+            "is_using must observe initialized external-kind slots"
+        );
+
+        // An uninitialized slot left behind by a failed start must not report as in use.
+        assert!(
+            plugins
+                .extractor("missing-ext", Some(&resolved), &secrets, &probe)
+                .await
+                .is_err()
+        );
+        assert!(!plugins.is_using("missing-ext").await);
+
+        owner.stop().await;
+    });
+}
+
+/// A second visibly fake image index digest for unrevoked bystander Plugins.
+const OTHER_DIGEST: &str =
+    "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+
+#[derive(Clone, Copy, Debug)]
+enum SlotKindCase {
+    Extractor,
+    ContentTypeExtractor,
+    SecretProvider,
+    Hook,
+    NotificationChannel,
+    OtherKind,
+}
+
+impl SlotKindCase {
+    const fn plugin_name(self) -> &'static str {
+        match self {
+            Self::Extractor => "rev-extractor",
+            Self::ContentTypeExtractor => "rev-ct-extractor",
+            Self::SecretProvider => "rev-secret",
+            Self::Hook => "rev-hook",
+            Self::NotificationChannel => "rev-notify",
+            Self::OtherKind => "rev-sink",
+        }
+    }
+
+    fn manifest(self) -> Value {
+        let name = self.plugin_name();
+        match self {
+            Self::Extractor => json!({
+                "manifest_version": "0.1",
+                "name": name,
+                "version": "1.0.0",
+                "kinds": ["extract"],
+                "protocol": { "min": "0.1", "max": "0.1" },
+                "entrypoint": "plugin",
+                "network_level": "none",
+            }),
+            Self::ContentTypeExtractor => json!({
+                "manifest_version": "0.1",
+                "name": name,
+                "version": "1.0.0",
+                "kinds": ["extract"],
+                "content_types": ["application/x-custom"],
+                "protocol": { "min": "0.1", "max": "0.1" },
+                "entrypoint": "plugin",
+                "network_level": "none",
+            }),
+            Self::SecretProvider => json!({
+                "manifest_version": "0.1",
+                "name": name,
+                "version": "1.0.0",
+                "kinds": ["secret"],
+                "scheme": "acme-rev",
+                "protocol": { "min": "0.1", "max": "0.1" },
+                "entrypoint": "plugin",
+                "network_level": "none",
+            }),
+            Self::Hook => json!({
+                "manifest_version": "0.1",
+                "name": name,
+                "version": "1.0.0",
+                "kinds": ["hook"],
+                "hook_stages": ["page_ready"],
+                "protocol": { "min": "0.1", "max": "0.1" },
+                "entrypoint": "plugin",
+                "network_level": "none",
+            }),
+            Self::NotificationChannel => json!({
+                "manifest_version": "0.1",
+                "name": name,
+                "version": "1.0.0",
+                "kinds": ["notification"],
+                "protocol": { "min": "0.1", "max": "0.1" },
+                "entrypoint": "plugin",
+                "network_level": "none",
+            }),
+            Self::OtherKind => json!({
+                "manifest_version": "0.1",
+                "name": name,
+                "version": "1.0.0",
+                "kinds": ["sink"],
+                "protocol": { "min": "0.1", "max": "0.1" },
+                "entrypoint": "plugin",
+                "network_level": "none",
+            }),
+        }
+    }
+
+    fn slot_key(self) -> InstanceSlot {
+        let name = self.plugin_name().to_owned();
+        match self {
+            Self::Extractor => InstanceSlot::Extractor(name),
+            Self::ContentTypeExtractor => InstanceSlot::ContentTypeExtractor(name),
+            Self::SecretProvider => InstanceSlot::SecretProvider("acme-rev".to_owned()),
+            Self::Hook => InstanceSlot::Hook(name),
+            Self::NotificationChannel => InstanceSlot::NotificationChannel(name),
+            Self::OtherKind => InstanceSlot::OtherKind(
+                goodfetch_protocol::plugin::PluginKindName::from_static("sink"),
+                name,
+            ),
+        }
+    }
+
+    async fn start_via_public_api(
+        self,
+        plugins: &RunPlugins,
+        resolved: &crate::settings::Resolved,
+        secrets: &crate::secrets::RunSecrets,
+        probe: &SandboxProbe,
+    ) -> Result<(), String> {
+        use goodfetch_protocol::plugin::{HookStageName, PluginKindName};
+
+        use crate::call_error::CallError;
+
+        let name = self.plugin_name();
+        match self {
+            Self::Extractor => plugins
+                .extractor(name, Some(resolved), secrets, probe)
+                .await
+                .map(drop)
+                .map_err(|err| refusal(Err(err)).0.to_owned()),
+            Self::ContentTypeExtractor => {
+                let installed = plugins
+                    .resolve_content_type_extractor(
+                        "application/x-custom",
+                        Some(name),
+                        Some(resolved),
+                        false,
+                    )
+                    .await
+                    .map_err(|err| err.code().to_owned())?
+                    .ok_or_else(|| "missing_installed".to_owned())?;
+                plugins
+                    .process_extractor_for_content_type(
+                        installed,
+                        "application/x-custom",
+                        Some(resolved),
+                        secrets,
+                    )
+                    .await
+                    .map(drop)
+                    .map_err(|err| refusal(Err(err)).0.to_owned())
+            }
+            Self::SecretProvider => plugins
+                .secret_provider("acme-rev", Some(resolved), secrets, probe)
+                .await
+                .map(drop)
+                .map_err(|err| match err {
+                    SecretStartError::NoScheme(_) => "no_scheme".to_owned(),
+                    SecretStartError::SchemeConflict { .. } => "scheme_conflict".to_owned(),
+                    SecretStartError::Start(start_err) => refusal(Err(start_err)).0.to_owned(),
+                }),
+            Self::Hook => plugins
+                .hook(
+                    name,
+                    "on-ready",
+                    &HookStageName::PAGE_READY,
+                    Some(resolved),
+                    secrets,
+                    probe,
+                )
+                .await
+                .map(drop)
+                .map_err(|err| refusal(Err(err)).0.to_owned()),
+            Self::NotificationChannel => plugins
+                .notification_channel(name, "alerts", Some(resolved), secrets, probe)
+                .await
+                .map(drop)
+                .map_err(|err| refusal(Err(err)).0.to_owned()),
+            Self::OtherKind => {
+                let sink_kind = PluginKindName::from_static("sink");
+                plugins
+                    .plugin_of_kind(name, &sink_kind, Some(resolved), secrets, probe, |plugin| {
+                        CallError::new(
+                            &goodfetch_protocol::plugin::extractor::EXTRACTOR_UNAVAILABLE,
+                            format!("unavailable: {plugin}"),
+                            &(),
+                        )
+                    })
+                    .await
+                    .map(drop)
+                    .map_err(|err| refusal(Err(err)).0.to_owned())
+            }
+        }
+    }
+}
+
+fn write_revoking_index(
+    home: &Home,
+    revoked_digest: &str,
+    now: jiff::Timestamp,
+) -> goodfetch_protocol::plugin::index::PluginIndex {
+    use goodfetch_protocol::plugin::index::{PluginIndex, Revocation};
+
+    let (signer, trust) = crate::signed_set::SignedSetSigner::for_root(
+        "rev-test-key",
+        "https://token.actions.githubusercontent.com",
+        "https://github.com/goodfetch/goodfetch/.github/workflows/plugin-index-publish.yml@refs/heads/main",
+        [0x55; 32],
+    );
+    let expires_at = now
+        .checked_add(jiff::Span::new().hours(24))
+        .expect("invariant: valid test expiry");
+    let index = PluginIndex {
+        version: 2,
+        signed_at: now.to_string(),
+        expires_at: expires_at.to_string(),
+        plugins: Vec::new(),
+        revocations: vec![Revocation {
+            digest: Some(revoked_digest.to_owned()),
+            signer: None,
+            reason: "slot revocation test".to_owned(),
+            revoked_at: now.to_string(),
+        }],
+    };
+    let bundle = signer.sign(index).unwrap();
+    crate::plugin_index::PluginIndexStore::new(home.plugin_index())
+        .apply(bundle, &trust, now)
+        .unwrap()
+}
+
+/// `enforce_revocations` stops the revoked instance, evicts its slot from the
+/// unified registry across every Plugin kind so a subsequent call re-checks
+/// the index and fails with `plugin_revoked`, records `plugin_revoked` in the
+/// Audit log, and leaves unrelated running Plugins untouched.
+#[rstest]
+#[case::extractor(SlotKindCase::Extractor)]
+#[case::content_type_extractor(SlotKindCase::ContentTypeExtractor)]
+#[case::secret_provider(SlotKindCase::SecretProvider)]
+#[case::hook(SlotKindCase::Hook)]
+#[case::notification_channel(SlotKindCase::NotificationChannel)]
+#[case::other_kind(SlotKindCase::OtherKind)]
+fn enforce_revocations_evicts_every_slot_kind_and_preserves_unrevoked_plugins(
+    #[case] kind_case: SlotKindCase,
+) {
+    use goodfetch_confinement::deny_list::Places;
+    use goodfetch_protocol::plugin::index::PLUGIN_REVOKED;
+
+    let env = TestEnv::new();
+    let home = Home::new(env.home().to_path_buf());
+    let target = kind_case.plugin_name();
+    let bystander = "safe-bystander";
+
+    install_plugin_manifest(&home, target, DIGEST, &kind_case.manifest());
+    install_plugin_manifest(
+        &home,
+        bystander,
+        OTHER_DIGEST,
+        &json!({
+            "manifest_version": "0.1",
+            "name": bystander,
+            "version": "1.0.0",
+            "kinds": ["extract"],
+            "protocol": { "min": "0.1", "max": "0.1" },
+            "entrypoint": "plugin",
+            "network_level": "none",
+        }),
+    );
+
+    let policy = object(json!({
+        "plugins": {
+            target: { "allow": true },
+            bystander: { "allow": true },
+        }
+    }));
+    let resolved = resolve(
+        &Layers {
+            operator_policy: Policy {
+                settings: Values::read(SettingsLayer::OperatorPolicy, &policy, Product::Foxhound)
+                    .unwrap(),
+                ..Policy::default()
+            },
+            ..Layers::default()
+        },
+        Product::Foxhound,
+        Product::Foxhound,
+    )
+    .unwrap();
+    let places = Arc::new(Places {
+        home: env.folder().to_path_buf(),
+        goodfetch_home: home.root().to_path_buf(),
+        app_data: None,
+        local_app_data: None,
+    });
+    let probe = SandboxProbe::of(confining_host, BTreeMap::new());
+    let now = jiff::Timestamp::try_from(env.start_time()).unwrap();
+
+    goodfetch_test_support::runtime().block_on(async {
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let audit = Arc::new(AuditLog::of(&home, None, Arc::clone(&owner)));
+        let secrets = Secrets::new(
+            Carried {
+                environment: BTreeMap::new(),
+                keychain: Keychain::absent(),
+                home: home.clone(),
+                entropy: Entropy::seeded(env.seed()),
+            },
+            Arc::clone(&audit),
+            Arc::clone(&owner),
+            Clock::paused(env.start_time()),
+        )
+        .for_run_under(&resolved, Duration::from_secs(30), Redaction::On);
+        let plugins = RunPlugins::new(
+            &home,
+            Some(places),
+            Product::Foxhound,
+            RunId::parse("revoke-all-kinds").unwrap(),
+            (Arc::clone(&owner), Clock::paused(env.start_time())),
+        )
+        .with_audit((*audit).clone())
+        .with_sandbox_probe(probe.clone());
+
+        kind_case
+            .start_via_public_api(&plugins, &resolved, &secrets, &probe)
+            .await
+            .expect("target plugin starts");
+        // Calling a second time reuses the cached slot instead of starting a second instance.
+        kind_case
+            .start_via_public_api(&plugins, &resolved, &secrets, &probe)
+            .await
+            .expect("cached target plugin reuses slot");
+        plugins
+            .extractor(bystander, Some(&resolved), &secrets, &probe)
+            .await
+            .expect("bystander plugin starts");
+
+        assert!(plugins.is_using(target).await);
+        assert!(plugins.is_using(bystander).await);
+        let tracked = {
+            let registry = plugins.registry.lock().await;
+            let entries = registry.running.get(target).expect("target tracked");
+            assert_eq!(entries.len(), 1, "second call must reuse cached slot");
+            entries[0].instance.clone()
+        };
+
+        let revoking = write_revoking_index(&home, DIGEST, now);
+        let stopped = plugins.enforce_revocations(&revoking).await;
+        assert_eq!(stopped, vec![target.to_owned()]);
+        assert_eq!(
+            tracked.ended().expect("revoked instance must stop").code(),
+            "plugin_revoked"
+        );
+        assert!(!plugins.is_using(target).await);
+        assert!(plugins.is_using(bystander).await);
+        {
+            let registry = plugins.registry.lock().await;
+            assert!(
+                !registry.slots.contains_key(&kind_case.slot_key()),
+                "revoked slot must be evicted from unified registry"
+            );
+            assert!(
+                registry
+                    .slots
+                    .contains_key(&InstanceSlot::Extractor(bystander.to_owned())),
+                "unrevoked bystander slot must remain intact"
+            );
+        }
+
+        let revoked_audits: Vec<_> = audit
+            .export()
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.entry.kind == PLUGIN_REVOKED.name)
+            .collect();
+        assert_eq!(revoked_audits.len(), 1, "{revoked_audits:?}");
+        assert_eq!(revoked_audits[0].entry.details["plugin"], json!(target));
+        assert_eq!(revoked_audits[0].entry.details["digest"], json!(DIGEST));
+        assert_eq!(
+            revoked_audits[0].entry.details["stopped_running"],
+            json!(true)
+        );
+
+        // Because the slot was evicted, a subsequent call attempts a fresh
+        // start and is refused with `plugin_revoked` instead of returning the
+        // cached stopped handle.
+        let retry_code = kind_case
+            .start_via_public_api(&plugins, &resolved, &secrets, &probe)
+            .await
+            .expect_err("evicted revoked slot must re-check index and refuse");
+        assert_eq!(retry_code, "plugin_revoked");
+
+        owner.stop().await;
+    });
+}
+
+/// Revoking a Plugin also evicts its cached `plugin_lacks_target_connections`
+/// entry so subsequent lookups observe the updated index rather than a stale
+/// cached answer.
+#[test]
+fn enforce_revocations_evicts_lacks_target_connections_cache_alongside_slots() {
+    use goodfetch_confinement::deny_list::Places;
+    use goodfetch_protocol::plugin::PluginKindName;
+
+    use crate::call_error::CallError;
+
+    let env = TestEnv::new();
+    let home = Home::new(env.home().to_path_buf());
+    let fetch_kind = PluginKindName::from_static("fetch");
+    install_plugin_manifest(
+        &home,
+        "remote-fetch",
+        DIGEST,
+        &json!({
+            "manifest_version": "0.1",
+            "name": "remote-fetch",
+            "version": "1.0.0",
+            "kinds": ["fetch"],
+            "protocol": { "min": "0.1", "max": "0.1" },
+            "entrypoint": "plugin",
+            "network_level": "none",
+            "permissions": { "grants": ["target_connections"] },
+        }),
+    );
+
+    let policy = object(json!({
+        "plugins": {
+            "remote-fetch": { "allow": true }
+        }
+    }));
+    let resolved = resolve(
+        &Layers {
+            operator_policy: Policy {
+                settings: Values::read(SettingsLayer::OperatorPolicy, &policy, Product::Foxhound)
+                    .unwrap(),
+                ..Policy::default()
+            },
+            ..Layers::default()
+        },
+        Product::Foxhound,
+        Product::Foxhound,
+    )
+    .unwrap();
+    let places = Arc::new(Places {
+        home: env.folder().to_path_buf(),
+        goodfetch_home: home.root().to_path_buf(),
+        app_data: None,
+        local_app_data: None,
+    });
+    let probe = SandboxProbe::of(confining_host, BTreeMap::new());
+    let now = jiff::Timestamp::try_from(env.start_time()).unwrap();
+
+    goodfetch_test_support::runtime().block_on(async {
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let audit = Arc::new(AuditLog::of(&home, None, Arc::clone(&owner)));
+        let secrets = Secrets::new(
+            Carried {
+                environment: BTreeMap::new(),
+                keychain: Keychain::absent(),
+                home: home.clone(),
+                entropy: Entropy::seeded(env.seed()),
+            },
+            Arc::clone(&audit),
+            Arc::clone(&owner),
+            Clock::paused(env.start_time()),
+        )
+        .for_run_under(&resolved, Duration::from_secs(30), Redaction::On);
+        let plugins = RunPlugins::new(
+            &home,
+            Some(places),
+            Product::Foxhound,
+            RunId::parse("revoke-lacks-tc").unwrap(),
+            (Arc::clone(&owner), Clock::paused(env.start_time())),
+        )
+        .with_audit((*audit).clone())
+        .with_sandbox_probe(probe.clone());
+
+        assert!(
+            plugins
+                .plugin_lacks_target_connections("remote-fetch", &fetch_kind, Some(&resolved))
+                .await,
+            "unapproved target_connections grant should cache true"
+        );
+        let _ = plugins
+            .plugin_of_kind(
+                "remote-fetch",
+                &fetch_kind,
+                Some(&resolved),
+                &secrets,
+                &probe,
+                |name| {
+                    CallError::new(
+                        &goodfetch_protocol::plugin::extractor::EXTRACTOR_UNAVAILABLE,
+                        format!("unavailable: {name}"),
+                        &(),
+                    )
+                },
+            )
+            .await
+            .expect("fetch plugin starts");
+
+        let revoking = write_revoking_index(&home, DIGEST, now);
+        let stopped = plugins.enforce_revocations(&revoking).await;
+        assert_eq!(stopped, vec!["remote-fetch".to_owned()]);
+        assert!(
+            !plugins
+                .plugin_lacks_target_connections("remote-fetch", &fetch_kind, Some(&resolved))
+                .await,
+            "evicted lacks_target_connections cache must re-evaluate against revoked index and return false"
+        );
+
+        owner.stop().await;
+    });
+}
+
+/// A failed Plugin start leaves its `OnceCell` slot unset and `is_using`
+/// false so a subsequent call retries cleanly once the Plugin is allowed or
+/// installed.
+#[rstest]
+#[case::extractor(SlotKindCase::Extractor)]
+#[case::content_type_extractor(SlotKindCase::ContentTypeExtractor)]
+#[case::secret_provider(SlotKindCase::SecretProvider)]
+#[case::hook(SlotKindCase::Hook)]
+#[case::notification_channel(SlotKindCase::NotificationChannel)]
+#[case::other_kind(SlotKindCase::OtherKind)]
+fn failed_start_leaves_slot_unset_and_retries_cleanly(#[case] kind_case: SlotKindCase) {
+    use goodfetch_confinement::deny_list::Places;
+
+    let env = TestEnv::new();
+    let home = Home::new(env.home().to_path_buf());
+    let target = kind_case.plugin_name();
+    install_plugin_manifest(&home, target, DIGEST, &kind_case.manifest());
+
+    let denied_policy = object(json!({
+        "plugins": { target: { "allow": false } }
+    }));
+    let denied = resolve(
+        &Layers {
+            operator_policy: Policy {
+                settings: Values::read(
+                    SettingsLayer::OperatorPolicy,
+                    &denied_policy,
+                    Product::Foxhound,
+                )
+                .unwrap(),
+                ..Policy::default()
+            },
+            ..Layers::default()
+        },
+        Product::Foxhound,
+        Product::Foxhound,
+    )
+    .unwrap();
+    let allowed_policy = object(json!({
+        "plugins": { target: { "allow": true } }
+    }));
+    let allowed = resolve(
+        &Layers {
+            operator_policy: Policy {
+                settings: Values::read(
+                    SettingsLayer::OperatorPolicy,
+                    &allowed_policy,
+                    Product::Foxhound,
+                )
+                .unwrap(),
+                ..Policy::default()
+            },
+            ..Layers::default()
+        },
+        Product::Foxhound,
+        Product::Foxhound,
+    )
+    .unwrap();
+    let places = Arc::new(Places {
+        home: env.folder().to_path_buf(),
+        goodfetch_home: home.root().to_path_buf(),
+        app_data: None,
+        local_app_data: None,
+    });
+    let probe = SandboxProbe::of(confining_host, BTreeMap::new());
+
+    goodfetch_test_support::runtime().block_on(async {
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let audit = Arc::new(AuditLog::of(&home, None, Arc::clone(&owner)));
+        let secrets = Secrets::new(
+            Carried {
+                environment: BTreeMap::new(),
+                keychain: Keychain::absent(),
+                home: home.clone(),
+                entropy: Entropy::seeded(env.seed()),
+            },
+            Arc::clone(&audit),
+            Arc::clone(&owner),
+            Clock::paused(env.start_time()),
+        )
+        .for_run_under(&allowed, Duration::from_secs(30), Redaction::On);
+        let plugins = RunPlugins::new(
+            &home,
+            Some(places),
+            Product::Foxhound,
+            RunId::parse("retry-after-fail").unwrap(),
+            (Arc::clone(&owner), Clock::paused(env.start_time())),
+        )
+        .with_sandbox_probe(probe.clone());
+
+        let err_code = kind_case
+            .start_via_public_api(&plugins, &denied, &secrets, &probe)
+            .await
+            .expect_err("denied policy must fail first start");
+        assert_eq!(err_code, "plugin_not_allowed");
+        assert!(
+            !plugins.is_using(target).await,
+            "failed start must leave slot unset and is_using false"
+        );
+
+        kind_case
+            .start_via_public_api(&plugins, &allowed, &secrets, &probe)
+            .await
+            .expect("retry after failed start must succeed cleanly");
+        assert!(plugins.is_using(target).await);
+
+        owner.stop().await;
+    });
+}
+
+/// Concurrent starts across distinct Plugin kinds and `is_using` queries
+/// complete cleanly without holding the registry lock across startup I/O.
+#[test]
+fn concurrent_starts_and_install_after_missing_succeed_outside_registry_lock() {
+    use goodfetch_confinement::deny_list::Places;
+
+    let env = TestEnv::new();
+    let home = Home::new(env.home().to_path_buf());
+    let policy = object(json!({
+        "plugins": {
+            "late-ext": { "allow": true },
+            "concurrent-notify": { "allow": true },
+        }
+    }));
+    let resolved = resolve(
+        &Layers {
+            operator_policy: Policy {
+                settings: Values::read(SettingsLayer::OperatorPolicy, &policy, Product::Collie)
+                    .unwrap(),
+                ..Policy::default()
+            },
+            ..Layers::default()
+        },
+        Product::Collie,
+        Product::Collie,
+    )
+    .unwrap();
+    let places = Arc::new(Places {
+        home: env.folder().to_path_buf(),
+        goodfetch_home: home.root().to_path_buf(),
+        app_data: None,
+        local_app_data: None,
+    });
+    let probe = SandboxProbe::of(confining_host, BTreeMap::new());
+
+    goodfetch_test_support::runtime().block_on(async {
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let audit = Arc::new(AuditLog::of(&home, None, Arc::clone(&owner)));
+        let secrets = Secrets::new(
+            Carried {
+                environment: BTreeMap::new(),
+                keychain: Keychain::absent(),
+                home: home.clone(),
+                entropy: Entropy::seeded(env.seed()),
+            },
+            Arc::clone(&audit),
+            Arc::clone(&owner),
+            Clock::paused(env.start_time()),
+        )
+        .for_run_under(&resolved, Duration::from_secs(30), Redaction::On);
+        let plugins = RunPlugins::new(
+            &home,
+            Some(places),
+            Product::Collie,
+            RunId::parse("concurrent-start").unwrap(),
+            (Arc::clone(&owner), Clock::paused(env.start_time())),
+        )
+        .with_sandbox_probe(probe.clone());
+
+        // Missing Plugin fails first, leaving slot unset.
+        let missing = plugins
+            .extractor("late-ext", Some(&resolved), &secrets, &probe)
+            .await
+            .map(drop);
+        assert_eq!(refusal(missing).0, "extractor_unavailable");
+        assert!(!plugins.is_using("late-ext").await);
+
+        // Install both Plugins and start them concurrently alongside `is_using`.
+        install_plugin_manifest(
+            &home,
+            "late-ext",
+            DIGEST,
+            &json!({
+                "manifest_version": "0.1",
+                "name": "late-ext",
+                "version": "1.0.0",
+                "kinds": ["extract"],
+                "protocol": { "min": "0.1", "max": "0.1" },
+                "entrypoint": "plugin",
+                "network_level": "none",
+            }),
+        );
+        install_plugin_manifest(
+            &home,
+            "concurrent-notify",
+            OTHER_DIGEST,
+            &json!({
+                "manifest_version": "0.1",
+                "name": "concurrent-notify",
+                "version": "1.0.0",
+                "kinds": ["notification"],
+                "protocol": { "min": "0.1", "max": "0.1" },
+                "entrypoint": "plugin",
+                "network_level": "none",
+            }),
+        );
+
+        let (ext_res, notify_res, _) = tokio::join!(
+            plugins.extractor("late-ext", Some(&resolved), &secrets, &probe),
+            plugins.notification_channel(
+                "concurrent-notify",
+                "alerts",
+                Some(&resolved),
+                &secrets,
+                &probe
+            ),
+            plugins.is_using("late-ext"),
+        );
+        assert!(ext_res.is_ok(), "{ext_res:?}");
+        assert!(notify_res.is_ok(), "{notify_res:?}");
+        assert!(plugins.is_using("late-ext").await);
+        assert!(plugins.is_using("concurrent-notify").await);
+
+        owner.stop().await;
     });
 }

@@ -12,12 +12,11 @@ use goodfetch_protocol::connection::INTERNAL;
 use goodfetch_protocol::secret_reference::SecretReference;
 use goodfetch_protocol::usage::{PLUGIN_CALLS, PLUGIN_TIME};
 
-use super::plugin_spend::{limit_not_understood, limit_reached};
 use crate::call_error::CallError;
 use crate::ledger::{ChargeError, Refusal, RunCharging};
 use crate::plugin_kinds::run_plugins::{RunPlugins, SecretStartError, StartError};
 use crate::plugin_kinds::secret::{SecretProviderDriver, secret_deadline};
-use crate::plugin_kinds::{Accounts, PluginCall};
+use crate::plugin_kinds::{Accounts, PluginCall, limit_not_understood, limit_reached};
 use crate::run_identity::RunIdentity;
 use crate::run_trace::RunTrace;
 use crate::sandbox_probe::SandboxProbe;

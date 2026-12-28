@@ -42,7 +42,6 @@ pub mod policy;
 pub mod proxy;
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use bytes::Bytes;
 use goodfetch_protocol::egress::EgressRule;
@@ -171,7 +170,7 @@ pub struct PluginFetch {
     effects: Option<EffectsGate>,
     /// Optional stream accountant for `net.connect` and `proxy_tcp` streams
     /// (ADR 0033, issue 833).
-    streams: Option<Arc<dyn StreamAccountant>>,
+    streams: Option<StreamAccountant>,
 }
 
 impl PluginFetch {
@@ -276,7 +275,7 @@ impl PluginFetch {
     /// Attaches a [`StreamAccountant`] to record `net.connect` and `proxy_tcp`
     /// stream Usage and Run trace entries (ADR 0033, issue 833).
     #[must_use]
-    pub fn with_streams(self, streams: Arc<dyn StreamAccountant>) -> Self {
+    pub fn with_streams(self, streams: StreamAccountant) -> Self {
         Self {
             streams: Some(streams),
             ..self
@@ -285,7 +284,7 @@ impl PluginFetch {
 
     /// The attached [`StreamAccountant`], if any.
     #[must_use]
-    pub fn stream_accountant(&self) -> Option<Arc<dyn StreamAccountant>> {
+    pub fn stream_accountant(&self) -> Option<StreamAccountant> {
         self.streams.clone()
     }
 
@@ -619,7 +618,7 @@ impl PluginFetch {
         params: &NetFetchParams,
         class: EgressClass,
         url: Option<&Url>,
-    ) -> Result<Option<Box<dyn PluginEffectEntry>>, CallError> {
+    ) -> Result<Option<PluginEffectEntry>, CallError> {
         if class != EgressClass::PageReachable || !is_effect_request(method, params) {
             return Ok(None);
         }
@@ -755,7 +754,7 @@ const METHOD_OVERRIDES: [&str; 3] = [
 ];
 
 /// Marks an in-flight Plugin Effect uncertain after a send failure.
-async fn mark_uncertain(entry: Option<Box<dyn PluginEffectEntry>>) {
+async fn mark_uncertain(entry: Option<PluginEffectEntry>) {
     if let Some(entry) = entry {
         entry
             .uncertain(goodfetch_protocol::effect::UncertainReason::FailedAfterSend)

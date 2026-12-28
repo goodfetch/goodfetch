@@ -694,12 +694,16 @@ impl HandOver {
     }
 
     /// A copy of this hand-over bound to a per-navigation cancellation flag
-    /// (used by a tier race's browser branch so late document callbacks do not
-    /// charge bytes after the loser is cancelled).
+    /// and isolated per-navigation [`BrowserStop`] and [`BrowserChain`] cells
+    /// (used by a tier race's browser branch so late document or interception
+    /// callbacks from a cancelled loser neither charge bytes nor corrupt an
+    /// escalating attempt's stop reason or redirect chain).
     #[must_use]
     pub fn with_navigation_cancelled(&self) -> (Self, NavigationCancel) {
         let flag = Arc::new(crate::sync::AtomicBool::new(false));
         let hand_over = Self {
+            browser_stop: BrowserStop::default(),
+            browser_chain: BrowserChain::default(),
             navigation_cancelled: Some(Arc::clone(&flag)),
             ..self.clone()
         };

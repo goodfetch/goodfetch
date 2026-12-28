@@ -21,7 +21,9 @@ use goodfetch_engine::audit::Origin;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::events::ModelScopeHold;
 use goodfetch_engine::governor::PageHold;
+use goodfetch_engine::lease::PermitWait;
 use goodfetch_engine::needs_you::{Answering, Changes, NeedsYouSource, Primitives, SourceContext};
+use goodfetch_engine::runs::PauseHeld;
 use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
 use goodfetch_protocol::audit::{Actor, HUMAN_PAUSE_ENDED};
 use goodfetch_protocol::connection::{
@@ -874,6 +876,25 @@ impl Pages {
     }
 }
 
+/// Holds the page's lease wait and progress entry together for an active Human
+/// pause so `lease` always drops before `progress` (ADRs 0092 and 0102): on
+/// entry `lease` is acquired before `progress` is published, and on every exit
+/// path (Done, `HandBack`, Decline, Timeout, page/browser close, or `$/cancel`)
+/// `lease` clears `in_human_pause` and renews the lease before `progress`
+/// removes the pause and wakes `run.progress` readers.
+struct ActivePauseHold<P = PauseHeld> {
+    lease: Option<PermitWait>,
+    _progress: P,
+}
+
+impl<P> Drop for ActivePauseHold<P> {
+    fn drop(&mut self) {
+        // Explicit drop order: clear `in_human_pause` and end the lease hold
+        // before `self._progress` drops and wakes `run.progress` readers.
+        drop(self.lease.take());
+    }
+}
+
 /// Holds the page's browser, lease, and progress entry while waiting for
 /// `until`, a person's answer, or `deadline`.
 #[expect(
@@ -893,7 +914,7 @@ async fn wait_for_resolution(
     withheld: Arc<Mutex<u64>>,
 ) -> Result<PauseOutcome, CallError> {
     let _pool_hold = page.hold(PageHold::Held);
-    let _lease_hold = page.lease().map(|lease| lease.pause_wait());
+    let lease_hold = page.lease().map(|lease| lease.pause_wait());
     let _gap_hold = ReleaseGap {
         page_events: Some(page.owner.events().hold_for_human_pause()),
         stream: Some(
@@ -917,7 +938,7 @@ async fn wait_for_resolution(
         since,
         deadline: deadline_at,
     });
-    let _progress_held = page.run.progress.pause(HumanPause {
+    let progress_held = page.run.progress.pause(HumanPause {
         session: page.session.0.clone(),
         page: page_id.0.clone(),
         reason,
@@ -926,6 +947,10 @@ async fn wait_for_resolution(
         since,
         deadline: deadline_at,
     });
+    let _active_pause = ActivePauseHold {
+        lease: lease_hold,
+        _progress: progress_held,
+    };
     let (mut answers, _slot) = pauses.register(page_id.clone(), needs_you_item);
 
     let mut until_fut = std::pin::pin!(async {
@@ -1232,5 +1257,32 @@ mod tests {
             unwound.is_err(),
             "outer panic should unwind cleanly without aborting"
         );
+    }
+
+    #[test]
+    fn active_pause_hold_drops_lease_before_progress() {
+        struct RecordOnDrop {
+            label: &'static str,
+            order: Arc<Mutex<Vec<&'static str>>>,
+        }
+        impl Drop for RecordOnDrop {
+            fn drop(&mut self) {
+                self.order.lock().push(self.label);
+            }
+        }
+
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let hold = ActivePauseHold {
+            lease: Some(PermitWait::holding(RecordOnDrop {
+                label: "lease",
+                order: Arc::clone(&order),
+            })),
+            _progress: RecordOnDrop {
+                label: "progress",
+                order: Arc::clone(&order),
+            },
+        };
+        drop(hold);
+        assert_eq!(*order.lock(), vec!["lease", "progress"]);
     }
 }

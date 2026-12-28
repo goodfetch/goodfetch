@@ -1,9 +1,12 @@
 //! A locator action waits for the navigation of the page it starts
 //! (ADR 0085), until that navigation's document committed, as Playwright's
-//! actions do, against real Chrome for Testing and the Proving ground.
+//! actions do, and route handlers can run gestures while a waiting locator
+//! action yields its turn or a navigation waits on a route, against real
+//! Chrome for Testing and the Proving ground.
 
 use std::time::Duration;
 
+use data_encoding::BASE64;
 use goodfetch_recording_gate::RecordingGate;
 use goodfetch_test_support::path_of;
 use rstest::rstest;
@@ -449,5 +452,317 @@ fn gesture_navigation_timeout_reports_non_retryable_observed_and_same_doc_ends_c
             ),
             "unresolved gesture navigation timeout must be non-retryable with observed: {timed_out}"
         );
+    });
+}
+
+/// Settings with a 10 s action timeout: generous for real Chrome while still
+/// bounding a turn-yield deadlock well below the harness call deadline.
+fn route_turn_settings() -> Map<String, Value> {
+    let mut settings = Map::new();
+    settings.insert("timeout".to_owned(), json!({ "action": 10_000 }));
+    settings
+}
+
+/// While a waiting locator action (`locator.click` on a disabled target)
+/// yields its page Gesture turn because a request on the page is held by a
+/// route handler, gestures issued inside that route handler (`locator.click`
+/// and `locator.fill`) complete without deadlocking, and once `route.fulfill`
+/// unlocks the target the waiting locator action resumes and completes
+/// (#3284, ADR 0085).
+/// Covers: `story:5-8`, `operation:page.route`, `operation:route.fulfill`, `operation:locator.click`, `operation:locator.fill`, `operation:page.evaluate`
+#[test]
+fn route_handler_gestures_run_while_waiting_locator_action_yields_turn() {
+    let gate = RecordingGate::new();
+    with_handler_page(&gate, route_turn_settings(), async |program| {
+        program.goto(HISTORY, "/").await;
+        let page = program.page.clone();
+
+        let _route_sub = program
+            .request(
+                "page.route",
+                &json!({
+                    "page_id": page,
+                    "url": { "kind": "glob", "pattern": "**/api/unlock" },
+                }),
+            )
+            .await;
+
+        let prepared = program
+            .on_page(
+                "page.evaluate",
+                json!({
+                    "function": "() => {
+                        document.body.innerHTML =
+                            '<button id=\"target\" disabled style=\"width:120px;height:40px\">Target</button>'
+                            + '<button id=\"helper\" style=\"width:120px;height:40px\">Helper</button>'
+                            + '<input id=\"note\" type=\"text\">';
+                        window.__log = [];
+                        document.getElementById('helper').addEventListener('click', () => window.__log.push('helper'));
+                        document.getElementById('target').addEventListener('click', () => window.__log.push('target'));
+                        window.__startUnlock = () => {
+                            fetch('/api/unlock')
+                                .then(r => r.text())
+                                .then(t => {
+                                    if (t === 'unlocked') {
+                                        document.getElementById('target').disabled = false;
+                                    }
+                                });
+                        };
+                    }",
+                }),
+            )
+            .await;
+        assert!(prepared.get("result").is_some(), "{prepared}");
+
+        // Gesture 1 acquires the page turn and waits for `#target` to become enabled.
+        let click_target = program
+            .request(
+                "locator.click",
+                &json!({ "locator": { "page_id": page, "selector": "#target" } }),
+            )
+            .await;
+
+        // Trigger the routed fetch while Gesture 1 is waiting on `#target`.
+        let started = program
+            .on_page(
+                "page.evaluate",
+                json!({ "function": "() => { window.__startUnlock(); }" }),
+            )
+            .await;
+        assert!(started.get("result").is_some(), "{started}");
+
+        let route_req = program.until_request("route.handle").await;
+        assert!(
+            route_req["params"]["request"]["url"]
+                .as_str()
+                .is_some_and(|url| url.ends_with("/api/unlock")),
+            "expected route.handle for /api/unlock: {route_req}"
+        );
+
+        // Inside the route handler, gestures run because Gesture 1 yields its turn.
+        let clicked_helper = program
+            .call(
+                "locator.click",
+                &json!({ "locator": { "page_id": page, "selector": "#helper" } }),
+            )
+            .await;
+        assert!(
+            clicked_helper.get("result").is_some(),
+            "route handler locator.click #helper failed: {clicked_helper}"
+        );
+
+        let filled_note = program
+            .call(
+                "locator.fill",
+                &json!({
+                    "locator": { "page_id": page, "selector": "#note" },
+                    "value": "from-route",
+                }),
+            )
+            .await;
+        assert!(
+            filled_note.get("result").is_some(),
+            "route handler locator.fill #note failed: {filled_note}"
+        );
+
+        let before_fulfill = program
+            .on_page(
+                "page.evaluate",
+                json!({
+                    "function": "() => ({ note: document.getElementById('note').value, log: window.__log })",
+                }),
+            )
+            .await;
+        assert_eq!(
+            before_fulfill["result"]["value"],
+            json!({ "note": "from-route", "log": ["helper"] }),
+            "{before_fulfill}"
+        );
+
+        // Fulfill `/api/unlock` with Base64("unlocked") so `#target` becomes enabled.
+        let fulfilled = program
+            .call(
+                "route.fulfill",
+                &json!({
+                    "route_id": route_req["params"]["route_id"],
+                    "status": 200,
+                    "content_type": "text/plain",
+                    "body": BASE64.encode(b"unlocked"),
+                }),
+            )
+            .await;
+        assert!(
+            fulfilled.get("result").is_some(),
+            "route.fulfill failed: {fulfilled}"
+        );
+        program.reply(&route_req, json!({})).await;
+
+        let clicked_target = program.answer(click_target).await;
+        assert!(
+            clicked_target.get("result").is_some(),
+            "waiting locator.click #target did not resume after route.fulfill: {clicked_target}"
+        );
+
+        let final_log = program
+            .on_page("page.evaluate", json!({ "function": "() => window.__log" }))
+            .await;
+        assert_eq!(
+            final_log["result"]["value"],
+            json!(["helper", "target"]),
+            "{final_log}"
+        );
+    });
+}
+
+/// While a `page.goto` navigation waits in `Navigating` on intercepted routes
+/// (first the document request before commit, then a `load`-blocking
+/// subresource after commit), gestures issued inside the route handlers
+/// (`page.mouse.move` before commit; `locator.click` and `page.mouse.move`
+/// while `load` waits on the subresource) complete before `route.continue`
+/// lets the navigation finish (#3284, ADR 0085).
+/// Covers: `story:5-8`, `operation:page.route`, `operation:route.fulfill`, `operation:route.continue`, `operation:page.goto`, `operation:locator.click`, `operation:page.mouse.move`, `operation:page.evaluate`
+#[test]
+fn route_handler_gestures_run_while_navigation_waits_on_route() {
+    let gate = RecordingGate::new();
+    with_handler_page(&gate, route_turn_settings(), async |program| {
+        program.goto(HISTORY, "/").await;
+        let page = program.page.clone();
+
+        let _doc_route = program
+            .request(
+                "page.route",
+                &json!({
+                    "page_id": page,
+                    "url": { "kind": "glob", "pattern": "**/b" },
+                }),
+            )
+            .await;
+        let _asset_route = program
+            .request(
+                "page.route",
+                &json!({
+                    "page_id": page,
+                    "url": { "kind": "glob", "pattern": "**/b-asset" },
+                }),
+            )
+            .await;
+
+        let target_url = program.proving_ground.url(HISTORY, "/b");
+        let nav = program
+            .request("page.goto", &json!({ "page_id": page, "url": target_url }))
+            .await;
+
+        // 1. Before commit: document request is held by `route.handle`; raw
+        //    browser-process pointer input (`page.mouse.move`) completes
+        //    without waiting on `page.goto`.
+        let doc_req = program.until_request("route.handle").await;
+        assert!(
+            doc_req["params"]["request"]["url"]
+                .as_str()
+                .is_some_and(|url| url.ends_with("/b")),
+            "expected route.handle for /b: {doc_req}"
+        );
+
+        let moved_pre_commit = program
+            .on_page("page.mouse.move", json!({ "x": 16.0, "y": 16.0 }))
+            .await;
+        assert!(
+            moved_pre_commit.get("result").is_some(),
+            "route handler page.mouse.move before commit failed: {moved_pre_commit}"
+        );
+
+        let doc_html = concat!(
+            "<!doctype html>",
+            "<button id=\"helper\" style=\"width:120px;height:40px\">Helper</button>",
+            "<script>",
+            "window.__helperClicked = false;",
+            "document.getElementById('helper').addEventListener('click', () => { window.__helperClicked = true; });",
+            "</script>",
+            "<img src=\"/b-asset\">",
+        );
+        let fulfilled = program
+            .call(
+                "route.fulfill",
+                &json!({
+                    "route_id": doc_req["params"]["route_id"],
+                    "status": 200,
+                    "content_type": "text/html; charset=utf-8",
+                    "body": BASE64.encode(doc_html.as_bytes()),
+                }),
+            )
+            .await;
+        assert!(
+            fulfilled.get("result").is_some(),
+            "route.fulfill /b failed: {fulfilled}"
+        );
+        program.reply(&doc_req, json!({})).await;
+
+        // 2. After commit while `page.goto` still waits for `load` on `/b-asset`:
+        //    guarded `locator.click`, `page.mouse.move`, and `page.evaluate`
+        //    all complete inside the route handler without deadlocking `page.goto`.
+        let asset_req = program.until_request("route.handle").await;
+        assert!(
+            asset_req["params"]["request"]["url"]
+                .as_str()
+                .is_some_and(|url| url.ends_with("/b-asset")),
+            "expected route.handle for /b-asset: {asset_req}"
+        );
+
+        let clicked_helper = program
+            .call(
+                "locator.click",
+                &json!({ "locator": { "page_id": page, "selector": "#helper" } }),
+            )
+            .await;
+        assert!(
+            clicked_helper.get("result").is_some(),
+            "route handler locator.click #helper failed: {clicked_helper}"
+        );
+
+        let moved = program
+            .on_page("page.mouse.move", json!({ "x": 24.0, "y": 24.0 }))
+            .await;
+        assert!(
+            moved.get("result").is_some(),
+            "route handler page.mouse.move failed: {moved}"
+        );
+
+        let helper_clicked = program
+            .on_page(
+                "page.evaluate",
+                json!({ "function": "() => window.__helperClicked" }),
+            )
+            .await;
+        assert_eq!(
+            helper_clicked["result"]["value"],
+            json!(true),
+            "expected #helper click to run while navigation waits on route: {helper_clicked}"
+        );
+
+        let continued = program
+            .call(
+                "route.continue",
+                &json!({ "route_id": asset_req["params"]["route_id"] }),
+            )
+            .await;
+        assert!(
+            continued.get("result").is_some(),
+            "route.continue failed: {continued}"
+        );
+        program.reply(&asset_req, json!({})).await;
+
+        let navigated = program.answer(nav).await;
+        assert!(
+            navigated.get("result").is_some(),
+            "page.goto /b failed after route.continue: {navigated}"
+        );
+
+        let path = program
+            .on_page(
+                "page.evaluate",
+                json!({ "function": "() => location.pathname" }),
+            )
+            .await;
+        assert_eq!(path["result"]["value"], json!("/b"), "{path}");
     });
 }

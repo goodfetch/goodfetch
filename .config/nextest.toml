@@ -99,6 +99,7 @@ and not (
   | (binary_id(goodfetch-fetch-tier::it) & test(/^fingerprint::/))
   | (binary_id(goodfetch-foxhound::it) & (
     test(=label_pools::borrowed_browser_session_is_never_rotated_and_raises_human_pause_while_other_label_rotates)
+    | test(=label_pools::borrowed_browser_human_pause_updates_progress_and_outlasts_short_handler_timeout)
     | test(/^sdk::crawl_context::(returning_a_borrowed_browser_closes_only_the_loan_tabs|loan_popup_chains_are_visible_gated_and_closed_on_normal_and_error_teardown|loan_target_blank_and_noopener_popups_complete_d3_adoption_and_close_on_teardown|direct_create_target_url_enforces_d3_for_off_scope_and_loads_in_scope|early_closed_loan_tabs_produce_no_spurious_cleanup_failure|running_browser_sequential_and_concurrent_sessions_route_loan_tabs_to_owning_session|about_blank_create_target_enforces_egress_before_returning_to_borrower|closed_loan_launcher_still_closes_orphan_popup_on_teardown)$/)
   ))
   | (binary_id(goodfetch-page::it) & (test(=installed_browser::chrome_for_testing_read_as_an_installed_browser_presents_its_pinned_request) | test(=page_reuse::real_chromium_runtime_disable_at_release_reads_like_never_enabled) | test(/^(borrow|cdp_session|code_sources|gesture_input|guard_isolation|human_pause|input_no_target|listener_arming|profile_directory|proxy_challenge|recovery_consent|run_only_imports|saved_identities|secrets_and_auth|turns|wall_allowance)::/)))
@@ -318,7 +319,7 @@ filter = """
 | (binary_id(goodfetch-conformance::it) & test(/^protocol::/))
 | (binary_id(goodfetch-engine) & test(/^(engine::tests::(events|governor|settings_edits|usage)|politeness::tests)::/))
 | (binary_id(goodfetch-engine::it) & test(/^(downloads|endpoint_timing)::/))
-| (binary_id(goodfetch-foxhound::it) & (test(/^(fetch_tiers|governor|journeys::j005|limits|navigation_gate|pacing|pacing_browser|partition_handoff|pool_proxies|robots_txt|sdk::politeness|sdk::progress|sitemap|staging|tier_race)::/) | test(/^foxhound_heavy::(two_crawls_take_the_governors_http_admissions_in_turn|the_adaptive_delay_lengthens_as_the_host_slows_within_the_delay_and_the_backoff_max|membership_changes_hand_off_domains_fenced_with_no_concurrent_fetches)($|::)/)))
+| (binary_id(goodfetch-foxhound::it) & (test(/^(fetch_tiers|governor|journeys::j005|label_pools|limits|navigation_gate|pacing|pacing_browser|partition_handoff|pool_proxies|robots_txt|sdk::politeness|sdk::progress|sitemap|staging|tier_race)::/) | test(/^foxhound_heavy::(two_crawls_take_the_governors_http_admissions_in_turn|the_adaptive_delay_lengthens_as_the_host_slows_within_the_delay_and_the_backoff_max|membership_changes_hand_off_domains_fenced_with_no_concurrent_fetches)($|::)/)))
 | (binary_id(goodfetch-page::it) & test(/^(code_sources|gesture_input|hop_page_reuse|human_pause|listener_arming|navigation_gate|page_close|page_reuse|root_events_lost|turns)::/))
 | (binary_id(goodfetch-test-client) & test(/^attached::tests::/))
 | (binary_id(goodfetch-test-support::it) & test(/^seeded_kill::/))

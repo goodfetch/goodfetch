@@ -49,7 +49,7 @@ use crate::hooks::Hooks;
 use crate::labels;
 use crate::lease::WorkItemLease;
 use crate::policy::CrawlPolicy;
-use crate::progress::SharedInFlight;
+use crate::progress::{PausedRequests, SharedInFlight};
 use crate::run_state::{Asking, Chosen, DrawnSession, Local, RunState};
 use crate::tier_choice::{AttemptPlan, ForcedWallTest};
 use crate::tier_race::Raced;
@@ -336,6 +336,9 @@ pub(super) struct Fetching<'a> {
     pub(super) hooks: std::sync::Arc<Hooks>,
     /// The requests in flight, as the Run's progress shows them.
     pub(super) in_flight: SharedInFlight,
+    /// Active Human pauses per request ID, shared with [`Self::in_flight`] and
+    /// handler leases.
+    pub(super) paused: PausedRequests,
     /// The readers of the untouched page of each Label, built once.
     pub(super) untouched: Untouched,
     /// What an attempt that escalates from a Session's own transport asks
@@ -515,7 +518,7 @@ impl Fetching<'_> {
             lease_epoch: leased.lease_epoch,
             domain_key: leased.waiting.key.clone(),
             second_copies,
-            lease: handler_lease(run, leased, lease, watch, &self.in_flight),
+            lease: handler_lease(run, leased, lease, watch, &self.in_flight, &self.paused),
             fetch_admission,
             reserved_send,
             page_check: label_overrides.page_check,

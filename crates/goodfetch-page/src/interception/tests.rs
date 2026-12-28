@@ -91,6 +91,7 @@ pub(crate) fn state_of(session: &SessionInterception, failure: Option<LeftFailur
         }),
         suppress_favicon: false,
         closed: tokio_util::sync::CancellationToken::new(),
+        routed: Arc::new(watch::Sender::new(0)),
     }
 }
 

@@ -33,7 +33,7 @@ use crate::cdp::driver::replay;
 use crate::dialogs::Dialogs;
 use crate::gesture_order::GestureOrder;
 use crate::human_input::{InputStyle, PageHumanInput, Point, ScrollStyle, Shapes, Viewport};
-use crate::interception::tests::{hold_serving, session_side};
+use crate::interception::tests::{hold_serving, hold_serving_with_state, session_side};
 use crate::live_run::{LiveRun, Served, played_page};
 use crate::page_events::tests::started;
 use crate::page_owner::{PageOwner, tests as page_owner_tests};
@@ -2793,29 +2793,8 @@ fn start_guard_owner(
     driver: &crate::cdp::driver::PageDriver,
     live: &LiveRun,
 ) -> (TaskOwner, PageOwner, PageId, SessionId) {
-    let page_id = PageId("page-1".to_owned());
-    let session_id = SessionId("s-1".to_owned());
-    let cell = Arc::new(watch::Sender::new(page_id.clone()));
-    let parts = page_owner_tests::parts(
-        (&cell, driver, live),
-        &Dialogs::default(),
-        (
-            started(cell.subscribe(), driver, live),
-            hold_serving(&cell.subscribe(), &session_side()),
-        ),
-    );
-    let session_tasks = TaskOwner::root(BlockingPolicy::Inline);
-    let owner = PageOwner::start(
-        (&session_tasks, session_tasks.child()),
-        &tracing::Span::none(),
-        (parts, GestureOrder::new().0),
-        CallError::new(
-            &CLOSED,
-            "the page is closed",
-            &json!({ "page_id": page_id }),
-        ),
-        &Metrics::default(),
-    );
+    let (session_tasks, owner, _page_state, page_id, session_id) =
+        start_guard_owner_with_state(driver, live, &Metrics::default());
     (session_tasks, owner, page_id, session_id)
 }
 
@@ -3490,5 +3469,1020 @@ fn forced_mutates_in_check_waiting_attached_timeout_stays_retryable_without_spur
         session_tasks.stop().await;
         drop((owner, live, driver, played));
         tokio::join!(engine, connection);
+    });
+}
+
+/// Starts a [`PageOwner`] backed by `driver`, `live`, and `metrics`, returning
+/// its interception [`PageState`] so tests can drive `state.routed` directly.
+fn start_guard_owner_with_state(
+    driver: &crate::cdp::driver::PageDriver,
+    live: &LiveRun,
+    metrics: &Metrics,
+) -> (
+    TaskOwner,
+    PageOwner,
+    Arc<crate::interception::PageState>,
+    PageId,
+    SessionId,
+) {
+    let page_id = PageId("page-1".to_owned());
+    let session_id = SessionId("s-1".to_owned());
+    let cell = Arc::new(watch::Sender::new(page_id.clone()));
+    let (interception, page_state) = hold_serving_with_state(&cell.subscribe(), &session_side());
+    let parts = page_owner_tests::parts(
+        (&cell, driver, live),
+        &Dialogs::default(),
+        (started(cell.subscribe(), driver, live), interception),
+    );
+    let session_tasks = TaskOwner::root(BlockingPolicy::Inline);
+    let owner = PageOwner::start(
+        (&session_tasks, session_tasks.child()),
+        &tracing::Span::none(),
+        (parts, GestureOrder::new().0),
+        CallError::new(
+            &CLOSED,
+            "the page is closed",
+            &json!({ "page_id": page_id }),
+        ),
+        metrics,
+    );
+    (session_tasks, owner, page_state, page_id, session_id)
+}
+
+/// While a route handler holds a request on the page (`state.routed > 0`), a
+/// waiting gesture caps its check slice to `ROUTED_SLICE` (300 ms) and yields
+/// `GestureTurn` between checks so a handler-sent gesture acquires the turn and
+/// finishes; once `state.routed` returns to 0, the original gesture reacquires
+/// its turn, restores the full `SLICE`, and lands (ADR 0085, `story:5-8`).
+#[test]
+fn guard_yields_turn_while_route_holds_request_so_handler_gesture_completes_and_resumes() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let env = TestEnv::new();
+        let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let metrics = Metrics::default();
+        let (session_tasks, owner, page_state, page_id, session_id) =
+            start_guard_owner_with_state(&driver, &live, &metrics);
+        page_state.routed.send_replace(1);
+
+        let mut g1_done: Option<Result<Acted, CallError>> = None;
+        let mut g2_done: Option<Result<Acted, CallError>> = None;
+        let mut check_log: Vec<(String, u64)> = Vec::new();
+        let mut finish_order: Vec<&'static str> = Vec::new();
+        {
+            let g1_req =
+                click_request(Duration::from_secs(5), &live, &owner, &page_id, &session_id);
+            let mut g2_req =
+                click_request(Duration::from_secs(5), &live, &owner, &page_id, &session_id);
+            g2_req.locator = crate::locator::LocatorRef::plain("#helper");
+
+            let mut g1 = Some(Box::pin(act(&driver, g1_req, &clock)));
+            let mut g2 = Some(Box::pin(act(&driver, g2_req, &clock)));
+            let mut g2_started = false;
+            let mut target_checks = 0usize;
+
+            while g1_done.is_none() || g2_done.is_none() {
+                tokio::select! {
+                    biased;
+                    res = async {
+                        match g1.as_mut() {
+                            Some(fut) => fut.await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        g1 = None;
+                        g1_done = Some(res);
+                        finish_order.push("#target");
+                    }
+                    res = async {
+                        if g2_started {
+                            match g2.as_mut() {
+                                Some(fut) => fut.await,
+                                None => std::future::pending().await,
+                            }
+                        } else {
+                            std::future::pending().await
+                        }
+                    } => {
+                        g2 = None;
+                        g2_done = Some(res);
+                        finish_order.push("#helper");
+                        // Simulate route handler fulfilling once its gesture completed.
+                        page_state.routed.send_replace(0);
+                    }
+                    () = &mut engine => panic!("engine ended early"),
+                    () = &mut connection => panic!("connection ended early"),
+                    command = played.command() => {
+                        let method = command["method"].as_str().unwrap_or_default();
+                        match method {
+                            "Page.createIsolatedWorld" => {
+                                played
+                                    .send(&[replay::answer(&command, json!({ "executionContextId": 1 }))])
+                                    .await;
+                            }
+                            "Runtime.evaluate" => {
+                                played
+                                    .send(&[replay::answer(
+                                        &command,
+                                        json!({ "result": { "type": "object", "objectId": "guard-1" } }),
+                                    )])
+                                    .await;
+                            }
+                            "Runtime.callFunctionOn" => {
+                                let func = command["params"]["functionDeclaration"]
+                                    .as_str()
+                                    .unwrap_or_default();
+                                if func.contains("this.check(") {
+                                    let arg = &command["params"]["arguments"][0]["value"];
+                                    let selector = arg["selector"].as_str().unwrap_or_default().to_owned();
+                                    let slice = arg["slice"].as_u64().expect("check carries slice");
+                                    check_log.push((selector.clone(), slice));
+                                    let value = if selector == "#target" {
+                                        target_checks += 1;
+                                        if target_checks == 1 {
+                                            // Start Gesture 2 while Gesture 1 holds the turn.
+                                            g2_started = true;
+                                        }
+                                        if *page_state.routed.borrow() > 0 {
+                                            clock.sleep(Duration::from_millis(slice)).await;
+                                            json!({
+                                                "state": "waiting",
+                                                "step": "enabled",
+                                                "observed": "<button id=\"target\" disabled> is disabled",
+                                            })
+                                        } else {
+                                            json!({
+                                                "state": "armed",
+                                                "x": 100.0,
+                                                "y": 100.0,
+                                                "width": 1280.0,
+                                                "height": 720.0,
+                                                "forced": false,
+                                            })
+                                        }
+                                    } else {
+                                        json!({
+                                            "state": "armed",
+                                            "x": 200.0,
+                                            "y": 100.0,
+                                            "width": 1280.0,
+                                            "height": 720.0,
+                                            "forced": false,
+                                        })
+                                    };
+                                    played
+                                        .send(&[replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "object", "value": value } }),
+                                        )])
+                                        .await;
+                                } else if func.contains("this.disarm()") {
+                                    played
+                                        .send(&[replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "object", "value": { "state": "landed" } } }),
+                                        )])
+                                        .await;
+                                } else {
+                                    played
+                                        .send(&[replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "undefined" } }),
+                                        )])
+                                        .await;
+                                }
+                            }
+                            _ => {
+                                played.send(&[replay::answer(&command, json!({}))]).await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        assert!(
+            g1_done.as_ref().is_some_and(Result::is_ok),
+            "Gesture 1 must resume and succeed: {g1_done:?}"
+        );
+        assert!(
+            g2_done.as_ref().is_some_and(Result::is_ok),
+            "Gesture 2 must acquire yielded turn and succeed: {g2_done:?}"
+        );
+        assert_eq!(finish_order, vec!["#helper", "#target"]);
+        assert_eq!(
+            check_log,
+            vec![
+                ("#target".to_owned(), 300),
+                ("#helper".to_owned(), 300),
+                ("#target".to_owned(), 1_000),
+            ],
+            "expected routed slice cap on initial checks and full SLICE once routed==0"
+        );
+        let work = driver.work().clone();
+        session_tasks.cancel();
+        session_tasks.stop().await;
+        drop((owner, live, driver, played));
+        tokio::join!(engine, connection);
+        assert_eq!(work.read(Row::CdpPendingOrphans), 0);
+    });
+}
+
+/// When no route holds a request (`state.routed == 0`), a waiting gesture keeps
+/// its single `PageOwner::turn` acquisition across multiple `Waiting` retries
+/// (`ActionOwnerRoundTrips == 1` per gesture, zero C3 regression) and preserves
+/// strict FIFO arrival order against a concurrent second gesture (`story:5-7`).
+#[test]
+fn guard_keeps_single_owner_round_trip_and_fifo_order_when_no_route_holds_request() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let env = TestEnv::new();
+        let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let metrics = Metrics::default();
+        let (session_tasks, owner, _page_state, page_id, session_id) =
+            start_guard_owner_with_state(&driver, &live, &metrics);
+
+        let mut g1_done: Option<Result<Acted, CallError>> = None;
+        let mut g2_done: Option<Result<Acted, CallError>> = None;
+        let mut check_log: Vec<(String, u64)> = Vec::new();
+        let mut finish_order: Vec<&'static str> = Vec::new();
+        {
+            let g1_req =
+                click_request(Duration::from_secs(5), &live, &owner, &page_id, &session_id);
+            let mut g2_req =
+                click_request(Duration::from_secs(5), &live, &owner, &page_id, &session_id);
+            g2_req.locator = crate::locator::LocatorRef::plain("#second");
+
+            let mut g1 = Some(Box::pin(act(&driver, g1_req, &clock)));
+            let mut g2 = Some(Box::pin(act(&driver, g2_req, &clock)));
+            let mut g2_started = false;
+            let mut target_checks = 0usize;
+
+            while g1_done.is_none() || g2_done.is_none() {
+                tokio::select! {
+                    biased;
+                    res = async {
+                        match g1.as_mut() {
+                            Some(fut) => fut.await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        g1 = None;
+                        g1_done = Some(res);
+                        finish_order.push("#target");
+                    }
+                    res = async {
+                        if g2_started {
+                            match g2.as_mut() {
+                                Some(fut) => fut.await,
+                                None => std::future::pending().await,
+                            }
+                        } else {
+                            std::future::pending().await
+                        }
+                    } => {
+                        g2 = None;
+                        g2_done = Some(res);
+                        finish_order.push("#second");
+                    }
+                    () = &mut engine => panic!("engine ended early"),
+                    () = &mut connection => panic!("connection ended early"),
+                    command = played.command() => {
+                        let method = command["method"].as_str().unwrap_or_default();
+                        match method {
+                            "Page.createIsolatedWorld" => {
+                                played
+                                    .send(&[replay::answer(&command, json!({ "executionContextId": 1 }))])
+                                    .await;
+                            }
+                            "Runtime.evaluate" => {
+                                played
+                                    .send(&[replay::answer(
+                                        &command,
+                                        json!({ "result": { "type": "object", "objectId": "guard-1" } }),
+                                    )])
+                                    .await;
+                            }
+                            "Runtime.callFunctionOn" => {
+                                let func = command["params"]["functionDeclaration"]
+                                    .as_str()
+                                    .unwrap_or_default();
+                                if func.contains("this.check(") {
+                                    let arg = &command["params"]["arguments"][0]["value"];
+                                    let selector = arg["selector"].as_str().unwrap_or_default().to_owned();
+                                    let slice = arg["slice"].as_u64().expect("check carries slice");
+                                    check_log.push((selector.clone(), slice));
+                                    let value = if selector == "#target" {
+                                        target_checks += 1;
+                                        if target_checks == 1 {
+                                            g2_started = true;
+                                        }
+                                        if target_checks < 3 {
+                                            json!({
+                                                "state": "waiting",
+                                                "step": "enabled",
+                                                "observed": "<button id=\"target\" disabled> is disabled",
+                                            })
+                                        } else {
+                                            json!({
+                                                "state": "armed",
+                                                "x": 100.0,
+                                                "y": 100.0,
+                                                "width": 1280.0,
+                                                "height": 720.0,
+                                                "forced": false,
+                                            })
+                                        }
+                                    } else {
+                                        json!({
+                                            "state": "armed",
+                                            "x": 200.0,
+                                            "y": 100.0,
+                                            "width": 1280.0,
+                                            "height": 720.0,
+                                            "forced": false,
+                                        })
+                                    };
+                                    played
+                                        .send(&[replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "object", "value": value } }),
+                                        )])
+                                        .await;
+                                } else if func.contains("this.disarm()") {
+                                    played
+                                        .send(&[replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "object", "value": { "state": "landed" } } }),
+                                        )])
+                                        .await;
+                                } else {
+                                    played
+                                        .send(&[replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "undefined" } }),
+                                        )])
+                                        .await;
+                                }
+                            }
+                            _ => {
+                                played.send(&[replay::answer(&command, json!({}))]).await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        assert!(g1_done.as_ref().is_some_and(Result::is_ok), "{g1_done:?}");
+        assert!(g2_done.as_ref().is_some_and(Result::is_ok), "{g2_done:?}");
+        assert_eq!(finish_order, vec!["#target", "#second"]);
+        assert_eq!(
+            check_log,
+            vec![
+                ("#target".to_owned(), 1_000),
+                ("#target".to_owned(), 1_000),
+                ("#target".to_owned(), 1_000),
+                ("#second".to_owned(), 1_000),
+            ],
+            "routed==0 must never yield between retries or shrink SLICE"
+        );
+        assert_eq!(
+            metrics.counted_work().read(Row::ActionOwnerRoundTrips),
+            2,
+            "expected exactly 1 PageOwner::turn round trip per gesture when routed==0"
+        );
+        session_tasks.cancel();
+        session_tasks.stop().await;
+        drop((owner, live, driver, played));
+        tokio::join!(engine, connection);
+    });
+}
+
+/// `locator.drag_to` yields `GestureTurn` between Phase 1 source checks while
+/// `state.routed > 0`, and NEVER yields during Phase 2 while the primary mouse
+/// button is held down (ADR 0085).
+#[test]
+fn drag_to_yields_in_phase_1_when_routed_but_never_in_phase_2() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let env = TestEnv::new();
+        let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let metrics = Metrics::default();
+        let (session_tasks, owner, page_state, page_id, session_id) =
+            start_guard_owner_with_state(&driver, &live, &metrics);
+        page_state.routed.send_replace(1);
+
+        let mut drag_done: Option<Result<Acted, CallError>> = None;
+        let mut helper_done: Option<Result<Acted, CallError>> = None;
+        let mut interloper_done: Option<Result<Acted, CallError>> = None;
+        let mut check_log: Vec<(String, String, u64)> = Vec::new();
+        {
+            let mut drag_req =
+                click_request(Duration::from_secs(5), &live, &owner, &page_id, &session_id);
+            drag_req.operation = "locator.drag_to";
+            drag_req.locator = crate::locator::LocatorRef::plain("#source");
+            drag_req.action = Action::DragTo(goodfetch_protocol::page::Locator {
+                page_id: page_id.clone(),
+                selector: "#drop-zone".to_owned(),
+                by: None,
+                steps: Vec::new(),
+            });
+
+            let mut helper_req =
+                click_request(Duration::from_secs(5), &live, &owner, &page_id, &session_id);
+            helper_req.locator = crate::locator::LocatorRef::plain("#helper");
+
+            let mut interloper_req =
+                click_request(Duration::from_secs(5), &live, &owner, &page_id, &session_id);
+            interloper_req.locator = crate::locator::LocatorRef::plain("#interloper");
+
+            let mut drag = Some(Box::pin(act(&driver, drag_req, &clock)));
+            let mut helper = Some(Box::pin(act(&driver, helper_req, &clock)));
+            let mut interloper = Some(Box::pin(act(&driver, interloper_req, &clock)));
+            let mut helper_started = false;
+            let mut interloper_started = false;
+            let mut source_checks = 0usize;
+            let mut target_checks = 0usize;
+
+            while drag_done.is_none() || helper_done.is_none() || interloper_done.is_none() {
+                tokio::select! {
+                    biased;
+                    res = async {
+                        match drag.as_mut() {
+                            Some(fut) => fut.await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        drag = None;
+                        drag_done = Some(res);
+                    }
+                    res = async {
+                        if helper_started {
+                            match helper.as_mut() {
+                                Some(fut) => fut.await,
+                                None => std::future::pending().await,
+                            }
+                        } else {
+                            std::future::pending().await
+                        }
+                    } => {
+                        helper = None;
+                        helper_done = Some(res);
+                        page_state.routed.send_replace(0);
+                    }
+                    res = async {
+                        if interloper_started {
+                            match interloper.as_mut() {
+                                Some(fut) => fut.await,
+                                None => std::future::pending().await,
+                            }
+                        } else {
+                            std::future::pending().await
+                        }
+                    } => {
+                        interloper = None;
+                        interloper_done = Some(res);
+                    }
+                    () = &mut engine => panic!("engine ended early"),
+                    () = &mut connection => panic!("connection ended early"),
+                    command = played.command() => {
+                        let method = command["method"].as_str().unwrap_or_default();
+                        match method {
+                            "Page.createIsolatedWorld" => {
+                                played
+                                    .send(&[replay::answer(&command, json!({ "executionContextId": 1 }))])
+                                    .await;
+                            }
+                            "Runtime.evaluate" => {
+                                played
+                                    .send(&[replay::answer(
+                                        &command,
+                                        json!({ "result": { "type": "object", "objectId": "guard-1" } }),
+                                    )])
+                                    .await;
+                            }
+                            "Runtime.callFunctionOn" => {
+                                let func = command["params"]["functionDeclaration"]
+                                    .as_str()
+                                    .unwrap_or_default();
+                                if func.contains("this.check(") {
+                                    let arg = &command["params"]["arguments"][0]["value"];
+                                    let action = arg["action"].as_str().unwrap_or_default().to_owned();
+                                    let selector = arg["selector"].as_str().unwrap_or_default().to_owned();
+                                    let slice = arg["slice"].as_u64().expect("check carries slice");
+                                    check_log.push((action.clone(), selector.clone(), slice));
+                                    let value = match action.as_str() {
+                                        "drag_source" => {
+                                            source_checks += 1;
+                                            if source_checks == 1 {
+                                                helper_started = true;
+                                            }
+                                            if *page_state.routed.borrow() > 0 {
+                                                clock.sleep(Duration::from_millis(slice)).await;
+                                                json!({
+                                                    "state": "waiting",
+                                                    "step": "visible",
+                                                    "observed": "hidden",
+                                                })
+                                            } else {
+                                                json!({
+                                                    "state": "armed",
+                                                    "x": 50.0,
+                                                    "y": 50.0,
+                                                    "width": 1280.0,
+                                                    "height": 720.0,
+                                                    "forced": false,
+                                                })
+                                            }
+                                        }
+                                        "drag_target" => {
+                                            target_checks += 1;
+                                            if target_checks == 1 {
+                                                json!({
+                                                    "state": "waiting",
+                                                    "step": "visible",
+                                                    "observed": "drop zone hidden",
+                                                })
+                                            } else {
+                                                json!({
+                                                    "state": "armed",
+                                                    "x": 250.0,
+                                                    "y": 150.0,
+                                                    "width": 1280.0,
+                                                    "height": 720.0,
+                                                    "forced": false,
+                                                })
+                                            }
+                                        }
+                                        _ => json!({
+                                            "state": "armed",
+                                            "x": 300.0,
+                                            "y": 100.0,
+                                            "width": 1280.0,
+                                            "height": 720.0,
+                                            "forced": false,
+                                        }),
+                                    };
+                                    played
+                                        .send(&[replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "object", "value": value } }),
+                                        )])
+                                        .await;
+                                } else if func.contains("this.disarm()") {
+                                    played
+                                        .send(&[replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "object", "value": { "state": "landed" } } }),
+                                        )])
+                                        .await;
+                                } else {
+                                    played
+                                        .send(&[replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "undefined" } }),
+                                        )])
+                                        .await;
+                                }
+                            }
+                            "Input.dispatchMouseEvent" => {
+                                if command["params"]["type"] == "mousePressed"
+                                    && helper_done.is_some()
+                                    && !interloper_started
+                                {
+                                    // Entering Phase 2 with mouse held down: arm routed=1 and start a
+                                    // competing gesture; Phase 2 must NOT yield until mouseReleased.
+                                    page_state.routed.send_replace(1);
+                                    interloper_started = true;
+                                }
+                                played.send(&[replay::answer(&command, json!({}))]).await;
+                            }
+                            _ => {
+                                played.send(&[replay::answer(&command, json!({}))]).await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        assert!(drag_done.as_ref().is_some_and(Result::is_ok), "{drag_done:?}");
+        assert!(
+            helper_done.as_ref().is_some_and(Result::is_ok),
+            "{helper_done:?}"
+        );
+        assert!(
+            interloper_done.as_ref().is_some_and(Result::is_ok),
+            "{interloper_done:?}"
+        );
+        assert_eq!(
+            check_log,
+            vec![
+                ("drag_source".to_owned(), "#source".to_owned(), 300),
+                ("pointer".to_owned(), "#helper".to_owned(), 300),
+                ("drag_source".to_owned(), "#source".to_owned(), 1_000),
+                ("drag_target".to_owned(), "#drop-zone".to_owned(), 1_000),
+                ("drag_target".to_owned(), "#drop-zone".to_owned(), 1_000),
+                ("pointer".to_owned(), "#interloper".to_owned(), 300),
+            ],
+            "Phase 1 must yield while routed>0; Phase 2 must keep turn and full SLICE while button is held"
+        );
+        let work = driver.work().clone();
+        session_tasks.cancel();
+        session_tasks.stop().await;
+        drop((owner, live, driver, played));
+        tokio::join!(engine, connection);
+        assert_eq!(work.read(Row::CdpPendingOrphans), 0);
+    });
+}
+
+/// While `state.routed > 0`, a `Seen::Scroll` retry under `stealth.human_input`
+/// must keep `human_scrolled == true` across `yield_if_routed` so Iteration 2
+/// falls back to `human_scroll: false` (`scrollAlign`) and completes instead of
+/// livelocking until `timeout.action` expires (ADR 0085, `#3284`).
+#[test]
+fn guard_preserves_human_scrolled_across_routed_yield_and_falls_back_without_livelock() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let env = TestEnv::new();
+        let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let metrics = Metrics::default();
+        let (session_tasks, owner, page_state, page_id, session_id) =
+            start_guard_owner_with_state(&driver, &live, &metrics);
+        page_state.routed.send_replace(1);
+
+        let mut request =
+            click_request(Duration::from_secs(5), &live, &owner, &page_id, &session_id);
+        request.human_input = Some(test_human_input(7));
+
+        let mut check_log: Vec<(bool, u64)> = Vec::new();
+        let mut wheel_events = 0usize;
+        let outcome = {
+            let action = act(&driver, request, &clock);
+            tokio::pin!(action);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut action => break res,
+                    () = &mut engine => panic!("engine ended early"),
+                    () = &mut connection => panic!("connection ended early"),
+                    command = played.command() => {
+                        let method = command["method"].as_str().unwrap_or_default();
+                        match method {
+                            "Page.createIsolatedWorld" => {
+                                played
+                                    .send(&[replay::answer(&command, json!({ "executionContextId": 1 }))])
+                                    .await;
+                            }
+                            "Runtime.evaluate" => {
+                                played
+                                    .send(&[replay::answer(
+                                        &command,
+                                        json!({ "result": { "type": "object", "objectId": "guard-1" } }),
+                                    )])
+                                    .await;
+                            }
+                            "Runtime.callFunctionOn" => {
+                                let func = command["params"]["functionDeclaration"]
+                                    .as_str()
+                                    .unwrap_or_default();
+                                if func.contains("this.check(") {
+                                    let arg = &command["params"]["arguments"][0]["value"];
+                                    let human_scroll = arg
+                                        .get("human_scroll")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false);
+                                    let slice = arg["slice"].as_u64().expect("check carries slice");
+                                    check_log.push((human_scroll, slice));
+                                    let value = if human_scroll {
+                                        // Simulate an offscreen element (e.g. nested scroll container
+                                        // or wheel preventDefault) that human wheel scroll cannot move.
+                                        json!({
+                                            "state": "scroll",
+                                            "dx": 0.0,
+                                            "dy": 400.0,
+                                            "width": 1280.0,
+                                            "height": 720.0,
+                                        })
+                                    } else {
+                                        // Fallback `human_scroll: false` calls `scrollAlign` and arms.
+                                        json!({
+                                            "state": "armed",
+                                            "x": 100.0,
+                                            "y": 100.0,
+                                            "width": 1280.0,
+                                            "height": 720.0,
+                                            "forced": false,
+                                        })
+                                    };
+                                    played
+                                        .send(&[replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "object", "value": value } }),
+                                        )])
+                                        .await;
+                                } else if func.contains("this.disarm()") {
+                                    played
+                                        .send(&[replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "object", "value": { "state": "landed" } } }),
+                                        )])
+                                        .await;
+                                } else {
+                                    played
+                                        .send(&[replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "undefined" } }),
+                                        )])
+                                        .await;
+                                }
+                            }
+                            "Input.dispatchMouseEvent" => {
+                                if command["params"]["type"] == "mouseWheel" {
+                                    wheel_events += 1;
+                                }
+                                played.send(&[replay::answer(&command, json!({}))]).await;
+                            }
+                            _ => {
+                                played.send(&[replay::answer(&command, json!({}))]).await;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        assert!(
+            outcome.is_ok(),
+            "Seen::Scroll under human_input + routed>0 must fall back cleanly instead of livelocking: {outcome:?}"
+        );
+        assert!(
+            wheel_events > 0,
+            "expected Iteration 1 to dispatch human wheel scroll"
+        );
+        assert_eq!(
+            check_log,
+            vec![(true, 300), (false, 300)],
+            "expected human_scroll=true on Iteration 1 and fallback human_scroll=false after routed yield"
+        );
+        assert_eq!(
+            metrics.counted_work().read(Row::ActionOwnerRoundTrips),
+            2,
+            "expected routed yield between Iteration 1 and Iteration 2"
+        );
+        let work = driver.work().clone();
+        session_tasks.cancel();
+        session_tasks.stop().await;
+        drop((owner, live, driver, played));
+        tokio::join!(engine, connection);
+        assert_eq!(work.read(Row::CdpPendingOrphans), 0);
+    });
+}
+
+/// While `state.routed > 0`, `guard::attempt` must keep `isolated_probed == true`
+/// across `yield_if_routed` so Iteration 2 passes `SyncMode::AfterMiss` to
+/// `ClosedShadowCache` and re-runs `DOM.getDocument` after backoff to discover
+/// dynamically attached closed author shadow roots (`#3284`).
+#[test]
+fn guard_preserves_isolated_probed_across_routed_yield_for_closed_shadow_resync() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let env = TestEnv::new();
+        let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let driver = driver.with_progress(live.run.progress.clone(), clock);
+        let metrics = Metrics::default();
+        let (session_tasks, owner, page_state, page_id, session_id) =
+            start_guard_owner_with_state(&driver, &live, &metrics);
+        page_state.routed.send_replace(1);
+
+        let request =
+            click_request(Duration::from_secs(5), &live, &owner, &page_id, &session_id);
+
+        let mut get_document_calls = 0usize;
+        let mut closed_root_registered = false;
+        let outcome = {
+            let action = act(&driver, request, &clock);
+            tokio::pin!(action);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut action => break res,
+                    () = &mut engine => panic!("engine ended early"),
+                    () = &mut connection => panic!("connection ended early"),
+                    command = played.command() => {
+                        let method = command["method"].as_str().unwrap_or_default();
+                        match method {
+                            "Page.createIsolatedWorld" => {
+                                played
+                                    .send(&[replay::answer(&command, json!({ "executionContextId": 1 }))])
+                                    .await;
+                            }
+                            "Runtime.evaluate" => {
+                                played
+                                    .send(&[replay::answer(
+                                        &command,
+                                        json!({ "result": { "type": "object", "objectId": "guard-1" } }),
+                                    )])
+                                    .await;
+                            }
+                            "Page.getFrameTree" => {
+                                played
+                                    .send(&[replay::answer(
+                                        &command,
+                                        json!({
+                                            "frameTree": {
+                                                "frame": {
+                                                    "id": replay::FRAME,
+                                                    "loaderId": "loader-main",
+                                                    "url": "https://site.test/",
+                                                    "domainAndRegistry": "site.test",
+                                                    "securityOrigin": "https://site.test",
+                                                    "mimeType": "text/html",
+                                                    "secureContextType": "Secure",
+                                                    "crossOriginIsolatedContextType": "NotIsolated",
+                                                    "gatedAPIFeatures": [],
+                                                },
+                                                "childFrames": [],
+                                            }
+                                        }),
+                                    )])
+                                    .await;
+                            }
+                            "DOM.getDocument" => {
+                                get_document_calls += 1;
+                                let root = if get_document_calls == 1 {
+                                    // Iteration 1: no closed shadow root attached yet.
+                                    json!({
+                                        "nodeId": 1,
+                                        "backendNodeId": 1,
+                                        "nodeType": 9,
+                                        "nodeName": "#document",
+                                        "localName": "",
+                                        "nodeValue": "",
+                                        "children": [],
+                                    })
+                                } else {
+                                    // Iteration 2 (AfterMiss resync): closed shadow root attached.
+                                    json!({
+                                        "nodeId": 1,
+                                        "backendNodeId": 1,
+                                        "nodeType": 9,
+                                        "nodeName": "#document",
+                                        "localName": "",
+                                        "nodeValue": "",
+                                        "children": [{
+                                            "nodeId": 2,
+                                            "backendNodeId": 10,
+                                            "nodeType": 1,
+                                            "nodeName": "DIV",
+                                            "localName": "div",
+                                            "nodeValue": "",
+                                            "shadowRoots": [{
+                                                "nodeId": 3,
+                                                "backendNodeId": 11,
+                                                "nodeType": 11,
+                                                "nodeName": "#document-fragment",
+                                                "localName": "",
+                                                "nodeValue": "",
+                                                "shadowRootType": "closed",
+                                                "children": [],
+                                            }],
+                                        }],
+                                    })
+                                };
+                                played
+                                    .send(&[replay::answer(&command, json!({ "root": root }))])
+                                    .await;
+                            }
+                            "DOM.resolveNode" => {
+                                let backend_id = command["params"]["backendNodeId"]
+                                    .as_i64()
+                                    .unwrap_or_default();
+                                played
+                                    .send(&[replay::answer(
+                                        &command,
+                                        json!({
+                                            "object": {
+                                                "type": "object",
+                                                "objectId": format!("node-{backend_id}"),
+                                            }
+                                        }),
+                                    )])
+                                    .await;
+                            }
+                            "Runtime.callFunctionOn" => {
+                                let func = command["params"]["functionDeclaration"]
+                                    .as_str()
+                                    .unwrap_or_default();
+                                if func.contains("this.check(") {
+                                    let slice = command["params"]["arguments"][0]["value"]["slice"]
+                                        .as_u64()
+                                        .expect("check carries slice");
+                                    clock.sleep(Duration::from_millis(slice)).await;
+                                    played
+                                        .send(&[replay::answer(
+                                            &command,
+                                            json!({
+                                                "result": {
+                                                    "type": "object",
+                                                    "value": {
+                                                        "state": "waiting",
+                                                        "step": "attached",
+                                                        "observed": "no element matches #target",
+                                                    },
+                                                }
+                                            }),
+                                        )])
+                                        .await;
+                                } else if func.contains("return await check(arg, resolveLocator)") {
+                                    let value = if closed_root_registered {
+                                        json!({
+                                            "state": "armed",
+                                            "x": 100.0,
+                                            "y": 100.0,
+                                            "width": 1280.0,
+                                            "height": 720.0,
+                                            "forced": false,
+                                        })
+                                    } else {
+                                        json!({
+                                            "state": "waiting",
+                                            "step": "attached",
+                                            "observed": "no element matches #target",
+                                        })
+                                    };
+                                    played
+                                        .send(&[replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "object", "value": value } }),
+                                        )])
+                                        .await;
+                                } else if func.contains("goodfetch.guard.closedRoots") {
+                                    closed_root_registered = true;
+                                    played
+                                        .send(&[replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "undefined" } }),
+                                        )])
+                                        .await;
+                                } else if func.contains("this.disarm()") {
+                                    played
+                                        .send(&[replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "object", "value": { "state": "landed" } } }),
+                                        )])
+                                        .await;
+                                } else {
+                                    played
+                                        .send(&[replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "undefined" } }),
+                                        )])
+                                        .await;
+                                }
+                            }
+                            _ => {
+                                played.send(&[replay::answer(&command, json!({}))]).await;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        assert!(
+            outcome.is_ok(),
+            "closed shadow root resync via SyncMode::AfterMiss must succeed across routed yield: {outcome:?}"
+        );
+        assert_eq!(
+            get_document_calls, 2,
+            "expected DOM.getDocument on Iteration 1 (Cached miss) and Iteration 2 (AfterMiss resync)"
+        );
+        assert!(
+            closed_root_registered,
+            "expected resynced closed shadow root to be registered in the guard isolated world"
+        );
+        assert_eq!(
+            metrics.counted_work().read(Row::ActionOwnerRoundTrips),
+            2,
+            "expected routed yield between Iteration 1 and Iteration 2"
+        );
+        let work = driver.work().clone();
+        session_tasks.cancel();
+        session_tasks.stop().await;
+        drop((owner, live, driver, played));
+        tokio::join!(engine, connection);
+        assert_eq!(work.read(Row::CdpPendingOrphans), 0);
     });
 }

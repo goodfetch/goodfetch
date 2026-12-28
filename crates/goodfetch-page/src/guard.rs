@@ -58,6 +58,7 @@ use goodfetch_protocol::page::{
 use goodfetch_protocol::settings::SettingLimit;
 use secrecy::ExposeSecret as _;
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 use self::check::{
@@ -292,6 +293,16 @@ const CALL_SETTLED: &str = "function(){return this.settled()}";
 /// navigation that replaced the document, or the call's cancellation, is
 /// seen within it.
 const SLICE: Duration = Duration::from_secs(1);
+
+/// Shorter check slice while a route handler holds one or more requests on
+/// the page, so a waiting gesture yields its turn promptly without starving
+/// `check.js`'s stability (32 ms) or scroll-settle (200 ms) windows
+/// (ADR 0085).
+const ROUTED_SLICE: Duration = Duration::from_millis(300);
+
+/// How long a yielded gesture waits for all held route slots to drain or
+/// another turn to start before re-entering the FIFO turn queue (ADR 0085).
+const ROUTED_YIELD_POLL: Duration = Duration::from_millis(50);
 
 /// How long a check after the first may finish past the deadline before a hung
 /// page falls back to the last observation; strictly less than [`SLICE`] so it
@@ -1107,7 +1118,22 @@ async fn attempt(
     }
     let mut isolated_probed = false;
     let mut verified_identity: Option<TargetIdentity> = None;
+    let mut routed = request.owner.interception().routed();
+    let mut should_yield = false;
     loop {
+        if should_yield {
+            turn = yield_if_routed(
+                page,
+                &request,
+                turn,
+                &mut routed,
+                &mut budget,
+                &mut last,
+                &tracker,
+            )
+            .await?;
+        }
+        should_yield = true;
         // The pointer is the turn's from the check that arms the listener
         // to the disarm, and lent between two checks to the Consent prompt
         // runner's clicks.
@@ -1136,7 +1162,7 @@ async fn attempt(
             && !human_scrolled
             && !request.force
             && (!mutates_in_check || matches!(request.action, Action::ScrollIntoViewIfNeeded));
-        let slice = remaining.min(SLICE);
+        let slice = remaining.min(check_slice(&routed));
         let extras = CheckExtras {
             force: request.force,
             events: request.action.events(),
@@ -1209,7 +1235,7 @@ async fn attempt(
                 }
             )
         {
-            let probe_slice = budget.remaining().min(SLICE);
+            let probe_slice = budget.remaining().min(check_slice(&routed));
             if probe_slice.is_zero() {
                 return Err(tracker.deadline_error(&request, seen, budget.spent()));
             }
@@ -1443,6 +1469,84 @@ async fn attempt(
             }
         }
     }
+}
+
+/// Check slice cap for the current poll: [`ROUTED_SLICE`] while at least
+/// one request on the page waits on a route handler, or [`SLICE`] otherwise.
+pub(super) fn check_slice(routed: &watch::Receiver<usize>) -> Duration {
+    if *routed.borrow() > 0 {
+        ROUTED_SLICE
+    } else {
+        SLICE
+    }
+}
+
+/// Yields `turn` between two actionability checks whenever at least one
+/// request on `page` currently waits on a route handler (`*routed > 0`), so
+/// a gesture sent by that handler never deadlocks the gesture whose target
+/// depends on the handler's answer (ADR 0085).
+///
+/// Fast path: when `*routed == 0`, returns `turn` immediately with zero
+/// `PageOwner::turn` round trips so Shared path `C3` counts stay untouched.
+///
+/// # Cancel safety
+///
+/// Dropping this future at any await point leaves no gesture turn, pointer
+/// hold, or pending CDP command behind: `turn` is dropped before awaiting the
+/// routed watch or timer, and dropping while awaiting `request.owner.turn()`
+/// closes the oneshot receiver so `GestureOrder` immediately releases the
+/// turn back to the next waiter.
+pub(super) async fn yield_if_routed(
+    page: &PageDriver,
+    request: &Request<'_>,
+    turn: Turn,
+    routed: &mut watch::Receiver<usize>,
+    budget: &mut ActionBudget,
+    last: &mut Seen,
+    tracker: &DispatchTracker<'_>,
+) -> Result<Turn, CallError> {
+    if *routed.borrow_and_update() == 0 {
+        return Ok(turn);
+    }
+    drop(turn);
+    let clock = budget.clock;
+    let progress = request.window.progress.as_ref();
+    if budget
+        .run_before_deadline(async {
+            tokio::select! {
+                biased;
+                res = routed.wait_for(|&n| n == 0) => {
+                    let _ = res;
+                }
+                () = sleep_window(&clock, progress, ROUTED_YIELD_POLL) => {}
+            }
+        })
+        .await
+        .is_none()
+    {
+        let last = std::mem::replace(
+            last,
+            Seen::waiting(Step::Attached, "the action waited its turn on the page"),
+        );
+        return Err(tracker.deadline_error(request, last, budget.spent()));
+    }
+    let Some(turn_guard) = budget.run_before_deadline(request.owner.turn()).await else {
+        let last = std::mem::replace(
+            last,
+            Seen::waiting(Step::Attached, "the action waited its turn on the page"),
+        );
+        return Err(tracker.deadline_error(request, last, budget.spent()));
+    };
+    let turn_guard = match turn_guard {
+        Ok(turn_guard) => turn_guard,
+        Err(error) => return Err(tracker.map_error(error, request, budget.spent())),
+    };
+    Ok(Turn::granted(
+        CdpPage::of(page),
+        request.owner.worlds().clone(),
+        request.operation,
+        turn_guard,
+    ))
 }
 
 /// Builds `target_unsupported` immediately when an action matched an element

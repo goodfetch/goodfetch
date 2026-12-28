@@ -351,6 +351,146 @@ pub(crate) fn show_concurrency(
     run.progress().set_part(CONCURRENCY, encoded!(&concurrency));
 }
 
+/// Tracks active Human pauses per crawl request ID so [`CrawlProgress`]
+/// counts `requests.in_human_pause` live without awaiting [`InFlight`]'s
+/// async lock (ADRs 0092 and 0102).
+///
+/// The `total` atomic counter provides a lock-free fast path (`0` when no
+/// Human pause is active) so the unpaused crawl path incurs zero mutex
+/// acquisitions on B1.
+#[derive(Clone, Debug)]
+pub(crate) struct PausedRequests {
+    inner: Arc<PausedRequestsInner>,
+}
+
+#[derive(Debug, Default)]
+struct PausedState {
+    next_token: u64,
+    by_request: BTreeMap<String, BTreeSet<u64>>,
+}
+
+#[derive(Debug)]
+struct PausedRequestsInner {
+    total: crate::sync::AtomicUsize,
+    state: crate::sync::Mutex<PausedState>,
+}
+
+impl Default for PausedRequests {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(PausedRequestsInner {
+                total: crate::sync::AtomicUsize::new(0),
+                state: crate::sync::Mutex::new(PausedState::default()),
+            }),
+        }
+    }
+}
+
+impl PausedRequests {
+    /// Creates a [`PausedRequests`] whose mutex carries `owner` under the
+    /// interrupted-state rule (ADR 0148).
+    pub(crate) fn owned(owner: goodfetch_sync::StateOwner) -> Self {
+        Self {
+            inner: Arc::new(PausedRequestsInner {
+                total: crate::sync::AtomicUsize::new(0),
+                state: crate::sync::Mutex::owned(PausedState::default(), owner),
+            }),
+        }
+    }
+
+    /// Records one active Human pause on `request_id` and returns a monotonic
+    /// token identifying this hold for [`Self::leave`].
+    #[must_use]
+    pub(crate) fn enter(&self, request_id: &str) -> u64 {
+        let mut state = self.inner.state.lock();
+        let token = state.next_token;
+        state.next_token = state.next_token.wrapping_add(1);
+        state
+            .by_request
+            .entry(request_id.to_owned())
+            .or_default()
+            .insert(token);
+        self.inner
+            .total
+            .fetch_add(1, crate::sync::Ordering::Release);
+        token
+    }
+
+    /// Releases the Human pause hold identified by `token` on `request_id`;
+    /// safe during unwind, idempotent on duplicate calls, and ignores stale
+    /// tokens from earlier attempts after [`Self::clear`].
+    pub(crate) fn leave(&self, request_id: &str, token: u64) {
+        let Some(mut state) = self.inner.state.lock_on_drop() else {
+            return;
+        };
+        let Some(tokens) = state.by_request.get_mut(request_id) else {
+            return;
+        };
+        if !tokens.remove(&token) {
+            return;
+        }
+        if tokens.is_empty() {
+            state.by_request.remove(request_id);
+        }
+        self.inner
+            .total
+            .fetch_sub(1, crate::sync::Ordering::Release);
+    }
+
+    /// Removes all pause tokens for a settled `request_id`.
+    ///
+    /// The `total.load(Acquire) == 0` fast path avoids mutex acquisition on
+    /// unpaused crawls: any concurrent [`Self::enter`] that has not yet
+    /// published its `fetch_add(1, Release)` linearizes after this `clear`.
+    pub(crate) fn clear(&self, request_id: &str) {
+        if self.inner.total.load(crate::sync::Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut state = self.inner.state.lock();
+        if let Some(removed) = state.by_request.remove(request_id) {
+            self.inner
+                .total
+                .fetch_sub(removed.len(), crate::sync::Ordering::Release);
+        }
+    }
+
+    /// Splits `in_flight` into `(fetching, handling, in_human_pause)` counts.
+    /// Each paused request is counted once in `in_human_pause` and excluded
+    /// from both `fetching` and `handling`.
+    pub(crate) fn split_in_flight(&self, in_flight: &[&InFlightRequest]) -> (usize, usize, usize) {
+        let handlers = in_flight.len();
+        if handlers == 0 {
+            return (0, 0, 0);
+        }
+        if self.inner.total.load(crate::sync::Ordering::Acquire) == 0 {
+            let fetching = in_flight
+                .iter()
+                .filter(|request| request.phase == InFlightPhase::Fetching)
+                .count();
+            return (fetching, handlers - fetching, 0);
+        }
+        let state = self.inner.state.lock();
+        let mut fetching = 0_usize;
+        let mut in_human_pause = 0_usize;
+        for request in in_flight {
+            if state
+                .by_request
+                .get(&request.request_id)
+                .is_some_and(|tokens| !tokens.is_empty())
+            {
+                in_human_pause += 1;
+            } else if request.phase == InFlightPhase::Fetching {
+                fetching += 1;
+            }
+        }
+        (
+            fetching,
+            handlers - in_human_pause - fetching,
+            in_human_pause,
+        )
+    }
+}
+
 /// The crawl's requests in flight, each as its progress shows it, by work
 /// item ID: its delivery adds and removes each, and each attempt says when
 /// it goes on from fetching to handling. With them, the crawl's requests
@@ -360,6 +500,9 @@ pub(crate) fn show_concurrency(
 pub(crate) struct InFlight {
     /// Each shared with the values of the Run's progress that show it.
     requests: BTreeMap<String, Arc<InFlightRequest>>,
+    /// Active Human pauses per request ID, shared with [`InFlightPart`] and
+    /// `HandlerLease`.
+    paused: PausedRequests,
     /// Active waits for a navigation gate's permit per request, keyed by
     /// monotonic wait ID with their optional reason and setting (ADR 0102).
     permit_waits: BTreeMap<String, BTreeMap<u64, Option<InFlightWait>>>,
@@ -390,6 +533,15 @@ pub(crate) struct InFlight {
 pub(crate) type SharedInFlight = Arc<crate::sync::AsyncMutex<InFlight>>;
 
 impl InFlight {
+    /// Creates an [`InFlight`] sharing `paused` with its delivery and
+    /// handler leases.
+    pub(crate) fn with_paused(paused: PausedRequests) -> Self {
+        Self {
+            paused,
+            ..Self::default()
+        }
+    }
+
     /// `request` began.
     pub(crate) fn began(&mut self, run: &CrawlRun, request: InFlightRequest) {
         let request = Arc::new(request);
@@ -586,6 +738,7 @@ impl InFlight {
             self.permit_waits.remove(id);
             self.admission_waits.remove(id);
             self.expired_in_admission_wait.remove(id);
+            self.paused.clear(id);
             cleared_session_wait |= self.opening_sessions.remove(id).is_some();
             changed |= self.requests.remove(id).is_some();
         }
@@ -609,6 +762,7 @@ impl InFlight {
             IN_FLIGHT,
             TypedPart::new(InFlightPart {
                 requests: self.requests.values().cloned().collect(),
+                paused: self.paused.clone(),
                 counted: self.counted.clone(),
                 work: run.identity().metrics().counted_work().clone(),
             }),
@@ -623,6 +777,8 @@ impl InFlight {
 #[derive(Debug)]
 struct InFlightPart {
     requests: Vec<Arc<InFlightRequest>>,
+    /// Live Human pause counts shared with [`InFlight`] and `HandlerLease`.
+    paused: PausedRequests,
     /// None until the crawl's Run state opened.
     counted: Option<Arc<Tally>>,
     /// Where each serialization of them counts.
@@ -680,26 +836,35 @@ fn shown(count: usize) -> u64 {
 }
 
 /// Puts in `progress` the crawl's requests by state, `counted` with those
-/// `in_flight` split by phase, `inFlight` as `listed` lists them,
+/// `in_flight` split by phase (counting active Human pauses from `paused`
+/// while `!progress.last`), `inFlight` as `listed` lists them,
 /// `concurrency`'s handlers, and its `sitemaps`, when it has any.
 fn put(
     progress: &mut RunProgress,
     (in_flight, listed): (&[&InFlightRequest], Value),
+    paused: Option<&PausedRequests>,
     mut counted: RequestProgress,
     sitemaps: &[SitemapReport],
     sources: &[SourceReport],
 ) {
-    let fetching = in_flight
-        .iter()
-        .filter(|request| request.phase == InFlightPhase::Fetching)
-        .count();
+    let (fetching, handling, in_human_pause) = match paused {
+        Some(paused) if !progress.last => paused.split_in_flight(in_flight),
+        _ => {
+            let fetching = in_flight
+                .iter()
+                .filter(|request| request.phase == InFlightPhase::Fetching)
+                .count();
+            (fetching, in_flight.len() - fetching, 0)
+        }
+    };
     let handlers = in_flight.len();
     if let Some(concurrency) = progress.kind_parts.get_mut(CONCURRENCY) {
         concurrency["handlers"] = Value::from(shown(handlers));
     }
     progress.kind_parts.insert(IN_FLIGHT.to_owned(), listed);
     counted.fetching = shown(fetching);
-    counted.handling = shown(handlers - fetching);
+    counted.handling = shown(handling);
+    counted.in_human_pause = shown(in_human_pause);
     progress
         .kind_parts
         .insert(REQUESTS.to_owned(), encoded!(&counted));
@@ -725,27 +890,26 @@ impl CrawlProgress {
         };
         let (in_flight, listed) = part.listed(|_| true);
         let (requests, sitemaps, sources) = counted.progress_snapshot(in_flight.len());
-        put(progress, (&in_flight, listed), requests, sitemaps, sources);
+        put(
+            progress,
+            (&in_flight, listed),
+            Some(&part.paused),
+            requests,
+            sitemaps,
+            sources,
+        );
         true
     }
-}
 
-impl ProgressPart for CrawlProgress {
-    fn fill(
-        &self,
+    /// Fills `progress` from committed SQLite state when no live `Tally` is
+    /// available or when `progress.last` is set, still using `live` (when
+    /// present) to filter in-flight requests and count `in_human_pause` while
+    /// `!progress.last`.
+    fn fill_committed(
         connection: &Connection,
-        typed: &TypedParts,
+        live: Option<&InFlightPart>,
         progress: &mut RunProgress,
     ) -> rusqlite::Result<()> {
-        let live = typed
-            .get(IN_FLIGHT)
-            .and_then(TypedPart::value::<InFlightPart>);
-        if let Some(part) = live
-            && !progress.last
-            && Self::fill_live(part, progress)
-        {
-            return Ok(());
-        }
         if !run_row::is_of_kind(connection, RunKind::Crawl)? {
             return Ok(());
         }
@@ -780,11 +944,32 @@ impl ProgressPart for CrawlProgress {
         put(
             progress,
             (&in_flight, listed),
+            live.map(|part| &part.paused),
             requests,
             &sitemaps,
             &sources,
         );
         Ok(())
+    }
+}
+
+impl ProgressPart for CrawlProgress {
+    fn fill(
+        &self,
+        connection: &Connection,
+        typed: &TypedParts,
+        progress: &mut RunProgress,
+    ) -> rusqlite::Result<()> {
+        let live = typed
+            .get(IN_FLIGHT)
+            .and_then(TypedPart::value::<InFlightPart>);
+        if let Some(part) = live
+            && !progress.last
+            && Self::fill_live(part, progress)
+        {
+            return Ok(());
+        }
+        Self::fill_committed(connection, live, progress)
     }
 }
 
@@ -839,6 +1024,215 @@ mod tests {
                 capped.more_domains,
             ),
             (SESSION, (HELD_DOMAINS + 3) as u64, HELD_DOMAINS, 3)
+        );
+    }
+
+    fn sample_in_flight(id: &str, phase: InFlightPhase) -> InFlightRequest {
+        InFlightRequest {
+            request_id: id.to_owned(),
+            url: format!("https://example.test/{id}"),
+            attempt: 1,
+            phase,
+            tier: None,
+            started_at: SystemTime::UNIX_EPOCH,
+            waiting: None,
+        }
+    }
+
+    fn blank_progress(last: bool) -> RunProgress {
+        RunProgress {
+            run_id: goodfetch_protocol::run::RunId::parse("run-1").expect("valid run id"),
+            run_instance: None,
+            position: 1,
+            at: SystemTime::UNIX_EPOCH,
+            lifecycle: goodfetch_protocol::run::Lifecycle::Running,
+            writer: goodfetch_protocol::run::RunWriter::Live,
+            epoch: 1,
+            checkpoint_at: None,
+            pauses: Vec::new(),
+            message: None,
+            storage: None,
+            warning: None,
+            stop_reason: None,
+            last,
+            kind_parts: serde_json::Map::new(),
+        }
+    }
+
+    fn blank_counts(pending: u64) -> RequestProgress {
+        RequestProgress {
+            pending,
+            fetching: 0,
+            handling: 0,
+            in_human_pause: 0,
+            succeeded: 0,
+            failed: 0,
+            skipped: 0,
+            blocked: 0,
+            unchanged: 0,
+            gone: 0,
+            by_skip_reason: Vec::new(),
+            by_error_code: Vec::new(),
+            by_block_cause: Vec::new(),
+        }
+    }
+
+    fn read_requests(progress: &RunProgress) -> RequestProgress {
+        serde_json::from_value(progress.kind_parts[REQUESTS].clone())
+            .expect("requests part decodes")
+    }
+
+    /// `PausedRequests` and `put()` count each paused in-flight request once
+    /// in `in_human_pause`, exclude it from both `fetching` and `handling`,
+    /// tolerate stale `leave` after `clear`, and report `0` when
+    /// `progress.last` is true (ADRs 0092 and 0102).
+    #[test]
+    fn paused_requests_splits_in_flight_dedups_and_zeroes_on_last() {
+        let paused = PausedRequests::default();
+        let r1 = sample_in_flight("req-1", InFlightPhase::Fetching);
+        let r2 = sample_in_flight("req-2", InFlightPhase::Fetching);
+        let r3 = sample_in_flight("req-3", InFlightPhase::Handling);
+        let items = [&r1, &r2, &r3];
+
+        let eval = |last: bool| {
+            let mut progress = blank_progress(last);
+            put(
+                &mut progress,
+                (&items, Value::Array(Vec::new())),
+                Some(&paused),
+                blank_counts(4),
+                &[],
+                &[],
+            );
+            let req = read_requests(&progress);
+            (req.fetching, req.handling, req.in_human_pause)
+        };
+
+        assert_eq!(eval(false), (2, 1, 0));
+
+        // Paused Fetching item leaves `fetching` and moves to `in_human_pause`.
+        let r1_a = paused.enter("req-1");
+        assert_eq!(eval(false), (1, 1, 1));
+
+        // Multiple pauses on the same request ID count once.
+        let r1_b = paused.enter("req-1");
+        assert_eq!(eval(false), (1, 1, 1));
+
+        // Paused Handling item leaves `handling` and moves to `in_human_pause`.
+        let r3_a = paused.enter("req-3");
+        assert_eq!(eval(false), (1, 0, 2));
+
+        // Leaving one of req-1's two pauses keeps it paused until the second leaves.
+        paused.leave("req-1", r1_a);
+        assert_eq!(eval(false), (1, 0, 2));
+        paused.leave("req-1", r1_b);
+        assert_eq!(eval(false), (2, 0, 1));
+
+        // `clear` removes req-3; a later stale `leave` must not underflow.
+        paused.clear("req-3");
+        assert_eq!(eval(false), (2, 1, 0));
+        paused.leave("req-3", r3_a);
+        let _r2_a = paused.enter("req-2");
+        assert_eq!(eval(false), (1, 1, 1));
+
+        // Final progress snapshots always report `in_human_pause: 0`.
+        assert_eq!(eval(true), (2, 1, 0));
+    }
+
+    /// A late `PauseWaitGuard::drop` from an earlier settled attempt (`t1`)
+    /// must not clobber a retry's live Human pause (`t2`) on the same
+    /// `request_id`, and dropping `t2` twice must not underflow.
+    #[test]
+    fn stale_attempt_leave_after_clear_does_not_clobber_retry_pause() {
+        let paused = PausedRequests::default();
+        let req = sample_in_flight("req-1", InFlightPhase::Handling);
+
+        let t1 = paused.enter("req-1");
+        assert_eq!(paused.split_in_flight(&[&req]), (0, 0, 1));
+
+        paused.clear("req-1");
+        assert_eq!(paused.split_in_flight(&[&req]), (0, 1, 0));
+
+        let t2 = paused.enter("req-1");
+        assert_ne!(t1, t2);
+        assert_eq!(paused.split_in_flight(&[&req]), (0, 0, 1));
+
+        // Stale Attempt 1 drop must leave Attempt 2's live pause intact.
+        paused.leave("req-1", t1);
+        assert_eq!(paused.split_in_flight(&[&req]), (0, 0, 1));
+
+        // Attempt 2's own leave clears the pause; duplicate leave is a no-op.
+        paused.leave("req-1", t2);
+        assert_eq!(paused.split_in_flight(&[&req]), (0, 1, 0));
+        paused.leave("req-1", t2);
+        assert_eq!(paused.split_in_flight(&[&req]), (0, 1, 0));
+    }
+
+    /// The committed fallback in `CrawlProgress::fill` counts `in_human_pause`
+    /// from the live `InFlightPart` while `!progress.last` and reports `0` on
+    /// final (`progress.last == true`) snapshots.
+    #[test]
+    fn committed_fallback_counts_in_human_pause_only_when_not_last() {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "unit test opens in-memory SQLite fixture"
+        )]
+        let conn = Connection::open_in_memory().expect("in-memory sqlite");
+        conn.execute_batch("CREATE TABLE run (kind TEXT NOT NULL);")
+            .expect("create run table");
+        let schema_tables = [
+            work_items::TABLES,
+            goodfetch_frontier::sitemap::TABLES,
+            goodfetch_frontier::syndication::TABLES,
+        ];
+        for stmt in schema_tables.iter().flat_map(|tables| tables.statements) {
+            conn.execute_batch(stmt).expect("create table");
+        }
+        conn.prepare_cached("INSERT INTO run (kind) VALUES ('crawl')")
+            .expect("prepare insert run row")
+            .execute([])
+            .expect("insert run row");
+        conn.prepare_cached(
+            "INSERT INTO work_items
+                 (id, position, url, method, label, depth, status, attempts, retried_from, lease_epoch, domain_key, priority)
+             VALUES
+                 ('req-1', 1, 'https://example.test/1', 'GET', 'page', 0, 'leased', 1, 0, 1, 'example.test', 0)",
+        )
+        .expect("prepare insert leased work item")
+        .execute([])
+        .expect("insert leased work item");
+
+        let paused = PausedRequests::default();
+        let _token = paused.enter("req-1");
+        let part = InFlightPart {
+            requests: vec![Arc::new(sample_in_flight("req-1", InFlightPhase::Fetching))],
+            paused,
+            counted: None,
+            work: CountedWork::default(),
+        };
+
+        let mut live = blank_progress(false);
+        CrawlProgress::fill_committed(&conn, Some(&part), &mut live).expect("fill live fallback");
+        let live_req = read_requests(&live);
+        assert_eq!(
+            (
+                live_req.fetching,
+                live_req.handling,
+                live_req.in_human_pause
+            ),
+            (0, 0, 1)
+        );
+
+        let mut last = blank_progress(true);
+        CrawlProgress::fill_committed(&conn, Some(&part), &mut last).expect("fill last fallback");
+        let last_req = read_requests(&last);
+        assert_eq!(
+            (
+                last_req.fetching,
+                last_req.handling,
+                last_req.in_human_pause
+            ),
+            (1, 0, 0)
         );
     }
 }

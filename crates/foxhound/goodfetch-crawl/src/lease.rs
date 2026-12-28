@@ -270,8 +270,8 @@ struct Held {
     released: bool,
     /// Whether its end was traced.
     expired: bool,
-    /// How many of its handler's waits for a navigation-gate permit are
-    /// under way, which its handler's time does not count (ADR 0093).
+    /// How many excluded waits (navigation-gate permit waits and Human pauses)
+    /// are under way, which its handler's time does not count (ADRs 0092, 0093).
     permit_waits: u32,
 }
 
@@ -503,6 +503,50 @@ impl WorkItemLease {
         self.0.length
     }
 
+    /// Begins a wait excluded from the handler's timeout (ADR 0092 Human
+    /// pause or ADR 0093 navigation-gate permit): synchronously renews the
+    /// lease and pauses the enclosing handler clock until
+    /// [`Self::end_excluded_wait`] is called.
+    pub(crate) fn begin_excluded_wait(&self) {
+        self.renew_counting(self.0.length, |waits| {
+            *waits += 1;
+            true
+        });
+    }
+
+    /// Ends a wait started by [`Self::begin_excluded_wait`]: synchronously
+    /// renews the lease once more and resumes the enclosing handler clock.
+    pub(crate) fn end_excluded_wait(&self) {
+        self.renew_counting(self.0.length, |waits| {
+            *waits = waits
+                .checked_sub(1)
+                .expect("invariant: an excluded wait ends after it began");
+            true
+        });
+    }
+
+    /// Periodically renews the lease (`RENEWALS_PER_LENGTH` times per length)
+    /// until `stopped` resolves or the lease ends (released or expired).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops renewing the lease.
+    pub(crate) async fn renew_until(&self, stopped: impl Future) {
+        let length = self.0.length;
+        let interval = (length / RENEWALS_PER_LENGTH).max(Duration::from_millis(1));
+        tokio::pin!(stopped);
+        let ended = self.ended();
+        tokio::pin!(ended);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut stopped => break,
+                _ = &mut ended => break,
+                () = self.0.leases.clock.sleep(interval) => self.renew(length),
+            }
+        }
+    }
+
     /// Holds it through a wait of its handler's for a navigation gate's
     /// permit, until `wait_ended` (ADR 0093): renews it now and
     /// `RENEWALS_PER_LENGTH` times per length, and its handler's time does
@@ -514,24 +558,9 @@ impl WorkItemLease {
     /// Dropping the future stops renewing it and leaves the wait counted,
     /// until the lease runs out.
     pub(crate) async fn held_through_permit_wait(&self, wait_ended: impl Future) {
-        let length = self.0.length;
-        self.renew_counting(length, |waits| {
-            *waits += 1;
-            true
-        });
-        tokio::pin!(wait_ended);
-        loop {
-            tokio::select! {
-                _ = &mut wait_ended => break,
-                () = self.0.leases.clock.sleep(length / RENEWALS_PER_LENGTH) => self.renew(length),
-            }
-        }
-        self.renew_counting(length, |waits| {
-            *waits = waits
-                .checked_sub(1)
-                .expect("invariant: a permit wait ends after it began");
-            true
-        });
+        self.begin_excluded_wait();
+        self.renew_until(wait_ended).await;
+        self.end_excluded_wait();
     }
 
     /// Keeps the lease renewed while `work` runs before the handler is sent

@@ -10,12 +10,12 @@
 
 use goodfetch_protocol::daemon::{DRAIN_GRACE, DaemonToken};
 use goodfetch_protocol::group::{
-    GROUP_BACKUP, GROUP_DEMOTE, GROUP_EXISTS, GROUP_INIT, GROUP_JOIN, GROUP_LEAD, GROUP_LEAVE,
-    GROUP_PROMOTE, GROUP_REVOKE, GROUP_TOKEN, GroupBackupParams, GroupBackupTaken,
-    GroupDemoteParams, GroupDemoted, GroupFormed, GroupInitParams, GroupJoinParams, GroupJoined,
-    GroupLeadParams, GroupLeadStatus, GroupLeaveParams, GroupLeft, GroupMemberRevoked,
-    GroupPromoteParams, GroupPromoted, GroupRevokeParams, GroupTokenParams, JoinTokenMinted,
-    NOT_IN_A_GROUP,
+    GROUP_BACKUP, GROUP_DEMOTE, GROUP_EXISTS, GROUP_INIT, GROUP_JOIN,
+    GROUP_KUBERNETES_JOIN_TOKEN_PATH, GROUP_LEAD, GROUP_LEAVE, GROUP_PROMOTE, GROUP_REVOKE,
+    GROUP_TOKEN, GroupBackupParams, GroupBackupTaken, GroupDemoteParams, GroupDemoted, GroupFormed,
+    GroupInitParams, GroupJoinParams, GroupJoined, GroupLeadParams, GroupLeadStatus,
+    GroupLeaveParams, GroupLeft, GroupMemberRevoked, GroupPromoteParams, GroupPromoted,
+    GroupRevokeParams, GroupTokenParams, JoinTokenMinted, NOT_IN_A_GROUP,
 };
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use secrecy::ExposeSecret;
@@ -129,10 +129,8 @@ async fn read_kubernetes_join_token(
         Some(explicit) if !explicit.trim().is_empty() => std::path::PathBuf::from(explicit),
         _ => {
             let snap = context.engine().settings().snapshot().await;
-            let default_path = get_or_default::<&str>(
-                snap.resolved().ok(),
-                &goodfetch_protocol::group::GROUP_KUBERNETES_JOIN_TOKEN_PATH,
-            );
+            let default_path =
+                get_or_default::<&str>(snap.resolved().ok(), &GROUP_KUBERNETES_JOIN_TOKEN_PATH);
             std::path::PathBuf::from(default_path)
         }
     };

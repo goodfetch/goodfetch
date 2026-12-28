@@ -22,8 +22,8 @@ use std::time::Duration;
 
 use goodfetch_protocol::catalog::PROTOCOL_VERSION;
 use goodfetch_test_support::{
-    BROWSERS_PATH_VARIABLE, Canaries, Output, Process, ProvingGround, ReceivedRequests, SecretKind,
-    TestEnv, browser_cache, tools,
+    AnsweredCalls, BROWSERS_PATH_VARIABLE, Canaries, Output, Process, ProvingGround,
+    ReceivedRequests, SecretKind, TestEnv, browser_cache, tools,
 };
 use serde_json::{Value, json};
 use tungstenite::client::IntoClientRequest as _;
@@ -44,6 +44,7 @@ const STOP_DEADLINE: Duration = Duration::from_secs(10);
 pub(crate) struct Gateway {
     process: Process,
     pub(crate) address: String,
+    folder: PathBuf,
 }
 
 impl Gateway {
@@ -153,6 +154,7 @@ impl Gateway {
         Self {
             process,
             address: reported["address"].as_str().unwrap().to_owned(),
+            folder: env.folder().to_owned(),
         }
     }
 
@@ -175,6 +177,8 @@ impl Gateway {
         let mut connection = Connection {
             socket: self.socket(),
             next: 0,
+            folder: self.folder.clone(),
+            answered: AnsweredCalls::default(),
         };
         let hello = connection.call(
             "hello",
@@ -201,6 +205,8 @@ impl Gateway {
         let mut connection = Connection {
             socket: self.socket(),
             next: 0,
+            folder: self.folder.clone(),
+            answered: AnsweredCalls::default(),
         };
         let mut params = json!({
             "protocol_version": PROTOCOL_VERSION.to_string(),
@@ -231,6 +237,21 @@ impl Drop for Gateway {
 pub(crate) struct Connection {
     socket: WebSocket<TcpStream>,
     next: u64,
+    folder: PathBuf,
+    answered: AnsweredCalls,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        if !self.folder.is_dir() {
+            return;
+        }
+        if let Err(error) = self.answered.record_in(&self.folder)
+            && !std::thread::panicking()
+        {
+            panic!("the test's answer record cannot be written: {error}");
+        }
+    }
 }
 
 impl Connection {
@@ -262,6 +283,7 @@ impl Connection {
         self.next += 1;
         let id = self.next;
         let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        self.answered.sent(&request);
         self.socket
             .send(Message::text(request.to_string()))
             .unwrap();
@@ -283,6 +305,7 @@ impl Connection {
                 continue;
             };
             let reply: Value = serde_json::from_str(&text).unwrap();
+            self.answered.read(&reply);
             if let Some(slot) = ids.iter().position(|id| reply["id"] == json!(id)) {
                 replies[slot] = Some(reply);
             }

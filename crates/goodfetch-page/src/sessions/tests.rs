@@ -7660,7 +7660,7 @@ async fn model_session_proxy_isolation(
 /// model Session keeps the approved proxy and a direct program Session changes
 /// country, kind, and sticky lifetime within policy.
 ///
-/// Covers: `setting:proxy.country`, `setting:proxy.kind`, `setting:proxy.sticky_lifetime`, `error:setting_locked`
+/// Covers: `setting:proxy.country`, `setting:proxy.kind`, `setting:proxy.sticky_lifetime`
 #[test]
 fn model_session_proxy_refuses_zero_cdp_while_inherited_and_program_override_succeed() {
     let env = TestEnv::new();

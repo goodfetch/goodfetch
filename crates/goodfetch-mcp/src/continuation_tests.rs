@@ -150,6 +150,8 @@ where
         product_version: ProductVersion::parse("0.1.0").unwrap(),
         token: None,
         live_view_base_url: None,
+        redirect_dialer: None,
+        connect_timeout: None,
     };
     let (link, _hello) = EngineLink::connect(mcp_engine_side, config)
         .await
@@ -1667,6 +1669,8 @@ impl EngineConnector for DelayedHttpConnector {
                 product_version: ProductVersion::parse("0.1.0").unwrap(),
                 token: None,
                 live_view_base_url: None,
+                redirect_dialer: None,
+                connect_timeout: None,
             };
             let (link, _) = EngineLink::connect(mcp_side, config).await?;
             Ok(link)

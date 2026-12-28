@@ -2998,3 +2998,354 @@ fn mcp_http_continuation_two_session_isolation_and_single_invocation() {
     let _ = process.child().wait();
     let _ = stderr_thread.join();
 }
+
+struct SubprotocolCheck(String);
+
+impl tungstenite::handshake::server::Callback for SubprotocolCheck {
+    fn on_request(
+        self,
+        req: &tungstenite::handshake::server::Request,
+        mut resp: tungstenite::handshake::server::Response,
+    ) -> Result<
+        tungstenite::handshake::server::Response,
+        tungstenite::handshake::server::ErrorResponse,
+    > {
+        let offered = req
+            .headers()
+            .get("sec-websocket-protocol")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert_eq!(offered, self.0);
+        resp.headers_mut().insert(
+            "Sec-WebSocket-Protocol",
+            tungstenite::http::HeaderValue::from_str(&self.0).unwrap(),
+        );
+        Ok(resp)
+    }
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "scripted Daemon Group member stand-in in E2E MCP redirect test (ADR 0060)"
+)]
+#[test]
+fn mcp_daemon_follows_run_moved_over_tls_websocket_honoring_ca_and_connect_timeout() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use goodfetch_protocol::catalog::PROTOCOL_VERSION;
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    let env = TestEnv::new();
+    let token = "e2e-mcp-redirect-token-9f3a1c";
+
+    // Generate self-signed cert for `localhost` (written as SSL_CERT_FILE PEM).
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let ca_pem_path = env.folder().join("redirect-ca.pem");
+    std::fs::write(&ca_pem_path, cert.pem()).unwrap();
+
+    let server_tls = Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            goodfetch_test_support::ring_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+        )
+        .unwrap(),
+    );
+
+    // Project file setting `timeout.connect = 300` ms so the hanging target times out fast.
+    let project_dir = env.folder().join("project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    std::fs::write(
+        project_dir.join("goodfetch.toml"),
+        "version = \"0.1\"\n\n[settings.timeout]\nconnect = 300\n",
+    )
+    .unwrap();
+
+    // 1. Silent hanging loopback TCP listener (accepts socket, never completes WebSocket upgrade).
+    let silent_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent_port = silent_listener.local_addr().unwrap().port();
+    let stop_silent = Arc::new(AtomicBool::new(false));
+    let stop_silent_thread = Arc::clone(&stop_silent);
+    silent_listener.set_nonblocking(true).unwrap();
+    let silent_thread = std::thread::spawn(move || {
+        let mut held = Vec::new();
+        while !stop_silent_thread.load(Ordering::Acquire) {
+            if let Ok((stream, _)) = silent_listener.accept() {
+                held.push(stream);
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        drop(held);
+    });
+
+    // 2. Target scripted TLS WebSocket Group member.
+    let target_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let target_port = target_listener.local_addr().unwrap().port();
+    let target_tls = Arc::clone(&server_tls);
+    let expected_subproto = PROTOCOL_VERSION.websocket_subprotocol();
+    let target_thread = std::thread::spawn(move || {
+        let (tcp, _) = target_listener.accept().unwrap();
+        let conn = rustls::ServerConnection::new(target_tls).unwrap();
+        let tls_stream = rustls::StreamOwned::new(conn, tcp);
+        let subproto = expected_subproto.clone();
+        let mut ws = tungstenite::accept_hdr(tls_stream, SubprotocolCheck(subproto))
+            .expect("TLS WebSocket handshake accepted");
+
+        let read_ws_json = |ws: &mut tungstenite::WebSocket<_>| -> Value {
+            loop {
+                match ws.read().unwrap() {
+                    tungstenite::Message::Text(text) => {
+                        return serde_json::from_str(text.as_str()).unwrap();
+                    }
+                    tungstenite::Message::Ping(payload) => {
+                        ws.send(tungstenite::Message::Pong(payload)).unwrap();
+                    }
+                    other => panic!("unexpected WS frame: {other:?}"),
+                }
+            }
+        };
+
+        let hello = read_ws_json(&mut ws);
+        assert_eq!(hello["id"], 1);
+        assert_eq!(hello["method"], "hello");
+        assert_eq!(hello["params"]["surface"], "mcp");
+        assert_eq!(hello["params"]["token"], token);
+        assert_eq!(hello["params"]["log_level"], "warn");
+        ws.send(tungstenite::Message::text(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "protocol_version": "0.1",
+                    "product": "collie",
+                    "product_version": "0.1.0",
+                    "engine_instance": "scripted-tls-ws-target",
+                    "max_calls_in_flight": 8,
+                    "timeouts": []
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
+        let call = loop {
+            let msg = read_ws_json(&mut ws);
+            if msg["method"] == "events.subscribe" || msg["method"] == "$/credit" {
+                continue;
+            }
+            break msg;
+        };
+        assert_eq!(call["id"], 3);
+        assert_eq!(call["method"], "run.report");
+        assert_eq!(call["params"]["run_id"], "run-tls-redirect");
+        ws.send(tungstenite::Message::text(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "result": {
+                    "run_id": "run-tls-redirect",
+                    "owner": "tls-ws-target"
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    });
+
+    // 3. Primary scripted TLS Daemon (newline-delimited JSON-RPC over TLS).
+    let primary_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let primary_port = primary_listener.local_addr().unwrap().port();
+    let primary_tls = Arc::clone(&server_tls);
+    let target_url = format!("wss://localhost:{target_port}");
+    let silent_url = format!("ws://127.0.0.1:{silent_port}");
+    let primary_thread = std::thread::spawn(move || {
+        let (tcp, _) = primary_listener.accept().unwrap();
+        let conn = rustls::ServerConnection::new(primary_tls).unwrap();
+        let tls_stream = rustls::StreamOwned::new(conn, tcp);
+        let mut reader = BufReader::new(tls_stream);
+
+        let write_json = |reader: &mut BufReader<
+            rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream>,
+        >,
+                          value: &Value| {
+            let mut bytes = serde_json::to_vec(value).unwrap();
+            bytes.push(b'\n');
+            reader.get_mut().write_all(&bytes).unwrap();
+            reader.get_mut().flush().unwrap();
+        };
+
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            let msg: Value = serde_json::from_str(line.trim()).unwrap();
+            let method = msg["method"].as_str().unwrap_or_default();
+            if method == "hello" {
+                assert_eq!(msg["params"]["token"], token);
+                write_json(
+                    &mut reader,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": {
+                            "protocol_version": "0.1",
+                            "product": "collie",
+                            "product_version": "0.1.0",
+                            "engine_instance": "scripted-tls-primary",
+                            "max_calls_in_flight": 8,
+                            "timeouts": []
+                        }
+                    }),
+                );
+            } else if method == "run.report" {
+                let run_id = msg["params"]["run_id"].as_str().unwrap_or_default();
+                let redirect_to = if run_id == "run-tls-redirect" {
+                    target_url.as_str()
+                } else {
+                    silent_url.as_str()
+                };
+                let mut details = Map::new();
+                details.insert("run_id".to_owned(), json!(run_id));
+                details.insert("advertise_url".to_owned(), json!(redirect_to));
+                let err = goodfetch_protocol::jsonrpc::ErrorObject::from_definition(
+                    &goodfetch_protocol::group::RUN_MOVED,
+                    "Run moved to another Group member.".to_owned(),
+                    details,
+                );
+                write_json(
+                    &mut reader,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "error": err
+                    }),
+                );
+            }
+        }
+    });
+
+    // Launch real `goodfetch-collie mcp --daemon` over stdio pointed at primary TLS Daemon.
+    let mut command = std::process::Command::new(COLLIE);
+    command
+        .env_clear()
+        .envs(env.env_os())
+        .env("GOODFETCH_URL", format!("wss://localhost:{primary_port}"))
+        .env("GOODFETCH_TOKEN", token)
+        .env("SSL_CERT_FILE", &ca_pem_path)
+        .current_dir(&project_dir)
+        .args(["mcp", "--daemon"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let process = env.spawn(&mut command).unwrap();
+    let mut stdout = StrictStdout::of(&process)
+        .unwrap()
+        .within(Duration::from_secs(15));
+    let mut stdin = process.child().stdin.take().unwrap();
+
+    let send = |stdin: &mut std::process::ChildStdin, value: &Value| {
+        let mut bytes = serde_json::to_vec(value).unwrap();
+        bytes.push(b'\n');
+        stdin.write_all(&bytes).unwrap();
+        stdin.flush().unwrap();
+    };
+
+    // Initialize MCP session.
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "redirect-e2e-test", "version": "1.0.0" }
+            }
+        }),
+    );
+    let init = stdout.try_next().unwrap().expect("initialize reply");
+    assert_eq!(init["id"], 1);
+    send(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    );
+
+    // Call 1: redirects over TLS WebSocket honoring SSL_CERT_FILE (ca_file).
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "run_report",
+                "arguments": { "run_id": "run-tls-redirect" }
+            }
+        }),
+    );
+    let redirected = stdout.try_next().unwrap().expect("redirected reply");
+    assert_eq!(redirected["id"], 2);
+    assert_ne!(
+        redirected["result"]["isError"],
+        Value::Bool(true),
+        "{redirected}"
+    );
+    assert_eq!(
+        redirected["result"]["structuredContent"]["owner"],
+        "tls-ws-target"
+    );
+
+    // Call 2: redirects to hanging listener -> honors goodfetch.toml timeout.connect (300ms).
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "run_report",
+                "arguments": { "run_id": "run-connect-timeout" }
+            }
+        }),
+    );
+    let timed_out = stdout
+        .within(Duration::from_secs(5))
+        .try_next()
+        .unwrap()
+        .expect("deadline_exceeded reply");
+    assert_eq!(timed_out["id"], 3);
+    assert_eq!(
+        timed_out["result"]["isError"],
+        Value::Bool(true),
+        "{timed_out}"
+    );
+    assert_eq!(
+        timed_out["result"]["structuredContent"]["code"],
+        "deadline_exceeded"
+    );
+
+    drop(stdin);
+    let status = process.child().wait().unwrap();
+    assert!(status.success(), "mcp --daemon exited cleanly: {status}");
+
+    stop_silent.store(true, Ordering::Release);
+    target_thread.join().unwrap();
+    primary_thread.join().unwrap();
+    silent_thread.join().unwrap();
+}

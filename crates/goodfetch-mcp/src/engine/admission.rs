@@ -68,13 +68,31 @@ impl Drop for Permit {
     }
 }
 
+/// Terminal failure delivered for an admitted call, recording whether any
+/// sequence notification (`$/record` or `$/chunk`) had already been observed
+/// so callers only follow `run_moved` before the first sequence item (ADR 0055).
+#[derive(Debug)]
+pub(super) struct CallFailure {
+    pub(super) error: ErrorObject,
+    pub(super) sequence_items_received: bool,
+}
+
+impl CallFailure {
+    pub(super) const fn new(error: ErrorObject) -> Self {
+        Self {
+            error,
+            sequence_items_received: false,
+        }
+    }
+}
+
 /// Resources owned by an admitted call until its first dispatch.
 pub(super) struct PendingCall {
     pub(super) frame: Frame,
     pub(super) run_id: Option<String>,
     pub(super) progress: Option<mpsc::Sender<ProgressUpdate>>,
     pub(super) sequence: Option<SequenceSpec>,
-    pub(super) reply: oneshot::Sender<Result<CallOutcome, ErrorObject>>,
+    pub(super) reply: oneshot::Sender<Result<CallOutcome, CallFailure>>,
     pub(super) permit: Permit,
 }
 
@@ -93,7 +111,7 @@ impl PendingCall {
         drop(self.frame);
         drop(self.permit);
         drop(self.progress);
-        let _ = self.reply.send(Err(error));
+        let _ = self.reply.send(Err(CallFailure::new(error)));
     }
 }
 
@@ -251,7 +269,7 @@ impl Admission {
         run_id: Option<String>,
         progress: Option<mpsc::Sender<ProgressUpdate>>,
         sequence: Option<SequenceSpec>,
-    ) -> Result<(i64, oneshot::Receiver<Result<CallOutcome, ErrorObject>>), ErrorObject> {
+    ) -> Result<(i64, oneshot::Receiver<Result<CallOutcome, CallFailure>>), ErrorObject> {
         let mut state = self.state.lock();
         if state.closed {
             drop(state);
@@ -301,7 +319,7 @@ impl Admission {
         meta: CallMeta,
         progress: Option<mpsc::Sender<ProgressUpdate>>,
         sequence: Option<SequenceSpec>,
-    ) -> Result<(i64, oneshot::Receiver<Result<CallOutcome, ErrorObject>>), ErrorObject> {
+    ) -> Result<(i64, oneshot::Receiver<Result<CallOutcome, CallFailure>>), ErrorObject> {
         let deadline = meta
             .timeout_setting
             .and_then(|key| Deadline::from_wire_params(key, arguments.get("timeout")));

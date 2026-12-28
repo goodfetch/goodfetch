@@ -432,6 +432,8 @@ async fn setup_mcp_sut(
             product_version: ProductVersion::parse("0.0.0").expect("invariant: valid semver"),
             token: None,
             live_view_base_url: None,
+            redirect_dialer: None,
+            connect_timeout: None,
         },
     )
     .await

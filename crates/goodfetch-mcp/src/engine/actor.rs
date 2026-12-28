@@ -15,6 +15,7 @@ use goodfetch_protocol::needs_you::NEEDS_YOU_CHANGED;
 use goodfetch_protocol::run::{RUN_PROGRESS, RunProgress};
 use goodfetch_rpc_client::deadline::{ActiveDeadline, Deadlines, now};
 use goodfetch_rpc_client::in_flight::InFlightCap;
+use goodfetch_rpc_client::redirect::HELLO_ID;
 use goodfetch_rpc_client::wire::encode_request_line;
 use goodfetch_rpc_client::write_queue::{QueuedLines, WriteQueue, run_writer};
 use serde_json::Value;
@@ -25,7 +26,7 @@ use tokio_util::task::TaskTracker;
 use tokio_util::time::delay_queue;
 
 use super::admission::{
-    ActorEvent, Admission, CancelReply, PendingCall, Permit, connection_closed_error,
+    ActorEvent, Admission, CallFailure, CancelReply, PendingCall, Permit, connection_closed_error,
 };
 use super::{
     CHUNK_NOTIFICATION, CallOutcome, EVENT_CREDITS, EngineLinkConfig, EngineLinkError,
@@ -54,7 +55,7 @@ impl QueuedCall {
 }
 
 struct ActiveCall {
-    reply: oneshot::Sender<Result<CallOutcome, goodfetch_protocol::jsonrpc::ErrorObject>>,
+    reply: oneshot::Sender<Result<CallOutcome, CallFailure>>,
     run_id: Option<String>,
     progress: Option<mpsc::Sender<ProgressUpdate>>,
     sequence: Option<SequenceState>,
@@ -62,6 +63,29 @@ struct ActiveCall {
     cancellable: bool,
     cancel_sent: bool,
     permit: Permit,
+}
+
+/// Builds the canonical `Surface::Mcp` `hello` params shared between primary
+/// connections and single-hop `run_moved` redirected connections (ADR 0055).
+pub(super) fn build_hello_params(config: &EngineLinkConfig) -> HelloParams {
+    HelloParams {
+        form: Some(Form::Tool),
+        token: config.token.clone(),
+        needs: Some(config.product),
+        log_level: Some(LogLevel::Warn),
+        ..HelloParams::new(Surface::Mcp, config.product_version.clone())
+    }
+}
+
+/// Indexes `hello.timeouts` by setting key for O(log n) lookup.
+pub(super) fn hello_timeout_map(hello: &HelloResult) -> TimeoutMap {
+    Arc::new(
+        hello
+            .timeouts
+            .iter()
+            .map(|limit| (limit.key.clone(), limit.clone()))
+            .collect(),
+    )
 }
 
 pub(super) struct Actor {
@@ -116,24 +140,17 @@ impl Actor {
     {
         let mut lines = BufReader::new(read_half).lines();
 
-        let hello_params = HelloParams {
-            form: Some(Form::Tool),
-            token: self.config.token.clone(),
-            needs: Some(self.config.product),
-            log_level: Some(LogLevel::Warn),
-            ..HelloParams::new(Surface::Mcp, self.config.product_version.clone())
-        };
-        let hello_id = 1;
+        let hello_params = build_hello_params(&self.config);
         let hello_value =
             serde_json::to_value(&hello_params).expect("invariant: HelloParams serializes");
-        if let Err(err) = write_request_direct(&mut write_half, hello_id, HELLO, &hello_value).await
+        if let Err(err) = write_request_direct(&mut write_half, HELLO_ID, HELLO, &hello_value).await
         {
             let _ = self.admission.mark_closed_and_drain();
             let _ = hello_tx.send(Err(EngineLinkError::Transport(err)));
             return;
         }
 
-        let hello_outcome = await_hello(&mut lines, hello_id).await;
+        let hello_outcome = await_hello(&mut lines, HELLO_ID).await;
         let hello = match hello_outcome {
             Ok(result) => result,
             Err(err) => {
@@ -144,23 +161,51 @@ impl Actor {
             }
         };
 
+        let timeouts = self.configure_from_hello(&hello);
+        let _ = hello_tx.send(Ok((hello, timeouts)));
+
+        self.run_loop(lines, write_half, writes, writer_rx).await;
+    }
+
+    /// Runs the correlation actor on a stream whose `hello` (`id = 1`) has
+    /// already been completed by `RedirectOrchestrator::open_greeted`.
+    pub(super) async fn run_greeted<R, W>(
+        mut self,
+        read_half: R,
+        write_half: W,
+        hello: HelloResult,
+        writes: WriteQueue,
+        writer_rx: QueuedLines,
+    ) where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let _timeouts = self.configure_from_hello(&hello);
+        let lines = BufReader::new(read_half).lines();
+        self.run_loop(lines, write_half, writes, writer_rx).await;
+    }
+
+    fn configure_from_hello(&mut self, hello: &HelloResult) -> TimeoutMap {
         self.in_flight = InFlightCap::on_link(hello.max_calls_in_flight);
         self.deadlines.set_timeouts(hello.timeouts.clone());
-        let timeouts: TimeoutMap = Arc::new(
-            hello
-                .timeouts
-                .iter()
-                .map(|limit| (limit.key.clone(), limit.clone()))
-                .collect(),
-        );
+        hello_timeout_map(hello)
+    }
 
+    async fn run_loop<R, W>(
+        mut self,
+        mut lines: tokio::io::Lines<BufReader<R>>,
+        write_half: W,
+        writes: WriteQueue,
+        writer_rx: QueuedLines,
+    ) where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
         self.tasks.spawn(run_writer(
             writer_rx,
             write_half,
             Some(self.shutdown.clone()),
         ));
-
-        let _ = hello_tx.send(Ok((hello, timeouts)));
 
         let mut inbox_batch = VecDeque::new();
         loop {
@@ -418,10 +463,17 @@ impl Actor {
     fn fail_all_remaining(&mut self, message: &str) {
         self.deadlines.clear();
         for (_, active) in std::mem::take(&mut self.active) {
+            let sequence_items_received = active
+                .sequence
+                .as_ref()
+                .is_some_and(|s| !s.items.is_empty() || s.truncated);
             let reply = active.reply;
             drop(active.permit);
             drop(active.progress);
-            let _ = reply.send(Err(connection_closed_error(message)));
+            let _ = reply.send(Err(CallFailure {
+                error: connection_closed_error(message),
+                sequence_items_received,
+            }));
         }
         for (_, queued) in std::mem::take(&mut self.queued) {
             queued.call.fail(connection_closed_error(message));
@@ -470,10 +522,17 @@ impl Actor {
                     }
                     let released = self.in_flight.answered(id);
                     if let Some(active) = self.active.remove(&id) {
+                        let sequence_items_received = active
+                            .sequence
+                            .as_ref()
+                            .is_some_and(|s| !s.items.is_empty() || s.truncated);
                         let reply = active.reply;
                         drop(active.permit);
                         drop(active.progress);
-                        let _ = reply.send(Err(failure.error));
+                        let _ = reply.send(Err(CallFailure {
+                            error: failure.error,
+                            sequence_items_received,
+                        }));
                     }
                     if released || !self.queued.is_empty() {
                         return self.drain_queue(writes);

@@ -249,6 +249,8 @@ impl Harness {
             product_version: ProductVersion::parse("0.1.0").expect("valid version"),
             token: None,
             live_view_base_url: None,
+            redirect_dialer: None,
+            connect_timeout: None,
         };
 
         let mut connect_handle = tasks.spawn(async move {
@@ -1128,6 +1130,8 @@ fn invalid_bounds_rejected_with_setting_invalid() {
             product_version: ProductVersion::parse("0.1.0").unwrap(),
             token: None,
             live_view_base_url: None,
+            redirect_dialer: None,
+            connect_timeout: None,
         };
 
         let (a, _b) = tokio::io::duplex(1024);
@@ -1372,6 +1376,8 @@ fn direct_link_queued_cancel_returns_call_cancelled() {
             product_version: ProductVersion::parse("0.1.0").unwrap(),
             token: None,
             live_view_base_url: None,
+            redirect_dialer: None,
+            connect_timeout: None,
         };
         let mut conn = tasks.spawn(EngineLink::connect(mcp_io, config));
         let hello = engine.read_request().await;
@@ -1621,6 +1627,8 @@ impl EngineConnector for ScriptedConnector {
                 product_version: ProductVersion::parse("0.1.0").expect("valid version"),
                 token: None,
                 live_view_base_url: None,
+                redirect_dialer: None,
+                connect_timeout: None,
             };
             let mut handle = self.tasks.spawn(EngineLink::connect(mcp_io, config));
             let hello = engine.read_request().await;
@@ -1848,6 +1856,8 @@ async fn connect_direct_link(
         product_version: ProductVersion::parse("0.1.0").expect("valid version"),
         token: None,
         live_view_base_url: None,
+        redirect_dialer: None,
+        connect_timeout: None,
     };
     let mut conn = tasks.spawn(EngineLink::connect_with_bounds(mcp_io, config, bounds));
     let hello = engine.read_request().await;

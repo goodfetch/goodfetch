@@ -6,17 +6,20 @@
 
 mod actor;
 mod admission;
+mod redirect;
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
-use actor::Actor;
+use actor::{Actor, build_hello_params, hello_timeout_map};
 pub(crate) use admission::invalid_params_error;
 use admission::{
-    Admission, CancelReply, cancelled_call_error, connection_closed_error, validate_bounds,
+    Admission, CallFailure, CancelReply, cancelled_call_error, connection_closed_error,
+    validate_bounds,
 };
 pub use admission::{CallMeta, EngineLinkBounds};
 use goodfetch_protocol::catalog::Product;
@@ -24,7 +27,18 @@ use goodfetch_protocol::connection::{CancelledBy, HelloResult, ProductVersion};
 use goodfetch_protocol::jsonrpc::{ErrorObject, TraceContext};
 use goodfetch_protocol::run::HumanPause;
 use goodfetch_protocol::settings::SettingLimit;
+use goodfetch_rpc_client::call_bounds::CallBounds;
+use goodfetch_rpc_client::deadline::Deadline;
+pub use goodfetch_rpc_client::error::RedirectDialError;
+pub use goodfetch_rpc_client::redirect::{
+    BoxedRead, BoxedWrite, DialFuture, RedirectDialer, SharedRedirectDialer,
+};
+use goodfetch_rpc_client::redirect::{
+    GreetedRedirect, RedirectOrchestrator, run_moved_advertise_url,
+};
 use goodfetch_rpc_client::write_queue::{Unwritten, write_queue};
+pub use redirect::{ExpiryBudget, SupervisedCancelHandle, SupervisedEngineCall};
+use redirect::{RedirectContext, SupervisedRedirectPayload, TempLinkGuard, TrackerCloseGuard};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
@@ -70,6 +84,12 @@ pub struct EngineLinkConfig {
     pub token: Option<String>,
     /// Optional base URL for Human pause links (credentials are always stripped).
     pub live_view_base_url: Option<String>,
+    /// Optional transport-agnostic dialer for single-hop `run_moved` redirects
+    /// (ADR 0055). Leave `None` on in-process / Attached engine links so zero
+    /// redirects are attempted.
+    pub redirect_dialer: Option<SharedRedirectDialer>,
+    /// Optional `timeout.connect` bounding redirect dial + `hello` handshakes.
+    pub connect_timeout: Option<Duration>,
 }
 
 impl fmt::Debug for EngineLinkConfig {
@@ -80,6 +100,8 @@ impl fmt::Debug for EngineLinkConfig {
             .field("product_version", &self.product_version)
             .field("token", &self.token.as_ref().map(|_| "[redacted]"))
             .field("live_view_base_url", &self.live_view_base_url)
+            .field("redirect_dialer", &self.redirect_dialer)
+            .field("connect_timeout", &self.connect_timeout)
             .finish()
     }
 }
@@ -143,67 +165,10 @@ pub struct EngineLink {
     admission: Arc<Admission>,
     tasks: TaskTracker,
     hello_timeouts: TimeoutMap,
+    redirect: Option<Arc<RedirectContext>>,
 }
 
-/// Cloneable cancellation trigger for a [`SupervisedEngineCall`].
-#[derive(Clone, Debug)]
-pub struct SupervisedCancelHandle {
-    req_id: i64,
-    admission: Arc<Admission>,
-}
-
-impl SupervisedCancelHandle {
-    /// Requests cancellation of the bound invocation without discarding its
-    /// engine reply channel (preserving `#4870` place-holding and resolving
-    /// cancel-vs-delivery races accurately).
-    pub fn request_cancel(&self) {
-        self.admission
-            .cancel(self.req_id, CancelReply::AwaitTerminal);
-    }
-}
-
-/// An admitted engine call owned by a supervised continuation task rather than
-/// a single MCP request future.
-pub struct SupervisedEngineCall {
-    req_id: i64,
-    admission: Arc<Admission>,
-    reply_rx: oneshot::Receiver<Result<CallOutcome, ErrorObject>>,
-}
-
-impl SupervisedEngineCall {
-    /// Returns a cloneable cancellation handle bound strictly to this
-    /// invocation's JSON-RPC request ID.
-    #[must_use]
-    pub fn cancel_handle(&self) -> SupervisedCancelHandle {
-        SupervisedCancelHandle {
-            req_id: self.req_id,
-            admission: Arc::clone(&self.admission),
-        }
-    }
-
-    /// Awaits the engine's terminal response or error for this invocation.
-    ///
-    /// # Errors
-    ///
-    /// Returns the engine's [`ErrorObject`], `deadline_exceeded`,
-    /// `call_cancelled`, `engine_panicked`, or `connection_lost`.
-    ///
-    /// # Cancel safety
-    ///
-    /// Dropping this future withdraws/cancels the call on the engine link.
-    pub async fn wait(self) -> Result<Value, ErrorObject> {
-        let mut drop_guard = CancelOnDrop::new(Arc::clone(&self.admission), self.req_id);
-        let reply = self.reply_rx.await;
-        drop_guard.disarm();
-        let outcome = reply.unwrap_or_else(|_| {
-            Err(connection_closed_error(
-                "The engine connection closed before answering.",
-            ))
-        })?;
-        Ok(outcome.result)
-    }
-}
-
+#[derive(Clone, Copy)]
 pub(crate) struct SequenceSpec {
     pub(super) item_method: &'static str,
     pub(super) max_items: usize,
@@ -342,6 +307,21 @@ impl EngineLink {
         W: AsyncWrite + Unpin + Send + 'static,
     {
         let validated = validate_bounds(bounds).map_err(EngineLinkError::Refused)?;
+        let redirect = config.redirect_dialer.clone().map(|dialer| {
+            let temp_config = EngineLinkConfig {
+                product: config.product,
+                product_version: config.product_version.clone(),
+                token: config.token.clone(),
+                live_view_base_url: config.live_view_base_url.clone(),
+                redirect_dialer: None,
+                connect_timeout: None,
+            };
+            Arc::new(RedirectContext {
+                orchestrator: RedirectOrchestrator::new(dialer, config.connect_timeout),
+                temp_config,
+                bounds: validated,
+            })
+        });
         let queued_unwritten = Unwritten::new();
         let (writes, writer_rx) = write_queue();
         let writer_unwritten = writes.unwritten();
@@ -370,9 +350,51 @@ impl EngineLink {
                 admission,
                 tasks,
                 hello_timeouts,
+                redirect,
             },
             hello_result,
         ))
+    }
+
+    /// Constructs a temporary non-redirecting [`EngineLink`] from an already
+    /// `hello`-greeted redirect stream (`id = 1` consumed by `hello`, `id = 2`
+    /// reserved for `events.subscribe`, calls starting at `id = 3`).
+    pub(super) fn from_greeted(
+        greeted: GreetedRedirect,
+        config: EngineLinkConfig,
+        bounds: CallBounds,
+        shared_across_callers: bool,
+        tasks: TaskTracker,
+    ) -> Self {
+        let hello_timeouts = hello_timeout_map(&greeted.hello);
+        let queued_unwritten = Unwritten::new();
+        let (writes, writer_rx) = write_queue();
+        let writer_unwritten = writes.unwritten();
+        let (wake_tx, wake_rx) = mpsc::channel(1);
+        let admission = Admission::new(bounds, queued_unwritten, writer_unwritten, wake_tx, 3);
+        if shared_across_callers {
+            admission.mark_shared_across_callers();
+        }
+        let actor = Actor::new(
+            config,
+            Arc::clone(&admission),
+            wake_rx,
+            tasks.clone(),
+            CancellationToken::new(),
+        );
+        tasks.spawn(actor.run_greeted(
+            greeted.reader,
+            greeted.writer,
+            greeted.hello,
+            writes,
+            writer_rx,
+        ));
+        Self {
+            admission,
+            tasks,
+            hello_timeouts,
+            redirect: None,
+        }
     }
 
     /// Returns the positive millisecond timeout resolved by the engine for
@@ -410,14 +432,28 @@ impl EngineLink {
         progress: Option<mpsc::Sender<ProgressUpdate>>,
         meta: CallMeta,
     ) -> Result<SupervisedEngineCall, ErrorObject> {
+        // Clone payload and progress sender ONLY when a redirect dialer is
+        // configured so non-redirecting links incur zero extra allocations.
+        let redirect = self.redirect.as_ref().map(|context| {
+            Box::new(SupervisedRedirectPayload {
+                context: Arc::clone(context),
+                shared_across_callers: self.admission.is_shared_across_callers(),
+                method: method.to_owned(),
+                arguments: arguments.clone(),
+                trace: trace.clone(),
+                progress: progress.clone(),
+                meta,
+            })
+        });
         let (req_id, reply_rx) = self
             .admission
             .submit(method, arguments, trace, meta, progress, None)?;
-        Ok(SupervisedEngineCall {
+        Ok(SupervisedEngineCall::new(
             req_id,
-            admission: Arc::clone(&self.admission),
+            Arc::clone(&self.admission),
             reply_rx,
-        })
+            redirect,
+        ))
     }
 
     /// Invokes a catalog operation on the engine.
@@ -603,31 +639,140 @@ impl EngineLink {
         meta: CallMeta,
         cancel: CancellationToken,
     ) -> Result<CallOutcome, ErrorObject> {
+        // Clone call inputs ONLY when a redirect dialer is attached so
+        // non-redirecting links (InMemory / Attached / E1) perform zero copies.
+        let saved = self.redirect.as_ref().map(|context| {
+            (
+                Arc::clone(context),
+                arguments.clone(),
+                trace.clone(),
+                progress.clone(),
+                sequence,
+            )
+        });
+        let failure = match self
+            .call_once(method, arguments, trace, progress, sequence, meta, &cancel)
+            .await
+        {
+            Ok(outcome) => return Ok(outcome),
+            Err(failure) => failure,
+        };
+
+        let Some((context, saved_args, saved_trace, saved_progress, saved_seq)) = saved else {
+            return Err(failure.error);
+        };
+        if failure.sequence_items_received || run_moved_advertise_url(&failure.error).is_none() {
+            return Err(failure.error);
+        }
         if cancel.is_cancelled() {
             return Err(cancelled_call_error(
                 CancelledBy::Client,
                 "The tool call was cancelled.",
             ));
         }
+
+        let call_timeout = meta
+            .timeout_setting
+            .and_then(|key| Deadline::from_wire_params(key, saved_args.get("timeout")))
+            .and_then(Deadline::explicit_after);
+        let hello_params = build_hello_params(&context.temp_config);
+        let tracker_guard = TrackerCloseGuard::new(TaskTracker::new());
+        let runtime = tokio::runtime::Handle::current();
+        let greeted = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                drop(tracker_guard);
+                return Err(cancelled_call_error(
+                    CancelledBy::Client,
+                    "The tool call was cancelled.",
+                ));
+            }
+            res = context.orchestrator.open_for_run_moved(
+                failure.error,
+                &hello_params,
+                call_timeout,
+                &runtime,
+                tracker_guard.tracker(),
+                None,
+            ) => match res {
+                Ok(greeted) => greeted,
+                Err(err) => {
+                    tracker_guard.close_and_wait().await;
+                    return Err(err);
+                }
+            }
+        };
+
+        let temp_link = Self::from_greeted(
+            greeted,
+            context.temp_config.clone(),
+            context.bounds,
+            self.admission.is_shared_across_callers(),
+            tracker_guard.take(),
+        );
+        // Declared before `call_once` so dropping this future mid-redirect
+        // runs `CancelOnDrop` (queuing `$/cancel`) BEFORE `TempLinkGuard::drop`
+        // closes the temporary link.
+        let temp_guard = TempLinkGuard::new(temp_link);
+        let redirected = temp_guard
+            .link()
+            .call_once(
+                method,
+                saved_args,
+                saved_trace,
+                saved_progress,
+                saved_seq,
+                meta,
+                &cancel,
+            )
+            .await
+            .map_err(|err| err.error);
+        temp_guard.close().await;
+        redirected
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal single-attempt helper shared between primary and redirected links"
+    )]
+    async fn call_once(
+        &self,
+        method: &str,
+        arguments: Map<String, Value>,
+        trace: TraceContext,
+        progress: Option<mpsc::Sender<ProgressUpdate>>,
+        sequence: Option<SequenceSpec>,
+        meta: CallMeta,
+        cancel: &CancellationToken,
+    ) -> Result<CallOutcome, CallFailure> {
+        if cancel.is_cancelled() {
+            return Err(CallFailure::new(cancelled_call_error(
+                CancelledBy::Client,
+                "The tool call was cancelled.",
+            )));
+        }
         let (req_id, mut reply_rx) = self
             .admission
-            .submit(method, arguments, trace, meta, progress, sequence)?;
+            .submit(method, arguments, trace, meta, progress, sequence)
+            .map_err(CallFailure::new)?;
         let mut drop_guard = CancelOnDrop::new(Arc::clone(&self.admission), req_id);
 
         tokio::select! {
             biased;
             reply = &mut reply_rx => {
                 drop_guard.disarm();
-                reply.unwrap_or_else(|_| Err(connection_closed_error("The engine connection closed before answering.")))
+                reply.unwrap_or_else(|_| Err(CallFailure::new(connection_closed_error(
+                    "The engine connection closed before answering.",
+                ))))
             }
             () = cancel.cancelled() => {
                 drop_guard.disarm();
                 drop(reply_rx);
                 self.admission.cancel(req_id, CancelReply::Discard);
-                Err(cancelled_call_error(
+                Err(CallFailure::new(cancelled_call_error(
                     CancelledBy::Client,
                     "The tool call was cancelled.",
-                ))
+                )))
             }
         }
     }

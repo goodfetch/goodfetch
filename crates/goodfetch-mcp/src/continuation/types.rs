@@ -626,6 +626,8 @@ pub(crate) struct AdmittedContinuation {
     pub(crate) continuation_id: String,
     /// Fixed RFC 3339 UTC retention expiry.
     pub(crate) expires_at: String,
+    /// Admission-fixed expiry timestamp in Unix epoch milliseconds.
+    pub(crate) expires_at_ms: u64,
     /// Initial bounded wait duration in milliseconds.
     pub(crate) wait_ms: u64,
     /// Optional per-page byte cap for the initial response.

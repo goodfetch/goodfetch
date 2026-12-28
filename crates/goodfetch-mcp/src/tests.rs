@@ -196,6 +196,8 @@ where
         product_version: ProductVersion::parse("0.1.0").unwrap(),
         token: None,
         live_view_base_url,
+        redirect_dialer: None,
+        connect_timeout: None,
     };
     let (link, _hello) = EngineLink::connect(mcp_engine_side, config)
         .await
@@ -521,6 +523,8 @@ fn cancelled_tool_call_reports_a_non_retryable_client_cancellation() {
                 product_version: ProductVersion::parse("0.1.0").unwrap(),
                 token: None,
                 live_view_base_url: None,
+                redirect_dialer: None,
+                connect_timeout: None,
             };
             let (link, _) = EngineLink::connect(client, config).await.unwrap();
             let mut args = Map::new();
@@ -2407,6 +2411,8 @@ impl crate::engine::EngineConnector for ScriptedSessionConnector {
                     product_version: ProductVersion::parse("0.1.0").unwrap(),
                     token: None,
                     live_view_base_url: None,
+                    redirect_dialer: None,
+                    connect_timeout: None,
                 },
             )
             .await?;
@@ -3007,6 +3013,8 @@ impl crate::engine::EngineConnector for RecordingEngineConnector {
                         .unwrap(),
                     token: Some("internal-engine-only-token".to_owned()),
                     live_view_base_url: None,
+                    redirect_dialer: None,
+                    connect_timeout: None,
                 },
             )
             .await?;
@@ -3362,6 +3370,8 @@ fn engine_link_config_debug_redacts_token() {
         product_version: ProductVersion::parse("0.1.0").unwrap(),
         token: Some(secret.to_owned()),
         live_view_base_url: Some("http://127.0.0.1:7601".to_owned()),
+        redirect_dialer: None,
+        connect_timeout: None,
     };
     let rendered = format!("{config:?}");
     assert!(
@@ -4626,6 +4636,8 @@ async fn make_negotiation_server(tasks: &TaskTracker) -> McpServer {
             product_version: ProductVersion::parse("0.1.0").unwrap(),
             token: None,
             live_view_base_url: None,
+            redirect_dialer: None,
+            connect_timeout: None,
         },
     )
     .await

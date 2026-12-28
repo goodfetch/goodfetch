@@ -68,6 +68,12 @@ impl ContinuationStore {
         self.limits
     }
 
+    /// Returns the injected continuation clock.
+    #[must_use]
+    pub(crate) fn clock(&self) -> &ContinuationClock {
+        &self.clock
+    }
+
     /// Runs every pre-invocation admission check and reserves capacity
     /// atomically BEFORE any engine message is sent (AC 4).
     ///
@@ -132,6 +138,7 @@ impl ContinuationStore {
         Ok(AdmittedContinuation {
             continuation_id,
             expires_at: expires_at_rfc3339,
+            expires_at_ms,
             wait_ms: req.request.wait_ms,
             max_bytes: req.request.max_bytes,
         })

@@ -76,6 +76,9 @@ pub(super) enum KeyAcquisition<M> {
     Granted(M),
     /// Another engine is using the key; mark it contested in `shared`.
     Contested,
+    /// Acquisition was skipped or failed transiently; leave `shared`
+    /// unchanged so the caller falls back for this attempt.
+    Skipped,
 }
 
 /// Outcome of executing one Delegation acquisition chunk against the backing
@@ -187,6 +190,14 @@ pub(super) enum ReleaseCommit<P> {
     /// `MemoryTables`, calls `memory::Store::recall`, and marks `key` in
     /// `shared`.
     Recalled { promoted: Vec<(i64, P)> },
+    /// Local TTL expiry: records promoted handles, removes Delegation,
+    /// calls `memory::Store::recall`, does not mark `shared`, and forgets
+    /// `MemoryTables` unless `retain_tables` is true (ADR 0053 degraded
+    /// outage preserves local backoff, `Retry-After`, and halving).
+    ExpiredLocally {
+        promoted: Vec<(i64, P)>,
+        retain_tables: bool,
+    },
 }
 
 /// Concrete internal coordinator owning local Delegation state and flows for
@@ -241,6 +252,37 @@ impl<M, P> DelegationCoordinator<M, P> {
         self.delegations.get(key).map(|delegation| &delegation.rule)
     }
 
+    /// Number of in-memory delegated Permits currently in flight under `key`.
+    pub(super) fn in_flight(&self, key: &str) -> u64 {
+        self.store.in_flight(key)
+    }
+
+    /// Whether `key` currently has an active Delegation entry (live or
+    /// awaiting local expiry).
+    pub(super) fn contains_delegation(&self, key: &str) -> bool {
+        self.delegations.contains_key(key)
+    }
+
+    /// Keys of all active Delegations held by this coordinator.
+    pub(super) fn delegated_keys(&self) -> Vec<String> {
+        self.delegations.keys().cloned().collect()
+    }
+
+    /// Read-only view of each active Delegation's key and adapter metadata.
+    pub(super) fn delegation_metas(&self) -> impl Iterator<Item = (&str, &M)> {
+        self.delegations
+            .iter()
+            .map(|(key, delegation)| (key.as_str(), &delegation.meta))
+    }
+
+    /// Mutable access to an active Delegation's adapter metadata `M` (for
+    /// example renewing server-clock expiry timestamps).
+    pub(super) fn meta_mut(&mut self, key: &str) -> Option<&mut M> {
+        self.delegations
+            .get_mut(key)
+            .map(|delegation| &mut delegation.meta)
+    }
+
     /// Updates adapter metadata `M` for an active Delegation (for example
     /// after SQLite `REHOLD` commits).
     pub(super) fn update_meta(&mut self, key: &str, meta: M) {
@@ -249,7 +291,8 @@ impl<M, P> DelegationCoordinator<M, P> {
         }
     }
 
-    fn has_live_delegation(&self, key: &str, is_live: impl Fn(&M) -> bool) -> bool {
+    /// Whether `key` holds an active Delegation that satisfies `is_live`.
+    pub(super) fn has_live_delegation(&self, key: &str, is_live: impl Fn(&M) -> bool) -> bool {
         self.delegations
             .get(key)
             .is_some_and(|delegation| is_live(&delegation.meta))
@@ -353,6 +396,7 @@ impl<M, P> DelegationCoordinator<M, P> {
                         KeyAcquisition::Contested => {
                             self.shared.insert(take.key.clone().into_owned());
                         }
+                        KeyAcquisition::Skipped => {}
                     }
                 }
             }
@@ -531,6 +575,18 @@ impl<M, P> DelegationCoordinator<M, P> {
                 }
                 self.store.recall(key);
                 self.shared.insert(key.to_owned());
+            }
+            ReleaseCommit::ExpiredLocally {
+                promoted,
+                retain_tables,
+            } => {
+                self.recalled.extend(promoted);
+                if let Some(delegation) = self.delegations.remove(key)
+                    && !retain_tables
+                {
+                    delegation.rule.0.forget(&mut self.tables, key);
+                }
+                self.store.recall(key);
             }
         }
     }

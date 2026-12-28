@@ -4161,3 +4161,276 @@ fn non_delegated_record_ending_preserves_preexisting_remote_ready_at_and_ceiling
         owner.stop().await;
     });
 }
+
+/// When a store Delegation expires locally during an outage (ADR 0053), the
+/// coordinator retains `MemoryTables` state (so learned halving/backoff keeps
+/// bounding degraded admission) and promotes in-flight delegated Permits into
+/// `degraded_permits` so their subsequent `give_back` settles locally, wakes
+/// local waiters, and frees room without contacting the unreachable store
+/// (#5110).
+///
+/// Covers: `story:3-84`
+#[test]
+fn degraded_delegation_expiry_preserves_rule_state_and_settles_promoted_permit_locally() {
+    let env = TestEnv::new();
+    let valkey = Valkey::start_tcp(&env);
+    let toxiproxy = Toxiproxy::start(&env).unwrap();
+    let proxy = toxiproxy
+        .proxy(
+            "degraded-expiry-proxy",
+            valkey.addr().unwrap(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        )
+        .unwrap();
+
+    goodfetch_test_support::real_time_runtime().block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let config = PolitenessStoreConfiguration::read(&json!({
+            "namespace": "degraded-expiry",
+            "addressing": { "kind": "server", "url": format!("redis://{proxy}") },
+        }))
+        .unwrap();
+        let options = PolitenessOptions {
+            store_delegation_ttl: Duration::from_millis(1_200),
+            store_permit_lease: Duration::from_millis(1_200),
+            store_heartbeat_ttl: Duration::from_millis(900),
+            store_request_timeout: Duration::from_millis(200),
+            store_degraded_max: Duration::from_millis(6_000),
+            store_reconnect_initial: Duration::from_millis(100),
+            ..PolitenessOptions::default()
+        };
+        let store = PolitenessStore::connect(&config, None)
+            .await
+            .unwrap()
+            .with_command_timeout(Duration::from_millis(800));
+        let politeness = Politeness::open_store(
+            store,
+            &options,
+            "engine-a".to_owned(),
+            Clock::system(),
+            &owner,
+        )
+        .await
+        .unwrap();
+        let mut degraded = politeness.store_degraded();
+        let mut wakes = politeness.wakes();
+        let holder = test_holder(&env, "run-a", true);
+        let waiter = test_holder(&env, "run-waiter", true);
+        let rule = ceiling_rule(4);
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+        // Acquire a live Delegation at cap 4 and learn a halved ceiling of 2
+        // via 429 while keeping `p1` in flight across the outage and expiry.
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            let Taken::Granted(permit) = politeness
+                .take("halved.example", &holder, rule.clone(), now)
+                .await
+                .unwrap()
+            else {
+                panic!("delegated take within cap 4 must grant");
+            };
+            held.push(permit);
+        }
+        let p4 = held.pop().unwrap();
+        let p3 = held.pop().unwrap();
+        let p2 = held.pop().unwrap();
+        let p1 = held.pop().unwrap();
+        politeness
+            .give_back(p4, rule.clone(), Ending::TooManyRequests(None), now)
+            .await
+            .unwrap();
+        politeness
+            .give_back(p3, rule.clone(), Ending::Done, now)
+            .await
+            .unwrap();
+        politeness
+            .give_back(p2, rule.clone(), Ending::Done, now)
+            .await
+            .unwrap();
+
+        // Cut off Valkey while `p1` is still in flight and ceiling == 2.
+        toxiproxy.cut("degraded-expiry-proxy").unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !degraded.borrow().degraded {
+                degraded.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("engine enters degraded mode on Toxiproxy cut");
+        let degraded_at = Clock::system().now();
+
+        // Wait past local Delegation expiry; `p1` must promote into
+        // `degraded_permits` and `MemoryTables` must retain `ceiling == 2`.
+        Clock::system()
+            .sleep_until(degraded_at + options.store_delegation_ttl + Duration::from_millis(100))
+            .await;
+
+        let d2 = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match politeness
+                    .take("halved.example", &holder, rule.clone(), now)
+                    .await
+                    .unwrap()
+                {
+                    Taken::Granted(permit) => return permit,
+                    Taken::Wait(Some(_)) => {
+                        assert!(
+                            !degraded.borrow().admission_stopped,
+                            "degraded_max elapsed before degraded admission opened"
+                        );
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    other => panic!("expected degraded grant for slot 2/2, got {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("degraded slot 2/2 granted after expiry + drain");
+
+        // With `p1` (promoted) + `d2` (degraded) = 2 in flight and preserved
+        // `ceiling == 2` (NOT forgotten back to 4), a 3rd take must wait.
+        assert_eq!(
+            politeness
+                .take("halved.example", &waiter, rule.clone(), now)
+                .await
+                .unwrap(),
+            Taken::Wait(None),
+            "preserved MemoryTables ceiling=2 must block a 3rd permit while promoted p1 + d2 are in flight"
+        );
+
+        // Returning the promoted delegated permit `p1` while still cut off
+        // must settle locally via `degraded_permits`, wake `run-waiter`, and
+        // free its slot for a new degraded take.
+        politeness
+            .give_back(p1, rule.clone(), Ending::Done, now)
+            .await
+            .unwrap();
+        let woken = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let wake = wakes.recv().await.unwrap();
+                if wake.key == "halved.example" && wake.run_id == "run-waiter" {
+                    return wake;
+                }
+            }
+        })
+        .await
+        .expect("local degraded give_back wakes waiting Run");
+        assert_eq!(woken.run_id, "run-waiter");
+
+        let Taken::Granted(d3) = politeness
+            .take("halved.example", &waiter, rule.clone(), now)
+            .await
+            .unwrap()
+        else {
+            panic!("waiter must take the slot freed by promoted permit p1");
+        };
+        politeness
+            .give_back(d2, rule.clone(), Ending::Done, now)
+            .await
+            .unwrap();
+        politeness
+            .give_back(d3, rule, Ending::Done, now)
+            .await
+            .unwrap();
+
+        owner.cancel();
+        owner.wait().await;
+    });
+}
+
+/// If `release_delegation` encounters `StoreError::Unreachable` (for example
+/// when `stop_waiting` triggers an idle Delegation release right as the store
+/// link cuts off), the live Delegation stays intact in the coordinator while
+/// the actor enters degraded mode, so subsequent takes within the Delegation's
+/// remaining TTL still grant immediately without waiting for degraded drain
+/// (#5110).
+///
+/// Covers: `story:3-84`
+#[test]
+fn unreachable_release_delegation_keeps_live_delegation_intact_while_entering_degraded() {
+    let env = TestEnv::new();
+    let valkey = Valkey::start_tcp(&env);
+    let toxiproxy = Toxiproxy::start(&env).unwrap();
+    let proxy = toxiproxy
+        .proxy(
+            "release-unreachable-proxy",
+            valkey.addr().unwrap(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        )
+        .unwrap();
+
+    goodfetch_test_support::real_time_runtime().block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let config = PolitenessStoreConfiguration::read(&json!({
+            "namespace": "release-unreachable",
+            "addressing": { "kind": "server", "url": format!("redis://{proxy}") },
+        }))
+        .unwrap();
+        let options = PolitenessOptions {
+            store_delegation_ttl: Duration::from_secs(5),
+            store_permit_lease: Duration::from_secs(5),
+            store_heartbeat_ttl: Duration::from_secs(4),
+            // Long request timeout guarantees degraded fallback would return
+            // `Taken::Wait(Some(_))` if the Delegation had been dropped.
+            store_request_timeout: Duration::from_secs(2),
+            store_degraded_max: Duration::from_secs(10),
+            store_reconnect_initial: Duration::from_secs(2),
+            ..PolitenessOptions::default()
+        };
+        let store = PolitenessStore::connect(&config, None)
+            .await
+            .unwrap()
+            .with_command_timeout(Duration::from_millis(500));
+        let politeness = Politeness::open_store(
+            store,
+            &options,
+            "engine-a".to_owned(),
+            Clock::system(),
+            &owner,
+        )
+        .await
+        .unwrap();
+        let holder = test_holder(&env, "run-a", true);
+        let rule = ceiling_rule(2);
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+
+        let Taken::Granted(p1) = politeness
+            .take("keep-live.example", &holder, rule.clone(), now)
+            .await
+            .unwrap()
+        else {
+            panic!("initial delegated take must grant");
+        };
+        politeness
+            .give_back(p1, rule.clone(), Ending::Done, now)
+            .await
+            .unwrap();
+
+        // Cut off Valkey before the heartbeat tick fires, then call
+        // `stop_waiting` so `release_delegation` hits `StoreError::Unreachable`.
+        toxiproxy.cut("release-unreachable-proxy").unwrap();
+        politeness.stop_waiting(&holder, now).await.unwrap();
+        assert!(
+            politeness.store_degraded().borrow().degraded,
+            "unreachable release_delegation must transition actor into degraded mode"
+        );
+
+        // The live Delegation must still be intact and serve immediately rather
+        // than falling into degraded drain (`Taken::Wait(Some(_))`).
+        let Taken::Granted(p2) = politeness
+            .take("keep-live.example", &holder, rule.clone(), now)
+            .await
+            .unwrap()
+        else {
+            panic!("live Delegation preserved across unreachable release must grant immediately");
+        };
+        politeness
+            .give_back(p2, rule, Ending::Done, now)
+            .await
+            .unwrap();
+
+        owner.cancel();
+        owner.wait().await;
+    });
+}

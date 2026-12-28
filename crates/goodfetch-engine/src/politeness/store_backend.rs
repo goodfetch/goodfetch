@@ -39,13 +39,17 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use super::coordinator::{
+    AskedTakeDispatch, ChangeDecision, ChunkAcquisition, DelegationCoordinator, GiveBackDecision,
+    KeyAcquisition, RecallSnapshot, RecordEndingDecision, ReleaseCommit, TakeDecision,
+};
 use super::store::{
     DelegationAcquire, DelegationHeartbeat, HeartbeatParams, PeekShared, PolitenessStore,
     StoreError, TakeShared, WakeEvent, WakeEvents, WakeSubscriptions,
 };
 use super::{
-    DELEGATIONS_PER_TRANSACTION, Ending, Hold, Holder, KeyState, MAILBOX, Permit, PolitenessError,
-    PolitenessOptions, SharedRule, StoreDegradedStatus, Take, Taken, Verdict, Wake, memory,
+    Ending, Hold, KeyState, MAILBOX, Permit, PolitenessError, PolitenessOptions, SharedRule,
+    StoreDegradedStatus, Take, Taken, Verdict, Wake, memory,
 };
 use crate::clock::Clock;
 use crate::metrics::Metrics;
@@ -101,15 +105,11 @@ impl StoreBackend {
             degraded,
             metrics: options.metrics.clone(),
             connection: ConnectionState::Connected,
-            memory: memory::Store::with_wake_grace(options.wake_grace),
-            tables: memory::MemoryTables::default(),
-            delegations: BTreeMap::new(),
-            recalled: HashMap::new(),
+            coordinator: DelegationCoordinator::new(options.wake_grace, options.work.clone()),
             active_leases: BTreeMap::new(),
             degraded_permits: BTreeMap::new(),
             heartbeats: BTreeMap::new(),
             next_shared_id: -1,
-            shared: HashSet::new(),
             subscribed: HashMap::new(),
             channel_to_key: HashMap::new(),
             waiters: BTreeMap::new(),
@@ -261,11 +261,26 @@ enum StoreCommand {
     Change(Box<dyn ErasedStoreChange>),
 }
 
+/// Outcome of attempting to run a [`KeyState`] change through a live
+/// Delegation in the coordinator.
+enum DelegatedChangeOutcome {
+    /// Applied in memory under a live Delegation; carries encoded store bytes
+    /// when `KeyState::asked` requires immediate write-back.
+    Applied(Option<Vec<u8>>),
+    /// Key is not under a live Delegation; caller runs the backing-store or
+    /// degraded fallback path.
+    NotDelegated,
+}
+
 /// Type-erased [`KeyState`] change run on the store actor.
 trait ErasedStoreChange: Send {
     fn store_target(&self) -> Option<(String, &'static str)>;
-    fn delegated_key(&self) -> Option<String>;
-    fn apply_in_memory(&mut self, tables: &mut memory::MemoryTables) -> Option<Vec<u8>>;
+    fn try_delegated(
+        &mut self,
+        coordinator: &mut DelegationCoordinator<StoreDelegationMeta, (String, String)>,
+        now: Instant,
+    ) -> DelegatedChangeOutcome;
+    fn apply_in_memory(&mut self, tables: &mut memory::MemoryTables);
     fn apply_with_store_bytes(
         &mut self,
         bytes: Option<&[u8]>,
@@ -294,25 +309,50 @@ where
         Some((key.to_owned(), part))
     }
 
-    fn delegated_key(&self) -> Option<String> {
-        S::delegated_under(self.key.borrow()).map(str::to_owned)
+    fn try_delegated(
+        &mut self,
+        coordinator: &mut DelegationCoordinator<StoreDelegationMeta, (String, String)>,
+        now: Instant,
+    ) -> DelegatedChangeOutcome {
+        let Some(change) = self.change.take() else {
+            return DelegatedChangeOutcome::Applied(None);
+        };
+        let key = self.key.borrow();
+        let Ok(decision) = coordinator.change::<S, _, std::convert::Infallible, _, _>(
+            key,
+            self.reads,
+            |meta| now < meta.expires_at,
+            |tables, key, reads| Ok(S::load_from(tables, key, reads)),
+            change,
+        );
+        match decision {
+            ChangeDecision::Delegated { answer, asked } => {
+                let persist = asked.and_then(|(state, _)| {
+                    S::encode_store_from(coordinator.tables(), key).or_else(|| state.encode_store())
+                });
+                if let Some(tx) = self.answer.take() {
+                    let _ = tx.send(Ok(answer));
+                }
+                DelegatedChangeOutcome::Applied(persist)
+            }
+            ChangeDecision::BackingStore(change) => {
+                self.change = Some(change);
+                DelegatedChangeOutcome::NotDelegated
+            }
+        }
     }
 
-    fn apply_in_memory(&mut self, tables: &mut memory::MemoryTables) -> Option<Vec<u8>> {
-        let change = self.change.take()?;
+    fn apply_in_memory(&mut self, tables: &mut memory::MemoryTables) {
+        let Some(change) = self.change.take() else {
+            return;
+        };
         let key = self.key.borrow();
         let mut state = S::load_from(tables, key, self.reads);
         let (result, writes) = change(&mut state);
         state.save_to(tables, key, &writes);
-        let persist = if S::asked(&writes) {
-            S::encode_store_from(tables, key).or_else(|| state.encode_store())
-        } else {
-            None
-        };
         if let Some(answer) = self.answer.take() {
             let _ = answer.send(Ok(result));
         }
-        persist
     }
 
     fn apply_with_store_bytes(
@@ -349,9 +389,10 @@ enum ConnectionState {
     },
 }
 
-struct StoreDelegation {
-    runs: Vec<Holder>,
-    rule: SharedRule,
+/// Server-clock renewal timestamps attached to each active Delegation in the
+/// coordinator.
+#[derive(Clone, Copy)]
+struct StoreDelegationMeta {
     expires_at: Instant,
     last_renewed: Instant,
 }
@@ -407,12 +448,10 @@ struct StoreActor {
     degraded: watch::Sender<StoreDegradedStatus>,
     metrics: Option<Metrics>,
     connection: ConnectionState,
-    memory: memory::Store,
-    tables: memory::MemoryTables,
-    delegations: BTreeMap<String, StoreDelegation>,
-    /// Local delegated permit ID -> `(key, store_token)` for permits promoted
-    /// to store leases (or degraded permits on outage expiry).
-    recalled: HashMap<i64, (String, String)>,
+    /// Shared local-delegation coordinator owning in-memory Permits,
+    /// `MemoryTables`, active Delegations, recalled Permit tokens, and
+    /// contested shared keys.
+    coordinator: DelegationCoordinator<StoreDelegationMeta, (String, String)>,
     /// Active non-delegated (or recalled) store Permit leases, by local permit ID.
     active_leases: BTreeMap<i64, ActiveLease>,
     /// Permits admitted locally during a degraded period (or promoted from an
@@ -421,8 +460,6 @@ struct StoreActor {
     /// Heartbeat and store-granted degraded share state per active key.
     heartbeats: BTreeMap<String, KeyHeartbeat>,
     next_shared_id: i64,
-    /// Keys shared across engines (do not ask for a Delegation until alone).
-    shared: HashSet<String>,
     /// Subscribed key -> channel name.
     subscribed: HashMap<String, String>,
     /// Channel name -> Politeness key.
@@ -589,7 +626,7 @@ impl StoreActor {
             .values()
             .filter(|permit| permit.key == key)
             .count();
-        let mem = self.memory.in_flight(key);
+        let mem = self.coordinator.in_flight(key);
         mem.saturating_add(u64::try_from(active.saturating_add(degraded)).unwrap_or(u64::MAX))
     }
 
@@ -743,112 +780,107 @@ impl StoreActor {
         asked: &mut Vec<AskedStoreTake>,
     ) {
         self.ensure_heartbeat_entry(&take.key, take.rule.0.concurrency(), &take.holder.run_id);
-        let delegates = take.rule.0.delegates();
-        if delegates && self.has_live_delegation(&take.key) {
-            let taken = self.taken_delegated(&take);
-            let _ = answer.send(Ok(taken));
-        } else if self.is_degraded() {
-            self.expire_delegation_if_needed(&take.key);
-            let taken = self.taken_degraded(&take);
-            let _ = answer.send(Ok(taken));
-        } else if delegates && take.holder.delegates && !self.shared.contains(&*take.key) {
-            // Drop any expired local delegation before attempting a fresh one.
-            self.expire_delegation_if_needed(&take.key);
-            asked.push(AskedStoreTake { take, answer });
-        } else {
-            self.expire_delegation_if_needed(&take.key);
-            let result = self.taken_shared(&take).await;
-            let _ = answer.send(result);
+        let now = self.clock.now();
+        let allow_new = !self.is_degraded();
+        match self
+            .coordinator
+            .take(&take, |meta| now < meta.expires_at, allow_new)
+        {
+            TakeDecision::Delegated { taken, wake } => {
+                if let Some(turn) = wake {
+                    let _ = self.wakes.send(turn.wake);
+                }
+                let _ = answer.send(Ok(taken));
+            }
+            TakeDecision::AskDelegation => {
+                // Drop any expired local delegation before attempting a fresh one.
+                self.expire_delegation_if_needed(&take.key);
+                asked.push(AskedStoreTake { take, answer });
+            }
+            TakeDecision::BackingStore => {
+                self.expire_delegation_if_needed(&take.key);
+                if self.is_degraded() {
+                    let taken = self.taken_degraded(&take);
+                    let _ = answer.send(Ok(taken));
+                } else {
+                    let result = self.taken_shared(&take).await;
+                    let _ = answer.send(result);
+                }
+            }
         }
     }
 
     fn has_live_delegation(&self, key: &str) -> bool {
         let now = self.clock.now();
-        self.delegations
-            .get(key)
-            .is_some_and(|delegation| now < delegation.expires_at)
+        self.coordinator
+            .has_live_delegation(key, |meta| now < meta.expires_at)
     }
 
     fn expire_delegation_if_needed(&mut self, key: &str) {
         let now = self.clock.now();
-        let expired = self
-            .delegations
-            .get(key)
-            .is_some_and(|delegation| now >= delegation.expires_at);
-        if expired {
-            tracing::debug!(key, "a store Delegation expired locally");
-            tracing::trace!(
-                target: TRACE_TARGET,
-                transition = "expire_delegation",
-                engine = %self.engine,
-                key = %key,
-            );
-            if let Some(delegation) = self.delegations.remove(key) {
-                let (permits, waiting) = self.memory.recall_view(key);
-                let in_flight = u64::try_from(permits.len()).unwrap_or(u64::MAX);
-                if self.is_degraded() {
-                    for permit_id in permits {
-                        let token = self.permit_token(permit_id);
-                        self.recalled
-                            .insert(permit_id, (key.to_owned(), token.clone()));
-                        self.degraded_permits.insert(
-                            permit_id,
-                            DegradedPermit {
-                                key: key.to_owned(),
-                                token,
-                                last_in_flight: in_flight,
-                            },
-                        );
-                    }
-                    if let Some(hb) = self.heartbeats.get_mut(key) {
-                        hb.degraded_admit_at = Some(delegation.expires_at + hb.max_timeout);
-                    }
-                    // Keep local rule state in memory.tables so Retry-After,
-                    // backoff and halving continue locally during the outage.
-                } else {
-                    for permit_id in permits {
-                        let token = self.permit_token(permit_id);
-                        self.recalled
-                            .insert(permit_id, (key.to_owned(), token.clone()));
-                        self.active_leases.insert(
-                            permit_id,
-                            ActiveLease {
-                                key: key.to_owned(),
-                                token,
-                                last_renewed: now,
-                                last_in_flight: in_flight,
-                            },
-                        );
-                    }
-                    delegation.rule.0.forget(&mut self.tables, key);
-                }
-                for run_id in waiting {
-                    self.record_waiter(key, &run_id);
-                }
-                self.memory.recall(key);
-                self.wake_local_waiters(key);
+        let Some(snapshot) = self.coordinator.recall_snapshot(key) else {
+            return;
+        };
+        if now < snapshot.meta.expires_at {
+            return;
+        }
+        let expires_at = snapshot.meta.expires_at;
+        let permits = snapshot.permits;
+        let waiting = snapshot.waiting;
+        tracing::debug!(key, "a store Delegation expired locally");
+        tracing::trace!(
+            target: TRACE_TARGET,
+            transition = "expire_delegation",
+            engine = %self.engine,
+            key = %key,
+        );
+        let in_flight = u64::try_from(permits.len()).unwrap_or(u64::MAX);
+        let degraded = self.is_degraded();
+        let mut promoted = Vec::with_capacity(permits.len());
+        if degraded {
+            for permit_id in permits {
+                let token = self.permit_token(permit_id);
+                promoted.push((permit_id, (key.to_owned(), token.clone())));
+                self.degraded_permits.insert(
+                    permit_id,
+                    DegradedPermit {
+                        key: key.to_owned(),
+                        token,
+                        last_in_flight: in_flight,
+                    },
+                );
+            }
+            if let Some(hb) = self.heartbeats.get_mut(key) {
+                hb.degraded_admit_at = Some(expires_at + hb.max_timeout);
+            }
+            // Keep local rule state in coordinator tables so Retry-After,
+            // backoff and halving continue locally during the outage.
+        } else {
+            for permit_id in permits {
+                let token = self.permit_token(permit_id);
+                promoted.push((permit_id, (key.to_owned(), token.clone())));
+                self.active_leases.insert(
+                    permit_id,
+                    ActiveLease {
+                        key: key.to_owned(),
+                        token,
+                        last_renewed: now,
+                        last_in_flight: in_flight,
+                    },
+                );
             }
         }
-    }
-
-    fn taken_delegated(&mut self, take: &Take<'_>) -> Taken {
-        let holder = &*take.holder;
-        if let Some(delegation) = self.delegations.get_mut(&*take.key)
-            && !delegation
-                .runs
-                .iter()
-                .any(|run| run.run_id == holder.run_id)
-        {
-            delegation.runs.push(holder.clone());
+        for run_id in waiting {
+            self.record_waiter(key, &run_id);
         }
-        let (mut taken, turn) = take.in_memory(&mut self.memory, &mut self.tables);
-        if let Taken::Granted(permit) = &mut taken {
-            permit.delegated = true;
-        }
-        if let Some(turn) = turn {
-            let _ = self.wakes.send(turn.wake);
-        }
-        taken
+        self.coordinator.finish_delegation_release(
+            key,
+            ReleaseCommit::ExpiredLocally {
+                promoted,
+                retain_tables: degraded,
+            },
+        );
+        self.wake_local_waiters(key);
     }
 
     fn check_degraded_window(
@@ -926,7 +958,7 @@ impl StoreActor {
         };
         let local_in_flight = self.local_in_flight_count(key);
         let verdict = take.rule.0.admit_degraded_store(
-            &mut self.tables,
+            self.coordinator.tables_mut(),
             key,
             local_in_flight,
             granted_share,
@@ -974,14 +1006,17 @@ impl StoreActor {
         }
     }
 
-    async fn try_acquire_delegation(&mut self, key: &str, rule: &SharedRule) {
+    async fn try_acquire_delegation(
+        &mut self,
+        key: &str,
+        rule: &SharedRule,
+    ) -> Result<KeyAcquisition<StoreDelegationMeta>, String> {
         if let Err(error) = self.ensure_subscribed(key).await {
             if matches!(error, StoreError::Unreachable(_)) {
-                self.enter_degraded(error.to_string());
-            } else {
-                tracing::warn!(%error, key, "could not subscribe to Politeness store wakes before delegating");
+                return Err(error.to_string());
             }
-            return;
+            tracing::warn!(%error, key, "could not subscribe to Politeness store wakes before delegating");
+            return Ok(KeyAcquisition::Skipped);
         }
         let before = self.clock.now();
         let reported_cap = self
@@ -1002,21 +1037,16 @@ impl StoreActor {
             .await
         {
             Ok(DelegationAcquire::Granted { state }) => {
-                self.work.count(Row::PolitenessDelegations);
                 if let Some(part) = rule.0.store_part()
                     && let Some(bytes) = state.get(part)
                 {
-                    rule.0.decode_store_into(&mut self.tables, key, bytes);
+                    rule.0
+                        .decode_store_into(self.coordinator.tables_mut(), key, bytes);
                 }
-                self.delegations.insert(
-                    key.to_owned(),
-                    StoreDelegation {
-                        runs: Vec::new(),
-                        rule: rule.clone(),
-                        expires_at: before + self.delegation_ttl,
-                        last_renewed: self.clock.now(),
-                    },
-                );
+                let meta = StoreDelegationMeta {
+                    expires_at: before + self.delegation_ttl,
+                    last_renewed: self.clock.now(),
+                };
                 let cap_val = reported_cap.unwrap_or(0);
                 if let Some(entry) = self.heartbeats.get_mut(key) {
                     entry.last_hb_sent_at = Some(before);
@@ -1038,50 +1068,77 @@ impl StoreActor {
                     engine = %self.engine,
                     key = %key,
                 );
+                Ok(KeyAcquisition::Granted(meta))
             }
             Ok(DelegationAcquire::HeldByOther { .. } | DelegationAcquire::Shared) => {
-                self.shared.insert(key.to_owned());
+                Ok(KeyAcquisition::Contested)
             }
             Err(error) => {
                 if matches!(error, StoreError::Unreachable(_)) {
-                    self.enter_degraded(error.to_string());
-                } else {
-                    tracing::warn!(%error, key, "could not acquire Politeness store Delegation; falling back to shared take");
+                    return Err(error.to_string());
                 }
+                tracing::warn!(%error, key, "could not acquire Politeness store Delegation; falling back to shared take");
+                Ok(KeyAcquisition::Skipped)
             }
         }
     }
 
     async fn take_asked_delegations(&mut self, asked: Vec<AskedStoreTake>) {
-        let mut seen = HashSet::new();
-        let unique_keys: Vec<(String, SharedRule)> = asked
-            .iter()
-            .filter_map(|item| {
-                let key = item.take.key.as_ref();
-                if !self.has_live_delegation(key) && seen.insert(key.to_owned()) {
-                    Some((key.to_owned(), item.take.rule.as_ref().clone()))
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let now = self.clock.now();
+        let batch = self.coordinator.plan_delegation_chunks(
+            &asked,
+            |item| &item.take,
+            |meta| now < meta.expires_at,
+        );
 
-        for chunk in unique_keys.chunks(DELEGATIONS_PER_TRANSACTION) {
-            for (key, rule) in chunk {
-                if self.is_degraded() {
-                    break;
+        for chunk in batch.chunks() {
+            if self.is_degraded() {
+                break;
+            }
+            let mut results = Vec::with_capacity(chunk.len());
+            let mut unreachable_reason = None;
+            for &idx in chunk {
+                let take = &asked[idx].take;
+                match self.try_acquire_delegation(&take.key, &take.rule).await {
+                    Ok(outcome) => results.push((idx, outcome)),
+                    Err(reason) => {
+                        results.push((idx, KeyAcquisition::Skipped));
+                        unreachable_reason = Some(reason);
+                        break;
+                    }
                 }
-                self.try_acquire_delegation(key, rule).await;
+            }
+            self.coordinator.commit_delegation_chunk(
+                &asked,
+                |item| &item.take,
+                ChunkAcquisition::Completed(results),
+            );
+            if let Some(reason) = unreachable_reason {
+                self.enter_degraded(reason);
+                break;
             }
         }
 
         for item in asked {
-            let answer = if self.has_live_delegation(&item.take.key) {
-                Ok(self.taken_delegated(&item.take))
-            } else if self.is_degraded() {
-                Ok(self.taken_degraded(&item.take))
-            } else {
-                self.taken_shared(&item.take).await
+            let now = self.clock.now();
+            let answer = match self
+                .coordinator
+                .dispatch_asked_take(&item.take, |meta| now < meta.expires_at)
+            {
+                AskedTakeDispatch::Delegated { taken, wake } => {
+                    if let Some(turn) = wake {
+                        let _ = self.wakes.send(turn.wake);
+                    }
+                    Ok(taken)
+                }
+                AskedTakeDispatch::BackingStore => {
+                    self.expire_delegation_if_needed(&item.take.key);
+                    if self.is_degraded() {
+                        Ok(self.taken_degraded(&item.take))
+                    } else {
+                        self.taken_shared(&item.take).await
+                    }
+                }
             };
             let _ = item.answer.send(answer);
         }
@@ -1117,7 +1174,7 @@ impl StoreActor {
         };
         let stored = state_map.remove(part);
         let (verdict, effective_cap, delay) = take.rule.0.prepare_store_take(
-            &self.tables,
+            self.coordinator.tables(),
             key,
             stored.as_deref(),
             in_flight,
@@ -1216,7 +1273,7 @@ impl StoreActor {
         match result {
             TakeShared::Granted { in_flight } => {
                 take.rule.0.record_store_granted(
-                    &mut self.tables,
+                    self.coordinator.tables_mut(),
                     key,
                     stored_bytes.as_deref(),
                     take.now,
@@ -1278,9 +1335,13 @@ impl StoreActor {
         let others = lease
             .as_ref()
             .map_or(0, |active| active.last_in_flight.saturating_sub(1));
-        let (ready_at, updated_bytes) =
-            rule.0
-                .ended_store(&mut self.tables, &permit.key, others, ending, now);
+        let (ready_at, updated_bytes) = rule.0.ended_store(
+            self.coordinator.tables_mut(),
+            &permit.key,
+            others,
+            ending,
+            now,
+        );
 
         tracing::trace!(
             target: TRACE_TARGET,
@@ -1308,7 +1369,7 @@ impl StoreActor {
         {
             Ok(given) => {
                 if given.alone {
-                    self.shared.remove(&permit.key);
+                    self.coordinator.mark_unshared(&permit.key);
                 }
                 Ok(ready_at)
             }
@@ -1328,78 +1389,81 @@ impl StoreActor {
         ending: Ending,
         now: SystemTime,
     ) -> Result<Option<SystemTime>, PolitenessError> {
-        let promoted = if permit.delegated {
-            self.recalled.remove(&permit.id)
-        } else {
-            None
-        };
-
-        if let Some(degraded_permit) = self.degraded_permits.remove(&permit.id) {
-            let others = degraded_permit.last_in_flight.saturating_sub(1);
-            let (ready_at, _) =
-                rule.0
-                    .ended_store(&mut self.tables, &permit.key, others, ending, now);
-            tracing::trace!(
-                target: TRACE_TARGET,
-                transition = "give_back",
-                engine = %self.engine,
-                key = %permit.key,
-            );
-            self.wake_local_waiters(&permit.key);
-            return Ok(ready_at);
-        }
-
-        if !permit.delegated || promoted.is_some() {
-            return self
-                .give_back_shared_permit(permit, promoted, rule, ending, now)
-                .await;
-        }
-
-        // Delegated Permit: served completely in memory (`E6.transactions = 0`).
-        let (ready_at, turn) =
-            rule.0
-                .given_back_in_memory(&mut self.memory, &mut self.tables, permit, ending, now);
-        tracing::trace!(
-            target: TRACE_TARGET,
-            transition = "give_back",
-            engine = %self.engine,
-            key = %permit.key,
-        );
-        if ending != Ending::Done
-            && !self.is_degraded()
-            && let Some(part) = rule.0.store_part()
-            && let Some(bytes) = rule.0.encode_store_from(&self.tables, &permit.key)
-        {
-            self.work.count(Row::PolitenessOriginTransactions);
-            if let Err(error) = self
-                .store
-                .save_state(&permit.key, STATE_TTL, part, &bytes)
-                .await
-            {
-                if matches!(error, StoreError::Unreachable(_)) {
-                    self.enter_degraded(error.to_string());
-                } else {
-                    return Err(store_error(&error));
+        match self.coordinator.give_back(permit, rule, ending, now) {
+            GiveBackDecision::BackingStore { promoted } => {
+                // Check `degraded_permits` before shared give-back so Permits
+                // admitted while degraded or promoted from a Delegation that
+                // expired during an outage settle locally (ADR 0053).
+                if let Some(degraded_permit) = self.degraded_permits.remove(&permit.id) {
+                    let others = degraded_permit.last_in_flight.saturating_sub(1);
+                    let (ready_at, _) = rule.0.ended_store(
+                        self.coordinator.tables_mut(),
+                        &permit.key,
+                        others,
+                        ending,
+                        now,
+                    );
+                    tracing::trace!(
+                        target: TRACE_TARGET,
+                        transition = "give_back",
+                        engine = %self.engine,
+                        key = %permit.key,
+                    );
+                    self.wake_local_waiters(&permit.key);
+                    return Ok(ready_at);
                 }
+                self.give_back_shared_permit(permit, promoted, rule, ending, now)
+                    .await
+            }
+            GiveBackDecision::Delegated {
+                ready_at,
+                wake,
+                needs_write_back,
+                idle,
+            } => {
+                // Delegated Permit: served completely in memory (`E6.transactions = 0`).
+                tracing::trace!(
+                    target: TRACE_TARGET,
+                    transition = "give_back",
+                    engine = %self.engine,
+                    key = %permit.key,
+                );
+                if needs_write_back
+                    && !self.is_degraded()
+                    && let Some(part) = rule.0.store_part()
+                    && let Some(bytes) = rule
+                        .0
+                        .encode_store_from(self.coordinator.tables(), &permit.key)
+                {
+                    self.work.count(Row::PolitenessOriginTransactions);
+                    if let Err(error) = self
+                        .store
+                        .save_state(&permit.key, STATE_TTL, part, &bytes)
+                        .await
+                    {
+                        if matches!(error, StoreError::Unreachable(_)) {
+                            self.enter_degraded(error.to_string());
+                        } else {
+                            return Err(store_error(&error));
+                        }
+                    }
+                }
+                if let Some(turn) = wake {
+                    let _ = self.wakes.send(turn.wake);
+                    return Ok(ready_at);
+                }
+                if idle
+                    && !self.is_degraded()
+                    && let Err(error) = self.release_delegation_key(&permit.key, false).await
+                {
+                    if self.is_degraded() {
+                        return Ok(ready_at);
+                    }
+                    return Err(error);
+                }
+                Ok(ready_at)
             }
         }
-        if let Some(turn) = turn {
-            let _ = self.wakes.send(turn.wake);
-            return Ok(ready_at);
-        }
-        let idle = self.delegations.get(&permit.key).is_some_and(|delegation| {
-            delegation.runs.is_empty() && self.memory.in_flight(&permit.key) == 0
-        });
-        if idle
-            && !self.is_degraded()
-            && let Err(error) = self.release_delegation_key(&permit.key, false).await
-        {
-            if self.is_degraded() {
-                return Ok(ready_at);
-            }
-            return Err(error);
-        }
-        Ok(ready_at)
     }
 
     async fn handle_record_ending(
@@ -1409,35 +1473,47 @@ impl StoreActor {
         ending: Ending,
         now: SystemTime,
     ) -> Result<Option<SystemTime>, PolitenessError> {
-        let (ready_at, updated_bytes) = if self.has_live_delegation(key) {
-            let ready_at =
-                rule.0
-                    .recorded_ending_in_memory(&self.memory, &mut self.tables, key, ending, now);
-            let bytes = (ending != Ending::Done)
-                .then(|| rule.0.encode_store_from(&self.tables, key))
-                .flatten();
-            (ready_at, bytes)
-        } else {
-            if ending != Ending::Done
-                && !self.is_degraded()
-                && let Some(part) = rule.0.store_part()
+        let clock_now = self.clock.now();
+        let (ready_at, updated_bytes) =
+            match self
+                .coordinator
+                .record_ending(key, rule, ending, now, |meta| clock_now < meta.expires_at)
             {
-                self.work.count(Row::PolitenessOriginTransactions);
-                match self.store.load_state(key, part).await {
-                    Ok(Some(bytes)) => {
-                        rule.0.decode_store_into(&mut self.tables, key, &bytes);
-                    }
-                    Ok(None) => rule.0.forget(&mut self.tables, key),
-                    Err(error) if matches!(error, StoreError::Unreachable(_)) => {
-                        self.enter_degraded(error.to_string());
-                    }
-                    Err(error) => return Err(store_error(&error)),
+                RecordEndingDecision::Delegated {
+                    ready_at,
+                    needs_write_back,
+                } => {
+                    let bytes = needs_write_back
+                        .then(|| rule.0.encode_store_from(self.coordinator.tables(), key))
+                        .flatten();
+                    (ready_at, bytes)
                 }
-            }
-            let in_flight = self.memory.in_flight(key);
-            rule.0
-                .ended_store(&mut self.tables, key, in_flight, ending, now)
-        };
+                RecordEndingDecision::BackingStore => {
+                    if ending != Ending::Done
+                        && !self.is_degraded()
+                        && let Some(part) = rule.0.store_part()
+                    {
+                        self.work.count(Row::PolitenessOriginTransactions);
+                        match self.store.load_state(key, part).await {
+                            Ok(Some(bytes)) => {
+                                rule.0.decode_store_into(
+                                    self.coordinator.tables_mut(),
+                                    key,
+                                    &bytes,
+                                );
+                            }
+                            Ok(None) => rule.0.forget(self.coordinator.tables_mut(), key),
+                            Err(error) if matches!(error, StoreError::Unreachable(_)) => {
+                                self.enter_degraded(error.to_string());
+                            }
+                            Err(error) => return Err(store_error(&error)),
+                        }
+                    }
+                    let in_flight = self.coordinator.in_flight(key);
+                    rule.0
+                        .ended_store(self.coordinator.tables_mut(), key, in_flight, ending, now)
+                }
+            };
         if ending != Ending::Done
             && !self.is_degraded()
             && let Some(part) = rule.0.store_part()
@@ -1463,14 +1539,7 @@ impl StoreActor {
         for waiters in self.waiters.values_mut() {
             waiters.retain(|waiting| waiting != run_id);
         }
-        self.memory.stop_waiting(run_id);
-        let mut idle_delegated = Vec::new();
-        for (key, delegation) in &mut self.delegations {
-            delegation.runs.retain(|run| run.run_id != run_id);
-            if delegation.runs.is_empty() && self.memory.in_flight(key) == 0 {
-                idle_delegated.push(key.clone());
-            }
-        }
+        let plan = self.coordinator.stop_waiting(run_id, |_, _| false);
         let mut idle_hb_keys = Vec::new();
         for (key, hb) in &mut self.heartbeats {
             if hb.run_ids.remove(run_id) && hb.run_ids.is_empty() {
@@ -1478,7 +1547,7 @@ impl StoreActor {
             }
         }
         if !self.is_degraded() {
-            for key in idle_delegated {
+            for key in plan.idle {
                 let _ = self.release_delegation_key(&key, false).await;
             }
             for key in idle_hb_keys {
@@ -1488,11 +1557,11 @@ impl StoreActor {
                     .is_some_and(|waiters| !waiters.is_empty());
                 if self.local_in_flight_count(&key) == 0
                     && !has_waiters
-                    && !self.delegations.contains_key(&key)
+                    && !self.coordinator.contains_delegation(&key)
                 {
                     let _ = self.store.leave_engine(&key, &self.engine).await;
                     self.heartbeats.remove(&key);
-                    self.shared.remove(&key);
+                    self.coordinator.mark_unshared(&key);
                 }
             }
         }
@@ -1500,10 +1569,10 @@ impl StoreActor {
     }
 
     async fn handle_change(&mut self, mut change: Box<dyn ErasedStoreChange>) {
-        if let Some(delegated_key) = change.delegated_key()
-            && self.has_live_delegation(&delegated_key)
+        let now = self.clock.now();
+        if let DelegatedChangeOutcome::Applied(persist) =
+            change.try_delegated(&mut self.coordinator, now)
         {
-            let persist = change.apply_in_memory(&mut self.tables);
             if !self.is_degraded()
                 && let (Some(bytes), Some((store_key, part))) = (persist, change.store_target())
             {
@@ -1523,18 +1592,18 @@ impl StoreActor {
             return;
         }
         let Some((store_key, part)) = change.store_target() else {
-            change.apply_in_memory(&mut self.tables);
+            change.apply_in_memory(self.coordinator.tables_mut());
             return;
         };
         if self.is_degraded() {
-            change.apply_in_memory(&mut self.tables);
+            change.apply_in_memory(self.coordinator.tables_mut());
             return;
         }
         let loaded = match self.store.load_state(&store_key, part).await {
             Ok(bytes) => bytes,
             Err(error) if matches!(error, StoreError::Unreachable(_)) => {
                 self.enter_degraded(error.to_string());
-                change.apply_in_memory(&mut self.tables);
+                change.apply_in_memory(self.coordinator.tables_mut());
                 return;
             }
             Err(error) => {
@@ -1542,7 +1611,8 @@ impl StoreActor {
                 return;
             }
         };
-        if let Some(updated) = change.apply_with_store_bytes(loaded.as_deref(), &mut self.tables)
+        if let Some(updated) =
+            change.apply_with_store_bytes(loaded.as_deref(), self.coordinator.tables_mut())
             && let Err(error) = self
                 .store
                 .save_state(&store_key, STATE_TTL, part, &updated)
@@ -1579,17 +1649,19 @@ impl StoreActor {
         key: &str,
         recalled: bool,
     ) -> Result<(), PolitenessError> {
-        let Some(delegation) = self.delegations.remove(key) else {
+        let Some(RecallSnapshot {
+            rule,
+            tables,
+            permits,
+            waiting,
+            ..
+        }) = self.coordinator.recall_snapshot(key)
+        else {
             return Ok(());
         };
-        let (permits, waiting) = self.memory.recall_view(key);
-        let mut tokens = Vec::with_capacity(permits.len());
-        for permit_id in &permits {
-            tokens.push(self.permit_token(*permit_id));
-        }
-        let state_part = delegation.rule.0.store_part();
-        let state_bytes =
-            state_part.and_then(|_| delegation.rule.0.encode_store_from(&self.tables, key));
+        let state_part = rule.0.store_part();
+        let state_bytes = state_part.and_then(|_| rule.0.encode_store_from(tables, key));
+        let tokens: Vec<String> = permits.iter().map(|id| self.permit_token(*id)).collect();
         let mut state_args: Vec<(&str, &[u8])> = Vec::new();
         if let (Some(part), Some(bytes)) = (state_part, state_bytes.as_deref()) {
             state_args.push((part, bytes));
@@ -1609,8 +1681,7 @@ impl StoreActor {
             .await
         {
             if matches!(error, StoreError::Unreachable(_)) {
-                // Keep the Delegation locally if it hasn't expired yet.
-                self.delegations.insert(key.to_owned(), delegation);
+                // Keep the live Delegation intact in coordinator until its TTL expires.
                 self.enter_degraded(error.to_string());
                 return Ok(());
             }
@@ -1619,9 +1690,9 @@ impl StoreActor {
 
         let now_instant = self.clock.now();
         let in_flight = u64::try_from(tokens.len()).unwrap_or(u64::MAX);
+        let mut promoted = Vec::with_capacity(permits.len());
         for (permit_id, token) in permits.into_iter().zip(tokens) {
-            self.recalled
-                .insert(permit_id, (key.to_owned(), token.clone()));
+            promoted.push((permit_id, (key.to_owned(), token.clone())));
             self.active_leases.insert(
                 permit_id,
                 ActiveLease {
@@ -1635,13 +1706,14 @@ impl StoreActor {
         for run_id in waiting {
             self.record_waiter(key, &run_id);
         }
-        delegation.rule.0.forget(&mut self.tables, key);
-        if recalled {
-            self.memory.recall(key);
-            self.shared.insert(key.to_owned());
-            self.wake_local_waiters(key);
+        let commit = if recalled {
+            ReleaseCommit::Recalled { promoted }
         } else {
-            self.memory.forget(key);
+            ReleaseCommit::Idle { promoted }
+        };
+        self.coordinator.finish_delegation_release(key, commit);
+        if recalled {
+            self.wake_local_waiters(key);
         }
         Ok(())
     }
@@ -1650,7 +1722,7 @@ impl StoreActor {
         if self.is_degraded() {
             return;
         }
-        let delegation_keys: Vec<String> = self.delegations.keys().cloned().collect();
+        let delegation_keys = self.coordinator.delegated_keys();
         for key in delegation_keys {
             let _ = self.release_delegation_key(&key, false).await;
         }
@@ -1664,12 +1736,12 @@ impl StoreActor {
     async fn renew_due_delegations(&mut self, now: Instant) -> bool {
         let delegation_interval = self.delegation_ttl / 3;
         let due_delegations: Vec<String> = self
-            .delegations
-            .iter()
-            .filter(|(_, delegation)| {
-                now.saturating_duration_since(delegation.last_renewed) >= delegation_interval
+            .coordinator
+            .delegation_metas()
+            .filter(|(_, meta)| {
+                now.saturating_duration_since(meta.last_renewed) >= delegation_interval
             })
-            .map(|(key, _)| key.clone())
+            .map(|(key, _)| key.to_owned())
             .collect();
         for key in due_delegations {
             let before = self.clock.now();
@@ -1679,9 +1751,9 @@ impl StoreActor {
                 .await
             {
                 Ok(true) => {
-                    if let Some(delegation) = self.delegations.get_mut(&key) {
-                        delegation.expires_at = before + self.delegation_ttl;
-                        delegation.last_renewed = self.clock.now();
+                    if let Some(meta) = self.coordinator.meta_mut(&key) {
+                        meta.expires_at = before + self.delegation_ttl;
+                        meta.last_renewed = self.clock.now();
                     }
                     tracing::trace!(
                         target: TRACE_TARGET,
@@ -1692,8 +1764,8 @@ impl StoreActor {
                 }
                 Ok(false) => {
                     tracing::debug!(key, "store Delegation was lost on renewal");
-                    if let Some(delegation) = self.delegations.get_mut(&key) {
-                        delegation.expires_at = before;
+                    if let Some(meta) = self.coordinator.meta_mut(&key) {
+                        meta.expires_at = before;
                     }
                     self.expire_delegation_if_needed(&key);
                 }
@@ -1795,7 +1867,7 @@ impl StoreActor {
     async fn degraded_tick(&mut self, now: Instant) -> Option<WakeEvents> {
         // Expire any held Delegations whose TTL elapsed during the outage so
         // they transition to ADR 0053's degraded-share wait and admission.
-        let delegation_keys: Vec<String> = self.delegations.keys().cloned().collect();
+        let delegation_keys = self.coordinator.delegated_keys();
         for key in delegation_keys {
             self.expire_delegation_if_needed(&key);
         }
@@ -1891,7 +1963,7 @@ impl StoreActor {
     }
 
     async fn reconcile_delegations_on_reconnect(&mut self) -> Result<(), StoreError> {
-        let delegation_keys: Vec<String> = self.delegations.keys().cloned().collect();
+        let delegation_keys = self.coordinator.delegated_keys();
         for key in delegation_keys {
             if self.has_live_delegation(&key) {
                 let before = self.clock.now();
@@ -1901,14 +1973,14 @@ impl StoreActor {
                     .await
                 {
                     Ok(true) => {
-                        if let Some(delegation) = self.delegations.get_mut(&key) {
-                            delegation.expires_at = before + self.delegation_ttl;
-                            delegation.last_renewed = self.clock.now();
+                        if let Some(meta) = self.coordinator.meta_mut(&key) {
+                            meta.expires_at = before + self.delegation_ttl;
+                            meta.last_renewed = self.clock.now();
                         }
                     }
                     Ok(false) => {
-                        if let Some(delegation) = self.delegations.get_mut(&key) {
-                            delegation.expires_at = before;
+                        if let Some(meta) = self.coordinator.meta_mut(&key) {
+                            meta.expires_at = before;
                         }
                         self.expire_delegation_if_needed(&key);
                     }

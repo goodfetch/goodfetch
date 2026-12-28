@@ -255,9 +255,9 @@ impl Pages {
         };
         let watch_sessions = self.sessions.clone();
         let watch_pid = page_id.clone();
-        let page_stopping = open_page.owner.tasks().owner().child_token();
+        let page_stopping = open_page.owner.child_token();
         let mut events = open_page.driver.events();
-        open_page.owner.tasks().spawn(async move {
+        open_page.owner.spawn_task(async move {
             loop {
                 tokio::select! {
                     () = page_stopping.cancelled() => return,

@@ -224,7 +224,7 @@ impl Pages {
         let watch_id = cdp_session_id.clone();
         let mut events = open.page.driver.events();
         let mut closed = open.closed.subscribe();
-        open.page.owner.tasks().spawn(async move {
+        open.page.owner.spawn_task(async move {
             loop {
                 tokio::select! {
                     changed = closed.changed() => {

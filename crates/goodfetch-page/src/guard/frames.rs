@@ -391,7 +391,7 @@ pub(super) async fn ask(
     question: Question,
 ) -> Result<bool, CallError> {
     let cdp = CdpPage::of(page);
-    let reads = owner.reads(cdp.clone()).await?;
+    let reads = owner.reads().await?;
     let frames = match resolve(
         &cdp,
         &reads,
@@ -478,7 +478,7 @@ pub(super) async fn count(
     test_id_attribute: &str,
 ) -> Result<u64, CallError> {
     let cdp = CdpPage::of(page);
-    let reads = owner.reads(cdp.clone()).await?;
+    let reads = owner.reads().await?;
     let frames = match resolve(
         &cdp,
         &reads,

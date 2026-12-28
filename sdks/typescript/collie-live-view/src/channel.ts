@@ -241,6 +241,30 @@ export function isLiveViewSessionDetail(value: unknown): value is LiveViewSessio
 }
 
 const MAX_REDIRECTS = 3;
+const LIVE_VIEW_PATH = "/live-view";
+
+/**
+ * Normalizes a Daemon URL or `daemon.advertise_url` into a Live view WebSocket
+ * channel URL (`http:` -> `ws:`, `https:` -> `wss:`, and `/live-view` path when
+ * the URL carries no explicit path).
+ */
+export function normalizeLiveViewUrl(rawUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return rawUrl;
+  }
+  if (parsed.protocol === "http:") {
+    parsed.protocol = "ws:";
+  } else if (parsed.protocol === "https:") {
+    parsed.protocol = "wss:";
+  }
+  if (parsed.pathname === "" || parsed.pathname === "/") {
+    parsed.pathname = LIVE_VIEW_PATH;
+  }
+  return parsed.toString();
+}
 
 /** Manages a single Live view WebSocket channel and translates wire frames into typed events. */
 export class LiveViewChannel {
@@ -480,7 +504,7 @@ export class LiveViewChannel {
       case "pause":
         this.#onSession?.({ kind: "pause", pause: message.pause });
         break;
-      case "redirect":
+      case "redirect": {
         if (this.#redirects >= MAX_REDIRECTS) {
           this.#setStatus({
             status: "error",
@@ -489,13 +513,15 @@ export class LiveViewChannel {
           this.disconnect();
           return;
         }
+        const targetUrl = normalizeLiveViewUrl(message.url);
         this.#redirects += 1;
-        this.#url = message.url;
+        this.#url = targetUrl;
         this.#token = message.token;
         this.#socket = null;
         socket.close();
-        this.#openSocket(message.url, message.token);
+        this.#openSocket(targetUrl, message.token);
         break;
+      }
       case "error":
         this.#setStatus({ status: "error", error: message.error });
         break;

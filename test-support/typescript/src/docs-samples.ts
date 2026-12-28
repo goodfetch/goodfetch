@@ -377,9 +377,9 @@ function prepareRunDirectory(repoRoot: string): string {
   if (existsSync(rootVitest)) {
     symlinkSync(rootVitest, join(runDir, "node_modules/vitest"), linkType);
   }
-  const reactPkg = join(repoRoot, "sdks/typescript/collie-live-view-react/node_modules/react");
+  const reactPkg = resolve(repoRoot, "sdks/typescript/collie-live-view-react/node_modules/react");
   if (existsSync(reactPkg)) {
-    symlinkSync(reactPkg, join(runDir, "node_modules/react"), "dir");
+    symlinkSync(reactPkg, join(runDir, "node_modules/react"), linkType);
   }
   return runDir;
 }

@@ -3,6 +3,7 @@ import { afterEach, describe, expect, test } from "vitest";
 import { WebSocketServer, type WebSocket as WsSocket } from "ws";
 import {
   LiveViewChannel,
+  normalizeLiveViewUrl,
   type LiveViewConnectionEventDetail,
   type LiveViewControlEventDetail,
   type LiveViewSessionEventDetail,
@@ -10,6 +11,8 @@ import {
 
 interface ServerHandle {
   readonly url: string;
+  readonly httpBaseUrl: string;
+  readonly requestPaths: string[];
   readonly received: unknown[];
   readonly sockets: WsSocket[];
   send(message: unknown): void;
@@ -26,11 +29,13 @@ async function startWsServer(): Promise<ServerHandle> {
   if (address === null || typeof address === "string") {
     throw new Error("Expected TCP address for WebSocketServer");
   }
+  const requestPaths: string[] = [];
   const received: unknown[] = [];
   const sockets: WsSocket[] = [];
   const waiters: Array<() => void> = [];
 
-  wss.on("connection", (socket) => {
+  wss.on("connection", (socket, request) => {
+    requestPaths.push(request.url ?? "");
     sockets.push(socket);
     socket.on("message", (data) => {
       const text = Buffer.isBuffer(data)
@@ -47,6 +52,8 @@ async function startWsServer(): Promise<ServerHandle> {
 
   const handle: ServerHandle = {
     url: `ws://127.0.0.1:${address.port}/live-view`,
+    httpBaseUrl: `http://127.0.0.1:${address.port}`,
+    requestPaths,
     received,
     sockets,
     send(message: unknown) {
@@ -302,6 +309,63 @@ describe("LiveViewChannel", () => {
         (list) => list.filter((c) => c.status === "connected").length === 2,
       );
       expect(connections.items.some((c) => c.error?.code === "redirect_limit")).toBe(false);
+      channel.disconnect();
+    },
+  );
+
+  test(
+    "normalizes daemon.advertise_url redirect targets to ws(s)://.../live-view",
+    { tags: ["story:12-60"] },
+    async () => {
+      expect(normalizeLiveViewUrl("http://127.0.0.1:7878")).toBe("ws://127.0.0.1:7878/live-view");
+      expect(normalizeLiveViewUrl("http://127.0.0.1:7878/")).toBe("ws://127.0.0.1:7878/live-view");
+      expect(normalizeLiveViewUrl("https://daemon-2.example.test")).toBe(
+        "wss://daemon-2.example.test/live-view",
+      );
+      expect(normalizeLiveViewUrl("https://daemon-2.example.test:8443/")).toBe(
+        "wss://daemon-2.example.test:8443/live-view",
+      );
+      expect(normalizeLiveViewUrl("ws://127.0.0.1:7878")).toBe("ws://127.0.0.1:7878/live-view");
+      expect(normalizeLiveViewUrl("wss://daemon-2.example.test/live-view")).toBe(
+        "wss://daemon-2.example.test/live-view",
+      );
+
+      const first = await startWsServer();
+      const second = await startWsServer();
+      const connections = createSignal<LiveViewConnectionEventDetail>();
+
+      const channel = new LiveViewChannel({
+        url: first.url,
+        session: "ses-adv",
+        token: "tok-initial",
+        screen: { width: 800, height: 600, devicePixelRatio: 1 },
+        onConnection: (detail) => connections.push(detail),
+      });
+
+      channel.open();
+      await first.waitForReceived(1);
+      // Real Group redirect carries `daemon.advertise_url` (http://host:port, no path).
+      first.send({
+        kind: "redirect",
+        url: second.httpBaseUrl,
+        token: "tok-from-advertise-url",
+        owner: "worker-adv",
+      });
+
+      await second.waitForReceived(1);
+      expect(second.requestPaths).toEqual(["/live-view"]);
+      expect(second.received[0]).toEqual({
+        kind: "open",
+        token: "tok-from-advertise-url",
+        session: "ses-adv",
+        screen: { width: 800, height: 600, device_pixel_ratio: 1 },
+      });
+
+      second.send({ kind: "opened", session: "ses-adv", tier: "screencast" });
+      await connections.waitUntil((list) =>
+        list.some((c) => c.status === "connected" && c.session === "ses-adv"),
+      );
+
       channel.disconnect();
     },
   );

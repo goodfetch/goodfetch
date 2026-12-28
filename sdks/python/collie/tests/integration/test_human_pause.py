@@ -6,7 +6,7 @@ On an Attached engine and a Daemon playing the Scripted engine's script
 or visible `Locator`, including semantic and chained locators) and `timeout`
 (`None` for no limit; zero refused locally with `SettingInvalidError` naming
 `timeout.human_pause`), stops enclosing clocks so a pause longer than
-a pause longer than `timeout.action` leaves following reads and clicks
+`timeout.action` leaves following reads and clicks
 succeeding, returns `HumanPauseResult`, surfaces `HumanPauseDeclinedError`
 (`person` and `note`), `DeadlineExceededError` naming `timeout.human_pause` in
 `limit`, sends `$/cancel` when the program cancels an in-flight pause without

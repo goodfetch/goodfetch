@@ -2959,6 +2959,18 @@ class FieldTransform(
     """
 
 
+class FileChooserId(RootModel[str]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
+    root: str
+    """
+    A file chooser opened by a page and reported by `page.file_chooser`:
+    `<page_id>.file-chooser-<position>`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+
 class ForcedBy(StrEnum):
     """Which scope's `fetch.tier` forced a tier."""
 
@@ -3539,27 +3551,6 @@ class InitScriptEnded(BaseModel):
     model_config = ConfigDict(
         extra="allow",
     )
-
-
-class InputFile(BaseModel):
-    """
-    One in-memory file passed to `locator.set_input_files` (ADR 0085).
-
-    Experimental: outside semver until it is promoted (ADR 0030).
-    """
-
-    model_config = ConfigDict(
-        extra="forbid",
-    )
-    content_base64: str
-    """The file's bytes encoded in standard Base64 (RFC 4648)."""
-    mime_type: str | None = None
-    """
-    The MIME type exposed on `File.type` (e.g. `"text/plain"`); empty when
-    absent.
-    """
-    name: str
-    """The file name exposed on `File.name` (e.g. `"report.txt"`)."""
 
 
 class InstalledPluginApprovals(BaseModel):
@@ -5056,6 +5047,8 @@ class PageEventName(StrEnum):
     """`page.close`."""
     popup = "popup"
     """`page.popup`."""
+    file_chooser = "file_chooser"
+    """`page.file_chooser`."""
 
 
 class PageFunctionFailedDetails(BaseModel):
@@ -8007,6 +8000,31 @@ class RunTrigger(StrEnum):
     """The end of another run."""
     run_now = "run_now"
     """A person's or a program's "run now"."""
+
+
+class RunUploadFileParams(BaseModel):
+    """
+    What `run.upload_file` takes: the live Run, the file name exposed to the
+    page, and optional MIME type.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    mime_type: str | None = None
+    """Optional MIME type for the file."""
+    name: str
+    """
+    The file name exposed on `File.name` (e.g. `"upload.txt"`): one safe
+    file name with no path separators or traversal parts (ADR 0067).
+    """
+    run_id: RunId
+    """
+    The live Run whose directory holds the uploaded file until the Run is
+    discarded.
+    """
 
 
 class RunWarning(BaseModel):
@@ -11052,6 +11070,43 @@ class Unready(StrEnum):
     """
 
 
+class UploadId(RootModel[str]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
+    root: str
+    """
+    A file staged in a Run's directory by `run.upload_file`:
+    `<run_id>.upload-<position>`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+
+class UploadedFile(BaseModel):
+    """
+    What `run.upload_file` answers once every chunk has been written to the
+    Run's directory.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    name: str
+    """The file name kept for `File.name`."""
+    sha256: str
+    """The SHA-256 of the uploaded bytes in lowercase hexadecimal."""
+    size: Annotated[int, Field(ge=0)]
+    """Total bytes written."""
+    upload_id: UploadId
+    """
+    Handle naming the staged file in the Run's directory, passed in
+    `InputFile.upload_id` to `locator.set_input_files` or
+    `file_chooser.set_files`.
+    """
+
+
 class UrlMatcher1(BaseModel):
     """A glob, such as `**/*.png`."""
 
@@ -13551,6 +13606,53 @@ class IndexEntry(BaseModel):
     """
 
 
+class InputFile(BaseModel):
+    """
+    One file passed to `locator.set_input_files` or `file_chooser.set_files`
+    (ADRs 0056 and 0085): pass exactly one of `upload_id` (a file streamed into
+    the Run's directory with `run.upload_file`), `path` (a file on the engine's
+    machine, refused on a Daemon with accounts), or `name` + `content_base64`
+    (an in-memory file).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    content_base64: str | None = None
+    """
+    The file's bytes encoded in standard Base64 (RFC 4648) for an in-memory
+    file.
+    """
+    mime_type: str | None = None
+    """
+    Optional MIME type metadata (e.g. `"text/plain"`). Chromium's
+    `DOM.setFileInputFiles` infers `File.type` from the staged file name's
+    extension rather than this field.
+    """
+    name: str | None = None
+    """
+    The file name exposed on `File.name` (e.g. `"report.txt"`), required
+    for an in-memory file (`content_base64`) and optional to override the
+    name of a `path` upload.
+    """
+    path: str | None = None
+    """
+    Path to a file on the engine's machine (allowed only on an engine
+    without accounts; refused on a Daemon with accounts or an Exposed
+    Daemon, ADR 0056).
+    """
+    upload_id: UploadId | None = None
+    """
+    Handle of a file streamed into the Run's directory by `run.upload_file`
+    (works through any engine: Attached, Daemon, Daemon with accounts or
+    remote).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+
 class InstalledPluginInfo(BaseModel):
     """
     One installed Plugin in the shared Plugin store (ADRs 0033 and 0098;
@@ -14885,6 +14987,25 @@ class PageDownload(BaseModel):
     """The file name the browser suggests for it."""
     url: str
     """The file's URL."""
+
+
+class PageFileChooser(BaseModel):
+    """
+    What `page.file_chooser` reports: the page opened a file chooser dialog
+    intercepted while a `page.on` listener watches `file_chooser` (ADR 0085).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    file_chooser_id: FileChooserId
+    """The file chooser handle ID, passed to `file_chooser.set_files`."""
+    is_multiple: bool
+    """Whether this file chooser accepts multiple files."""
+    page_id: PageId
+    """The page that opened the file chooser."""
 
 
 class PageFired(BaseModel):
@@ -18077,6 +18198,27 @@ class ExplainedSetting(BaseModel):
     `fetch.http_from` away from `browser` yields to the Run's
     `session.source`, whose Sessions hold a login and so send their HTTP
     from the browser (#2418).
+    """
+
+
+class FileChooserSetFilesParams(BaseModel):
+    """
+    What `file_chooser.set_files` takes: the file chooser from
+    `page.file_chooser` and the files to attach (empty to clear).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    file_chooser_id: FileChooserId
+    """The file chooser handle ID from `page.file_chooser`."""
+    files: list[InputFile]
+    """
+    The files to set on the file chooser's `<input type="file">`; an empty
+    list clears the selection. Passing more than one file when
+    `is_multiple` is false fails at once with `target_unsupported`.
     """
 
 

@@ -2255,7 +2255,7 @@ impl Locator {
     /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
     pub fn set_input_files(
         &self,
-        files: Vec<::goodfetch_protocol::page::actions::InputFile>,
+        files: Vec<::goodfetch_protocol::page::files::InputFile>,
     ) -> crate::Call<
         crate::Answer<::goodfetch_protocol::page::Acted>,
         ::goodfetch_protocol::page::actions::SetInputFilesParams,

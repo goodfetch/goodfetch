@@ -856,6 +856,8 @@ mod tests {
         "page.lend",
         "cdp_endpoint.close",
         "run.borrow",
+        "run.upload_file",
+        "file_chooser.set_files",
         "identity.list",
         "identity.import",
         "identity.delete",

@@ -7,7 +7,6 @@
 
 use std::time::Duration;
 
-use data_encoding::BASE64;
 use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::actions::{
@@ -343,28 +342,7 @@ pub(super) fn with_locator_handlers(contribution: Contribution, pages: &Pages) -
             move |params: SetInputFilesParams, context: CallContext| {
                 let pages = pages.clone();
                 in_call((LOCATOR_SET_INPUT_FILES.name, context.form()), async move {
-                    for file in &params.files {
-                        if file.name.is_empty() {
-                            return Err(invalid(
-                                "each file in `locator.set_input_files` must have a non-empty `name`".to_owned(),
-                            ));
-                        }
-                        if BASE64.decode(file.content_base64.as_bytes()).is_err() {
-                            return Err(invalid(format!(
-                                "file `{}` has invalid Base64 in `content_base64`",
-                                file.name
-                            )));
-                        }
-                    }
-                    pages
-                        .act(
-                            LOCATOR_SET_INPUT_FILES.name,
-                            params.locator,
-                            Ok(Action::SetInputFiles(params.files)),
-                            params.force,
-                            &context,
-                        )
-                        .await
+                    pages.set_input_files(params, &context).await
                 })
             },
         ))

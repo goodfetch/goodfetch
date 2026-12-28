@@ -651,6 +651,12 @@ export interface PageEvents {
    * @experimental
    */
   readonly popup: types.PagePopup;
+  /**
+   * The page opened a file chooser dialog, intercepted while a `page.on` call listens to `file_chooser`; answer it with `file_chooser.set_files` (ADR 0085).
+   *
+   * @experimental
+   */
+  readonly filechooser: types.PageFileChooser;
 }
 
 /** The value `page.on` names each of `PageEvents` by. */
@@ -667,6 +673,7 @@ const PAGE_EVENTS = {
   crash: "crash",
   close: "close",
   popup: "popup",
+  filechooser: "file_chooser",
 } as const satisfies { readonly [Name in keyof PageEvents]: types.PageOnParams["event"] };
 
 /** The value each of `PageEvents` that opens one builds, and the namespace and ID its own events name it by (ADR 0081). */

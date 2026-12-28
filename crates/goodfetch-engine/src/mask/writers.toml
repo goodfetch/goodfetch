@@ -457,6 +457,10 @@ path = "crates/goodfetch-page/src/sessions/recovery_report.rs"
 how = "holds no value: `page_session_recovery` stores `SessionRecoveryReport` metadata (Session ID, persistence stage, operation name, booleans, cookie/origin counts, registrable domains, and optional Saved identity name), never raw cookies, storage, or resolved Secret values"
 
 [[writer]]
+path = "crates/goodfetch-page/src/uploads/fs.rs"
+how = "holds no value: caller-supplied upload bytes staged verbatim in `<run_folder>/uploads/` for Chromium `DOM.setFileInputFiles`, never engine-resolved Secret values, and removed when the Run ends"
+
+[[writer]]
 path = "crates/goodfetch-saved-file/src/folder.rs"
 how = "masked: `PartialFolder` stages and atomically switches ADR 0116 whole-folder exports from `GFSE` framed bundles (`goodfetch-crawl::static_export` builds bundles from committed WARC/recorded captures already masked at `Scope::Kept`; `goodfetch-collie-client::file_saving` unpacks bundles streamed from a Daemon, already masked at `Scope::Returned`)"
 

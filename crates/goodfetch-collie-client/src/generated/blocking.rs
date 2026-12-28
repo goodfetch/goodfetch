@@ -1622,7 +1622,7 @@ impl Locator {
     /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
     pub fn set_input_files(
         &self,
-        files: Vec<::goodfetch_protocol::page::actions::InputFile>,
+        files: Vec<::goodfetch_protocol::page::files::InputFile>,
     ) -> crate::blocking::Call<
         crate::Answer<::goodfetch_protocol::page::Acted>,
         ::goodfetch_protocol::page::actions::SetInputFilesParams,
@@ -2888,6 +2888,21 @@ pub mod events {
             data: ::goodfetch_protocol::page::session_pages::PagePopup,
             _runtime: &crate::connection::BlockingRuntime,
         ) -> ::goodfetch_protocol::page::session_pages::PagePopup {
+            data
+        }
+    }
+
+    impl PageEvent for crate::events::FileChooser {
+        type BlockingData = ::goodfetch_protocol::page::files::PageFileChooser;
+    }
+
+    impl sealed::PageEvent for crate::events::FileChooser {
+        type BlockingBuilt = ::goodfetch_protocol::page::files::PageFileChooser;
+
+        fn blocking(
+            data: ::goodfetch_protocol::page::files::PageFileChooser,
+            _runtime: &crate::connection::BlockingRuntime,
+        ) -> ::goodfetch_protocol::page::files::PageFileChooser {
             data
         }
     }

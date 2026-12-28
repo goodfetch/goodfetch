@@ -387,6 +387,7 @@ _PAGE_EVENTS: dict[str, tuple[str, str]] = {
     "crash": ("crash", "PageFired"),
     "close": ("close", "PageFired"),
     "popup": ("popup", "PagePopup"),
+    "filechooser": ("file_chooser", "PageFileChooser"),
 }
 """Each event `page.on` listens to, under Playwright's name (ADR 0081): its name on the wire, and the model name of what its listener gets."""
 
@@ -962,6 +963,9 @@ class AsyncPage(AsyncPageLocators):
     @overload
     def on(self, event: Literal["popup"], listener: AsyncListener[models.PagePopup]) -> Subscription: ...
 
+    @overload
+    def on(self, event: Literal["filechooser"], listener: AsyncListener[models.PageFileChooser]) -> Subscription: ...
+
     def on(self, event: str, listener: AsyncListener[Any]) -> Subscription:
         """Listens to one of the page's events, armed when the call arrives: the call stays in flight, and the engine sends that event of the page on the call itself, in `$/events` batches naming it, never more than the credits granted it with `$/credit`, its positions counting the call's own events from 1. Only the Connection that armed it gets them, never the engine's shared event stream. Lossless: past 1,024 events unsent, as when its Client grants too few credits, the call raises `page_events_lost` once it sent those. Cancelling the call, as closing its `Subscription` does, removes the listener; it answers when the page closes or its Run ends, once it sent the events it holds. The page's console and uncaught exceptions, its out-of-process frames' included, are read only while a call listens to `console` or `page_error`.
 
@@ -979,6 +983,7 @@ class AsyncPage(AsyncPageLocators):
         - `crash`: The page crashed: its renderer, or its browser's process, which exited abnormally. Its calls in flight raised `page_crashed`, and so does each later call. Sent on each `page.on` call that listens to `crash`.
         - `close`: The page closed: the engine closed it, or its window was closed in the browser outside every Client. Sent on each `page.on` call that listens to `close`, just before that call answers.
         - `popup`: The page opened a popup, `window.open()` or a link opening another window: a page of the same Session, already under its routes and its interception, published before the popup's first request leaves. Published while `page.on` listens to `popup`.
+        - `filechooser`: The page opened a file chooser dialog, intercepted while a `page.on` call listens to `file_chooser`; answer it with `file_chooser.set_files` (ADR 0085).
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -2326,6 +2331,9 @@ class Page(PageLocators):
     @overload
     def on(self, event: Literal["popup"], listener: Listener[models.PagePopup]) -> Subscription: ...
 
+    @overload
+    def on(self, event: Literal["filechooser"], listener: Listener[models.PageFileChooser]) -> Subscription: ...
+
     def on(self, event: str, listener: Listener[Any]) -> Subscription:
         """Listens to one of the page's events, armed when the call arrives: the call stays in flight, and the engine sends that event of the page on the call itself, in `$/events` batches naming it, never more than the credits granted it with `$/credit`, its positions counting the call's own events from 1. Only the Connection that armed it gets them, never the engine's shared event stream. Lossless: past 1,024 events unsent, as when its Client grants too few credits, the call raises `page_events_lost` once it sent those. Cancelling the call, as closing its `Subscription` does, removes the listener; it answers when the page closes or its Run ends, once it sent the events it holds. The page's console and uncaught exceptions, its out-of-process frames' included, are read only while a call listens to `console` or `page_error`.
 
@@ -2343,6 +2351,7 @@ class Page(PageLocators):
         - `crash`: The page crashed: its renderer, or its browser's process, which exited abnormally. Its calls in flight raised `page_crashed`, and so does each later call. Sent on each `page.on` call that listens to `crash`.
         - `close`: The page closed: the engine closed it, or its window was closed in the browser outside every Client. Sent on each `page.on` call that listens to `close`, just before that call answers.
         - `popup`: The page opened a popup, `window.open()` or a link opening another window: a page of the same Session, already under its routes and its interception, published before the popup's first request leaves. Published while `page.on` listens to `popup`.
+        - `filechooser`: The page opened a file chooser dialog, intercepted while a `page.on` call listens to `file_chooser`; answer it with `file_chooser.set_files` (ADR 0085).
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """

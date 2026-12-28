@@ -7,11 +7,13 @@ use schemars::generate::SchemaSettings;
 use serde_json::{Map, Value};
 
 use super::cycles::break_ref_cycles;
-use super::dedup::factor_repeated_subschemas;
+use super::dedup::{factor_repeated_subschemas, shorten_def_names};
 use super::nullable::{
     NON_INTERACTING_ONE_OF_SIBLINGS, collapse_nullable_any_of, collapse_nullable_ref_any_of,
-    collapse_nullable_tagged_object_one_of, def_has_forbidden_single_use_keyword,
-    flatten_nested_any_of, hoist_common_object_type, hoist_common_required, is_annotation_only_key,
+    collapse_nullable_tagged_object_one_of, collapse_single_element_enum,
+    def_has_forbidden_single_use_keyword, flatten_nested_any_of, fold_null_const_in_multi_any_of,
+    hoist_common_additional_properties, hoist_common_object_type, hoist_common_properties,
+    hoist_common_required, is_annotation_only_key, widen_mixed_nullable_object_defs,
 };
 use super::{OMITTED_GRANTING_PARAMS, OMITTED_HANDLER_PARAMS};
 use crate::catalog::Operation;
@@ -327,6 +329,84 @@ pub(super) fn walk_resource_subschemas_mut(
     });
 }
 
+/// Returns `true` when every local fragment `$ref` in the root schema resource
+/// is a simple single-segment `#/$defs/<key>` pointer and no anchor or dynamic
+/// scope keywords appear, allowing lossless `$defs` key rewrites without
+/// breaking deep JSON Pointers or anchors.
+pub(super) fn resource_allows_def_rewrites(schema: &Map<String, Value>) -> bool {
+    let mut allowed = true;
+    walk_resource_subschemas(schema, true, &mut |sub| {
+        if sub.contains_key("$anchor")
+            || sub.contains_key("$dynamicAnchor")
+            || sub.contains_key("$dynamicRef")
+        {
+            allowed = false;
+        }
+        if let Some(raw_ref) = sub.get("$ref").and_then(Value::as_str)
+            && raw_ref.starts_with('#')
+            && decode_defs_ref(raw_ref).is_none()
+        {
+            allowed = false;
+        }
+    });
+    allowed
+}
+
+/// Walks every subschema strictly below the root and its direct root
+/// `properties` entries (including all `$defs` entries and nested subschemas
+/// inside root properties), respecting embedded `$id` resource boundaries.
+fn walk_nested_subschemas_mut(
+    root: &mut Map<String, Value>,
+    f: &mut impl FnMut(&mut Map<String, Value>),
+) {
+    for &key in SUBSCHEMA_MAP_KEYWORDS {
+        if let Some(Value::Object(entries)) = root.get_mut(key) {
+            for sub in entries.values_mut() {
+                if let Some(sub_map) = sub.as_object_mut()
+                    && !sub_map.contains_key("$id")
+                {
+                    if key == "properties" {
+                        visit_child_subschemas_mut(sub_map, false, &mut |child| {
+                            if !child.contains_key("$id") {
+                                walk_resource_subschemas_mut(child, false, f);
+                            }
+                        });
+                    } else {
+                        walk_resource_subschemas_mut(sub_map, false, f);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(Value::Object(defs)) = root.get_mut("$defs") {
+        for sub in defs.values_mut() {
+            if let Some(sub_map) = sub.as_object_mut()
+                && !sub_map.contains_key("$id")
+            {
+                walk_resource_subschemas_mut(sub_map, false, f);
+            }
+        }
+    }
+    for &key in SUBSCHEMA_VALUE_KEYWORDS {
+        if let Some(Value::Object(sub_map)) = root.get_mut(key)
+            && !sub_map.contains_key("$id")
+        {
+            walk_resource_subschemas_mut(sub_map, false, f);
+        }
+    }
+    for &key in SUBSCHEMA_ARRAY_KEYWORDS {
+        if let Some(Value::Array(items)) = root.get_mut(key) {
+            for sub in items {
+                if let Some(sub_map) = sub.as_object_mut()
+                    && !sub_map.contains_key("$id")
+                {
+                    walk_resource_subschemas_mut(sub_map, false, f);
+                }
+            }
+        }
+    }
+}
+
 /// Resolves a `$ref` root schema against `$defs` into an inline object schema
 /// so every MCP client and framework adapter receives a top-level
 /// `"type": "object"` schema.
@@ -380,10 +460,17 @@ fn compact_schema(schema: &mut Map<String, Value>) {
     collapse_nullable_ref_any_of(schema);
     prune_unreachable_defs(schema);
     walk_subschemas_mut(schema, true, &mut flatten_nested_any_of);
+    walk_nested_subschemas_mut(schema, &mut fold_null_const_in_multi_any_of);
     walk_subschemas_mut(schema, true, &mut hoist_common_object_type);
     walk_subschemas_mut(schema, true, &mut collapse_nullable_tagged_object_one_of);
     walk_subschemas_mut(schema, true, &mut hoist_common_required);
+    walk_subschemas_mut(schema, true, &mut hoist_common_additional_properties);
+    walk_subschemas_mut(schema, true, &mut hoist_common_properties);
+    shorten_def_names(schema);
     factor_repeated_subschemas(schema);
+    widen_mixed_nullable_object_defs(schema);
+    inline_eligible_defs(schema);
+    shorten_def_names(schema);
 }
 
 fn normalize_schema_map(map: &mut Map<String, Value>, scope: SchemaScope) {
@@ -429,6 +516,7 @@ fn normalize_schema_map(map: &mut Map<String, Value>, scope: SchemaScope) {
     }
 
     collapse_string_const_one_of(map);
+    collapse_single_element_enum(map);
 
     if let Some(Value::Array(branches)) = map.get_mut("oneOf") {
         let merged = merge_identical_tagged_branches(std::mem::take(branches));
@@ -754,7 +842,7 @@ fn leaf_inline_shrinks_bytes(name: &str, def_value: &Value, count: usize) -> boo
     cost_inline <= cost_keep
 }
 
-fn def_reaches_self(start: &str, defs: &Map<String, Value>) -> bool {
+pub(super) fn def_reaches_self(start: &str, defs: &Map<String, Value>) -> bool {
     let Some(Value::Object(start_map)) = defs.get(start) else {
         return false;
     };
@@ -1009,35 +1097,47 @@ mod tests {
         let schema = input_schema_for(&LOCATOR_CLICK);
         let defs = schema["$defs"].as_object().expect("$defs object");
         // Single-use Locator, LocatorStep, and LocatorRegex inline directly;
-        // multi-use LocatorQuery, LocatorBy, and LocatorText remain in $defs.
+        // multi-use defs remain in $defs under compact 1-char keys.
         assert!(!defs.contains_key("Locator"));
         assert!(!defs.contains_key("LocatorStep"));
         assert!(!defs.contains_key("LocatorRegex"));
-        assert!(defs.contains_key("LocatorQuery"));
-        assert!(defs.contains_key("LocatorBy"));
-        assert!(defs.contains_key("LocatorText"));
         assert!(
             !defs.contains_key("ClickParams"),
             "resolved root params struct must not remain as an orphan in $defs"
         );
-        let locator = &schema["properties"]["locator"];
-        assert_eq!(
-            locator["properties"]["by"],
-            json!({ "$ref": "#/$defs/LocatorBy" })
+        assert!(
+            defs.keys().all(|k| k.len() == 1),
+            "multi-use $defs keys must be shortened: {defs:?}"
         );
+        let locator = &schema["properties"]["locator"];
+        let by_def_name = decode_defs_ref(
+            locator["properties"]["by"]["$ref"]
+                .as_str()
+                .expect("locator.by $ref"),
+        )
+        .expect("local $defs ref for LocatorBy");
+        let locator_by = &defs[&by_def_name];
+
+        let query_ref =
+            &locator["properties"]["frames"]["items"]["oneOf"][0]["properties"]["locator"];
+        assert_eq!(query_ref["type"], json!("object"));
+        let query_def_name =
+            decode_defs_ref(query_ref["$ref"].as_str().expect("frames.locator $ref"))
+                .expect("local $defs ref for LocatorQuery");
+        let locator_query = &defs[&query_def_name];
+        assert_eq!(locator_query["type"], json!(["object", "null"]));
         assert_eq!(
-            defs["LocatorQuery"]["properties"]["steps"]["items"],
+            locator_query["properties"]["steps"]["items"],
             json!({ "type": "object" })
         );
         // LocatorBy collapses the 5 identical text/label/placeholder/alt_text/title branches
         // into one branch (7 -> 3), widens to nullable `type: ["object", "null"]` with
-        // hoisted `required: ["kind"]` and disjoint `anyOf` branches, and collapses AriaRole's
-        // 84-branch oneOf into a string enum.
-        assert_eq!(defs["LocatorBy"]["type"], json!(["object", "null"]));
-        assert_eq!(defs["LocatorBy"]["required"], json!(["kind"]));
-        let locator_by_branches = defs["LocatorBy"]["anyOf"]
-            .as_array()
-            .expect("LocatorBy.anyOf");
+        // hoisted `required: ["kind"]`, `unevaluatedProperties: false`, and disjoint `anyOf`
+        // branches, and collapses AriaRole's 84-branch oneOf into a string enum.
+        assert_eq!(locator_by["type"], json!(["object", "null"]));
+        assert_eq!(locator_by["required"], json!(["kind"]));
+        assert_eq!(locator_by["unevaluatedProperties"], json!(false));
+        let locator_by_branches = locator_by["anyOf"].as_array().expect("LocatorBy.anyOf");
         assert_eq!(locator_by_branches.len(), 3);
         assert!(
             locator_by_branches[0]["properties"]["role"]["enum"]
@@ -1045,8 +1145,18 @@ mod tests {
                 .is_some_and(|roles| roles.len() > 50),
             "AriaRole must compact into a string enum"
         );
-        // Inlined LocatorStep collapses first/last and and/or/locator (7 -> 4).
-        let step_branches = locator["properties"]["steps"]["items"]["oneOf"]
+        let text_def_name = decode_defs_ref(
+            locator_by_branches[2]["properties"]["test_id"]["$ref"]
+                .as_str()
+                .expect("test_id $ref"),
+        )
+        .expect("local $defs ref for LocatorText");
+        assert!(defs.contains_key(&text_def_name));
+        // Inlined LocatorStep collapses first/last and and/or/locator (7 -> 4)
+        // and hoists additionalProperties: false into unevaluatedProperties: false.
+        let step_items = &locator["properties"]["steps"]["items"];
+        assert_eq!(step_items["unevaluatedProperties"], json!(false));
+        let step_branches = step_items["oneOf"]
             .as_array()
             .expect("inlined LocatorStep.oneOf");
         assert_eq!(step_branches.len(), 4);
@@ -1830,16 +1940,16 @@ mod tests {
         }))
         .unwrap();
         compact_schema(&mut partial_conflict);
+        let clean_ref = partial_conflict["properties"]["clean"]["$ref"]
+            .as_str()
+            .expect("partial conflict must prevent inlining clean site");
         assert_eq!(
-            partial_conflict["properties"]["clean"]["$ref"],
-            Value::String("#/$defs/Tag".to_owned()),
-            "partial conflict must prevent inlining any site of the def"
+            partial_conflict["properties"]["conflicting"]["$ref"].as_str(),
+            Some(clean_ref),
+            "both sites must continue referencing the same un-inlined def"
         );
-        assert_eq!(
-            partial_conflict["properties"]["conflicting"]["$ref"],
-            Value::String("#/$defs/Tag".to_owned())
-        );
-        assert!(partial_conflict["$defs"]["Tag"].is_object());
+        let tag_def_name = decode_defs_ref(clean_ref).expect("local $defs ref");
+        assert!(partial_conflict["$defs"][&tag_def_name].is_object());
     }
 
     #[test]
@@ -2053,15 +2163,15 @@ mod tests {
         let before_all = all_nullable.clone();
         compact_schema(&mut all_nullable);
 
-        assert_eq!(
-            all_nullable["properties"]["first"],
-            json!({ "$ref": "#/$defs/Choice" })
-        );
+        let choice_ref = all_nullable["properties"]["first"]["$ref"]
+            .as_str()
+            .expect("first must keep $ref to widened Choice def");
         assert_eq!(
             all_nullable["properties"]["second"],
-            json!({ "$ref": "#/$defs/Choice" })
+            json!({ "$ref": choice_ref })
         );
-        let widened_branches = all_nullable["$defs"]["Choice"]["oneOf"]
+        let choice_def_name = decode_defs_ref(choice_ref).expect("local $defs ref");
+        let widened_branches = all_nullable["$defs"][&choice_def_name]["oneOf"]
             .as_array()
             .expect("Choice.oneOf remains");
         assert_eq!(widened_branches.len(), 3);
@@ -2097,8 +2207,12 @@ mod tests {
         .unwrap();
         compact_schema(&mut mixed_nullability);
 
+        let mixed_ref = mixed_nullability["properties"]["req"]["$ref"]
+            .as_str()
+            .expect("req keeps $ref to Choice");
+        let mixed_def_name = decode_defs_ref(mixed_ref).expect("local $defs ref");
         assert_eq!(
-            mixed_nullability["$defs"]["Choice"]["oneOf"]
+            mixed_nullability["$defs"][&mixed_def_name]["oneOf"]
                 .as_array()
                 .expect("Choice.oneOf")
                 .len(),
@@ -3039,6 +3153,390 @@ mod tests {
                 json!({ "first": 123 }),
                 json!({ "embedded": { "x": "not-an-int" } }),
             ],
+        );
+    }
+
+    #[test]
+    fn hoists_common_additional_properties_to_unevaluated_properties_losslessly() {
+        let mut schema: Map<String, Value> = serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "tagged_union": {
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["kind", "selector"],
+                            "properties": {
+                                "kind": { "type": "string", "const": "owner" },
+                                "selector": { "type": "string" }
+                            }
+                        },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["kind"],
+                            "properties": { "kind": { "type": "string", "const": "any" } }
+                        }
+                    ]
+                },
+                "untagged_exclusive": {
+                    "anyOf": [
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["cron"],
+                            "properties": { "cron": { "type": "string" } }
+                        },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["every"],
+                            "properties": { "every": { "type": "integer" } }
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        let before = schema.clone();
+        compact_schema(&mut schema);
+
+        let tagged = schema["properties"]["tagged_union"].as_object().unwrap();
+        assert_eq!(tagged.get("unevaluatedProperties"), Some(&json!(false)));
+        assert!(
+            tagged["oneOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|b| b.get("additionalProperties").is_none())
+        );
+
+        let untagged = schema["properties"]["untagged_exclusive"]
+            .as_object()
+            .unwrap();
+        assert_eq!(untagged.get("unevaluatedProperties"), Some(&json!(false)));
+        assert!(untagged.get("oneOf").is_some() && untagged.get("anyOf").is_none());
+        assert!(
+            untagged["oneOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|b| b.get("additionalProperties").is_none())
+        );
+
+        assert_schema_equivalence(
+            &before,
+            &schema,
+            &[
+                json!({ "tagged_union": { "kind": "any" } }),
+                json!({ "tagged_union": { "kind": "owner", "selector": "#f" } }),
+                json!({ "untagged_exclusive": { "cron": "* * * * *" } }),
+                json!({ "untagged_exclusive": { "every": 60 } }),
+            ],
+            &[
+                json!({ "tagged_union": { "kind": "any", "extra": 1 } }),
+                json!({ "untagged_exclusive": { "cron": "* * * * *", "every": 60 } }),
+                json!({ "untagged_exclusive": { "cron": 123, "every": 60 } }),
+                json!({ "untagged_exclusive": { "cron": "* * * * *", "extra": 1 } }),
+            ],
+        );
+    }
+
+    #[test]
+    fn hoist_common_additional_properties_rejects_overlapping_and_nullable_exclusive_unions() {
+        let mut schema: Map<String, Value> = serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "overlapping_one_of": {
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["a"],
+                            "properties": { "a": { "type": "string" } }
+                        },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["a", "b"],
+                            "properties": {
+                                "a": { "type": "string" },
+                                "b": { "type": "integer" }
+                            }
+                        }
+                    ]
+                },
+                "nullable_exclusive_any_of": {
+                    "type": ["object", "null"],
+                    "anyOf": [
+                        {
+                            "additionalProperties": false,
+                            "required": ["cron"],
+                            "properties": { "cron": { "type": "string" } }
+                        },
+                        {
+                            "additionalProperties": false,
+                            "required": ["every"],
+                            "properties": { "every": { "type": "integer" } }
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        let before = schema.clone();
+        compact_schema(&mut schema);
+
+        let overlap = schema["properties"]["overlapping_one_of"]
+            .as_object()
+            .unwrap();
+        assert!(overlap.get("unevaluatedProperties").is_none());
+        assert!(
+            overlap["oneOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|b| b.get("additionalProperties") == Some(&json!(false)))
+        );
+
+        let nullable_exc = schema["properties"]["nullable_exclusive_any_of"]
+            .as_object()
+            .unwrap();
+        assert!(nullable_exc.get("unevaluatedProperties").is_none());
+        assert!(nullable_exc.get("anyOf").is_some());
+
+        assert_schema_equivalence(
+            &before,
+            &schema,
+            &[
+                json!({ "overlapping_one_of": { "a": "ok" } }),
+                json!({ "overlapping_one_of": { "a": "ok", "b": 1 } }),
+                json!({ "nullable_exclusive_any_of": null }),
+                json!({ "nullable_exclusive_any_of": { "cron": "0 * * * *" } }),
+            ],
+            &[
+                json!({ "overlapping_one_of": { "a": "ok", "b": 1, "extra": 2 } }),
+                json!({ "nullable_exclusive_any_of": { "cron": "0 * * * *", "every": 5 } }),
+            ],
+        );
+    }
+
+    #[test]
+    fn hoists_common_properties_collapses_single_enum_and_folds_nested_nullable_const() {
+        let mut schema: Map<String, Value> = serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "nested": {
+                    "type": "object",
+                    "properties": {
+                        "html": {
+                            "anyOf": [
+                                { "const": true },
+                                {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "required": ["kind"],
+                                    "properties": {
+                                        "kind": { "type": "string", "enum": ["raw", "main"] }
+                                    }
+                                },
+                                { "type": "null" }
+                            ]
+                        }
+                    }
+                },
+                "root_nullable_any_of": {
+                    "anyOf": [
+                        { "const": true },
+                        { "type": "string", "enum": ["auto"] },
+                        { "type": "null" }
+                    ]
+                },
+                "shared_prop_union": {
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["a"],
+                            "properties": {
+                                "a": { "type": "string" },
+                                "timeout": { "type": ["integer", "null"], "minimum": 0 }
+                            }
+                        },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["b"],
+                            "properties": {
+                                "b": { "type": "string" },
+                                "timeout": { "type": ["integer", "null"], "minimum": 0 }
+                            }
+                        }
+                    ]
+                },
+                "const_and_single_enum": { "type": "string", "const": "a", "enum": ["b"] }
+            }
+        }))
+        .unwrap();
+        let before = schema.clone();
+        compact_schema(&mut schema);
+
+        let html_branches = schema["properties"]["nested"]["properties"]["html"]["anyOf"]
+            .as_array()
+            .unwrap();
+        assert_eq!(html_branches.len(), 2);
+        assert_eq!(html_branches[0], json!({ "enum": [true, null] }));
+
+        let root_branches = schema["properties"]["root_nullable_any_of"]["anyOf"]
+            .as_array()
+            .unwrap();
+        assert_eq!(root_branches.len(), 3);
+        assert!(root_branches.contains(&json!({ "type": "null" })));
+        assert!(root_branches.contains(&json!({ "type": "string", "const": "auto" })));
+
+        let shared = schema["properties"]["shared_prop_union"]
+            .as_object()
+            .unwrap();
+        assert_eq!(shared.get("unevaluatedProperties"), Some(&json!(false)));
+        assert_eq!(
+            shared["properties"]["timeout"],
+            json!({ "type": ["integer", "null"], "minimum": 0 })
+        );
+        assert_eq!(
+            schema["properties"]["const_and_single_enum"],
+            json!({ "type": "string", "const": "a", "enum": ["b"] })
+        );
+
+        assert_schema_equivalence(
+            &before,
+            &schema,
+            &[
+                json!({ "nested": { "html": true }, "root_nullable_any_of": null }),
+                json!({ "nested": { "html": null }, "root_nullable_any_of": "auto" }),
+                json!({ "nested": { "html": { "kind": "raw" } } }),
+                json!({ "shared_prop_union": { "a": "x", "timeout": 100 } }),
+                json!({ "shared_prop_union": { "b": "y", "timeout": null } }),
+            ],
+            &[
+                json!({ "nested": { "html": false } }),
+                json!({ "root_nullable_any_of": "other" }),
+                json!({ "shared_prop_union": { "a": "x", "timeout": -1 } }),
+                json!({ "shared_prop_union": { "a": "x", "b": "y" } }),
+                json!({ "shared_prop_union": { "a": "x", "extra": 1 } }),
+                json!({ "const_and_single_enum": "a" }),
+            ],
+        );
+    }
+
+    #[test]
+    fn shortens_def_names_widens_mixed_nullable_objects_and_inlines_post_dedup_defs() {
+        let mut schema: Map<String, Value> = serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "nested": {
+                    "type": "object",
+                    "properties": {
+                        "req_query": { "$ref": "#/$defs/VeryLongQueryName" },
+                        "req_query_2": { "$ref": "#/$defs/VeryLongQueryName" },
+                        "opt_query_1": { "anyOf": [{ "$ref": "#/$defs/VeryLongQueryName" }, { "type": "null" }] },
+                        "opt_query_2": { "anyOf": [{ "$ref": "#/$defs/VeryLongQueryName" }, { "type": "null" }] },
+                        "rules_a": { "type": "array", "items": { "$ref": "#/$defs/LongSitemapRule" } },
+                        "rules_b": { "type": "array", "items": { "$ref": "#/$defs/LongSitemapRule" } }
+                    }
+                },
+                "embedded": {
+                    "$id": "https://example.test/embedded-shorten.json",
+                    "type": "object",
+                    "properties": { "local": { "$ref": "#/$defs/VeryLongQueryName" } },
+                    "$defs": { "VeryLongQueryName": { "type": "integer" } }
+                }
+            },
+            "$defs": {
+                "VeryLongQueryName": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": { "selector": { "type": "string" } }
+                },
+                "LongSitemapRule": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["label"],
+                    "properties": { "label": { "type": "string" } }
+                }
+            }
+        }))
+        .unwrap();
+        let before = schema.clone();
+        compact_schema(&mut schema);
+
+        let defs = schema["$defs"].as_object().expect("$defs");
+        assert!(defs.keys().all(|k| k.len() == 1), "compact keys: {defs:?}");
+        assert_eq!(defs.len(), 2, "wrapper removed + rule inlined: {defs:?}");
+        assert_eq!(
+            schema["properties"]["embedded"]["properties"]["local"],
+            json!({ "$ref": "#/$defs/VeryLongQueryName" })
+        );
+        assert_eq!(
+            schema["properties"]["embedded"]["$defs"]["VeryLongQueryName"],
+            json!({ "type": "integer" })
+        );
+
+        assert_schema_equivalence(
+            &before,
+            &schema,
+            &[json!({
+                "nested": {
+                    "req_query": { "selector": "a" },
+                    "req_query_2": { "selector": "b" },
+                    "opt_query_1": null,
+                    "opt_query_2": { "selector": "c" },
+                    "rules_a": [{ "label": "one" }],
+                    "rules_b": [{ "label": "two" }]
+                },
+                "embedded": { "local": 42 }
+            })],
+            &[
+                json!({ "nested": { "req_query": null } }),
+                json!({ "nested": { "req_query_2": null } }),
+                json!({ "nested": { "opt_query_1": 123 } }),
+                json!({ "nested": { "rules_a": [{}] } }),
+                json!({ "embedded": { "local": { "selector": "wrong-resource" } } }),
+            ],
+        );
+    }
+
+    #[test]
+    fn shorten_def_names_skips_schemas_with_multi_segment_pointers() {
+        let mut multi_seg: Map<String, Value> = serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "a": { "$ref": "#/$defs/Named" },
+                "b": { "$ref": "#/$defs/Named" },
+                "c": { "$ref": "#/$defs/Named/properties/x" }
+            },
+            "$defs": {
+                "Named": {
+                    "type": "object",
+                    "required": ["x"],
+                    "properties": { "x": { "type": "integer" } }
+                }
+            }
+        }))
+        .unwrap();
+        let before_multi = multi_seg.clone();
+        compact_schema(&mut multi_seg);
+        assert!(
+            multi_seg["$defs"]
+                .as_object()
+                .is_some_and(|d| d.contains_key("Named")),
+            "multi-segment JSON Pointer must prevent renaming $defs keys"
+        );
+        assert_schema_equivalence(
+            &before_multi,
+            &multi_seg,
+            &[json!({ "a": { "x": 1 }, "b": { "x": 2 }, "c": 3 })],
+            &[json!({ "c": "not-an-int" })],
         );
     }
 }

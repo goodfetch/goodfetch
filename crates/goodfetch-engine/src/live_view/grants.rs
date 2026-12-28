@@ -338,35 +338,7 @@ impl Grants {
         })?;
         let id = LiveViewGrantId(format!("lvg_{}", &id_hex[..16]));
         let token = DaemonToken::new(token_hex);
-        let now_instant = self.clock.now();
-        let expires_instant = crate::waits::saturating_deadline(now_instant, ttl);
-        let now_system = SystemTime::from(self.clock.timestamp());
-        let Some(expires_system) = now_system.checked_add(ttl) else {
-            return Err(CallError::new(
-                &SETTING_INVALID,
-                "Live view grant `ttl` overflows representable system time",
-                &SettingInvalidDetails {
-                    key: GRANT_MAX_TTL.name.to_owned(),
-                    layer: None,
-                    reason: "requested ttl overflows representable system time".to_owned(),
-                    limit: None,
-                    fix: Some("request a shorter `ttl`".to_owned()),
-                },
-            ));
-        };
-        let Ok(expires_ts) = Timestamp::try_from(expires_system) else {
-            return Err(CallError::new(
-                &SETTING_INVALID,
-                "Live view grant `ttl` exceeds the representable timestamp range",
-                &SettingInvalidDetails {
-                    key: GRANT_MAX_TTL.name.to_owned(),
-                    layer: None,
-                    reason: "requested ttl exceeds the representable timestamp range".to_owned(),
-                    limit: None,
-                    fix: Some("request a shorter `ttl`".to_owned()),
-                },
-            ));
-        };
+        let (expires_instant, expires_system, expires_ts) = compute_grant_expiry(self.clock, ttl)?;
         let done = Arc::new(Notify::new());
 
         let record = GrantRecord {
@@ -596,4 +568,41 @@ const fn grant_mode_str(mode: LiveViewGrantMode) -> &'static str {
 
 async fn wait_session_closed(mut tabs: watch::Receiver<Vec<PageId>>) {
     while tabs.changed().await.is_ok() {}
+}
+
+/// Computes the monotonic deadline, wall-clock expiry, and ISO timestamp for a
+/// Live view grant, refusing durations that overflow `SystemTime` or `Timestamp`.
+fn compute_grant_expiry(
+    clock: Clock,
+    ttl: Duration,
+) -> Result<(Instant, SystemTime, Timestamp), CallError> {
+    let expires_instant = crate::waits::saturating_deadline(clock.now(), ttl);
+    let now_system = SystemTime::from(clock.timestamp());
+    let Some(expires_system) = now_system.checked_add(ttl) else {
+        return Err(CallError::new(
+            &SETTING_INVALID,
+            "Live view grant `ttl` overflows representable system time",
+            &SettingInvalidDetails {
+                key: GRANT_MAX_TTL.name.to_owned(),
+                layer: None,
+                reason: "requested ttl overflows representable system time".to_owned(),
+                limit: None,
+                fix: Some("request a shorter `ttl`".to_owned()),
+            },
+        ));
+    };
+    let Ok(expires_ts) = Timestamp::try_from(expires_system) else {
+        return Err(CallError::new(
+            &SETTING_INVALID,
+            "Live view grant `ttl` exceeds the representable timestamp range",
+            &SettingInvalidDetails {
+                key: GRANT_MAX_TTL.name.to_owned(),
+                layer: None,
+                reason: "requested ttl exceeds the representable timestamp range".to_owned(),
+                limit: None,
+                fix: Some("request a shorter `ttl`".to_owned()),
+            },
+        ));
+    };
+    Ok((expires_instant, expires_system, expires_ts))
 }

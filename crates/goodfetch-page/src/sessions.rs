@@ -4602,6 +4602,63 @@ async fn capture_session_carried(open: &Session) -> Result<Carried, SessionPersi
     Ok(captured)
 }
 
+/// Verifies that machine Live view settings permit the `window` tier
+/// (`live_view.enabled == true` and `live_view.tier != "screencast"`).
+async fn check_focus_window_settings(
+    settings: &goodfetch_engine::settings::Settings,
+) -> Result<(), CallError> {
+    let machine = settings.snapshot().await;
+    let resolved = machine.resolved().map_err(|error| {
+        CallError::new(
+            &SETTING_INVALID,
+            format!("Live view settings cannot be resolved: {error}"),
+            &SettingInvalidDetails {
+                key: LIVE_VIEW_ENABLED.name.to_owned(),
+                layer: None,
+                reason: error.to_string(),
+                limit: None,
+                fix: Some(
+                    "fix the invalid machine configuration or Operator policy file and retry"
+                        .to_owned(),
+                ),
+            },
+        )
+    })?;
+    let live_view_enabled: bool = get_or_default(Some(resolved), &LIVE_VIEW_ENABLED);
+    if !live_view_enabled {
+        let layer = resolved
+            .effective(&LIVE_VIEW_ENABLED)
+            .map_or(SettingsLayer::Default, |effective| effective.layer);
+        return Err(CallError::new(
+            &CAPABILITY_UNAVAILABLE,
+            "Live view is disabled (`live_view.enabled = false`), so `session focus-window` is unavailable",
+            &CapabilityUnavailableDetails {
+                key: LIVE_VIEW_ENABLED.name.to_owned(),
+                layer,
+                kind: "live_view".to_owned(),
+                fix: "set `live_view.enabled = true`".to_owned(),
+            },
+        ));
+    }
+    let live_view_tier: &str = get_or_default(Some(resolved), &LIVE_VIEW_TIER);
+    if live_view_tier == "screencast" {
+        let layer = resolved
+            .effective(&LIVE_VIEW_TIER)
+            .map_or(SettingsLayer::Default, |effective| effective.layer);
+        return Err(CallError::new(
+            &CAPABILITY_UNAVAILABLE,
+            "Live view tier is set to `screencast` (`live_view.tier = \"screencast\"`), which disables the `window` tier",
+            &CapabilityUnavailableDetails {
+                key: LIVE_VIEW_TIER.name.to_owned(),
+                layer,
+                kind: "live_view".to_owned(),
+                fix: "set `live_view.tier = \"auto\"` to allow the `window` tier".to_owned(),
+            },
+        ));
+    }
+    Ok(())
+}
+
 impl Sessions {
     /// Brings a headful desktop browser Session's real window to the front
     /// (the Live view `window` tier, ADR 0031) and records the takeover in
@@ -4613,55 +4670,7 @@ impl Sessions {
     ) -> Result<SessionWindowFocused, CallError> {
         let open = self.session(session_id, context).await?;
         open.life.call().await?;
-        let machine = open.run.engine.settings().snapshot().await;
-        let resolved = machine.resolved().map_err(|error| {
-            CallError::new(
-                &SETTING_INVALID,
-                format!("Live view settings cannot be resolved: {error}"),
-                &SettingInvalidDetails {
-                    key: LIVE_VIEW_ENABLED.name.to_owned(),
-                    layer: None,
-                    reason: error.to_string(),
-                    limit: None,
-                    fix: Some(
-                        "fix the invalid machine configuration or Operator policy file and retry"
-                            .to_owned(),
-                    ),
-                },
-            )
-        })?;
-        let live_view_enabled: bool = get_or_default(Some(resolved), &LIVE_VIEW_ENABLED);
-        if !live_view_enabled {
-            let layer = resolved
-                .effective(&LIVE_VIEW_ENABLED)
-                .map_or(SettingsLayer::Default, |effective| effective.layer);
-            return Err(CallError::new(
-                &CAPABILITY_UNAVAILABLE,
-                "Live view is disabled (`live_view.enabled = false`), so `session focus-window` is unavailable",
-                &CapabilityUnavailableDetails {
-                    key: LIVE_VIEW_ENABLED.name.to_owned(),
-                    layer,
-                    kind: "live_view".to_owned(),
-                    fix: "set `live_view.enabled = true`".to_owned(),
-                },
-            ));
-        }
-        let live_view_tier: &str = get_or_default(Some(resolved), &LIVE_VIEW_TIER);
-        if live_view_tier == "screencast" {
-            let layer = resolved
-                .effective(&LIVE_VIEW_TIER)
-                .map_or(SettingsLayer::Default, |effective| effective.layer);
-            return Err(CallError::new(
-                &CAPABILITY_UNAVAILABLE,
-                "Live view tier is set to `screencast` (`live_view.tier = \"screencast\"`), which disables the `window` tier",
-                &CapabilityUnavailableDetails {
-                    key: LIVE_VIEW_TIER.name.to_owned(),
-                    layer,
-                    kind: "live_view".to_owned(),
-                    fix: "set `live_view.tier = \"auto\"` to allow the `window` tier".to_owned(),
-                },
-            ));
-        }
+        check_focus_window_settings(open.run.engine.settings()).await?;
         if !session_pages::is_visible_headful(
             open.borrowed_source.is_some(),
             open.window,

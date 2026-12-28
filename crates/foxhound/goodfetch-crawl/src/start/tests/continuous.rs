@@ -23,8 +23,10 @@ use serde_json::{Value, json};
 
 use super::{Client, Reply, answer_all, crawl, crawl_connected, dependencies, seeds};
 
+mod light_browser;
 mod refusals;
 mod revalidation;
+mod tier_race;
 
 fn seed(url: &str) -> Value {
     json!({ "url": url, "label": "page" })

@@ -382,7 +382,7 @@ pub(super) fn planned_revisit(
     };
 
     (row.etag, row.last_modified) = meta
-        .filter(|m| m.tier != FetchTier::Browser)
+        .filter(|m| !matches!(m.tier, FetchTier::Browser | FetchTier::LightBrowser))
         .map(|m| {
             let revalidated = previous.filter(|_| matches!(m.read, PageRead::NotModified));
             m.headers.validators(revalidated)

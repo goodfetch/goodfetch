@@ -508,6 +508,7 @@ impl CrawlRun {
         choice: &'a TierChoice,
         hand_over: &'a Arc<HandOver>,
         pinned: (&'a Home, &'a PinnedBy),
+        before_navigate: Option<goodfetch_fetch_tier::BeforeNavigate<'a>>,
         context: &'a CallContext,
     ) -> impl Future<Output = Result<(PageId, Navigated), CallError>> + 'a {
         tiers.open_light(
@@ -518,6 +519,7 @@ impl CrawlRun {
             choice,
             hand_over,
             pinned,
+            before_navigate,
             context,
         )
     }

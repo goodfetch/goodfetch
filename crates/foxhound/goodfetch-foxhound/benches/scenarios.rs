@@ -672,30 +672,81 @@ pub(crate) fn committed_key_values(home: &Path) -> usize {
     usize::try_from(count).expect("invariant: non-negative row count")
 }
 
-/// One in-memory page held by [`ScriptedBrowser`] for B1's `auto_tier` cell
-/// (issue 2513): no browser process, no socket.
+/// Summary of one persisted `revisits` row read from `run.sqlite` after a
+/// Continuous crawl Run ends (Spec #5154, #5172; ADR 0139).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CommittedRevisit {
+    pub(crate) last_tier: Option<String>,
+    pub(crate) visits: i64,
+    pub(crate) changes: i64,
+    pub(crate) has_signature: bool,
+}
+
+/// Reads committed rows from `pages`'s `revisits` table after the Run ends,
+/// opened read-only without waking the writer (Spec #5154, #5172; ADR 0139).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "counts benchmark check reads run.sqlite once the Run ended, outside any async worker (ADR 0140)"
+)]
+pub(crate) fn committed_revisits(home: &Path) -> Vec<CommittedRevisit> {
+    let version = ProductVersion::parse("1.4.0").expect("invariant: a literal version");
+    let path = Home::new(home.to_owned())
+        .runs(&version)
+        .join("pages")
+        .join(RUN_FILE);
+    let connection = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("invariant: the finished Run's run.sqlite is readable");
+    let mut stmt = connection
+        .prepare("SELECT last_tier, visits, changes, signature FROM revisits")
+        .expect("invariant: revisits table exists");
+    stmt.query_map([], |row| {
+        let signature: Option<String> = row.get(3)?;
+        Ok(CommittedRevisit {
+            last_tier: row.get(0)?,
+            visits: row.get(1)?,
+            changes: row.get(2)?,
+            has_signature: signature.as_deref().is_some_and(|s| !s.is_empty()),
+        })
+    })
+    .expect("invariant: revisits rows are readable")
+    .collect::<Result<Vec<_>, _>>()
+    .expect("invariant: revisits rows decode")
+}
+
+/// One in-memory page held by [`ScriptedBrowser`] for B1's `auto_tier` and
+/// `continuous_light_browser` cells (issues 2513 and 5172): no browser
+/// process, no socket.
 struct ScriptedPage {
     url: String,
     title: String,
     links: Vec<(String, String)>,
 }
 
-/// An in-memory [`BrowserPages`] stand-in serving B1's pages so `auto` can
-/// sample and compare `http` against `browser` without launching a browser
-/// process or opening a socket (issue 2513).
+/// An in-memory [`BrowserPages`] stand-in serving B1's pages so `auto` and
+/// `continuous_light_browser` exercise browser-backed pages without launching
+/// a browser process or opening a socket (issues 2513 and 5172).
 struct ScriptedBrowser {
     linked: usize,
     tiers: FetchTiers,
     next: AtomicU64,
+    opens: Option<Arc<AtomicU64>>,
+    plant: Option<Plant>,
     pages: Mutex<HashMap<PageId, ScriptedPage>>,
 }
 
 impl ScriptedBrowser {
-    fn new(linked: usize, tiers: FetchTiers) -> Self {
+    fn new(
+        linked: usize,
+        tiers: FetchTiers,
+        opens: Option<Arc<AtomicU64>>,
+        plant: Option<Plant>,
+    ) -> Self {
         Self {
             linked,
             tiers,
             next: AtomicU64::new(1),
+            opens,
+            plant,
             pages: Mutex::new(HashMap::new()),
         }
     }
@@ -743,6 +794,15 @@ impl BrowserPages for ScriptedBrowser {
             let page_id = PageId(format!("scripted-browser-{number}"));
             let (status, status_text) = match self.page_for(&url) {
                 Some(scripted) => {
+                    if let Some(opens) = &self.opens {
+                        opens.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if let Some(plant) = &self.plant
+                        && let Ok(parsed) = goodfetch_frontier::Url::parse(&url)
+                        && let Some(doc) = self::page(parsed.path(), self.linked)
+                    {
+                        plant(&doc.head);
+                    }
                     self.pages
                         .lock()
                         .expect("invariant: scripted browser lock is never poisoned")
@@ -855,7 +915,7 @@ impl BrowserPages for ScriptedBrowser {
         function: &'static str,
         argument: Value,
         _cosmetic: CosmeticSelectors,
-        _operation: &'static str,
+        operation: &'static str,
     ) -> Opening<'a, Result<Option<Value>, CallError>> {
         let page_id = page_id.clone();
         Box::pin(async move {
@@ -866,6 +926,22 @@ impl BrowserPages for ScriptedBrowser {
             let Some(page) = guard.get(&page_id) else {
                 return Ok(None);
             };
+            if operation == "revisit.signature" {
+                let path = goodfetch_frontier::Url::parse(&page.url)
+                    .map(|parsed| parsed.path().to_owned())
+                    .unwrap_or_default();
+                let html = self::page(&path, self.linked).map_or_else(String::new, |doc| {
+                    let mut rendered = doc.head;
+                    rendered.push_str(
+                        std::str::from_utf8(TAIL).expect("invariant: TAIL is valid UTF-8"),
+                    );
+                    rendered
+                });
+                return Ok(Some(json!({
+                    "html": html,
+                    "base": page.url,
+                })));
+            }
             if function == goodfetch_page::fields::READ {
                 let found: Vec<Value> = argument["fields"]
                     .as_array()
@@ -1253,6 +1329,10 @@ pub(crate) enum TierMode {
     ForcedHttp,
     /// Leaves `fetch.tier` unset (`auto`) with an in-memory scripted browser.
     Auto,
+    /// Registers the in-memory scripted browser through
+    /// [`FetchTiers::open_scripted_browser`] so `light_browser` runs its
+    /// browser-backed opening and Revisit path without launching Lightpanda.
+    ScriptedLightBrowser,
 }
 
 /// Whether the scenario site triggers a proxy-tier escalation on `/page-0`.
@@ -1573,11 +1653,12 @@ fn crawl_configured(
         tier_mode,
         hook_mode,
     } = options;
-    let (before_request_hook, escalating_403, recording_replay, auto_tier) = (
+    let (before_request_hook, escalating_403, recording_replay, auto_tier, scripted_light) = (
         hook_mode == HookMode::BeforeRequest,
         escalation == Escalation::FirstPage403,
         recording == Recording::Replay,
         tier_mode == TierMode::Auto,
+        tier_mode == TierMode::ScriptedLightBrowser,
     );
     apply_after_start_settings(after_start, &mut settings);
     let linked = linked_pages.unwrap_or(PAGES.len());
@@ -1587,13 +1668,18 @@ fn crawl_configured(
     if escalating_403 {
         write_escalation_list_config(home);
     }
+    let (site_plant_in, scripted_plant) = if scripted_light {
+        (None, plant)
+    } else {
+        (plant, None)
+    };
     let replay = prepare_replay(
         home,
         recording_replay,
         linked,
         (small_pages, largest_page, robots_txt),
         &mut settings,
-        plant,
+        site_plant_in,
     );
     let site = build_site(
         replay.site_plant,
@@ -1621,9 +1707,15 @@ fn crawl_configured(
         credits: CREDITS,
         after_start,
     };
+    let scripted_opens = scripted_light.then(|| Arc::new(AtomicU64::new(0)));
     let (records, handled, unchanged_outcomes, changed_outcomes) = run_site(
         Arc::clone(&site) as Arc<dyn Transport>,
-        auto_tier.then_some(linked),
+        ScriptedTier {
+            mode: tier_mode,
+            linked,
+            opens: scripted_opens.clone(),
+            plant: scripted_plant,
+        },
         &started,
         second_engine,
         seed,
@@ -1635,6 +1727,7 @@ fn crawl_configured(
     finish_crawled(
         &site,
         recording_replay,
+        scripted_opens.as_deref(),
         records,
         handled,
         (unchanged_outcomes, changed_outcomes),
@@ -1737,11 +1830,13 @@ fn crawl_start_with_replay(
 fn finish_crawled(
     site: &Site,
     recording_replay: bool,
+    scripted_opens: Option<&AtomicU64>,
     records: Vec<Value>,
     handled: u64,
     (unchanged_outcomes, changed_outcomes): (u64, u64),
     engine_configuration_reads: u64,
 ) -> Crawled {
+    let opens = scripted_opens.map_or(0, |opens| opens.load(Ordering::Relaxed));
     Crawled {
         records,
         handled,
@@ -1750,10 +1845,12 @@ fn finish_crawled(
         sitemaps: site.sitemaps.load(Ordering::Relaxed),
         attempts: if recording_replay {
             changed_outcomes
+        } else if scripted_opens.is_some() {
+            opens
         } else {
             site.attempts.load(Ordering::Relaxed)
         },
-        requests: site.requests.load(Ordering::Relaxed),
+        requests: site.requests.load(Ordering::Relaxed) + opens,
         besides: site.besides.load(Ordering::Relaxed),
         unchanged_outcomes,
         changed_outcomes,
@@ -1813,9 +1910,17 @@ fn engine_startup_configuration_reads(home: &Path, start: SystemTime, seed: u64)
     work.read(goodfetch_counted_work::Row::ConfigurationReads)
 }
 
+#[derive(Clone)]
+struct ScriptedTier {
+    mode: TierMode,
+    linked: usize,
+    opens: Option<Arc<AtomicU64>>,
+    plant: Option<Plant>,
+}
+
 fn run_site<'a>(
     site: Arc<dyn Transport>,
-    auto: Option<usize>,
+    scripted: ScriptedTier,
     started: &Value,
     second_engine: bool,
     seed: u64,
@@ -1828,8 +1933,14 @@ fn run_site<'a>(
         let ((mut records, handled, u1, c1), (more, more_handled, u2, c2)) =
             goodfetch_test_support::runtime().block_on(async {
                 tokio::join!(
-                    serve_with(Arc::clone(&site), auto, started, driven(seed), replay_plant),
-                    serve_with(site, auto, &beside, driven(seed + 1), replay_plant),
+                    serve_with(
+                        Arc::clone(&site),
+                        scripted.clone(),
+                        started,
+                        driven(seed),
+                        replay_plant
+                    ),
+                    serve_with(site, scripted, &beside, driven(seed + 1), replay_plant),
                 )
             });
         records.extend(more);
@@ -1837,7 +1948,7 @@ fn run_site<'a>(
     } else {
         goodfetch_test_support::runtime().block_on(serve_with(
             site,
-            auto,
+            scripted,
             started,
             driven(seed),
             replay_plant,
@@ -1895,7 +2006,19 @@ async fn serve(
     on: Driven<'_>,
     replay_plant: Option<&(Plant, Vec<String>)>,
 ) -> (Vec<Value>, u64, u64, u64) {
-    serve_with(site, None, crawl_start, on, replay_plant).await
+    serve_with(
+        site,
+        ScriptedTier {
+            mode: TierMode::ForcedHttp,
+            linked: 0,
+            opens: None,
+            plant: None,
+        },
+        crawl_start,
+        on,
+        replay_plant,
+    )
+    .await
 }
 
 /// Drives the in-memory client side of [`serve_with`] through crawl start,
@@ -1989,10 +2112,11 @@ async fn drive_client(
 }
 
 /// [`serve`], with an optional in-memory [`BrowserPages`] stand-in for `auto`
-/// tier choice without a real browser process (issue 2513).
+/// tier choice or scripted `light_browser` without a real browser process
+/// (issues 2513 and 5172).
 async fn serve_with(
     site: Arc<dyn Transport>,
-    auto_linked: Option<usize>,
+    scripted: ScriptedTier,
     crawl_start: &Value,
     on: Driven<'_>,
     replay_plant: Option<&(Plant, Vec<String>)>,
@@ -2009,9 +2133,24 @@ async fn serve_with(
         after_start,
     } = on;
     let tiers = FetchTiers::serving(site);
-    if let Some(linked) = auto_linked {
-        tiers
-            .opened(Arc::new(ScriptedBrowser::new(linked, tiers.clone())) as Arc<dyn BrowserPages>);
+    match scripted.mode {
+        TierMode::ForcedHttp => {}
+        TierMode::Auto => {
+            tiers.opened(Arc::new(ScriptedBrowser::new(
+                scripted.linked,
+                tiers.clone(),
+                None,
+                None,
+            )) as Arc<dyn BrowserPages>);
+        }
+        TierMode::ScriptedLightBrowser => {
+            tiers.open_scripted_browser(Arc::new(ScriptedBrowser::new(
+                scripted.linked,
+                tiers.clone(),
+                scripted.opens,
+                scripted.plant,
+            )) as Arc<dyn BrowserPages>);
+        }
     }
     let engine = foxhound(tiers, metrics);
     let credits = json!({

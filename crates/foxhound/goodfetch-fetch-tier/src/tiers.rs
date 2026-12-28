@@ -860,6 +860,24 @@ impl FetchTiers {
         self.served.has_transport_override()
     }
 
+    /// Registers an in-memory scripted [`BrowserPages`] adapter for tests and
+    /// benchmarks using [`Self::serving`]: takes precedence over
+    /// `goodfetch-page`'s real browser adapter when the engine is composed,
+    /// and marks `light_browser` as backed by this in-memory browser rather
+    /// than the transport-only document fallback.
+    pub fn open_scripted_browser(&self, pages: Arc<dyn BrowserPages>) {
+        self.served.set_scripted_browser(pages);
+    }
+
+    /// Whether `light_browser` opens through the browser-backed
+    /// [`Self::open_light`] path (live Lightpanda or a scripted in-memory
+    /// [`BrowserPages`] adapter registered via [`Self::open_scripted_browser`])
+    /// rather than the transport-only in-memory document fixture path.
+    #[must_use]
+    pub fn light_uses_browser(&self) -> bool {
+        !self.serves_in_memory() || self.served.has_scripted_browser()
+    }
+
     /// Loads `request`'s URL on the `light_browser` tier from the in-memory
     /// [`Transport`] fixture (for B1's `light_browser` counts cell, issue
     /// 936/1653), serving the page through [`Self::open_served`]'s one-analysis
@@ -885,16 +903,24 @@ impl FetchTiers {
             .await
     }
 
-    /// Opens a live Lightpanda CDP page (`lightpanda serve`, one process per
-    /// Session) for `request` through `goodfetch-cdp` and `goodfetch-page`'s
-    /// driver and interception (issue 1653).
+    /// Opens a `light_browser` CDP page for `request` through `goodfetch-cdp`
+    /// and `goodfetch-page`'s driver and interception (`lightpanda serve`, one
+    /// process per Session in production; directly over the in-memory scripted
+    /// [`BrowserPages`] adapter registered via [`Self::open_scripted_browser`]
+    /// when [`Self::serves_in_memory`] and [`Self::light_uses_browser`] are
+    /// both true; issue 1653, #5167). When `before_navigate` is `Some`,
+    /// registers the opened [`PageId`] in `light_pages` before invoking
+    /// `before_navigate` after settings-named `before_navigation` Hooks and
+    /// before navigation (ADR 0104), cleaning up the early entry on error or
+    /// cancellation.
     ///
     /// # Errors
     ///
     /// The Browser cache's Error codes, `navigation_failed`,
     /// `certificate_invalid`, `certificate_changed`, a client-certificate
-    /// error when the bridge refuses upstream TLS (issue 1657), or
-    /// `goodfetch-page`'s navigation errors.
+    /// error when the bridge refuses upstream TLS (issue 1657),
+    /// `goodfetch-page`'s navigation errors, or the error returned by
+    /// `before_navigate`.
     ///
     /// # Cancel safety
     ///
@@ -913,6 +939,7 @@ impl FetchTiers {
         choice: &TierChoice,
         hand_over: &Arc<HandOver>,
         (home, pinned_by): (&Home, &PinnedBy),
+        before_navigate: Option<BeforeNavigate<'_>>,
         context: &CallContext,
     ) -> Result<(PageId, Navigated), CallError> {
         let unsent = crate::light_browser::unsent(request).or_else(|| {
@@ -927,29 +954,28 @@ impl FetchTiers {
             };
             return Err(error);
         }
-        let session = self
-            .served
-            .open_light_session(
-                &run.identity,
-                &pooled.id,
-                home,
-                pinned_by,
-                tier.bridge_upstream(),
-            )
+        let (light_pooled, live) = self
+            .prepare_light_session(tier, run, pooled, (home, pinned_by))
             .await?;
-        let permit = session.acquire_page().await;
-        // Clear any TLS failure left over from a prior failed navigation on
-        // this Session before starting a new navigation.
-        let _ = session.tls_failure();
-        let light_pooled = PooledSession {
-            id: light_session_id(&pooled.id),
-            source: Some(None),
-            source_origin: None,
-            address_ordinal: pooled.address_ordinal,
-            proxy_kind: pooled.proxy_kind,
-            place: pooled.place.clone(),
-            local_cdp: Some(session.ws_url().to_owned()),
-        };
+        let early_guard = served::EarlyLightPageGuard::new(&self.served, hand_over);
+        let wrapped_cb = before_navigate.map(|cb| {
+            let guard = &early_guard;
+            move |page_id: PageId| {
+                self.served.register_light_page(
+                    &page_id,
+                    choice,
+                    tier.without_backend(),
+                    hand_over,
+                    None,
+                );
+                guard.track(page_id.clone());
+                let fut: goodfetch_page::page_value::Opening<'_, Result<(), CallError>> =
+                    cb(page_id);
+                fut
+            }
+        });
+        let wrapped_ref: Option<BeforeNavigate<'_>> =
+            wrapped_cb.as_ref().map(|cb| cb as BeforeNavigate<'_>);
         let opened = self
             .browser_opening(
                 hand_over,
@@ -958,28 +984,83 @@ impl FetchTiers {
                 context,
                 false,
                 false,
-                None,
+                wrapped_ref,
             )
             .await;
         match opened {
             Ok((page_id, navigated)) => {
-                self.served.register_light_page(
+                if let Some(early_id) = early_guard.disarm()
+                    && early_id != page_id
+                {
+                    self.served.unregister_light_page_on_drop(
+                        BorrowedAttemptKey::from_hand_over(hand_over),
+                        &early_id,
+                    );
+                }
+                self.served.finish_light_page(
                     &page_id,
                     choice,
                     tier.without_backend(),
                     hand_over,
-                    session,
-                    permit,
+                    live,
                 );
                 Ok((page_id, navigated))
             }
             Err(error) => {
-                if let Some(tls_failure) = session.tls_failure() {
+                drop(early_guard);
+                if let Some(live) = live
+                    && let Some(tls_failure) = live.session.tls_failure()
+                {
                     return Err(tls_failure.error(&request.url));
                 }
                 Err(error)
             }
         }
+    }
+
+    async fn prepare_light_session(
+        &self,
+        tier: &HttpTier,
+        run: &BrowserRun,
+        pooled: &PooledSession,
+        (home, pinned_by): (&Home, &PinnedBy),
+    ) -> Result<(PooledSession, Option<served::LiveLightSession>), CallError> {
+        let (local_cdp, live) = if self.serves_in_memory() && self.served.has_scripted_browser() {
+            (None, None)
+        } else {
+            let session = self
+                .served
+                .open_light_session(
+                    &run.identity,
+                    &pooled.id,
+                    home,
+                    pinned_by,
+                    tier.bridge_upstream(),
+                )
+                .await?;
+            let permit = session.acquire_page().await;
+            // Clear any TLS failure left over from a prior failed navigation on
+            // this Session before starting a new navigation.
+            let _ = session.tls_failure();
+            let ws_url = session.ws_url().to_owned();
+            (
+                Some(ws_url),
+                Some(served::LiveLightSession {
+                    session,
+                    _permit: permit,
+                }),
+            )
+        };
+        let light_pooled = PooledSession {
+            id: light_session_id(&pooled.id),
+            source: Some(None),
+            source_origin: None,
+            address_ordinal: pooled.address_ordinal,
+            proxy_kind: pooled.proxy_kind,
+            place: pooled.place.clone(),
+            local_cdp,
+        };
+        Ok((light_pooled, live))
     }
 
     /// The first call that escalated the live `light_browser` page `page_id`
@@ -2018,17 +2099,21 @@ impl FetchTiers {
             pages.open(run_id, pooled, own, context).await?
         };
         let chain = hand_over.browser_chain.redirects();
-        if !chain.is_empty()
-            && let Some(response) = &mut opened.1.response
-        {
-            response.redirect_chain = chain
-                .iter()
-                .map(|hop| ResponseRedirect {
-                    url: hop.from.to_string(),
-                    status: hop.status,
-                    refresh: hop.refresh,
-                })
-                .collect();
+        if let Some(response) = &mut opened.1.response {
+            if !chain.is_empty() {
+                response.redirect_chain = chain
+                    .iter()
+                    .map(|hop| ResponseRedirect {
+                        url: hop.from.to_string(),
+                        status: hop.status,
+                        refresh: hop.refresh,
+                    })
+                    .collect();
+            } else if !response.redirect_chain.is_empty() {
+                hand_over
+                    .browser_chain
+                    .record_observed_chain(&response.redirect_chain, &response.url);
+            }
         }
         if let Some(kept) = &hand_over.kept_responses {
             kept.bind_page(&opened.0);

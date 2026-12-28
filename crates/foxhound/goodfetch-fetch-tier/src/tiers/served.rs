@@ -75,6 +75,11 @@ pub(in crate::tiers) struct Served {
     /// How the browser tier opens Collie's pages, which the page crate
     /// hands over once the engine is composed.
     browser: OnceLock<Arc<dyn BrowserPages>>,
+    /// Set when an in-memory scripted [`BrowserPages`] adapter was registered
+    /// explicitly via [`super::FetchTiers::open_scripted_browser`], distinct
+    /// from `goodfetch-page`'s real browser adapter registered during engine
+    /// composition when an in-memory [`Transport`] override is also active.
+    scripted_browser: OnceLock<()>,
     /// The light-browser tier's Lightpanda build, prepared at its first
     /// run (ADR 0020), and one running `lightpanda serve` per Session (issue
     /// 1653).
@@ -91,7 +96,15 @@ pub(in crate::tiers) struct Served {
     transport: Option<Arc<dyn Transport>>,
 }
 
-/// A live `light_browser` page tracked by [`Served`].
+/// An out-of-process Lightpanda session and its open-page slot permit, held
+/// while a live `light_browser` page is open.
+pub(super) struct LiveLightSession {
+    pub(super) session: Arc<LightSession>,
+    /// Held until `close_light` finishes closing the target in Lightpanda.
+    pub(super) _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+/// A live or scripted `light_browser` page tracked by [`Served`].
 pub(super) struct LightPage {
     choice: TierChoice,
     escalated: Option<&'static str>,
@@ -99,9 +112,7 @@ pub(super) struct LightPage {
     hand_over: Arc<HandOver>,
     bodies: BTreeMap<String, BodyHandle>,
     requests: u64,
-    session: Arc<LightSession>,
-    /// Held until `close_light` finishes closing the target in Lightpanda.
-    _permit: tokio::sync::OwnedSemaphorePermit,
+    live: Option<LiveLightSession>,
 }
 
 /// Whether `crawl.browser.page_reuse` is enabled for `run` (ADR 0143).
@@ -435,6 +446,16 @@ impl Served {
         let _ = self.browser.set(pages);
     }
 
+    pub(super) fn set_scripted_browser(&self, pages: Arc<dyn BrowserPages>) {
+        if self.browser.set(pages).is_ok() {
+            let _ = self.scripted_browser.set(());
+        }
+    }
+
+    pub(super) fn has_scripted_browser(&self) -> bool {
+        self.scripted_browser.get().is_some()
+    }
+
     pub(super) async fn open_light_session(
         &self,
         run: &RunIdentity,
@@ -659,8 +680,7 @@ impl Served {
         choice: &TierChoice,
         http: HttpTier,
         hand_over: &Arc<HandOver>,
-        session: Arc<LightSession>,
-        permit: tokio::sync::OwnedSemaphorePermit,
+        live: Option<LiveLightSession>,
     ) {
         lock(&self.light_pages).insert(
             page_id.clone(),
@@ -671,14 +691,70 @@ impl Served {
                 hand_over: Arc::clone(hand_over),
                 bodies: BTreeMap::new(),
                 requests: 0,
-                session,
-                _permit: permit,
+                live,
             },
         );
         let lookup = BorrowedAttemptKey::from_hand_over(hand_over);
         if let Some(owned) = lock(&self.pages).by_attempt.get_mut(lookup.as_lookup()) {
             owned.light.insert(page_id.clone());
         }
+    }
+
+    /// Attaches `live` to an early-registered `light_browser` page (preserving
+    /// any `escalated`, `bodies`, or `requests` state recorded during a
+    /// `before_navigation` hook), or inserts a fresh `LightPage` when
+    /// `open_light` had no `before_navigate` hook.
+    pub(super) fn finish_light_page(
+        &self,
+        page_id: &PageId,
+        choice: &TierChoice,
+        http: HttpTier,
+        hand_over: &Arc<HandOver>,
+        live: Option<LiveLightSession>,
+    ) {
+        {
+            let mut pages = lock(&self.light_pages);
+            if let Some(existing) = pages.get_mut(page_id) {
+                existing.live = live;
+                return;
+            }
+            pages.insert(
+                page_id.clone(),
+                LightPage {
+                    choice: choice.clone(),
+                    escalated: None,
+                    http,
+                    hand_over: Arc::clone(hand_over),
+                    bodies: BTreeMap::new(),
+                    requests: 0,
+                    live,
+                },
+            );
+        }
+        let lookup = BorrowedAttemptKey::from_hand_over(hand_over);
+        if let Some(owned) = lock(&self.pages).by_attempt.get_mut(lookup.as_lookup()) {
+            owned.light.insert(page_id.clone());
+        }
+    }
+
+    /// Removes an early-registered `light_browser` page from `light_pages` and
+    /// its owning attempt's `light` set when `open_light` fails, panics, or is
+    /// cancelled (ADR 0148: uses `lock_on_drop` for drop safety).
+    pub(super) fn unregister_light_page_on_drop(
+        &self,
+        lookup: BorrowedAttemptKey<'_>,
+        page_id: &PageId,
+    ) {
+        let removed = self
+            .light_pages
+            .lock_on_drop()
+            .and_then(|mut light_pages| light_pages.remove(page_id));
+        if let Some(mut pages) = self.pages.lock_on_drop()
+            && let Some(owned) = pages.by_attempt.get_mut(lookup.as_lookup())
+        {
+            owned.light.remove(page_id);
+        }
+        drop(removed);
     }
 
     pub(super) fn light_escalated(&self, page_id: &PageId) -> Option<&'static str> {
@@ -699,7 +775,12 @@ impl Served {
         let host = parsed.host_str()?;
         let pages = lock(&self.light_pages);
         let page = pages.get(page_id)?;
-        page.session.exception(host).as_ref().map(mark)
+        page.live
+            .as_ref()?
+            .session
+            .exception(host)
+            .as_ref()
+            .map(mark)
     }
 
     pub(super) fn take_light_page(&self, page_id: &PageId) -> Option<LightPage> {
@@ -1838,6 +1919,45 @@ impl Drop for OwnOpening {
     fn drop(&mut self) {
         if let Some((key, token)) = self.entry.take() {
             self.served.unregister_own_hand_over_on_drop(&key, token);
+        }
+    }
+}
+
+/// RAII guard cleaning up an early-registered `LightPage` if `open_light`
+/// fails, panics, or is cancelled while `browser_opening` runs (ADR 0148).
+pub(super) struct EarlyLightPageGuard<'a> {
+    served: &'a Served,
+    hand_over: &'a HandOver,
+    page_id: Mutex<Option<PageId>>,
+}
+
+impl<'a> EarlyLightPageGuard<'a> {
+    pub(super) fn new(served: &'a Served, hand_over: &'a HandOver) -> Self {
+        Self {
+            served,
+            hand_over,
+            page_id: Mutex::new(None),
+        }
+    }
+
+    pub(super) fn track(&self, page_id: PageId) {
+        *lock(&self.page_id) = Some(page_id);
+    }
+
+    pub(super) fn disarm(&self) -> Option<PageId> {
+        lock(&self.page_id).take()
+    }
+}
+
+impl Drop for EarlyLightPageGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(mut slot) = self.page_id.lock_on_drop()
+            && let Some(page_id) = slot.take()
+        {
+            self.served.unregister_light_page_on_drop(
+                BorrowedAttemptKey::from_hand_over(self.hand_over),
+                &page_id,
+            );
         }
     }
 }

@@ -211,8 +211,8 @@ use goodfetch_test_support::callgrind;
 use plants::{Counted as PlantOn, politeness_plant, run_state_plant};
 use scenarios::{
     AfterStart, Escalation, Frontier, Handler, HookMode, Navigation, Options, Origins, PAGES,
-    Plant, Recording, TierMode, body_bytes, committed_key_values, crawl_with, entries,
-    page_analysis_plant, page_zero_bytes, run_trace_plant, tier_choices_chosen,
+    Plant, Recording, TierMode, body_bytes, committed_key_values, committed_revisits, crawl_with,
+    entries, page_analysis_plant, page_zero_bytes, run_trace_plant, tier_choices_chosen,
 };
 use serde_json::{Map, Value, json};
 
@@ -911,14 +911,20 @@ fn durability(name: &'static str, level: &str, removes_syncs: bool) -> Cell {
 /// file, counted on [`LEASE_READS_SPILLED`] and not on [`LEASE_READS`].
 const MEMORY_BUDGET_0: &str = "memory_budget_0";
 
-/// B1's Continuous crawl cells (#1839, ADR 0140): one within the memory budget
-/// (0 `F3.revisits_due_window_reads`) and one at `run_state.memory.budget: 0`
-/// (bounded reader due-window fills on `revisits`, <= 1 per revisit).
+/// B1's Continuous crawl cells (#1839, #5172, ADR 0139, ADR 0140): one within
+/// the memory budget (0 `F3.revisits_due_window_reads`), one at
+/// `run_state.memory.budget: 0` (bounded reader due-window fills on `revisits`,
+/// <= 1 per revisit), and one on browser-backed `light_browser` over scripted
+/// `BrowserPages` (`revisit.on_unchanged: skip`, proving pass-2 unchanged
+/// skips run zero handler/extraction work within existing F1/F3 limits).
 const CONTINUOUS_CELL: &str = "continuous";
 const CONTINUOUS_SPILLED_CELL: &str = "continuous_spilled";
+const CONTINUOUS_LIGHT_BROWSER_CELL: &str = "continuous_light_browser";
 
 fn is_continuous(name: &str) -> bool {
-    name == CONTINUOUS_CELL || name == CONTINUOUS_SPILLED_CELL
+    name == CONTINUOUS_CELL
+        || name == CONTINUOUS_SPILLED_CELL
+        || name == CONTINUOUS_LIGHT_BROWSER_CELL
 }
 
 fn passes(name: &str) -> usize {
@@ -1304,6 +1310,14 @@ fn cells() -> Vec<Cell> {
             CONTINUOUS_SPILLED_CELL,
             json!({ "run_state": { "memory": { "budget": 0 } } }),
         ),
+        continuous_cell(
+            CONTINUOUS_LIGHT_BROWSER_CELL,
+            json!({
+                "fetch": { "tier": "light_browser", "light_browser": true },
+                "consent": { "handling": "off" },
+                "revisit": { "on_unchanged": "skip" },
+            }),
+        ),
         bounded(),
         round_robin(),
         analysis_budget_off(),
@@ -1548,6 +1562,8 @@ fn crawl(
             },
             tier_mode: if cell.name == AUTO_TIER_CELL {
                 TierMode::Auto
+            } else if cell.name == CONTINUOUS_LIGHT_BROWSER_CELL {
+                TierMode::ScriptedLightBrowser
             } else {
                 TierMode::ForcedHttp
             },
@@ -1585,6 +1601,45 @@ fn assert_cell_postconditions(
         assert!(
             sampled > 0 && compared > 0 && forced == 0,
             "auto_tier must let the engine choose tiers (sampled={sampled}, compared={compared}, forced={forced})"
+        );
+    }
+    if cell.name == CONTINUOUS_LIGHT_BROWSER_CELL {
+        let single_pass = u64::try_from(crawled.records.len()).expect("invariant: a dozen pages");
+        assert!(
+            single_pass > 0,
+            "continuous_light_browser must extract pass-1 pages"
+        );
+        assert_eq!(
+            crawled.attempts,
+            single_pass * 2,
+            "continuous_light_browser must complete both passes (initial + revisit)"
+        );
+        assert_eq!(
+            crawled.unchanged_outcomes, single_pass,
+            "continuous_light_browser pass 2 must skip every unchanged revisit"
+        );
+        assert_eq!(
+            crawled.handled, 0,
+            "continuous_light_browser pass-2 unchanged skips must run zero handler calls"
+        );
+        assert!(
+            work.read(Row::PageParses) >= crawled.attempts,
+            "continuous_light_browser must compute real browser_signature parses on every visit"
+        );
+        let revisits = committed_revisits(home);
+        assert_eq!(
+            revisits.len(),
+            crawled.records.len(),
+            "continuous_light_browser must persist one revisit row per crawled page"
+        );
+        assert!(
+            revisits.iter().all(|row| {
+                row.last_tier.as_deref() == Some("light_browser")
+                    && row.visits == 2
+                    && row.changes == 1
+                    && row.has_signature
+            }),
+            "continuous_light_browser must persist light_browser revisits with unchanged pass 2: {revisits:?}"
         );
     }
     if cell.name == KEY_VALUE_WRITES_CELL {
@@ -1793,6 +1848,11 @@ fn run(cell: &Cell, planted: Option<&str>, watched: Watched) -> Counted {
         );
         if cell.name == RECORDING_REPLAY_CELL {
             assert_recording_replay(&crawled, &work, planted);
+        } else if cell.name == CONTINUOUS_LIGHT_BROWSER_CELL {
+            assert_eq!(
+                crawled.body_bytes, 0,
+                "continuous_light_browser serves its pages through scripted BrowserPages, not the HTTP site"
+            );
         } else {
             assert_eq!(
                 crawled.body_bytes,

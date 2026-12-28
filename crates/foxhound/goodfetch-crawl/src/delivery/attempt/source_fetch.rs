@@ -9,86 +9,96 @@ use goodfetch_frontier::{sitemap, syndication};
 use goodfetch_protocol::foxhound::crawl::RESPONSE_NOT_OK;
 use serde_json::{Map, Value};
 
-use super::{Answer, AttemptFailure, On, address_check, failed, fetch_failed};
+use super::permit;
+use super::site_preferences;
+use super::tier_driver::{AttemptCtx, RunSession, address_check};
+use super::{Answer, AttemptFailure, failed, fetch_failed};
 use crate::attempt_outcome::{FeedRead, SourceDocument};
+use crate::run_state::Asking;
 
-impl On<'_> {
-    /// A source runs no before-request Hook. Even when ordinary requests
-    /// take their Permit after those Hooks, a source needs its Permit first.
-    pub(super) async fn source(&self, http: &HttpTier, kind: SourceKind) -> Answer {
-        if let Some(ended) = self.permitted().await {
-            return ended;
-        }
-        let http = http.keeping_cookies_of(&self.session.id);
-        tokio::select! {
-            biased;
-            answer = self.read_source(&http, kind) => answer,
-            _ = self.lease.ended() => Answer::LeaseEnded,
-        }
+/// A source runs no before-request Hook. Even when ordinary requests
+/// take their Permit after those Hooks, a source needs its Permit first.
+pub(super) async fn source(
+    ctx: &AttemptCtx<'_>,
+    session: RunSession<'_>,
+    http: &HttpTier,
+    kind: SourceKind,
+    permit: &mut Option<Asking>,
+) -> Answer {
+    if let Some(ended) = permit::permitted(ctx.permit_target(), permit, None).await {
+        return ended;
+    }
+    let http = http.keeping_cookies_of(&session.session.id);
+    tokio::select! {
+        biased;
+        answer = read_source(ctx, &http, kind) => answer,
+        _ = ctx.lease.ended() => Answer::LeaseEnded,
+    }
+}
+
+async fn read_source(ctx: &AttemptCtx<'_>, http: &HttpTier, kind: SourceKind) -> Answer {
+    let identity = ctx.run.identity();
+    let Some(url) = ctx.leased.parsed_url(identity.metrics().counted_work()) else {
+        return unreadable(
+            kind,
+            &ctx.leased.crawl_request.url,
+            "its URL does not parse",
+        );
+    };
+    if let Err(refused) = address_check(identity, http, ctx.leased, url.as_url()).await {
+        return refused;
+    }
+    let robots = match site_preferences::site_preferences_judged(
+        ctx.site_pref_target(),
+        Request::Source,
+        url.as_url(),
+    )
+    .await
+    {
+        Ok(read) => read,
+        Err(refused) => return refused,
+    };
+    let hand_over = ctx.hand_over;
+    if kind == SourceKind::Sitemap && sitemap::is_robots_txt(url.as_url()) {
+        hand_over.fetch_admission.give_back();
+        return robots_sitemaps(robots.as_ref().map(Reading::copy));
     }
 
-    async fn read_source(&self, http: &HttpTier, kind: SourceKind) -> Answer {
-        let identity = self.run.identity();
-        let Some(url) = self.leased.parsed_url(identity.metrics().counted_work()) else {
-            return unreadable(
-                kind,
-                &self.leased.crawl_request.url,
-                "its URL does not parse",
-            );
-        };
-        if let Err(refused) = address_check(identity, http, self.leased, url.as_url()).await {
-            return refused;
-        }
-        let robots = match self
-            .site_preferences_judged(Request::Source, url.as_url())
-            .await
-        {
-            Ok(read) => read,
-            Err(refused) => return refused,
-        };
-        let hand_over = self.hand_over;
-        if kind == SourceKind::Sitemap && sitemap::is_robots_txt(url.as_url()) {
-            hand_over.fetch_admission.give_back();
-            return robots_sitemaps(robots.as_ref().map(Reading::copy));
-        }
-
-        let limits = Limits::of_run(identity.settings());
-        let fetched = http.fetch_source(kind, &url, hand_over).await;
-        hand_over.fetch_admission.give_back();
-        match fetched {
-            Ok(SourceFetched::Modified { body, headers }) => {
-                let _body_guard = hand_over
-                    .attempt_bytes
-                    .body_fetched(u64::try_from(body.len()).unwrap_or(u64::MAX));
-                let document = match kind {
-                    SourceKind::Sitemap => {
-                        sitemap::read_file(url.as_str(), &body, limits).map(SourceDocument::Sitemap)
-                    }
-                    SourceKind::Syndication => syndication::read_file(url.as_str(), &body, limits)
-                        .map(|document| {
-                            SourceDocument::Syndication(Box::new(FeedRead {
-                                document: Some(document),
-                                headers,
-                            }))
-                        }),
-                };
-                match document {
-                    Ok(document) => Answer::SourceRead(document),
-                    Err(sitemap::Refusal::Unreadable(why)) => {
-                        unreadable(kind, url.as_str(), &why.0)
-                    }
-                    Err(sitemap::Refusal::Limit(exceeded)) => failed(&exceeded.error()),
+    let limits = Limits::of_run(identity.settings());
+    let fetched = http.fetch_source(kind, &url, hand_over).await;
+    hand_over.fetch_admission.give_back();
+    match fetched {
+        Ok(SourceFetched::Modified { body, headers }) => {
+            let _body_guard = hand_over
+                .attempt_bytes
+                .body_fetched(u64::try_from(body.len()).unwrap_or(u64::MAX));
+            let document = match kind {
+                SourceKind::Sitemap => {
+                    sitemap::read_file(url.as_str(), &body, limits).map(SourceDocument::Sitemap)
                 }
+                SourceKind::Syndication => {
+                    syndication::read_file(url.as_str(), &body, limits).map(|document| {
+                        SourceDocument::Syndication(Box::new(FeedRead {
+                            document: Some(document),
+                            headers,
+                        }))
+                    })
+                }
+            };
+            match document {
+                Ok(document) => Answer::SourceRead(document),
+                Err(sitemap::Refusal::Unreadable(why)) => unreadable(kind, url.as_str(), &why.0),
+                Err(sitemap::Refusal::Limit(exceeded)) => failed(&exceeded.error()),
             }
-            Ok(SourceFetched::NotModified { headers }) => {
-                let _body_guard = hand_over.attempt_bytes.body_fetched(0);
-                Answer::SourceRead(SourceDocument::Syndication(Box::new(FeedRead {
-                    document: None,
-                    headers,
-                })))
-            }
-            Err(failure) => fetch_failed(&failure),
         }
+        Ok(SourceFetched::NotModified { headers }) => {
+            let _body_guard = hand_over.attempt_bytes.body_fetched(0);
+            Answer::SourceRead(SourceDocument::Syndication(Box::new(FeedRead {
+                document: None,
+                headers,
+            })))
+        }
+        Err(failure) => fetch_failed(&failure),
     }
 }
 

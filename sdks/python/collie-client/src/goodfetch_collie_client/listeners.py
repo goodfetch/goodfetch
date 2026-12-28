@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Generic, Protocol, TypeVar, cas
 import anyio
 
 from goodfetch_collie_client._framing import object_members
+from goodfetch_collie_client._relink import ReadItems, ResumableStream, ResumedStream
 from goodfetch_collie_client._rpc import whole_bound
 from goodfetch_collie_client.caller import result_of
 from goodfetch_collie_client.generated.connection import DEFAULT_MAX_LISTENER_QUEUE
@@ -115,6 +116,7 @@ class Streams(Protocol):
         notified: Callable[[str, object], None] | None,
         *,
         sent: Callable[[int], None] | None = None,
+        resume: ResumableStream | None = None,
     ) -> object:
         """Sends `method`, whose notifications `notified` hears; awaits its answer.
 
@@ -674,7 +676,7 @@ def _events_in(params: object) -> list[tuple[str, dict[str, object]]]:
     return found
 
 
-class ResumedEvents:
+class ResumedEvents(ResumedStream[dict[str, object]]):
     """`events.subscribe`, sent again after the last event it read (spec 606).
 
     As the engine instance that published that event, with the credits it
@@ -688,31 +690,24 @@ class ResumedEvents:
         engine_instance: Callable[[], str | None],
     ) -> None:
         """Wraps `notified`; `engine_instance` names the engine instance reached."""
-        self._wrapped = notified
-        self._engine_instance = engine_instance
-        self._last: dict[str, object] | None = None
-        self._granted = 0
-        self._received = 0
 
-    def notified(self, method: str, params: object) -> None:
-        """Counts a batch's events, keeps the last one's position, and hands it on."""
-        if method == EVENTS:
+        def read(method: str, params: object) -> ReadItems[dict[str, object]] | None:
+            if method != EVENTS:
+                return None
             positions = [fields.get("position") for _, fields in _events_in(params)]
-            self._received += len(positions)
-            instance = self._engine_instance()
-            if positions and instance is not None:
-                self._last = {"engine_instance": instance, "position": positions[-1]}
-        if self._wrapped is not None:
-            self._wrapped(method, params)
+            instance = engine_instance()
+            last: dict[str, object] | None = (
+                {"engine_instance": instance, "position": positions[-1]}
+                if positions and instance is not None
+                else None
+            )
+            return ReadItems(count=len(positions), last=last)
 
-    def granted(self, credits: int) -> None:
-        """Counts the credits granted."""
-        self._granted += credits
-
-    def resumed(self) -> tuple[object, int]:
-        """`{}` before any event was read, else after the last; the credits left."""
-        params: dict[str, object] = {} if self._last is None else {"after": self._last}
-        return params, self._granted - self._received
+        super().__init__(
+            read=read,
+            params=lambda last: {} if last is None else {"after": last},
+            notified=notified,
+        )
 
 
 def spawner() -> Callable[[_Work], None]:

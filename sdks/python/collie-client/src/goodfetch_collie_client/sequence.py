@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from typing import Self
 
+    from goodfetch_collie_client._relink import ResumableStream
     from goodfetch_collie_client.listeners import Order, Streams
     from goodfetch_collie_client.portal import PrivateLoop
 
@@ -105,6 +106,8 @@ class Reading(Generic[_Item]):
         params: Mapping[str, object],
         item_of: Callable[[str, object], _Item | None],
         order: Order,
+        *,
+        resume: ResumableStream | None = None,
     ) -> None:
         """Takes its call, what reads an item from a notification, the Run's order.
 
@@ -115,6 +118,7 @@ class Reading(Generic[_Item]):
         self._params = params
         self._item_of = item_of
         self._order = order
+        self._resume = resume
         self._previous, self._sent = order.hold()
         self._closing: tuple[anyio.Event | None, anyio.Event] | None = None
         self._close_asked = anyio.Event()
@@ -191,7 +195,11 @@ class Reading(Generic[_Item]):
                 group.start_soon(self._cancel_when_closed, call)
                 try:
                     await self._connection.stream(
-                        self._method, self._params, self._notified, sent=sent
+                        self._method,
+                        self._params,
+                        self._notified,
+                        sent=sent,
+                        resume=self._resume,
                     )
                 except BaseGoodfetchError as error:
                     if not self.closed and self.failure is None:

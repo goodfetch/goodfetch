@@ -94,7 +94,7 @@ if TYPE_CHECKING:
 
     from goodfetch_collie_client._attached_engine import AttachedEngine
     from goodfetch_collie_client._project_file import ConnectTimeout, ProjectFile
-    from goodfetch_collie_client._relink import Reconnect
+    from goodfetch_collie_client._relink import Reconnect, ResumableStream
     from goodfetch_collie_client._rpc import ServedRequest, TransportEnd
     from goodfetch_collie_client.generated.models import (
         ConvertParams,
@@ -719,6 +719,7 @@ class ClientConnection:
         notified: Callable[[str, object], None] | None,
         *,
         sent: Callable[[int], None] | None = None,
+        resume: ResumableStream | None = None,
     ) -> object:
         """Sends `method`, answered once the engine streamed what the Client granted.
 
@@ -756,13 +757,27 @@ class ClientConnection:
 
         wrapped_notified = None if notified is None else on_notified
         try:
-            if method != _EVENTS_SUBSCRIBE or not self._channel.relinks:
+            if not self._channel.relinks:
                 return await self._channel.stream(
                     method, params, wrapped_notified, sent=on_sent
                 )
-            resumed = ResumedEvents(wrapped_notified, lambda: self._engine_instance)
+            resumed: ResumableStream | None = (
+                ResumedEvents(None, lambda: self._engine_instance)
+                if resume is None and method == _EVENTS_SUBSCRIBE
+                else resume
+            )
+            if resumed is None:
+                return await self._channel.stream(
+                    method, params, wrapped_notified, sent=on_sent
+                )
+
+            def resumed_notified(note_method: str, note_params: object) -> None:
+                resumed.notified(note_method, note_params)
+                if wrapped_notified is not None:
+                    wrapped_notified(note_method, note_params)
+
             return await self._channel.stream(
-                method, params, resumed.notified, sent=on_sent, resume=resumed
+                method, params, resumed_notified, sent=on_sent, resume=resumed
             )
         except GoodfetchError as error:
             initial_credits = (

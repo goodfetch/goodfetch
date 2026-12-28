@@ -7,7 +7,8 @@ the last event it read, with the credits it still had. TypeScript's
 """
 
 import pytest
-from goodfetch_collie_client._relink import reconnect_delay
+from goodfetch_collie_client._framing import object_members
+from goodfetch_collie_client._relink import ReadItems, ResumedStream, reconnect_delay
 from goodfetch_collie_client.listeners import EVENTS, ResumedEvents
 
 
@@ -64,3 +65,83 @@ def test_resubscribes_after_the_last_event_read_with_the_credits_it_still_had() 
         15,
     )
     assert heard == [_batch(1, 2), _batch(3)]
+
+
+@pytest.mark.covers("story:11-6")
+def test_resumed_stream_tracks_records_across_pre_and_post_item_drops() -> None:
+    """Keeps `fresh` before any Record; drops `fresh` and sets `after` afterwards."""
+    initial: dict[str, object] = {
+        "run_id": "nightly",
+        "dataset": "products",
+        "through": 10,
+        "wall": True,
+        "fresh": True,
+    }
+
+    def read(method: str, params: object) -> ReadItems[int] | None:
+        if method != "$/record":
+            return None
+        members = object_members(params)
+        record = None if members is None else object_members(members.get("record"))
+        number = None if record is None else record.get("number")
+        if isinstance(number, int) and not isinstance(number, bool):
+            return ReadItems(count=1, last=number)
+        return None
+
+    def resend_params(last: int | None) -> dict[str, object]:
+        if last is None:
+            return dict(initial)
+        continuing = {k: v for k, v in initial.items() if k != "fresh"}
+        continuing["after"] = last
+        return continuing
+
+    heard: list[tuple[str, object]] = []
+    resumed = ResumedStream[int](
+        read=read,
+        params=resend_params,
+        notified=lambda method, params: heard.append((method, params)),
+    )
+    resumed.granted(16)
+
+    # Non-matching notification does not decrement credits or advance position.
+    resumed.notified("$/progress", {"id": 2})
+    assert resumed.resumed() == (
+        {
+            "run_id": "nightly",
+            "dataset": "products",
+            "through": 10,
+            "wall": True,
+            "fresh": True,
+        },
+        16,
+    )
+
+    # First Record arrives; link drops -> `fresh` removed, `after` set to 4, credits 15.
+    resumed.notified("$/record", {"id": 2, "record": {"number": 4, "value": {}}})
+    assert resumed.resumed() == (
+        {
+            "run_id": "nightly",
+            "dataset": "products",
+            "through": 10,
+            "wall": True,
+            "after": 4,
+        },
+        15,
+    )
+
+    # Second link grants 8 more credits and delivers Records 5 and 6 -> second drop
+    # advances `after` to 6 with net credits `16 + 8 - 3 = 21`.
+    resumed.granted(8)
+    resumed.notified("$/record", {"id": 2, "record": {"number": 5, "value": {}}})
+    resumed.notified("$/record", {"id": 2, "record": {"number": 6, "value": {}}})
+    assert resumed.resumed() == (
+        {
+            "run_id": "nightly",
+            "dataset": "products",
+            "through": 10,
+            "wall": True,
+            "after": 6,
+        },
+        21,
+    )
+    assert len(heard) == 4

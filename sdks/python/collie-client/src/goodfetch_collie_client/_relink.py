@@ -13,7 +13,7 @@ TypeScript's `reconnect.ts` is its twin; `listeners.ResumedEvents` is the
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Generic, Literal, Protocol, TypeVar
 
 from goodfetch_collie_client.generated.errors import ConnectionLostError
 
@@ -107,3 +107,65 @@ class Resumable(Protocol):
     def resumed(self) -> tuple[object, int]:
         """Its params on the new link, and the credits it still had."""
         ...
+
+
+class ResumableStream(Resumable, Protocol):
+    """A resumable stream adapter that also observes incoming notifications."""
+
+    def notified(self, method: str, params: object) -> None:
+        """Observes a stream notification carrying items for this call."""
+        ...
+
+
+_Position = TypeVar("_Position")
+
+
+@dataclass(frozen=True)
+class ReadItems(Generic[_Position]):
+    """The items one notification of a stream carries, each using one credit."""
+
+    count: int
+    """How many items the notification carried."""
+    last: _Position | None = None
+    """Where the last of them stands, which the stream starts after when resent."""
+
+
+class ResumedStream(Generic[_Position]):
+    """A stream sent again on a new link after the last item it read (spec 606).
+
+    Observes incoming notifications, keeps the last read position, and tracks
+    granted-minus-received credits across one or more link drops.
+    TypeScript's `resumed-stream.ts` is its twin.
+    """
+
+    def __init__(
+        self,
+        read: Callable[[str, object], ReadItems[_Position] | None],
+        params: Callable[[_Position | None], object],
+        notified: Callable[[str, object], None] | None = None,
+    ) -> None:
+        """Takes the notification reader, resend-params builder, and optional sink."""
+        self._read = read
+        self._params = params
+        self._wrapped = notified
+        self._last: _Position | None = None
+        self._granted = 0
+        self._received = 0
+
+    def notified(self, method: str, params: object) -> None:
+        """Counts received items, keeps the last position, and forwards."""
+        items = self._read(method, params)
+        if items is not None:
+            self._received += items.count
+            if items.last is not None:
+                self._last = items.last
+        if self._wrapped is not None:
+            self._wrapped(method, params)
+
+    def granted(self, credits: int) -> None:
+        """Counts the credits granted."""
+        self._granted += credits
+
+    def resumed(self) -> tuple[object, int]:
+        """Its params on the new link, and the credits it still had."""
+        return self._params(self._last), self._granted - self._received

@@ -14,7 +14,6 @@ import base64
 import gc
 import json
 import threading
-import time
 import weakref
 from typing import TYPE_CHECKING, Any, cast
 
@@ -69,7 +68,6 @@ from goodfetch_foxhound.testing import (
 from pydantic import BaseModel
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from pathlib import Path
 
     from goodfetch_collie_client.connection import ClientConnection
@@ -106,6 +104,7 @@ class _ScriptedAttemptEngine(ByteStream):
         self.replies: dict[str, dict[str, Any]] = {}
         self.client_calls: list[tuple[str, dict[str, Any]]] = []
         self.all_replied = anyio.Event()
+        self.all_replied_thread_event = threading.Event()
         self.stalled_received = anyio.Event()
         self.stalled_thread_event = threading.Event()
         self._stalled_ids: dict[object, str] = {}
@@ -136,6 +135,7 @@ class _ScriptedAttemptEngine(ByteStream):
                 self.replies[req_id] = frame
                 if len(self.replies) >= len(self._dispatches):
                     self.all_replied.set()
+                    self.all_replied_thread_event.set()
             return
         params = cast("dict[str, Any]", frame.get("params") or {})
         if method == "hello":
@@ -401,13 +401,6 @@ def _hook_dispatch(
     }
 
 
-def _wait_sync(predicate: Callable[[], bool], timeout_s: float = 5.0) -> None:
-    deadline = time.monotonic() + timeout_s
-    while not predicate() and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert predicate(), "timed out waiting for scripted engine condition"
-
-
 def _summarize_reply(frame: dict[str, Any]) -> dict[str, Any]:
     """Normalizes a JSON-RPC reply so async and sync outputs compare cleanly."""
     if "result" in frame:
@@ -613,7 +606,7 @@ async def test_handler_endings_and_decoding_parity_async_and_sync() -> None:
             sync_crawl,
             seeds=[seed("https://shop.test/s", sync_item, _DispatchPayload(tag="ok"))],
         )
-        _wait_sync(lambda: len(sync_engine.replies) >= len(dispatches))
+        assert sync_engine.all_replied_thread_event.wait(timeout=5.0)
         sync_run.close()
 
     async_summary = {k: _summarize_reply(v) for k, v in async_engine.replies.items()}
@@ -1066,7 +1059,7 @@ async def test_hook_five_stages_endings_and_new_page_lease_parity() -> None:
             s_crawl,
             seeds=[seed("https://shop.test/s", s_lbl, _DispatchPayload(tag="t1"))],
         )
-        _wait_sync(lambda: len(s_engine.replies) >= len(dispatches))
+        assert s_engine.all_replied_thread_event.wait(timeout=5.0)
         s_run.close()
 
     a_summary = {k: _summarize_reply(v) for k, v in a_engine.replies.items()}
@@ -1202,7 +1195,7 @@ async def test_handler_session_new_page_propagates_lease_async_and_sync() -> Non
             s_crawl,
             seeds=[seed("https://shop.test/s", s_lbl, _DispatchPayload(tag="t1"))],
         )
-        _wait_sync(lambda: len(s_engine.replies) >= 1)
+        assert s_engine.all_replied_thread_event.wait(timeout=5.0)
         # Retained Session still propagates the bound attempt after handler return.
         s_sessions[0].new_page()
         s_run.close()
@@ -1281,7 +1274,7 @@ async def test_run_close_cancels_in_flight_async_and_sync_handler_and_hook() -> 
     assert s_engine.replies["h-stall-sync"]["error"]["data"]["code"] == "closed"
     with pytest.raises(AttemptEndedError) as s_ended:
         s_retained[0].skip("after close")
-    assert s_ended.value.details["reason"] in ("run_closed", "handler_failed")
+    assert s_ended.value.details["reason"] == "run_closed"
 
     # 3. Sync page Hook blocked on worker thread calling session.new_page()
     hook_caught: list[str] = []
@@ -1319,6 +1312,138 @@ async def test_run_close_cancels_in_flight_async_and_sync_handler_and_hook() -> 
 
     assert hook_caught == ["closed"]
     assert h_engine.replies["k-stall-sync"]["error"]["data"]["code"] == "closed"
+
+
+def test_run_close_prevents_sync_commit_on_swallowed_close_and_non_sdk_blocking() -> (
+    None
+):
+    """Sync handlers and Hooks cancelled by `run.close()` reply `closed`."""
+    # 1. Sync handler swallows ClosedError from CallGroup.cancel() and returns.
+    swallow_retained: list[CrawlContext[_DispatchPayload]] = []
+    swallow_crawl = Crawl()
+    swallow_lbl = swallow_crawl.label("item", payload=_DispatchPayload)
+
+    @swallow_crawl.handle(swallow_lbl)
+    def _swallow_handler(ctx: CrawlContext[_DispatchPayload]) -> None:
+        swallow_retained.append(ctx)
+        try:
+            ctx.page.session.new_page()
+        except ClosedError:
+            return
+
+    del _swallow_handler
+    swallow_engine = _ScriptedAttemptEngine(
+        [_handler_dispatch("h-swallow-close", label="item")],
+        stall_methods={"session.new_page"},
+    )
+    with connect_over(swallow_engine) as fh:
+        run = fh.start_crawl(
+            swallow_crawl,
+            seeds=[
+                seed("https://shop.test/s", swallow_lbl, _DispatchPayload(tag="t1"))
+            ],
+        )
+        assert swallow_engine.stalled_thread_event.wait(timeout=5.0)
+        run.close()
+
+    assert "result" not in swallow_engine.replies["h-swallow-close"]
+    assert (
+        swallow_engine.replies["h-swallow-close"]["error"]["data"]["code"] == "closed"
+    )
+    with pytest.raises(AttemptEndedError) as swallow_ended:
+        swallow_retained[0].skip("after close")
+    assert swallow_ended.value.details["reason"] == "run_closed"
+
+    # 2. Sync handler blocks on non-SDK work during run.close() and then returns.
+    # A paired sentinel handler blocked on session.new_page() releases the event
+    # only once run.close() has cancelled every in-flight attempt.
+    blocking_entered = threading.Event()
+    release_blocking = threading.Event()
+    blocking_retained: list[CrawlContext[_DispatchPayload]] = []
+    blocking_crawl = Crawl()
+    blocking_lbl = blocking_crawl.label("item", payload=_DispatchPayload)
+
+    @blocking_crawl.handle(blocking_lbl)
+    def _blocking_handler(ctx: CrawlContext[_DispatchPayload]) -> None:
+        if ctx.request.payload.tag == "sentinel":
+            try:
+                ctx.page.session.new_page()
+            except ClosedError:
+                release_blocking.set()
+                raise
+            return
+        blocking_retained.append(ctx)
+        blocking_entered.set()
+        assert release_blocking.wait(timeout=5.0)
+
+    del _blocking_handler
+    blocking_engine = _ScriptedAttemptEngine(
+        [
+            _handler_dispatch("h-sentinel", label="item", tag="sentinel"),
+            _handler_dispatch("h-non-sdk-block", label="item", tag="blocking"),
+        ],
+        stall_methods={"session.new_page"},
+    )
+    with connect_over(blocking_engine) as fh:
+        run = fh.start_crawl(
+            blocking_crawl,
+            seeds=[
+                seed(
+                    "https://shop.test/s",
+                    blocking_lbl,
+                    _DispatchPayload(tag="sentinel"),
+                )
+            ],
+        )
+        assert blocking_engine.stalled_thread_event.wait(timeout=5.0)
+        assert blocking_entered.wait(timeout=5.0)
+        run.close()
+
+    assert "result" not in blocking_engine.replies["h-non-sdk-block"]
+    assert (
+        blocking_engine.replies["h-non-sdk-block"]["error"]["data"]["code"] == "closed"
+    )
+    with pytest.raises(AttemptEndedError) as blocking_ended:
+        blocking_retained[0].skip("after close")
+    assert blocking_ended.value.details["reason"] == "run_closed"
+
+    # 3. Sync Hook swallows ClosedError from CallGroup.cancel() and returns.
+    hook_crawl = Crawl()
+    hook_lbl = hook_crawl.label("item", payload=_DispatchPayload)
+
+    @hook_crawl.page_ready(labels=[hook_lbl], name="pr_swallow")
+    def _swallow_hook(ctx: PageHookContext[_DispatchPayload]) -> None:
+        try:
+            ctx.page.session.new_page()
+        except ClosedError:
+            return
+
+    @hook_crawl.handle(hook_lbl)
+    def _swallow_hook_noop(ctx: object) -> None:
+        del ctx
+
+    del _swallow_hook, _swallow_hook_noop
+    hook_engine = _ScriptedAttemptEngine(
+        [
+            _hook_dispatch(
+                "k-swallow-close",
+                hook="pr_swallow",
+                stage="page_ready",
+                with_page=True,
+            )
+        ],
+        stall_methods={"session.new_page"},
+    )
+    with connect_over(hook_engine) as fh:
+        run = fh.start_crawl(
+            hook_crawl,
+            seeds=[seed("https://shop.test/s", hook_lbl, _DispatchPayload(tag="t1"))],
+        )
+        assert hook_engine.stalled_thread_event.wait(timeout=5.0)
+        run.close()
+
+    assert "result" not in hook_engine.replies["k-swallow-close"]
+    assert hook_engine.replies["k-swallow-close"]["error"]["data"]["code"] == "closed"
 
 
 class _EphemeralEngine(ByteStream):

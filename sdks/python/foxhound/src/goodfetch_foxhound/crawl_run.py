@@ -155,6 +155,7 @@ if TYPE_CHECKING:
     from goodfetch_collie_client.portal import PrivateLoop
     from goodfetch_collie_client.sequence import AsyncSequence, Sequence
 
+    from goodfetch_foxhound._run_inputs import CallerSite
     from goodfetch_foxhound.crawl import AsyncCrawl, Dataset
     from goodfetch_foxhound.generated.models import (
         RequestSeed,
@@ -1658,6 +1659,7 @@ class CrawlRuns:
         resend: bool = True,
         dispatch_timeout: timedelta | None = None,
         on_dispatch: Callable[[], None] | None = None,
+        caller_site: CallerSite | None = None,
     ) -> CrawlRun:
         """Starts the sync `crawl` from `seeds` on `loop`: `Foxhound.start_crawl`.
 
@@ -1696,6 +1698,7 @@ class CrawlRuns:
             resend=resend,
             dispatch_timeout=dispatch_timeout,
             on_dispatch=on_dispatch,
+            caller_site=caller_site,
         )
         return threaded[0]
 
@@ -1717,6 +1720,7 @@ class CrawlRuns:
         resend: bool = True,
         dispatch_timeout: timedelta | None = None,
         on_dispatch: Callable[[], None] | None = None,
+        caller_site: CallerSite | None = None,
     ) -> AsyncCrawlRun:
         """Sends `crawl.start`, and `opened` builds the Run it answers.
 
@@ -1755,6 +1759,7 @@ class CrawlRuns:
             settings=settings,
             recording=recording,
             detached=detached,
+            caller_site=caller_site,
         )
         fields.update(prepared.fields)
         record_path = prepared.record_path

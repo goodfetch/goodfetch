@@ -593,21 +593,29 @@ class HandlerAttempt:
         }
         return CrawlRequestEnqueueLinksParams.model_construct(None, **fields)
 
+    def prepare_links_options(
+        self,
+        *,
+        include: Sequence[LinkPattern] | None,
+        exclude: Sequence[LinkPattern] | None,
+        limit: int | None,
+        priority: int | None,
+    ) -> dict[str, object]:
+        """Checks attempt liveness and validates `enqueue_links` options up front."""
+        self.ensure_running()
+        return _links_options(include, exclude, limit, priority)
+
     def prepare_enqueue_links(
         self,
         locator: AsyncLocator | Locator,
         label: Label[Any],
         payload: object,
         *,
-        include: Sequence[LinkPattern] | None,
-        exclude: Sequence[LinkPattern] | None,
-        limit: int | None,
-        priority: int | None,
+        options: dict[str, object],
         answers: Sequence[object] | None = None,
     ) -> CrawlRequestEnqueueLinksParams:
         """Checks attempt liveness and builds `crawl_request.enqueue_links` params."""
         self.ensure_running()
-        options = _links_options(include, exclude, limit, priority)
         return self.enqueue_links_params(locator, label, payload, options, answers)
 
     def kept_response_params(

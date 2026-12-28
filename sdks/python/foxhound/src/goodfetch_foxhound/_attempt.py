@@ -1095,16 +1095,20 @@ async def handle_crawl_request(
             await _dispatch_handler(
                 mode, run.id, crawl, handler, request, attempt, ending
             )
-            finish_reason = "returned"
+            if not attempt.scope.cancel_called:
+                finish_reason = "returned"
         except AttemptEndedError as ended_error:
             outcome = ended_error
-            finish_reason = _ended_finish_reason(ended_error)
+            if not attempt.scope.cancel_called:
+                finish_reason = _ended_finish_reason(ended_error)
         except Exception as error:
             outcome = error
-            finish_reason = "handler_failed"
+            if not attempt.scope.cancel_called:
+                finish_reason = "handler_failed"
         finally:
             ending.finish(finish_reason)
-        return _resolve_handler_ending(label, ending, outcome)
+        if not attempt.scope.cancel_called:
+            return _resolve_handler_ending(label, ending, outcome)
     # Only closing the Run cancels the attempt's scope.
     ending.finish("run_closed")
     raise stopped()
@@ -1166,15 +1170,16 @@ async def handle_crawl_hook(
             outcome = error
         finally:
             ending.close(request.crawl_request.id)
-        return _resolve_hook_ending(
-            str(request.stage),
-            request.hook,
-            label,
-            ending,
-            returned,
-            initial_record_json,
-            outcome,
-        )
+        if not attempt.scope.cancel_called:
+            return _resolve_hook_ending(
+                str(request.stage),
+                request.hook,
+                label,
+                ending,
+                returned,
+                initial_record_json,
+                outcome,
+            )
     raise stopped()
 
 

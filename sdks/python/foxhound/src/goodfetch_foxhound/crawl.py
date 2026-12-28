@@ -1028,6 +1028,12 @@ class AsyncCrawlContext(CrawlContextBase[P]):
             EXPERIMENTAL_OPERATIONS,
             DEPRECATED_OPERATIONS,
         )
+        options = self._attempt.prepare_links_options(
+            include=include,
+            exclude=exclude,
+            limit=limit,
+            priority=priority,
+        )
         answers: list[object] | None = None
         if callable(payload):
             read = await self._operations.crawl_request_links(
@@ -1041,10 +1047,7 @@ class AsyncCrawlContext(CrawlContextBase[P]):
             locator,
             label,
             payload,
-            include=include,
-            exclude=exclude,
-            limit=limit,
-            priority=priority,
+            options=options,
             answers=answers,
         )
         return await self._operations.crawl_request_enqueue_links(params)
@@ -1408,6 +1411,12 @@ class CrawlContext(CrawlContextBase[P]):
             EXPERIMENTAL_OPERATIONS,
             DEPRECATED_OPERATIONS,
         )
+        options = self._attempt.prepare_links_options(
+            include=include,
+            exclude=exclude,
+            limit=limit,
+            priority=priority,
+        )
         answers: list[object] | None = None
         if callable(payload):
             read = self._operations.crawl_request_links(
@@ -1418,10 +1427,7 @@ class CrawlContext(CrawlContextBase[P]):
             locator,
             label,
             payload,
-            include=include,
-            exclude=exclude,
-            limit=limit,
-            priority=priority,
+            options=options,
             answers=answers,
         )
         return self._operations.crawl_request_enqueue_links(params)

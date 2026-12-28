@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import timedelta
 from typing import TYPE_CHECKING, cast
 
 import anyio
 import pytest
 from anyio.abc import ByteStream
+from goodfetch_collie_client.generated.errors import PatternUnsupportedError
 from goodfetch_collie_client.generated.models import UrlMatcher
 from goodfetch_foxhound import (
     AfterResponseContext,
@@ -696,3 +698,85 @@ def test_hook_declarations_and_crawl_origin_parity() -> None:
     assert (mod_s, file_s, at_mod_s) == (__name__, __file__, True)
     assert crawl_origin(a)[2] is False
     assert crawl_origin(s)[2] is False
+
+
+@pytest.mark.anyio
+async def test_enqueue_links_validates_patterns_before_reading_links() -> None:
+    """Unsupported `include`/`exclude` regexes fail before `crawl_request.links`."""
+    bad_pattern = re.compile(r"(a)\1")
+
+    async_engine = _CoreParityEngine()
+    async_crawl = AsyncCrawl()
+    async_item = async_crawl.label("item", payload=_PagePayload)
+    async_payload_calls: list[str] = []
+
+    @async_crawl.handle(async_item)
+    async def handle_async(ctx: AsyncCrawlContext[_PagePayload]) -> None:
+        async def pick_payload(link: MatchedLink) -> _PagePayload | None:
+            async_payload_calls.append(link.href or "")
+            return _PagePayload(rank=4)
+
+        with pytest.raises(PatternUnsupportedError):
+            await ctx.enqueue_links(
+                ctx.page.locator("a.item"),
+                async_item,
+                pick_payload,
+                include=[bad_pattern],
+            )
+        with pytest.raises(PatternUnsupportedError):
+            await ctx.enqueue_links(
+                ctx.page.locator("a.item"),
+                async_item,
+                pick_payload,
+                exclude=[bad_pattern],
+            )
+
+    async with async_connect_over(async_engine) as fh:
+        run = await fh.start_crawl(
+            async_crawl,
+            seeds=[seed("https://shop.test/start", async_item, _PagePayload(rank=1))],
+        )
+        await run.finish()
+
+    assert async_engine.handler_reply is not None
+    assert "error" not in async_engine.handler_reply, async_engine.handler_reply
+    assert [m for m, _ in async_engine.calls if m.startswith("crawl_request.")] == []
+    assert async_payload_calls == []
+
+    sync_engine = _CoreParityEngine()
+    sync_crawl = Crawl()
+    sync_item = sync_crawl.label("item", payload=_PagePayload)
+    sync_payload_calls: list[str] = []
+
+    @sync_crawl.handle(sync_item)
+    def handle_sync(ctx: CrawlContext[_PagePayload]) -> None:
+        def pick_payload(link: MatchedLink) -> _PagePayload | None:
+            sync_payload_calls.append(link.href or "")
+            return _PagePayload(rank=4)
+
+        with pytest.raises(PatternUnsupportedError):
+            ctx.enqueue_links(
+                ctx.page.locator("a.item"),
+                sync_item,
+                pick_payload,
+                include=[bad_pattern],
+            )
+        with pytest.raises(PatternUnsupportedError):
+            ctx.enqueue_links(
+                ctx.page.locator("a.item"),
+                sync_item,
+                pick_payload,
+                exclude=[bad_pattern],
+            )
+
+    with connect_over(sync_engine) as fh:
+        sync_run = fh.start_crawl(
+            sync_crawl,
+            seeds=[seed("https://shop.test/start", sync_item, _PagePayload(rank=1))],
+        )
+        sync_run.finish()
+
+    assert sync_engine.handler_reply is not None
+    assert "error" not in sync_engine.handler_reply, sync_engine.handler_reply
+    assert [m for m, _ in sync_engine.calls if m.startswith("crawl_request.")] == []
+    assert sync_payload_calls == []

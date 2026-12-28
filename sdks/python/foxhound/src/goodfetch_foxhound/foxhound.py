@@ -60,6 +60,7 @@ from goodfetch_foxhound._handler_server import (
     serve_sync_foxhound_handlers as _serve_sync_foxhound_handlers,
 )
 from goodfetch_foxhound._internal import FoxhoundInternals, register_foxhound
+from goodfetch_foxhound._run_inputs import capture_caller_site
 from goodfetch_foxhound.batch import (
     AsyncBatchRun,
     AsyncBatchView,
@@ -806,6 +807,7 @@ class Foxhound(Connection):
             resend=resend,
             dispatch_timeout=dispatch_timeout,
             on_dispatch=on_dispatch,
+            caller_site=None if settings is None else capture_caller_site(),
         )
         try:
             return self._loop.call(starting)
@@ -848,6 +850,7 @@ class Foxhound(Connection):
             timeout=timeout,
             settings=settings,
             recording=recording,
+            caller_site=None if settings is None else capture_caller_site(),
         )
         try:
             return self._loop.call(reading)
@@ -944,6 +947,7 @@ class Foxhound(Connection):
             settings=settings,
             recording=recording,
             detached=detached,
+            caller_site=None if settings is None else capture_caller_site(),
         )
         try:
             run = self._loop.call(starting)

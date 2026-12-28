@@ -77,6 +77,7 @@ if TYPE_CHECKING:
     from goodfetch_collie_client.sequence import AsyncSequence, Sequence
     from pydantic import BaseModel
 
+    from goodfetch_foxhound._run_inputs import CallerSite
     from goodfetch_foxhound.generated.settings import CrawlSettings
 
 __all__ = [
@@ -246,6 +247,7 @@ async def async_start_batch(
     settings: CrawlSettings | None = None,
     recording: Recording | None = None,
     detached: bool = False,
+    caller_site: CallerSite | None = None,
 ) -> AsyncBatchRun:
     """Sends `batch.start` on `connection` and returns an `AsyncBatchRun`."""
     warn_entry("batch.start", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
@@ -260,6 +262,7 @@ async def async_start_batch(
         settings=settings,
         recording=recording,
         detached=detached,
+        caller_site=caller_site,
     )
     params_fields: dict[str, Any] = {
         "inputs": [_normalize_input(item) for item in inputs],

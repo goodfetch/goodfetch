@@ -56,6 +56,16 @@ class _CustomCheckpoint(os.PathLike[str]):
         return "<custom-checkpoint-not-a-path>"
 
 
+class _BytesCheckpoint(os.PathLike[bytes]):
+    """An `os.PathLike[bytes]` returning raw bytes (including non-UTF-8 POSIX paths)."""
+
+    def __init__(self, fspath: bytes) -> None:
+        self._fspath = fspath
+
+    def __fspath__(self) -> bytes:
+        return self._fspath
+
+
 class _RunInputFakeEngine(ByteStream):
     """Fake engine answering `crawl.read`, `batch.start`, and `crawl.start`."""
 
@@ -274,6 +284,93 @@ def test_sync_checkpoint_uses_os_fspath_for_batch_and_crawl() -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    "bad_checkpoint",
+    [
+        pytest.param(b"/tmp/raw-bytes.sqlite", id="raw-bytes"),
+        pytest.param(
+            _BytesCheckpoint(b"/tmp/pathlike-bytes.sqlite"),
+            id="pathlike-bytes",
+        ),
+        pytest.param(
+            _BytesCheckpoint(b"/tmp/\xff\xfe-non-utf8.sqlite"),
+            id="non-utf8-pathlike-bytes",
+        ),
+    ],
+)
+async def test_async_checkpoint_rejects_bytes_before_recording_and_wire(
+    tmp_path: Path,
+    bad_checkpoint: object,
+) -> None:
+    """`bytes` and `os.PathLike[bytes]` fail fast with `TypeError` before I/O."""
+    engine = _RunInputFakeEngine()
+    missing_replay = Recording(
+        mode=RecordingMode.replay, path=str(tmp_path / "missing.gfr")
+    )
+    async with async_connect_over(engine) as foxhound:
+        with pytest.raises(TypeError):
+            await foxhound.start_batch(
+                ["https://example.test/a"],
+                run_id="batch-bytes-cp",
+                checkpoint=cast("Any", bad_checkpoint),
+                recording=missing_replay,
+            )
+        with pytest.raises(TypeError):
+            await foxhound.start_crawl(
+                _DECLARATION,
+                seeds=[seed("https://example.test/a", "listing")],
+                run_id="crawl-bytes-cp",
+                checkpoint=cast("Any", bad_checkpoint),
+                recording=missing_replay,
+                detached=True,
+            )
+    assert engine.calls == []
+
+
+@pytest.mark.parametrize(
+    "bad_checkpoint",
+    [
+        pytest.param(b"/tmp/raw-bytes.sqlite", id="raw-bytes"),
+        pytest.param(
+            _BytesCheckpoint(b"/tmp/pathlike-bytes.sqlite"),
+            id="pathlike-bytes",
+        ),
+        pytest.param(
+            _BytesCheckpoint(b"/tmp/\xff\xfe-non-utf8.sqlite"),
+            id="non-utf8-pathlike-bytes",
+        ),
+    ],
+)
+def test_sync_checkpoint_rejects_bytes_before_recording_and_wire(
+    tmp_path: Path,
+    bad_checkpoint: object,
+) -> None:
+    """Sync `start_batch`/`start_crawl` reject `bytes`/`PathLike[bytes]` before I/O."""
+    engine = _RunInputFakeEngine()
+    missing_replay = Recording(
+        mode=RecordingMode.replay, path=str(tmp_path / "missing.gfr")
+    )
+    with connect_over(engine) as foxhound:
+        with pytest.raises(TypeError):
+            foxhound.start_batch(
+                ["https://example.test/a"],
+                run_id="batch-sync-bytes-cp",
+                checkpoint=cast("Any", bad_checkpoint),
+                recording=missing_replay,
+            )
+        with pytest.raises(TypeError):
+            foxhound.start_crawl(
+                _DECLARATION,
+                seeds=[seed("https://example.test/a", "listing")],
+                run_id="crawl-sync-bytes-cp",
+                checkpoint=cast("Any", bad_checkpoint),
+                recording=missing_replay,
+                detached=True,
+            )
+    assert engine.calls == []
+
+
+@pytest.mark.anyio
 async def test_shared_run_inputs_framing_across_read_batch_and_crawl(
     tmp_path: Path,
 ) -> None:
@@ -361,78 +458,25 @@ async def test_shared_run_inputs_framing_across_read_batch_and_crawl(
     assert "timeout" not in bare_read
 
 
-@pytest.mark.parametrize("entry", ["read", "start_batch", "start_crawl"])
-@pytest.mark.parametrize("mode", ["async", "sync"])
-def test_deprecated_settings_warning_normalized_per_entry_in_subprocess(
-    entry: str,
-    mode: str,
-) -> None:
-    """`read`, `start_batch`, and `start_crawl` warn once per call from shared prep.
-
-    Runs in a fresh subprocess so the shared pytest process's `markers._warned`
-    registry stays clean for `test_raw_run_layer.py`.
-    """
-    script = f"""
+_SUBPROCESS_ENGINE_SCRIPT = """
 import json
-import warnings
 import anyio
 from anyio.abc import ByteStream
-import goodfetch_collie_client.markers as markers
-from goodfetch_collie_client.connection import ClientConnection
-import goodfetch_foxhound.read as read_mod
-import goodfetch_foxhound.batch as batch_mod
-import goodfetch_foxhound.foxhound as foxhound_mod
+from goodfetch_collie_client.generated.errors import RecordingInvalidError
+from goodfetch_collie_client.generated.models import Recording, RecordingMode
 from goodfetch_foxhound import CrawlDeclaration, seed
 from goodfetch_foxhound.testing import async_connect_over, connect_over
 
-events = []
-orig_warn_settings = markers.warn_deprecated_settings
-orig_warn_experimental = markers.warn_experimental
-orig_warn_entry = markers.warn_entry
-orig_prepare_recording = ClientConnection.prepare_recording
-
-def spy_warn_settings(settings, deprecated):
-    events.append("warn_deprecated_settings")
-    return orig_warn_settings(settings, deprecated)
-
-def spy_warn_experimental(name):
-    events.append(f"warn_experimental:{{name}}")
-    return orig_warn_experimental(name)
-
-def spy_warn_entry(name, experimental, deprecated):
-    events.append(f"warn_entry:{{name}}")
-    return orig_warn_entry(name, experimental, deprecated)
-
-async def spy_prepare_recording(self, recording):
-    events.append("prepare_recording")
-    return await orig_prepare_recording(self, recording)
-
-markers.warn_deprecated_settings = spy_warn_settings
-markers.warn_experimental = spy_warn_experimental
-markers.warn_entry = spy_warn_entry
-ClientConnection.prepare_recording = spy_prepare_recording
-
-# Also patch already-bound module references if any module imported them directly.
-import sys
-for mod_name, mod in list(sys.modules.items()):
-    if mod is None or not mod_name.startswith("goodfetch_foxhound"):
-        continue
-    if getattr(mod, "warn_deprecated_settings", None) is orig_warn_settings:
-        setattr(mod, "warn_deprecated_settings", spy_warn_settings)
-    if getattr(mod, "warn_experimental", None) is orig_warn_experimental:
-        setattr(mod, "warn_experimental", spy_warn_experimental)
-    if getattr(mod, "warn_entry", None) is orig_warn_entry:
-        setattr(mod, "warn_entry", spy_warn_entry)
-
-DECL = CrawlDeclaration.model_validate({{
-    "labels": [{{"name": "listing"}}],
-    "datasets": [{{"name": "pages"}}],
-}})
+DECL = CrawlDeclaration.model_validate({
+    "labels": [{"name": "listing"}],
+    "datasets": [{"name": "pages"}],
+})
 
 class Fake(ByteStream):
     def __init__(self):
         self._tx, self._rx = anyio.create_memory_object_stream(64)
         self._buf = bytearray()
+        self.calls = []
     async def _reply(self, payload):
         await self._tx.send((json.dumps(payload) + "\\n").encode())
     async def receive(self, max_bytes=65536):
@@ -449,165 +493,44 @@ class Fake(ByteStream):
             method = frame.get("method")
             req_id = frame.get("id")
             if method == "hello":
-                await self._reply({{"jsonrpc": "2.0", "id": req_id, "result": {{
+                await self._reply({"jsonrpc": "2.0", "id": req_id, "result": {
                     "protocol_version": "0.1", "product": "foxhound",
                     "product_version": "0.0.0",
                     "engine_instance": "01J0000000000000000000098",
                     "resolved_settings": [],
-                }}}})
+                }})
             elif method == "bye":
-                await self._reply({{"jsonrpc": "2.0", "id": req_id, "result": {{}}}})
+                await self._reply({"jsonrpc": "2.0", "id": req_id, "result": {}})
                 await self._tx.aclose()
             elif method == "run.abort":
-                await self._reply({{"jsonrpc": "2.0", "id": req_id, "result": {{
+                await self._reply({"jsonrpc": "2.0", "id": req_id, "result": {
                     "run_id": frame["params"]["run_id"],
                     "lifecycle": "stopped", "verdict": "stopped",
-                }}}})
+                }})
             elif method == "crawl.read":
-                events.append("wire:crawl.read")
-                await self._reply({{"jsonrpc": "2.0", "id": req_id, "result": {{
+                self.calls.append(method)
+                await self._reply({"jsonrpc": "2.0", "id": req_id, "result": {
                     "run_id": "r1", "source_url": "https://e.test/",
                     "final_url": "https://e.test/", "base_url": "https://e.test/",
                     "status": 200, "fetched_at": "2026-12-28T00:00:00Z",
                     "main_content": "found",
-                    "seed": {{"kind": "added", "id": "1", "url": "https://e.test/"}},
-                }}}})
+                    "seed": {"kind": "added", "id": "1", "url": "https://e.test/"},
+                }})
             elif method == "batch.start":
-                events.append("wire:batch.start")
-                await self._reply({{"jsonrpc": "2.0", "id": req_id, "result": {{
+                self.calls.append(method)
+                await self._reply({"jsonrpc": "2.0", "id": req_id, "result": {
                     "run_id": "b1", "run_epoch": 1, "accepted_positions": 1,
-                    "initial_upper_bound": 0, "positions": [{{
+                    "initial_upper_bound": 0, "positions": [{
                         "position": 0, "input_url": "https://e.test/",
-                        "correlation": {{"kind": "admitted", "crawl_request_id": "1"}},
-                    }}],
-                }}}})
+                        "correlation": {"kind": "admitted", "crawl_request_id": "1"},
+                    }],
+                }})
             elif method == "crawl.start":
-                events.append("wire:crawl.start")
-                await self._reply({{"jsonrpc": "2.0", "id": req_id, "result": {{
+                self.calls.append(method)
+                await self._reply({"jsonrpc": "2.0", "id": req_id, "result": {
                     "run_id": "c1", "started_as": "new", "lifecycle": "running",
                     "needs": "foxhound", "seeds": [],
-                }}}})
-    async def send_eof(self):
-        await self._tx.aclose()
-    async def aclose(self):
-        await self._tx.aclose()
-        await self._rx.aclose()
-
-SETTINGS = {{"sample": {{"echo_repeats": 2}}}}
-
-async def run_async():
-    async with async_connect_over(Fake()) as fh:
-        for _ in range(2):
-            if "{entry}" == "read":
-                await fh.read("https://e.test/", settings=SETTINGS)
-            elif "{entry}" == "start_batch":
-                async with await fh.start_batch(["https://e.test/"], settings=SETTINGS):
-                    pass
-            else:
-                async with await fh.start_crawl(
-                    DECL, seeds=[seed("https://e.test/", "listing")],
-                    settings=SETTINGS, detached=True,
-                ):
-                    pass
-
-def run_sync():
-    with connect_over(Fake()) as fh:
-        for _ in range(2):
-            if "{entry}" == "read":
-                fh.read("https://e.test/", settings=SETTINGS)
-            elif "{entry}" == "start_batch":
-                with fh.start_batch(["https://e.test/"], settings=SETTINGS):
-                    pass
-            else:
-                with fh.start_crawl(
-                    DECL, seeds=[seed("https://e.test/", "listing")],
-                    settings=SETTINGS, detached=True,
-                ):
-                    pass
-
-with warnings.catch_warnings(record=True) as caught:
-    warnings.simplefilter("always")
-    if "{mode}" == "async":
-        anyio.run(run_async)
-    else:
-        run_sync()
-
-dep_warnings = [
-    str(w.message) for w in caught
-    if issubclass(w.category, DeprecationWarning)
-    and "sample.echo_repeats" in str(w.message)
-]
-print(json.dumps({{"dep_warnings": dep_warnings, "events": events}}))
-"""
-    completed = subprocess.run(
-        [sys.executable, "-c", script],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    data = json.loads(completed.stdout)
-    assert len(data["dep_warnings"]) == 1
-    assert "sample.echo_repeats" in data["dep_warnings"][0]
-    events: list[str] = data["events"]
-    # Two calls => exactly 2 warn_deprecated_settings calls (1 per call, zero doubling).
-    assert events.count("warn_deprecated_settings") == 2
-    # No duplicate warn_experimental from generated AsyncFoxhoundOperations.crawl_read.
-    assert not any(ev.startswith("warn_experimental:") for ev in events)
-    # First warn_deprecated_settings precedes prepare_recording and wire send.
-    first_warn = events.index("warn_deprecated_settings")
-    first_rec = events.index("prepare_recording")
-    first_wire = next(i for i, ev in enumerate(events) if ev.startswith("wire:"))
-    assert first_warn < first_rec < first_wire
-
-
-def test_start_crawl_does_not_warn_upstream_before_crawl_validation() -> None:
-    """`start_crawl` warns inside shared prep, not redundantly in `foxhound.py`."""
-    script = """
-import json
-import anyio
-from anyio.abc import ByteStream
-import goodfetch_collie_client.markers as markers
-import goodfetch_foxhound._run_inputs as run_inputs_mod
-from goodfetch_foxhound import AsyncCrawl, Crawl, seed
-from goodfetch_foxhound.generated.errors import LabelUnhandledError
-from goodfetch_foxhound.testing import async_connect_over, connect_over
-
-calls = []
-orig = markers.warn_deprecated_settings
-def spy(settings, deprecated):
-    calls.append(settings)
-    return orig(settings, deprecated)
-
-markers.warn_deprecated_settings = spy
-run_inputs_mod.warn_deprecated_settings = spy
-
-class Fake(ByteStream):
-    def __init__(self):
-        self._tx, self._rx = anyio.create_memory_object_stream(16)
-        self._buf = bytearray()
-    async def _reply(self, payload):
-        await self._tx.send((json.dumps(payload) + "\\n").encode())
-    async def receive(self, max_bytes=65536):
-        return await self._rx.receive()
-    async def send(self, item):
-        self._buf.extend(item)
-        while b"\\n" in self._buf:
-            idx = self._buf.index(b"\\n")
-            raw = bytes(self._buf[:idx])
-            del self._buf[:idx + 1]
-            if not raw.strip():
-                continue
-            frame = json.loads(raw.decode())
-            if frame.get("method") == "hello":
-                await self._reply({"jsonrpc": "2.0", "id": frame["id"], "result": {
-                    "protocol_version": "0.1", "product": "foxhound",
-                    "product_version": "0.0.0",
-                    "engine_instance": "01J0000000000000000000097",
-                    "resolved_settings": [],
                 }})
-            elif frame.get("method") == "bye":
-                await self._reply({"jsonrpc": "2.0", "id": frame["id"], "result": {}})
-                await self._tx.aclose()
     async def send_eof(self):
         await self._tx.aclose()
     async def aclose(self):
@@ -615,13 +538,210 @@ class Fake(ByteStream):
         await self._rx.aclose()
 
 SETTINGS = {"sample": {"echo_repeats": 2}}
+"""
+
+
+def _entry_call_snippet(
+    entry: str,
+    mode: str,
+    *,
+    recording_expr: str | None = None,
+) -> str:
+    rec_arg = "" if recording_expr is None else f", recording={recording_expr}"
+    indent = "                "
+    if mode == "async":
+        if entry == "read":
+            return (
+                f'await fh.read("https://e.test/", settings=SETTINGS{rec_arg})'
+                "  # CALL_LINE"
+            )
+        if entry == "start_batch":
+            return (
+                'async with await fh.start_batch(["https://e.test/"], '
+                f"settings=SETTINGS{rec_arg}):  # CALL_LINE\n{indent}pass"
+            )
+        return (
+            "async with await fh.start_crawl("
+            'DECL, seeds=[seed("https://e.test/", "listing")], '
+            f"settings=SETTINGS, detached=True{rec_arg}):  # CALL_LINE\n"
+            f"{indent}pass"
+        )
+    if entry == "read":
+        return f'fh.read("https://e.test/", settings=SETTINGS{rec_arg})  # CALL_LINE'
+    if entry == "start_batch":
+        return (
+            'with fh.start_batch(["https://e.test/"], '
+            f"settings=SETTINGS{rec_arg}):  # CALL_LINE\n{indent}pass"
+        )
+    return (
+        "with fh.start_crawl("
+        'DECL, seeds=[seed("https://e.test/", "listing")], '
+        f"settings=SETTINGS, detached=True{rec_arg}):  # CALL_LINE\n"
+        f"{indent}pass"
+    )
+
+
+def _call_line_of(script: str) -> int:
+    return next(
+        idx
+        for idx, line in enumerate(script.splitlines(), start=1)
+        if "# CALL_LINE" in line
+    )
+
+
+@pytest.mark.parametrize("entry", ["read", "start_batch", "start_crawl"])
+@pytest.mark.parametrize("mode", ["async", "sync"])
+def test_deprecated_settings_warning_normalized_per_entry_in_subprocess(
+    tmp_path: Path,
+    entry: str,
+    mode: str,
+) -> None:
+    """`read`, `start_batch`, and `start_crawl` warn once at the `__main__` call site.
+
+    Verified purely through the public interface in fresh subprocesses (zero
+    private imports, zero monkeypatching):
+    1. Under Python's default warning filter, `__main__` receives the
+       `DeprecationWarning` attributed to `<string>:<call_line>`.
+    2. Under `-W always`, two calls still warn once per process (zero doubling)
+       and `read` emits only one `ExperimentalWarning`.
+    3. Passing a missing replay `Recording` raises `RecordingInvalidError` with
+       zero wire RPCs while still emitting the `DeprecationWarning` first.
+    """
+    call_stmt = _entry_call_snippet(entry, mode)
+    if mode == "async":
+        twice_body = f"""
+engine = Fake()
+async def main():
+    async with async_connect_over(engine) as fh:
+        for _ in range(2):
+            {call_stmt}
+anyio.run(main)
+print(json.dumps({{"calls": engine.calls}}))
+"""
+    else:
+        twice_body = f"""
+engine = Fake()
+with connect_over(engine) as fh:
+    for _ in range(2):
+        {call_stmt}
+print(json.dumps({{"calls": engine.calls}}))
+"""
+    twice_script = _SUBPROCESS_ENGINE_SCRIPT + twice_body
+    expected_line = _call_line_of(twice_script)
+    expected_prefix = (
+        f"<string>:{expected_line}: DeprecationWarning: "
+        "The setting `sample.echo_repeats` is deprecated."
+    )
+
+    # 1. Default Python warning filter: __main__ DeprecationWarning must be visible.
+    default_ran = subprocess.run(
+        [sys.executable, "-c", twice_script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    default_dep_lines = [
+        line
+        for line in default_ran.stderr.splitlines()
+        if "DeprecationWarning:" in line and "sample.echo_repeats" in line
+    ]
+    assert len(default_dep_lines) == 1, default_ran.stderr
+    assert default_dep_lines[0].startswith(expected_prefix), default_dep_lines
+    assert len(json.loads(default_ran.stdout)["calls"]) == 2
+
+    # 2. `-W always`: once per process across two calls; single ExperimentalWarning.
+    always_ran = subprocess.run(
+        [sys.executable, "-W", "always", "-c", twice_script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    always_dep_lines = [
+        line
+        for line in always_ran.stderr.splitlines()
+        if "DeprecationWarning:" in line and "sample.echo_repeats" in line
+    ]
+    assert len(always_dep_lines) == 1, always_ran.stderr
+    assert always_dep_lines[0].startswith(expected_prefix), always_dep_lines
+    if entry == "read":
+        exp_lines = [
+            line
+            for line in always_ran.stderr.splitlines()
+            if "ExperimentalWarning:" in line and "`crawl.read`" in line
+        ]
+        assert len(exp_lines) == 1, always_ran.stderr
+
+    # 3. Warning precedes `prepare_recording` and wire send (missing replay file).
+    missing_path = str(tmp_path / "missing-replay.gfr")
+    rec_expr = f"Recording(mode=RecordingMode.replay, path={missing_path!r})"
+    order_call = _entry_call_snippet(entry, mode, recording_expr=rec_expr)
+    if mode == "async":
+        order_body = f"""
+engine = Fake()
+async def main():
+    async with async_connect_over(engine) as fh:
+        try:
+            {order_call}
+        except RecordingInvalidError:
+            return True
+    return False
+raised = anyio.run(main)
+print(json.dumps({{"raised": raised, "calls": engine.calls}}))
+"""
+    else:
+        order_body = f"""
+engine = Fake()
+raised = False
+with connect_over(engine) as fh:
+    try:
+        {order_call}
+    except RecordingInvalidError:
+        raised = True
+print(json.dumps({{"raised": raised, "calls": engine.calls}}))
+"""
+    order_script = _SUBPROCESS_ENGINE_SCRIPT + order_body
+    order_line = _call_line_of(order_script)
+    order_ran = subprocess.run(
+        [sys.executable, "-c", order_script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    order_data = json.loads(order_ran.stdout)
+    assert order_data == {"raised": True, "calls": []}
+    order_dep_lines = [
+        line
+        for line in order_ran.stderr.splitlines()
+        if "DeprecationWarning:" in line and "sample.echo_repeats" in line
+    ]
+    assert len(order_dep_lines) == 1, order_ran.stderr
+    assert order_dep_lines[0].startswith(
+        f"<string>:{order_line}: DeprecationWarning: "
+        "The setting `sample.echo_repeats` is deprecated."
+    ), order_dep_lines
+
+
+def test_start_crawl_does_not_warn_upstream_before_crawl_validation() -> None:
+    """`start_crawl` warns in shared prep, never before `LabelUnhandledError`."""
+    script = (
+        _SUBPROCESS_ENGINE_SCRIPT
+        + """
+import warnings
+from goodfetch_foxhound import AsyncCrawl, Crawl
+from goodfetch_foxhound.generated.errors import LabelUnhandledError
 
 caught = []
+async_engine = Fake()
+sync_engine = Fake()
+valid_engine = Fake()
 
-async def run_async():
+async def run_async_invalid():
     crawl = AsyncCrawl()
     listing = crawl.label("listing")
-    async with async_connect_over(Fake()) as fh:
+    async with async_connect_over(async_engine) as fh:
         try:
             await fh.start_crawl(
                 crawl, seeds=[seed("https://e.test/", listing)], settings=SETTINGS
@@ -629,10 +749,10 @@ async def run_async():
         except LabelUnhandledError:
             caught.append("async")
 
-def run_sync():
+def run_sync_invalid():
     crawl = Crawl()
     listing = crawl.label("listing")
-    with connect_over(Fake()) as fh:
+    with connect_over(sync_engine) as fh:
         try:
             fh.start_crawl(
                 crawl, seeds=[seed("https://e.test/", listing)], settings=SETTINGS
@@ -640,15 +760,55 @@ def run_sync():
         except LabelUnhandledError:
             caught.append("sync")
 
-anyio.run(run_async)
-run_sync()
-assert caught == ["async", "sync"], caught
-print(json.dumps({"calls": len(calls)}))
+def run_sync_valid():
+    with connect_over(valid_engine) as fh:
+        with fh.start_crawl(
+            DECL,
+            seeds=[seed("https://e.test/", "listing")],
+            settings=SETTINGS,
+            detached=True,
+        ):
+            pass
+
+with warnings.catch_warnings(record=True) as invalid_warnings:
+    warnings.simplefilter("always")
+    anyio.run(run_async_invalid)
+    run_sync_invalid()
+
+with warnings.catch_warnings(record=True) as valid_warnings:
+    warnings.simplefilter("always")
+    run_sync_valid()
+
+invalid_deps = [
+    str(w.message)
+    for w in invalid_warnings
+    if issubclass(w.category, DeprecationWarning)
+    and "sample.echo_repeats" in str(w.message)
+]
+valid_deps = [
+    str(w.message)
+    for w in valid_warnings
+    if issubclass(w.category, DeprecationWarning)
+    and "sample.echo_repeats" in str(w.message)
+]
+print(json.dumps({
+    "caught": caught,
+    "invalid_calls": async_engine.calls + sync_engine.calls,
+    "invalid_deps": invalid_deps,
+    "valid_deps": len(valid_deps),
+}))
 """
+    )
     completed = subprocess.run(
         [sys.executable, "-c", script],
         capture_output=True,
         text=True,
+        timeout=60,
         check=True,
     )
-    assert json.loads(completed.stdout) == {"calls": 0}
+    assert json.loads(completed.stdout) == {
+        "caught": ["async", "sync"],
+        "invalid_calls": [],
+        "invalid_deps": [],
+        "valid_deps": 1,
+    }

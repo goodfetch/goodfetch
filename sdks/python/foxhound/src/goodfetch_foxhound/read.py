@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     )
     from goodfetch_collie_client.limits import Limits
 
+    from goodfetch_foxhound._run_inputs import CallerSite
     from goodfetch_foxhound.generated.settings import CrawlSettings
 
 
@@ -47,6 +48,7 @@ async def async_read(
     timeout: timedelta | NotGiven | None = not_given,
     settings: CrawlSettings | None = None,
     recording: Recording | None = None,
+    caller_site: CallerSite | None = None,
 ) -> CrawlReadResult:
     """Sends `crawl.read` on `connection` and returns its `CrawlReadResult`."""
     warn_entry("crawl.read", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
@@ -59,6 +61,7 @@ async def async_read(
         timeout=timeout,
         settings=settings,
         recording=recording,
+        caller_site=caller_site,
     )
     params_fields: dict[str, Any] = {"url": url, **prepared.fields}
     if formats is not None:

@@ -126,7 +126,7 @@ use tracing::Instrument as _;
 
 use crate::sync::AsyncMutex as Mutex;
 
-use self::index::{HeldPages, Index};
+use self::index::{HeldPages, Index, RelayedOpen};
 use self::life::{Ending, PageLife, SessionLife, session_closed};
 pub(crate) use self::lifecycle::PageEvent;
 use self::lifecycle::{
@@ -169,7 +169,7 @@ use crate::interception::{
 };
 use crate::page_events;
 use crate::page_functions::Injections;
-use crate::page_owner::{PageOwner, PageOwners};
+use crate::page_owner::PageOwner;
 use crate::page_value::{
     HandlerPages, HeldPlace, Observer, PageOpening, PageValue, PooledSession, Reader,
     ReleaseOptions,
@@ -218,10 +218,13 @@ const SESSION_MARK: &str = ".session-";
 #[derive(Clone)]
 pub(crate) struct Sessions {
     owner: goodfetch_engine::sync::OwnerSlot,
-    /// Each live Run's table of its Sessions, and the pages that ended.
-    state: Arc<Mutex<State>>,
-    /// The open Sessions and their pages, by ID, to their Session's handle.
+    /// The unified synchronous membership table of live Runs, open Sessions
+    /// and pages, crashed/ended pages, panicked Sessions, and borrowed-browser
+    /// claims (ADR 0146; spec #5114).
     index: Index,
+    /// Lock-free monotonic counter of Page IDs allocated to opened pages and
+    /// reused Spare pages (ADR 0146; spec #5114).
+    page_ids_given: Arc<crate::sync::AtomicU64>,
     pins: Vec<PinnedArtifact>,
     /// How each Run's browsers start.
     launcher: Launcher,
@@ -236,93 +239,9 @@ pub(crate) struct Sessions {
     /// What each page carries for the Product that hands pages to
     /// handlers: its value and its response observer (ADR 0087).
     handler_pages: Arc<dyn HandlerPages>,
-    /// Each open page's owner, by its ID.
-    page_owners: PageOwners,
     /// Per-Run ledger of unconfirmed Session recovery entries for
     /// [`SessionRecoveryReportPart`] (#4785).
     recovery_ledger: SessionRecoveryLedger,
-}
-
-/// What the engine holds of its live Runs' Sessions besides its index of
-/// them: under its lock, a Session goes into the index while its Run is
-/// there (#1763), and a page that ends goes into `crashed` before it
-/// leaves its Session.
-#[derive(Default)]
-struct State {
-    runs: BTreeMap<RunId, RunSessions>,
-    /// The crashed pages a close released, and those the Resource governor
-    /// ended past their memory cap, by their Run, whose later calls raise
-    /// `page_crashed` or `page_memory_exceeded` again until their Run stops.
-    /// They outlive their Session, so they are their Run's, never their
-    /// Session's (ADR 0146).
-    crashed: BTreeMap<PageId, (RunId, PageLife)>,
-    /// How many Page IDs the engine gave, to the pages it opened and to
-    /// the requests its pages serve next (ADR 0146), in one order.
-    page_ids_given: u64,
-    /// Borrowed browsers currently held by live Runs, keyed by canonical target
-    /// identity (`running_browser` data dir or normalized `cdp_url`), with
-    /// `(owning_run_id, open_session_count)` so a second Run is refused with
-    /// `browser_borrowed` (ADR 0056; ticket #742).
-    borrowed_browsers: BTreeMap<String, (RunId, usize)>,
-}
-
-impl State {
-    fn claim_borrowed_browser(
-        &mut self,
-        run_id: &RunId,
-        target: &BorrowedTarget,
-    ) -> Result<Option<String>, CallError> {
-        let Some(key) = borrowed_browser_key(target) else {
-            return Ok(None);
-        };
-        self.claim_borrowed_key(run_id, key, target.source_kind)
-            .map(Some)
-    }
-
-    fn claim_borrowed_key(
-        &mut self,
-        run_id: &RunId,
-        key: String,
-        source_kind: &str,
-    ) -> Result<String, CallError> {
-        if let Some((owner, count)) = self.borrowed_browsers.get_mut(&key) {
-            if owner != run_id {
-                return Err(CallError::new(
-                    &goodfetch_protocol::page::session::BROWSER_BORROWED,
-                    format!(
-                        "Browser `{key}` is already borrowed by Run `{owner}`; finish that Run or import cookies via `installed_browser` or `state_file`."
-                    ),
-                    &goodfetch_protocol::page::session::BrowserBorrowedDetails {
-                        target: key,
-                        source: source_kind.to_owned(),
-                        fix: "finish the Run borrowing this browser, or import cookies via `installed_browser` or `state_file`"
-                            .to_owned(),
-                    },
-                ));
-            }
-            *count += 1;
-            return Ok(key);
-        }
-        self.borrowed_browsers
-            .insert(key.clone(), (run_id.clone(), 1));
-        Ok(key)
-    }
-
-    fn release_borrowed_browser(&mut self, run_id: &RunId, key: &str) {
-        let remove = if let Some((owner, count)) = self.borrowed_browsers.get_mut(key) {
-            if owner == run_id {
-                *count = count.saturating_sub(1);
-                *count == 0
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if remove {
-            self.borrowed_browsers.remove(key);
-        }
-    }
 }
 
 fn once_lock_opt<T>(value: Option<T>) -> std::sync::OnceLock<T> {
@@ -1709,18 +1628,8 @@ impl RunOfCall for Sessions {
         &'a self,
         page_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Option<RunId>> + Send + 'a>> {
-        Box::pin(async move {
-            let page_id = PageId(page_id.to_owned());
-            if let Some(page) = self.index.page(&page_id) {
-                return Some(page.run.identity.id().clone());
-            }
-            self.state
-                .lock()
-                .await
-                .crashed
-                .get(&page_id)
-                .map(|(run_id, _)| run_id.clone())
-        })
+        let found = self.index.page_run(&PageId(page_id.to_owned()));
+        Box::pin(std::future::ready(found))
     }
 
     fn session_run(&self, session_id: &str) -> Option<RunId> {
@@ -2089,8 +1998,8 @@ impl Sessions {
         let state_owner = owner.state_owner();
         Self {
             owner,
-            state: Arc::new(Mutex::owned(State::default(), state_owner.clone())),
-            index: Index::owned(state_owner.clone()),
+            index: Index::owned(state_owner),
+            page_ids_given: Arc::new(crate::sync::AtomicU64::new(0)),
             pins,
             launcher,
             interception,
@@ -2098,7 +2007,6 @@ impl Sessions {
             dialogs,
             approvals,
             handler_pages,
-            page_owners: PageOwners::owned(state_owner),
             recovery_ledger: SessionRecoveryLedger::default(),
         }
     }
@@ -2117,7 +2025,7 @@ impl Sessions {
 
     /// The owner of the open page `page_id`, if it is open.
     pub(crate) fn page_owner(&self, page_id: &PageId) -> Option<PageOwner> {
-        self.page_owners.get(page_id)
+        self.index.page(page_id).map(|page| page.owner.clone())
     }
 
     /// The wait until no init script of the open page `page_id` is on its way
@@ -2126,7 +2034,7 @@ impl Sessions {
         &self,
         page_id: &PageId,
     ) -> Option<impl Future<Output = ()> + Send + use<>> {
-        self.page_owners.settling(page_id)
+        self.page_owner(page_id)?.init_scripts_settling()
     }
 
     /// The wait until no `page.on` of the open page `page_id` sent before now
@@ -2136,17 +2044,7 @@ impl Sessions {
         &self,
         page_id: &PageId,
     ) -> Option<impl Future<Output = ()> + Send + use<>> {
-        self.page_owners.arming(page_id)
-    }
-
-    /// Registers `owner` as the owner of the kept page `page_id`.
-    pub(super) fn keep_page_owner(&self, page_id: PageId, owner: PageOwner) {
-        self.page_owners.kept(page_id, owner);
-    }
-
-    /// Closes the owners of `pages` as they leave the open-page index.
-    pub(super) fn close_page_owners(&self, pages: &[PageId]) {
-        self.page_owners.close(pages);
+        self.page_owner(page_id)?.events_arming()
     }
 
     /// The request a Session's browser sends for a document, read from
@@ -2268,7 +2166,7 @@ impl Sessions {
         )?;
         let signing = open_signing(&run, identity.signing.as_ref(), context).await?;
         self.reach(&run, context).await?;
-        let (position, pool, human_cell) = taken(&mut *self.state.lock().await, &run)?;
+        let (position, pool, human_cell) = self.index.take_position(&run.identity)?;
         let human_input = human_input_of(&human_cell, &run, &identity, context).await;
         let owner = run.identity.owner().child();
         let requested_provider = requested_proxy_provider(&run, &settings);
@@ -2348,75 +2246,72 @@ impl Sessions {
         // It goes into the table under the lock, while its Run is there:
         // once the Run stops, its clean-up has taken the Run out, and a
         // Session put in after it would hold the Run forever (#1763).
-        let (session, life, open) = {
-            let mut state = self.state.lock().await;
-            let _ = reached(&mut state, &run.identity)?;
-            let borrowed_browser_key = match borrowed {
-                Some(target) => state.claim_borrowed_browser(run.identity.id(), target)?,
-                None => None,
-            };
-            let runs = reached(&mut state, &run.identity)?;
-            let seat_placement =
-                placement(&run, &settings, fingerprint.as_ref(), gpc, opened.profile());
-            let window = seat_placement.window;
-            let seat = open_seat(
-                &runs.pool,
-                borrowed,
-                carried,
-                seat_placement,
-                egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
-                emulation.clone(),
-                TaskStarter::clone(&owner),
-            );
-            let session = session_id(run.identity.id(), position);
-            let life = SessionLife::new(session.clone(), attributes, SessionState::Opening);
-            let interception = Arc::new(session_interception(SessionInterceptionParams {
-                session: &session,
-                run: &run,
-                borrowed,
-                relayed: relay.is_some(),
-                signing,
-                send_gpc_header: gpc.header_only(),
-                identified: identity.mode == crate::access_mode::AccessMode::Identified,
-                own_settings: settings.clone(),
-                source_domains: resolved_source.source_domains.clone(),
-                saved_identity_name,
-                approvals: Some((&self.approvals, context)),
-                proxy: proxy.as_deref(),
-                fingerprint: fingerprint.as_ref(),
-                emulation: &emulation,
-            }));
-            let open = Session::open_fresh(
-                OpenSessionInit {
-                    owner,
-                    evicting_spares: runs.evicting_spares.clone(),
-                    run: Arc::clone(&run),
-                    position,
-                    seat,
-                    settings: settings.clone(),
-                    page_check,
-                    own_source,
-                    life: life.clone(),
-                    egress: SessionEgress {
-                        proxy,
-                        relay,
-                        http_credentials,
+        let session = session_id(run.identity.id(), position);
+        let seat_placement =
+            placement(&run, &settings, fingerprint.as_ref(), gpc, opened.profile());
+        let window = seat_placement.window;
+        let life = SessionLife::new(session.clone(), attributes, SessionState::Opening);
+        let interception = Arc::new(session_interception(SessionInterceptionParams {
+            session: &session,
+            run: &run,
+            borrowed,
+            relayed: relay.is_some(),
+            signing,
+            send_gpc_header: gpc.header_only(),
+            identified: identity.mode == crate::access_mode::AccessMode::Identified,
+            own_settings: settings.clone(),
+            source_domains: resolved_source.source_domains.clone(),
+            saved_identity_name,
+            approvals: Some((&self.approvals, context)),
+            proxy: proxy.as_deref(),
+            fingerprint: fingerprint.as_ref(),
+            emulation: &emulation,
+        }));
+        let seat = open_seat(
+            &pool,
+            borrowed,
+            carried,
+            seat_placement,
+            egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
+            emulation,
+            TaskStarter::clone(&owner),
+        );
+        let (open, ()) = self.index.open_session(
+            &run.identity,
+            &session,
+            borrowed,
+            |runs, borrowed_browser_key| {
+                let open = Session::open_fresh(
+                    OpenSessionInit {
+                        owner,
+                        evicting_spares: runs.evicting_spares.clone(),
+                        run: Arc::clone(&run),
+                        position,
+                        seat,
+                        settings: settings.clone(),
+                        page_check,
+                        own_source,
+                        life: life.clone(),
+                        egress: SessionEgress {
+                            proxy,
+                            relay,
+                            http_credentials,
+                        },
+                        fingerprint,
+                        human_input,
+                        interception,
+                        borrowed_browser_key,
+                        identity: session_identity,
+                        pool_id: None,
+                        window,
                     },
-                    fingerprint,
-                    human_input,
-                    interception,
-                    borrowed_browser_key,
-                    identity: session_identity,
-                    pool_id: None,
-                    window,
-                },
-                &resolved_source,
-                context,
-            );
-            self.index.opened(&session, Arc::clone(&open));
-            self.watch_session(session.clone(), &open);
-            (session, life, open)
-        };
+                    &resolved_source,
+                    context,
+                );
+                (open, ())
+            },
+        )?;
+        self.watch_session(session.clone(), &open);
         self.seat_and_record(
             OpenedSeat {
                 run: &run,
@@ -2434,7 +2329,7 @@ impl Sessions {
         .await
     }
 
-    async fn claim_reached_borrowed_browser(&self, open: &Session) -> Result<(), CallError> {
+    fn claim_reached_borrowed_browser(&self, open: &Session) -> Result<(), CallError> {
         if let Some(failed) = open.reopen_failed.get() {
             return Err(failed.clone());
         }
@@ -2442,27 +2337,25 @@ impl Sessions {
             return Ok(());
         }
         if let Some(reached_key) = open.seat.reached_browser_key() {
-            let mut state = self.state.lock().await;
+            let mut key_slot = open.borrowed_browser_key.lock();
             if let Some(failed) = open.reopen_failed.get() {
                 return Err(failed.clone());
             }
-            if open.borrowed_browser_key.lock().is_none() {
-                let key = state.claim_borrowed_key(
+            if key_slot.is_none() {
+                let key = self.index.claim_borrowed_key(
                     open.run.identity.id(),
                     reached_key.to_owned(),
                     open.borrowed_source.unwrap_or("cdp_url"),
                 )?;
-                *open.borrowed_browser_key.lock() = Some(key);
+                *key_slot = Some(key);
             }
         }
         Ok(())
     }
 
-    async fn release_borrowed_browser_key(&self, open: &Session) {
+    fn release_borrowed_browser_key(&self, open: &Session) {
         if let Some(key) = open.take_borrowed_browser_key() {
-            self.state
-                .lock()
-                .await
+            self.index
                 .release_borrowed_browser(open.run.identity.id(), &key);
         }
     }
@@ -2497,7 +2390,7 @@ impl Sessions {
                 }
                 return Err(open.life.settled(error).await);
             }
-            if let Err(error) = self.claim_reached_borrowed_browser(open).await {
+            if let Err(error) = self.claim_reached_borrowed_browser(open) {
                 let _ = open.reopen_failed.set(error.clone());
                 open.seat.close().await;
                 open.seat.release_provider_permit().await;
@@ -2506,7 +2399,7 @@ impl Sessions {
         }
         if let Err(error) = open.ensure_external_driver().await {
             let _ = open.reopen_failed.set(error.clone());
-            self.release_borrowed_browser_key(open).await;
+            self.release_borrowed_browser_key(open);
             open.seat.close().await;
             open.seat.release_provider_permit().await;
             return Err(error);
@@ -2536,16 +2429,16 @@ impl Sessions {
         } = seat;
         if let Err(error) = open.seat.open().await {
             life.open_failed(error.clone())?;
-            self.release_borrowed_browser_key(open).await;
-            self.index.ended(session, open);
+            self.index
+                .session_ended(session, open, open.take_borrowed_browser_key(), false);
             open.interception.close();
             open.seat.release_provider_permit().await;
             open.owner.stop().await;
             return Err(error);
         }
-        if let Err(error) = self.claim_reached_borrowed_browser(open).await {
+        if let Err(error) = self.claim_reached_borrowed_browser(open) {
             life.open_failed(error.clone())?;
-            self.index.ended(session, open);
+            self.index.session_ended(session, open, None, false);
             open.interception.close();
             open.seat.close().await;
             open.seat.release_provider_permit().await;
@@ -2554,8 +2447,8 @@ impl Sessions {
         }
         if let Err(error) = open.ensure_external_driver().await {
             life.open_failed(error.clone())?;
-            self.release_borrowed_browser_key(open).await;
-            self.index.ended(session, open);
+            self.index
+                .session_ended(session, open, open.take_borrowed_browser_key(), false);
             open.interception.close();
             open.seat.close().await;
             open.seat.release_provider_permit().await;
@@ -2590,8 +2483,8 @@ impl Sessions {
                     | SessionEffect::CloseChildren
                     | SessionEffect::EndAttachAndClose)
             );
-            self.release_borrowed_browser_key(open).await;
-            self.index.ended(session, open);
+            self.index
+                .session_ended(session, open, open.take_borrowed_browser_key(), false);
             open.interception.close();
             open.seat.close().await;
             open.seat.release_provider_permit().await;
@@ -2663,7 +2556,7 @@ impl Sessions {
         )
         .await?;
         self.reach(&run, context).await?;
-        let default = Arc::clone(&reached(&mut *self.state.lock().await, &run.identity)?.default);
+        let default = self.index.default_session_cell(&run.identity)?;
         let position = *default
             .get_or_try_init(|| {
                 self.open_held(
@@ -2675,10 +2568,7 @@ impl Sessions {
                 )
             })
             .await?;
-        if reached(&mut *self.state.lock().await, &run.identity)?
-            .closed
-            .contains(&position)
-        {
+        if self.index.check_session_closed(&run.identity, position)? {
             return Err(CallError::new(
                 &CLOSED,
                 format!(
@@ -2808,7 +2698,7 @@ impl Sessions {
             resolved.presented_browser,
             borrowed.is_some(),
         );
-        let (position, pool, human_cell) = taken(&mut *self.state.lock().await, run)?;
+        let (position, pool, human_cell) = self.index.take_position(&run.identity)?;
         let human_input = human_input_of(&human_cell, run, identity, context).await;
         let owner = run.identity.owner().child();
         let requested_provider = requested_proxy_provider(run, own);
@@ -2939,54 +2829,52 @@ impl Sessions {
             })
             .with_suppress_favicon(suppress_favicon),
         );
-        let held = {
-            let mut state = self.state.lock().await;
-            let evicting_spares = reached(&mut state, &run.identity)?.evicting_spares.clone();
-            let borrowed_browser_key = match borrowed {
-                Some(target) => state.claim_borrowed_browser(run.identity.id(), target)?,
-                None => None,
-            };
-            let held = Session::open_fresh(
-                OpenSessionInit {
-                    owner,
-                    evicting_spares,
-                    run: Arc::clone(run),
-                    position,
-                    seat,
-                    settings: own.clone(),
-                    page_check,
-                    own_source,
-                    life: SessionLife::new(session.clone(), attributes, SessionState::Open),
-                    egress: SessionEgress {
-                        proxy,
-                        relay,
-                        http_credentials,
+        let (held, ()) = self.index.open_session(
+            &run.identity,
+            &session,
+            borrowed,
+            |runs, borrowed_browser_key| {
+                let held = Session::open_fresh(
+                    OpenSessionInit {
+                        owner,
+                        evicting_spares: runs.evicting_spares.clone(),
+                        run: Arc::clone(run),
+                        position,
+                        seat,
+                        settings: own.clone(),
+                        page_check,
+                        own_source,
+                        life: SessionLife::new(session.clone(), attributes, SessionState::Open),
+                        egress: SessionEgress {
+                            proxy,
+                            relay,
+                            http_credentials,
+                        },
+                        fingerprint,
+                        human_input,
+                        interception,
+                        borrowed_browser_key,
+                        identity: session_identity,
+                        pool_id: match opener {
+                            Opener::Pool { id, .. } => Some(id),
+                            Opener::Default => None,
+                        },
+                        window,
                     },
-                    fingerprint,
-                    human_input,
-                    interception,
-                    borrowed_browser_key,
-                    identity: session_identity,
-                    pool_id: match opener {
-                        Opener::Pool { id, .. } => Some(id),
-                        Opener::Default => None,
-                    },
-                    window,
-                },
-                resolved,
-                context,
-            );
-            self.index.opened(&session, Arc::clone(&held));
-            self.watch_session(session.clone(), &held);
-            held
-        };
+                    resolved,
+                    context,
+                );
+                (held, ())
+            },
+        )?;
+        self.watch_session(session.clone(), &held);
         let claimed_key = held.borrowed_browser_key.lock().is_some();
         if claimed_key {
             let _guard = held.borrowed_claim_lock.lock().await;
             if let Err(error) = held.ensure_external_driver().await {
                 let _ = held.reopen_failed.set(error.clone());
-                self.release_borrowed_browser_key(&held).await;
-                self.index.ended(&session, &held);
+                self.index
+                    .session_ended(&session, &held, held.take_borrowed_browser_key(), false);
                 held.interception.close();
                 held.owner.stop().await;
                 return Err(error);
@@ -3193,16 +3081,9 @@ impl Sessions {
         }
         self.reach(&run, context).await?;
 
-        let existing = {
-            let state = self.state.lock().await;
-            state
-                .runs
-                .get(run.identity.id())
-                .and_then(|runs| runs.borrowed_contexts.get(&browser_context_id).copied())
-                .map(|position| session_id(run.identity.id(), position))
-        };
-        if let Some(session_id) = existing
-            && let Some(open) = self.index.session(&session_id)
+        if let Some((session_id, open)) = self
+            .index
+            .borrowed_context_session(run.identity.id(), &browser_context_id)
             && !open.seat.is_borrowed_stopped()
         {
             open.seat.add_relayed_browser(browser);
@@ -3213,116 +3094,110 @@ impl Sessions {
         no_certificate_exception_on(&run, &settings, Source::Borrowed, "client_browser")?;
         let page_check = Declared::of(&run.identity, &settings)?.map(Arc::new);
         let owner = run.identity.owner().child();
-        let (position, session, life, open) = {
-            let mut state = self.state.lock().await;
-            let runs = reached(&mut state, &run.identity)?;
-            if let Some(&pos) = runs.borrowed_contexts.get(&browser_context_id) {
-                let id = session_id(run.identity.id(), pos);
-                if let Some(open) = self.index.session(&id)
-                    && !open.seat.is_borrowed_stopped()
-                {
-                    open.seat.add_relayed_browser(browser);
-                    return Ok(id);
-                }
+        let context_id = browser_context_id.clone();
+        let relayed_browser = Arc::clone(&browser);
+        let (session, open) = match self.index.open_relayed_session(
+            &run.identity,
+            browser_context_id,
+            |position, session, runs| {
+                let seat = Seat::relayed(
+                    &runs.pool,
+                    relayed_browser,
+                    Some((context_id, is_default_context)),
+                    SessionEgress::default(),
+                    TaskStarter::clone(&owner),
+                );
+                let life = SessionLife::new(session.clone(), BORROWED, SessionState::Opening);
+                let interception = Arc::new(session_interception(SessionInterceptionParams {
+                    session,
+                    run: &run,
+                    borrowed: None,
+                    relayed: false,
+                    signing: None,
+                    send_gpc_header: false,
+                    identified: false,
+                    own_settings: settings.clone(),
+                    source_domains: None,
+                    saved_identity_name: None,
+                    approvals: Some((&self.approvals, context)),
+                    proxy: None,
+                    fingerprint: None,
+                    emulation: &SessionEmulation::borrowed(),
+                }));
+                let state_owner = owner.state_owner();
+                Arc::new(Session {
+                    owner,
+                    pages: HeldPages::owned(state_owner.clone()),
+                    spares: spare_store::SessionSpares::owned(state_owner.clone()),
+                    hop_pages: hop::SessionHopPages::owned(state_owner),
+                    evicting_spares: runs.evicting_spares.clone(),
+                    run: Arc::clone(&run),
+                    position,
+                    seat,
+                    settings,
+                    page_check,
+                    own_source: None,
+                    life,
+                    proxy: None,
+                    egress_marked: OnceCell::new(),
+                    relay: None,
+                    http_credentials: None,
+                    reopen_failed: std::sync::OnceLock::new(),
+                    held_frames: Some(HeldFrames::default()),
+                    injections: Injections::default(),
+                    fingerprint: None,
+                    human_input: None,
+                    hiding: Arc::default(),
+                    interception,
+                    page_listeners: session_pages::PageListeners::default(),
+                    run_index: context.engine().run_index().clone(),
+                    is_profile_directory: false,
+                    borrowed_source: Some("client_browser"),
+                    borrowed_browser_key: crate::sync::Mutex::new(None),
+                    borrowed_browser_verified: std::sync::OnceLock::new(),
+                    borrowed_claim_lock: crate::sync::AsyncMutex::new(()),
+                    browser_family: BrowserFamily::Chromium,
+                    access_mode: crate::access_mode::AccessMode::Standard,
+                    identity_seed: IdentitySeed(0),
+                    effective_user_agent: None,
+                    effective_locale: None,
+                    effective_timezone: None,
+                    machine_binding: None,
+                    was_lent: std::sync::OnceLock::new(),
+                    saved_was_lent: false,
+                    identity_narrowing: None,
+                    pool_id: None,
+                    close_lend: crate::sync::Mutex::new(None),
+                    external_driver: tokio::sync::OnceCell::new(),
+                    accepted_consent: Arc::new(Mutex::new(
+                        crate::consent_walls::ConsentAcceptedState::default(),
+                    )),
+                    window: Window::Headful,
+                    reimport_source: None,
+                    recorded_source_base: RecordedSourceBase::default(),
+                    saved_state: Arc::default(),
+                    lend_teardown: LendTeardownGate::new(),
+                    lend_quarantine: Arc::new(crate::sync::Mutex::new(None)),
+                    defer_state_writes: is_sync_off(&run),
+                    unconfirmed_recovery: Arc::new(crate::sync::Mutex::new(None)),
+                })
+            },
+        )? {
+            RelayedOpen::Existing(id, open) => {
+                open.seat.add_relayed_browser(browser);
+                return Ok(id);
             }
-            runs.last += 1;
-            let position = runs.last;
-            let session = session_id(run.identity.id(), position);
-            let seat = Seat::relayed(
-                &runs.pool,
-                browser,
-                Some((browser_context_id.clone(), is_default_context)),
-                SessionEgress::default(),
-                TaskStarter::clone(&owner),
-            );
-            let life = SessionLife::new(session.clone(), BORROWED, SessionState::Opening);
-            let interception = Arc::new(session_interception(SessionInterceptionParams {
-                session: &session,
-                run: &run,
-                borrowed: None,
-                relayed: false,
-                signing: None,
-                send_gpc_header: false,
-                identified: false,
-                own_settings: settings.clone(),
-                source_domains: None,
-                saved_identity_name: None,
-                approvals: Some((&self.approvals, context)),
-                proxy: None,
-                fingerprint: None,
-                emulation: &SessionEmulation::borrowed(),
-            }));
-            let state_owner = owner.state_owner();
-            let open = Arc::new(Session {
-                owner,
-                pages: HeldPages::owned(state_owner.clone()),
-                spares: spare_store::SessionSpares::owned(state_owner.clone()),
-                hop_pages: hop::SessionHopPages::owned(state_owner),
-                evicting_spares: runs.evicting_spares.clone(),
-                run: Arc::clone(&run),
-                position,
-                seat,
-                settings,
-                page_check,
-                own_source: None,
-                life: life.clone(),
-                proxy: None,
-                egress_marked: OnceCell::new(),
-                relay: None,
-                http_credentials: None,
-                reopen_failed: std::sync::OnceLock::new(),
-                held_frames: Some(HeldFrames::default()),
-                injections: Injections::default(),
-                fingerprint: None,
-                human_input: None,
-                hiding: Arc::default(),
-                interception,
-                page_listeners: session_pages::PageListeners::default(),
-                run_index: context.engine().run_index().clone(),
-                is_profile_directory: false,
-                borrowed_source: Some("client_browser"),
-                borrowed_browser_key: crate::sync::Mutex::new(None),
-                borrowed_browser_verified: std::sync::OnceLock::new(),
-                borrowed_claim_lock: crate::sync::AsyncMutex::new(()),
-                browser_family: BrowserFamily::Chromium,
-                access_mode: crate::access_mode::AccessMode::Standard,
-                identity_seed: IdentitySeed(0),
-                effective_user_agent: None,
-                effective_locale: None,
-                effective_timezone: None,
-                machine_binding: None,
-                was_lent: std::sync::OnceLock::new(),
-                saved_was_lent: false,
-                identity_narrowing: None,
-                pool_id: None,
-                close_lend: crate::sync::Mutex::new(None),
-                external_driver: tokio::sync::OnceCell::new(),
-                accepted_consent: Arc::new(Mutex::new(
-                    crate::consent_walls::ConsentAcceptedState::default(),
-                )),
-                window: Window::Headful,
-                reimport_source: None,
-                recorded_source_base: RecordedSourceBase::default(),
-                saved_state: Arc::default(),
-                lend_teardown: LendTeardownGate::new(),
-                lend_quarantine: Arc::new(crate::sync::Mutex::new(None)),
-                defer_state_writes: is_sync_off(&run),
-                unconfirmed_recovery: Arc::new(crate::sync::Mutex::new(None)),
-            });
-            runs.borrowed_contexts.insert(browser_context_id, position);
-            open.pages.mark_login_held();
-            self.index.opened(&session, Arc::clone(&open));
-            self.watch_session(session.clone(), &open);
-            (position, session, life, open)
+            RelayedOpen::Opened(session, open) => (session, open),
         };
-        let _ = position;
+        open.pages.mark_login_held();
+        self.watch_session(session.clone(), &open);
         if let Err(error) = open.seat.open().await {
-            let _ = life.open_failed(error.clone());
-            self.index.ended(&session, &open);
+            let _ = open.life.open_failed(error.clone());
+            self.index.session_ended(&session, &open, None, false);
             open.owner.stop().await;
             return Err(error);
         }
-        life.apply(SessionEvent::SourceReady, None)?;
+        open.life.apply(SessionEvent::SourceReady, None)?;
         mark_egress(&open, &session).await;
         Ok(session)
     }
@@ -4445,9 +4320,7 @@ impl Sessions {
         let open = match self.session(session, context).await {
             Ok(open) => open,
             Err(error) => {
-                return if self.was_closed(session).await
-                    || ended_with_its_run(session, context).await
-                {
+                return if self.was_closed(session) || ended_with_its_run(session, context).await {
                     Ok(())
                 } else {
                     Err(error)
@@ -4487,17 +4360,8 @@ impl Sessions {
 
     /// Whether the pooled Session `pooled` names in `run_id` has already
     /// opened its browser context (spec #600; ADR 0102).
-    pub(crate) async fn is_pool_session_open(
-        &self,
-        run_id: &RunId,
-        pooled: &PooledSession,
-    ) -> bool {
-        let state = self.state.lock().await;
-        state
-            .runs
-            .get(run_id)
-            .and_then(|run| run.pooled.get(&pooled.id))
-            .is_some_and(|cell| cell.initialized())
+    pub(crate) fn is_pool_session_open(&self, run_id: &RunId, pooled: &PooledSession) -> bool {
+        self.index.is_pool_session_open(run_id, &pooled.id)
     }
 
     /// The Session a crawl's Session pool names `pooled` in the live Run
@@ -4515,12 +4379,7 @@ impl Sessions {
             return Err(strict_http_browser_required("browser.open_session"));
         }
         self.reach(&run, context).await?;
-        let cell = Arc::clone(
-            reached(&mut *self.state.lock().await, &run.identity)?
-                .pooled
-                .entry(pooled.id.clone())
-                .or_default(),
-        );
+        let cell = self.index.pool_session_cell(&run.identity, &pooled.id)?;
         let position = *cell
             .get_or_try_init(|| async {
                 let named =
@@ -4621,15 +4480,7 @@ impl Sessions {
         pooled: &SessionId,
         context: &CallContext,
     ) -> Result<(), CallError> {
-        let position = {
-            let state = self.state.lock().await;
-            state
-                .runs
-                .get(run_id)
-                .and_then(|runs| runs.pooled.get(pooled))
-                .and_then(|cell| cell.get().copied())
-        };
-        let Some(position) = position else {
+        let Some(position) = self.index.pool_session_position(run_id, pooled) else {
             return Ok(());
         };
         let session = session_id(run_id, position);
@@ -4770,22 +4621,20 @@ impl Sessions {
         open: &Session,
         session: &SessionId,
     ) -> Result<(), RunStateError> {
-        {
-            let mut state = self.state.lock().await;
-            if let Some(runs) = state.runs.get_mut(open.run.identity.id()) {
-                runs.closed.insert(open.position);
-            }
-            if let Some(key) = open.borrowed_browser_key.lock().take() {
-                state.release_borrowed_browser(open.run.identity.id(), &key);
-            }
-            self.index.ended(session, open);
-        }
-        // Its pages go once the index no longer names it: a page kept
-        // meanwhile is among them. Close owners first to fence `consent::listen`,
-        // then flush any pending provenance and prune/tombstone each page.
+        let borrowed_key = open.take_borrowed_browser_key();
+        self.index.session_ended(session, open, borrowed_key, true);
+        // Its pages go once the membership table no longer names it: a page
+        // kept meanwhile is among them. Close owners first to fence
+        // `consent::listen`, drop each `OpenPage` (releasing its governor
+        // `Permit` and `InBrowser`) outside all locks, then flush any pending
+        // provenance and prune/tombstone each page.
         let ended_pages = open.pages.end();
-        self.page_owners.close(&ended_pages);
-        for page_id in &ended_pages {
+        let mut ended_page_ids = Vec::with_capacity(ended_pages.len());
+        for (page_id, page) in ended_pages {
+            page.owner.close_parts();
+            ended_page_ids.push(page_id);
+        }
+        for page_id in &ended_page_ids {
             crate::recovery::flush_and_prune_page_provenance(&open.run, page_id).await;
         }
         open.interception.close();
@@ -5027,13 +4876,12 @@ impl Sessions {
             self.close_page_detached(page_id);
             return;
         }
-        // Remove the released Page ID from the open-page tables synchronously
+        // Remove the released Page ID from open-page membership synchronously
         // so any subsequent call on the old Page ID immediately raises `closed`.
         // Reset per-request PageOwner state (including fencing Consent prompt
         // walls once via `new_document()`) BEFORE draining/pruning Provenance
         // so an idle `SparePageMode::Live` document cannot race a late outcome.
         let _ = self.index.remove_page(page_id);
-        let _ = self.page_owners.take(page_id);
         page.owner.clear_for_release();
         let pruned = open.run.navigation_provenance.drain_and_prune_page(page_id);
         spare::park_spare_page(&open, &page, page_id, options, pruned);
@@ -5053,7 +4901,8 @@ impl Sessions {
     ) -> Result<Option<PageId>, CallError> {
         let page_check = open.checking(value.page_check())?;
         let needs_fetch = value.gate().is_some() || reader.is_some() || observer.is_some();
-        let Some((spare, next)) = spare::take_ready_spare(open, &self.state, needs_fetch).await
+        let Some((spare, next)) =
+            spare::take_ready_spare(open, &self.page_ids_given, needs_fetch).await
         else {
             return Ok(None);
         };
@@ -5061,9 +4910,7 @@ impl Sessions {
             .page
             .owner
             .activate_for_request(next.clone(), observer);
-        let renamed = spare
-            .page
-            .for_next_request(owner.clone(), Arc::clone(&page_check));
+        let renamed = spare.page.for_next_request(owner, Arc::clone(&page_check));
         spare
             .page
             .life
@@ -5071,9 +4918,7 @@ impl Sessions {
         open.interception.replace_worker_value(value.clone());
         spare.page.driver.replace_value(value.clone());
         spare.page.driver.replace_reader(reader);
-        self.page_owners.kept(next.clone(), owner);
         if !open.pages.hold(next.clone(), renamed) {
-            self.page_owners.close(std::slice::from_ref(&next));
             spare::close_spare_page(
                 open,
                 spare,
@@ -5083,8 +4928,7 @@ impl Sessions {
             return Ok(None);
         }
         if !self.index.kept(&next, (session, open)) {
-            self.page_owners.close(std::slice::from_ref(&next));
-            let _ = self.index.remove_page(&next);
+            let _ = open.pages.remove(&next);
             spare::close_spare_page(
                 open,
                 spare,
@@ -5252,17 +5096,8 @@ impl Sessions {
     /// The open page `page_id` for closing/teardown paths, bypassing lend
     /// teardown wait and post-lend quarantine so a quarantined Page or Session
     /// can always be closed (#4786).
-    pub(super) async fn page_for_close(&self, page_id: &PageId) -> Result<OpenPage, CallError> {
-        if let Some(page) = self.index.page(page_id) {
-            return Ok(page);
-        }
-        Err(self
-            .state
-            .lock()
-            .await
-            .crashed
-            .get(page_id)
-            .map_or_else(|| page_closed(page_id), |(_, life)| life.crashed()))
+    pub(super) fn page_for_close(&self, page_id: &PageId) -> Result<OpenPage, CallError> {
+        self.index.page_or_ended(page_id)
     }
 
     /// The page `page_id` this engine holds; `page_crashed` again for a
@@ -5279,15 +5114,9 @@ impl Sessions {
                 return Ok(page);
             }
         }
-        // A page that ends goes into the ended pages before it leaves its
-        // Session, so one no longer held is found there.
-        Err(self
-            .state
-            .lock()
-            .await
-            .crashed
-            .get(page_id)
-            .map_or_else(|| page_closed(page_id), |(_, life)| life.crashed()))
+        // A page that ends goes into the ended pages atomically as it leaves
+        // open-page membership, so one no longer held is found there.
+        Err(self.index.crashed_or_closed(page_id))
     }
 
     /// The driver of a Spare page can acquire a different lease. Check the
@@ -5652,16 +5481,11 @@ impl Sessions {
     }
 
     /// Whether `session` names a closed Session of a Run this engine holds.
-    async fn was_closed(&self, session: &SessionId) -> bool {
+    fn was_closed(&self, session: &SessionId) -> bool {
         let Some((run_id, position)) = parse_session_id(session) else {
             return false;
         };
-        self.state
-            .lock()
-            .await
-            .runs
-            .get(&run_id)
-            .is_some_and(|runs| runs.closed.contains(&position))
+        self.index.is_session_closed(&run_id, position)
     }
 
     /// Reaches the live Run `run`: its Sessions, reopened from its run state
@@ -5670,7 +5494,7 @@ impl Sessions {
     /// table's lock, so no other Run's call waits on them; a call that
     /// reached the Run first in the meantime keeps its own.
     async fn reach(&self, run: &Arc<BrowserRun>, context: &CallContext) -> Result<(), CallError> {
-        if self.state.lock().await.runs.contains_key(run.identity.id()) {
+        if self.index.has_run(run.identity.id()) {
             return Ok(());
         }
         let recorded = recorded_sessions(run, context).await?;
@@ -5698,42 +5522,46 @@ impl Sessions {
                 continue;
             }
             let settings = recorded_settings(&entry.settings, run, context)?;
-            reopened.push(
-                reopened_session(
-                    ReopenDeps {
-                        run,
-                        pool: &pool,
-                        human_cell: &runs.human_input,
-                        evicting_spares: &evicting_spares,
-                        approvals: &self.approvals,
-                        pins: &self.pins,
-                    },
-                    entry.position,
-                    entry.seed,
-                    settings,
-                    entry.source,
-                    entry.state,
-                    &audit_consent_domains,
-                    context,
-                )
-                .await?,
-            );
+            let mut open = reopened_session(
+                ReopenDeps {
+                    run,
+                    pool: &pool,
+                    human_cell: &runs.human_input,
+                    evicting_spares: &evicting_spares,
+                    approvals: &self.approvals,
+                    pins: &self.pins,
+                },
+                entry.position,
+                entry.seed,
+                settings,
+                entry.source,
+                entry.state,
+                &audit_consent_domains,
+                context,
+            )
+            .await?;
+            // Read the unpublished Session's durable saved state synchronously
+            // before publishing so the membership lock never wraps an `.await`.
+            let carried_non_empty = Arc::get_mut(&mut open.saved_state)
+                .is_some_and(|saved| !saved.get_mut().last_durable.is_empty());
+            if open.is_profile_directory || open.borrowed_source.is_some() || carried_non_empty {
+                open.pages.mark_login_held();
+            }
+            reopened.push(open);
         }
-        let mut state = self.state.lock().await;
-        if state.runs.contains_key(run.identity.id()) {
+        let Some(registered) = self.index.reach_run(run.identity.id(), runs, reopened) else {
             return Ok(());
-        }
+        };
         let mut needs_external_driver = Vec::new();
-        for open in reopened {
-            if let Some(open) = self
-                .register_reopened_session(run.identity.id(), &mut state, open)
-                .await
-            {
+        for (session, open, claimed_for_external_driver) in registered {
+            if let Some(report) = open.unconfirmed_recovery.lock().clone() {
+                self.recovery_ledger.record(run.identity.id(), report);
+            }
+            self.watch_session(session, &open);
+            if claimed_for_external_driver {
                 needs_external_driver.push(open);
             }
         }
-        state.runs.insert(run.identity.id().clone(), runs);
-        drop(state);
         for open in needs_external_driver {
             let _guard = open.borrowed_claim_lock.lock().await;
             if open.reopen_failed.get().is_none() && open.borrowed_browser_verified.get().is_none()
@@ -5744,7 +5572,7 @@ impl Sessions {
                     }
                     Err(error) => {
                         let _ = open.reopen_failed.set(error);
-                        self.release_borrowed_browser_key(&open).await;
+                        self.release_borrowed_browser_key(&open);
                     }
                 }
             }
@@ -5754,48 +5582,6 @@ impl Sessions {
         self.end_pages_past_their_cap(run);
         self.watch_spares(run, &pool, evicting_spares);
         Ok(())
-    }
-
-    /// Claims borrowed-browser ownership (if statically identifiable), indexes,
-    /// and watches a reopened Session under `state`, returning it when
-    /// `ensure_external_driver` must run after `state` is released.
-    async fn register_reopened_session(
-        &self,
-        run_id: &RunId,
-        state: &mut State,
-        open: Session,
-    ) -> Option<Arc<Session>> {
-        let mut claimed_for_external_driver = false;
-        if open.reopen_failed.get().is_none()
-            && let Some(target) = open.recorded_source_base.borrowed.as_ref()
-        {
-            match state.claim_borrowed_browser(run_id, target) {
-                Ok(Some(key)) => {
-                    *open.borrowed_browser_key.lock() = Some(key);
-                    if target.cdp_url.exclusive {
-                        let _ = open.borrowed_browser_verified.set(());
-                    } else {
-                        claimed_for_external_driver = true;
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    let _ = open.reopen_failed.set(error);
-                }
-            }
-        }
-        let session = session_id(run_id, open.position);
-        if let Some(report) = open.unconfirmed_recovery.lock().clone() {
-            self.recovery_ledger.record(run_id, report);
-        }
-        let open = Arc::new(open);
-        let carried_non_empty = !open.saved_state.lock().await.last_durable.is_empty();
-        if open.is_profile_directory || open.borrowed_source.is_some() || carried_non_empty {
-            open.pages.mark_login_held();
-        }
-        self.index.opened(&session, Arc::clone(&open));
-        self.watch_session(session, &open);
-        claimed_for_external_driver.then_some(open)
     }
 
     /// A browser pool of its own for `run`, whose browsers the engine's
@@ -5822,13 +5608,7 @@ impl Sessions {
         let run_id = run.identity.id().clone();
         run.identity.spawn(async move {
             stopping.cancelled().await;
-            let (runs, ended) = {
-                let mut state = sessions.state.lock().await;
-                let runs = state.runs.remove(&run_id);
-                state.crashed.retain(|_, (run, _)| run != &run_id);
-                state.borrowed_browsers.retain(|_, (run, _)| run != &run_id);
-                (runs, sessions.index.run_ended(&run_id))
-            };
+            let (runs, ended) = sessions.index.run_ended(&run_id);
             // Each Session ends with its Run: one that outlived its proxy's
             // sticky lifetime is named in the Run report, which is written
             // once the Run's tasks, this one among them, have ended (ADR
@@ -5848,14 +5628,19 @@ impl Sessions {
                     tracing::warn!(%error, "timed out draining active lend at run end");
                 }
             }
-            // Their pages go once the index no longer names them: a page
-            // kept meanwhile is among them. Close owners first to fence
-            // `consent::listen`, then flush any pending provenance and
-            // prune/tombstone each page.
+            // Their pages go once the membership table no longer names them: a
+            // page kept meanwhile is among them. Close owners first to fence
+            // `consent::listen`, drop each `OpenPage` (releasing its governor
+            // `Permit` and `InBrowser`) outside all locks, then flush any
+            // pending provenance and prune/tombstone each page.
             for (_, open) in &ended {
                 let ended_pages = open.pages.end();
-                sessions.page_owners.close(&ended_pages);
-                for page_id in &ended_pages {
+                let mut ended_page_ids = Vec::with_capacity(ended_pages.len());
+                for (page_id, page) in ended_pages {
+                    page.owner.close_parts();
+                    ended_page_ids.push(page_id);
+                }
+                for page_id in &ended_page_ids {
                     crate::recovery::flush_and_prune_page_provenance(&open.run, page_id).await;
                 }
                 for spare in open.spares.end() {
@@ -9220,45 +9005,12 @@ async fn live(run_id: &RunId, context: &CallContext) -> Result<Arc<BrowserRun>, 
     ))
 }
 
-/// The next position of `run`, taken in the table `state` before anything
-/// is drawn for it, so a Session opening at the same moment takes the one
-/// after: its proxy, its sticky session and its local addresses are drawn
-/// for its own (#882, #891), as its Run's resume draws them again. A
-/// failed open leaves its position unused. Answers it with the Run's
-/// browser pool; `run_not_found` once the Run stopped.
-fn taken(
-    state: &mut State,
-    run: &Arc<BrowserRun>,
-) -> Result<(u32, Pool, Arc<OnceCell<human_input::Plan>>), CallError> {
-    let runs = reached(state, &run.identity)?;
-    runs.last += 1;
-    Ok((runs.last, runs.pool.clone(), Arc::clone(&runs.human_input)))
-}
-
 /// The position of the Run's local-address rotation that the program's
 /// Session, or the Run's default one, at `position` binds: they take the
 /// rotation's positions in their order, the first the first (ADR 0044's
 /// #638 note).
 fn rotation_ordinal(position: u32) -> u64 {
     u64::from(position.saturating_sub(1))
-}
-
-/// The Sessions the table holds of the Run `identity` names, which
-/// [`Sessions::reach`] reached; `run_not_found` once it stopped since.
-fn reached<'state>(
-    state: &'state mut State,
-    identity: &RunIdentity,
-) -> Result<&'state mut RunSessions, CallError> {
-    state.runs.get_mut(identity.id()).ok_or_else(|| {
-        CallError::new(
-            &RUN_NOT_FOUND,
-            format!("The Run `{}` stopped while the call ran.", identity.id()),
-            &RunDetails {
-                run_id: identity.id().clone(),
-                path: None,
-            },
-        )
-    })
 }
 
 /// Whether `session` names a Session of a Run that is no longer live but

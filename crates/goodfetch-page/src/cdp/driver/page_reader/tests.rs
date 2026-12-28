@@ -110,8 +110,42 @@ use crate::interception::tests::{hold_serving, session_side};
 use crate::live_run::LiveRun;
 use crate::page_events::Listening;
 use crate::page_events::tests::started;
+use crate::page_owner::PageOwner;
 use crate::page_owner::tests::parts;
-use crate::page_owner::{PageOwner, PageOwners};
+
+/// Test-local open-page owner map replacing the retired `PageOwners` table
+/// inside the `page_reader` state-machine tests.
+#[derive(Default)]
+struct OpenOwners(std::collections::BTreeMap<PageId, PageOwner>);
+
+impl OpenOwners {
+    fn kept(&mut self, page_id: PageId, owner: PageOwner) {
+        self.0.insert(page_id, owner);
+    }
+
+    fn get(&self, page_id: &PageId) -> Option<PageOwner> {
+        self.0.get(page_id).cloned()
+    }
+
+    fn take(&mut self, page_id: &PageId) -> Option<PageOwner> {
+        self.0.remove(page_id)
+    }
+
+    fn settling(
+        &self,
+        page_id: &PageId,
+    ) -> Option<impl std::future::Future<Output = ()> + Send + use<>> {
+        self.0.get(page_id)?.init_scripts_settling()
+    }
+
+    fn close(&mut self, pages: &[PageId]) {
+        for page in pages {
+            if let Some(owner) = self.0.remove(page) {
+                owner.close_parts();
+            }
+        }
+    }
+}
 
 /// How many out-of-process frames the page has.
 const FRAMES: usize = 2;
@@ -1292,7 +1326,7 @@ struct SubjectState {
     connection: Connection,
     played: Played,
     driver: PageDriver,
-    owners: PageOwners,
+    owners: OpenOwners,
     /// The Page ID of the request the page serves now.
     page_id: PageId,
     /// How many times its request part was replaced, which numbers the
@@ -1609,9 +1643,10 @@ impl Subject {
     fn release(&mut self) {
         self.releases += 1;
         let next = PageId(format!("{}-request-{}", page_id().0, self.releases));
+        let current = self.page_id.clone();
         let owner = self
             .owners
-            .take(&self.page_id)
+            .take(&current)
             .expect("invariant: a page is released while it is open");
         let next_owner = {
             // The activation removes the earlier request's scripts on a
@@ -1978,7 +2013,7 @@ impl StateMachineTest for Subject {
         let driver = PageDriver::played(connection.clone());
         let reading = driver.reading(None);
         let session = TaskOwner::root(BlockingPolicy::Inline);
-        let owners = PageOwners::default();
+        let mut owners = OpenOwners::default();
         let metrics = Metrics::default();
         let owner_work = metrics.counted_work().clone();
         let (order, pointer) = GestureOrder::new();
@@ -2114,7 +2149,8 @@ impl StateMachineTest for Subject {
             }
             Transition::FallBehind => subject.flood(),
             Transition::Close => {
-                subject.owners.close(&[subject.page_id.clone()]);
+                let current = subject.page_id.clone();
+                subject.owners.close(&[current]);
                 subject.closed = true;
             }
             Transition::Release => subject.release(),

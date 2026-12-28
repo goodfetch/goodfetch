@@ -1,63 +1,194 @@
-//! The engine's index of its Sessions and of their pages, from ID to
-//! handle (ADR 0146; spec #578's shape of 2026-10-16), and the pages each
-//! Session holds itself. The index is written when a Session opens or
-//! ends, and when a page is kept or goes; a Session's pages are its own,
-//! so no lock holds every Session of the engine with what it holds. It
-//! also keeps, until their Run ends, what a call on a Session a panic
-//! closed raises once the Session is gone (ADR 0148).
+//! The engine's unified synchronous membership table of live Runs, their open
+//! Sessions and pages, crashed/ended pages that retain their terminal error
+//! until their Run stops, panicked Sessions, and borrowed-browser claims
+//! (ADR 0146; spec #5114), alongside each Session's [`HeldPages`] table.
 //!
-//! Neither lock is ever taken under the other, nor held across an
-//! `.await`: a page is kept in its Session before the index names it, and
-//! a Session's end takes it out of the index before its pages go, so a
-//! page the index names is always found in its Session, or has just gone.
+//! One synchronous `StateOwner`-guarded lock protects all engine-wide
+//! membership state so transitions such as open-to-crashed and Run teardown
+//! are atomic in a single critical section and propagate interrupted locks
+//! per ADR 0148. Neither this lock nor any Session's [`HeldPages`] lock is
+//! ever taken under the other, nor held across an `.await`. Live view
+//! [`WatchedTabs`] notifications and handle drops (`Arc<Session>`, `OpenPage`,
+//! `RunSessions`, governor `Permit`, `InBrowser`) always run strictly outside
+//! all locks.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use goodfetch_engine::CallError;
+use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_protocol::page::{PageId, SessionId};
-use goodfetch_protocol::run::RunId;
+use goodfetch_protocol::run::{RUN_NOT_FOUND, RunDetails, RunId};
+use tokio::sync::OnceCell;
 
-use super::{OpenPage, Session};
+use super::{
+    BorrowedTarget, OpenPage, PageLife, RunSessions, Session, borrowed_browser_key, session_id,
+};
 use crate::cdp::live_view::WatchedTabs;
+use crate::errors::page_closed;
+use crate::human_input;
+use crate::pool::Pool;
 
-/// The engine's Sessions and their pages, each by its ID, to the Session's
-/// handle. Clones share them.
+/// The engine's unified membership table of live Runs, open Sessions, open
+/// pages, crashed/ended pages, panicked Sessions, and borrowed-browser claims.
+/// Clones share it.
 #[derive(Clone, Default)]
 pub(super) struct Index {
     entries: Arc<crate::sync::Mutex<Entries>>,
     /// Each open Session's tabs, as the Live view watches them, changed
-    /// with the entries, once their lock is released.
+    /// strictly outside the membership lock.
     watched: WatchedTabs,
 }
 
-/// What the index holds.
+/// Outcome of [`Index::open_relayed_session`].
+pub(super) enum RelayedOpen {
+    /// An existing non-stopped relayed Session already maps this browser context.
+    Existing(SessionId, Arc<Session>),
+    /// A fresh relayed Session was registered under this browser context.
+    Opened(SessionId, Arc<Session>),
+}
+
+/// What the unified engine-wide membership table holds.
 #[derive(Default)]
-struct Entries {
+pub(super) struct Entries {
+    pub(super) runs: BTreeMap<RunId, RunSessions>,
     sessions: BTreeMap<SessionId, Arc<Session>>,
-    /// Each page, by its Session, which holds it.
+    /// Each open page, by its Session, which holds the [`OpenPage`] itself.
     pages: BTreeMap<PageId, Arc<Session>>,
+    /// The crashed pages a close released, and those the Resource governor
+    /// ended past their memory cap, a panic closed, or whose reader fell
+    /// behind, by their Run, whose later calls raise their terminal error
+    /// again until their Run stops. They outlive their Session, so they are
+    /// their Run's, never their Session's (ADR 0146).
+    crashed: BTreeMap<PageId, (RunId, PageLife)>,
     /// What a call on a Session a panic of one of its owner's tasks closed
     /// raises, by its ID with its Run's, until its Run ends (ADR 0148).
     panicked: BTreeMap<SessionId, (RunId, CallError)>,
+    /// Borrowed browsers currently held by live Runs, keyed by canonical target
+    /// identity (`running_browser` data dir or normalized `cdp_url`), with
+    /// `(owning_run_id, open_session_count)` so a second Run is refused with
+    /// `browser_borrowed` (ADR 0056; ticket #742).
+    pub(super) borrowed_browsers: BTreeMap<String, (RunId, usize)>,
+}
+
+impl Entries {
+    /// The live Run's Sessions table; `run_not_found` once it stopped since.
+    fn reached(&mut self, identity: &RunIdentity) -> Result<&mut RunSessions, CallError> {
+        self.runs.get_mut(identity.id()).ok_or_else(|| {
+            CallError::new(
+                &RUN_NOT_FOUND,
+                format!("The Run `{}` stopped while the call ran.", identity.id()),
+                &RunDetails {
+                    run_id: identity.id().clone(),
+                    path: None,
+                },
+            )
+        })
+    }
+
+    fn claim_borrowed_browser(
+        &mut self,
+        run_id: &RunId,
+        target: &BorrowedTarget,
+    ) -> Result<Option<String>, CallError> {
+        let Some(key) = borrowed_browser_key(target) else {
+            return Ok(None);
+        };
+        self.claim_borrowed_key(run_id, key, target.source_kind)
+            .map(Some)
+    }
+
+    fn claim_borrowed_key(
+        &mut self,
+        run_id: &RunId,
+        key: String,
+        source_kind: &str,
+    ) -> Result<String, CallError> {
+        if let Some((owner, count)) = self.borrowed_browsers.get_mut(&key) {
+            if owner != run_id {
+                return Err(CallError::new(
+                    &goodfetch_protocol::page::session::BROWSER_BORROWED,
+                    format!(
+                        "Browser `{key}` is already borrowed by Run `{owner}`; finish that Run or import cookies via `installed_browser` or `state_file`."
+                    ),
+                    &goodfetch_protocol::page::session::BrowserBorrowedDetails {
+                        target: key,
+                        source: source_kind.to_owned(),
+                        fix: "finish the Run borrowing this browser, or import cookies via `installed_browser` or `state_file`"
+                            .to_owned(),
+                    },
+                ));
+            }
+            *count += 1;
+            return Ok(key);
+        }
+        self.borrowed_browsers
+            .insert(key.clone(), (run_id.clone(), 1));
+        Ok(key)
+    }
+
+    fn release_borrowed_browser(&mut self, run_id: &RunId, key: &str) {
+        let remove = if let Some((owner, count)) = self.borrowed_browsers.get_mut(key) {
+            if owner == run_id {
+                *count = count.saturating_sub(1);
+                *count == 0
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if remove {
+            self.borrowed_browsers.remove(key);
+        }
+    }
+
+    /// Removes `session` (when pointer-equal to `open`) and all page entries
+    /// pointing to `open`, returning removed `Arc<Session>` handles so the
+    /// caller drops them strictly outside the lock.
+    fn remove_session_entries(
+        &mut self,
+        session: &SessionId,
+        open: &Session,
+    ) -> (Option<Arc<Session>>, Vec<Arc<Session>>) {
+        let page_keys: Vec<PageId> = self
+            .pages
+            .iter()
+            .filter(|(_, held)| std::ptr::eq(Arc::as_ptr(held), open))
+            .map(|(page_id, _)| page_id.clone())
+            .collect();
+        let mut removed_holders = Vec::with_capacity(page_keys.len());
+        for key in page_keys {
+            if let Some(held) = self.pages.remove(&key) {
+                removed_holders.push(held);
+            }
+        }
+        let removed_session = if self
+            .sessions
+            .get(session)
+            .is_some_and(|named| std::ptr::eq(Arc::as_ptr(named), open))
+        {
+            self.sessions.remove(session)
+        } else {
+            None
+        };
+        (removed_session, removed_holders)
+    }
 }
 
 impl Index {
-    /// An empty index whose lock notifies `owner` on panic (ADR 0148).
+    /// An empty membership table whose lock notifies `owner` on panic
+    /// (ADR 0148).
     pub(super) fn owned(owner: goodfetch_engine::sync::StateOwner) -> Self {
         Self {
             entries: Arc::new(crate::sync::Mutex::owned(Entries::default(), owner)),
             watched: WatchedTabs::default(),
         }
     }
-    /// The entries, for one operation.
-    fn entries(&self) -> crate::sync::MutexGuard<'_, Entries> {
-        self.entries.lock()
-    }
 
-    /// The open Session `session`.
-    pub(super) fn session(&self, session: &SessionId) -> Option<Arc<Session>> {
-        self.entries().sessions.get(session).cloned()
+    /// The entries, for one short synchronous operation.
+    pub(super) fn entries(&self) -> crate::sync::MutexGuard<'_, Entries> {
+        self.entries.lock()
     }
 
     /// Its open Sessions' tabs, as the Live view watches them.
@@ -65,10 +196,243 @@ impl Index {
         self.watched.clone()
     }
 
-    /// Names the Session `open` `session`.
-    pub(super) fn opened(&self, session: &SessionId, open: Arc<Session>) {
-        self.entries().sessions.insert(session.clone(), open);
+    // ── Run & Session table queries ─────────────────────────────────────────
+
+    /// Whether `run_id` has already been reached in this membership table.
+    pub(super) fn has_run(&self, run_id: &RunId) -> bool {
+        self.entries().runs.contains_key(run_id)
+    }
+
+    /// Whether `position` of `run_id` is recorded as a closed Session.
+    pub(super) fn is_session_closed(&self, run_id: &RunId, position: u32) -> bool {
+        self.entries()
+            .runs
+            .get(run_id)
+            .is_some_and(|runs| runs.closed.contains(&position))
+    }
+
+    /// Whether the default Session cell for `identity` says `position` closed.
+    pub(super) fn check_session_closed(
+        &self,
+        identity: &RunIdentity,
+        position: u32,
+    ) -> Result<bool, CallError> {
+        Ok(self.entries().reached(identity)?.closed.contains(&position))
+    }
+
+    /// The default-Session initialization cell of `identity`'s Run.
+    pub(super) fn default_session_cell(
+        &self,
+        identity: &RunIdentity,
+    ) -> Result<Arc<OnceCell<u32>>, CallError> {
+        Ok(Arc::clone(&self.entries().reached(identity)?.default))
+    }
+
+    /// Whether the pooled Session `pooled` in `run_id` has initialized its
+    /// browser context.
+    pub(super) fn is_pool_session_open(&self, run_id: &RunId, pooled: &SessionId) -> bool {
+        self.entries()
+            .runs
+            .get(run_id)
+            .and_then(|run| run.pooled.get(pooled))
+            .is_some_and(|cell| cell.initialized())
+    }
+
+    /// The initialization cell for the pooled Session `pooled` in `identity`.
+    pub(super) fn pool_session_cell(
+        &self,
+        identity: &RunIdentity,
+        pooled: &SessionId,
+    ) -> Result<Arc<OnceCell<u32>>, CallError> {
+        Ok(Arc::clone(
+            self.entries()
+                .reached(identity)?
+                .pooled
+                .entry(pooled.clone())
+                .or_default(),
+        ))
+    }
+
+    /// The recorded position of the pooled Session `pooled` in `run_id`, if
+    /// initialized.
+    pub(super) fn pool_session_position(&self, run_id: &RunId, pooled: &SessionId) -> Option<u32> {
+        self.entries()
+            .runs
+            .get(run_id)
+            .and_then(|runs| runs.pooled.get(pooled))
+            .and_then(|cell| cell.get().copied())
+    }
+
+    /// Allocates the next Session position of `identity`'s Run and returns it
+    /// with the Run's pool and human-input cell.
+    pub(super) fn take_position(
+        &self,
+        identity: &RunIdentity,
+    ) -> Result<(u32, Pool, Arc<OnceCell<human_input::Plan>>), CallError> {
+        let mut entries = self.entries();
+        let runs = entries.reached(identity)?;
+        runs.last += 1;
+        Ok((runs.last, runs.pool.clone(), Arc::clone(&runs.human_input)))
+    }
+
+    /// Looks up an existing open relayed Session for `browser_context_id` in
+    /// `run_id` in one membership lock.
+    pub(super) fn borrowed_context_session(
+        &self,
+        run_id: &RunId,
+        browser_context_id: &str,
+    ) -> Option<(SessionId, Arc<Session>)> {
+        let entries = self.entries();
+        let position = entries
+            .runs
+            .get(run_id)
+            .and_then(|runs| runs.borrowed_contexts.get(browser_context_id).copied())?;
+        let id = session_id(run_id, position);
+        let open = entries.sessions.get(&id).cloned()?;
+        Some((id, open))
+    }
+
+    /// Claims `key` for `run_id` in the engine-wide borrowed-browser table.
+    pub(super) fn claim_borrowed_key(
+        &self,
+        run_id: &RunId,
+        key: String,
+        source_kind: &str,
+    ) -> Result<String, CallError> {
+        self.entries().claim_borrowed_key(run_id, key, source_kind)
+    }
+
+    /// Releases `key` held by `run_id` from the engine-wide borrowed-browser
+    /// table.
+    pub(super) fn release_borrowed_browser(&self, run_id: &RunId, key: &str) {
+        self.entries().release_borrowed_browser(run_id, key);
+    }
+
+    // ── Session registration & lifecycle ────────────────────────────────────
+
+    /// The open Session `session`.
+    pub(super) fn session(&self, session: &SessionId) -> Option<Arc<Session>> {
+        self.entries().sessions.get(session).cloned()
+    }
+
+    /// Atomically verifies `identity`'s Run is still live, claims `borrowed`
+    /// if present, builds the [`Session`] via `build`, and indexes it under
+    /// `session`. Notifies [`WatchedTabs`] strictly outside the lock.
+    pub(super) fn open_session<T>(
+        &self,
+        identity: &RunIdentity,
+        session: &SessionId,
+        borrowed: Option<&BorrowedTarget>,
+        build: impl FnOnce(&RunSessions, Option<String>) -> (Arc<Session>, T),
+    ) -> Result<(Arc<Session>, T), CallError> {
+        let result = {
+            let mut entries = self.entries();
+            let _ = entries.reached(identity)?;
+            let borrowed_browser_key = match borrowed {
+                Some(target) => entries.claim_borrowed_browser(identity.id(), target)?,
+                None => None,
+            };
+            let runs = entries.reached(identity)?;
+            let (open, extra) = build(runs, borrowed_browser_key);
+            entries.sessions.insert(session.clone(), Arc::clone(&open));
+            (open, extra)
+        };
         self.watched.session_opened(session);
+        Ok(result)
+    }
+
+    /// Atomically reuses an existing non-stopped relayed Session for
+    /// `browser_context_id` or registers a fresh one built by `build`.
+    /// Notifies [`WatchedTabs`] strictly outside the lock.
+    pub(super) fn open_relayed_session(
+        &self,
+        identity: &RunIdentity,
+        browser_context_id: String,
+        build: impl FnOnce(u32, &SessionId, &RunSessions) -> Arc<Session>,
+    ) -> Result<RelayedOpen, CallError> {
+        let outcome = {
+            let mut entries = self.entries();
+            let existing = entries
+                .reached(identity)?
+                .borrowed_contexts
+                .get(&browser_context_id)
+                .copied();
+            if let Some(pos) = existing {
+                let id = session_id(identity.id(), pos);
+                if let Some(open) = entries.sessions.get(&id)
+                    && !open.seat.is_borrowed_stopped()
+                {
+                    return Ok(RelayedOpen::Existing(id, Arc::clone(open)));
+                }
+            }
+            let runs = entries.reached(identity)?;
+            runs.last += 1;
+            let position = runs.last;
+            let session = session_id(identity.id(), position);
+            let open = build(position, &session, runs);
+            runs.borrowed_contexts.insert(browser_context_id, position);
+            entries.sessions.insert(session.clone(), Arc::clone(&open));
+            RelayedOpen::Opened(session, open)
+        };
+        if let RelayedOpen::Opened(session, _) = &outcome {
+            self.watched.session_opened(session);
+        }
+        Ok(outcome)
+    }
+
+    /// Atomically inserts a newly reached Run and all of its reopened
+    /// Sessions (claiming statically identifiable borrowed browsers on each),
+    /// returning `None` if another caller reached `run_id` first (dropping the
+    /// unused `runs` and `reopened` strictly outside the lock). Notifies
+    /// [`WatchedTabs`] strictly outside the lock.
+    pub(super) fn reach_run(
+        &self,
+        run_id: &RunId,
+        runs: RunSessions,
+        reopened: Vec<Session>,
+    ) -> Option<Vec<(SessionId, Arc<Session>, bool)>> {
+        let registered = {
+            let mut entries = self.entries();
+            if entries.runs.contains_key(run_id) {
+                drop(entries);
+                // Dropped outside the lock so no Pool or Session drops under it.
+                drop(reopened);
+                drop(runs);
+                return None;
+            }
+            let mut registered = Vec::with_capacity(reopened.len());
+            for mut open in reopened {
+                let mut claimed_for_external_driver = false;
+                if open.reopen_failed.get().is_none()
+                    && let Some(target) = open.recorded_source_base.borrowed.as_ref()
+                {
+                    match entries.claim_borrowed_browser(run_id, target) {
+                        Ok(Some(key)) => {
+                            open.borrowed_browser_key = crate::sync::Mutex::new(Some(key));
+                            if target.cdp_url.exclusive {
+                                let _ = open.borrowed_browser_verified.set(());
+                            } else {
+                                claimed_for_external_driver = true;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            let _ = open.reopen_failed.set(error);
+                        }
+                    }
+                }
+                let session = session_id(run_id, open.position);
+                let open = Arc::new(open);
+                entries.sessions.insert(session.clone(), Arc::clone(&open));
+                registered.push((session, open, claimed_for_external_driver));
+            }
+            entries.runs.insert(run_id.clone(), runs);
+            registered
+        };
+        for (session, _, _) in &registered {
+            self.watched.session_opened(session);
+        }
+        Some(registered)
     }
 
     /// A panic of one of the Session `session`'s owner's tasks closes it:
@@ -98,72 +462,136 @@ impl Index {
             .collect()
     }
 
-    /// The Session `open`, named `session`, ends: the index no longer
-    /// names it nor its pages.
-    pub(super) fn ended(&self, session: &SessionId, open: &Session) {
-        let removed = {
+    /// The Session `open`, named `session`, ends: records it closed in its
+    /// Run when `record_closed`, releases `borrowed_key` if held, and removes
+    /// it and its pages from the membership table. Notifies [`WatchedTabs`]
+    /// and drops removed `Arc<Session>` handles strictly outside the lock.
+    pub(super) fn session_ended(
+        &self,
+        session: &SessionId,
+        open: &Session,
+        borrowed_key: Option<String>,
+        record_closed: bool,
+    ) {
+        let (removed_session, removed_holders) = {
             let mut entries = self.entries();
-            entries
-                .pages
-                .retain(|_, held| !std::ptr::eq(Arc::as_ptr(held), open));
-            if entries
-                .sessions
-                .get(session)
-                .is_some_and(|named| std::ptr::eq(Arc::as_ptr(named), open))
-            {
-                entries.sessions.remove(session)
-            } else {
-                None
+            if record_closed && let Some(runs) = entries.runs.get_mut(open.run.identity.id()) {
+                runs.closed.insert(open.position);
             }
+            if let Some(key) = borrowed_key {
+                entries.release_borrowed_browser(open.run.identity.id(), &key);
+            }
+            entries.remove_session_entries(session, open)
         };
-        if removed.is_some() {
+        if removed_session.is_some() {
             self.watched.session_closed(session);
         }
-        // Dropped outside the lock, should it be the Session's last handle.
-        drop(removed);
+        // Dropped strictly outside the lock.
+        drop(removed_holders);
+        drop(removed_session);
     }
 
-    /// Every Session of the Run `run` ends with it: the index no longer
-    /// names them nor their pages. Answers them.
-    pub(super) fn run_ended(&self, run: &RunId) -> Vec<(SessionId, Arc<Session>)> {
-        let ended: Vec<(SessionId, Arc<Session>)> = {
+    /// Every Session, page, crashed record, panicked record, and borrowed
+    /// browser claim of `run` ends with it atomically in one critical section.
+    /// Notifies [`WatchedTabs`] and drops non-returned handles strictly
+    /// outside the lock.
+    pub(super) fn run_ended(
+        &self,
+        run: &RunId,
+    ) -> (Option<RunSessions>, Vec<(SessionId, Arc<Session>)>) {
+        let (runs, ended, removed_holders, removed_crashed, removed_panicked) = {
             let mut entries = self.entries();
-            entries
+            let runs = entries.runs.remove(run);
+            entries.borrowed_browsers.retain(|_, (r, _)| r != run);
+
+            let crashed_keys: Vec<PageId> = entries
+                .crashed
+                .iter()
+                .filter(|(_, (r, _))| r == run)
+                .map(|(k, _)| k.clone())
+                .collect();
+            let mut removed_crashed = Vec::with_capacity(crashed_keys.len());
+            for key in crashed_keys {
+                if let Some(entry) = entries.crashed.remove(&key) {
+                    removed_crashed.push(entry);
+                }
+            }
+
+            let page_keys: Vec<PageId> = entries
                 .pages
-                .retain(|_, held| held.run.identity.id() != run);
-            entries.panicked.retain(|_, (of, _)| of != run);
-            let ended: Vec<SessionId> = entries
+                .iter()
+                .filter(|(_, held)| held.run.identity.id() == run)
+                .map(|(k, _)| k.clone())
+                .collect();
+            let mut removed_holders = Vec::with_capacity(page_keys.len());
+            for key in page_keys {
+                if let Some(held) = entries.pages.remove(&key) {
+                    removed_holders.push(held);
+                }
+            }
+
+            let panicked_keys: Vec<SessionId> = entries
+                .panicked
+                .iter()
+                .filter(|(_, (of, _))| of == run)
+                .map(|(k, _)| k.clone())
+                .collect();
+            let mut removed_panicked = Vec::with_capacity(panicked_keys.len());
+            for key in panicked_keys {
+                if let Some(entry) = entries.panicked.remove(&key) {
+                    removed_panicked.push(entry);
+                }
+            }
+
+            let session_keys: Vec<SessionId> = entries
                 .sessions
                 .iter()
                 .filter(|(_, open)| open.run.identity.id() == run)
                 .map(|(session, _)| session.clone())
                 .collect();
-            ended
+            let ended = session_keys
                 .into_iter()
                 .filter_map(|session| {
                     let open = entries.sessions.remove(&session)?;
                     Some((session, open))
                 })
-                .collect()
+                .collect::<Vec<_>>();
+
+            (
+                runs,
+                ended,
+                removed_holders,
+                removed_crashed,
+                removed_panicked,
+            )
         };
         for (session, _) in &ended {
             self.watched.session_closed(session);
         }
-        ended
+        // Dropped strictly outside the lock.
+        drop(removed_holders);
+        drop(removed_crashed);
+        drop(removed_panicked);
+        (runs, ended)
     }
 
+    // ── Page membership & atomic open -> crashed/ended transitions ──────────
+
     /// Names the page `page`, which `open`, named `session`, holds, while
-    /// the index names `open`: whether it did.
+    /// the table names `open`: whether it did. Never nests `HeldPages` under
+    /// the membership lock, and notifies [`WatchedTabs`] outside all locks.
     pub(super) fn kept(&self, page: &PageId, (session, open): (&SessionId, &Arc<Session>)) -> bool {
-        let mut entries = self.entries();
-        let named = entries
-            .sessions
-            .get(session)
-            .is_some_and(|named| Arc::ptr_eq(named, open));
-        if named {
-            entries.pages.insert(page.clone(), Arc::clone(open));
-        }
-        drop(entries);
+        let named = {
+            let mut entries = self.entries();
+            let named = entries
+                .sessions
+                .get(session)
+                .is_some_and(|named| Arc::ptr_eq(named, open));
+            if named {
+                entries.pages.insert(page.clone(), Arc::clone(open));
+            }
+            named
+        };
         if named && let Some(held) = open.pages.get(page) {
             self.watched
                 .page_opened(session, page, Arc::new(held.driver.clone()));
@@ -171,17 +599,67 @@ impl Index {
         named
     }
 
-    /// The Session that holds the page `page`.
+    /// The Session that holds the open page `page`.
     fn holder(&self, page: &PageId) -> Option<Arc<Session>> {
         self.entries().pages.get(page).cloned()
     }
 
-    /// The page `page`, from the Session that holds it.
+    /// The open page `page`, resolved from the Session that holds it without
+    /// nesting locks.
     pub(super) fn page(&self, page: &PageId) -> Option<OpenPage> {
-        self.holder(page)?.pages.get(page)
+        let holder = self.holder(page)?;
+        let found = holder.pages.get(page);
+        drop(holder);
+        found
     }
 
-    /// The pages of the Run `run`, by ID.
+    /// The open page `page`, or its terminal crashed/ended error (or `closed`)
+    /// if no longer open, never nesting locks and never exposing a window
+    /// between open-page removal and crashed-record insertion.
+    pub(super) fn page_or_ended(&self, page: &PageId) -> Result<OpenPage, CallError> {
+        let lookup = {
+            let entries = self.entries();
+            if let Some(holder) = entries.pages.get(page) {
+                Ok(Arc::clone(holder))
+            } else {
+                Err(entries
+                    .crashed
+                    .get(page)
+                    .map_or_else(|| page_closed(page), |(_, life)| life.crashed()))
+            }
+        };
+        match lookup {
+            Ok(holder) => {
+                let found = holder.pages.get(page);
+                drop(holder);
+                match found {
+                    Some(open) => Ok(open),
+                    None => Err(self.crashed_or_closed(page)),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// What a call on the no-longer-open page `page` raises: its recorded
+    /// crashed/ended error while its Run is live, else `closed`.
+    pub(super) fn crashed_or_closed(&self, page: &PageId) -> CallError {
+        self.entries()
+            .crashed
+            .get(page)
+            .map_or_else(|| page_closed(page), |(_, life)| life.crashed())
+    }
+
+    /// The Run ID of the open or crashed page `page`, in one membership lock.
+    pub(super) fn page_run(&self, page: &PageId) -> Option<RunId> {
+        let entries = self.entries();
+        if let Some(holder) = entries.pages.get(page) {
+            return Some(holder.run.identity.id().clone());
+        }
+        entries.crashed.get(page).map(|(run_id, _)| run_id.clone())
+    }
+
+    /// The open pages of the Run `run`, by ID.
     pub(super) fn pages_of(&self, run: &RunId) -> Vec<(PageId, OpenPage)> {
         self.sessions_of(run)
             .into_iter()
@@ -189,15 +667,75 @@ impl Index {
             .collect()
     }
 
-    /// The page `page` goes: its Session no longer holds it, and the index
-    /// no longer names it. Answers it, when it was held.
+    /// Removes `page` from open-page membership and its Session's `HeldPages`
+    /// without nesting locks, notifies [`WatchedTabs`] outside all locks, and
+    /// returns the removed [`OpenPage`] so the caller runs teardown and drops
+    /// handles outside all locks.
     pub(super) fn remove_page(&self, page: &PageId) -> Option<OpenPage> {
-        let holder = self.holder(page)?;
+        let holder = self.entries().pages.remove(page)?;
         let removed = holder.pages.remove(page);
-        self.entries().pages.remove(page);
         if let Some(held) = &removed {
             self.watched.page_closed(&held.session, page);
         }
+        drop(holder);
+        removed
+    }
+
+    /// Atomically removes `page` from open-page membership and, when
+    /// `record_ended` is `Some((run_id, life))` and `run_id` is still live,
+    /// inserts `(run_id, life)` into `crashed` inside the same critical
+    /// section. Removes the page from its Session's `HeldPages`, notifies
+    /// [`WatchedTabs`], and returns the removed [`OpenPage`] strictly outside
+    /// all locks.
+    pub(super) fn end_page(
+        &self,
+        page: &PageId,
+        record_ended: Option<(&RunId, &PageLife)>,
+    ) -> Option<OpenPage> {
+        let holder = {
+            let mut entries = self.entries();
+            if let Some((run_id, life)) = record_ended
+                && entries.runs.contains_key(run_id)
+            {
+                entries
+                    .crashed
+                    .insert(page.clone(), (run_id.clone(), life.clone()));
+            }
+            entries.pages.remove(page)
+        };
+        let holder = holder?;
+        let removed = holder.pages.remove(page);
+        if let Some(held) = &removed {
+            self.watched.page_closed(&held.session, page);
+        }
+        drop(holder);
+        removed
+    }
+
+    /// Atomically transitions an open crashed page `page` of `run_id` into
+    /// `crashed` while removing it from open-page membership in one critical
+    /// section. Removes the page from its Session's `HeldPages`, notifies
+    /// [`WatchedTabs`], and returns the removed [`OpenPage`] strictly outside
+    /// all locks when it was open.
+    pub(super) fn release_crashed_page(
+        &self,
+        run_id: &RunId,
+        page: &PageId,
+        life: &PageLife,
+    ) -> Option<OpenPage> {
+        let holder = {
+            let mut entries = self.entries();
+            let holder = entries.pages.remove(page)?;
+            entries
+                .crashed
+                .insert(page.clone(), (run_id.clone(), life.clone()));
+            holder
+        };
+        let removed = holder.pages.remove(page);
+        if let Some(held) = &removed {
+            self.watched.page_closed(&held.session, page);
+        }
+        drop(holder);
         removed
     }
 }
@@ -301,20 +839,19 @@ impl HeldPages {
     }
 
     /// The page `page` goes.
-    fn remove(&self, page: &PageId) -> Option<OpenPage> {
+    pub(super) fn remove(&self, page: &PageId) -> Option<OpenPage> {
         self.held().pages.remove(page)
     }
 
     /// The Session ends: it takes in no page after, and every page it held
-    /// goes. Answers their IDs.
-    pub(super) fn end(&self) -> Vec<PageId> {
+    /// goes, returned to the caller so Page-parts teardown and handle drops
+    /// (`Permit`, `InBrowser`) run strictly outside every lock.
+    pub(super) fn end(&self) -> Vec<(PageId, OpenPage)> {
         let pages = {
             let mut held = self.held();
             held.ended = true;
             std::mem::take(&mut held.pages)
         };
-        // Dropped outside the lock: a page's admission and its place in its
-        // browser go back to locks of their own.
-        pages.into_keys().collect()
+        pages.into_iter().collect()
     }
 }

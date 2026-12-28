@@ -41,8 +41,8 @@ use super::life::{Ending, PageLife};
 use super::lifecycle::PageEffect;
 use super::robots_txt;
 use super::{
-    OpenPage, OpenPageInner, Session, Sessions, State, action_timeout, events_run,
-    interception_run, wait_deadline,
+    OpenPage, OpenPageInner, Session, Sessions, action_timeout, events_run, interception_run,
+    wait_deadline,
 };
 use crate::cdp::driver::{
     GUARD_MARKER, GUARD_WORLD, PageDriver, SessionEgress, counted_as_stealth_setup,
@@ -99,8 +99,7 @@ pub(super) struct Adopted {
 }
 
 /// Closes a newly opened target and releases its browser slot if dropped
-/// before [`TakenIn`] is constructed (whether before first poll or while
-/// awaiting `next_page_id()`).
+/// before [`TakenIn`] is constructed (for example before first poll).
 pub(super) struct Unadopted {
     page: Option<(PageDriver, InBrowser)>,
     run: Arc<BrowserRun>,
@@ -274,9 +273,9 @@ impl Drop for Listening {
 }
 
 impl Sessions {
-    /// The ID of the next page the engine opens.
-    async fn next_page_id(&self) -> PageId {
-        next_page_id(&mut *self.state.lock().await)
+    /// The ID of the next page the engine opens, allocated lock-free.
+    pub(super) fn next_page_id(&self) -> PageId {
+        mint_page_id(&self.page_ids_given)
     }
 
     /// The page `page`, which `driver` drives for `run` in its place
@@ -371,7 +370,7 @@ impl Sessions {
         let run = Arc::clone(&open.run);
         let session = super::session_id(run.identity.id(), open.position);
         let action_timeout = action_timeout(&run.identity);
-        let page = self.next_page_id().await;
+        let page = self.next_page_id();
         let (driver, in_browser) = unadopted.into_parts();
         let browser = in_browser.browser();
         // The owner's tasks, which start before it does, its parts' among
@@ -464,7 +463,6 @@ impl Sessions {
             run.identity.metrics(),
         );
         unkept.disarm();
-        self.keep_page_owner(page.clone(), owner.clone());
         let test_id_attribute =
             super::resolve_test_id_attribute(&settings, &open.settings, &run.identity);
         let action_force = super::resolve_action_force(&settings, &open.settings, &run.identity);
@@ -507,10 +505,13 @@ impl Sessions {
         // Its Session holds it before the index names it: a Session that
         // ended meanwhile, or ends now, takes it with its own pages.
         if !open.pages.hold(page.clone(), opened.clone()) {
-            self.close_page_owners(std::slice::from_ref(&page));
+            opened.owner.close_parts();
             return Err(self.closed_session(&session));
         }
         if !self.index.kept(&page, (&session, &open)) {
+            if let Some(removed) = open.pages.remove(&page) {
+                removed.owner.close_parts();
+            }
             return Err(self.closed_session(&session));
         }
         self.watch(&opened, Arc::clone(&open), browser);
@@ -889,10 +890,10 @@ impl Sessions {
         page_id: &PageId,
         run_before_unload: bool,
     ) -> Result<(), CallError> {
-        let page = match self.page_for_close(page_id).await {
+        let page = match self.page_for_close(page_id) {
             Ok(page) => page,
             Err(error) => {
-                return if self.opened(page_id).await {
+                return if self.opened(page_id) {
                     Ok(())
                 } else {
                     Err(error)
@@ -957,20 +958,20 @@ impl Sessions {
                 return;
             }
         };
-        // Evict `page_id` from both open-page tables synchronously before
+        // Evict `page_id` from open-page membership synchronously before
         // returning so `page.on`, `page.route`, `page.on_dialog`, and every
         // other page call immediately raise `closed` while `Target.closeTarget`
         // runs in the background.
-        if effect != PageEffect::Quit
-            && let Some(owner) = self.page_owner(page_id)
-        {
-            owner.publish_end_event(
-                PageEventName::Close,
-                &goodfetch_protocol::page::events::PAGE_CLOSE,
-            );
+        if let Some(removed) = self.index.remove_page(page_id) {
+            if effect != PageEffect::Quit {
+                removed.owner.publish_end_event(
+                    PageEventName::Close,
+                    &goodfetch_protocol::page::events::PAGE_CLOSE,
+                );
+            }
+            removed.owner.close_parts();
+            drop(removed);
         }
-        let _ = self.index.remove_page(page_id);
-        self.close_page_owners(std::slice::from_ref(page_id));
         let pruned = page.run.navigation_provenance.drain_and_prune_page(page_id);
         let sessions = self.clone();
         let span = page.run.identity.span().clone();
@@ -1012,7 +1013,7 @@ impl Sessions {
     /// after its CDP session detached or its `run.borrow()` relay ended
     /// (ADRs 0056 and 0089).
     pub(crate) async fn mark_borrowed_page_closed(&self, page_id: &PageId) {
-        let Ok(page) = self.page_for_close(page_id).await else {
+        let Ok(page) = self.page_for_close(page_id) else {
             return;
         };
         if let Ok(effect) = page.life.end(&Ending::Closed(ClosedValue::Page)) {
@@ -1028,7 +1029,7 @@ impl Sessions {
     /// target via `Target.closeTarget`, without waiting for `ending::QUIT_WINDOW`
     /// so subsequent calls raise `closed` promptly (ADR 0089, spec #594 P9).
     pub(crate) async fn mark_lent_page_closed(&self, page_id: &PageId) {
-        let Ok(page) = self.page_for_close(page_id).await else {
+        let Ok(page) = self.page_for_close(page_id) else {
             return;
         };
         if let Ok(effect) = page.life.destroyed() {
@@ -1037,18 +1038,18 @@ impl Sessions {
     }
 
     /// Whether `page_id` is a Page ID this engine gave, to a page it opened
-    /// or to a request one of its pages serves next.
-    async fn opened(&self, page_id: &PageId) -> bool {
-        let given = self.state.lock().await.page_ids_given;
+    /// or to a request one of its pages serves next (lock-free).
+    pub(super) fn opened(&self, page_id: &PageId) -> bool {
+        let given = self.page_ids_given.load(crate::sync::Ordering::Acquire);
         opening_number(page_id).is_some_and(|number| (1..=given).contains(&number))
     }
 }
 
-/// The next Page ID `state` gives, a page's the engine opens or a request's
-/// a page serves next, in one order.
-pub(super) fn next_page_id(state: &mut State) -> PageId {
-    state.page_ids_given += 1;
-    PageId(format!("page-{}", state.page_ids_given))
+/// Allocates the next monotonic Page ID lock-free, for a freshly opened page
+/// or a reused Spare page serving its next request (ADR 0146).
+pub(super) fn mint_page_id(given: &crate::sync::AtomicU64) -> PageId {
+    let number = given.fetch_add(1, crate::sync::Ordering::AcqRel) + 1;
+    PageId(format!("page-{number}"))
 }
 
 /// Page identity and run context passed to [`Sessions::taking_in`].

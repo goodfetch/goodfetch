@@ -381,11 +381,10 @@ async fn stopped_open(params: Value, context: CallContext) -> Result<Value, Call
     let sessions = table();
     let browser = browser_run(&run, &context);
     sessions.reach(&browser, &context).await?;
-    let positioned = async || {
+    let positioned = || {
         sessions
-            .state
-            .lock()
-            .await
+            .index
+            .entries()
             .runs
             .get(run.identity.id())
             .is_some_and(|runs| runs.last > 0)
@@ -403,19 +402,13 @@ async fn stopped_open(params: Value, context: CallContext) -> Result<Value, Call
         loop {
             let polled = std::future::poll_fn(|waker| Poll::Ready(open.as_mut().poll(waker))).await;
             assert!(polled.is_pending(), "the open ended before the Run stopped");
-            if positioned().await {
+            if positioned() {
                 break;
             }
             tokio::task::yield_now().await;
         }
         let_go(&run).await;
-        while sessions
-            .state
-            .lock()
-            .await
-            .runs
-            .contains_key(run.identity.id())
-        {
+        while sessions.index.has_run(run.identity.id()) {
             tokio::task::yield_now().await;
         }
         open.await
@@ -1634,7 +1627,6 @@ struct PageOpenScenario {
     launch_per_command: Duration,
     delay_method: Option<String>,
     kind: PageOpenKind,
-    hold_state_lock_ms: Option<u64>,
     listen_pages: bool,
     retry_after: bool,
     probe_seat_on_timeout: bool,
@@ -1656,7 +1648,6 @@ impl PageOpenScenario {
             } else {
                 PageOpenKind::Program
             },
-            hold_state_lock_ms: params["hold_state_lock_ms"].as_u64(),
             listen_pages: params["listen_pages"].as_bool().unwrap_or(false),
             retry_after: params["retry_after"].as_bool().unwrap_or(false),
             probe_seat_on_timeout: params["probe_seat_on_timeout"].as_bool().unwrap_or(false),
@@ -1705,30 +1696,9 @@ async fn run_timed_open(
     context: &CallContext,
 ) -> (Result<(), CallError>, u64) {
     let started = clock.now();
-    if let Some(lock_ms) = scenario.hold_state_lock_ms {
-        let guard = sessions.state.lock().await;
-        let release = tokio_util::sync::CancellationToken::new();
-        let release_holder = release.clone();
-        let holder = async move {
-            tokio::select! {
-                () = clock.sleep_until(clock.now() + Duration::from_millis(lock_ms)) => {}
-                () = release_holder.cancelled() => {}
-            }
-            drop(guard);
-        };
-        let timed_open = async {
-            let outcome = open_page_once(sessions, session, scenario.kind, context).await;
-            let elapsed = u64::try_from((clock.now() - started).as_millis()).unwrap();
-            release.cancel();
-            (outcome, elapsed)
-        };
-        let ((outcome, elapsed), ()) = tokio::join!(timed_open, holder);
-        (outcome, elapsed)
-    } else {
-        let outcome = open_page_once(sessions, session, scenario.kind, context).await;
-        let elapsed = u64::try_from((clock.now() - started).as_millis()).unwrap();
-        (outcome, elapsed)
-    }
+    let outcome = open_page_once(sessions, session, scenario.kind, context).await;
+    let elapsed = u64::try_from((clock.now() - started).as_millis()).unwrap();
+    (outcome, elapsed)
 }
 
 #[expect(
@@ -2062,16 +2032,15 @@ fn page_opening_within_timeout_navigation_succeeds(#[case] engine_page: bool) {
     assert_eq!(reply["result"]["ok"], json!(true), "{reply}");
 }
 
-/// Timing out during `Sessions::take_in` — either before `TakenIn` is
-/// constructed (awaiting `next_page_id()`) or during `hold` (`Fetch.enable`)
-/// — closes the already-created target, leaves no ghost page in the Session,
-/// and lets a subsequent open succeed cleanly (#2683).
+/// Timing out during page opening — either before `TakenIn` is constructed
+/// (preparing the newly created target at `Page.enable`) or during `hold`
+/// (`Fetch.enable`) — closes the already-created target, leaves no ghost page
+/// in the Session, and lets a subsequent open succeed cleanly (#2683).
 #[rstest]
-#[case::pre_taken_in("adopt-timeout-pre-taken-in", Some(3000), None, 0)]
-#[case::during_hold("adopt-timeout-hold", None, Some("Fetch.enable"), 3000)]
+#[case::pre_taken_in("adopt-timeout-pre-taken-in", Some("Page.enable"), 3000)]
+#[case::during_hold("adopt-timeout-hold", Some("Fetch.enable"), 3000)]
 fn page_opening_timeout_during_adopt_cleans_up_target(
     #[case] run_id: &str,
-    #[case] hold_state_lock_ms: Option<u64>,
     #[case] delay_method: Option<&str>,
     #[case] per_command_ms: u64,
 ) {
@@ -2079,9 +2048,9 @@ fn page_opening_timeout_during_adopt_cleans_up_target(
 
     // Use an 800ms navigation budget so the unthrottled post-timeout retry
     // (and pre-adopt target creation) stay comfortably under budget even under
-    // ASan (2-3x slower), while the 3000ms state-lock / `Fetch.enable` stalls
-    // deterministically trigger the timeout and cancel immediately once it
-    // fires.
+    // ASan (2-3x slower), while the 3000ms `Page.enable` / `Fetch.enable`
+    // stalls deterministically trigger the timeout and cancel immediately once
+    // it fires.
     let reply = call_live(
         &env,
         "test.page_open_bounded",
@@ -2090,7 +2059,6 @@ fn page_opening_timeout_during_adopt_cleans_up_target(
             "timeout_ms": 800,
             "per_command_ms": per_command_ms,
             "delay_method": delay_method,
-            "hold_state_lock_ms": hold_state_lock_ms,
             "listen_pages": true,
             "retry_after": true,
         }),
@@ -3094,11 +3062,10 @@ async fn cancelled_borrowed_open(params: Value, context: CallContext) -> Result<
 
     let emulation = super::SessionEmulation::default();
     let borrowed = exclusive_borrowed_source();
-    let positioned = async || {
+    let positioned = || {
         sessions
-            .state
-            .lock()
-            .await
+            .index
+            .entries()
             .runs
             .get(run1.identity.id())
             .is_some_and(|runs| runs.last > 0)
@@ -3117,7 +3084,7 @@ async fn cancelled_borrowed_open(params: Value, context: CallContext) -> Result<
                 polled.is_pending(),
                 "expected open_held to pause during record() before cancel"
             );
-            if positioned().await {
+            if positioned() {
                 break;
             }
             tokio::task::yield_now().await;
@@ -4955,11 +4922,11 @@ async fn borrowed_browser_reopen_conflict(
     let s4_ext_driver = open4.external_driver.get().is_some();
 
     let (shared_owner, shared_count, failed_claimed) = {
-        let state = reopened.state.lock().await;
-        let shared = state.borrowed_browsers.get(&shared_key);
+        let entries = reopened.index.entries();
+        let shared = entries.borrowed_browsers.get(&shared_key);
         let owner = shared.map(|(owner, _)| owner.as_str().to_owned());
         let count = shared.map(|(_, count)| *count);
-        let failed = state.borrowed_browsers.contains_key(&failed_key);
+        let failed = entries.borrowed_browsers.contains_key(&failed_key);
         (owner, count, failed)
     };
 
@@ -6187,22 +6154,28 @@ async fn borrowed_http_discovery_reopen_concurrent_race(
     let s2 = super::session_id(&run2_id, 1);
     let s3 = super::session_id(&run3_id, 1);
     let s2_open = reopened.index.session(&s2).expect("s2 indexed");
-    // Open the seat before holding `state` so I/O is finished and the
-    // current_thread FIFO ordering across `t1`, `releaser`, and `t2` is exact.
+    // Open the seat before holding `borrowed_claim_lock` so I/O is finished
+    // and the current_thread FIFO ordering across `t1`, `releaser`, and `t2`
+    // is exact on the Session's real borrowed-browser claim lock:
+    // 1. `t1` runs first while `s1` still holds the claim, fails with
+    //    `browser_borrowed`, latches `reopen_failed`, and closes `s2`'s seat.
+    // 2. `releaser` runs strictly between `t1` and `t2` and releases `s1`'s
+    //    claim, making the browser free.
+    // 3. `t2` acquires `borrowed_claim_lock` after the browser is free and
+    //    must still observe `reopen_failed` without reclaiming or leaking
+    //    effects, leaving `s3` free to claim the browser.
     s2_open.seat.open().await.expect("seat open");
-    let state_guard = reopened.state.lock().await;
+    let claim_guard = s2_open.borrowed_claim_lock.lock().await;
     let (r_t1, ctx_t1, s2_t1) = (reopened.clone(), context.clone(), s2.clone());
     let t1 = tokio::spawn(async move { r_t1.get_cookies(&s2_t1, &ctx_t1).await });
     for _ in 0..4 {
         tokio::task::yield_now().await;
     }
-    let (r_rel, s1_rel, run1_rel) = (reopened.clone(), s1.clone(), run1_id.clone());
+    let (r_rel, s1_rel, s2_rel) = (reopened.clone(), s1.clone(), Arc::clone(&s2_open));
     let releaser = tokio::spawn(async move {
-        let mut st = r_rel.state.lock().await;
-        if let Some(open1) = r_rel.index.session(&s1_rel)
-            && let Some(key) = open1.take_borrowed_browser_key()
-        {
-            st.release_borrowed_browser(&run1_rel, &key);
+        let _claim = s2_rel.borrowed_claim_lock.lock().await;
+        if let Some(open1) = r_rel.index.session(&s1_rel) {
+            r_rel.release_borrowed_browser_key(&open1);
         }
     });
     for _ in 0..4 {
@@ -6213,7 +6186,7 @@ async fn borrowed_http_discovery_reopen_concurrent_race(
     for _ in 0..4 {
         tokio::task::yield_now().await;
     }
-    drop(state_guard);
+    drop(claim_guard);
     let (res1, _, res2) = tokio::join!(t1, releaser, t2);
     let t1_err = res1.unwrap().err().map(|e| e.code().to_owned());
     let t2_err = res2.unwrap().err().map(|e| e.code().to_owned());
@@ -7531,4 +7504,65 @@ fn run_state_writer_panic_still_returns_run_state_unavailable_and_cleans_up() {
     assert_eq!(r["stopped_cleanly"], json!(false), "{reply}");
     assert_eq!(r["record_code"], json!("run_state_unavailable"), "{reply}");
     assert_eq!(r["end_code"], json!("run_state_unavailable"), "{reply}");
+}
+
+/// Lock-free Page ID allocation is strictly monotonic across concurrent
+/// callers and `opened` validates issued IDs without taking any table lock
+/// (#5133).
+#[test]
+fn page_ids_are_monotonic_lock_free_and_opened_tracks_them() {
+    let sessions = table();
+    assert!(!sessions.opened(&PageId("page-0".to_owned())));
+    assert!(!sessions.opened(&PageId("page-1".to_owned())));
+    assert!(!sessions.opened(&PageId("not-a-page".to_owned())));
+
+    let first = sessions.next_page_id();
+    let second = sessions.next_page_id();
+    let third = sessions.next_page_id();
+
+    assert_eq!(first, PageId("page-1".to_owned()));
+    assert_eq!(second, PageId("page-2".to_owned()));
+    assert_eq!(third, PageId("page-3".to_owned()));
+    assert!(sessions.opened(&first));
+    assert!(sessions.opened(&second));
+    assert!(sessions.opened(&third));
+    assert!(!sessions.opened(&PageId("page-0".to_owned())));
+    assert!(!sessions.opened(&PageId("page-4".to_owned())));
+}
+
+/// A panic while holding the consolidated synchronous Sessions membership
+/// table interrupts the lock, notifies its `StateOwner`, and prevents any
+/// subsequent reader from observing partially mutated membership state
+/// (ADR 0148; #5133).
+#[test]
+fn membership_table_panic_notifies_state_owner_and_blocks_later_reads() {
+    let owner =
+        goodfetch_engine::tasks::TaskOwner::root(goodfetch_engine::tasks::BlockingPolicy::Inline);
+    let index = super::Index::owned(owner.state_owner());
+    let run_id = RunId::parse("interrupted-membership").unwrap();
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = index.entries();
+        panic!("simulated panic mid-membership mutation");
+    }));
+    assert!(panicked.is_err());
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(1), owner.panicked())
+            .await
+            .expect("StateOwner must be notified on membership lock panic");
+    });
+
+    let poisoned_read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = index.has_run(&run_id);
+    }));
+    assert!(
+        poisoned_read.is_err(),
+        "subsequent reads must panic instead of reading interrupted membership state"
+    );
+    rt.block_on(owner.stop());
 }

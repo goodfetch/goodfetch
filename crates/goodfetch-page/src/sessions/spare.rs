@@ -26,7 +26,7 @@ use tracing::Instrument as _;
 use super::life::Ending;
 use super::lifecycle::PageEffect;
 use super::spare_store::{SparePage, close_spare_parts};
-use super::{EvictingGuard, Mutex, OpenPage, Session, State, is_memory_pressure};
+use super::{EvictingGuard, OpenPage, Session, is_memory_pressure};
 use crate::browser_run::BrowserRun;
 use crate::cdp::driver::counted_as_releasing;
 use crate::page_value::{
@@ -161,8 +161,8 @@ impl NavigationGate for SpareNavigationGate {
 }
 
 /// Closes a popped [`SparePage`] if `try_take_spare_page` is cancelled while
-/// awaiting its release task or `Sessions.state`, preventing target and
-/// `PageOwner` leaks.
+/// awaiting its release task or deferred `Fetch` enablement, preventing target
+/// and `PageOwner` leaks.
 struct PendingSpareTake<'a> {
     open: &'a Arc<Session>,
     spare: Option<SparePage>,
@@ -266,8 +266,9 @@ pub(super) fn release_demand_reason(open: &Session) -> Option<SpareCloseReason> 
 }
 
 /// Pops the newest healthy Spare page from `open.spares`, awaits its release
-/// cleanup and optional `Fetch` enablement, allocates its next [`PageId`] from
-/// `state`, and transitions its lifecycle out of `Spare` (ADR 0143).
+/// cleanup and optional `Fetch` enablement, allocates its next [`PageId`]
+/// lock-free from `page_ids_given`, and transitions its lifecycle out of
+/// `Spare` (ADR 0143).
 ///
 /// # Cancel safety
 ///
@@ -275,7 +276,7 @@ pub(super) fn release_demand_reason(open: &Session) -> Option<SpareCloseReason> 
 /// [`SparePage`] via [`PendingSpareTake`].
 pub(super) async fn take_ready_spare(
     open: &Arc<Session>,
-    state: &Mutex<State>,
+    page_ids_given: &crate::sync::AtomicU64,
     needs_fetch: bool,
 ) -> Option<(SparePage, PageId)> {
     while let Some(spare) = open.spares.take_newest() {
@@ -317,11 +318,9 @@ pub(super) async fn take_ready_spare(
             close_spare_page(open, spare, None, None);
             continue;
         }
-        let next = {
-            let mut state = state.lock().await;
-            super::session_pages::next_page_id(&mut state)
-        };
-        // Past the last `.await`: disarm the cancel-safety drop guard.
+        // Past the last `.await`: mint the next Page ID lock-free and disarm
+        // the cancel-safety drop guard.
+        let next = super::session_pages::mint_page_id(page_ids_given);
         let spare = pending.spare.take().expect("invariant: spare held");
         if spare.page.life.reuse_from_spare().is_err() {
             close_spare_page(open, spare, None, None);

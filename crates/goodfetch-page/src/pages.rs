@@ -1807,12 +1807,9 @@ impl BrowserPages for Opener {
         run_id: &'a RunId,
         pooled: &'a PooledSession,
     ) -> Opening<'a, bool> {
-        Box::pin(async move {
-            self.pages
-                .sessions
-                .is_pool_session_open(run_id, pooled)
-                .await
-        })
+        Box::pin(std::future::ready(
+            self.pages.sessions.is_pool_session_open(run_id, pooled),
+        ))
     }
 
     fn open_session<'a>(

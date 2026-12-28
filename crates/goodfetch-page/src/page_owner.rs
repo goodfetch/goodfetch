@@ -19,7 +19,6 @@
 
 mod operations;
 
-use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -312,20 +311,6 @@ impl RequestPart {
         self.challenge.reset();
         self.wall_ask.clear();
         self.observed_document.reset();
-    }
-}
-
-/// The open Pages' owners, by their ID: the index from ID to handle (ADR
-/// 0146), written when a Page is kept and when it ends, which a call that
-/// acts as it arrives, before anything is awaited, reads. Clones share it.
-#[derive(Clone, Default)]
-pub(crate) struct PageOwners(Arc<crate::sync::Mutex<BTreeMap<PageId, PageOwner>>>);
-
-impl PageOwners {
-    /// An empty table of open Pages' owners whose lock notifies `owner` on
-    /// panic (ADR 0148).
-    pub(crate) fn owned(owner: goodfetch_engine::sync::StateOwner) -> Self {
-        Self(Arc::new(crate::sync::Mutex::owned(BTreeMap::new(), owner)))
     }
 }
 
@@ -670,69 +655,6 @@ impl PageOwner {
             .borrow()
             .clone()
             .unwrap_or_else(|| CallError::clone(&self.closed))
-    }
-}
-
-impl PageOwners {
-    /// Locks the index; never reads past an interrupted lock (ADR 0148).
-    fn held(&self) -> crate::sync::MutexGuard<'_, BTreeMap<PageId, PageOwner>> {
-        self.0.lock()
-    }
-
-    /// Lists `owner`, the owner of the Page `page_id`, kept now.
-    pub(crate) fn kept(&self, page_id: PageId, owner: PageOwner) {
-        self.held().insert(page_id, owner);
-    }
-
-    /// The owner of the open Page `page_id`.
-    pub(crate) fn get(&self, page_id: &PageId) -> Option<PageOwner> {
-        self.held().get(page_id).cloned()
-    }
-
-    /// Removes `page_id` from the open-page index without closing its owner's
-    /// parts, used when releasing a page into `Spare` so `page_id` immediately
-    /// raises `closed` while the owner stays alive for reuse (ADR 0143).
-    pub(crate) fn take(&self, page_id: &PageId) -> Option<PageOwner> {
-        self.held().remove(page_id)
-    }
-
-    /// The wait until no init script of the open Page `page_id` is on its
-    /// way in or out; none while none is, or for a Page that is not open.
-    ///
-    /// # Cancel safety
-    ///
-    /// Dropping the future gives up the wait.
-    pub(crate) fn settling(
-        &self,
-        page_id: &PageId,
-    ) -> Option<impl Future<Output = ()> + Send + use<>> {
-        self.held().get(page_id)?.init_scripts_settling()
-    }
-
-    /// The wait until no `page.on` of the open Page `page_id` sent before
-    /// now is still turning `Runtime` on; none while none is, or for a Page
-    /// that is not open.
-    ///
-    /// # Cancel safety
-    ///
-    /// Dropping the future gives up the wait.
-    pub(crate) fn arming(
-        &self,
-        page_id: &PageId,
-    ) -> Option<impl Future<Output = ()> + Send + use<>> {
-        self.held().get(page_id)?.events_arming()
-    }
-
-    /// Takes the Pages `pages` out, as each ends, closing each one's parts
-    /// through [`PageOwner::close_parts`].
-    pub(crate) fn close(&self, pages: &[PageId]) {
-        let ended: Vec<PageOwner> = {
-            let mut held = self.held();
-            pages.iter().filter_map(|page| held.remove(page)).collect()
-        };
-        for owner in &ended {
-            owner.close_parts();
-        }
     }
 }
 
